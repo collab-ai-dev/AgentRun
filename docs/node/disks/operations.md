@@ -1,0 +1,292 @@
+# Local delta engine
+
+| Field | Value |
+|---|---|
+| Status | Normative. Proposed target design; no implementation exists. |
+| Scope | The engine that a VMM runs over a local delta: reads, full and partial writes, zero and discard, flush, range concurrency, the `io_uring` threading model, buffer ownership, short I/O, ENOSPC, cancellation and shutdown, multi-queue drives, allocate-ahead, and a partial write over a remote inherited block |
+| Owner area | storage |
+| Depends on | [node/disks/format.md](format.md), [node/disks/chains.md](chains.md), [vmm/firecracker.md](../../vmm/firecracker.md#local-cow-engine), [vmm/cloud-hypervisor.md](../../vmm/cloud-hypervisor.md#local-cow-engine) |
+
+## Where the engine runs
+
+The engine is a library that both VMMs link. A writable drive opens it with the engine type
+`LocalCow`. The engine runs on the thread that serves the drive's queue: the VMM thread for a
+single-queue drive, or one worker thread per queue for a multi-queue drive. It needs no other
+process: no remote process, no block device and no reflink.
+
+A drive is attached by the path of a symlink in the VM's run directory that points at the writer.
+The engine opens the writer read-write and takes `flock(LOCK_EX | LOCK_NB)` on it, so no second
+engine writes a delta that a VMM writes. It opens a second `O_DIRECT` descriptor of the writer by
+path when the header says `payload_cache = direct`. It opens each parent read-only, by its file
+name in the writer's directory, and takes no lock on it. Ancestors are always read through the page
+cache, which every child of one ancestor shares. Every descriptor closes when the engine drops; the
+lock goes with the last descriptor.
+
+## Requests
+
+| Virtio request | Engine operation |
+|---|---|
+| `IN` (read) | Read into the guest's buffers |
+| `OUT` (write) | Write from the guest's buffers |
+| `FLUSH` | Flush ([Flush](#flush)) |
+| `DISCARD`, `WRITE_ZEROES` | Zero: owned zero of the blocks |
+| `GET_ID` | Answered by the VMM |
+
+A drive offers `VIRTIO_BLK_F_SEG_MAX` with `seg_max` 254 (the queue size less two) and
+`VIRTIO_RING_F_INDIRECT_DESC`, so a guest sends a large non-contiguous request in one chain
+([vmm/firecracker.md](../../vmm/firecracker.md#local-cow-engine)). A drive tells the guest a
+logical block size of 4096 bytes. A drive offers discard and write-zeroes of at most 128 MiB per
+request: one request runs whole on its queue's thread. Every request's offset and length are
+multiples of 512 bytes and end within the disk, or the request is refused.
+
+**Each request has at most one kernel operation in flight.** The engine resolves the next run of a
+request (contiguous blocks of one owner, contiguous in that owner's file) only when the run before
+it completes. This keeps a request free of allocation; a request whose blocks no layer touched reads
+the rest of a 16 MiB map page in one run.
+
+**Direct or buffered, per request.** The writer's payload is opened twice, with and without
+`O_DIRECT`. A request uses the direct descriptor only where its file offset and every buffer of its
+vector meet the filesystem's direct I/O alignment (`statx` `STATX_DIOALIGN`: memory alignment and
+offset alignment; the probe refuses an alignment above 4096); any other request uses the buffered
+descriptor, which the kernel keeps coherent with direct I/O. Sealed deltas and the base are read
+buffered, so their page cache is shared by every engine over them. **A node's disk writers use the direct payload
+and flush `order`; memory layers, part fills and handoff flats use the buffered payload.** Against a buffered
+payload a disk writer's direct payload ran mixed I/O at QD32 22-65 % faster and sequential writes about 2.2 times,
+cut the worst write latency at random QD32 from 234-303 ms to 13-19 ms and kept the guest's writes out of its cgroup's
+page cache; it is 24-40 % slower on mixed I/O at QD1 (M-85).
+
+### Read
+
+1. Split the request at block boundaries.
+
+2. For each block, look up the owner: the writer's map, then the chain index of the writer's parent
+(mapped read-only), else the base.
+
+3. Read each run from its owner: `data` from the writer's payload; a sealed delta's block from its
+payload; a base's block from the base file or device; `zero` filled with zeros in the guest's
+buffer, with no I/O.
+
+4. Mark the request's whole guest range dirty in the VMM's dirty record **when the engine admits the
+request and again when it completes**, whether the read succeeded or not
+([node/memory/capture.md](../memory/capture.md#the-device-dirty-record)).
+
+A read holds no block range; it orders only against started changes that overlap it.
+
+### Full-block write
+
+1. Hold the blocks shared ([Range concurrency](#range-concurrency)).
+
+2. Write the guest's data at `payload_offset + offset`.
+
+3. On completion, record the blocks `data` in the in-memory map.
+
+No metadata is written: the allocation records the ownership ([format.md](format.md#ownership-map)).
+
+### Partial-block write
+
+A write whose start or end is not on a block boundary does a read-modify-write of the request's whole
+block range (at most 2 MiB, in an engine-owned buffer):
+
+1. Hold every block of the request alone.
+
+2. Read the **two edge blocks** (the first and the last, where each is partial) from their current
+owner, **the writer's own payload included**: a block the writer already owns still holds bytes
+the write keeps. The middle blocks need no read.
+
+3. Copy the guest's bytes into the buffer over the edges.
+
+4. Write the whole range to the payload.
+
+5. On completion, record the blocks `data`.
+
+The worked example is in [format.md](format.md#a-partial-write-over-an-inherited-block).
+
+### Zero and discard
+
+An aligned zero:
+
+1. Hold the blocks shared.
+
+2. If every block is already `zero` and no zero of this engine has failed, complete at once.
+
+3. Set the blocks `zero` in the in-memory map, then write **the map bytes of these blocks only**
+(offset `HEADER + first block`, one byte a block), never a whole map page: two queues' zeros in
+one map page then lose nothing of each other, whatever order their writes land in.
+
+4. Punch the payload range with `FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE`, only where a block was
+`data`, or after a zero of this engine failed.
+
+5. Answer the guest.
+
+**A failed zero reads as zero**: its blocks were set `zero` before its writes, as a guest may read a
+zero that failed. It marks the engine, and every later zero writes its map bytes and punches again,
+because the payload of blocks that read as zero may still be allocated, which a rebuilt map would
+read as data.
+
+A zero whose start or end is not on a block boundary is a read-modify-write that writes zero bytes:
+its blocks become `data`, not owned zero.
+
+The worked example is in [format.md](format.md#a-zero-over-older-data).
+
+### Flush
+
+| `flush_policy` | A flush |
+|---|---|
+| `order` (every guest disk of AgentRun) | **Completes at once and waits for nothing.** It covers the writes that completed before it, which the file already holds; a barrier would stall its queue for nothing |
+| `sync` | An `fdatasync` of the writer (`IORING_OP_FSYNC` with `IORING_FSYNC_DATASYNC`), started behind every request already started. **A failed sync makes the engine fatal**: every waiting and later request fails, and a seal or a switch is refused, because the sync may have lost what the guest saw complete |
+
+## Range concurrency
+
+The engines of one drive's queues share one image and one in-memory map. Before a change starts it
+**holds** its blocks in the writer's map. The hold bits live in each block's byte of the live map, in
+memory only: bit 7 holds the block alone, bits 2 to 6 count shared holds, the low two bits are the
+ownership value. An engine orders its own overlapping changes, so a block has at most one shared hold
+for each engine: **at most 31 engines share one image**, and a node refuses to start with a disk queue count above
+31 ([D-26](../../decisions/register.md#deviations-from-sandbox-lab)).
+
+| Change | Hold |
+|---|---|
+| A partial block, an unaligned zero | Alone: no other change of the blocks runs at once |
+| Whole blocks (write, aligned zero) | Shared among whole-block changes |
+| A read | None |
+
+A hold is taken whole or not at all: on a conflict the engine releases what it took. A change that
+finds a block held by an incompatible hold waits in its engine and tries again after 20 µs (about one
+direct write of a block, which is about as long as the holder has left). The wait holds no thread:
+the engine arms a timeout on its own ring. **A single-queue image takes no hold**: holds start when a
+second engine attaches. (A Cloud Hypervisor drive shares its image at open, so its engine holds blocks even with one queue;
+the result is the same.) Within one engine, requests start in arrival order; a read waits only for
+started changes it overlaps, a change waits for any started request it overlaps, and a request that
+must wait stops the ones behind it (head-of-line). Two writes of one block from two queues are ordered
+by the guest: the device answers each separately, and the guest's own ordering decides which lands
+last, as on real hardware.
+
+## The ring and buffer ownership
+
+| Parameter | Value |
+|---|---|
+| Ring depth | 128 entries per engine; no polling thread, no registered files, no restriction |
+| Largest request with an engine-owned buffer (a copy, a partial block) | 2 MiB |
+| Largest request that uses retained guest memory and allocates nothing | 64 MiB |
+| Retained request slots of the VMM adapter | 128 |
+| Recently allocated-ahead chunks remembered | 32 |
+
+- The engine submits reads and writes as `IORING_OP_READV` and `IORING_OP_WRITEV` straight into
+guest memory. The VMM retains guest memory (a reference to its mapping) for each request until the
+kernel completes it, so a request's buffer stays valid after the guest's queue moves on, and a
+restore or a shutdown cannot unmap it under the kernel.
+
+- An engine-owned buffer (a merge block, a copy) is owned by the request until its completion is
+reaped; it is never reused while a submission names it.
+
+- The engine's ring registers no restriction: it submits a timeout for its retry, and no other process shares it. (Firecracker's own block engine,
+which serves a drive with no copy-on-write file, restricts its ring to read, write, readv, writev and fsync on fixed files.)
+
+- The engine enters the kernel only with submissions queued, a completion queue overflow or task work.
+
+- The engine's completion eventfd is the device's notifier: the VMM's event loop wakes on it.
+
+- With no slot free, a request stays in the guest's available ring and counts as throttled; it is
+taken again when a slot frees.
+
+## Errors
+
+| Condition | Engine behavior | Guest sees |
+|---|---|---|
+| A completion shorter than asked | **The request fails alone with `EIO`**; nothing is resubmitted. Its blocks stayed held, so nothing overlapping started, and a data write changes the map only when it completes | `VIRTIO_BLK_S_IOERR` |
+| `EAGAIN` on a completion | Issued once more with `IOSQE_ASYNC` (some kernels answer `EAGAIN` for direct I/O on a busy inode); a second `EAGAIN` fails the request | Nothing, or `VIRTIO_BLK_S_IOERR` |
+| `ENOSPC` or `EDQUOT` on the payload | Fail the request; the block keeps its old owner (no partial ownership) | `VIRTIO_BLK_S_IOERR` |
+| `EIO` from a parent or a device base | Fail the request | `VIRTIO_BLK_S_IOERR` |
+| A failed sync flush | The engine is fatal: every waiting and later request fails | `VIRTIO_BLK_S_IOERR` |
+| A write of the seal (its map pages or its sealed byte) that completes with an error or short, such as `ENOSPC` on a map page in a hole | The seal fails and the update is refused; the engine runs on, the writer stays marked changed, and the next seal writes again. The cut or pause is refused with nothing lost | Nothing to the guest |
+| A seal write whose ring wait fails, or a completion that is not the seal's | The write may still be in flight: its buffer is kept, and the engine is fatal | `VIRTIO_BLK_S_IOERR` |
+| A failed zero (its map write or its punch) | That request alone fails; the engine runs on. A zero records its blocks before its map write and its punch, so a failed zero reads as zero | `VIRTIO_BLK_S_IOERR` for that request |
+| A request that names memory outside the guest | Refused before submission | `VIRTIO_BLK_S_IOERR` |
+| A malformed descriptor chain (indirect table not 16-aligned, wrong length, nested indirect) | The request is refused | `VIRTIO_BLK_S_IOERR` |
+
+A base must be exactly the disk's size: a raw base file of another size, or a device base whose
+`BLKGETSIZE64` differs, is refused at open. A full filesystem never corrupts a delta: a write either
+allocates and completes, or fails with the block's ownership unchanged.
+
+## Cancellation and shutdown
+
+- **Settle.** Before a seal or a switch, the VMM settles the drive: it drains the engine's
+completions for at most `local_cow.settle_wait_ms` (150) on Firecracker, and within upstream's pause bounds on Cloud
+Hypervisor ([chains.md](chains.md#bounded-drain)), then publishes every completion to the used
+ring. A request still held after the bound refuses the seal or the switch, and the drive keeps
+its writer ([chains.md](chains.md#bounded-drain)). A seal or a switch is refused while the engine is
+fatal or holds any request that is pending, started, or completed and not yet taken.
+
+- **Shutdown.** At a VMM exit the kernel completes or cancels every submission before the ring's
+memory is freed; the retained guest memory is released after the ring. An engine whose drain fails
+leaks the buffers of its requests on purpose: the kernel may still write them.
+
+- **Process death.** A VMM that dies leaves the writer with its allocations and recorded zeros.
+The next open rebuilds the map from them ([format.md](format.md#ownership-map)).
+
+## Multi-queue drives
+
+A drive with `num_queues` > 1 (at most 4, and not above the guest's vCPUs) runs one engine per queue,
+each on its own worker thread, over one shared image. A drive with one queue runs its engine on the
+VMM's own thread. Queue 0 opens the image; the others attach to it and share its files and its map.
+Shared changes hold their blocks ([Range concurrency](#range-concurrency)).
+
+A seal or a switch of a multi-queue drive:
+
+1. The VMM pauses every worker (each settles its queue, bounded as above) and waits for all of
+them, so the cost is the slowest worker's.
+
+2. The VMM hands the update to each worker. Each engine joins a shared gate: one atomic word holds the
+count of engines attached (bits 0 to 19), the count of engines joined (bits 20 to 39), and the flags applying,
+mutated and superseded above them. Creating an engine attaches it and dropping it detaches it. An update begins only
+when every attached engine has joined; a lone engine that is not the drive's only engine refuses the update. A
+switch's child word starts as (engines attached, engines attached − 1). Ending an update that sealed clears mutated;
+one that failed keeps it, so the next seal writes again.
+The last engine to join applies the change; a switch seals again if any engine changed the writer
+after the seal.
+
+3. The VMM resumes every worker; each leaves the update before its next request.
+
+4. A held request on any engine refuses the update, and the drive stays as it was.
+
+The gate lives only in the VMM's memory. The only durable step of a seal or a switch is the writer's seal, which the applying
+engine writes as its map pages and then the `sealed` byte; a switch's child image and each engine's move to it are memory. A
+VMM that dies with the gate partly joined therefore leaves no partial switch: the writer is unsealed (unchanged, or with some
+map pages written) or sealed, and the child holds at most the writes of engines that had moved to it
+([chains.md](chains.md#recovery)).
+
+Workers mark guest pages dirty from their own threads, so the dirty record is taken word by word
+atomically ([node/memory/capture.md](../memory/capture.md#the-device-dirty-record)).
+
+## Allocate-ahead
+
+A writer created with `allocate_ahead = k` allocates chunks of 2^k blocks as unwritten extents
+(`fallocate` with `FALLOC_FL_KEEP_SIZE`, through the ring). Only a direct payload allocates ahead, and
+only a write **smaller than one chunk** triggers it, into chunks that hold no `data` block and are not
+among the 32 chunks this engine allocated last. A failed allocation is ignored: the write allocates
+its own blocks. Unwritten extents own nothing, so they read as `inherit`, and a rebuild must not take
+them for data ([format.md](format.md#ownership-map)). A chunk lets the first writes of several queues
+into one region run together, and keeps a region's extents contiguous. The default chunk is
+`local_cow.allocate_ahead_kib` (32 KiB); it costs at most about 7% more disk on measured images,
+where the guest writes no more of a chunk. Allocating ahead for large writes lowered their rate and
+raised their tail, so large writes allocate their own blocks. Evidence (sandbox-lab), M-79: random writes at QD32
+on four Cloud Hypervisor queues ran 477 MiB/s (p99 7.2 ms) with none, 423-430 at 8 KiB, 919-952 at 16 KiB,
+1,237-1,242 (p99 1.0-1.1 ms) at 32 KiB and 1,273 at 64 KiB, for a worst extra disk of 1, 3, 7 and 14 %; one
+Firecracker queue 742 against 899. Allocating ahead for every write cut fresh 128 KiB sequential writes from
+3,360-3,540 to 3,311-3,327 MiB/s and raised their p99 from 8.0-8.5 to 12.3-13.3 ms. The range is 8 to 1,024 KiB, a
+power of two, or 0 for none.
+
+## A partial write over a remote inherited block
+
+Where the base is a served read-only device ([roots.md](roots.md#served-bases)), an inherited block
+may not be on the node yet. A partial write reads the inherited boundary block from the device,
+which the remote process fills on demand:
+
+| Rule | Statement |
+|---|---|
+| Ordering | The write waits for the inherited block's read; it holds the block exclusive meanwhile, so no other change of the block runs |
+| Backpressure | The read takes a demand place in the remote process's scheduler ([artifacts/remote-reads.md](../../artifacts/remote-reads.md#the-request-scheduler)); the guest's queue slot stays held, so a guest that writes many cold partial blocks is slowed by its own misses only |
+| Deadline | The read waits at most `remote_read.guest_read_deadline_secs` (30) |
+| Error | A read that fails or passes its deadline fails the write with `VIRTIO_BLK_S_IOERR`; the block keeps its old owner |
+| Full-block writes | Never read the base: a full-block write and a write to an owned block stay local and never wait for the remote process |
+| Remote process restart | Inherited reads wait in the kernel until the new process takes the device back; full-block and owned writes go on |

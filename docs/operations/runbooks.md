@@ -1,0 +1,68 @@
+# Runbooks
+
+| Field | Value |
+|---|---|
+| Status | Normative. Proposed target design; no implementation exists. |
+| Scope | Step-by-step operator procedures: drain a node, warm up a node, enable collection on an origin, replace a lost host, restore the control store, rotate a credential, stage and activate a tools release |
+| Owner area | operations |
+| Depends on | [operations/README.md](README.md), [lifecycle/migration.md](../lifecycle/migration.md), [artifacts/collection.md](../artifacts/collection.md) |
+
+## Drain a node
+
+1. `POST /v1/drain` on the node's admin API: the node closes new admissions (its fence reason), is ranked out of placement and stops being hinted as a peer; running sandboxes stay.
+
+2. To move them, `POST /internal/v1/evacuations {node_id}` (migrator role): the admin worker's sweep moves running and paused sandboxes, at most 16 at once
+([control-plane/workers.md](../control-plane/workers.md#evacuation-sweep)).
+
+3. Watch `GET /internal/v1/evacuations/{node_id}` until `completed` (the node holds nothing but idle stock) or `incomplete` (read the failures).
+
+4. Stop the units. A node whose evacuation completed holds no sandbox; its peer provider closes once it keeps no checkpoint.
+
+## Warm up a node
+
+Before a node joins its cell: run `agentrund --warm-up-templates --warm-up-toolkits --config FILE`. It reads the cell's pushed set, gives it to the node's push owners, and exits once the node
+holds every image and level (or reports what it could not). Then start the units; the node joins already holding what the cell pushes.
+
+## Enable collection on an origin
+
+1. Read the `dry_run` ledger of what a round would condemn.
+
+2. Set the origin's collector mode to `observe` and let it run.
+
+3. Check that no node counts a touch of a condemned copy (`agentrun_condemned_object_touches_total` stays 0) and that every
+admitted node answered every round.
+
+4. Set `enforce` ([artifacts/collection.md](../artifacts/collection.md#modes-and-rollout)).
+
+## Replace a lost host
+
+1. A silent node is suspected, never declared dead; its sandboxes keep their anchors.
+
+2. Retire the incarnation: `DELETE /internal/v1/registry/nodes/{node_id}/incarnations/{instance_uid}` on the store. Retirement withdraws it: replicated sandboxes restore elsewhere in the next
+rounds; archived ones resume on demand; every other anchored sandbox of the incarnation gets its tombstone (`host_lost`) in the admin worker's
+next retirement round ([control-plane/facts.md](../control-plane/facts.md#retirement)). Retire only a host that is gone or powered off.
+
+3. Install the new host, run host setup, start the units with the same node ID: a new incarnation registers.
+
+## Restore the control store
+
+PostgreSQL's own replication and point-in-time recovery are the store's durability; the maintenance tool runs online backups, integrity checks and a scheduled restore drill. After a restore
+that lost no acknowledged commit, start the store, then the admin worker: the next rounds reconcile quota, deliver owed notices and settle pending resumes from the nodes' facts.
+**After a restore or failover that may have lost acknowledged commits**, the store's invariants no longer hold for what nodes did meanwhile
+([decisions/open-questions.md](../decisions/open-questions.md#store-durability-after-a-lossy-restore)): keep the API servers in maintenance (no admission), drain every node,
+evacuate or end its sandboxes, and reopen admission only once every node's roster agrees with the anchors.
+
+## Rotate a credential
+
+Add the new secret beside the old, reload every holder (`SIGHUP`), move every presenter to it, remove the old one, reload again. For ticket keys, add the public half to every verifier first, sign
+with the new key, and remove the old public half once the longest ticket lifetime has passed.
+
+## Stage and activate a tools release
+
+1. Build the images, publish them (`agentrun-remote-image publish-tools`), and stage the release (`PUT /internal/v1/tools-releases/{name}`).
+
+2. Wait until every node's facts show it boots the release's layout and wire major (nodes hold staged images through the push).
+
+3. Activate it. New template versions pin it; existing versions keep their pins.
+
+4. Retire a release once nothing runs it.

@@ -1,0 +1,92 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::os::unix::net::UnixDatagram;
+use std::time::Duration;
+
+use super::{Progress, Step, not_composed, position, step};
+use crate::systemd::{Manager, Notifier, NotifyAddress};
+
+const ORDER: &[Step] = &[step("first"), not_composed("second"), step("third")];
+
+#[test]
+fn a_walk_tells_the_service_manager_each_step_it_enters() {
+    let dir = tempfile::Builder::new()
+        .prefix("st")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let path = dir.path().join("notify");
+    let socket = UnixDatagram::bind(&path).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let manager = Manager::with(Some(Notifier::new(NotifyAddress::Path(path))), None);
+    let mut progress = Progress::new("test", ORDER, &manager);
+    progress.enter("first");
+    let mut buffer = [0u8; 256];
+    let n = socket.recv(&mut buffer).unwrap();
+    assert_eq!(&buffer[..n], b"STATUS=test 1/3: first");
+    progress.enter("third");
+    let n = socket.recv(&mut buffer).unwrap();
+    assert_eq!(&buffer[..n], b"STATUS=test 3/3: third");
+    assert_eq!(progress.current(), "third");
+    // A step behind the walk is out of order and changes nothing.
+    progress.enter("first");
+    assert_eq!(progress.current(), "third");
+}
+
+fn check(order: &[Step], ready: &str) {
+    for (index, step) in order.iter().enumerate() {
+        assert_eq!(
+            position(order, step.does),
+            Some(index),
+            "{:?} is named twice",
+            step.does
+        );
+    }
+    let ready = position(order, ready).expect("the order names its readiness");
+    assert!(order[ready].composed);
+    assert!(
+        order
+            .last()
+            .is_some_and(|last| last.does.starts_with("stop"))
+    );
+}
+
+#[test]
+fn every_process_s_order_names_each_step_once_and_ends_with_its_stop() {
+    check(
+        crate::control::START_ORDER,
+        "bind the control listener and send READY=1",
+    );
+    check(
+        crate::remote::START_ORDER,
+        "bind the channel socket or take the kept one; send READY=1",
+    );
+    check(crate::net::START_ORDER, "send READY=1");
+    check(crate::egress::START_ORDER, "send READY=1");
+}
+
+#[test]
+fn the_control_process_takes_inventory_after_it_serves_and_probes_before_its_driver() {
+    let order = crate::control::START_ORDER;
+    let at = |does| position(order, does).unwrap();
+    assert!(
+        at("create the directories and open the node store") < at("probe the host capabilities")
+    );
+    assert!(at("probe the host capabilities") < at("prepare the VMM driver"));
+    assert!(at("prepare the VMM driver") < at("build the engine and the mount plane"));
+    assert!(at("bind the control listener and send READY=1") < at("take inventory"));
+    assert!(at("take inventory") < at("start the background loops"));
+    assert_eq!(order.len(), 27);
+}
+
+#[test]
+fn the_remote_process_is_ready_once_its_socket_is_bound_before_it_reopens_backings() {
+    let order = crate::remote::START_ORDER;
+    let at = |does| position(order, does).unwrap();
+    assert!(at("lock the remote lock") < at("build the serving and background runtimes"));
+    assert!(
+        at("bind the channel socket or take the kept one; send READY=1")
+            < at("reopen every backing an earlier process left")
+    );
+}

@@ -1,0 +1,38 @@
+{
+  "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "claims": [
+    {
+      "claim": {
+        "version": 1,
+        "sandbox_id": "ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6",
+        "tenant": "t0a1b2c3",
+        "generation": 5,
+        "nonce": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "signature": "7f80320c32d61bdef59fa6923ec26a0e0a8e05a6f47b23f2f3901015ae923261"
+      },
+      "expect": "verifies"
+    },
+    {
+      "claim": {
+        "version": 1,
+        "sandbox_id": "ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6",
+        "tenant": null,
+        "generation": 5,
+        "nonce": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "signature": "328890ab0be52fa2180fcc608968863053ecab807ea04244ed8b78f2dee709e8"
+      },
+      "expect": "verifies"
+    },
+    {
+      "claim": {
+        "version": 1,
+        "sandbox_id": "ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6",
+        "tenant": "t0a1b2c3",
+        "generation": 6,
+        "nonce": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "signature": "7f80320c32d61bdef59fa6923ec26a0e0a8e05a6f47b23f2f3901015ae923261"
+      },
+      "expect": "refused"
+    }
+  ]
+}

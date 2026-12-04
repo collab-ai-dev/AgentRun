@@ -1,0 +1,173 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Wed, 2 Dec 2026 08:27:22 +0800
+Subject: [PATCH] vmm: a restore creates its VM before it maps its memory
+
+Creating a KVM VM registers its MMU notifier, and the kernel then takes
+every lock of the process's mappings under one host-wide mutex. A
+restore that had mapped its memory file held that mutex while it waited
+for the file's lock.
+
+A restore now first makes sure a VM with its snapshot's capability
+modifiers is kept, replacing a kept VM of other modifiers, and only then
+maps its memory; the build takes the kept VM where the modifiers are
+equal and creates its own otherwise. One process-wide slot owns the
+`/dev/kvm` and VM descriptors until the build takes them. A VM that
+cannot be created ahead is left to the build, which reports the
+upstream error. No seccomp rule changes: this runs before the VMM
+thread's filter.
+
+Logic in `src/vmm/src/vstate/vm_ahead.rs`.
+---
+ src/vmm/src/builder.rs         |  9 ++--
+ src/vmm/src/persist.rs         |  4 ++
+ src/vmm/src/vstate/mod.rs      |  2 +
+ src/vmm/src/vstate/vm_ahead.rs | 90 ++++++++++++++++++++++++++++++++++
+ 4 files changed, 102 insertions(+), 3 deletions(-)
+ create mode 100644 src/vmm/src/vstate/vm_ahead.rs
+
+diff --git a/src/vmm/src/builder.rs b/src/vmm/src/builder.rs
+index 335960f..598d672 100644
+--- a/src/vmm/src/builder.rs
++++ b/src/vmm/src/builder.rs
+@@ -509,11 +509,14 @@ pub fn build_microvm_from_snapshot(
+     // Reject an out-of-range vCPU count before doing any work for the restore.
+     let vcpu_count = kvm_vcpu_count(&vm_resources.machine_config)?;
+ 
+-    let kvm = Kvm::new(microvm_state.kvm_state.kvm_cap_modifiers.clone())
+-        .map_err(StartMicrovmError::Kvm)?;
++    let modifiers = &microvm_state.kvm_state.kvm_cap_modifiers;
+     // Set up KVM VM and register memory regions.
+     // Build custom CPU config if a custom template is provided.
+-    let mut vm = KvmVm::new(kvm).map_err(StartMicrovmError::KvmVm)?;
++    let mut vm = match crate::vstate::vm_ahead::take(modifiers) {
++        Some(vm) => vm,
++        None => KvmVm::new(Kvm::new(modifiers.clone()).map_err(StartMicrovmError::Kvm)?)
++            .map_err(StartMicrovmError::KvmVm)?,
++    };
+ 
+     let mut vcpus = vm
+         .create_vcpus(vcpu_count)
+diff --git a/src/vmm/src/persist.rs b/src/vmm/src/persist.rs
+index 88e7a39..3ff21a8 100644
+--- a/src/vmm/src/persist.rs
++++ b/src/vmm/src/persist.rs
+@@ -483,6 +483,10 @@ pub fn restore_from_snapshot(
+     // Some sanity checks before building the microvm.
+     snapshot_state_sanity_check(&microvm_state)?;
+ 
++    // The VM exists before any guest memory is mapped: creating it takes every lock of the
++    // process's mappings under a host-wide mutex.
++    crate::vstate::vm_ahead::keep_for(&microvm_state.kvm_state.kvm_cap_modifiers);
++
+     let mem_backend_path = &params.mem_backend.backend_path;
+     let mem_state = &microvm_state.vm_state.memory;
+     if layers.is_some() && params.mem_backend.backend_type != MemBackendType::File {
+diff --git a/src/vmm/src/vstate/mod.rs b/src/vmm/src/vstate/mod.rs
+index 2ec73b3..ff4ca3b 100644
+--- a/src/vmm/src/vstate/mod.rs
++++ b/src/vmm/src/vstate/mod.rs
+@@ -23,5 +23,7 @@ pub mod vcpu;
+ pub mod vcpu_cgroup;
+ /// Module with Vm implementation.
+ pub mod vm;
++/// The KVM VM a process creates ahead of its build.
++pub mod vm_ahead;
+ /// Where a VM finds the pages its guest wrote.
+ pub mod written_pages;
+diff --git a/src/vmm/src/vstate/vm_ahead.rs b/src/vmm/src/vstate/vm_ahead.rs
+new file mode 100644
+index 0000000..6c24215
+--- /dev/null
++++ b/src/vmm/src/vstate/vm_ahead.rs
+@@ -0,0 +1,90 @@
++// Copyright 2026 AgentRun authors.
++// SPDX-License-Identifier: Apache-2.0
++
++//! The KVM VM a process creates ahead of its build.
++//!
++//! Creating a KVM VM registers its MMU notifier, and the kernel then takes every lock of the
++//! process's mappings under one host-wide mutex. A VM created after the memory file is mapped
++//! waits for that file's lock while it holds the mutex. So a restore first makes sure a VM with
++//! its snapshot's capability modifiers is kept, replacing a kept VM of other modifiers, and only
++//! then maps its memory; the build takes the kept VM. One process-wide slot owns the `/dev/kvm`
++//! and VM descriptors until the build takes them. A VM that cannot be created ahead is left to
++//! the build, which reports the upstream error.
++
++use std::sync::Mutex;
++
++use crate::cpu_config::templates::KvmCapability;
++use crate::logger::warn;
++use crate::vstate::kvm::Kvm;
++use crate::vstate::vm::KvmVm;
++
++/// The VM kept for the build, with the capability modifiers it was created with.
++static KEPT: Mutex<Option<(Vec<KvmCapability>, KvmVm)>> = Mutex::new(None);
++
++fn create(modifiers: &[KvmCapability]) -> Option<KvmVm> {
++    let kvm = match Kvm::new(modifiers.to_vec()) {
++        Ok(kvm) => kvm,
++        Err(err) => {
++            warn!("Cannot open KVM ahead of the build: {err}");
++            return None;
++        }
++    };
++    match KvmVm::new(kvm) {
++        Ok(vm) => Some(vm),
++        Err(err) => {
++            warn!("Cannot create the KVM VM ahead of the build: {err}");
++            None
++        }
++    }
++}
++
++/// Makes sure a VM of `modifiers` is kept: an equal kept VM stays, one of other modifiers is
++/// replaced. A VM that cannot be created is left to the build.
++pub fn keep_for(modifiers: &[KvmCapability]) {
++    let mut kept = KEPT.lock().expect("Poisoned lock");
++    if kept.as_ref().is_some_and(|(kept, _)| kept == modifiers) {
++        return;
++    }
++    // The VM of other modifiers is closed before the new one is created.
++    *kept = None;
++    *kept = create(modifiers).map(|vm| (modifiers.to_vec(), vm));
++}
++
++/// Takes the kept VM where it was created with `modifiers`; a kept VM of other modifiers stays.
++pub fn take(modifiers: &[KvmCapability]) -> Option<KvmVm> {
++    let mut kept = KEPT.lock().expect("Poisoned lock");
++    if kept.as_ref().is_some_and(|(kept, _)| kept == modifiers) {
++        return kept.take().map(|(_, vm)| vm);
++    }
++    None
++}
++
++/// Whether a VM is kept.
++pub fn is_kept() -> bool {
++    KEPT.lock().expect("Poisoned lock").is_some()
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn test_keep_and_take() {
++        assert!(take(&[]).is_none());
++        keep_for(&[]);
++        assert!(is_kept());
++        // A VM of other modifiers is not taken, and stays kept.
++        let other = [KvmCapability::Remove(kvm_bindings::KVM_CAP_IOEVENTFD)];
++        assert!(take(&other).is_none());
++        assert!(is_kept());
++        let vm = take(&[]).unwrap();
++        assert!(!is_kept());
++        drop(vm);
++
++        // A restore of other modifiers replaces the kept VM.
++        keep_for(&[]);
++        keep_for(&other);
++        assert!(take(&[]).is_none());
++        take(&other).unwrap();
++    }
++}

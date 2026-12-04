@@ -1,0 +1,412 @@
+# Benchmarks
+
+| Field | Value |
+|---|---|
+| Status | Normative. Proposed target design; no implementation exists. |
+| Scope | How a number is measured and when it counts (authority, baselines, A/B in turns, noise floors, quiet hosts, sample counts, population design), the benches and what each decided, the runs still owed, the control store bench, the scheduling harness and the sentry's performance comparison |
+| Owner area | engineering |
+| Depends on | [architecture/hot-paths.md](../architecture/hot-paths.md), [provenance.md](../provenance.md#measurements), [implementation/test-strategy.md](test-strategy.md#reporting) |
+
+Every bench lives in the bench crate (`agentrun-bench`) and reports as [test-strategy.md](test-strategy.md#reporting) says. **The
+parameters this design states as measured were measured by the source's benches** (the M-rows of
+[provenance.md](../provenance.md#measurements)); they are not measured again to be adopted. A bench runs again only to qualify
+AgentRun's implementation against them, to answer an owed run below, or to reverse a value.
+
+## The method
+
+### Authority
+
+Every report carries an **authority**, decided by the bench, not the operator:
+
+| Authority | When | Counts for |
+|---|---|---|
+| `not_authoritative` | A debug build, a host that is not Linux, a nested guest, or a simulated VMM | Nothing but the run's own flow |
+| `shared` | The host was not attested exclusive, no pressure stall information could be read, or the CPU or I/O stall in `/proc/pressure` exceeded the baseline's | An upper bound, labelled so |
+| `exclusive` | The operator attested the host (`--exclusive-host`) and the stall stayed within the baseline's | A result |
+
+`--require-authoritative` fails a run that does not count. **A quiet host is checked, not assumed**: the check looks for other
+nodes, held acceptance slots and the node's kernel tables, and also for any other VMM process and for host pressure, because a check
+that sees only nodes missed another session's VMs starting during a run. A bench that cannot run beside others (the TCP relay bench)
+refuses while any VMM or node runs. A population waits for a quiet host before each cell: the harness samples the host's process
+table every 30 s and starts the cell after four samples in a row show no other VMM, regression, test suite or population; a cell
+records the other runs it saw at its start and at its end, and a run that saw one is `shared`. A bench of one claim calls its result authoritative only when the host was also attested; a
+release build alone is not enough.
+
+A milestone exit that names an M-row passes when its bench runs on the host its row names and reports its result with its authority; it
+fails where the result is worse than the row's value by more than the population's noise floor on the same host. A figure on another host class
+is reported and decides nothing.
+
+### Baselines
+
+A **baseline** is built from at least 10 exclusive reports of one level, one host and one commit. Each metric's band runs from its
+lowest to its highest value, widened on each side by half that range, so the host's own spread sets the band. The host key is a
+digest of the CPU model, the core count and the kernel's major and minor version, **and the level's concurrency**: a burst is
+never judged against the sequential baseline. The metrics are wall p50 and p90 and the p50 of each named server-timing phase. The
+baseline files live in the repository, one per host and level; a change meant to cost time replaces its host's file in the same
+commit, so a regression is always a visible diff.
+
+### A/B in turns
+
+Two arms run **in turns on one host in one session**: A, B, B, A, or interleaved rounds whose first arm alternates, judged on the
+paired difference. **Read the pair, not the column**: one binary's burst p50 ranged from 10 to 18 ms between runs (M-104), so two
+columns from different runs do not compare. A result smaller than the noise floor is not a result:
+
+| Population | Noise floor (M-104) |
+|---|---|
+| A 1,000-restore cell | Two cells of one shape differ by up to a quarter |
+| A sustained burst | Two identical bursts on different days differ by about 10 %; runs of different days do not compare |
+| The sentry comparison | Group means of two guest boots differ by 0 to 3 %, one case of one binary by 5.7 to 9 %; an A/B of two builds in one boot with sixteen rounds, eight in each order, stays within 1 % for an A/A |
+| A cell of five bursts of 1,000 creates of an application template | Two cells of one arm differ by 1 to 11 % in their first burst's usable median and by 0.2 to 4 % in the median of their later bursts (M-319) |
+| A cell whose startup checkpoint holds services still starting | 14 of 50 such cells ran slow in every burst, at 2.5 times the VMMs' CPU and twice their memory: a mode, not noise; of 16 cells built settled, none (M-295) |
+
+A population of an application template runs **at least five cells an arm, the arms' cells in turns**, and judges the arms by the
+order of their cells: an arm whose every cell beats every cell of the other has, for five cells against five, an exact two-sided p of
+2/252. A cell keeps the mode of its first burst (fast or slow) for all its bursts, and cells next to each other differ, so one cell an
+arm decides nothing.
+
+### Evidence
+
+A run counts only with its evidence committed beside the design it decides: the commit, the command, the host's state at the start
+and at the end, the figures the conclusion rests on, and the analysis. Evidence stays small (tables and the few raw files a figure
+needs, never whole logs). A shared-host figure is labelled an upper bound wherever it is quoted.
+
+### Sample counts
+
+| Measurement | At least |
+|---|---|
+| A p99 | Hundreds of samples: a p99 of 30 samples is the slowest sample or the one before it |
+| A published population figure | 30 samples, with its cell's label |
+| An exec latency on a quiet host | 1,000 samples |
+| Idle density | Three runs, reporting the p50: the first run on a host has more page cache to give |
+| A burst | More samples than the stock it drains: 256 samples fit in a process pool of 1,024 and measured the stock; 4,096 at 32 in flight measured its refill |
+| The sentry comparison | 3 rounds and a warmup a case, the arms' order rotated each round |
+| A burst of an application template | Five bursts of 1,000 a cell: the first burst is reported apart from bursts 2 to 5, which meet what the first left on the node |
+| Lock and CPU profiles | A traced or profiled cell gives where time goes, never how long: its latencies are not quoted (usable 7.5-7.9 s traced against 2.7 s untraced) |
+
+### Populations
+
+1. **Two cases a burst**: the restore case ends when the agent took the hello (`Applied`); the read-back case has every guest read
+its memory back, and holds the remote process's peak. A design that helps one can hurt the other.
+
+2. **Cells are named** by memory form (device or part), distribution (none, heads, flat, full, filled), and distinct or grouped
+checkpoints, so a figure always names the cell it came from.
+
+3. **Every high-concurrency population records**, beside its latencies: the remote process's threads by name at the peak and at
+rest; `KernelStack`, `Slab` and the remote process's resident memory; TLB shootdowns; the voluntary and involuntary context
+switches of the remote process and of the vCPU threads; and, where these show a cost, restore p50 and p99 at device queues 4 and 2.
+
+4. **Cache state is set, not inherited.** The harness drops the host's page cache **last before each burst**, after every step that
+writes the template on the consumer (a push writes the template into the page cache, and a burst that meets it there is warm).
+Before the drop it writes back each filesystem the run uses, one at a time: the scratch and its image, the store, and every data
+directory of every node, a node's second and later disks included (pages a push wrote to a second disk and not written back stay
+cached through the drop, and the burst meets them warm). A sync of the whole host waits on every block device, a guest's served
+device among them. Each cell scrapes the consumer's control process and its remote process before and after the burst: the
+control process alone counts its restores' reads of images ahead
+([node/memory/layers.md](../node/memory/layers.md#catalog)), by started, left to a reading of the same image, and skipped in a burst. A cell also starts from a dropped cache: page cache that earlier cells left makes the burst
+reclaim it as its guests fault in, and such a burst runs slower, not warmer (usable 8,543 against 5,340-5,393 ms, M-292's cells).
+A "warm" flat cell is not warm (160 of 209 GiB of a 1,000-image cell were cached), a bench that reads its inputs whole measures
+warm reads only, and a warmed arm's host memory a guest leaves out what the warming read, so it compares only with other warmed arms.
+
+5. **Instrument traps**: a loop-device scratch has one queue of 128 tags, so at 1,000 guests it measured the loop (a population binds
+a directory of the host's disk instead); `fsync` on a volatile overlay root writes nothing, and some distribution images ship
+`force-unsafe-io`, so a write benchmark in a guest states both.
+
+6. **A harness is verified by its flow first**, with a few guests; a population runs only after the harness's structure is right.
+
+7. **The origin link caps no rate.** A delay emulator holds each packet for the whole delay and drops one that finds its queue full,
+so its queue holds what the link carries in one round trip: the round trip in ms times 1,000 packets (12 Gbit/s), 1,000 at least.
+netem's default of 1,000 packets carries at most 1.5 MB a round trip, about 50 MB/s at 30 ms, and drops a burst's packets (M-281):
+every figure measured on such a link at a round trip above 1 ms is an upper bound of the link, not of the node. Every cell starts
+with a fresh store whose descriptor tables, and those of any proxy in front of it, are grown before the first burst by 2,000
+connections at once, each answered once. A cell records the emulator's queue limit and its drops.
+
+8. **A burst arrives at once.** The client opens one connection for each request of a burst, or the one placement channel, before it
+starts the clock, so every request is written within milliseconds. A burst whose connections are made inside it spreads 1,000
+requests over 60 to 200 ms and answers sooner (create p50 204-228 against 440-639 ms); the two forms never compare.
+
+9. **A burst of an application template names its end point.** Each create is timed from its call to: the node's answer; the guest's
+agent ready (the settle frame of a placed create); the application's readiness probe answering; a command run through the
+application answering; and the application's own service answering the ID of its template (**usable**). A service that answers
+another template's ID is a failure class, `wrong_template`, that fails the run. Every call a create makes is kept as runs of
+consecutive calls of one step that ended alike, at most 128 runs a create. One call's timeout is longer than the slowest step it
+measures: a timeout inside the step makes the bench measure its own retries.
+
+10. **An application template's startup checkpoint is built settled.** Its build waits until the image's process supervisor has
+started every service and the guest has gone quiet (its vCPUs at most 10 % busy over 2 s), then 60 s, before its capture; a cell
+names its settle in its label ([contracts/api/templates.md](../contracts/api/templates.md)).
+
+11. **Every sandbox is a guest of its own.** After the idle window the bench writes a mark that names each sandbox into its guest,
+reads the guest's CPUs, memory and clock, and once every guest holds its mark reads each mark back.
+
+12. **A figure a guest is the host's, the stock's share taken out.** It is a host reading before the burst less one at the end of the
+idle window, over the sandboxes created; the stock of empty VMMs changes size between the two and is counted apart. Other nodes
+on the host are named.
+
+13. **An instrument is verified before its figure is read.** A watcher matches a process by its process ID or its executable path,
+not by its kernel name, which is cut to 15 bytes. A counter a figure rests on is seen to move in a smoke cell. The harness records
+each block device's read-ahead at the burst, because a host tuning service may change it after the device is added.
+
+14. **A run names its binaries.** A run may use release binaries built at an earlier commit only where no crate, contract, image or
+third-party source changed between the two commits, checked by the VMM's source digest. A regression measurement starts only on a
+commit whose CI and privileged Linux suites passed.
+
+### Simulation
+
+The scheduling harness and the origin models are **diagnostic, never a ceiling**. The harness's mock nodes run the production
+placement actor with the production limits, not copies of them (tickets 256, 128 a scheduler and 64 a tenant; offers live
+2,000 ± 200 ms; the mailbox and event capacities), because a run with other bounds measures another system; its defaults are
+32 nodes, 3 schedulers and an oversubscription of 1.0 (at most 8). What still differs from production: the node ledger counts
+vCPU and memory only, and nodes answer from memory, with no VMM. A result bound to one origin's latencies (the startup floor's
+adaptive figures) does not generalize to another origin.
+
+## Catalog
+
+What each bench measures, the host it needs, and the parameters its runs decided. Bench names are AgentRun's; the M-rows hold the
+source's runs.
+
+### Node lifecycle levels and bursts
+
+| Bench | Measures | Host | Decided |
+|---|---|---|---|
+| Levels `warm`, `snapshot`, `template`, `exec` | A take of stock; a restore of the startup snapshot; a boot; an exec round trip. Targets 1, 50, 500 and 1.5 ms are design goals | KVM, release build | The per-level regression baselines |
+| `snapshot --concurrency` (burst) | A closed-loop burst of restores | KVM, quiet | The refill concurrency 16 (M-44), the ready leaves (M-45), no in-kernel PIT (M-89), the Cloud Hypervisor stock (M-92) |
+| `density` | Host `MemAvailable` given up by each idle sandbox; only 2 vCPU / 2 GiB counts | Linux | M-94 |
+| Exec levels | Exec at root, user, hardened and sandbox levels, in turn | Node | M-15 |
+| Managed creates | Creates through the cell's API, paired with the network or not, refused creates counted | Cell | A toolkit's cost (M-12) |
+| 1,000-restore populations | Restores from an origin on nodes that never held the checkpoint: memory form × distinct or grouped × size × round trip | Two nodes, KVM, an object store and a delay emulator, scratch on host NVMe | The restore concurrency 1,024, the process pool 1,024 / 2,048, the device stock 4,096 (M-77), kept devices (M-102), the hydration cap, the read advice gate 10 (M-53), read-ahead (M-59), playback (M-33), response pieces (M-78), base symlinks (M-88), start-wait reads (M-75), spare egress groups (M-64) |
+| Churn | N slots create, exec, dwell 10 ± 5 s and delete; windows and residue | A fresh node for each N | The jail stock (M-46, M-47) |
+| Admitted density | Restored guests until the node refuses | Lab host, no other node | The overcommit factors (M-43) |
+| Application burst | Creates of startup checkpoints of 20 application templates over one shared base image, spread over them or all of one, sent at once on one node; each followed to usable; an idle window, then deletes and residue; per-guest cost by part; warmed `cold`, `first reads` or `whole` in turns | KVM, two data disks | The starts bound, the leaf weight until the guest answers, the VM and threads made ahead, read advice on root images, joined netfilter sends, no store sync (M-288, M-311, M-306, M-278, M-283) |
+| Placed burst | Creates sent as a scheduler replica sends them, over one placement channel, timed to their settle frames; the consumer holds the checkpoint at `head`, `hot`, `full` or as settled forms | Two nodes | Placement workers by CPU count, one start bound, the ends' own channel, devices started ahead (M-287, M-290, M-301) |
+| Cross-node application populations | A producer builds each template's startup checkpoint from its registration and publishes it; a consumer that never held it is pushed it at a level; origin 1 ms and 30 ms away; five placed bursts of 1,000 to usable | Two nodes, an object store, a delay emulator sized to its delay | The build over served devices that may fill nothing, `nopvspin`, the application settle (M-292, M-293, M-295, M-319) |
+| Host probes | Kernel lock waits by class and process; KVM VM creates and their parts; `epoll_ctl` of the VMMs; VMM exit times; a histogram delta between two scrapes; a page-cache warmer | root, bpftrace | Diagnostic only: no latency of a traced cell is quoted |
+
+### Control plane
+
+| Bench | Measures | Decided |
+|---|---|---|
+| Scheduling harness | Production engines against mock nodes; offers on or off; virtual or wall time | Large creates (M-27), offers (M-66), fill levels and the large path (M-65), admitted operations (M-67), applier batches (M-28, M-68) |
+| Placement | A rank over every node against a sample | Sampling (M-25) |
+| Placement concurrency | Threads, replicas, ingest, view and list | The view's memory (M-100) |
+| Placement rounds | Whole engine rounds over simulated nodes | One call a create; fairness inside the engine (M-26) |
+| Fact plane | Encoded sizes, journal coalescing; exits non-zero when a claim misses | State reports (M-16, M-24) |
+| Control store calls | The store router over loopback on a real disk, SQLite and PostgreSQL | M-1, M-22, tombstone retention |
+| Node store, node store burst | A commit beside readers; writer holds and waits | A shard a boot (M-42), the store build and background steps (M-52) |
+| Owner lookup | The proxy's caches, born and moved, 1 to 64 threads | Padded shards (M-17) |
+| Ticket verify | The full check against a remembered ticket | M-23, M-101 |
+| TLS hop | Kept, resumed or full handshakes; HTTP/2 or HTTP/1.1 | Kept mutual-TLS connections (M-69) |
+| Metrics | The registry's cost at 1 and 16 threads | The metrics layout |
+| Stock replay | The stock rule against an arrival-rate rule | The stock rule stays |
+| Template publish and start | Publication; a start from a snapshot or a boot; origin directory, S3 or external | Overlay roots, playback, the startup settle (M-60) |
+
+### Network
+
+| Bench | Measures | Host | Decided |
+|---|---|---|---|
+| Slot churn, conntrack, TAP datapath, hub hop | A slot's build, recycle and sweep; a rule a slot against a map; a hop's round trip | root, nf_tables, conntrack | The hub (M-10, M-46, M-47), shared conntrack deletes (M-62) |
+| Egress load | Worker endpoint timings by family at 1, 10 and 50 guests | A real guest | The worker memory and the TCP budget (M-63), spare groups (M-64), Cloud Hypervisor offloads (M-93) |
+| TCP relay | Splice against copy | Exclusive (refuses beside a VMM) | The relay path |
+| Egress policy and runtime | Policy compile and lookup | — | The lookup's cost |
+| Spawn, cgroup spawn, VMM credentials, host command | A spawn beside held descriptors; a spawn into a leaf; credentials and Landlock; a command's deadline runner | root | Spawn into the leaf and its costs (M-51), the leaf's memory limit (M-48) |
+
+### Disks, memory and remote reads
+
+| Bench | Measures | Host | Decided |
+|---|---|---|---|
+| Local disk | Raw, QCOW2 and the delta engine in real guests of both backends; queues, allocate-ahead, segments, payload; fio | KVM, exclusive or labelled shared | Disk queues (M-82, M-83), allocate-ahead (M-79), segments (M-81), indirect descriptors (M-91), the direct payload (M-85), one submission a drain (M-86), the engine's idle cost (M-87), the guest's read-ahead (M-84), PCI (M-90) |
+| Local delta chain | Seal, attach and fold by depth | An ext4 filesystem for deltas | The tiered fold and the index (M-80), chain maintenance (M-35) |
+| Run caps, mapped runs, layered guests | Run caps 1,024 to 65,536; a shared base against a copy each; pieces; joins | Linux, patched VMM | The run cap (256 a GiB, at least 1,024, the owner's choice), joins of 4, pieces (M-2 to M-7), a capture's direct writes (M-30) |
+| Fetch paths | Fill, crowd, tail, stall and join over a simulated origin | A temporary directory | Hydration streams (M-34), the hedge ([decisions/remote.md](../decisions/remote.md) RM-4), the stall bound (M-74) |
+| Miss window | Windows off and on by round trip | A temporary directory | The miss window (M-71), doubling (M-72), read-ahead (M-73), the class floors (M-70) |
+| Codecs, CRC | Ratio, encode and decode by codec and level; CRC32C kernels | One pinned core | `zstd:1` for memory ([artifacts/formats.md](../artifacts/formats.md)), CRC32C folding (M-76) |
+| Devices, prefault, served disk, realization | Device add, start and idle kernel memory; prefault reads; served reads; decode | root, the ublk driver | The device stock (M-77), kept devices (M-102), memory device queues (M-54, M-99), the decoded cache (M-97) |
+| Residual encode, equal pages | An encode inside a handoff's stop; pages equal to their parent | A snapshot filesystem | Equal pages left out (M-61) |
+| Capture writes, written pages | Direct against buffered capture; dirty log against pagemap | KVM | M-56, M-57, M-98, holes (M-58) |
+| Guest reclaim | Re-reads after an idle; paced against always-on reclaim | KVM | The reclaim ages (M-49), the pacer (M-55) |
+
+### Guest and VMM
+
+| Bench | Measures | Host | Decided |
+|---|---|---|---|
+| Tools boot | Tools drive formats and transports, rotated | KVM, warm cache | No default changed |
+| KVM guest | Workloads, secondary page tables, restores; PVM against hardware KVM; extra boot arguments | KVM | `i8042.dumbkbd` and the agent's accept (M-96), mitigations |
+| Guest transfer | File, port, NIC and vsock paths; CPU a GiB | root on the node | M-11 |
+| Class isolation | A probe's latency beside neighbours by class | root, quiet | `cpu.idle` for best effort |
+| Startup settle, overlay, freeze | A restored guest's first command and agent wait; overlay sync costs | Node | M-60, M-95 |
+| Agent guard | An idle agent's footprint; a guest at its memory limit | KVM | M-103 |
+
+### Further scenarios
+
+The lifecycle bench has sixteen levels: besides the four above, `managed-cell-warm`, `managed-cell-snapshot` and
+`managed-cell-template` (the managed creates), `data-plane-exec-rtt`, `sandboxed-exec`, `host-resident-density`, and the rows
+below. Its common defaults: 3 warm-up and 30 measured samples, 2 vCPUs, 2,048 MiB, a 60 s create timeout. The `template` level
+reports which samples a pool served (`hit`, `miss`, `mixed`, `unattributed`, `unread`), and a sample whose source disagrees with
+its level fails the run.
+
+| Bench | Measures | Parameters |
+|---|---|---|
+| `template-batch-supply-rate` | Synchronous batch creates, in sandboxes a second | Batch 20; no target |
+| `warm-fixed-arrival-rate-scan` | Takes of warm stock at fixed offered rates | Rates 25, 50, 100, 200, 400 a second; pool 4; 30 s pool wait; the control token |
+| `virtio-fs-lifecycle` | A filesystem device's cold plug, first lookup, a busy unmount refused, the rebind at pause and resume, a lookup after a restore | The device tag; a 60 s busy hold |
+| `snapshot-fanout` | Restores of one checkpoint up to the sample count, none torn down until all are built | The checkpoint; target 50 ms (a design goal) |
+| `resume-local-memory` (and `resume-paged-memory` where a pager serves) | A rollback with memory on disk; pages faulted | The sandbox, the checkpoint, the remote process's metrics |
+| `snapshot-restore-first-outbound-packet` | Time to the first outbound packet after a restore into another slot | A 90 s probe budget |
+| Rule-per-sandbox sweep | Per-packet cost of one nf_tables table a sandbox against one static table with map elements, as a slope against live sandboxes | 1, 100 and 1,000 sandboxes; 20,000 round trips after 2,000; 2 s blasts |
+| Reference upkeep | The cost of keeping a delta's references, and the next zero-write checkpoint's disk work | 1,024 MiB disk; deltas of 8 and 64 MiB; parent writes 0 and 16,384; 7 samples |
+| Peer closure | A closure moved between range endpoints with no origin, optionally restored by a real VMM | 16 MiB disk, 4 MiB dirty, 4 MiB memory, no compression, 120 s; a retention drill, pre-copy, flat only |
+| View directory | One change published to the API server's view, whole copy against sharded | 10,000, 100,000 and 1,000,000 sandboxes; 500 ms a measurement |
+| Realized start | A flat start against a lazily read one | 5 creates |
+| Guest mechanisms | A process wait and a loopback HTTP call inside a guest, alone | 200 samples after 20 |
+| Filesystem I/O | One workload run alike on the host, in containers and in guests | 1,024 files; one worker; flush `persistent` or `ordering` |
+| Host and container disk baselines | An fio suite over owned host files, and the same in a container | 10 s, 4,096 MiB, io_uring, XFS scratch |
+| Publication populations | A checkpoint's publication time by guest memory, split into copy, encode and send, by image and by chain | 2, 4 and 8 GiB; 256 MiB dirty |
+| Startup reclaim | What a startup checkpoint keeps of its build's page cache, shed and not shed | 1,024 MiB guest |
+| Tracing companions | Guest fault waits and served-disk read latency; who holds `rtnl` in 10 ms slices; VM exits and faults in a restored guest's first milliseconds | bpftrace, sourced by the population runs; diagnostic only |
+| Launch A/B | A baseline commit against the commit under test: jailed cold, jailed pooled, and managed warm where a cell is reachable | 30 samples; 10 warm samples after 1, 120 s wait |
+
+**Harness facts.** A nested host is one whose `/sys/hypervisor/type` exists or whose `/proc/cpuinfo` names a hypervisor. The
+stall is the change of `some total=` in `/proc/pressure/{cpu,io}` in parts per million, against the baseline's highest stall. The
+snapshot level's phases are `vm_start`, `agent_connect`, `agent_handshake`, `agent_ready` and `total`; the template level's
+`vm_start` and `agent_ready`. Against a baseline, `slower` and `missing` fail and `faster` passes. The host memory sampler reads
+each VMM's proportional memory, anonymous and file, every second, and resets the remote process's peak. The 1,000-restore
+populations also vary the root (`image`, `remote`) and the loss (0 and 0.1 %) with round trips of 1, 5 and 25 ms; the fetch
+paths bench also runs `promote`, with defaults of a 30 ms first byte, 60 MiB/s, 256 MiB fills and 1, 4, 8, 16 streams.
+
+## Owed runs
+
+Each is a run the design names as owed; none is a precondition of building AgentRun. A run is filed with its command, the host it
+needs (quiet, lab, cell), what it decides, what must exist first, and its state.
+
+| Decides | Run |
+|---|---|
+| Regression detection | The first baselines (10 exclusive runs a level and host); the A/B script that runs A, B, B, A |
+| Burst defaults | 400 and 500 distinct restores; device spare buffers; playback floors at 16, 32 and 64; local resumes in a burst; the writer's hold histograms at 1,000 × 2; the cross-node application cells again with the page cache dropped before every burst, at 1 ms and 30 ms (no cell has run so; M-319's cells met the page cache their push left); a burst of more than 128 distinct checkpoints at the default started devices |
+| Distribution (application templates) | The origin's requests by object (base image layers, memory chain, writable disk) through a first start 30 ms away, with and without the memory record held; why twenty templates held `hot` or `head` take 12 s to usable in their first burst at 30 ms where one template takes 4.2 to 4.5 s; every earlier figure with a round trip above 1 ms on a sized link |
+| Guest path (bursts) | The Cloud Hypervisor burst whose last fifth answers its first vsock connection 0.35 to 1.3 s late (one burst in six); the 0.6 to 1.7 s of a create's answer no stage covers (one burst in six); the first command of a create, which takes about three quarters of its time to usable; a restore of a snapshot built with the reclaim stopped |
+| Remote process at scale | The demand ceiling of 1,024 (needs an object store); an idle population of N backings; the window budget of 512 MiB against others |
+| Admission and density | The start gate at 256, 1,024 and 2,000 restores; the memory brake; a disk filled by guests; NUMA placement; **a replay of agent tool calls at 1 to 32 rounds, which decides the CPU factor 20 and the 30 s page age** |
+| Stops and handoffs | Snapshot and pause stops at 16, 256 and 1,024 MiB dirtied; a replica's round |
+| Placement | An 8-node cell; offers and scheduler concurrency on fixtures with seeds; `results` against `alone` p99 |
+| Distribution | Codecs, backends, origin delay and the miss window together; flat images at 25 ms round trip and 8 GiB; four consumers of one template; an external origin |
+| Network | A churn of 300 for a host's IPv6 route; flows from a generator; the TAP queue on a quiet host; inline policy costs |
+| Guest path | Exec levels on a quiet host; file transfer; the handshake's breakdown; a PML dirty log |
+| Disks | The Cloud Hypervisor random-write gap; trims and the trim budget; cold Cloud Hypervisor density; peers over HTTP/2 against QUIC |
+| AgentRun's own additions | The CRCs of the delta formats on the capture and restore paths ([D-14](../decisions/register.md#deviations-from-sandbox-lab)); the build's optimization level and link-time optimization |
+| Every shared-host figure this design quotes | A quiet-host rerun before it is published as a result |
+
+## Control store
+
+A bench of the control store's calls (anchor writes and reads, operations, the ready transition, condemnations) on SQLite and on
+PostgreSQL, with concurrent callers, decides the store's throughput ceiling and its lock order's cost (M-1 is SQLite on a shared
+host; M-22 compares SQLite and PostgreSQL on one disk).
+
+## Scheduling scale harness
+
+A single-process cell: independent production placement engines compete against production node actors with mock execution
+ledgers and local channels (state encoding and decoding, delayed views, asynchronous readiness, capacity release), at 1,000 to
+10,000 nodes and several replicas. It measures delivered creates per second, queue waits, replica skew and the engine's turn time,
+and decides the scheduler's concurrency ([decisions/open-questions.md](../decisions/open-questions.md#scheduler-concurrency)). Its
+results are diagnostic ([Simulation](#simulation)).
+
+## Sentry performance comparison
+
+The comparison measures the sentry against native execution and against gVisor (systrap) over a fixed set of cases. It is performance,
+not the functional gate of [sentry/gates.md](../sentry/gates.md), and it never stands in for that gate. Its numbers and the parameters
+they chose are in [sentry/costs.md](../sentry/costs.md).
+
+**Cases**: 320 in 12 groups, each defined in [sentry/bench-cases.toml](../sentry/bench-cases.toml) (its command, setup and cleanup,
+server and client, parser, metric, unit, direction, timeouts and further figures; the file's header defines every field): micro 30 (lmbench, `perf bench`, sysbench, two controls: memory bandwidth and CPU), file 9 (fio `psync` on
+`/work`), server 9 (redis-benchmark, ab and wrk against nginx, netperf, iperf3), workload 21 (shell loops, interpreter starts, git, tar,
+ripgrep, find, ls, du, cp, sqlite, pip, npm, a parallel build), concurrency 13, oversubscribe 28 (8, 16 and 32 processes or threads
+inside one sandbox), nas 16 (NFSv3 cached and uncached, and FUSE, each served by rclone inside the guest by the case's own setup, mounted
+with the options of the guest agent's live mount), overlay 5 (an overlay of a work-disk lower layer and a tmpfs upper layer), start 2,
+idle 2 (the metric is the memory of one instance, in MiB; its CPU, wakeups and threads are figures beside it), gvisor 46 (rows of 25
+of gVisor's 26 benchmark programs, one row for each benchmark that a case picks), and calls 139 (one common system call or a small
+pair a case, run by a static C program N turns; the figure is one turn in ns). Each case names its metric, unit, direction and
+parser, or takes the defaults that the file's header gives. A run takes three more inputs, each optional: without one, its group is
+left out of the plan. `--gvisor-bench` is the directory of gVisor's built programs (below). `--nas-tools` is a static rclone and
+fusermount3; the cases' `needs` names the rclone version, so a run of another version measures them again in every arm.
+`--call-sweep` is the static sweep program (`cc -O2 -static`); the run refuses a build whose list of cases is not the group's, and
+marks its version; a new case or call raises the version.
+
+**gVisor's benchmark programs** are `test/perf/linux` of gVisor at the commit of [bench-cases.toml](../sentry/bench-cases.toml),
+built without Bazel:
+
+1. Copy `test/perf/linux` and `test/util` of the checkout into an empty work directory, with a stub of Bazel's runfiles:
+`RunfilePath(path)` answers the path's last name below the directory of the built programs.
+
+2. In a container of Ubuntu 26.04, install `g++`, `make`, `cmake`, `python3`, `libabsl-dev`, `libgtest-dev`, `libgmock-dev`,
+`libcap-dev` and `linux-libc-dev`. Ubuntu ships Google Benchmark only as a shared library.
+
+3. Build Google Benchmark v1.9.1 from its release archive (SHA-256
+32131c08ee31eeff2c8968d7e874f3cb648034377dfc32a4c377fa8796d84981), `Release`, its tests off, and install it.
+
+4. Read the `cc_binary` and `cc_library` rules of the two directories' `BUILD` files: each rule's name, its sources (`.cc`, `.c`
+and `.S`, none of `arm64` or `aarch64`) and its dependencies. Each `cc_binary` of `test/perf/linux` takes the sources of every
+rule it reaches through dependencies inside the two directories, less `test/util/test_util_runfiles.cc`, plus the stub.
+
+5. Compile each source once with `-std=c++17 -O2 -g0 -w -fpermissive -I. -D_GNU_SOURCE -DGTEST_HAS_PTHREAD=1 -pthread` and
+Google Benchmark's headers; link each program `-static` with Google Benchmark's static library, every static `absl` library in
+one group, `-lgmock -lgtest -lcap -lpthread -lrt`. Go on past a failed target.
+
+6. The result is 26 programs. Their digest is part of the baseline's key.
+
+**Guest**: one QEMU microvm of 4 vCPUs and 8 GiB, preallocated, booted `console=ttyS0 rdinit=/init aspace=on ia32_emulation=off panic=1 quiet loglevel=4` plus the run's extra arguments (part of the baseline key); each vCPU on its own physical core of one NUMA node (never CPU 0, the
+least busy, none another run holds); `/work` a 32 GiB file in the host's RAM, trimmed each round; the guest kernel under test.
+
+**Arms**: `native` (a shell running the case), `sentry` (the same under the sentry, `--confine /run/sentry-root --bind / / --bind /work /work`, a `--bind P P` for each
+mount a case's setup made below `/work`, `--bind /dev/shm /dev/shm --uid 0 --gid 0 --cwd <dir> --exec`), `gvisor` (gVisor release 20261109, pinned by SHA-512, `runsc run` with `--platform=systrap --network=host --overlay2=none --directfs=true --ignore-cgroups --file-access-mounts=exclusive --host-settings=enforce`), `gvisor_nofp` (the same with
+`--systrap-disable-fast-path`), `sentry_alt` (a second build, for an A/B), `sentry_ibpb` (the sentry with an IBPB at each switch of its address spaces, which a `prctl` before its start asks for), and `native_now` (the four `calibration = true` cases `null_call`, `stat`,
+`open_close` and `fork_exec`, run natively in this boot whenever the native arm comes from the baseline).
+
+**The gVisor bundle**: an OCI 1.0.2 `config.json` under `/run/bundles/<id>`: the root `/` read-write, uid and gid 0, the bench's
+environment, all 41 capabilities in the four sets, `NOFILE` 1,048,576, no `noNewPrivileges`, host name `sentry-perf`; mounts `proc`, a tmpfs
+`/dev`, `devpts`, `/dev/shm`, `sysfs` read-only, a recursive bind of `/work`; PID, IPC, UTS and mount namespaces and no network namespace;
+run as `runsc --root=/run/runsc <flags> run --bundle <dir> <id>`. **Idle wakeups** are the change of the sum of
+`voluntary_ctxt_switches` and `nonvoluntary_ctxt_switches` of every thread in the case's cgroup over the window, per second and instance.
+**Tools** are the image's distribution packages, recorded in its manifest; the evidence ran lmbench 3.0-a9, sysbench 1.0.20, fio 3.36,
+wrk 4.1.0, netperf 2.7.0, iperf3 3.16, redis 7.0.15, nginx-light 1.24.0, ab 2.4.58, ripgrep 14.1.0, sqlite 3.45.1, Python 3.12.3, Node.js
+18.19.1 and npm 9.2.0, git 2.43.0, gcc 13.2.0 and perf of `linux-tools` 6.8.0. **Fixtures** (`/opt/bench`, `/work/lm`, the lmbench `hello`)
+are made by the image build and by each case's own `setup`, which [sentry/bench-cases.toml](../sentry/bench-cases.toml) holds.
+
+1. **Native and gVisor are a saved baseline** from another boot: a later run measures only the newest sentry and `native_now`. A case
+that ran every round in an arm and failed keeps that failure as the arm's answer. A saved row keeps only what the report prints of
+a round; a case's digest leaves out `calibration`, `geomean`, `more` and `client_timeouts`. A finished run made before the store
+existed can be imported with its own key. The baseline's key holds the guest kernel, the
+image, the measures' version, the guest's size, the rounds and warmup, the sample period, the extra kernel arguments, the `/work`
+disk, the CPU model, the host name, the host kernel and the VMM's version, and for gVisor its flags and the digest of its benchmark
+programs; each saved row also carries its case's own digest. A run on a newer switcher kernel may name the baseline's kernel. A
+changed key re-measures every arm, which only the owner orders. A bench change that moves a result raises the measures' version.
+
+2. A run saves its arms only when it finished and its host was at most 20 % busy at its start and at its end. **Busy** is
+`100 * (1 - d(idle + iowait) / d(the sum of the first 8 fields of /proc/stat's cpu line))` over a 2-second sample.
+
+3. **Operator rules, not code**: the two control rows must agree with the saved ones within 3 %, else the run is repeated;
+`native_now` off the saved native by more than 3 % is reported beside the ratios, and the owner is asked before any run of every
+arm. Every report explains `native_now` first. The report itself flags only a spread above 10 %.
+
+4. Each case runs 3 rounds and a warmup, each run in its own cgroup with a `sync` before it. The arms' order rotates with the round;
+with three arms or more it runs backwards in odd rounds, and two arms alternate which runs first.
+
+5. A run **fails** a case on a non-zero exit, an unparsed value, a dead server, client errors (`Socket errors`, `Non-2xx`, failed
+requests), or a process that outlives the cgroup's kill. An arm that fails its sanity run is dropped.
+
+6. **A group's score is the geometric mean of slowdowns**: arm over native for lower-is-better metrics, native over arm for
+higher-is-better, over the cases every arm finished, leaving out the two controls, the two direct-I/O fio cases, the two sleeps of zero time of `calls`, and `native_now`. **The group
+`calls` is read by the time past native**, which the report lists in a table of its own: a call that the sentry answers itself costs
+one round trip, about 500 ns, past native whatever it is, so its ratio says nothing. A case far above that floor is counted by a
+tracer for what one turn asks of the guest kernel.
+
+7. **An A/B of two builds** stays in one boot (`sentry_alt`), with an even number of rounds read by which arm ran first; sixteen
+rounds, eight in each order, bound the arm bias at about 1 % (M-104); 48 rounds resolve about 0.3 % (M-251). Both builds come from
+one tree, in one target directory of their own; a control build that holds the new code and never runs it separates code placement
+from the change. Two switcher revisions cannot share a guest: alternate guests of each, each with its own native arm. Instructions are
+counted as a run of 2N turns less a run of N, over N. Never compare absolute values across runs or hosts; direct-I/O
+rows compare the sentry with native only (gVisor goes through its page cache); report p99 and the maximum beside a rate, and a
+start as its time minus native's.
+
+A run writes its inputs, the host's state at its start and end, the CPUs it pinned, the VMM command line, the baseline key, the
+environment, the results, every output and sample, the host's CPU use, and the report. Lengths: the baseline of four arms took
+3 h 24 min; a sentry-only run of the 320 cases 54 min (2026-11-27); `native_now` about 12 s (M-254).
+
+Evidence: M-40, M-41, M-104, M-111, M-220 to M-224, M-251, M-254.

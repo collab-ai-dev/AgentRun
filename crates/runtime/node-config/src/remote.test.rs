@@ -1,0 +1,265 @@
+use super::*;
+
+fn keys(f: impl FnOnce(&mut Check)) -> Vec<String> {
+    let mut check = Check::default();
+    f(&mut check);
+    check.keys()
+}
+
+#[test]
+fn the_defaults_are_the_documented_ones_and_valid() {
+    let r = RemoteSettings::default();
+    assert_eq!((r.startup_floor, r.fill_floor, r.publish_floor), (0, 0, 0));
+    assert!(r.startup_floor_follows);
+    assert_eq!(
+        (
+            r.floor_window_ms,
+            r.floor_hold_ms,
+            r.floor_raise_percent,
+            r.floor_queue_percent,
+            r.floor_cut_percent
+        ),
+        (5_000, 2_000, 125, 300, 50)
+    );
+    assert_eq!((r.demand_ceiling, r.background_budget), (1_024, 128));
+    assert_eq!(
+        (
+            r.window_budget_mib,
+            r.decoded_cache_mib,
+            r.response_piece_mib
+        ),
+        (512, 128, 2)
+    );
+    assert_eq!((r.device_ring_threads, r.memory_read_ahead_kib), (64, 128));
+    assert!(keys(|c| r.check(c)).is_empty());
+
+    let b = RemoteBlockSettings::default();
+    assert_eq!(
+        b.realizations,
+        [Realization::Served, Realization::Assembled]
+    );
+    assert_eq!(b.playback, Switch::On);
+    assert_eq!(b.playback_budget_mib, 0);
+    assert!(!b.serve_overlay_startup_builds && !b.serve_held_images);
+    assert_eq!(b.lower_dax, Choice::Auto);
+    assert_eq!((b.max_pending_cuts, b.max_pending_cut_bytes), (4, 8 << 30));
+    assert_eq!(b.lower_device.max_devices, 256);
+    assert_eq!(
+        (
+            b.device.queues,
+            b.device.queue_depth,
+            b.device.max_io_bytes,
+            b.device.worker_stall_secs
+        ),
+        (4, 64, 256 * 1_024, 120)
+    );
+    let p = b.range_provider.clone();
+    assert!(p.enabled);
+    assert_eq!(p.bind_addr.to_string(), "0.0.0.0:0");
+    assert_eq!((p.concurrency_limit, p.max_read_bytes), (8, 4 << 20));
+    assert_eq!(
+        (p.limits.max_requests, p.limits.background_percent),
+        (32, 50)
+    );
+    assert!(keys(|c| b.check(c)).is_empty());
+
+    let m = RemoteMemorySettings::default();
+    assert_eq!(m.device_queues, 4);
+    assert_eq!(m.playback, Playback::RecordedOrNewest);
+    assert_eq!(m.playback_install, None);
+    assert_eq!((m.playback_budget_mib, m.prefetch_pages), (0, 0));
+    assert!(m.pager_recovery);
+    assert_eq!(m.userfaultfd, Choice::Off);
+    assert!(keys(|c| m.check(c)).is_empty());
+
+    let read = RemoteReadSettings::default();
+    assert!(read.hedge.enabled);
+    assert_eq!(read.hedge.quantile, 0.95);
+    assert!(!read.background_peer_first);
+    assert_eq!(read.stream.max_window_bytes, 4 << 20);
+    assert!(read.stream.readahead);
+    assert_eq!(read.stream.readahead_percent, 0);
+    assert_eq!(
+        (read.body_stall_percent, read.guest_read_deadline_secs),
+        (50, 30)
+    );
+    assert!(keys(|c| read.check(c)).is_empty());
+}
+
+#[test]
+fn memory_read_ahead_is_at_most_16384_kib() {
+    for (kib, ok) in [(0, true), (16_384, true), (16_385, false)] {
+        let r = RemoteSettings {
+            memory_read_ahead_kib: kib,
+            ..RemoteSettings::default()
+        };
+        assert_eq!(keys(|c| r.check(c)).is_empty(), ok, "{kib}");
+    }
+    let r = RemoteSettings {
+        demand_ceiling: 0,
+        floor_cut_percent: 101,
+        floor_raise_percent: 99,
+        ..RemoteSettings::default()
+    };
+    assert_eq!(keys(|c| r.check(c)).len(), 3);
+}
+
+#[test]
+fn realizations_are_never_empty_nor_repeated() {
+    let mut b = RemoteBlockSettings {
+        realizations: Vec::new(),
+        ..RemoteBlockSettings::default()
+    };
+    assert_eq!(keys(|c| b.check(c)), ["remote_block.realizations"]);
+    b.realizations = vec![Realization::Served, Realization::Served];
+    assert_eq!(keys(|c| b.check(c)), ["remote_block.realizations"]);
+    b.realizations = vec![Realization::Assembled];
+    assert!(keys(|c| b.check(c)).is_empty());
+}
+
+#[test]
+fn a_backings_stall_bound_is_60_to_3600_seconds() {
+    for (secs, ok) in [(59, false), (60, true), (3_600, true), (3_601, false)] {
+        let mut b = RemoteBlockSettings::default();
+        b.device.worker_stall_secs = secs;
+        assert_eq!(keys(|c| b.check(c)).is_empty(), ok, "{secs}");
+    }
+    let mut b = RemoteBlockSettings::default();
+    b.range_provider.limits.background_percent = 101;
+    b.sparse_cache_dir = Some("relative".into());
+    assert_eq!(
+        keys(|c| b.check(c)),
+        [
+            "remote_block.sparse_cache_dir",
+            "remote_block.range_provider.limits.background_percent"
+        ]
+    );
+}
+
+#[test]
+fn a_stream_window_is_a_chunk_multiple_from_256_kib_to_4_mib() {
+    for (bytes, ok) in [
+        (CHUNK_BYTES, true),
+        (4 * CHUNK_BYTES, true),
+        (16 * CHUNK_BYTES, true),
+        (CHUNK_BYTES - 1, false),
+        (CHUNK_BYTES + 1, false),
+        (17 * CHUNK_BYTES, false),
+    ] {
+        let mut read = RemoteReadSettings::default();
+        read.stream.max_window_bytes = bytes;
+        assert_eq!(keys(|c| read.check(c)).is_empty(), ok, "{bytes}");
+    }
+}
+
+#[test]
+fn a_guests_read_deadline_of_zero_is_refused() {
+    let read = RemoteReadSettings {
+        guest_read_deadline_secs: 0,
+        ..RemoteReadSettings::default()
+    };
+    assert_eq!(
+        keys(|c| read.check(c)),
+        ["remote_read.guest_read_deadline_secs"]
+    );
+    let mut hedge = RemoteReadSettings::default();
+    hedge.hedge.quantile = 1.0;
+    hedge.body_stall_percent = 0;
+    hedge.stream.readahead_percent = 101;
+    assert_eq!(keys(|c| hedge.check(c)).len(), 3);
+}
+
+#[test]
+fn playback_values_parse() {
+    #[derive(serde::Deserialize)]
+    struct Row {
+        playback: Playback,
+    }
+    for (text, value) in [
+        ("off", Playback::Off),
+        ("newest_generation", Playback::NewestGeneration),
+        ("recorded", Playback::Recorded),
+        ("recorded_or_newest", Playback::RecordedOrNewest),
+    ] {
+        let row: Row = toml::from_str(&format!("playback = \"{text}\"")).unwrap();
+        assert_eq!(row.playback, value);
+    }
+    assert!(toml::from_str::<Row>("playback = \"all\"").is_err());
+}
+
+#[test]
+fn the_remote_process_s_threads_peer_limits_and_identity_have_their_defaults_and_bounds() {
+    let r = RemoteSettings::default();
+    assert_eq!((r.serving_threads, r.background_threads), (16, 2));
+    for threads in [0, REMOTE_THREADS_MAX + 1] {
+        let mut v = r;
+        v.serving_threads = threads;
+        assert_eq!(keys(|c| v.check(c)), vec!["remote.serving_threads"]);
+        let mut v = r;
+        v.background_threads = threads;
+        assert_eq!(keys(|c| v.check(c)), vec!["remote.background_threads"]);
+    }
+
+    let b = RemoteBlockSettings::default();
+    assert_eq!(b.range_identity_path, None);
+    let limits = b.range_provider.limits;
+    assert_eq!(
+        (limits.max_buffered_bytes, limits.max_consumers),
+        (256 << 20, 4_096)
+    );
+    assert!(b.range_provider.allowed_endpoints.is_empty());
+
+    let mut v = b.clone();
+    v.range_provider.limits.max_buffered_bytes = v.range_provider.max_read_bytes - 1;
+    assert_eq!(
+        keys(|c| v.check(c)),
+        vec!["remote_block.range_provider.limits.max_buffered_bytes"]
+    );
+    let mut v = b.clone();
+    v.range_provider.limits.max_consumers = 0;
+    assert_eq!(
+        keys(|c| v.check(c)),
+        vec!["remote_block.range_provider.limits.max_consumers"]
+    );
+    let mut v = b.clone();
+    v.range_identity_path = Some("range.key".into());
+    assert_eq!(
+        keys(|c| v.check(c)),
+        vec!["remote_block.range_identity_path"]
+    );
+    v.range_identity_path = Some("/etc/agentrun/range.key".into());
+    assert!(keys(|c| v.check(c)).is_empty());
+
+    let id = "ab".repeat(32);
+    let mut v = b.clone();
+    v.range_provider.allowed_endpoints = vec![id.clone()];
+    assert!(keys(|c| v.check(c)).is_empty());
+    for bad in [
+        vec![id.to_uppercase()],
+        vec![id[..62].to_owned()],
+        vec![id.clone(), id.clone()],
+    ] {
+        let mut v = b.clone();
+        v.range_provider.allowed_endpoints = bad;
+        assert_eq!(
+            keys(|c| v.check(c)),
+            vec!["remote_block.range_provider.allowed_endpoints"]
+        );
+    }
+}
+
+#[test]
+fn the_device_plane_s_control_workers_and_mark_directory_have_their_defaults() {
+    assert_eq!(RemoteSettings::default().device_control_workers, 0);
+    let pool = crate::PoolSettings::default();
+    assert_eq!(
+        pool.ublk.mark_directory,
+        std::path::PathBuf::from("/run/agentrun-ublk-marks")
+    );
+    let mut relative = pool.clone();
+    relative.ublk.mark_directory = "marks".into();
+    assert_eq!(
+        keys(|c| relative.check(c)),
+        vec!["pool.ublk.mark_directory"]
+    );
+}

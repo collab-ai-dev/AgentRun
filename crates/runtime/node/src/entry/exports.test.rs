@@ -1,0 +1,573 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::time::Duration;
+
+use agentrun_error::{ErrorExt, InternalCode, StatusCode};
+use agentrun_guest_wire::operations::ToolkitGuestMountMode;
+use agentrun_identity::SandboxId;
+use sha2::{Digest, Sha256};
+
+use super::ExportRequest;
+use crate::entry::admit::standing;
+use crate::entry::toolkits::{ToolkitMode, ToolkitMount, ToolkitStart};
+use crate::error::EngineError;
+use crate::kp::{Crash, Point, hook};
+use crate::subsystems::ExportTree;
+use crate::testing::{FakeNode, networked, sandbox, tenant};
+
+const DIGEST: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000001";
+
+/// Publishes an image of `bytes` in the node's fake origin; answers its digest and size.
+fn publish(node: &FakeNode, bytes: &[u8]) -> (String, u64) {
+    let digest = format!("sha256:{:x}", Sha256::digest(bytes));
+    let file = node.dir.path().join(format!("origin-{}", &digest[7..15]));
+    std::fs::write(&file, bytes).unwrap();
+    node.remote.objects.lock().insert(digest.clone(), file);
+    (digest, bytes.len() as u64)
+}
+
+fn toolkit_start(node: &FakeNode) -> ToolkitStart {
+    let (first, first_size) = publish(node, b"the first toolkit image");
+    let (second, second_size) = publish(node, b"the second toolkit image");
+    ToolkitStart {
+        mounts: vec![
+            ToolkitMount {
+                toolkit: "tk-tools".to_owned(),
+                digest: first,
+                size_bytes: first_size,
+                path: "/opt/tools".to_owned(),
+                mode: ToolkitMode::Ro,
+                index: 0,
+            },
+            ToolkitMount {
+                toolkit: "tk-sdk".to_owned(),
+                digest: second,
+                size_bytes: second_size,
+                path: "/opt/sdk".to_owned(),
+                mode: ToolkitMode::Rw,
+                index: 1,
+            },
+        ],
+        export_path: Some("/exports".to_owned()),
+        exports: Vec::new(),
+    }
+}
+
+fn create(node: &FakeNode, start: ToolkitStart) -> Result<SandboxId, EngineError> {
+    let id = sandbox();
+    let mut options = networked(DIGEST);
+    options.toolkits = start;
+    node.engine()
+        .create_with_options(node.boot_request(id), options)
+        .map(|_| id)
+}
+
+fn export(node: &FakeNode, toolkit: &str, name: &str) -> ExportRequest {
+    let (digest, size_bytes) = publish(node, format!("the image of {toolkit}").as_bytes());
+    ExportRequest {
+        tenant: tenant(),
+        toolkit: toolkit.to_owned(),
+        name: name.to_owned(),
+        digest,
+        size_bytes,
+        budget: Duration::from_secs(5),
+    }
+}
+
+#[test]
+fn a_start_holds_its_images_admits_their_table_and_has_the_guest_mount_them() {
+    let node = FakeNode::new();
+    let start = toolkit_start(&node);
+    let id = create(&node, start.clone()).unwrap();
+
+    // Each image is held whole under the toolkits directory before the admission.
+    for mount in &start.mounts {
+        let held = node
+            .engine()
+            .toolkits_dir()
+            .join(mount.digest.strip_prefix("sha256:").unwrap());
+        assert!(held.is_file(), "{}", mount.digest);
+    }
+    // The admission carries the table: mount i at index i, named by it.
+    let (_, admission) = standing(&node.engine().core, &id).unwrap().unwrap();
+    let table = admission.exports.unwrap();
+    assert_eq!(table.len(), 2);
+    assert_eq!(
+        (table[1].index, table[1].tree, table[1].name.as_str()),
+        (1, ExportTree::Mounts, "1")
+    );
+    // The guest mounted both from its gateway's export port, then placed the export path's
+    // placeholder.
+    let script = node.guest.script.lock();
+    let mounted: Vec<_> = script
+        .toolkits
+        .iter()
+        .filter(|(sandbox, ..)| *sandbox == id)
+        .collect();
+    assert_eq!(mounted.len(), 2);
+    assert_eq!(mounted[0].2, 2048);
+    assert_eq!(mounted[0].1, std::net::IpAddr::from([169, 254, 0, 1]));
+    assert_eq!(mounted[1].3.mode, ToolkitGuestMountMode::Rw);
+    assert!(script.placeholders.contains(&(id, "/exports".to_owned())));
+    drop(script);
+    // The row keeps them.
+    let view = node.engine().exports(id).unwrap();
+    assert_eq!(view.export_path.as_deref(), Some("/exports"));
+    assert!(view.exports.is_empty());
+}
+
+#[test]
+fn a_start_with_toolkits_is_refused_before_any_side_effect_where_it_cannot_serve_them() {
+    let node = FakeNode::new();
+    let mut start = toolkit_start(&node);
+    // No native network.
+    let id = sandbox();
+    let options = crate::StartOptions {
+        toolkits: start.clone(),
+        ..crate::StartOptions::default()
+    };
+    assert!(
+        node.engine()
+            .create_with_options(node.boot_request(id), options)
+            .is_err()
+    );
+    assert!(node.engine().core.row(&id).is_none());
+    // Nested paths.
+    start.mounts[1].path = "/opt/tools/sdk".to_owned();
+    assert!(create(&node, start.clone()).is_err());
+    // An index out of its place.
+    start.mounts[1].path = "/opt/sdk".to_owned();
+    start.mounts[1].index = 5;
+    assert!(create(&node, start.clone()).is_err());
+    // An image the origin does not hold.
+    start.mounts[1].index = 1;
+    start.mounts[1].digest =
+        "sha256:00000000000000000000000000000000000000000000000000000000000000ff".to_owned();
+    assert!(create(&node, start).is_err());
+}
+
+fn status(error: &EngineError) -> StatusCode {
+    error.status_code()
+}
+
+#[test]
+fn an_export_lands_once_under_the_export_path_and_the_same_again_answers_the_same() {
+    let node = FakeNode::new();
+    let id = create(&node, toolkit_start(&node)).unwrap();
+    let first = export(&node, "tk-data", "data");
+    let view = node.engine().export(id, first.clone()).unwrap();
+    assert_eq!(view.exports.len(), 1);
+    assert_eq!(view.exports[0].index, 2, "after the two toolkit mounts");
+    let added = node.network.exports_added.lock().clone();
+    assert_eq!(added.len(), 1);
+    assert_eq!(added[0].1[0].tree, ExportTree::Exports);
+    assert_eq!(added[0].1[0].name, "data");
+    assert_eq!(
+        node.guest.script.lock().exported,
+        vec![(id, "/exports".to_owned(), "data".to_owned())]
+    );
+
+    // The same again: the exports as they are, the table and the guest brought to them again.
+    let again = node.engine().export(id, first).unwrap();
+    assert_eq!(again, view);
+    assert_eq!(node.engine().exports(id).unwrap(), view);
+
+    // The toolkit under another name, or the name for another toolkit: a conflict.
+    let renamed = ExportRequest {
+        name: "other".to_owned(),
+        ..export(&node, "tk-data", "x")
+    };
+    assert!(matches!(
+        node.engine().export(id, renamed),
+        Err(EngineError::Conflict { .. })
+    ));
+    let taken = export(&node, "tk-more", "data");
+    assert!(matches!(
+        node.engine().export(id, taken),
+        Err(EngineError::Conflict { .. })
+    ));
+    // A second export takes the next index.
+    let second = node
+        .engine()
+        .export(id, export(&node, "tk-more", "more"))
+        .unwrap();
+    assert_eq!(second.exports[1].index, 3);
+}
+
+#[test]
+fn an_export_is_refused_without_an_export_path_or_for_another_tenant() {
+    let node = FakeNode::new();
+    let mut start = toolkit_start(&node);
+    start.export_path = None;
+    let id = create(&node, start).unwrap();
+    assert!(matches!(
+        node.engine().export(id, export(&node, "tk-data", "data")),
+        Err(EngineError::Conflict { .. })
+    ));
+    let other = ExportRequest {
+        tenant: agentrun_identity::TenantId::parse("zzzzzzzz").unwrap(),
+        ..export(&node, "tk-data", "data")
+    };
+    assert!(matches!(
+        node.engine().export(id, other),
+        Err(EngineError::NotFound { .. })
+    ));
+    // A worker that refuses the entry fails the call retryably; the row keeps the export, and
+    // a retry finishes it.
+    let id = create(&node, toolkit_start(&node)).unwrap();
+    node.network
+        .refuse_exports
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let request = export(&node, "tk-data", "data");
+    let refused = node.engine().export(id, request.clone()).unwrap_err();
+    assert_eq!(
+        status(&refused),
+        StatusCode::Internal(InternalCode::NetworkUnavailable)
+    );
+    assert!(refused.is_retryable());
+    node.network
+        .refuse_exports
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let view = node.engine().export(id, request).unwrap();
+    assert_eq!(view.exports.len(), 1);
+}
+
+#[test]
+fn a_crash_after_the_row_commit_is_finished_by_the_retry_and_restated_at_a_restart() {
+    let node = FakeNode::new();
+    let id = create(&node, toolkit_start(&node)).unwrap();
+    let request = export(&node, "tk-data", "data");
+    hook::arm(|point, _| point == Point::Named("X1"));
+    let crashed = catch_unwind(AssertUnwindSafe(|| {
+        node.engine().export(id, request.clone())
+    }));
+    hook::disarm();
+    let payload = crashed.unwrap_err();
+    assert!(payload.downcast_ref::<Crash>().is_some());
+    assert!(node.network.exports_added.lock().is_empty());
+    // The row holds the export: a restart restates the admission with it.
+    let mut node = node;
+    node.network.admitted.lock().clear();
+    node.restart();
+    node.engine().run_chores();
+    let restated = node.network.admitted.lock().clone();
+    let table = restated
+        .iter()
+        .rev()
+        .find(|admission| admission.sandbox == id)
+        .and_then(|admission| admission.exports.clone())
+        .expect("the admission restated with its table");
+    assert_eq!(table.len(), 3);
+    assert_eq!(table[2].name, "data");
+    // The retry answers the export and brings the worker and the guest to it.
+    let view = node.engine().export(id, request).unwrap();
+    assert_eq!(view.exports.len(), 1);
+    assert_eq!(node.network.exports_added.lock().len(), 1);
+    assert_eq!(node.guest.script.lock().exported.len(), 1);
+}
+
+#[test]
+fn a_boots_scratch_disks_mount_from_the_drives_after_the_templates_data_disks() {
+    use agentrun_guest_wire::operations::BlockFilesystem;
+    use agentrun_mounts::declaration::{ScratchFs, ScratchMode, ScratchOwner};
+
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("base.img");
+    std::fs::write(&base, b"").unwrap();
+    let mut spec = agentrun_vmm_ir::test_support::linux_spec(dir.path().to_str().unwrap()).unwrap();
+    let template_disks = spec.data_disks.len();
+    spec.data_disks.push(agentrun_vmm_ir::DataDisk {
+        path: agentrun_vmm_ir::HostPath::from_path(&base).unwrap(),
+        size_bytes: 1 << 30,
+        read_only: false,
+        scratch: true,
+        block_size: agentrun_vmm_ir::BlockSize::B4096,
+    });
+    let laid = agentrun_vmm_ir::VmDescription::new(spec).unwrap();
+    let scratch = [agentrun_mounts::GuestScratch {
+        name: agentrun_mounts::MountName::parse("cache").unwrap(),
+        guest_path: agentrun_domain::GuestPath::parse("/cache").unwrap(),
+        data_disk: 0,
+        fs: ScratchFs::Ext4,
+        owner: Some(ScratchOwner::parse("user").unwrap()),
+        mode: Some(ScratchMode::new(0o1777).unwrap()),
+    }];
+    let blocks = crate::entry::create::scratch_mounts(&laid, template_disks, &scratch, 7);
+    assert_eq!(blocks.len(), 1);
+    let drive = laid
+        .layout()
+        .drives()
+        .iter()
+        .find(|slot| {
+            slot.role
+                == agentrun_vmm_ir::DriveRole::DataDisk {
+                    position: template_disks,
+                }
+        })
+        .unwrap()
+        .guest_path();
+    assert_eq!(blocks[0].device, drive);
+    assert_eq!(blocks[0].fs, BlockFilesystem::Ext4);
+    assert_eq!(blocks[0].generation, 7);
+    let root = blocks[0].root.as_ref().unwrap();
+    assert_eq!(root.owner.as_deref(), Some("user"));
+    assert_eq!(root.mode, Some(0o1777));
+}
+
+#[test]
+fn a_take_of_warm_stock_serves_toolkit_mounts_and_an_export_path() {
+    let node = FakeNode::new();
+    let key = "boot:t0a1b2c3:none:2x2048:none.1:latency_sensitive:unlimited";
+    let stock = sandbox();
+    node.engine()
+        .build_warm(crate::entry::warm::warm_request(
+            node.boot_request(stock),
+            key,
+        ))
+        .unwrap();
+    let mut options = networked(DIGEST);
+    options.toolkits = toolkit_start(&node);
+    let taken = node
+        .engine()
+        .take_with(
+            crate::entry::warm::TakeRequest {
+                operation_id: agentrun_identity::OperationId::new_create(),
+                target_instance: None,
+                tenant: tenant(),
+                key: key.to_owned(),
+                offered: None,
+                budget: Duration::from_secs(5),
+                lifecycle: crate::LifecyclePolicy::default(),
+                labels: std::collections::BTreeMap::new(),
+                metadata: std::collections::BTreeMap::new(),
+                restart_application: false,
+            },
+            options,
+        )
+        .unwrap();
+    let id = taken.sandbox.sandbox_id();
+    assert_eq!(id, stock);
+    let (_, admission) = standing(&node.engine().core, &id).unwrap().unwrap();
+    assert_eq!(admission.exports.unwrap().len(), 2);
+    let script = node.guest.script.lock();
+    assert_eq!(script.toolkits.iter().filter(|(s, ..)| *s == id).count(), 2);
+    assert!(script.placeholders.contains(&(id, "/exports".to_owned())));
+    drop(script);
+    assert_eq!(
+        node.engine().exports(id).unwrap().export_path.as_deref(),
+        Some("/exports")
+    );
+    // An export lands on the taken sandbox.
+    let view = node
+        .engine()
+        .export(id, export(&node, "tk-data", "data"))
+        .unwrap();
+    assert_eq!(view.exports[0].index, 2);
+}
+
+/// A restore elsewhere (an archived resume, a move) takes the checkpoint's toolkit mounts and
+/// exports from the restore's specification: it holds every image, admits the whole table at
+/// the same indexes, keeps the exports in its row and has the restored guest mount its toolkits.
+#[test]
+fn a_restore_serves_the_toolkit_mounts_and_exports_its_specification_names() {
+    let node = FakeNode::new();
+    let source = node.create();
+    let artifact = node
+        .engine()
+        .snapshot(
+            source,
+            crate::SnapshotRequest {
+                mutation: crate::testing::mutation(),
+                hook_timeout_ms: None,
+            },
+        )
+        .unwrap()
+        .artifact_id;
+    let mut start = toolkit_start(&node);
+    let (digest, size_bytes) = publish(&node, b"an exported dataset");
+    start.exports = vec![crate::entry::reads::ExportEntry {
+        toolkit: "tk-data".to_owned(),
+        name: "data".to_owned(),
+        digest: digest.clone(),
+        size_bytes,
+        index: 2,
+    }];
+    let id = SandboxId::parse("ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v9-n9x8y7w6").unwrap();
+    let mut request = node.boot_request(id);
+    request.source = crate::StartSource::Checkpoint {
+        artifact_id: artifact,
+    };
+    let mut options = networked(DIGEST);
+    options.toolkits = start.clone();
+    node.engine().create_with_options(request, options).unwrap();
+    // Every image, the export's too, is held before the admission.
+    for image in start.images() {
+        assert!(
+            crate::entry::toolkits::toolkit_path(&node.engine().toolkits_dir(), &image.digest)
+                .unwrap()
+                .exists()
+        );
+    }
+    let (_, admission) = standing(&node.engine().core, &id).unwrap().unwrap();
+    let table = admission.exports.unwrap();
+    assert_eq!(table.len(), 3);
+    assert_eq!(table[2].tree, ExportTree::Exports);
+    assert_eq!((table[2].index, table[2].name.as_str()), (2, "data"));
+    let entry = node.engine().get(id).unwrap();
+    let exports = crate::entry::toolkits::exports_of(entry.entry());
+    assert_eq!(exports.exports.len(), 1);
+    assert_eq!(exports.exports[0].digest, digest);
+    assert!(
+        node.guest
+            .script
+            .lock()
+            .toolkits
+            .iter()
+            .any(|(sandbox, ..)| *sandbox == id)
+    );
+}
+
+#[test]
+fn a_start_s_exports_are_checked_against_their_indexes_and_path() {
+    let node = FakeNode::new();
+    let mut start = toolkit_start(&node);
+    let export = crate::entry::reads::ExportEntry {
+        toolkit: "tk-data".to_owned(),
+        name: "data".to_owned(),
+        digest: DIGEST.to_owned(),
+        size_bytes: 1,
+        index: 2,
+    };
+    start.exports = vec![export.clone()];
+    assert!(start.check(std::iter::empty()).is_ok());
+    start.exports[0].index = 3;
+    assert!(
+        start.check(std::iter::empty()).is_err(),
+        "an export takes the count before it"
+    );
+    start.exports = vec![export.clone(), export];
+    start.exports[1].index = 3;
+    assert!(start.check(std::iter::empty()).is_err(), "a name twice");
+    start.exports.truncate(1);
+    start.export_path = None;
+    assert!(start.check(std::iter::empty()).is_err(), "no export path");
+}
+
+/// A capture keeps the toolkit mounts, export path and exports in its checkpoint: a create from
+/// the snapshot, whose start names none, takes them at their indexes (every image held, the whole
+/// table admitted, the guest mounting its toolkits), and the snapshot's publication carries them
+/// for a restore on another node.
+#[test]
+fn a_snapshot_keeps_its_toolkits_for_a_create_from_it_and_for_its_publication() {
+    let node = FakeNode::new();
+    let start = toolkit_start(&node);
+    let source = create(&node, start.clone()).unwrap();
+    node.engine()
+        .export(source, export(&node, "tk-data", "data"))
+        .unwrap();
+    let artifact = node
+        .engine()
+        .snapshot(
+            source,
+            crate::SnapshotRequest {
+                mutation: crate::testing::mutation(),
+                hook_timeout_ms: None,
+            },
+        )
+        .unwrap()
+        .artifact_id;
+
+    let id = SandboxId::parse("ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v9-n9x8y7w6").unwrap();
+    let mut request = node.boot_request(id);
+    request.source = crate::StartSource::Checkpoint {
+        artifact_id: artifact,
+    };
+    node.engine()
+        .create_with_options(request, networked(DIGEST))
+        .unwrap();
+    let entry = node.engine().get(id).unwrap();
+    assert_eq!(
+        crate::entry::toolkits::toolkits_of(entry.entry()),
+        start.mounts
+    );
+    let exports = crate::entry::toolkits::exports_of(entry.entry());
+    assert_eq!(exports.export_path.as_deref(), Some("/exports"));
+    assert_eq!(exports.exports.len(), 1);
+    assert_eq!(
+        (exports.exports[0].name.as_str(), exports.exports[0].index),
+        ("data", 2)
+    );
+    let (_, admission) = standing(&node.engine().core, &id).unwrap().unwrap();
+    assert_eq!(admission.exports.unwrap().len(), 3);
+    assert!(
+        node.guest
+            .script
+            .lock()
+            .toolkits
+            .iter()
+            .any(|(sandbox, ..)| *sandbox == id)
+    );
+
+    let operation = agentrun_identity::OperationId::new_create();
+    node.engine()
+        .ensure_publication(crate::PublicationOrder {
+            artifact_id: artifact,
+            operation_id: operation,
+            kind: crate::PublicationKind::Snapshot,
+            encode: agentrun_publication::EncodeOrder {
+                artifact_id: artifact,
+                operation_id: operation,
+                artifact: None,
+                memory: None,
+                disk: None,
+                tools: None,
+                class: agentrun_publication::StepClass::Background,
+            },
+        })
+        .unwrap();
+    node.engine().turn_publication(artifact).unwrap();
+    let steps = node.publisher.state.lock().steps.clone();
+    let carried = steps
+        .iter()
+        .find_map(toolkits_in)
+        .expect("the encode's row carries the toolkits");
+    let carried: ToolkitStart = serde_json::from_str(&carried).unwrap();
+    assert_eq!(carried.mounts, start.mounts);
+    assert_eq!(carried.exports.len(), 1);
+}
+
+/// The text of the first `toolkits` member of a step, anywhere in it.
+fn toolkits_in(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::Object(map) => map
+            .get("toolkits")
+            .and_then(|found| found.as_str().map(str::to_owned))
+            .or_else(|| map.values().find_map(toolkits_in)),
+        serde_json::Value::Array(items) => items.iter().find_map(toolkits_in),
+        _ => None,
+    }
+}
+
+/// A restore of a published checkpoint the node does not hold takes the toolkits its root
+/// carries: the fetched closure's record keeps them, and the start serves them.
+#[test]
+fn a_restore_of_a_published_checkpoint_takes_the_toolkits_its_root_carries() {
+    let node = FakeNode::new();
+    let start = toolkit_start(&node);
+    let mut remote = node.publish_remote();
+    remote.toolkits = Some(start.clone());
+    let id = sandbox();
+    let request = node.remote_request(id, &remote);
+    node.engine()
+        .create_from_published_with(request, remote.clone(), Vec::new(), None, networked(DIGEST))
+        .unwrap();
+    let entry = node.engine().get(id).unwrap();
+    assert_eq!(
+        crate::entry::toolkits::toolkits_of(entry.entry()),
+        start.mounts
+    );
+    let record =
+        crate::entry::create::load_checkpoint(&node.engine().core, &remote.artifact_id).unwrap();
+    assert_eq!(record.toolkits, Some(start));
+}

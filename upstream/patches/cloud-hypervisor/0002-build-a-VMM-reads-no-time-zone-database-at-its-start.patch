@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Wed, 2 Dec 2026 07:36:26 +0800
+Subject: [PATCH] build: a VMM reads no time-zone database at its start
+
+The logger takes the host's time zone as it is built, so that a
+`{local}` log field prints it, and with jiff's `tz-system` and
+`tzdb-zoneinfo` features that walks /etc/localtime and
+/usr/share/zoneinfo as each VMM starts: about 150 system calls and a
+millisecond or more before the API listens. Without the features jiff
+knows only UTC, the logger falls back to it, and the log is in UTC.
+
+Proved by tracing a start: no zone file is opened or stat'ed.
+---
+ Cargo.toml | 2 --
+ 1 file changed, 2 deletions(-)
+
+diff --git a/Cargo.toml b/Cargo.toml
+index 2328c66..adeb076 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -125,8 +125,6 @@ epoll = "4.4.0"
+ getrandom = { version = "0.4.3", features = ["std"] }
+ jiff = { version = "0.2", default-features = false, features = [
+   "std",
+-  "tz-system",
+-  "tzdb-zoneinfo",
+ ] }
+ libc = "0.2.186"
+ log = "0.4.30"

@@ -1,0 +1,1427 @@
+//! R1: the standalone node. Each scenario starts a node of its own (the daemon's control and
+//! network processes over the simulated backend) and drives it through the SDK.
+
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+use agentrun_sdk::data_plane::{SessionEvent, SessionRequest};
+use agentrun_sdk::models::{
+    ForkRequest, PauseRequest, ResizeRequest, ResumeRequest, RollbackRequest, SnapshotRequest,
+};
+use agentrun_sdk::{Client, ForkOutcome, PauseOutcome, SnapshotOutcome};
+use agentrun_vmm_simulated::Edge;
+use serde_json::json;
+
+use crate::ensure;
+use crate::node::Node;
+use crate::runner::{Outcome, Scenario};
+use crate::steps::{
+    Ctx, code_of, create_running, exec, id_of, model, resizable_request, round_trip, state,
+    until_running, until_state,
+};
+
+const SETTLE: Duration = Duration::from_secs(30);
+
+/// The R1 scenarios.
+pub fn catalog() -> Vec<Scenario> {
+    vec![
+        Scenario::run(
+            "r1.lifecycle.boot",
+            "R1",
+            "A create by boot answers a running record; get and list name it",
+            lifecycle_boot,
+        ),
+        Scenario::run(
+            "r1.lifecycle.exec",
+            "R1",
+            "Exec through owner ingress: output, exit code and standard input",
+            lifecycle_exec,
+        ),
+        Scenario::run(
+            "r1.lifecycle.file-transfer",
+            "R1",
+            "Upload, stat and download of a guest file",
+            lifecycle_files,
+        ),
+        Scenario::run(
+            "r1.lifecycle.pty",
+            "R1",
+            "A PTY session: its size, input, output and resize",
+            lifecycle_pty,
+        ),
+        Scenario::run(
+            "r1.lifecycle.pause-resume-memory",
+            "R1",
+            "A memory pause and a local resume under a new execution",
+            lifecycle_pause_memory,
+        ),
+        Scenario::run(
+            "r1.lifecycle.pause-resume-filesystem",
+            "R1",
+            "A filesystem-only pause and its resume",
+            lifecycle_pause_filesystem,
+        ),
+        Scenario::run(
+            "r1.lifecycle.snapshot",
+            "R1",
+            "A snapshot seals and the sandbox runs on",
+            lifecycle_snapshot,
+        ),
+        Scenario::run(
+            "r1.lifecycle.fork-8",
+            "R1",
+            "A fork of 8: eight running children, each a guest of its own",
+            lifecycle_fork,
+        ),
+        Scenario::run(
+            "r1.lifecycle.capture-again",
+            "R1",
+            "Later captures of one guest: two snapshots, a pause and resume, a snapshot and a fork after the resume, a rollback to the first",
+            lifecycle_capture_again,
+        ),
+        Scenario::run(
+            "r1.lifecycle.rollback",
+            "R1",
+            "A rollback to a snapshot runs a new execution",
+            lifecycle_rollback,
+        ),
+        Scenario::run(
+            "r1.lifecycle.resize",
+            "R1",
+            "A resize to 2 vCPUs within the boot's maximum",
+            lifecycle_resize,
+        ),
+        Scenario::run(
+            "r1.lifecycle.kill",
+            "R1",
+            "A kill ends the record and the VMM",
+            lifecycle_kill,
+        ),
+        Scenario::run(
+            "r1.restart.cr2-create-at-driver-entry",
+            "R1",
+            "KP CR2: crash after the `creating` commit; the row ends, no VMM runs",
+            restart_cr2,
+        ),
+        Scenario::run(
+            "r1.restart.cr3-create-after-driver",
+            "R1",
+            "KP CR3: crash after the driver's create; the row ends and the VM is killed",
+            restart_cr3,
+        ),
+        Scenario::run(
+            "r1.restart.cr4-after-running",
+            "R1",
+            "KP CR4: crash after the `running` commit; the guest is adopted and serves",
+            restart_cr4,
+        ),
+        Scenario::run(
+            "r1.restart.p1-pause-at-hook",
+            "R1",
+            "KP P1: crash while the pause's hook runs; recovery pauses again",
+            restart_p1,
+        ),
+        Scenario::run(
+            "r1.restart.p2-pause-at-checkpoint-entry",
+            "R1",
+            "KP P2: crash at the checkpoint's entry; the pause is captured again",
+            restart_p2,
+        ),
+        Scenario::run(
+            "r1.restart.p3-pause-at-checkpoint-return",
+            "R1",
+            "KP P3: crash at the checkpoint's return; the seal is finished",
+            restart_p3,
+        ),
+        Scenario::run(
+            "r1.restart.p5-after-pause",
+            "R1",
+            "KP P5: crash after the pause; paused, and a replay answers the record",
+            restart_p5,
+        ),
+        Scenario::run(
+            "r1.restart.s1-snapshot-at-entry",
+            "R1",
+            "KP S1: crash at the snapshot's entry; the guest runs on",
+            restart_s1,
+        ),
+        Scenario::run(
+            "r1.restart.s2-snapshot-at-return",
+            "R1",
+            "KP S2: crash at the snapshot's return; recovery settles the capture",
+            restart_s2,
+        ),
+        Scenario::run(
+            "r1.restart.k1-kill",
+            "R1",
+            "KP K1: crash after the `killing` commit; the kill is finished",
+            restart_k1,
+        ),
+        Scenario::run(
+            "r1.restart.rs2-resume-at-restore",
+            "R1",
+            "KP RS2: crash after the `resuming` commit; the resume settles",
+            restart_rs2,
+        ),
+        Scenario::run(
+            "r1.restart.adoption",
+            "R1",
+            "A restart adopts every running guest; each still execs",
+            restart_adoption,
+        ),
+        Scenario::run(
+            "r1.restart.network-process",
+            "R1",
+            "A restart of the network process: guests run on and the data plane serves again",
+            restart_network_process,
+        ),
+        Scenario::run(
+            "r1.restart.remote-process",
+            "R1",
+            "A restart of the remote process: guests run on and the node serves",
+            restart_remote_process,
+        ),
+        Scenario::linux(
+            "r1.isolation",
+            "R1",
+            "A guest reaches no node address, other guest, other agent or host vsock listener; denies hold under DNS rebinding and ECH",
+            "isolation is the KVM boundary, the TAP and nf_tables plane and the egress workers' interception: the simulated backend runs no guest network and no isolation",
+        ),
+        Scenario::run(
+            "r1.warm-stock.take-burst",
+            "R1",
+            "Takes of running stock under a burst are served from stock",
+            warm_take_burst,
+        ),
+        Scenario::run(
+            "r1.warm-stock.stock-held",
+            "R1",
+            "A take while a probe holds every idle stock answers `stock_held`",
+            warm_stock_held,
+        ),
+        Scenario::linux(
+            "r1.burst.1000",
+            "R1",
+            "1,000 creates of startup checkpoints on one node of the release's host class",
+            "the pass condition is a count of 2 vCPU / 4 GiB guests on the release's host class within its start bound: a timing and density figure of real KVM guests",
+        ),
+        Scenario::run(
+            "r1.measure.timings",
+            "R1",
+            "Rough timings of a boot, an exec, a pause, a resume, a snapshot and a fork of 4, printed",
+            measure_timings,
+        ),
+        Scenario::run(
+            "r1.burst.simulated-50",
+            "R1",
+            "50 creates at once: each usable, its own guest, none left after the deletes",
+            burst_simulated,
+        )
+        .within(Duration::from_secs(300)),
+    ]
+}
+
+fn node() -> Result<Node, String> {
+    Node::standalone("node-a")
+}
+
+fn lifecycle_boot() -> Outcome {
+    let node = node()?;
+    let client = node.client()?;
+    node.block_on(async {
+        let created = create_running(&client).await?;
+        let id = id_of(&created)?;
+        let read = client.get_sandbox(&id).await.ctx("get")?;
+        ensure!(state(&read) == "running", "get answers `{}`", state(&read));
+        ensure!(
+            read.execution_id.is_some(),
+            "a running record names its execution"
+        );
+        let listed = client
+            .list_sandboxes(&agentrun_sdk::SandboxQuery::default())
+            .await
+            .ctx("list")?;
+        ensure!(
+            listed
+                .sandboxes
+                .iter()
+                .any(|s| s.sandbox_id == created.sandbox_id),
+            "the list names the sandbox"
+        );
+        let other = node.client_with(crate::node::OTHER_TOKEN)?;
+        match other.get_sandbox(&id).await {
+            Err(error) if code_of(&error) == "not_found" => {}
+            other => return Err(format!("another tenant reads the sandbox: {other:?}")),
+        }
+        Ok(())
+    })
+}
+
+fn lifecycle_exec() -> Outcome {
+    let node = node()?;
+    let client = node.client()?;
+    node.block_on(async {
+        let id = id_of(&create_running(&client).await?)?;
+        let (code, out) = exec(&client, &id, &["/bin/echo", "hello"]).await?;
+        ensure!(
+            code == 0 && out == "hello\n",
+            "echo answered {code} {out:?}"
+        );
+        let (code, _) = exec(&client, &id, &["/bin/sh", "-c", "exit 7"]).await?;
+        ensure!(code == 7, "an exit of 7 answered {code}");
+        let agent = client.agent(&id).await.ctx("connect")?;
+        let mut execution = agent
+            .exec(&agentrun_sdk::data_plane::ExecRequest::new(["/bin/cat"]))
+            .await
+            .ctx("exec cat")?;
+        execution.write_stdin(b"piped").await.ctx("stdin")?;
+        execution.close_stdin().await.ctx("close stdin")?;
+        let output = execution.wait().await.ctx("wait")?;
+        ensure!(output.stdout == b"piped", "cat echoed {:?}", output.stdout);
+        Ok(())
+    })
+}
+
+fn lifecycle_files() -> Outcome {
+    let node = node()?;
+    let client = node.client()?;
+    node.block_on(async {
+        let id = id_of(&create_running(&client).await?)?;
+        if crate::real::is_real() {
+            // The test root has no home directory of its user.
+            exec(&client, &id, &["/bin/mkdir", "-p", "/home/user"]).await?;
+        }
+        let bytes: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+        round_trip(&client, &id, "/home/user/data.bin", &bytes).await?;
+        let agent = client.agent(&id).await.ctx("connect")?;
+        let stat = agent.stat("/home/user/data.bin", false).await.ctx("stat")?;
+        ensure!(
+            stat.size == bytes.len() as u64,
+            "stat answers {} bytes",
+            stat.size
+        );
+        Ok(())
+    })
+}
+
+fn lifecycle_pty() -> Outcome {
+    let node = node()?;
+    let client = node.client()?;
+    node.block_on(async {
+        let id = id_of(&create_running(&client).await?)?;
+        let agent = client.agent(&id).await.ctx("connect")?;
+        let mut session = agent
+            .open_session(&SessionRequest::pty(
+                ["/bin/sh", "-c", "stty size; read line; echo got:$line"],
+                24,
+                80,
+            ))
+            .await
+            .ctx("open a PTY session")?;
+        let mut seen = String::new();
+        let mut answered = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while let Ok(Ok(Some(event))) = tokio::time::timeout_at(deadline, session.next()).await {
+            match event {
+                SessionEvent::Output { data, .. } => {
+                    seen.push_str(&String::from_utf8_lossy(&data));
+                    if !answered && seen.contains("24 80") {
+                        answered = true;
+                        session.resize(40, 100).await.ctx("resize")?;
+                        session.write(b"hi\n").await.ctx("input")?;
+                    }
+                }
+                SessionEvent::Exit(_) => break,
+                SessionEvent::InputRefused(error) => {
+                    return Err(format!("input refused: {error:?}"));
+                }
+            }
+        }
+        ensure!(
+            seen.contains("24 80"),
+            "the terminal is not 24 by 80: {seen:?}"
+        );
+        ensure!(
+            seen.contains("got:hi"),
+            "the input did not reach the program: {seen:?}"
+        );
+        Ok(())
+    })
+}
+
+async fn pause(
+    client: &Client,
+    id: &agentrun_sdk::SandboxId,
+    body: serde_json::Value,
+) -> Result<String, String> {
+    let request: PauseRequest = model(body)?;
+    match client.pause_sandbox(id, &request).await.ctx("pause")? {
+        PauseOutcome::Paused(sandbox) => Ok(state(&sandbox)),
+        PauseOutcome::Archiving(_) => Err("a local pause answered an archive".to_owned()),
+    }
+}
+
+fn lifecycle_pause_memory() -> Outcome {
+    let node = node()?;
+    let client = node.client()?;
+    node.block_on(async {
+        let created = create_running(&client).await?;
+        let id = id_of(&created)?;
+        let paused = pause(&client, &id, json!({})).await?;
+        ensure!(paused == "paused", "the pause answers `{paused}`");
+        ensure!(node.live_vmms() == 0, "a paused sandbox holds no VMM");
+        let resumed = client
+            .resume_sandbox(&id, &model::<ResumeRequest>(json!({}))?)
+            .await
+            .ctx("resume")?;
+        ensure!(
+            state(&resumed) == "running",
+            "the resume answers `{}`",
+            state(&resumed)
+        );
+        ensure!(
+            resumed.execution_id != created.execution_id,
+            "a resume runs a new execution"
+        );
+        let (code, out) = exec(&client, &id, &["/bin/echo", "back"]).await?;
+        ensure!(
+            code == 0 && out == "back\n",
+            "the resumed guest answered {code} {out:?}"
+        );
+        Ok(())
+    })
+}
+
+fn lifecycle_pause_filesystem() -> Outcome {
+    let node = node()?;
+    let client = node.client()?;
+    node.block_on(async {
+        let id = id_of(&create_running(&client).await?)?;
+        let paused = pause(&client, &id, json!({"kind": "filesystem_only"})).await?;
+        ensure!(
+            paused == "paused",
+            "the filesystem pause answers `{paused}`"
+        );
+        let read = client.get_sandbox(&id).await.ctx("get")?;
+        let kind = serde_json::to_value(read.pause_kind).ctx("pause kind")?;
+        ensure!(
+            kind == json!("filesystem_only"),
+            "the record's pause kind is {kind}"
+        );
+        let resumed = client
+            .resume_sandbox(&id, &model::<ResumeRequest>(json!({}))?)
+            .await
+            .ctx("resume")?;
+        ensure!(
+            state(&resumed) == "running",
+            "the resume answers `{}`",
+            state(&resumed)
+        );
+        Ok(())
+    })
+}
+
+async fn snapshot(client: &Client, id: &agentrun_sdk::SandboxId) -> Result<String, String> {
+    match client
+        .snapshot_sandbox(id, &model::<SnapshotRequest>(json!({}))?)
+        .await
+        .ctx("snapshot")?
+    {
+        SnapshotOutcome::Sealed(snapshot) => Ok(snapshot.artifact_id),
+        SnapshotOutcome::Accepted(_) => {
+            Err("a standalone snapshot answered an operation".to_owned())
+        }
+    }
+}
+
+fn lifecycle_snapshot() -> Outcome {
+    let node = node()?;
+    let client = node.client()?;
+    node.block_on(async {
+        let id = id_of(&create_running(&client).await?)?;
+        let artifact = snapshot(&client, &id).await?;
+        ensure!(
+            !artifact.is_empty(),
+            "the sealed snapshot names no artifact"
+        );
+        let read = client.get_sandbox(&id).await.ctx("get")?;
+        ensure!(
+            state(&read) == "running",
+            "the source answers `{}` after its snapshot",
+            state(&read)
+        );
+        let (code, _) = exec(&client, &id, &["/bin/sh", "-c", "true"]).await?;
+        ensure!(
+            code == 0,
+            "the source's exec after its snapshot answered {code}"
+        );
+        Ok(())
+    })
+}
+
+fn lifecycle_fork() -> Outcome {
+    let node = node()?;
+    let client = node.client()?;
+    node.block_on(async {
+        let id = id_of(&create_running(&client).await?)?;
+        let outcome = client
+            .fork_sandbox(&id, &model::<ForkRequest>(json!({"count": 8}))?)
+            .await
+            .ctx("fork of 8")?;
+        let ForkOutcome::Forked(result) = outcome else {
+            return Err("a standalone fork answered an operation".to_owned());
+        };
+        ensure!(
+            result.sandboxes.len() == 8,
+            "{} children",
+            result.sandboxes.len()
+        );
+        let ids: BTreeSet<&str> = result
+            .sandboxes
+            .iter()
+            .map(|s| s.sandbox_id.as_str())
+            .collect();
+        ensure!(ids.len() == 8, "the children's IDs repeat");
+        for child in &result.sandboxes {
+            ensure!(
+                state(child) == "running",
+                "a child answers `{}`",
+                state(child)
+            );
+        }
+        ensure!(
+            node.live_vmms() == 9,
+            "{} VMMs run for a source and 8 children",
+            node.live_vmms()
+        );
+        let child = id_of(&result.sandboxes[0])?;
+        let (code, _) = exec(&client, &child, &["/bin/sh", "-c", "true"]).await?;
+        ensure!(code == 0, "a child's exec answered {code}");
+        Ok(())
+    })
+}
+
+/// Writes `text` into the guest's `/tmp/mark` (a real guest's: the simulated guest keeps no
+/// files).
+async fn mark(client: &Client, id: &agentrun_sdk::SandboxId, text: &str) -> Outcome {
+    if !crate::real::is_real() {
+        return Ok(());
+    }
+    let script = format!("echo {text} > /tmp/mark");
+    let (code, _) = exec(client, id, &["/bin/sh", "-c", &script]).await?;
+    ensure!(code == 0, "the mark {text} answered {code}");
+    Ok(())
+}
+
+/// Whether the guest's `/tmp/mark` reads `text`.
+async fn marked(client: &Client, id: &agentrun_sdk::SandboxId, text: &str, when: &str) -> Outcome {
+    if !crate::real::is_real() {
+        return Ok(());
+    }
+    let (code, out) = exec(client, id, &["/bin/cat", "/tmp/mark"]).await?;
+    ensure!(
+        code == 0 && out.trim() == text,
+        "{when}: the mark reads {out:?} ({code}), not {text}"
+    );
+    Ok(())
+}
+
+fn lifecycle_capture_again() -> Outcome {
+    let node = node()?;
+    let client = node.client()?;
+    node.block_on(async {
+        let id = id_of(&create_running(&client).await?)?;
+        mark(&client, &id, "one").await?;
+        let first = snapshot(&client, &id).await?;
+        mark(&client, &id, "two").await?;
+        snapshot(&client, &id)
+            .await
+            .map_err(|e| format!("the second snapshot: {e}"))?;
+        marked(&client, &id, "two", "after the second snapshot").await?;
+        let paused = pause(&client, &id, json!({})).await?;
+        ensure!(
+            paused == "paused",
+            "the pause after two snapshots answers `{paused}`"
+        );
+        client
+            .resume_sandbox(&id, &model::<ResumeRequest>(json!({}))?)
+            .await
+            .ctx("resume")?;
+        marked(&client, &id, "two", "after the resume").await?;
+        mark(&client, &id, "three").await?;
+        snapshot(&client, &id)
+            .await
+            .map_err(|e| format!("the snapshot after the resume: {e}"))?;
+        let paused = pause(&client, &id, json!({})).await?;
+        ensure!(paused == "paused", "the second pause answers `{paused}`");
+        client
+            .resume_sandbox(&id, &model::<ResumeRequest>(json!({}))?)
+            .await
+            .ctx("the second resume")?;
+        marked(&client, &id, "three", "after the second resume").await?;
+        let outcome = client
+            .fork_sandbox(&id, &model::<ForkRequest>(json!({"count": 2}))?)
+            .await
+            .ctx("a fork of the resumed guest")?;
+        let ForkOutcome::Forked(result) = outcome else {
+            return Err("a standalone fork answered an operation".to_owned());
+        };
+        for child in &result.sandboxes {
+            marked(&client, &id_of(child)?, "three", "in a child").await?;
+        }
+        marked(&client, &id, "three", "in the fork's source").await?;
+        client
+            .rollback_sandbox(
+                &id,
+                &model::<RollbackRequest>(json!({"snapshot_id": first}))?,
+            )
+            .await
+            .ctx("rollback to the first snapshot")?;
+        marked(&client, &id, "one", "after the rollback").await?;
+        Ok(())
+    })
+}
+
+fn lifecycle_rollback() -> Outcome {
+    let node = node()?;
+    let client = node.client()?;
+    node.block_on(async {
+        let created = create_running(&client).await?;
+        let id = id_of(&created)?;
+        let artifact = snapshot(&client, &id).await?;
+        let rolled = client
+            .rollback_sandbox(
+                &id,
+                &model::<RollbackRequest>(json!({"snapshot_id": artifact}))?,
+            )
+            .await
+            .ctx("rollback")?;
+        ensure!(
+            state(&rolled) == "running",
+            "the rollback answers `{}`",
+            state(&rolled)
+        );
+        ensure!(
+            rolled.execution_id != created.execution_id,
+            "a rollback runs a new execution"
+        );
+        Ok(())
+    })
+}
+
+fn lifecycle_resize() -> Outcome {
+    let node = node()?;
+    let client = node.client()?;
+    node.block_on(async {
+        let created = client
+            .create_sandbox(&resizable_request()?)
+            .await
+            .ctx("create resizable")?;
+        let id = id_of(&created)?;
+        ensure!(created.vcpus == 1, "the boot runs {} vCPUs", created.vcpus);
+        let resized = client
+            .resize_sandbox(&id, &model::<ResizeRequest>(json!({"vcpus": 2}))?)
+            .await
+            .ctx("resize to 2 vCPUs")?;
+        ensure!(
+            resized.vcpus == 2,
+            "the resize answers {} vCPUs",
+            resized.vcpus
+        );
+        match client
+            .resize_sandbox(&id, &model::<ResizeRequest>(json!({"vcpus": 8}))?)
+            .await
+        {
+            Err(_) => {}
+            Ok(sandbox) => {
+                return Err(format!(
+                    "a resize past the maximum answered {} vCPUs",
+                    sandbox.vcpus
+                ));
+            }
+        }
+        Ok(())
+    })
+}
+
+fn lifecycle_kill() -> Outcome {
+    let node = node()?;
+    let client = node.client()?;
+    node.block_on(async {
+        let id = id_of(&create_running(&client).await?)?;
+        // The final record: a sandbox's last state is `killing`.
+        let ended = client.delete_sandbox(&id).await.ctx("kill")?;
+        ensure!(
+            state(&ended) == "killing",
+            "the kill answers `{}`",
+            state(&ended)
+        );
+        crate::node::until("the VMM ends", Duration::from_secs(10), || {
+            node.live_vmms() == 0
+        })?;
+        let again = client.delete_sandbox(&id).await.ctx("a second kill")?;
+        ensure!(
+            state(&again) == "killing",
+            "a second kill answers `{}`",
+            state(&again)
+        );
+        match client.get_sandbox(&id).await {
+            Err(error) if code_of(&error) == "gone" => Ok(()),
+            other => Err(format!(
+                "a read of the ended sandbox answers {other:?}, not 410 gone"
+            )),
+        }
+    })
+}
+
+/// Starts `operation` on a thread of its own; once a thread stops at the breakpoint, the
+/// control process crashes there and starts again.
+fn crash_during<F, Fut>(
+    node: &mut Node,
+    breakpoint: &crate::node::Breakpoint,
+    operation: F,
+) -> Outcome
+where
+    F: FnOnce(Client) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Option<String>>,
+{
+    let client = node.client()?;
+    let (ended, end) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            let _ = ended.send(runtime.block_on(operation(client)));
+        }
+    });
+    if !breakpoint.wait_held(Duration::from_secs(30)) {
+        let how = end
+            .try_recv()
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "no answer".to_owned());
+        return Err(format!(
+            "the operation never reached the driver's `{}`: it answered {how}",
+            breakpoint.call()
+        ));
+    }
+    node.restart()
+}
+
+/// What an operation that should stand at a breakpoint answered instead.
+fn answered<T, E: std::fmt::Display>(result: Result<T, E>) -> Option<String> {
+    result.err().map(|error| error.to_string())
+}
+
+/// The sandbox the tenant lists, the one it created.
+async fn only_sandbox(client: &Client) -> Result<agentrun_sdk::models::Sandbox, String> {
+    let listed = client
+        .list_sandboxes(&agentrun_sdk::SandboxQuery::default())
+        .await
+        .ctx("list")?;
+    listed
+        .sandboxes
+        .into_iter()
+        .next()
+        .ok_or_else(|| "the list names no sandbox".to_owned())
+}
+
+fn restart_create(edge: Edge) -> Outcome {
+    let mut node = node()?;
+    let breakpoint = node.host.break_at("create", edge, None);
+    crash_during(&mut node, &breakpoint, |client| async move {
+        answered(
+            client
+                .create_sandbox(&crate::steps::boot_request().unwrap_or_else(|e| panic!("{e}")))
+                .await,
+        )
+    })?;
+    let client = node.client()?;
+    node.block_on(async {
+        crate::node::until("no VMM of the interrupted create runs", SETTLE, || {
+            node.live_vmms() == 0
+        })?;
+        if let Ok(sandbox) = only_sandbox(&client).await {
+            ensure!(
+                state(&sandbox) != "running" && state(&sandbox) != "creating",
+                "the interrupted create's row is `{}`",
+                state(&sandbox)
+            );
+        }
+        // The node serves: a fresh create, exec and kill.
+        let fresh = id_of(&create_running(&client).await?)?;
+        let (code, _) = exec(&client, &fresh, &["/bin/sh", "-c", "true"]).await?;
+        ensure!(code == 0, "a fresh exec answered {code}");
+        client
+            .delete_sandbox(&fresh)
+            .await
+            .ctx("kill the fresh sandbox")?;
+        Ok(())
+    })
+}
+
+fn restart_cr2() -> Outcome {
+    restart_create(Edge::Entry)
+}
+
+fn restart_cr3() -> Outcome {
+    restart_create(Edge::Return)
+}
+
+fn restart_cr4() -> Outcome {
+    let mut node = node()?;
+    let client = node.client()?;
+    let (id, execution) = node.block_on(async {
+        let created = create_running(&client).await?;
+        Ok::<_, String>((id_of(&created)?, created.execution_id))
+    })?;
+    let vmm = node.host.live();
+    node.restart()?;
+    let client = node.client()?;
+    node.block_on(async {
+        let read = until_running(&client, &id, SETTLE).await?;
+        ensure!(
+            read.execution_id == execution,
+            "the adopted run keeps its execution"
+        );
+        ensure!(
+            node.host.live() == vmm,
+            "the same VMM runs after the restart"
+        );
+        let (code, out) = exec(&client, &id, &["/bin/echo", "adopted"]).await?;
+        ensure!(
+            code == 0 && out == "adopted\n",
+            "the adopted guest answered {code} {out:?}"
+        );
+        Ok(())
+    })
+}
+
+/// A running sandbox, then `operation` on it interrupted at `breakpoint`, then a restart; the
+/// record must reach one of `wanted`.
+fn restart_mutation<F, Fut>(
+    arm: impl FnOnce(&Node) -> crate::node::Breakpoint,
+    operation: F,
+    wanted: &[&str],
+) -> Result<(Node, agentrun_sdk::SandboxId), String>
+where
+    F: FnOnce(Client, agentrun_sdk::SandboxId) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Option<String>>,
+{
+    let mut node = node()?;
+    let client = node.client()?;
+    let id = node.block_on(async { id_of(&create_running(&client).await?) })?;
+    let breakpoint = arm(&node);
+    let target = id;
+    crash_during(&mut node, &breakpoint, move |client| {
+        operation(client, target)
+    })?;
+    let client = node.client()?;
+    node.block_on(until_state(&client, &id, wanted, SETTLE))?;
+    Ok((node, id))
+}
+
+fn restart_p1() -> Outcome {
+    if crate::real::is_real() {
+        // A real guest's hook is not held from here: the control process dies at the kill point
+        // after the pause's accepted commit instead, where the pause stands before its hook.
+        return restart_mutation(
+            |node| node.host.kill_point("P1"),
+            |client, id| async move { answered(pause(&client, &id, json!({})).await) },
+            &["paused", "running"],
+        )
+        .map(drop);
+    }
+    let mut node = node()?;
+    let client = node.client()?;
+    let id = node.block_on(async { id_of(&create_running(&client).await?) })?;
+    node.workload
+        .controls
+        .hold_hook(agentrun_guest_wire::operations::HookPoint::BeforeCheckpoint);
+    let target = id;
+    std::thread::spawn(move || {
+        if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            runtime.block_on(async move {
+                let _ = pause(&client, &target, json!({})).await;
+            });
+        }
+    });
+    ensure!(
+        node.workload
+            .controls
+            .wait_hook_held(Duration::from_secs(30)),
+        "the pause never ran its `before_checkpoint` hook"
+    );
+    // The control process dies while its pause waits for the hook. The hook then ends in the
+    // guest (its answer is remembered under the pause's key); the dead process's thread, which
+    // a SIGKILL would have ended, is held at its next driver call and never runs again.
+    node.crash();
+    let dead = node.host.break_at("checkpoint", Edge::Entry, None);
+    node.workload.controls.release_hook();
+    if !dead.wait_held(Duration::from_secs(5)) {
+        // The dead thread stopped on its own: the breakpoint stays for nobody.
+        dead.release();
+    }
+    node.start_control()?;
+    let client = node.client()?;
+    node.block_on(async {
+        until_state(&client, &id, &["paused"], SETTLE).await?;
+        Ok(())
+    })
+}
+
+fn restart_p2() -> Outcome {
+    restart_mutation(
+        |node| node.host.break_at("checkpoint", Edge::Entry, None),
+        |client, id| async move { answered(pause(&client, &id, json!({})).await) },
+        &["paused"],
+    )
+    .map(drop)
+}
+
+fn restart_p3() -> Outcome {
+    let (node, _) = restart_mutation(
+        |node| node.host.break_at("checkpoint", Edge::Return, None),
+        |client, id| async move { answered(pause(&client, &id, json!({})).await) },
+        &["paused"],
+    )?;
+    ensure!(node.live_vmms() == 0, "a paused sandbox holds no VMM");
+    Ok(())
+}
+
+fn restart_p5() -> Outcome {
+    let mut node = node()?;
+    let client = node.client()?;
+    let key = agentrun_sdk::IdempotencyKey::parse("acceptance-pause-p5").ctx("key")?;
+    let id = node.block_on(async {
+        let id = id_of(&create_running(&client).await?)?;
+        let keyed = client.with_idempotency_key(key.clone());
+        pause(&keyed, &id, json!({})).await?;
+        Ok::<_, String>(id)
+    })?;
+    node.restart()?;
+    let client = node.client()?;
+    node.block_on(async {
+        until_state(&client, &id, &["paused"], SETTLE).await?;
+        let replayed = pause(&client.with_idempotency_key(key), &id, json!({})).await?;
+        ensure!(replayed == "paused", "the replay answers `{replayed}`");
+        Ok(())
+    })
+}
+
+fn restart_s1() -> Outcome {
+    let (node, id) = restart_mutation(
+        |node| node.host.break_at("snapshot", Edge::Entry, None),
+        |client, id| async move { answered(snapshot(&client, &id).await) },
+        &["running"],
+    )?;
+    let client = node.client()?;
+    node.block_on(async {
+        let (code, _) = exec(&client, &id, &["/bin/sh", "-c", "true"]).await?;
+        ensure!(code == 0, "the source's exec answered {code}");
+        Ok(())
+    })
+}
+
+fn restart_s2() -> Outcome {
+    let (node, id) = restart_mutation(
+        |node| node.host.break_at("snapshot", Edge::Return, None),
+        |client, id| async move { answered(snapshot(&client, &id).await) },
+        &["running"],
+    )?;
+    let client = node.client()?;
+    node.block_on(async {
+        let (code, _) = exec(&client, &id, &["/bin/sh", "-c", "true"]).await?;
+        ensure!(code == 0, "the source's exec answered {code}");
+        Ok(())
+    })
+}
+
+fn restart_k1() -> Outcome {
+    let (node, _) = restart_mutation(
+        |node| node.host.break_at("kill", Edge::Entry, None),
+        |client, id| async move { answered(client.delete_sandbox(&id).await) },
+        &["gone"],
+    )?;
+    crate::node::until("the killed VMM ends", SETTLE, || node.live_vmms() == 0)
+}
+
+fn restart_rs2() -> Outcome {
+    let mut node = node()?;
+    let client = node.client()?;
+    let id = node.block_on(async {
+        let id = id_of(&create_running(&client).await?)?;
+        pause(&client, &id, json!({})).await?;
+        Ok::<_, String>(id)
+    })?;
+    let breakpoint = node.host.break_at("restore", Edge::Entry, None);
+    let target = id;
+    crash_during(&mut node, &breakpoint, move |client| async move {
+        answered(
+            client
+                .resume_sandbox(&target, &ResumeRequest::default())
+                .await,
+        )
+    })?;
+    let client = node.client()?;
+    node.block_on(async {
+        let settled = until_state(&client, &id, &["running", "paused"], SETTLE)
+            .await?
+            .ok_or("the resumed sandbox is gone")?;
+        if state(&settled) == "paused" {
+            let resumed = client
+                .resume_sandbox(&id, &ResumeRequest::default())
+                .await
+                .ctx("resume after the restart")?;
+            ensure!(
+                state(&resumed) == "running",
+                "the resume answers `{}`",
+                state(&resumed)
+            );
+        }
+        let (code, _) = exec(&client, &id, &["/bin/sh", "-c", "true"]).await?;
+        ensure!(code == 0, "the resumed guest's exec answered {code}");
+        Ok(())
+    })
+}
+
+fn restart_adoption() -> Outcome {
+    let mut node = node()?;
+    let client = node.client()?;
+    let ids = node.block_on(async {
+        let mut ids = Vec::new();
+        for _ in 0..3 {
+            ids.push(id_of(&create_running(&client).await?)?);
+        }
+        Ok::<_, String>(ids)
+    })?;
+    node.restart()?;
+    node.restart()?;
+    let client = node.client()?;
+    node.block_on(async {
+        for id in &ids {
+            until_state(&client, id, &["running"], SETTLE).await?;
+            let (code, _) = exec(&client, id, &["/bin/sh", "-c", "true"]).await?;
+            ensure!(code == 0, "{id}'s exec answered {code}");
+        }
+        ensure!(
+            node.live_vmms() == 3,
+            "{} VMMs after two restarts",
+            node.live_vmms()
+        );
+        Ok(())
+    })
+}
+
+fn restart_network_process() -> Outcome {
+    let mut node = node()?;
+    let client = node.client()?;
+    let id = node.block_on(async { id_of(&create_running(&client).await?) })?;
+    node.stop_net();
+    ensure!(
+        node.live_vmms() == 1,
+        "the guest ended with the network process"
+    );
+    node.start_net()?;
+    node.block_on(async {
+        let deadline = tokio::time::Instant::now() + SETTLE;
+        loop {
+            match exec(&client, &id, &["/bin/echo", "again"]).await {
+                Ok((0, out)) if out == "again\n" => return Ok(()),
+                other if tokio::time::Instant::now() > deadline => {
+                    return Err(format!("the data plane does not serve after the network process restarted: {other:?}"));
+                }
+                _ => tokio::time::sleep(Duration::from_millis(200)).await,
+            }
+        }
+    })
+}
+
+fn restart_remote_process() -> Outcome {
+    let mut node = node()?;
+    let client = node.client()?;
+    let id = node.block_on(async { id_of(&create_running(&client).await?) })?;
+    node.stop_remote();
+    node.start_remote()?;
+    ensure!(
+        node.live_vmms() == 1,
+        "the guest ended with the remote process"
+    );
+    node.block_on(async {
+        let (code, _) = exec(&client, &id, &["/bin/sh", "-c", "true"]).await?;
+        ensure!(
+            code == 0,
+            "exec after the remote process restarted answered {code}"
+        );
+        let fresh = id_of(&create_running(&client).await?)?;
+        let paused = pause(&client, &fresh, json!({})).await?;
+        ensure!(
+            paused == "paused",
+            "a pause after the remote process restarted answers `{paused}`"
+        );
+        Ok(())
+    })
+}
+
+async fn set_profile(client: &Client, count: u32) -> Outcome {
+    let request = model(
+        json!({"source": {"kind": "boot", "template": crate::node::TEMPLATE}, "count": count}),
+    )?;
+    client
+        .set_warm_profile("pool", &request)
+        .await
+        .ctx("set the warm profile")?;
+    Ok(())
+}
+
+async fn until_ready(client: &Client, count: u64) -> Outcome {
+    let deadline = tokio::time::Instant::now() + SETTLE;
+    loop {
+        let profile = client
+            .get_warm_profile("pool")
+            .await
+            .ctx("read the warm profile")?;
+        let ready = serde_json::to_value(&profile).ctx("profile")?["ready"]
+            .as_u64()
+            .unwrap_or(0);
+        if ready >= count {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() > deadline {
+            return Err(format!(
+                "the profile holds {ready} ready stock, not {count}"
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+fn warm_take_burst() -> Outcome {
+    let node = node()?;
+    let client = node.client()?;
+    node.block_on(async {
+        set_profile(&client, 4).await?;
+        until_ready(&client, 4).await?;
+        let request = model::<agentrun_sdk::models::CreateSandboxRequest>(json!({
+            "source": {"kind": "boot", "template": crate::node::TEMPLATE},
+            "delivery": {"warm": "prefer"}
+        }))?;
+        let takes = (0..4).map(|_| client.create_sandbox(&request));
+        let answers = futures_join(takes).await;
+        let mut ids = BTreeSet::new();
+        for answer in answers {
+            let sandbox = answer.ctx("a take")?;
+            let served = serde_json::to_value(sandbox.served_from).ctx("served_from")?;
+            ensure!(served == json!("warm"), "a take was served from {served}");
+            ensure!(
+                state(&sandbox) == "running",
+                "a take answers `{}`",
+                state(&sandbox)
+            );
+            ids.insert(sandbox.sandbox_id);
+        }
+        ensure!(ids.len() == 4, "two takes answered one sandbox");
+        Ok(())
+    })
+}
+
+fn warm_stock_held() -> Outcome {
+    crate::real::needs_sim("the scenario takes stock through the engine in process")?;
+    let mut setup = crate::node::NodeSetup::standalone("node-a");
+    setup.extra.push_str("\n[warm]\nprobe_period_secs = 1\n");
+    let mut node = Node::new(setup)?;
+    node.start()?;
+    let client = node.client()?;
+    node.block_on(async {
+        set_profile(&client, 2).await?;
+        until_ready(&client, 2).await
+    })?;
+    let engine = node.control()?.engine().clone();
+    let stock = engine.warm_index().list();
+    ensure!(stock.len() == 2, "{} stock built, not 2", stock.len());
+    let key = stock[0].key.clone();
+    let tenant = stock[0].tenant;
+    // Every stock's VMM stops (SIGSTOP): the next probe round claims each and waits for it.
+    for vmm in node.host.live() {
+        node.host.stop_vmm(vmm);
+    }
+    crate::node::until(
+        "a probe claims every idle stock",
+        Duration::from_secs(10),
+        || {
+            engine
+                .warm_index()
+                .list()
+                .iter()
+                .all(|view| view.claim.is_some())
+        },
+    )?;
+    let take = agentrun_node::TakeRequest {
+        operation_id: agentrun_identity::OperationId::new_create(),
+        target_instance: None,
+        tenant,
+        key,
+        offered: None,
+        budget: Duration::from_secs(10),
+        lifecycle: agentrun_node::LifecyclePolicy::default(),
+        labels: std::collections::BTreeMap::new(),
+        metadata: std::collections::BTreeMap::new(),
+        restart_application: false,
+    };
+    let answer = engine.take(take);
+    for vmm in node.host.live() {
+        node.host.continue_vmm(vmm);
+    }
+    match answer {
+        Err(agentrun_node::EngineError::NoWarm {
+            stock_held: true, ..
+        }) => Ok(()),
+        Err(error) => Err(format!(
+            "a take while probes hold every stock answered {error}"
+        )),
+        Ok(_) => Err("a take while probes hold every stock took one".to_owned()),
+    }
+}
+
+async fn futures_join<F: std::future::Future>(futures: impl Iterator<Item = F>) -> Vec<F::Output> {
+    let mut handles = Vec::new();
+    for future in futures {
+        handles.push(future);
+    }
+    let mut out = Vec::new();
+    // The SDK's calls are independent HTTP requests: join them by polling all at once.
+    let mut pinned: Vec<std::pin::Pin<Box<F>>> = handles.into_iter().map(Box::pin).collect();
+    let mut results: Vec<Option<F::Output>> = (0..pinned.len()).map(|_| None).collect();
+    std::future::poll_fn(|cx| {
+        let mut pending = false;
+        for (at, future) in pinned.iter_mut().enumerate() {
+            if results[at].is_none() {
+                match future.as_mut().poll(cx) {
+                    std::task::Poll::Ready(value) => results[at] = Some(value),
+                    std::task::Poll::Pending => pending = true,
+                }
+            }
+        }
+        if pending {
+            std::task::Poll::Pending
+        } else {
+            std::task::Poll::Ready(())
+        }
+    })
+    .await;
+    for result in results.into_iter().flatten() {
+        out.push(result);
+    }
+    out
+}
+
+fn burst_simulated() -> Outcome {
+    let node = node()?;
+    let client = node.client()?;
+    node.block_on(async {
+        let request = crate::steps::boot_request()?;
+        // `AGENTRUN_ACCEPTANCE_BURST` sizes the burst below 50 to find where a host stops
+        // serving it; the scenario as named is 50.
+        let count = std::env::var("AGENTRUN_ACCEPTANCE_BURST")
+            .ok()
+            .and_then(|text| text.parse().ok())
+            .unwrap_or(50u32);
+        let started = std::time::Instant::now();
+        let answers = futures_join((0..count).map(|_| client.create_sandbox(&request))).await;
+        eprintln!(
+            "a burst of {count} creates answered in {} ms",
+            started.elapsed().as_millis()
+        );
+        let mut ids = Vec::new();
+        for answer in answers {
+            match answer {
+                Ok(sandbox) => {
+                    ensure!(
+                        state(&sandbox) == "running",
+                        "a create answered `{}`",
+                        state(&sandbox)
+                    );
+                    ids.push(id_of(&sandbox)?);
+                }
+                Err(error) if error.body().is_some_and(|body| body.retryable) => {}
+                Err(error) => return Err(format!("a create failed: {error}")),
+            }
+        }
+        ensure!(!ids.is_empty(), "no create of the burst was served");
+        ensure!(
+            node.live_vmms() == ids.len(),
+            "{} VMMs for {} sandboxes",
+            node.live_vmms(),
+            ids.len()
+        );
+        for id in &ids {
+            let (code, _) = exec(&client, id, &["/bin/sh", "-c", "true"]).await?;
+            ensure!(code == 0, "{id} is not usable");
+        }
+        for id in &ids {
+            client.delete_sandbox(id).await.ctx("delete")?;
+        }
+        crate::node::until("nothing is left after the deletes", SETTLE, || {
+            node.live_vmms() == 0
+        })?;
+        Ok(())
+    })
+}
+
+/// Every public route of the standalone node answers as its description says.
+pub fn contract_public_routes() -> Outcome {
+    let node = node()?;
+    let client = node.client()?;
+    node.block_on(async {
+        let mut refused = Vec::new();
+        let id = id_of(&create_running(&client).await?)?;
+        let checks: Vec<(&str, Result<(), agentrun_sdk::Error>)> = vec![
+            (
+                "GET /v1/templates",
+                client
+                    .list_templates(&agentrun_sdk::PageQuery::default())
+                    .await
+                    .map(drop),
+            ),
+            (
+                "GET /v1/snapshots",
+                client
+                    .list_snapshots(&agentrun_sdk::PageQuery::default())
+                    .await
+                    .map(drop),
+            ),
+            (
+                "GET /v1/warm-profiles",
+                client
+                    .list_warm_profiles(&agentrun_sdk::PageQuery::default())
+                    .await
+                    .map(drop),
+            ),
+            (
+                "GET /v1/network-policies",
+                client
+                    .list_network_policy_versions(&agentrun_sdk::PolicyQuery::default())
+                    .await
+                    .map(drop),
+            ),
+            (
+                "GET /v1/toolkits",
+                client
+                    .list_toolkits(&agentrun_sdk::PageQuery::default())
+                    .await
+                    .map(drop),
+            ),
+            (
+                "GET /v1/sandboxes/{id}/environment",
+                client.get_environment(&id).await.map(drop),
+            ),
+            (
+                "GET /v1/sandboxes/{id}/application",
+                client.get_application(&id).await.map(drop),
+            ),
+            (
+                "GET /v1/sandboxes/{id}/network",
+                client.get_network_binding(&id).await.map(drop),
+            ),
+            (
+                "GET /v1/sandboxes/{id}/usage",
+                client.get_usage(&id).await.map(drop),
+            ),
+            (
+                "GET /v1/sandboxes/{id}/exports",
+                client.list_exports(&id).await.map(drop),
+            ),
+            (
+                "POST /v1/sandboxes/{id}/connect",
+                client.issue_connect_ticket(&id).await.map(drop),
+            ),
+            (
+                "POST /v1/sandboxes/{id}:touch",
+                client.touch_sandbox(&id).await.map(drop),
+            ),
+        ];
+        for (route, answer) in checks {
+            if let Err(error) = answer {
+                refused.push(format!("{route}: {}", code_of(&error)));
+            }
+        }
+        ensure!(
+            refused.is_empty(),
+            "routes that do not answer as described: {}",
+            refused.join("; ")
+        );
+        Ok(())
+    })
+}
+
+/// Times each step five times and prints the median and the range: rough figures of this host
+/// (on a nested host, not production ones).
+fn measure_timings() -> Outcome {
+    let node = node()?;
+    let client = node.client()?;
+    let mut rows: Vec<(&str, Vec<f64>)> = Vec::new();
+    let mut add = |what: &'static str, took: Duration| match rows
+        .iter_mut()
+        .find(|(name, _)| *name == what)
+    {
+        Some((_, all)) => all.push(took.as_secs_f64() * 1000.0),
+        None => rows.push((what, vec![took.as_secs_f64() * 1000.0])),
+    };
+    node.block_on(async {
+        // Each guest is captured once: a later capture of a guest needs memory layers.
+        for _ in 0..5 {
+            let at = std::time::Instant::now();
+            let id = id_of(&create_running(&client).await?)?;
+            add("create by boot (running)", at.elapsed());
+            let at = std::time::Instant::now();
+            exec(&client, &id, &["/bin/sh", "-c", "true"]).await?;
+            add("exec /bin/sh -c true", at.elapsed());
+            let at = std::time::Instant::now();
+            snapshot(&client, &id).await?;
+            add("snapshot", at.elapsed());
+            client.delete_sandbox(&id).await.ctx("kill")?;
+            let id = id_of(&create_running(&client).await?)?;
+            let at = std::time::Instant::now();
+            pause(&client, &id, json!({})).await?;
+            add("pause (memory)", at.elapsed());
+            let at = std::time::Instant::now();
+            client
+                .resume_sandbox(&id, &model::<ResumeRequest>(json!({}))?)
+                .await
+                .ctx("resume")?;
+            add("resume (local restore)", at.elapsed());
+            let at = std::time::Instant::now();
+            exec(&client, &id, &["/bin/sh", "-c", "true"]).await?;
+            add("first exec after resume", at.elapsed());
+            client.delete_sandbox(&id).await.ctx("kill")?;
+        }
+        let id = id_of(&create_running(&client).await?)?;
+        let at = std::time::Instant::now();
+        client
+            .fork_sandbox(&id, &model::<ForkRequest>(json!({"count": 4}))?)
+            .await
+            .ctx("fork of 4")?;
+        add("fork of 4 (all running)", at.elapsed());
+        Ok::<_, String>(())
+    })?;
+    let mut text = format!(
+        "timings over the {:?} backend, ms (median [min-max]):",
+        crate::real::backend()
+    );
+    for (what, mut all) in rows {
+        all.sort_by(f64::total_cmp);
+        text.push_str(&format!(
+            "\n  {what}: {:.0} [{:.0}-{:.0}] n={}",
+            all[all.len() / 2],
+            all[0],
+            all[all.len() - 1],
+            all.len()
+        ));
+    }
+    println!("{text}");
+    Ok(())
+}

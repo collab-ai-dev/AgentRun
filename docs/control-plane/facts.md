@@ -1,0 +1,166 @@
+# Node facts in the control plane
+
+| Field | Value |
+|---|---|
+| Status | Normative. Proposed target design; no implementation exists. |
+| Scope | How control-plane processes learn about nodes: facts by lifetime, who dials whom, stream limits, state reports and liveness, the roster and the directory, peer discovery served by API servers, incarnation fencing, retirement, liveness evidence and quota reconciliation |
+| Owner area | control-plane |
+| Depends on | [contracts/fact-plane.md](../contracts/fact-plane.md), [control-plane/store.md](store.md), [node/admission-and-capacity.md](../node/admission-and-capacity.md) |
+
+## Facts by lifetime
+
+Identity and admission are durable rows in the control store. Capacity, pressure and holdings travel as **state reports** on a stream; the sandbox roster
+travels as deltas protected by a set digest. **A consumer dials the node and the node streams back; no dynamic fact passes through the store or Redis.** A
+lost stream drops the node's state, offers and range hints at once, so no consumer places on a stale copy; the API server keeps the node's last roster until
+the next reset replaces it.
+
+## Who dials whom
+
+Discovery is the admitted node list in the store: each row names the incarnation, the node tag and the fact address. Every consumer dials with the node control
+token, read from its keyring at each dial.
+
+| Consumer | Process | Service | Per node | Uses | Reads sections |
+|---|---|---|---|---|---|
+| API server | Every replica | `NodeFacts.Subscribe` | 1 per replica | Node view, artifact planner, owner directory, obsolete-run checks | totals, host, counts, holdings, images, warm, disk, network, range provider, mounts |
+| Scheduler | Every replica | The placement channel | 1 per replica | Candidates, fairness usage and capacity, warm stock for takes | totals, tenants, host, holdings, images, warm, mounts |
+| Reap master | The admin worker's tenure holder only | `NodeFacts.Subscribe` | 1 | Contact evidence, deadline mirror, quota roster, warm controller | host, warm |
+
+A node admits at most `2 × (M + 2 × ceil(M / 4)) + 4` streams of both kinds, where `M` is `node.consumer_replicas` (3): two per replica that can be up at once
+in a rolling update at a 25 % surge, counting the replicas it replaces. The API server and reap master redial 2 s after a stream ends; the scheduler at its next
+supervisor tick. Every fact stream opens at cursor 0 and starts with a full roster reset. The API server also rejects an inventory whose node tag is not the tag
+bound in the store.
+
+## State reports
+
+A node publishes a state at every beat (`node.heartbeat_interval_secs`, 5) and whenever its placement actor changes its report; each stream sends the state it finds
+when it reads it, encoded against its own last report, so a burst between two reads is one report. **A consumer treats a node whose last report is older than three
+beats as not live.** On a gap the reader asks for a full report, keeps placing with the node's last state meanwhile, and ends the stream when the full report does not
+come within three beats. The scheduler also checks that committed plus offered fits allocatable, that the tenants hold what the totals commit, and that equal
+revisions carry equal content; a report that fails detaches the node. The node computes the digests of its tenants, holdings and warm stock once per state; each reader
+moves its digest by the entries a report names, keeping each tenant's entry hash, not what it holds. Holdings keep each template's name once per process (16 bytes per
+holding).
+
+**One shared map.** A node's tenant map is a sorted map kept as sorted chunks of at most 32 entries, each shared by a counted
+pointer: a change copies the one chunk it touches and the chunk list, a chunk of 8 or fewer entries merges into a neighbour it fits
+into, and two copies compare by skipping the chunks they still share. The node store's ledger, the placement actor, the state
+publisher and every connection hold the same map: the ledger builds the next occupancy by one tenant's entry, the actor checks the
+breakdown only for the tenants that moved, and each connection encodes the tenants a change moved from the chunks two states no
+longer share. A state section a change did not touch is the very same shared value, so a connection tells an unchanged section
+by pointer, and a beat costs one comparison a section. Evidence (sandbox-lab): from a charge to the reports of three connections
+40-42 µs to 3.8 µs at 200 tenants; a create's commit 89-95 to 44-49 µs (M-354).
+
+**Template holdings.** A node reports each registered template whose identity resolves (one that does not is left out, with a
+warning), each flag computed on its own: `encoded` (the remote plane holds every object of every image of its root), `realized`
+(every image has an entry in the realization index), `head` (`encoded`, or every image carries its bootstrap inline, or the
+root's head job filled here), `hot` (`head`, and every wanted hot entry of its startup checkpoints held within the budget),
+`flat_disk` and `flat_memory` (only for templates the push names: over that target's startup checkpoints of this node's class, a
+disk laid out and a memory decoded; false where the class has none). A template with no remote root has every flag false. The
+holdings revision starts at 0 and rises by one only when a rebuild (at a registration, a forget, after each realization
+decode) changes the set; placement reads the holdings through one atomic pointer.
+
+## The roster and the directory
+
+The API server's view keeps each stream's roster set (16 shards, each shared until written) as the node's roster, and installs each delta into its **owner
+directory**, so a replica keeps one roster entry per sandbox. The set counts each tenant's entries and publishes two tenant sets: tenants with any entry, and tenants with
+an entry that is not idle warm stock; a list that is not consistent asks the nodes whose second set holds the tenant (or whose roster this replica has not received yet),
+and a consistent list asks every node. **The roster keeps what the node said; the directory publishes only what the node may say**: an entry at tenancy zero that bears
+another node's tag is in the roster and is never published or removed. Directory hints go to Redis through the bounded directory writer
+([control-plane/anchors.md](anchors.md)).
+
+## Peer discovery
+
+API servers serve the discovery that lets remote processes find holders ([artifacts/remote-reads.md](../artifacts/remote-reads.md#peer-discovery)):
+
+1. A node's facts carry its provider inventory; each replica keeps a bounded, replica-local index of the inventories it sees (at most 2,048 providers).
+
+2. A node posts its interests to `POST /internal/v1/artifacts/ranges:discover` with its node identity, every 2 s and when they change (at most 64 a request). The
+replica checks that the caller's peer key is the one its own facts reported.
+
+3. The replica answers hints per interest (at most 8, rotated across equal providers; excluding the caller, a draining node, a node with no read permits or buffer, and
+a node whose artifact binding for the digest differs) and one page of members (128 nodes, up to 256 keys; a member requires a current observation).
+
+4. A draining node stops being hinted at once and stays a member until it holds no live sandbox and keeps no checkpoint.
+
+**No read waits for discovery**: when it fails, origins and unexpired hints stay usable, and members expire within 125 s.
+
+## Incarnation fencing
+
+Every fact belongs to one exact `(node_id, instance_uid)`; the incarnation is a UUIDv7, so a later boot sorts after an earlier one.
+
+| Place | Check |
+|---|---|
+| Registration | Registering an incarnation withdraws every other admitted incarnation of the node ID in the same transaction; a withdrawn incarnation cannot register again |
+| Opening inventory | A stream whose inventory names another node or incarnation is dropped |
+| Each report | A report whose identity differs from the inventory is refused |
+| Scheduler | A fact from an incarnation the membership does not name is dropped; an inventory older than the one held is refused |
+| API server and reap master | A stream whose incarnation leaves the admitted list is cancelled |
+
+## Retirement
+
+An operator retires an incarnation with `DELETE /internal/v1/registry/nodes/{node_id}/incarnations/{instance_uid}` on the store: `admitted` goes false and the row stays
+as a tombstone, so a late registration by that process is a conflict, and the notices owed to it are deleted. **Silence never retires a node.** Until retirement, a
+silent admitted node holds nothing and is a candidate for nothing.
+
+Retirement is the operator's statement that the host's runs are gone, so it settles every anchor at the incarnation
+([D-20](../decisions/register.md#deviations-from-sandbox-lab)):
+
+| Anchor at the retired incarnation | Outcome |
+|---|---|
+| `Active` with a replica | The replica round restores it elsewhere ([workers.md](workers.md#replica-restores)) |
+| `Archived` | Unchanged; a resume places it on an admitted node |
+| `Active` with no replica and nothing pending | The admin worker's retirement round writes its tombstone, `end_reason: host_lost`, expecting the anchor it read (pages of 256, under its tenure); a read then answers `410 gone` |
+| `Active` with a pending restore at another node | Left to the settler: the pending assignment is that node's |
+| None (a sandbox its node never anchored) | Nothing to write: once the node leaves the view, resolution answers `404` |
+
+Retire an incarnation only when its host is gone or powered off: a retired node that comes back is refused, and its runs are obsolete.
+
+## Liveness evidence
+
+The reap master records each frame from a node as contact evidence in memory and writes it to the store every 30 s. To probe a node it sends an `ack` on the stream it
+holds and waits 5 s for the next frame. A stream whose identity was never verified gives no death evidence ([lifecycle/protection-and-host-loss.md](../lifecycle/protection-and-host-loss.md)).
+
+## Quota reconciliation
+
+Only the reap tenure holder reconciles approximate quota. Each round:
+
+1. Take the admitted incarnations from the registry.
+
+2. Keep those whose stream on this holder has received its inventory, a state report and a roster reset, and has spoken within three beats.
+
+3. **Write nothing when that set is empty.**
+
+4. Count unique sandboxes per tenant from the anchor table: every sandbox in the live rosters, plus archived anchors, less deleted anchors.
+
+5. Write each approximate tenant's count to Redis under the tenure fence.
+
+A node admitted and not live holds nothing, so its tenants' quota is released at the next round. An anchor whose tenant differs from the tenant its sandbox ID encodes
+fails the whole round.
+
+## Invariants
+
+1. A fact is bound to one exact incarnation.
+
+2. A consumer decodes nothing before the opening inventory.
+
+3. A roster view changes only after the staged digest matches, and a reset never moves an initialized view backward.
+
+4. A reader applies a report only to the state its base names.
+
+5. A lost stream drops every fact about the node's condition.
+
+6. Dynamic facts never enter the store or Redis.
+
+7. Quota reconciliation counts only live admitted streams and writes nothing with none.
+
+## Failures
+
+| Failure | Behavior |
+|---|---|
+| The node refuses for its stream limit, or another fact wire version | The consumer redials after its delay |
+| A roster digest mismatch or gap | The API server and the reap master redial for a reset |
+| A state gap | Ask a full report; keep the last state; end the stream after three beats without it |
+| The consumer's queue is full at the node | The node ends that stream only |
+| A malformed frame | The consumer ends the stream without applying it |
+| The node's inventory changes | The node ends every stream; consumers reopen |
+| A node silent for `placement.node_silent_beats` | It leaves candidates, fairness, quota and takes; its identity row stays |
+| The reap master changes | The holder's streams close; the next holder opens its own |

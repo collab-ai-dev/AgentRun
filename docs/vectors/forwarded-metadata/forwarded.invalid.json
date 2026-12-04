@@ -1,0 +1,59 @@
+[
+  {
+    "name": "a field changed after signing",
+    "key": "92243adb6549b910eef029d9c792da50b30cf24bb38a57a1aee13da4e429d95a",
+    "now": 1767225600,
+    "max_age_secs": 30,
+    "fields": {
+      "at": "1767225600",
+      "client": "203.0.113.7",
+      "scheme": "https",
+      "sandbox_id": "ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6",
+      "port": "8080",
+      "method": "GET",
+      "path": "/admin",
+      "host": "app.example.com",
+      "ticket": "atk1.e30.AA"
+    },
+    "signature": "Ufx0dE3gdyH8w3qtphL-nZ7oSFcLjmtxQvPHOf3PBtE",
+    "expect": "refused"
+  },
+  {
+    "name": "older than the bound",
+    "key": "92243adb6549b910eef029d9c792da50b30cf24bb38a57a1aee13da4e429d95a",
+    "now": 1767225631,
+    "max_age_secs": 30,
+    "fields": {
+      "at": "1767225600",
+      "client": "203.0.113.7",
+      "scheme": "https",
+      "sandbox_id": "ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6",
+      "port": "8080",
+      "method": "GET",
+      "path": "/api/items?x=1",
+      "host": "app.example.com",
+      "ticket": "atk1.e30.AA"
+    },
+    "signature": "Ufx0dE3gdyH8w3qtphL-nZ7oSFcLjmtxQvPHOf3PBtE",
+    "expect": "refused"
+  },
+  {
+    "name": "ahead of the bound",
+    "key": "92243adb6549b910eef029d9c792da50b30cf24bb38a57a1aee13da4e429d95a",
+    "now": 1767225569,
+    "max_age_secs": 30,
+    "fields": {
+      "at": "1767225600",
+      "client": "203.0.113.7",
+      "scheme": "https",
+      "sandbox_id": "ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6",
+      "port": "8080",
+      "method": "GET",
+      "path": "/api/items?x=1",
+      "host": "app.example.com",
+      "ticket": "atk1.e30.AA"
+    },
+    "signature": "Ufx0dE3gdyH8w3qtphL-nZ7oSFcLjmtxQvPHOf3PBtE",
+    "expect": "refused"
+  }
+]

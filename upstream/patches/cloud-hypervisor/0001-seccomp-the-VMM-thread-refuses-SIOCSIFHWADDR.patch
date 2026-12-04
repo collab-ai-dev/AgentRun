@@ -1,0 +1,207 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Wed, 2 Dec 2026 07:31:28 +0800
+Subject: [PATCH] seccomp: the VMM thread refuses SIOCSIFHWADDR
+
+A manager hands each VMM a queue of a TAP it reuses for later guests,
+as a descriptor. The tun driver checks no capability for SIOCSIFHWADDR
+on an attached queue, so a VMM taken over by its guest could set the
+hardware address of a TAP that outlives it. The VMM thread's filter no
+longer lets the ioctl through; every thread it starts inherits that
+filter, and no other filter names the ioctl.
+
+The binary's feature list now names the changes this build carries, one
+string a change (vmm/src/carried.rs), so that a manager refuses a binary
+that lacks a change it relies on without reading the version. This
+change adds `tap_mac_refused`.
+
+Tests: vmm/src/seccomp_filters/tap_mac.rs scans every thread's compiled
+filter for the ioctl number.
+---
+ vmm/src/carried.rs                 | 45 +++++++++++++++++++++++
+ vmm/src/lib.rs                     |  7 +++-
+ vmm/src/seccomp_filters.rs         |  6 ++-
+ vmm/src/seccomp_filters/tap_mac.rs | 59 ++++++++++++++++++++++++++++++
+ 4 files changed, 113 insertions(+), 4 deletions(-)
+ create mode 100644 vmm/src/carried.rs
+ create mode 100644 vmm/src/seccomp_filters/tap_mac.rs
+
+diff --git a/vmm/src/carried.rs b/vmm/src/carried.rs
+new file mode 100644
+index 0000000..de072a8
+--- /dev/null
++++ b/vmm/src/carried.rs
+@@ -0,0 +1,45 @@
++// Copyright © 2026 AgentRun contributors
++//
++// SPDX-License-Identifier: Apache-2.0
++//
++
++//! The changes this build carries on upstream, each named by one string of
++//! the binary's feature list (`cloud-hypervisor --version -v`), so that a
++//! manager can refuse a binary that lacks one without reading its version.
++
++/// One string for each carried change, in the order the changes were added.
++const FEATURES: &[&str] = &[
++    // The VMM thread's seccomp filter refuses `SIOCSIFHWADDR`.
++    "tap_mac_refused",
++];
++
++/// The feature strings of the carried changes.
++pub(crate) fn features() -> impl Iterator<Item = String> {
++    FEATURES.iter().map(|feature| (*feature).to_string())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::FEATURES;
++
++    #[test]
++    fn every_feature_is_listed_once() {
++        for (i, feature) in FEATURES.iter().enumerate() {
++            assert!(!FEATURES[..i].contains(feature), "{feature} listed twice");
++            assert!(
++                feature
++                    .bytes()
++                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'),
++                "{feature} is not a lower-case identifier"
++            );
++        }
++    }
++
++    #[test]
++    fn the_binary_lists_the_carried_features() {
++        let listed = crate::feature_list();
++        for feature in FEATURES {
++            assert!(listed.iter().any(|f| f == feature), "{feature} missing");
++        }
++    }
++}
+diff --git a/vmm/src/lib.rs b/vmm/src/lib.rs
+index 7e214dc..6c23720 100644
+--- a/vmm/src/lib.rs
++++ b/vmm/src/lib.rs
+@@ -80,6 +80,7 @@
+ 
+ mod acpi;
+ pub mod api;
++mod carried;
+ mod clone3;
+ pub mod config;
+ pub mod console_devices;
+@@ -376,7 +377,7 @@ fn serialize<S>(&self, serializer: S) -> result::Result<S::Ok, S::Error>
+ }
+ 
+ pub fn feature_list() -> Vec<String> {
+-    vec![
++    let mut features = vec![
+         #[cfg(feature = "dbus_api")]
+         "dbus_api".to_string(),
+         #[cfg(feature = "dhat-heap")]
+@@ -399,7 +400,9 @@ pub fn feature_list() -> Vec<String> {
+         "tracing".to_string(),
+         #[cfg(feature = "ivshmem")]
+         "ivshmem".to_string(),
+-    ]
++    ];
++    features.extend(carried::features());
++    features
+ }
+ 
+ pub fn start_event_monitor_thread(
+diff --git a/vmm/src/seccomp_filters.rs b/vmm/src/seccomp_filters.rs
+index 8f9c034..034248b 100644
+--- a/vmm/src/seccomp_filters.rs
++++ b/vmm/src/seccomp_filters.rs
+@@ -9,7 +9,7 @@
+ use hypervisor::HypervisorType;
+ use libc::{
+     BLKIOMIN, BLKIOOPT, BLKPBSZGET, BLKSSZGET, FICLONERANGE, FIOCLEX, FIONBIO, SIOCGIFFLAGS,
+-    SIOCGIFHWADDR, SIOCGIFINDEX, SIOCGIFMTU, SIOCSIFADDR, SIOCSIFFLAGS, SIOCSIFHWADDR, SIOCSIFMTU,
++    SIOCGIFHWADDR, SIOCGIFINDEX, SIOCGIFMTU, SIOCSIFADDR, SIOCSIFFLAGS, SIOCSIFMTU,
+     SIOCSIFNETMASK, TCGETS, TCGETS2, TCSETS, TCSETS2, TIOCGPGRP, TIOCGPTPEER, TIOCGWINSZ,
+     TIOCSCTTY, TIOCSPGRP, TIOCSPTLCK, TUNGETFEATURES, TUNGETIFF, TUNSETIFF, TUNSETOFFLOAD,
+     TUNSETQUEUE, TUNSETVNETHDRSZ,
+@@ -363,7 +363,6 @@ fn create_vmm_ioctl_seccomp_rule_common(
+         and![Cond::new(1, ArgLen::Dword, Eq, SIOCGIFINDEX)?],
+         and![Cond::new(1, ArgLen::Dword, Eq, SIOCSIFADDR)?],
+         and![Cond::new(1, ArgLen::Dword, Eq, SIOCSIFFLAGS)?],
+-        and![Cond::new(1, ArgLen::Dword, Eq, SIOCSIFHWADDR)?],
+         and![Cond::new(1, ArgLen::Dword, Eq, SIOCSIFMTU)?],
+         and![Cond::new(1, ArgLen::Dword, Eq, SIOCSIFNETMASK)?],
+         and![Cond::new(1, ArgLen::Dword, Eq, TCSETS as _)?],
+@@ -1387,6 +1386,9 @@ pub fn get_seccomp_filter(
+     }
+ }
+ 
++#[cfg(test)]
++mod tap_mac;
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+diff --git a/vmm/src/seccomp_filters/tap_mac.rs b/vmm/src/seccomp_filters/tap_mac.rs
+new file mode 100644
+index 0000000..3d29015
+--- /dev/null
++++ b/vmm/src/seccomp_filters/tap_mac.rs
+@@ -0,0 +1,59 @@
++// Copyright © 2026 AgentRun contributors
++//
++// SPDX-License-Identifier: Apache-2.0
++//
++
++//! No filter of the VMM lets a thread set a network interface's hardware
++//! address. A manager lends the VMM a queue of a TAP it reuses for later
++//! guests, and the tun driver checks no capability for `SIOCSIFHWADDR` on an
++//! attached queue, so a VMM taken over by its guest could otherwise change
++//! the address of a TAP that outlives it. Threads the VMM thread starts
++//! inherit its filter.
++
++use hypervisor::HypervisorType;
++use seccompiler::SeccompAction;
++
++use super::{Thread, get_seccomp_filter};
++
++// BPF_JMP | BPF_JEQ | BPF_K: a comparison of the accumulator with a constant.
++const JEQ_K: u16 = 0x15;
++
++fn compares_with(thread: Thread, value: u32) -> bool {
++    #[cfg(feature = "kvm")]
++    let hypervisor = Some(HypervisorType::Kvm);
++    #[cfg(all(not(feature = "kvm"), feature = "mshv"))]
++    let hypervisor = Some(HypervisorType::Mshv);
++    let filter = get_seccomp_filter(&SeccompAction::Trap, thread, hypervisor).unwrap();
++    filter
++        .iter()
++        .any(|insn| insn.code == JEQ_K && insn.k == value)
++}
++
++#[test]
++fn no_thread_may_set_a_hardware_address() {
++    let siocsifhwaddr = libc::SIOCSIFHWADDR as u32;
++    for thread in [
++        Thread::Main,
++        Thread::HttpApi,
++        Thread::EventMonitor,
++        Thread::MigrationWorker,
++        Thread::MigrationTcpWorker,
++        Thread::SignalHandler,
++        Thread::Vcpu,
++        Thread::Vmm,
++        Thread::PtyForeground,
++        Thread::SerialManager,
++        Thread::MigrateSendPostcopy,
++    ] {
++        assert!(
++            !compares_with(thread, siocsifhwaddr),
++            "a filter lets SIOCSIFHWADDR through"
++        );
++    }
++}
++
++#[test]
++fn the_vmm_thread_still_reads_a_hardware_address() {
++    // The scan finds ioctl numbers the filter does name.
++    assert!(compares_with(Thread::Vmm, libc::SIOCGIFHWADDR as u32));
++}

@@ -1,0 +1,1251 @@
+#!/usr/bin/env python3
+"""The verification entry point: every gate of the repository, in order.
+
+Usage:
+    python3 scripts/verify.py [--skip NAME[,NAME...]] [--only NAME[,NAME...]] [--list]
+
+A failed gate stops the run. A gate that cannot run in this environment fails the run, except the
+skippable gates named with --skip (or AGENTRUN_VERIFY_SKIP); each skipped gate prints a SKIP line,
+and the last line lists every gate that did not run, so a green run never hides one. A name that
+is not a skippable gate is refused. A test suite that runs no test fails.
+
+Each boundary check first proves itself on a planted violation before it reads the workspace.
+
+Standard library only.
+"""
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import tomllib
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SKIPPABLE = ("cargo-deny", "e2b-conformance", "doc-commands", "store-postgres")
+ENV = dict(os.environ, LC_ALL="C")
+
+
+class GateFailure(Exception):
+    pass
+
+
+def run(cmd, cwd=ROOT, capture=False, env=None):
+    printable = " ".join(cmd)
+    print(f"  $ {printable}", flush=True)
+    result = subprocess.run(
+        cmd,
+        cwd=cwd,
+        env=env or ENV,
+        stdout=subprocess.PIPE if capture else None,
+        stderr=subprocess.STDOUT if capture else None,
+        text=True,
+    )
+    if result.returncode != 0:
+        if capture and result.stdout:
+            print(result.stdout[-8000:])
+        raise GateFailure(f"`{printable}` exited {result.returncode}")
+    return result.stdout if capture else ""
+
+
+def have(tool):
+    from shutil import which
+
+    return which(tool) is not None
+
+
+# ---------------------------------------------------------------- the workspace model
+
+
+class Crate:
+    def __init__(self, pkg, root):
+        self.name = pkg["name"]
+        self.manifest = pkg["manifest_path"]
+        self.dir = os.path.dirname(self.manifest)
+        self.rel = os.path.relpath(self.dir, root).replace(os.sep, "/")
+        parts = self.rel.split("/")
+        if parts[0] == "crates" and len(parts) == 3:
+            self.domain, self.component = parts[1], parts[2]
+        elif self.rel == "sdks/rust":
+            self.domain, self.component = "sdk", "sdk"
+        else:
+            self.domain, self.component = "other", parts[-1]
+        self.targets = pkg["targets"]
+        self.deps = pkg["dependencies"]
+
+    def is_binary(self):
+        return any("bin" in t["kind"] for t in self.targets)
+
+    def is_library(self):
+        return any(k in ("lib", "proc-macro", "rlib") for t in self.targets for k in t["kind"])
+
+    def first_party_edges(self, names, kinds=(None, "build", "dev")):
+        return {d["name"] for d in self.deps if d["name"] in names and d.get("kind") in kinds}
+
+
+_WORKSPACE = None
+
+
+def workspace():
+    global _WORKSPACE
+    if _WORKSPACE is None:
+        out = subprocess.run(
+            ["cargo", "metadata", "--format-version", "1", "--no-deps", "--offline"],
+            cwd=ROOT,
+            env=ENV,
+            stdout=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+        if out.returncode != 0:
+            out = subprocess.run(
+                ["cargo", "metadata", "--format-version", "1", "--no-deps"],
+                cwd=ROOT,
+                env=ENV,
+                stdout=subprocess.PIPE,
+                text=True,
+                check=True,
+            )
+        meta = json.loads(out.stdout)
+        crates = [Crate(p, ROOT) for p in meta["packages"]]
+        _WORKSPACE = {c.name: c for c in crates}
+    return _WORKSPACE
+
+
+def rust_files(directory, include_tests=True):
+    for base, dirs, files in os.walk(directory):
+        dirs[:] = [d for d in dirs if d not in ("target", "node_modules", ".git")]
+        for f in files:
+            if not f.endswith(".rs"):
+                continue
+            if not include_tests and f.endswith(".test.rs"):
+                continue
+            yield os.path.join(base, f)
+
+
+def read(path):
+    with open(path, encoding="utf-8", errors="replace") as handle:
+        return handle.read()
+
+
+def strip(name):
+    return name[len("agentrun-"):] if name.startswith("agentrun-") else name
+
+
+# ---------------------------------------------------------------- boundary rules over a graph
+
+
+PROCESS = {"agentrun-node", "agentrun-remote", "agentrun-owner-ingress", "agentrun-egress"}
+BACKENDS = {"agentrun-vmm-firecracker", "agentrun-vmm-cloud-hypervisor", "agentrun-vmm-simulated"}
+COW_CLOSURE = {"agentrun-block-sys", "agentrun-error", "agentrun-error-macro"}
+SENTRY_ALLOWED = {
+    "agentrun-allocator",
+    "agentrun-error",
+    "agentrun-error-macro",
+    "agentrun-metrics",
+    "agentrun-metrics-macro",
+}
+KUBE = {"kube", "k8s-openapi", "kube-runtime", "kube-client"}
+SQL_DRIVERS = {"rusqlite", "postgres", "tokio-postgres", "sqlx", "libsqlite3-sys"}
+SQL_HOMES = {"agentrun-node-store", "agentrun-cp-store"}
+
+
+def layer_violations(domains, edges):
+    """domains: name -> domain; edges: name -> set of first-party names (all kinds)."""
+    bad = []
+    vmm_extra = {"agentrun-cow", "agentrun-chains", "agentrun-block-sys"}
+    guest_extra = {"agentrun-sentry-control", "agentrun-sentry-memory"}
+    for name, targets in edges.items():
+        d = domains[name]
+        for t in targets:
+            td = domains.get(t)
+            rule = None
+            if d == "common" and td != "common":
+                rule = 1
+            elif d == "vmm" and not (td in ("common", "vmm") or t in vmm_extra):
+                rule = 2
+            elif name in PROCESS and (t in PROCESS or t in BACKENDS):
+                rule = 4
+            elif name in ("agentrun-remote", "agentrun-net", "agentrun-egress") and t in (
+                "agentrun-node-store",
+                "agentrun-node",
+            ):
+                rule = 6
+            elif d == "control-plane" and td not in ("common", "control-plane"):
+                rule = 8
+            elif d == "data-plane" and not (td == "common" or td == "sdk"):
+                rule = 8
+            elif d == "guest" and not (td in ("common", "guest") or t in guest_extra):
+                rule = 9
+            elif d == "sdk" and td != "common":
+                rule = 11
+            elif td == "tools" and name != "agentrun-bench":
+                rule = 11
+            if rule is not None:
+                bad.append(f"{name} -> {t} breaks layering rule {rule}")
+    return bad
+
+
+def closure(start, edges):
+    seen, stack = set(), [start]
+    while stack:
+        for t in edges.get(stack.pop(), ()):
+            if t not in seen:
+                seen.add(t)
+                stack.append(t)
+    return seen
+
+
+def closure_violations(domains, edges):
+    bad = []
+    if "agentrun-cow" in edges:
+        extra = closure("agentrun-cow", edges) - COW_CLOSURE
+        if extra:
+            bad.append(f"the COW engine's closure grew: {sorted(extra)}")
+    if "agentrun-node-channel" in edges:
+        extra = {
+            t
+            for t in closure("agentrun-node-channel", edges)
+            if domains.get(t) != "common" and t != "agentrun-vmm-ir"
+        }
+        if extra:
+            bad.append(f"the node channel's closure grew: {sorted(extra)}")
+    for name, d in domains.items():
+        if d == "sentry":
+            extra = {
+                t for t in closure(name, edges) if domains.get(t) != "sentry" and t not in SENTRY_ALLOWED
+            }
+            if extra:
+                bad.append(f"{name} reaches outside the sentry: {sorted(extra)}")
+    return bad
+
+
+def prove(check, planted, label):
+    """A check proves itself: it must report the planted violation."""
+    if not check(*planted):
+        raise GateFailure(f"the {label} check did not catch its planted violation")
+
+
+def graph():
+    ws = workspace()
+    names = set(ws)
+    domains = {n: c.domain for n, c in ws.items()}
+    edges = {n: c.first_party_edges(names) for n, c in ws.items()}
+    return domains, edges
+
+
+# ---------------------------------------------------------------- gates
+
+
+def gate_contracts():
+    if not os.path.exists(os.path.join(ROOT, "package.json")):
+        raise GateFailure("package.json is missing: the code generation toolchain is not set up")
+    if not have("npm"):
+        raise GateFailure("npm is not installed")
+    run(["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+    scripts = json.loads(read(os.path.join(ROOT, "package.json"))).get("scripts", {})
+    for script in ("check:codegen", "check:spec-routes", "check:generated-typescript"):
+        if script in scripts:
+            run(["npm", "run", "--silent", script])
+        elif script == "check:codegen":
+            raise GateFailure("package.json has no check:codegen script")
+    run(["cargo", "run", "--locked", "-q", "-p", "agentrun-codegen", "--", "vectors"])
+
+
+def gate_format():
+    run(["cargo", "fmt", "--all", "--check"])
+
+
+def gate_crate_names():
+    def names_bad(crates):
+        bad = []
+        for name, domain, component in crates:
+            if domain == "sdk":
+                want = "agentrun-sdk"
+            elif domain == "vmm":
+                want = f"agentrun-vmm-{component}"
+            elif domain == "control-plane":
+                want = f"agentrun-cp-{component}"
+            elif domain == "data-plane":
+                want = f"agentrun-dp-{component}"
+            elif domain == "other":
+                bad.append(f"{name} lives outside crates/<domain>/<component>")
+                continue
+            else:
+                want = f"agentrun-{component}"
+            if name != want:
+                bad.append(f"{name} should be named {want}")
+        return bad
+
+    prove(names_bad, ([("agentrun-x", "vmm", "x")],), "crate names")
+    bad = names_bad([(c.name, c.domain, c.component) for c in workspace().values()])
+    if bad:
+        raise GateFailure("; ".join(bad))
+
+
+EXEMPT_ALLOCATOR = {"agentrun-codegen", "agentrun-linux-agent"}
+
+
+def gate_dependency_policy():
+    ws = workspace()
+    domains, edges = graph()
+
+    # Planted violations first.
+    prove(lambda d, e: layer_violations(d, e), ({"a": "common", "b": "runtime"}, {"a": {"b"}, "b": set()}), "layer matrix")
+    prove(
+        lambda d, e: closure_violations(d, e),
+        ({"agentrun-cow": "runtime", "agentrun-x": "common"}, {"agentrun-cow": {"agentrun-x"}, "agentrun-x": set()}),
+        "closure",
+    )
+
+    bad = layer_violations(domains, edges) + closure_violations(domains, edges)
+
+    # thiserror nowhere in first-party crates; Kubernetes only in the operator; SQL drivers only in
+    # the two stores.
+    for name, crate in ws.items():
+        dep_names = {d["name"] for d in crate.deps}
+        if "thiserror" in dep_names:
+            bad.append(f"{name} depends on thiserror")
+        if dep_names & KUBE and name != "agentrun-cp-operator":
+            bad.append(f"{name} depends on a Kubernetes crate")
+        if dep_names & SQL_DRIVERS and name not in SQL_HOMES:
+            bad.append(f"{name} depends on a SQL driver")
+
+    # The allocator: every binary but the exempt ones links it; no library does.
+    for name, crate in ws.items():
+        links = any(d["name"] == "agentrun-allocator" and d.get("kind") is None for d in crate.deps)
+        if crate.is_binary() and name not in EXEMPT_ALLOCATOR:
+            if not links:
+                bad.append(f"binary {name} does not link agentrun-allocator")
+            for target in crate.targets:
+                if "bin" in target["kind"] and "agentrun_allocator" not in read(target["src_path"]):
+                    bad.append(f"binary {target['name']} does not name agentrun_allocator in its entry file")
+        elif links and not crate.is_binary():
+            bad.append(f"library {name} links agentrun-allocator")
+    if bad:
+        raise GateFailure("; ".join(bad))
+
+
+def dep_ident(key, spec):
+    package = spec.get("package") if isinstance(spec, dict) else None
+    return (package or key).replace("-", "_"), key
+
+
+def unused_dependencies(crate_dir, manifest, sources):
+    """sources: dict kind -> concatenated text ('prod', 'test', 'build')."""
+    bad = []
+
+    def sections(prefix):
+        out = dict(manifest.get(prefix, {}))
+        for tgt in manifest.get("target", {}).values():
+            out.update(tgt.get(prefix, {}))
+        return out
+
+    for key, spec in sections("dependencies").items():
+        ident, _ = dep_ident(key, spec)
+        in_prod = re.search(rf"\b{ident}\b", sources["prod"])
+        if not in_prod:
+            if re.search(rf"\b{ident}\b", sources["test"]):
+                bad.append(f"{crate_dir}: {key} is used only by tests: make it a dev-dependency")
+            else:
+                bad.append(f"{crate_dir}: {key} is declared but not named by production code")
+    for key, spec in sections("build-dependencies").items():
+        ident, _ = dep_ident(key, spec)
+        if not re.search(rf"\b{ident}\b", sources["build"]):
+            bad.append(f"{crate_dir}: build-dependency {key} is not named by the build script")
+    for key, spec in sections("dev-dependencies").items():
+        ident, _ = dep_ident(key, spec)
+        if not re.search(rf"\b{ident}\b", sources["test"]):
+            bad.append(f"{crate_dir}: dev-dependency {key} is not named by any test")
+    return bad
+
+
+def crate_sources(crate):
+    prod, test, build = [], [], []
+    for path in rust_files(crate.dir):
+        rel = os.path.relpath(path, crate.dir).replace(os.sep, "/")
+        text = read(path)
+        if rel == "build.rs" or rel.startswith("build/"):
+            build.append(text)
+        elif rel.endswith(".test.rs") or rel.split("/")[0] in ("tests", "benches", "examples"):
+            test.append(text)
+        else:
+            prod.append(text)
+    return {"prod": "\n".join(prod), "test": "\n".join(test), "build": "\n".join(build)}
+
+
+def gate_unused_dependencies():
+    prove(
+        unused_dependencies,
+        ("planted", {"dependencies": {"serde": "1"}}, {"prod": "fn main() {}", "test": "", "build": ""}),
+        "unused dependencies",
+    )
+    bad = []
+    for crate in workspace().values():
+        manifest = tomllib.loads(read(crate.manifest))
+        bad += unused_dependencies(crate.rel, manifest, crate_sources(crate))
+    if bad:
+        raise GateFailure("; ".join(bad))
+
+
+def anyhow_violations(files):
+    return [p for p, text in files if re.search(r"\banyhow\b", text)]
+
+
+def gate_anyhow_boundary():
+    prove(anyhow_violations, ([("lib.rs", "use anyhow::Result;")],), "anyhow boundary")
+    files = []
+    for crate in workspace().values():
+        if crate.name == "agentrun-cp-sim":
+            continue
+        for target in crate.targets:
+            if any(k in ("lib", "proc-macro") for k in target["kind"]):
+                src_dir = os.path.dirname(target["src_path"])
+                files += [(p, read(p)) for p in rust_files(src_dir, include_tests=False)]
+    bad = anyhow_violations(files)
+    if bad:
+        raise GateFailure("a library names anyhow: " + ", ".join(bad))
+
+
+SNAFU_DERIVE = re.compile(r"#\[derive\(([^)]*)\)\]")
+
+
+def code_rule_violations(roots, files):
+    """roots: list of (path, text) crate roots; files: list of (path, text) sources."""
+    bad = []
+    for path, text in roots:
+        if not re.search(r"#!\[(?:forbid|deny)\([^)]*\bunsafe_code\b", text):
+            bad.append(f"{path}: the crate root declares neither deny(unsafe_code) nor forbid(unsafe_code)")
+    for path, text in files:
+        if re.search(r"^\s*mod\s+tests\s*\{", text, re.M):
+            bad.append(f"{path}: inline test module (use a sibling .test.rs file)")
+        lines = text.split("\n")
+        for i, line in enumerate(lines):
+            m = SNAFU_DERIVE.search(line)
+            if not m or "Snafu" not in m.group(1):
+                continue
+            derives = [d.strip() for d in m.group(1).split(",")]
+            if "Debug" in derives:
+                bad.append(f"{path}:{i + 1}: a snafu error derives Debug")
+            # The attribute block around the derive must carry stack_trace_debug.
+            j = i
+            while j > 0 and (lines[j - 1].strip().startswith("#[") or lines[j - 1].strip().startswith("///")):
+                j -= 1
+            k = i
+            while k + 1 < len(lines) and lines[k + 1].strip().startswith("#["):
+                k += 1
+            block = "\n".join(lines[j : k + 1])
+            if "stack_trace_debug" not in block:
+                bad.append(f"{path}:{i + 1}: a snafu error lacks #[stack_trace_debug]")
+    return bad
+
+
+def gate_code_rules():
+    prove(
+        code_rule_violations,
+        ([("lib.rs", "//! x\n")], [("x.rs", "#[derive(Debug, Snafu)]\nenum E {}\nmod tests {\n}\n")]),
+        "code rules",
+    )
+    roots, files = [], []
+    for crate in workspace().values():
+        for target in crate.targets:
+            kinds = target["kind"]
+            if any(k in ("lib", "proc-macro", "bin") for k in kinds):
+                roots.append((target["src_path"], read(target["src_path"])))
+        files += [(p, read(p)) for p in rust_files(crate.dir)]
+    bad = code_rule_violations(roots, files)
+    if bad:
+        raise GateFailure("; ".join(bad))
+
+
+def metrics_text_violations(files):
+    return [p for p, text in files if re.search(r"#\s(?:HELP|TYPE)\s", text)]
+
+
+def gate_metrics_text():
+    prove(metrics_text_violations, ([("x.rs", 'w.write_str("# HELP x y");')],), "metrics text")
+    files = []
+    for crate in workspace().values():
+        if crate.name in ("agentrun-metrics", "agentrun-metrics-macro"):
+            continue
+        files += [(p, read(p)) for p in rust_files(crate.dir, include_tests=False)]
+    bad = metrics_text_violations(files)
+    if bad:
+        raise GateFailure("a crate other than agentrun-metrics writes Prometheus HELP/TYPE lines: " + ", ".join(bad))
+
+
+TIME_HINT_ALLOWED = {"agentrun-identity"}
+
+
+def time_hint_violations(files):
+    return [p for p, text in files if re.search(r"\btime_hint_ms\s*\(", text)]
+
+
+def gate_launch_and_time_hints():
+    prove(time_hint_violations, ([("x.rs", "let t = id.time_hint_ms();")],), "identifier time hints")
+    files = []
+    for crate in workspace().values():
+        if crate.name in TIME_HINT_ALLOWED:
+            continue
+        files += [(p, read(p)) for p in rust_files(crate.dir, include_tests=False)]
+    bad = time_hint_violations(files)
+    # The launch crate performs no I/O, reads no clock and spawns nothing.
+    launch = workspace().get("agentrun-launch")
+    if launch:
+        for path in rust_files(launch.dir, include_tests=False):
+            text = read(path)
+            if re.search(r"std::(?:fs|net|process|thread::sleep)|SystemTime|Instant::now|tokio::", text):
+                bad.append(f"{path}: the launch crate performs I/O or reads a clock")
+    # An identity is derived only in agentrun-identity.
+    for crate in workspace().values():
+        if crate.name == "agentrun-identity":
+            continue
+        for path in rust_files(crate.dir, include_tests=False):
+            if re.search(r"\bSharedHash\b", read(path)):
+                bad.append(f"{path}: derives an identity outside agentrun-identity")
+    if bad:
+        raise GateFailure("; ".join(bad))
+
+
+def text_files(paths):
+    for top in paths:
+        full = os.path.join(ROOT, top)
+        if os.path.isfile(full):
+            yield full
+            continue
+        for base, dirs, files in os.walk(full):
+            dirs[:] = [d for d in dirs if d not in ("target", "node_modules", ".git")]
+            for f in files:
+                yield os.path.join(base, f)
+
+
+def gate_fixtures():
+    vectors = os.path.join(ROOT, "fixtures", "vectors")
+    names = []
+    for base, _dirs, files in os.walk(vectors):
+        for f in files:
+            names.append(os.path.relpath(os.path.join(base, f), vectors).replace(os.sep, "/"))
+    corpus = []
+    for path in text_files(["crates", "scripts", "specs", "sdks", "tools", "tests"]):
+        try:
+            corpus.append(read(path))
+        except OSError:
+            continue
+    corpus = "\n".join(corpus)
+
+    def unnamed(files, text):
+        out = []
+        for name in files:
+            directory = name.split("/")[0]
+            stem = name.split("/")[-1]
+            if name in text or stem in text or f'"{directory}"' in text or f"{directory}/" in text:
+                continue
+            out.append(name)
+        return out
+
+    prove(unnamed, (["x/never.json"], "nothing"), "fixtures")
+    bad = unnamed(names, corpus)
+    if bad:
+        raise GateFailure("fixtures no crate, script, schema or SDK names: " + ", ".join(bad))
+
+
+# Built by concatenation so this script does not match its own patterns.
+DOC_PATTERNS = [
+    re.compile(r"(?<![A-Za-z0-9_.-])" + "docs" + r"/"),
+    re.compile(
+        r"\b(?:product|architecture|contracts|lifecycle|node|vmm|guest|sentry|artifacts|control-plane|security|operations|implementation|decisions|inventories|validation)/[a-z0-9/_-]+\." + "md" + r"\b"
+    ),
+    re.compile(r"\b(?:CP-)?" + "DR" + r"-\d+\b"),
+    re.compile(r"\b" + "KP" + r"-[A-Z]+\d+\b"),
+    re.compile(r"(?<![A-Za-z0-9_-])" + "M" + r"-\d{1,3}\b"),
+    re.compile(r"\b(?:RNS|AAC)" + r"-\d+\b"),
+]
+DOC_SCOPE = ["crates", "specs", "scripts", "fixtures", "tools", "tests", "sdks", "deploy", "package.json"]
+
+
+def doc_reference_violations(files):
+    bad = []
+    for path, text in files:
+        for i, line in enumerate(text.split("\n")):
+            for pattern in DOC_PATTERNS:
+                m = pattern.search(line)
+                if m:
+                    bad.append(f"{os.path.relpath(path, ROOT)}:{i + 1}: cites a design document ({m.group(0)!r})")
+    return bad
+
+
+def gate_doc_references():
+    prove(doc_reference_violations, ([("x.rs", "// see " + "docs" + "/contracts/identity." + "md")],), "doc references")
+    files = []
+    me = os.path.abspath(__file__)
+    for path in text_files(DOC_SCOPE):
+        if os.path.abspath(path) == me:
+            continue
+        try:
+            with open(path, encoding="utf-8") as handle:
+                files.append((path, handle.read()))
+        except (UnicodeDecodeError, OSError):
+            continue
+    bad = doc_reference_violations(files)
+    if bad:
+        raise GateFailure("; ".join(bad[:40]) + (f" (and {len(bad) - 40} more)" if len(bad) > 40 else ""))
+
+
+def upstream_tools():
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import upstream
+
+    return upstream
+
+
+# A hook patch that wraps an upstream line in a new block (the line comes back re-indented), and
+# one that splits an upstream line over two.
+PLANTED_REWRAP = """From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Subject: [PATCH] planted
+
+---
+diff --git a/src/a.rs b/src/a.rs
+--- a/src/a.rs
++++ b/src/a.rs
+@@ -1,3 +1,5 @@
+ fn f() {
+-    run(a, b);
++    if hook() {
++        run(a, b);
++    }
+ }
+"""
+PLANTED_SPLIT = PLANTED_REWRAP.replace(
+    "+    if hook() {\n+        run(a, b);\n+    }\n", "+    run(a,\n+        b);\n+    hook();\n"
+)
+
+
+def gate_upstream_series():
+    upstream = upstream_tools()
+    prove(upstream.rewrap_problems_of_text, (PLANTED_REWRAP,), "upstream re-indent")
+    prove(upstream.rewrap_problems_of_text, (PLANTED_SPLIT,), "upstream re-wrap")
+    prove(upstream.kernel_message_problems, (PLANTED_REWRAP,), "kernel pin")
+    with upstream.Git() as git:
+        tree = upstream.TREES[0]
+        base = git("rev-parse", upstream.import_of(git, tree)[0] + "^{tree}").strip()
+        blob = git("hash-object", "-w", "--stdin", stdin="planted\n").strip()
+        planted = git("mktree", stdin=git("ls-tree", base) + f"100644 blob {blob}\tplanted\n").strip()
+        prove(lambda a, b: upstream.tree_differences(git, a, b), (base, planted), "upstream tree comparison")
+    bad = upstream.check()
+    if bad:
+        raise GateFailure(f"{len(bad)} upstream series problems (listed above)")
+
+
+def gate_upstream_tests():
+    upstream = upstream_tools()
+    prove(upstream.selection_problems, ("planted", ["0001-planted.patch"], []), "upstream empty suite")
+    prove(
+        upstream.outcome_problems,
+        ("planted", "pkg filter", 0, "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured\n"),
+        "upstream no-test run",
+    )
+    for tree in upstream.TREES:
+        run([sys.executable, os.path.join(ROOT, "scripts", "upstream.py"), "test", tree])
+
+
+def shell_violations(files):
+    bad = []
+    for path, text in files:
+        if re.search(r"(?m)^[^#]*\b(?:sort|join)\b", text) and "LC_ALL=C" not in text:
+            bad.append(f"{path}: sorts or joins without exporting LC_ALL=C")
+    return bad
+
+
+def gate_shell():
+    prove(shell_violations, ([("x.sh", "ls | sort\n")],), "shell")
+    scripts = [p for p in text_files(["scripts", "tools", "tests", "deploy"]) if p.endswith(".sh")]
+    for path in scripts:
+        run(["bash", "-n", path])
+    bad = shell_violations([(p, read(p)) for p in scripts])
+    if bad:
+        raise GateFailure("; ".join(bad))
+
+
+def gate_clippy():
+    run(["cargo", "clippy", "--workspace", "--all-targets", "--all-features", "--locked", "--", "-D", "warnings"])
+
+
+MUSL_TARGETS = ("x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl")
+PURE_RUNTIME = ("agentrun-cow", "agentrun-layer-codec", "agentrun-node-channel")
+GUEST_AGENTS = ("agentrun-linux-agent",)
+
+
+# The musl release a cross compiler's C library is built from, where a target's closure compiles
+# C and the host has no musl compiler for that architecture: its version and archive digest.
+MUSL_RELEASE = "1.2.5"
+MUSL_SHA256 = "a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4"
+
+
+def host_arch():
+    import platform
+
+    machine = platform.machine().lower()
+    return {"arm64": "aarch64", "amd64": "x86_64"}.get(machine, machine)
+
+
+def compiles_c(target, args):
+    """Whether the packages' closure for `target` builds C: a build script names the `cc` crate."""
+    out = run(
+        ["cargo", "tree", "--locked", "--target", target, "-e", "normal,build", "--prefix", "none", "--format", "{p}"]
+        + args,
+        capture=True,
+    )
+    return any(line.split(" ")[0] == "cc" for line in out.splitlines())
+
+
+def sha256_of(path):
+    import hashlib
+
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def cached_musl(arch, cross):
+    """musl for `arch` built with the GNU cross compiler `cross`gcc, installed once under the cache
+    (`$XDG_CACHE_HOME/agentrun/musl`); answers its prefix, whose `bin/musl-gcc` wraps the cross
+    compiler with musl's headers, start files and library."""
+    import shutil
+    import tarfile
+    import tempfile
+    import urllib.request
+
+    cache = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "agentrun", "musl")
+    prefix = os.path.join(cache, f"{MUSL_RELEASE}-{arch}")
+    if os.path.exists(os.path.join(prefix, "bin", "musl-gcc")):
+        return prefix
+    os.makedirs(cache, exist_ok=True)
+    archive = os.path.join(cache, f"musl-{MUSL_RELEASE}.tar.gz")
+    if not os.path.exists(archive) or sha256_of(archive) != MUSL_SHA256:
+        url = f"https://musl.libc.org/releases/musl-{MUSL_RELEASE}.tar.gz"
+        print(f"  fetching {url}", flush=True)
+        partial = archive + ".partial"
+        with urllib.request.urlopen(url, timeout=120) as response, open(partial, "wb") as out:
+            shutil.copyfileobj(response, out)
+        if sha256_of(partial) != MUSL_SHA256:
+            os.remove(partial)
+            raise GateFailure(f"musl {MUSL_RELEASE}'s archive does not have its pinned digest")
+        os.replace(partial, archive)
+    with tempfile.TemporaryDirectory(dir=cache) as work:
+        with tarfile.open(archive) as tar:
+            if hasattr(tarfile, "data_filter"):
+                tar.extractall(work, filter="data")
+            else:
+                tar.extractall(work)
+        source = os.path.join(work, f"musl-{MUSL_RELEASE}")
+        staging = os.path.join(work, "staging")
+        run(
+            ["./configure", f"--target={arch}-linux-musl", f"--prefix={prefix}", "--disable-shared"],
+            cwd=source,
+            capture=True,
+            env=dict(ENV, CROSS_COMPILE=cross, CC=cross + "gcc"),
+        )
+        run(["make", f"-j{os.cpu_count() or 2}"], cwd=source, capture=True)
+        run(["make", "install", f"DESTDIR={staging}"], cwd=source, capture=True)
+        # The wrapper names the final prefix: install beside it, then move into place whole.
+        os.replace(staging + prefix, prefix)
+    return prefix
+
+
+def musl_compiler(target):
+    """The variables naming `target`'s musl C compiler: none where the caller set `CC_<target>`;
+    else `<arch>-linux-musl-gcc` on PATH, or `musl-gcc` (musl-tools) for the host's own
+    architecture; else, on Linux with the GNU cross compiler `<arch>-linux-gnu-gcc`, musl built
+    with it into the cache, and its archiver. On aarch64 with them, the C flags its atomics need."""
+    arch = target.split("-")[0]
+    key = target.replace("-", "_")
+    # GCC's aarch64 libgcc calls glibc's `__getauxval` from its outline atomics, which musl does
+    # not define: C that uses atomics (jemalloc's) fails to link unless they are inline.
+    flags = {f"CFLAGS_{key}": "-mno-outline-atomics"} if arch == "aarch64" else {}
+    if os.environ.get(f"CC_{key}"):
+        return {}
+    candidates = [f"{arch}-linux-musl-gcc"] + (["musl-gcc"] if arch == host_arch() else [])
+    for cc in candidates:
+        if have(cc):
+            return dict(flags, **{f"CC_{key}": cc})
+    cross = f"{arch}-linux-gnu-"
+    if sys.platform != "linux" or not have(cross + "gcc"):
+        raise GateFailure(
+            f"{target}'s closure compiles C and this host has no musl C compiler for it: install "
+            f"{' or '.join(candidates)}, or {cross}gcc to build one from musl {MUSL_RELEASE}, or set CC_{key}"
+        )
+    prefix = cached_musl(arch, cross)
+    found = dict(flags, **{f"CC_{key}": os.path.join(prefix, "bin", "musl-gcc")})
+    if have(cross + "ar"):
+        found[f"AR_{key}"] = cross + "ar"
+    return found
+
+
+def gate_musl():
+    ws = workspace()
+    packages = [p for p in PURE_RUNTIME + GUEST_AGENTS if p in ws]
+    if not packages:
+        raise GateFailure("no crate to cross-check")
+    args = []
+    for p in packages:
+        args += ["-p", p]
+    for target in MUSL_TARGETS:
+        env = dict(ENV)
+        if compiles_c(target, args):
+            found = musl_compiler(target)
+            env.update(found)
+            named = ", ".join(f"{k}={v}" for k, v in found.items()) or "the caller's CC"
+            print(f"  {target}: the closure compiles C with {named}")
+        else:
+            print(f"  {target}: the closure compiles no C")
+        run(["cargo", "check", "--locked", "--target", target] + args, env=env)
+        run(["cargo", "clippy", "--locked", "--target", target] + args + ["--", "-D", "warnings"], env=env)
+
+
+def gate_tests():
+    out = run(["cargo", "test", "--workspace", "--locked"], capture=True)
+    print("\n".join(line for line in out.splitlines() if line.startswith("test result:")))
+    passed = sum(int(m) for m in re.findall(r"test result: ok\. (\d+) passed", out))
+    if passed == 0:
+        raise GateFailure("the test suite ran no test")
+    print(f"  {passed} tests passed")
+
+
+def postgres_tools():
+    """The directory of initdb and pg_ctl: on PATH, else the newest Homebrew or Debian install."""
+    import glob
+    from shutil import which
+
+    if which("initdb") and which("pg_ctl"):
+        return os.path.dirname(which("pg_ctl"))
+    candidates = []
+    for pattern in (
+        "/opt/homebrew/opt/postgresql@*/bin",
+        "/usr/local/opt/postgresql@*/bin",
+        "/usr/lib/postgresql/*/bin",
+    ):
+        for path in glob.glob(pattern):
+            version = re.search(r"(\d+)", path.split("postgresql")[-1])
+            if version and os.path.exists(os.path.join(path, "initdb")):
+                candidates.append((int(version.group(1)), path))
+    if not candidates:
+        raise GateFailure("PostgreSQL is not installed (no initdb and pg_ctl on PATH or in a known prefix)")
+    return max(candidates)[1]
+
+
+def free_port():
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+STORE_NOT_RUN = "names no PostgreSQL database"
+
+
+def store_postgres_problems(output):
+    """The PostgreSQL run fails where a test reports that it did not reach the database, or none ran."""
+    bad = []
+    if STORE_NOT_RUN in output:
+        bad.append("a store test did not run on PostgreSQL")
+    passed = sum(int(m) for m in re.findall(r"test result: ok\. (\d+) passed", output))
+    if passed == 0:
+        bad.append("the store suite ran no test on PostgreSQL")
+    return bad
+
+
+def gate_store_postgres():
+    import shutil
+    import tempfile
+
+    prove(store_postgres_problems, ("test result: ok. 0 passed; 0 failed\n",), "store on PostgreSQL")
+    prove(store_postgres_problems, (f"x: not run: AGENTRUN_TEST_POSTGRES_URL {STORE_NOT_RUN}\ntest result: ok. 1 passed\n",), "store on PostgreSQL")
+    tools = postgres_tools()
+    scratch = tempfile.mkdtemp(prefix="agentrun-store-postgres-")
+    data = os.path.join(scratch, "data")
+    port = free_port()
+    try:
+        run([os.path.join(tools, "initdb"), "-D", data, "-U", "agentrun", "--auth=trust", "-E", "UTF8", "--locale=C", "--no-sync"], capture=True)
+        options = f"-p {port} -k '' -c listen_addresses=127.0.0.1 -c max_connections=500 -c fsync=off -c synchronous_commit=off -c full_page_writes=off"
+        run([os.path.join(tools, "pg_ctl"), "-D", data, "-l", os.path.join(scratch, "server.log"), "-o", options, "-w", "start"], capture=True)
+        try:
+            env = dict(ENV, AGENTRUN_TEST_POSTGRES_URL=f"postgresql://agentrun@127.0.0.1:{port}/postgres")
+            # The TLS transport's test starts a server of its own, with TLS, from the same install.
+            env["AGENTRUN_TEST_POSTGRES_BIN"] = tools
+            # Every test of the store, each harness in a schema of its own, one test at a time: on
+            # PostgreSQL a reader's horizon is one below its snapshot's xmin, which any transaction
+            # of the cluster holds back, so a test that reads its own write must not share the
+            # cluster with another test's open transaction.
+            out = run(
+                ["cargo", "test", "--locked", "-p", "agentrun-cp-store", "--tests", "--", "--nocapture", "--test-threads=1"],
+                capture=True,
+                env=env,
+            )
+        finally:
+            subprocess.run([os.path.join(tools, "pg_ctl"), "-D", data, "-m", "fast", "-w", "stop"], env=ENV, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    print("\n".join(line for line in out.splitlines() if line.startswith("test result:")))
+    bad = store_postgres_problems(out)
+    if bad:
+        raise GateFailure("; ".join(bad))
+    passed = sum(int(m) for m in re.findall(r"test result: ok\. (\d+) passed", out))
+    print(f"  {passed} store tests passed on PostgreSQL")
+
+
+E2B_SDK_VERSION = "2.26.0"
+E2B_SDK_WHEEL = f"e2b-{E2B_SDK_VERSION}-py3-none-any.whl"
+E2B_SDK_SHA256 = "55cdb88b30d3026084fff862275815d88ffd37665814f73f09beea9c057de5bc"
+# The control-plane cases of the simulated target: 12 operations, 4 egress cases, 7 refusals.
+E2B_CASES = 23
+E2B_COUNT = re.compile(r"^e2b conformance: (\d+) of (\d+) cases passed", re.M)
+
+
+def e2b_digest_problems(name, actual, expected):
+    if actual != expected:
+        return [f"{name} has SHA-256 {actual}, not the pinned {expected}"]
+    return []
+
+
+def e2b_count_problems(output, minimum):
+    counts = E2B_COUNT.findall(output)
+    if not counts:
+        return ["the E2B SDK suite reported no count: it did not run"]
+    passed, total = (int(n) for n in counts[-1])
+    if total < minimum:
+        return [f"the E2B SDK suite ran {total} cases, fewer than its {minimum}"]
+    if passed != total:
+        return [f"{total - passed} of {total} E2B SDK cases failed"]
+    return []
+
+
+def e2b_sdk_python():
+    """A virtual environment outside the repository with the pinned SDK wheel (checked by its digest)
+    and its dependency closure pinned by exact version; built once, rebuilt when a pin changes."""
+    import hashlib
+    import shutil
+
+    base = os.environ.get("AGENTRUN_E2B_SDK_CACHE") or os.path.join(
+        os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache"), "agentrun", "e2b-sdk"
+    )
+    cache = os.path.join(base, E2B_SDK_VERSION)
+    venv = os.path.join(cache, "venv")
+    python = os.path.join(venv, "bin", "python")
+    requirements = os.path.join(ROOT, "tests", "e2b", "requirements.txt")
+    stamp = os.path.join(venv, ".agentrun-installed")
+    wanted = f"{E2B_SDK_SHA256}\n{read(requirements)}"
+    if os.path.exists(python) and os.path.exists(stamp) and read(stamp) == wanted:
+        return python
+    shutil.rmtree(venv, ignore_errors=True)
+    run([sys.executable, "-m", "venv", venv])
+    pip = [python, "-m", "pip", "--disable-pip-version-check", "--quiet"]
+    wheel_dir = os.path.join(cache, "wheel")
+    wheel = os.path.join(wheel_dir, E2B_SDK_WHEEL)
+
+    def digest():
+        with open(wheel, "rb") as handle:
+            return hashlib.sha256(handle.read()).hexdigest()
+
+    if not os.path.exists(wheel) or digest() != E2B_SDK_SHA256:
+        if os.path.exists(wheel):
+            os.remove(wheel)
+        run(pip + ["download", "--no-deps", "--only-binary=:all:", "--dest", wheel_dir, f"e2b=={E2B_SDK_VERSION}"])
+    bad = e2b_digest_problems(E2B_SDK_WHEEL, digest(), E2B_SDK_SHA256)
+    if bad:
+        os.remove(wheel)
+        raise GateFailure("; ".join(bad))
+    run(pip + ["install", "--no-deps", "-r", requirements])
+    run(pip + ["install", "--no-deps", wheel])
+    # The pinned list is the whole closure: nothing the SDK needs is missing.
+    run(pip + ["check"])
+    with open(stamp, "w", encoding="utf-8") as handle:
+        handle.write(wanted)
+    return python
+
+
+def gate_e2b_conformance():
+    import hashlib
+
+    prove(
+        e2b_digest_problems,
+        (E2B_SDK_WHEEL, hashlib.sha256(b"planted").hexdigest(), E2B_SDK_SHA256),
+        "E2B SDK digest",
+    )
+    prove(e2b_count_problems, ("e2b conformance: 0 of 0 cases passed\n", E2B_CASES), "E2B SDK case count")
+    prove(e2b_count_problems, ("e2b conformance: 22 of 23 cases passed\n", E2B_CASES), "E2B SDK failed case")
+    python = e2b_sdk_python()
+    env = dict(ENV, AGENTRUN_E2B_SDK_PYTHON=python)
+    printable = "cargo test --locked -p agentrun-cp-e2b --test sdk -- --nocapture"
+    print(f"  $ AGENTRUN_E2B_SDK_PYTHON={python} {printable}", flush=True)
+    result = subprocess.run(
+        printable.split(), cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+    )
+    output = result.stdout
+    print("\n".join(line for line in output.splitlines() if re.match(r"(ok   |FAIL |e2b conformance:|refused:)", line)))
+    if result.returncode != 0:
+        print(output[-8000:])
+    bad = e2b_count_problems(output, E2B_CASES)
+    if result.returncode != 0 and not bad:
+        bad = [f"`{printable}` exited {result.returncode}"]
+    if bad:
+        raise GateFailure("; ".join(bad))
+
+
+def gate_formats_differential():
+    script = os.path.join(ROOT, "tests", "interop", "overlaybd", "reader-independent.sh")
+    if not os.path.exists(script):
+        raise GateFailure("the OverlayBD conformance corpus has no reader-independent runner")
+    run(["bash", script])
+
+
+SQL_TEXT = re.compile(r"\b(?:SELECT\s+[\w*,\s]+\s+FROM|INSERT\s+INTO|CREATE\s+(?:TABLE|INDEX)|DELETE\s+FROM|UPDATE\s+\w+\s+SET)\b")
+
+
+def sql_violations(files):
+    return [p for p, text in files if SQL_TEXT.search(text)]
+
+
+def gate_persistence_boundaries():
+    prove(sql_violations, ([("x.rs", 'conn.execute("INSERT INTO t VALUES (1)")')],), "SQL confinement")
+    files = []
+    for crate in workspace().values():
+        if crate.name in SQL_HOMES:
+            continue
+        files += [(p, read(p)) for p in rust_files(crate.dir, include_tests=False)]
+    bad = sql_violations(files)
+    if bad:
+        raise GateFailure("SQL text outside the stores' backend modules: " + ", ".join(bad))
+
+
+def gate_deployment_configurations():
+    deploy = os.path.join(ROOT, "deploy")
+    if not os.path.isdir(deploy):
+        print("  no deployment configuration exists yet")
+        return
+    # The operator's manifest tests parse every file under deploy/, check that each kustomization
+    # names files that exist, and parse each binary's flags with that binary's own parser.
+    # The node's units under deploy/systemd: the daemon's tests parse each unit, check every
+    # ExecStart with the binary's own parser, and compare the host files with what setup installs.
+    out = run(["cargo", "test", "--locked", "-p", "agentrun-cp-operator", "--lib", "manifests"], capture=True)
+    for filter_ in ("units", "setup"):
+        out += run(["cargo", "test", "--locked", "-p", "agentrun-daemon", "--lib", filter_], capture=True)
+    passed = sum(int(m) for m in re.findall(r"test result: ok\. (\d+) passed", out))
+    if passed == 0:
+        raise GateFailure("the deployment configuration tests ran no test")
+    print(f"  {passed} deployment configuration tests passed")
+
+
+# The operator documentation: the area of the design that says how an operator runs AgentRun.
+OPERATOR_DOCS = os.path.join(ROOT, "do" + "cs", "operations")
+BINARY_NAME = re.compile(r"agentrun(?:d|-[a-z0-9]+(?:-[a-z0-9]+)*)?")
+SPAN = re.compile(r"`([^`\n]+)`")
+# A form a table qualifies with "(or flags)": a binary configured by its flags may lack it.
+FORM = re.compile(r"`([^`\n]+)`(\s*\(or flags\))?")
+
+
+def documented_commands(files):
+    """(where, binary, words, optional) for each command the operator documentation shows.
+
+    A code span whose first word is a binary name and that has more words is a command. A row of a
+    command-line table (a first cell of binary names only) names binaries that must exist, and each
+    code span of its other cells is a form every one of those binaries takes; a form followed by
+    "(or flags)" is optional for a binary configured by its flags.
+    """
+    out = []
+    for path, text in files:
+        for number, line in enumerate(text.split("\n"), 1):
+            where = f"{os.path.relpath(path, ROOT)}:{number}"
+            cells = line.split("|")
+            if line.startswith("|") and len(cells) >= 4:
+                named = SPAN.findall(cells[1])
+                if named and all(BINARY_NAME.fullmatch(n) for n in named):
+                    forms = [(f.split(), bool(q)) for f, q in FORM.findall("|".join(cells[2:]))]
+                    for binary in named:
+                        out.append((where, binary, [], False))
+                        out += [(where, binary, form, optional) for form, optional in forms]
+                    continue
+            for span in SPAN.findall(line):
+                words = span.split()
+                if len(words) >= 2 and BINARY_NAME.fullmatch(words[0]):
+                    out.append((where, words[0], words[1:], False))
+    return out
+
+
+def command_problems(commands, accepts):
+    """`accepts(binary, subcommand, word)` is None where the binary does not exist, else whether it
+    takes the word (an option, or with no subcommand a subcommand)."""
+    bad = []
+    for where, binary, words, optional in commands:
+        if accepts(binary, None, None) is None:
+            bad.append(f"{where}: `{binary}` names no binary of the workspace")
+            continue
+        if optional and not all(accepts(binary, None, w) for w in words if w.startswith("-")):
+            continue
+        subcommand = None
+        for i, word in enumerate(words):
+            if word.startswith("-"):
+                option = word.split("=", 1)[0]
+                if not accepts(binary, subcommand, option):
+                    form = " ".join(words)
+                    bad.append(f"{where}: `{binary} {form}`: {binary} takes no option {option}")
+            elif i == 0 and re.fullmatch(r"[a-z][a-z0-9-]*", word):
+                if not accepts(binary, None, word):
+                    bad.append(f"{where}: `{binary} {' '.join(words)}`: {binary} has no subcommand {word}")
+                subcommand = word
+    return bad
+
+
+def binary_help(path, subcommand):
+    args = [path] + ([subcommand] if subcommand else []) + ["--help"]
+    try:
+        result = subprocess.run(
+            args,
+            cwd=ROOT,
+            env=dict(ENV, RUST_LOG="off"),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=30,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return ""
+    return result.stdout
+
+
+def gate_doc_commands():
+    planted = [
+        ("x.md", "| `agentrund` | `--config FILE`; `--no-such-flag`; `--other` (or flags) |\n\nRun `agentrun-nothing --check`.\n")
+    ]
+    prove(
+        lambda files: command_problems(
+            documented_commands(files),
+            lambda b, _s, w: None if b != "agentrund" else (w is None or w == "--config"),
+        ),
+        (planted,),
+        "documented commands",
+    )
+    files = [(p, read(p)) for p in text_files([os.path.relpath(OPERATOR_DOCS, ROOT)]) if p.endswith(".md")]
+    if not files:
+        raise GateFailure("the operator documentation has no page")
+    commands = documented_commands(files)
+    if not commands:
+        raise GateFailure("the operator documentation shows no command")
+    ws = workspace()
+    owners = {t["name"]: c for c in ws.values() for t in c.targets if "bin" in t["kind"]}
+    wanted = sorted({b for _w, b, _words, _o in commands if b in owners})
+    packages = sorted({owners[b].name for b in wanted})
+    args = []
+    for p in packages:
+        args += ["-p", p]
+    run(["cargo", "build", "--locked", "--bins"] + args, capture=True)
+    meta = json.loads(run(["cargo", "metadata", "--format-version", "1", "--no-deps", "--offline"], capture=True))
+    target_dir = meta["target_directory"]
+    helps, sources = {}, {}
+
+    def accepts(binary, subcommand, word):
+        crate = owners.get(binary)
+        if crate is None:
+            return None
+        if word is None:
+            return True
+        key = (binary, subcommand)
+        if key not in helps:
+            helps[key] = binary_help(os.path.join(target_dir, "debug", binary), subcommand)
+        if crate.name not in sources:
+            sources[crate.name] = crate_sources(crate)["prod"]
+        tokens = set(re.findall(r"-{1,2}[A-Za-z0-9][A-Za-z0-9-]*|[a-z][a-z0-9-]*", helps[key]))
+        return word in tokens or f'"{word}"' in sources[crate.name]
+
+    bad = command_problems(commands, accepts)
+    print(f"  {len(commands)} documented commands and forms of {len(wanted)} binaries")
+    if bad:
+        raise GateFailure("; ".join(bad))
+
+
+def gate_cargo_deny():
+    if not have("cargo-deny"):
+        raise GateFailure("cargo-deny is not installed")
+    run(["cargo", "deny", "check"])
+
+
+GATES = [
+    ("contracts", gate_contracts),
+    ("format", gate_format),
+    ("crate-names", gate_crate_names),
+    ("dependency-policy", gate_dependency_policy),
+    ("unused-dependencies", gate_unused_dependencies),
+    ("anyhow-boundary", gate_anyhow_boundary),
+    ("code-rules", gate_code_rules),
+    ("metrics-text", gate_metrics_text),
+    ("launch-and-time-hints", gate_launch_and_time_hints),
+    ("fixtures", gate_fixtures),
+    ("doc-references", gate_doc_references),
+    ("upstream-series", gate_upstream_series),
+    ("upstream-tests", gate_upstream_tests),
+    ("shell", gate_shell),
+    ("clippy", gate_clippy),
+    ("musl", gate_musl),
+    ("tests", gate_tests),
+    ("store-postgres", gate_store_postgres),
+    ("e2b-conformance", gate_e2b_conformance),
+    ("formats-differential", gate_formats_differential),
+    ("persistence-boundaries", gate_persistence_boundaries),
+    ("deployment-configurations", gate_deployment_configurations),
+    ("doc-commands", gate_doc_commands),
+    ("cargo-deny", gate_cargo_deny),
+]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("--skip", default=os.environ.get("AGENTRUN_VERIFY_SKIP", ""))
+    parser.add_argument("--only", default="")
+    parser.add_argument("--list", action="store_true")
+    args = parser.parse_args()
+    names = [n for n, _ in GATES]
+    if args.list:
+        for n in names:
+            print(n + (" (skippable)" if n in SKIPPABLE else ""))
+        return 0
+    skip = [s for s in args.skip.split(",") if s]
+    for s in skip:
+        if s not in SKIPPABLE:
+            print(f"refused: {s!r} is not a skippable gate (skippable: {', '.join(SKIPPABLE)})")
+            return 2
+    only = [s for s in args.only.split(",") if s]
+    for s in only:
+        if s not in names:
+            print(f"refused: {s!r} is not a gate")
+            return 2
+
+    not_run = []
+    for i, (name, gate) in enumerate(GATES):
+        if only and name not in only:
+            not_run.append(name)
+            continue
+        if name in skip:
+            print(f"SKIP {name}")
+            not_run.append(name)
+            continue
+        print(f"==> {name}", flush=True)
+        try:
+            gate()
+        except GateFailure as failure:
+            print(f"FAIL {name}: {failure}")
+            not_run += [n for n, _ in GATES[i + 1 :]]
+            print("not run: " + (", ".join(not_run) if not_run else "none"))
+            return 1
+        print(f"ok   {name}")
+    print("not run: " + (", ".join(not_run) if not_run else "none"))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

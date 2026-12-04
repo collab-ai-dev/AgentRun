@@ -1,0 +1,535 @@
+//! The workloads a run drives, and the faults each one meets. Every workload runs the same
+//! cell (nodes, scheduler replicas, admin workers, the store and the derived state); a workload
+//! chooses the tenants and their terms, the creates, and the faults.
+
+use std::fmt;
+use std::str::FromStr;
+use std::time::Duration;
+
+use crate::error::{Result, config};
+pub use crate::event::Fault;
+
+/// A workload of the simulator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Workload {
+    /// Creates with tight deadlines and sandboxes with short lives; nodes go silent and the
+    /// lost-node reap writes tombstones from the deadline mirror.
+    Deadline,
+    /// Node churn: nodes go silent, crash and boot again with a new incarnation, and drain;
+    /// replies are lost.
+    Node,
+    /// The approximate quota: tenants press their limits while the derived state fails,
+    /// replicas crash holding charges, and the reap master reconciles.
+    Quota,
+    /// Store errors and lost store replies under the admin worker, two admin workers competing
+    /// for the tenure, an admin worker crashing.
+    Store,
+    /// Scheduling fairness: weighted tenants saturate the cell through every replica.
+    Scheduling,
+    /// Warm stock: profiles kept by the warm controller, creates that take stock first.
+    Warm,
+}
+
+impl Workload {
+    /// Every workload.
+    pub const ALL: [Workload; 6] = [
+        Workload::Deadline,
+        Workload::Node,
+        Workload::Quota,
+        Workload::Store,
+        Workload::Scheduling,
+        Workload::Warm,
+    ];
+
+    /// The workload's name on the command line.
+    pub fn name(self) -> &'static str {
+        match self {
+            Workload::Deadline => "deadline-workload",
+            Workload::Node => "node-workload",
+            Workload::Quota => "quota-dst",
+            Workload::Store => "store-workload",
+            Workload::Scheduling => "scheduling",
+            Workload::Warm => "warm-workload",
+        }
+    }
+}
+
+impl fmt::Display for Workload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+impl FromStr for Workload {
+    type Err = crate::SimError;
+
+    fn from_str(text: &str) -> Result<Self> {
+        Workload::ALL
+            .into_iter()
+            .find(|w| w.name() == text || w.name().trim_end_matches("-workload") == text)
+            .map_or_else(
+                || {
+                    config(format!(
+                        "unknown workload {text:?}; one of: {}",
+                        Workload::ALL.map(Workload::name).join(", ")
+                    ))
+                },
+                Ok,
+            )
+    }
+}
+
+/// How often a fault starts and how long it lasts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Episodes {
+    /// The mean time between two starts, across the cell; zero for none.
+    pub every: Duration,
+    /// The shortest episode.
+    pub min: Duration,
+    /// The longest episode.
+    pub max: Duration,
+}
+
+impl Episodes {
+    /// No episode.
+    pub const NONE: Episodes = Episodes {
+        every: Duration::ZERO,
+        min: Duration::ZERO,
+        max: Duration::ZERO,
+    };
+
+    /// Episodes every `every`, lasting `min` to `max`.
+    pub const fn new(every: Duration, min: Duration, max: Duration) -> Self {
+        Episodes { every, min, max }
+    }
+
+    /// Whether any episode happens.
+    pub fn enabled(&self) -> bool {
+        !self.every.is_zero()
+    }
+}
+
+/// The faults a run meets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Faults {
+    /// Parts per million of requests to a node lost on the way.
+    pub lost_request_ppm: u32,
+    /// Parts per million of a node's replies lost on the way back.
+    pub lost_reply_ppm: u32,
+    /// Nodes going silent: partitioned, still running.
+    pub silent: Episodes,
+    /// Nodes crashing: down, then booting with a new incarnation.
+    pub crash: Episodes,
+    /// Nodes draining for a while.
+    pub drain: Episodes,
+    /// Scheduler replicas crashing and starting again.
+    pub replica_crash: Episodes,
+    /// Admin workers crashing and starting again.
+    pub admin_crash: Episodes,
+    /// Store outages.
+    pub store_outage: Episodes,
+    /// Parts per million of store calls refused.
+    pub store_error_ppm: u32,
+    /// Parts per million of store replies lost.
+    pub store_lost_reply_ppm: u32,
+    /// Derived state outages: every call fails while one lasts.
+    pub derived_outage: Episodes,
+    /// Parts per million of nodes' starts failing as host faults.
+    pub host_fault_ppm: u32,
+    /// Parts per million of nodes' starts failing as guest faults.
+    pub guest_fault_ppm: u32,
+    /// Parts per million of creates a node refuses busy.
+    pub busy_ppm: u32,
+    /// Parts per million of callers that stop waiting before their answer.
+    pub caller_leaves_ppm: u32,
+}
+
+impl Faults {
+    /// No fault.
+    pub const NONE: Faults = Faults {
+        lost_request_ppm: 0,
+        lost_reply_ppm: 0,
+        silent: Episodes::NONE,
+        crash: Episodes::NONE,
+        drain: Episodes::NONE,
+        replica_crash: Episodes::NONE,
+        admin_crash: Episodes::NONE,
+        store_outage: Episodes::NONE,
+        store_error_ppm: 0,
+        store_lost_reply_ppm: 0,
+        derived_outage: Episodes::NONE,
+        host_fault_ppm: 0,
+        guest_fault_ppm: 0,
+        busy_ppm: 0,
+        caller_leaves_ppm: 0,
+    };
+}
+
+/// A fault a run scripts: it starts `at` after the run's start, on one node, replica or admin
+/// worker (`target`), and lasts `length`. Drawn episodes leave a scripted target alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Scripted {
+    /// When it starts.
+    pub at: Duration,
+    /// What it is.
+    pub fault: Fault,
+    /// The node, replica or admin worker it hits.
+    pub target: usize,
+    /// How long it lasts.
+    pub length: Duration,
+}
+
+impl Scripted {
+    /// The actor the fault hits; `None` for the store and the derived state, which are one.
+    pub fn actor(&self) -> Option<crate::SimActor> {
+        match self.fault {
+            Fault::Silent | Fault::Crash | Fault::Drain => Some(crate::SimActor::Node(self.target)),
+            Fault::ReplicaCrash => Some(crate::SimActor::Replica(self.target)),
+            Fault::AdminCrash => Some(crate::SimActor::Admin(self.target)),
+            Fault::StoreOutage | Fault::DerivedOutage => None,
+        }
+    }
+}
+
+/// One tenant of a run: its scheduling terms, its quota and its share of the creates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TenantPlan {
+    /// Its scheduling weight.
+    pub weight: u32,
+    /// The most operations it may have admitted and not settled.
+    pub max_admitted: u32,
+    /// The most operations it may have queued.
+    pub max_queued: u32,
+    /// The approximate quota's limit, where the tenant has one.
+    pub quota: Option<(u64, u64)>,
+    /// Whether it fails closed when the derived state cannot answer.
+    pub fail_closed: bool,
+    /// Its share of the arrivals, in parts.
+    pub arrivals: u32,
+    /// The vCPUs of its creates.
+    pub vcpus: u32,
+    /// The memory of its creates, in MiB.
+    pub mem_mib: u64,
+    /// The idle warm stock its profile keeps; zero for none.
+    pub warm_count: u32,
+}
+
+impl TenantPlan {
+    /// A tenant of weight 1 with the default terms and no quota.
+    pub const fn plain() -> Self {
+        TenantPlan {
+            weight: 1,
+            max_admitted: 1_024,
+            max_queued: 1_000,
+            quota: None,
+            fail_closed: false,
+            arrivals: 1,
+            vcpus: 1,
+            mem_mib: 512,
+            warm_count: 0,
+        }
+    }
+}
+
+/// A run's configuration.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SimConfig {
+    /// The run's seed.
+    pub seed: u64,
+    /// The workload.
+    pub workload: Workload,
+    /// How long creates arrive, in simulated time.
+    pub load: Duration,
+    /// How long the run continues with no new create and no new fault, so every create ends.
+    pub settle: Duration,
+    /// Nodes in the cell.
+    pub nodes: usize,
+    /// vCPUs of each node.
+    pub node_vcpus: u32,
+    /// Memory of each node, in MiB.
+    pub node_memory_mib: u64,
+    /// Sandboxes each node holds at most.
+    pub node_slots: u64,
+    /// Scheduler replicas.
+    pub replicas: usize,
+    /// Admin workers.
+    pub admins: usize,
+    /// The tenants.
+    pub tenants: Vec<TenantPlan>,
+    /// Creates arriving a second, across the cell.
+    pub rate_per_sec: u64,
+    /// A create's timeout, in milliseconds.
+    pub create_timeout_ms: u64,
+    /// How long a placed sandbox lives before its tenant deletes it, at most.
+    pub dwell_max_ms: u64,
+    /// A sandbox's life at its node, in seconds.
+    pub ttl_secs: u64,
+    /// The faults.
+    pub faults: Faults,
+    /// Faults at chosen instants, besides the drawn episodes.
+    pub scripted: Vec<Scripted>,
+    /// Whether the invariants are checked after every step (otherwise every simulated second).
+    pub check_every_step: bool,
+}
+
+impl SimConfig {
+    /// The configuration of `workload` with its defaults, seeded by `seed`.
+    pub fn of(workload: Workload, seed: u64) -> Self {
+        let base = SimConfig {
+            seed,
+            workload,
+            load: Duration::from_secs(60),
+            settle: Duration::from_secs(120),
+            nodes: 8,
+            node_vcpus: 16,
+            node_memory_mib: 32_768,
+            node_slots: 32,
+            replicas: 3,
+            admins: 1,
+            tenants: vec![TenantPlan::plain(); 3],
+            rate_per_sec: 20,
+            create_timeout_ms: 30_000,
+            dwell_max_ms: 20_000,
+            ttl_secs: 300,
+            faults: Faults::NONE,
+            scripted: Vec::new(),
+            check_every_step: true,
+        };
+        match workload {
+            Workload::Deadline => SimConfig {
+                // Tight, and long enough to keep the return margin: the node's budget ends a
+                // second before the caller's wait.
+                create_timeout_ms: 3_500,
+                ttl_secs: 20,
+                dwell_max_ms: 60_000,
+                rate_per_sec: 15,
+                faults: Faults {
+                    silent: Episodes::new(
+                        Duration::from_secs(25),
+                        Duration::from_secs(70),
+                        Duration::from_secs(110),
+                    ),
+                    lost_reply_ppm: 5_000,
+                    ..Faults::NONE
+                },
+                ..base
+            },
+            Workload::Node => SimConfig {
+                faults: Faults {
+                    lost_request_ppm: 10_000,
+                    lost_reply_ppm: 20_000,
+                    silent: Episodes::new(
+                        Duration::from_secs(20),
+                        Duration::from_secs(5),
+                        Duration::from_secs(40),
+                    ),
+                    crash: Episodes::new(
+                        Duration::from_secs(25),
+                        Duration::from_secs(3),
+                        Duration::from_secs(20),
+                    ),
+                    drain: Episodes::new(
+                        Duration::from_secs(40),
+                        Duration::from_secs(5),
+                        Duration::from_secs(15),
+                    ),
+                    host_fault_ppm: 20_000,
+                    guest_fault_ppm: 5_000,
+                    busy_ppm: 10_000,
+                    caller_leaves_ppm: 10_000,
+                    ..Faults::NONE
+                },
+                ..base
+            },
+            Workload::Quota => SimConfig {
+                tenants: vec![
+                    TenantPlan {
+                        quota: Some((12, 4)),
+                        arrivals: 2,
+                        ..TenantPlan::plain()
+                    },
+                    TenantPlan {
+                        quota: Some((6, 2)),
+                        fail_closed: true,
+                        ..TenantPlan::plain()
+                    },
+                    TenantPlan {
+                        quota: Some((20, 4)),
+                        ..TenantPlan::plain()
+                    },
+                ],
+                rate_per_sec: 12,
+                dwell_max_ms: 15_000,
+                faults: Faults {
+                    derived_outage: Episodes::new(
+                        Duration::from_secs(20),
+                        Duration::from_millis(300),
+                        Duration::from_secs(3),
+                    ),
+                    replica_crash: Episodes::new(
+                        Duration::from_secs(30),
+                        Duration::from_secs(1),
+                        Duration::from_secs(5),
+                    ),
+                    lost_reply_ppm: 10_000,
+                    caller_leaves_ppm: 20_000,
+                    ..Faults::NONE
+                },
+                ..base
+            },
+            Workload::Store => SimConfig {
+                admins: 2,
+                faults: Faults {
+                    store_error_ppm: 50_000,
+                    store_lost_reply_ppm: 20_000,
+                    store_outage: Episodes::new(
+                        Duration::from_secs(30),
+                        Duration::from_secs(2),
+                        Duration::from_secs(20),
+                    ),
+                    admin_crash: Episodes::new(
+                        Duration::from_secs(40),
+                        Duration::from_secs(5),
+                        Duration::from_secs(30),
+                    ),
+                    silent: Episodes::new(
+                        Duration::from_secs(45),
+                        Duration::from_secs(5),
+                        Duration::from_secs(30),
+                    ),
+                    ..Faults::NONE
+                },
+                tenants: vec![
+                    TenantPlan {
+                        quota: Some((40, 8)),
+                        ..TenantPlan::plain()
+                    },
+                    TenantPlan::plain(),
+                ],
+                ..base
+            },
+            Workload::Scheduling => SimConfig {
+                tenants: vec![
+                    TenantPlan {
+                        weight: 1,
+                        max_admitted: 8,
+                        arrivals: 1,
+                        ..TenantPlan::plain()
+                    },
+                    TenantPlan {
+                        weight: 2,
+                        max_admitted: 8,
+                        arrivals: 1,
+                        ..TenantPlan::plain()
+                    },
+                    TenantPlan {
+                        weight: 1,
+                        max_admitted: 8,
+                        arrivals: 3,
+                        vcpus: 2,
+                        mem_mib: 1_024,
+                        ..TenantPlan::plain()
+                    },
+                    TenantPlan {
+                        weight: 1,
+                        max_admitted: 8,
+                        arrivals: 1,
+                        ..TenantPlan::plain()
+                    },
+                ],
+                rate_per_sec: 60,
+                dwell_max_ms: 8_000,
+                create_timeout_ms: 60_000,
+                faults: Faults {
+                    busy_ppm: 5_000,
+                    ..Faults::NONE
+                },
+                ..base
+            },
+            Workload::Warm => SimConfig {
+                tenants: vec![
+                    TenantPlan {
+                        warm_count: 6,
+                        ..TenantPlan::plain()
+                    },
+                    TenantPlan {
+                        warm_count: 3,
+                        quota: Some((30, 6)),
+                        ..TenantPlan::plain()
+                    },
+                    TenantPlan::plain(),
+                ],
+                rate_per_sec: 6,
+                load: Duration::from_secs(90),
+                settle: Duration::from_secs(150),
+                faults: Faults {
+                    lost_reply_ppm: 10_000,
+                    crash: Episodes::new(
+                        Duration::from_secs(45),
+                        Duration::from_secs(5),
+                        Duration::from_secs(15),
+                    ),
+                    ..Faults::NONE
+                },
+                ..base
+            },
+        }
+    }
+
+    /// Refuses a configuration outside its bounds.
+    pub fn check(&self) -> Result<()> {
+        if self.nodes == 0 || self.nodes > 10_000 {
+            return config("nodes must be 1 to 10,000");
+        }
+        if self.replicas == 0 || self.replicas > 64 {
+            return config("replicas must be 1 to 64");
+        }
+        if self.admins == 0 || self.admins > 8 {
+            return config("admin workers must be 1 to 8");
+        }
+        if self.tenants.is_empty() || self.tenants.len() > 4_096 {
+            return config("tenants must be 1 to 4,096");
+        }
+        if self.tenants.iter().all(|t| t.arrivals == 0) {
+            return config("some tenant must have arrivals");
+        }
+        if self
+            .tenants
+            .iter()
+            .any(|t| t.weight == 0 || t.vcpus == 0 || t.mem_mib == 0)
+        {
+            return config("a tenant's weight, vCPUs and memory must be above 0");
+        }
+        if self.node_vcpus == 0 || self.node_memory_mib == 0 || self.node_slots == 0 {
+            return config("a node must sell vCPUs, memory and slots");
+        }
+        if self.create_timeout_ms < 100 {
+            return config("a create's timeout must be at least 100 ms");
+        }
+        if self.ttl_secs == 0 || self.ttl_secs > 604_800 {
+            return config("a sandbox's life must be 1 s to 7 days");
+        }
+        if self.load.is_zero() {
+            return config("the load must last some time");
+        }
+        for s in &self.scripted {
+            let exists = match s.actor() {
+                Some(crate::SimActor::Node(i)) => i < self.nodes,
+                Some(crate::SimActor::Replica(i)) => i < self.replicas,
+                Some(crate::SimActor::Admin(i)) => i < self.admins,
+                None => s.target == 0,
+            };
+            if !exists {
+                return config(format!("a scripted {:?} names no {:?}", s.fault, s.actor()));
+            }
+            if s.at >= self.load {
+                return config("a scripted fault starts after the load");
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[path = "workload.test.rs"]
+mod tests;

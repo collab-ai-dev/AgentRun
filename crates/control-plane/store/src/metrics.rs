@@ -1,0 +1,72 @@
+//! The control store's metric families. The binary registers [`METRICS`] with its registry.
+
+use agentrun_metrics::{Collection, Counter, Histogram, LabelSet};
+
+/// How a store call ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "outcome")]
+pub enum CallOutcome {
+    /// The transaction committed (or a read answered).
+    Committed,
+    /// The logic layer refused the request.
+    Refused,
+    /// The database was unavailable after the reruns.
+    Unavailable,
+    /// The transaction stayed contended after the reruns.
+    Contended,
+    /// A statement or a row wait ran past its bound.
+    TimedOut,
+    /// The commit's answer was lost.
+    CommitUnknown,
+    /// Any other database error.
+    Backend,
+    /// The call's bounds were full.
+    Overloaded,
+    /// The call's thread ended without an answer.
+    Panicked,
+}
+
+/// Why a transaction ran again inside its call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "cause")]
+pub enum RerunCause {
+    /// A deadlock, a serialization failure, or a key inserted first.
+    Contended,
+    /// The database was unavailable.
+    Unavailable,
+}
+
+/// Whether a call reads or writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "access")]
+pub enum CallAccess {
+    Read,
+    Write,
+}
+
+/// 12 edges from 100 µs to 10 s.
+pub const CALL_EDGES: [f64; 12] = [
+    0.000_1, 0.000_25, 0.000_5, 0.001, 0.002_5, 0.005, 0.01, 0.05, 0.25, 1.0, 2.5, 10.0,
+];
+
+/// The control store's families.
+#[derive(Collection)]
+#[metrics(prefix = "agentrun_control_store_")]
+pub struct StoreMetrics {
+    /// Store calls, by how they ended.
+    pub calls_total: Counter<CallOutcome, { CallOutcome::CARDINALITY }>,
+    /// Transactions run again inside their call, by cause.
+    pub reruns_total: Counter<RerunCause, { RerunCause::CARDINALITY }>,
+    /// Each call's time from its admission to its answer, by access.
+    #[metric(buckets = CALL_EDGES)]
+    pub call_seconds: Histogram<12, CallAccess, { CallAccess::CARDINALITY }>,
+}
+
+/// The process's control store families.
+pub static METRICS: StoreMetrics = StoreMetrics::new();
+
+impl std::fmt::Debug for StoreMetrics {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoreMetrics").finish_non_exhaustive()
+    }
+}

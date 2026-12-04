@@ -1,0 +1,167 @@
+# Public ingress
+
+| Field | Value |
+|---|---|
+| Status | Normative. Proposed target design; no implementation exists. |
+| Scope | `agentrun-ingress`, the stateless public proxy that lets a client reach a port of a sandbox without knowing its node: origins and ticket carriers, the request flow, retry rules, owner resolution and its caches, forwarded metadata, errors, stop and drain, what it never does, invariants, failures and settings |
+| Owner area | control-plane |
+| Depends on | [contracts/tickets.md](../contracts/tickets.md), [node/network/ingress.md](../node/network/ingress.md), [control-plane/anchors.md](anchors.md) |
+
+## Purpose
+
+The public ingress verifies the caller's ticket offline, finds the owner node from the sandbox ID, and forwards the request to that node's owner ingress. **It
+holds no tenant, node or store credential, and it never changes any state**; the owner node stays the authority for whether it holds the sandbox and for every
+lifecycle decision. It is data plane, not control plane.
+
+| Property | Public ingress | Owner ingress |
+|---|---|---|
+| Process | Stateless replicas outside the nodes | The node's network process |
+| Ticket profile | `ingress`, one port | `connect` for agent and port streams; `ingress` for the forwarded route |
+| Traffic | HTTP/1.1 and WebSocket to one port | Agent stream, raw port stream, forwarded HTTP and WebSocket |
+| Knows the owner | From hints: route cache, node table, API resolution | From its own route table |
+| Wakes a paused sandbox | Never | Yes: the only wake point |
+| `not_here` | Passes it to the next candidate | Answers it for a sandbox its table does not hold |
+
+A client that holds a connect ticket dials the owner's data-plane address directly: the create, take, resume, restore and rollback answers and a single-sandbox `GET` name it in `data_plane`; a ticket renewal names none.
+
+## Origins
+
+| Origin | Request form | Ticket carrier |
+|---|---|---|
+| Path origin | `/sandbox/{sandbox_id}/{port}/{path}` | A `cap` query parameter once, then the `__Secure-agentrun-cap` cookie |
+| SDK origin | Host `<port>-<sandbox_id>.<sdk_domain>`, any path | `X-Access-Token`, exactly one |
+
+A request with `cap` gets a cookie scoped to `/sandbox/{id}/{port}/` (`HttpOnly`, `Secure`, `SameSite=Lax`, the ticket's remaining lifetime), and `cap` is removed
+from the forwarded path. **The path origin refuses the SDK daemon's port (49983)**: a cookie a browser attaches by itself must never reach a root daemon. The SDK
+origin refuses a `cap` query. The request log omits the query.
+
+## Request flow
+
+1. Check header size (64 KiB), one `Host`, unambiguous framing, and that an upgrade is a complete WebSocket handshake.
+
+2. Parse the route and take the ticket from the origin's carrier; refuse more than one `Authorization` header (a caller's single `Authorization` travels to the owner, which strips it before the guest with the cookies).
+
+3. Verify the ticket and require the `ingress` profile for this sandbox and port ([contracts/tickets.md](../contracts/tickets.md)).
+
+4. Take a connection permit, or answer `429 connection_limit`.
+
+5. Derive the client address: the peer, or the last untrusted hop of `X-Forwarded-For` when the peer is in `trusted_proxy_cidrs`.
+
+6. Seal the forwarded metadata, set the capability header to the verified ticket, and remove every cookie (and `X-Access-Token` on the SDK origin).
+
+7. Send the request to the next owner candidate's `/internal/v1/ingress/{id}/{port}/{path}`; a marked `not_here` or a connection that never opened passes to the next,
+up to three candidates.
+
+8. Any other answer, a guest's own 421 included, goes to the client; a `101` is bridged byte for byte.
+
+The handshake timeout bounds the wait for the owner's response head and restarts whenever the request body makes progress. For a cleartext owner the proxy picks one
+of 8 client pools by the owner's address (at most 64 idle connections to an owner, each at most 30 s); for a TLS owner one of 8 HTTP/2 clients by owner and sandbox,
+an upgrade being an extended CONNECT stream whose `200` it answers the client as `101`.
+
+### Retry rules
+
+| Outcome at a candidate | Next |
+|---|---|
+| No connection within `owner_connect_timeout_ms` | Nothing was sent; take the body back; try the next |
+| Marked `not_here` before the body was read | Take the body back; try the next |
+| Marked `not_here` after the body was read | Find the owner for the client's retry, then answer `503 owner_unavailable` |
+| Any failure after the request went | `503 owner_unavailable`; **never sent again**, because the owner may have acted on it |
+
+## Owner resolution
+
+| Source | Content | Kept |
+|---|---|---|
+| Route cache | Owners an API server named for sandboxes that left their birth node | Bounded; an entry goes when its node is passed |
+| Node table | Node tag → data-plane address of the admitted node with that tag | Refreshed every `node_table_refresh_secs`, and for an unknown tag at most every `unknown_tag_refresh_ms`; written to `node_table_file` with no durability barrier |
+| API owner resolution | `GET /internal/v1/data-plane/sandboxes/{id}/owner?not_here=...` | Into the route cache |
+
+Order: the cached owner (if not tried); a remembered tombstone; the node the ID's tag names; any other remembered refusal; an API server, naming the nodes that answered
+`not_here` (one question per sandbox and candidate set at a time). The route and refusal caches are split by sandbox into up to 64 shards, each with its own lock on a cache
+line of its own. Evidence (sandbox-lab): with one lock per cache a lookup at 64 threads took 74 µs; with the shards 1.2 µs ([provenance.md](../provenance.md#measurements),
+M-17). The proxy remembers `gone` for 60 s, absent, attempt-cancelled and explicit-resume-required for 2 s, `restoring` and `owner_unavailable` for the given `Retry-After`;
+it remembers no refusal given while an unreachable node was among the candidates. **The node tag is a hint and never decides the owner.**
+
+## Forwarded metadata
+
+The proxy and every owner share one 32-byte key. The proxy writes `x-agentrun-forwarded-for`, `-proto`, `-at` and `-signature`, each exactly once.
+`-at` is the issue time in decimal Unix seconds; `-signature` is the unpadded base64url of an HMAC-SHA256 whose input is ten fields in this order, each
+as an 8-byte big-endian length then its bytes, with no separator:
+
+| # | Field |
+|---|---|
+| 1 | The version tag `agentrun-forwarded-v1` |
+| 2 | The issue time, as the decimal text of `-at` |
+| 3 | The client address, as the text of `-for` |
+| 4 | The scheme, `http` or `https` (the text of `-proto`) |
+| 5 | The sandbox ID |
+| 6 | The port, in decimal |
+| 7 | The method |
+| 8 | The path and query as forwarded (after `cap` is removed) |
+| 9 | The `Host` header's value, or empty |
+| 10 | The ticket the proxy verified |
+
+Vectors: `vectors/forwarded-metadata/`. The owner removes the four headers, refuses a set whose time
+is more than `forwarded_metadata_max_age_secs` (30) from its own clock in either direction or whose signature is wrong, and regenerates `X-Forwarded-For`, `X-Forwarded-Proto`,
+`X-Forwarded-Host` and `Forwarded` for the guest.
+
+## Errors
+
+| Condition | Status and code |
+|---|---|
+| Malformed request or route | `400 invalid_ingress_request` |
+| No ticket, bad signature, unknown key, expired, another claims version | `401 invalid_capability`, `capability_expired`, `unsupported_capability_version` |
+| A ticket of another profile, sandbox or port; the SDK port on the path origin | `403 capability_scope_denied`, `sdk_port_needs_sdk_origin` |
+| The replica's connection limit | `429 connection_limit` |
+| Absent, archived, deleted or restoring, as an API server answered | `404 not_found`, `409 owner_unresolved`, `410 gone` or `503 owner_unavailable` |
+| No reachable owner, draining, timeout, API unreachable or misconfigured | `503 owner_unavailable`, `Retry-After: 1` |
+
+## Stop and drain
+
+A stop closes admission, lets relays finish for `drain_secs` (10), then ends what is left and waits up to 2 s. A client whose stream ends reconnects to another replica;
+replicas stand in for each other. Metrics are served on a second listener (`--metrics-listen`, `127.0.0.1:2681`) that only the operator's collector reaches.
+
+## What it never does
+
+- Wake, resume or restore a sandbox.
+
+- Hold a tenant bearer, a node credential, a store or Redis client, or a ticket seed.
+
+- Carry control traffic: its only calls to the control plane are two read-only routes.
+
+- Send a request twice once any of it went to an owner.
+
+- Decide that a sandbox is gone: only an API server's answer says so.
+
+## Invariants
+
+1. A ticket names a sandbox, never a node, a run or a limit.
+
+2. Only the owner's **marked** 421 means "not here": a guest can answer 421 itself.
+
+3. The node tag is a hint and never decides the owner.
+
+4. The proxy's control-plane credential admits two read-only routes and nothing else.
+
+5. A request whose body went to an owner is never sent to another.
+
+## Failures
+
+| Failure | Behavior |
+|---|---|
+| No API server answers | Route by the node table and route cache; a sandbox that left its birth node and is not cached answers `503` |
+| No node table yet | Every request asks an API server; `/readyz` answers `503` |
+| The kept table file unreadable | Start without it and read one |
+| An owner node down | Passed over; the next candidate is asked |
+| An owner restarting its network process | The owner answers a retryable `503`, which reaches the client |
+
+## Settings
+
+| Key | Meaning |
+|---|---|
+| `listen`, `public_scheme`, `trusted_proxy_cidrs` | Listener, the scheme sealed into metadata, peers trusted for `X-Forwarded-For` |
+| `ticket_keys` | `kid` and Ed25519 public key of every ticket key; at least one |
+| `metadata_key_file` | 32 bytes, unpadded base64url, a regular file of at most 16 KiB with no group or other permission, not a symlink |
+| `max_connections`, `handshake_timeout_ms`, `owner_connect_timeout_ms`, `drain_secs`, `clock_skew_secs` | Bounds; the connect timeout below the handshake timeout |
+| `sdk_domain` | Serve the E2B SDK origin under this domain |
+| `control_plane.endpoints`, `service_token_file` | API server origins and the one service token |
+| `control_plane.node_table_file`, `node_table_refresh_secs`, `unknown_tag_refresh_ms`, `route_cache_entries`, `lookup_timeout_ms` | Owner finding |

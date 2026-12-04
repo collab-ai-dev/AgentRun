@@ -1,0 +1,71 @@
+[package]
+name = "agentrun-bench"
+description = "agentrun-bench and its benches"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+agentrun-allocator.workspace = true
+agentrun-error.workspace = true
+clap.workspace = true
+crc32c.workspace = true
+hex.workspace = true
+jiff.workspace = true
+lz4_flex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+snafu.workspace = true
+
+# The acceptance scenarios: every process of a node and a cell composed in one process, with the
+# SDK and the CLI as clients (a tools crate may depend on any crate).
+[[test]]
+name = "acceptance"
+path = "tests/acceptance/main.rs"
+harness = false
+
+[dev-dependencies]
+agentrun-agent-core.workspace = true
+agentrun-artifact-format.workspace = true
+agentrun-image-builder.workspace = true
+agentrun-agent-state.workspace = true
+agentrun-cp-admin.workspace = true
+agentrun-cp-api.workspace = true
+agentrun-cp-collector.workspace = true
+agentrun-cp-derived.workspace = true
+agentrun-cp-placement.workspace = true
+agentrun-cp-store.workspace = true
+agentrun-daemon.workspace = true
+agentrun-fact-wire.workspace = true
+agentrun-guest-wire.workspace = true
+agentrun-identity.workspace = true
+agentrun-internal-api.workspace = true
+agentrun-metrics.workspace = true
+agentrun-node.workspace = true
+agentrun-node-config.workspace = true
+agentrun-node-store = { workspace = true, features = ["test-support"] }
+agentrun-origin.workspace = true
+agentrun-placement-wire.workspace = true
+agentrun-publication.workspace = true
+agentrun-scheduling.workspace = true
+agentrun-sdk.workspace = true
+agentrun-ticket.workspace = true
+agentrun-tls.workspace = true
+agentrun-vmm-ir = { workspace = true, features = ["test-support"] }
+agentrun-vmm-driver.workspace = true
+agentrun-vmm-simulated.workspace = true
+axum.workspace = true
+parking_lot.workspace = true
+rcgen.workspace = true
+rustix = { workspace = true, features = ["process", "pty", "termios"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["process", "fs"] }
+tokio-util.workspace = true
+tonic.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

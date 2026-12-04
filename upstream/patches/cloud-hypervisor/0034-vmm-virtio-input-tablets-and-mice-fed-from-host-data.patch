@@ -1,0 +1,1613 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Wed, 2 Dec 2026 10:37:05 +0800
+Subject: [PATCH] vmm: virtio-input tablets and mice fed from host datagram
+ sockets
+
+A macOS desktop needs pointer devices that the host drives without any
+guest service.
+
+`VmConfig.input [{id, kind: "Tablet" | "Mouse", socket, pci_segment,
+pci_device_id}]` (`kind` and `socket` required) adds a virtio-input
+device (virtio ID 18) for each entry. A tablet reports absolute axes
+(ABS_X and ABS_Y, each 0 to 32767), the left, right and middle buttons
+and BTN_TOUCH, which macOS needs to place its pointer; a mouse relative
+moves (REL_X, REL_Y), the same buttons and a wheel (REL_WHEEL). The
+configuration space answers ID_NAME ("Virtio Tablet", "Virtio Mouse"),
+ID_SERIAL (the device ID), ID_DEVIDS (BUS_VIRTUAL, 0627, 0003 for a
+tablet and 0002 for a mouse, version 1), PROP_BITS (none), EV_BITS and
+ABS_INFO.
+
+The device binds a datagram Unix socket at `socket`, removing a stale
+socket there first (any other file there refuses the device). The host
+sends it whole 8-byte virtio_input_events (le16 type, le16 code, le32
+value), one or more a datagram, at most 512; a datagram that is not a
+non-empty multiple of 8 bytes, or is longer, is dropped whole. Each event
+fills one buffer of the guest's event queue. While the guest has no free
+buffer the device stops reading the socket, so later datagrams wait there
+and a sender that does not wait finds the socket full. The status queue
+is drained.
+
+The device's thread runs under a seccomp filter of its own (Thread kind
+VirtioInput): beyond what every virtio thread may do, only recvfrom. The
+snapshot holds the features and the configuration select; the transport
+holds the queues; a restored device binds its socket again at the path
+its restored configuration names. Two pointers naming one socket are
+refused; a removed pointer leaves the configuration. Logic in
+virtio-devices/src/input.rs, virtio-devices/src/seccomp_filters/input.rs,
+vmm/src/vm_config/input.rs, vmm/src/config/input.rs and
+vmm/src/device_manager/input.rs.
+
+Feature: `virtio_input`. Tests: virtio-devices/src/input/tests.rs (the
+configuration selects, datagram framing, the stale socket, events
+reaching the event queue while the guest has buffers and waiting in the
+socket while it has none), the filter's rules, the configuration's
+parsing and validation. On an aarch64 Linux guest with a tablet and a
+mouse, virtio_input bound both ("Virtio Tablet" 0006:0627:0003:0001 with
+ABS_X/ABS_Y and BTN_LEFT/RIGHT/MIDDLE/TOUCH, "Virtio Mouse"
+0006:0627:0002:0001 with REL_X/REL_Y/REL_WHEEL); datagrams sent to the
+host sockets reached /dev/input/event0 (ABS_X 1234, ABS_Y 4321, SYN) and
+event1 (REL_X 5, REL_Y -3, REL_WHEEL 1, SYN) with the threads under their
+seccomp filters; a 3-byte datagram was dropped; a stale socket at the
+tablet's path was replaced. Snapshot and restore of the device did not
+run on a booted guest.
+---
+ cloud-hypervisor/src/main.rs                |   1 +
+ fuzz/fuzz_targets/http_api.rs               |   1 +
+ virtio-devices/src/input.rs                 | 617 ++++++++++++++++++++
+ virtio-devices/src/input/tests.rs           | 328 +++++++++++
+ virtio-devices/src/lib.rs                   |   2 +
+ virtio-devices/src/seccomp_filters.rs       |   4 +
+ virtio-devices/src/seccomp_filters/input.rs |  51 ++
+ vmm/src/carried.rs                          |   2 +
+ vmm/src/config.rs                           |  14 +
+ vmm/src/config/input.rs                     | 118 ++++
+ vmm/src/device_manager.rs                   |   7 +
+ vmm/src/device_manager/input.rs             |  79 +++
+ vmm/src/lib.rs                              |   1 +
+ vmm/src/vm_config.rs                        |   7 +
+ vmm/src/vm_config/input.rs                  |  72 +++
+ 15 files changed, 1304 insertions(+)
+ create mode 100644 virtio-devices/src/input.rs
+ create mode 100644 virtio-devices/src/input/tests.rs
+ create mode 100644 virtio-devices/src/seccomp_filters/input.rs
+ create mode 100644 vmm/src/config/input.rs
+ create mode 100644 vmm/src/device_manager/input.rs
+ create mode 100644 vmm/src/vm_config/input.rs
+
+diff --git a/cloud-hypervisor/src/main.rs b/cloud-hypervisor/src/main.rs
+index 56c0ad2..cbba79e 100644
+--- a/cloud-hypervisor/src/main.rs
++++ b/cloud-hypervisor/src/main.rs
+@@ -1419,6 +1419,7 @@ fn test_valid_vm_config_default() {
+             #[cfg(feature = "ivshmem")]
+             ivshmem: None,
+             display: None,
++            input: None,
+         };
+ 
+         assert_eq!(expected_vm_config, result_vm_config);
+diff --git a/fuzz/fuzz_targets/http_api.rs b/fuzz/fuzz_targets/http_api.rs
+index 20c4b69..22fd7f3 100644
+--- a/fuzz/fuzz_targets/http_api.rs
++++ b/fuzz/fuzz_targets/http_api.rs
+@@ -221,6 +221,7 @@ fn vm_info(&self) -> Result<VmInfoResponse, VmError> {
+                 #[cfg(feature = "ivshmem")]
+                 ivshmem: None,
+                 display: None,
++                input: None,
+             }),
+             state: VmState::Running,
+             memory_actual_size: 0,
+diff --git a/virtio-devices/src/input.rs b/virtio-devices/src/input.rs
+new file mode 100644
+index 0000000..1235f74
+--- /dev/null
++++ b/virtio-devices/src/input.rs
+@@ -0,0 +1,617 @@
++// Copyright © 2026 AgentRun contributors
++//
++// SPDX-License-Identifier: Apache-2.0
++//
++
++//! A virtio-input pointer: a tablet or a mouse fed from a host socket.
++//!
++//! The device binds a datagram Unix socket at the configured path (a stale
++//! socket left there is removed first). The host sends it whole 8-byte
++//! `virtio_input_event`s (le16 type, le16 code, le32 value), one or more a
++//! datagram; a datagram that is not a non-empty multiple of 8 bytes, or that
++//! is longer than 512 events, is dropped whole. Each event fills one buffer
++//! of the guest's event queue. While the guest has no free buffer the device
++//! stops reading the socket, so further datagrams wait there and a sender
++//! that does not wait finds the socket full. The status queue is drained.
++//!
++//! A tablet reports absolute axes (`ABS_X`, `ABS_Y`, each 0 to 32767), the
++//! left, right and middle buttons and `BTN_TOUCH`, which macOS needs to place
++//! its pointer; a mouse relative moves (`REL_X`, `REL_Y`), the same buttons
++//! and a wheel (`REL_WHEEL`). The configuration space answers the selects
++//! `ID_NAME`, `ID_SERIAL` (the device's ID), `ID_DEVIDS`, `PROP_BITS` (none),
++//! `EV_BITS` and `ABS_INFO`.
++//!
++//! A snapshot holds the features and the configuration select; the
++//! transport holds the queues. A restored device binds its socket again, at
++//! the path its restored configuration names. Events in flight are not kept.
++
++use std::collections::VecDeque;
++use std::fs;
++use std::io::{self, ErrorKind};
++use std::os::fd::AsRawFd;
++use std::os::unix::fs::FileTypeExt;
++use std::os::unix::net::UnixDatagram;
++use std::path::{Path, PathBuf};
++use std::result;
++use std::sync::atomic::AtomicBool;
++use std::sync::{Arc, Barrier};
++
++use anyhow::anyhow;
++use event_monitor::event;
++use log::{error, info, warn};
++use seccompiler::SeccompAction;
++use serde::{Deserialize, Serialize};
++use thiserror::Error;
++use virtio_queue::{Queue, QueueT};
++use vm_memory::{Bytes, GuestAddressSpace, GuestMemoryAtomic};
++use vm_migration::{Migratable, MigratableError, Pausable, Snapshot, Snapshottable, Transportable};
++use vm_virtio::AccessPlatform;
++use vm_virtio::checked_descriptor::DescriptorChainExt;
++use vmm_sys_util::eventfd::EventFd;
++
++use super::{
++    ActivateError, ActivateResult, EPOLL_HELPER_EVENT_LAST, EpollHelper, EpollHelperError,
++    EpollHelperHandler, VIRTIO_F_ACCESS_PLATFORM, VIRTIO_F_VERSION_1, VirtioCommon, VirtioDevice,
++    VirtioDeviceType,
++};
++use crate::device::ActivationContext;
++use crate::seccomp_filters::Thread;
++use crate::{GuestMemory, VirtioInterrupt, VirtioInterruptType};
++
++const QUEUE_SIZE: u16 = 64;
++const QUEUE_SIZES: &[u16] = &[QUEUE_SIZE, QUEUE_SIZE];
++const EVENT_QUEUE: u16 = 0;
++const STATUS_QUEUE: u16 = 1;
++
++/// The size of one `virtio_input_event`.
++pub const EVENT_SIZE: usize = 8;
++/// The most events one datagram carries.
++pub const MAX_EVENTS_PER_DATAGRAM: usize = 512;
++/// The largest value of a tablet's absolute axes; the smallest is 0.
++pub const ABS_MAX: u32 = 32767;
++
++const EVENT_QUEUE_EVENT: u16 = EPOLL_HELPER_EVENT_LAST + 1;
++const STATUS_QUEUE_EVENT: u16 = EPOLL_HELPER_EVENT_LAST + 2;
++const SOCKET_EVENT: u16 = EPOLL_HELPER_EVENT_LAST + 3;
++
++// Configuration selects.
++const CFG_ID_NAME: u8 = 0x01;
++const CFG_ID_SERIAL: u8 = 0x02;
++const CFG_ID_DEVIDS: u8 = 0x03;
++const CFG_PROP_BITS: u8 = 0x10;
++const CFG_EV_BITS: u8 = 0x11;
++const CFG_ABS_INFO: u8 = 0x12;
++
++/// `select`, `subsel`, `size`, five reserved bytes, then 128 bytes of data.
++const CONFIG_HEADER: usize = 8;
++const CONFIG_DATA: usize = 128;
++const CONFIG_SIZE: usize = CONFIG_HEADER + CONFIG_DATA;
++
++// Linux input event types and codes.
++const EV_KEY: u8 = 0x01;
++const EV_REL: u8 = 0x02;
++const EV_ABS: u8 = 0x03;
++const BTN_LEFT: u16 = 0x110;
++const BTN_RIGHT: u16 = 0x111;
++const BTN_MIDDLE: u16 = 0x112;
++const BTN_TOUCH: u16 = 0x14a;
++const REL_X: u16 = 0x00;
++const REL_Y: u16 = 0x01;
++const REL_WHEEL: u16 = 0x08;
++const ABS_X: u16 = 0x00;
++const ABS_Y: u16 = 0x01;
++const BUS_VIRTUAL: u16 = 0x06;
++
++#[derive(Error, Debug)]
++pub enum Error {
++    #[error("Cannot bind the input socket {0:?}")]
++    Bind(PathBuf, #[source] io::Error),
++    #[error("{0:?} exists and is not a socket")]
++    NotASocket(PathBuf),
++    #[error("Cannot read the input socket")]
++    Receive(#[source] io::Error),
++    #[error("Failed adding used index")]
++    QueueAddUsed(#[source] virtio_queue::Error),
++    #[error("Failed signalling the guest")]
++    Signal(#[source] io::Error),
++}
++
++/// What a pointer device reports.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum InputKind {
++    /// Absolute axes, buttons and touch.
++    Tablet,
++    /// Relative moves, buttons and a wheel.
++    Mouse,
++}
++
++impl InputKind {
++    fn name(self) -> &'static [u8] {
++        match self {
++            InputKind::Tablet => b"Virtio Tablet",
++            InputKind::Mouse => b"Virtio Mouse",
++        }
++    }
++
++    fn product(self) -> u16 {
++        match self {
++            InputKind::Tablet => 0x0003,
++            InputKind::Mouse => 0x0002,
++        }
++    }
++
++    /// The codes of each event type the device reports.
++    fn codes(self, event_type: u8) -> &'static [u16] {
++        match (self, event_type) {
++            (InputKind::Tablet, EV_KEY) => &[BTN_LEFT, BTN_RIGHT, BTN_MIDDLE, BTN_TOUCH],
++            (InputKind::Tablet, EV_ABS) => &[ABS_X, ABS_Y],
++            (InputKind::Mouse, EV_KEY) => &[BTN_LEFT, BTN_RIGHT, BTN_MIDDLE],
++            (InputKind::Mouse, EV_REL) => &[REL_X, REL_Y, REL_WHEEL],
++            _ => &[],
++        }
++    }
++}
++
++/// The data of the configuration select `select`/`subsel`; its length is
++/// the `size` the guest reads.
++fn config_data(kind: InputKind, serial: &str, select: u8, subsel: u8) -> Vec<u8> {
++    let mut data = match (select, subsel) {
++        (CFG_ID_NAME, 0) => kind.name().to_vec(),
++        (CFG_ID_SERIAL, 0) => serial.as_bytes().to_vec(),
++        (CFG_ID_DEVIDS, 0) => [BUS_VIRTUAL, 0x0627, kind.product(), 0x0001]
++            .iter()
++            .flat_map(|field| field.to_le_bytes())
++            .collect(),
++        (CFG_EV_BITS, event_type) => {
++            let codes = kind.codes(event_type);
++            let len = codes
++                .iter()
++                .max()
++                .map_or(0, |code| usize::from(*code) / 8 + 1);
++            let mut bitmap = vec![0u8; len];
++            for code in codes {
++                bitmap[usize::from(*code) / 8] |= 1 << (code % 8);
++            }
++            bitmap
++        }
++        (CFG_ABS_INFO, axis) if kind.codes(EV_ABS).contains(&u16::from(axis)) => {
++            // min, max, fuzz, flat, res
++            [0, ABS_MAX, 0, 0, 0]
++                .iter()
++                .flat_map(|field| field.to_le_bytes())
++                .collect()
++        }
++        // No properties.
++        (CFG_PROP_BITS, _) => Vec::new(),
++        _ => Vec::new(),
++    };
++    data.truncate(CONFIG_DATA);
++    data
++}
++
++/// The configuration space for `select`/`subsel`.
++fn config_space(kind: InputKind, serial: &str, select: u8, subsel: u8) -> [u8; CONFIG_SIZE] {
++    let data = config_data(kind, serial, select, subsel);
++    let mut config = [0u8; CONFIG_SIZE];
++    config[0] = select;
++    config[1] = subsel;
++    config[2] = data.len() as u8;
++    config[CONFIG_HEADER..CONFIG_HEADER + data.len()].copy_from_slice(&data);
++    config
++}
++
++/// The events of one datagram, or None for a datagram that is dropped.
++fn datagram_events(datagram: &[u8]) -> Option<impl Iterator<Item = [u8; EVENT_SIZE]> + '_> {
++    let whole = !datagram.is_empty()
++        && datagram.len().is_multiple_of(EVENT_SIZE)
++        && datagram.len() <= MAX_EVENTS_PER_DATAGRAM * EVENT_SIZE;
++    whole.then(|| {
++        datagram.chunks_exact(EVENT_SIZE).map(|event| {
++            let mut bytes = [0u8; EVENT_SIZE];
++            bytes.copy_from_slice(event);
++            bytes
++        })
++    })
++}
++
++/// Binds the device's socket at `path`, removing a stale socket there.
++fn bind(path: &Path) -> result::Result<UnixDatagram, Error> {
++    match fs::symlink_metadata(path) {
++        Ok(metadata) if metadata.file_type().is_socket() => {
++            fs::remove_file(path).map_err(|e| Error::Bind(path.to_path_buf(), e))?;
++        }
++        Ok(_) => return Err(Error::NotASocket(path.to_path_buf())),
++        Err(e) if e.kind() == ErrorKind::NotFound => {}
++        Err(e) => return Err(Error::Bind(path.to_path_buf(), e)),
++    }
++    let socket = UnixDatagram::bind(path).map_err(|e| Error::Bind(path.to_path_buf(), e))?;
++    socket
++        .set_nonblocking(true)
++        .map_err(|e| Error::Bind(path.to_path_buf(), e))?;
++    Ok(socket)
++}
++
++struct InputEpollHandler {
++    mem: GuestMemoryAtomic<GuestMemory>,
++    event_queue: Queue,
++    event_queue_evt: EventFd,
++    status_queue: Option<(Queue, EventFd)>,
++    socket: UnixDatagram,
++    /// Whether the epoll loop watches the socket: only while no event waits
++    /// for a guest buffer.
++    socket_watched: bool,
++    pending: VecDeque<[u8; EVENT_SIZE]>,
++    interrupt_cb: Arc<dyn VirtioInterrupt>,
++    kill_evt: EventFd,
++    pause_evt: EventFd,
++    access_platform: Option<Arc<dyn AccessPlatform>>,
++}
++
++impl InputEpollHandler {
++    /// Writes waiting events to the guest's free event buffers. True if a
++    /// buffer was used.
++    fn deliver(&mut self) -> result::Result<bool, Error> {
++        let mut used = false;
++        while let Some(event) = self.pending.front() {
++            let Some(mut chain) = self.event_queue.pop_descriptor_chain(self.mem.memory()) else {
++                break;
++            };
++            let written = match chain.next_checked(self.access_platform.as_deref()) {
++                Ok(Some(desc)) if desc.is_write_only() && desc.len() as usize >= EVENT_SIZE => {
++                    match chain.memory().write_slice(event, desc.addr()) {
++                        Ok(()) => EVENT_SIZE as u32,
++                        Err(e) => {
++                            warn!("Cannot write an input event to the guest: {e}");
++                            0
++                        }
++                    }
++                }
++                _ => {
++                    warn!("Skipping an input event buffer that cannot hold an event");
++                    0
++                }
++            };
++            self.event_queue
++                .add_used(chain.memory(), chain.head_index(), written)
++                .map_err(Error::QueueAddUsed)?;
++            used = true;
++            if written > 0 {
++                self.pending.pop_front();
++            }
++        }
++        Ok(used)
++    }
++
++    /// Reads the socket's next datagram into the waiting events. False when
++    /// no datagram waits.
++    fn receive(&mut self) -> result::Result<bool, Error> {
++        let mut datagram = [0u8; MAX_EVENTS_PER_DATAGRAM * EVENT_SIZE + 1];
++        match self.socket.recv(&mut datagram) {
++            Ok(len) => {
++                match datagram_events(&datagram[..len]) {
++                    Some(events) => self.pending.extend(events),
++                    None => warn!("Dropping an input datagram of {len} bytes"),
++                }
++                Ok(true)
++            }
++            Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(false),
++            Err(e) if e.kind() == ErrorKind::Interrupted => Ok(true),
++            Err(e) => Err(Error::Receive(e)),
++        }
++    }
++
++    /// Moves events from the socket to the guest while it has buffers, then
++    /// watches the socket only if no event waits for a buffer.
++    fn pump(&mut self, helper: &mut EpollHelper) -> result::Result<(), EpollHelperError> {
++        let mut used = self.deliver().map_err(handle_error)?;
++        while self.pending.is_empty() && self.receive().map_err(handle_error)? {
++            used |= self.deliver().map_err(handle_error)?;
++        }
++        if used {
++            self.signal(EVENT_QUEUE).map_err(handle_error)?;
++        }
++        let watch = self.pending.is_empty();
++        if watch != self.socket_watched {
++            let fd = self.socket.as_raw_fd();
++            if watch {
++                helper.add_event(fd, SOCKET_EVENT)?;
++            } else {
++                helper.del_event_custom(fd, SOCKET_EVENT, epoll::Events::EPOLLIN)?;
++            }
++            self.socket_watched = watch;
++        }
++        Ok(())
++    }
++
++    /// Completes every status buffer: the device takes no status.
++    fn drain_status(&mut self) -> result::Result<(), Error> {
++        let Some((queue, _)) = self.status_queue.as_mut() else {
++            return Ok(());
++        };
++        let mut used = false;
++        while let Some(chain) = queue.pop_descriptor_chain(self.mem.memory()) {
++            queue
++                .add_used(chain.memory(), chain.head_index(), 0)
++                .map_err(Error::QueueAddUsed)?;
++            used = true;
++        }
++        if used {
++            self.signal(STATUS_QUEUE)?;
++        }
++        Ok(())
++    }
++
++    fn signal(&self, queue: u16) -> result::Result<(), Error> {
++        self.interrupt_cb
++            .trigger(VirtioInterruptType::Queue(queue))
++            .map_err(Error::Signal)
++    }
++
++    fn run(
++        &mut self,
++        paused: &AtomicBool,
++        paused_sync: &Barrier,
++    ) -> result::Result<(), EpollHelperError> {
++        let mut helper = EpollHelper::new(&self.kill_evt, &self.pause_evt)?;
++        helper.add_event(self.event_queue_evt.as_raw_fd(), EVENT_QUEUE_EVENT)?;
++        if let Some((_, evt)) = &self.status_queue {
++            helper.add_event(evt.as_raw_fd(), STATUS_QUEUE_EVENT)?;
++        }
++        helper.add_event(self.socket.as_raw_fd(), SOCKET_EVENT)?;
++        // Kicks and datagrams that came before the thread ran wake it at
++        // once: the queue events keep their count and the socket is
++        // level-triggered.
++        self.socket_watched = true;
++        helper.run(paused, paused_sync, self)?;
++        Ok(())
++    }
++}
++
++fn handle_error(e: Error) -> EpollHelperError {
++    EpollHelperError::HandleEvent(anyhow!(e))
++}
++
++impl EpollHelperHandler for InputEpollHandler {
++    fn handle_event(
++        &mut self,
++        helper: &mut EpollHelper,
++        event: &epoll::Event,
++    ) -> result::Result<(), EpollHelperError> {
++        let ev_type = event.data as u16;
++        match ev_type {
++            EVENT_QUEUE_EVENT => {
++                self.event_queue_evt.read().map_err(|e| {
++                    EpollHelperError::HandleEvent(anyhow!("Failed to get queue event: {e:?}"))
++                })?;
++                self.pump(helper)
++            }
++            STATUS_QUEUE_EVENT => {
++                if let Some((_, evt)) = &self.status_queue {
++                    evt.read().map_err(|e| {
++                        EpollHelperError::HandleEvent(anyhow!("Failed to get queue event: {e:?}"))
++                    })?;
++                }
++                self.drain_status().map_err(handle_error)
++            }
++            SOCKET_EVENT => self.pump(helper),
++            _ => Err(EpollHelperError::HandleEvent(anyhow!(
++                "Unexpected event: {ev_type}"
++            ))),
++        }
++    }
++}
++
++/// A virtio-input pointer device.
++pub struct Input {
++    common: VirtioCommon,
++    id: String,
++    kind: InputKind,
++    socket: UnixDatagram,
++    select: u8,
++    subsel: u8,
++    seccomp_action: SeccompAction,
++    exit_evt: EventFd,
++}
++
++#[derive(Deserialize, Serialize)]
++pub struct InputState {
++    pub avail_features: u64,
++    pub acked_features: u64,
++    pub select: u8,
++    pub subsel: u8,
++}
++
++impl Input {
++    /// Makes a pointer device of `kind` that takes its events from a
++    /// datagram socket it binds at `socket`.
++    pub fn new(
++        id: String,
++        kind: InputKind,
++        socket: &Path,
++        access_platform_enabled: bool,
++        seccomp_action: SeccompAction,
++        exit_evt: EventFd,
++        state: Option<InputState>,
++    ) -> result::Result<Input, Error> {
++        let socket = bind(socket)?;
++        let (avail_features, acked_features, select, subsel, paused) = if let Some(state) = state {
++            info!("Restoring virtio-input {id}");
++            (
++                state.avail_features,
++                state.acked_features,
++                state.select,
++                state.subsel,
++                true,
++            )
++        } else {
++            let mut avail_features = 1u64 << VIRTIO_F_VERSION_1;
++            if access_platform_enabled {
++                avail_features |= 1u64 << VIRTIO_F_ACCESS_PLATFORM;
++            }
++            (avail_features, 0, 0, 0, false)
++        };
++
++        Ok(Input {
++            common: VirtioCommon {
++                device_type: VirtioDeviceType::Input as u32,
++                queue_sizes: QUEUE_SIZES.to_vec(),
++                paused_sync: Some(Arc::new(Barrier::new(2))),
++                avail_features,
++                acked_features,
++                min_queues: 1,
++                paused: Arc::new(AtomicBool::new(paused)),
++                ..Default::default()
++            },
++            id,
++            kind,
++            socket,
++            select,
++            subsel,
++            seccomp_action,
++            exit_evt,
++        })
++    }
++
++    fn state(&self) -> InputState {
++        InputState {
++            avail_features: self.common.avail_features,
++            acked_features: self.common.acked_features,
++            select: self.select,
++            subsel: self.subsel,
++        }
++    }
++}
++
++impl VirtioDevice for Input {
++    fn device_type(&self) -> u32 {
++        self.common.device_type
++    }
++
++    fn queue_max_sizes(&self) -> &[u16] {
++        &self.common.queue_sizes
++    }
++
++    fn features(&self) -> u64 {
++        self.common.avail_features
++    }
++
++    fn ack_features(&mut self, value: u64) {
++        self.common.ack_features(value);
++    }
++
++    fn config_size(&self) -> Option<u64> {
++        Some(CONFIG_SIZE as u64)
++    }
++
++    fn read_config(&self, offset: u64, data: &mut [u8]) {
++        let config = config_space(self.kind, &self.id, self.select, self.subsel);
++        self.read_config_from_slice(&config, offset, data);
++    }
++
++    fn write_config(&mut self, offset: u64, data: &[u8]) {
++        for (position, byte) in (offset..).zip(data) {
++            match position {
++                0 => self.select = *byte,
++                1 => self.subsel = *byte,
++                _ => {}
++            }
++        }
++    }
++
++    fn activate(&mut self, context: ActivationContext) -> ActivateResult {
++        let ActivationContext {
++            mem,
++            interrupt_cb,
++            queues,
++            device_status,
++        } = context;
++        self.common.activate(&queues, Arc::clone(&interrupt_cb))?;
++        let (kill_evt, pause_evt) = self.common.dup_eventfds()?;
++
++        let mut event_queue = None;
++        let mut status_queue = None;
++        for (index, queue, evt) in queues {
++            match index {
++                EVENT_QUEUE => event_queue = Some((queue, evt)),
++                STATUS_QUEUE => status_queue = Some((queue, evt)),
++                _ => {}
++            }
++        }
++        let Some((event_queue, event_queue_evt)) = event_queue else {
++            error!("virtio-input {}: no event queue", self.id);
++            return Err(ActivateError::BadActivate);
++        };
++        let socket = self.socket.try_clone().map_err(|e| {
++            error!("Failed cloning the input socket: {e}");
++            ActivateError::BadActivate
++        })?;
++
++        let mut handler = InputEpollHandler {
++            mem,
++            event_queue,
++            event_queue_evt,
++            status_queue,
++            socket,
++            socket_watched: false,
++            pending: VecDeque::new(),
++            interrupt_cb: Arc::clone(&interrupt_cb),
++            kill_evt,
++            pause_evt,
++            access_platform: self.common.access_platform(),
++        };
++
++        let paused = Arc::clone(&self.common.paused);
++        let paused_sync = self.common.paused_sync.clone();
++        self.common.spawn_worker(
++            &self.id,
++            &self.seccomp_action,
++            Thread::VirtioInput,
++            &self.exit_evt,
++            Arc::clone(&device_status),
++            Arc::clone(&interrupt_cb),
++            move || handler.run(&paused, paused_sync.as_ref().unwrap()),
++        )?;
++
++        event!("virtio-device", "activated", "id", &self.id);
++        Ok(())
++    }
++
++    fn reset(&mut self) {
++        self.common.reset();
++        event!("virtio-device", "reset", "id", &self.id);
++    }
++
++    fn set_access_platform(&mut self, access_platform: Arc<dyn AccessPlatform>) {
++        self.common.set_access_platform(access_platform);
++    }
++
++    fn access_platform(&self) -> Option<Arc<dyn AccessPlatform>> {
++        self.common.access_platform()
++    }
++}
++
++impl Pausable for Input {
++    fn pause(&mut self) -> result::Result<(), MigratableError> {
++        self.common.pause()
++    }
++
++    fn resume(&mut self) -> result::Result<(), MigratableError> {
++        self.common.resume()
++    }
++}
++
++impl Snapshottable for Input {
++    fn id(&self) -> String {
++        self.id.clone()
++    }
++
++    fn snapshot(&mut self) -> result::Result<Snapshot, MigratableError> {
++        Snapshot::new_from_state(&self.state())
++    }
++}
++
++impl Transportable for Input {}
++impl Migratable for Input {}
++
++#[cfg(test)]
++mod tests;
+diff --git a/virtio-devices/src/input/tests.rs b/virtio-devices/src/input/tests.rs
+new file mode 100644
+index 0000000..dab4caf
+--- /dev/null
++++ b/virtio-devices/src/input/tests.rs
+@@ -0,0 +1,328 @@
++// Copyright © 2026 AgentRun contributors
++//
++// SPDX-License-Identifier: Apache-2.0
++//
++
++use std::fs::File;
++use std::io;
++use std::sync::Mutex;
++
++use libc::EFD_NONBLOCK;
++use virtio_bindings::virtio_ring::VRING_DESC_F_WRITE;
++use vm_memory::{GuestAddress, GuestMemoryAtomic};
++use vm_virtio::queue::testing::VirtQueue as GuestQ;
++use vmm_sys_util::tempdir::TempDir;
++
++use super::*;
++
++const EV_SYN: u8 = 0x00;
++
++fn config(kind: InputKind, select: u8, subsel: u8) -> (u8, Vec<u8>) {
++    let space = config_space(kind, "pointer0", select, subsel);
++    assert_eq!((space[0], space[1]), (select, subsel));
++    let size = space[2];
++    assert!(
++        space[CONFIG_HEADER + usize::from(size)..]
++            .iter()
++            .all(|b| *b == 0)
++    );
++    (
++        size,
++        space[CONFIG_HEADER..CONFIG_HEADER + usize::from(size)].to_vec(),
++    )
++}
++
++fn bits(bitmap: &[u8]) -> Vec<u16> {
++    (0..bitmap.len() * 8)
++        .filter(|bit| bitmap[bit / 8] & (1 << (bit % 8)) != 0)
++        .map(|bit| bit as u16)
++        .collect()
++}
++
++#[test]
++fn the_identity_selects_are_answered() {
++    assert_eq!(
++        config(InputKind::Tablet, CFG_ID_NAME, 0).1,
++        b"Virtio Tablet"
++    );
++    assert_eq!(config(InputKind::Mouse, CFG_ID_NAME, 0).1, b"Virtio Mouse");
++    assert_eq!(config(InputKind::Tablet, CFG_ID_SERIAL, 0).1, b"pointer0");
++    assert_eq!(
++        config(InputKind::Tablet, CFG_ID_DEVIDS, 0).1,
++        [6, 0, 0x27, 0x06, 3, 0, 1, 0]
++    );
++    assert_eq!(
++        config(InputKind::Mouse, CFG_ID_DEVIDS, 0).1,
++        [6, 0, 0x27, 0x06, 2, 0, 1, 0]
++    );
++    assert_eq!(config(InputKind::Tablet, CFG_PROP_BITS, 0).0, 0);
++    assert_eq!(config(InputKind::Tablet, 0, 0).0, 0);
++    assert_eq!(config(InputKind::Tablet, 0x7f, 0).0, 0);
++}
++
++#[test]
++fn a_tablet_reports_absolute_axes_buttons_and_touch() {
++    let kind = InputKind::Tablet;
++    assert_eq!(
++        bits(&config(kind, CFG_EV_BITS, EV_KEY).1),
++        [BTN_LEFT, BTN_RIGHT, BTN_MIDDLE, BTN_TOUCH]
++    );
++    assert_eq!(bits(&config(kind, CFG_EV_BITS, EV_ABS).1), [ABS_X, ABS_Y]);
++    for event_type in [EV_SYN, EV_REL, 4, 0x11, 0x1f] {
++        assert_eq!(config(kind, CFG_EV_BITS, event_type).0, 0, "{event_type}");
++    }
++    for axis in [ABS_X, ABS_Y] {
++        let (size, info) = config(kind, CFG_ABS_INFO, axis as u8);
++        assert_eq!(size, 20);
++        let fields: Vec<u32> = info
++            .chunks_exact(4)
++            .map(|field| u32::from_le_bytes(field.try_into().unwrap()))
++            .collect();
++        assert_eq!(fields, [0, ABS_MAX, 0, 0, 0]);
++    }
++    assert_eq!(config(kind, CFG_ABS_INFO, 2).0, 0);
++}
++
++#[test]
++fn a_mouse_reports_relative_moves_buttons_and_a_wheel() {
++    let kind = InputKind::Mouse;
++    assert_eq!(
++        bits(&config(kind, CFG_EV_BITS, EV_KEY).1),
++        [BTN_LEFT, BTN_RIGHT, BTN_MIDDLE]
++    );
++    assert_eq!(
++        bits(&config(kind, CFG_EV_BITS, EV_REL).1),
++        [REL_X, REL_Y, REL_WHEEL]
++    );
++    assert_eq!(config(kind, CFG_EV_BITS, EV_ABS).0, 0);
++    assert_eq!(config(kind, CFG_ABS_INFO, 0).0, 0);
++}
++
++#[test]
++fn datagrams_of_whole_events_are_taken() {
++    let event = [1u8, 0, 0x10, 0x01, 1, 0, 0, 0];
++    let events: Vec<_> = datagram_events(&event).unwrap().collect();
++    assert_eq!(events, [event]);
++    assert_eq!(datagram_events(&[0; 16]).unwrap().count(), 2);
++    let largest = vec![0; MAX_EVENTS_PER_DATAGRAM * EVENT_SIZE];
++    assert_eq!(
++        datagram_events(&largest).unwrap().count(),
++        MAX_EVENTS_PER_DATAGRAM
++    );
++    for len in [0, 1, 7, 9, 15, MAX_EVENTS_PER_DATAGRAM * EVENT_SIZE + 8] {
++        assert!(datagram_events(&vec![0; len]).is_none(), "{len}");
++    }
++}
++
++fn socket_dir() -> TempDir {
++    TempDir::new_with_prefix("/tmp/virtio-input").unwrap()
++}
++
++fn device(path: &Path, kind: InputKind) -> Input {
++    Input::new(
++        "pointer0".to_string(),
++        kind,
++        path,
++        false,
++        SeccompAction::Allow,
++        EventFd::new(EFD_NONBLOCK).unwrap(),
++        None,
++    )
++    .unwrap()
++}
++
++#[test]
++fn a_stale_socket_is_replaced_and_another_file_is_kept() {
++    let dir = socket_dir();
++    let path = dir.as_path().join("pointer.sock");
++    let stale = UnixDatagram::bind(&path).unwrap();
++    let input = device(&path, InputKind::Tablet);
++
++    // The new socket is bound at the path, the stale one is not.
++    let sender = UnixDatagram::unbound().unwrap();
++    sender.send_to(&[0; 8], &path).unwrap();
++    let mut buf = [0u8; 16];
++    assert_eq!(input.socket.recv(&mut buf).unwrap(), 8);
++    stale.set_nonblocking(true).unwrap();
++    assert_eq!(
++        stale.recv(&mut buf).unwrap_err().kind(),
++        ErrorKind::WouldBlock
++    );
++
++    let file = dir.as_path().join("file");
++    File::create(&file).unwrap();
++    assert!(matches!(
++        Input::new(
++            "pointer1".to_string(),
++            InputKind::Mouse,
++            &file,
++            false,
++            SeccompAction::Allow,
++            EventFd::new(EFD_NONBLOCK).unwrap(),
++            None,
++        ),
++        Err(Error::NotASocket(_))
++    ));
++    assert!(file.exists());
++}
++
++#[test]
++fn the_guest_selects_through_the_config_space() {
++    let dir = socket_dir();
++    let mut input = device(&dir.as_path().join("s"), InputKind::Tablet);
++    assert_eq!(input.config_size(), Some(136));
++
++    input.write_config(0, &[CFG_EV_BITS, EV_ABS]);
++    let mut header = [0u8; 3];
++    input.read_config(0, &mut header);
++    assert_eq!(header, [CFG_EV_BITS, EV_ABS, 1]);
++    let mut bitmap = [0u8; 1];
++    input.read_config(8, &mut bitmap);
++    assert_eq!(bitmap, [0b11]);
++
++    // One byte at a time, as Linux writes them.
++    input.write_config(0, &[CFG_ID_NAME]);
++    input.write_config(1, &[0]);
++    let mut size = [0u8; 1];
++    input.read_config(2, &mut size);
++    assert_eq!(size, [13]);
++    let mut name = [0u8; 13];
++    input.read_config(8, &mut name);
++    assert_eq!(&name, b"Virtio Tablet");
++
++    // The configuration space is otherwise read-only.
++    input.write_config(2, &[0xff]);
++    input.write_config(8, &[0xff; 4]);
++    input.read_config(2, &mut size);
++    assert_eq!(size, [13]);
++    let state = input.state();
++    assert_eq!((state.select, state.subsel), (CFG_ID_NAME, 0));
++}
++
++struct CountingInterrupt(Mutex<Vec<VirtioInterruptType>>);
++
++impl VirtioInterrupt for CountingInterrupt {
++    fn trigger(&self, int_type: VirtioInterruptType) -> io::Result<()> {
++        self.0.lock().unwrap().push(int_type);
++        Ok(())
++    }
++    fn set_notifier(
++        &self,
++        _int_type: u32,
++        _notifier: Option<EventFd>,
++        _vm: &dyn hypervisor::Vm,
++    ) -> io::Result<()> {
++        Ok(())
++    }
++}
++
++const BUFFERS: u64 = 0x10_0000;
++
++/// Offers the guest's event buffers `first..first + count` (8 bytes each).
++fn offer(queue: &GuestQ<'_, GuestMemory>, first: u16, count: u16) {
++    for i in first..first + count {
++        queue.dtable[usize::from(i)].set(
++            BUFFERS + u64::from(i) * 8,
++            8,
++            VRING_DESC_F_WRITE as u16,
++            0,
++        );
++        queue.avail.ring[usize::from(i)].set(i);
++    }
++    queue.avail.idx.set(first + count);
++}
++
++fn event(code: u16, value: u32) -> [u8; 8] {
++    let mut event = [0u8; 8];
++    event[..2].copy_from_slice(&u16::from(EV_ABS).to_le_bytes());
++    event[2..4].copy_from_slice(&code.to_le_bytes());
++    event[4..].copy_from_slice(&value.to_le_bytes());
++    event
++}
++
++#[test]
++fn events_reach_the_event_queue_while_the_guest_has_buffers() {
++    let mem = GuestMemory::from_ranges(&[(GuestAddress(0), 4 << 20)]).unwrap();
++    let guest = GuestQ::new(GuestAddress(0), &mem, 8);
++    let dir = socket_dir();
++    let path = dir.as_path().join("s");
++    let input = device(&path, InputKind::Tablet);
++    let interrupt = Arc::new(CountingInterrupt(Mutex::new(Vec::new())));
++    let kill_evt = EventFd::new(EFD_NONBLOCK).unwrap();
++    let pause_evt = EventFd::new(EFD_NONBLOCK).unwrap();
++    let mut handler = InputEpollHandler {
++        mem: GuestMemoryAtomic::new(mem.clone()),
++        event_queue: guest.create_queue(),
++        event_queue_evt: EventFd::new(EFD_NONBLOCK).unwrap(),
++        status_queue: None,
++        socket: input.socket.try_clone().unwrap(),
++        socket_watched: false,
++        pending: VecDeque::new(),
++        interrupt_cb: Arc::clone(&interrupt) as Arc<dyn VirtioInterrupt>,
++        kill_evt: kill_evt.try_clone().unwrap(),
++        pause_evt: pause_evt.try_clone().unwrap(),
++        access_platform: None,
++    };
++    let mut helper = EpollHelper::new(&kill_evt, &pause_evt).unwrap();
++    helper
++        .add_event(handler.socket.as_raw_fd(), SOCKET_EVENT)
++        .unwrap();
++    handler.socket_watched = true;
++
++    let sender = UnixDatagram::unbound().unwrap();
++    let send = |events: &[[u8; 8]]| {
++        let datagram: Vec<u8> = events.iter().flatten().copied().collect();
++        sender.send_to(&datagram, &path).unwrap();
++    };
++    // The used ring's element `i`: the head index and the length written.
++    let used = |i: usize| {
++        let mut elem = [0u8; 8];
++        mem.read_slice(&mut elem, guest.used.ring[i].location)
++            .unwrap();
++        (
++            u32::from_le_bytes(elem[..4].try_into().unwrap()),
++            u32::from_le_bytes(elem[4..].try_into().unwrap()),
++        )
++    };
++    let written = |i: u64| {
++        let mut buf = [0u8; 8];
++        mem.read_slice(&mut buf, GuestAddress(BUFFERS + i * 8))
++            .unwrap();
++        buf
++    };
++
++    // One buffer, a datagram of three events: one reaches the guest, the
++    // rest wait, and the socket is no longer watched.
++    offer(&guest, 0, 1);
++    let events = [event(0, 100), event(1, 200), [0; 8]];
++    send(&events);
++    send(&[event(0, 300)]);
++    // Not whole events: dropped.
++    sender.send_to(&[1, 2, 3], &path).unwrap();
++    send(&[event(1, 7)]);
++    handler.pump(&mut helper).unwrap();
++    assert_eq!(guest.used.idx.get(), 1);
++    assert_eq!(used(0), (0, 8));
++    assert_eq!(written(0), events[0]);
++    assert_eq!(handler.pending.len(), 2);
++    assert!(!handler.socket_watched);
++    let triggers = interrupt.0.lock().unwrap().len();
++    assert_eq!(triggers, 1);
++    assert!(matches!(
++        interrupt.0.lock().unwrap()[0],
++        VirtioInterruptType::Queue(EVENT_QUEUE)
++    ));
++
++    // More buffers: the waiting events, then the next datagrams.
++    offer(&guest, 1, 7);
++    handler.pump(&mut helper).unwrap();
++    assert_eq!(guest.used.idx.get(), 5);
++    assert_eq!(written(1), events[1]);
++    assert_eq!(written(2), events[2]);
++    assert_eq!(written(3), event(0, 300));
++    assert_eq!(written(4), event(1, 7));
++    assert_eq!(used(4), (4, 8));
++    assert_eq!(interrupt.0.lock().unwrap().len(), 2);
++    assert!(handler.pending.is_empty());
++    assert!(handler.socket_watched);
++}
+diff --git a/virtio-devices/src/lib.rs b/virtio-devices/src/lib.rs
+index 7920a7d..9b44a24 100644
+--- a/virtio-devices/src/lib.rs
++++ b/virtio-devices/src/lib.rs
+@@ -23,6 +23,7 @@
+ pub mod block;
+ mod console;
+ pub mod epoll_helper;
++pub mod input;
+ mod iommu;
+ pub mod mem;
+ pub mod net;
+@@ -53,6 +54,7 @@
+ pub use self::epoll_helper::{
+     EPOLL_HELPER_EVENT_LAST, EpollHelper, EpollHelperError, EpollHelperHandler,
+ };
++pub use self::input::{Input, InputKind};
+ pub use self::iommu::{AccessPlatformMapping, Iommu, IommuMapping};
+ pub use self::mem::{BlocksState, Mem, VIRTIO_MEM_ALIGN_SIZE, VirtioMemMappingSource};
+ pub use self::net::{Net, NetCtrlEpollHandler};
+diff --git a/virtio-devices/src/seccomp_filters.rs b/virtio-devices/src/seccomp_filters.rs
+index e937c7f..1a542e5 100644
+--- a/virtio-devices/src/seccomp_filters.rs
++++ b/virtio-devices/src/seccomp_filters.rs
+@@ -14,11 +14,14 @@
+     SeccompFilter, SeccompRule,
+ };
+ 
++mod input;
++
+ #[derive(Clone, Copy)]
+ pub enum Thread {
+     VirtioBalloon,
+     VirtioBlock,
+     VirtioConsole,
++    VirtioInput,
+     VirtioIommu,
+     VirtioMem,
+     VirtioNet,
+@@ -341,6 +344,7 @@ fn get_seccomp_rules(thread_type: Thread) -> Vec<(i64, Vec<SeccompRule>)> {
+         Thread::VirtioBalloon => virtio_balloon_thread_rules(),
+         Thread::VirtioBlock => virtio_block_thread_rules(),
+         Thread::VirtioConsole => virtio_console_thread_rules(),
++        Thread::VirtioInput => input::virtio_input_thread_rules(),
+         Thread::VirtioIommu => virtio_iommu_thread_rules(),
+         Thread::VirtioMem => virtio_mem_thread_rules(),
+         Thread::VirtioNet => virtio_net_thread_rules(),
+diff --git a/virtio-devices/src/seccomp_filters/input.rs b/virtio-devices/src/seccomp_filters/input.rs
+new file mode 100644
+index 0000000..5190ab6
+--- /dev/null
++++ b/virtio-devices/src/seccomp_filters/input.rs
+@@ -0,0 +1,51 @@
++// Copyright © 2026 AgentRun contributors
++//
++// SPDX-License-Identifier: Apache-2.0
++//
++
++//! The seccomp rules of a virtio-input device's thread. The socket is bound
++//! and made non-blocking before the thread starts; the thread only reads
++//! datagrams from it (`recv` is `recvfrom`) besides what every virtio thread
++//! does.
++
++use seccompiler::SeccompRule;
++
++pub(super) fn virtio_input_thread_rules() -> Vec<(i64, Vec<SeccompRule>)> {
++    vec![(libc::SYS_recvfrom, vec![])]
++}
++
++#[cfg(test)]
++mod tests {
++    use seccompiler::SeccompAction;
++
++    use super::super::{Thread, get_seccomp_filter, get_seccomp_rules};
++
++    #[test]
++    fn the_input_thread_reads_its_socket_and_opens_none() {
++        let rules = get_seccomp_rules(Thread::VirtioInput);
++        assert!(
++            rules
++                .iter()
++                .any(|(number, _)| *number == libc::SYS_recvfrom)
++        );
++        for syscall in [
++            libc::SYS_socket,
++            libc::SYS_bind,
++            libc::SYS_connect,
++            libc::SYS_sendto,
++            libc::SYS_sendmsg,
++            libc::SYS_accept4,
++            libc::SYS_ioctl,
++        ] {
++            assert!(
++                !rules.iter().any(|(number, _)| *number == syscall),
++                "{syscall}"
++            );
++        }
++        assert!(
++            !get_seccomp_filter(&SeccompAction::Trap, Thread::VirtioInput)
++                .unwrap()
++                .is_empty()
++        );
++    }
++}
+diff --git a/vmm/src/carried.rs b/vmm/src/carried.rs
+index c35e601..0952168 100644
+--- a/vmm/src/carried.rs
++++ b/vmm/src/carried.rs
+@@ -56,6 +56,8 @@
+     "pci_bar_window_restore",
+     // A bochs-display compatible framebuffer that the host reads from a file.
+     "display_framebuffer",
++    // Virtio-input tablets and mice fed from host datagram sockets.
++    "virtio_input",
+ ];
+ 
+ /// The feature strings of the carried changes.
+diff --git a/vmm/src/config.rs b/vmm/src/config.rs
+index 096f85b..d08b34f 100644
+--- a/vmm/src/config.rs
++++ b/vmm/src/config.rs
+@@ -37,6 +37,7 @@
+ 
+ mod local_cow;
+ pub mod display;
++mod input;
+ 
+ const MAX_NUM_PCI_SEGMENTS: u16 = 96;
+ const MAX_IOMMU_ADDRESS_WIDTH_BITS: u8 = 64;
+@@ -558,6 +559,12 @@ pub enum ValidationError {
+     /// Invalid framebuffer display
+     #[error("Invalid display: {0}")]
+     InvalidDisplay(display::Invalid),
++    /// A pointer device names no socket
++    #[error("Pointer device socket path missing")]
++    InputSocketMissing,
++    /// Two pointer devices name one socket
++    #[error("Pointer device socket already in use: {0:?}")]
++    InputSocketInUse(PathBuf),
+ }
+ 
+ type ValidationResult<T> = result::Result<T, ValidationError>;
+@@ -4102,6 +4109,7 @@ pub fn validate(&mut self) -> ValidationResult<BTreeSet<String>> {
+             Self::validate_identifier(&mut id_list, &ivshmem_config.pci_common.id)?;
+         }
+         display::validate(self, &mut id_list)?;
++        input::validate(self, &mut id_list)?;
+ 
+         Ok(id_list)
+     }
+@@ -4363,6 +4371,7 @@ pub unsafe fn parse(vm_params: VmParams) -> Result<Self> {
+             #[cfg(feature = "ivshmem")]
+             ivshmem,
+             display: None,
++            input: None,
+         };
+         config.validate().map_err(Error::Validation)?;
+         Ok(config)
+@@ -4433,6 +4442,8 @@ pub fn remove_device(&mut self, id: &str) -> bool {
+             .take_if(|vsock| vsock.pci_common.id.as_deref() == Some(id))
+             .is_some();
+ 
++        removed |= input::remove(self, id);
++
+         removed
+     }
+ 
+@@ -7033,6 +7044,7 @@ fn test_restore_config_validation() {
+             #[cfg(feature = "ivshmem")]
+             ivshmem: None,
+             display: None,
++            input: None,
+         };
+ 
+         let valid_config = RestoreConfig {
+@@ -7242,6 +7254,7 @@ fn test_restore_config_vfio_fds_validation() {
+             #[cfg(feature = "ivshmem")]
+             ivshmem: None,
+             display: None,
++            input: None,
+         };
+ 
+         let valid_config = RestoreConfig {
+@@ -7511,6 +7524,7 @@ fn test_config_validation() {
+             #[cfg(feature = "ivshmem")]
+             ivshmem: None,
+             display: None,
++            input: None,
+         };
+ 
+         valid_config.validate().unwrap();
+diff --git a/vmm/src/config/input.rs b/vmm/src/config/input.rs
+new file mode 100644
+index 0000000..ae2c143
+--- /dev/null
++++ b/vmm/src/config/input.rs
+@@ -0,0 +1,118 @@
++// Copyright © 2026 AgentRun contributors
++//
++// SPDX-License-Identifier: Apache-2.0
++//
++
++//! Validation of the pointer devices' configuration.
++
++use std::collections::BTreeSet;
++
++use super::{ValidationError, ValidationResult};
++use crate::vm_config::{InputConfig, VmConfig};
++
++impl InputConfig {
++    pub fn validate(&self, vm_config: &VmConfig) -> ValidationResult<()> {
++        self.pci_common.validate(vm_config, true)?;
++        if self.socket.as_os_str().is_empty() {
++            return Err(ValidationError::InputSocketMissing);
++        }
++        Ok(())
++    }
++}
++
++/// Validates every pointer device, its ID among `id_list`, and that no
++/// two bind one socket.
++pub(super) fn validate(
++    vm_config: &VmConfig,
++    id_list: &mut BTreeSet<String>,
++) -> ValidationResult<()> {
++    let inputs = vm_config.input.as_deref().unwrap_or_default();
++    for (i, input) in inputs.iter().enumerate() {
++        input.validate(vm_config)?;
++        VmConfig::validate_identifier(id_list, &input.pci_common.id)?;
++        if inputs[..i].iter().any(|other| other.socket == input.socket) {
++            return Err(ValidationError::InputSocketInUse(input.socket.clone()));
++        }
++    }
++    Ok(())
++}
++
++/// Removes the pointer device `id` from the configuration. True if it was
++/// there.
++pub(super) fn remove(vm_config: &mut VmConfig, id: &str) -> bool {
++    let Some(inputs) = vm_config.input.as_mut() else {
++        return false;
++    };
++    let len = inputs.len();
++    inputs.retain(|input| input.pci_common.id.as_deref() != Some(id));
++    inputs.len() != len
++}
++
++#[cfg(test)]
++mod tests {
++    use std::path::PathBuf;
++
++    use super::*;
++    use crate::vm_config::{InputKind, PciDeviceCommonConfig};
++
++    fn input(id: &str, socket: &str) -> InputConfig {
++        InputConfig {
++            pci_common: PciDeviceCommonConfig {
++                id: Some(id.to_string()),
++                ..Default::default()
++            },
++            kind: InputKind::Tablet,
++            socket: PathBuf::from(socket),
++        }
++    }
++
++    fn validate_all(vm_config: &VmConfig) -> ValidationResult<()> {
++        validate(vm_config, &mut BTreeSet::new())
++    }
++
++    fn vm_config(inputs: Vec<InputConfig>) -> VmConfig {
++        let mut config: VmConfig =
++            serde_json::from_str(r#"{"payload": {"kernel": "/k"}}"#).unwrap();
++        config.input = Some(inputs);
++        config
++    }
++
++    #[test]
++    fn pointers_with_their_own_sockets_are_taken() {
++        validate_all(&vm_config(vec![input("a", "/run/a"), input("b", "/run/b")])).unwrap();
++        validate_all(&vm_config(Vec::new())).unwrap();
++    }
++
++    #[test]
++    fn a_missing_or_shared_socket_is_refused() {
++        assert_eq!(
++            validate_all(&vm_config(vec![input("a", "")])),
++            Err(ValidationError::InputSocketMissing)
++        );
++        assert_eq!(
++            validate_all(&vm_config(vec![input("a", "/run/a"), input("b", "/run/a")])),
++            Err(ValidationError::InputSocketInUse(PathBuf::from("/run/a")))
++        );
++        let mut on_segment_1 = input("a", "/run/a");
++        on_segment_1.pci_common.pci_segment = 1;
++        validate_all(&vm_config(vec![on_segment_1])).unwrap_err();
++    }
++
++    #[test]
++    fn ids_are_unique() {
++        assert_eq!(
++            validate_all(&vm_config(vec![input("a", "/run/a"), input("a", "/run/b")])),
++            Err(ValidationError::IdentifierNotUnique("a".to_string()))
++        );
++        let mut ids = BTreeSet::from(["a".to_string()]);
++        validate(&vm_config(vec![input("a", "/run/a")]), &mut ids).unwrap_err();
++    }
++
++    #[test]
++    fn a_pointer_is_removed_by_its_id() {
++        let mut config = vm_config(vec![input("a", "/run/a"), input("b", "/run/b")]);
++        assert!(remove(&mut config, "a"));
++        assert!(!remove(&mut config, "a"));
++        assert_eq!(config.input, Some(vec![input("b", "/run/b")]));
++    }
++}
+diff --git a/vmm/src/device_manager.rs b/vmm/src/device_manager.rs
+index ac7c7ed..b0f9c89 100644
+--- a/vmm/src/device_manager.rs
++++ b/vmm/src/device_manager.rs
+@@ -171,6 +171,7 @@
+ mod local_cow;
+ mod bar_window;
+ pub mod display;
++pub mod input;
+ 
+ #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+ const MMIO_LEN: u64 = 0x1000;
+@@ -663,6 +664,10 @@ pub enum DeviceManagerError {
+     #[error("Cannot create the display")]
+     Display(#[source] display::Error),
+ 
++    /// Cannot create a virtio-input device
++    #[error("Cannot create a virtio-input device")]
++    CreateVirtioInput(#[source] input::Error),
++
+     /// Cannot create a RateLimiterGroup
+     #[error("Cannot create a RateLimiterGroup")]
+     RateLimiterGroupCreate(#[source] group::Error),
+@@ -2822,6 +2827,8 @@ fn make_virtio_devices(&mut self, snapshot: Option<&Snapshot>) -> DeviceManagerR
+         // Add virtio-rtc device
+         self.make_virtio_rtc_devices(snapshot)?;
+ 
++        self.make_virtio_input_devices(snapshot)?;
++
+         Ok(())
+     }
+     /// Creates a [`MetaVirtioDevice`] from the provided [`DiskConfig`].
+diff --git a/vmm/src/device_manager/input.rs b/vmm/src/device_manager/input.rs
+new file mode 100644
+index 0000000..c79c47c
+--- /dev/null
++++ b/vmm/src/device_manager/input.rs
+@@ -0,0 +1,79 @@
++// Copyright © 2026 AgentRun contributors
++//
++// SPDX-License-Identifier: Apache-2.0
++//
++
++//! The virtio-input pointer devices the configuration names.
++
++use std::sync::{Arc, Mutex};
++
++use log::info;
++pub use virtio_devices::input::Error;
++use virtio_devices::{Input, InputKind as DeviceKind, VirtioDevice};
++use vm_migration::{Migratable, Snapshot, state_from_id};
++
++use super::{DeviceManager, DeviceManagerError, DeviceManagerResult, MetaVirtioDevice};
++use crate::device_node;
++use crate::device_tree::DeviceNode;
++use crate::vm_config::InputKind;
++
++/// The prefix of a generated pointer device ID.
++const INPUT_DEVICE_NAME_PREFIX: &str = "_input";
++
++fn device_kind(kind: InputKind) -> DeviceKind {
++    match kind {
++        InputKind::Tablet => DeviceKind::Tablet,
++        InputKind::Mouse => DeviceKind::Mouse,
++    }
++}
++
++impl DeviceManager {
++    /// Makes a virtio-input device for each pointer of the configuration.
++    pub(super) fn make_virtio_input_devices(
++        &mut self,
++        snapshot: Option<&Snapshot>,
++    ) -> DeviceManagerResult<()> {
++        let Some(mut inputs) = self.config.lock().unwrap().input.clone() else {
++            return Ok(());
++        };
++        for input in &mut inputs {
++            let id = match input.pci_common.id.as_ref() {
++                Some(id) => id.clone(),
++                None => input
++                    .pci_common
++                    .id
++                    .insert(self.next_device_name(INPUT_DEVICE_NAME_PREFIX)?)
++                    .clone(),
++            };
++            info!("Creating virtio-input device: {input:?}");
++
++            let device = Arc::new(Mutex::new(
++                Input::new(
++                    id.clone(),
++                    device_kind(input.kind),
++                    &input.socket,
++                    self.force_access_platform | input.pci_common.iommu.attached(),
++                    self.seccomp_action.clone(),
++                    self.exit_evt
++                        .try_clone()
++                        .map_err(DeviceManagerError::EventFd)?,
++                    state_from_id(snapshot, id.as_str())
++                        .map_err(DeviceManagerError::RestoreGetState)?,
++                )
++                .map_err(DeviceManagerError::CreateVirtioInput)?,
++            ));
++            self.virtio_devices.push(MetaVirtioDevice {
++                virtio_device: Arc::clone(&device) as Arc<Mutex<dyn VirtioDevice>>,
++                pci_common: input.pci_common.clone(),
++                dma_handler: None,
++            });
++            self.device_tree
++                .lock()
++                .unwrap()
++                .insert(id.clone(), device_node!(id, device));
++        }
++        // The configuration keeps the generated IDs.
++        self.config.lock().unwrap().input = Some(inputs);
++        Ok(())
++    }
++}
+diff --git a/vmm/src/lib.rs b/vmm/src/lib.rs
+index 75d780e..3a64234 100644
+--- a/vmm/src/lib.rs
++++ b/vmm/src/lib.rs
+@@ -3810,6 +3810,7 @@ fn create_dummy_vm_config() -> Box<VmConfig> {
+             #[cfg(feature = "ivshmem")]
+             ivshmem: None,
+             display: None,
++            input: None,
+         })
+     }
+ 
+diff --git a/vmm/src/vm_config.rs b/vmm/src/vm_config.rs
+index 0cbddd3..835f705 100644
+--- a/vmm/src/vm_config.rs
++++ b/vmm/src/vm_config.rs
+@@ -30,7 +30,9 @@
+ use crate::landlock::LandlockError;
+ 
+ mod display;
++mod input;
+ pub use display::DisplayConfig;
++pub use input::{InputConfig, InputKind};
+ 
+ pub type LandlockResult<T> = result::Result<T, LandlockError>;
+ 
+@@ -1346,6 +1348,7 @@ pub struct VmConfig {
+     #[cfg(feature = "ivshmem")]
+     pub ivshmem: Option<IvshmemConfig>,
+     pub display: Option<DisplayConfig>,
++    pub input: Option<Vec<InputConfig>>,
+ }
+ 
+ impl VmConfig {
+@@ -1431,6 +1434,10 @@ pub(crate) fn apply_landlock(&self) -> LandlockResult<()> {
+             display.apply_landlock(&mut landlock)?;
+         }
+ 
++        for input in self.input.iter().flatten() {
++            input.apply_landlock(&mut landlock)?;
++        }
++
+         if let Some(payload) = &self.payload {
+             payload.apply_landlock(&mut landlock)?;
+         }
+diff --git a/vmm/src/vm_config/input.rs b/vmm/src/vm_config/input.rs
+new file mode 100644
+index 0000000..c761db0
+--- /dev/null
++++ b/vmm/src/vm_config/input.rs
+@@ -0,0 +1,72 @@
++// Copyright © 2026 AgentRun contributors
++//
++// SPDX-License-Identifier: Apache-2.0
++//
++
++//! The configuration of virtio-input pointer devices.
++
++use std::path::PathBuf;
++
++use landlock::AccessFs;
++use serde::{Deserialize, Serialize};
++
++use super::{ApplyLandlock, LandlockResult, PciDeviceCommonConfig};
++use crate::Landlock;
++
++/// What a pointer device reports.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
++pub enum InputKind {
++    /// Absolute axes, buttons and touch.
++    Tablet,
++    /// Relative moves, buttons and a wheel.
++    Mouse,
++}
++
++/// A virtio-input pointer that binds a datagram socket at `socket`, from
++/// which it takes the host's events.
++#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
++pub struct InputConfig {
++    #[serde(flatten)]
++    pub pci_common: PciDeviceCommonConfig,
++    pub kind: InputKind,
++    pub socket: PathBuf,
++}
++
++impl ApplyLandlock for InputConfig {
++    fn apply_landlock(&self, landlock: &mut Landlock) -> LandlockResult<()> {
++        // The device removes a stale socket and binds its own.
++        if let Some(parent) = self.socket.parent() {
++            landlock.add_rule(parent, AccessFs::MakeSock | AccessFs::RemoveFile)?;
++        }
++        landlock.add_rule_with_access(&self.socket, "rw")
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn the_bodies_the_node_sends_are_taken() {
++        let inputs: Vec<InputConfig> = serde_json::from_str(
++            r#"[{"id": "pointer0", "kind": "Tablet", "socket": "/run/p.sock"},
++                {"id": "pointer1", "kind": "Mouse", "socket": "/run/m.sock", "pci_segment": 1}]"#,
++        )
++        .unwrap();
++        assert_eq!(inputs[0].pci_common.id.as_deref(), Some("pointer0"));
++        assert_eq!(inputs[0].kind, InputKind::Tablet);
++        assert_eq!(inputs[0].socket, PathBuf::from("/run/p.sock"));
++        assert_eq!(inputs[0].pci_common.pci_segment, 0);
++        assert_eq!(inputs[1].kind, InputKind::Mouse);
++        assert_eq!(inputs[1].pci_common.pci_segment, 1);
++
++        for body in [
++            r#"{"id": "p", "kind": "Keyboard", "socket": "/s"}"#,
++            r#"{"id": "p", "kind": "tablet", "socket": "/s"}"#,
++            r#"{"id": "p", "socket": "/s"}"#,
++            r#"{"id": "p", "kind": "Tablet"}"#,
++        ] {
++            serde_json::from_str::<InputConfig>(body).unwrap_err();
++        }
++    }
++}

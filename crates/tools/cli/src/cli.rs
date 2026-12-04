@@ -1,0 +1,762 @@
+//! The command line: every command and option, and the requests the options make.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use agentrun_sdk::models::{
+    self, BootSource, CreateSandboxRequest, CreateSource, Delivery, LifecycleRequest,
+    NetworkPolicyReference, NetworkPolicySelection, PauseRequest, RestoreFrom, RestoreSource,
+    ResumeRequest, SnapshotRequest, SnapshotRestore, StartupRestore, TemplateStartupRequest,
+    UpdateNetworkPolicyRequest,
+};
+use agentrun_sdk::{IdempotencyKey, SandboxId, TemplateName};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+
+use crate::output::Format;
+
+/// The tenant's and the operator's command line over the public API.
+#[derive(Debug, Parser)]
+#[command(name = "agentrun", version, about)]
+pub struct Cli {
+    #[command(flatten)]
+    pub global: Global,
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+/// Options every command takes.
+#[derive(Debug, Args)]
+pub struct Global {
+    /// The public API's base URL: a cell's API servers or a standalone node.
+    #[arg(long, env = "AGENTRUN_ENDPOINT", global = true)]
+    pub endpoint: Option<String>,
+    /// A file holding the tenant's bearer token.
+    #[arg(long, env = "AGENTRUN_TOKEN_FILE", global = true)]
+    pub token_file: Option<PathBuf>,
+    /// The tenant's bearer token; a token file keeps it out of the process list.
+    #[arg(long, env = "AGENTRUN_TOKEN", global = true, hide_env_values = true)]
+    pub token: Option<String>,
+    /// A PEM bundle of the certificate authorities to trust in place of the host's.
+    #[arg(long, global = true)]
+    pub ca_file: Option<PathBuf>,
+    /// How results are printed.
+    #[arg(long, short, value_enum, default_value_t = Format::Text, global = true)]
+    pub output: Format,
+    /// The bound of one request, in seconds.
+    #[arg(long, default_value_t = 90, global = true, value_parser = clap::value_parser!(u64).range(1..=3600))]
+    pub request_timeout_secs: u64,
+    /// Attempts of each call, the first included; retries follow the server's advice.
+    #[arg(long, default_value_t = 4, global = true, value_parser = clap::value_parser!(u32).range(1..=20))]
+    pub attempts: u32,
+    /// The idempotency key of this invocation's mutation, so that running it again replays the
+    /// first answer; a fresh key otherwise.
+    #[arg(long, global = true, value_parser = parse_key)]
+    pub idempotency_key: Option<IdempotencyKey>,
+    /// Logs the client's retries and connections to standard error.
+    #[arg(long, short, global = true)]
+    pub verbose: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Templates: register a built image, prepare its startup, list and read versions.
+    #[command(subcommand)]
+    Template(TemplateCommand),
+    /// Sandboxes: create, read, list, exec, PTY, pause, resume, snapshot, rollback, delete.
+    #[command(subcommand)]
+    Sandbox(SandboxCommand),
+    /// Files of a running sandbox: upload, download, stat.
+    #[command(subcommand)]
+    Files(FilesCommand),
+    /// Network policy versions, and offline compilation of a policy document.
+    #[command(subcommand)]
+    Policy(PolicyCommand),
+    /// Snapshots the tenant may read.
+    #[command(subcommand)]
+    Snapshot(SnapshotCommand),
+    /// Operations: read one, or wait for its end.
+    #[command(subcommand)]
+    Operation(OperationCommand),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TemplateCommand {
+    /// Registers a built template image (the body `agentrun-remote-image publish` prints),
+    /// then optionally prepares its startup checkpoint.
+    #[command(alias = "register")]
+    Build(BuildArgs),
+    /// Lists the caller's templates, each at its latest version.
+    List(ListArgs),
+    /// Reads one version of a template, else its latest.
+    Get {
+        #[arg(value_parser = parse_template)]
+        name: TemplateName,
+        #[arg(long)]
+        version: Option<u64>,
+    },
+    /// Lists the versions of a template, oldest first.
+    Versions {
+        #[arg(value_parser = parse_template)]
+        name: TemplateName,
+        #[command(flatten)]
+        list: ListArgs,
+    },
+    /// Prepares a startup checkpoint of a template version.
+    Startup(StartupArgs),
+    /// Deletes one version of a template.
+    Delete {
+        #[arg(value_parser = parse_template)]
+        name: TemplateName,
+        #[arg(long)]
+        version: u64,
+    },
+}
+
+/// The options of `template build`.
+#[derive(Debug, Args)]
+pub struct BuildArgs {
+    /// The template's name: `owner/name`.
+    #[arg(value_parser = parse_template)]
+    pub name: TemplateName,
+    /// The registration body: a JSON file.
+    #[arg(long)]
+    pub registration: PathBuf,
+    /// Prepares the new version's startup checkpoint.
+    #[arg(long)]
+    pub startup: bool,
+    #[command(flatten)]
+    pub shape: StartupShape,
+}
+
+/// The options of `template startup`.
+#[derive(Debug, Args)]
+pub struct StartupArgs {
+    #[arg(value_parser = parse_template)]
+    pub name: TemplateName,
+    /// The version; the latest by default.
+    #[arg(long)]
+    pub version: Option<u64>,
+    #[command(flatten)]
+    pub shape: StartupShape,
+}
+
+/// The shape of a startup checkpoint, and whether to wait for it.
+#[derive(Debug, Args)]
+pub struct StartupShape {
+    #[arg(long)]
+    pub vcpus: Option<u32>,
+    #[arg(long)]
+    pub mem_mib: Option<u64>,
+    /// Builds without filling the build node's hydration store.
+    #[arg(long)]
+    pub no_hydrate: bool,
+    /// Waits for the startup's operation to end.
+    #[arg(long)]
+    pub wait: bool,
+    /// The longest wait, in seconds.
+    #[arg(long, default_value_t = 1800)]
+    pub wait_secs: u64,
+}
+
+impl StartupShape {
+    /// The startup request of `version`.
+    pub fn request(&self, version: Option<u64>) -> TemplateStartupRequest {
+        TemplateStartupRequest {
+            version,
+            vcpus: self.vcpus,
+            mem_mib: self.mem_mib,
+            hydrate: self.no_hydrate.then_some(false),
+            ..TemplateStartupRequest::default()
+        }
+    }
+}
+
+/// The page options of a list.
+#[derive(Debug, Args)]
+pub struct ListArgs {
+    /// At most this many items in one page (1 to 1,000).
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=1000))]
+    pub limit: Option<u32>,
+    /// The page after this cursor.
+    #[arg(long, conflicts_with = "all")]
+    pub cursor: Option<String>,
+    /// Follows every page to the end.
+    #[arg(long)]
+    pub all: bool,
+}
+
+impl ListArgs {
+    pub fn page(&self) -> agentrun_sdk::PageQuery {
+        agentrun_sdk::PageQuery {
+            cursor: self.cursor.clone(),
+            limit: self.limit,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SandboxCommand {
+    /// Creates a sandbox and waits for its guest to be ready.
+    Create(Box<CreateArgs>),
+    /// Reads a sandbox's record.
+    Get {
+        #[arg(value_parser = parse_sandbox)]
+        id: SandboxId,
+    },
+    /// Lists sandboxes by state and label.
+    List(SandboxListArgs),
+    /// Runs a command in the guest and streams its output; exits with its exit code.
+    Exec(ExecArgs),
+    /// Opens a pseudo-terminal in the guest on this terminal.
+    Pty(PtyArgs),
+    /// Pauses a sandbox.
+    Pause(PauseArgs),
+    /// Resumes a paused sandbox.
+    Resume {
+        #[arg(value_parser = parse_sandbox)]
+        id: SandboxId,
+        /// The size of a sandbox paused to its disk alone.
+        #[arg(long)]
+        vcpus: Option<u32>,
+        #[arg(long)]
+        mem_mib: Option<u64>,
+    },
+    /// Takes a snapshot of a sandbox.
+    Snapshot(SnapshotArgs),
+    /// Replaces a sandbox's VM by a restore of one of its own snapshots.
+    Rollback {
+        #[arg(value_parser = parse_sandbox)]
+        id: SandboxId,
+        /// The snapshot's artifact ID.
+        #[arg(long)]
+        snapshot: String,
+    },
+    /// Deletes a sandbox: kills a running one, deletes a paused one's checkpoint.
+    Delete {
+        #[arg(value_parser = parse_sandbox)]
+        id: SandboxId,
+    },
+    /// Issues a renewed connect ticket.
+    Connect {
+        #[arg(value_parser = parse_sandbox)]
+        id: SandboxId,
+    },
+    /// Reads the sandbox's network policy binding.
+    NetworkPolicy {
+        #[arg(value_parser = parse_sandbox)]
+        id: SandboxId,
+    },
+    /// Changes the sandbox's network policy selection live.
+    SetNetworkPolicy(SetPolicyArgs),
+}
+
+/// How a sandbox starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum Warm {
+    Prefer,
+    Never,
+}
+
+/// What a sandbox does at its expiry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum OnExpiry {
+    Kill,
+    Pause,
+}
+
+/// A sandbox class.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum Class {
+    LatencySensitive,
+    BestEffort,
+}
+
+/// The options of `sandbox create`.
+#[derive(Debug, Args)]
+pub struct CreateArgs {
+    /// The template: `owner/name` (the latest version) or `owner/name@N`.
+    #[arg(long, required_unless_present = "request")]
+    pub template: Option<String>,
+    /// Restores from this snapshot instead of booting.
+    #[arg(long, conflicts_with = "startup")]
+    pub snapshot: Option<String>,
+    /// Restores from the template's startup checkpoint instead of booting.
+    #[arg(long)]
+    pub startup: bool,
+    /// The vCPUs of a boot.
+    #[arg(long)]
+    pub vcpus: Option<u32>,
+    /// The memory of a boot, in MiB.
+    #[arg(long)]
+    pub mem_mib: Option<u64>,
+    /// Whether warm stock may serve the create.
+    #[arg(long, value_enum)]
+    pub warm: Option<Warm>,
+    /// A label `key=value`; repeated.
+    #[arg(long = "label", value_parser = parse_key_value)]
+    pub labels: Vec<(String, String)>,
+    /// An environment variable `NAME=value`; repeated.
+    #[arg(long = "env", value_parser = parse_key_value)]
+    pub env: Vec<(String, String)>,
+    /// The running time to live, in seconds.
+    #[arg(long)]
+    pub ttl_secs: Option<u64>,
+    #[arg(long, value_enum)]
+    pub on_expiry: Option<OnExpiry>,
+    #[arg(long, value_enum)]
+    pub class: Option<Class>,
+    /// How long the server waits for the guest to be ready, in seconds.
+    #[arg(long)]
+    pub ready_timeout_secs: Option<u64>,
+    /// The whole create request as a JSON file, in place of every other option.
+    #[arg(long, conflicts_with_all = ["template", "snapshot", "startup", "vcpus", "mem_mib",
+        "warm", "labels", "env", "ttl_secs", "on_expiry", "class", "ready_timeout_secs"])]
+    pub request: Option<PathBuf>,
+}
+
+impl CreateArgs {
+    /// The create request the options name; `None` where it comes from `--request`.
+    pub fn request(&self) -> Result<Option<CreateSandboxRequest>, String> {
+        if self.request.is_some() {
+            return Ok(None);
+        }
+        let Some(template) = self.template.clone() else {
+            return Err("give --template or --request".to_string());
+        };
+        let restore = self.snapshot.is_some() || self.startup;
+        if restore && (self.vcpus.is_some() || self.mem_mib.is_some()) {
+            return Err(
+                "--vcpus and --mem-mib size a boot; a restore takes its checkpoint's".to_string(),
+            );
+        }
+        let source = match (&self.snapshot, self.startup) {
+            (Some(snapshot), _) => CreateSource::RestoreSource(RestoreSource::new(
+                models::restore_source::Kind::Restore,
+                RestoreFrom::SnapshotRestore(SnapshotRestore::new(
+                    models::snapshot_restore::Kind::Snapshot,
+                    snapshot.clone(),
+                )),
+                template,
+            )),
+            (None, true) => CreateSource::RestoreSource(RestoreSource::new(
+                models::restore_source::Kind::Restore,
+                RestoreFrom::StartupRestore(StartupRestore::new(
+                    models::startup_restore::Kind::Startup,
+                )),
+                template,
+            )),
+            (None, false) => CreateSource::BootSource(BootSource {
+                vcpus: self.vcpus,
+                mem_mib: self.mem_mib,
+                ..BootSource::new(models::boot_source::Kind::Boot, template)
+            }),
+        };
+        let mut request = CreateSandboxRequest::new(source);
+        request.delivery = self.warm.map(|warm| Delivery {
+            warm: Some(match warm {
+                Warm::Prefer => models::delivery::Warm::Prefer,
+                Warm::Never => models::delivery::Warm::Never,
+            }),
+        });
+        if !self.labels.is_empty() {
+            request.labels = Some(self.labels.iter().cloned().collect::<HashMap<_, _>>());
+        }
+        if !self.env.is_empty() {
+            agentrun_domain::check_env(self.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+                .map_err(|error| error.to_string())?;
+            request.env = Some(self.env.iter().cloned().collect::<HashMap<_, _>>());
+        }
+        if self.ttl_secs.is_some() || self.on_expiry.is_some() {
+            request.lifecycle = Some(LifecycleRequest {
+                ttl_secs: self.ttl_secs,
+                on_expiry: self.on_expiry.map(|action| match action {
+                    OnExpiry::Kill => models::ExpiryAction::Kill,
+                    OnExpiry::Pause => models::ExpiryAction::Pause,
+                }),
+                ..LifecycleRequest::default()
+            });
+        }
+        request.class = self.class.map(|class| match class {
+            Class::LatencySensitive => models::SandboxClass::LatencySensitive,
+            Class::BestEffort => models::SandboxClass::BestEffort,
+        });
+        request.timeout_secs = self.ready_timeout_secs;
+        Ok(Some(request))
+    }
+}
+
+/// A sandbox state, as a list filters by it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum State {
+    Creating,
+    Restoring,
+    Running,
+    Snapshotting,
+    Forking,
+    Pausing,
+    Paused,
+    Archiving,
+    Resuming,
+    RollingBack,
+    Killing,
+    Quarantined,
+}
+
+impl State {
+    pub fn model(self) -> models::SandboxState {
+        use models::SandboxState as S;
+        match self {
+            State::Creating => S::Creating,
+            State::Restoring => S::Restoring,
+            State::Running => S::Running,
+            State::Snapshotting => S::Snapshotting,
+            State::Forking => S::Forking,
+            State::Pausing => S::Pausing,
+            State::Paused => S::Paused,
+            State::Archiving => S::Archiving,
+            State::Resuming => S::Resuming,
+            State::RollingBack => S::RollingBack,
+            State::Killing => S::Killing,
+            State::Quarantined => S::Quarantined,
+        }
+    }
+}
+
+/// The options of `sandbox list`.
+#[derive(Debug, Args)]
+pub struct SandboxListArgs {
+    /// Only sandboxes in this state; repeated.
+    #[arg(long = "state", value_enum)]
+    pub states: Vec<State>,
+    /// Only sandboxes with this label `key=value`; repeated, at most 16.
+    #[arg(long = "label", value_parser = parse_key_value)]
+    pub labels: Vec<(String, String)>,
+    /// Fails instead of answering a partial page.
+    #[arg(long)]
+    pub consistent: bool,
+    #[command(flatten)]
+    pub list: ListArgs,
+}
+
+impl SandboxListArgs {
+    pub fn query(&self) -> agentrun_sdk::SandboxQuery {
+        agentrun_sdk::SandboxQuery {
+            page: self.list.page(),
+            states: self.states.iter().map(|state| state.model()).collect(),
+            labels: self.labels.clone(),
+            consistent: self.consistent,
+        }
+    }
+}
+
+/// The options of `sandbox exec`.
+#[derive(Debug, Args)]
+pub struct ExecArgs {
+    #[arg(value_parser = parse_sandbox)]
+    pub id: SandboxId,
+    /// The working directory.
+    #[arg(long)]
+    pub cwd: Option<String>,
+    /// An environment variable `NAME=value`; repeated.
+    #[arg(long = "env", value_parser = parse_key_value)]
+    pub env: Vec<(String, String)>,
+    /// The user to run as: a name or a uid the guest lists.
+    #[arg(long)]
+    pub user: Option<String>,
+    /// Sends this process's standard input to the command.
+    #[arg(long, short)]
+    pub interactive: bool,
+    /// The command and its arguments.
+    #[arg(last = true, required = true, num_args = 1..)]
+    pub argv: Vec<String>,
+}
+
+impl ExecArgs {
+    pub fn request(&self) -> agentrun_sdk::data_plane::ExecRequest {
+        agentrun_sdk::data_plane::ExecRequest {
+            argv: self.argv.clone(),
+            cwd: self.cwd.clone(),
+            env: self.env.iter().cloned().collect(),
+            run_as: self
+                .user
+                .clone()
+                .map(|name| agentrun_sdk::data_plane::RunAs::User { name }),
+            ..agentrun_sdk::data_plane::ExecRequest::default()
+        }
+    }
+}
+
+/// The options of `sandbox pty`.
+#[derive(Debug, Args)]
+pub struct PtyArgs {
+    #[arg(value_parser = parse_sandbox)]
+    pub id: SandboxId,
+    /// The terminal's rows; this terminal's by default.
+    #[arg(long)]
+    pub rows: Option<u32>,
+    /// The terminal's columns; this terminal's by default.
+    #[arg(long)]
+    pub cols: Option<u32>,
+    /// The user to run as.
+    #[arg(long)]
+    pub user: Option<String>,
+    /// The program; `/bin/sh` by default.
+    #[arg(last = true)]
+    pub argv: Vec<String>,
+}
+
+/// How a sandbox pauses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum PauseKind {
+    Memory,
+    FilesystemOnly,
+}
+
+/// Where a pause keeps its checkpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum Retention {
+    NodeLocal,
+    Archived,
+}
+
+/// The options of `sandbox pause`.
+#[derive(Debug, Args)]
+pub struct PauseArgs {
+    #[arg(value_parser = parse_sandbox)]
+    pub id: SandboxId,
+    #[arg(long, value_enum)]
+    pub kind: Option<PauseKind>,
+    #[arg(long, value_enum)]
+    pub retention: Option<Retention>,
+    /// Waits for an archived pause's operation to end.
+    #[arg(long)]
+    pub wait: bool,
+}
+
+impl PauseArgs {
+    pub fn request(&self) -> PauseRequest {
+        PauseRequest {
+            kind: self.kind.map(|kind| match kind {
+                PauseKind::Memory => models::PauseKind::Memory,
+                PauseKind::FilesystemOnly => models::PauseKind::FilesystemOnly,
+            }),
+            retention: self.retention.map(|retention| match retention {
+                Retention::NodeLocal => models::PauseRetention::NodeLocal,
+                Retention::Archived => models::PauseRetention::Archived,
+            }),
+            ..PauseRequest::default()
+        }
+    }
+}
+
+/// The resume request of `sandbox resume`.
+pub fn resume_request(vcpus: Option<u32>, mem_mib: Option<u64>) -> ResumeRequest {
+    ResumeRequest {
+        vcpus,
+        mem_mib,
+        ..ResumeRequest::default()
+    }
+}
+
+/// The options of `sandbox snapshot`.
+#[derive(Debug, Args)]
+pub struct SnapshotArgs {
+    #[arg(value_parser = parse_sandbox)]
+    pub id: SandboxId,
+    /// Stores the checkpoint durably (a cell's default; a standalone node refuses it).
+    #[arg(long, conflicts_with = "no_publish")]
+    pub publish: bool,
+    /// Keeps the checkpoint on its node (a standalone node's only form).
+    #[arg(long)]
+    pub no_publish: bool,
+    /// Waits for a cell's snapshot operation to end.
+    #[arg(long)]
+    pub wait: bool,
+}
+
+impl SnapshotArgs {
+    pub fn request(&self) -> SnapshotRequest {
+        SnapshotRequest {
+            publish: if self.publish {
+                Some(true)
+            } else if self.no_publish {
+                Some(false)
+            } else {
+                None
+            },
+            ..SnapshotRequest::default()
+        }
+    }
+}
+
+/// The options of `sandbox set-network-policy`.
+#[derive(Debug, Args)]
+pub struct SetPolicyArgs {
+    #[arg(value_parser = parse_sandbox)]
+    pub id: SandboxId,
+    /// The binding's revision this change replaces.
+    #[arg(long)]
+    pub expected_revision: u64,
+    /// A restriction `policy_id@version`; repeated, intersecting.
+    #[arg(long = "restriction", value_parser = parse_policy_ref)]
+    pub restrictions: Vec<NetworkPolicyReference>,
+    /// A grant `policy_id@version`; repeated, one union.
+    #[arg(long = "grant", value_parser = parse_policy_ref)]
+    pub grants: Vec<NetworkPolicyReference>,
+    /// An explicitly empty grant list, which allows nothing.
+    #[arg(long, conflicts_with = "grants")]
+    pub no_grants: bool,
+}
+
+impl SetPolicyArgs {
+    pub fn request(&self) -> UpdateNetworkPolicyRequest {
+        let grants = if self.no_grants {
+            Some(Vec::new())
+        } else if self.grants.is_empty() {
+            None
+        } else {
+            Some(self.grants.clone())
+        };
+        UpdateNetworkPolicyRequest::new(
+            self.expected_revision,
+            NetworkPolicySelection {
+                restrictions: self.restrictions.clone(),
+                grants,
+                inline: None,
+            },
+        )
+    }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum FilesCommand {
+    /// Writes a local file (or `-` for standard input) into the guest.
+    Upload {
+        #[arg(value_parser = parse_sandbox)]
+        id: SandboxId,
+        local: PathBuf,
+        remote: String,
+        /// The permission bits of a created file, in octal.
+        #[arg(long, value_parser = parse_mode)]
+        mode: Option<u32>,
+        /// Writes into the file as bytes arrive, instead of replacing it at the end.
+        #[arg(long)]
+        in_place: bool,
+        /// Asks the agent for the bytes' SHA-256.
+        #[arg(long)]
+        sha256: bool,
+    },
+    /// Reads a guest file into a local file (or `-` for standard output).
+    Download {
+        #[arg(value_parser = parse_sandbox)]
+        id: SandboxId,
+        remote: String,
+        local: PathBuf,
+        /// Asks the agent for the bytes' SHA-256.
+        #[arg(long)]
+        sha256: bool,
+    },
+    /// Reads a guest file's metadata.
+    Stat {
+        #[arg(value_parser = parse_sandbox)]
+        id: SandboxId,
+        path: String,
+        /// Reads a symbolic link itself rather than its target.
+        #[arg(long)]
+        no_follow: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PolicyCommand {
+    /// Validates and normalizes a policy document offline, and prints its content digest.
+    Compile { file: PathBuf },
+    /// Publishes a document as a policy version (content-idempotent).
+    Publish {
+        policy_id: String,
+        version: String,
+        file: PathBuf,
+    },
+    /// Reads a policy version.
+    Get { policy_id: String, version: String },
+    /// Lists the tenant's policy versions.
+    List {
+        #[arg(long)]
+        policy_id: Option<String>,
+        #[command(flatten)]
+        list: ListArgs,
+    },
+    /// Retires a version: no new selection may reference it.
+    Retire { policy_id: String, version: String },
+    /// Revokes a version, irreversibly: every running binding that pins it is closed or replaced.
+    Revoke { policy_id: String, version: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SnapshotCommand {
+    /// Lists the ready snapshots the tenant may read.
+    List(ListArgs),
+    /// Reads a snapshot.
+    Get { artifact_id: String },
+    /// Deletes a snapshot.
+    Delete { artifact_id: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum OperationCommand {
+    /// Reads an operation.
+    Get { id: agentrun_sdk::Uuid },
+    /// Waits for an operation to end.
+    Wait {
+        id: agentrun_sdk::Uuid,
+        /// The longest wait, in seconds.
+        #[arg(long, default_value_t = 1800)]
+        wait_secs: u64,
+    },
+}
+
+/// Parses a sandbox ID.
+pub fn parse_sandbox(text: &str) -> Result<SandboxId, String> {
+    SandboxId::parse(text).map_err(|error| error.to_string())
+}
+
+/// Parses a template name `owner/name`.
+pub fn parse_template(text: &str) -> Result<TemplateName, String> {
+    TemplateName::parse(text).map_err(|error| error.to_string())
+}
+
+/// Parses an idempotency key.
+pub fn parse_key(text: &str) -> Result<IdempotencyKey, String> {
+    IdempotencyKey::parse(text).map_err(|error| error.to_string())
+}
+
+/// Parses `key=value`: a nonempty key without `=`, then any value.
+pub fn parse_key_value(text: &str) -> Result<(String, String), String> {
+    match text.split_once('=') {
+        Some((key, value)) if !key.is_empty() => Ok((key.to_string(), value.to_string())),
+        _ => Err(format!("{text:?} is not key=value")),
+    }
+}
+
+/// Parses a policy reference `policy_id@version`.
+pub fn parse_policy_ref(text: &str) -> Result<NetworkPolicyReference, String> {
+    match text.split_once('@') {
+        Some((id, version)) if !id.is_empty() && !version.is_empty() => Ok(
+            NetworkPolicyReference::new(id.to_string(), version.to_string()),
+        ),
+        _ => Err(format!("{text:?} is not policy_id@version")),
+    }
+}
+
+/// Parses permission bits in octal: `644`, `0644` or `0o644`.
+pub fn parse_mode(text: &str) -> Result<u32, String> {
+    let digits = text.strip_prefix("0o").unwrap_or(text);
+    match u32::from_str_radix(digits, 8) {
+        Ok(mode) if mode <= 0o7777 => Ok(mode),
+        _ => Err(format!("{text:?} is not octal permission bits")),
+    }
+}
+
+#[cfg(test)]
+#[path = "cli.test.rs"]
+mod tests;

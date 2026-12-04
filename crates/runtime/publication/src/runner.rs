@@ -1,0 +1,349 @@
+//! The remote process's side of a publication job: each step run under the job's fence, its
+//! outcome recorded before it answers.
+//!
+//! - A request for the step already running (same fence, same step) attaches to it.
+//! - A request below the fence is refused; one above it stops the running step first.
+//! - A request whose fence and step match the recorded outcome is answered that outcome, so a
+//!   lost answer costs nothing and an outcome reached while the control process was down is not
+//!   lost.
+//! - A restart loses the step in flight; the job issues it again, and the step resumes from what
+//!   the store and the journal kept.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+use std::time::Duration;
+
+use agentrun_identity::ArtifactId;
+use parking_lot::Mutex;
+use snafu::ResultExt;
+use tokio::sync::watch;
+
+use crate::encode::encode;
+use crate::error::{FencedSnafu, PublicationError, Result, StoppedSnafu, TaskSnafu};
+use crate::journal::StepJournal;
+use crate::metrics::METRICS;
+use crate::record::{PublicationOutcome, PublicationStep, StepKind, StepRecord};
+use crate::send::{SendContext, SendFailed, hold_for_peers, send};
+use crate::stop::Stop;
+use crate::store::PublicationStore;
+use crate::target::{CopyRegistry, PublicationOrigin};
+
+/// How long a cancel waits for the running step before it answers a retryable refusal.
+pub const CANCEL_WAIT: Duration = Duration::from_secs(20);
+
+struct Running {
+    id: u64,
+    fence: u64,
+    kind: StepKind,
+    stop: Stop,
+    done: watch::Receiver<Option<StepRecord>>,
+}
+
+struct Inner<O, R> {
+    store: PublicationStore,
+    journal: StepJournal,
+    origin: Arc<O>,
+    registry: R,
+    producer: String,
+    running: Mutex<HashMap<ArtifactId, Running>>,
+    next_id: Mutex<u64>,
+}
+
+/// Runs publication steps for one remote process. Clones share the running steps.
+pub struct Publisher<O, R> {
+    inner: Arc<Inner<O, R>>,
+}
+
+impl<O, R> Clone for Publisher<O, R> {
+    fn clone(&self) -> Self {
+        Publisher {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+impl<O, R> std::fmt::Debug for Publisher<O, R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Publisher")
+            .field("store", &self.inner.store.root())
+            .field("journal", &self.inner.journal.dir())
+            .finish_non_exhaustive()
+    }
+}
+
+enum Next {
+    Attach(watch::Receiver<Option<StepRecord>>),
+    Supersede(watch::Receiver<Option<StepRecord>>),
+    Run(u64, Stop, watch::Sender<Option<StepRecord>>),
+    Replay(StepRecord),
+}
+
+impl<O: PublicationOrigin, R: CopyRegistry> Publisher<O, R> {
+    /// A publisher over `store` and `journal`, storing into `origin` and asking `registry` which
+    /// copies are present; chain documents name `producer`.
+    pub fn new(
+        store: PublicationStore,
+        journal: StepJournal,
+        origin: Arc<O>,
+        registry: R,
+        producer: &str,
+    ) -> Self {
+        Publisher {
+            inner: Arc::new(Inner {
+                store,
+                journal,
+                origin,
+                registry,
+                producer: producer.to_owned(),
+                running: Mutex::new(HashMap::new()),
+                next_id: Mutex::new(0),
+            }),
+        }
+    }
+
+    /// The publication store.
+    pub fn store(&self) -> &PublicationStore {
+        &self.inner.store
+    }
+
+    /// The journal.
+    pub fn journal(&self) -> &StepJournal {
+        &self.inner.journal
+    }
+
+    /// Carries out `step` under `fence` and answers its recorded outcome.
+    pub async fn publish(&self, fence: u64, step: PublicationStep) -> Result<StepRecord> {
+        let artifact = step.artifact_id();
+        let kind = step.kind();
+        loop {
+            match self.next(artifact, fence, kind)? {
+                Next::Attach(done) => return wait(done).await,
+                Next::Supersede(done) => {
+                    // The running step was told to stop; its end frees the artifact.
+                    let _ = wait(done).await;
+                }
+                Next::Replay(record) => {
+                    METRICS.outcomes_replayed_total.inc();
+                    return Ok(record);
+                }
+                Next::Run(id, stop, done) => {
+                    let receiver = done.subscribe();
+                    let this = self.clone();
+                    tokio::spawn(async move {
+                        let record = this.run(fence, step, stop).await;
+                        done.send_replace(Some(record));
+                        let mut running = this.inner.running.lock();
+                        if running.get(&artifact).is_some_and(|r| r.id == id) {
+                            running.remove(&artifact);
+                        }
+                    });
+                    return wait(receiver).await;
+                }
+            }
+        }
+    }
+
+    fn next(&self, artifact: ArtifactId, fence: u64, kind: StepKind) -> Result<Next> {
+        let mut running = self.inner.running.lock();
+        if let Some(current) = running.get(&artifact) {
+            if current.fence == fence && current.kind == kind {
+                return Ok(Next::Attach(current.done.clone()));
+            }
+            if current.fence >= fence {
+                return FencedSnafu {
+                    fence,
+                    current: current.fence,
+                }
+                .fail();
+            }
+            current.stop.stop();
+            return Ok(Next::Supersede(current.done.clone()));
+        }
+        if let Some(record) = self.inner.journal.read(&artifact)? {
+            if record.fence > fence {
+                return FencedSnafu {
+                    fence,
+                    current: record.fence,
+                }
+                .fail();
+            }
+            if record.fence == fence && record.kind == kind {
+                return Ok(Next::Replay(record));
+            }
+        }
+        let id = {
+            let mut next = self.inner.next_id.lock();
+            *next += 1;
+            *next
+        };
+        let stop = Stop::new();
+        let (sender, receiver) = watch::channel(None);
+        running.insert(
+            artifact,
+            Running {
+                id,
+                fence,
+                kind,
+                stop: stop.clone(),
+                done: receiver,
+            },
+        );
+        Ok(Next::Run(id, stop, sender))
+    }
+
+    /// Runs the step and records its outcome; answers what it recorded.
+    async fn run(&self, fence: u64, step: PublicationStep, stop: Stop) -> StepRecord {
+        let artifact = step.artifact_id();
+        let kind = step.kind();
+        let outcome = match step {
+            PublicationStep::Encode(order) => {
+                let this = self.clone();
+                let stop = stop.clone();
+                let joined = tokio::task::spawn_blocking(move || {
+                    encode(&this.inner.store, &order, &this.inner.producer, &stop)
+                })
+                .await
+                .context(TaskSnafu);
+                match joined.and_then(|r| r) {
+                    Ok(encoded) => PublicationOutcome::Encoded {
+                        content: encoded.content(),
+                    },
+                    Err(error) => failed(&error, BTreeMap::new()),
+                }
+            }
+            PublicationStep::Send(order) if order.peers_only => {
+                let this = self.clone();
+                let joined = tokio::task::spawn_blocking(move || {
+                    hold_for_peers(&this.inner.store, &this.inner.journal, &order)
+                })
+                .await
+                .context(TaskSnafu);
+                match joined.and_then(|r| r) {
+                    Ok(root) => PublicationOutcome::Held {
+                        root: root.to_string(),
+                    },
+                    Err(error) => failed(&error, BTreeMap::new()),
+                }
+            }
+            PublicationStep::Send(order) => {
+                let ctx = SendContext {
+                    store: &self.inner.store,
+                    journal: &self.inner.journal,
+                    origin: &self.inner.origin,
+                    registry: &self.inner.registry,
+                    stop: &stop,
+                };
+                match send(&ctx, &order).await {
+                    Ok(sent) => PublicationOutcome::Sent {
+                        location: sent.location.to_string(),
+                        objects: sent.objects,
+                        sent_bytes: sent.sent_bytes,
+                        present_bytes: sent.present_bytes,
+                    },
+                    Err(SendFailed { error, open }) => failed(&error, open),
+                }
+            }
+        };
+        let record = StepRecord {
+            kind,
+            fence,
+            outcome,
+        };
+        if let Err(error) = self.inner.journal.write(&artifact, &record) {
+            tracing::warn!(%artifact, fence, %error, "a publication outcome could not be recorded");
+            return StepRecord {
+                kind,
+                fence,
+                outcome: failed(&error, BTreeMap::new()),
+            };
+        }
+        record
+    }
+
+    /// Stops whatever step of `artifact`'s job runs under `fence` or below, waiting for it up to
+    /// [`CANCEL_WAIT`].
+    pub async fn cancel(&self, artifact: ArtifactId, fence: u64) -> Result<()> {
+        self.cancel_within(artifact, fence, CANCEL_WAIT).await
+    }
+
+    /// [`Publisher::cancel`] with its wait given.
+    pub async fn cancel_within(
+        &self,
+        artifact: ArtifactId,
+        fence: u64,
+        wait_for: Duration,
+    ) -> Result<()> {
+        let done = {
+            let running = self.inner.running.lock();
+            match running.get(&artifact) {
+                None => return Ok(()),
+                Some(current) if current.fence > fence => {
+                    return FencedSnafu {
+                        fence,
+                        current: current.fence,
+                    }
+                    .fail();
+                }
+                Some(current) => {
+                    current.stop.stop();
+                    current.done.clone()
+                }
+            }
+        };
+        match tokio::time::timeout(wait_for, wait(done)).await {
+            Ok(_) => Ok(()),
+            Err(_) => StoppedSnafu.fail(),
+        }
+    }
+
+    /// Forgets the outcome of `artifact`'s last step: the control process recorded it.
+    pub fn acknowledge(&self, artifact: ArtifactId, fence: u64) -> Result<()> {
+        self.inner.journal.forget(&artifact, fence)
+    }
+
+    /// Releases what the job held of `artifact` once it ended: its laid-out closure, its record
+    /// and its send's plan. The objects stay while anything names them.
+    pub fn release(&self, artifact: ArtifactId) -> Result<()> {
+        self.inner.journal.forget_plan(&artifact)?;
+        self.inner.store.release(&artifact)
+    }
+
+    /// Gives up the uploads a job left open, by key; answers those that could not be aborted.
+    pub async fn abort_uploads(
+        &self,
+        uploads: &BTreeMap<String, String>,
+    ) -> BTreeMap<String, String> {
+        let mut left = BTreeMap::new();
+        for (key, upload) in uploads {
+            if let Err(error) = self.inner.origin.abort_upload(key, upload).await {
+                tracing::warn!(%key, %error, "an open upload could not be aborted");
+                left.insert(key.clone(), upload.clone());
+            }
+        }
+        left
+    }
+}
+
+fn failed(error: &PublicationError, open: BTreeMap<String, String>) -> PublicationOutcome {
+    METRICS.steps_failed_total.inc();
+    if matches!(error, PublicationError::Gone { .. }) {
+        return PublicationOutcome::Gone;
+    }
+    PublicationOutcome::failed(error, open)
+}
+
+async fn wait(mut done: watch::Receiver<Option<StepRecord>>) -> Result<StepRecord> {
+    loop {
+        if let Some(record) = done.borrow_and_update().clone() {
+            return Ok(record);
+        }
+        if done.changed().await.is_err() {
+            // The step's task ended without an answer: it was lost with its runtime.
+            return StoppedSnafu.fail();
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "runner.test.rs"]
+mod tests;

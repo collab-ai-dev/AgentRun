@@ -1,0 +1,18 @@
+[package]
+name = "agentrun-rtnl"
+description = "The rtnetlink requests that set a link, an address, a neighbour and a route, with no `ip` process"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+agentrun-error.workspace = true
+snafu.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { workspace = true, features = ["net"] }
+
+[lints]
+workspace = true

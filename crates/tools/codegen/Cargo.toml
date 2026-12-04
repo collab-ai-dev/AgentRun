@@ -1,0 +1,24 @@
+[package]
+name = "agentrun-codegen"
+description = "Protobuf code generation behind npm run codegen, and the vector copy check"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+agentrun-error.workspace = true
+hex.workspace = true
+prost.workspace = true
+prost-build.workspace = true
+prost-types.workspace = true
+protoc-bin-vendored.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+snafu.workspace = true
+tempfile.workspace = true
+tonic-prost-build.workspace = true
+
+[lints]
+workspace = true

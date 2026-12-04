@@ -1,0 +1,1212 @@
+//! Warm stock on the node: the build, the take with its fixed order, the probe, the warm kill,
+//! the refill of the node's own profiles, and the index rebuilt at a restart.
+//!
+//! Stock is an ordinary sandbox of its tenant, built by the create's own steps with egress
+//! withheld, probed once when its application is up and committed `warm` with no deadline. A
+//! take moves it from idle to taken in the index, then under the sandbox's lock opens its
+//! egress, runs the `after_restore` hook it owes, and commits `running` with the take's operation
+//! in one write: before that write nothing of the stock changed; after it, the sandbox is the
+//! caller's. A take of running stock needs no capacity admission and works at any pressure.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use agentrun_domain::SandboxClass;
+use agentrun_identity::{
+    BackendId, ExecutionId, InstanceId, OperationId, SandboxId, TenantId, Uuid,
+};
+use agentrun_launch::{GateEntry, PressureLevel, Refusal, StartKind as PlanStart};
+use agentrun_node_store::{
+    LifecycleRecord, NodeState, OperationDraft, OperationPhase, SandboxEntry, ServedFrom, WriterUse,
+};
+use agentrun_vmm_driver::Driver;
+use serde::{Deserialize, Serialize};
+use snafu::ResultExt;
+
+use crate::engine::{
+    Access, Core, Engine, OperationRequest, Pick, RestorePlace, StartGuard, StockClaim, advance,
+    applied, begin, decode, next_generation, section,
+};
+use crate::entry::admit::{admission_of, close_admission, network_section, open_admission};
+use crate::entry::resume::settle_failed_restore;
+use crate::entry::{
+    CreateOutcome, CreateRequest, LifecyclePolicy, StartOptions, end_run, running_deadline,
+};
+use crate::error::{EngineError, Result, StaleInstanceSnafu, StoreSnafu};
+use crate::kp;
+use crate::restore::{RestoreFailure, RestoreInput, describe, guest_failure, restore_vm};
+use crate::subsystems::{CancelFlag, HookOutcome, HookPoint, MountRefusal, MountedLive};
+
+/// How a take failed once it picked its stock.
+enum TakeFailure {
+    /// The stock goes back to the index, idle: a room or a capacity failure.
+    GiveBack(EngineError),
+    /// The taken sandbox is destroyed.
+    Destroy(EngineError),
+    /// The row was settled where it stands (quarantined): the index forgets it.
+    Settled(EngineError),
+}
+
+/// The configuration intent a take that restarts the application records before the restart.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct ApplicationIntent {
+    take: OperationId,
+}
+
+/// Whether a row is prepared frozen stock: paused on its local checkpoint, frozen.
+pub(crate) fn is_frozen_stock(entry: &SandboxEntry) -> bool {
+    entry.state == NodeState::Paused
+        && entry.take_operation_id.is_none()
+        && entry.record.snapshot.is_some()
+        && warm_section(entry).is_some_and(|warm| warm.frozen)
+}
+
+/// The `warm` section of a row, where it names one.
+fn warm_section(entry: &SandboxEntry) -> Option<WarmSection> {
+    let section = entry.record.warm.as_ref()?;
+    decode::<WarmSection>(section, "a warm section").ok()
+}
+
+/// The class a restore of stock reserves host memory as: its checkpoint's.
+fn request_class<D: Driver + 'static>(core: &Core<D>, directory: &std::path::Path) -> SandboxClass {
+    describe(core, directory).map_or(SandboxClass::LatencySensitive, |saved| {
+        saved.spec().priority
+    })
+}
+
+/// The most picks a take makes before it answers `no_warm`.
+const MOST_PICKS: usize = 3;
+
+/// What a build of stock carries beside its create.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WarmSpec {
+    pub key: String,
+    pub network_open: bool,
+    /// A frozen build: the stock is captured into a local checkpoint before it enters the index.
+    pub frozen: bool,
+}
+
+/// The `warm` section of a row of stock.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct WarmSection {
+    pub key: String,
+    pub ready_at_ms: i64,
+    #[serde(default)]
+    pub network_open: bool,
+    #[serde(default)]
+    pub frozen: bool,
+}
+
+/// A build of warm stock: an ordinary create under a warm key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WarmBuildRequest {
+    /// The create: its sandbox, source, shape, class and limits; its labels and lifecycle are
+    /// the take's to bind.
+    pub create: CreateRequest,
+    /// The warm key.
+    pub key: String,
+    /// The stock runs under its network with egress open.
+    pub network_open: bool,
+}
+
+/// A take of warm stock.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TakeRequest {
+    /// The take's operation: a replay answers the sandbox it took.
+    pub operation_id: OperationId,
+    /// The incarnation the take targets.
+    pub target_instance: Option<InstanceId>,
+    /// The tenant.
+    pub tenant: TenantId,
+    /// The warm key.
+    pub key: String,
+    /// The sandbox a redeemed ready offer holds: the take considers only it.
+    pub offered: Option<SandboxId>,
+    /// The caller's budget.
+    pub budget: Duration,
+    /// The lifecycle policy the take binds; its TTL counts from the take.
+    pub lifecycle: LifecyclePolicy,
+    /// The tenant's labels.
+    pub labels: BTreeMap<String, String>,
+    /// The tenant's metadata.
+    pub metadata: BTreeMap<String, String>,
+    /// Restart the template's application with the caller's environment.
+    pub restart_application: bool,
+}
+
+/// What a warm kill answered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WarmKillOutcome {
+    /// The stock ended.
+    Ended,
+    /// A take holds it.
+    Taken,
+    /// A ready offer holds it.
+    HeldForOffer,
+    /// A probe or another kill claims it.
+    Busy,
+    /// No stock of the tenant has that ID.
+    NotFound,
+}
+
+/// A profile of stock the node keeps by itself: `count` running sandboxes of `key` and
+/// `frozen_count` frozen ones of `frozen_key`, each built from `create`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WarmProfile {
+    /// The warm key of its running stock.
+    pub key: String,
+    /// The running stock to keep, idle and building.
+    pub count: usize,
+    /// The warm key of its frozen stock; unused while `frozen_count` is 0.
+    pub frozen_key: String,
+    /// The frozen stock to keep, idle and building.
+    pub frozen_count: usize,
+    /// The create each build runs; its sandbox ID is minted anew for each.
+    pub create: CreateRequest,
+    /// The stock runs under its network.
+    pub network_open: bool,
+    /// What each build binds beside its create: the network its egress is admitted under. Stock
+    /// is built with no request mount.
+    pub options: StartOptions,
+    /// The last build of the profile that failed.
+    pub last_failure: Option<WarmFailure>,
+}
+
+/// A build of a profile's stock that failed: the refusal's code, what it said, and when.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WarmFailure {
+    /// The code of the failure, as the node's internal answers spell it.
+    pub code: &'static str,
+    /// What the failure said.
+    pub message: String,
+    /// When it failed, Unix milliseconds.
+    pub at_ms: i64,
+}
+
+/// What a build of stock is: its warm key, whether it runs under its network with egress open,
+/// and whether it is frozen into a local checkpoint before it enters the index.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StockBuild {
+    /// The warm key.
+    pub key: String,
+    /// The stock runs under its network with egress open.
+    pub network_open: bool,
+    /// The stock is captured into a local checkpoint once its application is up.
+    pub frozen: bool,
+}
+
+/// What a round of the stock probe did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WarmProbeReport {
+    /// Guests that answered.
+    pub answered: usize,
+    /// Stock destroyed: a failed probe, or idle stock ended at high pressure.
+    pub destroyed: usize,
+}
+
+impl<D: Driver + 'static> Engine<D> {
+    /// Builds warm stock: the steps of a boot or a restore with egress withheld, a probe once
+    /// the application is up, and the `warm` commit with no deadline. Refused `warm_ceiling` past
+    /// the warm ceiling and as capacity at elevated pressure.
+    pub fn build_warm(&self, request: WarmBuildRequest) -> Result<CreateOutcome> {
+        if request.key.is_empty() {
+            return Err(EngineError::invalid("a warm key is not empty"));
+        }
+        let spec = WarmSpec {
+            key: request.key,
+            network_open: request.network_open,
+            frozen: false,
+        };
+        self.create_with(
+            &request.create,
+            Some(&spec),
+            None,
+            &crate::entry::StartOptions::default(),
+        )
+    }
+
+    /// Builds frozen stock: the steps of a build, then a local memory checkpoint of the guest
+    /// once its application is up, committed `paused` as frozen stock in one seal commit that
+    /// owes the take its `after_restore` hook. It enters the index only once prepared; a restart
+    /// discards an unfinished build.
+    pub fn build_frozen(&self, request: WarmBuildRequest) -> Result<CreateOutcome> {
+        if request.key.is_empty() {
+            return Err(EngineError::invalid("a warm key is not empty"));
+        }
+        let spec = WarmSpec {
+            key: request.key,
+            network_open: false,
+            frozen: true,
+        };
+        self.create_with(&request.create, Some(&spec), None, &StartOptions::default())
+    }
+
+    /// Builds stock that binds `options` beside its create: the network its egress is admitted
+    /// under where the stock runs under its own. Stock is built with no request mount.
+    pub fn build_warm_with(
+        &self,
+        request: WarmBuildRequest,
+        options: StartOptions,
+    ) -> Result<CreateOutcome> {
+        if request.key.is_empty() {
+            return Err(EngineError::invalid("a warm key is not empty"));
+        }
+        if !options.mounts.is_empty() {
+            return Err(EngineError::invalid("stock is built with no request mount"));
+        }
+        let spec = WarmSpec {
+            key: request.key,
+            network_open: request.network_open,
+            frozen: false,
+        };
+        self.create_with(&request.create, Some(&spec), None, &options)
+    }
+
+    /// Builds stock as `build` says, of a template the node holds or, where `pull` names it, of
+    /// a registered template pulled first; `options` binds the network the stock's egress is
+    /// admitted under (withheld but where the stock runs under its network). Frozen stock never
+    /// opens its egress; a take does. Stock is built with no request mount and is never
+    /// resizable.
+    pub fn build_stock(
+        &self,
+        create: CreateRequest,
+        build: StockBuild,
+        pull: Option<crate::entry::TemplatePull>,
+        options: StartOptions,
+    ) -> Result<CreateOutcome> {
+        if build.key.is_empty() {
+            return Err(EngineError::invalid("a warm key is not empty"));
+        }
+        if !options.mounts.is_empty() {
+            return Err(EngineError::invalid("stock is built with no request mount"));
+        }
+        if create.vcpus_resize.is_some() || create.mem_resize.is_some() {
+            return Err(EngineError::invalid("stock is never resizable"));
+        }
+        let spec = WarmSpec {
+            key: build.key,
+            network_open: build.network_open && !build.frozen,
+            frozen: build.frozen,
+        };
+        match pull {
+            Some(pull) => self.create_pulling_as(create, pull, Some(&spec), None, options),
+            None => self.create_with(&create, Some(&spec), None, &options),
+        }
+    }
+
+    /// Takes warm stock, in the take's fixed order.
+    pub fn take(&self, request: TakeRequest) -> Result<CreateOutcome> {
+        self.take_with(request, StartOptions::default())
+    }
+
+    /// Takes warm stock, binding `options` beside the request: the request's live mounts, the
+    /// network its egress is admitted under, and the environment an application restart
+    /// delivers. Running stock is handed over as it runs; frozen stock is restored first.
+    pub fn take_with(&self, request: TakeRequest, options: StartOptions) -> Result<CreateOutcome> {
+        let core = &self.core;
+        core.check_alive()?;
+        // Step 1: the incarnation.
+        if let Some(target) = request.target_instance
+            && target != core.identity.instance()
+        {
+            return StaleInstanceSnafu.fail();
+        }
+        if core.gate.in_inventory() {
+            return Err(EngineError::recovering("its inventory"));
+        }
+        let operation = request.operation_id;
+        // Step 2: a take already committed answers the sandbox it took; a second delivery in
+        // flight is refused, retryably.
+        if let Some(entry) = self.taken_by(&operation)? {
+            return Ok(CreateOutcome {
+                sandbox: self.view(entry),
+                served_from: ServedFrom::Warm,
+                replayed: true,
+            });
+        }
+        let Some(_take) = core.stock.begin_take(operation) else {
+            return Err(EngineError::refused(Refusal::busy(
+                "a delivery of the take is in flight",
+                1_000,
+            )));
+        };
+        if let Some(entry) = self.taken_by(&operation)? {
+            return Ok(CreateOutcome {
+                sandbox: self.view(entry),
+                served_from: ServedFrom::Warm,
+                replayed: true,
+            });
+        }
+        // Step 3: validation; a request no stock satisfies costs nothing.
+        if request.budget.is_zero() {
+            return Err(EngineError::invalid("a take's budget is above 0"));
+        }
+        let deadline = Instant::now() + request.budget;
+        // A take's toolkit mounts are checked and their images held before any stock moves.
+        self.admit_toolkits(
+            &options,
+            false,
+            &agentrun_domain::MountSlots::default(),
+            request.budget,
+        )?;
+        // An application restart takes a place of the restore gate, past which it is refused
+        // as capacity.
+        let _restart_place = if request.restart_application {
+            Some(
+                RestorePlace::enter(&core.restore_gate, GateEntry::Take)
+                    .map_err(EngineError::refused)?,
+            )
+        } else {
+            None
+        };
+        // Step 4: idle to taken, oldest first, at most three picks.
+        let mut picks = 0;
+        let (entry, _lock) = loop {
+            picks += 1;
+            if picks > MOST_PICKS {
+                return Err(EngineError::NoWarm {
+                    stock_held: false,
+                    location: snafu::location!(),
+                });
+            }
+            let sandbox =
+                match core
+                    .stock
+                    .pick(request.tenant, &request.key, operation, request.offered)
+                {
+                    Pick::Taken(sandbox) => sandbox,
+                    Pick::StockHeld => {
+                        return Err(EngineError::NoWarm {
+                            stock_held: true,
+                            location: snafu::location!(),
+                        });
+                    }
+                    Pick::NoWarm => {
+                        return Err(EngineError::NoWarm {
+                            stock_held: false,
+                            location: snafu::location!(),
+                        });
+                    }
+                };
+            let lock = match core.lock(sandbox, Access::Mutate) {
+                Ok(lock) => lock,
+                Err(error) => {
+                    core.stock.unclaim(&sandbox);
+                    return Err(error);
+                }
+            };
+            match core.row(&sandbox) {
+                Some(entry)
+                    if entry.record.tenant_id == request.tenant
+                        && ((entry.state == NodeState::Warm
+                            && core.live.filed(&sandbox).is_some())
+                            || is_frozen_stock(&entry)) =>
+                {
+                    break (entry, lock);
+                }
+                _ => core.stock.remove(&sandbox),
+            }
+        };
+        // From here the sandbox is the caller's: a failure destroys it, but for a room or a
+        // capacity failure, which gives the stock back.
+        let sandbox = entry.sandbox_id;
+        let handed = if is_frozen_stock(&entry) {
+            self.thaw_stock(&entry, &request, &options, deadline)
+        } else {
+            self.hand_over_stock(&entry, &request, &options, deadline)
+        };
+        match handed {
+            Ok(outcome) => {
+                core.stock.remove(&sandbox);
+                Ok(outcome)
+            }
+            Err(TakeFailure::GiveBack(error)) => {
+                if let Err(release) = core.mounts.release(sandbox) {
+                    tracing::warn!(%sandbox, %release, "a given-back take's mounts were not released");
+                }
+                core.stock.unclaim(&sandbox);
+                Err(error)
+            }
+            Err(TakeFailure::Destroy(error)) => {
+                let current = core.row(&sandbox).unwrap_or(entry);
+                self.destroy_stock(&current, &operation, "take_failed");
+                Err(error)
+            }
+            Err(TakeFailure::Settled(error)) => {
+                core.stock.remove(&sandbox);
+                Err(error)
+            }
+        }
+    }
+
+    /// Step 5 for live mounts: each provider's room taken, then the servers acquired.
+    fn take_mounts(
+        &self,
+        entry: &SandboxEntry,
+        operation: OperationId,
+        options: &StartOptions,
+        generation: agentrun_identity::ExecutionGeneration,
+    ) -> std::result::Result<MountedLive, TakeFailure> {
+        let core = &self.core;
+        let sandbox = entry.sandbox_id;
+        if options.mounts.is_empty() {
+            return Ok(MountedLive::default());
+        }
+        match core
+            .mounts
+            .admit_live(sandbox, agentrun_mounts::StartKind::Take, &options.mounts)
+        {
+            Ok(()) => {}
+            Err(MountRefusal::Failed(error)) => {
+                return Err(TakeFailure::Destroy(Core::<D>::subsystem(
+                    "mount plane",
+                    "admit a take's live mounts",
+                    error,
+                )));
+            }
+            Err(refusal) => {
+                return Err(TakeFailure::GiveBack(EngineError::refused(
+                    Refusal::capacity(format!("a take's live mounts: {refusal}")),
+                )));
+            }
+        }
+        core.mounts
+            .set_up_live(sandbox, operation, entry.record.tenancy, generation)
+            .map_err(|error| {
+                TakeFailure::Destroy(Core::<D>::subsystem(
+                    "mount plane",
+                    "set up a take's live mounts",
+                    error,
+                ))
+            })
+    }
+
+    /// Steps 5 and 6 under the sandbox's lock, the VM running: the admission kept or opened
+    /// anew, egress opened, the guest's live mounts, the owed `after_restore` hook, and the
+    /// application restart with its intent recorded first.
+    #[allow(clippy::too_many_arguments)]
+    fn bind_take(
+        &self,
+        entry: &Arc<SandboxEntry>,
+        request: &TakeRequest,
+        options: &StartOptions,
+        mounted: &MountedLive,
+        generation: agentrun_identity::ExecutionGeneration,
+        deadline: Instant,
+    ) -> std::result::Result<Arc<SandboxEntry>, TakeFailure> {
+        let core = &self.core;
+        let sandbox = entry.sandbox_id;
+        let operation = request.operation_id;
+        let destroy = TakeFailure::Destroy;
+        // The stock's open admission is kept only under its own digest with no live mount;
+        // otherwise it is closed, and the take's network opens another.
+        let kept = admission_of(core, &sandbox)
+            .map_err(destroy)?
+            .filter(|(phase, _, _, run)| {
+                *phase == agentrun_net::AdmissionPhase::Open && *run == generation.0
+            })
+            .map(|(_, _, digest, _)| digest);
+        let keep = mounted.forwards.is_empty()
+            && options.toolkits.is_empty()
+            && kept.is_some()
+            && kept.as_deref()
+                == options
+                    .network
+                    .as_ref()
+                    .map(|binding| binding.policy_digest.as_str());
+        if !keep {
+            close_admission(core, &operation, sandbox).map_err(destroy)?;
+            if let Some(binding) = &options.network {
+                open_admission(
+                    core,
+                    &operation,
+                    sandbox,
+                    generation.0,
+                    binding,
+                    &mounted.forwards,
+                    options.toolkits.table().as_deref(),
+                )
+                .map_err(destroy)?;
+            }
+        }
+        core.network.open_egress(sandbox).map_err(|error| {
+            TakeFailure::Destroy(Core::<D>::subsystem(
+                "network",
+                "open a take's egress",
+                error,
+            ))
+        })?;
+        let Some((backend, generation)) = core.live.filed(&sandbox) else {
+            return Err(destroy(EngineError::WarmNotReady {
+                sandbox,
+                reason: "the node holds no handle of its VM".to_owned(),
+                location: snafu::location!(),
+            }));
+        };
+        let Some(target) = core.target(entry, backend, generation) else {
+            return Err(destroy(EngineError::invalid("stock names no execution")));
+        };
+        if !mounted.guest.is_empty() {
+            core.guest
+                .mount_live(&target, &mounted.guest, deadline)
+                .map_err(|error| destroy(guest_failure(sandbox, error)))?;
+            core.mounts.activate(sandbox).map_err(|error| {
+                destroy(Core::<D>::subsystem(
+                    "mount plane",
+                    "activate a take's live mounts",
+                    error,
+                ))
+            })?;
+        }
+        // The toolkit mounts after the live mounts, then the export path's placeholder.
+        let toolkit_mounts = options.toolkits.guest_mounts();
+        if !toolkit_mounts.is_empty() {
+            core.guest
+                .mount_toolkits(
+                    &target,
+                    crate::entry::toolkits::EXPORT_PORT,
+                    &toolkit_mounts,
+                    deadline,
+                )
+                .map_err(|error| destroy(guest_failure(sandbox, error)))?;
+        }
+        if let Some(path) = &options.toolkits.export_path {
+            core.guest
+                .place_placeholders(&target, std::slice::from_ref(path), deadline)
+                .map_err(|error| destroy(guest_failure(sandbox, error)))?;
+        }
+        // Step 6: the owed `after_restore` hook.
+        if entry.record.after_restore_owed {
+            let bound = core
+                .settings
+                .take_hook_bound
+                .min(deadline.saturating_duration_since(Instant::now()));
+            let key = format!("{operation}:{}", HookPoint::AfterRestore.as_str());
+            match core
+                .guest
+                .run_hook(&target, HookPoint::AfterRestore, &key, bound)
+            {
+                Ok(HookOutcome::Aborted { reason, .. }) => {
+                    return Err(destroy(EngineError::WarmNotReady {
+                        sandbox,
+                        reason: format!("its after_restore hook aborted: {reason}"),
+                        location: snafu::location!(),
+                    }));
+                }
+                Ok(outcome) => {
+                    if outcome != HookOutcome::Ran {
+                        tracing::warn!(%sandbox, ?outcome, "a take's after_restore did not pass");
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%sandbox, %error, "a take's after_restore had no answer");
+                }
+            }
+        }
+        // A take that names the memory guard tells the guest, which stock built with the
+        // guest's default.
+        if let Some(early_kill) = options.early_kill {
+            let bound = deadline.saturating_duration_since(Instant::now());
+            core.guest
+                .set_memory_guard(&target, early_kill, bound)
+                .map_err(|error| destroy(guest_failure(sandbox, error)))?;
+        }
+        if !request.restart_application {
+            return Ok(Arc::clone(entry));
+        }
+        // The configuration intent first: a restart finds stock with an unfinished intent and
+        // discards it.
+        let mut intent = entry.to_draft();
+        intent.updated_at_ms = core.now_ms();
+        intent.record.application =
+            section(&ApplicationIntent { take: operation }).map_err(destroy)?;
+        let intended = core
+            .commit(
+                &operation,
+                WriterUse::Step,
+                sandbox,
+                Some(intent),
+                &[],
+                None,
+            )
+            .map_err(destroy)?
+            .ok_or_else(|| destroy(EngineError::invalid("a take's intent wrote no row")))?;
+        let key = format!("{operation}:application");
+        core.guest
+            .restart_application(&target, &key, &options.environment, deadline)
+            .map_err(|error| {
+                destroy(EngineError::WarmNotReady {
+                    sandbox,
+                    reason: format!("its application did not restart: {error}"),
+                    location: snafu::location!(),
+                })
+            })?;
+        Ok(intended)
+    }
+
+    /// Step 7: `running` and the take's operation in one write; the run binds the take's labels,
+    /// lifecycle, network and a TTL counted from the take.
+    fn commit_take(
+        &self,
+        entry: &Arc<SandboxEntry>,
+        request: &TakeRequest,
+        options: &StartOptions,
+        restored: Option<(&OperationDraft, agentrun_identity::ExecutionId, BackendId)>,
+    ) -> std::result::Result<CreateOutcome, TakeFailure> {
+        let core = &self.core;
+        let sandbox = entry.sandbox_id;
+        let operation = request.operation_id;
+        let now = core.now_ms();
+        let mut draft = entry.to_draft();
+        draft.state = NodeState::Running;
+        draft.updated_at_ms = now;
+        draft.take_operation_id = Some(operation);
+        draft.record.labels = request.labels.clone();
+        draft.record.metadata = request.metadata.clone();
+        let ttl_secs = request
+            .lifecycle
+            .ttl_secs
+            .or((!core.settings.managed).then_some(core.settings.default_ttl_secs));
+        draft.record.lifecycle = LifecycleRecord {
+            ttl_secs,
+            on_expiry: request.lifecycle.on_expiry,
+            expiry_pause_kind: request.lifecycle.expiry_pause_kind.clone(),
+            auto_resume: request.lifecycle.auto_resume,
+            idle_timeout_secs: request.lifecycle.idle_timeout_secs,
+        };
+        draft.record.deadline_ms = running_deadline(core, ttl_secs, now);
+        draft.record.after_restore_owed = false;
+        draft.record.application = None;
+        // The take's environment is the guest's own: a pause of the disks alone reads it.
+        if let Some(mut boot) =
+            crate::entry::disk_pause::BootRecord::of(&draft.record).map_err(TakeFailure::Destroy)?
+        {
+            boot.environment = None;
+            boot.write(&mut draft.record)
+                .map_err(TakeFailure::Destroy)?;
+        }
+        draft.record.served_from = Some(ServedFrom::Warm);
+        draft.record.network =
+            network_section(options.network.as_ref()).map_err(TakeFailure::Destroy)?;
+        draft.record.mounts =
+            super::slots::mounts_section(&options.mounts).map_err(TakeFailure::Destroy)?;
+        let (toolkits, exports) =
+            super::toolkits::sections_of(&options.toolkits).map_err(TakeFailure::Destroy)?;
+        draft.record.toolkits = toolkits;
+        draft.record.exports = exports;
+        bind_protection(core, &mut draft.record, options);
+        let mut records = Vec::new();
+        if let Some((journal, execution, backend)) = restored {
+            draft.record.execution_id = Some(execution);
+            draft.record.backend_id = Some(backend);
+            draft.record.end_reason = None;
+            records.push(applied(
+                journal,
+                Some(serde_json::json!({ "execution_id": execution.to_string() })),
+                now,
+            ));
+        }
+        kp::kp_t1(&operation);
+        let committed = core
+            .commit(
+                &operation,
+                WriterUse::Step,
+                sandbox,
+                Some(draft),
+                &records,
+                None,
+            )
+            .map_err(TakeFailure::Destroy)?
+            .ok_or_else(|| {
+                TakeFailure::Destroy(EngineError::invalid("a take's commit wrote no row"))
+            })?;
+        kp::kp_t2(&operation);
+        if let Some((_, _, backend)) = restored {
+            core.live.with_launch(&backend, |launch| {
+                if let Some(reservation) = &launch.reservation {
+                    core.host_memory.guest_ready(reservation);
+                }
+            });
+        }
+        Ok(CreateOutcome {
+            sandbox: self.view(committed),
+            served_from: ServedFrom::Warm,
+            replayed: false,
+        })
+    }
+
+    /// Steps 5 to 7 of a take of running stock, under the sandbox's lock.
+    fn hand_over_stock(
+        &self,
+        entry: &Arc<SandboxEntry>,
+        request: &TakeRequest,
+        options: &StartOptions,
+        deadline: Instant,
+    ) -> std::result::Result<CreateOutcome, TakeFailure> {
+        let generation = entry.record.execution_generation;
+        let mounted = self.take_mounts(entry, request.operation_id, options, generation)?;
+        let bound = self.bind_take(entry, request, options, &mounted, generation, deadline)?;
+        self.commit_take(&bound, request, options, None)
+    }
+
+    /// A take of frozen stock: the stock's checkpoint restored under the restore gate, the
+    /// take's operation journaled with the `resuming` commit before a VM starts, then the steps
+    /// of a take of running stock. A capacity refusal gives the stock back; a restore that
+    /// proves no VM runs leaves the checkpoint available; one in doubt quarantines the row.
+    fn thaw_stock(
+        &self,
+        entry: &Arc<SandboxEntry>,
+        request: &TakeRequest,
+        options: &StartOptions,
+        deadline: Instant,
+    ) -> std::result::Result<CreateOutcome, TakeFailure> {
+        let core = &self.core;
+        let sandbox = entry.sandbox_id;
+        let operation = request.operation_id;
+        let give_back = TakeFailure::GiveBack;
+        let Some(snapshot) = entry.record.snapshot.clone() else {
+            return Err(TakeFailure::Destroy(EngineError::WarmNotReady {
+                sandbox,
+                reason: "frozen stock names no checkpoint".to_owned(),
+                location: snafu::location!(),
+            }));
+        };
+        let directory = std::path::PathBuf::from(&snapshot.directory);
+        let _place = RestorePlace::enter(&core.restore_gate, GateEntry::Take)
+            .map_err(|refusal| give_back(EngineError::refused(refusal)))?;
+        let generation = next_generation(entry.record.execution_generation).map_err(give_back)?;
+        let journal = begin(
+            operation,
+            sandbox,
+            &OperationRequest::Resume {
+                artifact_id: snapshot.artifact_id,
+                generation: generation.0,
+            },
+            None,
+        )
+        .map_err(give_back)?;
+        let size = entry.record.size;
+        let mut guard = StartGuard::new(core);
+        guard.hold_lease(
+            core.plan_launch(PlanStart::Restore, size.mem_mib())
+                .map_err(|refusal| give_back(EngineError::refused(refusal)))?,
+        );
+        guard.hold_reservation(
+            core.reserve_memory(request_class(core, &directory), size.mem_mib())
+                .map_err(|refusal| give_back(EngineError::refused(refusal)))?,
+        );
+        let mut resuming = entry.to_draft();
+        resuming.state = NodeState::Resuming;
+        resuming.updated_at_ms = core.now_ms();
+        resuming.record.execution_generation = generation;
+        let restoring = advance(&journal, OperationPhase::Restoring);
+        let resuming = match core
+            .commit_admitted(
+                &operation,
+                WriterUse::Step,
+                resuming,
+                std::slice::from_ref(&restoring),
+            )
+            .map_err(give_back)?
+        {
+            Ok(row) => row,
+            Err(refusal) => return Err(give_back(EngineError::refused(refusal))),
+        };
+        kp::kp_ft1(&operation);
+        let execution = ExecutionId::of_local_resume(operation);
+        let cancel = CancelFlag::new();
+        let template = resuming
+            .record
+            .start
+            .template_version
+            .clone()
+            .unwrap_or_default();
+        let input = RestoreInput {
+            sandbox,
+            tenant: sandbox.tenant(),
+            tenancy: resuming.record.tenancy,
+            operation,
+            checkpoint: &directory,
+            template: &template,
+            generation,
+            execution,
+            deadline,
+            cancel: &cancel,
+            // Every restore of stock owes its hook to the take, which runs it below.
+            after_restore: false,
+        };
+        let live = match restore_vm(core, &input, guard) {
+            Ok(live) => live,
+            Err(failure) => {
+                let proven = matches!(failure, RestoreFailure::NotStarted(_));
+                let error = settle_failed_restore(core, &resuming, &restoring, failure)
+                    .map_err(TakeFailure::Settled)?;
+                return Err(if proven {
+                    // The checkpoint stays available: the stock goes back to the index.
+                    TakeFailure::GiveBack(error)
+                } else {
+                    TakeFailure::Settled(error)
+                });
+            }
+        };
+        let backend = live.backend_id;
+        core.live.file(sandbox, live);
+        let mounted = self.take_mounts(&resuming, operation, options, generation)?;
+        let bound = self.bind_take(&resuming, request, options, &mounted, generation, deadline)?;
+        self.commit_take(
+            &bound,
+            request,
+            options,
+            Some((&restoring, execution, backend)),
+        )
+    }
+
+    /// Ends stock a take, a probe or a kill claimed; a failure leaves it to the sweep.
+    fn destroy_stock(
+        &self,
+        entry: &std::sync::Arc<SandboxEntry>,
+        operation: &OperationId,
+        reason: &str,
+    ) {
+        let core = &self.core;
+        core.stock.remove(&entry.sandbox_id);
+        if let Err(error) = end_run(core, entry, operation, None, Some(reason), false) {
+            tracing::error!(sandbox = %entry.sandbox_id, %error, "stock was not destroyed");
+        }
+    }
+
+    /// The row a committed take of `operation` took.
+    fn taken_by(&self, operation: &OperationId) -> Result<Option<std::sync::Arc<SandboxEntry>>> {
+        for shard in self.core.store.shards() {
+            if let Some(entry) = shard
+                .read(|view| view.row_by_take(operation))
+                .context(StoreSnafu)?
+            {
+                return Ok(self.core.row(&entry.sandbox_id));
+            }
+        }
+        Ok(None)
+    }
+
+    /// A warm kill: ends `sandbox` only while it is idle stock of `tenant` that nothing claims.
+    pub fn kill_warm(&self, tenant: TenantId, sandbox: SandboxId) -> Result<WarmKillOutcome> {
+        let core = &self.core;
+        core.check_alive()?;
+        if sandbox.tenant() != tenant {
+            return Ok(WarmKillOutcome::NotFound);
+        }
+        if core.stock.held_for(&sandbox).is_some() {
+            return Ok(WarmKillOutcome::HeldForOffer);
+        }
+        match core.stock.claim(&sandbox, StockClaim::Kill) {
+            Ok(()) => {}
+            Err(Some(StockClaim::Take(_))) => return Ok(WarmKillOutcome::Taken),
+            Err(Some(_)) => return Ok(WarmKillOutcome::Busy),
+            Err(None) => return Ok(WarmKillOutcome::NotFound),
+        }
+        let _lock = match core.lock(sandbox, Access::Mutate) {
+            Ok(lock) => lock,
+            Err(error) => {
+                core.stock.unclaim(&sandbox);
+                return Err(error);
+            }
+        };
+        let Some(entry) = core
+            .row(&sandbox)
+            .filter(|e| e.state == NodeState::Warm || is_frozen_stock(e))
+        else {
+            core.stock.remove(&sandbox);
+            return Ok(WarmKillOutcome::NotFound);
+        };
+        let operation = OperationId::new_create();
+        core.stock.remove(&sandbox);
+        end_run(core, &entry, &operation, None, Some("warm_retired"), false)?;
+        Ok(WarmKillOutcome::Ended)
+    }
+
+    /// One round of the stock probe: each idle running guest not probed for the period is
+    /// asked once, claimed first, at most `most`; a failed probe destroys the stock. At high
+    /// pressure idle stock is ended instead of probed.
+    pub fn probe_warm(&self, most: usize) -> WarmProbeReport {
+        let core = &self.core;
+        let mut report = WarmProbeReport::default();
+        if core.check_alive().is_err() || core.gate.in_inventory() {
+            return report;
+        }
+        let now = core.now_ms();
+        let period = i64::try_from(core.settings.warm_probe_period.as_millis()).unwrap_or(i64::MAX);
+        let high = core.pressure.lock().level() >= PressureLevel::High;
+        let due = if high {
+            core.stock.due_for_probe(now, 0, most)
+        } else {
+            core.stock.due_for_probe(now, period, most)
+        };
+        for sandbox in due {
+            let claim = if high {
+                StockClaim::Kill
+            } else {
+                StockClaim::Probe
+            };
+            if core.stock.claim(&sandbox, claim).is_err() {
+                continue;
+            }
+            let Ok(_lock) = core.lock(sandbox, Access::Mutate) else {
+                core.stock.unclaim(&sandbox);
+                continue;
+            };
+            let Some(entry) = core.row(&sandbox).filter(|e| e.state == NodeState::Warm) else {
+                core.stock.remove(&sandbox);
+                continue;
+            };
+            let operation = OperationId::new_create();
+            if high {
+                self.destroy_stock(&entry, &operation, "warm_pressure");
+                report.destroyed += 1;
+                continue;
+            }
+            let answered = core.live.filed(&sandbox).and_then(|(backend, generation)| {
+                let target = core.target(&entry, backend, generation)?;
+                Some(core.guest.probe(&target, core.settings.warm_probe_bound))
+            });
+            match answered {
+                Some(Ok(())) => {
+                    core.stock.probed(&sandbox, now);
+                    report.answered += 1;
+                }
+                Some(Err(error)) => {
+                    tracing::warn!(%sandbox, %error, "a guest of stock failed its probe");
+                    self.destroy_stock(&entry, &operation, "warm_probe_failed");
+                    report.destroyed += 1;
+                }
+                None => {
+                    self.destroy_stock(&entry, &operation, "warm_probe_failed");
+                    report.destroyed += 1;
+                }
+            }
+        }
+        report
+    }
+
+    /// The profiles of stock the node keeps by itself (a standalone node's own warm pools). A
+    /// profile whose running key was kept before keeps its last failure.
+    pub fn set_warm_profiles(&self, mut profiles: Vec<WarmProfile>) {
+        let mut held = self.core.warm_profiles.lock();
+        for profile in &mut profiles {
+            if profile.last_failure.is_none() {
+                profile.last_failure = held
+                    .iter()
+                    .find(|old| old.key == profile.key)
+                    .and_then(|old| old.last_failure.clone());
+            }
+        }
+        *held = profiles;
+    }
+
+    /// Now on the engine's wall clock, Unix milliseconds: the clock stock's `ready_at` reads.
+    pub fn wall_clock_ms(&self) -> i64 {
+        self.core.now_ms()
+    }
+
+    /// The profiles of stock the node keeps by itself, with each one's last failure.
+    pub fn warm_profiles(&self) -> Vec<WarmProfile> {
+        self.core.warm_profiles.lock().clone()
+    }
+
+    /// The size a boot of the template `reference` runs at when its create names none; none
+    /// where the node holds no such template.
+    pub fn template_size(&self, reference: &str) -> Option<agentrun_domain::Size> {
+        self.core
+            .assembly
+            .resolve_template(reference)
+            .ok()
+            .map(|template| template.spec.size)
+    }
+
+    /// Builds the stock each profile lacks, one sandbox at a time, its running stock first;
+    /// answers what each build did. A refusal (the ceiling, pressure, capacity) stops that tier
+    /// of the profile for this round and is kept as the profile's last failure.
+    pub fn refill_warm(&self) -> Vec<Result<SandboxId>> {
+        let core = &self.core;
+        let mut built = Vec::new();
+        if core.check_alive().is_err() || core.fence.is_closed() {
+            return built;
+        }
+        let profiles = core.warm_profiles.lock().clone();
+        let counts = core.stock.counts();
+        for profile in profiles {
+            let tenant = profile.create.sandbox_id.tenant();
+            let have = |key: &str| {
+                counts
+                    .iter()
+                    .find(|((t, k), _)| *t == tenant && k == key)
+                    .map_or(0, |(_, count)| count.ready + count.held + count.building)
+            };
+            let tiers = [
+                (profile.key.as_str(), profile.count, false),
+                (profile.frozen_key.as_str(), profile.frozen_count, true),
+            ];
+            for (key, wanted, frozen) in tiers {
+                if wanted == 0 || key.is_empty() {
+                    continue;
+                }
+                for _ in have(key)..wanted {
+                    let mut create = profile.create.clone();
+                    create.sandbox_id =
+                        SandboxId::from_uuid(tenant, Uuid::now_v7(), core.identity.node_tag());
+                    create.digest = agentrun_identity::SemanticDigest::of_bytes(
+                        create.sandbox_id.to_string().as_bytes(),
+                    );
+                    create.placement_operation_id = None;
+                    create.target_instance = None;
+                    let sandbox = create.sandbox_id;
+                    let result = self
+                        .build_stock(
+                            create,
+                            StockBuild {
+                                key: key.to_owned(),
+                                network_open: profile.network_open,
+                                frozen,
+                            },
+                            None,
+                            profile.options.clone(),
+                        )
+                        .map(|_| sandbox);
+                    if let Err(error) = &result {
+                        self.keep_failure(&profile.key, error);
+                    }
+                    let stop = result.is_err();
+                    built.push(result);
+                    if stop {
+                        break;
+                    }
+                }
+            }
+        }
+        built
+    }
+
+    /// Keeps `error` as the last failure of the profile of running key `key`.
+    fn keep_failure(&self, key: &str, error: &EngineError) {
+        use agentrun_error::ErrorExt as _;
+        let code = match error.status_code() {
+            agentrun_error::StatusCode::Internal(code) => code.as_str(),
+            agentrun_error::StatusCode::Public(answer) => answer.code.as_str(),
+        };
+        let failure = WarmFailure {
+            code,
+            message: error.to_string(),
+            at_ms: self.core.now_ms(),
+        };
+        if let Some(profile) = self
+            .core
+            .warm_profiles
+            .lock()
+            .iter_mut()
+            .find(|profile| profile.key == key)
+        {
+            profile.last_failure = Some(failure);
+        }
+    }
+
+    /// Rebuilds the warm index from the rows of stock, as a restart finds them: a row whose VM
+    /// the inventory holds is idle stock; an admission a crash left on stock that does not run
+    /// under its own network is closed.
+    pub(crate) fn rebuild_stock(&self) {
+        let core = &self.core;
+        for entry in core.store.live_rows() {
+            let Some(warm) = warm_section(&entry) else {
+                continue;
+            };
+            if is_frozen_stock(&entry) {
+                // Completed frozen stock is kept: it is idle, and its checkpoint takeable.
+                let charge = core.with_book(|book| book.charge_of(&entry));
+                core.stock.insert_frozen(
+                    entry.sandbox_id,
+                    entry.record.tenant_id,
+                    &warm.key,
+                    warm.ready_at_ms,
+                    charge,
+                );
+                continue;
+            }
+            if entry.state == NodeState::Warm && entry.record.application.is_some() {
+                // A take that restarted the application died before its commit.
+                let operation = OperationId::new_create();
+                if let Err(error) = end_run(
+                    core,
+                    &entry,
+                    &operation,
+                    None,
+                    Some("take_interrupted"),
+                    false,
+                ) {
+                    tracing::warn!(sandbox = %entry.sandbox_id, %error, "stock with an unfinished intent was not discarded");
+                }
+                continue;
+            }
+            if entry.state != NodeState::Warm || core.live.filed(&entry.sandbox_id).is_none() {
+                continue;
+            }
+            if !warm.network_open
+                && let Err(error) = core.network.close_egress(entry.sandbox_id)
+            {
+                tracing::warn!(sandbox = %entry.sandbox_id, %error, "stock's egress did not close");
+            }
+            let charge = core.with_book(|book| book.charge_of(&entry));
+            core.stock.insert(
+                entry.sandbox_id,
+                entry.record.tenant_id,
+                &warm.key,
+                warm.ready_at_ms,
+                charge,
+            );
+        }
+    }
+}
+
+/// Binds what a take names of the run's protection and recording: its replica period, the
+/// recording of the guest's diagnostics, and its source policy. Stock carries none of them, so
+/// a take that names none leaves the stock's as built.
+fn bind_protection<D: Driver + 'static>(
+    core: &Core<D>,
+    record: &mut agentrun_node_store::SandboxRecord,
+    options: &StartOptions,
+) {
+    if let Some(period) = options.replica_period_secs {
+        record.replica_period_secs = Some(period);
+    }
+    if let Some(ask) = &options.diagnostics {
+        let template = record.start.template_version.clone().unwrap_or_default();
+        let sentry = core
+            .assembly
+            .resolve_template(&template)
+            .is_ok_and(|resolved| resolved.spec.sentry);
+        let disk_mib = crate::engine::demand_of(record).disk_mib;
+        // A row keeps no class: stock is sold as the default class.
+        record.diagnostics = crate::entry::diagnostics::DiagnosticsSection::of(
+            ask,
+            sentry,
+            SandboxClass::LatencySensitive,
+            &template,
+            disk_mib,
+        );
+    }
+    if let Some(policy) = &options.source_policy {
+        record.start.source_policy = agentrun_node_store::Section::new(policy.clone());
+    }
+}
+
+/// The request a test builds stock of.
+#[cfg(test)]
+pub(crate) fn warm_request(create: CreateRequest, key: &str) -> WarmBuildRequest {
+    WarmBuildRequest {
+        create,
+        key: key.to_owned(),
+        network_open: false,
+    }
+}
+
+#[cfg(test)]
+#[path = "warm.test.rs"]
+mod tests;

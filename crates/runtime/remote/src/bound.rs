@@ -1,0 +1,289 @@
+//! The process's bounds by construction: the most threads its configuration lets it run, and
+//! its memory, a sum of terms each of which a setting bounds (it has no `MemoryMax`). No thread
+//! count of the process derives from the host's cores.
+
+use crate::error::{Result, StartSnafu};
+
+const MIB: u64 = 1 << 20;
+const KIB: u64 = 1 << 10;
+
+/// The permits of the serving runtime's blocking threads, by class.
+pub const GUEST_CACHE_WRITES: u64 = 32;
+pub const BACKGROUND_CACHE_WRITES: u64 = 16;
+pub const BACKGROUND_CACHE_LOOKS: u64 = 4;
+pub const WHOLE_FILE_FETCHES: u64 = 32;
+pub const RECORD_JOBS: u64 = 32;
+pub const HANDOFF_STEPS: u64 = 4;
+/// Blocking threads beyond the sum of the classes.
+pub const BLOCKING_SPARE: u64 = 8;
+/// The block-file pool's threads.
+pub const BLOCK_FILE_THREADS: u64 = 4;
+/// Prefault threads beyond `remote.prefault_threads_node`.
+pub const PREFAULT_SPARE: u64 = 8;
+
+/// The settings the bounds are computed from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BoundSettings {
+    /// `remote.serving_threads`.
+    pub serving_threads: u64,
+    /// `remote.background_threads`.
+    pub background_threads: u64,
+    /// `remote.device_ring_threads` (0 means 64).
+    pub device_ring_threads: u64,
+    /// `remote.device_io_threads`.
+    pub device_io_threads: u64,
+    /// `remote.waiting_read_threads`.
+    pub waiting_read_threads: u64,
+    /// `remote_block.range_provider.limits.max_requests`: the peer serves.
+    pub peer_serves: u64,
+    /// The serving runtime's blocking threads as configured; 0 is the default.
+    pub blocking_threads: u64,
+    /// The control channel's workers.
+    pub channel_workers: u64,
+    /// Queues of a device, for the refill threads.
+    pub device_queues: u64,
+    /// `machine.max_vcpus`.
+    pub max_vcpus: u64,
+    /// `snapshot.encode_threads`.
+    pub encode_threads: u64,
+    /// `remote.prefault_threads_node`.
+    pub prefault_threads_node: u64,
+    /// A thread's stack size, in bytes.
+    pub stack_bytes: u64,
+    /// `remote.decoded_cache_mib`.
+    pub decoded_cache_mib: u64,
+    /// `remote.window_budget_mib`.
+    pub window_budget_mib: u64,
+    /// `remote.background_budget`.
+    pub background_budget: u64,
+    /// `remote.response_piece_mib`: the pool's piece.
+    pub response_piece_mib: u64,
+}
+
+impl Default for BoundSettings {
+    fn default() -> Self {
+        BoundSettings {
+            serving_threads: 16,
+            background_threads: 2,
+            device_ring_threads: 64,
+            device_io_threads: 64,
+            waiting_read_threads: 64,
+            peer_serves: 32,
+            blocking_threads: 0,
+            channel_workers: 4,
+            device_queues: 4,
+            max_vcpus: 32,
+            encode_threads: 4,
+            prefault_threads_node: 32,
+            stack_bytes: 2 * MIB,
+            decoded_cache_mib: 128,
+            window_budget_mib: 512,
+            background_budget: 128,
+            response_piece_mib: 2,
+        }
+    }
+}
+
+impl BoundSettings {
+    fn ring_threads(&self) -> u64 {
+        if self.device_ring_threads == 0 {
+            64
+        } else {
+            self.device_ring_threads
+        }
+    }
+
+    /// The serving runtime's blocking threads by default: the sum of the permit classes they
+    /// serve, plus 8, so a permit never waits for a thread.
+    pub fn default_blocking_threads(&self) -> u64 {
+        self.waiting_read_threads
+            + GUEST_CACHE_WRITES
+            + BACKGROUND_CACHE_WRITES
+            + BACKGROUND_CACHE_LOOKS
+            + WHOLE_FILE_FETCHES
+            + self.peer_serves
+            + RECORD_JOBS
+            + HANDOFF_STEPS
+            + BLOCKING_SPARE
+    }
+
+    /// The serving runtime's blocking threads: the setting, refused below the default.
+    pub fn blocking_threads(&self) -> Result<u64> {
+        let floor = self.default_blocking_threads();
+        if self.blocking_threads == 0 {
+            return Ok(floor);
+        }
+        if self.blocking_threads < floor {
+            return StartSnafu {
+                reason: format!(
+                    "{} blocking threads are fewer than the {floor} the permit classes need",
+                    self.blocking_threads
+                ),
+            }
+            .fail();
+        }
+        Ok(self.blocking_threads)
+    }
+}
+
+/// The process's thread bound: the sum of its terms.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThreadBound {
+    pub terms: Vec<(&'static str, u64)>,
+}
+
+impl ThreadBound {
+    /// The bound of `settings`.
+    pub fn of(settings: &BoundSettings) -> Result<Self> {
+        let rings = settings.ring_threads();
+        let terms = vec![
+            ("serving runtime workers", settings.serving_threads),
+            (
+                "serving runtime blocking threads",
+                settings.blocking_threads()?,
+            ),
+            ("background runtime", settings.background_threads),
+            ("ring threads, two each", 2 * rings),
+            ("device I/O pool", settings.device_io_threads),
+            ("control ring", 1),
+            ("closing thread", 1),
+            ("control channel", 1 + settings.channel_workers),
+            (
+                "refill threads",
+                2 + settings.device_queues.min(settings.max_vcpus),
+            ),
+            ("encode threads", settings.encode_threads),
+            (
+                "prefault threads",
+                settings.prefault_threads_node + PREFAULT_SPARE,
+            ),
+            ("block-file threads", BLOCK_FILE_THREADS),
+        ];
+        Ok(ThreadBound { terms })
+    }
+
+    /// The bound.
+    pub fn total(&self) -> u64 {
+        self.terms.iter().map(|(_, n)| n).sum()
+    }
+
+    /// Refuses the start where a host limit (`kernel.pid_max`, `kernel.threads-max`, a
+    /// cgroup's `pids.max` or an ancestor's) is lower than the bound.
+    pub fn check(&self, limits: &[(String, u64)]) -> Result<()> {
+        let total = self.total();
+        for (name, limit) in limits {
+            if *limit < total {
+                return StartSnafu {
+                    reason: format!(
+                        "{name} is {limit}, lower than the {total} threads this process may run"
+                    ),
+                }
+                .fail();
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The host's limits on threads, read from the kernel and the process's cgroup and its
+/// ancestors. Empty off Linux.
+pub fn host_thread_limits() -> Vec<(String, u64)> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut limits = Vec::new();
+        for path in ["/proc/sys/kernel/pid_max", "/proc/sys/kernel/threads-max"] {
+            if let Some(value) = read_number(std::path::Path::new(path)) {
+                limits.push((path.to_string(), value));
+            }
+        }
+        if let Ok(text) = std::fs::read_to_string("/proc/self/cgroup")
+            && let Some(relative) = text.lines().find_map(|l| l.strip_prefix("0::"))
+        {
+            let mut dir =
+                std::path::PathBuf::from("/sys/fs/cgroup").join(relative.trim_start_matches('/'));
+            loop {
+                let file = dir.join("pids.max");
+                if let Some(value) = read_number(&file) {
+                    limits.push((file.display().to_string(), value));
+                }
+                if dir == std::path::Path::new("/sys/fs/cgroup") || !dir.pop() {
+                    break;
+                }
+            }
+        }
+        limits
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Vec::new()
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_number(path: &std::path::Path) -> Option<u64> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let text = text.trim();
+    if text == "max" {
+        return None;
+    }
+    text.parse().ok()
+}
+
+/// The process's memory bound: a sum of terms each of which a setting bounds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemoryBound {
+    pub terms: Vec<(&'static str, u64)>,
+}
+
+/// What the memory bound counts besides the settings: the node's load.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemoryLoad {
+    /// Devices with user copy off and their queues' bytes (queues × depth × request size).
+    pub device_queue_bytes: u64,
+    /// Open compressed generations, each holding 8 decoded frames of 64 KiB.
+    pub open_compressed_generations: u64,
+}
+
+impl MemoryBound {
+    /// The bound of `settings` under `load`.
+    pub fn of(settings: &BoundSettings, load: MemoryLoad) -> Result<Self> {
+        let threads = ThreadBound::of(settings)?.total();
+        let terms = vec![
+            ("decoded block cache", settings.decoded_cache_mib * MIB),
+            ("decode buffer pool", 32 * MIB),
+            ("spare user-copy buffers", 64 * MIB),
+            ("response pieces", 256 * MIB),
+            ("documents in flight", 2048 * MIB),
+            ("write-behind rooms", 384 * MIB),
+            ("window budget", settings.window_budget_mib * MIB),
+            (
+                "background requests in flight",
+                settings.background_budget * 4 * MIB,
+            ),
+            ("device queues", load.device_queue_bytes),
+            (
+                "prefault buffers",
+                (settings.prefault_threads_node + PREFAULT_SPARE) * MIB,
+            ),
+            (
+                "decoded memory frames",
+                load.open_compressed_generations * 8 * 64 * KIB,
+            ),
+            (
+                "frame pool for a handoff",
+                settings.encode_threads * 64 * KIB * 2,
+            ),
+            ("thread stacks", threads * settings.stack_bytes),
+        ];
+        Ok(MemoryBound { terms })
+    }
+
+    /// The bound, in bytes.
+    pub fn total(&self) -> u64 {
+        self.terms.iter().map(|(_, n)| n).sum()
+    }
+}
+
+#[cfg(test)]
+#[path = "bound.test.rs"]
+mod tests;

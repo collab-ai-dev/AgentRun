@@ -1,0 +1,18 @@
+[package]
+name = "agentrun-singleflight"
+description = "One question in flight per key: followers share the leader's answer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ahash.workspace = true
+parking_lot.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+
+[lints]
+workspace = true

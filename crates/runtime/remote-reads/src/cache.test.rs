@@ -1,0 +1,209 @@
+use std::fs::OpenOptions;
+use std::os::unix::fs::FileExt;
+
+use agentrun_identity::ObjectDigest;
+use bytes::Bytes;
+
+use super::*;
+
+fn object(size: u64) -> ObjectRef {
+    ObjectRef::new(ObjectName::Content(ObjectDigest::from_bytes([9; 32])), size)
+}
+
+fn pattern(len: usize) -> Vec<u8> {
+    (0..len).map(|i| (i % 249) as u8).collect()
+}
+
+#[test]
+fn a_run_is_written_data_then_records_and_read_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = SparseCache::new(dir.path()).unwrap();
+    let o = object(10 * CHUNK + 100);
+    assert!(
+        cache
+            .records(&o, 0..11)
+            .unwrap()
+            .iter()
+            .all(|r| !r.is_present())
+    );
+    let bytes = pattern(3 * CHUNK as usize);
+    // A run split across segments at odd places.
+    let run = [
+        Bytes::copy_from_slice(&bytes[..1000]),
+        Bytes::copy_from_slice(&bytes[1000..40_000]),
+        Bytes::copy_from_slice(&bytes[40_000..]),
+    ];
+    cache.write_run(&o, 2, &run).unwrap();
+    let records = cache.records(&o, 0..6).unwrap();
+    assert_eq!(
+        records.iter().map(|r| r.is_present()).collect::<Vec<_>>(),
+        vec![false, false, true, true, true, false]
+    );
+    for (i, record) in records[2..5].iter().enumerate() {
+        let start = i * CHUNK as usize;
+        record.check(&bytes[start..start + CHUNK as usize]).unwrap();
+    }
+    let mut back = vec![0u8; 3 * CHUNK as usize];
+    cache.read(&o, 2 * CHUNK, &mut back).unwrap();
+    assert_eq!(back, bytes);
+    // The short last chunk.
+    let tail = pattern(100);
+    cache
+        .write_run(&o, 10, &[Bytes::from(tail.clone())])
+        .unwrap();
+    let record = cache.records(&o, 10..11).unwrap()[0];
+    record.check(&tail).unwrap();
+}
+
+#[test]
+fn a_self_checked_object_writes_format_checked_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = SparseCache::new(dir.path()).unwrap();
+    let mut o = object(4 * CHUNK);
+    o.self_checked = true;
+    cache
+        .write_run(&o, 0, &[Bytes::from(pattern(2 * CHUNK as usize))])
+        .unwrap();
+    let records = cache.records(&o, 0..2).unwrap();
+    assert!(records.iter().all(|r| *r == ChunkRecord::FormatChecked));
+}
+
+#[test]
+fn clearing_records_makes_chunks_absent() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = SparseCache::new(dir.path()).unwrap();
+    let o = object(4 * CHUNK);
+    cache
+        .write_run(&o, 0, &[Bytes::from(pattern(4 * CHUNK as usize))])
+        .unwrap();
+    cache.clear(&o, 1..3).unwrap();
+    let present: Vec<_> = cache
+        .records(&o, 0..4)
+        .unwrap()
+        .iter()
+        .map(|r| r.is_present())
+        .collect();
+    assert_eq!(present, vec![true, false, false, true]);
+}
+
+#[test]
+fn corrupt_data_fails_its_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = SparseCache::new(dir.path()).unwrap();
+    let o = object(2 * CHUNK);
+    let bytes = pattern(2 * CHUNK as usize);
+    cache
+        .write_run(&o, 0, &[Bytes::from(bytes.clone())])
+        .unwrap();
+    let data = OpenOptions::new()
+        .write(true)
+        .open(cache.entry_dir(&o.name).join("data"))
+        .unwrap();
+    data.write_all_at(&[bytes[CHUNK as usize + 7] ^ 0xff], CHUNK + 7)
+        .unwrap();
+    let records = cache.records(&o, 0..2).unwrap();
+    let mut chunk = vec![0u8; CHUNK as usize];
+    cache.read(&o, CHUNK, &mut chunk).unwrap();
+    assert!(records[1].check(&chunk).is_err());
+    cache.read(&o, 0, &mut chunk).unwrap();
+    assert!(records[0].check(&chunk).is_ok());
+}
+
+#[test]
+fn an_absent_entry_is_remembered_and_a_write_makes_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = SparseCache::new(dir.path()).unwrap();
+    let o = object(CHUNK);
+    assert!(!cache.records(&o, 0..1).unwrap()[0].is_present());
+    assert!(!cache.entry_dir(&o.name).exists(), "a read makes no entry");
+    let mut buf = [0u8; 4];
+    assert!(cache.read(&o, 0, &mut buf).is_err());
+    cache
+        .write_run(&o, 0, &[Bytes::from(pattern(CHUNK as usize))])
+        .unwrap();
+    assert!(cache.records(&o, 0..1).unwrap()[0].is_present());
+}
+
+#[test]
+fn eviction_takes_only_entries_no_one_holds_and_leaves_no_half_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = SparseCache::new(dir.path()).unwrap();
+    let o = object(CHUNK);
+    cache
+        .write_run(&o, 0, &[Bytes::from(pattern(CHUNK as usize))])
+        .unwrap();
+    // This process holds it open: no eviction.
+    assert!(!cache.evict(&o.name).unwrap());
+    // Another process (another cache over the same directory) holds a shared lock.
+    let other = SparseCache::new(dir.path()).unwrap();
+    assert!(other.records(&o, 0..1).unwrap()[0].is_present());
+    cache.close(&o.name);
+    assert!(
+        !cache.evict(&o.name).unwrap(),
+        "the other holder's lock stops it"
+    );
+    other.close(&o.name);
+    assert!(cache.evict(&o.name).unwrap());
+    assert!(!cache.entry_dir(&o.name).exists());
+    assert_eq!(
+        cache
+            .counters()
+            .evicted
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+    assert!(!cache.evict(&o.name).unwrap());
+    // After the absent memory, the entry reads as absent.
+    std::thread::sleep(ABSENT_MEMORY);
+    assert!(!cache.records(&o, 0..1).unwrap()[0].is_present());
+}
+
+#[test]
+fn an_entry_held_exclusively_is_a_miss_not_a_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = SparseCache::new(dir.path()).unwrap();
+    let o = object(CHUNK);
+    cache
+        .write_run(&o, 0, &[Bytes::from(pattern(CHUNK as usize))])
+        .unwrap();
+    cache.close(&o.name);
+    let lock = std::fs::File::open(cache.entry_dir(&o.name).join("lock")).unwrap();
+    lock.lock().unwrap();
+    let records = cache.records(&o, 0..1).unwrap();
+    assert!(!records[0].is_present());
+    assert_eq!(
+        cache
+            .counters()
+            .held_exclusively
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+    lock.unlock().unwrap();
+}
+
+#[test]
+fn leftover_tombstones_are_swept_at_start() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join(".evicting-x-1/inner")).unwrap();
+    std::fs::create_dir_all(dir.path().join("sha256:keep")).unwrap();
+    SparseCache::new(dir.path()).unwrap();
+    assert!(!dir.path().join(".evicting-x-1").exists());
+    assert!(dir.path().join("sha256:keep").exists());
+}
+
+#[test]
+fn records_of_a_run_split_at_chunk_bounds_match_whole_chunks() {
+    let o = object(3 * CHUNK);
+    let bytes = pattern(2 * CHUNK as usize + 5);
+    let whole = run_records(&o, &[Bytes::from(bytes.clone())]);
+    let split = run_records(
+        &o,
+        &[
+            Bytes::copy_from_slice(&bytes[..3]),
+            Bytes::copy_from_slice(&bytes[3..CHUNK as usize + 1]),
+            Bytes::copy_from_slice(&bytes[CHUNK as usize + 1..]),
+        ],
+    );
+    assert_eq!(whole, split);
+    assert_eq!(whole.len(), 3 * 8);
+}

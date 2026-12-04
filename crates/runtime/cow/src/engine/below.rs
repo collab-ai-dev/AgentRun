@@ -1,0 +1,417 @@
+//! What lies below a writer: the sealed deltas it stands on, the chain index of its parent, and
+//! the base, and the owner of each block among them.
+//!
+//! An attach reads the index's header and CRC table only; an owner page is read and checked the
+//! first time a lookup reaches it, and a page whose CRC does not match fails only the requests
+//! that reach it. A switch keeps the index: the owners of the writers its switches sealed live in
+//! sparse owner pages above it, holding only the pages those writers wrote.
+
+use std::fs::File;
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+use std::sync::{Arc, OnceLock};
+
+use snafu::{ResultExt, ensure};
+
+use super::error::{
+    BlockSnafu, ChainFullSnafu, FileSnafu, FormatSnafu, IndexSnafu, PathIoSnafu, Result,
+};
+use super::io::{FileIo, FileRole, IoFactory};
+use super::live::LiveMap;
+use crate::chain_index::{INDEX_PAGE, IndexHeader, OWNER_ZERO, Owner};
+use crate::delta::{MAP_PAGE, MAX_LAYERS, Ownership, ParentKind, PartKind, check_chain_depth};
+use crate::device::{DEVICE_HEADER, DeviceDescriptor, MAX_DEVICE_NAME};
+use crate::file::{check_length, read_full, read_header};
+
+/// A sealed delta the writer stands on.
+#[derive(Debug)]
+pub(crate) struct Layer {
+    pub(crate) io: Arc<dyn FileIo>,
+    pub(crate) payload_offset: u64,
+    pub(crate) inode: u64,
+    pub(crate) name: String,
+}
+
+/// Where a block that the writer does not own reads from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Source {
+    /// Zero.
+    Zero,
+    /// The sealed delta at this position, newest first.
+    Layer(usize),
+    /// The base.
+    Base,
+}
+
+/// A chain index read a page at a time.
+#[derive(Debug)]
+pub(crate) struct LazyIndex {
+    header: IndexHeader,
+    io: Arc<dyn FileIo>,
+    pages: Box<[OnceLock<Box<[u8]>>]>,
+}
+
+impl LazyIndex {
+    /// Attaches the index `io` reads: its header and its CRC table, no owner page.
+    pub(crate) fn attach(io: Arc<dyn FileIo>, file_length: u64) -> Result<Self> {
+        let mut bytes = vec![0u8; INDEX_PAGE as usize];
+        read_full(io.as_ref(), &mut bytes, 0, "read the chain index header")?;
+        let mut header = IndexHeader::decode(&bytes).context(FormatSnafu)?;
+        let layout = header.layout();
+        ensure!(
+            file_length == layout.file_length,
+            IndexSnafu {
+                reason: "the index's length is not the one its size makes it",
+            }
+        );
+        let mut crcs = vec![0u8; layout.crc_len as usize];
+        read_full(
+            io.as_ref(),
+            &mut crcs,
+            INDEX_PAGE,
+            "read the chain index CRCs",
+        )?;
+        header
+            .attach_crcs(&crcs, file_length)
+            .context(FormatSnafu)?;
+        let pages = (0..layout.owner_pages).map(|_| OnceLock::new()).collect();
+        Ok(LazyIndex { header, io, pages })
+    }
+
+    pub(crate) fn header(&self) -> &IndexHeader {
+        &self.header
+    }
+
+    /// The owner of `block` in the index's chain.
+    pub(crate) fn owner(&self, block: u64) -> Result<Owner> {
+        self.header.check_block(block).context(FormatSnafu)?;
+        let page = block / INDEX_PAGE;
+        if !self.header.page_holds_owners(page) {
+            return Ok(Owner::Base);
+        }
+        let slot = &self.pages[page as usize];
+        let owners = match slot.get() {
+            Some(owners) => owners,
+            None => {
+                let mut owners = vec![0u8; INDEX_PAGE as usize].into_boxed_slice();
+                read_full(
+                    self.io.as_ref(),
+                    &mut owners,
+                    self.header.page_offset(page),
+                    "read a chain index page",
+                )?;
+                self.header.check_page(page, &owners).context(FormatSnafu)?;
+                // A race only reads the page twice.
+                let _ = slot.set(owners);
+                slot.get().map_or(&[][..], |o| &o[..])
+            }
+        };
+        self.header
+            .owner_in_page(block, owners)
+            .context(FormatSnafu)
+    }
+}
+
+/// The chain below a writer.
+#[derive(Debug)]
+pub(crate) struct Below {
+    /// Per owner page, the owners of the writers sealed by switches since the index: 0 leaves
+    /// the block to the index, 255 is an owned zero, and `j` is the writer sealed by the
+    /// `j`-th switch, which is the layer at position `shift - j`.
+    upper: Vec<Option<Arc<[u8]>>>,
+    shift: u8,
+    index: Option<Arc<LazyIndex>>,
+    /// Newest first: the writers sealed by switches, then the index's files.
+    layers: Vec<Arc<Layer>>,
+    base: Arc<dyn FileIo>,
+}
+
+impl Below {
+    /// The sealed deltas, newest first.
+    pub(crate) fn layers(&self) -> &[Arc<Layer>] {
+        &self.layers
+    }
+
+    /// The base.
+    pub(crate) fn base(&self) -> &Arc<dyn FileIo> {
+        &self.base
+    }
+
+    /// Where `block` reads from.
+    pub(crate) fn source(&self, block: u64) -> Result<Source> {
+        let page = (block / INDEX_PAGE) as usize;
+        if let Some(Some(upper)) = self.upper.get(page) {
+            match upper[(block % INDEX_PAGE) as usize] {
+                0 => {}
+                OWNER_ZERO => return Ok(Source::Zero),
+                j => {
+                    let at = usize::from(self.shift).checked_sub(usize::from(j));
+                    return match at {
+                        Some(at) if at < self.layers.len() => Ok(Source::Layer(at)),
+                        _ => IndexSnafu {
+                            reason: "an owner above the index is past the chain",
+                        }
+                        .fail(),
+                    };
+                }
+            }
+        }
+        match &self.index {
+            None => Ok(Source::Base),
+            Some(index) => match index.owner(block)? {
+                Owner::Base => Ok(Source::Base),
+                Owner::Zero => Ok(Source::Zero),
+                Owner::Layer(k) => {
+                    let at = usize::from(self.shift) + usize::from(k) - 1;
+                    ensure!(
+                        at < self.layers.len(),
+                        IndexSnafu {
+                            reason: "an owner of the index is past the chain",
+                        }
+                    );
+                    Ok(Source::Layer(at))
+                }
+            },
+        }
+    }
+
+    /// The view after a switch that seals the writer `sealed` with the live map `map` and
+    /// stands on it and on everything below it as before. Only the owner pages the writer wrote
+    /// are new.
+    pub(crate) fn over_sealed_writer(&self, sealed: Arc<Layer>, map: &LiveMap) -> Result<Below> {
+        ensure!(
+            self.layers.len() < MAX_LAYERS - 1,
+            ChainFullSnafu {
+                sealed: self.layers.len(),
+            }
+        );
+        let shift = self.shift + 1;
+        let mut upper = self.upper.clone();
+        let pages = map.blocks().div_ceil(INDEX_PAGE) as usize;
+        upper.resize(pages, None);
+        let mut bytes = vec![0u8; MAP_PAGE as usize];
+        for page in map.owned_pages() {
+            let mut owners: Vec<u8> = match &upper[page as usize] {
+                Some(old) => old.to_vec(),
+                None => vec![0; INDEX_PAGE as usize],
+            };
+            map.page_bytes(page, &mut bytes);
+            for (owner, byte) in owners.iter_mut().zip(&bytes) {
+                match Ownership::from_byte(*byte) {
+                    Some(Ownership::Data) => *owner = shift,
+                    Some(Ownership::Zero) => *owner = OWNER_ZERO,
+                    _ => {}
+                }
+            }
+            upper[page as usize] = Some(owners.into());
+        }
+        let mut layers = Vec::with_capacity(self.layers.len() + 1);
+        layers.push(sealed);
+        layers.extend(self.layers.iter().cloned());
+        Ok(Below {
+            upper,
+            shift,
+            index: self.index.clone(),
+            layers,
+            base: self.base.clone(),
+        })
+    }
+}
+
+/// Walks the chain below a writer whose parent is `kind` `name` in `dir`, by the names its
+/// headers give, and attaches the chain index beside the newest sealed delta, which must name
+/// the walked files by inode, in order.
+pub(crate) fn attach_below(
+    dir: &Path,
+    kind: ParentKind,
+    name: &str,
+    size: u64,
+    factory: &dyn IoFactory,
+) -> Result<Below> {
+    let mut layers: Vec<Arc<Layer>> = Vec::new();
+    let mut kind = kind;
+    let mut name = name.to_owned();
+    while kind == ParentKind::SealedDelta {
+        check_chain_depth(layers.len() + 1).context(FormatSnafu)?;
+        let path = dir.join(&name);
+        let file = File::open(&path).context(PathIoSnafu {
+            op: "open a sealed delta",
+            path: &path,
+        })?;
+        let inode = file
+            .metadata()
+            .context(PathIoSnafu {
+                op: "stat a sealed delta",
+                path: &path,
+            })?
+            .ino();
+        let io = factory.wrap(clone(&file, &path)?, FileRole::Layer);
+        let header = read_header(io.as_ref())?;
+        ensure!(
+            header.sealed,
+            FileSnafu {
+                reason: "a delta of the chain below the writer is not sealed",
+            }
+        );
+        ensure!(
+            header.part_kind == PartKind::Payload,
+            FileSnafu {
+                reason: "a remote part's descriptor holds no payload a disk engine reads",
+            }
+        );
+        header.check_parent_size(size).context(FormatSnafu)?;
+        check_length(&file, &header)?;
+        layers.push(Arc::new(Layer {
+            io,
+            payload_offset: header.payload_offset(),
+            inode,
+            name: name.clone(),
+        }));
+        kind = header.parent_kind;
+        name = header.parent_name;
+    }
+    let base = open_base(dir, kind, &name, size, factory)?;
+    let index = match layers.first() {
+        None => None,
+        Some(newest) => {
+            let index = open_index(dir, &newest.name, factory)?;
+            let header = index.header();
+            ensure!(
+                header.size() == size,
+                IndexSnafu {
+                    reason: "the index's size differs from the chain's",
+                }
+            );
+            let walked: Vec<u64> = layers.iter().map(|l| l.inode).collect();
+            ensure!(
+                header.inodes() == walked.as_slice(),
+                IndexSnafu {
+                    reason: "the index does not name the files its directory's chain walks to",
+                }
+            );
+            Some(Arc::new(index))
+        }
+    };
+    Ok(Below {
+        upper: Vec::new(),
+        shift: 0,
+        index,
+        layers,
+        base,
+    })
+}
+
+/// Opens `<name>.index` in `dir`.
+fn open_index(dir: &Path, name: &str, factory: &dyn IoFactory) -> Result<LazyIndex> {
+    let path = dir.join(format!("{name}.index"));
+    let file = File::open(&path).context(PathIoSnafu {
+        op: "open the chain index",
+        path: &path,
+    })?;
+    let length = file
+        .metadata()
+        .context(PathIoSnafu {
+            op: "stat the chain index",
+            path: &path,
+        })?
+        .len();
+    LazyIndex::attach(factory.wrap(file, FileRole::Index), length)
+}
+
+/// Opens the base: a raw file exactly the disk's size, or the read-only device a descriptor
+/// names, checked to be that exact incarnation.
+fn open_base(
+    dir: &Path,
+    kind: ParentKind,
+    name: &str,
+    size: u64,
+    factory: &dyn IoFactory,
+) -> Result<Arc<dyn FileIo>> {
+    let path = dir.join(name);
+    match kind {
+        ParentKind::RawFile => {
+            let file = File::open(&path).context(PathIoSnafu {
+                op: "open the base",
+                path: &path,
+            })?;
+            let length = file
+                .metadata()
+                .context(PathIoSnafu {
+                    op: "stat the base",
+                    path: &path,
+                })?
+                .len();
+            ensure!(
+                length == size,
+                FileSnafu {
+                    reason: "the raw base is not exactly the disk's size",
+                }
+            );
+            Ok(factory.wrap(file, FileRole::Base))
+        }
+        ParentKind::DeviceDescriptor => {
+            let descriptor = read_descriptor(&path)?;
+            ensure!(
+                descriptor.size == size,
+                FileSnafu {
+                    reason: "the device descriptor's size differs from the disk's",
+                }
+            );
+            let device_path = dir.join(&descriptor.name);
+            let device = File::open(&device_path).context(PathIoSnafu {
+                op: "open the device base",
+                path: &device_path,
+            })?;
+            let identity = agentrun_block_sys::BlockIdentity::read(&device).context(BlockSnafu)?;
+            identity
+                .verify(&agentrun_block_sys::ExpectedDevice {
+                    device_number: descriptor.device_number,
+                    size: descriptor.size,
+                    disk_sequence: descriptor.disk_sequence,
+                })
+                .context(BlockSnafu)?;
+            Ok(factory.wrap(device, FileRole::Base))
+        }
+        ParentKind::SealedDelta => FileSnafu {
+            reason: "a sealed delta is not a base",
+        }
+        .fail(),
+    }
+}
+
+/// Reads a device descriptor's fixed header and name, never its metadata.
+fn read_descriptor(path: &Path) -> Result<DeviceDescriptor> {
+    use std::os::unix::fs::FileExt;
+    let file = File::open(path).context(PathIoSnafu {
+        op: "open the device descriptor",
+        path,
+    })?;
+    let mut bytes = vec![0u8; DEVICE_HEADER + MAX_DEVICE_NAME];
+    let mut read = 0;
+    while read < bytes.len() {
+        let n = file
+            .read_at(&mut bytes[read..], read as u64)
+            .context(PathIoSnafu {
+                op: "read the device descriptor",
+                path,
+            })?;
+        if n == 0 {
+            break;
+        }
+        read += n;
+    }
+    bytes.truncate(read);
+    DeviceDescriptor::decode(&bytes).context(FormatSnafu)
+}
+
+/// A second descriptor of `file`.
+pub(crate) fn clone(file: &File, path: &Path) -> Result<File> {
+    file.try_clone().context(PathIoSnafu {
+        op: "duplicate a descriptor",
+        path,
+    })
+}
+
+#[cfg(test)]
+#[path = "below.test.rs"]
+mod tests;

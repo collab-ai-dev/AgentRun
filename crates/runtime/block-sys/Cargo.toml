@@ -1,0 +1,19 @@
+[package]
+name = "agentrun-block-sys"
+description = "Safe read-only block-device identity and size, file extents and mappings, and the copy of a file by its data extents"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+agentrun-error.workspace = true
+rustix.workspace = true
+snafu.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

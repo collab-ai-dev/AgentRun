@@ -1,0 +1,261 @@
+//! The kernel's connection and socket tables as the sweep reads and cuts them: conntrack dumps
+//! and deletes over ctnetlink, TCP socket dumps and destroys over sock_diag. Encoding and parsing
+//! are pure; only their sockets are Linux's.
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+use agentrun_network_policy::Family;
+
+use crate::nft::netlink::{
+    AF_INET, AF_INET6, Attrs, NFNL_SUBSYS_CTNETLINK, NLM_F_ACK, NLM_F_DUMP, NLM_F_REQUEST, attrs,
+    find, message, raw_message,
+};
+
+/// `IPCTNL_MSG_CT_NEW`: a dumped entry.
+pub const IPCTNL_MSG_CT_NEW: u16 = 0;
+/// `IPCTNL_MSG_CT_GET`.
+pub const IPCTNL_MSG_CT_GET: u16 = 1;
+/// `IPCTNL_MSG_CT_DELETE`.
+pub const IPCTNL_MSG_CT_DELETE: u16 = 2;
+
+const CTA_TUPLE_ORIG: u16 = 1;
+const CTA_MARK: u16 = 8;
+const CTA_ID: u16 = 12;
+const CTA_ZONE: u16 = 18;
+const CTA_FILTER: u16 = 25;
+const CTA_TUPLE_IP: u16 = 1;
+const CTA_IP_V4_SRC: u16 = 1;
+const CTA_IP_V6_SRC: u16 = 3;
+const CTA_FILTER_ORIG_FLAGS: u16 = 1;
+const CTA_FILTER_FLAG_IP_SRC: u32 = 1 << 0;
+
+/// `SOCK_DIAG_BY_FAMILY`.
+pub const SOCK_DIAG_BY_FAMILY: u16 = 20;
+/// `SOCK_DESTROY`.
+pub const SOCK_DESTROY: u16 = 21;
+const IPPROTO_TCP: u8 = 6;
+const INET_DIAG_REQ_LEN: usize = 56;
+const INET_DIAG_MSG_LEN: usize = 72;
+
+fn family_number(family: Family) -> u8 {
+    match family {
+        Family::V4 => AF_INET,
+        Family::V6 => AF_INET6,
+    }
+}
+
+/// A conntrack entry as a dump gives it: what the sweep judges and what a delete names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CtEntry {
+    /// The family.
+    pub family: Family,
+    /// The original direction's source.
+    pub source: IpAddr,
+    /// The zone (0 where none).
+    pub zone: u16,
+    /// The entry's mark.
+    pub mark: u32,
+    /// The entry's ID, where the kernel gave one.
+    pub id: Option<u32>,
+    /// The original tuple's attribute as the kernel sent it, which a delete names again.
+    pub tuple: Vec<u8>,
+}
+
+/// A conntrack dump request: the whole table of a family, or only the entries whose original
+/// source is `source`.
+pub fn ct_dump_request(family: Family, source: Option<IpAddr>, sequence: u32) -> Vec<u8> {
+    let mut attrs = Attrs::new();
+    if let Some(source) = source {
+        attrs.begin(CTA_TUPLE_ORIG);
+        attrs.begin(CTA_TUPLE_IP);
+        match source {
+            IpAddr::V4(v4) => attrs.bytes(CTA_IP_V4_SRC, &v4.octets()),
+            IpAddr::V6(v6) => attrs.bytes(CTA_IP_V6_SRC, &v6.octets()),
+        };
+        attrs.end();
+        attrs.end();
+        attrs.begin(CTA_FILTER);
+        attrs.ne32(CTA_FILTER_ORIG_FLAGS, CTA_FILTER_FLAG_IP_SRC);
+        attrs.end();
+    }
+    message(
+        NFNL_SUBSYS_CTNETLINK,
+        IPCTNL_MSG_CT_GET,
+        NLM_F_REQUEST | NLM_F_DUMP,
+        sequence,
+        family_number(family),
+        0,
+        &attrs.into_bytes(),
+    )
+}
+
+/// A conntrack delete of one dumped entry: its original tuple, zone and ID.
+pub fn ct_delete_request(entry: &CtEntry, sequence: u32) -> Vec<u8> {
+    let mut attrs = Attrs::new();
+    attrs.raw(&entry.tuple);
+    if entry.zone != 0 {
+        attrs.be16(CTA_ZONE, entry.zone);
+    }
+    if let Some(id) = entry.id {
+        attrs.be32(CTA_ID, id);
+    }
+    message(
+        NFNL_SUBSYS_CTNETLINK,
+        IPCTNL_MSG_CT_DELETE,
+        NLM_F_REQUEST | NLM_F_ACK,
+        sequence,
+        family_number(entry.family),
+        0,
+        &attrs.into_bytes(),
+    )
+}
+
+/// Parses one dumped conntrack entry: the payload after the netlink header.
+pub fn parse_ct_entry(payload: &[u8]) -> Option<CtEntry> {
+    let family = match *payload.first()? {
+        AF_INET => Family::V4,
+        AF_INET6 => Family::V6,
+        _ => return None,
+    };
+    let top = attrs(payload.get(4..)?)?;
+    let tuple_attr = find(&top, CTA_TUPLE_ORIG)?;
+    let tuple = attrs(tuple_attr.value)?;
+    let ip = attrs(find(&tuple, CTA_TUPLE_IP)?.value)?;
+    let source = match family {
+        Family::V4 => {
+            let bytes: [u8; 4] = find(&ip, CTA_IP_V4_SRC)?.value.get(..4)?.try_into().ok()?;
+            IpAddr::V4(Ipv4Addr::from(bytes))
+        }
+        Family::V6 => {
+            let bytes: [u8; 16] = find(&ip, CTA_IP_V6_SRC)?.value.get(..16)?.try_into().ok()?;
+            IpAddr::V6(Ipv6Addr::from(bytes))
+        }
+    };
+    // The tuple attribute as sent, re-framed: header, value, padding.
+    let mut raw = Attrs::new();
+    raw.begin(CTA_TUPLE_ORIG);
+    raw.raw(tuple_attr.value);
+    raw.end();
+    let raw = raw.into_bytes();
+    Some(CtEntry {
+        family,
+        source,
+        zone: find(&top, CTA_ZONE).and_then(|a| a.be16()).unwrap_or(0),
+        mark: find(&top, CTA_MARK).and_then(|a| a.be32()).unwrap_or(0),
+        id: find(&top, CTA_ID).and_then(|a| a.be32()),
+        tuple: raw,
+    })
+}
+
+/// How the sources of one IPv4 sweep read the root's table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DumpPlan {
+    /// One dump of the whole table, filtered here.
+    Whole,
+    /// A filtered dump for each source.
+    PerSource,
+}
+
+/// The plan of an IPv4 dump for `sources` sources: the whole table when its entries × 96 is
+/// below (sources − 1) × its buckets (a dump returns every entry, a filtered dump walks every
+/// bucket), per source otherwise and where the table's shape cannot be read.
+pub fn ipv4_dump_plan(sources: usize, entries: Option<u64>, buckets: Option<u64>) -> DumpPlan {
+    match (entries, buckets) {
+        (Some(entries), Some(buckets))
+            if entries.saturating_mul(96)
+                < (sources as u64).saturating_sub(1).saturating_mul(buckets) =>
+        {
+            DumpPlan::Whole
+        }
+        _ => DumpPlan::PerSource,
+    }
+}
+
+/// The plan of an IPv6 dump: always the whole table, since Linux 6.8 inverts the IPv6 address
+/// match of a filtered dump; the executor checks each entry's source itself.
+pub fn ipv6_dump_plan() -> DumpPlan {
+    DumpPlan::Whole
+}
+
+/// A TCP socket as sock_diag gives it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SockEntry {
+    /// The family.
+    pub family: Family,
+    /// The TCP state.
+    pub state: u8,
+    /// The local address.
+    pub local: IpAddr,
+    /// The local port.
+    pub local_port: u16,
+    /// The remote address.
+    pub remote: IpAddr,
+    /// The remote port.
+    pub remote_port: u16,
+    /// The socket's identity: the 48-byte `inet_diag_sockid` as the kernel sent it.
+    pub id: [u8; 48],
+}
+
+fn diag_request(family: Family, id: &[u8; 48]) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(INET_DIAG_REQ_LEN);
+    payload.push(family_number(family));
+    payload.push(IPPROTO_TCP);
+    payload.push(0);
+    payload.push(0);
+    payload.extend_from_slice(&u32::MAX.to_ne_bytes());
+    payload.extend_from_slice(id);
+    payload
+}
+
+/// A dump of every TCP socket of a family, in any state.
+pub fn sock_dump_request(family: Family, sequence: u32) -> Vec<u8> {
+    raw_message(
+        SOCK_DIAG_BY_FAMILY,
+        NLM_F_REQUEST | NLM_F_DUMP,
+        sequence,
+        &diag_request(family, &[0; 48]),
+    )
+}
+
+/// A destroy of one dumped socket (`SOCK_DESTROY`).
+pub fn sock_destroy_request(entry: &SockEntry, sequence: u32) -> Vec<u8> {
+    raw_message(
+        SOCK_DESTROY,
+        NLM_F_REQUEST | NLM_F_ACK,
+        sequence,
+        &diag_request(entry.family, &entry.id),
+    )
+}
+
+/// Parses one dumped socket: the payload after the netlink header.
+pub fn parse_sock_entry(payload: &[u8]) -> Option<SockEntry> {
+    if payload.len() < INET_DIAG_MSG_LEN {
+        return None;
+    }
+    let family = match payload[0] {
+        AF_INET => Family::V4,
+        AF_INET6 => Family::V6,
+        _ => return None,
+    };
+    let mut id = [0u8; 48];
+    id.copy_from_slice(&payload[4..52]);
+    let address = |bytes: &[u8]| -> Option<IpAddr> {
+        Some(match family {
+            Family::V4 => IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(bytes.get(..4)?).ok()?)),
+            Family::V6 => IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(bytes.get(..16)?).ok()?)),
+        })
+    };
+    Some(SockEntry {
+        family,
+        state: payload[1],
+        local_port: u16::from_be_bytes([id[0], id[1]]),
+        remote_port: u16::from_be_bytes([id[2], id[3]]),
+        local: address(&id[4..20])?,
+        remote: address(&id[20..36])?,
+        id,
+    })
+}
+
+#[cfg(test)]
+#[path = "conntrack.test.rs"]
+mod tests;

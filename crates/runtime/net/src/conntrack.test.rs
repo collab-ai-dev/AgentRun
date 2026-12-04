@@ -1,0 +1,121 @@
+use std::net::IpAddr;
+
+use agentrun_network_policy::Family;
+
+use super::*;
+use crate::nft::netlink::{Attrs, NLM_F_DUMP, split};
+
+fn ip(text: &str) -> IpAddr {
+    text.parse().unwrap()
+}
+
+/// A dumped entry as the kernel frames it: the netfilter header, then attributes.
+fn dumped(source: [u8; 4], zone: Option<u16>) -> Vec<u8> {
+    let mut attrs = Attrs::new();
+    attrs
+        .begin(1)
+        .begin(1)
+        .bytes(1, &source)
+        .bytes(2, &[1, 1, 1, 1])
+        .end();
+    attrs
+        .begin(2)
+        .u8(1, 6)
+        .be16(2, 4_000)
+        .be16(3, 443)
+        .end()
+        .end();
+    attrs.be32(8, 0x0010_0001).be32(12, 77);
+    if let Some(zone) = zone {
+        attrs.be16(18, zone);
+    }
+    let mut payload = vec![2, 0, 0, 0];
+    payload.extend_from_slice(&attrs.into_bytes());
+    payload
+}
+
+#[test]
+fn a_dumped_entry_parses_and_its_delete_names_it_again() {
+    let entry = parse_ct_entry(&dumped([10, 240, 0, 3], Some(9))).unwrap();
+    assert_eq!(entry.family, Family::V4);
+    assert_eq!(entry.source, ip("10.240.0.3"));
+    assert_eq!(entry.zone, 9);
+    assert_eq!(entry.mark, 0x0010_0001);
+    assert_eq!(entry.id, Some(77));
+    let delete = ct_delete_request(&entry, 5);
+    let parsed = split(&delete).unwrap();
+    assert_eq!(parsed[0].kind, (1 << 8) | IPCTNL_MSG_CT_DELETE);
+    let attrs = crate::nft::netlink::attrs(&parsed[0].payload[4..]).unwrap();
+    assert_eq!(attrs[0].kind, 1);
+    assert_eq!(
+        crate::nft::netlink::find(&attrs, 18).unwrap().be16(),
+        Some(9)
+    );
+    assert_eq!(
+        crate::nft::netlink::find(&attrs, 12).unwrap().be32(),
+        Some(77)
+    );
+    let unzoned = parse_ct_entry(&dumped([10, 240, 0, 5], None)).unwrap();
+    assert_eq!(unzoned.zone, 0);
+    assert!(parse_ct_entry(&[7, 0, 0, 0]).is_none());
+}
+
+#[test]
+fn a_filtered_dump_names_its_source() {
+    let whole = ct_dump_request(Family::V6, None, 1);
+    let parsed = split(&whole).unwrap();
+    assert_eq!(parsed[0].flags & NLM_F_DUMP, NLM_F_DUMP);
+    assert_eq!(parsed[0].payload[0], 10);
+    assert_eq!(parsed[0].payload.len(), 4);
+    let filtered = ct_dump_request(Family::V4, Some(ip("10.240.0.3")), 2);
+    let parsed = split(&filtered).unwrap();
+    let attrs = crate::nft::netlink::attrs(&parsed[0].payload[4..]).unwrap();
+    assert_eq!(attrs.len(), 2);
+    assert_eq!(attrs[1].kind, 25);
+}
+
+#[test]
+fn the_dump_plan_weighs_entries_against_buckets() {
+    // 1,000 entries × 96 against 3 × 262,144 buckets: one whole dump.
+    assert_eq!(
+        ipv4_dump_plan(4, Some(1_000), Some(262_144)),
+        DumpPlan::Whole
+    );
+    // A full table: each source alone.
+    assert_eq!(
+        ipv4_dump_plan(4, Some(200_000), Some(262_144)),
+        DumpPlan::PerSource
+    );
+    assert_eq!(
+        ipv4_dump_plan(1, Some(0), Some(262_144)),
+        DumpPlan::PerSource
+    );
+    assert_eq!(ipv4_dump_plan(64, None, Some(1)), DumpPlan::PerSource);
+    assert_eq!(ipv6_dump_plan(), DumpPlan::Whole);
+}
+
+#[test]
+fn a_dumped_socket_parses_and_its_destroy_carries_its_identity() {
+    let mut payload = vec![2u8, 6, 0, 0];
+    let mut id = [0u8; 48];
+    id[0..2].copy_from_slice(&4_097u16.to_be_bytes());
+    id[2..4].copy_from_slice(&51_000u16.to_be_bytes());
+    id[4..8].copy_from_slice(&[192, 0, 0, 8]);
+    id[20..24].copy_from_slice(&[169, 254, 0, 21]);
+    id[40..48].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+    payload.extend_from_slice(&id);
+    payload.extend_from_slice(&[0u8; 20]);
+    let entry = parse_sock_entry(&payload).unwrap();
+    assert_eq!(entry.state, 6);
+    assert_eq!(entry.local, ip("192.0.0.8"));
+    assert_eq!(entry.local_port, 4_097);
+    assert_eq!(entry.remote, ip("169.254.0.21"));
+    let destroy = sock_destroy_request(&entry, 3);
+    let parsed = split(&destroy).unwrap();
+    assert_eq!(parsed[0].kind, SOCK_DESTROY);
+    assert_eq!(parsed[0].payload.len(), 56);
+    assert_eq!(&parsed[0].payload[8..56], &id);
+    assert!(parse_sock_entry(&payload[..40]).is_none());
+    let dump = sock_dump_request(Family::V6, 1);
+    assert_eq!(split(&dump).unwrap()[0].payload[0], 10);
+}

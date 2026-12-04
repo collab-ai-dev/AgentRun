@@ -1,0 +1,84 @@
+// Generated from specs/openapi/internal.yaml by `npm run codegen`. Never edit by hand.
+
+use crate::models;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoreTemplateRegistration {
+    #[serde(rename = "runtime")]
+    pub runtime: std::collections::HashMap<String, serde_json::Value>,
+    #[serde(rename = "artifact_id")]
+    pub artifact_id: String,
+    #[serde(rename = "owner")]
+    pub owner: String,
+    #[serde(rename = "name")]
+    pub name: String,
+    #[serde(rename = "created_by")]
+    pub created_by: String,
+    #[serde(rename = "backend")]
+    pub backend: models::NodeBackend,
+    #[serde(rename = "manifest_digest")]
+    pub manifest_digest: String,
+    #[serde(rename = "origin")]
+    pub origin: String,
+    #[serde(rename = "durable_location")]
+    pub durable_location: String,
+    #[serde(rename = "object_digests")]
+    pub object_digests: Vec<String>,
+    /// The copy of each object the manifests name, as the operator's tool uploaded it; the store binds each, inserting a `present` row for a new one and refusing a reused one that is not `present`. Absent binds no copy.
+    #[serde(rename = "copies", skip_serializing_if = "Option::is_none")]
+    pub copies: Option<Vec<models::ObjectCopyRef>>,
+    /// The manifests of the images the template's root names (its layers and its image of metadata), as the registration carried them, kept with the version.
+    #[serde(rename = "lower_manifests", skip_serializing_if = "Option::is_none")]
+    pub lower_manifests: Option<Vec<std::collections::HashMap<String, serde_json::Value>>>,
+    #[serde(rename = "virtual_size")]
+    pub virtual_size: u64,
+    #[serde(rename = "grants", skip_serializing_if = "Option::is_none")]
+    pub grants: Option<Vec<String>>,
+    #[serde(rename = "start", skip_serializing_if = "Option::is_none")]
+    pub start: Option<models::TemplateStart>,
+    #[serde(rename = "startup", skip_serializing_if = "Option::is_none")]
+    pub startup: Option<models::TemplateStartup>,
+    #[serde(rename = "mount_slots", skip_serializing_if = "Option::is_none")]
+    pub mount_slots: Option<Vec<models::TemplateMountSlot>>,
+    #[serde(rename = "tools_release", skip_serializing_if = "Option::is_none")]
+    pub tools_release: Option<String>,
+}
+
+impl StoreTemplateRegistration {
+    pub fn new(
+        runtime: std::collections::HashMap<String, serde_json::Value>,
+        artifact_id: String,
+        owner: String,
+        name: String,
+        created_by: String,
+        backend: models::NodeBackend,
+        manifest_digest: String,
+        origin: String,
+        durable_location: String,
+        object_digests: Vec<String>,
+        virtual_size: u64,
+    ) -> StoreTemplateRegistration {
+        StoreTemplateRegistration {
+            runtime,
+            artifact_id,
+            owner,
+            name,
+            created_by,
+            backend,
+            manifest_digest,
+            origin,
+            durable_location,
+            object_digests,
+            copies: None,
+            lower_manifests: None,
+            virtual_size,
+            grants: None,
+            start: None,
+            startup: None,
+            mount_slots: None,
+            tools_release: None,
+        }
+    }
+}

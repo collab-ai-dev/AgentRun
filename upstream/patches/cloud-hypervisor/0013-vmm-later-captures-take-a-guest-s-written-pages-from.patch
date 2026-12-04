@@ -1,0 +1,890 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Wed, 2 Dec 2026 08:41:49 +0800
+Subject: [PATCH] vmm: later captures take a guest's written pages from its
+ dirty log
+
+A guest restored copy-on-write finds the pages it wrote in its pagemap,
+which shows every page written since the restore, so each capture of a
+guest that runs on held its whole working set.
+
+`PUT /api/v1/vm.written-pages {"source": "dirty_log"}` (no descriptor)
+starts the dirty log of a paused VM, which stays paused: shared memory
+and a VM with no copy-on-write or zero baseline are refused, and it is
+all or nothing (slots switched before one KVM refuses go back). From
+then on a capture into a layer takes each slot's KVM log ORed with its
+region's bitmap, taken and cleared word by word; pages outside the
+restore's saved ranges fail the capture ("the guest wrote pages outside
+the memory its restore saved"), and any failure gives every taken page
+back to the bitmaps.
+
+A VMM confined before it ran cannot open its own pagemap: `vm.restore`
+takes `pagemap: true` (with `memory_restore_mode: CopyOnWrite` and
+`resume: false`) and the VMM's /proc/<pid>/pagemap as the last
+descriptor, which the manager opens with CAP_SYS_ADMIN lowered. The VMM
+checks it on the VMM thread: a fresh anonymous page must read neither
+present nor swapped, and present once written with 0xA5.
+
+A pagemap's private ranges now come from PAGEMAP_SCAN (Linux 6.7), else
+from reading entries 131072 at a time as before; found ranges join over
+gaps of at most 8 pages. The VMM thread's filter allows the ioctl.
+Logic in vmm/src/pagemap/scan.rs, vmm/src/memory_manager/written.rs,
+vmm/src/vm/written_pages.rs.
+
+Feature: `written_pages_from_dirty_log`.
+---
+ vmm/src/api/http/carried.rs       |   4 +-
+ vmm/src/carried.rs                |   2 +
+ vmm/src/memory_manager.rs         |   3 +-
+ vmm/src/memory_manager/capture.rs |  32 +++-
+ vmm/src/memory_manager/written.rs | 256 ++++++++++++++++++++++++++++++
+ vmm/src/pagemap.rs                |   7 +-
+ vmm/src/pagemap/scan.rs           | 247 ++++++++++++++++++++++++++++
+ vmm/src/restore_options.rs        |  13 +-
+ vmm/src/seccomp_filters.rs        |   2 +
+ vmm/src/vm.rs                     |   1 +
+ vmm/src/vm/written_pages.rs       |  66 ++++++++
+ 11 files changed, 623 insertions(+), 10 deletions(-)
+ create mode 100644 vmm/src/memory_manager/written.rs
+ create mode 100644 vmm/src/pagemap/scan.rs
+ create mode 100644 vmm/src/vm/written_pages.rs
+
+diff --git a/vmm/src/api/http/carried.rs b/vmm/src/api/http/carried.rs
+index e1052a9..c1336f8 100644
+--- a/vmm/src/api/http/carried.rs
++++ b/vmm/src/api/http/carried.rs
+@@ -25,7 +25,7 @@
+ use crate::cpu::cgroup;
+ use crate::memory_manager::read_advice;
+ use crate::seccomp_filters::ahead as threads_ahead;
+-use crate::vm::ahead;
++use crate::vm::{ahead, written_pages};
+ 
+ /// Work for the VMM thread: it answers a body, or none.
+ pub(crate) type Job = Box<dyn FnOnce(&mut Vmm) -> anyhow::Result<Option<Vec<u8>>> + Send>;
+@@ -62,6 +62,8 @@ pub(crate) fn new(why: impl Into<String>) -> Self {
+     ("vm.vcpu-cgroup", cgroup::accept),
+     // How the kernel reads guest memory and pmem files in from their files.
+     ("vm.memory-read-advice", read_advice::accept),
++    // Later captures take the pages a paused guest writes from the dirty log.
++    ("vm.written-pages", written_pages::accept),
+ ];
+ 
+ /// Parses a body that must be present; unknown fields are the type's to
+diff --git a/vmm/src/carried.rs b/vmm/src/carried.rs
+index bdf139f..09cd5d7 100644
+--- a/vmm/src/carried.rs
++++ b/vmm/src/carried.rs
+@@ -29,6 +29,8 @@
+     "memory_read_advice",
+     // A restore maps memory layers over its base; a capture writes into a layer.
+     "memory_layers",
++    // `vm.written-pages {"source": "dirty_log"}`; a restore may lend its pagemap.
++    "written_pages_from_dirty_log",
+ ];
+ 
+ /// The feature strings of the carried changes.
+diff --git a/vmm/src/memory_manager.rs b/vmm/src/memory_manager.rs
+index 860204d..f2dd474 100644
+--- a/vmm/src/memory_manager.rs
++++ b/vmm/src/memory_manager.rs
+@@ -70,6 +70,7 @@
+ mod file_layout;
+ mod pieces;
+ pub(crate) mod read_advice;
++pub(crate) mod written;
+ 
+ struct UffdHandler {
+     stop_event: EventFd,
+@@ -1046,7 +1047,7 @@ fn mmap_cow_saved_regions(
+         pieces::map(&guest_memory, &memory_file, saved_regions, self.thp)?;
+         read_advice::restored(&guest_memory).map_err(Error::SnapshotMmap)?;
+         // Landlock applies after the restore, so the pagemap is opened here.
+-        self.cow_source = match PageMap::open() {
++        self.cow_source = match written::restore_pagemap()? {
+             Ok(pagemap) => Some(CowSource {
+                 file: memory_file,
+                 ranges: saved_regions.clone(),
+diff --git a/vmm/src/memory_manager/capture.rs b/vmm/src/memory_manager/capture.rs
+index 0983236..ada5e6a 100644
+--- a/vmm/src/memory_manager/capture.rs
++++ b/vmm/src/memory_manager/capture.rs
+@@ -27,6 +27,7 @@
+ use super::MemoryManager;
+ use super::file_layout::{Layout, merged};
+ use super::pieces::file_size;
++use super::written;
+ use crate::snapshot_options::{self, Layer};
+ 
+ /// The most bytes one write of guest memory covers: a direct write pins
+@@ -56,12 +57,33 @@ fn capture(mm: &MemoryManager, layer: &Layer) -> io::Result<()> {
+             "the layer holds {size} bytes, fewer than its offset and the guest's memory ({need})"
+         )));
+     }
+-    let written = written_pages(mm, &layout)?;
+-    write_pages(mm, layer, &layout, &written)
++    let (written, taken) = written_pages(mm, &layout)?;
++    write_pages(mm, layer, &layout, &written).inspect_err(|_| mm.give_back(&taken))
+ }
+ 
+-/// The file ranges of the pages the guest wrote over its baseline.
+-fn written_pages(mm: &MemoryManager, layout: &Layout) -> io::Result<Vec<Range<u64>>> {
++/// The file ranges of the pages the guest wrote over its baseline, and the
++/// guest ranges taken from the dirty log, which a failure gives back.
++type Taken = (Vec<Range<u64>>, Vec<Range<u64>>);
++
++fn written_pages(mm: &MemoryManager, layout: &Layout) -> io::Result<Taken> {
++    if written::dirty_log_runs() {
++        let baseline = mm
++            .baseline()
++            .ok_or_else(|| io::Error::other("the guest has no baseline"))?;
++        if baseline != *layout {
++            return Err(io::Error::other(
++                "the baseline's ranges differ from the snapshot's",
++            ));
++        }
++        let taken = mm.take_written()?;
++        return match baseline.to_file(&taken) {
++            Ok(file) => Ok((file, taken)),
++            Err(e) => {
++                mm.give_back(&taken);
++                Err(e)
++            }
++        };
++    }
+     let source = mm.cow_source.as_ref().ok_or_else(|| {
+         io::Error::other("a capture into a layer requires a copy-on-write source")
+     })?;
+@@ -80,7 +102,7 @@ fn written_pages(mm: &MemoryManager, layout: &Layout) -> io::Result<Vec<Range<u6
+             found.push(file + range.start..file + range.end);
+         }
+     }
+-    Ok(merged(found))
++    Ok((merged(found), Vec::new()))
+ }
+ 
+ fn pwrite_all(file: &File, mut host: *const u8, mut len: u64, mut offset: u64) -> io::Result<()> {
+diff --git a/vmm/src/memory_manager/written.rs b/vmm/src/memory_manager/written.rs
+new file mode 100644
+index 0000000..cdbec57
+--- /dev/null
++++ b/vmm/src/memory_manager/written.rs
+@@ -0,0 +1,256 @@
++// Copyright © 2026 AgentRun contributors
++//
++// SPDX-License-Identifier: Apache-2.0
++//
++
++//! The pages a guest wrote, for a capture into a layer and for rounds.
++//!
++//! A capture writes into a layer the pages the guest wrote over a baseline:
++//! the memory file a copy-on-write restore maps (the pages its pagemap shows
++//! as private copies), or, for a guest booted with private memory, zero (the
++//! pages present or swapped other than the shared zero page), installed by
++//! the guest's first cold capture or round. Once the manager starts the dirty
++//! log of a paused guest, each later capture takes every slot's KVM log ORed
++//! with the region's bitmap, taken and cleared word by word, instead of
++//! scanning: the pagemap would show every page written since the restore.
++//! Pages a capture takes and does not keep go back into the bitmaps, so no
++//! page leaves both records.
++
++use std::ops::Range;
++use std::sync::{Mutex, MutexGuard};
++use std::{io, iter};
++
++use log::info;
++use vm_allocator::page_size::get_page_size;
++use vm_memory::{Address, GuestAddress, GuestAddressSpace, GuestMemoryBackend, GuestMemoryRegion};
++use vm_migration::protocol::MemoryRangeTable;
++
++use super::file_layout::{Layout, merged};
++use super::{MemoryManager, MemoryRangePolicy};
++use crate::pagemap::PageMap;
++use crate::pagemap::scan::{Find, scan};
++use crate::restore_options;
++
++struct State {
++    /// The dirty log runs: captures and rounds take it.
++    dirty_log: bool,
++    /// A cold guest's zero baseline: the saved ranges its first capture or
++    /// round laid out.
++    zero: Option<MemoryRangeTable>,
++}
++
++static STATE: Mutex<State> = Mutex::new(State {
++    dirty_log: false,
++    zero: None,
++});
++
++fn state() -> MutexGuard<'static, State> {
++    STATE.lock().unwrap_or_else(|p| p.into_inner())
++}
++
++/// The pagemap a restore keeps for its captures: the one the request lent,
++/// checked to be this process's, or this process's own.
++pub(crate) fn restore_pagemap() -> Result<io::Result<PageMap>, super::Error> {
++    let Some(lent) = restore_options::with(|o| o.pagemap.take()).flatten() else {
++        return Ok(PageMap::open());
++    };
++    let pagemap = PageMap::lent(lent);
++    pagemap
++        .check_own(get_page_size())
++        .map_err(super::Error::SnapshotMmap)?;
++    Ok(Ok(pagemap))
++}
++
++/// Forgets the baseline and the log: a new restore lays out its own.
++pub(crate) fn reset() {
++    let mut state = state();
++    state.dirty_log = false;
++    state.zero = None;
++}
++
++pub(crate) fn dirty_log_runs() -> bool {
++    state().dirty_log
++}
++
++pub(crate) fn zero_baseline() -> Option<MemoryRangeTable> {
++    state().zero.clone()
++}
++
++fn bitmap_ranges(bitmap: &[u64], base: u64, page: u64) -> Vec<Range<u64>> {
++    let mut out: Vec<Range<u64>> = Vec::new();
++    for (w, word) in bitmap.iter().enumerate() {
++        let mut word = *word;
++        while word != 0 {
++            let bit = u64::from(word.trailing_zeros());
++            word &= word - 1;
++            let at = base + (w as u64 * 64 + bit) * page;
++            match out.last_mut() {
++                Some(last) if last.end == at => last.end = at + page,
++                _ => out.push(at..at + page),
++            }
++        }
++    }
++    out
++}
++
++impl MemoryManager {
++    /// Guest memory is shared: no capture into a layer takes it.
++    pub(crate) fn has_shared_ram(&self) -> bool {
++        self.guest_memory
++            .memory()
++            .iter()
++            .any(|r| r.flags() & libc::MAP_SHARED != 0)
++    }
++
++    /// The baseline a capture compares against, as the memory file's layout.
++    pub(crate) fn baseline(&self) -> Option<Layout> {
++        if let Some(source) = &self.cow_source {
++            return Some(Layout::of(&source.ranges));
++        }
++        zero_baseline().as_ref().map(Layout::of)
++    }
++
++    /// Starts the dirty log, all or nothing, and clears the bitmaps.
++    pub(crate) fn start_written_log(&mut self) -> io::Result<()> {
++        if dirty_log_runs() {
++            return Ok(());
++        }
++        if self.has_shared_ram() {
++            return Err(io::Error::other("the guest's memory is shared"));
++        }
++        if self.baseline().is_none() {
++            return Err(io::Error::other(
++                "the guest has no copy-on-write or zero baseline",
++            ));
++        }
++        if let Err(e) = self.vm.start_dirty_log() {
++            // Slots switched before the one KVM refused go back.
++            self.vm.stop_dirty_log().ok();
++            return Err(io::Error::other(format!(
++                "Error starting the dirty log: {e}"
++            )));
++        }
++        for region in self.guest_memory.memory().iter() {
++            (**region).bitmap().reset();
++        }
++        state().dirty_log = true;
++        info!("The dirty log runs: captures take the pages it holds");
++        Ok(())
++    }
++
++    /// Takes and clears every slot's KVM log ORed with its region's bitmap,
++    /// as guest ranges. A failure gives back every page taken.
++    pub(crate) fn take_written(&self) -> io::Result<Vec<Range<u64>>> {
++        let page = get_page_size();
++        let memory = self.guest_memory.memory();
++        let mut taken: Vec<Range<u64>> = Vec::new();
++        for mapping in &self.guest_ram_mappings {
++            let region = memory.find_region(GuestAddress(mapping.gpa));
++            let logged = match self
++                .vm
++                .get_dirty_log(mapping.slot, mapping.gpa, mapping.size)
++            {
++                Ok(logged) => logged,
++                Err(e) => {
++                    self.give_back(&taken);
++                    return Err(io::Error::other(format!(
++                        "Error reading the dirty log: {e}"
++                    )));
++                }
++            };
++            let Some(region) = region else {
++                self.give_back(&taken);
++                return Err(io::Error::other(format!(
++                    "no guest memory at {:#x}",
++                    mapping.gpa
++                )));
++            };
++            let device = (**region).bitmap().get_and_reset();
++            let words: Vec<u64> = logged
++                .iter()
++                .zip(device.iter().chain(iter::repeat(&0)))
++                .map(|(a, b)| a | b)
++                .collect();
++            taken.extend(bitmap_ranges(&words, mapping.gpa, page));
++        }
++        Ok(merged(taken))
++    }
++
++    /// Puts guest ranges back into the bitmaps, for a later take.
++    pub(crate) fn give_back(&self, guest: &[Range<u64>]) {
++        let memory = self.guest_memory.memory();
++        for range in guest {
++            let mut at = range.start;
++            while at < range.end {
++                let Some(region) = memory.find_region(GuestAddress(at)) else {
++                    break;
++                };
++                let start = region.start_addr().raw_value();
++                let end = range.end.min(start + region.len());
++                (**region)
++                    .bitmap()
++                    .set_addr_range((at - start) as usize, (end - at) as usize);
++                at = end;
++            }
++        }
++    }
++
++    /// The pages a pagemap finds in each saved range of `layout`, as file
++    /// ranges.
++    pub(crate) fn found(
++        &self,
++        pagemap: &PageMap,
++        layout: &Layout,
++        find: Find,
++    ) -> io::Result<Vec<Range<u64>>> {
++        let page = get_page_size();
++        let memory = self.guest_memory.memory();
++        let mut out = Vec::new();
++        for (gpa, len, file) in layout.ranges() {
++            let host = memory
++                .get_host_address(GuestAddress(*gpa))
++                .map_err(io::Error::other)? as u64;
++            let ranges = match scan(pagemap.file(), host, *len, find, page)? {
++                Some(ranges) => ranges,
++                // Without PAGEMAP_SCAN a page's entry does not tell the zero
++                // page from a written one: every present page is taken.
++                None => pagemap.private_ranges(host, *len)?,
++            };
++            out.extend(ranges.into_iter().map(|r| file + r.start..file + r.end));
++        }
++        Ok(merged(out))
++    }
++
++    /// Installs a cold guest's zero baseline: the saved ranges it lays out.
++    pub(crate) fn install_zero_baseline(&self, ranges: MemoryRangeTable) -> io::Result<()> {
++        if self.cow_source.is_some() {
++            return Err(io::Error::other(
++                "a guest restored copy-on-write has its restore's baseline",
++            ));
++        }
++        if self.has_shared_ram() {
++            return Err(io::Error::other("the guest's memory is shared"));
++        }
++        state().zero = Some(ranges);
++        Ok(())
++    }
++
++    /// The saved ranges the memory file lays out now.
++    pub(crate) fn saved_ranges(&self) -> io::Result<MemoryRangeTable> {
++        self.memory_range_table(MemoryRangePolicy::SkipPersisted)
++            .map_err(|e| io::Error::other(format!("{e:?}")))
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_bitmap_gives_page_runs() {
++        assert_eq!(
++            bitmap_ranges(&[0b1011, 1 << 63, 1], 0x1000, 0x1000),
++            vec![0x1000..0x3000, 0x4000..0x5000, 0x80000..0x82000]
++        );
++    }
++}
+diff --git a/vmm/src/pagemap.rs b/vmm/src/pagemap.rs
+index b87e9fc..4444bda 100644
+--- a/vmm/src/pagemap.rs
++++ b/vmm/src/pagemap.rs
+@@ -13,6 +13,8 @@
+ 
+ use vm_allocator::page_size::get_page_size;
+ 
++pub(crate) mod scan;
++
+ const PRESENT: u64 = 1 << 63;
+ const SWAPPED: u64 = 1 << 62;
+ const FILE_PAGE: u64 = 1 << 61;
+@@ -36,6 +38,9 @@ pub(crate) fn open() -> io::Result<Self> {
+     /// relative to `addr`.
+     pub(crate) fn private_ranges(&self, addr: u64, len: u64) -> io::Result<Vec<Range<u64>>> {
+         let page_size = get_page_size();
++        if let Some(ranges) = scan::scan(&self.file, addr, len, scan::Find::Private, page_size)? {
++            return Ok(ranges);
++        }
+         let first_page = addr / page_size;
+         let pages = len / page_size;
+         let mut ranges: Vec<Range<u64>> = Vec::new();
+@@ -52,7 +57,7 @@ pub(crate) fn private_ranges(&self, addr: u64, len: u64) -> io::Result<Vec<Range
+                 }
+                 let index = page + i as u64;
+                 match ranges.last_mut() {
+-                    Some(last) if index - last.end <= MERGE_GAP_PAGES => last.end = index + 1,
++                    Some(last) if index - last.end <= scan::merge_gap() => last.end = index + 1,
+                     _ => ranges.push(index..index + 1),
+                 }
+             }
+diff --git a/vmm/src/pagemap/scan.rs b/vmm/src/pagemap/scan.rs
+new file mode 100644
+index 0000000..1ed3d07
+--- /dev/null
++++ b/vmm/src/pagemap/scan.rs
+@@ -0,0 +1,247 @@
++// Copyright © 2026 AgentRun contributors
++//
++// SPDX-License-Identifier: Apache-2.0
++//
++
++//! A pagemap's private ranges from `PAGEMAP_SCAN`, and a pagemap a manager
++//! lent.
++//!
++//! Reading the pagemap costs one 8-byte entry a guest page; `PAGEMAP_SCAN`
++//! (Linux 6.7) answers the ranges of the categories asked in one call per
++//! batch, and tells the shared zero page from a written page. A kernel
++//! without it answers `EINVAL` or `ENOTTY`, and the reader reads entries as
++//! upstream does. Found ranges join over gaps of at most 8 pages, and over
++//! none when the memory is chained from a device whose pages the gap would
++//! fault in from afar.
++//!
++//! A VMM confined before it ran cannot open its own `/proc/<pid>/pagemap`;
++//! its manager opens it with `CAP_SYS_ADMIN` lowered (so it shows no page
++//! frame number) and lends it. The VMM checks the descriptor is its own on the
++//! VMM thread: a fresh anonymous page reads neither present nor swapped, and
++//! present once written.
++
++use std::fs::File;
++use std::io;
++use std::ops::Range;
++use std::os::fd::AsRawFd;
++use std::os::unix::fs::FileExt;
++use std::ptr;
++use std::sync::atomic::{AtomicBool, Ordering};
++
++use super::{MERGE_GAP_PAGES, PageMap};
++
++pub(crate) const PAGEMAP_SCAN: u64 = 0xC060_6610; // _IOWR('f', 16, struct pm_scan_arg)
++const PAGE_IS_FILE: u64 = 1 << 2;
++const PAGE_IS_PRESENT: u64 = 1 << 3;
++const PAGE_IS_SWAPPED: u64 = 1 << 4;
++const PAGE_IS_PFNZERO: u64 = 1 << 5;
++const PRESENT: u64 = 1 << 63;
++const SWAPPED: u64 = 1 << 62;
++/// Regions a call answers at most.
++const BATCH: usize = 4096;
++
++static CHAINED: AtomicBool = AtomicBool::new(false);
++
++/// The guest's memory is chained from a device: found ranges join no gap.
++pub(crate) fn set_chained(chained: bool) {
++    CHAINED.store(chained, Ordering::SeqCst);
++}
++
++/// The largest gap of pages two found ranges join over.
++pub(super) fn merge_gap() -> u64 {
++    if CHAINED.load(Ordering::SeqCst) {
++        0
++    } else {
++        MERGE_GAP_PAGES
++    }
++}
++
++#[repr(C)]
++#[derive(Default)]
++struct ScanArg {
++    size: u64,
++    flags: u64,
++    start: u64,
++    end: u64,
++    walk_end: u64,
++    vec: u64,
++    vec_len: u64,
++    max_pages: u64,
++    category_inverted: u64,
++    category_mask: u64,
++    category_anyof_mask: u64,
++    return_mask: u64,
++}
++
++#[repr(C)]
++#[derive(Clone, Copy, Default)]
++struct PageRegion {
++    start: u64,
++    end: u64,
++    categories: u64,
++}
++
++/// What a scan finds: the pages a private mapping of a file no longer reads
++/// from it, or the pages of anonymous memory other than the zero page.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum Find {
++    Private,
++    NotZero,
++}
++
++/// The ranges of `[addr, addr + len)` that `find` finds, relative to `addr`,
++/// joined over small gaps; none where the kernel has no `PAGEMAP_SCAN`.
++pub(crate) fn scan(
++    file: &File,
++    addr: u64,
++    len: u64,
++    find: Find,
++    page: u64,
++) -> io::Result<Option<Vec<Range<u64>>>> {
++    let not = match find {
++        Find::Private => PAGE_IS_FILE,
++        Find::NotZero => PAGE_IS_FILE | PAGE_IS_PFNZERO,
++    };
++    let mut regions = vec![PageRegion::default(); BATCH];
++    let mut ranges: Vec<Range<u64>> = Vec::new();
++    let gap = merge_gap() * page;
++    let end = addr + len;
++    let mut at = addr;
++    while at < end {
++        let mut arg = ScanArg {
++            size: size_of::<ScanArg>() as u64,
++            start: at,
++            end,
++            vec: regions.as_mut_ptr() as u64,
++            vec_len: BATCH as u64,
++            category_inverted: not,
++            category_mask: not,
++            category_anyof_mask: PAGE_IS_PRESENT | PAGE_IS_SWAPPED,
++            return_mask: PAGE_IS_PRESENT | PAGE_IS_SWAPPED,
++            ..Default::default()
++        };
++        // SAFETY: the argument names a vector of BATCH regions this frame
++        // owns, which the kernel fills; the descriptor is a live pagemap.
++        let ret = unsafe { libc::ioctl(file.as_raw_fd(), PAGEMAP_SCAN as _, &mut arg) };
++        if ret < 0 {
++            let e = io::Error::last_os_error();
++            return match e.raw_os_error() {
++                Some(libc::EINVAL | libc::ENOTTY) if ranges.is_empty() && at == addr => Ok(None),
++                _ => Err(e),
++            };
++        }
++        for region in &regions[..ret as usize] {
++            let found = region.start - addr..region.end - addr;
++            match ranges.last_mut() {
++                Some(last) if found.start - last.end <= gap => last.end = found.end,
++                _ => ranges.push(found),
++            }
++        }
++        if arg.walk_end <= at {
++            return Err(io::Error::other("PAGEMAP_SCAN made no progress"));
++        }
++        at = arg.walk_end;
++    }
++    Ok(Some(ranges))
++}
++
++impl PageMap {
++    /// A pagemap a manager lent.
++    pub(crate) fn lent(file: File) -> Self {
++        PageMap { file }
++    }
++
++    fn entry(&self, addr: u64, page: u64) -> io::Result<u64> {
++        let mut entry = [0u8; 8];
++        self.file.read_exact_at(&mut entry, addr / page * 8)?;
++        Ok(u64::from_ne_bytes(entry))
++    }
++
++    /// Checks a lent pagemap is this process's: a fresh anonymous page reads
++    /// neither present nor swapped, and present once written.
++    pub(crate) fn check_own(&self, page: u64) -> io::Result<()> {
++        // SAFETY: a fresh private anonymous page of this frame's own; it is
++        // unmapped before the function returns.
++        let addr = unsafe {
++            libc::mmap(
++                ptr::null_mut(),
++                page as usize,
++                libc::PROT_READ | libc::PROT_WRITE,
++                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
++                -1,
++                0,
++            )
++        };
++        if addr == libc::MAP_FAILED {
++            return Err(io::Error::last_os_error());
++        }
++        let result = (|| {
++            if self.entry(addr as u64, page)? & (PRESENT | SWAPPED) != 0 {
++                return Err(io::Error::other(
++                    "a fresh page reads present in the lent pagemap",
++                ));
++            }
++            // SAFETY: the page is mapped writable above.
++            unsafe { addr.cast::<u8>().write_volatile(0xA5) };
++            if self.entry(addr as u64, page)? & PRESENT == 0 {
++                return Err(io::Error::other(
++                    "a written page does not read present: the pagemap is not this process's",
++                ));
++            }
++            Ok(())
++        })();
++        // SAFETY: the page mapped above, which nothing else uses.
++        unsafe { libc::munmap(addr, page as usize) };
++        result
++    }
++
++    /// The pagemap's descriptor, for a scan.
++    pub(crate) fn file(&self) -> &File {
++        &self.file
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use vm_allocator::page_size::get_page_size;
++
++    use super::*;
++
++    #[test]
++    fn this_process_pagemap_passes_its_check() {
++        let page = get_page_size();
++        let pagemap = PageMap::lent(File::open("/proc/self/pagemap").unwrap());
++        pagemap.check_own(page).unwrap();
++    }
++
++    #[test]
++    fn a_scan_finds_written_pages_but_the_zero_page() {
++        let page = get_page_size();
++        let len = 64 * page;
++        // SAFETY: a fresh anonymous mapping of this test's own.
++        let addr = unsafe {
++            libc::mmap(
++                ptr::null_mut(),
++                len as usize,
++                libc::PROT_READ | libc::PROT_WRITE,
++                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
++                -1,
++                0,
++            )
++        } as *mut u8;
++        for i in [3u64, 4, 40] {
++            // SAFETY: inside the mapping above.
++            unsafe { addr.add((i * page) as usize).write_volatile(1) };
++        }
++        // SAFETY: inside the mapping above: a read maps the zero page.
++        let _ = unsafe { addr.add((20 * page) as usize).read_volatile() };
++        let file = File::open("/proc/self/pagemap").unwrap();
++        match scan(&file, addr as u64, len, Find::NotZero, page).unwrap() {
++            None => eprintln!("skipped: the kernel has no PAGEMAP_SCAN"),
++            Some(ranges) => assert_eq!(ranges, vec![3 * page..5 * page, 40 * page..41 * page]),
++        }
++        set_chained(false);
++        // SAFETY: the mapping above.
++        unsafe { libc::munmap(addr.cast(), len as usize) };
++    }
++}
+diff --git a/vmm/src/restore_options.rs b/vmm/src/restore_options.rs
+index 16e3c6e..4a76ab4 100644
+--- a/vmm/src/restore_options.rs
++++ b/vmm/src/restore_options.rs
+@@ -28,6 +28,7 @@
+ 
+ use crate::config::{MemoryRestoreMode, RestoreConfig};
+ use crate::interrupt::routes_at_once;
++use crate::memory_manager::written;
+ 
+ /// The options, as the body names them. Fields of upstream's restore
+ /// configuration are upstream's to parse.
+@@ -44,6 +45,8 @@ pub(crate) struct Named {
+     pub(crate) memory_runs: Option<Vec<[u64; 2]>>,
+     /// The number of memory layers lent after the run table.
+     pub(crate) memory_layers: Option<u32>,
++    /// The VMM's pagemap is lent last.
++    pub(crate) pagemap: bool,
+ }
+ 
+ impl Named {
+@@ -53,7 +56,7 @@ fn any(&self) -> bool {
+ 
+     /// The options that map the memory file copy-on-write.
+     fn maps_its_file(&self) -> bool {
+-        self.memory_runs.is_some() || self.memory_layers.is_some()
++        self.memory_runs.is_some() || self.memory_layers.is_some() || self.pagemap
+     }
+ }
+ 
+@@ -65,6 +68,8 @@ pub(crate) struct RestoreOptions {
+     pub(crate) layers: Option<Layers>,
+     /// The restore mapped its layers.
+     pub(crate) layers_mapped: bool,
++    /// The VMM's own pagemap, which a confined VMM cannot open.
++    pub(crate) pagemap: Option<File>,
+ }
+ 
+ /// A run table and the layers it numbers, newest first.
+@@ -131,7 +136,7 @@ pub(crate) fn accept(
+         1 + layers
+     } else {
+         0
+-    };
++    } + usize::from(named.pagemap);
+     if files.len() < lent {
+         return Err(format!(
+             "the restore's options lend {lent} descriptors after upstream's, received {} in all",
+@@ -139,6 +144,7 @@ pub(crate) fn accept(
+         ));
+     }
+     let mut files = files;
++    let pagemap = if named.pagemap { files.pop() } else { None };
+     let layers = match named.memory_layers {
+         Some(count) => {
+             let layer_files = files.split_off(files.len() - layers);
+@@ -160,6 +166,7 @@ pub(crate) fn accept(
+         named,
+         layers,
+         layers_mapped: false,
++        pagemap,
+     };
+     if options.named.any() {
+         info!("Restore options: {:?}", options.named);
+@@ -180,6 +187,8 @@ pub(crate) fn take() -> Self {
+             Ordering::SeqCst,
+         );
+         owned_tap::set_in_force(options.as_ref().is_some_and(|o| o.named.net_queues_owned));
++        // A restore lays out its own baseline.
++        written::reset();
+         *lock(&IN_FORCE) = options;
+         InForce(())
+     }
+diff --git a/vmm/src/seccomp_filters.rs b/vmm/src/seccomp_filters.rs
+index ce07aeb..becf7e9 100644
+--- a/vmm/src/seccomp_filters.rs
++++ b/vmm/src/seccomp_filters.rs
+@@ -29,6 +29,7 @@
+ };
+ use virtio_devices::vdpa::VHOST_VDPA_RESUME;
+ 
++use crate::pagemap::scan::PAGEMAP_SCAN;
+ use crate::userfaultfd::{
+     UFFDIO_API, UFFDIO_CONTINUE, UFFDIO_COPY, UFFDIO_POISON, UFFDIO_REGISTER, UFFDIO_WAKE,
+     UFFDIO_ZEROPAGE, USERFAULTFD_IOC_NEW,
+@@ -355,6 +356,7 @@ fn create_vmm_ioctl_seccomp_rule_common(
+         and![Cond::new(1, ArgLen::Dword, Eq, BLKDISCARD as _)?],
+         and![Cond::new(1, ArgLen::Dword, Eq, BLKZEROOUT as _)?],
+         and![Cond::new(1, ArgLen::Dword, Eq, FICLONERANGE as _)?],
++        and![Cond::new(1, ArgLen::Dword, Eq, PAGEMAP_SCAN)?],
+         and![Cond::new(1, ArgLen::Dword, Eq, FIOCLEX as _)?],
+         and![Cond::new(1, ArgLen::Dword, Eq, FIONBIO as _)?],
+         and![Cond::new(1, ArgLen::Dword, Eq, SIOCGIFFLAGS)?],
+diff --git a/vmm/src/vm.rs b/vmm/src/vm.rs
+index 86b83dc..f6da547 100644
+--- a/vmm/src/vm.rs
++++ b/vmm/src/vm.rs
+@@ -116,6 +116,7 @@
+ 
+ pub(crate) mod ahead;
+ mod clock_continues;
++pub(crate) mod written_pages;
+ mod run_again;
+ 
+ /// Errors associated with VM management
+diff --git a/vmm/src/vm/written_pages.rs b/vmm/src/vm/written_pages.rs
+new file mode 100644
+index 0000000..d83a9a9
+--- /dev/null
++++ b/vmm/src/vm/written_pages.rs
+@@ -0,0 +1,66 @@
++// Copyright © 2026 AgentRun contributors
++//
++// SPDX-License-Identifier: Apache-2.0
++//
++
++//! `PUT vm.written-pages {"source": "dirty_log"}`: a paused guest's later
++//! captures take the pages it writes from the dirty log.
++//!
++//! A guest restored copy-on-write finds the pages it wrote in its pagemap:
++//! every page written since the restore, so each capture of a guest that
++//! runs on would hold its whole working set. Once a capture took the
++//! pagemap's pages, the manager starts the dirty log, with no descriptor:
++//! the VM must be paused and stays paused; shared memory and a VM with no
++//! copy-on-write or zero baseline are refused; it is all or nothing.
++
++use std::fs::File;
++
++use anyhow::anyhow;
++use serde::Deserialize;
++
++use super::VmState;
++use crate::api::http::carried::{Accepted, Refused, descriptors, json_body};
++use crate::{VmOwnership, Vmm};
++
++#[derive(Debug, Deserialize)]
++#[serde(rename_all = "snake_case")]
++enum Source {
++    DirtyLog,
++}
++
++#[derive(Debug, Deserialize)]
++#[serde(deny_unknown_fields)]
++struct Body {
++    #[expect(dead_code, reason = "one source is known: the dirty log")]
++    source: Source,
++}
++
++pub(crate) fn accept(body: Option<&[u8]>, files: Vec<File>) -> Result<Accepted, Refused> {
++    descriptors(files, 0)?;
++    let _: Body = json_body(body)?;
++    Ok(Accepted::OnVmm(Box::new(|vmm: &mut Vmm| {
++        let VmOwnership::Owned(vm) = &vmm.vm else {
++            return Err(anyhow!("the VMM has no VM"));
++        };
++        if vm.get_state() != VmState::Paused {
++            return Err(anyhow!("the VM is not paused"));
++        }
++        vm.memory_manager
++            .lock()
++            .map_err(|_| anyhow!("the memory manager is poisoned"))?
++            .start_written_log()?;
++        Ok(None)
++    })))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn the_dirty_log_is_the_one_source() {
++        let _: Body = json_body(Some(br#"{"source": "dirty_log"}"#)).unwrap();
++        json_body::<Body>(Some(br#"{"source": "pagemap"}"#)).unwrap_err();
++        json_body::<Body>(Some(br#"{"source": "dirty_log", "x": 1}"#)).unwrap_err();
++    }
++}

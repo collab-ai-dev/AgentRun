@@ -1,0 +1,272 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::path::{Path, PathBuf};
+
+use agentrun_egress::WorkerSettings;
+use agentrun_identity::Uuid;
+use agentrun_node_config::NodeConfiguration;
+use tokio_util::sync::CancellationToken;
+
+use super::{WorkerUnit, run, version_of};
+use crate::command::{Command, parse};
+use crate::start::RunMode;
+use crate::testkit::{node_file, notified, short_dir, wait_for};
+
+const ID: &str = "0190f3a27c4e7d1a9a7b2f1c3d4e5f60";
+
+fn id() -> Uuid {
+    ID.parse().unwrap()
+}
+
+fn configuration() -> NodeConfiguration {
+    let mut configuration = NodeConfiguration::parse(&node_file(Path::new("/srv/n"))).unwrap();
+    configuration.node.data_dirs = vec!["/srv/n/system".into(), "/disk2/agentrun".into()];
+    configuration.auth.admin_token_file = Some("/etc/agentrun/admin.token".into());
+    configuration.network.native.net_uid = Some(990);
+    configuration.network.native.workers.memory_max_mib = 128;
+    configuration.network.audit.file = Some("/var/log/agentrun-net/audit.jsonl".into());
+    configuration.network.deny_always_file = Some("/srv/n/system/deny.txt".into());
+    configuration.network.internal_allow_file = Some("/etc/agentrun/allow.txt".into());
+    configuration
+}
+
+#[test]
+fn a_group_s_unit_has_the_worker_s_properties() {
+    let unit = WorkerUnit::of(&configuration(), id(), &"ab".repeat(32), &"cd".repeat(32));
+    let simple = id().to_string();
+    assert_eq!(simple, ID);
+    assert_eq!(unit.unit, format!("agentrun-egress-{simple}.service"));
+    assert_eq!(
+        unit.worker_dir,
+        PathBuf::from(format!("/srv/n/run/net/e/{simple}"))
+    );
+    assert_eq!(
+        unit.executable,
+        PathBuf::from(format!(
+            "/srv/n/system/egress-workers/objects/{}/agentrund",
+            "ab".repeat(32)
+        ))
+    );
+    let properties = unit.properties();
+    for wanted in [
+        "User=990",
+        "Restart=always",
+        "RestartSec=200ms",
+        "RestartPreventExitStatus=78 203 226",
+        "WatchdogSec=20s",
+        "TimeoutStartSec=20s",
+        "TimeoutStopSec=10s",
+        "StartLimitIntervalSec=0",
+        "LimitNOFILE=1048576",
+        "TasksMax=16",
+        "MemoryMax=128M",
+        "CapabilityBoundingSet=CAP_NET_RAW CAP_SYS_ADMIN CAP_NET_BIND_SERVICE",
+        "AmbientCapabilities=CAP_NET_RAW CAP_SYS_ADMIN CAP_NET_BIND_SERVICE",
+        "NoNewPrivileges=yes",
+        "ProtectSystem=strict",
+        "RestrictNamespaces=net",
+        "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6",
+        "TemporaryFileSystem=/srv/n/system:ro /disk2/agentrun:ro",
+        "BindReadOnlyPaths=/srv/n/system/egress-workers/objects /srv/n/system/egress-workers/versions",
+        "InaccessiblePaths=-/srv/n/ticket.seed -/etc/agentrun/admin.token",
+        // Only the deny file lies under a hidden directory.
+        "BindReadOnlyPaths=/srv/n/system/deny.txt",
+        "ReadWritePaths=/var/log/agentrun-net",
+    ] {
+        assert!(
+            properties.iter().any(|property| property == wanted),
+            "{wanted} in {properties:#?}"
+        );
+    }
+    assert!(
+        properties
+            .iter()
+            .any(|property| property == &format!("ReadWritePaths=/srv/n/run/net/e/{simple}"))
+    );
+}
+
+#[test]
+fn the_unit_runs_a_real_command_form_through_systemd_run() {
+    let unit = WorkerUnit::of(&configuration(), id(), &"ab".repeat(32), &"cd".repeat(32));
+    let args: Vec<String> = unit
+        .systemd_run()
+        .into_iter()
+        .map(|arg| arg.into_string().unwrap())
+        .collect();
+    assert_eq!(
+        &args[..4],
+        &[
+            "--quiet".to_owned(),
+            "--collect".to_owned(),
+            format!("--unit={}", unit.unit),
+            "--service-type=notify".to_owned(),
+        ]
+    );
+    let split = args.iter().position(|arg| arg == "--").unwrap();
+    assert!(
+        args[4..split]
+            .iter()
+            .all(|arg| arg.starts_with("--property="))
+    );
+    assert_eq!(args[split + 1], unit.executable.display().to_string());
+    assert_eq!(
+        parse(args[split + 2..].iter().cloned()).unwrap(),
+        Command::Egress {
+            settings: unit.settings.clone(),
+            id: id(),
+            socket: unit.socket.clone(),
+        }
+    );
+}
+
+#[test]
+fn a_version_is_its_directory_or_its_digest() {
+    let version = "cd".repeat(32);
+    let named = PathBuf::from(format!("/v/versions/{version}/settings.json"));
+    assert_eq!(version_of(&named, b"{}", &[]), version);
+    let loose = version_of(Path::new("/tmp/settings.json"), b"{}", &[]);
+    assert_eq!(loose.len(), 64);
+    assert_ne!(
+        loose,
+        version_of(
+            Path::new("/tmp/settings.json"),
+            b"{}",
+            &[("deny".to_owned(), b"10.0.0.0/8".to_vec())]
+        )
+    );
+}
+
+#[test]
+fn a_worker_binds_its_socket_is_ready_and_stops() {
+    let dir = short_dir("ew");
+    let (socket, manager) = notified(dir.path());
+    let settings = dir.path().join("settings.json");
+    std::fs::write(&settings, WorkerSettings::default().to_json().unwrap()).unwrap();
+    let management = dir.path().join("e").join("m.sock");
+    let stop = CancellationToken::new();
+    let running = std::thread::spawn({
+        let stop = stop.clone();
+        let management = management.clone();
+        move || {
+            run(
+                &settings,
+                id(),
+                &management,
+                manager,
+                stop,
+                RunMode::EMBEDDED,
+            )
+        }
+    });
+    wait_for(&socket, "READY=1");
+    assert!(std::os::unix::net::UnixStream::connect(&management).is_ok());
+    stop.cancel();
+    wait_for(&socket, "STOPPING=1");
+    running.join().unwrap().unwrap();
+}
+
+#[test]
+fn a_worker_refuses_settings_it_cannot_read() {
+    let dir = short_dir("eb");
+    let settings = dir.path().join("settings.json");
+    std::fs::write(&settings, br#"{"max_executions": 0}"#).unwrap();
+    let (_socket, manager) = notified(dir.path());
+    let refused = run(
+        &settings,
+        id(),
+        &dir.path().join("m.sock"),
+        manager,
+        CancellationToken::new(),
+        RunMode::EMBEDDED,
+    );
+    assert!(refused.is_err());
+}
+
+/// A launcher that records the units it was asked to start and stop.
+#[derive(Debug, Default)]
+struct Recorded {
+    started: parking_lot::Mutex<Vec<WorkerUnit>>,
+    stopped: parking_lot::Mutex<Vec<String>>,
+}
+
+impl super::WorkerLauncher for std::sync::Arc<Recorded> {
+    fn start(&self, unit: &WorkerUnit) -> crate::Result<()> {
+        self.started.lock().push(unit.clone());
+        Ok(())
+    }
+
+    fn stop(&self, unit: &str) -> crate::Result<()> {
+        self.stopped.lock().push(unit.to_owned());
+        Ok(())
+    }
+}
+
+#[test]
+fn the_supervisor_retains_the_executable_and_starts_its_groups_as_transient_units() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut configuration = configuration();
+    configuration.node.system_dir = dir.path().join("system");
+    configuration.node.run_dir = dir.path().join("run");
+    configuration.network.native.workers.spare_groups = 2;
+    let deny = dir.path().join("deny.txt");
+    std::fs::write(&deny, b"10.0.0.0/8\n").unwrap();
+    configuration.network.deny_always_file = Some(deny);
+    configuration.network.internal_allow_file = None;
+    let source = dir.path().join("agentrund");
+    std::fs::write(&source, b"the executable").unwrap();
+    let recorded = std::sync::Arc::new(Recorded::default());
+    let launcher =
+        super::UnitLauncher::new(configuration.clone(), std::sync::Arc::clone(&recorded));
+    let supervisor = super::supervisor(&configuration, &source, std::sync::Arc::new(launcher));
+    let version = supervisor.active();
+    assert!(
+        version.is_none(),
+        "a version is a candidate until it prepares a group"
+    );
+    assert_eq!(supervisor.prepare_all(), 2);
+    let version = supervisor.active().unwrap();
+    let started = recorded.started.lock().clone();
+    assert_eq!(started.len(), 2);
+    for unit in &started {
+        assert_eq!(unit.unit, format!("agentrun-egress-{}.service", unit.id));
+        assert!(
+            unit.executable
+                .ends_with(format!("objects/{}/agentrund", version.binary))
+        );
+        assert!(
+            unit.settings
+                .ends_with(format!("versions/{}/settings.json", version.version))
+        );
+        assert!(unit.executable.exists() && unit.settings.exists());
+        // The unit's writable directory exists before the service manager sets it up.
+        use std::os::unix::fs::PermissionsExt;
+        let worker_dir = std::fs::metadata(&unit.worker_dir).unwrap();
+        assert!(worker_dir.is_dir());
+        assert_eq!(worker_dir.permissions().mode() & 0o777, 0o700);
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(&started[0].executable)
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o555);
+    // Retained again, the executable and the version are the same ones.
+    let again = super::retain(&configuration, &source).unwrap();
+    assert_eq!(again, version);
+}
+
+#[test]
+fn a_worker_whose_version_is_gone_is_an_orphan_its_unit_does_not_restart() {
+    let dir = short_dir("o");
+    let settings = dir.path().join("versions").join("v").join("settings.json");
+    assert!(super::orphaned(&settings), "a missing settings file");
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    std::fs::write(&settings, b"{}").unwrap();
+    assert!(!super::orphaned(&settings));
+    assert!(super::FINAL_EXITS.contains(&super::ORPHANED_EXIT));
+    let unit = WorkerUnit::of(&configuration(), id(), &"ab".repeat(32), &"cd".repeat(32));
+    assert!(
+        unit.properties()
+            .contains(&"RestartPreventExitStatus=78 203 226".to_owned())
+    );
+}

@@ -1,0 +1,61 @@
+use clap::Parser;
+
+use super::*;
+
+fn tokens() -> Tokens {
+    Tokens {
+        store: "s".to_owned(),
+        node_control: crate::keyring::NodeTokens::parse("node-a=node-a-control-token").unwrap(),
+        warm_controller: None,
+        migrator: None,
+    }
+}
+
+#[test]
+fn an_https_store_needs_an_identity() {
+    let flags = Flags::parse_from([
+        "agentrun-admin",
+        "--worker-id",
+        "w",
+        "--store-url",
+        "https://store:2671",
+    ]);
+    assert!(check(&flags, &tokens()).is_err());
+    let flags = Flags::parse_from(["agentrun-admin", "--worker-id", "w"]);
+    assert!(check(&flags, &tokens()).is_ok());
+}
+
+#[test]
+fn a_bad_redis_prefix_is_refused() {
+    let flags = Flags::parse_from([
+        "agentrun-admin",
+        "--worker-id",
+        "w",
+        "--redis-key-prefix",
+        "a b",
+    ]);
+    assert!(check(&flags, &tokens()).is_err());
+}
+
+#[test]
+fn the_consumer_id_is_safe() {
+    assert_eq!(consumer_id("Admin/Worker 1"), "admin-worker-1");
+    assert_eq!(consumer_id(""), "admin");
+    assert_eq!(consumer_id(&"x".repeat(80)).len(), 64);
+}
+
+#[test]
+fn exports_follow_the_flags() {
+    let flags = Flags::parse_from(["agentrun-admin", "--worker-id", "w"]);
+    assert!(export_settings(&flags).is_none());
+    let flags = Flags::parse_from([
+        "agentrun-admin",
+        "--worker-id",
+        "w",
+        "--metrics-file",
+        "/tmp/m.prom",
+    ]);
+    let s = export_settings(&flags).unwrap();
+    assert!(!s.exit_snapshot);
+    assert!(s.periodic.is_some());
+}

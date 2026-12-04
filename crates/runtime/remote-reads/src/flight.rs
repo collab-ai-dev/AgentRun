@@ -1,0 +1,362 @@
+//! Flights: one fetch of a run of chunks, which every read of those chunks joins.
+//!
+//! A run's bytes are published in order and only grow: an attempt that delivers bytes the flight
+//! already holds has them discarded before any checksum, decode or cache write, so racing and
+//! hedged attempts keep each byte once by offset. A guest's read that joins waits only for the
+//! bytes it lacks; background work waits for the whole run.
+
+use std::ops::Range;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use bytes::Bytes;
+use parking_lot::Mutex;
+use tokio::sync::Notify;
+
+use crate::budget::RoomGuard;
+use crate::object::CHUNK;
+
+/// How a flight ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FlightEnd {
+    /// Every byte of the run arrived.
+    Complete,
+    /// Every source failed; the reason is shared by every reader.
+    Failed(Arc<str>),
+    /// A reader withdrew the run after a format check failed.
+    Withdrawn,
+}
+
+/// Where a flight's cache write stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WriteState {
+    /// Not begun: a withdrawal still stops it.
+    NotBegun,
+    /// Running: a withdrawal waits for it.
+    Writing,
+    /// Over, or never to happen.
+    Done,
+}
+
+#[derive(Debug)]
+struct State {
+    segments: Vec<Bytes>,
+    delivered: u64,
+    end: Option<FlightEnd>,
+    write: WriteState,
+    withdrawn: bool,
+}
+
+/// One fetch of a run.
+#[derive(Debug)]
+pub struct Flight {
+    id: u64,
+    run: Range<u64>,
+    start: u64,
+    len: u64,
+    state: Mutex<State>,
+    progress: Notify,
+    write_done: Notify,
+    promoted: Notify,
+    demand: AtomicBool,
+    guests: AtomicUsize,
+    /// A window asked ahead of a stream, by the stream's window size in chunks.
+    ahead: Option<u64>,
+    /// The window budget this flight holds while on the wire.
+    budget: Mutex<Option<RoomGuard>>,
+}
+
+impl Flight {
+    /// A flight of chunks `run`, whose bytes are `[start, start + len)` of the object.
+    pub(crate) fn new(
+        id: u64,
+        run: Range<u64>,
+        start: u64,
+        len: u64,
+        demand: bool,
+        ahead: Option<u64>,
+    ) -> Self {
+        Flight {
+            id,
+            run,
+            start,
+            len,
+            state: Mutex::new(State {
+                segments: Vec::new(),
+                delivered: 0,
+                end: None,
+                write: WriteState::NotBegun,
+                withdrawn: false,
+            }),
+            progress: Notify::new(),
+            write_done: Notify::new(),
+            promoted: Notify::new(),
+            demand: AtomicBool::new(demand),
+            guests: AtomicUsize::new(0),
+            ahead,
+            budget: Mutex::new(None),
+        }
+    }
+
+    /// The flight's ID, unique in its broker.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Its chunks.
+    pub fn run(&self) -> Range<u64> {
+        self.run.clone()
+    }
+
+    /// Its first byte in the object.
+    pub fn start(&self) -> u64 {
+        self.start
+    }
+
+    /// Its length in bytes.
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// Whether the run holds no byte (never: a run is at least one chunk).
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The bytes delivered so far, from its start.
+    pub fn delivered(&self) -> u64 {
+        self.state.lock().delivered
+    }
+
+    /// How it ended, if it did.
+    pub fn end(&self) -> Option<FlightEnd> {
+        self.state.lock().end.clone()
+    }
+
+    /// Whether a guest waits on it (it fetches as demand).
+    pub fn is_demand(&self) -> bool {
+        self.demand.load(Ordering::Acquire)
+    }
+
+    /// The window size of a window asked ahead, if this is one.
+    pub(crate) fn ahead(&self) -> Option<u64> {
+        self.ahead
+    }
+
+    /// Guests that joined it.
+    pub fn guests(&self) -> usize {
+        self.guests.load(Ordering::Acquire)
+    }
+
+    /// A guest comes to wait on it: it is promoted to demand. Answers whether this was the first
+    /// guest to join.
+    pub(crate) fn join_guest(&self) -> bool {
+        let first = self.guests.fetch_add(1, Ordering::AcqRel) == 0;
+        if !self.demand.swap(true, Ordering::AcqRel) {
+            self.promoted.notify_waiters();
+            self.promoted.notify_one();
+        }
+        first
+    }
+
+    /// Waits until the flight is promoted to demand.
+    pub(crate) async fn promoted(&self) {
+        loop {
+            let notified = self.promoted.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_demand() {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    pub(crate) fn hold_budget(&self, guard: Option<RoomGuard>) {
+        *self.budget.lock() = guard;
+    }
+
+    /// Takes `bytes` that start at object offset `offset`: the part that extends the delivered
+    /// prefix is kept, the rest discarded. Answers the bytes kept.
+    pub(crate) fn deliver(&self, offset: u64, bytes: Bytes) -> u64 {
+        let mut state = self.state.lock();
+        if state.end.is_some() {
+            return 0;
+        }
+        let Some(relative) = offset.checked_sub(self.start) else {
+            return 0;
+        };
+        if relative > state.delivered {
+            // A gap: never kept (an attempt asks from at most the delivered prefix).
+            return 0;
+        }
+        let skip = state.delivered - relative;
+        let available = bytes.len() as u64;
+        if skip >= available {
+            return 0;
+        }
+        let take = (available - skip).min(self.len - state.delivered);
+        let (from, to) = (skip as usize, (skip + take) as usize);
+        state.segments.push(bytes.slice(from..to));
+        state.delivered += take;
+        let complete = state.delivered == self.len;
+        if complete {
+            state.end = Some(FlightEnd::Complete);
+        }
+        drop(state);
+        if complete {
+            *self.budget.lock() = None;
+        }
+        self.progress.notify_waiters();
+        take
+    }
+
+    /// Ends the flight (a failure or a withdrawal); a flight already ended keeps its end.
+    pub(crate) fn finish(&self, end: FlightEnd) {
+        {
+            let mut state = self.state.lock();
+            if state.end.is_none() {
+                state.end = Some(end);
+            }
+        }
+        *self.budget.lock() = None;
+        self.progress.notify_waiters();
+    }
+
+    /// Copies the delivered bytes at object offset `offset` into `buf`; answers the bytes copied.
+    pub fn copy_out(&self, offset: u64, buf: &mut [u8]) -> usize {
+        let state = self.state.lock();
+        let Some(mut relative) = offset.checked_sub(self.start) else {
+            return 0;
+        };
+        let want_end = (relative + buf.len() as u64).min(state.delivered);
+        if relative >= want_end {
+            return 0;
+        }
+        let mut copied = 0usize;
+        let mut segment_start = 0u64;
+        for segment in &state.segments {
+            let segment_end = segment_start + segment.len() as u64;
+            if segment_end > relative && segment_start < want_end {
+                let from = (relative - segment_start) as usize;
+                let to = (want_end.min(segment_end) - segment_start) as usize;
+                let n = to - from;
+                buf[copied..copied + n].copy_from_slice(&segment[from..to]);
+                copied += n;
+                relative += n as u64;
+            }
+            if segment_end >= want_end {
+                break;
+            }
+            segment_start = segment_end;
+        }
+        copied
+    }
+
+    /// The run's bytes in order, once complete.
+    pub(crate) fn segments(&self) -> Vec<Bytes> {
+        self.state.lock().segments.clone()
+    }
+
+    /// Waits until the bytes up to object offset `until` arrived, or the flight ended without
+    /// them. Answers `None` when they arrived, or the end that left them missing.
+    pub async fn wait_for(&self, until: u64) -> Option<FlightEnd> {
+        let target = until.saturating_sub(self.start).min(self.len);
+        loop {
+            let notified = self.progress.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let state = self.state.lock();
+                if state.delivered >= target {
+                    return None;
+                }
+                if let Some(end) = &state.end {
+                    return Some(end.clone());
+                }
+            }
+            notified.await;
+        }
+    }
+
+    /// Waits for any change: more bytes or an end.
+    pub(crate) async fn changed_since(&self, delivered: u64) {
+        loop {
+            let notified = self.progress.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let state = self.state.lock();
+                if state.delivered != delivered || state.end.is_some() {
+                    return;
+                }
+            }
+            notified.await;
+        }
+    }
+
+    /// Waits for the flight's end.
+    pub async fn wait_end(&self) -> FlightEnd {
+        loop {
+            let notified = self.progress.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(end) = self.end() {
+                return end;
+            }
+            notified.await;
+        }
+    }
+
+    /// The offset an attempt asks from: the chunk where the delivered bytes stop.
+    pub(crate) fn resume_offset(&self) -> u64 {
+        let delivered = self.delivered();
+        self.start + (delivered / CHUNK) * CHUNK
+    }
+
+    /// Begins the cache write, unless the run was withdrawn.
+    pub(crate) fn begin_write(&self) -> bool {
+        let mut state = self.state.lock();
+        if state.withdrawn || state.write != WriteState::NotBegun {
+            return false;
+        }
+        state.write = WriteState::Writing;
+        true
+    }
+
+    /// Marks the cache write over (or never to happen).
+    pub(crate) fn end_write(&self) {
+        self.state.lock().write = WriteState::Done;
+        self.write_done.notify_waiters();
+    }
+
+    /// Withdraws the run: answers whether its write runs (and must be waited for).
+    pub(crate) fn withdraw(&self) -> bool {
+        let writing = {
+            let mut state = self.state.lock();
+            state.withdrawn = true;
+            state.end = Some(FlightEnd::Withdrawn);
+            state.write == WriteState::Writing
+        };
+        *self.budget.lock() = None;
+        self.progress.notify_waiters();
+        writing
+    }
+
+    /// Waits for a running cache write to end.
+    pub(crate) async fn wait_write(&self) {
+        loop {
+            let notified = self.write_done.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.state.lock().write != WriteState::Writing {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "flight.test.rs"]
+mod tests;

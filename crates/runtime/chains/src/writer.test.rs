@@ -1,0 +1,100 @@
+use std::os::unix::fs::PermissionsExt;
+
+use agentrun_cow::delta::Ownership;
+
+use super::*;
+use crate::testing::{EngineUpdater, node};
+
+#[test]
+fn the_allocate_ahead_chunk_is_a_shift_of_blocks() {
+    assert_eq!(allocate_ahead_shift(0).unwrap(), 0);
+    assert_eq!(allocate_ahead_shift(8).unwrap(), 1);
+    assert_eq!(allocate_ahead_shift(32).unwrap(), 3);
+    assert_eq!(allocate_ahead_shift(1024).unwrap(), 8);
+    for bad in [4, 12, 2048] {
+        assert!(allocate_ahead_shift(bad).is_err(), "{bad}");
+    }
+    assert_eq!(WriterOptions::default().allocate_ahead, 3);
+}
+
+#[test]
+fn a_writer_is_created_empty_over_its_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer = Writer::create(
+        dir.path(),
+        "drive-0.cow",
+        ParentKind::RawFile,
+        "drive-0.base",
+        1 << 20,
+        WriterOptions::default(),
+    )
+    .unwrap();
+    assert!(!writer.header.sealed);
+    assert_eq!(writer.header.parent_name, "drive-0.base");
+    let meta = std::fs::metadata(&writer.path).unwrap();
+    assert_eq!(meta.len(), writer.header.file_length());
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    assert!(
+        Writer::create(
+            dir.path(),
+            "drive-0.cow",
+            ParentKind::RawFile,
+            "b",
+            4096,
+            WriterOptions::default()
+        )
+        .is_err()
+    );
+    assert!(
+        Writer::create(
+            dir.path(),
+            ".hidden",
+            ParentKind::RawFile,
+            "b",
+            4096,
+            WriterOptions::default()
+        )
+        .is_err()
+    );
+    // A child takes its parent's size and options.
+    std::fs::hard_link(&writer.path, dir.path().join("c.d0.cow")).unwrap();
+    let child = Writer::create_child(dir.path(), "drive-0.1.cow", "c.d0.cow", true).unwrap();
+    assert_eq!(child.header.size, 1 << 20);
+    assert_eq!(child.header.parent_kind, ParentKind::SealedDelta);
+    assert!(child.header.rebase);
+    assert_eq!(child.header.allocate_ahead, writer.header.allocate_ahead);
+}
+
+#[test]
+fn the_node_seals_a_writer_no_engine_holds_and_unseals_one_no_chain_links() {
+    let node = node(8);
+    let drive = node.drive("vm");
+    let path = drive.vm().file("drive-0.cow");
+    let mut updater = EngineUpdater::open(&drive);
+    updater.engine.write(0, &[1; 4096]).unwrap();
+    // The engine holds the lock: the node waits its bound, then refuses.
+    let error = seal(&path).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            crate::ChainError::Delta {
+                source: agentrun_cow::EngineError::Locked { .. },
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    // The VMM died: the node seals what the writer holds.
+    drop(updater);
+    let sealed = seal(&path).unwrap();
+    assert!(sealed.sealed);
+    assert!(is_sealed(&path).unwrap());
+    let map = crate::index::sealed_map(&path).unwrap();
+    assert_eq!(map.get(0), Some(Ownership::Data));
+    // Linked by another chain: never unsealed.
+    std::fs::hard_link(&path, drive.vm().file("h.d0.cow")).unwrap();
+    assert!(unseal(&path).is_err());
+    std::fs::remove_file(drive.vm().file("h.d0.cow")).unwrap();
+    assert!(!unseal(&path).unwrap().sealed);
+    assert!(!is_sealed(&path).unwrap());
+}

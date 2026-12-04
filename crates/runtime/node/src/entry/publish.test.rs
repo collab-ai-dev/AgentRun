@@ -1,0 +1,779 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use agentrun_identity::{ArtifactId, OperationId};
+use agentrun_publication::{EncodeOrder, FailureClass, PublicationOutcome, StepClass, StepKind};
+
+use super::{JobPhase, PublicationKind, PublicationOrder};
+use crate::testing::{FakeNode, mutation};
+use crate::{Clock, SnapshotRequest};
+
+/// A checkpoint of a running sandbox of the node.
+pub(crate) fn snapshot(node: &FakeNode) -> ArtifactId {
+    let source = node.create();
+    node.engine()
+        .snapshot(
+            source,
+            SnapshotRequest {
+                mutation: mutation(),
+                hook_timeout_ms: None,
+            },
+        )
+        .unwrap()
+        .artifact_id
+}
+
+/// The order of a snapshot's publication.
+pub(crate) fn order(artifact: ArtifactId, operation: OperationId) -> PublicationOrder {
+    PublicationOrder {
+        artifact_id: artifact,
+        operation_id: operation,
+        kind: PublicationKind::Snapshot,
+        encode: EncodeOrder {
+            artifact_id: artifact,
+            operation_id: operation,
+            artifact: None,
+            memory: None,
+            disk: None,
+            tools: None,
+            class: StepClass::Background,
+        },
+    }
+}
+
+fn failed(class: FailureClass) -> PublicationOutcome {
+    PublicationOutcome::Failed {
+        class,
+        reason: format!("an injected {class} failure"),
+        open: BTreeMap::new(),
+    }
+}
+
+#[test]
+fn a_job_encodes_then_sends_and_waits_for_its_readiness() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let artifact = snapshot(&node);
+    let operation = OperationId::new_create();
+    let ensured = engine
+        .ensure_publication(order(artifact, operation))
+        .unwrap();
+    assert_eq!(ensured.phase, JobPhase::Encoding);
+    assert_eq!(ensured.fence, 1);
+    // A second ensure finds the row and writes nothing.
+    let again = engine
+        .ensure_publication(order(artifact, operation))
+        .unwrap();
+    assert_eq!(again, ensured);
+
+    let turned = engine.turn_publication(artifact).unwrap();
+    assert_eq!(turned.phase, JobPhase::Published);
+    assert!(turned.content.is_some(), "encode's content is kept");
+    assert!(turned.location.is_some(), "the root's location is kept");
+    assert_eq!(node.publisher.ran(artifact, StepKind::Encode), 1);
+    assert_eq!(node.publisher.ran(artifact, StepKind::Send), 1);
+    // Each step ran under its own fence, and each outcome was forgotten once recorded.
+    let state = node.publisher.state.lock();
+    let fences: Vec<u64> = state.ran.iter().map(|(_, _, fence)| *fence).collect();
+    assert_eq!(fences, vec![1, 2]);
+    assert_eq!(state.acknowledged, vec![(artifact, 1), (artifact, 2)]);
+    drop(state);
+
+    // A published job is not turned again; its readiness ends it, kept for retention.
+    assert_eq!(
+        engine.turn_publication(artifact).unwrap().phase,
+        JobPhase::Published
+    );
+    let ready = engine.publication_readied(artifact).unwrap();
+    assert_eq!(ready.phase, JobPhase::Ready);
+    assert!(ready.ended_at_ms.is_some());
+    assert_eq!(
+        engine
+            .ensure_publication(order(artifact, operation))
+            .unwrap()
+            .phase,
+        JobPhase::Ready
+    );
+    assert!(engine.owed_publications().unwrap().is_empty());
+}
+
+#[test]
+fn an_ensure_of_a_checkpoint_the_node_does_not_hold_is_refused() {
+    let node = FakeNode::new();
+    let artifact = ArtifactId::new_v7(false, crate::testing::tenant());
+    let error = node
+        .engine()
+        .ensure_publication(order(artifact, OperationId::new_create()))
+        .unwrap_err();
+    assert!(
+        matches!(error, crate::EngineError::ArtifactUnavailable { .. }),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_retryable_failure_waits_a_jittered_retry_and_runs_anew_under_the_next_fence() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let artifact = snapshot(&node);
+    engine
+        .ensure_publication(order(artifact, OperationId::new_create()))
+        .unwrap();
+    node.publisher
+        .state
+        .lock()
+        .outcomes
+        .push(failed(FailureClass::Retryable));
+    let start = node.clock.now_ms();
+    let waiting = engine.turn_publication(artifact).unwrap();
+    assert_eq!(waiting.phase, JobPhase::Encoding);
+    assert_eq!(waiting.attempt, 1);
+    assert_eq!(waiting.fence, 2);
+    let wait = waiting.next_at_ms - start;
+    assert!(
+        (7_500..=22_500).contains(&wait),
+        "a retry waits half to one and a half of 15 s: {wait} ms"
+    );
+    // Before its time the job waits, and holds no turn.
+    assert_eq!(engine.turn_publication(artifact).unwrap(), waiting);
+    assert_eq!(engine.core.jobs.running(), 0);
+    node.clock.advance(wait);
+    let done = engine.turn_publication(artifact).unwrap();
+    assert_eq!(done.phase, JobPhase::Published);
+    assert_eq!(done.attempt, 0);
+    let state = node.publisher.state.lock();
+    let encodes: Vec<u64> = state
+        .ran
+        .iter()
+        .filter(|(_, kind, _)| *kind == StepKind::Encode)
+        .map(|(_, _, fence)| *fence)
+        .collect();
+    assert_eq!(
+        encodes,
+        vec![1, 2],
+        "the retry ran anew under the next fence"
+    );
+}
+
+#[test]
+fn the_retries_of_many_jobs_spread_over_the_jitter() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let mut waits = Vec::new();
+    for _ in 0..8 {
+        let artifact = snapshot(&node);
+        engine
+            .ensure_publication(order(artifact, OperationId::new_create()))
+            .unwrap();
+        node.publisher.state.lock().down.push(true);
+        let status = engine.turn_publication(artifact).unwrap();
+        waits.push(status.next_at_ms - node.clock.now_ms());
+    }
+    waits.sort_unstable();
+    waits.dedup();
+    assert!(
+        waits.len() > 1,
+        "the nodes of a cell do not come back at once"
+    );
+}
+
+#[test]
+fn a_send_resumes_the_uploads_a_failed_send_left_open() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let artifact = snapshot(&node);
+    engine
+        .ensure_publication(order(artifact, OperationId::new_create()))
+        .unwrap();
+    let mut open = BTreeMap::new();
+    open.insert("objects/sha256:aa.copy".to_owned(), "upload-1".to_owned());
+    {
+        let mut state = node.publisher.state.lock();
+        state.outcomes.push(PublicationOutcome::Encoded {
+            content: agentrun_publication::EncodedContent {
+                manifest_digest: agentrun_identity::ContentDigest::of_bytes(b"m"),
+                manifest: "{}".to_owned(),
+                memory_chain: None,
+                rootfs_chain: None,
+                objects: 1,
+                bytes: 1,
+            },
+        });
+        state.outcomes.push(PublicationOutcome::Failed {
+            class: FailureClass::Retryable,
+            reason: "a part failed".to_owned(),
+            open: open.clone(),
+        });
+    }
+    let waiting = engine.turn_publication(artifact).unwrap();
+    assert_eq!(waiting.phase, JobPhase::Sending);
+    node.clock.advance(30_000);
+    assert_eq!(
+        engine.turn_publication(artifact).unwrap().phase,
+        JobPhase::Published
+    );
+    let state = node.publisher.state.lock();
+    let last = state.steps.last().unwrap();
+    assert_eq!(last["step"], "send");
+    assert_eq!(last["uploads"]["objects/sha256:aa.copy"], "upload-1");
+}
+
+#[test]
+fn a_blocked_job_waits_for_an_operator_and_is_asked_again_at_once_after_a_restart() {
+    let mut node = FakeNode::new();
+    let artifact = snapshot(&node);
+    node.engine()
+        .ensure_publication(order(artifact, OperationId::new_create()))
+        .unwrap();
+    node.publisher
+        .state
+        .lock()
+        .outcomes
+        .push(failed(FailureClass::Blocked));
+    let blocked = node.engine().turn_publication(artifact).unwrap();
+    assert_eq!(blocked.phase, JobPhase::Blocked);
+    assert_eq!(blocked.next_at_ms - node.clock.now_ms(), 300_000);
+    node.clock.advance(60_000);
+    assert_eq!(
+        node.engine().turn_publication(artifact).unwrap().phase,
+        JobPhase::Blocked,
+        "an operator is asked only every reprobe time"
+    );
+    // A restart asks again at once.
+    node.clock.advance(1_000);
+    node.restart();
+    assert_eq!(
+        node.engine().turn_publication(artifact).unwrap().phase,
+        JobPhase::Published
+    );
+}
+
+#[test]
+fn a_channel_that_refuses_for_good_blocks_the_job() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let artifact = snapshot(&node);
+    engine
+        .ensure_publication(order(artifact, OperationId::new_create()))
+        .unwrap();
+    node.publisher.state.lock().down.push(false);
+    let blocked = engine.turn_publication(artifact).unwrap();
+    assert_eq!(blocked.phase, JobPhase::Blocked);
+    assert!(blocked.reason.unwrap().contains("down"));
+    node.clock.advance(300_000);
+    assert_eq!(
+        engine.turn_publication(artifact).unwrap().phase,
+        JobPhase::Published
+    );
+}
+
+#[test]
+fn a_terminal_failure_ends_the_job_failed() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let artifact = snapshot(&node);
+    engine
+        .ensure_publication(order(artifact, OperationId::new_create()))
+        .unwrap();
+    node.publisher
+        .state
+        .lock()
+        .outcomes
+        .push(PublicationOutcome::Gone);
+    let failed = engine.turn_publication(artifact).unwrap();
+    assert_eq!(failed.phase, JobPhase::Failed);
+    assert!(failed.ended_at_ms.is_some());
+    node.clock.advance(3_600_000);
+    assert_eq!(
+        engine.turn_publication(artifact).unwrap().phase,
+        JobPhase::Failed
+    );
+    assert_eq!(node.publisher.ran(artifact, StepKind::Encode), 1);
+    assert!(engine.publication_readied(artifact).is_err());
+}
+
+#[test]
+fn a_publication_names_the_closure_as_its_seal_saw_it() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let artifact = snapshot(&node);
+    let record = engine.checkpoint_record(&artifact).unwrap();
+    let sealed = record.layout.clone().expect("the seal keeps its layout");
+    assert!(!sealed.is_empty());
+    // A file of the closure grows after the seal.
+    let (grown, size) = sealed.last().cloned().unwrap();
+    let path = std::path::Path::new(&record.directory).join(&grown);
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes.extend_from_slice(&[0x5a; 4096]);
+    std::fs::write(&path, bytes).unwrap();
+    engine
+        .ensure_publication(order(artifact, OperationId::new_create()))
+        .unwrap();
+    engine.turn_publication(artifact).unwrap();
+    let state = node.publisher.state.lock();
+    let encode = state.steps.first().unwrap();
+    let layout = encode["artifact"]["layout"].as_array().unwrap();
+    let entry = layout.iter().find(|e| e["name"] == grown.as_str()).unwrap();
+    assert_eq!(entry["size"], size, "the seal's length, not the grown one");
+}
+
+#[test]
+fn a_terminal_failure_aborts_the_uploads_its_sends_left_open() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let artifact = snapshot(&node);
+    engine
+        .ensure_publication(order(artifact, OperationId::new_create()))
+        .unwrap();
+    let mut open = BTreeMap::new();
+    open.insert("objects/sha256:aa.copy".to_owned(), "upload-1".to_owned());
+    {
+        let mut state = node.publisher.state.lock();
+        state.outcomes.push(PublicationOutcome::Encoded {
+            content: agentrun_publication::EncodedContent {
+                manifest_digest: agentrun_identity::ContentDigest::of_bytes(b"m"),
+                manifest: "{}".to_owned(),
+                memory_chain: None,
+                rootfs_chain: None,
+                objects: 1,
+                bytes: 1,
+            },
+        });
+        state.outcomes.push(PublicationOutcome::Failed {
+            class: FailureClass::Retryable,
+            reason: "a part failed".to_owned(),
+            open: open.clone(),
+        });
+        state.outcomes.push(failed(FailureClass::Terminal));
+    }
+    assert_eq!(
+        engine.turn_publication(artifact).unwrap().phase,
+        JobPhase::Sending
+    );
+    assert!(
+        node.publisher.state.lock().aborted.is_empty(),
+        "a retry resumes them"
+    );
+    node.clock.advance(30_000);
+    assert_eq!(
+        engine.turn_publication(artifact).unwrap().phase,
+        JobPhase::Failed
+    );
+    assert_eq!(node.publisher.state.lock().aborted, vec![open]);
+}
+
+#[test]
+fn a_cancel_ends_the_job_and_stops_its_step() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let artifact = snapshot(&node);
+    engine
+        .ensure_publication(order(artifact, OperationId::new_create()))
+        .unwrap();
+    let cancelled = engine.cancel_publication(artifact).unwrap().unwrap();
+    assert_eq!(cancelled.phase, JobPhase::Cancelled);
+    assert_eq!(node.publisher.state.lock().cancelled, vec![(artifact, 1)]);
+    assert_eq!(
+        engine.turn_publication(artifact).unwrap().phase,
+        JobPhase::Cancelled
+    );
+    assert_eq!(node.publisher.ran(artifact, StepKind::Encode), 0);
+}
+
+#[test]
+fn a_restart_resumes_an_owed_job_and_the_schedule_turns_it() {
+    let mut node = FakeNode::new();
+    let artifact = snapshot(&node);
+    node.engine()
+        .ensure_publication(order(artifact, OperationId::new_create()))
+        .unwrap();
+    node.restart();
+    let owed = node.engine().owed_publications().unwrap();
+    assert_eq!(owed.len(), 1);
+    assert_eq!(owed[0].artifact_id, artifact);
+    assert_eq!(node.engine().publish_due(), 1);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let status = node.engine().publication_status(artifact).unwrap().unwrap();
+        if status.phase == JobPhase::Published {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "the job never ran");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn no_more_jobs_than_turns_run_at_once() {
+    let turns = super::JobTurns::new();
+    let tenant = crate::testing::tenant();
+    let artifacts: Vec<ArtifactId> = (0..6).map(|_| ArtifactId::new_v7(false, tenant)).collect();
+    let held: Vec<_> = artifacts
+        .iter()
+        .filter_map(|artifact| turns.claim(*artifact, 4))
+        .collect();
+    assert_eq!(held.len(), 4);
+    assert_eq!(turns.running(), 4);
+    // A job turns once at a time.
+    assert!(turns.claim(artifacts[0], 8).is_none());
+    drop(held);
+    assert_eq!(turns.running(), 0);
+    assert!(turns.claim(artifacts[5], 4).is_some());
+}
+
+#[test]
+fn the_phases_read_back_and_an_unknown_one_reads_blocked() {
+    for phase in JobPhase::ALL {
+        assert_eq!(JobPhase::read(phase.as_str()), phase);
+    }
+    assert_eq!(JobPhase::read("bogus"), JobPhase::Blocked);
+}
+
+#[test]
+fn an_order_as_it_lies_settles_no_plan_and_runs_in_the_background() {
+    let artifact = ArtifactId::new_v7(false, crate::testing::tenant());
+    let operation = agentrun_identity::OperationId::from_uuid(agentrun_identity::Uuid::now_v7());
+    let order = PublicationOrder::as_it_lies(artifact, operation, PublicationKind::Snapshot);
+    assert_eq!(order.artifact_id, artifact);
+    assert_eq!(order.encode.artifact_id, artifact);
+    assert_eq!(order.encode.operation_id, operation);
+    assert!(order.encode.memory.is_none() && order.encode.disk.is_none());
+    assert_eq!(
+        order.encode.class,
+        agentrun_publication::StepClass::Background
+    );
+}
+
+/// The memory plan an encode step names, wherever the step's JSON holds it.
+fn memory_plan(value: &serde_json::Value) -> Option<serde_json::Value> {
+    match value {
+        serde_json::Value::Object(map) => map
+            .get("memory")
+            .filter(|plan| !plan.is_null())
+            .cloned()
+            .or_else(|| map.values().find_map(memory_plan)),
+        serde_json::Value::Array(items) => items.iter().find_map(memory_plan),
+        _ => None,
+    }
+}
+
+#[test]
+fn a_checkpoint_holding_its_memory_whole_is_encoded_as_a_seed_under_the_node_s_compression() {
+    let node = FakeNode::with(crate::subsystems::TemplateHooks::default(), |settings| {
+        settings.memory_object_compression = agentrun_publication::Compression::Zstd(3);
+    });
+    node.host.inject(crate::testing::FakeFault::WholeMemory);
+    let engine = node.engine();
+    let artifact = snapshot(&node);
+    engine
+        .ensure_publication(order(artifact, OperationId::new_create()))
+        .unwrap();
+    engine.turn_publication(artifact).unwrap();
+    let steps = node.publisher.state.lock().steps.clone();
+    let plan = steps.iter().find_map(memory_plan).expect("a memory plan");
+    let image = &plan["encode"]["image"];
+    assert_eq!(plan["encode"]["file"], crate::testing::MEMORY_FILE);
+    assert_eq!(image["page_size"], 4096);
+    assert!(image["compression"].to_string().contains('3'), "{plan}");
+}
+
+#[test]
+fn a_checkpoint_the_backend_says_nothing_of_keeps_its_memory_a_blob() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let artifact = snapshot(&node);
+    engine
+        .ensure_publication(order(artifact, OperationId::new_create()))
+        .unwrap();
+    engine.turn_publication(artifact).unwrap();
+    let steps = node.publisher.state.lock().steps.clone();
+    assert!(!steps.is_empty());
+    assert!(steps.iter().all(|step| memory_plan(step).is_none()));
+}
+
+#[test]
+fn a_checkpoint_of_memory_layers_is_encoded_here_as_one_generation_over_its_lineage() {
+    let node = FakeNode::layered();
+    let engine = node.engine();
+    let id = crate::testing::sandbox();
+    engine.create(node.boot_request(id)).unwrap();
+    let request = || SnapshotRequest {
+        mutation: mutation(),
+        hook_timeout_ms: None,
+    };
+    engine.snapshot(id, request()).unwrap();
+    let artifact = engine.snapshot(id, request()).unwrap().artifact_id;
+    engine
+        .ensure_publication(order(artifact, OperationId::new_create()))
+        .unwrap();
+    engine.turn_publication(artifact).unwrap();
+    let steps = node.publisher.state.lock().steps.clone();
+    let plan = steps.iter().find_map(memory_plan).expect("a memory plan");
+    let sealed = &plan["sealed"];
+    assert_eq!(sealed["file"], crate::subsystems::MEMORY_BASE, "{plan}");
+    // The chain stands in the node's publication store, one generation owning every page, and
+    // the artifact row the order carries names it.
+    let chain = agentrun_identity::ChainIdentity::parse(sealed["chain"].as_str().unwrap()).unwrap();
+    let store = crate::entry::maintenance::publication_store(&node.settings).unwrap();
+    let encoded = agentrun_publication::memory::sealed_chain(&store, chain, artifact).unwrap();
+    let document = encoded.document.document();
+    assert_eq!(document.generations.len(), 1);
+    assert_eq!(document.generations[0].owned_pages, document.total_pages());
+    let named = steps
+        .iter()
+        .find_map(memory_chain)
+        .expect("the row names a chain");
+    assert_eq!(named.as_str(), Some(chain.to_string().as_str()));
+}
+
+/// The memory chain an artifact row of a step names, wherever the step's JSON holds it.
+fn memory_chain(value: &serde_json::Value) -> Option<serde_json::Value> {
+    match value {
+        serde_json::Value::Object(map) => map
+            .get("memory_chain")
+            .filter(|chain| !chain.is_null())
+            .cloned()
+            .or_else(|| map.values().find_map(memory_chain)),
+        serde_json::Value::Array(items) => items.iter().find_map(memory_chain),
+        _ => None,
+    }
+}
+
+/// A running handoff's plan that takes up to `max_rounds` rounds.
+fn running_handoff(max_rounds: u32) -> crate::engine::HandoffRecord {
+    crate::engine::HandoffRecord {
+        plan: serde_json::json!({
+            "migration": "test",
+            "mode": {
+                "kind": "running",
+                "stop_timeout_secs": 20,
+                "rounds": {
+                    "max_rounds": max_rounds,
+                    "residual_mib": 1,
+                    "residual_ms": 60000,
+                    "budget_secs": 30,
+                    "on_timeout": "abort"
+                }
+            }
+        }),
+        migration: agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(
+            0x0190_f000_0000_7000_8000_0000_0000_0042,
+        )),
+        running: true,
+        stop_timeout_secs: 20,
+        stopped_at_ms: 0,
+    }
+}
+
+/// A node whose publisher carries rounds and whose closure goes to its peers; its VMs take
+/// rounds that copy `pages`.
+fn rounds_node(pages: &[u64]) -> FakeNode {
+    let node = FakeNode::new();
+    node.publisher.state.lock().encodes_rounds = true;
+    node.archives
+        .peers
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    node.host.take_rounds(pages);
+    node
+}
+
+/// Runs the archives and the publication jobs a few times.
+fn settle(node: &FakeNode) {
+    for _ in 0..4 {
+        let engine = node.engine();
+        engine.run_archives();
+        for status in engine.owed_publications().unwrap() {
+            engine.turn_publication(status.artifact_id).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_held_capture_after_rounds_is_published_as_the_last_generation_of_their_chain() {
+    let node = rounds_node(&[50_000, 20]);
+    let id = node.create();
+    node.engine()
+        .handoff_pause(id, mutation(), running_handoff(8))
+        .unwrap();
+    let relayed = node.archives.handoff_rounds.lock().clone();
+    assert_eq!(relayed.len(), 2);
+    settle(&node);
+    // The stop's encode lies over the last round's chain, and the publication takes its chain
+    // as sealed, standing for the capture's memory file.
+    let state = node.publisher.state.lock();
+    let last = agentrun_identity::ChainIdentity::from_bytes(*relayed[1].memory_chain.as_bytes());
+    assert_eq!(state.stop_encodes.len(), 1, "{:?}", state.stop_encodes);
+    assert_eq!(state.stop_encodes[0].1, last);
+    let plan = state
+        .steps
+        .iter()
+        .find_map(memory_plan)
+        .expect("a memory plan");
+    assert_eq!(
+        plan["sealed"]["file"],
+        crate::testing::MEMORY_FILE,
+        "{plan}"
+    );
+    let artifact = state.stop_encodes[0].0;
+    assert_eq!(
+        plan["sealed"]["chain"],
+        agentrun_identity::ChainIdentity::of_bytes(format!("{artifact}:stop").as_bytes())
+            .to_string()
+    );
+}
+
+#[test]
+fn rounds_and_their_stop_are_encoded_into_the_node_s_publication_store() {
+    let node = rounds_node(&[20]);
+    node.publisher.state.lock().round_encoder =
+        Some(crate::subsystems::RoundEncoder::of(&node.settings));
+    let id = node.create();
+    node.engine()
+        .handoff_pause(id, mutation(), running_handoff(8))
+        .unwrap();
+    // One round, which converged: a seed of the booted guest's memory, one page of it written.
+    let relayed = node.archives.handoff_rounds.lock().clone();
+    assert_eq!(relayed.len(), 1);
+    let store = crate::entry::maintenance::publication_store(&node.settings).unwrap();
+    let first = agentrun_identity::ChainIdentity::from_bytes(*relayed[0].memory_chain.as_bytes());
+    let round =
+        agentrun_publication::memory::sealed_chain(&store, first, relayed[0].artifact).unwrap();
+    let round = round.document.document();
+    assert_eq!(round.generations.len(), 1);
+    assert_eq!(round.generations[0].owned_pages, round.total_pages());
+    settle(&node);
+    let state = node.publisher.state.lock();
+    // Each ensure that found no chain tried again, always over the round's.
+    assert!(!state.stop_encodes.is_empty());
+    assert!(
+        state
+            .stop_encodes
+            .iter()
+            .all(|(_, parent)| *parent == first)
+    );
+    let plan = state.steps.iter().find_map(memory_plan);
+    let holes = agentrun_publication::memory::shows_holes(&node.settings.data_dir).unwrap();
+    if !holes {
+        // A filesystem that shows no holes page by page cannot say what the stop's diff holds:
+        // the publication waits, and the guest's memory is never sent short.
+        assert!(plan.is_none(), "{plan:?}");
+        return;
+    }
+    let plan = plan.expect("a memory plan");
+    let chain =
+        agentrun_identity::ChainIdentity::parse(plan["sealed"]["chain"].as_str().unwrap()).unwrap();
+    let stop =
+        agentrun_publication::memory::sealed_chain(&store, chain, relayed[0].artifact).unwrap();
+    let stop = stop.document.document();
+    assert_eq!(stop.generations.len(), 2, "the round's and the stop's");
+    assert_eq!(stop.vmm.backend, "fake");
+}
+
+#[test]
+fn a_guest_resumed_from_a_checkpoint_takes_no_round() {
+    let node = rounds_node(&[20]);
+    let id = node.create();
+    node.engine()
+        .pause(
+            id,
+            crate::PauseRequest {
+                mutation: mutation(),
+                filesystem_only: false,
+                drop_page_cache: false,
+                hook_timeout_ms: None,
+                archived: false,
+            },
+        )
+        .unwrap();
+    node.engine().resume(id, mutation()).unwrap();
+    node.engine()
+        .handoff_pause(id, mutation(), running_handoff(8))
+        .unwrap();
+    // Its first round would lie over the checkpoint it was paged from: the stop captures every
+    // page, and no encode over rounds is owed.
+    assert!(!node.host.calls().contains(&"take_round"));
+    assert!(node.archives.handoff_rounds.lock().is_empty());
+    settle(&node);
+    assert!(node.publisher.state.lock().stop_encodes.is_empty());
+}
+
+/// The disk plan an encode step names, wherever the step's JSON holds it.
+fn disk_plan(value: &serde_json::Value) -> Option<serde_json::Value> {
+    match value {
+        serde_json::Value::Object(map) => map
+            .get("disk")
+            .filter(|plan| !plan.is_null())
+            .cloned()
+            .or_else(|| map.values().find_map(disk_plan)),
+        serde_json::Value::Array(items) => items.iter().find_map(disk_plan),
+        _ => None,
+    }
+}
+
+/// A local node whose template's disk stands on `base`.
+fn local_node_over(base: Option<&std::path::Path>) -> FakeNode {
+    let node = FakeNode::local();
+    let local = node.local.as_ref().unwrap();
+    let mut record = (*local.template(crate::testing::TEMPLATE).unwrap()).clone();
+    record.disk_base = base.map(std::path::Path::to_path_buf);
+    local.install_template(record).unwrap();
+    node
+}
+
+#[test]
+fn a_checkpoint_s_held_disk_chain_is_encoded_as_layers_over_its_base() {
+    // A sparse base of the disk's size holding an ext4 superblock (4 KiB blocks).
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("base.ext4");
+    let file = std::fs::File::create(&base).unwrap();
+    file.set_len(1_024 << 20).unwrap();
+    let mut superblock = [0u8; 1024];
+    superblock[0x18] = 2;
+    superblock[0x38..0x3a].copy_from_slice(&0xEF53u16.to_le_bytes());
+    std::os::unix::fs::FileExt::write_all_at(&file, &superblock, 1024).unwrap();
+    let node = local_node_over(Some(&base));
+    let engine = node.engine();
+    let artifact = snapshot(&node);
+    engine
+        .ensure_publication(order(artifact, OperationId::new_create()))
+        .unwrap();
+    engine.turn_publication(artifact).unwrap();
+    let steps = node.publisher.state.lock().steps.clone();
+    let plan = steps.iter().find_map(disk_plan).expect("a disk plan");
+    let local = &plan["local"];
+    // A handoff's target imports the layers from a peer, which serves them by digest.
+    assert_eq!(local["content_names"], true, "{plan}");
+    let file = local["file"].as_str().unwrap();
+    assert!(
+        file.starts_with("drive-") && file.ends_with(".img"),
+        "{plan}"
+    );
+    let image = local["base"]["image"].as_str().unwrap();
+    assert!(image.ends_with(file), "{plan}");
+    let deltas = local["deltas"].as_array().unwrap();
+    assert!(!deltas.is_empty(), "{plan}");
+    // The deltas are the hold's chain, newest first, as the encoder walks it.
+    let head = std::path::Path::new(deltas[0].as_str().unwrap());
+    let chain = agentrun_chains::DiskChain::from_head(
+        head.parent().unwrap(),
+        &head.file_name().unwrap().to_string_lossy(),
+    )
+    .unwrap();
+    assert_eq!(chain.sealed().len(), deltas.len());
+}
+
+#[test]
+fn a_disk_over_holes_with_no_filesystem_stays_a_blob() {
+    let node = local_node_over(None);
+    let engine = node.engine();
+    let artifact = snapshot(&node);
+    engine
+        .ensure_publication(order(artifact, OperationId::new_create()))
+        .unwrap();
+    engine.turn_publication(artifact).unwrap();
+    let steps = node.publisher.state.lock().steps.clone();
+    assert!(!steps.is_empty());
+    assert!(steps.iter().all(|step| disk_plan(step).is_none()));
+}

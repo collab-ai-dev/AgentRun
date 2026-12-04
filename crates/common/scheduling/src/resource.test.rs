@@ -1,0 +1,92 @@
+use super::*;
+
+fn name(text: &str) -> ResourceName {
+    ResourceName::parse(text).unwrap()
+}
+
+fn vector(entries: &[(&str, u64)]) -> ResourceVector {
+    ResourceVector::of(entries).unwrap()
+}
+
+#[test]
+fn resource_names_are_lowercase_names() {
+    for text in [SANDBOX, VCPU, MEMORY, DISK, NATIVE_NETWORK_SLOTS, "gpu0"] {
+        assert_eq!(name(text).as_str(), text);
+    }
+    let too_long = "a".repeat(MAX_RESOURCE_NAME_LEN + 1);
+    for text in [
+        "",
+        "0cpu",
+        "_cpu",
+        "Cpu",
+        "cpu-x",
+        "cpu.x",
+        too_long.as_str(),
+    ] {
+        assert!(ResourceName::parse(text).is_err(), "{text:?}");
+    }
+}
+
+#[test]
+fn a_wire_vector_is_sorted_with_each_name_once() {
+    let sorted = vec![(name("disk"), 1), (name("memory"), 2), (name("vcpu"), 3)];
+    assert!(ResourceVector::from_sorted(sorted).is_ok());
+    let unsorted = vec![(name("vcpu"), 3), (name("disk"), 1)];
+    assert!(ResourceVector::from_sorted(unsorted.clone()).is_err());
+    assert_eq!(
+        ResourceVector::from_entries(unsorted).unwrap(),
+        vector(&[("disk", 1), ("vcpu", 3)])
+    );
+    let twice = vec![(name("disk"), 1), (name("disk"), 2)];
+    assert!(ResourceVector::from_sorted(twice.clone()).is_err());
+    assert!(ResourceVector::from_entries(twice).is_err());
+}
+
+#[test]
+fn an_unnamed_resource_is_zero() {
+    let request = vector(&[("vcpu", 2_000), ("memory", 1 << 30)]);
+    assert_eq!(request.get("vcpu"), 2_000);
+    assert_eq!(request.get("disk"), 0);
+    assert_eq!(request.len(), 2);
+    assert!(!request.is_zero());
+    assert!(vector(&[("vcpu", 0)]).is_zero());
+    assert!(ResourceVector::new().is_zero());
+}
+
+#[test]
+fn a_request_fits_room_that_holds_each_quantity() {
+    let request = vector(&[("vcpu", 2_000), ("memory", 1_024)]);
+    assert!(request.fits_in(&vector(&[("vcpu", 2_000), ("memory", 1_024), ("disk", 9)])));
+    assert!(!request.fits_in(&vector(&[("vcpu", 1_999), ("memory", 4_096)])));
+    assert!(!request.fits_in(&vector(&[("vcpu", 4_000)])));
+    assert!(ResourceVector::new().fits_in(&ResourceVector::new()));
+}
+
+#[test]
+fn whole_copies_follow_the_scarcest_resource() {
+    let request = vector(&[("vcpu", 2_000), ("memory", 1_024), ("disk", 0)]);
+    let room = vector(&[("vcpu", 9_000), ("memory", 3_000)]);
+    assert_eq!(request.copies_in(&room), Some(2));
+    assert_eq!(request.copies_in(&vector(&[("vcpu", 9_000)])), Some(0));
+    assert_eq!(vector(&[("disk", 0)]).copies_in(&room), None);
+}
+
+#[test]
+fn vectors_add_and_subtract() {
+    let left = vector(&[("vcpu", 1), ("memory", 2)]);
+    let right = vector(&[("memory", 3), ("disk", 4)]);
+    assert_eq!(
+        left.checked_add(&right).unwrap(),
+        vector(&[("vcpu", 1), ("memory", 5), ("disk", 4)])
+    );
+    assert!(
+        vector(&[("vcpu", u64::MAX)])
+            .checked_add(&vector(&[("vcpu", 1)]))
+            .is_err()
+    );
+    assert_eq!(
+        vector(&[("vcpu", 5), ("memory", 1)])
+            .saturating_sub(&vector(&[("vcpu", 2), ("memory", 9)])),
+        vector(&[("vcpu", 3), ("memory", 0)])
+    );
+}

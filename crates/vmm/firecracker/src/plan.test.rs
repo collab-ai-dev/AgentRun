@@ -1,0 +1,267 @@
+use agentrun_domain::{SandboxLimits, TokenRate};
+use agentrun_vmm_ir::test_support::{linux_spec, networked_spec, resizable_spec};
+use agentrun_vmm_ir::{BlockSize, DataDisk, HostPath, OverlayTransport};
+
+use super::*;
+
+const OPTIONS: DriveOptions = DriveOptions {
+    raw_engine: DriveEngine::Async,
+    discard: true,
+    opt_io_blocks: 128,
+    disk_queues: 4,
+};
+
+fn deltas(path: &std::path::Path) -> bool {
+    path.to_string_lossy().ends_with(".cow")
+}
+
+fn boot(description: &VmDescription) -> Vec<ApiCall> {
+    boot_calls(
+        BootInputs {
+            description,
+            kernel: "/kernels/vmlinux",
+            boot_args: "console=off quiet",
+            cpu_template: None,
+            track_dirty_pages: true,
+            drives: OPTIONS,
+        },
+        &deltas,
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_boot_sends_its_requests_in_order() {
+    let description = VmDescription::new(linux_spec("/d").unwrap()).unwrap();
+    let paths: Vec<String> = boot(&description).iter().map(ApiCall::path).collect();
+    assert_eq!(
+        paths,
+        [
+            "/machine-config",
+            "/boot-source",
+            "/drives/d0",
+            "/drives/d1",
+            "/drives/d2",
+            "/drives/d3",
+            "/vsock",
+            "/balloon",
+            "/actions",
+        ]
+    );
+}
+
+#[test]
+fn the_machine_and_the_drives_follow_the_description() {
+    let description = VmDescription::new(linux_spec("/d").unwrap()).unwrap();
+    let calls = boot(&description);
+    assert_eq!(
+        calls[0],
+        ApiCall::MachineConfig(MachineConfig {
+            vcpu_count: 2,
+            mem_size_mib: 2048,
+            smt: false,
+            track_dirty_pages: true
+        })
+    );
+    let ApiCall::Drive(tools) = &calls[2] else {
+        panic!("{:?}", calls[2])
+    };
+    assert!(tools.is_root_device && tools.is_read_only);
+    assert_eq!(tools.io_engine, DriveEngine::Async);
+    assert_eq!(tools.path_on_host, "d0");
+    assert!(!tools.discard && tools.num_queues.is_none() && tools.rate_limiter.is_none());
+    assert_eq!(tools.blk_size, 4096);
+    assert_eq!(tools.topology.opt_io_size, 128);
+    let ApiCall::Drive(root) = &calls[3] else {
+        panic!("{:?}", calls[3])
+    };
+    assert_eq!(root.io_engine, DriveEngine::LocalCow);
+    assert!(!root.is_read_only && root.discard && !root.is_root_device);
+    assert_eq!(root.num_queues, Some(2));
+    let ApiCall::Vsock(vsock) = &calls[6] else {
+        panic!()
+    };
+    assert_eq!(vsock.uds_path, "vmm/vsock.sock");
+    assert_eq!(vsock.guest_cid, 3);
+    let ApiCall::Balloon(balloon) = &calls[7] else {
+        panic!()
+    };
+    assert!(balloon.deflate_on_oom && balloon.free_page_reporting && balloon.free_page_hinting);
+    assert_eq!(balloon.amount_mib, 0);
+}
+
+#[test]
+fn the_command_line_adds_what_the_layout_fixes() {
+    let description = VmDescription::new(linux_spec("/d").unwrap()).unwrap();
+    let line = kernel_command_line(&description, "console=off quiet").unwrap();
+    assert_eq!(
+        line,
+        "console=off quiet init=/agentrun/init agentrun_root=block:/dev/vdb agentrun_disk_atime=noatime agentrun_lower=/dev/vdc agentrun_lower_devices=/dev/vdd"
+    );
+    let resizable = VmDescription::new(resizable_spec("/d").unwrap()).unwrap();
+    let line = kernel_command_line(&resizable, "").unwrap();
+    assert!(line.contains("maxcpus=2"), "{line}");
+    assert!(
+        line.contains("memhp_default_state=online_movable"),
+        "{line}"
+    );
+}
+
+#[test]
+fn a_command_line_past_firecrackers_bound_is_refused() {
+    let description = VmDescription::new(linux_spec("/d").unwrap()).unwrap();
+    let base = "x".repeat(MAX_CMDLINE_BYTES);
+    assert!(kernel_command_line(&description, &base).is_err());
+}
+
+#[test]
+fn a_resizable_boot_confines_its_vcpus_and_plugs_its_region() {
+    let description = VmDescription::new(resizable_spec("/d").unwrap()).unwrap();
+    let calls = boot(&description);
+    assert_eq!(calls[1], ApiCall::VcpuCgroup(VcpuCgroup { confine: true }));
+    assert_eq!(
+        calls[2],
+        ApiCall::HotplugMemory(HotplugMemory {
+            total_size_mib: 2048,
+            block_size_mib: 2,
+            slot_size_mib: 128
+        })
+    );
+    let ApiCall::MachineConfig(machine) = &calls[0] else {
+        panic!()
+    };
+    assert_eq!(machine.vcpu_count, 4);
+}
+
+#[test]
+fn a_nic_takes_its_inherited_queue_and_the_egress_limit() {
+    let mut spec = networked_spec("/d").unwrap();
+    spec.limits = SandboxLimits::new(None, Some(TokenRate::new(Some(1000), None, 2).unwrap()));
+    let description = VmDescription::new(spec).unwrap();
+    let calls = boot(&description);
+    let nic = calls
+        .iter()
+        .find_map(|call| match call {
+            ApiCall::NetworkInterface(nic) => Some(nic.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(nic.iface_id, "eth0");
+    assert_eq!(nic.host_dev_name, "fd:3");
+    assert_eq!(nic.guest_mac, "02:00:00:00:00:01");
+    assert_eq!(nic.tx_rate_limiter.unwrap().bandwidth.size, 2000);
+}
+
+#[test]
+fn pmem_images_are_linked_and_named() {
+    let mut spec = linux_spec("/d").unwrap();
+    if let Some(overlay) = spec.overlay.as_mut() {
+        overlay.transport = OverlayTransport::Pmem;
+    }
+    let description = VmDescription::new(spec).unwrap();
+    let calls = boot(&description);
+    let ids: Vec<(String, String)> = calls
+        .iter()
+        .filter_map(|call| match call {
+            ApiCall::Pmem(pmem) => Some((pmem.id.clone(), pmem.path_on_host.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            ("lower".to_string(), "pmem-lower".to_string()),
+            ("layer_1".to_string(), "pmem-layer_1".to_string())
+        ]
+    );
+    let names: Vec<String> = links(&description.layout())
+        .into_iter()
+        .map(|l| l.name)
+        .collect();
+    assert_eq!(names, ["d0", "d1", "pmem-lower", "pmem-layer_1"]);
+}
+
+#[test]
+fn a_read_only_extra_disk_keeps_its_absolute_path() {
+    let mut spec = linux_spec("/d").unwrap();
+    spec.data_disks = vec![DataDisk {
+        path: HostPath::new("/data/extra.img").unwrap(),
+        size_bytes: 1 << 20,
+        read_only: true,
+        scratch: false,
+        block_size: BlockSize::B4096,
+    }];
+    let description = VmDescription::new(spec).unwrap();
+    let layout = description.layout();
+    let extra = layout.drives().last().unwrap();
+    assert_eq!(drive_path(extra), "/data/extra.img");
+    assert!(
+        !links(&layout)
+            .iter()
+            .any(|link| link.name == drive_link(extra.index))
+    );
+}
+
+#[test]
+fn a_restore_sends_its_requests_up_to_the_load() {
+    let description = VmDescription::new(networked_spec("/d").unwrap()).unwrap();
+    let calls = restore_calls(&RestoreInputs {
+        description: &description,
+        pagemap: true,
+        layers: Some(2),
+        advice: Some(ReadAdvice::Random),
+        memory: LoadMemory::File {
+            path: "/base".into(),
+            runs: Some(vec![[0, 4096]]),
+        },
+        track_dirty_pages: true,
+    });
+    let paths: Vec<String> = calls.iter().map(ApiCall::path).collect();
+    assert_eq!(
+        paths,
+        [
+            "/written-pages",
+            "/memory-layers",
+            "/memory-read-advice",
+            "/snapshot/load"
+        ]
+    );
+    let ApiCall::SnapshotLoad(load) = calls.last().unwrap() else {
+        panic!()
+    };
+    assert_eq!(load.snapshot_path, RESTORE_STATE);
+    assert!(!load.resume_vm);
+    assert_eq!(load.huge_pages, HugePages::None);
+    assert_eq!(load.vsock_override.uds_path, VSOCK_MADE_AT);
+    assert_eq!(
+        load.network_overrides,
+        vec![NetworkOverride {
+            iface_id: "eth0".into(),
+            host_dev_name: "fd:3".into()
+        }]
+    );
+    assert_eq!(load.mem_runs, Some(vec![[0, 4096]]));
+    assert_eq!(load.mem_backend.backend_type, MemBackendType::File);
+}
+
+#[test]
+fn reconnect_writes_only_the_limiters_either_side_has() {
+    let mut spec = linux_spec("/d").unwrap();
+    let rate = TokenRate::new(Some(10), None, 1).unwrap();
+    spec.limits = SandboxLimits::new(Some(rate), None);
+    let description = VmDescription::new(spec).unwrap();
+    let calls = reconnect_calls(&description, &SandboxLimits::UNLIMITED);
+    // One writable drive: the root.
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].path(), "/drives/d1");
+    let none = VmDescription::new(linux_spec("/d").unwrap()).unwrap();
+    assert!(reconnect_calls(&none, &SandboxLimits::UNLIMITED).is_empty());
+    let from_checkpoint = reconnect_calls(&none, &SandboxLimits::new(Some(rate), None));
+    let ApiCall::PatchDrive(update) = &from_checkpoint[0] else {
+        panic!()
+    };
+    assert_eq!(
+        update.rate_limiter,
+        Some(crate::api::model::RateLimiter::EMPTY)
+    );
+}

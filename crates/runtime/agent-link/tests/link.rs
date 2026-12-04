@@ -1,0 +1,181 @@
+//! The agent link over a Unix socket that speaks hybrid vsock: the dial and the readiness
+//! wait, the reconnect after a restore with its seed, a port forward and the byte relay.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod support;
+
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use agentrun_agent_link::{AgentLink, ByteRelay, Error, LinkConfig, VsockTarget};
+use agentrun_guest_wire::{
+    ForwardPrelude, ForwardRefusal, GuestWireVersion, Hello, IdempotencyKey, RestoreSeed,
+};
+use support::{Agent, Vmm};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::time::Instant;
+
+fn link(vmm: &Vmm) -> AgentLink {
+    AgentLink::new(
+        VsockTarget::Hybrid {
+            socket: vmm.socket.clone(),
+        },
+        LinkConfig::default(),
+    )
+}
+
+fn soon() -> Instant {
+    Instant::now() + Duration::from_secs(5)
+}
+
+#[tokio::test]
+async fn the_readiness_wait_retries_until_the_agent_answers() {
+    let dir = tempfile::tempdir().unwrap();
+    let vmm = Vmm::start(dir.path(), Arc::new(Agent::default()));
+    vmm.refuse_first.store(3, Ordering::SeqCst);
+    let connected = link(&vmm)
+        .wait_ready(&Hello::fresh(), soon())
+        .await
+        .unwrap();
+    assert_eq!(connected.attempts, 4);
+    assert_eq!(connected.session.wire(), GuestWireVersion::CURRENT);
+    connected
+        .session
+        .probe(IdempotencyKey::try_from("p").unwrap(), soon())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_guest_that_never_answers_is_inconclusive_and_one_that_answers_wrong_disqualified() {
+    let dir = tempfile::tempdir().unwrap();
+    let vmm = Vmm::start(dir.path(), Arc::new(Agent::default()));
+    vmm.refuse_first.store(u32::MAX, Ordering::SeqCst);
+    let error = link(&vmm)
+        .wait_ready(&Hello::fresh(), Instant::now() + Duration::from_millis(50))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Inconclusive { .. }), "{error:?}");
+    assert!(vmm.connects.load(Ordering::SeqCst) > 2);
+
+    let dir = tempfile::tempdir().unwrap();
+    let agent = Arc::new(Agent::default());
+    *agent.wire.lock() = GuestWireVersion { major: 2, minor: 0 };
+    let vmm = Vmm::start(dir.path(), agent);
+    let error = link(&vmm)
+        .wait_ready(&Hello::fresh(), soon())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::WireMismatch { .. }), "{error:?}");
+    assert_eq!(
+        vmm.connects.load(Ordering::SeqCst),
+        1,
+        "no retry after an answer"
+    );
+}
+
+#[tokio::test]
+async fn a_missing_socket_is_a_guest_that_has_not_answered() {
+    let dir = tempfile::tempdir().unwrap();
+    let link = AgentLink::new(VsockTarget::hybrid_in(dir.path()), LinkConfig::default());
+    let error = link
+        .wait_ready(&Hello::fresh(), Instant::now() + Duration::from_millis(20))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Inconclusive { .. }), "{error:?}");
+}
+
+#[tokio::test]
+async fn a_restore_reconnects_with_its_seed_which_the_agent_takes_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = Arc::new(Agent::default());
+    let vmm = Vmm::start(dir.path(), Arc::clone(&agent));
+    let link = link(&vmm);
+    let first = link.wait_ready(&Hello::fresh(), soon()).await.unwrap();
+    // The snapshot's connections are gone after a restore.
+    drop(first);
+    let seed = RestoreSeed {
+        machine_id: "4f2c0a9e8b7d4c3a9f1e2d3c4b5a6978".into(),
+        wall_clock_unix_nanos: 1_767_225_600_000_000_000,
+    };
+    vmm.refuse_first.store(2, Ordering::SeqCst);
+    let restored = link
+        .reconnect_after_restore(seed.clone(), None, soon())
+        .await
+        .unwrap();
+    assert_eq!(
+        restored.session.ready().restored.as_deref(),
+        Some(seed.machine_id.as_str())
+    );
+    // A hello retried on a fresh connection carries the same seed: taken once.
+    let again = link
+        .reconnect_after_restore(seed, None, soon())
+        .await
+        .unwrap();
+    assert!(again.session.ready().restored.is_some());
+    assert_eq!(agent.seeds_taken.load(Ordering::SeqCst), 1);
+    assert_eq!(agent.hellos.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn a_forward_reaches_the_guest_port_or_names_its_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+    let vmm = Vmm::start(dir.path(), Arc::new(Agent::default()));
+    let link = link(&vmm);
+    let mut stream = link
+        .forward(ForwardPrelude {
+            port: 8080,
+            wait_ms: None,
+        })
+        .await
+        .unwrap();
+    stream.write_all(b"ping").await.unwrap();
+    stream.shutdown().await.unwrap();
+    let mut echoed = Vec::new();
+    stream.read_to_end(&mut echoed).await.unwrap();
+    assert_eq!(echoed, b"ping");
+
+    let error = link
+        .forward(ForwardPrelude {
+            port: 9,
+            wait_ms: Some(10),
+        })
+        .await
+        .unwrap_err();
+    let Error::ForwardRefused { refusal, .. } = error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(refusal, ForwardRefusal::GuestPortRefused);
+}
+
+#[tokio::test]
+async fn a_relay_copies_a_client_to_a_forward_both_ways() {
+    let dir = tempfile::tempdir().unwrap();
+    let vmm = Vmm::start(dir.path(), Arc::new(Agent::default()));
+    let guest = link(&vmm)
+        .forward(ForwardPrelude {
+            port: 8080,
+            wait_ms: None,
+        })
+        .await
+        .unwrap();
+    let (mut client, relay_side) = tokio::io::duplex(1024);
+    let relay = tokio::spawn(async move { ByteRelay::default().run(relay_side, guest).await });
+    client.write_all(b"through the relay").await.unwrap();
+    client.shutdown().await.unwrap();
+    let mut echoed = Vec::new();
+    client.read_to_end(&mut echoed).await.unwrap();
+    assert_eq!(echoed, b"through the relay");
+    let end = relay.await.unwrap().unwrap();
+    assert_eq!((end.forward, end.backward, end.idle), (17, 17, false));
+}
+
+#[cfg(not(target_os = "linux"))]
+#[tokio::test]
+async fn kernel_vsock_is_refused_off_linux() {
+    let target = VsockTarget::Kernel { cid: 3 };
+    let error = target.dial(1024, Duration::from_secs(1)).await.unwrap_err();
+    assert!(matches!(error, Error::Unsupported { .. }), "{error:?}");
+}

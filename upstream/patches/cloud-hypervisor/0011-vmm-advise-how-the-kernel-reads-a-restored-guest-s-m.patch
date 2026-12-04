@@ -1,0 +1,276 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Wed, 2 Dec 2026 08:36:31 +0800
+Subject: [PATCH] vmm: advise how the kernel reads a restored guest's memory
+ and pmem in
+
+A restored guest faults its first touches in from its memory file, and
+the kernel reads a window of read-ahead around each: several times what
+the guest touches. In a burst of restores from files that are not
+cached the windows multiply the reads, in guest memory and in the files
+pmem devices map; a guest restored alone reads faster with them.
+
+`PUT /api/v1/vm.memory-read-advice {"advice": "random" | "normal"}`
+(no descriptor; an unknown field answers 400). With no VM the advice is
+kept: the next restore that maps its memory file advises every guest
+RAM region after mapping it (MADV_RANDOM or MADV_NORMAL), and each pmem
+device made later advises the file it maps as the guest memory was last
+advised, or as the kept advice says. With a VM, every guest RAM region
+and every pmem device's mapping are advised at once. A failed advice
+fails the restore or the device, and at run time answers 500. Logic in
+vmm/src/memory_manager/read_advice.rs.
+
+Feature: `memory_read_advice`.
+---
+ vmm/src/api/http/carried.rs           |   3 +
+ vmm/src/carried.rs                    |   2 +
+ vmm/src/device_manager.rs             |   2 +
+ vmm/src/memory_manager.rs             |   2 +
+ vmm/src/memory_manager/read_advice.rs | 164 ++++++++++++++++++++++++++
+ 5 files changed, 173 insertions(+)
+ create mode 100644 vmm/src/memory_manager/read_advice.rs
+
+diff --git a/vmm/src/api/http/carried.rs b/vmm/src/api/http/carried.rs
+index a529340..e1052a9 100644
+--- a/vmm/src/api/http/carried.rs
++++ b/vmm/src/api/http/carried.rs
+@@ -23,6 +23,7 @@
+ use crate::Vmm;
+ use crate::api::ApiRequest;
+ use crate::cpu::cgroup;
++use crate::memory_manager::read_advice;
+ use crate::seccomp_filters::ahead as threads_ahead;
+ use crate::vm::ahead;
+ 
+@@ -59,6 +60,8 @@ pub(crate) fn new(why: impl Into<String>) -> Self {
+     ("vmm.threads-ahead", threads_ahead::accept),
+     // vCPU threads move themselves into a cgroup the manager lends.
+     ("vm.vcpu-cgroup", cgroup::accept),
++    // How the kernel reads guest memory and pmem files in from their files.
++    ("vm.memory-read-advice", read_advice::accept),
+ ];
+ 
+ /// Parses a body that must be present; unknown fields are the type's to
+diff --git a/vmm/src/carried.rs b/vmm/src/carried.rs
+index c27b758..dc075a9 100644
+--- a/vmm/src/carried.rs
++++ b/vmm/src/carried.rs
+@@ -25,6 +25,8 @@
+     "restore_owned_net_queues",
+     // A restore may name its memory file's data runs; it maps the file in pieces.
+     "restore_memory_runs",
++    // `vm.memory-read-advice`: random or normal read-ahead of guest memory.
++    "memory_read_advice",
+ ];
+ 
+ /// The feature strings of the carried changes.
+diff --git a/vmm/src/device_manager.rs b/vmm/src/device_manager.rs
+index 9aa12ec..14eb2a5 100644
+--- a/vmm/src/device_manager.rs
++++ b/vmm/src/device_manager.rs
+@@ -150,6 +150,7 @@
+ use crate::interrupt::{LegacyUserspaceInterruptManager, MsiInterruptManager};
+ use crate::locked_unix_listener::LockedUnixListener;
+ use crate::memory_manager::{Error as MemoryManagerError, MEMORY_MANAGER_ACPI_SIZE, MemoryManager};
++use crate::memory_manager::read_advice;
+ use crate::pci_segment::PciSegment;
+ use crate::serial_manager::{Error as SerialManagerError, SerialManager};
+ #[cfg(all(feature = "kvm", feature = "sev_snp", feature = "fw_cfg"))]
+@@ -3630,6 +3631,7 @@ fn make_virtio_pmem_device(
+             mapping: Arc::new(mmap_region),
+             mergeable: false,
+         };
++        read_advice::pmem_mapped(&mapping.mapping).map_err(DeviceManagerError::CreateVirtioPmem)?;
+ 
+         let virtio_pmem_device = Arc::new(Mutex::new(
+             virtio_devices::Pmem::new(
+diff --git a/vmm/src/memory_manager.rs b/vmm/src/memory_manager.rs
+index d6b7d5a..7ca9a32 100644
+--- a/vmm/src/memory_manager.rs
++++ b/vmm/src/memory_manager.rs
+@@ -67,6 +67,7 @@
+ use crate::{GuestMemory, GuestRegion, MEMORY_MANAGER_SNAPSHOT_ID, prefault, userfaultfd};
+ 
+ mod pieces;
++pub(crate) mod read_advice;
+ 
+ struct UffdHandler {
+     stop_event: EventFd,
+@@ -1041,6 +1042,7 @@ fn mmap_cow_saved_regions(
+             )));
+         }
+         pieces::map(&guest_memory, &memory_file, saved_regions, self.thp)?;
++        read_advice::restored(&guest_memory).map_err(Error::SnapshotMmap)?;
+         // Landlock applies after the restore, so the pagemap is opened here.
+         self.cow_source = match PageMap::open() {
+             Ok(pagemap) => Some(CowSource {
+diff --git a/vmm/src/memory_manager/read_advice.rs b/vmm/src/memory_manager/read_advice.rs
+new file mode 100644
+index 0000000..643e3df
+--- /dev/null
++++ b/vmm/src/memory_manager/read_advice.rs
+@@ -0,0 +1,164 @@
++// Copyright © 2026 AgentRun contributors
++//
++// SPDX-License-Identifier: Apache-2.0
++//
++
++//! How the kernel reads a restored guest's memory, and its pmem devices'
++//! files, in from their files.
++//!
++//! A restored guest faults its first touches in from its memory file, and the
++//! kernel reads a window of read-ahead around each: several times what the
++//! guest touches. In a burst of restores from files that are not cached, the
++//! windows multiply the reads; a guest restored alone reads faster with them.
++//! `PUT vm.memory-read-advice {"advice": "random" | "normal"}` lets the
++//! manager choose. With no VM the advice is kept: the next restore that maps
++//! its memory file advises every guest RAM region after mapping it
++//! (`MADV_RANDOM` or `MADV_NORMAL`), and each pmem device made later advises
++//! the file it maps as the guest memory was last advised, or as the kept
++//! advice says. With a VM, every guest RAM region and every pmem device's
++//! mapping are advised at once. A failed advice fails the restore or the
++//! device, and at run time answers 500.
++
++use std::fs::File;
++use std::io;
++use std::sync::{Arc, Mutex, MutexGuard, Weak};
++
++use log::info;
++use serde::Deserialize;
++use vm_memory::bitmap::AtomicBitmap;
++use vm_memory::{GuestAddressSpace, GuestMemoryBackend, GuestMemoryRegion, MmapRegion};
++
++use crate::api::http::carried::{Accepted, Refused, descriptors, json_body};
++use crate::{GuestMemory, VmOwnership, Vmm};
++
++type PmemRegion = MmapRegion<AtomicBitmap>;
++
++/// How the kernel reads memory in from its file.
++#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
++#[serde(rename_all = "snake_case")]
++pub(crate) enum Advice {
++    Random,
++    Normal,
++}
++
++impl Advice {
++    fn madvise(self) -> i32 {
++        match self {
++            Advice::Random => libc::MADV_RANDOM,
++            Advice::Normal => libc::MADV_NORMAL,
++        }
++    }
++}
++
++#[derive(Debug, Deserialize)]
++#[serde(deny_unknown_fields)]
++struct Body {
++    advice: Advice,
++}
++
++struct State {
++    /// Kept with no VM, for the next restore that maps its memory file.
++    kept: Option<Advice>,
++    /// How the guest memory was last advised.
++    last: Option<Advice>,
++    /// Every pmem device's mapping.
++    pmem: Vec<Weak<PmemRegion>>,
++}
++
++static STATE: Mutex<State> = Mutex::new(State {
++    kept: None,
++    last: None,
++    pmem: Vec::new(),
++});
++
++fn state() -> MutexGuard<'static, State> {
++    STATE.lock().unwrap_or_else(|p| p.into_inner())
++}
++
++fn advise(host: *mut u8, len: usize, advice: Advice) -> io::Result<()> {
++    // SAFETY: the range is a live mapping of guest memory or of a pmem file;
++    // madvise reads and writes no memory.
++    let ret = unsafe { libc::madvise(host.cast(), len, advice.madvise()) };
++    if ret == 0 {
++        Ok(())
++    } else {
++        Err(io::Error::last_os_error())
++    }
++}
++
++fn advise_guest(guest_memory: &GuestMemory, advice: Advice) -> io::Result<()> {
++    for region in guest_memory.iter() {
++        advise(region.as_ptr(), region.len() as usize, advice)?;
++    }
++    Ok(())
++}
++
++/// Called by a restore once it mapped its memory file: takes the kept advice.
++pub(super) fn restored(guest_memory: &GuestMemory) -> io::Result<()> {
++    let mut state = state();
++    let Some(advice) = state.kept.take() else {
++        return Ok(());
++    };
++    info!("Restore: guest memory read advice {advice:?}");
++    advise_guest(guest_memory, advice)?;
++    state.last = Some(advice);
++    Ok(())
++}
++
++/// Called by each pmem device once it mapped its file.
++pub(crate) fn pmem_mapped(region: &Arc<PmemRegion>) -> io::Result<()> {
++    let mut state = state();
++    state.pmem.retain(|r| r.strong_count() > 0);
++    state.pmem.push(Arc::downgrade(region));
++    if let Some(advice) = state.last.or(state.kept) {
++        advise(region.as_ptr(), region.size(), advice)?;
++    }
++    Ok(())
++}
++
++fn advise_vm(vmm: &Vmm, advice: Advice) -> anyhow::Result<()> {
++    let VmOwnership::Owned(vm) = &vmm.vm else {
++        state().kept = Some(advice);
++        return Ok(());
++    };
++    advise_guest(&vm.guest_memory().memory(), advice)?;
++    let mut state = state();
++    state.last = Some(advice);
++    for region in state.pmem.iter().filter_map(Weak::upgrade) {
++        advise(region.as_ptr(), region.size(), advice)?;
++    }
++    Ok(())
++}
++
++/// `vm.memory-read-advice`.
++pub(crate) fn accept(body: Option<&[u8]>, files: Vec<File>) -> Result<Accepted, Refused> {
++    descriptors(files, 0)?;
++    let Body { advice } = json_body(body)?;
++    Ok(Accepted::OnVmm(Box::new(move |vmm: &mut Vmm| {
++        advise_vm(vmm, advice)?;
++        Ok(None)
++    })))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn the_body_names_one_advice() {
++        let Body { advice } = json_body(Some(br#"{"advice": "random"}"#)).unwrap();
++        assert_eq!(advice, Advice::Random);
++        json_body::<Body>(Some(br#"{"advice": "sequential"}"#)).unwrap_err();
++        json_body::<Body>(Some(br#"{"advice": "normal", "x": 1}"#)).unwrap_err();
++    }
++
++    #[test]
++    fn a_kept_advice_reaches_a_pmem_device_made_later() {
++        let region = Arc::new(PmemRegion::new(2 << 20).unwrap());
++        state().kept = Some(Advice::Random);
++        pmem_mapped(&region).unwrap();
++        assert_eq!(state().pmem.len(), 1);
++        drop(region);
++        state().kept = None;
++    }
++}

@@ -1,0 +1,150 @@
+//! The host side of the driver: the VMM processes it holds and what it asks of the host for them
+//! (a process from the stock or spawned inline, the cgroup leaf's files, the owners of the files a
+//! VMM is lent). [`VmmHost`] is the boundary: the node's host is [`crate::host::NodeHost`]; a test
+//! gives its own, which runs a fake API server where a VMM would listen.
+
+use std::fmt;
+use std::fs::File;
+use std::io;
+use std::os::fd::{BorrowedFd, OwnedFd};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Instant;
+
+use agentrun_identity::BackendId;
+use agentrun_vmm_driver::discovery::{HostView, PoolLeftover};
+use agentrun_vmm_driver::jail::account::VmmAccount;
+use agentrun_vmm_driver::jail::cgroup::{CgroupLeaf, CpuShare};
+use agentrun_vmm_driver::jail::run_dir::RunDir;
+use agentrun_vmm_driver::{DriverError, ExitWatch, VmUsage};
+use agentrun_vmm_ir::{JailShape, OwnerManifest};
+
+/// A VMM process the driver holds.
+pub trait VmmProcess: Send + Sync + fmt::Debug {
+    /// The process ID.
+    fn pid(&self) -> u32;
+
+    /// The start time in clock ticks, from its `stat`.
+    fn start_ticks(&self) -> u64;
+
+    /// Sends `SIGKILL` (through the pidfd, which no reused pid can match).
+    fn kill(&self) -> io::Result<()>;
+
+    /// A watch of the process's exit.
+    fn exit(&self) -> ExitWatch;
+
+    /// A descriptor that becomes readable when the process exits.
+    fn exit_fd(&self) -> Option<BorrowedFd<'_>>;
+
+    /// A copy of the descriptor the process holds at `number` (`pidfd_getfd`).
+    fn take_fd(&self, number: i32) -> io::Result<OwnedFd>;
+
+    /// Writes the process's `oom_score_adj`.
+    fn set_oom_score_adj(&self, score: i32) -> io::Result<()>;
+}
+
+/// What a launch asks.
+#[derive(Debug)]
+pub struct LaunchRequest<'a> {
+    pub shape: JailShape,
+    /// The jail's TAP queues, given to the VMM at 3 on.
+    pub tap_queues: Vec<BorrowedFd<'a>>,
+    /// The chain directory of the VM's writable disks, which its VMM reads and writes; a
+    /// pooled process, made for none, serves only a VM without one.
+    pub chain_dir: Option<std::path::PathBuf>,
+    pub deadline: Instant,
+}
+
+/// A process ready to configure: its API socket listens in its run directory's `vmm/`.
+pub struct Launched {
+    pub backend_id: BackendId,
+    pub run_dir: RunDir,
+    pub leaf: CgroupLeaf,
+    pub process: Arc<dyn VmmProcess>,
+    /// A write descriptor of the leaf's `memory.max`, opened when the process was made.
+    pub memory_max: Option<File>,
+    /// The VMM's account; none where the node changes no owner.
+    pub account: Option<VmmAccount>,
+    /// Whether the process came from the stock.
+    pub pooled: bool,
+    /// The OOM score the process runs with now.
+    pub oom_score_adj: i32,
+    /// The chain directory its spawn made, `vms/<backend id>` of the delta root, which its
+    /// ruleset grants; none where the start named its own.
+    pub chain_dir: Option<std::path::PathBuf>,
+}
+
+impl fmt::Debug for Launched {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Launched")
+            .field("backend_id", &self.backend_id)
+            .field("run_dir", &self.run_dir.path())
+            .field("process", &self.process)
+            .field("pooled", &self.pooled)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A running VMM a restarted node opened again.
+pub struct Adopted {
+    pub process: Arc<dyn VmmProcess>,
+    pub leaf: CgroupLeaf,
+    pub memory_max: Option<File>,
+    pub account: Option<VmmAccount>,
+}
+
+impl fmt::Debug for Adopted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Adopted")
+            .field("process", &self.process)
+            .field("leaf", &self.leaf)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What the driver asks of its host.
+pub trait VmmHost: Send + Sync + fmt::Debug {
+    /// A process of the shape: from the stock where one is ready, else spawned inline. A failure
+    /// leaves nothing behind and answers `not_applied`.
+    fn launch(&self, request: LaunchRequest<'_>) -> Result<Launched, DriverError>;
+
+    /// Opens a running VMM that an owner manifest names.
+    fn adopt(&self, manifest: &OwnerManifest, run_dir: &RunDir) -> Result<Adopted, DriverError>;
+
+    /// What discovery reads of the host's processes.
+    fn view(&self) -> &dyn HostView;
+
+    /// Writes the leaf's `memory.max`, through `file` where the host opened one.
+    fn set_memory_max(&self, leaf: &CgroupLeaf, file: Option<&File>, bytes: u64) -> io::Result<()>;
+
+    /// The leaf's `memory.current`.
+    fn memory_current(&self, leaf: &CgroupLeaf) -> io::Result<u64>;
+
+    /// Writes the vCPU child's `cpu.max`.
+    fn set_vcpu_cap(&self, leaf: &CgroupLeaf, vcpus: u32) -> io::Result<()>;
+
+    /// Writes the leaf's CPU share.
+    fn write_share(&self, leaf: &CgroupLeaf, share: CpuShare) -> io::Result<()>;
+
+    /// What the leaf uses now.
+    fn usage(&self, leaf: &CgroupLeaf) -> Option<VmUsage>;
+
+    /// How many times the OOM killer acted in the leaf.
+    fn oom_kills(&self, leaf: &CgroupLeaf) -> Option<u64>;
+
+    /// Gives a file the VMM is lent to its account (`Some`), or back to user 0 (`None`). A host
+    /// that changes no owner does nothing.
+    fn give(&self, path: &Path, account: Option<&VmmAccount>) -> io::Result<()>;
+
+    /// Makes a file a restore links into a run directory readable by the VMMs' group.
+    fn share(&self, path: &Path) -> io::Result<()>;
+
+    /// Retires the leaf of a VM that ended; a killed leaf has time to empty.
+    fn retire(&self, leaf: CgroupLeaf, killed: bool);
+
+    /// Ends the stock a previous process left; answers how many it ended.
+    fn reclaim(&self, leftovers: &[PoolLeftover]) -> Result<usize, DriverError>;
+
+    /// Starts the stock's background refill.
+    fn start_refill(&self) -> Result<(), DriverError>;
+}

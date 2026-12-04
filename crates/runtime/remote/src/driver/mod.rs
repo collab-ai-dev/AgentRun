@@ -1,0 +1,496 @@
+//! The device backings' driver: a root backing serves its disk chain as one read-only block
+//! device, and a memory backing its memory chain as a memory device; each device is brought up
+//! by a [`DevicePlane`] (ublk on Linux, a fake in tests), and a replacement process takes a
+//! started device back by the plane's recovery. The userfaultfd pager is built off by default
+//! and no plan takes it, so a memory backing without a device is refused here.
+//!
+//! The bytes a device serves are read through a range broker over the process's sources: the
+//! hydration store, the sparse cache, the durable origin and the peers. Every request the
+//! device answers moves its backing's liveness count.
+
+pub mod shared;
+#[cfg(target_os = "linux")]
+pub mod ublk;
+
+use std::fmt;
+use std::os::fd::OwnedFd;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use agentrun_artifact_format::ObjectName;
+use agentrun_error::BoxError;
+use agentrun_identity::CopyId;
+use agentrun_layer_codec::ByteSource;
+use agentrun_pager::{DeviceKind, DeviceSource};
+use agentrun_remote_reads::{
+    BrokerConfig, BrokerKind, BrokerObject, BrokerSettings, CompleteDirectory, CompleteObjects,
+    Naming, ObjectRef, RangeBroker, ReadKind, RequestClass,
+};
+use agentrun_ublk::{BlockBacking, DeviceShape, SourceBacking};
+use snafu::ResultExt;
+use tokio::runtime::Handle;
+
+use crate::backing::{
+    BackingDriver, BackingEvents, ExpectedVmm, Liveness, OpenContext, PresentedDevice,
+    ServedBacking,
+};
+use crate::chains::{ChainBacking, open_disk, open_memory};
+use crate::error::{ReadSnafu, RemoteError, Result};
+use crate::fill::FillSources;
+use crate::records::RecordVersion;
+use crate::records::backing::{
+    DeviceRecord, DeviceShapeRecord, Grant, MemoryBackingSpec, RootfsBackingSpec,
+};
+
+/// A device a plane brought up or took back.
+pub trait PlaneDevice: Send + Sync + fmt::Debug {
+    /// The device's ID.
+    fn dev_id(&self) -> u32;
+
+    /// Its block device.
+    fn block_path(&self) -> PathBuf;
+
+    /// Whether a queue failed or a read panicked.
+    fn failed(&self) -> bool;
+
+    /// Requests it holds unanswered.
+    fn in_flight(&self) -> u64;
+
+    /// Opens its block device for the control process.
+    fn open_block(&self) -> Result<OwnedFd>;
+
+    /// Takes the device down: stop while every queue serves, join, delete. Blocking.
+    fn take_down(self: Box<Self>) -> Result<()>;
+
+    /// Leaves the device started for the next process. Blocking.
+    fn leave(self: Box<Self>);
+}
+
+/// What brings devices up and takes them back.
+pub trait DevicePlane: Send + Sync + fmt::Debug {
+    /// The mark this process adds its devices under.
+    fn mark(&self) -> u64;
+
+    /// Adds and starts a device of `shape` presenting `size` read-only bytes of `backing`.
+    /// Blocking.
+    fn bring_up(
+        &self,
+        shape: DeviceShape,
+        size: u64,
+        backing: Box<dyn BlockBacking>,
+    ) -> Result<Box<dyn PlaneDevice>>;
+
+    /// Takes the started device `record` names back in this process, serving `backing`; a
+    /// failed recovery leaves the device quiesced, never deleted. Blocking.
+    fn recover(
+        &self,
+        record: &DeviceRecord,
+        backing: Box<dyn BlockBacking>,
+    ) -> Result<Box<dyn PlaneDevice>>;
+
+    /// What a device does when its server dies.
+    fn recovery(&self) -> agentrun_node_channel::remote::v1::DeviceRecovery;
+}
+
+/// A backing that moves its unit's liveness count with every request it answers.
+struct Counted {
+    inner: Box<dyn BlockBacking>,
+    liveness: Arc<Liveness>,
+}
+
+impl BlockBacking for Counted {
+    fn size(&self) -> u64 {
+        self.inner.size()
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::result::Result<(), BoxError> {
+        let read = self.inner.read_at(offset, buf);
+        if read.is_ok() {
+            self.liveness.add(1);
+        }
+        read
+    }
+}
+
+/// How the driver shapes its devices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DriverSettings {
+    /// A root backing's device (`remote_block.device`).
+    pub disk: DeviceShape,
+}
+
+impl Default for DriverSettings {
+    fn default() -> Self {
+        DriverSettings {
+            disk: DeviceShape::DEFAULT,
+        }
+    }
+}
+
+/// Device backings over a plane.
+pub struct DeviceDriver<P> {
+    plane: P,
+    sources: FillSources,
+    complete: Vec<PathBuf>,
+    settings: DriverSettings,
+    runtime: Handle,
+    shared: Arc<shared::SharedDevices>,
+    peers: Option<Arc<crate::peer::PeerClient>>,
+}
+
+impl<P: fmt::Debug> fmt::Debug for DeviceDriver<P> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeviceDriver")
+            .field("plane", &self.plane)
+            .field("settings", &self.settings)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The copy each granted blob is stored under, by the object its grant names.
+fn copies(grants: &[Grant]) -> Vec<(ObjectName, CopyId)> {
+    grants
+        .iter()
+        .filter_map(|g| {
+            let name = ObjectName::parse(&g.blob)
+                .or_else(|_| ObjectName::parse_document(&g.blob))
+                .ok()?;
+            Some((name, g.copy))
+        })
+        .collect()
+}
+
+fn granted(object: ObjectRef, copies: &[(ObjectName, CopyId)]) -> ObjectRef {
+    match copies.iter().find(|(name, _)| *name == object.name) {
+        Some((_, copy)) => object.with_copy(*copy),
+        None => object,
+    }
+}
+
+impl<P: DevicePlane> DeviceDriver<P> {
+    /// A driver bringing devices up on `plane`, reading through `sources` and the complete
+    /// stores `complete`; brokers run on `runtime`.
+    pub fn new(
+        plane: P,
+        sources: FillSources,
+        complete: Vec<PathBuf>,
+        settings: DriverSettings,
+        runtime: Handle,
+    ) -> Self {
+        DeviceDriver {
+            plane,
+            sources,
+            complete,
+            settings,
+            runtime,
+            shared: Arc::new(shared::SharedDevices::default()),
+            peers: None,
+        }
+    }
+
+    /// The same driver reading the holders discovery and seeds name through `client`, after its
+    /// local sources and its origins.
+    pub fn with_peers(mut self, client: Arc<crate::peer::PeerClient>) -> Self {
+        self.peers = Some(client);
+        self
+    }
+
+    /// The plane.
+    pub fn plane(&self) -> &P {
+        &self.plane
+    }
+
+    /// The shared memory devices.
+    pub fn shared(&self) -> &Arc<shared::SharedDevices> {
+        &self.shared
+    }
+
+    /// A broker of one backing's chain: its holders found by `source` (the manifest digest a
+    /// seed names) and read for `tenant`.
+    fn broker_for(
+        &self,
+        kind: BrokerKind,
+        source: Option<&str>,
+        tenant: Option<&agentrun_identity::TenantId>,
+    ) -> Result<RangeBroker> {
+        let holder_source = source
+            .and_then(|text| agentrun_identity::ContentDigest::parse(text).ok())
+            .map(|digest| agentrun_identity::ObjectDigest::from_bytes(*digest.as_bytes()));
+        let peers: Option<Arc<dyn agentrun_remote_reads::PeerSources>> =
+            match (&self.peers, holder_source) {
+                (Some(client), Some(digest)) => Some(Arc::new(crate::peer::client::PeerSet::new(
+                    Arc::clone(client),
+                    crate::peer::client::ReadContext {
+                        artifact_id: String::new(),
+                        manifest_digest: *digest.as_bytes(),
+                        blob: String::new(),
+                        tenant: tenant.map(ToString::to_string).unwrap_or_default(),
+                    },
+                ))),
+                _ => self.sources.peers.clone(),
+            };
+        let complete: Vec<Arc<dyn CompleteObjects>> = self
+            .complete
+            .iter()
+            .map(|dir| {
+                Arc::new(CompleteDirectory::new(dir, Naming::Name)) as Arc<dyn CompleteObjects>
+            })
+            .collect();
+        RangeBroker::new(
+            Arc::clone(&self.sources.engine),
+            BrokerConfig {
+                settings: BrokerSettings {
+                    kind,
+                    background_class: RequestClass::Startup,
+                    holder_source,
+                    ..BrokerSettings::default()
+                },
+                complete,
+                cache: self.sources.cache.clone(),
+                sources: self.sources.sources.clone(),
+                peers,
+            },
+            self.runtime.clone(),
+        )
+        .context(ReadSnafu)
+    }
+
+    fn serve(
+        &self,
+        backing: Box<dyn BlockBacking>,
+        shape: DeviceShape,
+        ctx: OpenContext,
+    ) -> Result<Box<dyn ServedBacking>> {
+        let (device, record) = self.bring(backing, shape, &ctx)?;
+        Ok(Box::new(DeviceBacking {
+            device: Some(device),
+            record,
+            events: ctx.events,
+            liveness: ctx.liveness,
+        }))
+    }
+
+    /// Brings a device of `shape` serving `backing` up, or takes the one `ctx` resumes back.
+    fn bring(
+        &self,
+        backing: Box<dyn BlockBacking>,
+        shape: DeviceShape,
+        ctx: &OpenContext,
+    ) -> Result<(Box<dyn PlaneDevice>, DeviceRecord)> {
+        let size = backing.size();
+        let counted: Box<dyn BlockBacking> = Box::new(Counted {
+            inner: backing,
+            liveness: Arc::clone(&ctx.liveness),
+        });
+        let device = match &ctx.resume {
+            Some(record) => {
+                if record.size != size {
+                    return Err(RemoteError::refused(
+                        format!(
+                            "device {} serves {} bytes, not the {size} its chain holds",
+                            record.device_id, record.size
+                        ),
+                        false,
+                    ));
+                }
+                self.plane.recover(record, counted)?
+            }
+            None => self.plane.bring_up(shape, size, counted)?,
+        };
+        let shape = match &ctx.resume {
+            Some(record) => record.shape,
+            None => DeviceShapeRecord {
+                queues: shape.queues,
+                queue_depth: shape.queue_depth,
+                max_io_bytes: shape.max_io_bytes,
+            },
+        };
+        let record = DeviceRecord {
+            version: RecordVersion::CURRENT,
+            device_id: device.dev_id(),
+            shape,
+            size,
+            mark: ctx.resume.as_ref().map_or(self.plane.mark(), |r| r.mark),
+        };
+        Ok((device, record))
+    }
+}
+
+impl<P: DevicePlane> BackingDriver for DeviceDriver<P> {
+    fn open_memory(
+        &self,
+        spec: &MemoryBackingSpec,
+        ctx: OpenContext,
+    ) -> Result<Box<dyn ServedBacking>> {
+        let Some(device) = &spec.device else {
+            return Err(RemoteError::refused(
+                "the userfaultfd pager is off: a memory backing needs a memory device",
+                false,
+            ));
+        };
+        let shape = DeviceShape {
+            queues: device.queues,
+            queue_depth: device.queue_depth,
+            max_io_bytes: device.max_io_bytes,
+        };
+        shape.validate().map_err(|source| RemoteError::Device {
+            source,
+            location: snafu::location!(),
+        })?;
+        // A start of a set of generations a presented device serves joins it.
+        let document =
+            agentrun_artifact_format::MemoryChainDocument::decode(spec.manifest.as_bytes())
+                .map_err(|error| {
+                    RemoteError::refused(
+                        format!("the memory chain does not decode: {error}"),
+                        false,
+                    )
+                })?;
+        let key = shared::device_key(&document, device.part.as_ref(), shape);
+        let resumed = ctx.resume.as_ref().map(|record| record.device_id);
+        let member = ctx.backing;
+        let (events, liveness) = (ctx.events.clone(), Arc::clone(&ctx.liveness));
+        let shared = Arc::clone(&self.shared);
+        shared.found_or_join(&key, member, events, liveness, resumed, || {
+            self.found_memory(spec, device, shape, &ctx)
+        })
+    }
+
+    fn open_rootfs(
+        &self,
+        spec: &RootfsBackingSpec,
+        ctx: OpenContext,
+    ) -> Result<Box<dyn ServedBacking>> {
+        if !spec.lowers.is_empty() {
+            return Err(RemoteError::refused(
+                "an overlay root's lower images are not served by this remote process",
+                false,
+            ));
+        }
+        let broker =
+            self.broker_for(BrokerKind::Disk, Some(&spec.source), Some(&spec.tenant_id))?;
+        let copies = copies(&spec.grants);
+        let (_, reader) = open_disk(&spec.manifest, |object| {
+            broker.byte_source(granted(object, &copies), ReadKind::Guest)
+        })?;
+        self.serve(Box::new(ChainBacking::new(reader)), self.settings.disk, ctx)
+    }
+
+    fn device_recovery(&self) -> Option<agentrun_node_channel::remote::v1::DeviceRecovery> {
+        Some(self.plane.recovery())
+    }
+
+    fn check_devices(&self) {
+        self.shared.check();
+    }
+}
+
+impl<P: DevicePlane> DeviceDriver<P> {
+    /// Founds the memory device `spec` names: its chain opened under the founder's grants and
+    /// tenant, its device brought up (or taken back).
+    fn found_memory(
+        &self,
+        spec: &MemoryBackingSpec,
+        device: &crate::records::backing::MemoryDeviceSpec,
+        shape: DeviceShape,
+        ctx: &OpenContext,
+    ) -> Result<(Box<dyn PlaneDevice>, DeviceRecord)> {
+        let broker = self.broker_for(
+            BrokerKind::Memory,
+            Some(&spec.source),
+            Some(&spec.tenant_id),
+        )?;
+        let copies = copies(&spec.grants);
+        let opened = open_memory(&spec.manifest, |object| {
+            broker.byte_source(granted(object, &copies), ReadKind::Guest)
+        })?;
+        let (kind, chain) = match &device.part {
+            Some(part) => {
+                let window = opened
+                    .chain
+                    .window(part.first as usize, part.last as usize)
+                    .map_err(|source| RemoteError::Pager {
+                        source,
+                        location: snafu::location!(),
+                    })?;
+                (DeviceKind::Part, window)
+            }
+            None => (DeviceKind::Whole, opened.chain),
+        };
+        let source: DeviceSource<BrokerObject> = DeviceSource::new(kind, chain, opened.readers)
+            .map_err(|source| RemoteError::Pager {
+                source,
+                location: snafu::location!(),
+            })?;
+        if source.is_empty() {
+            return Err(RemoteError::refused("a memory device of no page", false));
+        }
+        self.bring(Box::new(SourceBacking::new(source)), shape, ctx)
+    }
+}
+
+/// A backing served by one device.
+#[derive(Debug)]
+pub struct DeviceBacking {
+    device: Option<Box<dyn PlaneDevice>>,
+    record: DeviceRecord,
+    events: BackingEvents,
+    liveness: Arc<Liveness>,
+}
+
+impl ServedBacking for DeviceBacking {
+    fn device(&self) -> Option<PresentedDevice> {
+        let device = self.device.as_ref()?;
+        if device.failed() {
+            self.events.end("the device failed");
+        }
+        Some(PresentedDevice {
+            record: self.record.clone(),
+            block_device: device.block_path(),
+        })
+    }
+
+    fn descriptor(&self) -> Result<Option<OwnedFd>> {
+        match &self.device {
+            Some(device) => device.open_block().map(Some),
+            None => Ok(None),
+        }
+    }
+
+    fn expect_vmm(&self, _vmm: ExpectedVmm) -> Result<()> {
+        Ok(())
+    }
+
+    fn flush_reads(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn in_flight(&self) -> u64 {
+        let Some(device) = &self.device else {
+            return 0;
+        };
+        if device.failed() {
+            self.events.end("the device failed");
+        }
+        device.in_flight()
+    }
+
+    fn close(mut self: Box<Self>) -> Result<()> {
+        self.liveness.end();
+        match self.device.take() {
+            Some(device) => device.take_down(),
+            None => Ok(()),
+        }
+    }
+
+    fn leave(mut self: Box<Self>) {
+        self.liveness.end();
+        if let Some(device) = self.device.take() {
+            device.leave();
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "mod.test.rs"]
+mod tests;

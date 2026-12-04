@@ -1,0 +1,22 @@
+[package]
+name = "agentrun-desktop-protocol"
+description = "The desktop frames between the browser, the desktop gateway, the network process and the desktop helpers, with their bounds"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+agentrun-error.workspace = true
+base64.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+snafu.workspace = true
+
+[dev-dependencies]
+regex.workspace = true
+
+[lints]
+workspace = true

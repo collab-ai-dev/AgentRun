@@ -1,0 +1,290 @@
+//! The E2B facade's backend: each facade call runs the native operation in process, with the
+//! caller authorized by the replica's own tables and its rate checked by the replica's own
+//! limiter. The facade holds no state, no limiter and no credential store of its own.
+
+use std::sync::Arc;
+
+use agentrun_api::models as public;
+use agentrun_cp_e2b::{
+    Caller, FacadeBackend, KeyEntry, KeyRing, NativeError, NativeListQuery, PauseOutcome,
+    RateDecision, RateGroup, ResolvedTemplate,
+};
+use agentrun_domain::{IdempotencyKey, TemplatePin};
+use agentrun_error::{OperationKind, PublicCode};
+use agentrun_identity::{SandboxId, TemplateVersion};
+
+use crate::auth::Auth;
+use crate::catalog::Catalog;
+use crate::clock::Clock;
+use crate::error::{ApiError, native};
+use crate::policy::TenantCaller;
+use crate::service::{ApiService, ListQuery, Paused};
+use crate::tools::ToolsCatalog;
+
+/// The API server's side of the E2B facade.
+#[derive(Debug, Clone)]
+pub struct FacadeService {
+    service: Arc<ApiService>,
+    auth: Arc<Auth>,
+    catalog: Arc<Catalog>,
+    tools: Arc<ToolsCatalog>,
+    clock: Arc<dyn Clock>,
+}
+
+const OTHER: OperationKind = OperationKind::Other;
+
+impl FacadeService {
+    /// The backend over the service layer.
+    pub fn new(
+        service: Arc<ApiService>,
+        auth: Arc<Auth>,
+        catalog: Arc<Catalog>,
+        tools: Arc<ToolsCatalog>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        FacadeService {
+            service,
+            auth,
+            catalog,
+            tools,
+            clock,
+        }
+    }
+
+    fn caller(&self, caller: &Caller) -> Result<TenantCaller, NativeError> {
+        self.auth
+            .tenant_of(caller.tenant, caller.credential_epoch)
+            .map_err(|e| native(e, OTHER))
+    }
+}
+
+fn other(error: ApiError) -> NativeError {
+    native(error, OTHER)
+}
+
+impl FacadeBackend for FacadeService {
+    fn key_ring(&self) -> Arc<KeyRing> {
+        Arc::clone(&self.auth.tables().e2b)
+    }
+
+    fn authorize(&self, key: &KeyEntry) -> Result<Caller, NativeError> {
+        let caller = self
+            .auth
+            .tenant_of(key.tenant, key.credential_epoch)
+            .map_err(other)?;
+        Ok(Caller {
+            tenant: caller.tenant,
+            credential_epoch: caller.epoch,
+        })
+    }
+
+    fn check_rate(&self, caller: &Caller, group: RateGroup) -> RateDecision {
+        self.auth.check_rate(caller.tenant, group)
+    }
+
+    fn now_unix_ms(&self) -> u64 {
+        self.clock.unix_ms()
+    }
+
+    fn envd_release(&self, tools_image: &str) -> Option<String> {
+        self.tools.envd_release(tools_image)
+    }
+
+    async fn resolve_template(
+        &self,
+        caller: &Caller,
+        template: &TemplatePin,
+    ) -> Result<ResolvedTemplate, NativeError> {
+        let pin = template.clone().registered().map_err(|_| {
+            NativeError::code(PublicCode::NotFound, format!("no template {template}"))
+        })?;
+        let record = self
+            .catalog
+            .template(caller.tenant, &pin)
+            .await
+            .map_err(other)?;
+        let version = u32::try_from(record.version)
+            .ok()
+            .and_then(|v| TemplateVersion::new(pin.name().clone(), v).ok())
+            .ok_or_else(|| {
+                NativeError::code(PublicCode::Internal, "a template version is out of range")
+            })?;
+        let image = record.tools.as_ref().map(|t| &t.image);
+        Ok(ResolvedTemplate {
+            version,
+            artifact_id: record.artifact_id.clone(),
+            envd: record.start.as_ref().and_then(|s| s.envd).unwrap_or(false),
+            envd_version: image
+                .and_then(|i| i.envd_version.clone())
+                .unwrap_or_default(),
+            startup_ready: false,
+        })
+    }
+
+    async fn default_network(
+        &self,
+        _caller: &Caller,
+        _source: &public::CreateSource,
+    ) -> Result<public::NetworkInput, NativeError> {
+        Ok(crate::create::default_network())
+    }
+
+    async fn create(
+        &self,
+        caller: &Caller,
+        request: public::CreateSandboxRequest,
+    ) -> Result<public::Sandbox, NativeError> {
+        let caller = self.caller(caller)?;
+        self.service
+            .create(&caller, request)
+            .await
+            .map_err(|e| native(e, OperationKind::Create))
+    }
+
+    async fn get(
+        &self,
+        caller: &Caller,
+        sandbox: SandboxId,
+    ) -> Result<public::Sandbox, NativeError> {
+        let caller = self.caller(caller)?;
+        self.service.get(&caller, sandbox).await.map_err(other)
+    }
+
+    async fn list(
+        &self,
+        caller: &Caller,
+        query: NativeListQuery,
+    ) -> Result<public::SandboxList, NativeError> {
+        let caller = self.caller(caller)?;
+        self.service
+            .list(
+                &caller,
+                ListQuery {
+                    limit: Some(query.limit.get()),
+                    cursor: query.cursor,
+                    states: query.states,
+                    labels: query.labels,
+                    consistent: query.consistent,
+                },
+            )
+            .await
+            .map_err(other)
+    }
+
+    async fn kill(
+        &self,
+        caller: &Caller,
+        sandbox: SandboxId,
+        key: IdempotencyKey,
+    ) -> Result<public::Sandbox, NativeError> {
+        let caller = self.caller(caller)?;
+        self.service
+            .kill(&caller, sandbox, &key)
+            .await
+            .map(|r| r.body)
+            .map_err(other)
+    }
+
+    async fn pause(
+        &self,
+        caller: &Caller,
+        sandbox: SandboxId,
+        request: public::PauseRequest,
+        key: IdempotencyKey,
+    ) -> Result<PauseOutcome, NativeError> {
+        let caller = self.caller(caller)?;
+        let reply = self
+            .service
+            .pause(&caller, sandbox, request, &key)
+            .await
+            .map_err(other)?;
+        Ok(match reply.body {
+            Paused::Record(record) => PauseOutcome::Paused(record),
+            Paused::Operation(operation) => PauseOutcome::Accepted(operation),
+        })
+    }
+
+    async fn operation(
+        &self,
+        caller: &Caller,
+        operation: &public::Operation,
+    ) -> Result<public::Operation, NativeError> {
+        let caller = self.caller(caller)?;
+        let id = agentrun_identity::Uuid::parse(&operation.operation_id)
+            .map_err(|_| other(ApiError::refused(PublicCode::NotFound, "no such operation")))?;
+        self.service
+            .operation(caller.tenant, id)
+            .await
+            .map_err(other)
+    }
+
+    async fn resume(
+        &self,
+        caller: &Caller,
+        sandbox: SandboxId,
+        request: public::ResumeRequest,
+        key: IdempotencyKey,
+    ) -> Result<public::Sandbox, NativeError> {
+        let caller = self.caller(caller)?;
+        self.service
+            .resume(&caller, sandbox, request, &key)
+            .await
+            .map(|r| r.body)
+            .map_err(other)
+    }
+
+    async fn patch(
+        &self,
+        caller: &Caller,
+        sandbox: SandboxId,
+        request: public::PatchSandboxRequest,
+        key: IdempotencyKey,
+    ) -> Result<public::Sandbox, NativeError> {
+        let caller = self.caller(caller)?;
+        self.service
+            .patch(&caller, sandbox, request, &key)
+            .await
+            .map(|r| r.body)
+            .map_err(other)
+    }
+
+    async fn touch(
+        &self,
+        caller: &Caller,
+        sandbox: SandboxId,
+        key: IdempotencyKey,
+    ) -> Result<public::Sandbox, NativeError> {
+        let caller = self.caller(caller)?;
+        self.service
+            .touch(&caller, sandbox, &key)
+            .await
+            .map(|r| r.body)
+            .map_err(other)
+    }
+
+    async fn usage(
+        &self,
+        caller: &Caller,
+        sandbox: SandboxId,
+    ) -> Result<public::SandboxUsage, NativeError> {
+        let caller = self.caller(caller)?;
+        self.service
+            .read_document::<agentrun_internal_api::models::SandboxUsage, _>(
+                &caller, sandbox, "usage", "",
+            )
+            .await
+            .map_err(other)
+    }
+
+    async fn issue_ticket(
+        &self,
+        caller: &Caller,
+        sandbox: SandboxId,
+        request: public::IngressTicketRequest,
+    ) -> Result<public::IngressTicket, NativeError> {
+        let caller = self.caller(caller)?;
+        self.service
+            .ingress(&caller, sandbox, &request)
+            .map_err(other)
+    }
+}

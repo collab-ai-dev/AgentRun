@@ -1,0 +1,5623 @@
+{
+ "$schema": "https://json-schema.org/draft/2020-12/schema",
+ "$id": "https://agentrun.local/specs/json/agent-operations.schema.json",
+ "title": "AgentRun guest wire 1.3: control frames and operation payloads",
+ "$comment": "Every frame that is not a stream's bytes is one HostFrame or GuestFrame as canonical JSON in an envelope's control_json (agent.proto). Stream bytes travel in the protobuf variants and have no JSON form.",
+ "$defs": {
+  "AgentError": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "code",
+    "message",
+    "retryable"
+   ],
+   "properties": {
+    "code": {
+     "$ref": "#/$defs/AgentErrorCode"
+    },
+    "message": {
+     "type": "string"
+    },
+    "retryable": {
+     "type": "boolean"
+    }
+   }
+  },
+  "AgentErrorCode": {
+   "type": "string",
+   "description": "resource_exhausted: refused before anything started, because a cap on connections, operations, processes, watches, waiters or unknown outcomes was reached; nothing changed and retryable is true. indeterminate: the operation may have taken effect and whether it did cannot be known, for example a process was started and then could not be driven; retryable is false, and an operation remembered under an idempotency key keeps answering indeterminate for that key. conflict: the request contradicts current state, or reuses an idempotency key with a different request.",
+   "enum": [
+    "invalid_request",
+    "not_found",
+    "conflict",
+    "permission_denied",
+    "resource_exhausted",
+    "unsupported",
+    "indeterminate",
+    "internal"
+   ]
+  },
+  "AgentRequest": {
+   "oneOf": [
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "probe"
+      }
+     },
+     "required": [
+      "operation"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "service_bootstrap"
+      },
+      "payload": {
+       "$ref": "#/$defs/ServiceBootstrap"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "service_resume"
+      },
+      "payload": {
+       "$ref": "#/$defs/ServiceResume"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "get_metrics"
+      }
+     },
+     "required": [
+      "operation"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "get_diagnostics"
+      },
+      "payload": {
+       "$ref": "#/$defs/GetDiagnosticsRequest"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "get_sentry_dumps"
+      },
+      "payload": {
+       "$ref": "#/$defs/GetSentryDumpsRequest"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "set_memory_guard"
+      },
+      "payload": {
+       "$ref": "#/$defs/SetMemoryGuardRequest"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "mount_filesystems"
+      },
+      "payload": {
+       "$ref": "#/$defs/MountFilesystemsRequest"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "unmount_filesystems"
+      },
+      "payload": {
+       "$ref": "#/$defs/UnmountFilesystemsRequest"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "mount_block"
+      },
+      "payload": {
+       "$ref": "#/$defs/MountBlockRequest"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "unmount_block"
+      },
+      "payload": {
+       "$ref": "#/$defs/UnmountBlockRequest"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "mount_nfs"
+      },
+      "payload": {
+       "$ref": "#/$defs/MountNfsRequest"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "unmount_nfs"
+      },
+      "payload": {
+       "$ref": "#/$defs/UnmountNfsRequest"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "place_nfs_placeholders"
+      },
+      "payload": {
+       "$ref": "#/$defs/PlaceNfsPlaceholdersRequest"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "mount_toolkits"
+      },
+      "payload": {
+       "$ref": "#/$defs/MountToolkitsRequest"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "mount_export"
+      },
+      "payload": {
+       "$ref": "#/$defs/MountExportRequest"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "wait_filesystem_devices"
+      },
+      "payload": {
+       "$ref": "#/$defs/WaitFilesystemDevicesRequest"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "reclaim_guest"
+      },
+      "payload": {
+       "$ref": "#/$defs/ReclaimGuestRequest"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "quiesce_guest"
+      },
+      "payload": {
+       "$ref": "#/$defs/QuiesceGuestRequest"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "thaw_guest"
+      },
+      "payload": {
+       "$ref": "#/$defs/ThawGuestRequest"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "set_online_vcpus"
+      },
+      "payload": {
+       "$ref": "#/$defs/SetOnlineVcpusRequest"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "set_online_memory"
+      },
+      "payload": {
+       "$ref": "#/$defs/SetOnlineMemoryRequest"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "set_environment"
+      },
+      "payload": {
+       "$ref": "#/$defs/SetEnvironmentRequest"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "set_hooks"
+      },
+      "payload": {
+       "$ref": "#/$defs/SetHooksRequest"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "run_hook"
+      },
+      "payload": {
+       "$ref": "#/$defs/RunHookRequest"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "start_application"
+      },
+      "payload": {
+       "$ref": "#/$defs/StartApplicationRequest"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "get_application"
+      }
+     },
+     "required": [
+      "operation"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "restart_application"
+      },
+      "payload": {
+       "$ref": "#/$defs/RestartApplicationRequest"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "serve_metadata"
+      },
+      "payload": {
+       "$ref": "#/$defs/ServeMetadataPayload"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "execute"
+      },
+      "payload": {
+       "$ref": "#/$defs/ExecRequest"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "create_session"
+      },
+      "payload": {
+       "$ref": "#/$defs/CreateSessionRequest"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "session_input"
+      },
+      "payload": {
+       "$ref": "#/$defs/SessionInputPayload"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "resize_pty"
+      },
+      "payload": {
+       "$ref": "#/$defs/ResizePtyPayload"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "close_session"
+      },
+      "payload": {
+       "$ref": "#/$defs/CloseSessionPayload"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "attach"
+      },
+      "payload": {
+       "$ref": "#/$defs/AttachRequest"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "open_transfer"
+      },
+      "payload": {
+       "$ref": "#/$defs/OpenTransferRequest"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "stat_file"
+      },
+      "payload": {
+       "$ref": "#/$defs/FileStatRequest"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "watch_files"
+      },
+      "payload": {
+       "$ref": "#/$defs/FileWatchRequest"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "create_workspace"
+      },
+      "payload": {
+       "$ref": "#/$defs/WorkspaceCreateRequest"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "diff_workspace"
+      },
+      "payload": {
+       "$ref": "#/$defs/WorkspaceRequest"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "commit_workspace"
+      },
+      "payload": {
+       "$ref": "#/$defs/WorkspaceRequest"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "delete_workspace"
+      },
+      "payload": {
+       "$ref": "#/$defs/WorkspaceRequest"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    }
+   ]
+  },
+  "AgentResponse": {
+   "oneOf": [
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "alive"
+      }
+     },
+     "required": [
+      "operation"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "service_bootstrapped"
+      },
+      "payload": {
+       "$ref": "#/$defs/ServiceBootstrapped"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "service_resumed"
+      },
+      "payload": {
+       "$ref": "#/$defs/ServiceResumed"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "metrics"
+      },
+      "payload": {
+       "$ref": "#/$defs/MetricsResponse"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "diagnostics"
+      },
+      "payload": {
+       "$ref": "#/$defs/GetDiagnosticsResponse"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "sentry_dumps"
+      },
+      "payload": {
+       "$ref": "#/$defs/GetSentryDumpsResponse"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "memory_guard_set"
+      }
+     },
+     "required": [
+      "operation"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "filesystems_mounted"
+      },
+      "payload": {
+       "$ref": "#/$defs/MountFilesystemsResponse"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "filesystems_unmounted"
+      },
+      "payload": {
+       "$ref": "#/$defs/UnmountFilesystemsResponse"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "block_mounted"
+      },
+      "payload": {
+       "$ref": "#/$defs/MountBlockResponse"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "block_unmounted"
+      },
+      "payload": {
+       "$ref": "#/$defs/UnmountBlockResponse"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "nfs_mounted"
+      },
+      "payload": {
+       "$ref": "#/$defs/MountNfsResponse"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "nfs_unmounted"
+      },
+      "payload": {
+       "$ref": "#/$defs/UnmountNfsResponse"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "nfs_placeholders_placed"
+      },
+      "payload": {
+       "$ref": "#/$defs/PlaceNfsPlaceholdersResponse"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "toolkits_mounted"
+      },
+      "payload": {
+       "$ref": "#/$defs/MountToolkitsResponse"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "export_mounted"
+      },
+      "payload": {
+       "$ref": "#/$defs/MountExportResponse"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "guest_reclaimed"
+      },
+      "payload": {
+       "$ref": "#/$defs/ReclaimGuestResponse"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "guest_quiesced"
+      },
+      "payload": {
+       "$ref": "#/$defs/QuiesceGuestResponse"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "guest_thawed"
+      },
+      "payload": {
+       "$ref": "#/$defs/ThawGuestResponse"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "online_vcpus_set"
+      },
+      "payload": {
+       "$ref": "#/$defs/SetOnlineVcpusResponse"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "online_memory_set"
+      },
+      "payload": {
+       "$ref": "#/$defs/SetOnlineMemoryResponse"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "filesystem_devices_ready"
+      },
+      "payload": {
+       "$ref": "#/$defs/WaitFilesystemDevicesResponse"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "environment_set"
+      },
+      "payload": {
+       "$ref": "#/$defs/EnvironmentSnapshot"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "hooks_set"
+      }
+     },
+     "required": [
+      "operation"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "metadata_served"
+      }
+     },
+     "required": [
+      "operation"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "hook_ran"
+      },
+      "payload": {
+       "$ref": "#/$defs/RunHookResponse"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "application"
+      },
+      "payload": {
+       "$ref": "#/$defs/ApplicationStatus"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "exec_accepted"
+      },
+      "payload": {
+       "$ref": "#/$defs/ExecAccepted"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "session_created"
+      },
+      "payload": {
+       "$ref": "#/$defs/CreateSessionResponse"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "session_input_accepted"
+      }
+     },
+     "required": [
+      "operation"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "pty_resized"
+      }
+     },
+     "required": [
+      "operation"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "session_closed"
+      },
+      "payload": {
+       "$ref": "#/$defs/CloseSessionResponse"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "attached"
+      },
+      "payload": {
+       "$ref": "#/$defs/AttachResponse"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "upload_opened"
+      },
+      "payload": {
+       "$ref": "#/$defs/UploadOpened"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "download_opened"
+      },
+      "payload": {
+       "$ref": "#/$defs/DownloadOpened"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "upload_completed"
+      },
+      "payload": {
+       "$ref": "#/$defs/TransferResult"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "file_stat"
+      },
+      "payload": {
+       "$ref": "#/$defs/FileStatResponse"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "file_watch_started"
+      },
+      "payload": {
+       "$ref": "#/$defs/FileWatchResponse"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "workspace_created"
+      },
+      "payload": {
+       "$ref": "#/$defs/WorkspaceCreateResponse"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "workspace_diff"
+      },
+      "payload": {
+       "$ref": "#/$defs/WorkspaceDiffResponse"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "workspace_committed"
+      },
+      "payload": {
+       "$ref": "#/$defs/WorkspaceCommitResponse"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "workspace_deleted"
+      },
+      "payload": {
+       "$ref": "#/$defs/WorkspaceDeleteResponse"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    }
+   ]
+  },
+  "AgentWire": {
+   "type": "string",
+   "pattern": "^[0-9]{1,5}\\.[0-9]{1,5}$",
+   "description": "The wire version as `major.minor`. This contract is 1.3."
+  },
+  "ApplicationPhase": {
+   "type": "string",
+   "enum": [
+    "absent",
+    "running",
+    "stopping",
+    "starting",
+    "ready",
+    "failed"
+   ]
+  },
+  "ApplicationProbe": {
+   "oneOf": [
+    {
+     "$ref": "#/$defs/ExecHookAction"
+    },
+    {
+     "$ref": "#/$defs/TcpLivenessProbe"
+    },
+    {
+     "$ref": "#/$defs/HttpLivenessProbe"
+    }
+   ],
+   "discriminator": {
+    "propertyName": "kind",
+    "mapping": {
+     "exec": "#/components/schemas/ExecHookAction",
+     "tcp": "#/components/schemas/TcpLivenessProbe",
+     "http": "#/components/schemas/HttpLivenessProbe"
+    }
+   }
+  },
+  "ApplicationReadiness": {
+   "type": "object",
+   "additionalProperties": false,
+   "description": "The fixed application readiness check; HTTP uses GET on loopback.",
+   "required": [
+    "probe",
+    "period_ms",
+    "timeout_ms"
+   ],
+   "properties": {
+    "probe": {
+     "$ref": "#/$defs/ApplicationProbe"
+    },
+    "period_ms": {
+     "type": "integer",
+     "minimum": 100,
+     "maximum": 60000
+    },
+    "timeout_ms": {
+     "type": "integer",
+     "minimum": 1000,
+     "maximum": 1800000
+    }
+   }
+  },
+  "ApplicationStatus": {
+   "type": "object",
+   "additionalProperties": false,
+   "description": "Application generation and the environment selected for its launch, without configuration values. Running is an initial launch whose readiness the node owns. Ready acknowledges an explicit restart readiness check.",
+   "required": [
+    "generation",
+    "phase",
+    "environment_epoch",
+    "environment_revision"
+   ],
+   "properties": {
+    "generation": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "phase": {
+     "$ref": "#/$defs/ApplicationPhase"
+    },
+    "environment_epoch": {
+     "type": "string"
+    },
+    "environment_revision": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "execution_id": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "failure": {
+     "type": "string"
+    },
+    "operation_id": {
+     "type": "string"
+    }
+   }
+  },
+  "ApplicationStop": {
+   "type": "object",
+   "additionalProperties": false,
+   "description": "Optional stop command, run as the application user in its directory with current defaults. A nonzero exit or timeout aborts restart.",
+   "required": [
+    "argv",
+    "timeout_ms"
+   ],
+   "properties": {
+    "argv": {
+     "type": "array",
+     "minItems": 1,
+     "maxItems": 256,
+     "items": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+     }
+    },
+    "timeout_ms": {
+     "type": "integer",
+     "minimum": 100,
+     "maximum": 60000
+    }
+   }
+  },
+  "AttachRequest": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "kind",
+    "id"
+   ],
+   "description": "Take over a process's output and input on this connection. A process belongs to the sandbox, not to the connection that started it, so it survives that connection and any client can attach to it by id.",
+   "properties": {
+    "kind": {
+     "$ref": "#/$defs/ProcessKind"
+    },
+    "id": {
+     "type": "integer",
+     "minimum": 1
+    },
+    "output": {
+     "type": "array",
+     "maxItems": 3,
+     "items": {
+      "$ref": "#/$defs/StreamOffset"
+     },
+     "description": "Where the caller's copy of each stream ends. A stream it does not name is replayed from its first retained byte."
+    }
+   }
+  },
+  "AttachResponse": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "kind",
+    "id",
+    "output",
+    "input_offset"
+   ],
+   "description": "What follows on this connection: each stream's replay as output frames, then its live output, then the exit frame once the process ends.",
+   "properties": {
+    "kind": {
+     "$ref": "#/$defs/ProcessKind"
+    },
+    "id": {
+     "type": "integer",
+     "minimum": 1
+    },
+    "output": {
+     "type": "array",
+     "maxItems": 3,
+     "items": {
+      "$ref": "#/$defs/StreamReplay"
+     }
+    },
+    "input_offset": {
+     "type": "integer",
+     "minimum": 0,
+     "description": "Input bytes the process has accepted. A client resends its input from here."
+    },
+    "exit_code": {
+     "type": "integer",
+     "minimum": -1,
+     "maximum": 4294967295,
+     "description": "Set when the process has already exited; its exit frame still follows the replay."
+    }
+   }
+  },
+  "BlockFilesystem": {
+   "type": "string",
+   "description": "The filesystem a scratch disk was formatted with.",
+   "enum": [
+    "ext4",
+    "xfs"
+   ]
+  },
+  "BlockRoot": {
+   "type": "object",
+   "additionalProperties": false,
+   "description": "The owner and the mode a scratch disk's root directory is given once it is mounted. The host sends it only for a disk cloned fresh for this start, never for a mount after a capture the guest ran on from, whose root keeps what the guest made of it; a mount that finds the disk mounted already changes nothing. The owner is resolved before the mount, and one the image does not list refuses it; a root that cannot be given its owner or mode is unmounted again and the mount refused.",
+   "properties": {
+    "owner": {
+     "type": "string",
+     "minLength": 1,
+     "maxLength": 32,
+     "description": "A user name the guest's /etc/passwd lists, or a decimal uid it lists: the root directory takes its uid and its primary group."
+    },
+    "mode": {
+     "type": "integer",
+     "format": "int64",
+     "minimum": 0,
+     "maximum": 4095,
+     "description": "The root directory's permission bits, 0 to 0o7777."
+    }
+   }
+  },
+  "BootMarks": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "agent_start_uptime_us",
+    "ready_uptime_us"
+   ],
+   "properties": {
+    "agent_start_uptime_us": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "ready_uptime_us": {
+     "type": "integer",
+     "minimum": 0
+    }
+   }
+  },
+  "CloseSessionPayload": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "session_id": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 18446744073709551615
+    }
+   },
+   "required": [
+    "session_id"
+   ]
+  },
+  "CloseSessionResponse": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "closed"
+   ],
+   "properties": {
+    "closed": {
+     "type": "boolean"
+    }
+   }
+  },
+  "Confinement": {
+   "description": "How the process is confined beyond the VM. Absent is none: the VM is the boundary to the host, and inside the guest the user a process runs as is.",
+   "oneOf": [
+    {
+     "$ref": "#/$defs/NoConfinement"
+    },
+    {
+     "$ref": "#/$defs/HardenedConfinement"
+    },
+    {
+     "$ref": "#/$defs/SandboxConfinement"
+    },
+    {
+     "$ref": "#/$defs/KernelConfinement"
+    }
+   ],
+   "discriminator": {
+    "propertyName": "kind",
+    "mapping": {
+     "none": "#/components/schemas/NoConfinement",
+     "hardened": "#/components/schemas/HardenedConfinement",
+     "sandbox": "#/components/schemas/SandboxConfinement",
+     "kernel": "#/components/schemas/KernelConfinement"
+    }
+   }
+  },
+  "CreateSessionRequest": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "argv",
+    "kind"
+   ],
+   "properties": {
+    "argv": {
+     "type": "array",
+     "minItems": 1,
+     "items": {
+      "type": "string"
+     }
+    },
+    "columns": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 65535
+    },
+    "cwd": {
+     "type": "string",
+     "minLength": 1
+    },
+    "env": {
+     "type": "object",
+     "additionalProperties": {
+      "type": "string"
+     }
+    },
+    "kind": {
+     "$ref": "#/$defs/SessionKind"
+    },
+    "rows": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 65535
+    },
+    "run_as": {
+     "$ref": "#/$defs/RunAs"
+    },
+    "confinement": {
+     "$ref": "#/$defs/Confinement"
+    }
+   }
+  },
+  "CreateSessionResponse": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "session_id",
+    "kind"
+   ],
+   "properties": {
+    "kind": {
+     "$ref": "#/$defs/SessionKind"
+    },
+    "session_id": {
+     "type": "integer",
+     "minimum": 1
+    }
+   }
+  },
+  "DiagnosticCpu": {
+   "type": "object",
+   "additionalProperties": false,
+   "description": "What the guest's CPUs did since the previous sample, in thousandths of all of them.",
+   "required": [
+    "busy_permille",
+    "iowait_permille",
+    "steal_permille"
+   ],
+   "properties": {
+    "busy_permille": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 1000
+    },
+    "iowait_permille": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 1000
+    },
+    "steal_permille": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 1000
+    }
+   }
+  },
+  "DiagnosticGuard": {
+   "type": "object",
+   "additionalProperties": false,
+   "description": "What the agent's memory guard did since the guest booted, and whether the workload's limit is raised for now.",
+   "required": [
+    "early_kills",
+    "rescues",
+    "rescued",
+    "early_kill"
+   ],
+   "properties": {
+    "early_kills": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "rescues": {
+     "type": "integer",
+     "minimum": 0,
+     "description": "How many times the guard raised the workload's limit because nothing was left to kill."
+    },
+    "rescued": {
+     "type": "boolean",
+     "description": "The workload's limit is raised into the guest's reserve for now."
+    },
+    "early_kill": {
+     "type": "boolean",
+     "description": "Whether the guard ends a process before the kernel would. When false it only raises the limit where nothing is left to end."
+    }
+   }
+  },
+  "DiagnosticMemory": {
+   "type": "object",
+   "additionalProperties": false,
+   "description": "The guest's memory, as /proc/meminfo reads it.",
+   "required": [
+    "total_bytes",
+    "free_bytes",
+    "available_bytes",
+    "buffers_bytes",
+    "cached_bytes",
+    "shmem_bytes",
+    "dirty_bytes",
+    "writeback_bytes",
+    "anon_bytes",
+    "mapped_bytes",
+    "slab_bytes",
+    "slab_reclaimable_bytes",
+    "page_tables_bytes"
+   ],
+   "properties": {
+    "anon_bytes": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "available_bytes": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "buffers_bytes": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "cached_bytes": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "dirty_bytes": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "free_bytes": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "mapped_bytes": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "page_tables_bytes": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "shmem_bytes": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "slab_bytes": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "slab_reclaimable_bytes": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "total_bytes": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "writeback_bytes": {
+     "type": "integer",
+     "minimum": 0
+    }
+   }
+  },
+  "DiagnosticProcess": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "pid",
+    "ppid",
+    "state",
+    "comm",
+    "rss_bytes",
+    "cpu_ms",
+    "threads",
+    "oom_score_adj"
+   ],
+   "properties": {
+    "pid": {
+     "type": "integer",
+     "minimum": 1
+    },
+    "ppid": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "state": {
+     "type": "string",
+     "maxLength": 1,
+     "description": "The state /proc/<pid>/stat gives."
+    },
+    "comm": {
+     "type": "string",
+     "maxLength": 64
+    },
+    "rss_bytes": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "cpu_ms": {
+     "type": "integer",
+     "minimum": 0,
+     "description": "CPU time it used since the previous sample."
+    },
+    "threads": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "oom_score_adj": {
+     "type": "integer",
+     "minimum": -1000,
+     "maximum": 1000
+    },
+    "cmdline": {
+     "type": "string",
+     "maxLength": 256,
+     "description": "The start of its command line, arguments joined by spaces, where the request asked for it."
+    }
+   }
+  },
+  "DiagnosticSample": {
+   "type": "object",
+   "additionalProperties": false,
+   "description": "What the guest looked like at one moment.",
+   "required": [
+    "seq",
+    "at_unix_ms",
+    "uptime_ms",
+    "trigger",
+    "period_ms",
+    "top_n",
+    "online_cpus",
+    "load1_milli",
+    "load5_milli",
+    "load15_milli",
+    "procs_running",
+    "procs_blocked",
+    "process_count",
+    "thread_count",
+    "truncated",
+    "cpu",
+    "memory",
+    "guard",
+    "top",
+    "kills"
+   ],
+   "properties": {
+    "seq": {
+     "type": "integer",
+     "minimum": 0,
+     "description": "Counts the samples the agent took."
+    },
+    "at_unix_ms": {
+     "type": "integer",
+     "minimum": 0,
+     "description": "By the guest's clock."
+    },
+    "uptime_ms": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "trigger": {
+     "$ref": "#/$defs/DiagnosticTrigger"
+    },
+    "period_ms": {
+     "type": "integer",
+     "minimum": 0,
+     "description": "The sampling period in force."
+    },
+    "top_n": {
+     "type": "integer",
+     "minimum": 0,
+     "description": "The list length in force."
+    },
+    "online_cpus": {
+     "type": "integer",
+     "minimum": 0,
+     "description": "The CPUs the guest has online when it was sampled, zero where it cannot tell."
+    },
+    "load1_milli": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "load5_milli": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "load15_milli": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "procs_running": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "procs_blocked": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "process_count": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "thread_count": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "truncated": {
+     "type": "boolean",
+     "description": "The guest holds more processes than a sample reads, so the counts and lists cover only those it read."
+    },
+    "cpu": {
+     "$ref": "#/$defs/DiagnosticCpu"
+    },
+    "memory": {
+     "$ref": "#/$defs/DiagnosticMemory"
+    },
+    "workload": {
+     "$ref": "#/$defs/DiagnosticWorkload"
+    },
+    "guard": {
+     "$ref": "#/$defs/DiagnosticGuard"
+    },
+    "root_used_bytes": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "root_total_bytes": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "top": {
+     "type": "array",
+     "maxItems": 64,
+     "description": "The largest and the busiest processes, largest first.",
+     "items": {
+      "$ref": "#/$defs/DiagnosticProcess"
+     }
+    },
+    "kills": {
+     "type": "array",
+     "maxItems": 32,
+     "description": "The kills since the previous sample, oldest first.",
+     "items": {
+      "$ref": "#/$defs/OomKill"
+     }
+    },
+    "kernel_tasks": {
+     "type": "array",
+     "maxItems": 32,
+     "description": "The largest rows of the process table the kernel logged at its latest OOM kill, as it logged them. Only on an event's sample.",
+     "items": {
+      "type": "string",
+      "maxLength": 256
+     }
+    }
+   }
+  },
+  "DiagnosticTrigger": {
+   "type": "string",
+   "description": "timer: the sampling period came round. event: the guest's OOM handling acted, or the workload reached its limit.",
+   "enum": [
+    "timer",
+    "event"
+   ]
+  },
+  "DiagnosticWorkload": {
+   "type": "object",
+   "additionalProperties": false,
+   "description": "The workload's cgroup. The counters are the kernel's, since the guest booted. kernel_bytes is the kernel memory reclaim cannot free: reclaimable slab is not in it.",
+   "required": [
+    "current_bytes",
+    "limit_bytes",
+    "anon_bytes",
+    "file_bytes",
+    "shmem_bytes",
+    "kernel_bytes",
+    "file_refaults",
+    "major_faults",
+    "max_events",
+    "oom_events",
+    "oom_kills"
+   ],
+   "properties": {
+    "anon_bytes": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "current_bytes": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "file_bytes": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "file_refaults": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "kernel_bytes": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "limit_bytes": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "major_faults": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "max_events": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "oom_events": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "oom_kills": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "shmem_bytes": {
+     "type": "integer",
+     "minimum": 0
+    }
+   }
+  },
+  "DownloadOpened": {
+   "type": "object",
+   "additionalProperties": false,
+   "description": "The download is open on this connection; FileOutput frames follow from offset.",
+   "required": [
+    "transfer_id",
+    "offset",
+    "size"
+   ],
+   "properties": {
+    "transfer_id": {
+     "type": "integer",
+     "minimum": 1
+    },
+    "offset": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "size": {
+     "type": "integer",
+     "minimum": 0,
+     "description": "The file's size when it was opened."
+    }
+   }
+  },
+  "DownloadTransfer": {
+   "type": "object",
+   "additionalProperties": false,
+   "description": "Bytes from the file to the host. A download belongs to its connection and ends with it; a client resumes by opening another from the offset it holds.",
+   "required": [
+    "kind",
+    "window"
+   ],
+   "properties": {
+    "kind": {
+     "type": "string",
+     "enum": [
+      "download"
+     ]
+    },
+    "offset": {
+     "type": "integer",
+     "minimum": 0,
+     "description": "The file offset of the first byte. Default 0."
+    },
+    "length": {
+     "type": "integer",
+     "minimum": 1,
+     "description": "The most bytes the download carries. Default: to the end of the file."
+    },
+    "window": {
+     "type": "integer",
+     "minimum": 1,
+     "description": "The bytes the agent may send before the host's first FileCredit frame: the host's first credit reaches offset plus window."
+    }
+   }
+  },
+  "EnvironmentApplyMode": {
+   "type": "string",
+   "enum": [
+    "inherit",
+    "merge",
+    "replace"
+   ]
+  },
+  "EnvironmentSnapshot": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "epoch",
+    "revision",
+    "env"
+   ],
+   "properties": {
+    "epoch": {
+     "type": "string",
+     "pattern": "^[0-9a-f]{32}$"
+    },
+    "revision": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "env": {
+     "type": "object",
+     "maxProperties": 128,
+     "description": "Names match ^[A-Za-z_][A-Za-z0-9_]*$ and are at most 256 bytes; the agent refuses any other.",
+     "additionalProperties": {
+      "type": "string",
+      "maxLength": 32768
+     }
+    },
+    "reader_gid": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 4294967294
+    }
+   },
+   "description": " Names and values total at most 131072 UTF-8 bytes; NUL and reserved platform names are refused."
+  },
+  "ExchangeMarks": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "accepted_uptime_us": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 18446744073709551615
+    },
+    "hello_us": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 18446744073709551615
+    },
+    "ready_us": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 18446744073709551615
+    }
+   },
+   "required": [
+    "hello_us",
+    "ready_us"
+   ],
+   "description": "The agent's own clock over the handshake: uptime at accept; microseconds to its read of Hello and to its offer of Ready."
+  },
+  "ExecAccepted": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "execution_id",
+    "started"
+   ],
+   "properties": {
+    "started": {
+     "type": "boolean",
+     "description": "Whether this execute started the execution: false when it named a command already running, which it answers instead."
+    },
+    "execution_id": {
+     "type": "integer",
+     "minimum": 1
+    }
+   }
+  },
+  "ExecHookAction": {
+   "type": "object",
+   "additionalProperties": false,
+   "description": "Passes when this command exits 0.",
+   "required": [
+    "kind",
+    "argv"
+   ],
+   "properties": {
+    "kind": {
+     "type": "string",
+     "enum": [
+      "exec"
+     ]
+    },
+    "argv": {
+     "type": "array",
+     "minItems": 1,
+     "maxItems": 256,
+     "items": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+     }
+    }
+   }
+  },
+  "ExecRequest": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "argv"
+   ],
+   "properties": {
+    "argv": {
+     "type": "array",
+     "minItems": 1,
+     "items": {
+      "type": "string"
+     }
+    },
+    "cwd": {
+     "type": "string",
+     "minLength": 1
+    },
+    "env": {
+     "type": "object",
+     "additionalProperties": {
+      "type": "string"
+     }
+    },
+    "run_as": {
+     "$ref": "#/$defs/RunAs"
+    },
+    "confinement": {
+     "$ref": "#/$defs/Confinement"
+    },
+    "name": {
+     "type": "string",
+     "minLength": 1,
+     "maxLength": 128,
+     "description": "Makes the execution the sandbox's one running command of this name. While one runs, an execute naming it starts nothing and is answered with that execution, started false; once it has ended the name is free. The agent holds names in memory a snapshot carries, never evicted while their command runs, so a restored guest's named command is found by its name."
+    },
+    "supervision": {
+     "$ref": "#/$defs/Supervision"
+    },
+    "oom_score_adj": {
+     "type": "integer",
+     "minimum": -1000,
+     "maximum": 1000,
+     "description": "The process's OOM score adjustment, written as it starts. Absent leaves what it inherits, which is 0. The node gives a negative value to a daemon of its own in the guest; a process's children inherit it."
+    }
+   }
+  },
+  "ExecResult": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "execution_id",
+    "exit_code"
+   ],
+   "properties": {
+    "execution_id": {
+     "type": "integer",
+     "minimum": 1
+    },
+    "exit_code": {
+     "type": "integer",
+     "minimum": -1,
+     "maximum": 4294967295,
+     "description": "Native exit status: Windows uses an unsigned 32-bit value; -1 means the command did not run."
+    },
+    "setup_error": {
+     "type": "string",
+     "description": "Set when the command never ran: its sandbox could not be set up, or its bubblewrap ended before it reported that the command ran or ended. exit_code is then -1, and the process's stderr holds bubblewrap's message."
+    },
+    "oom_killed": {
+     "type": "boolean",
+     "description": "True when the guest kernel's OOM killer ended the execution's own process. A descendant it ended, or the command a sandbox's bubblewrap runs, is not counted here: the guest's metrics list every kill."
+    }
+   }
+  },
+  "ExpiryHookAbort": {
+   "type": "string",
+   "description": "What follows when a before_checkpoint hook aborts the pause that a sandbox's expiry takes: kill ends the sandbox; filesystem_only takes a pause of its disk alone that runs no hook. Absent is kill.",
+   "enum": [
+    "kill",
+    "filesystem_only"
+   ]
+  },
+  "FileKind": {
+   "type": "string",
+   "enum": [
+    "regular",
+    "directory",
+    "symlink",
+    "other"
+   ]
+  },
+  "FileStatRequest": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "path"
+   ],
+   "properties": {
+    "follow_symlinks": {
+     "type": "boolean"
+    },
+    "path": {
+     "type": "string",
+     "minLength": 1
+    }
+   }
+  },
+  "FileStatResponse": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "path",
+    "kind",
+    "size",
+    "mode",
+    "modified_unix_nanos"
+   ],
+   "properties": {
+    "kind": {
+     "$ref": "#/$defs/FileKind"
+    },
+    "mode": {
+     "oneOf": [
+      {
+       "type": "integer",
+       "minimum": 0
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "modified_unix_nanos": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "path": {
+     "type": "string"
+    },
+    "size": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "windows_attributes": {
+     "type": "integer",
+     "minimum": 0
+    }
+   }
+  },
+  "FileWatchEvent": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "watch_id",
+    "kind",
+    "path"
+   ],
+   "properties": {
+    "kind": {
+     "$ref": "#/$defs/WatchEventKind"
+    },
+    "path": {
+     "type": "string"
+    },
+    "watch_id": {
+     "type": "integer",
+     "minimum": 1
+    }
+   }
+  },
+  "FileWatchRequest": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "path"
+   ],
+   "properties": {
+    "path": {
+     "type": "string",
+     "minLength": 1
+    },
+    "recursive": {
+     "type": "boolean"
+    }
+   }
+  },
+  "FileWatchResponse": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "watch_id"
+   ],
+   "properties": {
+    "watch_id": {
+     "type": "integer",
+     "minimum": 1
+    }
+   }
+  },
+  "FilesystemDeviceState": {
+   "type": "string",
+   "enum": [
+    "present",
+    "absent"
+   ]
+  },
+  "FilesystemMountMode": {
+   "type": "string",
+   "enum": [
+    "coldplug",
+    "restore_reconcile"
+   ]
+  },
+  "GetDiagnosticsRequest": {
+   "type": "object",
+   "additionalProperties": false,
+   "description": "Take what the guest recorded since the last request, and keep recording. A request is also the lease of the recording: the agent samples for lease_ms after the last request and then stops.",
+   "required": [
+    "lease_ms",
+    "period_ms",
+    "top_n",
+    "watermark_percent"
+   ],
+   "properties": {
+    "lease_ms": {
+     "type": "integer",
+     "minimum": 1000,
+     "maximum": 3600000,
+     "description": "How long the agent records after this request."
+    },
+    "period_ms": {
+     "type": "integer",
+     "minimum": 1000,
+     "maximum": 60000,
+     "description": "How often the agent samples."
+    },
+    "top_n": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 32,
+     "description": "How many processes each list of a sample holds: the largest by resident memory, and the busiest by CPU."
+    },
+    "include_cmdline": {
+     "type": "boolean",
+     "default": false,
+     "description": "Whether a sample's processes carry their command lines, which may hold secrets."
+    },
+    "watermark_percent": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 100,
+     "description": "A guest whose workload holds less than this share of its limit in memory the kernel cannot reclaim, and whose CPUs were busy for less than this share of the time, takes no sample, unless a kill is new or its OOM handling acted."
+    },
+    "ack_offer": {
+     "type": "integer",
+     "minimum": 0,
+     "description": "The offer of the last answer the node kept: its samples are not offered again. Samples of an answer no request confirms are offered again."
+    },
+    "sentry": {
+     "type": "boolean",
+     "default": false,
+     "description": "Whether the answer carries each sentry of the guest: the one the agent started and each that agentrun-sentry-oci started, with the lines of its log that no confirmed answer carried, its metrics and the watchdog's check. Each request of a lease also paces the watchdog of the agent's sentry: the agent asks it for its check at each sample."
+    }
+   }
+  },
+  "GetDiagnosticsResponse": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "samples",
+    "overwritten",
+    "offer"
+   ],
+   "properties": {
+    "samples": {
+     "type": "array",
+     "maxItems": 64,
+     "description": "The samples no request has confirmed, oldest first.",
+     "items": {
+      "$ref": "#/$defs/DiagnosticSample"
+     }
+    },
+    "overwritten": {
+     "type": "integer",
+     "minimum": 0,
+     "description": "Samples that were to go to the node and that the agent overwrote before a request confirmed them, since the agent started."
+    },
+    "offer": {
+     "type": "integer",
+     "minimum": 0,
+     "description": "Names this answer's samples, for the next request to confirm."
+    },
+    "sentries": {
+     "type": "array",
+     "maxItems": 64,
+     "description": "Each sentry of the guest, where the request asked: the agent's first, then those of agentrun-sentry-oci by container. The answer's offer names their lines of the log too, which the next request confirms.",
+     "items": {
+      "$ref": "#/$defs/SentryDiagnostics"
+     }
+    }
+   }
+  },
+  "GetSentryDumpsRequest": {
+   "type": "object",
+   "additionalProperties": false,
+   "description": "Reads the stacks of every sentry of the guest from outside it. It leaves the recording of diagnostics, its lease and its offers as they are.",
+   "properties": {
+    "containers": {
+     "type": "array",
+     "maxItems": 64,
+     "description": "Only the sentries of these OCI containers, and not the agent's. Absent: every sentry of the guest.",
+     "items": {
+      "type": "string",
+      "maxLength": 1024
+     }
+    }
+   }
+  },
+  "GetSentryDumpsResponse": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "sentries"
+   ],
+   "properties": {
+    "sentries": {
+     "type": "array",
+     "maxItems": 64,
+     "description": "Each sentry of the guest with its dump, the newest lines of its log, its metrics and the watchdog's check.",
+     "items": {
+      "$ref": "#/$defs/SentryDiagnostics"
+     }
+    }
+   }
+  },
+  "GuestAddress": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "address",
+    "prefix_len",
+    "gateway"
+   ],
+   "properties": {
+    "address": {
+     "type": "string"
+    },
+    "prefix_len": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 128
+    },
+    "gateway": {
+     "type": "string"
+    }
+   }
+  },
+  "GuestFrame": {
+   "oneOf": [
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "op": {
+       "const": "hello_ack"
+      },
+      "wire": {
+       "$ref": "#/$defs/AgentWire"
+      },
+      "agent": {
+       "type": "string",
+       "description": "The agent's build."
+      }
+     },
+     "required": [
+      "op",
+      "wire",
+      "agent"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "op": {
+       "const": "ready"
+      },
+      "boot": {
+       "$ref": "#/$defs/BootMarks"
+      },
+      "rootfs": {
+       "$ref": "#/$defs/RootfsState"
+      },
+      "exchange": {
+       "$ref": "#/$defs/ExchangeMarks"
+      },
+      "restored": {
+       "type": "string",
+       "description": "The machine ID of the restore seed it took."
+      },
+      "vm_generation_device": {
+       "type": "boolean"
+      },
+      "hooks": {
+       "$ref": "#/$defs/HookPoints"
+      }
+     },
+     "required": [
+      "op",
+      "boot",
+      "rootfs"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "op": {
+       "const": "response"
+      },
+      "request_id": {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 18446744073709551615
+      },
+      "response": {
+       "$ref": "#/$defs/AgentResponse"
+      }
+     },
+     "required": [
+      "op",
+      "request_id",
+      "response"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "op": {
+       "const": "response_data"
+      },
+      "request_id": {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 18446744073709551615
+      },
+      "offset": {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 18446744073709551615
+      },
+      "data": {
+       "type": "string",
+       "contentEncoding": "base64",
+       "description": "Standard base64 with padding; absent or empty for no bytes."
+      }
+     },
+     "required": [
+      "op",
+      "request_id"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "op": {
+       "const": "stdout"
+      },
+      "execution_id": {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 18446744073709551615
+      },
+      "offset": {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 18446744073709551615
+      },
+      "data": {
+       "type": "string",
+       "contentEncoding": "base64",
+       "description": "Standard base64 with padding; absent or empty for no bytes."
+      }
+     },
+     "required": [
+      "op",
+      "execution_id"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "op": {
+       "const": "stderr"
+      },
+      "execution_id": {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 18446744073709551615
+      },
+      "offset": {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 18446744073709551615
+      },
+      "data": {
+       "type": "string",
+       "contentEncoding": "base64",
+       "description": "Standard base64 with padding; absent or empty for no bytes."
+      }
+     },
+     "required": [
+      "op",
+      "execution_id"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "op": {
+       "const": "exit"
+      },
+      "result": {
+       "$ref": "#/$defs/ExecResult"
+      }
+     },
+     "required": [
+      "op",
+      "result"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "op": {
+       "const": "session_output"
+      },
+      "session_id": {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 18446744073709551615
+      },
+      "stream": {
+       "$ref": "#/$defs/OutputStream"
+      },
+      "offset": {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 18446744073709551615
+      },
+      "data": {
+       "type": "string",
+       "contentEncoding": "base64",
+       "description": "Standard base64 with padding; absent or empty for no bytes."
+      }
+     },
+     "required": [
+      "op",
+      "session_id",
+      "stream"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "op": {
+       "const": "session_exit"
+      },
+      "session_id": {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 18446744073709551615
+      },
+      "exit_code": {
+       "type": "integer"
+      },
+      "setup_error": {
+       "type": "string"
+      },
+      "oom_killed": {
+       "type": "boolean"
+      }
+     },
+     "required": [
+      "op",
+      "session_id",
+      "exit_code"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "op": {
+       "const": "file_watch_event"
+      },
+      "event": {
+       "$ref": "#/$defs/FileWatchEvent"
+      }
+     },
+     "required": [
+      "op",
+      "event"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "op": {
+       "const": "error"
+      },
+      "request_id": {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 18446744073709551615
+      },
+      "error": {
+       "$ref": "#/$defs/AgentError"
+      }
+     },
+     "required": [
+      "op",
+      "error"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "op": {
+       "const": "input_refused"
+      },
+      "execution_id": {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 18446744073709551615
+      },
+      "accepted": {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 18446744073709551615
+      }
+     },
+     "required": [
+      "op",
+      "execution_id",
+      "accepted"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "op": {
+       "const": "transfer_ended"
+      },
+      "transfer_id": {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 18446744073709551615
+      },
+      "result": {
+       "$ref": "#/$defs/TransferResult"
+      }
+     },
+     "required": [
+      "op",
+      "transfer_id",
+      "result"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "op": {
+       "const": "transfer_failed"
+      },
+      "transfer_id": {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 18446744073709551615
+      },
+      "error": {
+       "$ref": "#/$defs/AgentError"
+      }
+     },
+     "required": [
+      "op",
+      "transfer_id",
+      "error"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "op": {
+       "const": "keepalive"
+      }
+     },
+     "required": [
+      "op"
+     ]
+    }
+   ]
+  },
+  "GuestNativeNetwork": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "mtu",
+    "gateway_mac"
+   ],
+   "properties": {
+    "mtu": {
+     "type": "integer",
+     "minimum": 1280,
+     "maximum": 65535
+    },
+    "gateway_mac": {
+     "type": "string"
+    },
+    "ipv4": {
+     "$ref": "#/$defs/GuestAddress"
+    },
+    "ipv6": {
+     "$ref": "#/$defs/GuestAddress"
+    },
+    "dns": {
+     "type": "string"
+    }
+   }
+  },
+  "HardenedConfinement": {
+   "type": "object",
+   "additionalProperties": false,
+   "description": "No new privileges, an empty capability bounding set and no ambient capabilities, and a system-call filter that refuses vsock sockets, netlink sockets other than routing, io_uring, the mount system calls, terminal injection and clone3. A set-user-ID program gains nothing.",
+   "required": [
+    "kind"
+   ],
+   "properties": {
+    "kind": {
+     "type": "string",
+     "enum": [
+      "hardened"
+     ]
+    }
+   }
+  },
+  "Hello": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "wire": {
+     "$ref": "#/$defs/AgentWire"
+    },
+    "restore": {
+     "$ref": "#/$defs/RestoreSeed"
+    },
+    "reclaim_min_age_ms": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 18446744073709551615
+    }
+   },
+   "required": [
+    "wire"
+   ]
+  },
+  "Hook": {
+   "type": "object",
+   "additionalProperties": false,
+   "description": "Code of the application that the agent runs at one point of the guest's life: what runs, whether the caller waits for it, what its failure does, and how long it may run. A hook runs as the template's start runs: as its user, in its directory, with its environment over the sandbox's. An async hook only ignores a failure.",
+   "required": [
+    "action",
+    "mode",
+    "on_failure",
+    "timeout_ms"
+   ],
+   "properties": {
+    "action": {
+     "$ref": "#/$defs/HookAction"
+    },
+    "mode": {
+     "$ref": "#/$defs/HookMode"
+    },
+    "on_failure": {
+     "$ref": "#/$defs/HookFailure"
+    },
+    "timeout_ms": {
+     "type": "integer",
+     "minimum": 100,
+     "maximum": 600000,
+     "description": "The longest the hook runs. One that runs longer has failed: the agent ends an exec hook's group, SIGTERM and then SIGKILL, and gives up an HTTP hook's request."
+    },
+    "on_expiry_abort": {
+     "$ref": "#/$defs/ExpiryHookAbort"
+    }
+   }
+  },
+  "HookAction": {
+   "description": "What a hook runs.",
+   "oneOf": [
+    {
+     "$ref": "#/$defs/ExecHookAction"
+    },
+    {
+     "$ref": "#/$defs/HttpHookAction"
+    }
+   ],
+   "discriminator": {
+    "propertyName": "kind",
+    "mapping": {
+     "exec": "#/components/schemas/ExecHookAction",
+     "http": "#/components/schemas/HttpHookAction"
+    }
+   }
+  },
+  "HookFailure": {
+   "type": "string",
+   "description": "What a failed hook does to the operation that ran it: ignore records it, abort fails the operation.",
+   "enum": [
+    "ignore",
+    "abort"
+   ]
+  },
+  "HookMode": {
+   "type": "string",
+   "description": "sync: the agent answers once the hook ends. async: the agent answers that it started the hook and does not wait.",
+   "enum": [
+    "sync",
+    "async"
+   ]
+  },
+  "HookOutcome": {
+   "type": "string",
+   "description": "none: the guest holds no hook for the point. passed: the hook ended well. failed: it ended otherwise, or did not start. timed_out: it ran past its time and the agent ended it. started: an async hook the agent started and does not wait for.",
+   "enum": [
+    "none",
+    "passed",
+    "failed",
+    "timed_out",
+    "started"
+   ]
+  },
+  "HookPoint": {
+   "type": "string",
+   "description": "before_checkpoint: before a capture of the running guest. after_restore: after the guest resumed from a snapshot, or after a capture that it runs on from.",
+   "enum": [
+    "before_checkpoint",
+    "after_restore"
+   ]
+  },
+  "HookPoints": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "before_checkpoint": {
+     "type": "boolean"
+    },
+    "after_restore": {
+     "type": "boolean"
+    }
+   },
+   "description": "The hook points the agent holds."
+  },
+  "HookReason": {
+   "type": "string",
+   "description": "Why a hook runs, which the hook reads as AGENTRUN_HOOK_REASON. checkpoint: a capture follows. restored: the guest resumed from a snapshot. source_resumed: the guest that a capture took runs on.",
+   "enum": [
+    "checkpoint",
+    "restored",
+    "source_resumed"
+   ]
+  },
+  "HookRun": {
+   "type": "object",
+   "additionalProperties": false,
+   "description": "The latest run of the hook of one point, at at_unix_ms by the guest's clock.",
+   "required": [
+    "point",
+    "reason",
+    "outcome",
+    "at_unix_ms",
+    "duration_ms"
+   ],
+   "properties": {
+    "point": {
+     "$ref": "#/$defs/HookPoint"
+    },
+    "reason": {
+     "$ref": "#/$defs/HookReason"
+    },
+    "outcome": {
+     "$ref": "#/$defs/HookOutcome"
+    },
+    "at_unix_ms": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "duration_ms": {
+     "type": "integer",
+     "minimum": 0
+    }
+   }
+  },
+  "HostFrame": {
+   "oneOf": [
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "op": {
+       "const": "hello"
+      },
+      "wire": {
+       "$ref": "#/$defs/AgentWire"
+      },
+      "restore": {
+       "$ref": "#/$defs/RestoreSeed"
+      },
+      "reclaim_min_age_ms": {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 18446744073709551615
+      }
+     },
+     "required": [
+      "op",
+      "wire"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "op": {
+       "const": "request"
+      },
+      "request_id": {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 18446744073709551615
+      },
+      "idempotency_key": {
+       "type": "string",
+       "minLength": 1,
+       "maxLength": 128
+      },
+      "request": {
+       "$ref": "#/$defs/AgentRequest"
+      }
+     },
+     "required": [
+      "op",
+      "request_id",
+      "idempotency_key",
+      "request"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "op": {
+       "const": "execution_input"
+      },
+      "execution_id": {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 18446744073709551615
+      },
+      "offset": {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 18446744073709551615
+      },
+      "data": {
+       "type": "string",
+       "contentEncoding": "base64",
+       "description": "Standard base64 with padding; absent or empty for no bytes."
+      },
+      "eof": {
+       "type": "boolean"
+      }
+     },
+     "required": [
+      "op",
+      "execution_id"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "op": {
+       "const": "kill_execution"
+      },
+      "execution_id": {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 18446744073709551615
+      },
+      "grace_ms": {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 18446744073709551615
+      }
+     },
+     "required": [
+      "op",
+      "execution_id"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "op": {
+       "const": "keepalive"
+      }
+     },
+     "required": [
+      "op"
+     ]
+    }
+   ]
+  },
+  "HttpHookAction": {
+   "type": "object",
+   "additionalProperties": false,
+   "description": "Passes when a POST of path, with no body, on 127.0.0.1 port answers a 2xx status.",
+   "required": [
+    "kind",
+    "port",
+    "path"
+   ],
+   "properties": {
+    "kind": {
+     "type": "string",
+     "enum": [
+      "http"
+     ]
+    },
+    "port": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 65535
+    },
+    "path": {
+     "type": "string",
+     "pattern": "^/[\\x21-\\x7e]*$",
+     "maxLength": 2048
+    }
+   }
+  },
+  "HttpLivenessProbe": {
+   "type": "object",
+   "additionalProperties": false,
+   "description": "Passes when a GET of path on 127.0.0.1 port answers a 2xx status within the timeout.",
+   "required": [
+    "kind",
+    "port",
+    "path"
+   ],
+   "properties": {
+    "kind": {
+     "type": "string",
+     "enum": [
+      "http"
+     ]
+    },
+    "port": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 65535
+    },
+    "path": {
+     "type": "string",
+     "pattern": "^/[\\x21-\\x7e]*$",
+     "maxLength": 2048
+    }
+   }
+  },
+  "KernelConfinement": {
+   "type": "object",
+   "additionalProperties": false,
+   "description": "The process runs inside the guest's sentry, a user-space kernel: each of its system calls returns to the sentry, which carries it out with the guest kernel's own objects. Only a guest built with the sentry offers it, and such a guest refuses every other confinement.",
+   "required": [
+    "kind"
+   ],
+   "properties": {
+    "kind": {
+     "type": "string",
+     "enum": [
+      "kernel"
+     ]
+    }
+   }
+  },
+  "Liveness": {
+   "type": "object",
+   "additionalProperties": false,
+   "description": "A check the agent makes from inside the guest every period_ms, from initial_delay_ms after each start. failure_threshold checks in a row that fail end the execution: a SIGTERM to its group, and a SIGKILL after a grace. timeout_ms is at most period_ms.",
+   "required": [
+    "probe",
+    "period_ms",
+    "timeout_ms",
+    "failure_threshold"
+   ],
+   "properties": {
+    "probe": {
+     "$ref": "#/$defs/LivenessProbe"
+    },
+    "period_ms": {
+     "type": "integer",
+     "minimum": 1000,
+     "maximum": 600000
+    },
+    "timeout_ms": {
+     "type": "integer",
+     "minimum": 100,
+     "maximum": 60000
+    },
+    "failure_threshold": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 100
+    },
+    "initial_delay_ms": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 3600000
+    }
+   }
+  },
+  "LivenessProbe": {
+   "description": "What a liveness check asks, on the guest's loopback address.",
+   "oneOf": [
+    {
+     "$ref": "#/$defs/TcpLivenessProbe"
+    },
+    {
+     "$ref": "#/$defs/HttpLivenessProbe"
+    }
+   ],
+   "discriminator": {
+    "propertyName": "kind",
+    "mapping": {
+     "tcp": "#/components/schemas/TcpLivenessProbe",
+     "http": "#/components/schemas/HttpLivenessProbe"
+    }
+   }
+  },
+  "MemoryMetricScope": {
+   "type": "string",
+   "enum": [
+    "guest_visible_not_host_resident"
+   ]
+  },
+  "MetricsResponse": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "uptime_us",
+    "process_count",
+    "load1_milli",
+    "mem_total_bytes",
+    "mem_available_bytes",
+    "memory_scope",
+    "oom_kills",
+    "recent_oom_kills",
+    "supervised"
+   ],
+   "properties": {
+    "load1_milli": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "mem_available_bytes": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "mem_total_bytes": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "memory_scope": {
+     "$ref": "#/$defs/MemoryMetricScope"
+    },
+    "process_count": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "uptime_us": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "oom_kills": {
+     "type": "integer",
+     "minimum": 0,
+     "description": "Processes the guest kernel's OOM killer ended since the guest booted, as the kernel logged them."
+    },
+    "recent_oom_kills": {
+     "type": "array",
+     "maxItems": 32,
+     "description": "The latest of those kills, oldest first.",
+     "items": {
+      "$ref": "#/$defs/OomKill"
+     }
+    },
+    "supervised": {
+     "type": "array",
+     "maxItems": 32,
+     "description": "Every name the agent supervises an execution under, by name.",
+     "items": {
+      "$ref": "#/$defs/SupervisedCommand"
+     }
+    },
+    "hooks": {
+     "type": "array",
+     "maxItems": 2,
+     "description": "The latest run of each hook point the guest ran.",
+     "items": {
+      "$ref": "#/$defs/HookRun"
+     }
+    }
+   }
+  },
+  "MountBlockRequest": {
+   "type": "object",
+   "additionalProperties": false,
+   "description": "Mount a scratch disk the host attached as a block device. Repeating the exact request is idempotent; a request that names another device or path for a mounted name is refused. A name parked by an unmount is mounted again: the empty read-only tmpfs over its path is taken away first.",
+   "required": [
+    "generation",
+    "name",
+    "device",
+    "guest_path",
+    "fs"
+   ],
+   "properties": {
+    "generation": {
+     "type": "integer",
+     "format": "int64",
+     "minimum": 1
+    },
+    "name": {
+     "type": "string",
+     "pattern": "^[A-Za-z0-9._-]{1,32}$"
+    },
+    "device": {
+     "type": "string",
+     "pattern": "^/dev/vd[a-z]{1,2}$"
+    },
+    "guest_path": {
+     "type": "string",
+     "minLength": 2,
+     "maxLength": 4096
+    },
+    "fs": {
+     "$ref": "#/$defs/BlockFilesystem"
+    },
+    "root": {
+     "$ref": "#/$defs/BlockRoot"
+    }
+   }
+  },
+  "MountBlockResponse": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "name",
+    "guest_path"
+   ],
+   "properties": {
+    "name": {
+     "type": "string"
+    },
+    "guest_path": {
+     "type": "string"
+    }
+   }
+  },
+  "MountExportRequest": {
+   "type": "object",
+   "additionalProperties": false,
+   "description": "Mount the export server's tree of exports read-only over NFSv3 at the export path, over its read-only placeholder, where it is not mounted there, and look `name` up through it, so the guest sees the export when the request answers. A tree the agent finds mounted is kept.",
+   "required": [
+    "server",
+    "port",
+    "path",
+    "name"
+   ],
+   "properties": {
+    "server": {
+     "type": "string",
+     "minLength": 2,
+     "maxLength": 45
+    },
+    "port": {
+     "type": "integer",
+     "format": "int32",
+     "minimum": 1,
+     "maximum": 65535
+    },
+    "path": {
+     "type": "string",
+     "minLength": 2,
+     "maxLength": 4096
+    },
+    "name": {
+     "type": "string",
+     "pattern": "^[A-Za-z0-9._-]{1,64}$"
+    }
+   }
+  },
+  "MountExportResponse": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "path"
+   ],
+   "properties": {
+    "path": {
+     "type": "string"
+    }
+   }
+  },
+  "MountFilesystemsRequest": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "generation",
+    "mode",
+    "mounts"
+   ],
+   "properties": {
+    "generation": {
+     "type": "integer",
+     "format": "int64",
+     "minimum": 1
+    },
+    "mode": {
+     "$ref": "#/$defs/FilesystemMountMode"
+    },
+    "mounts": {
+     "type": "array",
+     "minItems": 1,
+     "maxItems": 64,
+     "items": {
+      "$ref": "#/$defs/VirtioFsMount"
+     }
+    }
+   }
+  },
+  "MountFilesystemsResponse": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "mounts"
+   ],
+   "properties": {
+    "mounts": {
+     "type": "array",
+     "items": {
+      "$ref": "#/$defs/MountedFilesystem"
+     }
+    }
+   }
+  },
+  "MountNfsRequest": {
+   "type": "object",
+   "additionalProperties": false,
+   "description": "Mount each live NFS mount of the sandbox. A mount the agent made at this generation is kept, so the same request again answers the same. A mount it made at an earlier generation is from before a restore, and its server is gone: it is detached with MNT_FORCE and MNT_DETACH and mounted again, so a file opened before the restore fails after it. A mount strictly unmounted earlier is mounted again over its placeholder.",
+   "required": [
+    "generation",
+    "mounts"
+   ],
+   "properties": {
+    "generation": {
+     "type": "integer",
+     "format": "int64",
+     "minimum": 1
+    },
+    "mounts": {
+     "type": "array",
+     "minItems": 1,
+     "maxItems": 16,
+     "items": {
+      "$ref": "#/$defs/NfsMount"
+     }
+    }
+   }
+  },
+  "MountNfsResponse": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "names"
+   ],
+   "properties": {
+    "names": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  "MountToolkitsRequest": {
+   "type": "object",
+   "additionalProperties": false,
+   "description": "Mount the sandbox's toolkit mounts: the export server's tree of toolkit mounts once, read-only over NFSv3, at /run/agentrun-storage/toolkits, then each mount at its path. A mount the agent finds in place is kept, and one it finds missing is made, so the same request again answers the same. Nothing is detached: a restored guest keeps its mounts, whose handles the server answers on any node.",
+   "required": [
+    "server",
+    "port",
+    "mounts"
+   ],
+   "properties": {
+    "server": {
+     "type": "string",
+     "minLength": 2,
+     "maxLength": 45,
+     "description": "The address the guest reaches the export server at, an IPv4 or IPv6 literal: its gateway."
+    },
+    "port": {
+     "type": "integer",
+     "format": "int32",
+     "minimum": 1,
+     "maximum": 65535,
+     "description": "The port of both the NFS and the MOUNT protocol."
+    },
+    "mounts": {
+     "type": "array",
+     "minItems": 1,
+     "maxItems": 8,
+     "items": {
+      "$ref": "#/$defs/ToolkitGuestMount"
+     }
+    }
+   }
+  },
+  "MountToolkitsResponse": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "paths"
+   ],
+   "properties": {
+    "paths": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  "MountedFilesystem": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "tag",
+    "mount_point",
+    "read_only"
+   ],
+   "properties": {
+    "mount_point": {
+     "type": "string"
+    },
+    "read_only": {
+     "type": "boolean"
+    },
+    "tag": {
+     "type": "string"
+    }
+   }
+  },
+  "NfsMount": {
+   "type": "object",
+   "additionalProperties": false,
+   "description": "One live mount the host serves over NFSv3 through the guest's own network. The agent mounts an empty read-only tmpfs at the path first and the export over it, so a write at the path while the export is not mounted fails with EROFS rather than landing in the root's directory.",
+   "required": [
+    "name",
+    "guest_path",
+    "server",
+    "port",
+    "read_only",
+    "cache"
+   ],
+   "properties": {
+    "name": {
+     "type": "string",
+     "pattern": "^[A-Za-z0-9._-]{1,32}$"
+    },
+    "guest_path": {
+     "type": "string",
+     "minLength": 2,
+     "maxLength": 4096
+    },
+    "server": {
+     "type": "string",
+     "minLength": 2,
+     "maxLength": 45,
+     "description": "The address the guest reaches the export at, an IPv4 or IPv6 literal: its gateway."
+    },
+    "port": {
+     "type": "integer",
+     "format": "int32",
+     "minimum": 1,
+     "maximum": 65535,
+     "description": "The port of both the NFS and the MOUNT protocol, so the guest asks no portmapper."
+    },
+    "read_only": {
+     "type": "boolean"
+    },
+    "cache": {
+     "type": "boolean",
+     "description": "Whether the guest caches the export's attributes and lookups, with no close-to-open check, for the attribute bounds NFS gives as defaults. The node asks it only of a mount with one writer at most: a read_only mount, or an exclusive one. Otherwise every lookup and attribute is asked of the server. A write reaches the server before it is answered on every mount, cached or not."
+    }
+   }
+  },
+  "NoConfinement": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "kind"
+   ],
+   "properties": {
+    "kind": {
+     "type": "string",
+     "enum": [
+      "none"
+     ]
+    }
+   }
+  },
+  "OomKill": {
+   "type": "object",
+   "additionalProperties": false,
+   "description": "A process the guest's OOM handling ended: the kernel's OOM killer, or the agent's memory guard before the kernel would act.",
+   "required": [
+    "pid",
+    "process",
+    "at_unix_ms",
+    "scope"
+   ],
+   "properties": {
+    "pid": {
+     "type": "integer",
+     "minimum": 1
+    },
+    "process": {
+     "type": "string",
+     "maxLength": 64,
+     "description": "The process's command name, as the kernel logged it."
+    },
+    "at_unix_ms": {
+     "type": "integer",
+     "minimum": 0,
+     "description": "When the agent read the kill from the kernel's log or made the kill, by the guest's clock."
+    },
+    "scope": {
+     "$ref": "#/$defs/OomScope"
+    },
+    "rss_bytes": {
+     "type": "integer",
+     "minimum": 0,
+     "description": "The process's resident memory when it was killed, where it is known."
+    }
+   }
+  },
+  "OomScope": {
+   "type": "string",
+   "description": "cgroup: a cgroup of the guest reached its memory limit; the workload's cgroup is held to the guest's memory less a reserve. guest: the guest as a whole ran out of memory. early: the agent's memory guard ended the process before the kernel would, at the workload's limit or while its file pages churned.",
+   "enum": [
+    "cgroup",
+    "guest",
+    "early"
+   ]
+  },
+  "OpenTransferRequest": {
+   "type": "object",
+   "additionalProperties": false,
+   "description": "Open a stream of one file's bytes in agent frames, with no base64 and no JSON. An upload's bytes follow as FileInput frames, within the credit the agent grants in FileCredit frames; a download's follow as FileOutput frames, within the credit the host grants in its own. A TransferEnded or a TransferFailed frame ends the transfer. The file is a regular file or a device; a FIFO or a socket is refused.",
+   "required": [
+    "path",
+    "direction"
+   ],
+   "properties": {
+    "path": {
+     "type": "string",
+     "minLength": 1
+    },
+    "direction": {
+     "$ref": "#/$defs/TransferDirection"
+    },
+    "digest": {
+     "$ref": "#/$defs/TransferDigest"
+    }
+   }
+  },
+  "OutputStream": {
+   "type": "string",
+   "enum": [
+    "stdout",
+    "stderr",
+    "pty"
+   ]
+  },
+  "OutputStreamName": {
+   "type": "string",
+   "enum": [
+    "stdout",
+    "stderr",
+    "pty"
+   ]
+  },
+  "PlaceNfsPlaceholdersRequest": {
+   "type": "object",
+   "additionalProperties": false,
+   "description": "Paths where live mounts will be mounted: the agent places the empty read-only tmpfs a mount covers at each, creating the directory first, and leaves a path that holds one, or an export over one, as it is.",
+   "required": [
+    "guest_paths"
+   ],
+   "properties": {
+    "guest_paths": {
+     "type": "array",
+     "maxItems": 16,
+     "items": {
+      "type": "string",
+      "minLength": 2,
+      "maxLength": 4096
+     }
+    }
+   }
+  },
+  "PlaceNfsPlaceholdersResponse": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "guest_paths"
+   ],
+   "properties": {
+    "guest_paths": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  "ProcessKind": {
+   "type": "string",
+   "enum": [
+    "execution",
+    "session"
+   ],
+   "description": "Which id space a process id belongs to: ExecAccepted.execution_id or CreateSessionResponse.session_id."
+  },
+  "QuiesceGuestRequest": {
+   "description": "Freeze the guest's writable filesystems with FIFREEZE, so a disk captured while the freeze holds is a clean mount on its own rather than one needing crash recovery.\n\nOnly a capture that records no guest memory needs this: a memory snapshot carries the page cache with it, so its disk need only be crash-consistent and freezing would add a flush to the pause for nothing. A caller that gets a response has a frozen filesystem, or it gets an error -- there is no partial answer, because the capture's consistency claim rests on it. Every freeze is paired with a thaw by the caller.",
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "generation"
+   ],
+   "properties": {
+    "generation": {
+     "type": "integer",
+     "format": "int64",
+     "minimum": 1
+    }
+   }
+  },
+  "QuiesceGuestResponse": {
+   "description": "Proof that the guest's filesystems are frozen. The host turns `frozen` into the consistency claim it records on the capture; an empty `frozen` is not a proof and must not be recorded as one.",
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "frozen",
+    "taken_at"
+   ],
+   "properties": {
+    "frozen": {
+     "description": "Mount points actually frozen, in the order the freeze took them. Thaw walks this list in reverse.",
+     "type": "array",
+     "maxItems": 64,
+     "items": {
+      "type": "string"
+     }
+    },
+    "taken_at": {
+     "description": "Guest wall clock when the freeze completed, in seconds.",
+     "type": "integer",
+     "format": "int64"
+    },
+    "thaws_at_reseed": {
+     "description": "Whether this agent thaws what it froze when it next takes a restore's seed, which is what lets a guest restored from a memory capture taken frozen run. Absent, as an older agent sends, is false: the host refuses to capture such a guest's memory.",
+     "type": "boolean"
+    }
+   }
+  },
+  "ReclaimGuestRequest": {
+   "description": "Shrink what a capture has to take, before it is taken: run the given steps in order. Every step is best-effort and individually bounded, and nothing is frozen -- a memory snapshot carries the page cache, so its disk only has to be crash-consistent.",
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "generation",
+    "steps",
+    "step_budget_ms"
+   ],
+   "properties": {
+    "generation": {
+     "type": "integer",
+     "format": "int64",
+     "minimum": 1
+    },
+    "steps": {
+     "description": "Steps to run, in order.",
+     "type": "array",
+     "minItems": 1,
+     "maxItems": 8,
+     "items": {
+      "$ref": "#/$defs/ReclaimStep"
+     }
+    },
+    "step_budget_ms": {
+     "description": "Per-step ceiling. A step that overruns is reported as timed_out and the chain continues. fstrim checks it between ranges and stops there, so it overruns by one range at most.",
+     "type": "integer",
+     "format": "int64",
+     "minimum": 1,
+     "maximum": 60000
+    },
+    "trim_round": {
+     "description": "Makes fstrim one step of the named round: one sweep over every free extent of every filesystem the trim covers, whatever its size, from the first range to the last. A request naming the round in progress goes on where the last one stopped; any other name starts a new round. fstrim answers ran once the round has swept every range, and a request naming a round already swept answers that at once. Without it, fstrim discards only the larger free extents and goes on round them from where the last trim stopped.",
+     "type": "string",
+     "minLength": 1,
+     "maxLength": 128
+    }
+   }
+  },
+  "ReclaimGuestResponse": {
+   "description": "What each requested reclaim step did, in request order.",
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "steps"
+   ],
+   "properties": {
+    "steps": {
+     "type": "array",
+     "maxItems": 8,
+     "items": {
+      "$ref": "#/$defs/ReclaimStepOutcome"
+     }
+    }
+   }
+  },
+  "ReclaimResult": {
+   "description": "What happened to one reclaim step. `unsupported` and `failed` are kept apart because a kernel built without a knob is a fact about the template, while a knob that errored is a fact about this run. An fstrim that stopped at its budget, or found another fstrim running, is `timed_out`: what it left is discarded by a later one.",
+   "type": "string",
+   "enum": [
+    "ran",
+    "timed_out",
+    "unsupported",
+    "failed"
+   ]
+  },
+  "ReclaimStep": {
+   "description": "One guest-side step that shrinks what a capture has to take. The host sends an ordered list, because the order is the semantics: drop_caches before sync would leave the dirty pages it was meant to remove. fstrim discards the free blocks of every writable block filesystem but the scratch disks, which no published capture carries, one range at a time: it stops at its budget, and the next fstrim resumes each filesystem where this one stopped. stop_reclaim stops the guest's DAMON reclaim (the kernel's module or the agent's context) and answers ran once the reclaim's thread has ended; a thread that runs on answers failed. The agent holds the reclaim stopped until the guest takes a restore seed, and then starts it only when the guest's file pages grow. It answers unsupported where the guest runs no reclaim. Added in 1.3; only a startup build sends it, last.",
+   "type": "string",
+   "enum": [
+    "sync",
+    "drop_caches",
+    "compact_memory",
+    "fstrim",
+    "stop_reclaim"
+   ]
+  },
+  "ReclaimStepOutcome": {
+   "description": "What one step actually did. Reported for every requested step, because a step that silently did nothing and a step that ran are the same snapshot size from the outside and a very different thing to debug.",
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "step",
+    "outcome",
+    "elapsed_ms"
+   ],
+   "properties": {
+    "step": {
+     "$ref": "#/$defs/ReclaimStep"
+    },
+    "outcome": {
+     "$ref": "#/$defs/ReclaimResult"
+    },
+    "elapsed_ms": {
+     "type": "integer",
+     "format": "int64",
+     "minimum": 0
+    },
+    "bytes": {
+     "description": "The bytes the step gave back, for a step that counts them: what fstrim discarded. Absent for every other step.",
+     "type": "integer",
+     "format": "int64",
+     "minimum": 0
+    }
+   }
+  },
+  "ResizePtyPayload": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "session_id": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 18446744073709551615
+    },
+    "request": {
+     "$ref": "#/$defs/ResizePtyRequest"
+    }
+   },
+   "required": [
+    "session_id",
+    "request"
+   ]
+  },
+  "ResizePtyRequest": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "columns",
+    "rows"
+   ],
+   "properties": {
+    "columns": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 65535
+    },
+    "rows": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 65535
+    }
+   }
+  },
+  "RestartApplicationRequest": {
+   "type": "object",
+   "additionalProperties": false,
+   "description": "Stop the declared application and start it again without overriding its command. The current defaults must match the requested version. A generation precondition fences live retries. The admitted result is retained under its operation key; an identical retry does not stop again.",
+   "required": [
+    "expected_epoch",
+    "expected_revision",
+    "wait_ms"
+   ],
+   "properties": {
+    "expected_epoch": {
+     "type": "string",
+     "pattern": "^[0-9a-f]{32}$"
+    },
+    "expected_revision": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "expected_generation": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "wait_ms": {
+     "type": "integer",
+     "minimum": 100,
+     "maximum": 1860000
+    }
+   }
+  },
+  "RestartPolicy": {
+   "type": "string",
+   "description": "never: an execution that ends stays ended. on_failure: one that ends with a code other than 0, or that its liveness ended, is started again. always: every end is started again. Absent is never. A kill a client asks for, or a sandbox's deadline, ends the execution for good under any policy. A start waits after an end for a pause that doubles after each start that ran shorter than ten minutes, up to a cap.",
+   "enum": [
+    "never",
+    "on_failure",
+    "always"
+   ]
+  },
+  "RestoreSeed": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "machine_id": {
+     "type": "string"
+    },
+    "wall_clock_unix_nanos": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 18446744073709551615
+    }
+   },
+   "required": [
+    "machine_id",
+    "wall_clock_unix_nanos"
+   ],
+   "description": "A restore's seed: a fresh machine ID, which also names the restore, and the host's wall clock."
+  },
+  "RootfsLowerState": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "device",
+    "devices",
+    "filesystem",
+    "read_only",
+    "dax"
+   ],
+   "properties": {
+    "device": {
+     "type": "string"
+    },
+    "devices": {
+     "description": "The extra devices the mounted EROFS image reads its layers from, in order, each named only once the kernel holds it; empty for a root of one layer.",
+     "type": "array",
+     "maxItems": 4,
+     "items": {
+      "type": "string"
+     }
+    },
+    "filesystem": {
+     "type": "string"
+    },
+    "read_only": {
+     "type": "boolean"
+    },
+    "dax": {
+     "type": "boolean"
+    }
+   }
+  },
+  "RootfsState": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "transport",
+    "device",
+    "source",
+    "filesystem",
+    "read_only",
+    "dax"
+   ],
+   "properties": {
+    "transport": {
+     "$ref": "#/$defs/RootfsTransport"
+    },
+    "device": {
+     "type": "string"
+    },
+    "source": {
+     "type": "string"
+    },
+    "filesystem": {
+     "type": "string"
+    },
+    "read_only": {
+     "type": "boolean"
+    },
+    "dax": {
+     "type": "boolean"
+    },
+    "lower": {
+     "$ref": "#/$defs/RootfsLowerState"
+    }
+   }
+  },
+  "RootfsTransport": {
+   "type": "string",
+   "enum": [
+    "block",
+    "unknown",
+    "whole_disk"
+   ]
+  },
+  "RunAs": {
+   "description": "Who the process runs as. Absent runs it as root. A user is one the guest's /etc/passwd lists, by name or by number, with its primary group, the groups /etc/group gives it and its home; one the image does not list is refused.",
+   "oneOf": [
+    {
+     "$ref": "#/$defs/RunAsRoot"
+    },
+    {
+     "$ref": "#/$defs/RunAsUser"
+    }
+   ],
+   "discriminator": {
+    "propertyName": "kind",
+    "mapping": {
+     "root": "#/components/schemas/RunAsRoot",
+     "user": "#/components/schemas/RunAsUser"
+    }
+   }
+  },
+  "RunAsRoot": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "kind"
+   ],
+   "properties": {
+    "kind": {
+     "type": "string",
+     "enum": [
+      "root"
+     ]
+    }
+   }
+  },
+  "RunAsUser": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "kind",
+    "name"
+   ],
+   "properties": {
+    "kind": {
+     "type": "string",
+     "enum": [
+      "user"
+     ]
+    },
+    "name": {
+     "type": "string",
+     "minLength": 1,
+     "maxLength": 256,
+     "description": "A user name /etc/passwd lists, or a decimal uid it lists."
+    }
+   }
+  },
+  "RunHookRequest": {
+   "type": "object",
+   "additionalProperties": false,
+   "description": "Run the hook the guest holds for point, if any. A before_checkpoint hook stops the checks of every supervised liveness until an after_restore request, a restore's seed or a bound ends that; an after_restore request ends it whether or not the guest holds a hook for it.",
+   "required": [
+    "point",
+    "reason",
+    "wait_ms"
+   ],
+   "properties": {
+    "point": {
+     "$ref": "#/$defs/HookPoint"
+    },
+    "reason": {
+     "$ref": "#/$defs/HookReason"
+    },
+    "wait_ms": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 600000,
+     "description": "The longest the caller waits: the hook runs for the smaller of this and its own timeout."
+    }
+   }
+  },
+  "RunHookResponse": {
+   "type": "object",
+   "additionalProperties": false,
+   "description": "What the hook did, with what its declaration says to do about it.",
+   "required": [
+    "point",
+    "outcome",
+    "duration_ms"
+   ],
+   "properties": {
+    "point": {
+     "$ref": "#/$defs/HookPoint"
+    },
+    "outcome": {
+     "$ref": "#/$defs/HookOutcome"
+    },
+    "mode": {
+     "$ref": "#/$defs/HookMode"
+    },
+    "on_failure": {
+     "$ref": "#/$defs/HookFailure"
+    },
+    "on_expiry_abort": {
+     "$ref": "#/$defs/ExpiryHookAbort"
+    },
+    "exit_code": {
+     "type": "integer",
+     "minimum": -1,
+     "maximum": 255
+    },
+    "http_status": {
+     "type": "integer",
+     "minimum": 100,
+     "maximum": 599
+    },
+    "stderr_tail": {
+     "type": "string",
+     "maxLength": 2048,
+     "description": "The end of what an exec hook wrote to its standard error."
+    },
+    "duration_ms": {
+     "type": "integer",
+     "minimum": 0
+    }
+   }
+  },
+  "SandboxConfinement": {
+   "type": "object",
+   "additionalProperties": false,
+   "description": "bubblewrap from the agent's drive, started as the process's user, which must not be root: its own user, process, IPC, host-name and cgroup namespaces, no nested user namespace, no capability, the image read-only with /run and /tmp private, and the filter of a hardened process. A sandbox whose bubblewrap cannot start is an error of the request, never an exit of the command.",
+   "required": [
+    "kind",
+    "network",
+    "timeout_ms"
+   ],
+   "properties": {
+    "kind": {
+     "type": "string",
+     "enum": [
+      "sandbox"
+     ]
+    },
+    "network": {
+     "$ref": "#/$defs/SandboxNetwork"
+    },
+    "timeout_ms": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 3600000,
+     "description": "How long the process may run. The agent then kills it, as a kill of the execution does: it exits 137."
+    },
+    "workspace_id": {
+     "type": "string",
+     "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$",
+     "description": "A workspace bound read-write at /workspace, and the working directory unless cwd names one. The process holds the workspace while it runs: any other operation on it is refused as busy."
+    }
+   }
+  },
+  "SandboxNetwork": {
+   "description": "private: a network namespace of the process's own, with loopback only, so no guest service, abstract socket, metadata service or vsock peer is reachable. shared: the guest's network.",
+   "type": "string",
+   "enum": [
+    "private",
+    "shared"
+   ]
+  },
+  "SentryDiagnostics": {
+   "type": "object",
+   "additionalProperties": false,
+   "description": "One sentry of the guest at the request: who started it, the lines of its log that no confirmed answer carried, its metrics and the watchdog's check, and its dump where the request was for dumps.",
+   "required": [
+    "launcher",
+    "log",
+    "log_dropped_bytes",
+    "metrics",
+    "health"
+   ],
+   "properties": {
+    "launcher": {
+     "$ref": "#/$defs/SentryLauncher"
+    },
+    "container": {
+     "type": "string",
+     "maxLength": 1024,
+     "description": "The OCI container whose sentry this is, for a sentry that agentrun-sentry-oci started."
+    },
+    "log": {
+     "type": "string",
+     "maxLength": 65536,
+     "description": "The lines of the sentry's log that no confirmed answer carried, one JSON record each, oldest first; for a dump, the newest lines. At most this many bytes: past them, the newest whole lines."
+    },
+    "log_dropped_bytes": {
+     "type": "integer",
+     "minimum": 0,
+     "description": "The bytes of the log that went to no answer: past the bound of an answer, or out of the agent's ring, since the sentry started."
+    },
+    "metrics": {
+     "type": "array",
+     "maxItems": 4096,
+     "items": {
+      "$ref": "#/$defs/SentryMetric"
+     }
+    },
+    "health": {
+     "$ref": "#/$defs/SentryHealth"
+    },
+    "dump": {
+     "type": "string",
+     "maxLength": 1048576,
+     "description": "The stack of each thread of the sentry, read from outside it, in an answer of getSentryDumps."
+    },
+    "error": {
+     "type": "string",
+     "maxLength": 1024,
+     "description": "Why a part is missing or empty: the sentry did not answer, or ended."
+    }
+   }
+  },
+  "SentryHealth": {
+   "type": "object",
+   "additionalProperties": false,
+   "description": "The watchdog's check at the request: the tenant threads and the control requests stuck in the sentry, and a dispatch of async events that does not end.",
+   "required": [
+    "timeout_ms",
+    "table_busy",
+    "stuck"
+   ],
+   "properties": {
+    "timeout_ms": {
+     "type": "integer",
+     "minimum": 0,
+     "description": "The time past which a thread or a request is stuck."
+    },
+    "table_busy": {
+     "type": "boolean",
+     "description": "The check could not take the sentry's thread table in time: a thread of the sentry holds it."
+    },
+    "stuck": {
+     "type": "array",
+     "maxItems": 1024,
+     "items": {
+      "$ref": "#/$defs/SentryStuck"
+     }
+    },
+    "async_stuck_ms": {
+     "type": "integer",
+     "minimum": 0,
+     "default": 0,
+     "description": "A dispatch of async events that has not ended for the timeout, since the check first saw it; 0 where none."
+    }
+   }
+  },
+  "SentryLauncher": {
+   "type": "string",
+   "enum": [
+    "agent",
+    "oci"
+   ],
+   "description": "agent: the sentry that agentrun-agent started for its executions. oci: a sentry that agentrun-sentry-oci started for an OCI container."
+  },
+  "SentryMetric": {
+   "type": "object",
+   "additionalProperties": false,
+   "description": "One metric of the sentry, by its Prometheus name.",
+   "required": [
+    "name",
+    "kind",
+    "labels",
+    "value"
+   ],
+   "properties": {
+    "name": {
+     "type": "string",
+     "maxLength": 128
+    },
+    "kind": {
+     "$ref": "#/$defs/SentryMetricKind"
+    },
+    "labels": {
+     "type": "object",
+     "additionalProperties": {
+      "type": "string",
+      "maxLength": 256
+     }
+    },
+    "value": {
+     "type": "integer",
+     "minimum": 0
+    }
+   }
+  },
+  "SentryMetricKind": {
+   "type": "string",
+   "description": "counter: a count that only grows while the sentry runs. gauge: a value now.",
+   "enum": [
+    "counter",
+    "gauge"
+   ]
+  },
+  "SentryStuck": {
+   "type": "object",
+   "additionalProperties": false,
+   "description": "A tenant thread, or a control request, that has not moved in the sentry for the timeout.",
+   "required": [
+    "stuck_ms"
+   ],
+   "properties": {
+    "stuck_ms": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "pid": {
+     "type": "integer",
+     "description": "The tenant thread's process, by the sentry's id."
+    },
+    "tid": {
+     "type": "integer"
+    },
+    "host_tid": {
+     "type": "integer",
+     "description": "The sentry's thread that serves it, by its id in the sentry's PID namespace, which the log names and the dump prints as sentry-tid."
+    },
+    "comm": {
+     "type": "string",
+     "maxLength": 64
+    },
+    "call": {
+     "type": "integer",
+     "minimum": 0,
+     "description": "The call that the sentry serves for it."
+    },
+    "request": {
+     "type": "string",
+     "maxLength": 64,
+     "description": "The kind of a stuck control request."
+    }
+   }
+  },
+  "ServeMetadataPayload": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "document": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "document"
+   ],
+   "description": "The metadata document the agent serves at 169.254.169.254."
+  },
+  "ServiceBootstrap": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "instance_id",
+    "adopt",
+    "sandbox_id",
+    "wall_clock_unix_nanos"
+   ],
+   "properties": {
+    "instance_id": {
+     "type": "string",
+     "minLength": 1,
+     "maxLength": 128
+    },
+    "network": {
+     "$ref": "#/$defs/GuestNativeNetwork"
+    },
+    "adopt": {
+     "type": "boolean"
+    },
+    "sandbox_id": {
+     "type": "string",
+     "minLength": 1,
+     "maxLength": 128
+    },
+    "wall_clock_unix_nanos": {
+     "type": "integer",
+     "format": "int64",
+     "minimum": 1,
+     "description": "The node's wall clock when it sent the bootstrap, in nanoseconds since the Unix epoch. The agent sets the guest's clock to it when the bootstrap binds the service: a guest's clock at boot can be wrong, as Windows' is an hour off after its time zone's daylight saving time changed, and with no outbound network no time service corrects it."
+    }
+   }
+  },
+  "ServiceBootstrapped": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "instance_id",
+    "sandbox_id"
+   ],
+   "properties": {
+    "instance_id": {
+     "type": "string"
+    },
+    "sandbox_id": {
+     "type": "string",
+     "minLength": 1,
+     "maxLength": 128
+    }
+   }
+  },
+  "ServiceResume": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "instance_id": {
+     "type": "string"
+    },
+    "sandbox_id": {
+     "type": "string"
+    },
+    "tenancy": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 18446744073709551615
+    },
+    "generation": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 18446744073709551615
+    },
+    "restore_id": {
+     "type": "string"
+    },
+    "wall_clock_unix_nanos": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 18446744073709551615
+    },
+    "network": {
+     "oneOf": [
+      {
+       "$ref": "#/$defs/GuestNativeNetwork"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "entropy": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "instance_id",
+    "sandbox_id",
+    "tenancy",
+    "generation",
+    "restore_id",
+    "wall_clock_unix_nanos",
+    "network",
+    "entropy"
+   ],
+   "description": "Bind a restored agent service to its new run; `entropy` is mixed into the guest kernel's generator."
+  },
+  "ServiceResumed": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "instance_id": {
+     "type": "string"
+    },
+    "sandbox_id": {
+     "type": "string"
+    },
+    "tenancy": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 18446744073709551615
+    },
+    "generation": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 18446744073709551615
+    },
+    "restore_id": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "instance_id",
+    "sandbox_id",
+    "tenancy",
+    "generation",
+    "restore_id"
+   ]
+  },
+  "SessionInputPayload": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "session_id": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 18446744073709551615
+    },
+    "offset": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 18446744073709551615
+    },
+    "data": {
+     "type": "string",
+     "contentEncoding": "base64",
+     "description": "Standard base64 with padding; absent or empty for no bytes."
+    },
+    "eof": {
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "session_id"
+   ]
+  },
+  "SessionInputRequest": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "data",
+    "offset"
+   ],
+   "properties": {
+    "data": {
+     "type": "string",
+     "contentEncoding": "base64"
+    },
+    "eof": {
+     "type": "boolean"
+    },
+    "offset": {
+     "type": "integer",
+     "minimum": 0,
+     "description": "Position of the first byte of data in the session's input stream. Bytes the agent already accepted are skipped, so a client that cannot tell whether a write landed resends from the last offset it knows was accepted."
+    }
+   }
+  },
+  "SessionKind": {
+   "type": "string",
+   "enum": [
+    "shell",
+    "pty"
+   ]
+  },
+  "SetEnvironmentRequest": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "env",
+    "mode"
+   ],
+   "description": "Node-owned delivery of guest defaults and their atomic file. Inherit reads the current state; merge overlays values; replace supplies the complete map. Persistent sandbox changes use the control-plane environment API. Running processes retain their environments. Names and values total at most 131072 UTF-8 bytes; NUL and reserved platform names are refused.",
+   "properties": {
+    "env": {
+     "type": "object",
+     "maxProperties": 128,
+     "description": "Names match ^[A-Za-z_][A-Za-z0-9_]*$ and are at most 256 bytes; the agent refuses any other.",
+     "additionalProperties": {
+      "type": "string",
+      "maxLength": 32768
+     }
+    },
+    "mode": {
+     "$ref": "#/$defs/EnvironmentApplyMode"
+    },
+    "epoch": {
+     "type": "string",
+     "pattern": "^[0-9a-f]{32}$",
+     "description": "When present, refuse a different guest run."
+    },
+    "revision": {
+     "type": "integer",
+     "minimum": 0,
+     "description": "Explicit revision for replacement or recovery. Equal revisions require equal values; lower revisions are refused."
+    },
+    "reader_gid": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 4294967294
+    }
+   }
+  },
+  "SetHooksRequest": {
+   "type": "object",
+   "additionalProperties": false,
+   "description": "The hooks of the template's start, replacing the ones the agent held, with the user, directory and environment they run under. The agent holds them in memory, so every snapshot of the guest carries them.",
+   "required": [
+    "env"
+   ],
+   "properties": {
+    "run_as": {
+     "$ref": "#/$defs/RunAs"
+    },
+    "cwd": {
+     "type": "string",
+     "minLength": 1,
+     "maxLength": 4096
+    },
+    "env": {
+     "type": "object",
+     "maxProperties": 256,
+     "additionalProperties": {
+      "type": "string",
+      "maxLength": 32768
+     }
+    },
+    "before_checkpoint": {
+     "$ref": "#/$defs/Hook"
+    },
+    "after_restore": {
+     "$ref": "#/$defs/Hook"
+    }
+   }
+  },
+  "SetMemoryGuardRequest": {
+   "type": "object",
+   "additionalProperties": false,
+   "description": "Whether the memory guard ends a process before the kernel would. It goes on raising the limit where nothing is left to end, either way.",
+   "required": [
+    "early_kill"
+   ],
+   "properties": {
+    "early_kill": {
+     "type": "boolean"
+    }
+   }
+  },
+  "SetOnlineMemoryRequest": {
+   "description": "Wait until the guest has `plugged_mib` of plugged memory online, then move the guest's reclaim, where its agent runs one, over every range of its memory. Idempotent by its target: a guest that has it already only moves its reclaim.",
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "plugged_mib"
+   ],
+   "properties": {
+    "plugged_mib": {
+     "type": "integer",
+     "format": "int64",
+     "minimum": 0
+    }
+   }
+  },
+  "SetOnlineMemoryResponse": {
+   "description": "The guest's memory once the request ends: how much plugged memory it has online, in MiB, and how many ranges of memory its reclaim watches (0 where its agent runs none).",
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "plugged_mib",
+    "reclaim_ranges"
+   ],
+   "properties": {
+    "plugged_mib": {
+     "type": "integer",
+     "format": "int64",
+     "minimum": 0
+    },
+    "reclaim_ranges": {
+     "type": "integer",
+     "format": "int32",
+     "minimum": 0
+    }
+   }
+  },
+  "SetOnlineVcpusRequest": {
+   "description": "Bring the guest's online CPUs to `count`: online the lowest offline CPUs, or offline the highest online ones, one at a time, never CPU 0. Idempotent by its target: a guest already at `count` changes nothing. Refused when `count` is more than the CPUs the guest has.",
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "count"
+   ],
+   "properties": {
+    "count": {
+     "type": "integer",
+     "format": "int32",
+     "minimum": 1,
+     "maximum": 32
+    }
+   }
+  },
+  "SetOnlineVcpusResponse": {
+   "description": "The guest's CPUs once the request ends: how many are online, and how many it has.",
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "online",
+    "possible"
+   ],
+   "properties": {
+    "online": {
+     "type": "integer",
+     "format": "int32",
+     "minimum": 1
+    },
+    "possible": {
+     "type": "integer",
+     "format": "int32",
+     "minimum": 1
+    }
+   }
+  },
+  "StartApplicationRequest": {
+   "type": "object",
+   "additionalProperties": false,
+   "description": "Declare and start the one application. The declaration is immutable for this guest and is carried by memory snapshots. Command env, name and confinement must be absent; defaults are resolved at each launch. This returns the execution before readiness, which the node checks on initial boot.",
+   "required": [
+    "command",
+    "readiness"
+   ],
+   "properties": {
+    "command": {
+     "$ref": "#/$defs/ExecRequest"
+    },
+    "readiness": {
+     "$ref": "#/$defs/ApplicationReadiness"
+    },
+    "stop": {
+     "$ref": "#/$defs/ApplicationStop"
+    }
+   }
+  },
+  "StreamOffset": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "stream",
+    "offset"
+   ],
+   "properties": {
+    "stream": {
+     "$ref": "#/$defs/OutputStreamName"
+    },
+    "offset": {
+     "type": "integer",
+     "minimum": 0,
+     "description": "How many bytes of this stream the caller already holds."
+    }
+   }
+  },
+  "StreamReplay": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "stream",
+    "from",
+    "to"
+   ],
+   "properties": {
+    "stream": {
+     "$ref": "#/$defs/OutputStreamName"
+    },
+    "from": {
+     "type": "integer",
+     "minimum": 0,
+     "description": "First byte replayed. Greater than the offset asked for when the bytes between were no longer retained."
+    },
+    "to": {
+     "type": "integer",
+     "minimum": 0,
+     "description": "Where the replay ends and live output continues."
+    }
+   }
+  },
+  "SupervisedCommand": {
+   "type": "object",
+   "additionalProperties": false,
+   "description": "What the agent did with a supervised name.",
+   "required": [
+    "name",
+    "running",
+    "restarts",
+    "liveness_kills"
+   ],
+   "properties": {
+    "name": {
+     "type": "string",
+     "minLength": 1,
+     "maxLength": 128
+    },
+    "running": {
+     "type": "boolean",
+     "description": "Whether an execution runs under the name: false while the agent waits to start one again, and after an end it does not start one again for."
+    },
+    "execution_id": {
+     "type": "integer",
+     "minimum": 1,
+     "description": "The execution that runs, or ran last, under the name."
+    },
+    "restarts": {
+     "type": "integer",
+     "minimum": 0,
+     "description": "Executions the agent started again after an end."
+    },
+    "liveness_kills": {
+     "type": "integer",
+     "minimum": 0,
+     "description": "Executions the agent ended because their liveness failed."
+    },
+    "last_end": {
+     "$ref": "#/$defs/SupervisedEnd"
+    }
+   }
+  },
+  "SupervisedEnd": {
+   "type": "object",
+   "additionalProperties": false,
+   "description": "How the last execution under a supervised name ended.",
+   "required": [
+    "exit_code",
+    "oom_killed",
+    "liveness",
+    "at_unix_ms"
+   ],
+   "properties": {
+    "exit_code": {
+     "type": "integer",
+     "minimum": -1,
+     "maximum": 255
+    },
+    "oom_killed": {
+     "type": "boolean",
+     "description": "Whether the guest kernel's OOM killer ended its process, as ExecResult.oom_killed says."
+    },
+    "liveness": {
+     "type": "boolean",
+     "description": "Whether the agent ended it because its liveness failed."
+    },
+    "at_unix_ms": {
+     "type": "integer",
+     "minimum": 0,
+     "description": "When the agent saw the end, by the guest's clock."
+    }
+   }
+  },
+  "Supervision": {
+   "type": "object",
+   "additionalProperties": false,
+   "description": "What the agent does with a named execution for as long as the guest runs: it checks the execution's liveness, and starts it again when it ends, as the restart policy says. Each start takes the name again and the same request. A supervision needs a name, and a liveness check needs a process that shares the guest's network. While the guest's filesystems are frozen no check runs, and a restored guest checks again only after the initial delay.",
+   "properties": {
+    "liveness": {
+     "$ref": "#/$defs/Liveness"
+    },
+    "restart": {
+     "$ref": "#/$defs/RestartPolicy"
+    }
+   }
+  },
+  "TcpLivenessProbe": {
+   "type": "object",
+   "additionalProperties": false,
+   "description": "Passes when a connection to 127.0.0.1 on port is accepted within the timeout.",
+   "required": [
+    "kind",
+    "port"
+   ],
+   "properties": {
+    "kind": {
+     "type": "string",
+     "enum": [
+      "tcp"
+     ]
+    },
+    "port": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 65535
+    }
+   }
+  },
+  "ThawGuestRequest": {
+   "description": "Release a freeze taken by quiesce. Idempotent: a filesystem that is not frozen is reported in `thawed` all the same, because the caller's postcondition is 'nothing is left frozen', and a thaw that has to know whether it is the first one cannot be used on a recovery path.",
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "generation"
+   ],
+   "properties": {
+    "generation": {
+     "type": "integer",
+     "format": "int64",
+     "minimum": 1
+    }
+   }
+  },
+  "ThawGuestResponse": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "thawed"
+   ],
+   "properties": {
+    "thawed": {
+     "type": "array",
+     "maxItems": 64,
+     "items": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  "ToolkitGuestMount": {
+   "type": "object",
+   "additionalProperties": false,
+   "description": "One toolkit mount the guest mounts: the entry of the server's tree of toolkit mounts at its index, at its path, read-only (ro) as a bind mount, or writable (rw) as an overlay whose upper is on the root's disk under the toolkit's ID, its root given the attributes of the toolkit's root.",
+   "required": [
+    "index",
+    "path",
+    "mode",
+    "toolkit"
+   ],
+   "properties": {
+    "index": {
+     "type": "integer",
+     "format": "int32",
+     "minimum": 0,
+     "maximum": 23
+    },
+    "path": {
+     "type": "string",
+     "minLength": 2,
+     "maxLength": 4096
+    },
+    "mode": {
+     "$ref": "#/$defs/ToolkitGuestMountMode"
+    },
+    "toolkit": {
+     "type": "string",
+     "pattern": "^art1-[a-z0-9-]{1,120}$",
+     "description": "The toolkit's artifact ID, which names the upper of a writable mount: an upper is valid over its own toolkit's image alone."
+    }
+   }
+  },
+  "ToolkitGuestMountMode": {
+   "type": "string",
+   "enum": [
+    "ro",
+    "rw"
+   ]
+  },
+  "TransferCommit": {
+   "description": "How an upload reaches its file. in_place writes into the file as bytes arrive. atomic writes a temporary file beside it and renames that over the file once the last byte is written, so a failed upload leaves the file as it was.",
+   "type": "string",
+   "enum": [
+    "in_place",
+    "atomic"
+   ]
+  },
+  "TransferDigest": {
+   "description": "A digest the agent computes of the bytes as they pass, and returns in TransferEnded. Default none: vsock and TCP already deliver the bytes whole and in order.",
+   "type": "string",
+   "enum": [
+    "none",
+    "sha256"
+   ]
+  },
+  "TransferDirection": {
+   "description": "Which way the bytes move.",
+   "oneOf": [
+    {
+     "$ref": "#/$defs/UploadTransfer"
+    },
+    {
+     "$ref": "#/$defs/DownloadTransfer"
+    }
+   ],
+   "discriminator": {
+    "propertyName": "kind",
+    "mapping": {
+     "upload": "#/components/schemas/UploadTransfer",
+     "download": "#/components/schemas/DownloadTransfer"
+    }
+   }
+  },
+  "TransferResult": {
+   "type": "object",
+   "additionalProperties": false,
+   "description": "How a transfer ended: the bytes it moved, and their digest if the open asked for one. It also answers an open whose key names an upload that ended.",
+   "required": [
+    "bytes"
+   ],
+   "properties": {
+    "bytes": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "sha256": {
+     "type": "string",
+     "pattern": "^[0-9a-f]{64}$",
+     "description": "The SHA-256 of the bytes, in lowercase hex."
+    }
+   }
+  },
+  "UnmountBlockRequest": {
+   "type": "object",
+   "additionalProperties": false,
+   "description": "Unmount a scratch disk before a capture whose restore may get a fresh disk. The unmount is strict, with no lazy detach: a busy filesystem refuses with conflict and names up to eight processes that hold a file, a working directory or a mapping under its path. Once unmounted, the device's buffers are flushed and an empty read-only tmpfs is mounted at its path, so a write there fails with EROFS until the disk is mounted again. Unmounting a parked or unknown name answers it unmounted.",
+   "required": [
+    "generation",
+    "name"
+   ],
+   "properties": {
+    "generation": {
+     "type": "integer",
+     "format": "int64",
+     "minimum": 1
+    },
+    "name": {
+     "type": "string",
+     "pattern": "^[A-Za-z0-9._-]{1,32}$"
+    }
+   }
+  },
+  "UnmountBlockResponse": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "name"
+   ],
+   "properties": {
+    "name": {
+     "type": "string"
+    },
+    "device": {
+     "type": "string",
+     "description": "The device the disk was mounted from, which a mount after a capture the guest runs on from names again. Absent for a name this agent never mounted."
+    }
+   }
+  },
+  "UnmountFilesystemsRequest": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "generation",
+    "mounts"
+   ],
+   "properties": {
+    "generation": {
+     "type": "integer",
+     "format": "int64",
+     "minimum": 1
+    },
+    "mounts": {
+     "type": "array",
+     "minItems": 1,
+     "maxItems": 64,
+     "uniqueItems": true,
+     "items": {
+      "$ref": "#/$defs/VirtioFsMount"
+     }
+    }
+   }
+  },
+  "UnmountFilesystemsResponse": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "tags"
+   ],
+   "properties": {
+    "tags": {
+     "type": "array",
+     "maxItems": 64,
+     "uniqueItems": true,
+     "items": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  "UnmountNfsRequest": {
+   "type": "object",
+   "additionalProperties": false,
+   "description": "Unmount the named live NFS mounts before a capture that leaves them out. Every name is unmounted or none: the unmount is strict, with no lazy detach, and a busy mount mounts again what this request unmounted and refuses with conflict, naming up to eight processes that hold a file, a working directory or a mapping under its path. Each unmount uncovers the mount's read-only placeholder. A name not mounted answers it unmounted.",
+   "required": [
+    "generation",
+    "names"
+   ],
+   "properties": {
+    "generation": {
+     "type": "integer",
+     "format": "int64",
+     "minimum": 1
+    },
+    "names": {
+     "type": "array",
+     "minItems": 1,
+     "maxItems": 16,
+     "items": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._-]{1,32}$"
+     }
+    }
+   }
+  },
+  "UnmountNfsResponse": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "names"
+   ],
+   "properties": {
+    "names": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  "UploadOpened": {
+   "type": "object",
+   "additionalProperties": false,
+   "description": "The upload is open on this connection.",
+   "required": [
+    "transfer_id",
+    "offset",
+    "credit"
+   ],
+   "properties": {
+    "transfer_id": {
+     "type": "integer",
+     "minimum": 1
+    },
+    "offset": {
+     "type": "integer",
+     "minimum": 0,
+     "description": "The offset of the next byte the agent takes: 0 for a new upload, and the bytes it holds for one taken over. The host sends from here."
+    },
+    "credit": {
+     "type": "integer",
+     "minimum": 0,
+     "description": "The offset the host may send up to. A FileInput frame past it ends the upload as a protocol error."
+    }
+   }
+  },
+  "UploadTransfer": {
+   "type": "object",
+   "additionalProperties": false,
+   "description": "Bytes from the host into the file, from its first byte. An upload belongs to the sandbox under the request's idempotency key, not to the connection: an open with the key of an upload that has not ended takes it over on this connection, from the offset the agent holds, and an open with the key of one that ended answers its result.",
+   "required": [
+    "kind",
+    "commit"
+   ],
+   "properties": {
+    "kind": {
+     "type": "string",
+     "enum": [
+      "upload"
+     ]
+    },
+    "commit": {
+     "$ref": "#/$defs/TransferCommit"
+    },
+    "create": {
+     "type": "boolean",
+     "description": "Whether a file that does not exist is created. Default true."
+    },
+    "truncate": {
+     "type": "boolean",
+     "description": "Whether an in_place upload first cuts the file to nothing. Default true. An atomic upload always replaces the whole file and refuses false."
+    },
+    "mode": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 4095,
+     "description": "The permission bits of a file the upload creates. An atomic upload over an existing file keeps that file's mode and owner unless this names a mode."
+    }
+   }
+  },
+  "VirtioFsMount": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "tag",
+    "mount_point",
+    "read_only"
+   ],
+   "properties": {
+    "mount_point": {
+     "type": "string",
+     "minLength": 2,
+     "maxLength": 4096,
+     "description": "Absolute in-guest mount point, chosen by the host from the mount declaration. The guest no longer derives a path from the transport tag, so a product can express /workspace or /models/llama directly."
+    },
+    "read_only": {
+     "type": "boolean"
+    },
+    "tag": {
+     "type": "string",
+     "pattern": "^[A-Za-z0-9._-]{1,36}$",
+     "not": {
+      "enum": [
+       ".",
+       ".."
+      ]
+     }
+    }
+   }
+  },
+  "WaitFilesystemDevicesRequest": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "tags",
+    "state",
+    "timeout_ms"
+   ],
+   "properties": {
+    "tags": {
+     "type": "array",
+     "minItems": 1,
+     "maxItems": 64,
+     "uniqueItems": true,
+     "items": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._-]{1,36}$",
+      "not": {
+       "enum": [
+        ".",
+        ".."
+       ]
+      }
+     }
+    },
+    "state": {
+     "$ref": "#/$defs/FilesystemDeviceState"
+    },
+    "timeout_ms": {
+     "type": "integer",
+     "format": "int64",
+     "minimum": 1,
+     "maximum": 10000
+    }
+   }
+  },
+  "WaitFilesystemDevicesResponse": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "tags",
+    "state"
+   ],
+   "properties": {
+    "tags": {
+     "type": "array",
+     "maxItems": 64,
+     "uniqueItems": true,
+     "items": {
+      "type": "string"
+     }
+    },
+    "state": {
+     "$ref": "#/$defs/FilesystemDeviceState"
+    }
+   }
+  },
+  "WatchEventKind": {
+   "type": "string",
+   "description": "renamed names a path something was moved away from; where it was moved to, if still inside the watch, follows as created. After the agent loses kernel events it compares the tree with its last record, and an event already reported may be reported again.",
+   "enum": [
+    "created",
+    "modified",
+    "removed",
+    "renamed"
+   ]
+  },
+  "WorkspaceCommitResponse": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "workspace_id",
+    "files_changed",
+    "bytes_written"
+   ],
+   "properties": {
+    "bytes_written": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "files_changed": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "workspace_id": {
+     "type": "string"
+    }
+   }
+  },
+  "WorkspaceCreateRequest": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "base_path"
+   ],
+   "properties": {
+    "base_path": {
+     "type": "string",
+     "minLength": 1
+    },
+    "workspace_id": {
+     "type": "string",
+     "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$"
+    }
+   }
+  },
+  "WorkspaceCreateResponse": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "workspace_id"
+   ],
+   "properties": {
+    "workspace_id": {
+     "type": "string"
+    }
+   }
+  },
+  "WorkspaceDeleteResponse": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "deleted"
+   ],
+   "properties": {
+    "deleted": {
+     "type": "boolean"
+    }
+   }
+  },
+  "WorkspaceDiffResponse": {
+   "type": "object",
+   "additionalProperties": false,
+   "description": "The end of a diff. Before it, ResponseData frames of the same request carry the diff, an OCI image layer: an uncompressed tar of what the workspace's commands wrote, .wh.<name> for each entry they removed, .wh..wh..opq in each directory they replaced whole, and PAX records for long or non-UTF-8 names.",
+   "required": [
+    "workspace_id",
+    "bytes"
+   ],
+   "properties": {
+    "bytes": {
+     "type": "integer",
+     "minimum": 0,
+     "description": "The bytes of the layer those frames carried."
+    },
+    "workspace_id": {
+     "type": "string"
+    }
+   }
+  },
+  "WorkspaceRequest": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "workspace_id"
+   ],
+   "properties": {
+    "workspace_id": {
+     "type": "string",
+     "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$"
+    }
+   }
+  }
+ }
+}

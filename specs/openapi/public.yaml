@@ -1,0 +1,3605 @@
+openapi: 3.1.0
+info:
+  title: AgentRun API
+  version: 1.0.0
+  description: |
+    The public API: sandboxes, operations, snapshots, templates, warm profiles, network policies and toolkits. A cell's
+    API servers and a standalone node serve the same shape. Every request object refuses unknown fields; a request
+    carries inputs only. Times are integer Unix milliseconds named `*_at_ms`; durations carry their unit in their name;
+    an absent value is null. Every list is paginated by an opaque `cursor` and a `limit`, and answers `next_cursor`.
+    Another tenant's resource answers 404. Every mutation but a create, a ticket issue and a content-idempotent `PUT`
+    takes an `Idempotency-Key`.
+paths:
+  /v1/sandboxes:
+    post:
+      operationId: createSandbox
+      summary: Create a sandbox and answer once the guest is ready
+      security:
+        - {tenantBearer: []}
+      parameters:
+        - {$ref: "#/components/parameters/RequestId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/CreateSandboxRequest"}
+      responses:
+        "201":
+          description: Ready; `served_from` says how.
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+            Location: {$ref: "#/components/headers/Location"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Sandbox"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "422": {$ref: "#/components/responses/Unprocessable"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+    get:
+      operationId: listSandboxes
+      summary: List sandboxes by state and label
+      security:
+        - {tenantBearer: []}
+      parameters:
+        - {$ref: "#/components/parameters/Cursor"}
+        - {$ref: "#/components/parameters/Limit"}
+        - name: state
+          in: query
+          required: false
+          style: form
+          explode: true
+          schema:
+            type: array
+            items: {$ref: "#/components/schemas/SandboxState"}
+        - name: label
+          in: query
+          required: false
+          style: form
+          explode: true
+          description: A `key=value` filter; repeated, at most 16.
+          schema:
+            type: array
+            maxItems: 16
+            items: {type: string, minLength: 2, maxLength: 8192}
+        - name: consistent
+          in: query
+          required: false
+          description: Fail, retryable, instead of answering a partial page.
+          schema: {type: boolean, default: false}
+        - {$ref: "#/components/parameters/RequestId"}
+      responses:
+        "200":
+          description: A page of sandboxes.
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/SandboxList"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+  /v1/sandboxes/{id}:
+    get:
+      operationId: getSandbox
+      summary: Read a sandbox from its owner node, or from its anchor when archived
+      security:
+        - {tenantBearer: []}
+      parameters:
+        - {$ref: "#/components/parameters/SandboxId"}
+        - {$ref: "#/components/parameters/RequestId"}
+      responses:
+        "200":
+          description: The record.
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Sandbox"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "410": {$ref: "#/components/responses/Gone"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+    patch:
+      operationId: patchSandbox
+      summary: Change labels and lifecycle
+      security:
+        - {tenantBearer: []}
+      parameters:
+        - {$ref: "#/components/parameters/IdempotencyKey"}
+        - {$ref: "#/components/parameters/SandboxId"}
+        - {$ref: "#/components/parameters/RequestId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/PatchSandboxRequest"}
+      responses:
+        "200":
+          description: The record.
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+            Idempotency-Replayed: {$ref: "#/components/headers/IdempotencyReplayed"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Sandbox"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "410": {$ref: "#/components/responses/Gone"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+    delete:
+      operationId: deleteSandbox
+      summary: Kill a running sandbox or delete a paused one, and answer the final record
+      security:
+        - {tenantBearer: []}
+      parameters:
+        - {$ref: "#/components/parameters/IdempotencyKey"}
+        - {$ref: "#/components/parameters/SandboxId"}
+        - {$ref: "#/components/parameters/RequestId"}
+      responses:
+        "200":
+          description: The final record; a repeat answers it again.
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+            Idempotency-Replayed: {$ref: "#/components/headers/IdempotencyReplayed"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Sandbox"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "410": {$ref: "#/components/responses/Gone"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+  /v1/sandboxes/{id}:pause:
+    post:
+      operationId: pauseSandbox
+      summary: Pause locally or to the archive
+      security:
+        - {tenantBearer: []}
+      parameters:
+        - {$ref: "#/components/parameters/IdempotencyKey"}
+        - {$ref: "#/components/parameters/SandboxId"}
+        - {$ref: "#/components/parameters/RequestId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/PauseRequest"}
+      responses:
+        "200":
+          description: A local pause.
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+            Idempotency-Replayed: {$ref: "#/components/headers/IdempotencyReplayed"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Sandbox"}
+        "202":
+          description: "An archived pause: the node commits the archive."
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+            Idempotency-Replayed: {$ref: "#/components/headers/IdempotencyReplayed"}
+            Location: {$ref: "#/components/headers/Location"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Operation"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "410": {$ref: "#/components/responses/Gone"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+  /v1/sandboxes/{id}:resume:
+    post:
+      operationId: resumeSandbox
+      summary: Resume a paused sandbox
+      security:
+        - {tenantBearer: []}
+      parameters:
+        - {$ref: "#/components/parameters/IdempotencyKey"}
+        - {$ref: "#/components/parameters/SandboxId"}
+        - {$ref: "#/components/parameters/RequestId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/ResumeRequest"}
+      responses:
+        "200":
+          description: The record.
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+            Idempotency-Replayed: {$ref: "#/components/headers/IdempotencyReplayed"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Sandbox"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "410": {$ref: "#/components/responses/Gone"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+  /v1/sandboxes/{id}:snapshot:
+    post:
+      operationId: snapshotSandbox
+      summary: Capture a checkpoint of a running sandbox
+      security:
+        - {tenantBearer: []}
+      parameters:
+        - {$ref: "#/components/parameters/IdempotencyKey"}
+        - {$ref: "#/components/parameters/SandboxId"}
+        - {$ref: "#/components/parameters/RequestId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/SnapshotRequest"}
+      responses:
+        "200":
+          description: "A standalone node: the snapshot once sealed."
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+            Idempotency-Replayed: {$ref: "#/components/headers/IdempotencyReplayed"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Snapshot"}
+        "202":
+          description: "A cell: a fork operation with no children, whose result names the artifact."
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+            Idempotency-Replayed: {$ref: "#/components/headers/IdempotencyReplayed"}
+            Location: {$ref: "#/components/headers/Location"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Operation"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "410": {$ref: "#/components/responses/Gone"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+  /v1/sandboxes/{id}:fork:
+    post:
+      operationId: forkSandbox
+      summary: Fork a running sandbox into children
+      security:
+        - {tenantBearer: []}
+      parameters:
+        - {$ref: "#/components/parameters/IdempotencyKey"}
+        - {$ref: "#/components/parameters/SandboxId"}
+        - {$ref: "#/components/parameters/RequestId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/ForkRequest"}
+      responses:
+        "201":
+          description: "A standalone node: every child settled."
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+            Idempotency-Replayed: {$ref: "#/components/headers/IdempotencyReplayed"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ForkResult"}
+        "202":
+          description: "A cell: the fork operation."
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+            Idempotency-Replayed: {$ref: "#/components/headers/IdempotencyReplayed"}
+            Location: {$ref: "#/components/headers/Location"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Operation"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "410": {$ref: "#/components/responses/Gone"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+  /v1/sandboxes/{id}:rollback:
+    post:
+      operationId: rollbackSandbox
+      summary: Replace the VM with a restore of one of its own checkpoints
+      security:
+        - {tenantBearer: []}
+      parameters:
+        - {$ref: "#/components/parameters/IdempotencyKey"}
+        - {$ref: "#/components/parameters/SandboxId"}
+        - {$ref: "#/components/parameters/RequestId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/RollbackRequest"}
+      responses:
+        "200":
+          description: The record.
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+            Idempotency-Replayed: {$ref: "#/components/headers/IdempotencyReplayed"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Sandbox"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "410": {$ref: "#/components/responses/Gone"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+  /v1/sandboxes/{id}:resize:
+    post:
+      operationId: resizeSandbox
+      summary: Grow or shrink vCPUs and memory
+      security:
+        - {tenantBearer: []}
+      parameters:
+        - {$ref: "#/components/parameters/IdempotencyKey"}
+        - {$ref: "#/components/parameters/SandboxId"}
+        - {$ref: "#/components/parameters/RequestId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/ResizeRequest"}
+      responses:
+        "200":
+          description: The record.
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+            Idempotency-Replayed: {$ref: "#/components/headers/IdempotencyReplayed"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Sandbox"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "410": {$ref: "#/components/responses/Gone"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+  /v1/sandboxes/{id}:touch:
+    post:
+      operationId: touchSandbox
+      summary: Set the deadline to now plus the TTL and restart the idle timer
+      security:
+        - {tenantBearer: []}
+      parameters:
+        - {$ref: "#/components/parameters/IdempotencyKey"}
+        - {$ref: "#/components/parameters/SandboxId"}
+        - {$ref: "#/components/parameters/RequestId"}
+      responses:
+        "200":
+          description: The record.
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+            Idempotency-Replayed: {$ref: "#/components/headers/IdempotencyReplayed"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Sandbox"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "410": {$ref: "#/components/responses/Gone"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+  /v1/sandboxes/{id}:template:
+    post:
+      operationId: publishSandboxTemplate
+      summary: Register the next version of a template from this sandbox
+      security:
+        - {tenantBearer: []}
+      parameters:
+        - {$ref: "#/components/parameters/IdempotencyKey"}
+        - {$ref: "#/components/parameters/SandboxId"}
+        - {$ref: "#/components/parameters/RequestId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/PublishTemplateRequest"}
+      responses:
+        "202":
+          description: The publication operation.
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+            Idempotency-Replayed: {$ref: "#/components/headers/IdempotencyReplayed"}
+            Location: {$ref: "#/components/headers/Location"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Operation"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "410": {$ref: "#/components/responses/Gone"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+  /v1/sandboxes/{id}/environment:
+    get:
+      operationId: getSandboxEnvironment
+      summary: Read environment names, epoch, revision and delivery; no values
+      security:
+        - {tenantBearer: []}
+      parameters:
+        - {$ref: "#/components/parameters/SandboxId"}
+        - {$ref: "#/components/parameters/RequestId"}
+      responses:
+        "200":
+          description: The environment status.
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/EnvironmentStatus"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "410": {$ref: "#/components/responses/Gone"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+    put:
+      operationId: updateSandboxEnvironment
+      summary: Replace or patch a running sandbox's environment
+      security:
+        - {tenantBearer: []}
+      parameters:
+        - {$ref: "#/components/parameters/IdempotencyKey"}
+        - {$ref: "#/components/parameters/SandboxId"}
+        - {$ref: "#/components/parameters/RequestId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/UpdateEnvironmentRequest"}
+      responses:
+        "200":
+          description: The environment status.
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+            Idempotency-Replayed: {$ref: "#/components/headers/IdempotencyReplayed"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/EnvironmentStatus"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "410": {$ref: "#/components/responses/Gone"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+  /v1/sandboxes/{id}/application:
+    get:
+      operationId: getSandboxApplication
+      summary: Read the application's generation and its last launch or replacement
+      security:
+        - {tenantBearer: []}
+      parameters:
+        - {$ref: "#/components/parameters/SandboxId"}
+        - {$ref: "#/components/parameters/RequestId"}
+      responses:
+        "200":
+          description: The application status.
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ApplicationStatus"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "410": {$ref: "#/components/responses/Gone"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+  /v1/sandboxes/{id}/application/restart:
+    post:
+      operationId: restartSandboxApplication
+      summary: Restart the application with the acknowledged environment
+      security:
+        - {tenantBearer: []}
+      parameters:
+        - {$ref: "#/components/parameters/IdempotencyKey"}
+        - {$ref: "#/components/parameters/SandboxId"}
+        - {$ref: "#/components/parameters/RequestId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/RestartApplicationRequest"}
+      responses:
+        "200":
+          description: "`ready` or `failed`."
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+            Idempotency-Replayed: {$ref: "#/components/headers/IdempotencyReplayed"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ApplicationStatus"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "410": {$ref: "#/components/responses/Gone"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+  /v1/sandboxes/{id}/network-policy:
+    get:
+      operationId: getSandboxNetworkPolicy
+      summary: Read the desired, prepared, active and last-applied revisions
+      security:
+        - {tenantBearer: []}
+      parameters:
+        - {$ref: "#/components/parameters/SandboxId"}
+        - {$ref: "#/components/parameters/RequestId"}
+      responses:
+        "200":
+          description: The binding.
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/NetworkBindingStatus"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "410": {$ref: "#/components/responses/Gone"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+    put:
+      operationId: updateSandboxNetworkPolicy
+      summary: Change the policy selection live
+      security:
+        - {tenantBearer: []}
+      parameters:
+        - {$ref: "#/components/parameters/IdempotencyKey"}
+        - {$ref: "#/components/parameters/SandboxId"}
+        - {$ref: "#/components/parameters/RequestId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/UpdateNetworkPolicyRequest"}
+      responses:
+        "200":
+          description: The binding once the node applied it.
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+            Idempotency-Replayed: {$ref: "#/components/headers/IdempotencyReplayed"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/NetworkBindingStatus"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "410": {$ref: "#/components/responses/Gone"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+  /v1/sandboxes/{id}/usage:
+    get:
+      operationId: getSandboxUsage
+      summary: Read the guest's counters since the run started
+      security:
+        - {tenantBearer: []}
+      parameters:
+        - {$ref: "#/components/parameters/SandboxId"}
+        - {$ref: "#/components/parameters/RequestId"}
+      responses:
+        "200":
+          description: One reading.
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/SandboxUsage"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "410": {$ref: "#/components/responses/Gone"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+  /v1/sandboxes/{id}/diagnostics:
+    get:
+      operationId: getSandboxDiagnostics
+      summary: Read the diagnostic samples the sandbox's node stored
+      security:
+        - {tenantBearer: []}
+      parameters:
+        - {$ref: "#/components/parameters/SandboxId"}
+        - name: from_ms
+          in: query
+          required: false
+          schema: {type: integer, format: int64, minimum: 0}
+        - name: to_ms
+          in: query
+          required: false
+          schema: {type: integer, format: int64, minimum: 0}
+        - name: limit
+          in: query
+          required: false
+          schema: {type: integer, format: int64, minimum: 1, maximum: 2000}
+        - {$ref: "#/components/parameters/RequestId"}
+      responses:
+        "200":
+          description: The samples, oldest first.
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/SandboxDiagnostics"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "410": {$ref: "#/components/responses/Gone"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+  /v1/sandboxes/{id}/diagnostics/sentry-dumps:
+    post:
+      operationId: dumpSandboxSentries
+      summary: Read a dump of each sentry of a running sandbox
+      security:
+        - {tenantBearer: []}
+      parameters:
+        - {$ref: "#/components/parameters/SandboxId"}
+        - {$ref: "#/components/parameters/RequestId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/SandboxSentryDumpsRequest"}
+      responses:
+        "200":
+          description: At most 64 dumps.
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/SandboxSentryDumps"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "410": {$ref: "#/components/responses/Gone"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+  /v1/sandboxes/{id}/exports:
+    post:
+      operationId: createSandboxExport
+      summary: Export a toolkit into the sandbox's export path
+      security:
+        - {tenantBearer: []}
+      parameters:
+        - {$ref: "#/components/parameters/IdempotencyKey"}
+        - {$ref: "#/components/parameters/SandboxId"}
+        - {$ref: "#/components/parameters/RequestId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/ExportRequest"}
+      responses:
+        "200":
+          description: The sandbox's exports.
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+            Idempotency-Replayed: {$ref: "#/components/headers/IdempotencyReplayed"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/SandboxExports"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "410": {$ref: "#/components/responses/Gone"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+    get:
+      operationId: listSandboxExports
+      summary: Read the sandbox's exports
+      security:
+        - {tenantBearer: []}
+      parameters:
+        - {$ref: "#/components/parameters/SandboxId"}
+        - {$ref: "#/components/parameters/RequestId"}
+      responses:
+        "200":
+          description: The sandbox's exports.
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/SandboxExports"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "410": {$ref: "#/components/responses/Gone"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+  /v1/sandboxes/{id}/connect:
+    post:
+      operationId: issueConnectTicket
+      summary: Issue a renewed connect ticket
+      security:
+        - {tenantBearer: []}
+      parameters:
+        - {$ref: "#/components/parameters/SandboxId"}
+        - {$ref: "#/components/parameters/RequestId"}
+      responses:
+        "200":
+          description: The ticket.
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ConnectTicket"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+  /v1/sandboxes/{id}/ingress:
+    post:
+      operationId: issueIngressTicket
+      summary: Issue an ingress ticket for one port
+      security:
+        - {tenantBearer: []}
+      parameters:
+        - {$ref: "#/components/parameters/SandboxId"}
+        - {$ref: "#/components/parameters/RequestId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/IngressTicketRequest"}
+      responses:
+        "200":
+          description: The ticket and its URL.
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/IngressTicket"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+  /v1/operations/{id}:
+    get:
+      operationId: getOperation
+      summary: Read an operation's latest snapshot
+      security:
+        - {tenantBearer: []}
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/OperationId"}
+        - {$ref: "#/components/parameters/RequestId"}
+      responses:
+        "200":
+          description: The snapshot.
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Operation"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+  /v1/operations/{id}/events:
+    get:
+      operationId: streamOperationEvents
+      summary: Stream an operation's latest snapshot as server-sent events
+      description: "Sends `event: operation` with `id` the revision whenever the revision moved by one, a keep-alive comment otherwise and every 15 s, and `event: revision_gap` then the end when more than one revision passed between two polls. An end state does not end the stream."
+      security:
+        - {tenantBearer: []}
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/OperationId"}
+        - {$ref: "#/components/parameters/RequestId"}
+        - name: Last-Event-ID
+          in: header
+          required: false
+          description: A revision; 0 when absent.
+          schema: {type: string, pattern: "^(0|[1-9][0-9]{0,19})$"}
+      responses:
+        "200":
+          description: The event stream.
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+          content:
+            text/event-stream:
+              schema: {type: string}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+  /v1/snapshots:
+    get:
+      operationId: listSnapshots
+      summary: List the ready checkpoints the tenant may read
+      security:
+        - {tenantBearer: []}
+      parameters:
+        - {$ref: "#/components/parameters/Cursor"}
+        - {$ref: "#/components/parameters/Limit"}
+        - {$ref: "#/components/parameters/RequestId"}
+      responses:
+        "200":
+          description: A page of snapshots.
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/SnapshotList"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+  /v1/snapshots/{artifact_id}:
+    get:
+      operationId: getSnapshot
+      summary: Read a snapshot
+      security:
+        - {tenantBearer: []}
+      parameters:
+        - name: artifact_id
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/ArtifactId"}
+        - {$ref: "#/components/parameters/RequestId"}
+      responses:
+        "200":
+          description: The snapshot.
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Snapshot"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+    delete:
+      operationId: deleteSnapshot
+      summary: Delete a snapshot
+      security:
+        - {tenantBearer: []}
+      parameters:
+        - {$ref: "#/components/parameters/IdempotencyKey"}
+        - name: artifact_id
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/ArtifactId"}
+        - {$ref: "#/components/parameters/RequestId"}
+      responses:
+        "200":
+          description: The record; a delete of a released artifact answers it again.
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+            Idempotency-Replayed: {$ref: "#/components/headers/IdempotencyReplayed"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Snapshot"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+  /v1/templates:
+    get:
+      operationId: listTemplates
+      summary: List the caller's own template names, each at its latest version
+      security:
+        - {tenantBearer: []}
+      parameters:
+        - {$ref: "#/components/parameters/Cursor"}
+        - {$ref: "#/components/parameters/Limit"}
+        - {$ref: "#/components/parameters/RequestId"}
+      responses:
+        "200":
+          description: A page of templates.
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/TemplateList"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+  /v1/templates/{owner}/{name}:
+    put:
+      operationId: registerTemplate
+      summary: Register a template version (content-idempotent)
+      security:
+        - {tenantBearer: []}
+      parameters:
+        - name: owner
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/TenantId"}
+        - name: name
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/TemplateName"}
+        - {$ref: "#/components/parameters/RequestId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/TemplateRegistration"}
+      responses:
+        "200":
+          description: The version that already holds the same content.
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/TemplateVersion"}
+        "201":
+          description: The next version.
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+            Location: {$ref: "#/components/headers/Location"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/TemplateVersion"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+    get:
+      operationId: getTemplate
+      summary: Read one version, else the latest
+      security:
+        - {tenantBearer: []}
+      parameters:
+        - name: owner
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/TenantId"}
+        - name: name
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/TemplateName"}
+        - name: version
+          in: query
+          required: false
+          schema: {type: integer, format: int64, minimum: 1, maximum: 4294967295}
+        - {$ref: "#/components/parameters/RequestId"}
+      responses:
+        "200":
+          description: The version.
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/TemplateVersion"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+    delete:
+      operationId: deleteTemplateVersion
+      summary: Delete one template version
+      security:
+        - {tenantBearer: []}
+      parameters:
+        - {$ref: "#/components/parameters/IdempotencyKey"}
+        - name: owner
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/TenantId"}
+        - name: name
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/TemplateName"}
+        - name: version
+          in: query
+          required: true
+          schema: {type: integer, format: int64, minimum: 1, maximum: 4294967295}
+        - {$ref: "#/components/parameters/RequestId"}
+      responses:
+        "200":
+          description: The deleted version.
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+            Idempotency-Replayed: {$ref: "#/components/headers/IdempotencyReplayed"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/TemplateVersion"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+  /v1/templates/{owner}/{name}/versions:
+    get:
+      operationId: listTemplateVersions
+      summary: List the versions the caller may read, oldest first
+      security:
+        - {tenantBearer: []}
+      parameters:
+        - name: owner
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/TenantId"}
+        - name: name
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/TemplateName"}
+        - {$ref: "#/components/parameters/Cursor"}
+        - {$ref: "#/components/parameters/Limit"}
+        - {$ref: "#/components/parameters/RequestId"}
+      responses:
+        "200":
+          description: A page of versions.
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/TemplateVersionList"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+  /v1/templates/{owner}/{name}/startup:
+    post:
+      operationId: prepareTemplateStartup
+      summary: Build a startup checkpoint of a template version
+      security:
+        - {tenantBearer: []}
+      parameters:
+        - {$ref: "#/components/parameters/IdempotencyKey"}
+        - name: owner
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/TenantId"}
+        - name: name
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/TemplateName"}
+        - {$ref: "#/components/parameters/RequestId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/TemplateStartupRequest"}
+      responses:
+        "202":
+          description: A `template_prepare` operation.
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+            Idempotency-Replayed: {$ref: "#/components/headers/IdempotencyReplayed"}
+            Location: {$ref: "#/components/headers/Location"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Operation"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+  /v1/templates/{owner}/{name}/distribution:
+    put:
+      operationId: setTemplateDistribution
+      summary: Ask nodes to hold the template ahead of starts
+      security:
+        - {tenantBearer: []}
+      parameters:
+        - {$ref: "#/components/parameters/IdempotencyKey"}
+        - name: owner
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/TenantId"}
+        - name: name
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/TemplateName"}
+        - {$ref: "#/components/parameters/RequestId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/TemplateDistributionRequest"}
+      responses:
+        "200":
+          description: The distribution.
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+            Idempotency-Replayed: {$ref: "#/components/headers/IdempotencyReplayed"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/TemplateDistribution"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+    get:
+      operationId: getTemplateDistribution
+      summary: Read the level asked and the nodes that hold each level and settled form
+      security:
+        - {tenantBearer: []}
+      parameters:
+        - name: owner
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/TenantId"}
+        - name: name
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/TemplateName"}
+        - {$ref: "#/components/parameters/RequestId"}
+      responses:
+        "200":
+          description: The distribution.
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/TemplateDistribution"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+    delete:
+      operationId: withdrawTemplateDistribution
+      summary: Stop asking nodes to hold the name ahead of starts
+      security:
+        - {tenantBearer: []}
+      parameters:
+        - {$ref: "#/components/parameters/IdempotencyKey"}
+        - name: owner
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/TenantId"}
+        - name: name
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/TemplateName"}
+        - {$ref: "#/components/parameters/RequestId"}
+      responses:
+        "200":
+          description: The distribution.
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+            Idempotency-Replayed: {$ref: "#/components/headers/IdempotencyReplayed"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/TemplateDistribution"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+  /v1/warm-profiles:
+    get:
+      operationId: listWarmProfiles
+      summary: List the tenant's warm profiles
+      security:
+        - {tenantBearer: []}
+      parameters:
+        - {$ref: "#/components/parameters/Cursor"}
+        - {$ref: "#/components/parameters/Limit"}
+        - {$ref: "#/components/parameters/RequestId"}
+      responses:
+        "200":
+          description: A page of profiles.
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/WarmProfileList"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+  /v1/warm-profiles/{profile_id}:
+    put:
+      operationId: setWarmProfile
+      summary: Create or change a warm profile
+      security:
+        - {tenantBearer: []}
+      parameters:
+        - {$ref: "#/components/parameters/IdempotencyKey"}
+        - name: profile_id
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/WarmProfileId"}
+        - {$ref: "#/components/parameters/RequestId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/WarmProfileRequest"}
+      responses:
+        "200":
+          description: The profile.
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+            Idempotency-Replayed: {$ref: "#/components/headers/IdempotencyReplayed"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/WarmProfile"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+    get:
+      operationId: getWarmProfile
+      summary: Read a warm profile
+      security:
+        - {tenantBearer: []}
+      parameters:
+        - name: profile_id
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/WarmProfileId"}
+        - {$ref: "#/components/parameters/RequestId"}
+      responses:
+        "200":
+          description: The profile.
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/WarmProfile"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+    delete:
+      operationId: deleteWarmProfile
+      summary: Delete a warm profile; the controller retires its stock
+      security:
+        - {tenantBearer: []}
+      parameters:
+        - {$ref: "#/components/parameters/IdempotencyKey"}
+        - name: profile_id
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/WarmProfileId"}
+        - {$ref: "#/components/parameters/RequestId"}
+      responses:
+        "200":
+          description: The final profile.
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+            Idempotency-Replayed: {$ref: "#/components/headers/IdempotencyReplayed"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/WarmProfile"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+  /v1/network-policies:
+    get:
+      operationId: listNetworkPolicyVersions
+      summary: List the tenant's policy versions
+      security:
+        - {tenantBearer: []}
+      parameters:
+        - {$ref: "#/components/parameters/Cursor"}
+        - {$ref: "#/components/parameters/Limit"}
+        - name: policy_id
+          in: query
+          required: false
+          schema: {$ref: "#/components/schemas/NetworkPolicyId"}
+        - {$ref: "#/components/parameters/RequestId"}
+      responses:
+        "200":
+          description: A page of versions.
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/NetworkPolicyVersionList"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+  /v1/network-policies/{policy_id}/versions/{version}:
+    put:
+      operationId: publishNetworkPolicyVersion
+      summary: Publish a policy version (content-idempotent)
+      security:
+        - {tenantBearer: []}
+      parameters:
+        - name: policy_id
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/NetworkPolicyId"}
+        - name: version
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/NetworkPolicyVersionName"}
+        - {$ref: "#/components/parameters/RequestId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/NetworkPolicyDocument"}
+      responses:
+        "200":
+          description: The same content is already that version.
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/NetworkPolicyVersion"}
+        "201":
+          description: The record.
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+            Location: {$ref: "#/components/headers/Location"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/NetworkPolicyVersion"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+    get:
+      operationId: getNetworkPolicyVersion
+      summary: Read an exact policy version, its digest and its state
+      security:
+        - {tenantBearer: []}
+      parameters:
+        - name: policy_id
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/NetworkPolicyId"}
+        - name: version
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/NetworkPolicyVersionName"}
+        - {$ref: "#/components/parameters/RequestId"}
+      responses:
+        "200":
+          description: The version.
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/NetworkPolicyVersion"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+    delete:
+      operationId: retireNetworkPolicyVersion
+      summary: "Retire a version: no new selection may reference it"
+      security:
+        - {tenantBearer: []}
+      parameters:
+        - {$ref: "#/components/parameters/IdempotencyKey"}
+        - name: policy_id
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/NetworkPolicyId"}
+        - name: version
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/NetworkPolicyVersionName"}
+        - {$ref: "#/components/parameters/RequestId"}
+      responses:
+        "200":
+          description: The retired version.
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+            Idempotency-Replayed: {$ref: "#/components/headers/IdempotencyReplayed"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/NetworkPolicyVersion"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+  /v1/network-policies/{policy_id}/versions/{version}/revoke:
+    post:
+      operationId: revokeNetworkPolicyVersion
+      summary: Revoke a version irreversibly and close or replace every binding that pins it
+      security:
+        - {tenantBearer: []}
+      parameters:
+        - {$ref: "#/components/parameters/IdempotencyKey"}
+        - name: policy_id
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/NetworkPolicyId"}
+        - name: version
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/NetworkPolicyVersionName"}
+        - {$ref: "#/components/parameters/RequestId"}
+      responses:
+        "200":
+          description: The revocation evidence.
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+            Idempotency-Replayed: {$ref: "#/components/headers/IdempotencyReplayed"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/NetworkPolicyVersion"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+  /v1/toolkits:
+    post:
+      operationId: createToolkit
+      summary: Publish a toolkit image
+      security:
+        - {tenantBearer: []}
+      parameters:
+        - {$ref: "#/components/parameters/IdempotencyKey"}
+        - {$ref: "#/components/parameters/RequestId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/ToolkitRequest"}
+      responses:
+        "202":
+          description: The toolkit (`building`) and its build operation.
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+            Idempotency-Replayed: {$ref: "#/components/headers/IdempotencyReplayed"}
+            Location: {$ref: "#/components/headers/Location"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ToolkitAccepted"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+    get:
+      operationId: listToolkits
+      summary: List the caller's toolkits
+      security:
+        - {tenantBearer: []}
+      parameters:
+        - {$ref: "#/components/parameters/Cursor"}
+        - {$ref: "#/components/parameters/Limit"}
+        - {$ref: "#/components/parameters/RequestId"}
+      responses:
+        "200":
+          description: A page of toolkits.
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ToolkitList"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+  /v1/toolkits/{toolkit_id}:
+    get:
+      operationId: getToolkit
+      summary: Read a toolkit
+      security:
+        - {tenantBearer: []}
+      parameters:
+        - name: toolkit_id
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/ArtifactId"}
+        - {$ref: "#/components/parameters/RequestId"}
+      responses:
+        "200":
+          description: The toolkit.
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Toolkit"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+    delete:
+      operationId: deleteToolkit
+      summary: Delete a toolkit; running sandboxes keep the image they hold
+      security:
+        - {tenantBearer: []}
+      parameters:
+        - {$ref: "#/components/parameters/IdempotencyKey"}
+        - name: toolkit_id
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/ArtifactId"}
+        - {$ref: "#/components/parameters/RequestId"}
+      responses:
+        "200":
+          description: The final record.
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+            Idempotency-Replayed: {$ref: "#/components/headers/IdempotencyReplayed"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Toolkit"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+  /v1/toolkits/{toolkit_id}/distribution:
+    put:
+      operationId: setToolkitDistribution
+      summary: Set whether nodes hold the image ahead of starts
+      security:
+        - {tenantBearer: []}
+      parameters:
+        - {$ref: "#/components/parameters/IdempotencyKey"}
+        - name: toolkit_id
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/ArtifactId"}
+        - {$ref: "#/components/parameters/RequestId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/ToolkitDistributionRequest"}
+      responses:
+        "200":
+          description: The toolkit.
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+            Idempotency-Replayed: {$ref: "#/components/headers/IdempotencyReplayed"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Toolkit"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+components:
+  securitySchemes:
+    tenantBearer:
+      type: http
+      scheme: bearer
+      description: The tenant's bearer token, checked against the tenant's credential epoch on every route.
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: Names the operation with the tenant and the resource. A repeat with the same request digest replays the first answer.
+      schema: {type: string, minLength: 1, maxLength: 256, pattern: "^[\\x21-\\x7E]{1,256}$"}
+    RequestId:
+      name: X-AgentRun-Request-Id
+      in: header
+      required: false
+      description: A valid UUID is kept; another value is replaced by a new UUIDv7.
+      schema: {type: string, maxLength: 256}
+    SandboxId:
+      name: id
+      in: path
+      required: true
+      schema: {$ref: "#/components/schemas/SandboxId"}
+    Cursor:
+      name: cursor
+      in: query
+      required: false
+      description: An opaque cursor from `next_cursor`.
+      schema: {type: string, minLength: 1, maxLength: 4096}
+    Limit:
+      name: limit
+      in: query
+      required: false
+      schema: {type: integer, format: int64, minimum: 1, maximum: 1000, default: 100}
+  headers:
+    RequestId:
+      description: The request's ID.
+      schema: {type: string, format: uuid, pattern: "^[0-9a-f]{32}$"}
+    IdempotencyReplayed:
+      description: Set on an answer that replays an earlier request.
+      schema: {type: string, enum: ["true"]}
+    RetryAfter:
+      description: Whole seconds, at least 1.
+      schema: {type: integer, format: int64, minimum: 1}
+    RateLimitLimit:
+      description: The burst this replica allows.
+      schema: {type: integer, format: int64, minimum: 0}
+    RateLimitRemaining:
+      description: The requests left in the burst.
+      schema: {type: integer, format: int64, minimum: 0}
+    RateLimitReset:
+      description: Whole seconds until the budget is full again.
+      schema: {type: integer, format: int64, minimum: 0}
+    Location:
+      description: The resource or the operation.
+      schema: {type: string}
+  responses:
+    BadRequest:
+      description: "`invalid_request` or `unsupported_combination`."
+      headers:
+        X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/ErrorBody"}
+    Unauthenticated:
+      description: "`unauthenticated`: no credential, or one that does not verify."
+      headers:
+        X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/ErrorBody"}
+    Forbidden:
+      description: "`forbidden`: a revoked tenant or a rotated credential epoch."
+      headers:
+        X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/ErrorBody"}
+    NotFound:
+      description: "`not_found`: no such resource for this tenant."
+      headers:
+        X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/ErrorBody"}
+    Conflict:
+      description: A state, idempotency or revision conflict.
+      headers:
+        X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/ErrorBody"}
+    Gone:
+      description: "`gone`: a tombstone, or the ended row of the node that ended the run."
+      headers:
+        X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/ErrorBody"}
+    Unprocessable:
+      description: "`sandbox_not_ready`: the guest did not become ready."
+      headers:
+        X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/ErrorBody"}
+    TooManyRequests:
+      description: "`quota_exceeded`, `rate_limited` or `capacity_unavailable`; retryable."
+      headers:
+        X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+        Retry-After: {$ref: "#/components/headers/RetryAfter"}
+        RateLimit-Limit: {$ref: "#/components/headers/RateLimitLimit"}
+        RateLimit-Remaining: {$ref: "#/components/headers/RateLimitRemaining"}
+        RateLimit-Reset: {$ref: "#/components/headers/RateLimitReset"}
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/ErrorBody"}
+    ServerError:
+      description: "`internal`, `create_outcome_ambiguous` or `operation_outcome_ambiguous`."
+      headers:
+        X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/ErrorBody"}
+    Unavailable:
+      description: A retryable unavailability.
+      headers:
+        X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+        Retry-After: {$ref: "#/components/headers/RetryAfter"}
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/ErrorBody"}
+  schemas:
+    ApplicationPhase: {type: string, enum: [absent, running, stopping, starting, ready, failed]}
+    ApplicationStart: {type: string, enum: [restored, started, none]}
+    ApplicationStatus:
+      type: object
+      additionalProperties: false
+      required: [generation, phase, environment_epoch, environment_revision]
+      properties:
+        generation: {type: integer, format: int64, minimum: 0}
+        phase: {$ref: "#/components/schemas/ApplicationPhase"}
+        environment_epoch: {type: string}
+        environment_revision: {type: integer, format: int64, minimum: 0}
+        execution_id: {type: integer, format: int64, minimum: 0}
+        failure: {type: string}
+        operation_id: {type: string}
+    ApplicationStop:
+      type: object
+      additionalProperties: false
+      required: [argv, timeout_ms]
+      properties:
+        argv:
+          type: array
+          minItems: 1
+          maxItems: 256
+          items: {type: string, minLength: 1, maxLength: 4096}
+        timeout_ms: {type: integer, format: int64, minimum: 100, maximum: 60000}
+    ArtifactId: {type: string, pattern: "^art1-(pub-)?[a-z0-9]{8}-[0-9a-f]{32}$"}
+    ArtifactState: {type: string, enum: [staging, sealed, ready, deleting, purging, purged]}
+    Backend: {type: string, enum: [firecracker, cloud-hv, simulated]}
+    BootSource:
+      type: object
+      additionalProperties: false
+      description: A boot of a template.
+      required: [kind, template]
+      properties:
+        kind: {type: string, enum: [boot]}
+        template: {$ref: "#/components/schemas/TemplateRef"}
+        vcpus: {type: integer, format: int32, minimum: 1, maximum: 32}
+        mem_mib: {type: integer, format: int64, minimum: 1}
+        vcpus_resize: {$ref: "#/components/schemas/VcpusResize"}
+        mem_resize: {$ref: "#/components/schemas/MemResize"}
+    BootStart:
+      type: object
+      additionalProperties: false
+      required: [kind, template]
+      properties:
+        kind: {type: string, enum: [boot]}
+        template: {type: string, minLength: 1, maxLength: 256}
+        vcpus: {type: integer, format: int32, minimum: 1}
+        mem_mib: {type: integer, format: int64, minimum: 1}
+        vcpus_resize: {$ref: "#/components/schemas/VcpusResize"}
+        mem_resize: {$ref: "#/components/schemas/MemResize"}
+    ConnectTicket:
+      type: object
+      description: A renewed connect ticket. It names no endpoint.
+      required: [sandbox_id, ticket, expires_at_ms]
+      properties:
+        sandbox_id: {$ref: "#/components/schemas/SandboxId"}
+        ticket: {type: string}
+        expires_at_ms: {type: integer, format: int64, minimum: 0}
+    CreateSandboxRequest:
+      type: object
+      additionalProperties: false
+      description: Create a sandbox. Every create mints a fresh sandbox ID, so it takes no idempotency key.
+      required: [source]
+      properties:
+        source: {$ref: "#/components/schemas/CreateSource"}
+        delivery: {$ref: "#/components/schemas/Delivery"}
+        restart_application: {type: boolean, description: Replace the template's application after a restore or a take.}
+        lifecycle: {$ref: "#/components/schemas/LifecycleRequest"}
+        network:
+          $ref: "#/components/schemas/NetworkInput"
+          description: "Absent: the network of the tenant's warm profile whose source is the create's, else the deployment's default."
+        labels: {$ref: "#/components/schemas/Labels"}
+        class:
+          $ref: "#/components/schemas/SandboxClass"
+          description: "Absent: the tenant's default class. Above the tenant's highest class the create is refused, never lowered."
+        limits: {$ref: "#/components/schemas/LimitsRequest"}
+        env: {$ref: "#/components/schemas/Env", description: "With warm stock, only with `restart_application: true`."}
+        timeout_secs:
+          type: integer
+          format: int64
+          minimum: 1
+          description: How long the caller waits for ready; the deployment's ceiling is the default.
+        mounts:
+          type: array
+          maxItems: 16
+          items: {$ref: "#/components/schemas/MountDeclaration"}
+        live_fs: {$ref: "#/components/schemas/LiveFs", description: Named exactly when `mounts` is.}
+        toolkits:
+          type: array
+          maxItems: 8
+          items: {$ref: "#/components/schemas/ToolkitMountRequest"}
+        exports: {type: string, minLength: 2, maxLength: 4096, description: The export path.}
+        diagnostics: {$ref: "#/components/schemas/SandboxDiagnosticsRequest"}
+        memory_guard: {$ref: "#/components/schemas/SandboxMemoryGuardRequest"}
+        source_policy:
+          $ref: "#/components/schemas/SourcePolicy"
+          description: Narrows the tenant's memory and root backends; never widens them.
+    CreateSource:
+      description: What the sandbox starts from. A source never falls back.
+      oneOf:
+        - {$ref: "#/components/schemas/BootSource"}
+        - {$ref: "#/components/schemas/RestoreSource"}
+      discriminator:
+        propertyName: kind
+        mapping: {boot: "#/components/schemas/BootSource", restore: "#/components/schemas/RestoreSource"}
+    DataPlane:
+      type: object
+      required: [mode, endpoint, protocol]
+      properties:
+        mode: {type: string, enum: [redirect]}
+        endpoint: {type: string, format: uri, description: The owner node's data-plane address.}
+        protocol: {type: string, enum: [sandbox-vsock-http-upgrade-v1]}
+    Delivery:
+      type: object
+      additionalProperties: false
+      required: []
+      properties:
+        warm:
+          type: string
+          enum: [prefer, never]
+          default: prefer
+          description: The only control over warm stock.
+    Digest: {type: string, pattern: "^sha256:[0-9a-f]{64}$"}
+    DiskAtime: {type: string, enum: [noatime, relatime]}
+    DistributionHolders:
+      type: object
+      required: [level, nodes]
+      properties:
+        level: {$ref: "#/components/schemas/DistributionLevel"}
+        nodes:
+          type: array
+          items: {type: string}
+    DistributionLevel: {type: string, enum: [head, hot, disk, full]}
+    EffectiveNetwork:
+      type: object
+      description: "The network in force: the effective egress mode, adapter profile, inspection, policy digest and selection, DNS servers and binding revision."
+      required: [egress_mode, adapter_profile_version, inspection, policy_digest, policy, binding_revision]
+      properties:
+        egress_mode: {$ref: "#/components/schemas/EgressMode"}
+        adapter_profile_version: {type: integer, format: int32, minimum: 1}
+        inspection: {$ref: "#/components/schemas/NetworkInspectionProfile"}
+        policy_digest: {$ref: "#/components/schemas/Digest"}
+        policy: {$ref: "#/components/schemas/NetworkPolicySelection"}
+        dns: {$ref: "#/components/schemas/NetworkDns"}
+        binding_revision: {type: integer, format: int64, minimum: 1}
+    EgressMode: {type: string, enum: [native]}
+    Env:
+      type: object
+      maxProperties: 128
+      additionalProperties: {type: string, maxLength: 32768}
+      description: At most 128 names and 131,072 bytes of names and values. Never answered back.
+    EnvironmentStatus:
+      type: object
+      additionalProperties: false
+      required: [epoch, revision, names, agent_applied, file_applied]
+      properties:
+        epoch: {type: string, pattern: "^[0-9a-f]{32}$"}
+        revision: {type: integer, format: int64, minimum: 0}
+        names:
+          type: array
+          maxItems: 128
+          items: {type: string}
+        agent_applied: {type: boolean}
+        file_applied: {type: boolean}
+        envd_applied: {type: boolean}
+        operation_id: {type: string, format: uuid, pattern: "^[0-9a-f]{32}$"}
+        failure: {type: string, maxLength: 4096}
+        reader_gid: {type: integer, format: int64, minimum: 0, maximum: 4294967294}
+    EnvironmentUpdateMode: {type: string, enum: [replace, patch]}
+    ErrorBody:
+      type: object
+      description: The body of every public error.
+      required: [code, message, retryable, request_id]
+      properties:
+        code: {$ref: "#/components/schemas/ErrorCode"}
+        message: {type: string, description: Human text; never a dependency's raw message.}
+        retryable: {type: boolean, description: Whether the same request may succeed later.}
+        request_id: {type: string, format: uuid, pattern: "^[0-9a-f]{32}$", description: "The request's ID, as `X-AgentRun-Request-Id` carries it."}
+        sandbox_ids:
+          type: array
+          description: "Only on a failed create: every attempt it dispatched. A delete of each is safe."
+          items: {$ref: "#/components/schemas/SandboxId"}
+        retry_after_ms: {type: integer, format: int64, minimum: 0, description: Present where `Retry-After` is sent.}
+    ErrorCode:
+      type: string
+      enum: [invalid_request, unsupported_combination, unauthenticated, forbidden, not_found, lifecycle_conflict, idempotency_conflict, operation_superseded, explicit_resume_required, revision_gap, snapshot_not_ready, not_capturable, gone, sandbox_not_ready, quota_exceeded, rate_limited, capacity_unavailable, owner_unavailable, restoring, artifact_unavailable, snapshot_not_restorable, publication_failed, create_outcome_ambiguous, operation_outcome_ambiguous, internal]
+      description: The closed public error code. Each code has one HTTP status and one retryability, except where its row names two.
+    ExecReadiness:
+      type: object
+      additionalProperties: false
+      required: [kind, argv]
+      properties:
+        kind: {type: string, enum: [exec]}
+        argv:
+          type: array
+          minItems: 1
+          maxItems: 256
+          items: {type: string, minLength: 1, maxLength: 4096}
+    ExecutionId: {type: string, format: uuid, pattern: "^[0-9a-f]{32}$"}
+    ExpiryAction: {type: string, enum: [kill, pause]}
+    Export:
+      type: object
+      additionalProperties: false
+      required: [toolkit, name, digest, size_bytes, index]
+      properties:
+        toolkit: {$ref: "#/components/schemas/ArtifactId"}
+        name: {type: string, pattern: "^[A-Za-z0-9._-]{1,64}$"}
+        digest: {$ref: "#/components/schemas/ImageDigest"}
+        size_bytes: {type: integer, format: int64, minimum: 1}
+        index: {type: integer, format: int32, minimum: 0, maximum: 23}
+    ExportRequest:
+      type: object
+      additionalProperties: false
+      required: [toolkit, as]
+      properties:
+        toolkit: {$ref: "#/components/schemas/ArtifactId"}
+        as: {type: string, pattern: "^[A-Za-z0-9._-]{1,64}$"}
+    ForkRequest:
+      type: object
+      additionalProperties: false
+      required: [count]
+      properties:
+        count: {type: integer, format: int32, minimum: 1, description: At most the tenant's `fork_max`.}
+        labels: {$ref: "#/components/schemas/Labels"}
+        publish: {type: boolean}
+        spread: {$ref: "#/components/schemas/ForkSpread"}
+        memory_compression: {$ref: "#/components/schemas/MemoryCompression"}
+        remote_memory: {$ref: "#/components/schemas/RemoteMemoryBackends"}
+        root: {$ref: "#/components/schemas/RootfsRealizations"}
+        hook_timeout_ms: {type: integer, format: int64, minimum: 1}
+        drop_page_cache: {type: boolean, default: false}
+    ForkResult:
+      type: object
+      description: A standalone node's fork, once every child settled.
+      required: [operation_id, sandboxes]
+      properties:
+        operation_id: {$ref: "#/components/schemas/OperationId"}
+        sandboxes:
+          type: array
+          items: {$ref: "#/components/schemas/Sandbox"}
+    ForkSpread:
+      type: object
+      additionalProperties: false
+      required: [max_per_node, when_unsatisfiable]
+      properties:
+        max_per_node: {type: integer, format: int32, minimum: 1}
+        when_unsatisfiable: {type: string, enum: [reject, relax]}
+    GuestDiagnosticCpu:
+      type: object
+      additionalProperties: false
+      required: [busy_permille, iowait_permille, steal_permille]
+      description: What the guest's CPUs did since the previous sample, in thousandths of all of them.
+      properties:
+        busy_permille: {type: integer, format: int64, minimum: 0, maximum: 1000}
+        iowait_permille: {type: integer, format: int64, minimum: 0, maximum: 1000}
+        steal_permille: {type: integer, format: int64, minimum: 0, maximum: 1000}
+    GuestDiagnosticGuard:
+      type: object
+      additionalProperties: false
+      required: [early_kills, rescues, rescued, early_kill]
+      description: What the agent's memory guard did since the guest booted. rescues counts the times it raised the workload's limit because nothing was left to kill; rescued says the limit is raised now.
+      properties:
+        early_kills: {type: integer, format: int64, minimum: 0}
+        rescues: {type: integer, format: int64, minimum: 0}
+        rescued: {type: boolean}
+        early_kill: {type: boolean}
+    GuestDiagnosticMemory:
+      type: object
+      additionalProperties: false
+      required: [total_bytes, free_bytes, available_bytes, buffers_bytes, cached_bytes, shmem_bytes, dirty_bytes, writeback_bytes, anon_bytes, mapped_bytes, slab_bytes, slab_reclaimable_bytes, page_tables_bytes]
+      description: The guest's memory, as its /proc/meminfo reads it.
+      properties:
+        total_bytes: {type: integer, format: int64, minimum: 0}
+        free_bytes: {type: integer, format: int64, minimum: 0}
+        available_bytes: {type: integer, format: int64, minimum: 0}
+        buffers_bytes: {type: integer, format: int64, minimum: 0}
+        cached_bytes: {type: integer, format: int64, minimum: 0}
+        shmem_bytes: {type: integer, format: int64, minimum: 0}
+        dirty_bytes: {type: integer, format: int64, minimum: 0}
+        writeback_bytes: {type: integer, format: int64, minimum: 0}
+        anon_bytes: {type: integer, format: int64, minimum: 0}
+        mapped_bytes: {type: integer, format: int64, minimum: 0}
+        slab_bytes: {type: integer, format: int64, minimum: 0}
+        slab_reclaimable_bytes: {type: integer, format: int64, minimum: 0}
+        page_tables_bytes: {type: integer, format: int64, minimum: 0}
+    GuestDiagnosticProcess:
+      type: object
+      additionalProperties: false
+      required: [pid, ppid, state, comm, rss_bytes, cpu_ms, threads, oom_score_adj]
+      properties:
+        pid: {type: integer, format: int64, minimum: 1}
+        ppid: {type: integer, format: int64, minimum: 0}
+        state: {type: string, maxLength: 1}
+        comm: {type: string, maxLength: 64}
+        rss_bytes: {type: integer, format: int64, minimum: 0}
+        cpu_ms: {type: integer, format: int64, minimum: 0}
+        threads: {type: integer, format: int64, minimum: 0}
+        oom_score_adj: {type: integer, format: int32, minimum: -1000, maximum: 1000}
+        cmdline: {type: string, maxLength: 256}
+    GuestDiagnosticSample:
+      type: object
+      additionalProperties: false
+      required: [seq, at_unix_ms, uptime_ms, trigger, period_ms, top_n, online_cpus, load1_milli, load5_milli, load15_milli, procs_running, procs_blocked, process_count, thread_count, truncated, cpu, memory, guard, top, kills]
+      description: What the guest looked like at one moment, as its agent recorded it. at_unix_ms is by the guest's clock. A timer sample exists where the guest passed a watermark or a kill is new, an event sample where the guest's OOM handling acted. A guest below its watermark has none.
+      properties:
+        seq: {type: integer, format: int64, minimum: 0}
+        at_unix_ms: {type: integer, format: int64, minimum: 0}
+        uptime_ms: {type: integer, format: int64, minimum: 0}
+        trigger: {type: string, enum: [timer, event]}
+        period_ms: {type: integer, format: int64, minimum: 0}
+        top_n: {type: integer, format: int64, minimum: 0}
+        online_cpus: {type: integer, format: int64, minimum: 0}
+        load1_milli: {type: integer, format: int64, minimum: 0}
+        load5_milli: {type: integer, format: int64, minimum: 0}
+        load15_milli: {type: integer, format: int64, minimum: 0}
+        procs_running: {type: integer, format: int64, minimum: 0}
+        procs_blocked: {type: integer, format: int64, minimum: 0}
+        process_count: {type: integer, format: int64, minimum: 0}
+        thread_count: {type: integer, format: int64, minimum: 0}
+        truncated: {type: boolean}
+        cpu: {$ref: "#/components/schemas/GuestDiagnosticCpu"}
+        memory: {$ref: "#/components/schemas/GuestDiagnosticMemory"}
+        workload: {$ref: "#/components/schemas/GuestDiagnosticWorkload"}
+        guard: {$ref: "#/components/schemas/GuestDiagnosticGuard"}
+        root_used_bytes: {type: integer, format: int64, minimum: 0}
+        root_total_bytes: {type: integer, format: int64, minimum: 0}
+        top:
+          type: array
+          maxItems: 64
+          items: {$ref: "#/components/schemas/GuestDiagnosticProcess"}
+        kills:
+          type: array
+          maxItems: 32
+          items: {$ref: "#/components/schemas/GuestOomKill"}
+        kernel_tasks:
+          type: array
+          maxItems: 32
+          items: {type: string, maxLength: 256}
+    GuestDiagnosticWorkload:
+      type: object
+      additionalProperties: false
+      required: [current_bytes, limit_bytes, anon_bytes, file_bytes, shmem_bytes, kernel_bytes, file_refaults, major_faults, max_events, oom_events, oom_kills]
+      description: The workload's cgroup in the guest. The counters are the guest kernel's, since it booted. kernel_bytes is the kernel memory reclaim cannot free.
+      properties:
+        current_bytes: {type: integer, format: int64, minimum: 0}
+        limit_bytes: {type: integer, format: int64, minimum: 0}
+        anon_bytes: {type: integer, format: int64, minimum: 0}
+        file_bytes: {type: integer, format: int64, minimum: 0}
+        shmem_bytes: {type: integer, format: int64, minimum: 0}
+        kernel_bytes: {type: integer, format: int64, minimum: 0}
+        file_refaults: {type: integer, format: int64, minimum: 0}
+        major_faults: {type: integer, format: int64, minimum: 0}
+        max_events: {type: integer, format: int64, minimum: 0}
+        oom_events: {type: integer, format: int64, minimum: 0}
+        oom_kills: {type: integer, format: int64, minimum: 0}
+    GuestHookRun:
+      type: object
+      additionalProperties: false
+      required: [point, reason, outcome, at_unix_ms, duration_ms]
+      description: "The latest run of the template's hook of one point, at at_unix_ms by the guest's clock. reason checkpoint: a capture followed; restored: the guest resumed from a snapshot; source_resumed: the guest a capture took runs on. outcome failed: the hook ended otherwise than well, or did not start; timed_out: it ran past its time and the agent ended it; started: an async hook the agent did not wait for."
+      properties:
+        point: {type: string, enum: [before_checkpoint, after_restore]}
+        reason: {type: string, enum: [checkpoint, restored, source_resumed]}
+        outcome: {type: string, enum: [passed, failed, timed_out, started]}
+        at_unix_ms: {type: integer, format: int64, minimum: 0}
+        duration_ms: {type: integer, format: int64, minimum: 0}
+    GuestOomKill:
+      type: object
+      additionalProperties: false
+      required: [pid, process, at_unix_ms, scope]
+      description: "A process the guest's OOM handling ended, at at_unix_ms by the guest's clock. scope cgroup: the workload reached the limit of its cgroup, the guest's memory less a reserve. scope guest: the guest as a whole ran out of memory. scope early: the guest's agent ended it before the kernel would, at that limit or while the workload's file pages churned."
+      properties:
+        pid: {type: integer, format: int64, minimum: 1}
+        process: {type: string, maxLength: 64}
+        at_unix_ms: {type: integer, format: int64, minimum: 0}
+        scope: {type: string, enum: [cgroup, guest, early]}
+        rss_bytes: {type: integer, format: int64, minimum: 0}
+    GuestSupervisedCommand:
+      type: object
+      additionalProperties: false
+      required: [name, running, restarts, liveness_kills]
+      description: "An application the guest's agent keeps alive, by the name it runs under: whether it runs now, how often the agent started it again, how often a failed liveness ended it, and how it last ended."
+      properties:
+        name: {type: string, minLength: 1, maxLength: 128}
+        running: {type: boolean}
+        restarts: {type: integer, format: int64, minimum: 0}
+        liveness_kills: {type: integer, format: int64, minimum: 0}
+        last_end: {$ref: "#/components/schemas/GuestSupervisedEnd"}
+    GuestSupervisedEnd:
+      type: object
+      additionalProperties: false
+      required: [exit_code, oom_killed, liveness, at_unix_ms]
+      description: "oom_killed: the guest kernel's OOM killer ended the application's own process. liveness: the agent ended it for a failed liveness."
+      properties:
+        exit_code: {type: integer, format: int32, minimum: -1, maximum: 255}
+        oom_killed: {type: boolean}
+        liveness: {type: boolean}
+        at_unix_ms: {type: integer, format: int64, minimum: 0}
+    HttpReadiness:
+      type: object
+      additionalProperties: false
+      required: [kind, port, path]
+      properties:
+        kind: {type: string, enum: [http]}
+        port: {type: integer, format: int32, minimum: 1, maximum: 65535}
+        path: {type: string, pattern: ^/, maxLength: 2048}
+    ImageDigest: {type: string, pattern: "^sha256:[0-9a-f]{64}$"}
+    IngressTicket:
+      type: object
+      required: [ticket, expires_at_ms, url]
+      properties:
+        ticket: {type: string}
+        expires_at_ms: {type: integer, format: int64, minimum: 0}
+        url: {type: string, format: uri}
+    IngressTicketRequest:
+      type: object
+      additionalProperties: false
+      required: [port]
+      properties:
+        port: {type: integer, format: int32, minimum: 1, maximum: 65535}
+        ttl_secs: {type: integer, format: int64, minimum: 1, maximum: 86400, default: 300}
+    Labels:
+      type: object
+      maxProperties: 128
+      additionalProperties: {type: string, maxLength: 4096}
+      description: At most 128 string labels.
+    LifecyclePolicy:
+      type: object
+      additionalProperties: false
+      properties:
+        ttl_secs: {type: [integer, "null"], format: int64, minimum: 1, maximum: 604800}
+        on_expiry: {$ref: "#/components/schemas/ExpiryAction"}
+        auto_resume: {type: boolean, default: true}
+        expiry_pause_kind: {$ref: "#/components/schemas/PauseKind"}
+        idle_timeout_secs: {type: integer, format: int64, minimum: 0, maximum: 604800}
+    LifecycleRequest:
+      type: object
+      additionalProperties: false
+      description: A lifecycle input; absent fields take the deployment's default at acceptance.
+      required: []
+      properties:
+        ttl_secs: {type: integer, format: int64, minimum: 1, maximum: 604800}
+        on_expiry: {$ref: "#/components/schemas/ExpiryAction"}
+        expiry_pause_kind: {$ref: "#/components/schemas/PauseKind"}
+        auto_resume: {type: boolean, default: true}
+        idle_timeout_secs: {type: integer, format: int64, minimum: 0, maximum: 604800}
+    LimitsRequest:
+      type: object
+      additionalProperties: false
+      description: Each rate at most the class's ceiling per vCPU times the vCPUs.
+      required: []
+      properties:
+        disk: {$ref: "#/components/schemas/RateRequest"}
+        egress: {$ref: "#/components/schemas/RateRequest"}
+    LiveFs:
+      type: object
+      additionalProperties: false
+      required: [delivery, capture]
+      properties:
+        delivery: {$ref: "#/components/schemas/LiveFsDelivery"}
+        capture: {$ref: "#/components/schemas/LiveFsCapture"}
+    LiveFsCapture: {type: string, enum: [no_capture, detach_on_pause, remount_on_resume]}
+    LiveFsDelivery: {type: string, enum: [nfs]}
+    LocalOnlySourcePolicy:
+      type: object
+      additionalProperties: false
+      required: [kind]
+      properties:
+        kind: {type: string, enum: [local_only]}
+    ManifestDigest: {type: string, pattern: "^sha256:[0-9a-f]{64}$"}
+    MemResize:
+      type: object
+      additionalProperties: false
+      required: [mode, max_mib]
+      properties:
+        mode: {$ref: "#/components/schemas/MemResizeMode"}
+        max_mib: {type: integer, format: int64, minimum: 1}
+    MemResizeMode: {type: string, enum: [grow, grow_and_shrink]}
+    MemoryCompression:
+      type: string
+      enum: [none, lz4, zstd:1, zstd:2, zstd:3, zstd:4, zstd:5, zstd:6, zstd:7, zstd:8, zstd:9, zstd:10, zstd:11, zstd:12, zstd:13, zstd:14, zstd:15, zstd:16, zstd:17, zstd:18, zstd:19, zstd:20, zstd:21, zstd:22]
+    MountAccess: {type: string, enum: [read_only, exclusive, shared_write]}
+    MountCachePreset: {type: string, enum: [immutable_long_ttl, exclusive_writeback, shared_conservative]}
+    MountDax:
+      type: object
+      additionalProperties: false
+      required: [mode]
+      properties:
+        mode: {$ref: "#/components/schemas/MountDaxMode"}
+        size_mib: {type: integer, format: int64, minimum: 2, maximum: 1048576}
+        read_only: {type: boolean}
+    MountDaxMode: {type: string, enum: [disabled, window]}
+    MountDeclaration:
+      type: object
+      additionalProperties: false
+      required: [name, guest_path, source, snapshot_policy]
+      properties:
+        name: {type: string, pattern: "^[a-z0-9]([a-z0-9._-]*[a-z0-9])?$", maxLength: 32}
+        guest_path: {type: string, minLength: 2, maxLength: 4096}
+        source: {$ref: "#/components/schemas/MountSource"}
+        snapshot_policy: {$ref: "#/components/schemas/MountSnapshotPolicy"}
+        device_profile: {$ref: "#/components/schemas/MountDeviceProfile"}
+        cache:
+          type: boolean
+          description: "For a provider's volume alone: whether the guest caches the mount's attributes and lookups. Absent is true for a read_only mount and false for another; an exclusive mount may ask true, and true on a shared_write one is refused."
+    MountDeviceProfile:
+      type: object
+      additionalProperties: false
+      required: [dax, cache, request_queues, queue_size]
+      properties:
+        dax: {$ref: "#/components/schemas/MountDax"}
+        cache: {$ref: "#/components/schemas/MountCachePreset"}
+        request_queues: {type: integer, format: int64, minimum: 1, maximum: 64}
+        queue_size: {type: integer, format: int64, minimum: 1, maximum: 32768}
+    MountEphemeralFs: {type: string, enum: [ext4, xfs]}
+    MountSnapshotPolicy: {type: string, enum: [excluded, read_only]}
+    MountSource:
+      type: object
+      additionalProperties: false
+      required: [kind]
+      properties:
+        kind: {$ref: "#/components/schemas/MountSourceKind"}
+        path: {type: string, minLength: 1, maxLength: 4096}
+        socket_path: {type: string, minLength: 1, maxLength: 107}
+        export_id: {type: string, minLength: 1, maxLength: 512}
+        provider: {type: string, pattern: "^[a-z0-9][a-z0-9.-]*$", maxLength: 64}
+        volume: {type: string, minLength: 1, maxLength: 256}
+        options:
+          type: object
+          additionalProperties: {type: string}
+        size_bytes: {type: integer, format: int64, minimum: 1}
+        fs: {$ref: "#/components/schemas/MountEphemeralFs"}
+        owner: {type: string, pattern: "^[A-Za-z0-9_.][A-Za-z0-9_.-]{0,31}$"}
+        mode: {type: integer, format: int64, minimum: 0, maximum: 4095}
+        access: {$ref: "#/components/schemas/MountAccess"}
+        subpath: {type: string, minLength: 1, maxLength: 512}
+        secret_ref: {type: string, pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"}
+    MountSourceKind: {type: string, enum: [host_directory, external_socket, ephemeral, in_band, provider]}
+    NetworkBindingPhase: {type: string, enum: [preparing, transferring, applied, closing, closed]}
+    NetworkBindingStatus:
+      type: object
+      additionalProperties: false
+      required: [run_id, desired_revision, last_applied_revision, recorded_revision, phase, observed_at_ms]
+      properties:
+        run_id: {type: string, format: uuid, pattern: "^[0-9a-f]{32}$"}
+        operation_id: {type: string, format: uuid, pattern: "^[0-9a-f]{32}$"}
+        desired_revision: {type: integer, format: int64, minimum: 1}
+        prepared_revision: {type: integer, format: int64, minimum: 1}
+        active_revision: {type: integer, format: int64, minimum: 1}
+        last_applied_revision: {type: integer, format: int64, minimum: 1}
+        recorded_revision: {type: integer, format: int64, minimum: 1}
+        phase: {$ref: "#/components/schemas/NetworkBindingPhase"}
+        active_digest: {$ref: "#/components/schemas/ManifestDigest"}
+        observed_at_ms: {type: integer, format: int64}
+        failure: {type: string, maxLength: 4096}
+    NetworkDns:
+      type: object
+      additionalProperties: false
+      required: [servers]
+      description: |
+        The DNS servers the node asks for the guest, in order, fixed for the run. Absent means the node's own resolver. The guest's configuration is not changed: the node answers every guest query to port 53 and forwards it over the transport the guest used, UDP or TCP. A query goes to the server that answered last and moves to the next on an error, a timeout, SERVFAIL or REFUSED. A server must lie outside the addresses the node denies to every guest; the sandbox's own policy does not need to allow it. The policy still judges each query name and each answer address.
+      properties:
+        servers:
+          type: array
+          minItems: 1
+          maxItems: 3
+          uniqueItems: true
+          items: {$ref: "#/components/schemas/NetworkDnsServer"}
+    NetworkDnsServer:
+      type: object
+      additionalProperties: false
+      required: [address]
+      properties:
+        address: {type: string, minLength: 2, maxLength: 45}
+        port: {type: integer, format: int32, minimum: 1, maximum: 65535, default: 53}
+    NetworkInput:
+      type: object
+      additionalProperties: false
+      required: [egress_mode, adapter_profile_version, inspection, policy]
+      properties:
+        egress_mode: {$ref: "#/components/schemas/EgressMode"}
+        adapter_profile_version: {type: integer, format: int32, minimum: 1}
+        inspection: {$ref: "#/components/schemas/NetworkInspectionProfile"}
+        policy: {$ref: "#/components/schemas/NetworkPolicySelection"}
+        dns: {$ref: "#/components/schemas/NetworkDns"}
+    NetworkInspectionProfile:
+      type: string
+      enum: [packet, http_tls_sni]
+      description: |
+        Fixed for one run. Packet enforcement uses IP, transport and port only. HTTP inspection validates request authority and trusted DNS destinations. Opaque TLS inspection validates SNI and destinations, not encrypted Host.
+    NetworkPolicyAllow:
+      type: object
+      additionalProperties: false
+      required: [mode]
+      description: Rules must be present and nonempty only when mode is rules.
+      properties:
+        mode: {$ref: "#/components/schemas/NetworkPolicyAllowMode"}
+        rules:
+          type: array
+          minItems: 1
+          maxItems: 1024
+          items: {$ref: "#/components/schemas/NetworkPolicyRule"}
+    NetworkPolicyAllowMode: {type: string, enum: [unrestricted, none, rules]}
+    NetworkPolicyAudit:
+      type: string
+      enum: [none, metadata, full]
+      description: |
+        What the node records of each flow and DNS query the policy judges. A sandbox's flows are recorded at the highest level any of its policies names. none records nothing. metadata records each decision and each flow's end: the sandbox, the destination, the decision, the bytes and the time, never a payload. full adds the names of an HTTP request's headers. A node that keeps no audit stream refuses a sandbox whose policy asks for one.
+    NetworkPolicyDocument:
+      type: object
+      additionalProperties: false
+      required: [allow, deny]
+      description: |
+        A finite immutable policy with no recursive references. Explicit denies override every grant. Canonical normalization sorts and deduplicates unordered fields before calculating the portable content digest. The serialized input and normalized representation must each fit 1 MiB.
+      x-canonical-content:
+        format: 2
+        hash: sha256
+        header_hex: 6167656e7472756e2d6e6574776f726b2d706f6c6963790002
+        integers: unsigned-big-endian
+        counts: uint32
+        allow_tags: {unrestricted: 0, none: 1, rules: 2}
+        transport_tags: {any: 0, tcp: 1, udp: 2, icmp: 3, icmpv6: 4}
+        domain_tags: {exact: 0, subdomains: 1}
+        audit_tags: {none: 0, metadata: 1, full: 2}
+        layout: |
+          Header, uint8 allow tag, allow rules only for tag 2, deny rules, uint8 audit tag (an absent audit is none). Each rules list is uint32 count followed by rules. A rule is uint8 transport, domain list, CIDR list, port-range list. Each list starts with uint32 count. A domain is uint8 kind, uint32 ASCII byte length, then those bytes. A CIDR is uint8 family (4 or 6), its 4 or 16 network address bytes, then uint8 prefix length. A range is uint16 first, uint16 last. No padding, terminators or trailing bytes are allowed.
+        normalization: |
+          Domains use lowercase IDNA ASCII, omit a terminal dot, and accept only nonempty DNS labels of letters, digits and interior hyphens. Exact patterns sort before wildcard suffixes, then by ASCII name. CIDRs clear host bits, unmap IPv4-mapped IPv6, aggregate covered or adjacent ranges, then sort by family, address and prefix length. Port ranges merge overlap and adjacency, then sort by first and last. Rules sort lexicographically by transport tag, domain list, CIDR list, and port list. Identical selectors and rules occur once. Owner, policy ID, version, state and catalog revision are excluded.
+      properties:
+        allow: {$ref: "#/components/schemas/NetworkPolicyAllow"}
+        deny:
+          type: array
+          maxItems: 1024
+          items: {$ref: "#/components/schemas/NetworkPolicyRule"}
+        audit: {$ref: "#/components/schemas/NetworkPolicyAudit"}
+    NetworkPolicyId: {type: string, pattern: "^[a-z][a-z0-9_-]{0,63}$"}
+    NetworkPolicyPortRange:
+      type: object
+      additionalProperties: false
+      required: [first, last]
+      properties:
+        first: {type: integer, format: int32, minimum: 1, maximum: 65535}
+        last: {type: integer, format: int32, minimum: 1, maximum: 65535}
+    NetworkPolicyReference:
+      type: object
+      additionalProperties: false
+      required: [policy_id, version]
+      properties:
+        policy_id: {$ref: "#/components/schemas/NetworkPolicyId"}
+        version: {$ref: "#/components/schemas/NetworkPolicyVersionName"}
+    NetworkPolicyRule:
+      type: object
+      additionalProperties: false
+      required: [transport]
+      description: |
+        Fields are conjunctive; entries within a destination list are alternatives. At least one nonempty domains or cidrs list is required. Ports restrict TCP or UDP only. A domain matches authenticated proxy evidence, never a guest-supplied name without destination-address verification. Opaque TLS exposes SNI only; a rule does not constrain encrypted HTTP authorities.
+      properties:
+        domains:
+          type: array
+          minItems: 1
+          maxItems: 16384
+          items: {type: string, minLength: 1, maxLength: 1024}
+        cidrs:
+          type: array
+          minItems: 1
+          maxItems: 16384
+          items: {type: string, minLength: 1, maxLength: 64}
+        transport: {$ref: "#/components/schemas/NetworkPolicyTransport"}
+        ports:
+          type: array
+          minItems: 1
+          maxItems: 1024
+          items: {$ref: "#/components/schemas/NetworkPolicyPortRange"}
+    NetworkPolicySelection:
+      type: object
+      additionalProperties: false
+      required: [restrictions]
+      description: |
+        At most 16 total named references, each pinned to an exact version. Restriction policies and inline content intersect. An explicit grant group forms one additional union, intersected with every restriction. All explicit denies win. There are no recursive or floating references.
+      properties:
+        restrictions:
+          type: array
+          maxItems: 16
+          uniqueItems: true
+          items: {$ref: "#/components/schemas/NetworkPolicyReference"}
+        grants:
+          type: array
+          maxItems: 16
+          uniqueItems: true
+          items: {$ref: "#/components/schemas/NetworkPolicyReference"}
+        inline: {$ref: "#/components/schemas/NetworkPolicyDocument"}
+    NetworkPolicyTransport: {type: string, enum: [any, tcp, udp, icmp, icmpv6]}
+    NetworkPolicyVersion:
+      type: object
+      description: One exact version of a tenant's network policy.
+      required: [policy_id, version, digest, state, document, created_at_ms, revoked_at_ms]
+      properties:
+        policy_id: {$ref: "#/components/schemas/NetworkPolicyId"}
+        version: {$ref: "#/components/schemas/NetworkPolicyVersionName"}
+        digest: {$ref: "#/components/schemas/Digest", description: The content digest of the canonical bytes.}
+        state: {$ref: "#/components/schemas/NetworkPolicyVersionState"}
+        document: {$ref: "#/components/schemas/NetworkPolicyDocument"}
+        created_at_ms: {type: integer, format: int64, minimum: 0}
+        revoked_at_ms:
+          type: [integer, "null"]
+          format: int64
+          minimum: 0
+          description: When the version was revoked; revocation is irreversible.
+    NetworkPolicyVersionList:
+      type: object
+      required: [versions, next_cursor]
+      properties:
+        versions:
+          type: array
+          items: {$ref: "#/components/schemas/NetworkPolicyVersion"}
+        next_cursor: {$ref: "#/components/schemas/NextCursor"}
+    NetworkPolicyVersionName: {type: string, pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"}
+    NetworkPolicyVersionState: {type: string, enum: [active, retired, revoked]}
+    NextCursor: {type: [string, "null"], description: The cursor of the next page; null at the end.}
+    ObjectCompression:
+      type: string
+      enum: [none, lz4, zstd:1, zstd:2, zstd:3, zstd:4, zstd:5, zstd:6, zstd:7, zstd:8, zstd:9, zstd:10, zstd:11, zstd:12, zstd:13, zstd:14, zstd:15, zstd:16, zstd:17, zstd:18, zstd:19, zstd:20, zstd:21, zstd:22]
+    ObjectCopy:
+      type: object
+      additionalProperties: false
+      description: An object the manifests name, and the key suffix of its copy on the origin.
+      required: [name, copy]
+      properties:
+        name: {type: string, minLength: 1, maxLength: 512}
+        copy: {type: string, minLength: 1, maxLength: 512}
+    Operation:
+      type: object
+      description: The latest snapshot of an operation.
+      required: [operation_id, kind, state, revision, resource, result, error, created_at_ms, updated_at_ms]
+      properties:
+        operation_id: {$ref: "#/components/schemas/OperationId"}
+        kind: {$ref: "#/components/schemas/OperationKind"}
+        state: {$ref: "#/components/schemas/OperationState"}
+        revision: {type: integer, format: int64, minimum: 1}
+        resource: {$ref: "#/components/schemas/OperationResource"}
+        result: {type: [object, "null"], description: The operation's result once it succeeded.}
+        error:
+          oneOf:
+            - {$ref: "#/components/schemas/ErrorBody"}
+            - {type: "null"}
+        created_at_ms: {type: integer, format: int64, minimum: 0}
+        updated_at_ms: {type: integer, format: int64, minimum: 0}
+    OperationId: {type: string, format: uuid, pattern: "^[0-9a-f]{32}$"}
+    OperationKind: {type: string, enum: [pause, fork, template_prepare, template_publish, migrate, toolkit_build]}
+    OperationResource:
+      type: object
+      description: The resource an operation acts on.
+      required: [kind, id]
+      properties:
+        kind: {type: string, enum: [sandbox, template, toolkit]}
+        id: {type: string, minLength: 1, maxLength: 512}
+    OperationState: {type: string, enum: [accepted, running, succeeded, failed, cancelled]}
+    OriginId: {type: string, pattern: "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"}
+    PatchSandboxRequest:
+      type: object
+      additionalProperties: false
+      description: A lifecycle patch of a running sandbox restarts nothing.
+      required: []
+      properties:
+        labels: {$ref: "#/components/schemas/Labels"}
+        lifecycle: {$ref: "#/components/schemas/LifecycleRequest"}
+    PauseKind: {type: string, enum: [memory, filesystem_only]}
+    PauseRequest:
+      type: object
+      additionalProperties: false
+      required: []
+      properties:
+        kind:
+          $ref: "#/components/schemas/PauseKind"
+          default: memory
+          description: "`filesystem_only` resumes by a cold boot, never by traffic."
+        retention: {$ref: "#/components/schemas/PauseRetention", description: "Absent: the tenant's archive policy."}
+        archive_after_secs:
+          type: integer
+          format: int64
+          minimum: 1
+          description: A local pause the node archives this many seconds after the seal. Needs the tenant's archive target and no `retention`.
+        memory_compression: {$ref: "#/components/schemas/MemoryCompression"}
+        hook_timeout_ms: {type: integer, format: int64, minimum: 1, description: The `before_checkpoint` hook's bound.}
+        drop_page_cache: {type: boolean, default: false}
+    PauseRetention: {type: string, enum: [node_local, archived]}
+    PublishTemplateRequest:
+      type: object
+      additionalProperties: false
+      description: Register the next version of the caller's template `name` from this sandbox.
+      required: [name, origin]
+      properties:
+        name: {$ref: "#/components/schemas/TemplateName"}
+        origin: {$ref: "#/components/schemas/OriginId"}
+        start: {$ref: "#/components/schemas/TemplateStart"}
+        object_compression: {$ref: "#/components/schemas/ObjectCompression"}
+        published: {type: boolean}
+        grants:
+          type: array
+          maxItems: 1024
+          uniqueItems: true
+          items: {$ref: "#/components/schemas/TenantId"}
+        memory: {type: string, enum: [none, source]}
+        memory_compression: {$ref: "#/components/schemas/MemoryCompression"}
+        tools_release: {$ref: "#/components/schemas/ToolsReleaseName"}
+        drop_page_cache: {type: boolean, default: false}
+    RateRequest:
+      type: object
+      additionalProperties: false
+      required: []
+      properties:
+        bytes_per_sec: {type: integer, format: int64, minimum: 1}
+        operations_per_sec: {type: integer, format: int64, minimum: 1}
+    ReadinessProbe:
+      oneOf:
+        - {$ref: "#/components/schemas/ExecReadiness"}
+        - {$ref: "#/components/schemas/TcpReadiness"}
+        - {$ref: "#/components/schemas/HttpReadiness"}
+      discriminator:
+        propertyName: kind
+        mapping:
+          exec: "#/components/schemas/ExecReadiness"
+          tcp: "#/components/schemas/TcpReadiness"
+          http: "#/components/schemas/HttpReadiness"
+    RemoteMemoryBackend: {type: string, enum: [device]}
+    RemoteMemoryBackends:
+      type: array
+      minItems: 1
+      maxItems: 1
+      uniqueItems: true
+      items: {$ref: "#/components/schemas/RemoteMemoryBackend"}
+    RemoteSourcePolicy:
+      type: object
+      additionalProperties: false
+      required: [kind, allowed]
+      properties:
+        kind: {type: string, enum: [remote]}
+        allowed:
+          type: array
+          minItems: 1
+          maxItems: 5
+          items: {$ref: "#/components/schemas/SourceClass"}
+    ResizeRequest:
+      type: object
+      additionalProperties: false
+      description: A mixed grow and shrink is refused.
+      required: []
+      properties:
+        vcpus: {type: integer, format: int32, minimum: 1, maximum: 32}
+        mem_mib: {type: integer, format: int64, minimum: 1}
+    RestartApplicationRequest:
+      type: object
+      additionalProperties: false
+      required: [expected_epoch, expected_revision, expected_generation]
+      properties:
+        expected_epoch: {type: string, pattern: "^[0-9a-f]{32}$"}
+        expected_revision: {type: integer, format: int64, minimum: 0}
+        expected_generation: {type: integer, format: int64, minimum: 0}
+        timeout_ms: {type: integer, format: int64, minimum: 100, maximum: 1860000}
+    RestoreFrom:
+      oneOf:
+        - {$ref: "#/components/schemas/StartupRestore"}
+        - {$ref: "#/components/schemas/SnapshotRestore"}
+      discriminator:
+        propertyName: kind
+        mapping: {startup: "#/components/schemas/StartupRestore", snapshot: "#/components/schemas/SnapshotRestore"}
+    RestoreSource:
+      type: object
+      additionalProperties: false
+      description: A start from a checkpoint.
+      required: [kind, from, template]
+      properties:
+        kind: {type: string, enum: [restore]}
+        from: {$ref: "#/components/schemas/RestoreFrom"}
+        template: {$ref: "#/components/schemas/TemplateRef"}
+        remote_memory:
+          $ref: "#/components/schemas/RemoteMemoryBackends"
+          description: "A snapshot restore only: the memory backends it may use."
+        root:
+          $ref: "#/components/schemas/RootfsRealizations"
+          description: "A snapshot restore only: the root realizations it may use."
+    ResumeMode: {type: string, enum: [memory_restore, cold_boot]}
+    ResumePlacement: {type: string, enum: [local, any]}
+    ResumeRequest:
+      type: object
+      additionalProperties: false
+      required: []
+      properties:
+        restart_application: {type: boolean}
+        placement: {$ref: "#/components/schemas/ResumePlacement"}
+        remote_memory: {$ref: "#/components/schemas/RemoteMemoryBackends"}
+        root: {$ref: "#/components/schemas/RootfsRealizations"}
+        vcpus:
+          type: integer
+          format: int32
+          minimum: 1
+          maximum: 32
+          description: Applies to a sandbox paused to its disk alone.
+        mem_mib: {type: integer, format: int64, minimum: 1, description: Applies to a sandbox paused to its disk alone.}
+    RollbackRequest:
+      type: object
+      additionalProperties: false
+      required: [snapshot_id]
+      properties:
+        snapshot_id: {$ref: "#/components/schemas/ArtifactId"}
+        remote_memory: {$ref: "#/components/schemas/RemoteMemoryBackends"}
+        root: {$ref: "#/components/schemas/RootfsRealizations"}
+    RootfsRealization: {type: string, enum: [served, assembled]}
+    RootfsRealizations:
+      type: array
+      minItems: 1
+      maxItems: 2
+      uniqueItems: true
+      items: {$ref: "#/components/schemas/RootfsRealization"}
+    Sandbox:
+      type: object
+      description: A sandbox. `env` is never answered back.
+      required: [sandbox_id, tenant_id, template, state, archived, execution_id, backend, cpu_template, vcpus, mem_mib, disk_mib, vcpus_resize, mem_resize, class, limits, labels, effective_lifecycle, effective_network, pause_kind, resume_mode, checkpoint_artifact_id, survives_node_failure, created_at_ms, updated_at_ms, expires_at_ms]
+      properties:
+        sandbox_id: {$ref: "#/components/schemas/SandboxId"}
+        tenant_id: {$ref: "#/components/schemas/TenantId"}
+        template: {$ref: "#/components/schemas/TemplateRef"}
+        tools_image: {$ref: "#/components/schemas/Digest", description: The tools image digest.}
+        state: {$ref: "#/components/schemas/SandboxState"}
+        archived:
+          type: boolean
+          description: True when the paused sandbox's checkpoint is archived; it then has no owner node.
+        execution_id:
+          type: [string, "null"]
+          format: uuid
+          pattern: "^[0-9a-f]{32}$"
+          description: The current run, for correlation only; null while paused.
+        backend: {$ref: "#/components/schemas/Backend"}
+        cpu_template: {type: [string, "null"]}
+        vcpus: {type: integer, format: int32, minimum: 1}
+        mem_mib: {type: integer, format: int64, minimum: 1}
+        disk_mib: {type: integer, format: int64, minimum: 1}
+        vcpus_resize:
+          oneOf:
+            - {$ref: "#/components/schemas/VcpusResize"}
+            - {type: "null"}
+        mem_resize:
+          oneOf:
+            - {$ref: "#/components/schemas/MemResize"}
+            - {type: "null"}
+        class: {$ref: "#/components/schemas/SandboxClass"}
+        limits: {$ref: "#/components/schemas/SandboxLimits"}
+        labels: {$ref: "#/components/schemas/Labels"}
+        effective_lifecycle: {$ref: "#/components/schemas/LifecyclePolicy"}
+        effective_network: {$ref: "#/components/schemas/EffectiveNetwork"}
+        pause_kind:
+          oneOf:
+            - {$ref: "#/components/schemas/PauseKind"}
+            - {type: "null"}
+          description: How it paused; null while running.
+        resume_mode:
+          oneOf:
+            - {$ref: "#/components/schemas/ResumeMode"}
+            - {type: "null"}
+          description: How it resumes; null while running.
+        checkpoint_artifact_id:
+          oneOf:
+            - {$ref: "#/components/schemas/ArtifactId"}
+            - {type: "null"}
+          description: The checkpoint it resumes from, while paused.
+        survives_node_failure: {type: boolean, description: Whether a replica or an archive protects it.}
+        served_from: {$ref: "#/components/schemas/ServedFrom", description: "On a create's answer: how the create was served."}
+        connect_ticket: {type: string, description: "On a create's and a take's answer: the first connect ticket."}
+        ticket_expires_at:
+          type: integer
+          format: int64
+          minimum: 0
+          description: "On a create's and a take's answer: the end of the first connect ticket, in Unix milliseconds."
+        application_start:
+          $ref: "#/components/schemas/ApplicationStart"
+          description: The outcome of the application's start on a create, a resume or a take.
+        data_plane:
+          $ref: "#/components/schemas/DataPlane"
+          description: "The owner node's data-plane address: on a create, take, resume, restore and rollback answer and a single-sandbox read; a list and an archived record omit it."
+        created_at_ms: {type: integer, format: int64, minimum: 0}
+        updated_at_ms: {type: integer, format: int64, minimum: 0}
+        expires_at_ms:
+          type: [integer, "null"]
+          format: int64
+          minimum: 0
+          description: "Null while paused: the TTL bounds running time only."
+    SandboxClass: {type: string, enum: [latency_sensitive, best_effort]}
+    SandboxDiagnostics:
+      type: object
+      additionalProperties: false
+      required: [sandbox_id, samples, truncated]
+      description: The samples this node stored for the sandbox, oldest first. A sandbox that moved keeps the samples of its earlier nodes on those nodes.
+      properties:
+        sandbox_id: {$ref: "#/components/schemas/SandboxId"}
+        samples:
+          type: array
+          items: {$ref: "#/components/schemas/SandboxDiagnosticsSample"}
+        truncated: {type: boolean}
+        sentries:
+          type: array
+          items: {$ref: "#/components/schemas/SandboxSentryReport"}
+    SandboxDiagnosticsInstance:
+      type: object
+      additionalProperties: false
+      required: [vcpus, mem_mib, disk_mib, class, template_ref]
+      description: What the sandbox was sold as when its node stored the sample. It stays with the sample, because a sandbox's own record is gone soon after it ends.
+      properties:
+        vcpus: {type: integer, format: int32, minimum: 1}
+        mem_mib: {type: integer, format: int64, minimum: 1}
+        disk_mib: {type: integer, format: int64, minimum: 1}
+        class: {$ref: "#/components/schemas/SandboxClass"}
+        template_ref: {type: string}
+    SandboxDiagnosticsRequest:
+      type: object
+      additionalProperties: false
+      required: [enabled]
+      description: Records the guest's resources and largest processes for later diagnosis. Absent, or enabled false, records nothing and costs nothing.
+      properties:
+        enabled: {type: boolean}
+        period_secs: {type: integer, format: int32, minimum: 1, maximum: 60}
+        top_n: {type: integer, format: int32, minimum: 1, maximum: 32}
+        watermark_percent: {type: integer, format: int32, minimum: 0, maximum: 100}
+        include_cmdline: {type: boolean, default: false}
+    SandboxDiagnosticsSample:
+      type: object
+      additionalProperties: false
+      required: [execution_id, stored_at_ms, instance, sample]
+      properties:
+        execution_id: {type: string, format: uuid, pattern: "^[0-9a-f]{32}$"}
+        stored_at_ms: {type: integer, format: int64, minimum: 0}
+        instance: {$ref: "#/components/schemas/SandboxDiagnosticsInstance"}
+        sample: {$ref: "#/components/schemas/GuestDiagnosticSample"}
+    SandboxEnvdUsage:
+      type: object
+      additionalProperties: false
+      required: [cpu_count, cpu_used_pct, mem_total, mem_used]
+      description: "The e2b daemon's own figures, for a sandbox whose template runs it: what e2b's metrics answer. A figure the daemon did not report is absent."
+      properties:
+        cpu_count: {type: integer, format: int32, minimum: 0}
+        cpu_used_pct: {type: number, format: float, minimum: 0}
+        mem_total: {type: integer, format: int64, minimum: 0}
+        mem_used: {type: integer, format: int64, minimum: 0}
+        mem_cache: {type: integer, format: int64, minimum: 0}
+        disk_used: {type: integer, format: int64, minimum: 0}
+        disk_total: {type: integer, format: int64, minimum: 0}
+    SandboxExports:
+      type: object
+      required: [exports]
+      properties:
+        export_path: {type: string, minLength: 2, maxLength: 4096}
+        exports:
+          type: array
+          maxItems: 16
+          items: {$ref: "#/components/schemas/Export"}
+    SandboxGuestUsage:
+      type: object
+      additionalProperties: false
+      required: [uptime_us, process_count, load1_milli, mem_total_bytes, mem_available_bytes, oom_kills, recent_oom_kills, supervised]
+      description: The guest's own view of itself, as its agent reads it. oom_kills counts the processes the guest kernel's OOM killer ended since the guest booted; recent_oom_kills holds the latest of them, oldest first. supervised holds what the agent did with each application it keeps alive. hooks holds the latest run of each of the template's hooks.
+      properties:
+        uptime_us: {type: integer, format: int64, minimum: 0}
+        process_count: {type: integer, format: int64, minimum: 0}
+        load1_milli: {type: integer, format: int64, minimum: 0}
+        mem_total_bytes: {type: integer, format: int64, minimum: 0}
+        mem_available_bytes: {type: integer, format: int64, minimum: 0}
+        oom_kills: {type: integer, format: int64, minimum: 0}
+        recent_oom_kills:
+          type: array
+          maxItems: 32
+          items: {$ref: "#/components/schemas/GuestOomKill"}
+        supervised:
+          type: array
+          maxItems: 32
+          items: {$ref: "#/components/schemas/GuestSupervisedCommand"}
+        hooks:
+          type: array
+          maxItems: 2
+          items: {$ref: "#/components/schemas/GuestHookRun"}
+    SandboxHostUsage:
+      type: object
+      additionalProperties: false
+      required: [cpu_usec, memory_bytes]
+      description: The sandbox's VMM as its cgroup on the node counts it. memory_bytes includes page cache the VMM read in first, which other sandboxes may share. The io counters are absent on a node whose cgroups do not delegate the io controller.
+      properties:
+        cpu_usec: {type: integer, format: int64, minimum: 0}
+        memory_bytes: {type: integer, format: int64, minimum: 0}
+        memory_peak_bytes: {type: integer, format: int64, minimum: 0}
+        io_read_bytes: {type: integer, format: int64, minimum: 0}
+        io_write_bytes: {type: integer, format: int64, minimum: 0}
+    SandboxId: {type: string, pattern: "^ar1-[a-z0-9]{8}-[a-z0-9]{25}-[a-z0-9]{8}$"}
+    SandboxLimits:
+      type: object
+      additionalProperties: false
+      properties:
+        disk:
+          oneOf:
+            - {$ref: "#/components/schemas/TokenRate"}
+            - {type: "null"}
+        egress:
+          oneOf:
+            - {$ref: "#/components/schemas/TokenRate"}
+            - {type: "null"}
+    SandboxList:
+      type: object
+      required: [sandboxes, next_cursor, unreached_nodes, anchors_unread]
+      properties:
+        sandboxes:
+          type: array
+          items: {$ref: "#/components/schemas/Sandbox"}
+        next_cursor: {$ref: "#/components/schemas/NextCursor"}
+        unreached_nodes:
+          type: array
+          description: The nodes whose answer the list did not get.
+          items: {type: string}
+        anchors_unread: {type: boolean, description: Whether archived sandboxes could not be read.}
+    SandboxMemoryGuardRequest:
+      type: object
+      additionalProperties: false
+      required: [early_kill]
+      description: "Whether the guest's memory guard ends a process before the kernel would: at the workload's limit, or while its file pages churn. Absent means the node's default. Off, the guard only raises the limit where nothing is left to end, and the kernel alone ends processes."
+      properties:
+        early_kill: {type: boolean}
+    SandboxMountAccess: {type: string, enum: [read_only, exclusive, shared_write]}
+    SandboxNetworkUsage:
+      type: object
+      additionalProperties: false
+      required: [to_guest_bytes, to_guest_packets, from_guest_bytes, from_guest_packets, since_ms]
+      description: "The guest's network interface, as the node's network process counts it: every frame the guest sent or received, intercepted or not, since since_ms. A restart of the node's network process starts this count again, with a later since_ms."
+      properties:
+        to_guest_bytes: {type: integer, format: int64, minimum: 0}
+        to_guest_packets: {type: integer, format: int64, minimum: 0}
+        from_guest_bytes: {type: integer, format: int64, minimum: 0}
+        from_guest_packets: {type: integer, format: int64, minimum: 0}
+        since_ms: {type: integer, format: int64, minimum: 0}
+    SandboxSentryDump:
+      type: object
+      additionalProperties: false
+      required: [launcher, log, health]
+      description: "One sentry of the guest at the request: the stack of each of its threads, read from outside it, the newest lines of its log and its watchdog's check."
+      properties:
+        launcher: {$ref: "#/components/schemas/SandboxSentryLauncher"}
+        container: {type: string, maxLength: 1024}
+        dump: {type: string, maxLength: 1048576}
+        log: {type: string, maxLength: 65536}
+        health: {$ref: "#/components/schemas/SandboxSentryHealth"}
+        error: {type: string, maxLength: 1024}
+    SandboxSentryDumps:
+      type: object
+      additionalProperties: false
+      required: [sandbox_id, sentries]
+      properties:
+        sandbox_id: {$ref: "#/components/schemas/SandboxId"}
+        sentries:
+          type: array
+          maxItems: 64
+          items: {$ref: "#/components/schemas/SandboxSentryDump"}
+    SandboxSentryDumpsRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        containers:
+          type: array
+          maxItems: 64
+          items: {type: string, maxLength: 1024}
+    SandboxSentryHealth:
+      type: object
+      additionalProperties: false
+      required: [timeout_ms, table_busy, async_stuck_ms, stuck]
+      description: "The sentry's watchdog check: the tenant threads and the control requests stuck in it, whether its thread table stays held, and a dispatch of async events that does not end."
+      properties:
+        timeout_ms: {type: integer, format: int64, minimum: 0}
+        table_busy: {type: boolean}
+        async_stuck_ms: {type: integer, format: int64, minimum: 0}
+        stuck:
+          type: array
+          maxItems: 1024
+          items: {$ref: "#/components/schemas/SandboxSentryStuck"}
+    SandboxSentryLauncher: {type: string, enum: [agent, oci]}
+    SandboxSentryMetric:
+      type: object
+      additionalProperties: false
+      required: [name, kind, labels, value]
+      properties:
+        name: {type: string, maxLength: 128}
+        kind: {type: string, enum: [counter, gauge]}
+        labels:
+          type: object
+          additionalProperties: {type: string, maxLength: 256}
+        value: {type: integer, format: int64, minimum: 0}
+    SandboxSentryReport:
+      type: object
+      additionalProperties: false
+      required: [execution_id, stored_at_ms, launcher, log, log_dropped_bytes, metrics, health]
+      description: "What one sentry of the guest reported at one drain of its recording, where the drain found something: lines of its log, a finding of its watchdog, an error, or a sample of the guest past its watermark. launcher agent is the sentry that the guest's agent started, oci one that agentrun-sentry-oci started for the container that container names."
+      properties:
+        execution_id: {type: string, format: uuid, pattern: "^[0-9a-f]{32}$"}
+        stored_at_ms: {type: integer, format: int64, minimum: 0}
+        launcher: {$ref: "#/components/schemas/SandboxSentryLauncher"}
+        container: {type: string, maxLength: 1024}
+        log: {type: string, maxLength: 65536}
+        log_dropped_bytes: {type: integer, format: int64, minimum: 0}
+        metrics:
+          type: array
+          maxItems: 4096
+          items: {$ref: "#/components/schemas/SandboxSentryMetric"}
+        health: {$ref: "#/components/schemas/SandboxSentryHealth"}
+        error: {type: string, maxLength: 1024}
+    SandboxSentryStuck:
+      type: object
+      additionalProperties: false
+      required: [stuck_ms]
+      properties:
+        stuck_ms: {type: integer, format: int64, minimum: 0}
+        pid: {type: integer, format: int64}
+        tid: {type: integer, format: int64}
+        host_tid: {type: integer, format: int64}
+        comm: {type: string, maxLength: 64}
+        call: {type: integer, format: int64, minimum: 0}
+        request: {type: string, maxLength: 64}
+    SandboxState:
+      type: string
+      enum: [creating, restoring, running, snapshotting, forking, pausing, paused, archiving, resuming, rolling_back, killing, quarantined]
+      description: One public state of a sandbox.
+    SandboxUsage:
+      type: object
+      additionalProperties: false
+      required: [sandbox_id, execution_id, sampled_at_ms, host]
+      description: "One reading of a running sandbox's counters, which its node takes when it is asked and keeps nowhere. Every counter counts from the start of the run that execution_id names, and starts again from zero with the next run: a resume, a restore or a move. A rate is the difference of two readings of one run over the difference of their sampled_at_ms."
+      properties:
+        sandbox_id: {$ref: "#/components/schemas/SandboxId"}
+        execution_id: {$ref: "#/components/schemas/ExecutionId"}
+        sampled_at_ms: {type: integer, format: int64, minimum: 0}
+        host: {$ref: "#/components/schemas/SandboxHostUsage"}
+        network: {$ref: "#/components/schemas/SandboxNetworkUsage"}
+        guest: {$ref: "#/components/schemas/SandboxGuestUsage"}
+        envd: {$ref: "#/components/schemas/SandboxEnvdUsage"}
+        agent_unresponsive_since_ms:
+          type: integer
+          format: int64
+          minimum: 0
+          description: "Set while the node's periodic check finds the guest's agent not answering: since when, by the node's clock. The node reports it and ends nothing."
+    ServedFrom: {type: string, enum: [warm, snapshot, template]}
+    Snapshot:
+      type: object
+      description: A checkpoint the tenant may read.
+      required: [artifact_id, tenant_id, state, sandbox_id, vcpus, mem_mib, disk_mib, created_at_ms, updated_at_ms]
+      properties:
+        artifact_id: {$ref: "#/components/schemas/ArtifactId"}
+        tenant_id: {$ref: "#/components/schemas/TenantId"}
+        state: {$ref: "#/components/schemas/ArtifactState"}
+        sandbox_id:
+          oneOf:
+            - {$ref: "#/components/schemas/SandboxId"}
+            - {type: "null"}
+          description: The sandbox it was captured from.
+        vcpus: {type: [integer, "null"], format: int32, minimum: 1}
+        mem_mib: {type: [integer, "null"], format: int64, minimum: 1}
+        disk_mib: {type: [integer, "null"], format: int64, minimum: 1}
+        created_at_ms: {type: integer, format: int64, minimum: 0}
+        updated_at_ms: {type: integer, format: int64, minimum: 0}
+    SnapshotList:
+      type: object
+      required: [snapshots, next_cursor]
+      properties:
+        snapshots:
+          type: array
+          items: {$ref: "#/components/schemas/Snapshot"}
+        next_cursor: {$ref: "#/components/schemas/NextCursor"}
+    SnapshotRequest:
+      type: object
+      additionalProperties: false
+      required: []
+      properties:
+        publish:
+          type: boolean
+          description: Store the checkpoint durably. A standalone node refuses true; a cell defaults to true and refuses false.
+        memory_compression: {$ref: "#/components/schemas/MemoryCompression"}
+        hook_timeout_ms: {type: integer, format: int64, minimum: 1}
+        drop_page_cache: {type: boolean, default: false}
+    SnapshotRestore:
+      type: object
+      additionalProperties: false
+      description: A restore of a snapshot the caller may read.
+      required: [kind, snapshot]
+      properties:
+        kind: {type: string, enum: [snapshot]}
+        snapshot: {$ref: "#/components/schemas/ArtifactId"}
+    SourceClass: {type: string, enum: [local_complete, local_sparse, peer, oci_registry, object_store]}
+    SourcePolicy:
+      oneOf:
+        - {$ref: "#/components/schemas/LocalOnlySourcePolicy"}
+        - {$ref: "#/components/schemas/RemoteSourcePolicy"}
+      discriminator:
+        propertyName: kind
+        mapping: {local_only: "#/components/schemas/LocalOnlySourcePolicy", remote: "#/components/schemas/RemoteSourcePolicy"}
+    StartupCheckpoint:
+      type: object
+      required: [artifact_id, vcpus, mem_mib, built_at_ms]
+      properties:
+        artifact_id: {$ref: "#/components/schemas/ArtifactId"}
+        vcpus: {type: integer, format: int32, minimum: 1}
+        mem_mib: {type: integer, format: int64, minimum: 1}
+        built_at_ms: {type: integer, format: int64, minimum: 0}
+    StartupRestore:
+      type: object
+      additionalProperties: false
+      description: A restore of the template's startup checkpoint.
+      required: [kind]
+      properties:
+        kind: {type: string, enum: [startup]}
+    TcpReadiness:
+      type: object
+      additionalProperties: false
+      required: [kind, port]
+      properties:
+        kind: {type: string, enum: [tcp]}
+        port: {type: integer, format: int32, minimum: 1, maximum: 65535}
+    Template:
+      type: object
+      description: A template name at its latest version.
+      required: [owner, name, latest]
+      properties:
+        owner: {$ref: "#/components/schemas/TenantId"}
+        name: {$ref: "#/components/schemas/TemplateName"}
+        latest: {$ref: "#/components/schemas/TemplateVersion"}
+    TemplateDistribution:
+      type: object
+      required: [level, flat_disk, flat_memory, holders, flat_disk_nodes, flat_memory_nodes]
+      properties:
+        level:
+          oneOf:
+            - {$ref: "#/components/schemas/DistributionLevel"}
+            - {type: "null"}
+          description: The level asked; null once withdrawn.
+        flat_disk: {type: boolean}
+        flat_memory: {type: boolean}
+        holders:
+          type: array
+          description: The nodes that hold each level.
+          items: {$ref: "#/components/schemas/DistributionHolders"}
+        flat_disk_nodes:
+          type: array
+          items: {type: string}
+        flat_memory_nodes:
+          type: array
+          items: {type: string}
+    TemplateDistributionRequest:
+      type: object
+      additionalProperties: false
+      description: A settled form at a level that does not take it is refused.
+      required: [level]
+      properties:
+        level: {$ref: "#/components/schemas/DistributionLevel"}
+        flat_disk: {type: boolean}
+        flat_memory: {type: boolean}
+    TemplateExpiryHookAbort: {type: string, enum: [kill, filesystem_only]}
+    TemplateHook:
+      type: object
+      additionalProperties: false
+      required: [action, mode, on_failure, timeout_ms]
+      properties:
+        action: {$ref: "#/components/schemas/TemplateHookAction"}
+        mode: {$ref: "#/components/schemas/TemplateHookMode"}
+        on_failure: {$ref: "#/components/schemas/TemplateHookFailure"}
+        timeout_ms: {type: integer, format: int32, minimum: 100, maximum: 600000}
+        on_expiry_abort: {$ref: "#/components/schemas/TemplateExpiryHookAbort"}
+    TemplateHookAction:
+      oneOf:
+        - {$ref: "#/components/schemas/ExecReadiness"}
+        - {$ref: "#/components/schemas/HttpReadiness"}
+      discriminator:
+        propertyName: kind
+        mapping: {exec: "#/components/schemas/ExecReadiness", http: "#/components/schemas/HttpReadiness"}
+    TemplateHookFailure: {type: string, enum: [ignore, abort]}
+    TemplateHookMode: {type: string, enum: [sync, async]}
+    TemplateHooks:
+      type: object
+      additionalProperties: false
+      properties:
+        before_checkpoint: {$ref: "#/components/schemas/TemplateHook"}
+        after_restore: {$ref: "#/components/schemas/TemplateHook"}
+    TemplateList:
+      type: object
+      required: [templates, next_cursor]
+      properties:
+        templates:
+          type: array
+          items: {$ref: "#/components/schemas/Template"}
+        next_cursor: {$ref: "#/components/schemas/NextCursor"}
+    TemplateLiveness:
+      type: object
+      additionalProperties: false
+      required: [probe, period_ms, timeout_ms, failure_threshold]
+      properties:
+        probe: {$ref: "#/components/schemas/TemplateLivenessProbe"}
+        period_ms: {type: integer, format: int32, minimum: 1000, maximum: 600000}
+        timeout_ms: {type: integer, format: int32, minimum: 100, maximum: 60000}
+        failure_threshold: {type: integer, format: int32, minimum: 1, maximum: 100}
+        initial_delay_ms: {type: integer, format: int32, minimum: 0, maximum: 3600000}
+    TemplateLivenessProbe:
+      oneOf:
+        - {$ref: "#/components/schemas/TcpReadiness"}
+        - {$ref: "#/components/schemas/HttpReadiness"}
+      discriminator:
+        propertyName: kind
+        mapping: {tcp: "#/components/schemas/TcpReadiness", http: "#/components/schemas/HttpReadiness"}
+    TemplateMountSlot:
+      type: object
+      additionalProperties: false
+      required: [name, provider, access]
+      properties:
+        name: {type: string, pattern: "^[a-z0-9]([a-z0-9._-]*[a-z0-9])?$", maxLength: 32}
+        guest_path: {type: string, minLength: 2, maxLength: 4096}
+        provider: {type: string, pattern: "^[a-z0-9][a-z0-9.-]*$", maxLength: 64}
+        volume: {type: string, minLength: 1, maxLength: 256}
+        access: {$ref: "#/components/schemas/SandboxMountAccess"}
+        required: {type: boolean}
+    TemplateName: {type: string, pattern: "^[a-z0-9][a-z0-9._-]{0,127}$"}
+    TemplateReadiness:
+      type: object
+      additionalProperties: false
+      required: [probe, period_ms, timeout_secs]
+      properties:
+        probe: {$ref: "#/components/schemas/ReadinessProbe"}
+        period_ms: {type: integer, format: int32, minimum: 100, maximum: 60000}
+        timeout_secs: {type: integer, format: int32, minimum: 1, maximum: 1800}
+    TemplateRef:
+      type: string
+      minLength: 1
+      maxLength: 256
+      description: "A template version (`owner/name@N`), a template name (`owner/name`: the latest version, or for a startup restore the highest version with a ready startup checkpoint), or a bare name."
+    TemplateRegistration:
+      type: object
+      additionalProperties: false
+      description: Register a template version. The same content answers the version that holds it.
+      required: [backend, manifest_digest, manifest, origin, root, copies]
+      properties:
+        backend: {$ref: "#/components/schemas/Backend"}
+        manifest_digest: {$ref: "#/components/schemas/Digest"}
+        manifest: {type: object, description: The image manifest whose digest is `manifest_digest`.}
+        lower_manifests:
+          type: array
+          maxItems: 64
+          items: {type: object}
+        origin: {$ref: "#/components/schemas/OriginId"}
+        root: {$ref: "#/components/schemas/ObjectCopy"}
+        copies:
+          type: array
+          maxItems: 4096
+          description: The copy of every object the manifests name; a longer list is indexed first.
+          items: {$ref: "#/components/schemas/ObjectCopy"}
+        virtual_size: {type: integer, format: int64, minimum: 0, description: "The root disk's size in bytes, as its disk chain document states it: what each start of the version is charged at least. The publishing tool reports it."}
+        start: {$ref: "#/components/schemas/TemplateStart"}
+        mount_slots:
+          type: array
+          maxItems: 16
+          items: {$ref: "#/components/schemas/TemplateMountSlot"}
+        published: {type: boolean}
+        grants:
+          type: array
+          maxItems: 1024
+          uniqueItems: true
+          items: {$ref: "#/components/schemas/TenantId"}
+        tools_release: {$ref: "#/components/schemas/ToolsReleaseName"}
+    TemplateRestart: {type: string, enum: [never, on_failure, always]}
+    TemplateSentryOptions:
+      type: object
+      additionalProperties: false
+      properties:
+        cpu_mitigations: {type: boolean, default: false}
+        indirect_branch_barrier: {type: boolean, default: false}
+        user_namespace: {type: boolean, default: false}
+        landlock_file_rules: {type: boolean, default: true}
+        tenant_root: {type: boolean, default: true}
+        randomize_kstack_offset: {type: boolean, default: false}
+        init_on_alloc: {type: boolean, default: false}
+    TemplateStart:
+      type: object
+      additionalProperties: false
+      required: [argv, env, readiness]
+      properties:
+        stop: {$ref: "#/components/schemas/ApplicationStop"}
+        environment_reader_gid:
+          type: integer
+          format: int64
+          minimum: 0
+          maximum: 4294967294
+          description: Read-only group for the platform guest environment file; absent restricts it to root.
+        argv:
+          type: array
+          minItems: 1
+          maxItems: 256
+          items: {type: string, minLength: 1, maxLength: 4096}
+        env:
+          type: object
+          maxProperties: 128
+          additionalProperties: {type: string, maxLength: 32768}
+        cwd:
+          oneOf:
+            - {type: string, minLength: 1, maxLength: 4096}
+            - {type: "null"}
+        user:
+          oneOf:
+            - {type: string, minLength: 1, maxLength: 256}
+            - {type: "null"}
+        readiness: {$ref: "#/components/schemas/TemplateReadiness"}
+        liveness: {$ref: "#/components/schemas/TemplateLiveness"}
+        restart: {$ref: "#/components/schemas/TemplateRestart"}
+        envd: {type: boolean, default: false}
+        sentry: {type: boolean, default: false}
+        sentry_options: {$ref: "#/components/schemas/TemplateSentryOptions"}
+        disk_atime: {$ref: "#/components/schemas/DiskAtime"}
+        dev_shm_mib: {type: integer, format: int32, minimum: 1, maximum: 1048576}
+        hooks: {$ref: "#/components/schemas/TemplateHooks"}
+    TemplateStartupRequest:
+      type: object
+      additionalProperties: false
+      required: []
+      properties:
+        version: {type: integer, format: int64, minimum: 1, maximum: 4294967295}
+        vcpus: {type: integer, format: int32, minimum: 1, maximum: 32}
+        mem_mib: {type: integer, format: int64, minimum: 1}
+        class: {$ref: "#/components/schemas/SandboxClass"}
+        memory_compression: {$ref: "#/components/schemas/MemoryCompression"}
+        hydrate:
+          type: boolean
+          default: true
+          description: False fills nothing into the build node's hydration store for this build. Part of the request's identity only where named.
+    TemplateVersion:
+      type: object
+      description: One version of a template.
+      required: [owner, name, version, backend, manifest_digest, origin, start, mount_slots, tools_release, published, startups, created_at_ms]
+      properties:
+        owner: {$ref: "#/components/schemas/TenantId"}
+        name: {$ref: "#/components/schemas/TemplateName"}
+        version: {type: integer, format: int64, minimum: 1, maximum: 4294967295, description: N of `owner/name@N`; never reused.}
+        backend: {$ref: "#/components/schemas/Backend"}
+        manifest_digest: {$ref: "#/components/schemas/Digest", description: The image digest.}
+        origin: {$ref: "#/components/schemas/OriginId"}
+        start:
+          oneOf:
+            - {$ref: "#/components/schemas/TemplateStart"}
+            - {type: "null"}
+        mount_slots:
+          type: array
+          maxItems: 16
+          items: {$ref: "#/components/schemas/TemplateMountSlot"}
+        tools_release:
+          oneOf:
+            - {$ref: "#/components/schemas/ToolsReleaseName"}
+            - {type: "null"}
+        published: {type: boolean}
+        startups:
+          type: array
+          maxItems: 8
+          items: {$ref: "#/components/schemas/StartupCheckpoint"}
+        created_at_ms: {type: integer, format: int64, minimum: 0}
+    TemplateVersionList:
+      type: object
+      description: Oldest first.
+      required: [versions, next_cursor]
+      properties:
+        versions:
+          type: array
+          items: {$ref: "#/components/schemas/TemplateVersion"}
+        next_cursor: {$ref: "#/components/schemas/NextCursor"}
+    TenantId: {type: string, pattern: "^[a-z0-9]{8}$", minLength: 8, maxLength: 8}
+    TokenRate:
+      type: object
+      additionalProperties: false
+      required: [burst_secs]
+      properties:
+        bytes_per_sec: {type: [integer, "null"], format: int64, minimum: 1}
+        operations_per_sec: {type: [integer, "null"], format: int64, minimum: 1}
+        burst_secs: {type: integer, format: int32, minimum: 1, maximum: 3600}
+    Toolkit:
+      type: object
+      required: [toolkit_id, state, pushed, created_at_ms]
+      properties:
+        toolkit_id: {$ref: "#/components/schemas/ArtifactId"}
+        state: {$ref: "#/components/schemas/ToolkitState"}
+        digest: {$ref: "#/components/schemas/ImageDigest", description: "The image digest, once ready."}
+        size_bytes: {type: integer, format: int64, minimum: 1}
+        pushed: {type: boolean, description: Whether nodes hold the image ahead of starts.}
+        description: {type: string, maxLength: 1024}
+        created_at_ms: {type: integer, format: int64, minimum: 0}
+    ToolkitAccepted:
+      type: object
+      required: [toolkit, operation]
+      properties:
+        toolkit: {$ref: "#/components/schemas/Toolkit"}
+        operation: {$ref: "#/components/schemas/Operation"}
+    ToolkitDistributionRequest:
+      type: object
+      additionalProperties: false
+      required: [pushed]
+      properties:
+        pushed: {type: boolean}
+    ToolkitFormat: {type: string, enum: [directory, file, tar, tar.gz, zip]}
+    ToolkitList:
+      type: object
+      required: [toolkits, next_cursor]
+      properties:
+        toolkits:
+          type: array
+          items: {$ref: "#/components/schemas/Toolkit"}
+        next_cursor: {$ref: "#/components/schemas/NextCursor"}
+    ToolkitMountMode: {type: string, enum: [ro, rw]}
+    ToolkitMountRequest:
+      type: object
+      additionalProperties: false
+      required: [toolkit, path]
+      properties:
+        toolkit: {$ref: "#/components/schemas/ArtifactId"}
+        path: {type: string, minLength: 2, maxLength: 4096}
+        mode: {$ref: "#/components/schemas/ToolkitMountMode"}
+    ToolkitOwner:
+      type: object
+      additionalProperties: false
+      required: [uid, gid]
+      properties:
+        uid: {type: integer, format: int64, minimum: 0, maximum: 4294967294}
+        gid: {type: integer, format: int64, minimum: 0, maximum: 4294967294}
+    ToolkitRequest:
+      type: object
+      additionalProperties: false
+      required: [source, format]
+      properties:
+        source:
+          $ref: "#/components/schemas/ToolkitSource"
+          description: The source key reaches the building node alone; no record keeps it or the URL's query.
+        format: {$ref: "#/components/schemas/ToolkitFormat"}
+        extract: {type: boolean}
+        owner: {$ref: "#/components/schemas/ToolkitOwner"}
+        pushed: {type: boolean}
+        description: {type: string, maxLength: 1024}
+    ToolkitSource:
+      type: object
+      additionalProperties: false
+      required: [url]
+      properties:
+        url: {type: string, minLength: 8, maxLength: 4096}
+        endpoint: {type: string, minLength: 8, maxLength: 1024}
+        region: {type: string, minLength: 1, maxLength: 64}
+        access_key_id: {type: string, minLength: 1, maxLength: 256}
+        secret_access_key: {type: string, minLength: 1, maxLength: 1024}
+        session_token: {type: string, minLength: 1, maxLength: 4096}
+    ToolkitState: {type: string, enum: [building, ready, failed]}
+    ToolsReleaseName: {type: string, pattern: "^[a-z0-9][a-z0-9._-]{0,63}$"}
+    UpdateEnvironmentRequest:
+      type: object
+      additionalProperties: false
+      description: Names and values total at most 131,072 UTF-8 bytes; NUL and reserved platform names are refused.
+      required: [expected_epoch, expected_revision, mode, env, remove]
+      properties:
+        expected_epoch: {type: string, pattern: "^[0-9a-f]{32}$"}
+        expected_revision: {type: integer, format: int64, minimum: 0}
+        mode: {$ref: "#/components/schemas/EnvironmentUpdateMode"}
+        env: {$ref: "#/components/schemas/Env", description: "An empty string is a value, not a deletion."}
+        remove:
+          type: array
+          maxItems: 128
+          uniqueItems: true
+          items: {type: string, maxLength: 256}
+        reader_gid: {type: integer, format: int64, minimum: 0, maximum: 4294967294}
+    UpdateNetworkPolicyRequest:
+      type: object
+      additionalProperties: false
+      description: Change the policy selection live. The DNS servers never change on a live update.
+      required: [expected_revision, policy]
+      properties:
+        expected_revision: {type: integer, format: int64, minimum: 1}
+        policy: {$ref: "#/components/schemas/NetworkPolicySelection"}
+    VcpusResize:
+      type: object
+      additionalProperties: false
+      required: [max_vcpus]
+      properties:
+        max_vcpus: {type: integer, format: int32, minimum: 1, maximum: 32}
+    WarmFailure:
+      type: object
+      additionalProperties: false
+      required: [reason, message, at]
+      properties:
+        reason:
+          type: string
+          enum: [snapshot_not_ready, snapshot_not_restorable, quota_exhausted, capacity_unavailable, template_unavailable, not_ready, create_failed]
+        message: {type: string}
+        at: {type: integer, format: int64}
+    WarmProfile:
+      type: object
+      required: [profile_id, source, count, frozen_count, network, ready, creating, frozen_ready, frozen_creating, last_failure, created_at_ms, updated_at_ms]
+      properties:
+        profile_id: {$ref: "#/components/schemas/WarmProfileId"}
+        source: {$ref: "#/components/schemas/WarmSource"}
+        count: {type: integer, format: int32, minimum: 1}
+        frozen_count: {type: integer, format: int32, minimum: 0}
+        network:
+          oneOf:
+            - {$ref: "#/components/schemas/NetworkInput"}
+            - {type: "null"}
+        ready: {type: integer, format: int64, minimum: 0, description: As the replica last heard.}
+        creating: {type: integer, format: int64, minimum: 0}
+        frozen_ready: {type: integer, format: int64, minimum: 0}
+        frozen_creating: {type: integer, format: int64, minimum: 0}
+        last_failure:
+          oneOf:
+            - {$ref: "#/components/schemas/WarmFailure"}
+            - {type: "null"}
+        created_at_ms: {type: integer, format: int64, minimum: 0}
+        updated_at_ms: {type: integer, format: int64, minimum: 0}
+    WarmProfileId: {type: string, pattern: "^[a-z0-9][a-z0-9._-]{0,62}$"}
+    WarmProfileList:
+      type: object
+      required: [profiles, next_cursor]
+      properties:
+        profiles:
+          type: array
+          items: {$ref: "#/components/schemas/WarmProfile"}
+        next_cursor: {$ref: "#/components/schemas/NextCursor"}
+    WarmProfileRequest:
+      type: object
+      additionalProperties: false
+      required: [source, count]
+      properties:
+        source: {$ref: "#/components/schemas/WarmSource", description: A bare template name is refused.}
+        count: {type: integer, format: int32, minimum: 1}
+        frozen_count: {type: integer, format: int32, minimum: 0, default: 0}
+        network: {$ref: "#/components/schemas/NetworkInput"}
+    WarmRestoreStart:
+      type: object
+      additionalProperties: false
+      required: [kind, template]
+      properties:
+        kind: {type: string, enum: [restore]}
+        template: {type: string, minLength: 1, maxLength: 256}
+    WarmSource:
+      oneOf:
+        - {$ref: "#/components/schemas/BootStart"}
+        - {$ref: "#/components/schemas/WarmRestoreStart"}
+      discriminator:
+        propertyName: kind
+        mapping: {boot: "#/components/schemas/BootStart", restore: "#/components/schemas/WarmRestoreStart"}

@@ -1,0 +1,166 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+
+use agentrun_node_config::NodeConfiguration;
+use tokio_util::sync::CancellationToken;
+
+use super::{hydration_dirs, run, settings, start_time_of};
+use crate::start::RunMode;
+use crate::testkit::{node_file, notified, short_dir, wait_for};
+
+fn configuration(root: &Path) -> NodeConfiguration {
+    let text = node_file(root);
+    let mut configuration = NodeConfiguration::parse(&text).unwrap();
+    configuration.node.max_sandboxes = 4;
+    configuration
+}
+
+#[test]
+fn the_remote_process_reads_its_view_of_the_node_file() {
+    let root = Path::new("/srv/n");
+    let mut configuration = configuration(root);
+    configuration.remote.device_ring_threads = 8;
+    let settings = settings(&configuration);
+    assert_eq!(settings.unit.socket(), root.join("run/remote.sock"));
+    assert_eq!(settings.unit.lock_path(), root.join("run/remote.lock"));
+    assert_eq!(settings.unit.system_dir, root.join("system"));
+    assert_eq!(settings.bounds.device_ring_threads, 8);
+    assert_eq!(
+        hydration_dirs(&configuration, &settings),
+        vec![root.join("system/hydrated")],
+        "the data directory is the system directory by default"
+    );
+    configuration.hydration.dirs = vec!["/fast/hydrated".into()];
+    let settings = super::settings(&configuration);
+    assert_eq!(
+        hydration_dirs(&configuration, &settings),
+        vec![Path::new("/fast/hydrated").to_path_buf()]
+    );
+}
+
+#[test]
+fn the_start_time_is_field_22_of_the_stat_line() {
+    let stat = "4242 (agentrund (remote)) S 1 4242 4242 0 -1 4194560 120 0 0 0 1 2 0 0 20 0 18 0 987654 123456 789";
+    assert_eq!(start_time_of(stat), Some(987_654));
+    assert_eq!(start_time_of("garbage"), None);
+}
+
+#[test]
+fn the_remote_process_is_ready_once_its_socket_is_bound_and_stops_when_asked() {
+    let dir = short_dir("rp");
+    let (socket, manager) = notified(dir.path());
+    let configuration = configuration(dir.path());
+    let stop = CancellationToken::new();
+    let running = std::thread::spawn({
+        let stop = stop.clone();
+        move || run(&configuration, manager, stop, RunMode::EMBEDDED)
+    });
+    let seen = wait_for(&socket, "READY=1");
+    assert!(
+        seen.iter()
+            .any(|message| message == "FDSTORE=1\nFDNAME=remote"),
+        "the channel socket is kept: {seen:?}"
+    );
+    let channel = dir.path().join("run/remote.sock");
+    let mode = std::fs::metadata(&channel).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    assert!(std::os::unix::net::UnixStream::connect(&channel).is_ok());
+    wait_for(&socket, "STATUS=serving");
+    stop.cancel();
+    wait_for(&socket, "STOPPING=1");
+    running.join().unwrap().unwrap();
+}
+
+#[test]
+fn a_standalone_node_s_remote_process_asks_no_cell() {
+    let root = Path::new("/srv/n");
+    let configuration = configuration(root);
+    assert!(super::RemoteCell::of(&configuration).unwrap().is_none());
+    let mut managed = configuration.clone();
+    managed.node.managed = true;
+    managed.node.control_plane_url = None;
+    assert!(
+        super::RemoteCell::of(&managed).is_err(),
+        "a managed node names its cell"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_remote_process_asks_its_cell_with_the_node_token_and_reads_a_rotated_one() {
+    use agentrun_remote::copies::{CellCalls, present_path};
+    use axum::Json;
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::routing::post;
+    use parking_lot::Mutex;
+    use std::sync::Arc;
+
+    // A short root: the node file's socket paths must fit `sun_path`.
+    let dir = short_dir("rc");
+    let token_file = dir.path().join("node.token");
+    let write_token = |token: &str| {
+        std::fs::write(&token_file, token).unwrap();
+        std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    write_token("old-node-token");
+    let seen: Arc<Mutex<Vec<(String, String, serde_json::Value)>>> = Arc::default();
+    let router = axum::Router::new().route(
+        "/internal/v1/origins/{origin}/copies:present",
+        post({
+            let seen = Arc::clone(&seen);
+            move |axum::extract::Path(origin): axum::extract::Path<String>,
+                  headers: HeaderMap,
+                  Json(body): Json<serde_json::Value>| {
+                let seen = Arc::clone(&seen);
+                async move {
+                    let token = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or_default()
+                        .to_owned();
+                    seen.lock().push((origin, token.clone(), body));
+                    if token == "Bearer new-node-token" {
+                        (StatusCode::OK, Json(serde_json::json!({"copies": []})))
+                    } else {
+                        (StatusCode::UNAUTHORIZED, Json(serde_json::json!({})))
+                    }
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await });
+
+    let mut configuration = configuration(dir.path());
+    configuration.node.managed = true;
+    configuration.node.control_plane_url = Some(format!("http://{address}"));
+    configuration.node.node_token_file = Some(token_file.clone());
+    let cell = super::RemoteCell::of(&configuration).unwrap().unwrap();
+    let path = present_path("drill");
+    let body = serde_json::json!({"names": ["sha256:00"]});
+    // The cell refuses the token the process started with, and the file holds no other.
+    let (status, _) = cell.post(&path, &body).await.unwrap();
+    assert_eq!(status, 401);
+    // The node's token rotates: the next call the cell refuses reads it again and is sent again.
+    write_token("new-node-token");
+    let (status, answer) = cell.post(&path, &body).await.unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(&answer[..], br#"{"copies":[]}"#);
+    let seen = seen.lock();
+    assert!(
+        seen.iter()
+            .all(|(origin, _, sent)| origin == "drill" && *sent == body)
+    );
+    assert_eq!(
+        seen.iter()
+            .map(|(_, token, _)| token.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "Bearer old-node-token",
+            "Bearer old-node-token",
+            "Bearer new-node-token"
+        ]
+    );
+}

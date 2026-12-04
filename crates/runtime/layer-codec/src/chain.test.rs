@@ -1,0 +1,92 @@
+use super::{ChainReader, OpenLayer, overlay};
+use crate::lsmt::{LayerEncoder, SegmentMapping};
+use crate::zfile::{ReadScratch, ZFileEncoder};
+
+const DISK: u64 = 4 << 20;
+
+fn m(offset: u64, length: u64, media: u64, zeroed: bool) -> SegmentMapping {
+    SegmentMapping::new(offset, length, media, zeroed).unwrap()
+}
+
+fn spans(view: &[SegmentMapping]) -> Vec<(u64, u64, u64, bool, u8)> {
+    view.iter()
+        .map(|m| {
+            (
+                m.offset(),
+                m.length(),
+                m.media_offset(),
+                m.zeroed(),
+                m.tag(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_later_layer_overwrites_what_it_covers() {
+    let base = overlay(&[], &[m(0, 100, 8, false), m(200, 50, 0, true)], 0);
+    let view = overlay(&base, &[m(10, 20, 8, false), m(90, 120, 30, true)], 1);
+    assert_eq!(
+        spans(&view),
+        vec![
+            (0, 10, 8, false, 0),
+            (10, 20, 8, false, 1),
+            (30, 60, 38, false, 0),
+            (90, 120, 30, true, 1),
+            (210, 40, 0, true, 0),
+        ]
+    );
+}
+
+fn layer(runs: &[(u64, Option<u8>, u64)]) -> Vec<u8> {
+    let mut encoder = LayerEncoder::new(Vec::new(), DISK).unwrap();
+    for &(offset, fill, length) in runs {
+        match fill {
+            Some(byte) => encoder.data(offset, &vec![byte; length as usize]).unwrap(),
+            None => encoder.zero(offset, length).unwrap(),
+        }
+    }
+    encoder.finish().unwrap().0
+}
+
+fn zfile(raw: &[u8], block: u32) -> Vec<u8> {
+    let mut encoder = ZFileEncoder::new(Vec::new(), block).unwrap();
+    encoder.push(raw).unwrap();
+    encoder.finish().unwrap().0
+}
+
+#[test]
+fn a_chain_reads_as_its_merged_disk() {
+    let base = layer(&[(0, Some(1), 1 << 20), (2 << 20, Some(2), 4096)]);
+    let top = layer(&[
+        (4096, Some(3), 8192),
+        (512 << 10, None, 4096),
+        (2 << 20, None, 512),
+    ]);
+    let mut expected = vec![0u8; DISK as usize];
+    expected[..1 << 20].fill(1);
+    expected[2 << 20..(2 << 20) + 4096].fill(2);
+    expected[4096..4096 + 8192].fill(3);
+    expected[512 << 10..(512 << 10) + 4096].fill(0);
+    expected[2 << 20..(2 << 20) + 512].fill(0);
+    for encode in [None, Some(4096), Some(65_536)] {
+        let store = |raw: &Vec<u8>| match encode {
+            Some(block) => zfile(raw, block),
+            None => raw.clone(),
+        };
+        let layers = vec![
+            OpenLayer::open(store(&base)).unwrap(),
+            OpenLayer::open(store(&top)).unwrap(),
+        ];
+        let chain = ChainReader::from_layers(DISK, layers).unwrap();
+        let mut scratch = ReadScratch::new();
+        let mut disk = vec![0xffu8; DISK as usize];
+        chain.read(0, &mut disk, &mut scratch).unwrap();
+        assert!(disk == expected, "{encode:?}");
+        let mut piece = vec![0u8; 10_000];
+        chain.read(4000, &mut piece, &mut scratch).unwrap();
+        assert_eq!(piece, expected[4000..14_000]);
+        let mut past = [0u8; 1];
+        assert!(chain.read(DISK, &mut past, &mut scratch).is_err());
+    }
+}

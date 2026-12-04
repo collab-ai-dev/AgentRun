@@ -1,0 +1,249 @@
+//! The in-process interface the API server implements for the facade: authorization, the rate check, the
+//! catalogs the facade reads, and the native sandbox operations, each run through the server's service layer
+//! with no network hop. The facade holds no state, no limiter and no credential store of its own.
+
+use std::future::Future;
+use std::sync::Arc;
+
+use agentrun_api::models::{
+    CreateSandboxRequest, CreateSource, IngressTicket, IngressTicketRequest, NetworkInput,
+    Operation, PatchSandboxRequest, PauseRequest, ResumeRequest, Sandbox, SandboxList,
+    SandboxState, SandboxUsage,
+};
+use agentrun_domain::{IdempotencyKey, PageLimit, TemplatePin};
+use agentrun_identity::{SandboxId, TemplateVersion, TenantId};
+
+use crate::auth::{KeyEntry, KeyRing};
+use crate::error::NativeError;
+
+/// An authenticated caller: the tenant a key authorizes, under the credential epoch it was checked at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Caller {
+    /// The tenant.
+    pub tenant: TenantId,
+    /// The tenant's credential epoch the key was checked against.
+    pub credential_epoch: u64,
+}
+
+/// The native rate group of a call, which the backend checks against the tenant's budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RateGroup {
+    /// A create.
+    Create,
+    /// A list.
+    List,
+    /// A read: a sandbox's record or its metrics.
+    Read,
+    /// A kill.
+    Delete,
+    /// A pause, against the budget of the one sandbox.
+    Pause(SandboxId),
+    /// A connect, which issues a ticket.
+    Ticket,
+    /// Every other mutation: a timeout.
+    Mutate,
+}
+
+/// The backend's verdict on a rate check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RateDecision {
+    /// Whether the call may run.
+    pub verdict: RateVerdict,
+    /// The `RateLimit-*` headers of the answer; `None` where the limiter only counts (shadow mode) or the
+    /// group is unlimited.
+    pub headers: Option<RateHeaders>,
+}
+
+impl RateDecision {
+    /// A call admitted with no `RateLimit-*` headers.
+    pub const UNLIMITED: RateDecision = RateDecision {
+        verdict: RateVerdict::Admitted,
+        headers: None,
+    };
+}
+
+/// Whether a call may run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RateVerdict {
+    /// The call runs.
+    Admitted,
+    /// The budget is spent: the call answers `429` with `Retry-After`.
+    Limited {
+        /// Whole seconds until a retry may pass, at least 1.
+        retry_after_secs: u64,
+    },
+}
+
+/// The values of the `RateLimit-*` headers of a rate-checked answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RateHeaders {
+    /// `RateLimit-Limit`: the burst this replica allows.
+    pub limit: u64,
+    /// `RateLimit-Remaining`: the requests left in the burst.
+    pub remaining: u64,
+    /// `RateLimit-Reset`: whole seconds until the budget is full again.
+    pub reset_secs: u64,
+}
+
+/// A template version as a create resolves it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedTemplate {
+    /// The exact version, `owner/name@N`.
+    pub version: TemplateVersion,
+    /// The version's artifact ID, which E2B answers as `templateID`.
+    pub artifact_id: String,
+    /// Whether the version's start runs the SDK daemon (`start.envd`).
+    pub envd: bool,
+    /// The SDK daemon release the version pins.
+    pub envd_version: String,
+    /// Whether a startup checkpoint of the version is ready on at least one node: the start is then a
+    /// restore, which never falls back to a boot; otherwise a boot.
+    pub startup_ready: bool,
+}
+
+/// A native list query.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeListQuery {
+    /// The native states to list; never empty.
+    pub states: Vec<SandboxState>,
+    /// Label filters, each `key` equal to `value`; every one must match.
+    pub labels: Vec<(String, String)>,
+    /// The page size.
+    pub limit: PageLimit,
+    /// The native cursor of the page, or `None` for the first.
+    pub cursor: Option<String>,
+    /// Whether the list fails instead of answering a partial page. The facade always lists best effort.
+    pub consistent: bool,
+}
+
+/// What a native pause answered.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PauseOutcome {
+    /// A local pause (or a pause of a sandbox its node holds paused): the record.
+    Paused(Box<Sandbox>),
+    /// An archived pause: the operation the node commits.
+    Accepted(Box<Operation>),
+}
+
+/// The API server's side of the facade.
+///
+/// Each native operation is the one a native route runs, with the caller's authorization, and fails with the
+/// native route's answer ([`NativeError`]). A mutation carries the idempotency key the facade minted for it.
+pub trait FacadeBackend: Send + Sync + 'static {
+    /// The keys currently configured; the server swaps the ring whole on a reload.
+    fn key_ring(&self) -> Arc<KeyRing>;
+
+    /// Authorizes the tenant a key belongs to: a stale credential epoch or a revoked tenant is `forbidden`.
+    fn authorize(&self, key: &KeyEntry) -> Result<Caller, NativeError>;
+
+    /// Checks one call against the tenant's budget of its group, in the replica's own limiter.
+    fn check_rate(&self, caller: &Caller, group: RateGroup) -> RateDecision;
+
+    /// The current time, in Unix milliseconds.
+    fn now_unix_ms(&self) -> u64;
+
+    /// The SDK daemon release of a tools image, from the replica's in-memory tools catalog; `None` while the
+    /// catalog does not know it.
+    fn envd_release(&self, tools_image: &str) -> Option<String>;
+
+    /// Resolves a template reference the caller may read: its latest version, or the version it names.
+    fn resolve_template(
+        &self,
+        caller: &Caller,
+        template: &TemplatePin,
+    ) -> impl Future<Output = Result<ResolvedTemplate, NativeError>> + Send;
+
+    /// The network a native create of `source` takes when it names none: the tenant's warm profile's, else
+    /// the deployment's default.
+    fn default_network(
+        &self,
+        caller: &Caller,
+        source: &CreateSource,
+    ) -> impl Future<Output = Result<NetworkInput, NativeError>> + Send;
+
+    /// Creates a sandbox and answers its record once the guest is ready.
+    fn create(
+        &self,
+        caller: &Caller,
+        request: CreateSandboxRequest,
+    ) -> impl Future<Output = Result<Sandbox, NativeError>> + Send;
+
+    /// Reads a sandbox's record.
+    fn get(
+        &self,
+        caller: &Caller,
+        sandbox: SandboxId,
+    ) -> impl Future<Output = Result<Sandbox, NativeError>> + Send;
+
+    /// Lists sandboxes.
+    fn list(
+        &self,
+        caller: &Caller,
+        query: NativeListQuery,
+    ) -> impl Future<Output = Result<SandboxList, NativeError>> + Send;
+
+    /// Kills a running sandbox or deletes a paused one, and answers the final record.
+    fn kill(
+        &self,
+        caller: &Caller,
+        sandbox: SandboxId,
+        key: IdempotencyKey,
+    ) -> impl Future<Output = Result<Sandbox, NativeError>> + Send;
+
+    /// Pauses a sandbox.
+    fn pause(
+        &self,
+        caller: &Caller,
+        sandbox: SandboxId,
+        request: PauseRequest,
+        key: IdempotencyKey,
+    ) -> impl Future<Output = Result<PauseOutcome, NativeError>> + Send;
+
+    /// Reads the latest snapshot of an operation a pause answered.
+    fn operation(
+        &self,
+        caller: &Caller,
+        operation: &Operation,
+    ) -> impl Future<Output = Result<Operation, NativeError>> + Send;
+
+    /// Resumes a paused sandbox, or joins a restore of it in flight; a running sandbox answers its record.
+    fn resume(
+        &self,
+        caller: &Caller,
+        sandbox: SandboxId,
+        request: ResumeRequest,
+        key: IdempotencyKey,
+    ) -> impl Future<Output = Result<Sandbox, NativeError>> + Send;
+
+    /// Changes a sandbox's labels or lifecycle.
+    fn patch(
+        &self,
+        caller: &Caller,
+        sandbox: SandboxId,
+        request: PatchSandboxRequest,
+        key: IdempotencyKey,
+    ) -> impl Future<Output = Result<Sandbox, NativeError>> + Send;
+
+    /// Sets a running sandbox's deadline to now plus its TTL.
+    fn touch(
+        &self,
+        caller: &Caller,
+        sandbox: SandboxId,
+        key: IdempotencyKey,
+    ) -> impl Future<Output = Result<Sandbox, NativeError>> + Send;
+
+    /// Reads a running sandbox's counters, the SDK daemon's figures included where it reports them.
+    fn usage(
+        &self,
+        caller: &Caller,
+        sandbox: SandboxId,
+    ) -> impl Future<Output = Result<SandboxUsage, NativeError>> + Send;
+
+    /// Issues a data-plane ticket for one port of a sandbox.
+    fn issue_ticket(
+        &self,
+        caller: &Caller,
+        sandbox: SandboxId,
+        request: IngressTicketRequest,
+    ) -> impl Future<Output = Result<IngressTicket, NativeError>> + Send;
+}

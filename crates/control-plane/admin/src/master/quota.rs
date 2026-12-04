@@ -1,0 +1,182 @@
+//! Quota reconciliation, every quota interval, by the tenure holder only:
+//!
+//! 1. Take the admitted incarnations from the registry.
+//! 2. Keep those whose stream here delivered its inventory, a report and a roster reset, and
+//!    spoke within three beats.
+//! 3. Write nothing when that set is empty.
+//! 4. Count unique sandboxes per tenant: every sandbox in the live rosters, plus archived
+//!    anchors, less deleted anchors.
+//! 5. Write each approximate tenant's count under the tenure fence; a tenant written before and
+//!    absent now is written zero, so a node that is admitted and not live holds nothing.
+//!
+//! A roster entry whose tenant differs from the tenant its sandbox ID encodes fails the round.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
+use agentrun_identity::SandboxId;
+use agentrun_internal_api::models::{AnchorStateQuery, QuotaMode};
+
+use crate::context::{Context, Ports};
+use crate::error::{MalformedSnafu, Result};
+use crate::facts::{FactView, RosterSandbox};
+use crate::master::{Policies, call};
+use crate::quota::QuotaSink;
+use crate::registry::Registry;
+use crate::store::StoreApi;
+use crate::tenure::Held;
+
+/// Sandbox IDs one anchor state query names at most.
+pub const STATE_QUERY: usize = 1024;
+
+/// What the step remembers between rounds.
+#[derive(Debug, Default)]
+pub struct QuotaMemory {
+    last: Option<Duration>,
+    written: BTreeSet<String>,
+}
+
+/// The roster sandboxes of the live admitted streams, by sandbox ID; `None` with no live stream.
+pub fn live_rosters<'a>(
+    registry: &Registry,
+    views: &'a [crate::facts::NodeView],
+    now_ms: i64,
+) -> Option<BTreeMap<&'a str, &'a RosterSandbox>> {
+    let mut live = false;
+    let mut out = BTreeMap::new();
+    for view in views {
+        let admitted = registry
+            .get_identity(&view.node)
+            .is_some_and(|r| r.admitted);
+        let Some(roster) = view.fresh_roster(now_ms).filter(|_| admitted) else {
+            continue;
+        };
+        live = true;
+        for s in roster {
+            out.insert(s.sandbox_id.as_str(), s);
+        }
+    }
+    live.then_some(out)
+}
+
+/// Checks that each entry's tenant is the one its ID encodes.
+pub fn check_tenants(roster: &BTreeMap<&str, &RosterSandbox>) -> Result<()> {
+    for (id, s) in roster {
+        let encoded = SandboxId::parse(id).map(|i| i.tenant().to_string());
+        if encoded.as_deref().ok() != Some(s.tenant_id.as_str()) {
+            return MalformedSnafu {
+                what: "a roster entry",
+                reason: format!("{id} is reported for tenant {}", s.tenant_id),
+            }
+            .fail();
+        }
+    }
+    Ok(())
+}
+
+/// The counts to write: live roster sandboxes neither archived nor ended, plus each tenant's
+/// archived anchors; tenants written before and absent now are written zero.
+pub fn counts(
+    roster: &BTreeMap<&str, &RosterSandbox>,
+    archived: &BTreeSet<String>,
+    ended: &BTreeSet<String>,
+    archived_counts: &BTreeMap<String, u64>,
+    written_before: &BTreeSet<String>,
+) -> BTreeMap<String, u64> {
+    let mut out: BTreeMap<String, u64> = BTreeMap::new();
+    for (id, s) in roster {
+        if archived.contains(*id) || ended.contains(*id) {
+            continue;
+        }
+        *out.entry(s.tenant_id.clone()).or_insert(0) += 1;
+    }
+    for (tenant, n) in archived_counts {
+        *out.entry(tenant.clone()).or_insert(0) += n;
+    }
+    for tenant in written_before {
+        out.entry(tenant.clone()).or_insert(0);
+    }
+    out
+}
+
+/// One step.
+pub async fn run<P: Ports>(
+    ctx: &Context<P>,
+    registry: &Registry,
+    policies: &Policies,
+    memory: &mut QuotaMemory,
+    held: Held,
+) -> Result<()> {
+    let now = ctx.clock.monotonic();
+    if memory
+        .last
+        .is_some_and(|last| now.saturating_sub(last) < ctx.settings.quota_reconcile_interval)
+    {
+        return Ok(());
+    }
+    memory.last = Some(now);
+    let views = ctx.facts.views();
+    let Some(roster) = live_rosters(registry, &views, ctx.now_ms()) else {
+        return Ok(());
+    };
+    check_tenants(&roster)?;
+    let mut archived = BTreeSet::new();
+    let mut ended = BTreeSet::new();
+    let ids: Vec<&str> = roster.keys().copied().collect();
+    for chunk in ids.chunks(STATE_QUERY) {
+        let states = ctx
+            .store
+            .anchor_states(&AnchorStateQuery {
+                sandbox_ids: chunk.iter().map(|s| (*s).to_owned()).collect(),
+            })
+            .await
+            .map_err(call("read anchor states"))?;
+        archived.extend(states.archived);
+        ended.extend(states.ended);
+    }
+    let archived_counts: BTreeMap<String, u64> = ctx
+        .store
+        .archived_counts()
+        .await
+        .map_err(call("read archived counts"))?
+        .tenants
+        .into_iter()
+        .map(|t| (t.tenant_id, t.archived))
+        .collect();
+    let mut out = counts(
+        &roster,
+        &archived,
+        &ended,
+        &archived_counts,
+        &memory.written,
+    );
+    if let Some(snapshot) = policies.get() {
+        let approximate: BTreeSet<&str> = snapshot
+            .policies
+            .iter()
+            .filter(|p| p.quota_mode == QuotaMode::Approx)
+            .map(|p| p.tenant_id.as_str())
+            .collect();
+        out.retain(|tenant, _| approximate.contains(tenant.as_str()));
+    }
+    if !ctx.tenure.holds_fence(held.fence) {
+        return Ok(());
+    }
+    match ctx
+        .quota
+        .reconcile(&out, held.fence, held.lease_until_ms)
+        .await
+    {
+        Ok(true) => {
+            memory.written = out.keys().cloned().collect();
+            ctx.metrics.quota_reconciles_total.inc();
+        }
+        Ok(false) => tracing::debug!("the quota reconcile was refused by its fence"),
+        Err(error) => tracing::debug!(error = %error, "the quota reconcile failed"),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "quota.test.rs"]
+mod tests;

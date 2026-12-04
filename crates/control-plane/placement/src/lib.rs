@@ -1,0 +1,29 @@
+//! The placement engine of a scheduler replica.
+//!
+//! - [`view`]: the node view over the fact wire's consumer, its live totals kept in place, and
+//!   each node's snapshot.
+//! - [`channel`] and [`client`]: the placement channel's protocol and the node calls, over the
+//!   generated tonic client and a transport trait ([`client::TlsDialer`] in production).
+//! - [`board`], [`claims`], [`acquisition`], [`sample`]: the fault board, the in-flight account,
+//!   shape pressure, and the sample and census of a create.
+//! - [`engine`]: the operation table, turns and rounds, and what each answer does; no I/O.
+//! - [`worker`]: the supervisor, node channels, dispatch tasks and the create's placement step.
+
+#![forbid(unsafe_code)]
+
+pub mod acquisition;
+pub mod board;
+pub mod channel;
+pub mod claims;
+pub mod client;
+pub mod engine;
+mod error;
+pub mod metrics;
+pub mod sample;
+pub mod view;
+pub mod worker;
+
+pub use error::{PlacementError, Result};
+
+#[cfg(test)]
+mod testkit;

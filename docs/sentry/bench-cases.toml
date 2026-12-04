@@ -1,0 +1,3620 @@
+# The sentry performance comparison's 320 cases. Page: docs/implementation/benchmarks.md
+# The cases of the sandbox comparison: each runs natively in the guest, in the
+# sentry and in gVisor, in one guest of 4 vCPUs and 8 GiB.
+#
+# Fields of a case:
+#   name, group   the case and its group (micro, file, server, workload, concurrency,
+#                 oversubscribe, nas, overlay, start, idle, gvisor, calls)
+#   kind          batch (default), server, start or idle
+#   cmd           batch, start, idle: the bash command that runs inside the arm
+#   server        server: the bash command that runs inside the arm
+#   ready         server: a native command that exits 0 once the server answers
+#   client        server: the native command that loads the server; it is timed
+#   setup         a native command before the timed part; not timed
+#   cleanup       a native command after the timed part; not timed
+#   metric        the name of the primary metric. A batch case that names none
+#                 takes "wall_s", the wall time of its timed part in s, lower
+#                 better; a server and a start case name theirs. An idle case
+#                 names none: its metric is always "memory", the cgroup's
+#                 memory.current over the instances after the settle time, in
+#                 MiB an instance, lower better
+#   regex         a regular expression whose first group is the metric
+#   json          a dotted path into the JSON that the command prints
+#   scale         a factor applied to the parsed value (default 1)
+#   unit, better  the unit, and "lower" or "higher"; a batch case's defaults are
+#                 "s" and "lower"
+#   more          further figures of the same run, beside the metric: the latency
+#                 of a case whose metric is a rate. Each is a table of name, unit
+#                 and regex or json (a path split at "/" where it has one, for a
+#                 key that holds a dot), with an optional scale. A regex with a
+#                 second group reads the unit of time that the tool printed
+#                 (us, ms, s), and the figure is in the table's unit. A figure
+#                 that the output lacks fails no run; it is the table's default
+#                 where it has one, else none
+#   client_timeouts  server: "figure" takes wrk's timeouts as a figure of the run
+#                 (a more of the case), not as an error that fails it; the errors
+#                 of a connect, a read and a write still fail it
+#   timeout       seconds before the run is killed (default 300); not of an idle case
+#   count         start: how many batches start one after the other
+#   parallel      start: how many sandboxes of a batch start at once (default 1)
+#   instances     idle: how many sandboxes stay idle at once
+#   settle, window idle: seconds after the starts before the window, and the
+#                 window's length, over which CPU, wakeups and threads count
+#   geomean       false keeps the case out of the group means: a control, or a
+#                 row that does not compare every arm
+#   calibration   true for the four short native cases that a run which takes
+#                 native from the kept baseline measures again in its own boot,
+#                 as the arm native_now (about 12 s)
+#   needs         a path that the case needs; a run whose image lacks it leaves
+#                 the case out of its plan
+#
+# A case's saved result answers for the case's own fields but calibration,
+# geomean, more and client_timeouts: a change of any other field measures the
+# case again in every arm, and a change of those four measures nothing again.
+#
+# Every case runs as root, with the working directory /work, in bash with
+# pipefail: a loop's body ends with `|| exit 1`, so that a failure of any pass,
+# not only the last, fails the run. A server's port is fixed and unique. Paths
+# under /opt/bench are fixtures that the image holds.
+
+# ---------------------------------------------------------------- micro
+# One kind of system call or kernel object each. lmbench takes the median of
+# its repetitions. A row whose ratio is not 1 in a control is noise.
+
+[[case]]
+name = "null_call"
+group = "micro"
+calibration = true
+cmd = "lat_syscall -N 3 null"
+regex = 'Simple syscall: ([0-9.]+) microseconds'
+metric = "latency"
+unit = "us"
+better = "lower"
+
+[[case]]
+name = "null_call_perf"
+group = "micro"
+cmd = "perf bench syscall basic"
+regex = '([0-9.]+) usecs/op'
+metric = "latency"
+unit = "us"
+better = "lower"
+
+[[case]]
+name = "read_1b"
+group = "micro"
+cmd = "lat_syscall -N 3 read"
+regex = 'Simple read: ([0-9.]+) microseconds'
+metric = "latency"
+unit = "us"
+better = "lower"
+
+[[case]]
+name = "write_1b"
+group = "micro"
+cmd = "lat_syscall -N 3 write"
+regex = 'Simple write: ([0-9.]+) microseconds'
+metric = "latency"
+unit = "us"
+better = "lower"
+
+[[case]]
+name = "stat"
+group = "micro"
+calibration = true
+cmd = "lat_syscall -N 3 stat /work/lm/f"
+regex = 'Simple stat: ([0-9.]+) microseconds'
+metric = "latency"
+unit = "us"
+better = "lower"
+
+[[case]]
+name = "fstat"
+group = "micro"
+cmd = "lat_syscall -N 3 fstat /work/lm/f"
+regex = 'Simple fstat: ([0-9.]+) microseconds'
+metric = "latency"
+unit = "us"
+better = "lower"
+
+[[case]]
+name = "open_close"
+group = "micro"
+calibration = true
+cmd = "lat_syscall -N 3 open /work/lm/f"
+regex = 'Simple open/close: ([0-9.]+) microseconds'
+metric = "latency"
+unit = "us"
+better = "lower"
+
+[[case]]
+name = "sig_install"
+group = "micro"
+cmd = "lat_sig -N 3 install"
+regex = 'Signal handler installation: ([0-9.]+) microseconds'
+metric = "latency"
+unit = "us"
+better = "lower"
+
+[[case]]
+name = "sig_catch"
+group = "micro"
+cmd = "lat_sig -N 3 catch"
+regex = 'Signal handler overhead: ([0-9.]+) microseconds'
+metric = "latency"
+unit = "us"
+better = "lower"
+
+[[case]]
+name = "pipe_latency"
+group = "micro"
+cmd = "lat_pipe -N 3"
+regex = 'Pipe latency: ([0-9.]+) microseconds'
+metric = "latency"
+unit = "us"
+better = "lower"
+
+[[case]]
+name = "unix_latency"
+group = "micro"
+cmd = "lat_unix -N 3"
+regex = 'AF_UNIX sock stream latency: ([0-9.]+) microseconds'
+metric = "latency"
+unit = "us"
+better = "lower"
+
+[[case]]
+name = "tcp_latency"
+group = "micro"
+cmd = "lat_tcp -s && lat_tcp -N 3 127.0.0.1; lat_tcp -S 127.0.0.1"
+regex = 'TCP latency using 127.0.0.1: ([0-9.]+) microseconds'
+metric = "latency"
+unit = "us"
+better = "lower"
+
+[[case]]
+name = "pipe_bandwidth"
+group = "micro"
+cmd = "bw_pipe -N 3"
+regex = 'Pipe bandwidth: ([0-9.]+) MB/sec'
+metric = "bandwidth"
+unit = "MB/s"
+better = "higher"
+
+[[case]]
+name = "unix_bandwidth"
+group = "micro"
+cmd = "bw_unix -N 3"
+regex = 'AF_UNIX sock stream bandwidth: ([0-9.]+) MB/sec'
+metric = "bandwidth"
+unit = "MB/s"
+better = "higher"
+
+[[case]]
+name = "tcp_bandwidth"
+group = "micro"
+cmd = "bw_tcp -s && bw_tcp -N 3 127.0.0.1; bw_tcp -S 127.0.0.1"
+regex = '([0-9.]+) MB/sec'
+metric = "bandwidth"
+unit = "MB/s"
+better = "higher"
+
+# glibc's list of the interfaces and their addresses: at each call a route
+# netlink socket of its own, a dump of the links and one of the addresses.
+# Node's os.networkInterfaces() and Rust's if-addrs make it.
+[[case]]
+name = "getifaddrs"
+group = "micro"
+cmd = '''python3 -c 'import ctypes, time; libc = ctypes.CDLL(None); p = ctypes.c_void_p(); n = 20000; t = time.perf_counter(); [(libc.getifaddrs(ctypes.byref(p)) == 0 or exit(1), libc.freeifaddrs(p)) for _ in range(n)]; print("per call %.3f us" % ((time.perf_counter() - t) / n * 1e6))' '''
+regex = 'per call ([0-9.]+) us'
+metric = "latency"
+unit = "us"
+better = "lower"
+
+# A name's lookup with AI_ADDRCONFIG: glibc's __check_pf makes a route
+# netlink dump of the addresses at each call where no nscd runs. The name is
+# a number, so the lookup reads no file and asks no server.
+[[case]]
+name = "getaddrinfo_addrconfig"
+group = "micro"
+cmd = '''python3 -c 'import socket, time; n = 20000; t = time.perf_counter(); [socket.getaddrinfo("127.0.0.1", 80, socket.AF_UNSPEC, socket.SOCK_STREAM, 0, socket.AI_ADDRCONFIG) for _ in range(n)]; print("per call %.3f us" % ((time.perf_counter() - t) / n * 1e6))' '''
+regex = 'per call ([0-9.]+) us'
+metric = "latency"
+unit = "us"
+better = "lower"
+
+[[case]]
+name = "fork_exit"
+group = "micro"
+cmd = "lat_proc -N 3 fork"
+regex = 'Process fork\+exit: ([0-9.]+) microseconds'
+metric = "latency"
+unit = "us"
+better = "lower"
+
+# lat_proc runs /var/tmp/lmbench/hello, which the image holds. Without it the
+# child's execve fails and the row measures a fork and a failed exec.
+[[case]]
+name = "fork_exec"
+group = "micro"
+calibration = true
+cmd = "lat_proc -N 3 exec"
+regex = 'Process fork\+execve: ([0-9.]+) microseconds'
+metric = "latency"
+unit = "us"
+better = "lower"
+
+[[case]]
+name = "fork_shell"
+group = "micro"
+cmd = "lat_proc -N 3 shell"
+regex = 'Process fork\+/bin/sh -c: ([0-9.]+) microseconds'
+metric = "latency"
+unit = "us"
+better = "lower"
+
+[[case]]
+name = "context_switch"
+group = "micro"
+cmd = "lat_ctx -N 3 -s 0 2"
+regex = '(?m)^2 ([0-9.]+)'
+metric = "latency"
+unit = "us"
+better = "lower"
+
+[[case]]
+name = "page_fault_file"
+group = "micro"
+cmd = "lat_pagefault -N 3 /work/lm/big"
+regex = 'Pagefaults on \S+: ([0-9.]+) microseconds'
+metric = "latency"
+unit = "us"
+better = "lower"
+
+[[case]]
+name = "mmap_64m"
+group = "micro"
+cmd = "lat_mmap -N 3 64m /work/lm/big"
+regex = '(?m)^67\.108864 ([0-9.]+)'
+metric = "latency"
+unit = "us"
+better = "lower"
+
+[[case]]
+name = "file_read_bandwidth"
+group = "micro"
+cmd = "bw_file_rd -N 3 64m io_only /work/lm/big"
+regex = '(?m)^67\.11 ([0-9.]+)'
+metric = "bandwidth"
+unit = "MB/s"
+better = "higher"
+
+[[case]]
+name = "sched_pipe"
+group = "micro"
+cmd = "perf bench sched pipe -l 200000"
+regex = '([0-9.]+) usecs/op'
+metric = "latency"
+unit = "us"
+better = "lower"
+
+# Many processes on socket pairs: the four vCPUs at once.
+[[case]]
+name = "messaging_processes"
+group = "micro"
+cmd = "perf bench sched messaging -g 10 -l 1000"
+regex = 'Total time: ([0-9.]+) \[sec\]'
+metric = "time"
+unit = "s"
+better = "lower"
+
+[[case]]
+name = "messaging_threads"
+group = "micro"
+cmd = "perf bench sched messaging -t -g 10 -l 1000"
+regex = 'Total time: ([0-9.]+) \[sec\]'
+metric = "time"
+unit = "s"
+better = "lower"
+
+[[case]]
+name = "threads_yield"
+group = "micro"
+cmd = "sysbench threads --threads=4 --time=10 run"
+regex = 'total number of events:\s+([0-9]+)'
+metric = "events"
+unit = "count"
+better = "higher"
+
+# Controls: memory and CPU work that makes no system call. Each arm should
+# match native; a gap here is the guest or the host, not the sandbox.
+[[case]]
+name = "control_memory_bandwidth"
+group = "micro"
+geomean = false
+cmd = "bw_mem -N 3 64m rd"
+regex = '(?m)^67\.11 ([0-9.]+)'
+metric = "bandwidth"
+unit = "MB/s"
+better = "higher"
+
+[[case]]
+name = "control_cpu"
+group = "micro"
+geomean = false
+cmd = "sysbench cpu --threads=4 --time=10 run"
+regex = 'events per second:\s+([0-9.]+)'
+metric = "rate"
+unit = "events/s"
+better = "higher"
+
+# ---------------------------------------------------------------- file
+# fio on /work, an ext4 disk of its own, with psync: the sentry answers io_uring with
+# ENOSYS, and psync is one engine that every arm serves. --thread keeps fio's jobs in one process. The file
+# fits the page cache, so the rows measure the software path, not the disk:
+# the setup reads it once, and --invalidate=0 keeps fio from dropping its
+# pages, which gVisor's sentry does not pass on to the guest kernel.
+
+[[case]]
+name = "fio_randread_4k"
+group = "file"
+setup = "/opt/bench/bin/fio-file /work/fio/f && cat /work/fio/f > /dev/null"
+cmd = "fio --name=j --filename=/work/fio/f --size=1g --rw=randread --bs=4k --ioengine=psync --thread --invalidate=0 --time_based --runtime=10 --output-format=json"
+json = "jobs.0.read.iops"
+metric = "iops"
+unit = "IOPS"
+better = "higher"
+more = [
+  { name = "latency_mean", unit = "us", json = "jobs/0/read/clat_ns/mean", scale = 0.001 },
+  { name = "latency_p50", unit = "us", json = "jobs/0/read/clat_ns/percentile/50.000000", scale = 0.001 },
+  { name = "latency_p99", unit = "us", json = "jobs/0/read/clat_ns/percentile/99.000000", scale = 0.001 },
+  { name = "latency_p999", unit = "us", json = "jobs/0/read/clat_ns/percentile/99.900000", scale = 0.001 },
+]
+
+[[case]]
+name = "fio_randread_4k_4jobs"
+group = "file"
+setup = "/opt/bench/bin/fio-file /work/fio/f && cat /work/fio/f > /dev/null"
+cmd = "fio --name=j --filename=/work/fio/f --size=1g --rw=randread --bs=4k --ioengine=psync --thread --invalidate=0 --numjobs=4 --group_reporting --time_based --runtime=10 --output-format=json"
+json = "jobs.0.read.iops"
+metric = "iops"
+unit = "IOPS"
+better = "higher"
+more = [
+  { name = "latency_mean", unit = "us", json = "jobs/0/read/clat_ns/mean", scale = 0.001 },
+  { name = "latency_p50", unit = "us", json = "jobs/0/read/clat_ns/percentile/50.000000", scale = 0.001 },
+  { name = "latency_p99", unit = "us", json = "jobs/0/read/clat_ns/percentile/99.000000", scale = 0.001 },
+  { name = "latency_p999", unit = "us", json = "jobs/0/read/clat_ns/percentile/99.900000", scale = 0.001 },
+]
+
+[[case]]
+name = "fio_randwrite_4k"
+group = "file"
+setup = "/opt/bench/bin/fio-file /work/fio/f && cat /work/fio/f > /dev/null"
+cmd = "fio --name=j --filename=/work/fio/f --size=1g --rw=randwrite --bs=4k --ioengine=psync --thread --invalidate=0 --time_based --runtime=10 --output-format=json"
+json = "jobs.0.write.iops"
+metric = "iops"
+unit = "IOPS"
+better = "higher"
+more = [
+  { name = "latency_mean", unit = "us", json = "jobs/0/write/clat_ns/mean", scale = 0.001 },
+  { name = "latency_p50", unit = "us", json = "jobs/0/write/clat_ns/percentile/50.000000", scale = 0.001 },
+  { name = "latency_p99", unit = "us", json = "jobs/0/write/clat_ns/percentile/99.000000", scale = 0.001 },
+  { name = "latency_p999", unit = "us", json = "jobs/0/write/clat_ns/percentile/99.900000", scale = 0.001 },
+]
+
+[[case]]
+name = "fio_seqread_1m"
+group = "file"
+setup = "/opt/bench/bin/fio-file /work/fio/f && cat /work/fio/f > /dev/null"
+cmd = "fio --name=j --filename=/work/fio/f --size=1g --rw=read --bs=1m --ioengine=psync --thread --invalidate=0 --time_based --runtime=10 --output-format=json"
+json = "jobs.0.read.bw"
+scale = 0.0009765625
+metric = "bandwidth"
+unit = "MiB/s"
+better = "higher"
+more = [
+  { name = "latency_mean", unit = "us", json = "jobs/0/read/clat_ns/mean", scale = 0.001 },
+  { name = "latency_p50", unit = "us", json = "jobs/0/read/clat_ns/percentile/50.000000", scale = 0.001 },
+  { name = "latency_p99", unit = "us", json = "jobs/0/read/clat_ns/percentile/99.000000", scale = 0.001 },
+  { name = "latency_p999", unit = "us", json = "jobs/0/read/clat_ns/percentile/99.900000", scale = 0.001 },
+]
+
+[[case]]
+name = "fio_seqwrite_1m"
+group = "file"
+setup = "/opt/bench/bin/fio-file /work/fio/f && cat /work/fio/f > /dev/null"
+cmd = "fio --name=j --filename=/work/fio/f --size=1g --rw=write --bs=1m --ioengine=psync --thread --invalidate=0 --time_based --runtime=10 --output-format=json"
+json = "jobs.0.write.bw"
+scale = 0.0009765625
+metric = "bandwidth"
+unit = "MiB/s"
+better = "higher"
+more = [
+  { name = "latency_mean", unit = "us", json = "jobs/0/write/clat_ns/mean", scale = 0.001 },
+  { name = "latency_p50", unit = "us", json = "jobs/0/write/clat_ns/percentile/50.000000", scale = 0.001 },
+  { name = "latency_p99", unit = "us", json = "jobs/0/write/clat_ns/percentile/99.000000", scale = 0.001 },
+  { name = "latency_p999", unit = "us", json = "jobs/0/write/clat_ns/percentile/99.900000", scale = 0.001 },
+]
+
+# The device path: O_DIRECT reads with four in flight, O_DIRECT writes, and a
+# write with fdatasync each, as a database's commit does. /work is a disk of
+# its own with an I/O thread, so these rows show what the guest's disk allows.
+# gVisor does not pass O_DIRECT on to the guest kernel and serves these two
+# from its page cache: they compare the sentry with native only, and stay out
+# of the group means.
+
+[[case]]
+name = "fio_randread_4k_direct_4jobs"
+group = "file"
+geomean = false
+setup = "/opt/bench/bin/fio-file /work/fio/f"
+cmd = "fio --name=j --filename=/work/fio/f --size=1g --rw=randread --bs=4k --direct=1 --ioengine=psync --thread --numjobs=4 --group_reporting --time_based --runtime=10 --output-format=json"
+json = "jobs.0.read.iops"
+metric = "iops"
+unit = "IOPS"
+better = "higher"
+more = [
+  { name = "latency_mean", unit = "us", json = "jobs/0/read/clat_ns/mean", scale = 0.001 },
+  { name = "latency_p50", unit = "us", json = "jobs/0/read/clat_ns/percentile/50.000000", scale = 0.001 },
+  { name = "latency_p99", unit = "us", json = "jobs/0/read/clat_ns/percentile/99.000000", scale = 0.001 },
+  { name = "latency_p999", unit = "us", json = "jobs/0/read/clat_ns/percentile/99.900000", scale = 0.001 },
+]
+
+[[case]]
+name = "fio_seqwrite_1m_direct"
+group = "file"
+geomean = false
+setup = "/opt/bench/bin/fio-file /work/fio/f"
+cmd = "fio --name=j --filename=/work/fio/f --size=1g --rw=write --bs=1m --direct=1 --ioengine=psync --thread --time_based --runtime=10 --output-format=json"
+json = "jobs.0.write.bw"
+scale = 0.0009765625
+metric = "bandwidth"
+unit = "MiB/s"
+better = "higher"
+more = [
+  { name = "latency_mean", unit = "us", json = "jobs/0/write/clat_ns/mean", scale = 0.001 },
+  { name = "latency_p50", unit = "us", json = "jobs/0/write/clat_ns/percentile/50.000000", scale = 0.001 },
+  { name = "latency_p99", unit = "us", json = "jobs/0/write/clat_ns/percentile/99.000000", scale = 0.001 },
+  { name = "latency_p999", unit = "us", json = "jobs/0/write/clat_ns/percentile/99.900000", scale = 0.001 },
+]
+
+[[case]]
+name = "fio_write_4k_fdatasync"
+group = "file"
+setup = "mkdir -p /work/fio"
+cmd = "fio --name=j --filename=/work/fio/sync --size=64m --rw=write --bs=4k --fdatasync=1 --ioengine=psync --thread --time_based --runtime=10 --output-format=json"
+json = "jobs.0.write.iops"
+metric = "iops"
+unit = "IOPS"
+better = "higher"
+cleanup = "rm -f /work/fio/sync"
+more = [
+  { name = "latency_mean", unit = "us", json = "jobs/0/write/clat_ns/mean", scale = 0.001 },
+  { name = "latency_p50", unit = "us", json = "jobs/0/write/clat_ns/percentile/50.000000", scale = 0.001 },
+  { name = "latency_p99", unit = "us", json = "jobs/0/write/clat_ns/percentile/99.000000", scale = 0.001 },
+  { name = "latency_p999", unit = "us", json = "jobs/0/write/clat_ns/percentile/99.900000", scale = 0.001 },
+  { name = "sync_latency_mean", unit = "us", json = "jobs/0/sync/lat_ns/mean", scale = 0.001 },
+  { name = "sync_latency_p99", unit = "us", json = "jobs/0/sync/lat_ns/percentile/99.000000", scale = 0.001 },
+]
+
+# A copy of a file by sendfile from file to file: Python's shutil.copyfile
+# sends a file so on Linux. The setup reads the 64 MiB file once, so the row
+# measures the software path, not the disk.
+[[case]]
+name = "copyfile_64m"
+group = "file"
+setup = "cat /work/lm/big > /dev/null"
+cmd = '''python3 -c 'import shutil; [shutil.copyfile("/work/lm/big", "/work/tmp/copyfile") for _ in range(20)]' '''
+cleanup = "rm -f /work/tmp/copyfile"
+
+# ---------------------------------------------------------------- server
+# The server runs inside the arm; the client runs natively in the guest and
+# reaches it on loopback, as traffic from outside reaches a sandbox. The
+# cgroup of the server counts its CPU over the client's run.
+
+[[case]]
+name = "redis_get"
+group = "server"
+kind = "server"
+server = "exec redis-server --port 6390 --save '' --appendonly no --protected-mode no --daemonize no --loglevel warning"
+ready = "redis-cli -p 6390 ping"
+client = "redis-benchmark -p 6390 -t get -n 1000000 -c 50 -q --csv"
+regex = '"GET","([0-9.]+)"'
+metric = "rate"
+unit = "req/s"
+better = "higher"
+more = [
+  { name = "latency_mean", unit = "ms", regex = '"GET","[0-9.]+","([0-9.]+)"' },
+  { name = "latency_p50", unit = "ms", regex = '"GET",(?:"[0-9.]+",){3}"([0-9.]+)"' },
+  { name = "latency_p99", unit = "ms", regex = '"GET",(?:"[0-9.]+",){5}"([0-9.]+)"' },
+  { name = "latency_max", unit = "ms", regex = '"GET",(?:"[0-9.]+",){6}"([0-9.]+)"' },
+]
+
+[[case]]
+name = "redis_set"
+group = "server"
+kind = "server"
+server = "exec redis-server --port 6391 --save '' --appendonly no --protected-mode no --daemonize no --loglevel warning"
+ready = "redis-cli -p 6391 ping"
+client = "redis-benchmark -p 6391 -t set -n 1000000 -c 50 -q --csv"
+regex = '"SET","([0-9.]+)"'
+metric = "rate"
+unit = "req/s"
+better = "higher"
+more = [
+  { name = "latency_mean", unit = "ms", regex = '"SET","[0-9.]+","([0-9.]+)"' },
+  { name = "latency_p50", unit = "ms", regex = '"SET",(?:"[0-9.]+",){3}"([0-9.]+)"' },
+  { name = "latency_p99", unit = "ms", regex = '"SET",(?:"[0-9.]+",){5}"([0-9.]+)"' },
+  { name = "latency_max", unit = "ms", regex = '"SET",(?:"[0-9.]+",){6}"([0-9.]+)"' },
+]
+
+[[case]]
+name = "redis_get_pipelined"
+group = "server"
+kind = "server"
+server = "exec redis-server --port 6392 --save '' --appendonly no --protected-mode no --daemonize no --loglevel warning"
+ready = "redis-cli -p 6392 ping"
+client = "redis-benchmark -p 6392 -t get -n 5000000 -c 50 -P 16 -q --csv"
+regex = '"GET","([0-9.]+)"'
+metric = "rate"
+unit = "req/s"
+better = "higher"
+more = [
+  { name = "latency_mean", unit = "ms", regex = '"GET","[0-9.]+","([0-9.]+)"' },
+  { name = "latency_p50", unit = "ms", regex = '"GET",(?:"[0-9.]+",){3}"([0-9.]+)"' },
+  { name = "latency_p99", unit = "ms", regex = '"GET",(?:"[0-9.]+",){5}"([0-9.]+)"' },
+  { name = "latency_max", unit = "ms", regex = '"GET",(?:"[0-9.]+",){6}"([0-9.]+)"' },
+]
+
+# A new connection for each request, as the short-connection Apache test of
+# gVisor's reported costs.
+[[case]]
+name = "nginx_short_connections"
+group = "server"
+kind = "server"
+setup = "mkdir -p /work/nginx"
+server = "exec nginx -p /work/nginx -c /opt/bench/nginx.conf"
+ready = "curl -sf -o /dev/null http://127.0.0.1:8090/4k.bin"
+client = "ab -q -n 200000 -c 32 http://127.0.0.1:8090/4k.bin"
+regex = 'Requests per second:\s+([0-9.]+)'
+metric = "rate"
+unit = "req/s"
+better = "higher"
+cleanup = "rm -rf /work/nginx"
+more = [
+  { name = "latency_mean", unit = "ms", regex = 'Time per request:\s+([0-9.]+) \[ms\] \(mean\)' },
+  { name = "latency_max", unit = "ms", regex = '100%\s+([0-9]+) \(longest request\)' },
+]
+
+[[case]]
+name = "nginx_keepalive"
+group = "server"
+kind = "server"
+setup = "mkdir -p /work/nginx"
+server = "exec nginx -p /work/nginx -c /opt/bench/nginx.conf"
+ready = "curl -sf -o /dev/null http://127.0.0.1:8090/4k.bin"
+client = "wrk --latency -t2 -c32 -d10s http://127.0.0.1:8090/4k.bin"
+regex = 'Requests/sec:\s+([0-9.]+)'
+metric = "rate"
+unit = "req/s"
+better = "higher"
+cleanup = "rm -rf /work/nginx"
+more = [
+  { name = "latency_mean", unit = "ms", regex = 'Latency\s+([0-9.]+)(us|ms|s|m|h)\b' },
+  { name = "latency_p50", unit = "ms", regex = '50%\s+([0-9.]+)(us|ms|s|m|h)\b' },
+  { name = "latency_p99", unit = "ms", regex = '99%\s+([0-9.]+)(us|ms|s|m|h)\b' },
+  { name = "latency_max", unit = "ms", regex = 'Latency\s+\S+\s+\S+\s+([0-9.]+)(us|ms|s|m|h)\b' },
+]
+
+# A static file of 1 MiB that nginx sends whole with sendfile, from a file of
+# the work disk that the setup reads once. The server takes the image's
+# configuration with its own port and root.
+[[case]]
+name = "nginx_sendfile_1m"
+group = "server"
+kind = "server"
+setup = "mkdir -p /work/nginx-sf/www && head -c 1048576 /dev/urandom > /work/nginx-sf/www/1m.bin && sed -e 's#127.0.0.1:8090#127.0.0.1:8097#' -e 's#root /opt/bench/www#root /work/nginx-sf/www#' /opt/bench/nginx.conf > /work/nginx-sf/nginx.conf && cat /work/nginx-sf/www/1m.bin > /dev/null"
+server = "exec nginx -p /work/nginx-sf -c /work/nginx-sf/nginx.conf"
+ready = "curl -sf -o /dev/null http://127.0.0.1:8097/1m.bin"
+client = "wrk --latency -t2 -c8 -d10s http://127.0.0.1:8097/1m.bin"
+regex = 'Requests/sec:\s+([0-9.]+)'
+metric = "rate"
+unit = "req/s"
+better = "higher"
+cleanup = "rm -rf /work/nginx-sf"
+more = [
+  { name = "latency_mean", unit = "ms", regex = 'Latency\s+([0-9.]+)(us|ms|s|m|h)\b' },
+  { name = "latency_p50", unit = "ms", regex = '50%\s+([0-9.]+)(us|ms|s|m|h)\b' },
+  { name = "latency_p99", unit = "ms", regex = '99%\s+([0-9.]+)(us|ms|s|m|h)\b' },
+  { name = "latency_max", unit = "ms", regex = 'Latency\s+\S+\s+\S+\s+([0-9.]+)(us|ms|s|m|h)\b' },
+]
+
+[[case]]
+name = "tcp_rr"
+group = "server"
+kind = "server"
+server = "exec netserver -D -p 12865"
+ready = "netperf -H 127.0.0.1 -p 12865 -t TCP_RR -l 1 -P 0 -- -r 1,1 -o THROUGHPUT"
+client = "netperf -H 127.0.0.1 -p 12865 -t TCP_RR -l 10 -P 0 -- -r 1,1 -o THROUGHPUT,MEAN_LATENCY,P50_LATENCY,P99_LATENCY,MAX_LATENCY"
+regex = '(?m)^([0-9.]+),'
+metric = "rate"
+unit = "trans/s"
+better = "higher"
+more = [
+  { name = "latency_mean", unit = "us", regex = '(?m)^[0-9.]+,([0-9.]+),' },
+  { name = "latency_p50", unit = "us", regex = '(?m)^[0-9.]+,[0-9.]+,([0-9.]+),' },
+  { name = "latency_p99", unit = "us", regex = '(?m)^(?:[0-9.]+,){3}([0-9.]+),' },
+  { name = "latency_max", unit = "us", regex = '(?m)^(?:[0-9.]+,){4}([0-9.]+)\s*$' },
+]
+
+[[case]]
+name = "tcp_crr"
+group = "server"
+kind = "server"
+server = "exec netserver -D -p 12866"
+ready = "netperf -H 127.0.0.1 -p 12866 -t TCP_RR -l 1 -P 0 -- -r 1,1 -o THROUGHPUT"
+client = "netperf -H 127.0.0.1 -p 12866 -t TCP_CRR -l 10 -P 0 -- -r 1,1 -o THROUGHPUT,MEAN_LATENCY,P50_LATENCY,P99_LATENCY,MAX_LATENCY"
+regex = '(?m)^([0-9.]+),'
+metric = "rate"
+unit = "trans/s"
+better = "higher"
+more = [
+  { name = "latency_mean", unit = "us", regex = '(?m)^[0-9.]+,([0-9.]+),' },
+  { name = "latency_p50", unit = "us", regex = '(?m)^[0-9.]+,[0-9.]+,([0-9.]+),' },
+  { name = "latency_p99", unit = "us", regex = '(?m)^(?:[0-9.]+,){3}([0-9.]+),' },
+  { name = "latency_max", unit = "us", regex = '(?m)^(?:[0-9.]+,){4}([0-9.]+)\s*$' },
+]
+
+[[case]]
+name = "tcp_stream"
+group = "server"
+kind = "server"
+server = "exec iperf3 -s -p 5210"
+ready = "bash -c 'echo > /dev/tcp/127.0.0.1/5210'"
+client = "iperf3 -c 127.0.0.1 -p 5210 -t 10 -J"
+json = "end.sum_received.bits_per_second"
+scale = 1e-9
+metric = "bandwidth"
+unit = "Gbit/s"
+better = "higher"
+
+# ---------------------------------------------------------------- workload
+# What an agent's sandbox runs. The metric is the wall time of the command,
+# including the start of its sandbox. A short task runs in a loop, so that the
+# start of the sandbox, tens of milliseconds in gVisor, stays a small part.
+
+[[case]]
+name = "shell_loop"
+group = "workload"
+cmd = "for i in $(seq 2000); do /bin/true || exit 1; done"
+
+[[case]]
+name = "python_start"
+group = "workload"
+cmd = "for i in $(seq 100); do python3 -c pass || exit 1; done"
+
+[[case]]
+name = "node_start"
+group = "workload"
+cmd = "for i in $(seq 50); do node -e 0 || exit 1; done"
+
+[[case]]
+name = "git_clone_status_grep"
+group = "workload"
+cmd = "for i in $(seq 5); do rm -rf /work/git && git clone -q /opt/bench/redis.git /work/git && cd /work/git && git status --porcelain && git grep -c static | wc -l && cd /work || exit 1; done"
+cleanup = "rm -rf /work/git"
+
+[[case]]
+name = "tar_extract"
+group = "workload"
+cmd = "for i in $(seq 10); do mkdir -p /work/tar/$i && tar xzf /opt/bench/redis.orig.tar.gz -C /work/tar/$i || exit 1; done"
+cleanup = "rm -rf /work/tar"
+
+[[case]]
+name = "tar_create"
+group = "workload"
+cmd = "for i in $(seq 20); do tar cf - -C /usr/lib python3.12 | wc -c || exit 1; done"
+
+[[case]]
+name = "scan_ripgrep"
+group = "workload"
+cmd = "for i in $(seq 5); do rg -c -j4 'def ' /usr/lib/python3.12 /usr/share | wc -l || exit 1; done"
+
+[[case]]
+name = "find_ls"
+group = "workload"
+cmd = "for i in $(seq 10); do find /usr -xdev | wc -l && ls -laR /usr/share > /dev/null || exit 1; done"
+
+# The commands that walk, read and copy a file tree, each alone: an agent's
+# sandbox runs them all day. scan_ripgrep and find_ls above stay as they were
+# measured; these split what they join and add the commands they lack.
+[[case]]
+name = "ripgrep_1thread"
+group = "workload"
+cmd = "for i in $(seq 5); do rg -c -j1 'def ' /usr/lib/python3.12 /usr/share | wc -l || exit 1; done"
+
+[[case]]
+name = "ripgrep_list_files"
+group = "workload"
+cmd = "for i in $(seq 20); do rg --files -j4 /usr | wc -l || exit 1; done"
+
+[[case]]
+name = "grep_recursive"
+group = "workload"
+cmd = "for i in $(seq 20); do grep -rc 'def ' /usr/lib/python3.12 | wc -l || exit 1; done"
+
+[[case]]
+name = "find_names"
+group = "workload"
+cmd = "for i in $(seq 10); do find /usr -xdev | wc -l || exit 1; done"
+
+[[case]]
+name = "find_stat"
+group = "workload"
+cmd = "for i in $(seq 10); do find /usr -xdev -type f -size +4k | wc -l || exit 1; done"
+
+[[case]]
+name = "ls_long_recursive"
+group = "workload"
+cmd = "for i in $(seq 10); do ls -laR /usr/share > /dev/null || exit 1; done"
+
+[[case]]
+name = "du_tree"
+group = "workload"
+cmd = "for i in $(seq 10); do du -sx /usr > /dev/null || exit 1; done"
+
+[[case]]
+name = "read_small_files"
+group = "workload"
+cmd = "for i in $(seq 50); do find /usr/lib/python3.12 -name '*.py' -print0 | xargs -0 cat | wc -c || exit 1; done"
+
+[[case]]
+name = "copy_remove_tree"
+group = "workload"
+cmd = "for i in $(seq 20); do cp -a /usr/lib/python3.12 /work/copy && rm -rf /work/copy || exit 1; done"
+cleanup = "rm -rf /work/copy"
+
+[[case]]
+name = "sqlite_transactions"
+group = "workload"
+cmd = "for i in $(seq 10); do python3 /opt/bench/bin/sqlite-load.py /work/sqlite-$i.db || exit 1; done"
+cleanup = "rm -f /work/sqlite-*.db /work/sqlite-*.db-journal"
+
+[[case]]
+name = "pip_install"
+group = "workload"
+cmd = "python3 -m venv /work/venv && /work/venv/bin/pip install -q --no-index --find-links /opt/bench/wheels requests flask numpy && /work/venv/bin/python -c 'import numpy, flask, requests'"
+cleanup = "rm -rf /work/venv"
+timeout = 600
+
+[[case]]
+name = "npm_ci"
+group = "workload"
+setup = "rm -rf /work/npm && cp -r /opt/bench/npm-app /work/npm"
+cmd = "cd /work/npm && npm ci --offline --cache /opt/bench/npm-cache --no-audit --no-fund --loglevel=error && ls node_modules | wc -l"
+cleanup = "rm -rf /work/npm"
+timeout = 600
+
+# The build of redis with make -j4: jemalloc's configure forks thousands of
+# processes, then the compilers read many headers.
+[[case]]
+name = "build_redis"
+group = "workload"
+setup = "rm -rf /work/build && mkdir -p /work/build && tar xzf /opt/bench/redis.orig.tar.gz -C /work/build --strip-components=1"
+cmd = "make -C /work/build -j4 > /dev/null"
+cleanup = "rm -rf /work/build"
+timeout = 1200
+
+# ---------------------------------------------------------------- concurrency
+# Load of many workers in one sandbox, the scenario that matters most. Each row
+# with four workers has a row of one worker beside it, in this group or above:
+# a sandbox that shares nothing keeps the cost of one worker.
+# lmbench -P runs that many processes, each its own loop, and reports the
+# latency of one process's operation.
+
+[[case]]
+name = "null_call_4proc"
+group = "concurrency"
+cmd = "lat_syscall -P 4 -N 3 null"
+regex = 'Simple syscall: ([0-9.]+) microseconds'
+metric = "latency"
+unit = "us"
+better = "lower"
+
+[[case]]
+name = "stat_4proc"
+group = "concurrency"
+cmd = "lat_syscall -P 4 -N 3 stat /work/lm/f"
+regex = 'Simple stat: ([0-9.]+) microseconds'
+metric = "latency"
+unit = "us"
+better = "lower"
+
+[[case]]
+name = "open_close_4proc"
+group = "concurrency"
+cmd = "lat_syscall -P 4 -N 3 open /work/lm/f"
+regex = 'Simple open/close: ([0-9.]+) microseconds'
+metric = "latency"
+unit = "us"
+better = "lower"
+
+[[case]]
+name = "pipe_latency_4proc"
+group = "concurrency"
+cmd = "lat_pipe -P 4 -N 3"
+regex = 'Pipe latency: ([0-9.]+) microseconds'
+metric = "latency"
+unit = "us"
+better = "lower"
+
+[[case]]
+name = "fork_exec_4proc"
+group = "concurrency"
+cmd = "lat_proc -P 4 -N 3 exec"
+regex = 'Process fork\+execve: ([0-9.]+) microseconds'
+metric = "latency"
+unit = "us"
+better = "lower"
+
+# Threads of one process: in the sentry they share one descriptor table, one
+# address space and the locks of one process. fio's filestat engine stats a
+# file at each of its operations; with 2,000 files every operation is a stat.
+
+[[case]]
+name = "stat_1thread"
+group = "concurrency"
+setup = "mkdir -p /work/fs"
+cmd = "fio --name=s --directory=/work/fs --ioengine=filestat --stat_type=stat --thread --numjobs=1 --nrfiles=2000 --filesize=4k --rw=read --bs=4k --time_based --runtime=10 --group_reporting --output-format=json"
+json = "jobs.0.read.iops"
+metric = "rate"
+unit = "stat/s"
+better = "higher"
+cleanup = "rm -rf /work/fs"
+
+[[case]]
+name = "stat_4threads"
+group = "concurrency"
+setup = "mkdir -p /work/fs"
+cmd = "fio --name=s --directory=/work/fs --ioengine=filestat --stat_type=stat --thread --numjobs=4 --nrfiles=2000 --filesize=4k --rw=read --bs=4k --time_based --runtime=10 --group_reporting --output-format=json"
+json = "jobs.0.read.iops"
+metric = "rate"
+unit = "stat/s"
+better = "higher"
+cleanup = "rm -rf /work/fs"
+
+[[case]]
+name = "futex_1thread"
+group = "concurrency"
+cmd = "perf bench futex hash -t 1 -r 10"
+regex = 'Averaged ([0-9]+) operations/sec'
+metric = "rate"
+unit = "ops/s"
+better = "higher"
+
+[[case]]
+name = "futex_4threads"
+group = "concurrency"
+cmd = "perf bench futex hash -t 4 -r 10"
+regex = 'Averaged ([0-9]+) operations/sec'
+metric = "rate"
+unit = "ops/s"
+better = "higher"
+
+[[case]]
+name = "epoll_wait_1thread"
+group = "concurrency"
+cmd = "perf bench epoll wait -t 1 -r 10"
+regex = 'Averaged ([0-9]+) operations/sec'
+metric = "rate"
+unit = "ops/s"
+better = "higher"
+
+[[case]]
+name = "epoll_wait_4threads"
+group = "concurrency"
+cmd = "perf bench epoll wait -t 4 -r 10"
+regex = 'Averaged ([0-9]+) operations/sec'
+metric = "rate"
+unit = "ops/s"
+better = "higher"
+
+# Many connections to one server in the sandbox.
+
+[[case]]
+name = "nginx_keepalive_1000conn"
+group = "concurrency"
+kind = "server"
+setup = "mkdir -p /work/nginx"
+server = "exec nginx -p /work/nginx -c /opt/bench/nginx.conf"
+ready = "curl -sf -o /dev/null http://127.0.0.1:8090/4k.bin"
+client = "wrk --latency -t4 -c1000 -d10s http://127.0.0.1:8090/4k.bin"
+regex = 'Requests/sec:\s+([0-9.]+)'
+metric = "rate"
+unit = "req/s"
+better = "higher"
+cleanup = "rm -rf /work/nginx"
+# A thousand connections on four vCPUs: a slow arm answers a few requests after
+# wrk's timeout of 2 s, and its rate is still the result.
+client_timeouts = "figure"
+more = [
+  { name = "latency_mean", unit = "ms", regex = 'Latency\s+([0-9.]+)(us|ms|s|m|h)\b' },
+  { name = "latency_p50", unit = "ms", regex = '50%\s+([0-9.]+)(us|ms|s|m|h)\b' },
+  { name = "latency_p99", unit = "ms", regex = '99%\s+([0-9.]+)(us|ms|s|m|h)\b' },
+  { name = "latency_max", unit = "ms", regex = 'Latency\s+\S+\s+\S+\s+([0-9.]+)(us|ms|s|m|h)\b' },
+  { name = "timeouts", unit = "requests", regex = 'Socket errors: connect \d+, read \d+, write \d+, timeout (\d+)', default = 0 },
+]
+
+[[case]]
+name = "redis_get_500conn"
+group = "concurrency"
+kind = "server"
+server = "exec redis-server --port 6393 --save '' --appendonly no --protected-mode no --daemonize no --loglevel warning --maxclients 2000"
+ready = "redis-cli -p 6393 ping"
+client = "redis-benchmark -p 6393 -t get -n 1000000 -c 500 -q --csv"
+regex = '"GET","([0-9.]+)"'
+metric = "rate"
+unit = "req/s"
+better = "higher"
+more = [
+  { name = "latency_mean", unit = "ms", regex = '"GET","[0-9.]+","([0-9.]+)"' },
+  { name = "latency_p50", unit = "ms", regex = '"GET",(?:"[0-9.]+",){3}"([0-9.]+)"' },
+  { name = "latency_p99", unit = "ms", regex = '"GET",(?:"[0-9.]+",){5}"([0-9.]+)"' },
+  { name = "latency_max", unit = "ms", regex = '"GET",(?:"[0-9.]+",){6}"([0-9.]+)"' },
+]
+
+# ---------------------------------------------------------------- oversubscribe
+# More runnable workers than the guest has vCPUs (4). A sandbox that buys a
+# short call with a spinning CPU has none to spin on here: gVisor's systrap
+# stops the spin of its stub threads once more than twice as many of them are
+# awake as the sandbox has CPUs (8 in this guest), and its monitor turns either
+# spin off when the latency it measures goes up. Every case here is one
+# sandbox: the question is what one sandbox costs when the work inside it asks
+# for more CPUs than it has, not what many sandboxes cost each other.
+#
+# One sandbox, N processes. Each row continues a row of one and of four
+# workers above (null_call, null_call_4proc). The latency that lmbench reports
+# holds the wait for a CPU, in every arm: with N processes on four CPUs the
+# native figure rises too, and the ratio to native is what compares.
+
+[[case]]
+name = "null_call_8proc"
+group = "oversubscribe"
+cmd = "lat_syscall -P 8 -N 1 null"
+regex = 'Simple syscall: ([0-9.]+) microseconds'
+metric = "latency"
+unit = "us"
+better = "lower"
+
+[[case]]
+name = "null_call_16proc"
+group = "oversubscribe"
+cmd = "lat_syscall -P 16 -N 1 null"
+regex = 'Simple syscall: ([0-9.]+) microseconds'
+metric = "latency"
+unit = "us"
+better = "lower"
+
+[[case]]
+name = "null_call_32proc"
+group = "oversubscribe"
+cmd = "lat_syscall -P 32 -N 1 null"
+regex = 'Simple syscall: ([0-9.]+) microseconds'
+metric = "latency"
+unit = "us"
+better = "lower"
+
+[[case]]
+name = "stat_16proc"
+group = "oversubscribe"
+cmd = "lat_syscall -P 16 -N 1 stat /work/lm/f"
+regex = 'Simple stat: ([0-9.]+) microseconds'
+metric = "latency"
+unit = "us"
+better = "lower"
+
+[[case]]
+name = "open_close_16proc"
+group = "oversubscribe"
+cmd = "lat_syscall -P 16 -N 1 open /work/lm/f"
+regex = 'Simple open/close: ([0-9.]+) microseconds'
+metric = "latency"
+unit = "us"
+better = "lower"
+
+[[case]]
+name = "pipe_latency_16proc"
+group = "oversubscribe"
+cmd = "lat_pipe -P 16 -N 1"
+regex = 'Pipe latency: ([0-9.]+) microseconds'
+metric = "latency"
+unit = "us"
+better = "lower"
+
+[[case]]
+name = "fork_exec_16proc"
+group = "oversubscribe"
+cmd = "lat_proc -P 16 -N 1 exec"
+regex = 'Process fork\+execve: ([0-9.]+) microseconds'
+metric = "latency"
+unit = "us"
+better = "lower"
+
+# One process, 16 threads, beside the rows of one and of four threads above.
+
+[[case]]
+name = "stat_16threads"
+group = "oversubscribe"
+setup = "mkdir -p /work/fs"
+cmd = "fio --name=s --directory=/work/fs --ioengine=filestat --stat_type=stat --thread --numjobs=16 --nrfiles=2000 --filesize=4k --rw=read --bs=4k --time_based --runtime=10 --group_reporting --output-format=json"
+json = "jobs.0.read.iops"
+metric = "rate"
+unit = "stat/s"
+better = "higher"
+cleanup = "rm -rf /work/fs"
+
+[[case]]
+name = "futex_16threads"
+group = "oversubscribe"
+cmd = "perf bench futex hash -t 16 -r 10"
+regex = 'Averaged ([0-9]+) operations/sec'
+metric = "rate"
+unit = "ops/s"
+better = "higher"
+
+[[case]]
+name = "epoll_wait_16threads"
+group = "oversubscribe"
+cmd = "perf bench epoll wait -t 16 -r 10"
+regex = 'Averaged ([0-9]+) operations/sec'
+metric = "rate"
+unit = "ops/s"
+better = "higher"
+
+# The commands of everyday use with 16 workers, beside build_redis (make -j4)
+# and scan_ripgrep (rg -j4).
+
+[[case]]
+name = "build_redis_16jobs"
+group = "oversubscribe"
+setup = "rm -rf /work/build && mkdir -p /work/build && tar xzf /opt/bench/redis.orig.tar.gz -C /work/build --strip-components=1"
+cmd = "make -C /work/build -j16 > /dev/null"
+cleanup = "rm -rf /work/build"
+timeout = 1200
+
+[[case]]
+name = "ripgrep_16threads"
+group = "oversubscribe"
+cmd = "for i in $(seq 5); do rg -c -j16 'def ' /usr/lib/python3.12 /usr/share | wc -l || exit 1; done"
+
+# One sandbox, N commands at once: the everyday commands of an agent, started
+# together inside one sandbox as a shell does with background jobs. xargs
+# starts N of them, each does a set amount of work, and the metric is the wall
+# time until the last one exits; xargs fails the run when one of them fails.
+# The rows of 4 are the load that the guest's CPUs hold; the others are two to
+# eight times it.
+
+[[case]]
+name = "shell_loop_4jobs"
+group = "oversubscribe"
+cmd = "seq 4 | xargs -P 4 -I{} bash -c 'for i in $(seq 200); do /bin/true || exit 1; done'"
+
+[[case]]
+name = "shell_loop_8jobs"
+group = "oversubscribe"
+cmd = "seq 8 | xargs -P 8 -I{} bash -c 'for i in $(seq 200); do /bin/true || exit 1; done'"
+
+[[case]]
+name = "shell_loop_16jobs"
+group = "oversubscribe"
+cmd = "seq 16 | xargs -P 16 -I{} bash -c 'for i in $(seq 200); do /bin/true || exit 1; done'"
+
+[[case]]
+name = "shell_loop_32jobs"
+group = "oversubscribe"
+cmd = "seq 32 | xargs -P 32 -I{} bash -c 'for i in $(seq 200); do /bin/true || exit 1; done'"
+
+[[case]]
+name = "ripgrep_4procs"
+group = "oversubscribe"
+cmd = "seq 4 | xargs -P 4 -I{} bash -c 'for i in $(seq 10); do rg -c -j1 \"def \" /usr/lib/python3.12 > /dev/null || exit 1; done'"
+
+[[case]]
+name = "ripgrep_8procs"
+group = "oversubscribe"
+cmd = "seq 8 | xargs -P 8 -I{} bash -c 'for i in $(seq 10); do rg -c -j1 \"def \" /usr/lib/python3.12 > /dev/null || exit 1; done'"
+
+[[case]]
+name = "ripgrep_16procs"
+group = "oversubscribe"
+cmd = "seq 16 | xargs -P 16 -I{} bash -c 'for i in $(seq 10); do rg -c -j1 \"def \" /usr/lib/python3.12 > /dev/null || exit 1; done'"
+
+[[case]]
+name = "ripgrep_32procs"
+group = "oversubscribe"
+cmd = "seq 32 | xargs -P 32 -I{} bash -c 'for i in $(seq 10); do rg -c -j1 \"def \" /usr/lib/python3.12 > /dev/null || exit 1; done'"
+
+[[case]]
+name = "find_4procs"
+group = "oversubscribe"
+cmd = "seq 4 | xargs -P 4 -I{} bash -c 'for i in $(seq 5); do find /usr -xdev > /dev/null || exit 1; done'"
+
+[[case]]
+name = "find_16procs"
+group = "oversubscribe"
+cmd = "seq 16 | xargs -P 16 -I{} bash -c 'for i in $(seq 5); do find /usr -xdev > /dev/null || exit 1; done'"
+
+[[case]]
+name = "ls_long_4procs"
+group = "oversubscribe"
+cmd = "seq 4 | xargs -P 4 -I{} bash -c 'for i in $(seq 3); do ls -laR /usr/share > /dev/null || exit 1; done'"
+
+[[case]]
+name = "ls_long_16procs"
+group = "oversubscribe"
+cmd = "seq 16 | xargs -P 16 -I{} bash -c 'for i in $(seq 3); do ls -laR /usr/share > /dev/null || exit 1; done'"
+
+[[case]]
+name = "grep_4procs"
+group = "oversubscribe"
+cmd = "seq 4 | xargs -P 4 -I{} bash -c 'for i in $(seq 10); do grep -rc \"def \" /usr/lib/python3.12 > /dev/null || exit 1; done'"
+
+[[case]]
+name = "grep_16procs"
+group = "oversubscribe"
+cmd = "seq 16 | xargs -P 16 -I{} bash -c 'for i in $(seq 10); do grep -rc \"def \" /usr/lib/python3.12 > /dev/null || exit 1; done'"
+
+[[case]]
+name = "python_stat_4procs"
+group = "oversubscribe"
+cmd = "seq 4 | xargs -P 4 -I{} python3 -c 'import os; [os.stat(\"/work/lm/f\") for _ in range(100000)]'"
+
+[[case]]
+name = "python_stat_16procs"
+group = "oversubscribe"
+cmd = "seq 16 | xargs -P 16 -I{} python3 -c 'import os; [os.stat(\"/work/lm/f\") for _ in range(100000)]'"
+
+# ---------------------------------------------------------------- nas
+# The network file systems of a sandbox's volumes, which the guest serves itself: NFSv3 from
+# rclone, mounted with the options of the guest agent's live mount, cached (a read-only volume's) or
+# uncached (a writable one's), and FUSE from rclone mount. Each case's setup starts its server and reads
+# its data once; its cleanup stops it. A run gets the tools with --nas-tools, and `needs` names the
+# rclone's version, so a saved result of native or gVisor answers for that version alone. The reads of
+# 4 KiB are what the switcher's file answers take; the walks and searches are the everyday commands of
+# an agent on a NAS volume.
+#
+# The helper /opt/bench/nas-tools/nas.sh, which the run copies into the image beside a static rclone
+# and fusermount3, has two commands. No other case runs beside a server.
+#   nas.sh start <kind> <data>   stop what runs, make /work/nas-src and /work/nas-cache, make the
+#                                data, start the server, mount, check the mount point, read the data
+#   nas.sh stop                  unmount /work/fuse and /work/nas (lazily if busy), end the server
+#                                (wait up to 5 s), remove /work/nas-src, nas-cache, nas, fuse, nas-gen
+#                                and /work/nas-tree.tar
+#   kind nfs-cached | nfs-uncached: `rclone serve nfs /work/nas-src --addr 127.0.0.1:20490
+#     --vfs-cache-mode full --cache-dir /work/nas-cache`, waited for up to 10 s, then mounted at
+#     /work/nas with `-t nfs -o <ro|sync>,addr=127.0.0.1,vers=3,proto=tcp,port=20490,
+#     mountaddr=127.0.0.1,mountvers=3,mountproto=tcp,mountport=20490,<cache>,noacl,hard,nolock`.
+#     cached: `ro` and `acregmin=3,acregmax=60,acdirmin=30,acdirmax=60,lookupcache=all,nocto`.
+#     uncached: `sync` and `noac,lookupcache=none`.
+#   kind fuse: `rclone mount /work/nas-src /work/fuse --allow-other --vfs-cache-mode writes
+#     --cache-dir /work/nas-cache`, waited for up to 10 s.
+#   data big: a file `big` of 256 MiB of zeros, which the start reads once through the mount.
+#   data tree: a copy of /usr/lib/python3.12 as `tree`, whose names the start walks once (it reads
+#     no file: through an uncached mount each read costs milliseconds of the server's, which a
+#     case's first pass pays in every arm alike).
+#   data none: an empty volume.
+#   data wfile: a file `wfile` of 64 MiB of zeros, which random writes change in place.
+#   data wtree: an empty volume, and /work/nas-tree.tar of 300 files in 15 directories d0 to d14,
+#     20 files f0 to f19 each; file f of directory d has 4096 * (1 + (20 d + f) mod 4) bytes, the
+#     SHA-256 of the text "<d>-<f>" repeated.
+# The writes go to the writable volume's mount (uncached, synchronous writes) and to FUSE: fio's
+# sequential, random and mixed writes, a tree that tar unpacks, and SQLite's commits of its rollback
+# journal. fio lays out no file (`--fallocate=none`; NFSv3 has no fallocate), and its random writes
+# change the file of `wfile` in place.
+# No case lists a large directory: rclone's server answers each name of one in 2 to 5 ms (`ls -la` of
+# 10,000 files took 48 s uncached and 18 s cached in the comparison's guest), so such a case would measure rclone.
+
+[[case]]
+name = "nas_read_4k_cached"
+group = "nas"
+needs = "/opt/bench/nas-tools/rclone-v1.75.2"
+setup = "/opt/bench/nas-tools/nas.sh start nfs-cached big"
+cmd = "for i in 1 2 3 4; do dd if=/work/nas/big of=/dev/null bs=4k status=none || exit 1; done"
+cleanup = "/opt/bench/nas-tools/nas.sh stop"
+timeout = 600
+
+[[case]]
+name = "nas_read_4k_uncached"
+group = "nas"
+needs = "/opt/bench/nas-tools/rclone-v1.75.2"
+setup = "/opt/bench/nas-tools/nas.sh start nfs-uncached big"
+cmd = "dd if=/work/nas/big of=/dev/null bs=4k status=none"
+cleanup = "/opt/bench/nas-tools/nas.sh stop"
+timeout = 600
+
+[[case]]
+name = "fuse_read_4k"
+group = "nas"
+needs = "/opt/bench/nas-tools/rclone-v1.75.2"
+setup = "/opt/bench/nas-tools/nas.sh start fuse big"
+cmd = "for i in 1 2 3 4; do dd if=/work/fuse/big of=/dev/null bs=4k status=none || exit 1; done"
+cleanup = "/opt/bench/nas-tools/nas.sh stop"
+timeout = 600
+
+[[case]]
+name = "nas_find_uncached"
+group = "nas"
+needs = "/opt/bench/nas-tools/rclone-v1.75.2"
+setup = "/opt/bench/nas-tools/nas.sh start nfs-uncached tree"
+cmd = "for i in 1 2 3; do find /work/nas/tree -type f > /dev/null || exit 1; done"
+cleanup = "/opt/bench/nas-tools/nas.sh stop"
+timeout = 600
+
+[[case]]
+name = "nas_rg_uncached"
+group = "nas"
+needs = "/opt/bench/nas-tools/rclone-v1.75.2"
+setup = "/opt/bench/nas-tools/nas.sh start nfs-uncached tree"
+cmd = "for i in 1 2 3; do rg -c import /work/nas/tree > /dev/null || exit 1; done"
+cleanup = "/opt/bench/nas-tools/nas.sh stop"
+timeout = 600
+
+[[case]]
+name = "nas_rg_cached"
+group = "nas"
+needs = "/opt/bench/nas-tools/rclone-v1.75.2"
+setup = "/opt/bench/nas-tools/nas.sh start nfs-cached tree"
+cmd = "for i in 1 2 3; do rg -c import /work/nas/tree > /dev/null || exit 1; done"
+cleanup = "/opt/bench/nas-tools/nas.sh stop"
+timeout = 600
+
+[[case]]
+name = "fuse_rg"
+group = "nas"
+needs = "/opt/bench/nas-tools/rclone-v1.75.2"
+setup = "/opt/bench/nas-tools/nas.sh start fuse tree"
+cmd = "for i in 1 2 3; do rg -c import /work/fuse/tree > /dev/null || exit 1; done"
+cleanup = "/opt/bench/nas-tools/nas.sh stop"
+timeout = 600
+
+[[case]]
+name = "nas_write_4k_uncached"
+group = "nas"
+needs = "/opt/bench/nas-tools/rclone-v1.75.2"
+setup = "/opt/bench/nas-tools/nas.sh start nfs-uncached none"
+cmd = "fio --name=j --filename=/work/nas/w --size=32m --rw=write --bs=4k --end_fsync=1 --ioengine=psync --thread --fallocate=none --output-format=json"
+json = "jobs.0.write.iops"
+metric = "iops"
+unit = "IOPS"
+better = "higher"
+cleanup = "/opt/bench/nas-tools/nas.sh stop"
+timeout = 600
+more = [
+  { name = "latency_mean", unit = "us", json = "jobs/0/write/clat_ns/mean", scale = 0.001 },
+  { name = "latency_p50", unit = "us", json = "jobs/0/write/clat_ns/percentile/50.000000", scale = 0.001 },
+  { name = "latency_p99", unit = "us", json = "jobs/0/write/clat_ns/percentile/99.000000", scale = 0.001 },
+]
+
+[[case]]
+name = "nas_write_1m_uncached"
+group = "nas"
+needs = "/opt/bench/nas-tools/rclone-v1.75.2"
+setup = "/opt/bench/nas-tools/nas.sh start nfs-uncached none"
+cmd = "fio --name=j --filename=/work/nas/w --size=256m --rw=write --bs=1m --end_fsync=1 --ioengine=psync --thread --fallocate=none --output-format=json"
+json = "jobs.0.write.bw"
+scale = 0.0009765625
+metric = "bandwidth"
+unit = "MiB/s"
+better = "higher"
+cleanup = "/opt/bench/nas-tools/nas.sh stop"
+timeout = 600
+more = [
+  { name = "latency_mean", unit = "us", json = "jobs/0/write/clat_ns/mean", scale = 0.001 },
+  { name = "latency_p50", unit = "us", json = "jobs/0/write/clat_ns/percentile/50.000000", scale = 0.001 },
+  { name = "latency_p99", unit = "us", json = "jobs/0/write/clat_ns/percentile/99.000000", scale = 0.001 },
+]
+
+[[case]]
+name = "nas_randwrite_4k_uncached"
+group = "nas"
+needs = "/opt/bench/nas-tools/rclone-v1.75.2"
+setup = "/opt/bench/nas-tools/nas.sh start nfs-uncached wfile"
+cmd = "fio --name=j --filename=/work/nas/wfile --size=64m --rw=randwrite --bs=4k --time_based --runtime=10 --ioengine=psync --thread --fallocate=none --output-format=json"
+json = "jobs.0.write.iops"
+metric = "iops"
+unit = "IOPS"
+better = "higher"
+cleanup = "/opt/bench/nas-tools/nas.sh stop"
+timeout = 600
+more = [
+  { name = "latency_mean", unit = "us", json = "jobs/0/write/clat_ns/mean", scale = 0.001 },
+  { name = "latency_p50", unit = "us", json = "jobs/0/write/clat_ns/percentile/50.000000", scale = 0.001 },
+  { name = "latency_p99", unit = "us", json = "jobs/0/write/clat_ns/percentile/99.000000", scale = 0.001 },
+]
+
+[[case]]
+name = "nas_randrw_4k_uncached"
+group = "nas"
+needs = "/opt/bench/nas-tools/rclone-v1.75.2"
+setup = "/opt/bench/nas-tools/nas.sh start nfs-uncached wfile"
+cmd = "fio --name=j --filename=/work/nas/wfile --size=64m --rw=randrw --rwmixread=70 --bs=4k --time_based --runtime=10 --ioengine=psync --thread --fallocate=none --output-format=json"
+json = "jobs.0.read.iops"
+metric = "iops"
+unit = "IOPS"
+better = "higher"
+cleanup = "/opt/bench/nas-tools/nas.sh stop"
+timeout = 600
+more = [
+  { name = "write_iops", unit = "IOPS", json = "jobs/0/write/iops" },
+  { name = "latency_mean", unit = "us", json = "jobs/0/read/clat_ns/mean", scale = 0.001 },
+  { name = "latency_p50", unit = "us", json = "jobs/0/read/clat_ns/percentile/50.000000", scale = 0.001 },
+  { name = "latency_p99", unit = "us", json = "jobs/0/read/clat_ns/percentile/99.000000", scale = 0.001 },
+]
+
+[[case]]
+name = "fuse_write_4k"
+group = "nas"
+needs = "/opt/bench/nas-tools/rclone-v1.75.2"
+setup = "/opt/bench/nas-tools/nas.sh start fuse none"
+cmd = "fio --name=j --filename=/work/fuse/w --size=32m --rw=write --bs=4k --end_fsync=1 --ioengine=psync --thread --fallocate=none --output-format=json"
+json = "jobs.0.write.iops"
+metric = "iops"
+unit = "IOPS"
+better = "higher"
+cleanup = "/opt/bench/nas-tools/nas.sh stop"
+timeout = 600
+more = [
+  { name = "latency_mean", unit = "us", json = "jobs/0/write/clat_ns/mean", scale = 0.001 },
+  { name = "latency_p50", unit = "us", json = "jobs/0/write/clat_ns/percentile/50.000000", scale = 0.001 },
+  { name = "latency_p99", unit = "us", json = "jobs/0/write/clat_ns/percentile/99.000000", scale = 0.001 },
+]
+
+[[case]]
+name = "fuse_write_1m"
+group = "nas"
+needs = "/opt/bench/nas-tools/rclone-v1.75.2"
+setup = "/opt/bench/nas-tools/nas.sh start fuse none"
+cmd = "fio --name=j --filename=/work/fuse/w --size=256m --rw=write --bs=1m --end_fsync=1 --ioengine=psync --thread --fallocate=none --output-format=json"
+json = "jobs.0.write.bw"
+scale = 0.0009765625
+metric = "bandwidth"
+unit = "MiB/s"
+better = "higher"
+cleanup = "/opt/bench/nas-tools/nas.sh stop"
+timeout = 600
+more = [
+  { name = "latency_mean", unit = "us", json = "jobs/0/write/clat_ns/mean", scale = 0.001 },
+  { name = "latency_p50", unit = "us", json = "jobs/0/write/clat_ns/percentile/50.000000", scale = 0.001 },
+  { name = "latency_p99", unit = "us", json = "jobs/0/write/clat_ns/percentile/99.000000", scale = 0.001 },
+]
+
+[[case]]
+name = "fuse_randwrite_4k"
+group = "nas"
+needs = "/opt/bench/nas-tools/rclone-v1.75.2"
+setup = "/opt/bench/nas-tools/nas.sh start fuse wfile"
+cmd = "fio --name=j --filename=/work/fuse/wfile --size=64m --rw=randwrite --bs=4k --time_based --runtime=10 --ioengine=psync --thread --fallocate=none --output-format=json"
+json = "jobs.0.write.iops"
+metric = "iops"
+unit = "IOPS"
+better = "higher"
+cleanup = "/opt/bench/nas-tools/nas.sh stop"
+timeout = 600
+more = [
+  { name = "latency_mean", unit = "us", json = "jobs/0/write/clat_ns/mean", scale = 0.001 },
+  { name = "latency_p50", unit = "us", json = "jobs/0/write/clat_ns/percentile/50.000000", scale = 0.001 },
+  { name = "latency_p99", unit = "us", json = "jobs/0/write/clat_ns/percentile/99.000000", scale = 0.001 },
+]
+
+[[case]]
+name = "nas_untar_uncached"
+group = "nas"
+needs = "/opt/bench/nas-tools/rclone-v1.75.2"
+setup = "/opt/bench/nas-tools/nas.sh start nfs-uncached wtree"
+cmd = "mkdir /work/nas/x && tar -C /work/nas/x -xf /work/nas-tree.tar && sync -f /work/nas/x"
+cleanup = "/opt/bench/nas-tools/nas.sh stop"
+timeout = 600
+
+[[case]]
+name = "nas_sqlite_uncached"
+group = "nas"
+needs = "/opt/bench/nas-tools/rclone-v1.75.2"
+setup = "/opt/bench/nas-tools/nas.sh start nfs-uncached none"
+cmd = "python3 /opt/bench/bin/sqlite-load.py /work/nas/sqlite.db"
+cleanup = "/opt/bench/nas-tools/nas.sh stop"
+timeout = 600
+
+# ---------------------------------------------------------------- overlay
+# The tree of a tenant in a guest of the node is an overlay: a template's image below a sandbox's disk.
+# Each case's setup mounts one at /work/ovl whose lower layer is a directory of the work disk (ext4) and
+# whose upper layer is a tmpfs, two file systems as in such a guest, and reads its data once; its
+# cleanup unmounts it. The lower layer holds the file of the fio cases and a copy of the Python
+# library's tree, which `ripgrep_1thread` and `read_small_files` read on the root disk. The reads of
+# 4 KiB are what the switcher's file answers take; the search, the walk and the reads of small files
+# are the everyday commands on such a tree.
+
+[[case]]
+name = "ovl_randread_4k"
+group = "overlay"
+setup = "mkdir -p /work/ovl-l /dev/shm/ovl-u /dev/shm/ovl-w /work/ovl && /opt/bench/bin/fio-file /work/ovl-l/f && mount -t overlay overlay -o lowerdir=/work/ovl-l,upperdir=/dev/shm/ovl-u,workdir=/dev/shm/ovl-w /work/ovl && cat /work/ovl/f > /dev/null"
+cmd = "fio --name=j --filename=/work/ovl/f --size=1g --rw=randread --bs=4k --ioengine=psync --thread --invalidate=0 --time_based --runtime=10 --output-format=json"
+cleanup = "umount /work/ovl; rm -rf /dev/shm/ovl-u /dev/shm/ovl-w"
+json = "jobs.0.read.iops"
+metric = "iops"
+unit = "IOPS"
+better = "higher"
+more = [
+  { name = "latency_mean", unit = "us", json = "jobs/0/read/clat_ns/mean", scale = 0.001 },
+  { name = "latency_p50", unit = "us", json = "jobs/0/read/clat_ns/percentile/50.000000", scale = 0.001 },
+  { name = "latency_p99", unit = "us", json = "jobs/0/read/clat_ns/percentile/99.000000", scale = 0.001 },
+]
+
+[[case]]
+name = "ovl_read_4k"
+group = "overlay"
+setup = "mkdir -p /work/ovl-l /dev/shm/ovl-u /dev/shm/ovl-w /work/ovl && /opt/bench/bin/fio-file /work/ovl-l/f && mount -t overlay overlay -o lowerdir=/work/ovl-l,upperdir=/dev/shm/ovl-u,workdir=/dev/shm/ovl-w /work/ovl && cat /work/ovl/f > /dev/null"
+cmd = "for i in 1 2 3 4; do dd if=/work/ovl/f of=/dev/null bs=4k status=none || exit 1; done"
+cleanup = "umount /work/ovl; rm -rf /dev/shm/ovl-u /dev/shm/ovl-w"
+
+[[case]]
+name = "ovl_rg_1thread"
+group = "overlay"
+setup = "mkdir -p /work/ovl-l /dev/shm/ovl-u /dev/shm/ovl-w /work/ovl && { [ -d /work/ovl-l/py ] || cp -a /usr/lib/python3.12 /work/ovl-l/py; } && mount -t overlay overlay -o lowerdir=/work/ovl-l,upperdir=/dev/shm/ovl-u,workdir=/dev/shm/ovl-w /work/ovl && find /work/ovl/py -type f -print0 | xargs -0 cat > /dev/null"
+cmd = "for i in $(seq 5); do rg -c -j1 'def ' /work/ovl/py | wc -l || exit 1; done"
+cleanup = "umount /work/ovl; rm -rf /dev/shm/ovl-u /dev/shm/ovl-w"
+
+[[case]]
+name = "ovl_find_stat"
+group = "overlay"
+setup = "mkdir -p /work/ovl-l /dev/shm/ovl-u /dev/shm/ovl-w /work/ovl && { [ -d /work/ovl-l/py ] || cp -a /usr/lib/python3.12 /work/ovl-l/py; } && mount -t overlay overlay -o lowerdir=/work/ovl-l,upperdir=/dev/shm/ovl-u,workdir=/dev/shm/ovl-w /work/ovl && find /work/ovl/py -type f -print0 | xargs -0 cat > /dev/null"
+cmd = "for i in $(seq 10); do find /work/ovl/py -xdev -type f -size +4k | wc -l || exit 1; done"
+cleanup = "umount /work/ovl; rm -rf /dev/shm/ovl-u /dev/shm/ovl-w"
+
+[[case]]
+name = "ovl_read_small_files"
+group = "overlay"
+setup = "mkdir -p /work/ovl-l /dev/shm/ovl-u /dev/shm/ovl-w /work/ovl && { [ -d /work/ovl-l/py ] || cp -a /usr/lib/python3.12 /work/ovl-l/py; } && mount -t overlay overlay -o lowerdir=/work/ovl-l,upperdir=/dev/shm/ovl-u,workdir=/dev/shm/ovl-w /work/ovl && find /work/ovl/py -type f -print0 | xargs -0 cat > /dev/null"
+cmd = "for i in $(seq 50); do find /work/ovl/py -name '*.py' -print0 | xargs -0 cat | wc -c || exit 1; done"
+cleanup = "umount /work/ovl; rm -rf /dev/shm/ovl-u /dev/shm/ovl-w"
+
+# ---------------------------------------------------------------- start
+# A new sandbox runs /bin/true; the metric is the median of the starts.
+
+[[case]]
+name = "start_true"
+group = "start"
+kind = "start"
+cmd = "/bin/true"
+count = 30
+metric = "latency"
+unit = "ms"
+better = "lower"
+
+# Twenty sandboxes start at once; the metric is the median time until the
+# last of a batch exits.
+[[case]]
+name = "start_20_at_once"
+group = "start"
+kind = "start"
+cmd = "/bin/true"
+parallel = 20
+count = 10
+metric = "latency"
+unit = "ms"
+better = "lower"
+
+# ---------------------------------------------------------------- idle
+# Sandboxes that sleep: what each costs a host while it waits. The metric is
+# the memory of one instance (see "metric" above): the cgroup's, the page cache
+# that the start charged included, read once after `settle` seconds. Over the
+# window each instance's CPU (us a second), wakeups (context switches of its
+# threads a second) and threads count too, as figures beside the metric: a host
+# of many idle sandboxes pays every wakeup, a vCPU that leaves its halt,
+# however short.
+
+[[case]]
+name = "idle_1"
+group = "idle"
+kind = "idle"
+cmd = "exec sleep 3600"
+instances = 1
+settle = 5
+window = 30
+
+[[case]]
+name = "idle_python_20"
+group = "idle"
+kind = "idle"
+cmd = "exec python3 -c 'import time; time.sleep(3600)'"
+instances = 20
+settle = 10
+window = 30
+
+# ---------------------------------------------------------------- gvisor
+# gVisor's benchmarks of system calls (test/perf/linux of gVisor 9ee2906f5): the
+# 26 programs of that directory, built static with Google Benchmark from its
+# pinned source (docs/implementation/benchmarks.md). 25 of them register
+# benchmarks (death_benchmark registers none), and the group's 46 rows name 25
+# programs: one row for each benchmark of a program that a case's filter picks,
+# with Google Benchmark's own timing. The metric is the time of one iteration.
+# A run gets the programs with --gvisor-bench, which puts them in the copy of
+# the image; without them the group is left out of the plan.
+
+[[case]]
+name = "gv_getpid"
+group = "gvisor"
+# Getpid(2) through syscall(2).
+cmd = "TEST_TMPDIR=/work/tmp /opt/bench/gvisor-bench/getpid_benchmark --benchmark_filter='^BM_Getpid$' --benchmark_format=json"
+needs = "/opt/bench/gvisor-bench/getpid_benchmark"
+json = "benchmarks.0.real_time"
+metric = "iteration"
+unit = "ns"
+better = "lower"
+
+[[case]]
+name = "gv_getpid_opt"
+group = "gvisor"
+# Getpid(2) as a raw syscall instruction.
+cmd = "TEST_TMPDIR=/work/tmp /opt/bench/gvisor-bench/getpid_benchmark --benchmark_filter='^BM_GetpidOpt$' --benchmark_format=json"
+needs = "/opt/bench/gvisor-bench/getpid_benchmark"
+json = "benchmarks.0.real_time"
+metric = "iteration"
+unit = "ns"
+better = "lower"
+
+[[case]]
+name = "gv_gettid_t1"
+group = "gvisor"
+# Gettid(2), one thread.
+cmd = "TEST_TMPDIR=/work/tmp /opt/bench/gvisor-bench/gettid_benchmark --benchmark_filter='^BM_Gettid/real_time/threads:1$' --benchmark_format=json"
+needs = "/opt/bench/gvisor-bench/gettid_benchmark"
+json = "benchmarks.0.real_time"
+metric = "iteration"
+unit = "ns"
+better = "lower"
+
+[[case]]
+name = "gv_gettid_t4"
+group = "gvisor"
+# Gettid(2), four threads at once.
+cmd = "TEST_TMPDIR=/work/tmp /opt/bench/gvisor-bench/gettid_benchmark --benchmark_filter='^BM_Gettid/real_time/threads:4$' --benchmark_format=json"
+needs = "/opt/bench/gvisor-bench/gettid_benchmark"
+json = "benchmarks.0.real_time"
+metric = "iteration"
+unit = "ns"
+better = "lower"
+
+[[case]]
+name = "gv_sched_yield_t1"
+group = "gvisor"
+# Sched_yield(2), one thread.
+cmd = "TEST_TMPDIR=/work/tmp /opt/bench/gvisor-bench/sched_yield_benchmark --benchmark_filter='^BM_Sched_yield/real_time/threads:1$' --benchmark_format=json"
+needs = "/opt/bench/gvisor-bench/sched_yield_benchmark"
+json = "benchmarks.0.real_time"
+metric = "iteration"
+unit = "ns"
+better = "lower"
+
+[[case]]
+name = "gv_sched_yield_t4"
+group = "gvisor"
+# Sched_yield(2), four threads at once.
+cmd = "TEST_TMPDIR=/work/tmp /opt/bench/gvisor-bench/sched_yield_benchmark --benchmark_filter='^BM_Sched_yield/real_time/threads:4$' --benchmark_format=json"
+needs = "/opt/bench/gvisor-bench/sched_yield_benchmark"
+json = "benchmarks.0.real_time"
+metric = "iteration"
+unit = "ns"
+better = "lower"
+
+[[case]]
+name = "gv_clock_getres"
+group = "gvisor"
+# Clock_getres(2).
+cmd = "TEST_TMPDIR=/work/tmp /opt/bench/gvisor-bench/clock_getres_benchmark --benchmark_filter='^BM_ClockGetRes$' --benchmark_format=json"
+needs = "/opt/bench/gvisor-bench/clock_getres_benchmark"
+json = "benchmarks.0.real_time"
+metric = "iteration"
+unit = "ns"
+better = "lower"
+
+[[case]]
+name = "gv_clock_gettime_thread_cpu"
+group = "gvisor"
+# Clock_gettime(2) of the thread's CPU clock, a real call.
+cmd = "TEST_TMPDIR=/work/tmp /opt/bench/gvisor-bench/clock_gettime_benchmark --benchmark_filter='^BM_ClockGettimeThreadCPUTime$' --benchmark_format=json"
+needs = "/opt/bench/gvisor-bench/clock_gettime_benchmark"
+json = "benchmarks.0.real_time"
+metric = "iteration"
+unit = "ns"
+better = "lower"
+
+[[case]]
+name = "gv_vdso_clock_gettime"
+group = "gvisor"
+# Clock_gettime(CLOCK_MONOTONIC) through the vDSO.
+cmd = "TEST_TMPDIR=/work/tmp /opt/bench/gvisor-bench/clock_gettime_benchmark --benchmark_filter='^BM_VDSOClockGettime/1$' --benchmark_format=json"
+needs = "/opt/bench/gvisor-bench/clock_gettime_benchmark"
+json = "benchmarks.0.real_time"
+metric = "iteration"
+unit = "ns"
+better = "lower"
+
+[[case]]
+name = "gv_dup"
+group = "gvisor"
+# Dup(2) and close(2).
+cmd = "TEST_TMPDIR=/work/tmp /opt/bench/gvisor-bench/dup_benchmark --benchmark_filter='^BM_Dup/1/real_time$' --benchmark_format=json"
+needs = "/opt/bench/gvisor-bench/dup_benchmark"
+json = "benchmarks.0.real_time"
+metric = "iteration"
+unit = "ns"
+better = "lower"
+
+[[case]]
+name = "gv_epoll_timeout"
+group = "gvisor"
+# Epoll_wait(2) with nothing ready and no timeout.
+cmd = "TEST_TMPDIR=/work/tmp /opt/bench/gvisor-bench/epoll_benchmark --benchmark_filter='^BM_EpollTimeout/0$' --benchmark_format=json"
+needs = "/opt/bench/gvisor-bench/epoll_benchmark"
+json = "benchmarks.0.real_time"
+metric = "iteration"
+unit = "ns"
+better = "lower"
+
+[[case]]
+name = "gv_epoll_all_events_1024"
+group = "gvisor"
+# Epoll_wait(2) with 1,024 ready descriptors.
+cmd = "TEST_TMPDIR=/work/tmp /opt/bench/gvisor-bench/epoll_benchmark --benchmark_filter='^BM_EpollAllEvents/1024$' --benchmark_format=json"
+needs = "/opt/bench/gvisor-bench/epoll_benchmark"
+json = "benchmarks.0.real_time"
+metric = "iteration"
+unit = "ns"
+better = "lower"
+
+[[case]]
+name = "gv_poll_timeout"
+group = "gvisor"
+# Poll(2) with nothing ready and no timeout.
+cmd = "TEST_TMPDIR=/work/tmp /opt/bench/gvisor-bench/poll_benchmark --benchmark_filter='^BM_PollTimeout/0$' --benchmark_format=json"
+needs = "/opt/bench/gvisor-bench/poll_benchmark"
+json = "benchmarks.0.real_time"
+metric = "iteration"
+unit = "ns"
+better = "lower"
+
+[[case]]
+name = "gv_poll_all_events_1024"
+group = "gvisor"
+# Poll(2) of 1,024 ready descriptors.
+cmd = "TEST_TMPDIR=/work/tmp /opt/bench/gvisor-bench/poll_benchmark --benchmark_filter='^BM_PollAllEvents/1024$' --benchmark_format=json"
+needs = "/opt/bench/gvisor-bench/poll_benchmark"
+json = "benchmarks.0.real_time"
+metric = "iteration"
+unit = "ns"
+better = "lower"
+
+[[case]]
+name = "gv_select_timeout"
+group = "gvisor"
+# Select(2) with nothing ready and no timeout.
+cmd = "TEST_TMPDIR=/work/tmp /opt/bench/gvisor-bench/select_benchmark --benchmark_filter='^BM_SelectTimeout/0$' --benchmark_format=json"
+needs = "/opt/bench/gvisor-bench/select_benchmark"
+json = "benchmarks.0.real_time"
+metric = "iteration"
+unit = "ns"
+better = "lower"
+
+[[case]]
+name = "gv_select_all_events_512"
+group = "gvisor"
+# Select(2) of 512 ready descriptors.
+cmd = "TEST_TMPDIR=/work/tmp /opt/bench/gvisor-bench/select_benchmark --benchmark_filter='^BM_SelectAllEvents/512$' --benchmark_format=json"
+needs = "/opt/bench/gvisor-bench/select_benchmark"
+json = "benchmarks.0.real_time"
+metric = "iteration"
+unit = "ns"
+better = "lower"
+
+[[case]]
+name = "gv_process_switch_2"
+group = "gvisor"
+# A byte passed around two processes through pipes.
+cmd = "TEST_TMPDIR=/work/tmp /opt/bench/gvisor-bench/fork_benchmark --benchmark_filter='^BM_ProcessSwitch/2/real_time$' --benchmark_format=json"
+needs = "/opt/bench/gvisor-bench/fork_benchmark"
+json = "benchmarks.0.real_time"
+metric = "iteration"
+unit = "ns"
+better = "lower"
+
+[[case]]
+name = "gv_thread_switch_2"
+group = "gvisor"
+# A byte passed around two threads through pipes.
+cmd = "TEST_TMPDIR=/work/tmp /opt/bench/gvisor-bench/fork_benchmark --benchmark_filter='^BM_ThreadSwitch/2/real_time$' --benchmark_format=json"
+needs = "/opt/bench/gvisor-bench/fork_benchmark"
+json = "benchmarks.0.real_time"
+metric = "iteration"
+unit = "ns"
+better = "lower"
+
+[[case]]
+name = "gv_thread_start_1"
+group = "gvisor"
+# The start and join of one thread.
+cmd = "TEST_TMPDIR=/work/tmp /opt/bench/gvisor-bench/fork_benchmark --benchmark_filter='^BM_ThreadStart/1/real_time$' --benchmark_format=json"
+needs = "/opt/bench/gvisor-bench/fork_benchmark"
+json = "benchmarks.0.real_time"
+metric = "iteration"
+unit = "ns"
+better = "lower"
+
+[[case]]
+name = "gv_process_lifecycle_1"
+group = "gvisor"
+# Fork(2), exit and wait of one child.
+cmd = "TEST_TMPDIR=/work/tmp /opt/bench/gvisor-bench/fork_benchmark --benchmark_filter='^BM_ProcessLifecycle/1/real_time$' --benchmark_format=json"
+needs = "/opt/bench/gvisor-bench/fork_benchmark"
+json = "benchmarks.0.real_time"
+metric = "iteration"
+unit = "ns"
+better = "lower"
+
+[[case]]
+name = "gv_futex_wake_nop"
+group = "gvisor"
+# FUTEX_WAKE with no waiter.
+cmd = "TEST_TMPDIR=/work/tmp /opt/bench/gvisor-bench/futex_benchmark --benchmark_filter='^BM_FutexWakeNop/min_time:5.000$' --benchmark_format=json"
+needs = "/opt/bench/gvisor-bench/futex_benchmark"
+json = "benchmarks.0.real_time"
+metric = "iteration"
+unit = "ns"
+better = "lower"
+
+[[case]]
+name = "gv_futex_wait_nop"
+group = "gvisor"
+# FUTEX_WAIT on a changed word.
+cmd = "TEST_TMPDIR=/work/tmp /opt/bench/gvisor-bench/futex_benchmark --benchmark_filter='^BM_FutexWaitNop/min_time:5.000$' --benchmark_format=json"
+needs = "/opt/bench/gvisor-bench/futex_benchmark"
+json = "benchmarks.0.real_time"
+metric = "iteration"
+unit = "ns"
+better = "lower"
+
+[[case]]
+name = "gv_futex_roundtrip"
+group = "gvisor"
+# A wake and a wait between two threads.
+cmd = "TEST_TMPDIR=/work/tmp /opt/bench/gvisor-bench/futex_benchmark --benchmark_filter='^BM_FutexRoundtripDelayed/0/min_time:5.000/real_time$' --benchmark_format=json"
+needs = "/opt/bench/gvisor-bench/futex_benchmark"
+json = "benchmarks.0.real_time"
+metric = "iteration"
+unit = "ns"
+better = "lower"
+
+[[case]]
+name = "gv_getdents_same_fd_4096"
+group = "gvisor"
+# Getdents64(2) of 4,096 entries on one descriptor.
+cmd = "TEST_TMPDIR=/work/tmp /opt/bench/gvisor-bench/getdents_benchmark --benchmark_filter='^BM_GetdentsSameFD/4096/real_time$' --benchmark_format=json"
+needs = "/opt/bench/gvisor-bench/getdents_benchmark"
+json = "benchmarks.0.real_time"
+metric = "iteration"
+unit = "ns"
+better = "lower"
+
+[[case]]
+name = "gv_getdents_new_fd_4096"
+group = "gvisor"
+# Open(2) and getdents64(2) of 4,096 entries.
+cmd = "TEST_TMPDIR=/work/tmp /opt/bench/gvisor-bench/getdents_benchmark --benchmark_filter='^BM_GetdentsNewFD/4096/real_time$' --benchmark_format=json"
+needs = "/opt/bench/gvisor-bench/getdents_benchmark"
+json = "benchmarks.0.real_time"
+metric = "iteration"
+unit = "ns"
+better = "lower"
+
+[[case]]
+name = "gv_map_unmap_1"
+group = "gvisor"
+# Mmap(2) and munmap(2) of one page.
+cmd = "TEST_TMPDIR=/work/tmp /opt/bench/gvisor-bench/mapping_benchmark --benchmark_filter='^BM_MapUnmap/1/real_time$' --benchmark_format=json"
+needs = "/opt/bench/gvisor-bench/mapping_benchmark"
+json = "benchmarks.0.real_time"
+metric = "iteration"
+unit = "ns"
+better = "lower"
+
+[[case]]
+name = "gv_map_touch_unmap_64"
+group = "gvisor"
+# Mmap(2), a write to each of 64 pages, munmap(2).
+cmd = "TEST_TMPDIR=/work/tmp /opt/bench/gvisor-bench/mapping_benchmark --benchmark_filter='^BM_MapTouchUnmap/64/real_time$' --benchmark_format=json"
+needs = "/opt/bench/gvisor-bench/mapping_benchmark"
+json = "benchmarks.0.real_time"
+metric = "iteration"
+unit = "ns"
+better = "lower"
+
+[[case]]
+name = "gv_page_fault"
+group = "gvisor"
+# A fault on a page of a file mapping.
+cmd = "TEST_TMPDIR=/work/tmp /opt/bench/gvisor-bench/mapping_benchmark --benchmark_filter='^BM_PageFault/real_time$' --benchmark_format=json"
+needs = "/opt/bench/gvisor-bench/mapping_benchmark"
+json = "benchmarks.0.real_time"
+metric = "iteration"
+unit = "ns"
+better = "lower"
+
+[[case]]
+name = "gv_open_1"
+group = "gvisor"
+# Open(2) and close(2) of one file.
+cmd = "TEST_TMPDIR=/work/tmp /opt/bench/gvisor-bench/open_benchmark --benchmark_filter='^BM_Open/1/real_time$' --benchmark_format=json"
+needs = "/opt/bench/gvisor-bench/open_benchmark"
+json = "benchmarks.0.real_time"
+metric = "iteration"
+unit = "ns"
+better = "lower"
+
+[[case]]
+name = "gv_open_read_close_4096"
+group = "gvisor"
+# Open(2), read(2) and close(2) of 4,096 bytes.
+cmd = "TEST_TMPDIR=/work/tmp /opt/bench/gvisor-bench/open_read_close_benchmark --benchmark_filter='^BM_OpenReadClose/4096/real_time$' --benchmark_format=json"
+needs = "/opt/bench/gvisor-bench/open_read_close_benchmark"
+json = "benchmarks.0.real_time"
+metric = "iteration"
+unit = "ns"
+better = "lower"
+
+[[case]]
+name = "gv_pipe_4096"
+group = "gvisor"
+# 4,096 bytes through a pipe between two threads.
+cmd = "TEST_TMPDIR=/work/tmp /opt/bench/gvisor-bench/pipe_benchmark --benchmark_filter='^BM_Pipe/4096/real_time$' --benchmark_format=json"
+needs = "/opt/bench/gvisor-bench/pipe_benchmark"
+json = "benchmarks.0.real_time"
+metric = "iteration"
+unit = "ns"
+better = "lower"
+
+[[case]]
+name = "gv_read_4096"
+group = "gvisor"
+# Pread(2) of 4,096 bytes of a file.
+cmd = "TEST_TMPDIR=/work/tmp /opt/bench/gvisor-bench/read_benchmark --benchmark_filter='^BM_Read/4096/real_time$' --benchmark_format=json"
+needs = "/opt/bench/gvisor-bench/read_benchmark"
+json = "benchmarks.0.real_time"
+metric = "iteration"
+unit = "ns"
+better = "lower"
+
+[[case]]
+name = "gv_randread_4096"
+group = "gvisor"
+# Read(2) of 4,096 bytes at random offsets.
+cmd = "TEST_TMPDIR=/work/tmp /opt/bench/gvisor-bench/randread_benchmark --benchmark_filter='^BM_RandRead/4096/real_time$' --benchmark_format=json"
+needs = "/opt/bench/gvisor-bench/randread_benchmark"
+json = "benchmarks.0.real_time"
+metric = "iteration"
+unit = "ns"
+better = "lower"
+
+[[case]]
+name = "gv_write_4096"
+group = "gvisor"
+# Pwrite(2) of 4,096 bytes to a file.
+cmd = "TEST_TMPDIR=/work/tmp /opt/bench/gvisor-bench/write_benchmark --benchmark_filter='^BM_Write/4096/real_time$' --benchmark_format=json"
+needs = "/opt/bench/gvisor-bench/write_benchmark"
+json = "benchmarks.0.real_time"
+metric = "iteration"
+unit = "ns"
+better = "lower"
+
+[[case]]
+name = "gv_seqwrite_4096"
+group = "gvisor"
+# Write(2) of 4,096 bytes in sequence.
+cmd = "TEST_TMPDIR=/work/tmp /opt/bench/gvisor-bench/seqwrite_benchmark --benchmark_filter='^BM_SeqWrite/4096/real_time$' --benchmark_format=json"
+needs = "/opt/bench/gvisor-bench/seqwrite_benchmark"
+json = "benchmarks.0.real_time"
+metric = "iteration"
+unit = "ns"
+better = "lower"
+
+[[case]]
+name = "gv_append"
+group = "gvisor"
+# Write(2) of one byte to a file opened O_APPEND.
+cmd = "TEST_TMPDIR=/work/tmp /opt/bench/gvisor-bench/write_benchmark --benchmark_filter='^BM_Append$' --benchmark_format=json"
+needs = "/opt/bench/gvisor-bench/write_benchmark"
+json = "benchmarks.0.real_time"
+metric = "iteration"
+unit = "ns"
+better = "lower"
+
+[[case]]
+name = "gv_recvmsg"
+group = "gvisor"
+# Recvmsg(2) on a TCP loopback connection.
+cmd = "TEST_TMPDIR=/work/tmp /opt/bench/gvisor-bench/send_recv_benchmark --benchmark_filter='^BM_Recvmsg/real_time$' --benchmark_format=json"
+needs = "/opt/bench/gvisor-bench/send_recv_benchmark"
+json = "benchmarks.0.real_time"
+metric = "iteration"
+unit = "ns"
+better = "lower"
+
+[[case]]
+name = "gv_sendmsg"
+group = "gvisor"
+# Sendmsg(2) on a TCP loopback connection.
+cmd = "TEST_TMPDIR=/work/tmp /opt/bench/gvisor-bench/send_recv_benchmark --benchmark_filter='^BM_Sendmsg/real_time$' --benchmark_format=json"
+needs = "/opt/bench/gvisor-bench/send_recv_benchmark"
+json = "benchmarks.0.real_time"
+metric = "iteration"
+unit = "ns"
+better = "lower"
+
+[[case]]
+name = "gv_recvfrom"
+group = "gvisor"
+# Recvfrom(2) on a TCP loopback connection.
+cmd = "TEST_TMPDIR=/work/tmp /opt/bench/gvisor-bench/send_recv_benchmark --benchmark_filter='^BM_Recvfrom/real_time$' --benchmark_format=json"
+needs = "/opt/bench/gvisor-bench/send_recv_benchmark"
+json = "benchmarks.0.real_time"
+metric = "iteration"
+unit = "ns"
+better = "lower"
+
+[[case]]
+name = "gv_sendto"
+group = "gvisor"
+# Sendto(2) on a TCP loopback connection.
+cmd = "TEST_TMPDIR=/work/tmp /opt/bench/gvisor-bench/send_recv_benchmark --benchmark_filter='^BM_Sendto/real_time$' --benchmark_format=json"
+needs = "/opt/bench/gvisor-bench/send_recv_benchmark"
+json = "benchmarks.0.real_time"
+metric = "iteration"
+unit = "ns"
+better = "lower"
+
+[[case]]
+name = "gv_recvmsg_control"
+group = "gvisor"
+# Recvmsg(2) with a control buffer.
+cmd = "TEST_TMPDIR=/work/tmp /opt/bench/gvisor-bench/send_recv_benchmark --benchmark_filter='^BM_RecvmsgWithControlBuf/real_time$' --benchmark_format=json"
+needs = "/opt/bench/gvisor-bench/send_recv_benchmark"
+json = "benchmarks.0.real_time"
+metric = "iteration"
+unit = "ns"
+better = "lower"
+
+[[case]]
+name = "gv_sendmsg_tcp_65536"
+group = "gvisor"
+# Sendmsg(2) of 64 KiB over TCP loopback.
+cmd = "TEST_TMPDIR=/work/tmp /opt/bench/gvisor-bench/send_recv_benchmark --benchmark_filter='^BM_SendmsgTCP/0/65536/real_time$' --benchmark_format=json"
+needs = "/opt/bench/gvisor-bench/send_recv_benchmark"
+json = "benchmarks.0.real_time"
+metric = "iteration"
+unit = "ns"
+better = "lower"
+
+[[case]]
+name = "gv_sleep_0"
+group = "gvisor"
+# Nanosleep(2) of zero.
+cmd = "TEST_TMPDIR=/work/tmp /opt/bench/gvisor-bench/sleep_benchmark --benchmark_filter='^BM_Sleep/0/real_time$' --benchmark_format=json"
+needs = "/opt/bench/gvisor-bench/sleep_benchmark"
+json = "benchmarks.0.real_time"
+metric = "iteration"
+unit = "ns"
+better = "lower"
+
+[[case]]
+name = "gv_stat_1"
+group = "gvisor"
+# Stat(2) of a path one level deep.
+cmd = "TEST_TMPDIR=/work/tmp /opt/bench/gvisor-bench/stat_benchmark --benchmark_filter='^BM_Stat/1/real_time$' --benchmark_format=json"
+needs = "/opt/bench/gvisor-bench/stat_benchmark"
+json = "benchmarks.0.real_time"
+metric = "iteration"
+unit = "ns"
+better = "lower"
+
+[[case]]
+name = "gv_fault_signal_fixup"
+group = "gvisor"
+# A fault, its SIGSEGV handler and the return.
+cmd = "TEST_TMPDIR=/work/tmp /opt/bench/gvisor-bench/signal_benchmark --benchmark_filter='^BM_FaultSignalFixup/real_time$' --benchmark_format=json"
+needs = "/opt/bench/gvisor-bench/signal_benchmark"
+json = "benchmarks.0.real_time"
+metric = "iteration"
+unit = "ns"
+better = "lower"
+
+[[case]]
+name = "gv_unlink_512"
+group = "gvisor"
+# Unlink(2) of 512 files of a directory.
+cmd = "TEST_TMPDIR=/work/tmp /opt/bench/gvisor-bench/unlink_benchmark --benchmark_filter='^BM_Unlink/512/real_time$' --benchmark_format=json"
+needs = "/opt/bench/gvisor-bench/unlink_benchmark"
+json = "benchmarks.0.real_time"
+metric = "iteration"
+unit = "ns"
+better = "lower"
+
+# ---------------------------------------------------------------- calls
+# One common system call each, or one small pair, in the form that a program
+# makes most and with arguments that end it at once: the calls program, a C
+# program built with `cc -O2 -static`. The figure is the time of one turn of the
+# program's own loop, in ns. The group shows what a call costs past its native
+# time: a call that a sandbox answers itself costs one round trip more than
+# natively, whatever it is, so its ratio says how short the native call is and
+# not how much of its path could go. The report lists the group by the time
+# past native. A run gets the program with --call-sweep, and `needs`
+# names the marker of the program's version.
+#
+# The calls program: `call-sweep list` prints the 139 case names in the order of this
+# file, without the prefix `call_`; `call-sweep version` prints its version (1);
+# `call-sweep <case> <turns>` runs the case. The run refuses a build whose list is
+# not this file's, and puts an empty file `v<version>` beside the program. A new case
+# or a change of a case's calls raises the version and the marker that `needs` names.
+# A run of a case: install a handler of SIGUSR1 that returns at once; make the
+# fixtures; run min(turns, 1000) turns unmeasured; read CLOCK_MONOTONIC; run <turns>
+# turns; read the clock; print `SWEEP <case> <turns> <ns a turn, one decimal>`; unlink
+# path and path2. Every call of a turn is a raw system call (`syscall`), but `sigaction`,
+# `mmap`, `munmap` and `getpid`, which go through the C library's wrappers.
+# The fixtures, made once before the turns:
+#   path, path2  /tmp/sweep.<pid> and /tmp/sweep.<pid>.b
+#   file         path, opened O_RDWR|O_CREAT|O_TRUNC 0644, with 4,096 bytes written
+#   null, zero   /dev/null opened O_RDWR, /dev/zero opened O_RDONLY
+#   dir          /tmp opened O_RDONLY|O_DIRECTORY
+#   pfd          a pipe; sp, a Unix stream socket pair; ufd, a Unix datagram socket pair
+#   ep           an epoll with pfd[0] added for EPOLLIN
+#   efd          an eventfd of 0 with EFD_NONBLOCK
+#   tfd          a timerfd of CLOCK_MONOTONIC with TFD_NONBLOCK
+#   lsock        a Unix stream socket with SOCK_NONBLOCK, bound with an address of the
+#                family alone (the kernel picks an abstract name), listening, backlog 8
+#   buf          8,192 zeroed bytes
+# The `turn:` comment of each case says what one turn calls.
+#
+# A sleep of no time lasts the thread's timer slack (50 us by default, about
+# 53 us measured): its time says whether the sandbox sleeps the slack, not what
+# a call costs past native, and a sandbox that answers it at once is not
+# faster at anything. Its two cases stay out of the group's mean and are read
+# by their ratio (docs/sentry/costs.md).
+
+# turn: dup(file), then close of the new descriptor
+[[case]]
+name = "call_dup_close"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep dup_close 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: dup2(file, 200)
+[[case]]
+name = "call_dup2_same"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep dup2_same 500000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: dup3(file, 201, O_CLOEXEC)
+[[case]]
+name = "call_dup3"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep dup3 500000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: fcntl(file, F_GETFD)
+[[case]]
+name = "call_fcntl_getfd"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep fcntl_getfd 500000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: fcntl(file, F_GETFL)
+[[case]]
+name = "call_fcntl_getfl"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep fcntl_getfl 500000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: fcntl(pfd[0], F_SETFL, O_NONBLOCK)
+[[case]]
+name = "call_fcntl_setfl"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep fcntl_setfl 500000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: fcntl(file, F_SETFD, FD_CLOEXEC)
+[[case]]
+name = "call_fcntl_setfd"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep fcntl_setfd 500000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: fcntl(file, F_DUPFD_CLOEXEC, 100), then close of the new descriptor
+[[case]]
+name = "call_fcntl_dupfd_close"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep fcntl_dupfd_close 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: fcntl(file, F_GETLK) with a zeroed flock whose type is F_WRLCK
+[[case]]
+name = "call_fcntl_getlk"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep fcntl_getlk 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: fcntl(file, F_SETLK) with a flock of type F_RDLCK, start 0, length 1
+[[case]]
+name = "call_fcntl_setlk"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep fcntl_setlk 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: flock(file, LOCK_SH|LOCK_NB)
+[[case]]
+name = "call_flock_sh"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep flock_sh 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: ioctl(pfd[0], FIONREAD) into an int
+[[case]]
+name = "call_ioctl_fionread_pipe"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep ioctl_fionread_pipe 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: ioctl(sp[0], FIONREAD) into an int
+[[case]]
+name = "call_ioctl_fionread_sock"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep ioctl_fionread_sock 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: ioctl(file, TCGETS (0x5401), buf): the file is no terminal
+[[case]]
+name = "call_ioctl_tcgets_notty"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep ioctl_tcgets_notty 500000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: ioctl(sp[0], FIONBIO) with the value 1
+[[case]]
+name = "call_ioctl_fionbio"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep ioctl_fionbio 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: ioctl(file, FIOCLEX)
+[[case]]
+name = "call_ioctl_fioclex"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep ioctl_fioclex 500000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: pread64(file, buf, 1, offset 0)
+[[case]]
+name = "call_read_file_1"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep read_file_1 1000000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: read(file, buf, 1); where it answers 0 (the end), lseek(file, 0, SEEK_SET)
+[[case]]
+name = "call_read_seq_wrap"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep read_seq_wrap 1000000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: pwrite64(file, buf, 1, offset 0)
+[[case]]
+name = "call_pwrite_file_1"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep pwrite_file_1 500000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: write(null, buf, 1)
+[[case]]
+name = "call_write_null_1"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep write_null_1 1000000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: read(zero, buf, 1)
+[[case]]
+name = "call_read_zero_1"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep read_zero_1 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: preadv(file, one range of 1 byte, offset 0)
+[[case]]
+name = "call_readv_file"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep readv_file 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: writev(null, one range of 1 byte)
+[[case]]
+name = "call_writev_null"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep writev_null 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: pwritev(file, two ranges of 1 byte each, offset 0)
+[[case]]
+name = "call_writev_file_2"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep writev_file_2 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: lseek(file, 0, SEEK_CUR)
+[[case]]
+name = "call_lseek_cur"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep lseek_cur 1000000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: fstat(file)
+[[case]]
+name = "call_fstat_file"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep fstat_file 1000000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: fstat(pfd[0])
+[[case]]
+name = "call_fstat_pipe"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep fstat_pipe 500000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: fstat(sp[0])
+[[case]]
+name = "call_fstat_sock"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep fstat_sock 500000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: statx(file, "", AT_EMPTY_PATH, mask 0x7ff)
+[[case]]
+name = "call_statx_fd"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep statx_fd 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: fstatfs(file)
+[[case]]
+name = "call_fstatfs"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep fstatfs 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: ftruncate(file, 4096): the size it has
+[[case]]
+name = "call_ftruncate_same"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep ftruncate_same 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: fdatasync(null)
+[[case]]
+name = "call_fdatasync_null"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep fdatasync_null 500000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: fadvise64(file, 0, 0, POSIX_FADV_SEQUENTIAL)
+[[case]]
+name = "call_fadvise"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep fadvise 500000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: fchmod(file, 0644)
+[[case]]
+name = "call_fchmod"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep fchmod 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: fgetxattr(file, "user.none", buf, 64): no such attribute
+[[case]]
+name = "call_fgetxattr_none"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep fgetxattr_none 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: getdents64(dir, buf, 8192), then lseek(dir, 0, SEEK_SET)
+[[case]]
+name = "call_getdents_end"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep getdents_end 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: newfstatat(AT_FDCWD, path, flags 0)
+[[case]]
+name = "call_stat_path"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep stat_path 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: newfstatat(AT_FDCWD, path, AT_SYMLINK_NOFOLLOW)
+[[case]]
+name = "call_lstat_path"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep lstat_path 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: newfstatat(AT_FDCWD, "/tmp/sweep.none", flags 0): no such file
+[[case]]
+name = "call_stat_missing"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep stat_missing 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: statx(AT_FDCWD, path, flags 0, mask 0x7ff)
+[[case]]
+name = "call_statx_path"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep statx_path 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: faccessat(AT_FDCWD, path, R_OK)
+[[case]]
+name = "call_access_path"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep access_path 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: readlinkat(AT_FDCWD, "/proc/self/exe", buf, 256)
+[[case]]
+name = "call_readlink_exe"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep readlink_exe 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: readlinkat(AT_FDCWD, path, buf, 256): the path is no link, answers EINVAL
+[[case]]
+name = "call_readlink_notlink"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep readlink_notlink 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: openat(AT_FDCWD, path, O_RDONLY), then close
+[[case]]
+name = "call_open_close"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep open_close 100000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: openat(AT_FDCWD, "/tmp/sweep.none", O_RDONLY): no such file
+[[case]]
+name = "call_open_missing"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep open_missing 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: openat(dir, the file's name below /tmp, O_RDONLY), then close
+[[case]]
+name = "call_openat_dir_close"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep openat_dir_close 100000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: getcwd(buf, 256)
+[[case]]
+name = "call_getcwd"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep getcwd 500000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: chdir(".")
+[[case]]
+name = "call_chdir_dot"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep chdir_dot 100000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: mkdirat(AT_FDCWD, path2, 0755), then unlinkat(AT_FDCWD, path2, AT_REMOVEDIR)
+[[case]]
+name = "call_mkdir_rmdir"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep mkdir_rmdir 50000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: openat(AT_FDCWD, path2, O_WRONLY|O_CREAT, 0644), close, then unlinkat(AT_FDCWD, path2, 0)
+[[case]]
+name = "call_create_unlink"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep create_unlink 50000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: renameat of path to path2, then of path2 back to path
+[[case]]
+name = "call_rename_pair"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep rename_pair 50000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: utimensat(AT_FDCWD, path, no times (now), 0)
+[[case]]
+name = "call_utimensat_now"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep utimensat_now 100000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: fchmodat(AT_FDCWD, path, 0644)
+[[case]]
+name = "call_chmod_path"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep chmod_path 100000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: getxattr(path, "user.none", buf, 64): no such attribute
+[[case]]
+name = "call_getxattr_none"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep getxattr_none 100000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: statfs("/tmp")
+[[case]]
+name = "call_statfs_path"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep statfs_path 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: lgetxattr(path, "security.selinux", buf, 255)
+[[case]]
+name = "call_lgetxattr_selinux"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep lgetxattr_selinux 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: getxattr(path, "system.posix_acl_access", buf, 255)
+[[case]]
+name = "call_getxattr_acl"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep getxattr_acl 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: listxattr(path, buf, 255)
+[[case]]
+name = "call_listxattr_path"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep listxattr_path 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: llistxattr(path, buf, 255)
+[[case]]
+name = "call_llistxattr_path"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep llistxattr_path 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: flistxattr(file, buf, 255)
+[[case]]
+name = "call_flistxattr"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep flistxattr 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: clock_gettime(CLOCK_MONOTONIC) by the system call, not the vDSO
+[[case]]
+name = "call_clock_monotonic_call"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep clock_monotonic_call 500000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: clock_gettime(CLOCK_PROCESS_CPUTIME_ID) by the system call
+[[case]]
+name = "call_clock_process_cpu"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep clock_process_cpu 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: clock_gettime(CLOCK_THREAD_CPUTIME_ID) by the system call
+[[case]]
+name = "call_clock_thread_cpu"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep clock_thread_cpu 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: gettimeofday(a timeval, no zone) by the system call
+[[case]]
+name = "call_gettimeofday_call"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep gettimeofday_call 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: nanosleep of {0 s, 0 ns}, no remainder
+[[case]]
+name = "call_nanosleep_0"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep nanosleep_0 5000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+geomean = false
+
+# turn: clock_nanosleep(CLOCK_MONOTONIC, relative, {0 s, 0 ns}, no remainder)
+[[case]]
+name = "call_clock_nanosleep_0"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep clock_nanosleep_0 5000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+geomean = false
+
+# turn: timerfd_settime(tfd, 0, no interval and a value of 100 s, no old value)
+[[case]]
+name = "call_timerfd_settime"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep timerfd_settime 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: timerfd_gettime(tfd)
+[[case]]
+name = "call_timerfd_gettime"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep timerfd_gettime 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: getitimer(ITIMER_REAL)
+[[case]]
+name = "call_getitimer"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep getitimer 500000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: times(a tms)
+[[case]]
+name = "call_times_call"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep times_call 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: getppid()
+[[case]]
+name = "call_getppid"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep getppid 500000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: getuid()
+[[case]]
+name = "call_getuid"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep getuid 500000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: getpgid(0)
+[[case]]
+name = "call_getpgid"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep getpgid 500000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: getrusage(RUSAGE_SELF)
+[[case]]
+name = "call_getrusage_self"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep getrusage_self 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: getrusage(RUSAGE_THREAD)
+[[case]]
+name = "call_getrusage_thread"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep getrusage_thread 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: prlimit64(0, RLIMIT_NOFILE, no new limit, the old limit)
+[[case]]
+name = "call_prlimit_get"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep prlimit_get 500000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: sched_getaffinity(0, 128 bytes, buf)
+[[case]]
+name = "call_sched_getaffinity"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep sched_getaffinity 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: sched_yield()
+[[case]]
+name = "call_sched_yield"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep sched_yield 1000000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: getpriority(PRIO_PROCESS, 0)
+[[case]]
+name = "call_getpriority"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep getpriority 500000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: uname(buf)
+[[case]]
+name = "call_uname_call"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep uname_call 500000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: sysinfo(buf)
+[[case]]
+name = "call_sysinfo_call"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep sysinfo_call 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: umask(022)
+[[case]]
+name = "call_umask_call"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep umask_call 500000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: prctl(PR_GET_NAME, buf)
+[[case]]
+name = "call_prctl_get_name"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep prctl_get_name 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: prctl(PR_SET_NAME, "sweep")
+[[case]]
+name = "call_prctl_set_name"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep prctl_set_name 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: getrandom(buf, 16, 0)
+[[case]]
+name = "call_getrandom_16"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep getrandom_16 500000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: capget with a header of version 0x20080522 and pid 0, the data into buf
+[[case]]
+name = "call_capget"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep capget 100000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: getgroups(64, buf)
+[[case]]
+name = "call_getgroups"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep getgroups 500000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: getcpu(the CPU number, no node, no cache)
+[[case]]
+name = "call_getcpu"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep getcpu 500000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: wait4(-1, no status, WNOHANG, no usage): no child
+[[case]]
+name = "call_wait4_nochild"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep wait4_nochild 500000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: waitid(P_ALL, 0, buf, WEXITED|WNOHANG, no usage): no child
+[[case]]
+name = "call_waitid_nochild"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep waitid_nochild 500000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: rt_sigprocmask(SIG_SETMASK, an empty set, the old set, 8)
+[[case]]
+name = "call_sigprocmask_set"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep sigprocmask_set 500000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: rt_sigprocmask(SIG_SETMASK, no new set, the old set, 8)
+[[case]]
+name = "call_sigprocmask_get"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep sigprocmask_get 500000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: sigaction(SIGUSR1, a handler that returns at once, no old action) through the C library
+[[case]]
+name = "call_sigaction_install"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep sigaction_install 500000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: rt_sigaction(SIGUSR1, no new action, the old action, 8)
+[[case]]
+name = "call_sigaction_get"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep sigaction_get 500000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: sigaltstack(no new stack, the old stack)
+[[case]]
+name = "call_sigaltstack_get"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep sigaltstack_get 500000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: rt_sigpending(a set, 8)
+[[case]]
+name = "call_sigpending"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep sigpending 500000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: kill(the process's own PID, signal 0); the C library's getpid is one more call a turn
+[[case]]
+name = "call_kill_self_0"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep kill_self_0 500000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: tgkill(own PID, own TID, signal 0); getpid and gettid are two more calls a turn
+[[case]]
+name = "call_tgkill_self_0"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep tgkill_self_0 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: rt_sigtimedwait(a set of SIGUSR2 alone, no info, a timeout of 0, 8): nothing is pending
+[[case]]
+name = "call_sigtimedwait_0"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep sigtimedwait_0 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: tgkill(own PID, own TID, SIGUSR1), which the handler that returns at once takes; getpid and gettid are two more calls a turn
+[[case]]
+name = "call_signal_self_handled"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep signal_self_handled 100000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: mmap of 4,096 anonymous private bytes (PROT_READ|PROT_WRITE) through the C library, then munmap of them
+[[case]]
+name = "call_mmap_munmap"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep mmap_munmap 100000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: mprotect of 4,096 bytes from the first page boundary above the start of buf (inside its 8,192 bytes), PROT_READ on odd turns and PROT_READ|PROT_WRITE on even turns
+[[case]]
+name = "call_mprotect_toggle"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep mprotect_toggle 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: madvise(buf, 4096, MADV_NORMAL)
+[[case]]
+name = "call_madvise_normal"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep madvise_normal 500000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: brk(0)
+[[case]]
+name = "call_brk_0"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep brk_0 500000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: mincore of the page that holds the start of buf, 4,096 bytes, one byte of answer
+[[case]]
+name = "call_mincore_page"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep mincore_page 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: munmap(0x700000000000, 4096): nothing is mapped there
+[[case]]
+name = "call_munmap_nothing"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep munmap_nothing 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: poll of {pfd[0], POLLIN}, timeout 0: not ready
+[[case]]
+name = "call_poll_1"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep poll_1 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: poll of {pfd[0], POLLIN} and {sp[0], POLLIN}, timeout 0: not ready
+[[case]]
+name = "call_poll_2"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep poll_2 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: ppoll of {pfd[0], POLLIN}, a timeout of {0, 0}, no mask
+[[case]]
+name = "call_ppoll_1"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep ppoll_1 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: poll of {pfd[1], POLLOUT}, timeout 0: ready
+[[case]]
+name = "call_poll_1_ready"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep poll_1_ready 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: select(pfd[0]+1, a read set of pfd[0], no write set, no except set, a timeout of {0, 0})
+[[case]]
+name = "call_select_1"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep select_1 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: pselect6(pfd[0]+1, a read set of pfd[0], no other set, a timeout of {0, 0}, no mask)
+[[case]]
+name = "call_pselect_1"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep pselect_1 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: select(pfd[1]+1, a read set of pfd[0], a write set of pfd[1], no except set, a timeout of {0, 0})
+[[case]]
+name = "call_select_rw"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep select_rw 100000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: epoll_wait(ep, room for 8 events, timeout 0)
+[[case]]
+name = "call_epoll_wait_0"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep epoll_wait_0 500000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: epoll_pwait(ep, room for 8 events, timeout 0, no mask, 8)
+[[case]]
+name = "call_epoll_pwait_0"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep epoll_pwait_0 500000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: epoll_ctl(ep, EPOLL_CTL_MOD, pfd[0], EPOLLIN)
+[[case]]
+name = "call_epoll_ctl_mod"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep epoll_ctl_mod 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: epoll_ctl(ep, EPOLL_CTL_ADD, sp[0], EPOLLIN), then epoll_ctl(ep, EPOLL_CTL_DEL, sp[0])
+[[case]]
+name = "call_epoll_ctl_add_del"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep epoll_ctl_add_del 100000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: write(efd, the 8-byte value 1), then read(efd, 8 bytes)
+[[case]]
+name = "call_eventfd_write_read"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep eventfd_write_read 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: futex(a static word of the program, FUTEX_WAKE (1) without FUTEX_PRIVATE_FLAG, 1): no waiter
+[[case]]
+name = "call_futex_wake_none"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep futex_wake_none 500000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: futex(a static word of the program that holds 0, FUTEX_WAIT (0) without FUTEX_PRIVATE_FLAG, expected value 1): answers EAGAIN
+[[case]]
+name = "call_futex_wait_changed"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep futex_wait_changed 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: write(pfd[1], buf, 1), then read(pfd[0], buf, 1)
+[[case]]
+name = "call_pipe_write_read"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep pipe_write_read 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: pipe2(O_CLOEXEC), then close of both ends
+[[case]]
+name = "call_pipe2_close"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep pipe2_close 50000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: write(sp[0], buf, 1), then read(sp[1], buf, 1)
+[[case]]
+name = "call_sock_write_read"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep sock_write_read 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: sendto(sp[0], buf, 1, no flags, no address), then recvfrom(sp[1], buf, 1, no flags, no address)
+[[case]]
+name = "call_sock_sendto_recvfrom"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep sock_sendto_recvfrom 100000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: sendmsg(sp[0], a header with one range of 1 byte and nothing else), then recvmsg(sp[1], the same header)
+[[case]]
+name = "call_sock_sendmsg_recvmsg"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep sock_sendmsg_recvmsg 50000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: sendmmsg(sp[0], one message of one range of 1 byte), then recvmmsg(sp[1], room for one message, no timeout)
+[[case]]
+name = "call_sock_sendmmsg_recvmmsg"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep sock_sendmmsg_recvmmsg 50000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: writev(sp[0], one range of 1 byte), then readv(sp[1], one range of 1 byte)
+[[case]]
+name = "call_sock_writev_readv"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep sock_writev_readv 100000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: sendto(ufd[0], buf, 1, no address), then recvfrom(ufd[1], buf, 1, no address)
+[[case]]
+name = "call_dgram_sendto_recvfrom"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep dgram_sendto_recvfrom 100000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: recvfrom(sp[1], buf, 1, MSG_DONTWAIT, no address): answers EAGAIN
+[[case]]
+name = "call_recv_nothing"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep recv_nothing 500000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: recvfrom(ufd[1], buf, 1, MSG_DONTWAIT, an address buffer, a length of 128): answers EAGAIN
+[[case]]
+name = "call_recvfrom_addr_nothing"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep recvfrom_addr_nothing 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: getsockopt(sp[0], SOL_SOCKET, SO_TYPE, an int, a length of 4)
+[[case]]
+name = "call_getsockopt_type"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep getsockopt_type 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: getsockopt(sp[0], SOL_SOCKET, SO_ERROR, an int, a length of 4)
+[[case]]
+name = "call_getsockopt_error"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep getsockopt_error 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: setsockopt(sp[0], SOL_SOCKET, SO_RCVBUF, 65536)
+[[case]]
+name = "call_setsockopt_rcvbuf"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep setsockopt_rcvbuf 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: getsockname(sp[0], buf, a length of 128)
+[[case]]
+name = "call_getsockname"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep getsockname 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: getpeername(sp[0], buf, a length of 128)
+[[case]]
+name = "call_getpeername"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep getpeername 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: accept4(lsock, no address, SOCK_CLOEXEC): no connection waits, answers EAGAIN
+[[case]]
+name = "call_accept_nothing"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep accept_nothing 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: socket(AF_UNIX, SOCK_STREAM, 0), then close
+[[case]]
+name = "call_socket_close"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep socket_close 100000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: socketpair(AF_UNIX, SOCK_STREAM, 0), then close of both
+[[case]]
+name = "call_socketpair_close"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep socketpair_close 50000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"
+
+# turn: shutdown(lsock, SHUT_RD): the listening socket is not connected
+[[case]]
+name = "call_shutdown_notconn"
+group = "calls"
+cmd = "/opt/bench/call-sweep/call-sweep shutdown_notconn 200000"
+needs = "/opt/bench/call-sweep/v1"
+regex = 'SWEEP \S+ \d+ ([0-9.]+)'
+metric = "turn"
+unit = "ns"
+better = "lower"

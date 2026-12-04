@@ -1,0 +1,1146 @@
+//! Fakes of every port, for the jobs' tests: a store that keeps the tenure, fences and operation
+//! leases as the real one judges them, scripted nodes and API servers, and a fact view whose
+//! nodes and probes a test sets.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, dead_code)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::time::Duration;
+
+use agentrun_cp_derived::{DeadlineMirror, DerivedConfig, MemoryBackend, QuotaCounter};
+use agentrun_internal_api::models::*;
+use parking_lot::Mutex;
+
+use crate::api::{MigratorApi, WarmApi};
+use crate::clock::Clock;
+use crate::config::Settings;
+use crate::context::{Context, Ports};
+use crate::error::{CallError, CallResult};
+use crate::facts::{
+    Drain, FactView, NodeIdentity, NodeView, Probe, RosterSandbox, RosterState, WarmHolding,
+};
+use crate::metrics::AdminMetrics;
+use crate::nodes::{NodeApi, NodeTarget};
+use crate::store::{PolicyRead, StoreApi};
+use crate::tenure::Tenure;
+
+pub static TEST_METRICS: AdminMetrics = AdminMetrics::new();
+
+/// Start of every fake clock: 2026-01-01.
+pub const T0: i64 = 1_767_225_600_000;
+
+/// A clock a test moves.
+#[derive(Debug)]
+pub struct ManualClock {
+    now: AtomicI64,
+    mono: AtomicU64,
+}
+
+impl ManualClock {
+    pub fn new() -> Arc<Self> {
+        Arc::new(ManualClock {
+            now: AtomicI64::new(T0),
+            mono: AtomicU64::new(1_000_000),
+        })
+    }
+
+    pub fn advance(&self, ms: i64) {
+        self.now.fetch_add(ms, Ordering::SeqCst);
+        self.mono.fetch_add(ms as u64, Ordering::SeqCst);
+    }
+
+    /// Moves only the wall clock (a jump).
+    pub fn jump_wall(&self, ms: i64) {
+        self.now.fetch_add(ms, Ordering::SeqCst);
+    }
+}
+
+impl Clock for ManualClock {
+    fn now_ms(&self) -> i64 {
+        self.now.load(Ordering::SeqCst)
+    }
+
+    fn monotonic(&self) -> Duration {
+        Duration::from_millis(self.mono.load(Ordering::SeqCst))
+    }
+}
+
+pub fn refused(code: InternalErrorCode, status: u16) -> CallError {
+    CallError::refused("fake", status, code, "refused by the fake")
+}
+
+pub fn retryable(code: InternalErrorCode) -> CallError {
+    CallError::refused("fake", 503, code, "retry later")
+}
+
+pub fn unanswered() -> CallError {
+    CallError::transport("fake", "no answer")
+}
+
+pub fn node_record(node_id: &str, instance: u128, admitted: bool) -> NodeRecord {
+    NodeRecord {
+        instance: NodeInstanceKey {
+            node_id: node_id.to_owned(),
+            instance_uid: agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(instance)),
+        },
+        node_tag: "node0001".to_owned(),
+        control_address: format!("{node_id}.internal:2670"),
+        fact_address: Some(format!("{node_id}.internal:2674")),
+        admitted,
+        beat_interval_secs: 5,
+        last_contact_at: T0,
+        ..NodeRecord::default()
+    }
+}
+
+pub fn identity(node_id: &str, instance: u128) -> NodeIdentity {
+    NodeIdentity {
+        node_id: node_id.to_owned(),
+        instance_uid: agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(instance)),
+    }
+}
+
+pub fn view(node_id: &str, instance: u128, now_ms: i64) -> NodeView {
+    NodeView {
+        node: identity(node_id, instance),
+        verified: true,
+        open: true,
+        last_frame_ms: Some(now_ms),
+        report_ms: Some(now_ms),
+        beat_ms: 5_000,
+        drain: Drain::Open,
+        roster: Some(Vec::new()),
+        warm: Vec::new(),
+    }
+}
+
+pub fn sandbox(
+    id: &str,
+    tenant: &str,
+    state: RosterState,
+    expires_at_ms: Option<i64>,
+) -> RosterSandbox {
+    RosterSandbox {
+        sandbox_id: id.to_owned(),
+        tenant_id: tenant.to_owned(),
+        tenancy: 1,
+        execution: Some(agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(7))),
+        state,
+        expires_at_ms,
+        own_tag: true,
+    }
+}
+
+pub fn warm(tenant: &str, key: &str, ready: u64, creating: u64, age: Option<u64>) -> WarmHolding {
+    WarmHolding {
+        tenant_id: tenant.to_owned(),
+        key: key.to_owned(),
+        ready,
+        creating,
+        oldest_ready_age_secs: age,
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct StoreState {
+    pub tenure: Option<(String, u64, i64, i64)>,
+    pub skew_ms: i64,
+    pub claims_fail: bool,
+    pub registry: Vec<NodeRecord>,
+    pub contacts: Vec<NodeContactRecord>,
+    pub operations: BTreeMap<agentrun_identity::Uuid, InternalOperationView>,
+    pub leases: BTreeMap<agentrun_identity::Uuid, (String, u64, i64)>,
+    pub failed: Vec<(agentrun_identity::Uuid, OperationFailureRequest)>,
+    pub updates: Vec<OperationUpdateRequest>,
+    pub pending_anchors: Vec<SandboxAnchor>,
+    pub replicated: BTreeMap<agentrun_identity::Uuid, Vec<SandboxAnchor>>,
+    pub anchors: BTreeMap<String, SandboxAnchor>,
+    pub anchor_writes: Vec<(String, AnchorCommand)>,
+    pub archived_counts: Vec<TenantArchivedCount>,
+    pub anchor_states: AnchorStates,
+    pub prune_answers: Vec<u64>,
+    pub prunes: usize,
+    pub handoffs: Vec<HandoffRecovery>,
+    pub evacuations: Vec<Evacuation>,
+    pub progress: Vec<(String, EvacuationProgress)>,
+    pub notices: Vec<NodeNotice>,
+    pub forgotten: Vec<u64>,
+    pub owed: Vec<NodeNoticeRequest>,
+    pub seals: Vec<(String, ArtifactSealRequest)>,
+    pub readies: Vec<(String, ArtifactReadyRequest)>,
+    pub ready_record: InternalArtifactRecord,
+    pub distributed: Vec<RegisteredTemplateRef>,
+    pub distributed_reads: usize,
+    pub startups: Vec<StoreTemplateStartupRecord>,
+    pub registrations: Vec<StoreTemplateRegistration>,
+    pub toolkits: Vec<PushedToolkit>,
+    pub toolkit_ready: Vec<(String, ToolkitReadyRequest)>,
+    pub toolkit_fail: Vec<(String, ToolkitFailRequest)>,
+    pub releases: Vec<ToolsRelease>,
+    pub policy: TenantPolicySnapshot,
+    pub warm_failures: Vec<(String, String, StoreWarmFailureRecord)>,
+    pub unavailable: BTreeSet<&'static str>,
+}
+
+/// A store with the real store's tenure, fence and lease rules.
+#[derive(Clone, Debug)]
+pub struct FakeStore {
+    pub state: Arc<Mutex<StoreState>>,
+    clock: Arc<ManualClock>,
+}
+
+impl FakeStore {
+    pub fn new(clock: Arc<ManualClock>) -> Self {
+        FakeStore {
+            state: Arc::new(Mutex::new(StoreState::default())),
+            clock,
+        }
+    }
+
+    fn now(&self) -> i64 {
+        self.clock.now_ms() + self.state.lock().skew_ms
+    }
+
+    fn gate(&self, what: &'static str) -> CallResult<()> {
+        if self.state.lock().unavailable.contains(what) {
+            return Err(unanswered());
+        }
+        Ok(())
+    }
+
+    fn fenced(&self, fence: u64) -> CallResult<()> {
+        let now = self.now();
+        match &self.state.lock().tenure {
+            Some((_, f, until, _)) if *f == fence && *until > now => Ok(()),
+            _ => Err(refused(InternalErrorCode::LifecycleConflict, 409)),
+        }
+    }
+
+    pub fn add_operation(&self, view: InternalOperationView) {
+        self.state.lock().operations.insert(view.operation_id, view);
+    }
+
+    pub fn operation_view(&self, id: agentrun_identity::Uuid) -> InternalOperationView {
+        self.state.lock().operations[&id].clone()
+    }
+}
+
+impl StoreApi for FakeStore {
+    async fn claim_tenure(&self, name: &str, claim: &ReapLeaseClaim) -> CallResult<ReapLease> {
+        let now = self.now();
+        let mut s = self.state.lock();
+        if s.claims_fail {
+            return Err(unanswered());
+        }
+        let until = now + claim.lease_ttl_secs as i64 * 1000;
+        let next = match s.tenure.clone() {
+            Some((h, f, u, o)) if u > now && h == claim.holder => (h, f, until.max(u), o),
+            Some((h, f, u, o)) if u > now => (h, f, u, o),
+            Some((_, f, _, _)) => (claim.holder.clone(), f + 1, until, now),
+            None => (claim.holder.clone(), 1, until, now),
+        };
+        s.tenure = Some(next.clone());
+        Ok(ReapLease {
+            cell_id: name.to_owned(),
+            holder: next.0,
+            fence: next.1,
+            lease_until: next.2,
+            observer_resumed_at: next.3,
+        })
+    }
+
+    async fn node_snapshot(&self) -> CallResult<NodeRegistrySnapshot> {
+        self.gate("node_snapshot")?;
+        Ok(NodeRegistrySnapshot {
+            revision: 1,
+            nodes: self.state.lock().registry.clone(),
+        })
+    }
+
+    async fn record_contact(&self, contact: &NodeContactRecord) -> CallResult<()> {
+        self.fenced(contact.fence)?;
+        self.state.lock().contacts.push(contact.clone());
+        Ok(())
+    }
+
+    async fn pending_operations(&self, _limit: u32) -> CallResult<OperationEventBatch> {
+        self.gate("pending_operations")?;
+        let s = self.state.lock();
+        Ok(OperationEventBatch {
+            current_revision: 1,
+            events: s
+                .operations
+                .values()
+                .filter(|v| !crate::reconcile::terminal(v.status))
+                .map(|v| OperationEvent {
+                    global_revision: v.revision,
+                    operation: v.clone(),
+                })
+                .collect(),
+        })
+    }
+
+    async fn operation(&self, id: agentrun_identity::Uuid) -> CallResult<InternalOperationView> {
+        self.state
+            .lock()
+            .operations
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| refused(InternalErrorCode::NotFound, 404))
+    }
+
+    async fn update_operation(
+        &self,
+        id: agentrun_identity::Uuid,
+        update: &OperationUpdateRequest,
+    ) -> CallResult<InternalOperationView> {
+        let now = self.now();
+        let mut s = self.state.lock();
+        let held = s
+            .leases
+            .get(&id)
+            .is_some_and(|(h, f, u)| *h == update.holder && *f == update.lease_fence && *u > now);
+        let Some(view) = s.operations.get_mut(&id) else {
+            return Err(refused(InternalErrorCode::NotFound, 404));
+        };
+        if !held
+            || view.revision != update.expected_revision
+            || crate::reconcile::terminal(view.status)
+        {
+            return Err(refused(InternalErrorCode::LifecycleConflict, 409));
+        }
+        view.status = update.status;
+        view.phase = update.phase;
+        view.artifact_progress = update.artifact_progress.clone();
+        view.sandbox_progress = update.sandbox_progress;
+        view.children = update.children.clone();
+        view.result = update.result.clone();
+        view.error = update.error.clone();
+        view.revision += 1;
+        let out = view.clone();
+        s.updates.push(update.clone());
+        Ok(out)
+    }
+
+    async fn fail_operation(
+        &self,
+        id: agentrun_identity::Uuid,
+        failure: &OperationFailureRequest,
+    ) -> CallResult<InternalOperationView> {
+        let mut s = self.state.lock();
+        s.failed.push((id, failure.clone()));
+        let view = s
+            .operations
+            .get_mut(&id)
+            .ok_or_else(|| refused(InternalErrorCode::NotFound, 404))?;
+        view.status = OperationStatus::Failed;
+        view.error = Some(failure.error.clone());
+        Ok(view.clone())
+    }
+
+    async fn lease_operation(
+        &self,
+        id: agentrun_identity::Uuid,
+        request: &OperationLeaseRequest,
+    ) -> CallResult<OperationLease> {
+        let now = self.now();
+        let mut s = self.state.lock();
+        let until = now + request.ttl_secs as i64 * 1000;
+        let next = match s.leases.get(&id).cloned() {
+            Some((h, f, u)) if u > now && h != request.holder => (h, f, u),
+            Some((h, f, u)) if u > now => (h, f, until.max(u)),
+            Some((_, f, _)) => (request.holder.clone(), f + 1, until),
+            None => (request.holder.clone(), 1, until),
+        };
+        s.leases.insert(id, next.clone());
+        Ok(OperationLease {
+            operation_id: id,
+            holder: next.0,
+            fence: next.1,
+            lease_until: next.2,
+        })
+    }
+
+    async fn pending_anchors(
+        &self,
+        after: Option<&str>,
+        limit: u32,
+    ) -> CallResult<SandboxAnchorSnapshot> {
+        let s = self.state.lock();
+        let anchors = s
+            .pending_anchors
+            .iter()
+            .filter(|a| after.is_none_or(|x| id_of(a).as_str() > x))
+            .take(limit as usize)
+            .cloned()
+            .collect();
+        Ok(SandboxAnchorSnapshot { anchors })
+    }
+
+    async fn replicated_anchors(
+        &self,
+        _node_id: &str,
+        instance_uid: agentrun_identity::Uuid,
+        after: Option<&str>,
+        limit: u32,
+    ) -> CallResult<SandboxAnchorSnapshot> {
+        let s = self.state.lock();
+        let anchors = s
+            .replicated
+            .get(&instance_uid)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|a| after.is_none_or(|x| id_of(a).as_str() > x))
+            .take(limit as usize)
+            .collect();
+        Ok(SandboxAnchorSnapshot { anchors })
+    }
+
+    async fn anchor(&self, sandbox_id: &str) -> CallResult<SandboxAnchor> {
+        self.state
+            .lock()
+            .anchors
+            .get(sandbox_id)
+            .cloned()
+            .ok_or_else(|| refused(InternalErrorCode::NotFound, 404))
+    }
+
+    async fn put_anchor(
+        &self,
+        sandbox_id: &str,
+        command: &AnchorCommand,
+    ) -> CallResult<AnchorWrite> {
+        if let AnchorCommand::DeleteAnchorCommand(d) = command
+            && let Some(fence) = &d.node_fence
+        {
+            self.fenced(fence.reap_fence)?;
+        }
+        self.state
+            .lock()
+            .anchor_writes
+            .push((sandbox_id.to_owned(), command.clone()));
+        Ok(AnchorWrite::default())
+    }
+
+    async fn archived_counts(&self) -> CallResult<ArchivedAnchorCounts> {
+        Ok(ArchivedAnchorCounts {
+            tenants: self.state.lock().archived_counts.clone(),
+        })
+    }
+
+    async fn anchor_states(&self, query: &AnchorStateQuery) -> CallResult<AnchorStates> {
+        let s = self.state.lock();
+        let has = |id: &String| query.sandbox_ids.contains(id);
+        Ok(AnchorStates {
+            archived: s
+                .anchor_states
+                .archived
+                .iter()
+                .filter(|i| has(i))
+                .cloned()
+                .collect(),
+            ended: s
+                .anchor_states
+                .ended
+                .iter()
+                .filter(|i| has(i))
+                .cloned()
+                .collect(),
+        })
+    }
+
+    async fn prune(&self, _request: &AnchorPruneRequest) -> CallResult<AnchorPruneAnswer> {
+        let mut s = self.state.lock();
+        s.prunes += 1;
+        let pruned = if s.prune_answers.is_empty() {
+            0
+        } else {
+            s.prune_answers.remove(0)
+        };
+        Ok(AnchorPruneAnswer { pruned })
+    }
+
+    async fn handoffs(&self, _after: Option<&str>, _limit: u32) -> CallResult<HandoffRecoveryPage> {
+        Ok(HandoffRecoveryPage {
+            recoveries: self.state.lock().handoffs.clone(),
+            next: None,
+        })
+    }
+
+    async fn evacuations(&self, _after: Option<&str>, _limit: u32) -> CallResult<EvacuationPage> {
+        Ok(EvacuationPage {
+            evacuations: self.state.lock().evacuations.clone(),
+            next: None,
+        })
+    }
+
+    async fn evacuation_progress(
+        &self,
+        node_id: &str,
+        progress: &EvacuationProgress,
+    ) -> CallResult<Evacuation> {
+        self.state
+            .lock()
+            .progress
+            .push((node_id.to_owned(), progress.clone()));
+        Ok(Evacuation::default())
+    }
+
+    async fn notices(&self, after: u64, limit: u32) -> CallResult<NodeNoticePage> {
+        let s = self.state.lock();
+        Ok(NodeNoticePage {
+            notices: s
+                .notices
+                .iter()
+                .filter(|n| n.notice_id > after && !s.forgotten.contains(&n.notice_id))
+                .take(limit as usize)
+                .cloned()
+                .collect(),
+        })
+    }
+
+    async fn owe_notices(&self, batch: &NodeNoticeBatch) -> CallResult<()> {
+        self.state.lock().owed.extend(batch.notices.iter().cloned());
+        Ok(())
+    }
+
+    async fn forget_notice(&self, notice_id: u64) -> CallResult<()> {
+        self.state.lock().forgotten.push(notice_id);
+        Ok(())
+    }
+
+    async fn artifact(&self, _artifact_id: &str) -> CallResult<InternalArtifactRecord> {
+        Ok(self.state.lock().ready_record.clone())
+    }
+
+    async fn seal_artifact(
+        &self,
+        artifact_id: &str,
+        request: &ArtifactSealRequest,
+    ) -> CallResult<InternalArtifactRecord> {
+        self.state
+            .lock()
+            .seals
+            .push((artifact_id.to_owned(), request.clone()));
+        Ok(InternalArtifactRecord::default())
+    }
+
+    async fn index_objects(
+        &self,
+        _artifact_id: &str,
+        _request: &StoreArtifactIndex,
+    ) -> CallResult<()> {
+        Ok(())
+    }
+
+    async fn ready_artifact(
+        &self,
+        artifact_id: &str,
+        request: &ArtifactReadyRequest,
+    ) -> CallResult<InternalArtifactRecord> {
+        let mut s = self.state.lock();
+        s.readies.push((artifact_id.to_owned(), request.clone()));
+        Ok(s.ready_record.clone())
+    }
+
+    async fn distributed_templates(&self) -> CallResult<StoreDistributedTemplates> {
+        let mut s = self.state.lock();
+        s.distributed_reads += 1;
+        Ok(StoreDistributedTemplates {
+            templates: s.distributed.clone(),
+        })
+    }
+
+    async fn record_startup(
+        &self,
+        record: &StoreTemplateStartupRecord,
+    ) -> CallResult<StoreTemplateRecord> {
+        self.state.lock().startups.push(record.clone());
+        Ok(StoreTemplateRecord::default())
+    }
+
+    async fn register_template(
+        &self,
+        registration: &StoreTemplateRegistration,
+    ) -> CallResult<StoreTemplateRecord> {
+        let mut s = self.state.lock();
+        s.registrations.push(registration.clone());
+        Ok(StoreTemplateRecord {
+            artifact_id: registration.artifact_id.clone(),
+            owner: registration.owner.clone(),
+            name: registration.name.clone(),
+            version: s.registrations.len() as u64,
+            created: true,
+            ..StoreTemplateRecord::default()
+        })
+    }
+
+    async fn pushed_toolkits(&self) -> CallResult<PushedToolkits> {
+        Ok(PushedToolkits {
+            toolkits: self.state.lock().toolkits.clone(),
+        })
+    }
+
+    async fn toolkit_ready(
+        &self,
+        artifact_id: &str,
+        request: &ToolkitReadyRequest,
+    ) -> CallResult<StoreToolkit> {
+        self.state
+            .lock()
+            .toolkit_ready
+            .push((artifact_id.to_owned(), request.clone()));
+        Ok(StoreToolkit::default())
+    }
+
+    async fn toolkit_fail(
+        &self,
+        artifact_id: &str,
+        request: &ToolkitFailRequest,
+    ) -> CallResult<StoreToolkit> {
+        self.state
+            .lock()
+            .toolkit_fail
+            .push((artifact_id.to_owned(), request.clone()));
+        Ok(StoreToolkit::default())
+    }
+
+    async fn tools_releases(&self) -> CallResult<ToolsReleases> {
+        Ok(ToolsReleases {
+            releases: self.state.lock().releases.clone(),
+        })
+    }
+
+    async fn policy_snapshot(&self, held: Option<u64>) -> CallResult<PolicyRead> {
+        let s = self.state.lock();
+        if held == Some(s.policy.revision) {
+            return Ok(PolicyRead::Unchanged {
+                template_generation: s.policy.template_generation,
+            });
+        }
+        Ok(PolicyRead::Changed(Box::new(s.policy.clone())))
+    }
+
+    async fn put_warm_failure(
+        &self,
+        tenant_id: &str,
+        profile_id: &str,
+        record: &StoreWarmFailureRecord,
+    ) -> CallResult<StoreWarmProfile> {
+        self.state.lock().warm_failures.push((
+            tenant_id.to_owned(),
+            profile_id.to_owned(),
+            record.clone(),
+        ));
+        Ok(StoreWarmProfile::default())
+    }
+}
+
+pub fn id_of(a: &SandboxAnchor) -> String {
+    match a {
+        SandboxAnchor::ActiveAnchor(a) => a.sandbox_id.clone(),
+        SandboxAnchor::ArchivedAnchor(a) => a.sandbox_id.clone(),
+        SandboxAnchor::DeletedAnchor(a) => a.sandbox_id.clone(),
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct NodesState {
+    pub pushes: Vec<(String, TemplateTargetPush)>,
+    pub push_fails: BTreeSet<String>,
+    pub restore_status: BTreeMap<String, NodeRestoreState>,
+    pub fence_answer: BTreeMap<String, NodeRestoreFenceOutcome>,
+    pub fences: Vec<String>,
+    pub releases: Vec<(String, String)>,
+    pub release_fails: bool,
+    pub cancels: Vec<(String, String)>,
+    pub cancel_answer: BTreeMap<String, Option<NodeCancelCreateOutcome>>,
+    pub dispositions: BTreeMap<agentrun_identity::Uuid, NodeOperationDisposition>,
+    pub fork_sources: Vec<String>,
+    pub prepares: Vec<NodeTemplatePrepareRequest>,
+    pub publishes: Vec<(String, NodeTemplatePublishRequest)>,
+    pub materialize: BTreeMap<(String, u32), Vec<CallResult<NodeMaterializeResult>>>,
+    pub materialized: Vec<(String, NodeMaterializeRequest)>,
+    pub publication: Option<NodePublicationStatus>,
+    pub publications: Vec<(String, NodePublicationRequest)>,
+    pub toolkit_build: Option<CallResult<NodeToolkitBuild>>,
+}
+
+/// Scripted nodes.
+#[derive(Clone, Debug, Default)]
+pub struct FakeNodes {
+    pub state: Arc<Mutex<NodesState>>,
+}
+
+impl NodeApi for FakeNodes {
+    async fn push_targets(
+        &self,
+        node: &NodeTarget,
+        push: &TemplateTargetPush,
+    ) -> CallResult<TemplateTargetAck> {
+        let mut s = self.state.lock();
+        if s.push_fails.contains(&node.node_id) {
+            return Err(unanswered());
+        }
+        s.pushes.push((node.node_id.clone(), push.clone()));
+        Ok(TemplateTargetAck {
+            accepted_fence: push.fence,
+            accepted_revision: push.revision,
+            refused: Vec::new(),
+        })
+    }
+
+    async fn restore_status(
+        &self,
+        _node: &NodeTarget,
+        sandbox_id: &str,
+        _a: &NodeRestoreAttempt,
+    ) -> CallResult<NodeRestoreStatus> {
+        match self.state.lock().restore_status.get(sandbox_id) {
+            Some(state) => Ok(NodeRestoreStatus {
+                state: *state,
+                ready: None,
+            }),
+            None => Err(unanswered()),
+        }
+    }
+
+    async fn fence_restore(
+        &self,
+        _node: &NodeTarget,
+        sandbox_id: &str,
+        _f: &NodeRestoreFence,
+    ) -> CallResult<NodeRestoreFenceAnswer> {
+        let mut s = self.state.lock();
+        s.fences.push(sandbox_id.to_owned());
+        let outcome = s
+            .fence_answer
+            .get(sandbox_id)
+            .copied()
+            .unwrap_or(NodeRestoreFenceOutcome::Fenced);
+        Ok(NodeRestoreFenceAnswer {
+            outcome,
+            ready: None,
+        })
+    }
+
+    async fn release_artifact(
+        &self,
+        node: &NodeTarget,
+        artifact_id: &str,
+        _r: &NodeArtifactReleaseRequest,
+    ) -> CallResult<NodeArtifactReleaseResult> {
+        let mut s = self.state.lock();
+        if s.release_fails {
+            return Err(unanswered());
+        }
+        s.releases
+            .push((node.node_id.clone(), artifact_id.to_owned()));
+        Ok(NodeArtifactReleaseResult {
+            artifact_id: artifact_id.to_owned(),
+            dropped: true,
+        })
+    }
+
+    async fn cancel_create(
+        &self,
+        node: &NodeTarget,
+        sandbox_id: &str,
+        _r: &NodeCancelCreateRequest,
+    ) -> CallResult<NodeCancelCreateAnswer> {
+        let mut s = self.state.lock();
+        s.cancels
+            .push((node.node_id.clone(), sandbox_id.to_owned()));
+        match s.cancel_answer.get(sandbox_id).copied() {
+            Some(None) => Err(unanswered()),
+            Some(Some(outcome)) => Ok(NodeCancelCreateAnswer {
+                outcome,
+                sandbox: None,
+            }),
+            None => Ok(NodeCancelCreateAnswer {
+                outcome: NodeCancelCreateOutcome::Ended,
+                sandbox: None,
+            }),
+        }
+    }
+
+    async fn fork_source(
+        &self,
+        _node: &NodeTarget,
+        sandbox_id: &str,
+        _r: &NodeForkSourceRequest,
+    ) -> CallResult<NodeOperationAccepted> {
+        self.state.lock().fork_sources.push(sandbox_id.to_owned());
+        Ok(NodeOperationAccepted::default())
+    }
+
+    async fn prepare_startup(
+        &self,
+        _node: &NodeTarget,
+        request: &NodeTemplatePrepareRequest,
+    ) -> CallResult<NodeOperationAccepted> {
+        self.state.lock().prepares.push(request.clone());
+        Ok(NodeOperationAccepted::default())
+    }
+
+    async fn publish_template(
+        &self,
+        _node: &NodeTarget,
+        sandbox_id: &str,
+        request: &NodeTemplatePublishRequest,
+    ) -> CallResult<NodeOperationAccepted> {
+        self.state
+            .lock()
+            .publishes
+            .push((sandbox_id.to_owned(), request.clone()));
+        Ok(NodeOperationAccepted::default())
+    }
+
+    async fn disposition(
+        &self,
+        _node: &NodeTarget,
+        operation_id: agentrun_identity::Uuid,
+    ) -> CallResult<NodeOperationDisposition> {
+        self.state
+            .lock()
+            .dispositions
+            .get(&operation_id)
+            .cloned()
+            .ok_or_else(|| refused(InternalErrorCode::NotFound, 404))
+    }
+
+    async fn materialize(
+        &self,
+        node: &NodeTarget,
+        request: &NodeMaterializeRequest,
+    ) -> CallResult<NodeMaterializeResult> {
+        let mut s = self.state.lock();
+        s.materialized.push((node.node_id.clone(), request.clone()));
+        let key = (node.node_id.clone(), request.slot);
+        match s.materialize.get_mut(&key) {
+            Some(script) if !script.is_empty() => script.remove(0),
+            _ => Ok(NodeMaterializeResult {
+                outcome: NodeMaterializeOutcome::Ready,
+                slot: request.slot,
+                sandbox: None,
+                error: None,
+            }),
+        }
+    }
+
+    async fn start_publication(
+        &self,
+        _node: &NodeTarget,
+        artifact_id: &str,
+        request: &NodePublicationRequest,
+    ) -> CallResult<NodePublicationStatus> {
+        let mut s = self.state.lock();
+        s.publications
+            .push((artifact_id.to_owned(), request.clone()));
+        s.publication.clone().ok_or_else(unanswered)
+    }
+
+    async fn publication(
+        &self,
+        _node: &NodeTarget,
+        _artifact_id: &str,
+    ) -> CallResult<NodePublicationStatus> {
+        self.state.lock().publication.clone().ok_or_else(unanswered)
+    }
+
+    async fn toolkit_build(
+        &self,
+        _node: &NodeTarget,
+        _operation_id: agentrun_identity::Uuid,
+    ) -> CallResult<NodeToolkitBuild> {
+        match &self.state.lock().toolkit_build {
+            Some(Ok(b)) => Ok(b.clone()),
+            Some(Err(e)) if e.is(InternalErrorCode::NotFound) => {
+                Err(refused(InternalErrorCode::NotFound, 404))
+            }
+            _ => Err(unanswered()),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct ApiState {
+    pub resolutions: BTreeMap<String, WarmResolution>,
+    pub resolves: usize,
+    pub creates: Vec<WarmCreateRequest>,
+    pub create_error: Option<(InternalErrorCode, u16)>,
+    pub create_unknown: bool,
+    pub listed: BTreeMap<String, Vec<WarmStockListed>>,
+    pub lists: usize,
+    pub kills: Vec<WarmStockKillRequest>,
+    pub advanced: Vec<agentrun_identity::Uuid>,
+    pub recovered: Vec<String>,
+    pub migrations: BTreeMap<agentrun_identity::Uuid, MigrationView>,
+    pub started: Vec<(MigrationRequest, String)>,
+}
+
+/// Scripted API servers.
+#[derive(Clone, Debug, Default)]
+pub struct FakeApi {
+    pub state: Arc<Mutex<ApiState>>,
+}
+
+fn source_template(source: &WarmSource) -> String {
+    match source {
+        WarmSource::BootStart(b) => b.template.clone(),
+        WarmSource::WarmRestoreStart(r) => r.template.clone(),
+    }
+}
+
+impl WarmApi for FakeApi {
+    async fn resolve(&self, request: &WarmResolveRequest) -> CallResult<WarmResolution> {
+        let mut s = self.state.lock();
+        s.resolves += 1;
+        s.resolutions
+            .get(&source_template(&request.source))
+            .cloned()
+            .ok_or_else(unanswered)
+    }
+
+    async fn create(&self, request: &WarmCreateRequest) -> CallResult<WarmCreated> {
+        let mut s = self.state.lock();
+        s.creates.push(request.clone());
+        if s.create_unknown {
+            return Err(unanswered());
+        }
+        if let Some((code, status)) = s.create_error {
+            return Err(refused(code, status));
+        }
+        Ok(WarmCreated {
+            sandbox_id: format!("created-{}", s.creates.len()),
+        })
+    }
+
+    async fn list(&self, request: &WarmStockListRequest) -> CallResult<WarmStockList> {
+        let mut s = self.state.lock();
+        s.lists += 1;
+        Ok(WarmStockList {
+            sandboxes: s.listed.get(&request.key).cloned().unwrap_or_default(),
+            truncated: false,
+        })
+    }
+
+    async fn kill(&self, request: &WarmStockKillRequest) -> CallResult<WarmStockKilled> {
+        self.state.lock().kills.push(request.clone());
+        Ok(WarmStockKilled {
+            results: request
+                .sandbox_ids
+                .iter()
+                .map(|id| WarmStockKillResult {
+                    sandbox_id: id.clone(),
+                    outcome: WarmStockKillOutcome::Killed,
+                })
+                .collect(),
+        })
+    }
+}
+
+impl MigratorApi for FakeApi {
+    async fn advance(&self, migration_id: agentrun_identity::Uuid) -> CallResult<MigrationView> {
+        self.state.lock().advanced.push(migration_id);
+        Ok(MigrationView::default())
+    }
+
+    async fn migrate(&self, request: &MigrationRequest, key: &str) -> CallResult<MigrationView> {
+        let mut s = self.state.lock();
+        s.started.push((request.clone(), key.to_owned()));
+        let id =
+            agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(1000 + s.started.len() as u128));
+        let view = MigrationView {
+            migration_id: id,
+            sandbox_id: request.sandbox_id.clone(),
+            status: OperationStatus::Running,
+            ..MigrationView::default()
+        };
+        s.migrations.insert(id, view.clone());
+        Ok(view)
+    }
+
+    async fn migration(&self, migration_id: agentrun_identity::Uuid) -> CallResult<MigrationView> {
+        self.state
+            .lock()
+            .migrations
+            .get(&migration_id)
+            .cloned()
+            .ok_or_else(|| refused(InternalErrorCode::NotFound, 404))
+    }
+
+    async fn recover(&self, sandbox_id: &str) -> CallResult<()> {
+        self.state.lock().recovered.push(sandbox_id.to_owned());
+        Ok(())
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct FactsState {
+    pub views: Vec<NodeView>,
+    pub probes: BTreeMap<NodeIdentity, Probe>,
+    pub probed: Vec<NodeIdentity>,
+    pub watched: Vec<NodeIdentity>,
+    pub released: usize,
+}
+
+/// A fact view a test sets.
+#[derive(Clone, Debug, Default)]
+pub struct FakeFacts {
+    pub state: Arc<Mutex<FactsState>>,
+}
+
+impl FactView for FakeFacts {
+    fn watch(&self, nodes: &[NodeRecord]) {
+        self.state.lock().watched = nodes.iter().map(NodeIdentity::of).collect();
+    }
+
+    fn views(&self) -> Vec<NodeView> {
+        self.state.lock().views.clone()
+    }
+
+    async fn probe(&self, node: &NodeIdentity, _timeout: Duration) -> Probe {
+        let mut s = self.state.lock();
+        s.probed.push(node.clone());
+        s.probes.get(node).copied().unwrap_or(Probe::NoStream)
+    }
+
+    fn release(&self) {
+        self.state.lock().released += 1;
+    }
+}
+
+/// The fakes' ports.
+#[derive(Debug)]
+pub struct Fake;
+
+impl Ports for Fake {
+    type Store = FakeStore;
+    type Nodes = FakeNodes;
+    type Warm = FakeApi;
+    type Migrator = FakeApi;
+    type Facts = FakeFacts;
+    type Quota = QuotaCounter<MemoryBackend>;
+    type Derived = MemoryBackend;
+}
+
+/// Everything a test reaches.
+pub struct Rig {
+    pub clock: Arc<ManualClock>,
+    pub store: FakeStore,
+    pub nodes: FakeNodes,
+    pub api: FakeApi,
+    pub facts: FakeFacts,
+    pub quota: QuotaCounter<MemoryBackend>,
+    pub backend: Arc<MemoryBackend>,
+    pub ctx: Arc<Context<Fake>>,
+}
+
+impl Rig {
+    pub fn new() -> Self {
+        Rig::with(Settings::default())
+    }
+
+    pub fn with(settings: Settings) -> Self {
+        let clock = ManualClock::new();
+        let dyn_clock: Arc<dyn Clock> = clock.clone();
+        let store = FakeStore::new(clock.clone());
+        let nodes = FakeNodes::default();
+        let api = FakeApi::default();
+        let facts = FakeFacts::default();
+        let backend = Arc::new(MemoryBackend::new(T0));
+        let quota = QuotaCounter::new(Arc::clone(&backend), DerivedConfig::admin_worker("cp"))
+            .expect("the admin worker's derived settings are valid");
+        let deadlines =
+            DeadlineMirror::new(Arc::clone(&backend), DerivedConfig::admin_worker("cp"));
+        let tenure = Tenure::new(
+            settings.cell_id.clone(),
+            "admin-a".to_owned(),
+            settings.lease_ttl,
+            dyn_clock.clone(),
+        );
+        let ctx = Arc::new(Context {
+            settings,
+            store: store.clone(),
+            nodes: nodes.clone(),
+            warm: Some(api.clone()),
+            migrator: Some(api.clone()),
+            facts: facts.clone(),
+            quota: quota.clone(),
+            deadlines,
+            clock: dyn_clock,
+            tenure,
+            metrics: &TEST_METRICS,
+        });
+        Rig {
+            clock,
+            store,
+            nodes,
+            api,
+            facts,
+            quota,
+            backend,
+            ctx,
+        }
+    }
+
+    /// Claims the tenure for this rig's replica.
+    pub async fn hold(&self) -> crate::tenure::Held {
+        self.ctx.tenure.claim(&self.store).await;
+        self.ctx.tenure.current().expect("the tenure is held")
+    }
+
+    /// Another replica takes the tenure over after this one's lease ran out.
+    pub fn take_over(&self) {
+        let mut s = self.store.state.lock();
+        let (_, fence, _, _) = s.tenure.clone().expect("a tenure");
+        let now = self.clock.now_ms();
+        s.tenure = Some(("admin-b".to_owned(), fence + 1, now + 15_000, now));
+    }
+}
+
+pub fn operation(kind: OperationKind, id: u128) -> InternalOperationView {
+    InternalOperationView {
+        operation_id: agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(id)),
+        tenant_id: "tenant01".to_owned(),
+        kind,
+        status: OperationStatus::Accepted,
+        phase: OperationPhase::Validating,
+        revision: 1,
+        created_at: T0,
+        updated_at: T0,
+        ..InternalOperationView::default()
+    }
+}
+
+/// A lease held by `holder` at the fake store for `view`'s operation.
+pub async fn lease(rig: &Rig, view: &InternalOperationView) -> crate::reconcile::Lease {
+    use crate::reconcile::{Acquired, Lease};
+    match Lease::acquire(
+        &rig.store,
+        rig.ctx.clock.clone(),
+        view.operation_id,
+        "pass-a",
+        Duration::from_secs(15),
+    )
+    .await
+    .unwrap()
+    {
+        Acquired::Held(l) => l,
+        Acquired::Elsewhere => panic!("the lease is held elsewhere"),
+    }
+}
+
+/// A valid sandbox ID of `tenant` (8 base36 characters).
+pub fn sid(tenant: &str, n: u128) -> String {
+    agentrun_identity::SandboxId::from_uuid(
+        agentrun_identity::TenantId::parse(tenant).unwrap(),
+        agentrun_identity::Uuid::from_bytes(n.to_be_bytes()),
+        agentrun_identity::NodeTag::parse("node0001").unwrap(),
+    )
+    .to_string()
+}

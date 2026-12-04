@@ -1,0 +1,389 @@
+//! Toolkits (a tenant's EROFS images, staged as artifacts with their build operation), the hosts a
+//! toolkit build may fetch from, the images pushed to every node, and tools releases.
+
+use agentrun_internal_api::models::{
+    PushedToolkit, PushedToolkits, StoreToolkit, StoreToolkitCatalog, StoreToolkitState,
+    ToolkitFailRequest, ToolkitHosts, ToolkitPushRequest, ToolkitReadyRequest, ToolsRelease,
+    ToolsReleaseStage, ToolsReleaseState, ToolsReleases,
+};
+
+use super::{artifacts, from_json, to_json};
+use crate::backend::{Cond, Lock, Row, Select, Tx, Value};
+use crate::error::{Refusal, Result, refuse};
+use crate::schema::Table;
+
+/// Toolkit images the cell pushes to every node at most.
+pub const PUSHED_MAX: usize = 64;
+
+fn toolkit_of(a: &artifacts::Artifact) -> Result<StoreToolkit> {
+    let Some(body) = &a.record.toolkit else {
+        return crate::error::invariant("toolkit", "a toolkit artifact names no toolkit");
+    };
+    Ok(StoreToolkit {
+        id: a.record.artifact_id.clone(),
+        tenant_id: a.record.tenant_id.clone(),
+        state: a.toolkit_state.unwrap_or(StoreToolkitState::Building),
+        description: body.description.clone(),
+        owner: body.owner.clone(),
+        pushed: body.pushed,
+        digest: body.digest.clone(),
+        size_bytes: body.size_bytes,
+        error: body.error.clone(),
+        operation_id: a.record.operation_id,
+        created_at: a.record.created_at,
+    })
+}
+
+fn all_toolkits(tx: &mut dyn Tx) -> Result<Vec<artifacts::Artifact>> {
+    let rows = tx.select(
+        &Select::from(Table::Artifacts)
+            .when(Cond::Eq("kind", Value::text("toolkit")))
+            .asc("artifact_id"),
+    )?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let id = row.text("artifact_id")?.to_owned();
+        if let Some(a) = artifacts::load(tx, &id, Lock::None, false)? {
+            out.push(a);
+        }
+    }
+    Ok(out)
+}
+
+fn hosts(tx: &mut dyn Tx) -> Result<Vec<String>> {
+    tx.select(&Select::from(Table::ToolkitHosts).asc("host"))?
+        .iter()
+        .map(|r| r.text("host").map(str::to_owned))
+        .collect()
+}
+
+/// Every toolkit that is not deleted, and the hosts a build may fetch from.
+pub fn catalog(tx: &mut dyn Tx) -> Result<StoreToolkitCatalog> {
+    let mut toolkits = Vec::new();
+    for a in all_toolkits(tx)? {
+        let t = toolkit_of(&a)?;
+        if t.state != StoreToolkitState::Deleted {
+            toolkits.push(t);
+        }
+    }
+    Ok(StoreToolkitCatalog {
+        toolkits,
+        hosts: hosts(tx)?,
+    })
+}
+
+/// Replaces the hosts a toolkit build may fetch from.
+pub fn put_hosts(tx: &mut dyn Tx, request: &ToolkitHosts) -> Result<ToolkitHosts> {
+    tx.delete_where(Table::ToolkitHosts, &[])?;
+    let mut hosts = request.hosts.clone();
+    hosts.sort();
+    hosts.dedup();
+    for host in &hosts {
+        tx.insert(&Row::new(Table::ToolkitHosts, vec![Value::text(host)])?)?;
+    }
+    Ok(ToolkitHosts { hosts })
+}
+
+/// The images every node of the cell holds.
+pub fn pushed(tx: &mut dyn Tx) -> Result<PushedToolkits> {
+    let mut out = Vec::new();
+    for a in all_toolkits(tx)? {
+        let t = toolkit_of(&a)?;
+        if t.state == StoreToolkitState::Ready
+            && t.pushed
+            && let (Some(digest), Some(size_bytes)) = (t.digest, t.size_bytes)
+            && !out.iter().any(|p: &PushedToolkit| p.digest == digest)
+        {
+            out.push(PushedToolkit { digest, size_bytes });
+        }
+    }
+    Ok(PushedToolkits { toolkits: out })
+}
+
+fn load(tx: &mut dyn Tx, id: &str) -> Result<artifacts::Artifact> {
+    match artifacts::load(tx, id, Lock::Update, false)? {
+        Some(a) if a.record.kind == agentrun_internal_api::models::ArtifactKind::Toolkit => Ok(a),
+        _ => refuse(Refusal::NotFound, format!("no toolkit {id}")),
+    }
+}
+
+/// Settles a toolkit's build with its image.
+pub fn ready(tx: &mut dyn Tx, id: &str, request: &ToolkitReadyRequest) -> Result<StoreToolkit> {
+    let mut a = load(tx, id)?;
+    if a.record.operation_id != Some(request.operation_id) {
+        return refuse(
+            Refusal::LifecycleConflict,
+            "the build names another operation",
+        );
+    }
+    match a.toolkit_state {
+        Some(StoreToolkitState::Ready)
+            if a.record
+                .toolkit
+                .as_ref()
+                .is_some_and(|t| t.digest.as_deref() == Some(request.digest.as_str())) =>
+        {
+            return toolkit_of(&a);
+        }
+        Some(StoreToolkitState::Building) => {}
+        _ => {
+            return refuse(
+                Refusal::LifecycleConflict,
+                "the toolkit's build has settled",
+            );
+        }
+    }
+    if let Some(body) = a.record.toolkit.as_mut() {
+        body.digest = Some(request.digest.clone());
+        body.size_bytes = Some(request.size_bytes);
+        body.origin = Some(request.origin.clone());
+        body.error = None;
+    }
+    let stamp = tx.stamp()?;
+    a.toolkit_state = Some(StoreToolkitState::Ready);
+    a.state = "ready".to_owned();
+    a.record.durable_locations = vec![request.origin.clone()];
+    a.record.object_digests = vec![request.digest.clone()];
+    a.record.ready_revision = u64::try_from(stamp).ok();
+    artifacts::save(tx, &mut a, true)?;
+    artifacts::index_reach(tx, id, &request.digest)?;
+    toolkit_of(&a)
+}
+
+/// Settles a toolkit's build as failed; the toolkit leaves its tenant's count.
+pub fn fail(tx: &mut dyn Tx, id: &str, request: &ToolkitFailRequest) -> Result<StoreToolkit> {
+    let mut a = load(tx, id)?;
+    if a.record.operation_id != Some(request.operation_id) {
+        return refuse(
+            Refusal::LifecycleConflict,
+            "the build names another operation",
+        );
+    }
+    match a.toolkit_state {
+        Some(StoreToolkitState::Failed) => return toolkit_of(&a),
+        Some(StoreToolkitState::Building) => {}
+        _ => {
+            return refuse(
+                Refusal::LifecycleConflict,
+                "the toolkit's build has settled",
+            );
+        }
+    }
+    if let Some(body) = a.record.toolkit.as_mut() {
+        body.error = Some(request.error.clone());
+        body.pushed = false;
+    }
+    a.toolkit_state = Some(StoreToolkitState::Failed);
+    artifacts::save(tx, &mut a, false)?;
+    toolkit_of(&a)
+}
+
+/// Deletes a tenant's ready or failed toolkit.
+pub fn delete(tx: &mut dyn Tx, id: &str, tenant: &str) -> Result<StoreToolkit> {
+    let mut a = load(tx, id)?;
+    if a.record.tenant_id != tenant {
+        return refuse(Refusal::NotFound, format!("no toolkit {id}"));
+    }
+    match a.toolkit_state {
+        Some(StoreToolkitState::Deleted) => return toolkit_of(&a),
+        Some(StoreToolkitState::Ready | StoreToolkitState::Failed) => {}
+        _ => return refuse(Refusal::LifecycleConflict, "the toolkit is still building"),
+    }
+    let now = tx.now_ms()?;
+    if let Some(body) = a.record.toolkit.as_mut() {
+        body.pushed = false;
+    }
+    a.toolkit_state = Some(StoreToolkitState::Deleted);
+    if matches!(a.state.as_str(), "staging" | "sealed" | "ready") {
+        a.state = "deleting".to_owned();
+        a.record.deleted_at = Some(now);
+    }
+    artifacts::save(tx, &mut a, false)?;
+    toolkit_of(&a)
+}
+
+/// Sets whether every node holds a toolkit's image, within the cell's budget.
+pub fn distribute(tx: &mut dyn Tx, id: &str, request: &ToolkitPushRequest) -> Result<StoreToolkit> {
+    let mut a = load(tx, id)?;
+    if a.record.tenant_id != request.tenant_id {
+        return refuse(Refusal::NotFound, format!("no toolkit {id}"));
+    }
+    if matches!(
+        a.toolkit_state,
+        Some(StoreToolkitState::Deleted | StoreToolkitState::Failed)
+    ) {
+        return refuse(
+            Refusal::LifecycleConflict,
+            "the toolkit is failed or deleted",
+        );
+    }
+    let current = a.record.toolkit.as_ref().is_some_and(|t| t.pushed);
+    if current == request.pushed {
+        return toolkit_of(&a);
+    }
+    if request.pushed {
+        let pushed_now = all_toolkits(tx)?
+            .iter()
+            .filter(|t| {
+                t.record.toolkit.as_ref().is_some_and(|b| b.pushed)
+                    && !matches!(
+                        t.toolkit_state,
+                        Some(StoreToolkitState::Deleted | StoreToolkitState::Failed)
+                    )
+            })
+            .count();
+        if pushed_now >= PUSHED_MAX {
+            return refuse(
+                Refusal::QuotaExceeded,
+                format!("the cell pushes at most {PUSHED_MAX} toolkits"),
+            );
+        }
+    }
+    if let Some(body) = a.record.toolkit.as_mut() {
+        body.pushed = request.pushed;
+    }
+    artifacts::save(tx, &mut a, false)?;
+    toolkit_of(&a)
+}
+
+fn release_state_text(state: ToolsReleaseState) -> &'static str {
+    match state {
+        ToolsReleaseState::Staged => "staged",
+        ToolsReleaseState::Active => "active",
+        ToolsReleaseState::Retired => "retired",
+    }
+}
+
+fn release_row(release: &ToolsRelease, active_since: Option<i64>) -> Result<Row> {
+    Row::new(
+        Table::ToolsReleases,
+        vec![
+            Value::text(&release.name),
+            Value::text(release_state_text(release.state)),
+            Value::opt_int(active_since),
+            Value::Int(release.created_at),
+            Value::text(to_json("tools release", release)?),
+        ],
+    )
+}
+
+fn load_release(tx: &mut dyn Tx, name: &str) -> Result<Option<(ToolsRelease, Option<i64>)>> {
+    match tx.get(Table::ToolsReleases, &[Value::text(name)], Lock::Update)? {
+        Some(row) => Ok(Some((
+            from_json("tools release", row.text("body")?)?,
+            row.opt_int("active_since")?,
+        ))),
+        None => Ok(None),
+    }
+}
+
+/// Every tools release.
+pub fn releases(tx: &mut dyn Tx) -> Result<ToolsReleases> {
+    Ok(ToolsReleases {
+        releases: tx
+            .select(
+                &Select::from(Table::ToolsReleases)
+                    .asc("release")
+                    .limit(4096),
+            )?
+            .iter()
+            .map(|r| r.text("body").and_then(|b| from_json("tools release", b)))
+            .collect::<Result<_>>()?,
+    })
+}
+
+fn text_of<T: serde::Serialize>(value: &T) -> String {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+/// Stages a release. Staging is idempotent only when both images and kernels are equal; it
+/// refuses two kernels of one backend and architecture, and a kernel whose switcher revision is not
+/// the sentry revision of each sentry drive of its architecture.
+pub fn stage(tx: &mut dyn Tx, name: &str, request: &ToolsReleaseStage) -> Result<ToolsRelease> {
+    let kernels = request.kernels.clone().unwrap_or_default();
+    for (i, k) in kernels.iter().enumerate() {
+        if kernels[..i].iter().any(|o| {
+            text_of(&o.backend) == text_of(&k.backend)
+                && text_of(&o.architecture) == text_of(&k.architecture)
+        }) {
+            return refuse(
+                Refusal::InvalidRequest,
+                "two kernels of one backend and architecture",
+            );
+        }
+        for image in &request.images {
+            if let Some(sentry) = image.sentry_revision
+                && text_of(&image.architecture) == text_of(&k.architecture)
+                && k.switcher_revision != Some(sentry)
+            {
+                return refuse(
+                    Refusal::InvalidRequest,
+                    "a kernel's switcher revision is not its architecture's sentry revision",
+                );
+            }
+        }
+    }
+    if let Some((existing, _)) = load_release(tx, name)? {
+        let same = existing.images == request.images
+            && existing.kernels.clone().unwrap_or_default() == kernels;
+        if same {
+            return Ok(existing);
+        }
+        return refuse(
+            Refusal::LifecycleConflict,
+            format!("tools release {name} is staged with other images or kernels"),
+        );
+    }
+    let release = ToolsRelease {
+        name: name.to_owned(),
+        state: ToolsReleaseState::Staged,
+        images: request.images.clone(),
+        kernels: request.kernels.clone(),
+        created_at: tx.now_ms()?,
+        activated: None,
+    };
+    tx.insert(&release_row(&release, None)?)?;
+    Ok(release)
+}
+
+/// Makes a release the latest active one.
+pub fn activate(tx: &mut dyn Tx, name: &str) -> Result<ToolsRelease> {
+    let Some((mut release, _)) = load_release(tx, name)? else {
+        return refuse(Refusal::NotFound, format!("no tools release {name}"));
+    };
+    match release.state {
+        ToolsReleaseState::Retired => {
+            return refuse(
+                Refusal::LifecycleConflict,
+                "a retired release stays retired",
+            );
+        }
+        ToolsReleaseState::Active => {
+            let now = tx.now_ms()?;
+            tx.update(&release_row(&release, Some(now))?)?;
+            return Ok(release);
+        }
+        ToolsReleaseState::Staged => {}
+    }
+    let now = tx.now_ms()?;
+    release.state = ToolsReleaseState::Active;
+    release.activated = u64::try_from(now).ok().filter(|t| *t > 0);
+    tx.update(&release_row(&release, Some(now))?)?;
+    Ok(release)
+}
+
+/// Retires a release; its images stay among the collector's roots.
+pub fn retire(tx: &mut dyn Tx, name: &str) -> Result<ToolsRelease> {
+    let Some((mut release, active_since)) = load_release(tx, name)? else {
+        return refuse(Refusal::NotFound, format!("no tools release {name}"));
+    };
+    if release.state == ToolsReleaseState::Retired {
+        return Ok(release);
+    }
+    release.state = ToolsReleaseState::Retired;
+    tx.update(&release_row(&release, active_since)?)?;
+    Ok(release)
+}

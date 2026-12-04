@@ -1,0 +1,290 @@
+use std::time::Duration;
+
+use agentrun_error::{
+    BoxError, Condition, ErrorExt, InternalCode, OperationKind, PublicCode, StatusCode,
+};
+use agentrun_identity::SandboxId;
+
+use super::{E2bAnswer, FacadeError, NativeError};
+
+fn native(error: NativeError, kind: OperationKind) -> E2bAnswer {
+    FacadeError::native("op", kind, error).answer()
+}
+
+#[test]
+fn a_native_refusal_answers_its_matrix_status_and_message() {
+    let answer = native(
+        NativeError::code(PublicCode::NotFound, "no such template"),
+        OperationKind::Other,
+    );
+    assert_eq!(
+        answer,
+        E2bAnswer {
+            status: 404,
+            message: "no such template".to_owned(),
+            retry_after_secs: None,
+        }
+    );
+}
+
+#[test]
+fn retry_after_is_sent_on_429_and_503_only_and_rounds_up() {
+    let answer = native(
+        NativeError::code(PublicCode::RateLimited, "slow down")
+            .with_retry_after(Duration::from_millis(2_100)),
+        OperationKind::Other,
+    );
+    assert_eq!((answer.status, answer.retry_after_secs), (429, Some(3)));
+    let answer = native(
+        NativeError::code(PublicCode::OwnerUnavailable, "away"),
+        OperationKind::Other,
+    );
+    assert_eq!((answer.status, answer.retry_after_secs), (503, Some(1)));
+    let answer = native(
+        NativeError::code(PublicCode::OwnerUnavailable, "away")
+            .with_retry_after(Duration::from_millis(1)),
+        OperationKind::Other,
+    );
+    assert_eq!(answer.retry_after_secs, Some(1));
+    // A retryable internal fault is 503 natively but 500 in E2B: no Retry-After.
+    let answer = native(
+        NativeError::code_when(PublicCode::Internal, Condition::RetryableDependency, "x")
+            .with_retry_after(Duration::from_secs(5)),
+        OperationKind::Other,
+    );
+    assert_eq!((answer.status, answer.retry_after_secs), (500, None));
+}
+
+#[test]
+fn a_failed_create_names_every_attempt_it_may_have_left() {
+    let ids = vec![
+        SandboxId::parse("ar1-tenant01-0000000000000000000000001-node0001").unwrap(),
+        SandboxId::parse("ar1-tenant01-0000000000000000000000002-node0002").unwrap(),
+    ];
+    let answer = native(
+        NativeError::code(PublicCode::CreateOutcomeAmbiguous, "an attempt is unknown")
+            .with_sandbox_ids(ids),
+        OperationKind::Create,
+    );
+    assert_eq!(answer.status, 500);
+    assert!(answer.message.starts_with("an attempt is unknown; "));
+    assert!(
+        answer
+            .message
+            .contains("ar1-tenant01-0000000000000000000000001-node0001")
+    );
+    assert!(
+        answer
+            .message
+            .contains("ar1-tenant01-0000000000000000000000002-node0002")
+    );
+}
+
+#[test]
+fn an_error_of_the_model_answers_by_its_status_code() {
+    // A host fault: on a create it answers `capacity_unavailable`, elsewhere `internal`.
+    let fault = || NativeError::failed(BoxError::new(StoreSnafu.build()));
+    assert_eq!(native(fault(), OperationKind::Create).status, 503);
+    assert_eq!(native(fault(), OperationKind::Other).status, 500);
+    // An internal code that never reaches a client answers `internal`.
+    let hidden = NativeError::failed(BoxError::new(NoWarmSnafu.build()));
+    assert_eq!(native(hidden, OperationKind::Other).status, 500);
+}
+
+#[test]
+fn native_error_accessors() {
+    let error = NativeError::code(PublicCode::Gone, "ended");
+    assert_eq!(error.answer(OperationKind::Other).code, PublicCode::Gone);
+    assert_eq!(error.message(), "ended");
+    assert!(error.sandbox_ids().is_empty());
+    assert_eq!(error.retry_after(), None);
+    let failed = NativeError::failed(BoxError::new(StoreSnafu.build()));
+    assert_eq!(failed.message(), "the store refused the write");
+    assert!(failed.with_sandbox_ids(Vec::new()).sandbox_ids().is_empty());
+}
+
+#[test]
+fn each_facade_error_has_its_status() {
+    let rows: Vec<(FacadeError, u16, Option<u64>)> = vec![
+        (
+            super::TooLargeSnafu { limit: 65_536usize }.build(),
+            413,
+            None,
+        ),
+        (
+            super::UnauthenticatedSnafu { reason: "none" }.build(),
+            401,
+            None,
+        ),
+        (super::SandboxNotFoundSnafu { id: "x" }.build(), 404, None),
+        (super::SandboxPausedSnafu { id: "x" }.build(), 404, None),
+        (
+            super::NotServedSnafu {
+                method: "GET",
+                path: "/sandboxes",
+            }
+            .build(),
+            501,
+            None,
+        ),
+        (
+            super::RateLimitedSnafu {
+                retry_after_secs: 7u64,
+            }
+            .build(),
+            429,
+            Some(7),
+        ),
+        (
+            super::StillTransitioningSnafu {
+                id: "x",
+                what: "pausing",
+                waited_secs: 50u64,
+            }
+            .build(),
+            503,
+            Some(1),
+        ),
+        (super::UnknownReleaseSnafu { id: "x" }.build(), 503, Some(1)),
+        (
+            super::NoDaemonFiguresSnafu { id: "x" }.build(),
+            503,
+            Some(1),
+        ),
+        (super::NoEnvdSnafu { template: "t/a@1" }.build(), 400, None),
+        (
+            super::FieldNotServedSnafu { field: "mcp" }.build(),
+            400,
+            None,
+        ),
+        (
+            super::ArchiveFailedSnafu {
+                id: "x",
+                message: "m",
+                retryable: true,
+                retry_after: Some(Duration::from_secs(4)),
+            }
+            .build(),
+            503,
+            Some(4),
+        ),
+        (
+            super::ArchiveFailedSnafu {
+                id: "x",
+                message: "m",
+                retryable: false,
+                retry_after: None,
+            }
+            .build(),
+            500,
+            None,
+        ),
+    ];
+    for (error, status, retry) in rows {
+        let answer = error.answer();
+        assert_eq!(answer.status, status, "{error}");
+        assert_eq!(answer.retry_after_secs, retry, "{error}");
+        assert_eq!(answer.message, error.to_string());
+    }
+    let not_served = super::NotServedSnafu {
+        method: "POST",
+        path: "/sandboxes/x/resume",
+    }
+    .build();
+    assert_eq!(
+        not_served.answer().message,
+        "POST /sandboxes/x/resume is not served by this deployment"
+    );
+}
+
+#[test]
+fn facade_errors_carry_public_codes() {
+    let code = |error: FacadeError| match error.status_code() {
+        StatusCode::Public(answer) => answer.code,
+        StatusCode::Internal(code) => panic!("internal code {code:?}"),
+    };
+    assert_eq!(
+        code(super::SandboxNotFoundSnafu { id: "x" }.build()),
+        PublicCode::NotFound
+    );
+    assert_eq!(
+        code(super::UnauthenticatedSnafu { reason: "r" }.build()),
+        PublicCode::Unauthenticated
+    );
+    assert_eq!(
+        code(
+            super::RateLimitedSnafu {
+                retry_after_secs: 1u64
+            }
+            .build()
+        ),
+        PublicCode::RateLimited
+    );
+    let wrapped = FacadeError::native(
+        "op",
+        OperationKind::Other,
+        NativeError::code(PublicCode::Forbidden, "revoked"),
+    );
+    assert_eq!(code(wrapped), PublicCode::Forbidden);
+    let error = super::RateLimitedSnafu {
+        retry_after_secs: 3u64,
+    }
+    .build();
+    assert_eq!(error.retry_after(), Some(Duration::from_secs(3)));
+}
+
+#[test]
+fn debug_prints_the_virtual_stack() {
+    let error = FacadeError::native(
+        "kill",
+        OperationKind::Other,
+        NativeError::code(PublicCode::Gone, "ended"),
+    );
+    let text = format!("{error:?}");
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    assert!(lines[0].starts_with("0: kill failed, at "), "{text}");
+    assert!(lines[1].starts_with("1: ended, at "), "{text}");
+}
+
+/// A host fault with a known outcome, as a node reports it.
+#[agentrun_error::stack_trace_debug]
+#[derive(snafu::Snafu)]
+enum InternalFault {
+    #[snafu(display("the store refused the write"))]
+    Store {
+        #[snafu(implicit)]
+        location: snafu::Location,
+    },
+}
+
+impl ErrorExt for InternalFault {
+    fn status_code(&self) -> StatusCode {
+        StatusCode::Internal(InternalCode::StoreFailed)
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+/// An internal code that never reaches a client.
+#[agentrun_error::stack_trace_debug]
+#[derive(snafu::Snafu)]
+enum NeverPublic {
+    #[snafu(display("no warm stock"))]
+    NoWarm {
+        #[snafu(implicit)]
+        location: snafu::Location,
+    },
+}
+
+impl ErrorExt for NeverPublic {
+    fn status_code(&self) -> StatusCode {
+        StatusCode::Internal(InternalCode::NoWarm)
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}

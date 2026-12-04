@@ -1,0 +1,732 @@
+//! The engine's state machines against the faults of their failure tables: the driver's
+//! dispositions at a start, a capture, a kill and a resize; the guest's silence and its hooks;
+//! expiry, idle and own pauses; the exit watch; the agent probe; and the evidence a restart reads.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::time::Duration;
+
+use agentrun_error::Disposition;
+use agentrun_node_store::{ExpiryAction, NodeState};
+
+use crate::subsystems::{HookPoint, TemplateHooks};
+use crate::testing::{FakeFault, FakeNode, mutation, sandbox};
+use crate::{
+    EngineError, FenceReason, KillOutcome, PauseRequest, ResizeRequest, RollbackRequest,
+    SnapshotRequest,
+};
+
+fn pause() -> PauseRequest {
+    PauseRequest {
+        mutation: mutation(),
+        filesystem_only: false,
+        drop_page_cache: true,
+        hook_timeout_ms: None,
+        archived: false,
+    }
+}
+
+fn snapshot_request() -> SnapshotRequest {
+    SnapshotRequest {
+        mutation: mutation(),
+        hook_timeout_ms: None,
+    }
+}
+
+// ---------------------------------------------------------------- the M3 slice on the fake
+
+#[test]
+fn the_slice_runs_through_a_restart() {
+    let mut node = FakeNode::new();
+    let id = sandbox();
+    let created = node.engine().create(node.resizable_request(id)).unwrap();
+    assert_eq!(created.sandbox.state(), NodeState::Running);
+    let first_execution = created.sandbox.execution_id().unwrap();
+
+    let paused = node.engine().pause(id, pause()).unwrap();
+    assert_eq!(paused.state(), NodeState::Paused);
+    assert!(node.host.live_of(id).is_empty(), "a pause ends the VMM");
+    // The charge the paused row gave up goes back once the VMM's exit is taken.
+    let exiting_before = node.engine().ledger_view().exiting;
+    node.engine().run_chores();
+    assert!(node.engine().ledger_view().exiting.is_zero());
+    let _ = exiting_before;
+
+    node.restart();
+    let resumed = node.engine().resume(id, mutation()).unwrap();
+    assert_eq!(resumed.state(), NodeState::Running);
+    assert_ne!(
+        resumed.execution_id().unwrap(),
+        first_execution,
+        "a new execution"
+    );
+    assert!(
+        !node.guest.script.lock().seeds.is_empty(),
+        "the guest took a seed"
+    );
+
+    let snapshot = node.engine().snapshot(id, snapshot_request()).unwrap();
+    assert_eq!(snapshot.sandbox.state(), NodeState::Running);
+    let rolled = node
+        .engine()
+        .rollback(
+            id,
+            RollbackRequest {
+                mutation: mutation(),
+                artifact_id: snapshot.artifact_id,
+            },
+        )
+        .unwrap();
+    assert_eq!(rolled.state(), NodeState::Running);
+    assert_ne!(rolled.execution_id(), resumed.execution_id());
+    assert_eq!(node.host.live_of(id).len(), 1, "the old VM ended");
+
+    let resized = node
+        .engine()
+        .resize(
+            id,
+            ResizeRequest {
+                mutation: mutation(),
+                vcpus: Some(2),
+                mem_mib: None,
+                limits: None,
+                budget: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(resized.reached.vcpus(), 2);
+    let backend = resized.sandbox.backend_id().unwrap();
+    assert_eq!(node.host.size(backend).unwrap().vcpus(), 2);
+
+    let killed = node.engine().kill(id, mutation()).unwrap();
+    assert!(matches!(killed, KillOutcome::Ended(_)));
+    assert!(node.host.live_of(id).is_empty());
+    node.engine().run_chores();
+    assert!(node.engine().ledger_view().committed.is_zero());
+    assert_eq!(node.engine().launches_admitted(), 0);
+}
+
+// ---------------------------------------------------------------- the start's failure table
+
+#[test]
+fn a_create_whose_vmm_call_failed_settles_by_its_disposition() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+
+    node.host
+        .inject(FakeFault::CreateFails(Disposition::NotApplied));
+    let id = sandbox();
+    let error = engine.create(node.boot_request(id)).unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied);
+    assert!(
+        matches!(engine.get(id), Err(EngineError::NotFound { .. })),
+        "unwound"
+    );
+
+    node.host.inject(FakeFault::CreateFails(Disposition::Gone));
+    let id = sandbox();
+    let error = engine.create(node.boot_request(id)).unwrap_err();
+    assert!(
+        matches!(error, EngineError::Ambiguous { create: true, .. }),
+        "{error}"
+    );
+    assert!(engine.get(id).is_err());
+
+    node.host
+        .inject(FakeFault::CreateFails(Disposition::Indeterminate));
+    let id = sandbox();
+    engine.create(node.boot_request(id)).unwrap_err();
+    assert_eq!(engine.get(id).unwrap().state(), NodeState::Quarantined);
+    assert_eq!(node.host.live_of(id).len(), 1, "the VMM survived");
+    // Quarantine has one exit: a kill, which finds the VMM by its claim.
+    engine.kill(id, mutation()).unwrap();
+    assert_eq!(engine.get(id).unwrap().state(), NodeState::Ended);
+    assert!(node.host.live_of(id).is_empty());
+    engine.run_chores();
+    assert!(engine.ledger_view().committed.is_zero());
+}
+
+#[test]
+fn a_silent_guest_fails_its_create_and_its_vm_is_killed() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    node.host.inject(FakeFault::GuestSilent);
+    let id = sandbox();
+    let mut request = node.boot_request(id);
+    request.budget = Duration::from_millis(100);
+    let error = engine.create(request).unwrap_err();
+    assert!(
+        matches!(error, EngineError::BudgetExhausted { .. }),
+        "the budget ran out first: {error}"
+    );
+    assert_eq!(engine.get(id).unwrap().state(), NodeState::Ended);
+    assert!(node.host.live_of(id).is_empty());
+}
+
+#[test]
+fn a_kill_cancels_a_running_create() {
+    let node = FakeNode::new();
+    let engine = node.engine().clone();
+    node.host.inject(FakeFault::GuestSilent);
+    let id = sandbox();
+    let request = node.boot_request(id);
+    let creating = std::thread::spawn({
+        let engine = engine.clone();
+        move || engine.create(request)
+    });
+    while node.host.live_of(id).is_empty() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let killed = engine.kill(id, mutation()).unwrap();
+    assert!(matches!(killed, KillOutcome::Ended(_)));
+    let created = creating.join().unwrap();
+    assert!(
+        matches!(created, Err(EngineError::Cancelled { .. })),
+        "{created:?}"
+    );
+    assert!(node.host.live_of(id).is_empty());
+}
+
+#[test]
+fn a_create_replays_and_refuses_another_request_under_its_id() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let id = sandbox();
+    let request = node.boot_request(id);
+    engine.create(request.clone()).unwrap();
+    let replay = engine.create(request.clone()).unwrap();
+    assert!(replay.replayed);
+    let mut other = request;
+    other.digest = agentrun_identity::SemanticDigest::of_bytes(b"other");
+    assert!(engine.create(other).is_err());
+}
+
+#[test]
+fn a_create_for_another_incarnation_or_past_its_not_after_is_refused() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let mut request = node.boot_request(sandbox());
+    request.target_instance = Some(agentrun_identity::InstanceId::from_uuid(
+        agentrun_identity::Uuid::now_v7(),
+    ));
+    assert!(matches!(
+        engine.create(request),
+        Err(EngineError::StaleInstance { .. })
+    ));
+    let mut late = node.boot_request(sandbox());
+    late.not_after_ms = Some(crate::testing::START_MS - 1);
+    assert!(engine.create(late).unwrap_err().refusal().is_some());
+}
+
+#[test]
+fn a_full_ledger_refuses_a_start_as_retryable_capacity() {
+    let node = FakeNode::with(TemplateHooks::default(), |settings| {
+        settings.ceiling = agentrun_launch::Charge::new(1, 1_000_000, 10_000_000, 100_000_000, 0);
+    });
+    let engine = node.engine();
+    node.create();
+    let error = engine.create(node.boot_request(sandbox())).unwrap_err();
+    let refusal = error.refusal().unwrap();
+    assert_eq!(
+        refusal.code(),
+        agentrun_launch::RefusalCode::CapacityUnavailable
+    );
+    assert!(agentrun_error::ErrorExt::is_retryable(&error));
+}
+
+// ---------------------------------------------------------------- the capture failure table
+
+#[test]
+fn a_pause_whose_capture_failed_settles_by_its_disposition() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+
+    let id = node.create();
+    node.host
+        .inject(FakeFault::CaptureFails(Disposition::NotApplied));
+    engine.pause(id, pause()).unwrap_err();
+    let row = engine.get(id).unwrap();
+    assert_eq!(
+        row.state(),
+        NodeState::Running,
+        "not applied: the guest runs on"
+    );
+    assert!(row.backend_id().is_some());
+    engine.pause(id, pause()).unwrap();
+
+    let id = node.create();
+    node.host.inject(FakeFault::CaptureFails(Disposition::Gone));
+    engine.pause(id, pause()).unwrap_err();
+    let row = engine.get(id).unwrap();
+    assert_eq!(row.state(), NodeState::Quarantined);
+    assert!(row.backend_id().is_none(), "gone: the backend is cleared");
+    engine.kill(id, mutation()).unwrap();
+
+    let id = node.create();
+    node.host
+        .inject(FakeFault::CaptureFails(Disposition::Indeterminate));
+    engine.pause(id, pause()).unwrap_err();
+    let row = engine.get(id).unwrap();
+    assert_eq!(row.state(), NodeState::Quarantined);
+    assert!(row.backend_id().is_some(), "in doubt: the backend is kept");
+    engine.kill(id, mutation()).unwrap();
+    assert!(node.host.live_of(id).is_empty());
+}
+
+#[test]
+fn a_snapshot_whose_capture_failed_leaves_the_guest_running() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let id = node.create();
+    node.host
+        .inject(FakeFault::CaptureFails(Disposition::StillRunning));
+    engine.snapshot(id, snapshot_request()).unwrap_err();
+    assert_eq!(engine.get(id).unwrap().state(), NodeState::Running);
+    let sealed = engine.snapshot(id, snapshot_request()).unwrap();
+    assert_eq!(sealed.sandbox.state(), NodeState::Running);
+}
+
+#[test]
+fn a_before_checkpoint_hook_that_aborts_fails_the_pause_and_the_guest_runs_on() {
+    let node = FakeNode::with(
+        TemplateHooks {
+            before_checkpoint: true,
+            after_restore: true,
+        },
+        |_| {},
+    );
+    let engine = node.engine();
+    let id = node.create();
+    node.guest.script.lock().abort_before_checkpoint.push(id);
+    let error = engine.pause(id, pause()).unwrap_err();
+    assert!(matches!(error, EngineError::HookAborted { .. }), "{error}");
+    assert_eq!(engine.get(id).unwrap().state(), NodeState::Running);
+    let hooks = node.guest.script.lock().hooks.clone();
+    assert!(
+        hooks
+            .iter()
+            .any(|(s, p, _)| *s == id && *p == HookPoint::SourceResumed)
+    );
+    node.guest.script.lock().abort_before_checkpoint.clear();
+    engine.pause(id, pause()).unwrap();
+    engine.resume(id, mutation()).unwrap();
+    let hooks = node.guest.script.lock().hooks.clone();
+    assert!(
+        hooks
+            .iter()
+            .any(|(s, p, _)| *s == id && *p == HookPoint::AfterRestore)
+    );
+}
+
+// ---------------------------------------------------------------- kill, resume and resize
+
+#[test]
+fn a_kill_that_cannot_stop_the_vm_leaves_a_healthy_run_running() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let id = node.create();
+    node.host.inject(FakeFault::KillSurvives);
+    assert!(engine.kill(id, mutation()).is_err());
+    assert_eq!(engine.get(id).unwrap().state(), NodeState::Running);
+    engine.kill(id, mutation()).unwrap();
+    assert_eq!(engine.get(id).unwrap().state(), NodeState::Ended);
+    let again = engine.kill(id, mutation()).unwrap_err();
+    assert!(matches!(again, EngineError::NotHeld { .. }));
+}
+
+#[test]
+fn a_kill_whose_vmm_outlives_its_sigkill_ends_the_run_and_keeps_the_charge_until_the_exit() {
+    let node = FakeNode::with(TemplateHooks::default(), |settings| {
+        settings.kill_exit_bound = Duration::from_millis(20);
+    });
+    let engine = node.engine();
+    let id = node.create();
+    let backend = engine.get(id).unwrap().backend_id().unwrap();
+    node.host.inject(FakeFault::KillOutlived);
+    let ended = match engine.kill(id, mutation()).unwrap() {
+        KillOutcome::Ended(view) => view,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(ended.state(), NodeState::Ended);
+    assert!(
+        node.host.live().contains(&backend),
+        "the VMM outlives its kill"
+    );
+    engine.run_chores();
+    assert!(
+        !engine.ledger_view().exiting.is_zero(),
+        "the charge goes back before the VMM's exit"
+    );
+    node.host.crash(backend, false);
+    engine.run_chores();
+    assert!(engine.ledger_view().exiting.is_zero());
+    assert!(engine.ledger_view().committed.is_zero());
+    assert!(
+        engine.launches_held().is_empty(),
+        "the launch is released at the exit"
+    );
+}
+
+#[test]
+fn a_resumed_guest_takes_sessions_again() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let id = node.create();
+    engine.pause(id, pause()).unwrap();
+    engine.resume(id, mutation()).unwrap();
+    assert!(
+        !node.network.held.lock().contains(&id),
+        "the resumed run's data plane stays held"
+    );
+}
+
+#[test]
+fn a_resume_whose_restore_failed_stays_paused_or_is_quarantined() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let id = node.create();
+    engine.pause(id, pause()).unwrap();
+    node.host
+        .inject(FakeFault::RestoreFails(Disposition::NotApplied));
+    engine.resume(id, mutation()).unwrap_err();
+    let row = engine.get(id).unwrap();
+    assert_eq!(
+        row.state(),
+        NodeState::Paused,
+        "proven: back to its checkpoint"
+    );
+    assert!(
+        row.checkpoint().is_some(),
+        "a failed resume keeps its checkpoint"
+    );
+    engine.resume(id, mutation()).unwrap();
+
+    let id = node.create();
+    engine.pause(id, pause()).unwrap();
+    node.host
+        .inject(FakeFault::RestoreFails(Disposition::Indeterminate));
+    engine.resume(id, mutation()).unwrap_err();
+    assert_eq!(engine.get(id).unwrap().state(), NodeState::Quarantined);
+}
+
+#[test]
+fn a_grow_that_did_not_apply_gives_its_charge_back() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let id = node.create_resizable();
+    let before = engine.ledger_view().committed;
+    node.host
+        .inject(FakeFault::ResizeFails(Disposition::NotApplied));
+    let grow = ResizeRequest {
+        mutation: mutation(),
+        vcpus: Some(4),
+        mem_mib: None,
+        limits: None,
+        budget: None,
+    };
+    engine.resize(id, grow).unwrap_err();
+    assert_eq!(engine.ledger_view().committed, before);
+    assert_eq!(engine.get(id).unwrap().size().vcpus(), 1);
+    // A grow in doubt keeps the larger charge; the same request runs again.
+    node.host
+        .inject(FakeFault::ResizeFails(Disposition::Indeterminate));
+    engine.resize(id, grow).unwrap_err();
+    assert_eq!(engine.get(id).unwrap().size().vcpus(), 4);
+    let done = engine.resize(id, grow).unwrap();
+    assert_eq!(done.reached.vcpus(), 4);
+    let replay = engine.resize(id, grow).unwrap();
+    assert_eq!(replay.reached.vcpus(), 4);
+}
+
+#[test]
+fn a_resize_outside_the_boot_shape_or_mixed_is_refused() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let fixed = node.create();
+    let resize = |vcpus, mem_mib| ResizeRequest {
+        mutation: mutation(),
+        vcpus,
+        mem_mib,
+        limits: None,
+        budget: None,
+    };
+    assert!(matches!(
+        engine.resize(fixed, resize(Some(1), None)),
+        Err(EngineError::Unsupported { .. })
+    ));
+    let resizable = node.create_resizable();
+    assert!(engine.resize(resizable, resize(Some(8), None)).is_err());
+    engine.resize(resizable, resize(Some(3), None)).unwrap();
+    assert!(matches!(
+        engine.resize(resizable, resize(Some(2), Some(2_048 + 128))),
+        Err(EngineError::InvalidRequest { .. })
+    ));
+}
+
+#[test]
+fn a_rollback_names_only_the_sandbox_s_own_checkpoints() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let one = node.create();
+    let other = node.create();
+    let artifact = engine
+        .snapshot(one, snapshot_request())
+        .unwrap()
+        .artifact_id;
+    let refused = engine.rollback(
+        other,
+        RollbackRequest {
+            mutation: mutation(),
+            artifact_id: artifact,
+        },
+    );
+    assert!(matches!(refused, Err(EngineError::InvalidRequest { .. })));
+}
+
+// ---------------------------------------------------------------- the exit watch and the probe
+
+#[test]
+fn a_vmm_that_exits_ends_its_run_by_reason() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let crashed = node.create();
+    let oom = node.create();
+    node.host
+        .crash(engine.get(crashed).unwrap().backend_id().unwrap(), false);
+    node.host
+        .crash(engine.get(oom).unwrap().backend_id().unwrap(), true);
+    assert_eq!(engine.run_chores(), 2);
+    assert_eq!(
+        engine.get(crashed).unwrap().end_reason(),
+        Some("vmm_exited")
+    );
+    assert_eq!(engine.get(oom).unwrap().end_reason(), Some("oom_killed"));
+    assert!(engine.ledger_view().committed.is_zero());
+    assert_eq!(engine.launches_admitted(), 0);
+}
+
+#[test]
+fn an_agent_that_misses_its_probes_is_reported_and_never_ended() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let id = node.create();
+    let backend = engine.get(id).unwrap().backend_id().unwrap();
+    node.host.set_silent(backend, true);
+    for _ in 0..2 {
+        assert_eq!(engine.probe_agents().missed, 1);
+    }
+    assert!(engine.probe_state(&id).unresponsive_since_ms.is_none());
+    assert_eq!(engine.probe_agents().unresponsive, 1);
+    assert!(
+        engine
+            .get(id)
+            .unwrap()
+            .agent_unresponsive_since_ms()
+            .is_some()
+    );
+    assert_eq!(engine.get(id).unwrap().state(), NodeState::Running);
+    node.host.set_silent(backend, false);
+    let report = engine.probe_agents();
+    assert_eq!((report.answered, report.unresponsive), (1, 0));
+    assert!(
+        engine
+            .get(id)
+            .unwrap()
+            .agent_unresponsive_since_ms()
+            .is_none()
+    );
+}
+
+// ---------------------------------------------------------------- the sweep
+
+#[test]
+fn a_run_past_its_deadline_ends_or_pauses_by_its_policy() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let killed = node.create();
+    let paused = sandbox();
+    let mut request = node.boot_request(paused);
+    request.lifecycle.on_expiry = ExpiryAction::Pause;
+    request.lifecycle.ttl_secs = Some(60);
+    engine.create(request).unwrap();
+    let mut short = node.boot_request(sandbox());
+    short.lifecycle.ttl_secs = Some(10_000_000);
+    // No idle pause: the day the clock moves would pause it.
+    short.lifecycle.idle_timeout_secs = Some(0);
+    let kept = short.sandbox_id;
+    engine.create(short).unwrap();
+    node.clock.advance(86_400 * 1_000 + 1);
+    let report = engine.sweep();
+    assert_eq!(report.expired, 1, "{report:?}");
+    assert_eq!(report.own_pauses, 1);
+    assert_eq!(engine.get(killed).unwrap().state(), NodeState::Ended);
+    assert_eq!(engine.get(paused).unwrap().state(), NodeState::Paused);
+    assert_eq!(engine.get(kept).unwrap().state(), NodeState::Running);
+    // A paused row has no deadline.
+    node.clock.advance(86_400 * 1_000 * 30);
+    engine.sweep();
+    assert_eq!(engine.get(paused).unwrap().state(), NodeState::Paused);
+}
+
+#[test]
+fn a_touch_restarts_the_running_deadline() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let id = node.create();
+    let before = engine.get(id).unwrap().deadline_ms();
+    node.clock.advance(1_000);
+    let touched = engine.touch(id, mutation()).unwrap();
+    assert_eq!(touched.deadline_ms(), before + 1_000);
+}
+
+#[test]
+fn an_idle_sandbox_pauses_and_a_failed_own_pause_is_tried_again() {
+    let node = FakeNode::with(TemplateHooks::default(), |settings| {
+        settings.default_idle_secs = 60;
+    });
+    let engine = node.engine();
+    let id = node.create();
+    node.clock.advance(30_000);
+    engine.sweep();
+    assert_eq!(
+        engine.get(id).unwrap().state(),
+        NodeState::Running,
+        "not idle yet"
+    );
+    node.clock.advance(31_000);
+    node.host
+        .inject(FakeFault::CaptureFails(Disposition::NotApplied));
+    let report = engine.sweep();
+    assert_eq!(report.own_pause_failures, 1);
+    let retry = engine.own_pause_retry(&id).unwrap();
+    assert_eq!(retry.attempt, 1);
+    engine.sweep();
+    assert_eq!(
+        engine.get(id).unwrap().state(),
+        NodeState::Running,
+        "the retry waits"
+    );
+    node.clock.advance(10_001);
+    engine.sweep();
+    assert_eq!(engine.get(id).unwrap().state(), NodeState::Paused);
+    assert!(engine.own_pause_retry(&id).is_none());
+}
+
+#[test]
+fn the_sweep_removes_checkpoints_no_row_claims() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let id = node.create();
+    engine.pause(id, pause()).unwrap();
+    let directory = engine
+        .get(id)
+        .unwrap()
+        .entry()
+        .record
+        .snapshot
+        .clone()
+        .unwrap()
+        .directory;
+    let stray = node.settings.snapshots_dir().join(".stray.tmp");
+    std::fs::create_dir_all(&stray).unwrap();
+    let report = engine.sweep();
+    assert_eq!(report.orphans_removed, 1);
+    assert!(!stray.exists());
+    assert!(
+        std::path::Path::new(&directory).exists(),
+        "a claimed checkpoint stays"
+    );
+}
+
+// ---------------------------------------------------------------- restart evidence
+
+#[test]
+fn a_running_row_whose_vmm_died_while_the_node_was_down_is_quarantined() {
+    let mut node = FakeNode::new();
+    let id = node.create();
+    let backend = node.engine().get(id).unwrap().backend_id().unwrap();
+    node.crash();
+    node.host.crash(backend, false);
+    node.boot();
+    assert_eq!(
+        node.engine().get(id).unwrap().state(),
+        NodeState::Quarantined
+    );
+    node.engine().kill(id, mutation()).unwrap();
+}
+
+#[test]
+fn a_vmm_whose_claim_does_not_verify_quarantines_its_row() {
+    let mut node = FakeNode::new();
+    let id = node.create();
+    let backend = node.engine().get(id).unwrap().backend_id().unwrap();
+    node.crash();
+    node.host.disown(backend);
+    node.boot();
+    let row = node.engine().get(id).unwrap();
+    assert_eq!(row.state(), NodeState::Quarantined);
+    assert_eq!(row.backend_id(), Some(backend), "the row names the VMM");
+    assert!(
+        node.engine().kill(id, mutation()).is_err(),
+        "an operator ends it"
+    );
+}
+
+#[test]
+fn a_guest_that_disqualifies_itself_at_settling_is_quarantined() {
+    let mut node = FakeNode::new();
+    let id = node.create();
+    node.crash();
+    node.guest.script.lock().disqualify.push(id);
+    node.boot();
+    assert_eq!(
+        node.engine().get(id).unwrap().state(),
+        NodeState::Quarantined
+    );
+}
+
+#[test]
+fn a_silent_guest_stays_gated_and_the_node_serves() {
+    let mut node = FakeNode::new();
+    let id = node.create();
+    let backend = node.engine().get(id).unwrap().backend_id().unwrap();
+    node.crash();
+    node.host.set_silent(backend, true);
+    node.boot();
+    let engine = node.engine();
+    assert_eq!(engine.phase(), crate::Phase::Serving);
+    assert!(!engine.fence().has(FenceReason::Recovering));
+    assert!(matches!(
+        engine.pause(id, pause()),
+        Err(EngineError::Recovering { .. })
+    ));
+    node.host.set_silent(backend, false);
+    let report = engine.settle_pass(std::time::Instant::now() + Duration::from_secs(1));
+    assert_eq!(report.answered, 1);
+    engine.pause(id, pause()).unwrap();
+}
+
+#[test]
+fn a_vmm_no_row_accounts_for_fences_admission_until_the_sweep_ends_it() {
+    let mut node = FakeNode::new();
+    let id = node.create();
+    node.crash();
+    // The node database loses the row: a store of another directory would; delete it here.
+    {
+        let engine = node.open();
+        engine
+            .store()
+            .shard_for(&id)
+            .write(agentrun_node_store::WriterUse::Step, |txn| {
+                txn.delete_row(&id)
+            })
+            .unwrap();
+        engine.halt();
+    }
+    node.boot();
+    let engine = node.engine();
+    assert!(engine.fence().has(FenceReason::Unaccounted));
+    engine.sweep();
+    assert!(!engine.fence().has(FenceReason::Unaccounted));
+    assert!(node.host.live_of(id).is_empty());
+}

@@ -1,0 +1,91 @@
+// The guest wire's frame envelope: node and clients to the guest agent over vsock. Page: contracts/guest-wire.md.
+// Every frame is a 4-byte big-endian length (1 byte to 1 MiB) and one envelope. Every frame that is not a stream's bytes is
+// canonical JSON in `control_json` (the operation payloads' JSON schema, contracts/guest-wire.md, Control frames).
+// No frame that carries a stream's bytes has a JSON form. Wire version 1.x; this file changes with the wire's recorded digest.
+syntax = "proto3";
+
+package agentrun.agent.v1;
+
+// Host (node, client) to guest.
+message HostEnvelope {
+  oneof payload {
+    bytes control_json = 1;
+    ExecutionInput execution_input = 2;
+    SessionInput session_input = 3;
+    FileInput file_input = 4;
+    FileCredit file_credit = 5;
+  }
+}
+
+// Guest to host.
+message GuestEnvelope {
+  oneof payload {
+    bytes control_json = 1;
+    ExecutionOutput execution_output = 2;
+    SessionOutput session_output = 3;
+    ResponseData response_data = 4;
+    FileOutput file_output = 5;
+    FileCredit file_credit = 6;
+  }
+}
+
+enum OutputStream {
+  OUTPUT_STREAM_UNSPECIFIED = 0;
+  OUTPUT_STREAM_STDOUT = 1;
+  OUTPUT_STREAM_STDERR = 2;
+  OUTPUT_STREAM_PTY = 3;
+}
+
+message ExecutionInput {
+  uint64 execution_id = 1;
+  bytes data = 2;
+  bool eof = 3;
+  uint64 offset = 4;   // byte offset of `data` in the execution's input; input is taken once by offset
+}
+
+message SessionInput {
+  uint64 request_id = 1;
+  string idempotency_key = 2; // 1 to 128 bytes
+  uint64 session_id = 3;
+  bytes data = 4;
+  bool eof = 5;
+  uint64 offset = 6;
+}
+
+message ExecutionOutput {
+  uint64 execution_id = 1;
+  OutputStream stream = 2;
+  bytes data = 3;
+  uint64 offset = 4;   // byte offset in that stream; a retry replays from an offset
+}
+
+message SessionOutput {
+  uint64 session_id = 1;
+  OutputStream stream = 2;
+  bytes data = 3;
+  uint64 offset = 4;
+}
+
+message ResponseData {
+  uint64 request_id = 1; // the request this streamed answer belongs to; ended by its Response or Error frame
+  bytes data = 2;
+  uint64 offset = 3;
+}
+
+message FileInput {
+  uint64 transfer_id = 1;
+  bytes data = 2;
+  bool eof = 3;
+  uint64 offset = 4;
+}
+
+message FileOutput {
+  uint64 transfer_id = 1;
+  bytes data = 2;
+  uint64 offset = 3;
+}
+
+message FileCredit {
+  uint64 transfer_id = 1;
+  uint64 up_to = 2;      // the receiver accepts bytes below this offset
+}

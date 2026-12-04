@@ -1,0 +1,93 @@
+[
+  {
+    "name": "blobs not sorted",
+    "document": {
+      "version": 1,
+      "artifact_id": "art1-t0a1b2c3-0190f1e2d3c47a5b8c6d7e8f90a1b2c3",
+      "kind": "snapshot",
+      "tenant_id": "t0a1b2c3",
+      "parent": null,
+      "blobs": [
+        {
+          "name": "rootfs/delta",
+          "digest": "4f4a9410ffcdf895c4adb880659e9b5c0dd1f23a30790684340b3eaacb045398",
+          "size": 1048576,
+          "media_type": "application/octet-stream"
+        },
+        {
+          "name": "memory/state",
+          "digest": "4ba69735ca53765ed6a709edb56c6ea236b7193a3b29a6b390c346f0f4340e4e",
+          "size": 4096,
+          "media_type": "application/octet-stream"
+        }
+      ]
+    }
+  },
+  {
+    "name": "an unknown field",
+    "document": {
+      "version": 1,
+      "artifact_id": "art1-t0a1b2c3-0190f1e2d3c47a5b8c6d7e8f90a1b2c3",
+      "kind": "snapshot",
+      "tenant_id": "t0a1b2c3",
+      "parent": null,
+      "blobs": [
+        {
+          "name": "memory/state",
+          "digest": "4ba69735ca53765ed6a709edb56c6ea236b7193a3b29a6b390c346f0f4340e4e",
+          "size": 4096,
+          "media_type": "application/octet-stream"
+        },
+        {
+          "name": "rootfs/delta",
+          "digest": "4f4a9410ffcdf895c4adb880659e9b5c0dd1f23a30790684340b3eaacb045398",
+          "size": 1048576,
+          "media_type": "application/octet-stream"
+        }
+      ],
+      "recovery": {}
+    }
+  },
+  {
+    "name": "a tenant not the artifact's",
+    "document": {
+      "version": 1,
+      "artifact_id": "art1-t0a1b2c3-0190f1e2d3c47a5b8c6d7e8f90a1b2c3",
+      "kind": "snapshot",
+      "tenant_id": "t9z9z9z9",
+      "parent": null,
+      "blobs": [
+        {
+          "name": "memory/state",
+          "digest": "4ba69735ca53765ed6a709edb56c6ea236b7193a3b29a6b390c346f0f4340e4e",
+          "size": 4096,
+          "media_type": "application/octet-stream"
+        },
+        {
+          "name": "rootfs/delta",
+          "digest": "4f4a9410ffcdf895c4adb880659e9b5c0dd1f23a30790684340b3eaacb045398",
+          "size": 1048576,
+          "media_type": "application/octet-stream"
+        }
+      ]
+    }
+  },
+  {
+    "name": "a blob name with ..",
+    "document": {
+      "version": 1,
+      "artifact_id": "art1-t0a1b2c3-0190f1e2d3c47a5b8c6d7e8f90a1b2c3",
+      "kind": "snapshot",
+      "tenant_id": "t0a1b2c3",
+      "parent": null,
+      "blobs": [
+        {
+          "name": "memory/../x",
+          "digest": "4ba69735ca53765ed6a709edb56c6ea236b7193a3b29a6b390c346f0f4340e4e",
+          "size": 4096,
+          "media_type": "application/octet-stream"
+        }
+      ]
+    }
+  }
+]

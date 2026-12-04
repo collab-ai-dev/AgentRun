@@ -1,0 +1,668 @@
+//! The records a publication keeps: the step the control process orders, and its outcome.
+//!
+//! Both cross the remote channel as their JSON bytes, so one thing has one encoding. A step is
+//! tagged by `step` (`encode`, `send`), an outcome by `outcome` (`encoded`, `sent`, `gone`,
+//! `failed`). Unknown fields and unknown plans are refused.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use agentrun_artifact_format::{
+    AgentVersion, ArtifactKind, ObjectName, PAGE_SIZE, Region, check_blob_name,
+};
+use agentrun_identity::{
+    ArtifactId, ChainIdentity, ContentDigest, CopyId, ObjectDigest, OperationId,
+};
+use agentrun_node_channel::remote::v1;
+use serde::{Deserialize, Serialize};
+use snafu::ResultExt;
+
+use crate::error::{EncodeSnafu, FailureClass, LayerSnafu, PublicationError, Result, refused};
+
+/// The kind of a step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepKind {
+    /// Lay the closure out, encode its chains, name its blobs, answer its manifest.
+    Encode,
+    /// Store every object the origin lacks as a new copy, then the root.
+    Send,
+}
+
+/// One step of a publication, as the control process orders it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "step", rename_all = "snake_case")]
+pub enum PublicationStep {
+    /// The `encode` step.
+    Encode(Box<EncodeOrder>),
+    /// The `send` step.
+    Send(SendOrder),
+}
+
+impl PublicationStep {
+    /// The step's kind.
+    pub fn kind(&self) -> StepKind {
+        match self {
+            PublicationStep::Encode(_) => StepKind::Encode,
+            PublicationStep::Send(_) => StepKind::Send,
+        }
+    }
+
+    /// The artifact the step publishes.
+    pub fn artifact_id(&self) -> ArtifactId {
+        match self {
+            PublicationStep::Encode(order) => order.artifact_id,
+            PublicationStep::Send(order) => order.artifact_id,
+        }
+    }
+
+    /// Decodes a step's record and checks its plans.
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let step: PublicationStep = serde_json::from_slice(bytes).map_err(|error| {
+            crate::error::RefusedSnafu {
+                reason: format!("an undecodable step: {error}"),
+            }
+            .build()
+        })?;
+        if let PublicationStep::Encode(order) = &step {
+            order.check()?;
+        }
+        Ok(step)
+    }
+
+    /// The step's record.
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        serde_json::to_vec(self).context(EncodeSnafu)
+    }
+
+    /// The fence and the step a `Publish` request carries.
+    pub fn from_request(request: &v1::Publish) -> Result<(u64, Self)> {
+        Ok((request.fence, PublicationStep::decode(&request.step)?))
+    }
+}
+
+/// Where a step runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepClass {
+    /// A running handoff's step, on the serving runtime.
+    Handoff,
+    /// Any other step, on the background runtime.
+    #[default]
+    Background,
+}
+
+/// The `encode` step's order.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EncodeOrder {
+    /// The artifact.
+    pub artifact_id: ArtifactId,
+    /// The operation that publishes it.
+    pub operation_id: OperationId,
+    /// The artifact's row; none where the node's store no longer holds it.
+    #[serde(default)]
+    pub artifact: Option<ArtifactRow>,
+    /// The plan of the memory; none for a closure with no memory.
+    #[serde(default)]
+    pub memory: Option<MemoryPlan>,
+    /// The plan of the disk; none for a closure with no disk.
+    #[serde(default)]
+    pub disk: Option<DiskPlan>,
+    /// The tools drive the guest booted from.
+    #[serde(default)]
+    pub tools: Option<ToolsDrive>,
+    /// Where the step runs.
+    #[serde(default)]
+    pub class: StepClass,
+}
+
+impl EncodeOrder {
+    /// Checks what the order says of itself, before any file is read.
+    pub fn check(&self) -> Result<()> {
+        if let Some(row) = &self.artifact {
+            row.check()?;
+        }
+        if let Some(MemoryPlan::Encode { image, file }) = &self.memory {
+            check_blob_name(file).map_err(|_| refused_error("a memory file name"))?;
+            image.check()?;
+        }
+        Ok(())
+    }
+}
+
+fn refused_error(what: &str) -> PublicationError {
+    crate::error::RefusedSnafu {
+        reason: format!("{what} that is not a closure name"),
+    }
+    .build()
+}
+
+/// The artifact's row as the node's store holds it: what the seal saw and what the root names.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactRow {
+    /// What the artifact is.
+    #[serde(with = "kind_text")]
+    pub kind: ArtifactKind,
+    /// The parent's content digest.
+    #[serde(default)]
+    pub parent: Option<ContentDigest>,
+    /// The checkpoint's template reference.
+    pub template: String,
+    /// The agent wire version of the checkpoint's guest.
+    #[serde(with = "agent_version_text")]
+    pub agent_version: AgentVersion,
+    /// The checkpoint directory.
+    pub checkpoint: PathBuf,
+    /// The closure's VMM checkpoint manifest, whose canonical bytes the publication stores.
+    pub manifest_file: String,
+    /// The seal's layout: every file of the closure.
+    pub layout: Vec<LayoutEntry>,
+    /// The memory chain the row names, if any.
+    #[serde(default)]
+    pub memory_chain: Option<ChainIdentity>,
+    /// The checkpoint's toolkit mounts, export path and exports, as compact JSON.
+    #[serde(default)]
+    pub toolkits: Option<String>,
+}
+
+impl ArtifactRow {
+    fn check(&self) -> Result<()> {
+        let mut names: Vec<&str> = Vec::with_capacity(self.layout.len());
+        for entry in &self.layout {
+            check_blob_name(&entry.name)
+                .map_err(|_| refused_error(&format!("a layout entry `{}`", entry.name)))?;
+            names.push(&entry.name);
+        }
+        names.sort_unstable();
+        if names.windows(2).any(|pair| pair[0] == pair[1]) {
+            return refused("a layout that names a file twice");
+        }
+        if self.entry(&self.manifest_file).is_none() {
+            return refused("a checkpoint manifest the layout does not name");
+        }
+        Ok(())
+    }
+
+    /// The layout's entry `name`.
+    pub fn entry(&self, name: &str) -> Option<&LayoutEntry> {
+        self.layout.iter().find(|entry| entry.name == name)
+    }
+}
+
+/// One file of a sealed closure.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LayoutEntry {
+    /// Its relative, `/`-separated name.
+    pub name: String,
+    /// Its length when sealed.
+    pub size: u64,
+    /// Its media type.
+    pub media_type: String,
+}
+
+/// How the memory is published.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum MemoryPlan {
+    /// The memory file is an ordinary blob of the closure.
+    Blob,
+    /// A full memory image with no chain: encoded here as a seed.
+    Encode {
+        /// The image and what its chain document says of it.
+        image: MemoryImage,
+        /// The closure file the chain stands for.
+        file: String,
+    },
+    /// A chain the control process encoded into the publication store.
+    Sealed {
+        /// The closure file the chain stands for.
+        file: String,
+        /// The chain.
+        chain: ChainIdentity,
+    },
+}
+
+/// A full memory image and what its chain document says of it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryImage {
+    /// The closure file holding the image, its regions back to back.
+    pub image: String,
+    /// The closure file holding the VMM's state.
+    pub state: String,
+    /// The page size: 4,096.
+    pub page_size: u64,
+    /// The guest's memory regions.
+    #[serde(with = "regions")]
+    pub regions: Vec<Region>,
+    /// The VMM backend.
+    pub backend: String,
+    /// The snapshot format.
+    pub snapshot_format: String,
+    /// The CPU template.
+    pub cpu_template: String,
+    /// How the generation's data is stored: zstd at level 1 where the record names none.
+    #[serde(default = "Compression::memory_default")]
+    pub compression: Compression,
+}
+
+impl MemoryImage {
+    fn check(&self) -> Result<()> {
+        for name in [&self.image, &self.state] {
+            check_blob_name(name).map_err(|_| refused_error("a memory image name"))?;
+        }
+        if self.page_size != PAGE_SIZE {
+            return refused(format!("a page size of {}", self.page_size));
+        }
+        Ok(())
+    }
+
+    /// The image's pages.
+    pub fn pages(&self) -> u64 {
+        self.regions
+            .iter()
+            .map(|r| r.len / PAGE_SIZE)
+            .fold(0, u64::saturating_add)
+    }
+}
+
+/// How the disk is published.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum DiskPlan {
+    /// The disk file is an ordinary blob of the closure.
+    Blob,
+    /// The closure's own flat image, encoded whole as one layer.
+    Flat(FlatDisk),
+    /// A local chain: sealed deltas over a base.
+    Local(LocalDisk),
+    /// The deltas a cut sealed, over the chain whose layers it references.
+    Cut(CutDisk),
+}
+
+/// A flat image of the closure.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FlatDisk {
+    /// The closure file holding the image; the chain stands for it.
+    pub blob: String,
+    /// The chain document the image derives from, whose filesystem and role it keeps.
+    #[serde(default)]
+    pub base: Option<PathBuf>,
+    /// How the layer is stored.
+    #[serde(default)]
+    pub compression: Compression,
+}
+
+/// A local chain of sealed deltas.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalDisk {
+    /// The closure file the chain stands for.
+    pub file: String,
+    /// The base under the deltas.
+    pub base: DiskBase,
+    /// The sealed deltas, newest first, each in the directory of the first.
+    pub deltas: Vec<PathBuf>,
+    /// How the layers are stored.
+    #[serde(default)]
+    pub compression: Compression,
+    /// Each delta's layer is named by its content, not assigned a name: a peer serves only
+    /// objects named by their digest.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub content_names: bool,
+}
+
+/// The deltas a cut sealed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CutDisk {
+    /// The closure file the chain stands for.
+    pub file: String,
+    /// The deltas the cut sealed, newest first.
+    pub checkpoints: Vec<PathBuf>,
+    /// The chain document whose layers the chain references.
+    pub referenced: PathBuf,
+    /// How the layers are stored.
+    #[serde(default)]
+    pub compression: Compression,
+}
+
+/// The base of a local chain.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum DiskBase {
+    /// A served immutable base: the chain document whose registered layers are referenced.
+    Chain(PathBuf),
+    /// A raw image file, encoded as the chain's first layer.
+    Image(PathBuf),
+}
+
+/// How a layer or a generation's data is stored, spelled `lz4`, `zstd:N` or `none`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub enum Compression {
+    /// A ZFile of LZ4 blocks, each with its CRC32C: a disk layer's default.
+    #[default]
+    Lz4,
+    /// A ZFile of zstd blocks at a level from 1 to 22, each with its CRC32C.
+    Zstd(u8),
+    /// As it is.
+    None,
+}
+
+impl Compression {
+    /// A memory generation's default: zstd at level 1.
+    pub const MEMORY_DEFAULT: Compression = Compression::Zstd(1);
+
+    /// A memory generation's default, for a record that names none.
+    pub const fn memory_default() -> Compression {
+        Compression::MEMORY_DEFAULT
+    }
+
+    /// The compression's text.
+    pub fn as_str(self) -> String {
+        match self {
+            Compression::Lz4 => "lz4".to_owned(),
+            Compression::Zstd(level) => format!("zstd:{level}"),
+            Compression::None => "none".to_owned(),
+        }
+    }
+
+    /// Parses `lz4`, `zstd:N` (N from 1 to 22) or `none`.
+    pub fn parse(text: &str) -> std::result::Result<Self, String> {
+        match text {
+            "lz4" => Ok(Compression::Lz4),
+            "none" => Ok(Compression::None),
+            other => match other.strip_prefix("zstd:").map(str::parse::<u8>) {
+                Some(Ok(level)) if (1..=22).contains(&level) => Ok(Compression::Zstd(level)),
+                _ => Err(format!(
+                    "compression `{other}`: `lz4`, `zstd:N` (N from 1 to 22) or `none`"
+                )),
+            },
+        }
+    }
+
+    /// The block compressor of a ZFile of this compression; none for data stored as it is.
+    pub fn compressor(self) -> Result<Option<AnyCompressor>> {
+        Ok(match self {
+            Compression::None => None,
+            Compression::Lz4 => Some(AnyCompressor::Lz4(agentrun_layer_codec::Lz4Compressor)),
+            Compression::Zstd(level) => Some(AnyCompressor::Zstd(
+                agentrun_layer_codec::ZstdCompressor::new(level).context(LayerSnafu {
+                    what: "a zstd compressor",
+                })?,
+            )),
+        })
+    }
+}
+
+impl TryFrom<String> for Compression {
+    type Error = String;
+
+    fn try_from(text: String) -> std::result::Result<Self, String> {
+        Compression::parse(&text)
+    }
+}
+
+impl From<Compression> for String {
+    fn from(compression: Compression) -> String {
+        compression.as_str()
+    }
+}
+
+/// The block compressor a [`Compression`] names.
+#[derive(Debug)]
+pub enum AnyCompressor {
+    /// LZ4.
+    Lz4(agentrun_layer_codec::Lz4Compressor),
+    /// zstd at its level.
+    Zstd(agentrun_layer_codec::ZstdCompressor),
+}
+
+impl agentrun_layer_codec::BlockCompressor for AnyCompressor {
+    fn codec(&self) -> u8 {
+        match self {
+            AnyCompressor::Lz4(c) => c.codec(),
+            AnyCompressor::Zstd(c) => c.codec(),
+        }
+    }
+
+    fn level(&self) -> u8 {
+        match self {
+            AnyCompressor::Lz4(c) => c.level(),
+            AnyCompressor::Zstd(c) => c.level(),
+        }
+    }
+
+    fn compress(&mut self, input: &[u8], output: &mut Vec<u8>) -> agentrun_layer_codec::Result<()> {
+        match self {
+            AnyCompressor::Lz4(c) => c.compress(input, output),
+            AnyCompressor::Zstd(c) => c.compress(input, output),
+        }
+    }
+}
+
+/// The tools drive the guest booted from.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolsDrive {
+    /// Where the node holds it.
+    pub path: PathBuf,
+    /// Its content digest.
+    pub digest: ObjectDigest,
+    /// Its size.
+    pub size: u64,
+}
+
+/// The `send` step's order.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SendOrder {
+    /// The artifact.
+    pub artifact_id: ArtifactId,
+    /// The manifest digest `encode` answered.
+    pub manifest_digest: ContentDigest,
+    /// The uploads an earlier attempt left open, by key.
+    #[serde(default)]
+    pub uploads: BTreeMap<String, String>,
+    /// A handoff's: the closure stays laid out for the node's peers and its canonical root is
+    /// kept where the range provider reads roots; nothing is stored in the origin.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub peers_only: bool,
+}
+
+/// What a step found.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PublicationOutcome {
+    /// The closure is laid out and encoded.
+    Encoded {
+        /// The manifest and what it publishes.
+        content: EncodedContent,
+    },
+    /// Every object and the root are stored.
+    Sent {
+        /// The durable location of the root.
+        location: String,
+        /// Every copy the root binds.
+        objects: Vec<SentCopy>,
+        /// Bytes this step stored.
+        sent_bytes: u64,
+        /// Bytes found already present.
+        present_bytes: u64,
+    },
+    /// A handoff's closure is laid out for the node's peers and its canonical root kept;
+    /// nothing went to the origin.
+    Held {
+        /// The canonical root's name.
+        root: String,
+    },
+    /// The inputs left the node: a fact, not a retry.
+    Gone,
+    /// The step failed.
+    Failed {
+        /// What the failure means for the job.
+        class: FailureClass,
+        /// Why.
+        reason: String,
+        /// The uploads left open, by key, for the next attempt to resume.
+        #[serde(default)]
+        open: BTreeMap<String, String>,
+    },
+}
+
+impl PublicationOutcome {
+    /// The outcome of a failed step.
+    pub fn failed(error: &PublicationError, open: BTreeMap<String, String>) -> Self {
+        PublicationOutcome::Failed {
+            class: error.class(),
+            reason: error.to_string(),
+            open,
+        }
+    }
+}
+
+/// The content `encode` answered.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EncodedContent {
+    /// The manifest's content digest.
+    pub manifest_digest: ContentDigest,
+    /// The manifest's canonical encoding.
+    pub manifest: String,
+    /// The memory chain the root names.
+    #[serde(default)]
+    pub memory_chain: Option<ChainIdentity>,
+    /// The disk chain the root names.
+    #[serde(default)]
+    pub rootfs_chain: Option<ChainIdentity>,
+    /// The objects the publication stores.
+    pub objects: u64,
+    /// Their bytes.
+    pub bytes: u64,
+}
+
+/// One copy a root binds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SentCopy {
+    /// The object.
+    #[serde(with = "object_name_text")]
+    pub name: ObjectName,
+    /// The copy.
+    pub copy: CopyId,
+    /// The object's size.
+    pub size: u64,
+    /// Whether this publication stored the copy (`true`) or reused a present one.
+    pub new: bool,
+}
+
+/// An outcome as the remote process keeps it, under `<state>/publications/<artifact>`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StepRecord {
+    /// The step.
+    pub kind: StepKind,
+    /// The fence it ran under.
+    pub fence: u64,
+    /// What it found.
+    pub outcome: PublicationOutcome,
+}
+
+impl StepRecord {
+    /// The record's JSON bytes.
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        serde_json::to_vec(self).context(EncodeSnafu)
+    }
+
+    /// The answer the remote channel carries: the outcome's record.
+    pub fn to_answer(&self) -> Result<v1::Record> {
+        Ok(v1::Record {
+            json: serde_json::to_vec(&self.outcome).context(EncodeSnafu)?,
+        })
+    }
+}
+
+pub(crate) mod kind_text {
+    use agentrun_artifact_format::ArtifactKind;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(kind: &ArtifactKind, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(kind.as_str())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<ArtifactKind, D::Error> {
+        let text = <std::borrow::Cow<'de, str>>::deserialize(d)?;
+        ArtifactKind::parse(&text).map_err(serde::de::Error::custom)
+    }
+}
+
+pub(crate) mod agent_version_text {
+    use agentrun_artifact_format::AgentVersion;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(version: &AgentVersion, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(version)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<AgentVersion, D::Error> {
+        let text = <std::borrow::Cow<'de, str>>::deserialize(d)?;
+        AgentVersion::parse(&text).map_err(serde::de::Error::custom)
+    }
+}
+
+pub(crate) mod object_name_text {
+    use agentrun_artifact_format::ObjectName;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(name: &ObjectName, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(name)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<ObjectName, D::Error> {
+        let text = <std::borrow::Cow<'de, str>>::deserialize(d)?;
+        ObjectName::parse(&text).map_err(serde::de::Error::custom)
+    }
+}
+
+mod regions {
+    use agentrun_artifact_format::Region;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Text {
+        guest_base: u64,
+        len: u64,
+    }
+
+    pub fn serialize<S: Serializer>(regions: &[Region], s: S) -> Result<S::Ok, S::Error> {
+        let text: Vec<Text> = regions
+            .iter()
+            .map(|r| Text {
+                guest_base: r.guest_base,
+                len: r.len,
+            })
+            .collect();
+        text.serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Region>, D::Error> {
+        let text = Vec::<Text>::deserialize(d)?;
+        Ok(text
+            .into_iter()
+            .map(|t| Region {
+                guest_base: t.guest_base,
+                len: t.len,
+            })
+            .collect())
+    }
+}
+
+#[cfg(test)]
+#[path = "record.test.rs"]
+mod tests;

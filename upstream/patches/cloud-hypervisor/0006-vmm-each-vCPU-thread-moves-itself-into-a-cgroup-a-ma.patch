@@ -1,0 +1,256 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Wed, 2 Dec 2026 08:34:59 +0800
+Subject: [PATCH] vmm: each vCPU thread moves itself into a cgroup a manager
+ lent
+
+A manager holds a resizable VM's vCPUs to its size on a threaded cgroup
+below the VMM's, so that the VMM's device threads never wait behind the
+guest. A move by another process write-locks the cgroup threadgroup
+semaphore that every fork and exit on the host takes; a thread that
+writes 0 to cgroup.threads moves itself without it.
+
+`PUT /api/v1/vm.vcpu-cgroup`, with no body and exactly one descriptor
+(the cgroup.threads of a threaded cgroup, open for writing), is served
+on the HTTP thread and needs no VM; a second loan answers 400. Each
+vCPU thread, after it set its affinity and before its seccomp filter
+(where it installs one) and its first KVM_RUN, writes 0 to it with
+pwrite (the vCPU filter allows pwrite64 and a thread made ahead already
+runs under it). A failed move stops that vCPU before any guest
+instruction: it still meets the start barrier, so the VMM thread does
+not wait for it forever, and the boot, restore or resize that started
+it fails. Logic in vmm/src/cpu/cgroup.rs.
+
+Feature: `vcpu_cgroup`.
+---
+ vmm/src/api/http/carried.rs |  15 +++++
+ vmm/src/carried.rs          |   2 +
+ vmm/src/cpu.rs              |  10 ++++
+ vmm/src/cpu/cgroup.rs       | 116 ++++++++++++++++++++++++++++++++++++
+ 4 files changed, 143 insertions(+)
+ create mode 100644 vmm/src/cpu/cgroup.rs
+
+diff --git a/vmm/src/api/http/carried.rs b/vmm/src/api/http/carried.rs
+index 4b93617..a529340 100644
+--- a/vmm/src/api/http/carried.rs
++++ b/vmm/src/api/http/carried.rs
+@@ -22,6 +22,7 @@
+ use super::{EndpointHandler, HTTP_ROOT, HttpRoutes};
+ use crate::Vmm;
+ use crate::api::ApiRequest;
++use crate::cpu::cgroup;
+ use crate::seccomp_filters::ahead as threads_ahead;
+ use crate::vm::ahead;
+ 
+@@ -30,6 +31,8 @@
+ 
+ /// What the HTTP thread made of a request.
+ pub(crate) enum Accepted {
++    /// The HTTP thread answered: with a body, or none.
++    Answered(Option<Vec<u8>>),
+     /// The VMM thread answers.
+     OnVmm(Job),
+ }
+@@ -54,6 +57,8 @@ pub(crate) fn new(why: impl Into<String>) -> Self {
+     ("vmm.create-vm-ahead", ahead::accept),
+     // Threads made ahead of the guest, each under its kind's filter.
+     ("vmm.threads-ahead", threads_ahead::accept),
++    // vCPU threads move themselves into a cgroup the manager lends.
++    ("vm.vcpu-cgroup", cgroup::accept),
+ ];
+ 
+ /// Parses a body that must be present; unknown fields are the type's to
+@@ -63,6 +68,14 @@ pub(crate) fn json_body<T: DeserializeOwned>(body: Option<&[u8]>) -> Result<T, R
+     serde_json::from_slice(body).map_err(|e| Refused::new(format!("malformed body: {e}")))
+ }
+ 
++/// Refuses a body.
++pub(crate) fn no_body(body: Option<&[u8]>) -> Result<(), Refused> {
++    match body {
++        Some(body) if !body.is_empty() => Err(Refused::new("the request takes no body")),
++        _ => Ok(()),
++    }
++}
++
+ /// Refuses a request that lends other than `count` descriptors.
+ pub(crate) fn descriptors(files: Vec<File>, count: usize) -> Result<Vec<File>, Refused> {
+     if files.len() == count {
+@@ -165,6 +178,8 @@ fn handle_request(
+         };
+         let body = req.body.as_ref().map(Body::raw);
+         match (self.accept)(body, files) {
++            Ok(Accepted::Answered(Some(body))) => answer(StatusCode::OK, Some(body)),
++            Ok(Accepted::Answered(None)) => answer(StatusCode::NoContent, None),
+             Ok(Accepted::OnVmm(job)) => self.run(job, &api_notifier, &api_sender),
+             Err(Refused(why)) => {
+                 info!("{}: refused: {why}", self.path);
+diff --git a/vmm/src/carried.rs b/vmm/src/carried.rs
+index 87dabbf..703c5fd 100644
+--- a/vmm/src/carried.rs
++++ b/vmm/src/carried.rs
+@@ -15,6 +15,8 @@
+     "vm_ahead",
+     // `vmm.threads-ahead` starts the threads every guest has, filtered.
+     "threads_ahead",
++    // `vm.vcpu-cgroup`: each vCPU thread moves itself into a lent cgroup.
++    "vcpu_cgroup",
+ ];
+ 
+ /// The feature strings of the carried changes.
+diff --git a/vmm/src/cpu.rs b/vmm/src/cpu.rs
+index 1e2f494..b73839d 100644
+--- a/vmm/src/cpu.rs
++++ b/vmm/src/cpu.rs
+@@ -104,6 +104,7 @@
+ use crate::vm_config::{CoreScheduling, CpusConfig};
+ use crate::{CPU_MANAGER_SNAPSHOT_ID, GuestMemory};
+ 
++pub(crate) mod cgroup;
+ mod paused;
+ 
+ #[cfg(all(target_arch = "aarch64", feature = "guest_debug"))]
+@@ -1328,6 +1329,14 @@ fn start_vcpu(
+                         }
+                     }
+ 
++                    // Move into the cgroup a manager lent, before any guest instruction.
++                    if let Err(e) = cgroup::enter() {
++                        error!("vCPU {vcpu_id} cannot move into its cgroup: {e}");
++                        cgroup::failed(vcpu_id, &e);
++                        vcpu_thread_barrier.wait();
++                        return;
++                    }
++
+                     // Set up core scheduling before seccomp locks down prctl.
+                     match core_scheduling {
+                         CoreScheduling::Vcpu => {
+@@ -1613,6 +1622,7 @@ fn activate_vcpus(
+ 
+         // Unblock all CPU threads.
+         vcpu_thread_barrier.wait();
++        cgroup::check().map_err(Error::VcpuSpawn)?;
+         Ok(())
+     }
+ 
+diff --git a/vmm/src/cpu/cgroup.rs b/vmm/src/cpu/cgroup.rs
+new file mode 100644
+index 0000000..ef55fc6
+--- /dev/null
++++ b/vmm/src/cpu/cgroup.rs
+@@ -0,0 +1,116 @@
++// Copyright © 2026 AgentRun contributors
++//
++// SPDX-License-Identifier: Apache-2.0
++//
++
++//! vCPU threads that move themselves into a cgroup a manager lent.
++//!
++//! `PUT vm.vcpu-cgroup` lends, with no body, exactly one descriptor: the
++//! `cgroup.threads` file of a threaded cgroup, open for writing. The HTTP
++//! thread keeps it for the process's life; a second loan answers 400. Each
++//! vCPU thread, after it set its CPU affinity and before its seccomp filter
++//! (where it has one of its own to install) and its first `KVM_RUN`, writes
++//! `0` to it, which moves the writing thread alone. A thread that moves
++//! itself takes no lock that other processes' forks and exits wait on, as a
++//! move by another process does. A failed move stops that vCPU before any
++//! guest instruction and fails the boot, restore or resize that started it.
++
++use std::fs::File;
++use std::io;
++use std::os::fd::AsRawFd;
++use std::os::unix::fs::FileExt;
++use std::sync::{Mutex, OnceLock};
++
++use crate::api::http::carried::{Accepted, Refused, descriptors, no_body};
++
++static LENT: OnceLock<File> = OnceLock::new();
++static FAILED: Mutex<Option<String>> = Mutex::new(None);
++
++/// Moves the calling thread into the lent cgroup, where one was lent. The
++/// write is positional: the vCPU filter allows `pwrite64`, not `write`, and
++/// a thread made ahead already runs under it.
++pub(super) fn enter() -> io::Result<()> {
++    match LENT.get() {
++        Some(threads) => threads.write_at(b"0", 0).map(drop),
++        None => Ok(()),
++    }
++}
++
++/// Records a vCPU that did not move, for the thread that started it.
++pub(super) fn failed(vcpu_id: u32, error: &io::Error) {
++    let mut failed = FAILED.lock().unwrap_or_else(|p| p.into_inner());
++    failed.get_or_insert_with(|| format!("vCPU {vcpu_id} did not move into its cgroup: {error}"));
++}
++
++/// Fails where a vCPU just started did not move.
++pub(super) fn check() -> io::Result<()> {
++    match FAILED.lock().unwrap_or_else(|p| p.into_inner()).take() {
++        Some(why) => Err(io::Error::other(why)),
++        None => Ok(()),
++    }
++}
++
++fn writable(file: &File) -> Result<(), Refused> {
++    // SAFETY: F_GETFL on a descriptor this function borrows reads its flags
++    // and takes no pointer.
++    let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
++    if flags < 0 {
++        return Err(Refused::new(format!(
++            "the descriptor's flags cannot be read: {}",
++            io::Error::last_os_error()
++        )));
++    }
++    if flags & libc::O_ACCMODE == libc::O_RDONLY {
++        return Err(Refused::new("the descriptor is not open for writing"));
++    }
++    Ok(())
++}
++
++/// `vm.vcpu-cgroup`: served on the HTTP thread; it needs no VM.
++pub(crate) fn accept(body: Option<&[u8]>, files: Vec<File>) -> Result<Accepted, Refused> {
++    no_body(body)?;
++    let mut files = descriptors(files, 1)?;
++    let threads = files.remove(0);
++    writable(&threads)?;
++    LENT.set(threads)
++        .map_err(|_| Refused::new("a vCPU cgroup was lent already"))?;
++    Ok(Accepted::Answered(None))
++}
++
++#[cfg(test)]
++mod tests {
++    use std::{env, fs, process};
++
++    use super::*;
++
++    // The loan is the process's: one test touches it.
++    #[test]
++    fn one_writable_descriptor_is_lent_once() {
++        let dir = env::temp_dir().join(format!("vcpu-cgroup-{}", process::id()));
++        fs::create_dir_all(&dir).unwrap();
++        let path = dir.join("cgroup.threads");
++        fs::write(&path, b"").unwrap();
++
++        accept(None, Vec::new()).err().unwrap();
++        let read_only = File::open(&path).unwrap();
++        accept(None, vec![read_only]).err().unwrap();
++        let writable = File::options().write(true).open(&path).unwrap();
++        accept(Some(b"{}"), vec![writable]).err().unwrap();
++
++        let writable = File::options().write(true).open(&path).unwrap();
++        assert!(matches!(
++            accept(None, vec![writable]),
++            Ok(Accepted::Answered(None))
++        ));
++        let again = File::options().write(true).open(&path).unwrap();
++        accept(None, vec![again]).err().unwrap();
++
++        enter().unwrap();
++        assert_eq!(fs::read(&path).unwrap(), b"0");
++        check().unwrap();
++        failed(3, &io::Error::other("refused"));
++        check().unwrap_err();
++        check().unwrap();
++        fs::remove_dir_all(&dir).unwrap();
++    }
++}

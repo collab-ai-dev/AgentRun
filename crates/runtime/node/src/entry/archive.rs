@@ -1,0 +1,954 @@
+//! The node's side of an archive: a paused sandbox's checkpoint made durable in the origin and
+//! committed as the sandbox's archive in the control store.
+//!
+//! The node database's `archives` table holds one archive per paused sandbox, written with the
+//! seal's record of the checkpoint. Each archive moves through its stages: `due` (waiting for its
+//! delay), `publishing` (its checkpoint's publication job runs), `committing` (the row is
+//! `archiving`, and `archives:commit` may have been sent) and `abandoning` (the attempt is
+//! settled by `archives:abandon`). Only a decoded answer moves it on: `committed` ends the row and
+//! keeps the checkpoint as a refetchable copy; `superseded` ends the archive with the sandbox
+//! paused; `deleted` kills the sandbox; `abandoned` ends an operation's archive (which is told
+//! why) and arms a fresh attempt of the node's own; `expired` is settled through an abandon. A
+//! transport error is sent again after 2 s, doubling to 300 s. A local resume settles the
+//! archive first, on the node.
+
+use agentrun_identity::{ArtifactId, OperationId, SandboxId};
+use agentrun_node_store::{ArchiveRow, BodyCodec, KeptCopyRow, NodeState, SandboxEntry, WriterUse};
+use agentrun_publication::{EncodeOrder, StepClass};
+use agentrun_vmm_driver::Driver;
+use serde::{Deserialize, Serialize};
+use snafu::ResultExt;
+
+pub use crate::engine::{ArchiveOwner, ArchivePlan};
+use crate::engine::{Core, Engine, HandoffRecord};
+use crate::entry::handoff::{HandoffFailure, Owed};
+use crate::entry::publish::{JobPhase, PublicationKind, PublicationOrder};
+use crate::entry::{end_run, ended_draft};
+use crate::error::{EngineError, Result, StoreSnafu};
+use crate::kp;
+use crate::subsystems::{ArchiveAnswer, ArchiveAttempt};
+
+/// The table an archive's record is encoded for.
+const TABLE: &str = "archives";
+
+/// The archives one pass looks at.
+const PASS: usize = 64;
+
+/// An archive's stage, as its row names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ArchiveStage {
+    /// Waiting for the archive delay.
+    Due,
+    /// The checkpoint's objects go to the origin.
+    Publishing,
+    /// `archives:commit` may have been sent; the row is `archiving`.
+    Committing,
+    /// The attempt is settled by `archives:abandon`.
+    Abandoning,
+}
+
+impl ArchiveStage {
+    /// The stage's text.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ArchiveStage::Due => "due",
+            ArchiveStage::Publishing => "publishing",
+            ArchiveStage::Committing => "committing",
+            ArchiveStage::Abandoning => "abandoning",
+        }
+    }
+
+    fn read(text: &str) -> ArchiveStage {
+        match text {
+            "due" => ArchiveStage::Due,
+            "publishing" => ArchiveStage::Publishing,
+            "abandoning" => ArchiveStage::Abandoning,
+            // An unknown stage may have sent its commit: it is settled as one that did.
+            _ => ArchiveStage::Committing,
+        }
+    }
+}
+
+/// An archive's record beside its row's columns.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ArchiveRecord {
+    owner: ArchiveOwner,
+    /// The pause that sealed the checkpoint.
+    operation_id: OperationId,
+    tenancy: u64,
+    /// The attempt's `commit_not_after`; 0 before the attempt starts.
+    #[serde(default)]
+    commit_not_after_ms: i64,
+    /// The publication's operation of this attempt.
+    #[serde(default)]
+    publication: Option<OperationId>,
+    /// The wait of the next call a transport error failed.
+    #[serde(default)]
+    backoff_ms: u64,
+    /// The handoff the archive commits, where it commits one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    handoff: Option<HandoffRecord>,
+}
+
+/// An archive as its row holds it.
+#[derive(Clone, Debug)]
+struct Archive {
+    sandbox: SandboxId,
+    artifact: ArtifactId,
+    stage: ArchiveStage,
+    attempt: u32,
+    next_at_ms: i64,
+    record: ArchiveRecord,
+}
+
+impl Archive {
+    fn of(row: &ArchiveRow) -> Result<Archive> {
+        Ok(Archive {
+            sandbox: row.sandbox_id,
+            artifact: row.artifact_id,
+            stage: ArchiveStage::read(&row.stage),
+            attempt: row.attempt,
+            next_at_ms: row.next_at_ms,
+            record: row.body.decode(TABLE).context(StoreSnafu)?,
+        })
+    }
+
+    fn row(&self) -> Result<ArchiveRow> {
+        Ok(ArchiveRow {
+            sandbox_id: self.sandbox,
+            artifact_id: self.artifact,
+            stage: self.stage.as_str().to_owned(),
+            attempt: self.attempt,
+            next_at_ms: self.next_at_ms,
+            body: BodyCodec::json(TABLE, &self.record).context(StoreSnafu)?,
+        })
+    }
+
+    fn attempt<D: Driver + 'static>(&self, engine: &Engine<D>) -> ArchiveAttempt {
+        let status = engine.publication_status(self.artifact).ok().flatten();
+        ArchiveAttempt {
+            sandbox: self.sandbox,
+            artifact: self.artifact,
+            tenancy: self.record.tenancy,
+            attempt: self.attempt,
+            operation: (self.record.owner == ArchiveOwner::Operation)
+                .then_some(self.record.operation_id),
+            commit_not_after_ms: self.record.commit_not_after_ms,
+            location: status.as_ref().and_then(|status| status.location.clone()),
+            copies: status
+                .as_ref()
+                .map(|status| status.copies.clone())
+                .unwrap_or_default(),
+            held_root: status.as_ref().and_then(|status| status.held_root.clone()),
+            manifest_digest: status
+                .as_ref()
+                .and_then(|status| status.content.as_ref())
+                .map(|content| content.manifest_digest),
+            handoff: self.record.handoff.clone(),
+        }
+    }
+}
+
+/// The archive a node's own pause of `entry` owes: the node's own, after the row's delay, where
+/// the row names an archive target other than `none` and a delay, and the node has a control
+/// store to commit it to; none otherwise.
+pub(crate) fn row_plan<D: Driver + 'static>(
+    core: &Core<D>,
+    entry: &SandboxEntry,
+) -> Option<ArchivePlan> {
+    let target = entry.record.archive_target.as_deref()?;
+    if target.is_empty() || target == "none" || !core.archives.available() {
+        return None;
+    }
+    entry
+        .record
+        .archive_after_secs
+        .map(|delay_secs| ArchivePlan {
+            owner: ArchiveOwner::Node,
+            delay_secs,
+        })
+}
+
+/// The archive row a seal writes beside its checkpoint's record.
+pub(crate) fn archive_row(
+    sandbox: SandboxId,
+    artifact: ArtifactId,
+    operation: OperationId,
+    tenancy: u64,
+    plan: ArchivePlan,
+    handoff: Option<HandoffRecord>,
+    now_ms: i64,
+) -> Result<ArchiveRow> {
+    Archive {
+        sandbox,
+        artifact,
+        stage: ArchiveStage::Due,
+        attempt: 1,
+        next_at_ms: now_ms.saturating_add(
+            i64::try_from(plan.delay_secs.saturating_mul(1_000)).unwrap_or(i64::MAX),
+        ),
+        record: ArchiveRecord {
+            owner: plan.owner,
+            operation_id: operation,
+            tenancy,
+            commit_not_after_ms: 0,
+            publication: None,
+            backoff_ms: 0,
+            handoff,
+        },
+    }
+    .row()
+}
+
+/// What one pass of the archives did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ArchiveReport {
+    /// Archives whose publication started.
+    pub started: usize,
+    /// Archives committed: their sandboxes ended archived.
+    pub committed: usize,
+    /// Archives ended without a commit.
+    pub ended: usize,
+    /// Calls a transport error failed, to be sent again.
+    pub retried: usize,
+}
+
+fn read_archive<D: Driver + 'static>(
+    core: &Core<D>,
+    sandbox: &SandboxId,
+) -> Result<Option<Archive>> {
+    core.store
+        .node()
+        .read(|view| view.archive(sandbox))
+        .context(StoreSnafu)?
+        .map(|row| Archive::of(&row))
+        .transpose()
+}
+
+fn write_archive<D: Driver + 'static>(core: &Core<D>, archive: &Archive) -> Result<()> {
+    let row = archive.row()?;
+    core.check_alive()?;
+    kp::before_commit(&archive.record.operation_id);
+    core.store
+        .node()
+        .write(WriterUse::StepRecords, |txn| txn.put_archive(&row))
+        .context(StoreSnafu)?;
+    kp::after_commit(&archive.record.operation_id);
+    Ok(())
+}
+
+fn delete_archive<D: Driver + 'static>(core: &Core<D>, archive: &Archive) -> Result<()> {
+    core.check_alive()?;
+    kp::before_commit(&archive.record.operation_id);
+    core.store
+        .node()
+        .write(WriterUse::StepRecords, |txn| {
+            txn.delete_archive(&archive.sandbox)
+        })
+        .context(StoreSnafu)?;
+    kp::after_commit(&archive.record.operation_id);
+    Ok(())
+}
+
+/// Moves a paused row to `archiving` or back.
+fn set_state<D: Driver + 'static>(
+    core: &Core<D>,
+    entry: &SandboxEntry,
+    operation: &OperationId,
+    state: NodeState,
+) -> Result<()> {
+    if entry.state == state {
+        return Ok(());
+    }
+    let mut draft = entry.to_draft();
+    draft.state = state;
+    draft.updated_at_ms = core.now_ms();
+    core.commit(
+        operation,
+        WriterUse::Step,
+        entry.sandbox_id,
+        Some(draft),
+        &[],
+        None,
+    )?;
+    Ok(())
+}
+
+/// The publication order of an archive's checkpoint: its closure published as it lies. A
+/// handoff's takes the handoff class, ahead of every background job.
+fn order(archive: &Archive, operation: OperationId) -> PublicationOrder {
+    let class = if archive.record.handoff.is_some() {
+        StepClass::Handoff
+    } else {
+        StepClass::Background
+    };
+    PublicationOrder {
+        artifact_id: archive.artifact,
+        operation_id: operation,
+        kind: PublicationKind::Archive,
+        encode: EncodeOrder {
+            artifact_id: archive.artifact,
+            operation_id: operation,
+            artifact: None,
+            memory: None,
+            disk: None,
+            tools: None,
+            class,
+        },
+    }
+}
+
+fn backoff<D: Driver + 'static>(core: &Core<D>, archive: &mut Archive, now: i64) {
+    let first = u64::try_from(core.settings.archive_retry_first.as_millis()).unwrap_or(u64::MAX);
+    let most = u64::try_from(core.settings.archive_retry_max.as_millis()).unwrap_or(u64::MAX);
+    let wait = if archive.record.backoff_ms == 0 {
+        first
+    } else {
+        archive.record.backoff_ms.saturating_mul(2).min(most)
+    };
+    archive.record.backoff_ms = wait;
+    archive.next_at_ms = now.saturating_add(i64::try_from(wait).unwrap_or(i64::MAX));
+}
+
+impl<D: Driver + 'static> Engine<D> {
+    /// One pass of the archives: each due archive takes its next step, under its sandbox's
+    /// lock; a sandbox another call holds is passed over until the next pass.
+    pub fn run_archives(&self) -> ArchiveReport {
+        let core = &self.core;
+        let mut report = ArchiveReport::default();
+        if core.check_alive().is_err() || core.gate.in_inventory() {
+            return report;
+        }
+        let now = core.now_ms();
+        let due = match core.store.node().read(|view| view.archives_due(now, PASS)) {
+            Ok(due) => due,
+            Err(error) => {
+                tracing::warn!(%error, "the archives do not read");
+                return report;
+            }
+        };
+        for row in due {
+            let owed = {
+                let Some(_lock) = core.locks.try_acquire(row.sandbox_id) else {
+                    continue;
+                };
+                match self.step_archive(&row, &mut report) {
+                    Ok(owed) => owed,
+                    Err(error) => {
+                        tracing::warn!(sandbox = %row.sandbox_id, %error, "an archive's step failed");
+                        None
+                    }
+                }
+            };
+            // A rolled-back running handoff whose VM a restart ended restores its checkpoint,
+            // under the lock the resume takes, and then tells the migration.
+            if let Some((attempt, reason)) = owed {
+                let outcome = self.restore_after_rollback(attempt.sandbox);
+                self.tell_handoff(&attempt, HandoffFailure { reason, outcome });
+            }
+        }
+        report
+    }
+
+    /// The archive row of `sandbox`: its stage and the handoff it commits, where it has one.
+    pub(crate) fn archive_stage(
+        &self,
+        sandbox: &SandboxId,
+    ) -> Result<Option<(ArchiveStage, Option<HandoffRecord>)>> {
+        Ok(read_archive(&self.core, sandbox)?
+            .map(|archive| (archive.stage, archive.record.handoff.clone())))
+    }
+
+    fn tell_handoff(&self, attempt: &ArchiveAttempt, failure: HandoffFailure) {
+        if let Err(error) = self.core.archives.fail_handoff(attempt, failure) {
+            tracing::info!(sandbox = %attempt.sandbox, %error, "a handoff's failure was not told");
+        }
+    }
+
+    fn step_archive(
+        &self,
+        row: &ArchiveRow,
+        report: &mut ArchiveReport,
+    ) -> Result<Option<(ArchiveAttempt, &'static str)>> {
+        let core = &self.core;
+        let mut archive = Archive::of(row)?;
+        let now = core.now_ms();
+        let entry = core.row_any(&archive.sandbox)?;
+        let Some(entry) =
+            entry.filter(|entry| matches!(entry.state, NodeState::Paused | NodeState::Archiving))
+        else {
+            // The sandbox ended: an archive whose commit may have landed keeps its copy.
+            if matches!(
+                archive.stage,
+                ArchiveStage::Committing | ArchiveStage::Abandoning
+            ) {
+                self.keep_copy(&archive)?;
+            }
+            if archive.record.handoff.is_some() {
+                self.end_held(&archive.sandbox, archive.record.operation_id);
+            }
+            self.cancel_archive_publication(&archive);
+            delete_archive(core, &archive)?;
+            report.ended += 1;
+            return Ok(None);
+        };
+        if archive.record.handoff.is_some() {
+            return self.step_handoff(&entry, archive, report);
+        }
+        match archive.stage {
+            ArchiveStage::Due => {
+                let operation = OperationId::new_create();
+                archive.record.publication = Some(operation);
+                archive.record.commit_not_after_ms = now.saturating_add(
+                    i64::try_from(core.settings.publication_deadline.as_millis())
+                        .unwrap_or(i64::MAX),
+                );
+                archive.stage = ArchiveStage::Publishing;
+                archive.next_at_ms = now;
+                match self.publication_status(archive.artifact)? {
+                    // A fresh attempt publishes anew, above every fence of the last.
+                    Some(status) if status.phase.is_ended() => {
+                        self.restart_publication(archive.artifact, operation)?;
+                    }
+                    Some(_) => {}
+                    None => {
+                        self.ensure_publication(order(&archive, operation))?;
+                    }
+                }
+                write_archive(core, &archive)?;
+                report.started += 1;
+            }
+            ArchiveStage::Publishing => {
+                if now > archive.record.commit_not_after_ms {
+                    // An expired attempt that still publishes has its publication cancelled.
+                    self.cancel_archive_publication(&archive);
+                    archive.stage = ArchiveStage::Abandoning;
+                    archive.next_at_ms = now;
+                    write_archive(core, &archive)?;
+                    return Ok(None);
+                }
+                let status = self.publication_status(archive.artifact)?;
+                match status.map(|status| status.phase) {
+                    Some(JobPhase::Published) => {
+                        set_state(
+                            core,
+                            &entry,
+                            &archive.record.operation_id,
+                            NodeState::Archiving,
+                        )?;
+                        archive.stage = ArchiveStage::Committing;
+                        archive.next_at_ms = now;
+                        archive.record.backoff_ms = 0;
+                        write_archive(core, &archive)?;
+                    }
+                    Some(JobPhase::Failed | JobPhase::Cancelled | JobPhase::Ready) | None => {
+                        self.attempt_failed(&entry, archive, "publication_failed", report)?;
+                    }
+                    Some(JobPhase::Encoding | JobPhase::Sending | JobPhase::Blocked) => {
+                        // The publication schedule turns the job: look again shortly.
+                        archive.next_at_ms = now.saturating_add(1_000);
+                        write_archive(core, &archive)?;
+                    }
+                }
+            }
+            ArchiveStage::Committing | ArchiveStage::Abandoning => {
+                let call = archive.attempt(self);
+                let answered = if archive.stage == ArchiveStage::Committing {
+                    core.archives.commit(&call)
+                } else {
+                    core.archives.abandon(&call)
+                };
+                match answered {
+                    Ok(answer) => self.settle_answer(&entry, archive, answer, report)?,
+                    Err(error) => {
+                        tracing::info!(sandbox = %archive.sandbox, %error, "an archive call is sent again");
+                        // The wait counts from the failure: a call that ran to its timeout
+                        // is not sent again at once.
+                        backoff(core, &mut archive, core.now_ms());
+                        write_archive(core, &archive)?;
+                        report.retried += 1;
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Acts on a decoded answer of a commit or an abandon.
+    fn settle_answer(
+        &self,
+        entry: &std::sync::Arc<SandboxEntry>,
+        mut archive: Archive,
+        answer: ArchiveAnswer,
+        report: &mut ArchiveReport,
+    ) -> Result<()> {
+        let core = &self.core;
+        let operation = archive.record.operation_id;
+        match answer {
+            ArchiveAnswer::Committed => {
+                self.commit_archived(entry, &archive)?;
+                report.committed += 1;
+            }
+            ArchiveAnswer::Superseded => {
+                set_state(core, entry, &operation, NodeState::Paused)?;
+                delete_archive(core, &archive)?;
+                report.ended += 1;
+            }
+            ArchiveAnswer::Deleted => {
+                end_run(
+                    core,
+                    entry,
+                    &OperationId::new_create(),
+                    None,
+                    Some("deleted"),
+                    false,
+                )?;
+                self.cancel_archive_publication(&archive);
+                delete_archive(core, &archive)?;
+                report.ended += 1;
+            }
+            ArchiveAnswer::Abandoned => {
+                self.attempt_failed(entry, archive, "publication_failed", report)?;
+            }
+            ArchiveAnswer::Expired | ArchiveAnswer::Refused => {
+                archive.stage = ArchiveStage::Abandoning;
+                archive.next_at_ms = core.now_ms();
+                write_archive(core, &archive)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// One step of a handoff's archive. Its calls are sent again every second, never backing
+    /// off: the guest is stopped for every wait.
+    fn step_handoff(
+        &self,
+        entry: &std::sync::Arc<SandboxEntry>,
+        mut archive: Archive,
+        report: &mut ArchiveReport,
+    ) -> Result<Option<(ArchiveAttempt, &'static str)>> {
+        let core = &self.core;
+        let now = core.now_ms();
+        let Some(handoff) = archive.record.handoff.clone() else {
+            return Ok(None);
+        };
+        tracing::debug!(
+            sandbox = %archive.sandbox,
+            stage = archive.stage.as_str(),
+            phase = ?self.publication_status(archive.artifact).ok().flatten().map(|s| s.phase),
+            "a handoff's step"
+        );
+        match archive.stage {
+            ArchiveStage::Due => {
+                let operation = OperationId::new_create();
+                archive.record.publication = Some(operation);
+                let stopped = if handoff.stopped_at_ms > 0 {
+                    handoff.stopped_at_ms
+                } else {
+                    now
+                };
+                let bound = if handoff.stop_timeout_secs > 0 {
+                    i64::try_from(handoff.stop_timeout_secs.saturating_mul(1_000))
+                        .unwrap_or(i64::MAX)
+                } else {
+                    i64::try_from(core.settings.publication_deadline.as_millis())
+                        .unwrap_or(i64::MAX)
+                };
+                archive.record.commit_not_after_ms = stopped.saturating_add(bound);
+                archive.stage = ArchiveStage::Publishing;
+                archive.next_at_ms = now;
+                match self.publication_status(archive.artifact)? {
+                    Some(status) if status.phase.is_ended() => {
+                        self.restart_publication(archive.artifact, operation)?;
+                    }
+                    Some(_) => {}
+                    None => {
+                        self.ensure_publication(order(&archive, operation))?;
+                    }
+                }
+                write_archive(core, &archive)?;
+                report.started += 1;
+                Ok(None)
+            }
+            ArchiveStage::Publishing => {
+                if now > archive.record.commit_not_after_ms {
+                    return self.handoff_failed(entry, &archive, "stop_timeout", report);
+                }
+                match self.publication_status(archive.artifact)?.map(|s| s.phase) {
+                    Some(JobPhase::Published) => {
+                        set_state(
+                            core,
+                            entry,
+                            &archive.record.operation_id,
+                            NodeState::Archiving,
+                        )?;
+                        archive.stage = ArchiveStage::Committing;
+                        archive.next_at_ms = now;
+                        write_archive(core, &archive)?;
+                        Ok(None)
+                    }
+                    Some(JobPhase::Failed | JobPhase::Cancelled | JobPhase::Ready) | None => {
+                        self.handoff_failed(entry, &archive, "source_failed", report)
+                    }
+                    Some(JobPhase::Encoding | JobPhase::Sending | JobPhase::Blocked) => {
+                        archive.next_at_ms = now.saturating_add(200);
+                        write_archive(core, &archive)?;
+                        Ok(None)
+                    }
+                }
+            }
+            ArchiveStage::Committing => {
+                let answered = core.archives.handoff(&archive.attempt(self));
+                kp::kp_h4(&archive.record.operation_id);
+                match answered {
+                    Ok(ArchiveAnswer::Committed) => {
+                        self.commit_handoff(entry, &archive)?;
+                        report.committed += 1;
+                        Ok(None)
+                    }
+                    Ok(ArchiveAnswer::Refused | ArchiveAnswer::Expired) => {
+                        // Never run again on a refusal alone: the store's word settles it.
+                        archive.stage = ArchiveStage::Abandoning;
+                        archive.next_at_ms = now;
+                        write_archive(core, &archive)?;
+                        Ok(None)
+                    }
+                    Ok(ArchiveAnswer::Superseded) => {
+                        self.handoff_failed(entry, &archive, "aborted", report)
+                    }
+                    Ok(ArchiveAnswer::Abandoned) => {
+                        self.handoff_failed(entry, &archive, "target_failed", report)
+                    }
+                    Ok(ArchiveAnswer::Deleted) => {
+                        self.handoff_deleted(entry, &archive, report)?;
+                        Ok(None)
+                    }
+                    Err(error) => {
+                        tracing::info!(sandbox = %archive.sandbox, %error, "a handoff's commit is sent again");
+                        if now > archive.record.commit_not_after_ms {
+                            archive.stage = ArchiveStage::Abandoning;
+                        }
+                        archive.next_at_ms = now.saturating_add(1_000);
+                        write_archive(core, &archive)?;
+                        report.retried += 1;
+                        Ok(None)
+                    }
+                }
+            }
+            ArchiveStage::Abandoning => {
+                let answered = core.archives.abandon(&archive.attempt(self));
+                kp::kp_h5(&archive.record.operation_id);
+                match answered {
+                    Ok(ArchiveAnswer::Committed) => {
+                        self.commit_handoff(entry, &archive)?;
+                        report.committed += 1;
+                        Ok(None)
+                    }
+                    Ok(ArchiveAnswer::Deleted) => {
+                        self.handoff_deleted(entry, &archive, report)?;
+                        Ok(None)
+                    }
+                    Ok(_) => self.handoff_failed(entry, &archive, "target_failed", report),
+                    Err(error) => {
+                        tracing::info!(sandbox = %archive.sandbox, %error, "a handoff's abandon is sent again");
+                        archive.next_at_ms = now.saturating_add(1_000);
+                        write_archive(core, &archive)?;
+                        report.retried += 1;
+                        Ok(None)
+                    }
+                }
+            }
+        }
+    }
+
+    /// The handoff committed on the source: the held VM ends, and the row ends with its
+    /// checkpoint kept as a copy until its release.
+    fn commit_handoff(&self, entry: &SandboxEntry, archive: &Archive) -> Result<()> {
+        kp::kp_hc(&archive.record.operation_id);
+        self.end_held(&archive.sandbox, archive.record.operation_id);
+        self.commit_archived(entry, archive)
+    }
+
+    /// The store says the sandbox is deleted: the held VM and the run end.
+    fn handoff_deleted(
+        &self,
+        entry: &std::sync::Arc<SandboxEntry>,
+        archive: &Archive,
+        report: &mut ArchiveReport,
+    ) -> Result<()> {
+        self.end_held(&archive.sandbox, archive.record.operation_id);
+        end_run(
+            &self.core,
+            entry,
+            &OperationId::new_create(),
+            None,
+            Some("deleted"),
+            false,
+        )?;
+        self.cancel_archive_publication(archive);
+        delete_archive(&self.core, archive)?;
+        report.ended += 1;
+        Ok(())
+    }
+
+    /// A handoff that did not commit rolls back: its publication is cancelled, the row is
+    /// paused again and the archive row goes, then the held VM runs again (or the checkpoint
+    /// restore is owed), and the migration is told where the sandbox is.
+    fn handoff_failed(
+        &self,
+        entry: &std::sync::Arc<SandboxEntry>,
+        archive: &Archive,
+        reason: &'static str,
+        report: &mut ArchiveReport,
+    ) -> Result<Option<(ArchiveAttempt, &'static str)>> {
+        let core = &self.core;
+        let Some(handoff) = archive.record.handoff.clone() else {
+            return Ok(None);
+        };
+        let attempt = archive.attempt(self);
+        self.cancel_archive_publication(archive);
+        set_state(core, entry, &archive.record.operation_id, NodeState::Paused)?;
+        delete_archive(core, archive)?;
+        report.ended += 1;
+        kp::kp_hr(&archive.record.operation_id);
+        let entry = core
+            .row_any(&archive.sandbox)?
+            .unwrap_or_else(|| entry.clone());
+        let (owed, failure) = self.roll_back(&entry, &handoff, reason)?;
+        match owed {
+            Owed::Nothing => {
+                self.tell_handoff(&attempt, failure);
+                Ok(None)
+            }
+            Owed::Restore { reason } => Ok(Some((attempt, reason))),
+        }
+    }
+
+    /// An attempt that cannot commit: an operation's archive ends and the operation is told
+    /// why; the node's own arms a fresh attempt, so the checkpoint never stays on the node.
+    fn attempt_failed(
+        &self,
+        entry: &std::sync::Arc<SandboxEntry>,
+        mut archive: Archive,
+        reason: &str,
+        report: &mut ArchiveReport,
+    ) -> Result<()> {
+        let core = &self.core;
+        let operation = archive.record.operation_id;
+        set_state(core, entry, &operation, NodeState::Paused)?;
+        self.cancel_archive_publication(&archive);
+        match archive.record.owner {
+            // A handoff's failures are its own (its rollback); one met here ends the archive.
+            ArchiveOwner::Operation | ArchiveOwner::Handoff => {
+                if let Err(error) = core.archives.fail(&archive.attempt(self), reason) {
+                    tracing::info!(sandbox = %archive.sandbox, %error, "an archive's failure was not told");
+                }
+                delete_archive(core, &archive)?;
+                report.ended += 1;
+            }
+            ArchiveOwner::Node => {
+                archive.record.publication = None;
+                archive.stage = ArchiveStage::Due;
+                archive.attempt = archive.attempt.saturating_add(1);
+                archive.record.commit_not_after_ms = 0;
+                archive.record.backoff_ms = 0;
+                backoff(core, &mut archive, core.now_ms());
+                write_archive(core, &archive)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The archive committed: the row ends archived, and its checkpoint stays as a kept copy.
+    fn commit_archived(&self, entry: &SandboxEntry, archive: &Archive) -> Result<()> {
+        let core = &self.core;
+        let now = core.now_ms();
+        let draft = ended_draft(entry, Some("archived"), false, now)?;
+        core.commit(
+            &archive.record.operation_id,
+            WriterUse::Step,
+            entry.sandbox_id,
+            Some(draft),
+            &[],
+            None,
+        )?;
+        // The sandbox ends here: its mounts' rows go, and its live mount count is given back.
+        if let Err(error) = core.mounts.release(entry.sandbox_id) {
+            tracing::warn!(sandbox = %entry.sandbox_id, %error, "an archived sandbox's mounts were not released");
+        }
+        self.keep_copy(archive)?;
+        delete_archive(core, archive)?;
+        if let Err(error) = self.publication_readied(archive.artifact) {
+            tracing::debug!(artifact = %archive.artifact, %error, "an archive's publication was not ended");
+        }
+        Ok(())
+    }
+
+    fn keep_copy(&self, archive: &Archive) -> Result<()> {
+        let core = &self.core;
+        let row = KeptCopyRow {
+            artifact_id: archive.artifact,
+            kept_at_ms: core.now_ms(),
+            body: BodyCodec::json(
+                "kept_copies",
+                &serde_json::json!({ "sandbox_id": archive.sandbox.to_string() }),
+            )
+            .context(StoreSnafu)?,
+        };
+        let held = core
+            .store
+            .node()
+            .read(|view| view.artifact(&archive.artifact))
+            .context(StoreSnafu)?
+            .is_some();
+        if !held {
+            return Ok(());
+        }
+        core.store
+            .node()
+            .write(WriterUse::StepRecords, |txn| txn.put_kept_copy(&row))
+            .context(StoreSnafu)
+    }
+
+    fn cancel_archive_publication(&self, archive: &Archive) {
+        if let Err(error) = self.cancel_publication(archive.artifact) {
+            tracing::debug!(artifact = %archive.artifact, %error, "an archive's publication was not cancelled");
+        }
+    }
+
+    /// A local resume settles the paused sandbox's archive first, on the node: a `due` archive
+    /// is cleared, a `publishing` one cleared and its publication stopped (its operation told it
+    /// was overtaken), and a `committing` or `abandoning` one settled by an abandon: `committed`
+    /// archives the sandbox, which the resume refuses (the archived path resumes it); `abandoned`
+    /// lets the resume go on. No answer refuses the resume, retryably.
+    pub(crate) fn settle_archive_for_resume(
+        &self,
+        entry: &std::sync::Arc<SandboxEntry>,
+    ) -> Result<()> {
+        let core = &self.core;
+        let sandbox = entry.sandbox_id;
+        let Some(archive) = read_archive(core, &sandbox)? else {
+            if entry.state == NodeState::Archiving {
+                set_state(core, entry, &OperationId::new_create(), NodeState::Paused)?;
+            }
+            return Ok(());
+        };
+        if archive.record.handoff.is_some() {
+            // Until the commit is decided, only the handoff's own rollback runs the guest.
+            return Err(EngineError::ArchiveSettling {
+                sandbox,
+                reason: "a handoff of the sandbox is undecided".to_owned(),
+                location: snafu::location!(),
+            });
+        }
+        match archive.stage {
+            ArchiveStage::Due => delete_archive(core, &archive),
+            ArchiveStage::Publishing => {
+                self.cancel_archive_publication(&archive);
+                if archive.record.owner == ArchiveOwner::Operation
+                    && let Err(error) = core.archives.fail(&archive.attempt(self), "resumed")
+                {
+                    tracing::info!(%sandbox, %error, "an overtaken archive's operation was not told");
+                }
+                delete_archive(core, &archive)
+            }
+            ArchiveStage::Committing | ArchiveStage::Abandoning => {
+                let answered = if core.archives.available() {
+                    core.archives.abandon(&archive.attempt(self))
+                } else {
+                    Err(agentrun_error::BoxError::new(EngineError::invalid(
+                        "the node has no archive authority",
+                    )))
+                };
+                match answered {
+                    Ok(ArchiveAnswer::Committed) => {
+                        self.commit_archived(entry, &archive)?;
+                        Err(EngineError::Archived {
+                            sandbox,
+                            location: snafu::location!(),
+                        })
+                    }
+                    Ok(ArchiveAnswer::Abandoned | ArchiveAnswer::Superseded) => {
+                        set_state(core, entry, &archive.record.operation_id, NodeState::Paused)?;
+                        self.cancel_archive_publication(&archive);
+                        delete_archive(core, &archive)
+                    }
+                    Ok(ArchiveAnswer::Deleted) => {
+                        end_run(
+                            core,
+                            entry,
+                            &OperationId::new_create(),
+                            None,
+                            Some("deleted"),
+                            false,
+                        )?;
+                        delete_archive(core, &archive)?;
+                        Err(EngineError::NotFound {
+                            sandbox,
+                            location: snafu::location!(),
+                        })
+                    }
+                    Ok(ArchiveAnswer::Expired | ArchiveAnswer::Refused) => {
+                        Err(EngineError::ArchiveSettling {
+                            sandbox,
+                            reason: "the attempt expired and its abandon is owed".to_owned(),
+                            location: snafu::location!(),
+                        })
+                    }
+                    Err(error) => Err(EngineError::ArchiveSettling {
+                        sandbox,
+                        reason: error.to_string(),
+                        location: snafu::location!(),
+                    }),
+                }
+            }
+        }
+    }
+
+    /// Removes the kept copies past their age: their checkpoints and records. Answers how many.
+    pub(crate) fn remove_kept_copies(&self) -> usize {
+        let core = &self.core;
+        let max_age =
+            i64::try_from(core.settings.kept_copy_max_age.as_millis()).unwrap_or(i64::MAX);
+        let cutoff = core.now_ms().saturating_sub(max_age);
+        let kept = match core
+            .store
+            .node()
+            .read(|view| view.kept_copies_before(cutoff, PASS))
+        {
+            Ok(kept) => kept,
+            Err(error) => {
+                tracing::warn!(%error, "the kept copies do not read");
+                return 0;
+            }
+        };
+        let mut removed = 0;
+        for copy in kept {
+            let directory = crate::entry::create::load_checkpoint(core, &copy.artifact_id)
+                .ok()
+                .map(|record| std::path::PathBuf::from(record.directory));
+            if let Some(directory) = &directory
+                && let Err(error) = crate::entry::capture::remove_checkpoint(
+                    core,
+                    OperationId::new_create(),
+                    directory,
+                )
+            {
+                tracing::warn!(%error, "a kept copy's checkpoint was not removed");
+                continue;
+            }
+            match core.store.node().write(WriterUse::StepRecords, |txn| {
+                txn.delete_artifact(&copy.artifact_id)
+            }) {
+                Ok(_) => removed += 1,
+                Err(error) => tracing::warn!(%error, "a kept copy's record was not removed"),
+            }
+        }
+        removed
+    }
+}
+
+#[cfg(test)]
+#[path = "archive.test.rs"]
+mod tests;

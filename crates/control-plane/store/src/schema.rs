@@ -1,0 +1,624 @@
+//! The schema as data: every table, its columns, its key, its unique and partial indexes, and the
+//! layout number. Each backend renders its own definitions from these declarations, so a table is
+//! declared once for both.
+//!
+//! A change of a declared table or index changes [`canonical_text`]; a test pins the digest of that
+//! text for every layout number ever used, so the change fails until [`LAYOUT`] moves to a new number.
+
+/// The layout number this build declares. A number is never used twice.
+pub const LAYOUT: i64 = 1;
+
+/// A column's type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColumnType {
+    /// A signed 64-bit integer.
+    Int,
+    /// Text, ordered by bytes.
+    Text,
+}
+
+/// One column.
+#[derive(Debug)]
+pub struct Column {
+    pub name: &'static str,
+    pub ty: ColumnType,
+    pub nullable: bool,
+}
+
+/// The rows a partial index covers.
+#[derive(Debug)]
+pub enum Partial {
+    /// Rows whose column equals the value.
+    Equals(&'static str, i64),
+    /// Rows whose text column equals the value.
+    EqualsText(&'static str, &'static str),
+    /// Rows whose column is not null.
+    NotNull(&'static str),
+}
+
+/// One index.
+#[derive(Debug)]
+pub struct Index {
+    pub name: &'static str,
+    pub columns: &'static [&'static str],
+    pub unique: bool,
+    pub partial: Option<Partial>,
+}
+
+/// A reference from columns of one table to the key of another.
+#[derive(Debug)]
+pub struct ForeignKey {
+    pub columns: &'static [&'static str],
+    pub table: Table,
+}
+
+/// One table.
+#[derive(Debug)]
+pub struct TableDef {
+    pub name: &'static str,
+    pub columns: &'static [Column],
+    pub key: &'static [&'static str],
+    pub indexes: &'static [Index],
+    pub foreign_keys: &'static [ForeignKey],
+    /// Only the SQLite backend declares it (the stamp counter).
+    pub sqlite_only: bool,
+}
+
+impl TableDef {
+    /// The position of a column.
+    pub fn position(&self, column: &str) -> Option<usize> {
+        self.columns.iter().position(|c| c.name == column)
+    }
+
+    /// The positions of the key's columns, in key order.
+    pub fn key_positions(&self) -> impl Iterator<Item = usize> + '_ {
+        self.key
+            .iter()
+            .filter_map(|k| self.columns.iter().position(|c| c.name == *k))
+    }
+}
+
+const fn int(name: &'static str) -> Column {
+    Column {
+        name,
+        ty: ColumnType::Int,
+        nullable: false,
+    }
+}
+
+const fn int_null(name: &'static str) -> Column {
+    Column {
+        name,
+        ty: ColumnType::Int,
+        nullable: true,
+    }
+}
+
+const fn text(name: &'static str) -> Column {
+    Column {
+        name,
+        ty: ColumnType::Text,
+        nullable: false,
+    }
+}
+
+const fn text_null(name: &'static str) -> Column {
+    Column {
+        name,
+        ty: ColumnType::Text,
+        nullable: true,
+    }
+}
+
+const fn index(name: &'static str, columns: &'static [&'static str]) -> Index {
+    Index {
+        name,
+        columns,
+        unique: false,
+        partial: None,
+    }
+}
+
+const fn unique(name: &'static str, columns: &'static [&'static str]) -> Index {
+    Index {
+        name,
+        columns,
+        unique: true,
+        partial: None,
+    }
+}
+
+const fn partial(name: &'static str, columns: &'static [&'static str], when: Partial) -> Index {
+    Index {
+        name,
+        columns,
+        unique: false,
+        partial: Some(when),
+    }
+}
+
+macro_rules! tables {
+    ($($variant:ident => $def:expr;)*) => {
+        /// Every table of the store.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum Table {
+            $($variant,)*
+        }
+
+        impl Table {
+            /// Every table, in creation order (a referenced table first).
+            pub const ALL: &'static [Table] = &[$(Table::$variant,)*];
+
+            /// The table's declaration.
+            pub fn def(self) -> &'static TableDef {
+                match self {
+                    $(Table::$variant => {
+                        static DEF: TableDef = $def;
+                        &DEF
+                    })*
+                }
+            }
+        }
+    };
+}
+
+tables! {
+    StoreLayout => TableDef {
+        name: "store_layout",
+        columns: &[int("layout")],
+        key: &["layout"],
+        indexes: &[],
+        foreign_keys: &[],
+        sqlite_only: false,
+    };
+    Stamps => TableDef {
+        name: "stamps",
+        columns: &[text("name"), int("value")],
+        key: &["name"],
+        indexes: &[],
+        foreign_keys: &[],
+        sqlite_only: true,
+    };
+    Tenants => TableDef {
+        name: "tenants",
+        columns: &[text("tenant_id"), text("name"), int("created_at"), int("policy_stamp")],
+        key: &["tenant_id"],
+        indexes: &[unique("tenants_name", &["name"]), index("tenants_policy_stamp", &["policy_stamp"])],
+        foreign_keys: &[],
+        sqlite_only: false,
+    };
+    TenantPolicies => TableDef {
+        name: "tenant_policies",
+        columns: &[text("tenant_id"), text("body")],
+        key: &["tenant_id"],
+        indexes: &[],
+        foreign_keys: &[ForeignKey { columns: &["tenant_id"], table: Table::Tenants }],
+        sqlite_only: false,
+    };
+    WarmProfiles => TableDef {
+        name: "warm_profiles",
+        columns: &[
+            text("tenant_id"),
+            text("profile_id"),
+            text("source_text"),
+            text("body"),
+            text_null("last_failure"),
+            int("created_at"),
+            int("updated_at"),
+        ],
+        key: &["tenant_id", "profile_id"],
+        indexes: &[unique("warm_profiles_source", &["tenant_id", "source_text"])],
+        foreign_keys: &[ForeignKey { columns: &["tenant_id"], table: Table::Tenants }],
+        sqlite_only: false,
+    };
+    Nodes => TableDef {
+        name: "nodes",
+        columns: &[
+            text("node_id"),
+            text("instance_uid"),
+            text("node_tag"),
+            int("admitted"),
+            text_null("withdrawal"),
+            int("last_contact_at"),
+            int("updated_at"),
+            int("stamp"),
+            text("body"),
+        ],
+        key: &["node_id", "instance_uid"],
+        indexes: &[index("nodes_stamp", &["stamp"])],
+        foreign_keys: &[],
+        sqlite_only: false,
+    };
+    NodeTags => TableDef {
+        name: "node_tags",
+        columns: &[text("tag"), text("node_id"), int("bound_at")],
+        key: &["tag"],
+        indexes: &[unique("node_tags_node", &["node_id"])],
+        foreign_keys: &[],
+        sqlite_only: false,
+    };
+    Tenures => TableDef {
+        name: "tenures",
+        columns: &[
+            text("name"),
+            text("holder"),
+            int("fence"),
+            int("lease_until"),
+            int("observer_resumed_at"),
+        ],
+        key: &["name"],
+        indexes: &[],
+        foreign_keys: &[],
+        sqlite_only: false,
+    };
+    Operations => TableDef {
+        name: "operations",
+        columns: &[
+            text("operation_id"),
+            text("tenant_id"),
+            text("kind"),
+            text("idempotency_key"),
+            text("request_digest"),
+            text_null("sandbox_id"),
+            int("revision"),
+            int("open"),
+            int_null("deadline_at"),
+            text_null("lease_holder"),
+            int("lease_fence"),
+            int("lease_until"),
+            int("stamp"),
+            int("created_at"),
+            int("updated_at"),
+            int_null("ended_at"),
+            text("body"),
+        ],
+        key: &["operation_id"],
+        indexes: &[
+            partial("operations_open", &["stamp"], Partial::Equals("open", 1)),
+            index("operations_ended", &["ended_at"]),
+        ],
+        foreign_keys: &[],
+        sqlite_only: false,
+    };
+    Anchors => TableDef {
+        name: "anchors",
+        columns: &[
+            text("sandbox_id"),
+            text("tenant_id"),
+            text("state"),
+            int("tenancy"),
+            text_null("owner_node"),
+            text_null("owner_instance"),
+            int("pending"),
+            int("replicated"),
+            int_null("written_at"),
+            int("updated_at"),
+            text("body"),
+        ],
+        key: &["sandbox_id"],
+        indexes: &[
+            partial("anchors_pending", &["sandbox_id"], Partial::Equals("pending", 1)),
+            partial(
+                "anchors_replicated",
+                &["owner_node", "owner_instance", "sandbox_id"],
+                Partial::Equals("replicated", 1),
+            ),
+            partial("anchors_tombstones", &["written_at"], Partial::NotNull("written_at")),
+            index("anchors_tenant_state", &["tenant_id", "state", "sandbox_id"]),
+        ],
+        foreign_keys: &[],
+        sqlite_only: false,
+    };
+    ArchiveAttempts => TableDef {
+        name: "archive_attempts",
+        columns: &[
+            text("attempt_id"),
+            text("sandbox_id"),
+            text("artifact_id"),
+            int("tenancy"),
+            int("commit_not_after"),
+            text("node_id"),
+            text("outcome"),
+        ],
+        key: &["attempt_id"],
+        indexes: &[index("archive_attempts_deadline", &["commit_not_after"])],
+        foreign_keys: &[],
+        sqlite_only: false,
+    };
+    ArchiveObjects => TableDef {
+        name: "archive_objects",
+        columns: &[
+            text("artifact_id"),
+            text("object_digest"),
+            text("sandbox_id"),
+            text("node_id"),
+            int("indexed_at"),
+        ],
+        key: &["artifact_id", "object_digest"],
+        indexes: &[index("archive_objects_indexed", &["indexed_at"])],
+        foreign_keys: &[],
+        sqlite_only: false,
+    };
+    Handoffs => TableDef {
+        name: "handoffs",
+        columns: &[text("sandbox_id"), text("operation_id"), int("assigned_at"), text("body")],
+        key: &["sandbox_id"],
+        indexes: &[index("handoffs_operation", &["operation_id"])],
+        foreign_keys: &[],
+        sqlite_only: false,
+    };
+    Evacuations => TableDef {
+        name: "evacuations",
+        columns: &[
+            text("node_id"),
+            text("instance_uid"),
+            text("state"),
+            int("deadline_at"),
+            text("body"),
+        ],
+        key: &["node_id"],
+        indexes: &[index("evacuations_state", &["state", "node_id"])],
+        foreign_keys: &[],
+        sqlite_only: false,
+    };
+    NodeNotices => TableDef {
+        name: "node_notices",
+        columns: &[
+            text("kind"),
+            text("subject"),
+            text("node_id"),
+            int("notice_id"),
+            text_null("instance_uid"),
+            text("tenant_id"),
+            int("owed_at"),
+        ],
+        key: &["kind", "subject", "node_id"],
+        indexes: &[unique("node_notices_id", &["notice_id"])],
+        foreign_keys: &[],
+        sqlite_only: false,
+    };
+    Artifacts => TableDef {
+        name: "artifacts",
+        columns: &[
+            text("artifact_id"),
+            text("tenant_id"),
+            text("kind"),
+            text("state"),
+            text_null("manifest_digest"),
+            text_null("parent_id"),
+            int("refcount"),
+            text_null("operation_id"),
+            int_null("ready_revision"),
+            int_null("deleted_at"),
+            int("updated_at"),
+            text("body"),
+        ],
+        key: &["artifact_id"],
+        indexes: &[
+            index("artifacts_tenant", &["tenant_id", "state", "kind"]),
+            index("artifacts_parent", &["parent_id"]),
+            index("artifacts_state", &["state", "deleted_at"]),
+        ],
+        foreign_keys: &[ForeignKey { columns: &["parent_id"], table: Table::Artifacts }],
+        sqlite_only: false,
+    };
+    ArtifactContents => TableDef {
+        name: "artifact_contents",
+        columns: &[text("artifact_id"), text_null("manifest"), text("objects")],
+        key: &["artifact_id"],
+        indexes: &[],
+        foreign_keys: &[ForeignKey { columns: &["artifact_id"], table: Table::Artifacts }],
+        sqlite_only: false,
+    };
+    ArtifactRefs => TableDef {
+        name: "artifact_refs",
+        columns: &[text("artifact_id"), text("holder"), text("kind")],
+        key: &["artifact_id", "holder"],
+        indexes: &[index("artifact_refs_holder", &["holder"])],
+        foreign_keys: &[ForeignKey { columns: &["artifact_id"], table: Table::Artifacts }],
+        sqlite_only: false,
+    };
+    ArtifactGrants => TableDef {
+        name: "artifact_grants",
+        columns: &[text("artifact_id"), text("grantee")],
+        key: &["artifact_id", "grantee"],
+        indexes: &[index("artifact_grants_grantee", &["grantee"])],
+        foreign_keys: &[ForeignKey { columns: &["artifact_id"], table: Table::Artifacts }],
+        sqlite_only: false,
+    };
+    ArtifactBlobs => TableDef {
+        name: "artifact_blobs",
+        columns: &[text("digest"), text("artifact_id")],
+        key: &["digest", "artifact_id"],
+        indexes: &[index("artifact_blobs_artifact", &["artifact_id"])],
+        foreign_keys: &[ForeignKey { columns: &["artifact_id"], table: Table::Artifacts }],
+        sqlite_only: false,
+    };
+    ArtifactCopies => TableDef {
+        name: "artifact_copies",
+        columns: &[
+            text("origin"),
+            text("copy_key"),
+            text("object"),
+            text_null("artifact_id"),
+            text("state"),
+        ],
+        key: &["origin", "copy_key"],
+        indexes: &[index("artifact_copies_object", &["object"])],
+        foreign_keys: &[],
+        sqlite_only: false,
+    };
+    Condemnations => TableDef {
+        name: "condemnations",
+        columns: &[
+            text("origin"),
+            int("condemnation_id"),
+            int("fence"),
+            text("state"),
+            text("body"),
+        ],
+        key: &["origin", "condemnation_id"],
+        indexes: &[index("condemnations_state", &["state", "origin"])],
+        foreign_keys: &[],
+        sqlite_only: false,
+    };
+    TemplateNames => TableDef {
+        name: "template_names",
+        columns: &[text("owner"), text("name"), text_null("distribution_level"), text("body")],
+        key: &["owner", "name"],
+        indexes: &[partial(
+            "template_names_distributed",
+            &["owner", "name"],
+            Partial::NotNull("distribution_level"),
+        )],
+        foreign_keys: &[],
+        sqlite_only: false,
+    };
+    Templates => TableDef {
+        name: "templates",
+        columns: &[
+            text("owner"),
+            text("name"),
+            int("version"),
+            text("artifact_id"),
+            text_null("tools_release"),
+            text("content_key"),
+            text("body"),
+        ],
+        key: &["owner", "name", "version"],
+        indexes: &[index("templates_artifact", &["artifact_id"])],
+        foreign_keys: &[],
+        sqlite_only: false,
+    };
+    TemplateStartups => TableDef {
+        name: "template_startups",
+        columns: &[
+            text("owner"),
+            text("name"),
+            int("version"),
+            text("node_class"),
+            text("artifact_id"),
+            text("state"),
+            text("made_by"),
+            text("body"),
+        ],
+        key: &["owner", "name", "version", "node_class"],
+        indexes: &[],
+        foreign_keys: &[],
+        sqlite_only: false,
+    };
+    TemplateCatalogMarks => TableDef {
+        name: "template_catalog_marks",
+        columns: &[text("owner"), text("name"), int("stamp")],
+        key: &["owner", "name"],
+        indexes: &[index("template_catalog_marks_stamp", &["stamp"])],
+        foreign_keys: &[],
+        sqlite_only: false,
+    };
+    ToolkitHosts => TableDef {
+        name: "toolkit_hosts",
+        columns: &[text("host")],
+        key: &["host"],
+        indexes: &[],
+        foreign_keys: &[],
+        sqlite_only: false,
+    };
+    ToolsReleases => TableDef {
+        name: "tools_releases",
+        columns: &[
+            text("release"),
+            text("state"),
+            int_null("active_since"),
+            int("created_at"),
+            text("body"),
+        ],
+        key: &["release"],
+        indexes: &[],
+        foreign_keys: &[],
+        sqlite_only: false,
+    };
+    NetworkPolicyContents => TableDef {
+        name: "network_policy_contents",
+        columns: &[text("tenant_id"), text("digest"), text("body")],
+        key: &["tenant_id", "digest"],
+        indexes: &[],
+        foreign_keys: &[],
+        sqlite_only: false,
+    };
+    NetworkPolicyVersions => TableDef {
+        name: "network_policy_versions",
+        columns: &[
+            text("tenant_id"),
+            text("policy_id"),
+            text("version"),
+            text("digest"),
+            text("state"),
+            int("revision"),
+        ],
+        key: &["tenant_id", "policy_id", "version"],
+        indexes: &[],
+        foreign_keys: &[],
+        sqlite_only: false,
+    };
+    NetworkPolicyChanges => TableDef {
+        name: "network_policy_changes",
+        columns: &[
+            text("tenant_id"),
+            int("revision"),
+            text("policy_id"),
+            text("version"),
+        ],
+        key: &["tenant_id", "revision"],
+        indexes: &[],
+        foreign_keys: &[],
+        sqlite_only: false,
+    };
+    TenantNetworkCatalogs => TableDef {
+        name: "tenant_network_catalogs",
+        columns: &[text("tenant_id"), text("epoch"), int("revision"), int("floor")],
+        key: &["tenant_id"],
+        indexes: &[],
+        foreign_keys: &[],
+        sqlite_only: false,
+    };
+}
+
+/// The canonical text of every declaration, hashed by the layout test.
+pub fn canonical_text() -> String {
+    let mut out = String::new();
+    for table in Table::ALL {
+        let def = table.def();
+        out.push_str(&format!(
+            "table {} sqlite_only={}\n",
+            def.name, def.sqlite_only
+        ));
+        for c in def.columns {
+            out.push_str(&format!(
+                "  column {} {:?} nullable={}\n",
+                c.name, c.ty, c.nullable
+            ));
+        }
+        out.push_str(&format!("  key {}\n", def.key.join(",")));
+        for i in def.indexes {
+            out.push_str(&format!(
+                "  index {} {} unique={} partial={:?}\n",
+                i.name,
+                i.columns.join(","),
+                i.unique,
+                i.partial
+            ));
+        }
+        for f in def.foreign_keys {
+            out.push_str(&format!(
+                "  foreign {} -> {}\n",
+                f.columns.join(","),
+                f.table.def().name
+            ));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+#[path = "schema.test.rs"]
+mod tests;

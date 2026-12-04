@@ -1,0 +1,161 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Thu, 3 Dec 2026 01:27:23 +0800
+Subject: [PATCH] block: a local COW drive's descriptor is its current writer's
+
+A local COW drive kept the descriptor the device opened first, and a
+clone of it for each queue, for its life: after a cut the drive's
+queries (the block attributes of its file) named the writer it left,
+and the drive pinned that writer's inode open beside the chain that
+reads it. The engine already holds the descriptor that locks the
+writer it serves; the drive now answers its file from it and closes
+the one the device opened, so after a switch the drive names the new
+writer and keeps no descriptor of the one it left.
+
+Tests: local_cow_drive.rs (the descriptor's inode before and after a
+two-queue switch; the left writer is open only for the chain).
+---
+ .../virtio/block/virtio/io/local_cow.rs       | 22 +++---
+ .../virtio/block/virtio/local_cow_drive.rs    | 67 +++++++++++++++++++
+ 2 files changed, 78 insertions(+), 11 deletions(-)
+
+diff --git a/src/vmm/src/devices/virtio/block/virtio/io/local_cow.rs b/src/vmm/src/devices/virtio/block/virtio/io/local_cow.rs
+index c6f5afb..222a661 100644
+--- a/src/vmm/src/devices/virtio/block/virtio/io/local_cow.rs
++++ b/src/vmm/src/devices/virtio/block/virtio/io/local_cow.rs
+@@ -10,6 +10,10 @@
+ //! each map to one engine operation, run on the thread that serves the queue, each kernel call
+ //! through that thread's ring. A read marks the guest pages it names dirty when the engine admits
+ //! it and again when it completes, whether it succeeded or not.
++//!
++//! The drive's descriptor is its current writer's, the one that holds the writer's lock: after a
++//! switch the drive's queries name the new writer, and the drive keeps no descriptor of the writer
++//! it left, which only the chain reading it holds.
+ 
+ use std::fs::File;
+ use std::io::{IoSlice, IoSliceMut};
+@@ -38,8 +42,6 @@ pub enum LocalCowError {
+ #[derive(Debug)]
+ pub struct LocalCowEngine {
+     engine: CowEngine,
+-    /// The writer as the drive opened it: its identity, and the queries of its file.
+-    file: File,
+ }
+ 
+ fn engine_err(err: agentrun_cow::EngineError) -> LocalCowError {
+@@ -106,20 +108,18 @@ fn total(segments: &[(GuestAddress, u32)]) -> u32 {
+ }
+ 
+ impl LocalCowEngine {
+-    /// Opens the writer the drive at `path` names; `file` is the drive as the device opened it.
++    /// Opens the writer the drive at `path` names. `file` is the drive as the device opened it:
++    /// it is closed here, so the drive pins no writer but the one its engine serves.
+     pub fn open(path: &Path, file: File) -> Result<Self, LocalCowError> {
+         let engine = CowEngine::open(path, engine_options()?).map_err(engine_err)?;
+-        Ok(LocalCowEngine { engine, file })
++        drop(file);
++        Ok(LocalCowEngine { engine })
+     }
+ 
+     /// The engine of another queue of the drive, over the same image.
+     pub fn attach(&self) -> Result<Self, LocalCowError> {
+         let engine = self.engine.attach().map_err(engine_err)?;
+-        let file = self
+-            .file
+-            .try_clone()
+-            .map_err(|err| LocalCowError::Engine(err.to_string()))?;
+-        Ok(LocalCowEngine { engine, file })
++        Ok(LocalCowEngine { engine })
+     }
+ 
+     /// The drive's size in bytes: the delta header's.
+@@ -132,9 +132,9 @@ impl LocalCowEngine {
+         self.engine.writer_path()
+     }
+ 
+-    /// The drive as the device opened it.
++    /// The writer the engine serves now, as the descriptor that holds its lock.
+     pub fn file(&self) -> &File {
+-        &self.file
++        self.engine.writer_file()
+     }
+ 
+     /// The engine.
+diff --git a/src/vmm/src/devices/virtio/block/virtio/local_cow_drive.rs b/src/vmm/src/devices/virtio/block/virtio/local_cow_drive.rs
+index c8dcfbf..b2c59d8 100644
+--- a/src/vmm/src/devices/virtio/block/virtio/local_cow_drive.rs
++++ b/src/vmm/src/devices/virtio/block/virtio/local_cow_drive.rs
+@@ -265,6 +265,73 @@ mod tests {
+         apply(&mut engine, &update).unwrap_err();
+         assert_eq!(engine.writer_path(), child.canonicalize().unwrap());
+     }
++
++    /// The descriptors of this process open on the file at `path`.
++    fn open_descriptors(path: &std::path::Path) -> usize {
++        use std::os::unix::fs::MetadataExt;
++        let want = std::fs::metadata(path).unwrap();
++        std::fs::read_dir("/proc/self/fd")
++            .unwrap()
++            .flatten()
++            .filter_map(|entry| std::fs::metadata(entry.path()).ok())
++            .filter(|meta| meta.dev() == want.dev() && meta.ino() == want.ino())
++            .count()
++    }
++
++    #[test]
++    fn test_the_drive_descriptor_follows_a_switch() {
++        use std::os::unix::fs::MetadataExt;
++
++        let (dir, drive) = delta_drive(4 << 20);
++        let writer = dir.as_path().join("disk.cow");
++        let mut engine = LocalCowEngine::open(&drive, File::open(&drive).unwrap()).unwrap();
++        let mut second = engine.attach().unwrap();
++        assert_eq!(
++            engine.file().metadata().unwrap().ino(),
++            std::fs::metadata(&writer).unwrap().ino()
++        );
++        // The writer's lock is the only descriptor the drive holds of it (one per engine), not
++        // the file the device opened.
++        assert_eq!(open_descriptors(&writer), 2);
++
++        let child = dir.as_path().join("disk.1.cow");
++        let header = DeltaHeader {
++            size: 4 << 20,
++            sealed: false,
++            parent_kind: ParentKind::SealedDelta,
++            parent_name: "disk.cow".into(),
++            flush_policy: FlushPolicy::Order,
++            payload_cache: PayloadCache::PageCache,
++            level: 0,
++            part_kind: PartKind::Payload,
++            allocate_ahead: 0,
++            rebase: false,
++            remote: None,
++        };
++        agentrun_cow::file::create_delta(&child, &header).unwrap();
++        let CowUpdate::Switch(path) = cow_update(engine.writer_path(), child.to_str().unwrap()).unwrap()
++        else {
++            panic!("the child's path is not a switch");
++        };
++        // Both engines join; the last applies, and each serves the child at its next request.
++        let asked = agentrun_cow::DriveUpdate::Switch { child: path };
++        engine.engine().join(&asked).unwrap();
++        second.engine().join(&asked).unwrap();
++        let mut buf = [0u8; 512];
++        engine.engine().read(0, &mut buf).unwrap();
++        second.engine().read(0, &mut buf).unwrap();
++
++        let child_ino = std::fs::metadata(&child).unwrap().ino();
++        assert_eq!(engine.file().metadata().unwrap().ino(), child_ino);
++        assert_eq!(second.file().metadata().unwrap().ino(), child_ino);
++        // The left writer is open only for the chain that reads it (once per engine), never
++        // for the drive's descriptor.
++        let held = open_descriptors(&writer);
++        drop(engine);
++        drop(second);
++        assert_eq!(open_descriptors(&writer), 0);
++        assert!(held <= 2, "{held} descriptors of the left writer");
++    }
+ }
+ 
+ /// The engine a restored drive runs on: a drive saved on the local COW engine whose path is now a

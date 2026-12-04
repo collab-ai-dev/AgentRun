@@ -1,0 +1,40 @@
+//! Mutual TLS for the internal hops.
+//!
+//! - **One identity per process** ([`HopIdentity`]): a certificate, its key (a secret file:
+//!   regular, at most 16 KiB, no group or other permission, opened without following a symbolic
+//!   link) and the CA its peers' certificates chain to. Every listener and connector of the
+//!   process shares it; a reload on `SIGHUP` installs the new configurations whole, so rotation
+//!   needs no restart. Every connection is TLS 1.3, with ring as the only provider.
+//! - **Listeners** ([`HopListener`]) serve one [`ListenerMode`]: `loopback-cleartext` (refused at
+//!   start on another address), `trusted-proxy`, `permissive` (TLS or cleartext, told apart by
+//!   the first byte) or `tls`. A peer certificate is required or checked where presented
+//!   ([`PeerCertificates`]). Handshakes run in tasks of their own, 256 at once with 10 s each;
+//!   at most 1,024 handshaken connections wait; an accept error backs off 50 ms. ALPN offers
+//!   `h2` then `http/1.1`; session tickets are stateless.
+//! - **Pooled connectors** ([`PooledConnector`], [`GrpcChannel`]): kept HTTP/2 connections,
+//!   pinged idle every 20 s, closed after 600 s unused, resumed from session tickets, so no
+//!   request waits for a handshake. Every connection sets `TCP_NODELAY`.
+//! - **Caller roles** ([`CallerRole`]): the role a caller's token names, and whether the
+//!   transport of its connection ([`HopPeer`]) can carry it. Checking the token is not this
+//!   crate's business, nor are the peer transport's raw keys.
+
+#![forbid(unsafe_code)]
+
+mod connector;
+mod error;
+mod identity;
+mod listener;
+mod role;
+mod secret;
+#[cfg(test)]
+#[path = "support.test.rs"]
+mod support;
+
+pub use connector::{
+    BoxError, ConnectorSettings, GrpcChannel, HopClientStream, HopConnector, PooledConnector,
+};
+pub use error::Error;
+pub use identity::{CLIENT_ALPN, HopIdentity, IdentityFiles, PeerCertificates, SERVER_ALPN};
+pub use listener::{HopConnection, HopListener, HopStream, ListenerMode, ListenerSettings};
+pub use role::{CallerRole, HopPeer, Transport};
+pub use secret::{MAX_SECRET_BYTES, read_secret_file};

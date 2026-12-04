@@ -1,0 +1,13 @@
+# The operator: one replica (`Recreate`), its resource definitions, and a Role that reads and
+# patches sandboxes and sandbox batches and their status. The only control-plane pod that mounts a
+# service account token.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: agentrun
+      app.kubernetes.io/component: operator
+resources:
+  - crds.yaml
+  - rbac.yaml
+  - deployment.yaml

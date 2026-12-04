@@ -1,0 +1,774 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use agentrun_identity::{TenantId, Uuid};
+use agentrun_internal_api::models as internal;
+use serde_json::json;
+
+use super::*;
+
+fn tenant() -> TenantId {
+    TenantId::parse("t0a1b2c3").unwrap()
+}
+
+fn document(cidr: &str) -> internal::NetworkPolicyDocument {
+    serde_json::from_value(json!({
+        "allow": {"mode": "rules", "rules": [{"transport": "tcp", "cidrs": [cidr]}]},
+        "deny": []
+    }))
+    .unwrap()
+}
+
+fn digest(document: &internal::NetworkPolicyDocument) -> String {
+    let bytes = serde_json::to_vec(document).unwrap();
+    CanonicalPolicy::from_json(&bytes)
+        .unwrap()
+        .digest()
+        .to_string()
+}
+
+fn reference(policy: &str, version: &str) -> internal::NetworkPolicyReference {
+    internal::NetworkPolicyReference {
+        policy_id: policy.into(),
+        version: version.into(),
+    }
+}
+
+fn metadata(
+    policy: &str,
+    version: &str,
+    digest: &str,
+    state: internal::NetworkPolicyVersionState,
+    revision: u64,
+) -> internal::NetworkPolicyMetadata {
+    internal::NetworkPolicyMetadata {
+        tenant_id: tenant().to_string(),
+        reference: reference(policy, version),
+        content_digest: digest.into(),
+        state,
+        revision,
+        catalog_epoch: Uuid::default(),
+    }
+}
+
+fn cursor(mode: internal::NetworkPolicySyncMode, after: u64) -> internal::NetworkPolicyCursor {
+    internal::NetworkPolicyCursor {
+        tenant_id: tenant().to_string(),
+        epoch: Uuid::default(),
+        mode,
+        after,
+        watermark: after,
+    }
+}
+
+fn answer(
+    changes: Vec<internal::NetworkPolicyMetadata>,
+    required: Vec<internal::NetworkPolicyRecord>,
+    reset: bool,
+    has_more: bool,
+) -> internal::NodeNetworkPolicySyncResponse {
+    internal::NodeNetworkPolicySyncResponse {
+        catalog: internal::NetworkPolicySyncResponse {
+            cursor: cursor(internal::NetworkPolicySyncMode::Changes, 2),
+            has_more,
+            reset,
+            changes,
+            required,
+        },
+        mandatory_epoch: 3,
+        revoked: false,
+        ceiling: None,
+    }
+}
+
+#[test]
+fn a_sync_names_versions_and_a_required_document_becomes_content() {
+    let catalog = PolicyCatalog::in_memory();
+    let egress = document("10.0.0.0/8");
+    let egress_digest = digest(&egress);
+    let other = document("192.168.0.0/16");
+    let other_digest = digest(&other);
+    let request = catalog.sync_request(&tenant(), &[reference("egress", "v1")]);
+    assert!(request.cursor.is_none(), "a first sync starts a baseline");
+    assert_eq!(request.limit, SYNC_LIMIT);
+    let applied = catalog
+        .apply_sync(
+            &tenant(),
+            &answer(
+                vec![metadata(
+                    "other",
+                    "v1",
+                    &other_digest,
+                    internal::NetworkPolicyVersionState::Active,
+                    1,
+                )],
+                vec![internal::NetworkPolicyRecord {
+                    metadata: metadata(
+                        "egress",
+                        "v1",
+                        &egress_digest,
+                        internal::NetworkPolicyVersionState::Active,
+                        2,
+                    ),
+                    document: egress.clone(),
+                }],
+                true,
+                false,
+            ),
+        )
+        .unwrap();
+    assert!(applied.reset && !applied.has_more);
+    let scope = catalog.scope(&tenant()).unwrap();
+    assert_eq!(scope.versions, 2);
+    assert_eq!(scope.mandatory_epoch, 3);
+    assert!(scope.synchronized);
+    assert!(
+        catalog
+            .pinned(&tenant(), &reference("egress", "v1"))
+            .is_some()
+    );
+    assert!(
+        catalog
+            .pinned(&tenant(), &reference("other", "v1"))
+            .is_none(),
+        "a version known without its content is not prepared"
+    );
+    assert_eq!(
+        catalog.missing_contents(&tenant(), 16),
+        vec![other_digest.clone()]
+    );
+    catalog.insert_document(&other_digest, &other).unwrap();
+    assert!(catalog.missing_contents(&tenant(), 16).is_empty());
+    assert_eq!(
+        catalog
+            .resolve(
+                &tenant(),
+                &[reference("egress", "v1"), reference("other", "v1")]
+            )
+            .unwrap()
+            .len(),
+        2
+    );
+    let next = catalog.sync_request(&tenant(), &[]);
+    assert_eq!(
+        next.cursor.unwrap().mode,
+        internal::NetworkPolicySyncMode::Changes,
+        "the next sync continues from the cursor"
+    );
+    // A document sent under another digest is refused.
+    assert!(catalog.insert_document(&other_digest, &egress).is_err());
+}
+
+#[test]
+fn a_revoked_version_or_tenant_binds_nothing_and_the_epoch_never_moves_back() {
+    let catalog = PolicyCatalog::in_memory();
+    let egress = document("10.0.0.0/8");
+    let egress_digest = digest(&egress);
+    let mut first = answer(
+        Vec::new(),
+        vec![internal::NetworkPolicyRecord {
+            metadata: metadata(
+                "egress",
+                "v1",
+                &egress_digest,
+                internal::NetworkPolicyVersionState::Active,
+                1,
+            ),
+            document: egress.clone(),
+        }],
+        true,
+        false,
+    );
+    first.mandatory_epoch = 7;
+    catalog.apply_sync(&tenant(), &first).unwrap();
+    let mut revoked = answer(
+        vec![metadata(
+            "egress",
+            "v1",
+            &egress_digest,
+            internal::NetworkPolicyVersionState::Revoked,
+            4,
+        )],
+        Vec::new(),
+        false,
+        false,
+    );
+    revoked.mandatory_epoch = 2;
+    catalog.apply_sync(&tenant(), &revoked).unwrap();
+    assert_eq!(catalog.scope(&tenant()).unwrap().mandatory_epoch, 7);
+    assert!(
+        catalog
+            .pinned(&tenant(), &reference("egress", "v1"))
+            .is_none()
+    );
+    // An older revision of a version held changes nothing.
+    catalog
+        .apply_sync(
+            &tenant(),
+            &answer(
+                vec![metadata(
+                    "egress",
+                    "v1",
+                    &egress_digest,
+                    internal::NetworkPolicyVersionState::Active,
+                    3,
+                )],
+                Vec::new(),
+                false,
+                false,
+            ),
+        )
+        .unwrap();
+    assert!(
+        !catalog
+            .version(&tenant(), "egress", "v1")
+            .unwrap()
+            .keeps_bindings()
+    );
+    let mut whole = answer(Vec::new(), Vec::new(), false, false);
+    whole.revoked = true;
+    catalog.apply_sync(&tenant(), &whole).unwrap();
+    assert!(catalog.resolve(&tenant(), &[]).is_err());
+}
+
+#[test]
+fn an_answer_of_another_tenant_is_refused() {
+    let catalog = PolicyCatalog::in_memory();
+    let mut wrong = answer(Vec::new(), Vec::new(), true, false);
+    wrong.catalog.cursor.tenant_id = "t9z9z9z9".into();
+    assert!(catalog.apply_sync(&tenant(), &wrong).is_err());
+    assert!(catalog.scope(&tenant()).is_none());
+}
+
+#[test]
+fn a_newer_hint_replaces_an_older_and_a_failed_one_is_queued_again() {
+    let catalog = PolicyCatalog::in_memory();
+    catalog.hint(tenant(), vec![reference("a", "v1")]).unwrap();
+    catalog.hint(tenant(), vec![reference("a", "v2")]).unwrap();
+    assert_eq!(catalog.queued_hints(), 1);
+    let mut taken = catalog.take_hints(HINTS_PER_PASS);
+    assert_eq!(taken.len(), 1);
+    assert_eq!(taken[0].required, vec![reference("a", "v2")]);
+    let failed = taken.remove(0);
+    catalog.requeue(failed.clone());
+    assert_eq!(catalog.queued_hints(), 1, "a failed hint waits again");
+    let again = catalog.take_hints(HINTS_PER_PASS).remove(0);
+    catalog.hint(tenant(), vec![reference("a", "v3")]).unwrap();
+    catalog.requeue(again);
+    let newest = catalog.take_hints(HINTS_PER_PASS);
+    assert_eq!(
+        newest[0].required,
+        vec![reference("a", "v3")],
+        "a newer hint wins over a failed older one"
+    );
+}
+
+#[test]
+fn the_hint_queue_refuses_a_new_tenant_past_its_bound() {
+    let catalog = PolicyCatalog::in_memory();
+    for value in 0..MAX_QUEUED_TENANTS {
+        let tenant = TenantId::from_value(u64::try_from(value).unwrap() + 1).unwrap();
+        catalog.hint(tenant, Vec::new()).unwrap();
+    }
+    let first = TenantId::from_value(1).unwrap();
+    assert!(catalog.hint(first, vec![reference("a", "v1")]).is_ok());
+    let past = TenantId::from_value(1_000_000).unwrap();
+    assert_eq!(catalog.hint(past, Vec::new()), Err(HintQueueFull));
+}
+
+#[test]
+fn the_sync_gate_lets_one_sync_per_tenant_and_a_bounded_number_at_once() {
+    let catalog = PolicyCatalog::in_memory();
+    let place = catalog.begin_sync(tenant()).unwrap();
+    assert!(catalog.begin_sync(tenant()).is_none());
+    drop(place);
+    let places: Vec<SyncPlace> = (1..=MAX_SYNCS)
+        .map(|value| {
+            catalog
+                .begin_sync(TenantId::from_value(u64::try_from(value).unwrap()).unwrap())
+                .unwrap()
+        })
+        .collect();
+    assert!(catalog.begin_sync(tenant()).is_none());
+    drop(places);
+    assert!(catalog.begin_sync(tenant()).is_some());
+}
+
+fn all_tenants() -> Vec<TenantId> {
+    let mut tenants: Vec<TenantId> = (1..=6u64)
+        .map(|value| TenantId::from_value(value).unwrap())
+        .collect();
+    tenants.sort();
+    tenants
+}
+
+#[test]
+fn the_visits_go_round_the_tenants() {
+    let catalog = PolicyCatalog::in_memory();
+    assert!(catalog.next_visits(TENANTS_PER_PASS).is_empty());
+    for value in 1..=6u64 {
+        let tenant = TenantId::from_value(value).unwrap();
+        let mut sync = answer(Vec::new(), Vec::new(), true, false);
+        sync.catalog.cursor.tenant_id = tenant.to_string();
+        catalog.apply_sync(&tenant, &sync).unwrap();
+    }
+    let first = catalog.next_visits(TENANTS_PER_PASS);
+    let second = catalog.next_visits(TENANTS_PER_PASS);
+    assert_eq!(first.len(), 4);
+    assert_eq!(second.len(), 4);
+    assert_eq!(
+        second[0],
+        all_tenants()[4],
+        "the next pass starts where the last ended"
+    );
+    let all: std::collections::BTreeSet<TenantId> =
+        first.iter().chain(second.iter()).copied().collect();
+    assert_eq!(all.len(), 6, "two passes visit every tenant");
+}
+
+#[test]
+fn what_the_catalog_keeps_is_loaded_back_and_a_damaged_content_is_skipped() {
+    let dir = tempfile::tempdir().unwrap();
+    let (catalog, skipped) = PolicyCatalog::open(dir.path()).unwrap();
+    assert_eq!(skipped, 0);
+    let egress = document("10.0.0.0/8");
+    let egress_digest = digest(&egress);
+    catalog
+        .apply_sync(
+            &tenant(),
+            &answer(
+                Vec::new(),
+                vec![internal::NetworkPolicyRecord {
+                    metadata: metadata(
+                        "egress",
+                        "v1",
+                        &egress_digest,
+                        internal::NetworkPolicyVersionState::Active,
+                        1,
+                    ),
+                    document: egress,
+                }],
+                true,
+                false,
+            ),
+        )
+        .unwrap();
+    assert!(!catalog.is_persisted());
+    assert_eq!(catalog.persist(PERSIST_PER_PASS), 2);
+    assert!(catalog.is_persisted());
+    std::fs::write(dir.path().join("contents").join("00"), b"junk").unwrap();
+    let (again, skipped) = PolicyCatalog::open(dir.path()).unwrap();
+    assert_eq!(skipped, 1);
+    assert!(
+        again
+            .pinned(&tenant(), &reference("egress", "v1"))
+            .is_some()
+    );
+    assert_eq!(again.content_count(), 1);
+}
+
+/// A catalog that knows `egress@v1` (pinned to `egress`'s content) and `grant@v1`.
+fn catalog_with(
+    egress: &internal::NetworkPolicyDocument,
+    grant: &internal::NetworkPolicyDocument,
+) -> PolicyCatalog {
+    let catalog = PolicyCatalog::in_memory();
+    let record = |policy: &str, document: &internal::NetworkPolicyDocument, revision| {
+        internal::NetworkPolicyRecord {
+            metadata: metadata(
+                policy,
+                "v1",
+                &digest(document),
+                internal::NetworkPolicyVersionState::Active,
+                revision,
+            ),
+            document: document.clone(),
+        }
+    };
+    catalog
+        .apply_sync(
+            &tenant(),
+            &answer(
+                Vec::new(),
+                vec![record("egress", egress, 1), record("grant", grant, 2)],
+                true,
+                false,
+            ),
+        )
+        .unwrap();
+    catalog
+}
+
+fn pin(policy: &str, document: &internal::NetworkPolicyDocument) -> internal::NetworkPolicyPin {
+    internal::NetworkPolicyPin {
+        reference: reference(policy, "v1"),
+        content_digest: digest(document),
+    }
+}
+
+fn dns(servers: &[(&str, Option<u32>)]) -> internal::NetworkDns {
+    internal::NetworkDns {
+        servers: servers
+            .iter()
+            .map(|(address, port)| internal::NetworkDnsServer {
+                address: (*address).to_owned(),
+                port: *port,
+            })
+            .collect(),
+    }
+}
+
+#[test]
+fn a_binding_is_named_by_its_effective_digest_and_resolves_to_its_composition() {
+    let egress = document("10.0.0.0/8");
+    let grant = document("192.168.0.0/16");
+    let catalog = catalog_with(&egress, &grant);
+    let binding = internal::NetworkPolicyBinding {
+        mandatory_epoch: 3,
+        ceiling: None,
+        restrictions: vec![pin("egress", &egress)],
+        grants: Some(vec![pin("grant", &grant)]),
+        inline_digest: None,
+    };
+    let inspected = catalog
+        .bind(
+            &tenant(),
+            &binding,
+            None,
+            internal::NetworkInspectionProfile::HttpTlsSni,
+            None,
+        )
+        .unwrap();
+    assert!(inspected.inspected);
+    assert_eq!(inspected.restrictions.len(), 1);
+    assert_eq!(inspected.grants.as_ref().map(Vec::len), Some(1));
+    // The profile and the DNS servers are part of the name: each pair is a binding of its own.
+    let packet = catalog
+        .bind(
+            &tenant(),
+            &binding,
+            None,
+            internal::NetworkInspectionProfile::Packet,
+            None,
+        )
+        .unwrap();
+    assert_ne!(packet.effective, inspected.effective);
+    let resolver = catalog
+        .bind(
+            &tenant(),
+            &binding,
+            None,
+            internal::NetworkInspectionProfile::HttpTlsSni,
+            Some(&dns(&[("192.0.2.53", None), ("2001:db8::53", Some(5353))])),
+        )
+        .unwrap();
+    assert_ne!(resolver.effective, inspected.effective);
+    assert_eq!(
+        resolver.dns[0].port(),
+        53,
+        "a server that names no port is asked on 53"
+    );
+    assert_eq!(resolver.dns[1].port(), 5353);
+    assert_eq!(catalog.binding_count(), 3);
+    // The same network binds to the same name again.
+    let again = catalog
+        .bind(
+            &tenant(),
+            &binding,
+            None,
+            internal::NetworkInspectionProfile::HttpTlsSni,
+            None,
+        )
+        .unwrap();
+    assert_eq!(again.effective, inspected.effective);
+    assert_eq!(catalog.binding_count(), 3);
+    // An admission's digest resolves to the composition.
+    let resolved = catalog.binding(&inspected.effective.to_string()).unwrap();
+    assert_eq!(resolved.effective, inspected.effective);
+    assert_eq!(
+        resolved.restrictions[0].digest().to_string(),
+        digest(&egress)
+    );
+    assert!(resolved.inspected);
+    assert!(
+        catalog
+            .binding(&format!("sha256:{}", "0".repeat(64)))
+            .is_none()
+    );
+    assert!(catalog.binding("not a digest").is_none());
+    // A change of the node's deny set names every binding anew.
+    catalog.set_deny_set([7; 32]);
+    let denied = catalog
+        .bind(
+            &tenant(),
+            &binding,
+            None,
+            internal::NetworkInspectionProfile::HttpTlsSni,
+            None,
+        )
+        .unwrap();
+    assert_ne!(denied.effective, inspected.effective);
+}
+
+#[test]
+fn a_binding_the_tenant_s_scope_does_not_back_is_refused() {
+    let egress = document("10.0.0.0/8");
+    let grant = document("192.168.0.0/16");
+    let catalog = catalog_with(&egress, &grant);
+    let bind = |binding: &internal::NetworkPolicyBinding,
+                inline: Option<&internal::NetworkPolicyDocument>| {
+        catalog.bind(
+            &tenant(),
+            binding,
+            inline,
+            internal::NetworkInspectionProfile::HttpTlsSni,
+            None,
+        )
+    };
+    let unknown = internal::NetworkPolicyBinding {
+        restrictions: vec![internal::NetworkPolicyPin {
+            reference: reference("absent", "v1"),
+            content_digest: digest(&egress),
+        }],
+        ..Default::default()
+    };
+    let refused = bind(&unknown, None).unwrap_err();
+    assert_eq!(
+        refused.status_code(),
+        StatusCode::Internal(InternalCode::NetworkUnavailable)
+    );
+    // A pin whose content is not the version's.
+    let other = internal::NetworkPolicyBinding {
+        restrictions: vec![internal::NetworkPolicyPin {
+            reference: reference("egress", "v1"),
+            content_digest: digest(&grant),
+        }],
+        ..Default::default()
+    };
+    assert!(bind(&other, None).is_err());
+    // Inline content must be the content the binding names.
+    let inline = document("172.16.0.0/12");
+    let named = internal::NetworkPolicyBinding {
+        inline_digest: Some(digest(&egress)),
+        ..Default::default()
+    };
+    assert_eq!(
+        bind(&named, Some(&inline)).unwrap_err().status_code(),
+        StatusCode::Internal(InternalCode::InvalidRequest)
+    );
+    let matching = internal::NetworkPolicyBinding {
+        inline_digest: Some(digest(&inline)),
+        ..Default::default()
+    };
+    let bound = bind(&matching, Some(&inline)).unwrap();
+    assert_eq!(bound.restrictions.len(), 1, "inline content intersects");
+    // A domain rule cannot be enforced by packet rules.
+    let domains: internal::NetworkPolicyDocument = serde_json::from_value(json!({
+        "allow": {"mode": "rules", "rules": [{"transport": "tcp", "domains": ["example.com"]}]},
+        "deny": []
+    }))
+    .unwrap();
+    let packet = catalog
+        .bind_inline(
+            Some(&domains),
+            internal::NetworkInspectionProfile::Packet,
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(
+        packet.status_code(),
+        StatusCode::Internal(InternalCode::InvalidRequest)
+    );
+    assert!(
+        catalog
+            .bind_inline(
+                Some(&domains),
+                internal::NetworkInspectionProfile::HttpTlsSni,
+                None
+            )
+            .is_ok()
+    );
+    // A revoked tenant binds nothing.
+    let mut revoked = answer(Vec::new(), Vec::new(), false, false);
+    revoked.revoked = true;
+    catalog.apply_sync(&tenant(), &revoked).unwrap();
+    assert!(bind(&matching, Some(&inline)).is_err());
+}
+
+#[test]
+fn an_empty_selection_binds_the_deny_set_alone_and_bindings_are_kept_across_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let (catalog, _) = PolicyCatalog::open(dir.path()).unwrap();
+    let open = catalog
+        .bind_inline(None, internal::NetworkInspectionProfile::HttpTlsSni, None)
+        .unwrap();
+    assert!(open.restrictions.is_empty() && open.grants.is_none());
+    let inline = document("10.0.0.0/8");
+    let fenced = catalog
+        .bind_inline(
+            Some(&inline),
+            internal::NetworkInspectionProfile::Packet,
+            Some(&dns(&[("192.0.2.53", None)])),
+        )
+        .unwrap();
+    assert!(!catalog.is_persisted());
+    while catalog.persist(PERSIST_PER_PASS) > 0 {}
+    assert!(catalog.is_persisted());
+    let (again, skipped) = PolicyCatalog::open(dir.path()).unwrap();
+    assert_eq!(skipped, 0);
+    assert_eq!(again.binding_count(), 2);
+    let kept = again.binding(&fenced.effective.to_string()).unwrap();
+    assert_eq!(kept.restrictions[0].digest().to_string(), digest(&inline));
+    assert!(!kept.inspected);
+    assert_eq!(kept.dns, fenced.dns);
+    assert!(again.binding(&open.effective.to_string()).is_some());
+    // Bad DNS servers are refused.
+    assert!(
+        catalog
+            .bind_inline(
+                None,
+                internal::NetworkInspectionProfile::HttpTlsSni,
+                Some(&dns(&[("not an address", None)])),
+            )
+            .is_err()
+    );
+    assert!(
+        catalog
+            .bind_inline(
+                None,
+                internal::NetworkInspectionProfile::HttpTlsSni,
+                Some(&dns(&[("192.0.2.53", Some(70_000))])),
+            )
+            .is_err()
+    );
+}
+
+#[test]
+fn a_binding_names_the_pins_its_tenant_s_scope_misses() {
+    let egress = document("10.0.0.0/8");
+    let grant = document("192.168.0.0/16");
+    let catalog = catalog_with(&egress, &grant);
+    let binding = internal::NetworkPolicyBinding {
+        mandatory_epoch: 0,
+        ceiling: Some(pin("absent-ceiling", &egress)),
+        restrictions: vec![pin("egress", &egress), pin("absent", &egress)],
+        grants: Some(vec![pin("grant", &grant)]),
+        inline_digest: None,
+    };
+    let missing = catalog.missing_pins(&tenant(), &binding);
+    assert_eq!(
+        missing,
+        vec![reference("absent", "v1"), reference("absent-ceiling", "v1")]
+    );
+    let held = internal::NetworkPolicyBinding {
+        ceiling: None,
+        restrictions: vec![pin("egress", &egress)],
+        ..binding
+    };
+    assert!(catalog.missing_pins(&tenant(), &held).is_empty());
+}
+
+#[tokio::test]
+async fn a_start_waits_in_the_gate_for_its_tenant_s_sync_and_past_its_deadline_is_refused() {
+    let catalog = PolicyCatalog::in_memory();
+    let running = catalog.begin_sync(tenant()).unwrap();
+    let waiter = {
+        let catalog = catalog.clone();
+        tokio::spawn(async move {
+            catalog
+                .wait_sync(
+                    tenant(),
+                    tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+                )
+                .await
+                .map(drop)
+        })
+    };
+    tokio::task::yield_now().await;
+    assert_eq!(catalog.sync_waiters(), 1);
+    drop(running);
+    waiter.await.unwrap().unwrap();
+    assert_eq!(catalog.sync_waiters(), 0);
+
+    let held = catalog.begin_sync(tenant()).unwrap();
+    let late = catalog
+        .wait_sync(
+            tenant(),
+            tokio::time::Instant::now() + std::time::Duration::from_millis(100),
+        )
+        .await;
+    assert!(late.is_err(), "a waiter whose deadline passes is refused");
+    assert_eq!(catalog.sync_waiters(), 0);
+    drop(held);
+}
+
+#[tokio::test]
+async fn the_gate_refuses_a_waiter_past_its_bound() {
+    let catalog = PolicyCatalog::in_memory();
+    let _held = catalog.begin_sync(tenant()).unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    let mut waiters = Vec::new();
+    for _ in 0..MAX_WAITERS {
+        let catalog = catalog.clone();
+        waiters.push(tokio::spawn(async move {
+            catalog.wait_sync(tenant(), deadline).await.map(drop)
+        }));
+    }
+    while catalog.sync_waiters() < MAX_WAITERS {
+        tokio::task::yield_now().await;
+    }
+    let refused = catalog.wait_sync(tenant(), deadline).await;
+    assert!(
+        refused
+            .err()
+            .is_some_and(|error| error.to_string().contains("waiter limit reached"))
+    );
+    for waiter in waiters {
+        waiter.abort();
+    }
+}
+
+#[test]
+fn a_live_update_keeps_the_dns_servers_of_the_binding_it_replaces() {
+    let catalog = PolicyCatalog::in_memory();
+    let servers = dns(&[("192.0.2.53", None)]);
+    let current = catalog
+        .bind_inline(
+            Some(&document("10.0.0.0/8")),
+            internal::NetworkInspectionProfile::Packet,
+            Some(&servers),
+        )
+        .unwrap();
+    let kept = catalog
+        .bind_inline(
+            Some(&document("192.168.0.0/16")),
+            internal::NetworkInspectionProfile::Packet,
+            Some(&servers),
+        )
+        .unwrap();
+    catalog
+        .check_update(&current.effective.to_string(), &kept)
+        .unwrap();
+    let changed = catalog
+        .bind_inline(
+            Some(&document("192.168.0.0/16")),
+            internal::NetworkInspectionProfile::Packet,
+            Some(&dns(&[("198.51.100.53", None)])),
+        )
+        .unwrap();
+    let refused = catalog
+        .check_update(&current.effective.to_string(), &changed)
+        .unwrap_err();
+    assert_eq!(
+        refused.status_code(),
+        StatusCode::Internal(InternalCode::InvalidRequest)
+    );
+    // A binding the node does not hold proves nothing of its servers.
+    let unknown = format!("sha256:{}", "e".repeat(64));
+    assert_eq!(
+        catalog
+            .check_update(&unknown, &kept)
+            .unwrap_err()
+            .status_code(),
+        StatusCode::Internal(InternalCode::NetworkUnavailable)
+    );
+}

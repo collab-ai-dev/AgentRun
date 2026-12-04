@@ -1,0 +1,201 @@
+//! A request's refusal: a data-plane code with its body, or the owner's marked `421 not_here`.
+//!
+//! Only owner ingress's own `not_here` carries the marker (`x-agentrun-owner-not-here: 1`); it
+//! is an answer to the public ingress, which passes to the next candidate, and never a client's.
+
+use std::borrow::Cow;
+use std::fmt;
+
+use agentrun_error::{BodyCode, DataPlaneCode, ErrorBody};
+use agentrun_identity::RequestId;
+use bytes::Bytes;
+use http::header::{CONTENT_TYPE, HeaderValue, RETRY_AFTER};
+use http::{Response, StatusCode};
+
+use crate::body::{Body, full};
+
+/// The header that marks the owner's own `not_here`.
+pub const NOT_HERE_HEADER: &str = "x-agentrun-owner-not-here";
+
+/// What a refusal answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Answer {
+    /// A data-plane code, with its status.
+    Code(DataPlaneCode),
+    /// The marked `421`: this node does not hold the sandbox.
+    NotHere,
+}
+
+/// Why a session was refused, for the refusal counter's label.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RefusalReason {
+    /// The route's lifecycle state takes no session.
+    State,
+    /// The control process holds the guest's data plane.
+    Held,
+    /// A connection bound.
+    Limit,
+    /// The ticket, the forwarded metadata or the request.
+    Request,
+    /// The node does not hold the sandbox, or has heard no full state.
+    Route,
+    /// The guest, its agent or a wake.
+    Guest,
+}
+
+/// A refusal of one request.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Refusal {
+    answer: Answer,
+    message: Cow<'static, str>,
+    retry_after_secs: Option<u32>,
+    reason: RefusalReason,
+}
+
+impl Refusal {
+    /// A refusal with `code`; a code whose row fixes a `Retry-After` carries it.
+    pub fn code(
+        code: DataPlaneCode,
+        reason: RefusalReason,
+        message: impl Into<Cow<'static, str>>,
+    ) -> Self {
+        Refusal {
+            answer: Answer::Code(code),
+            message: message.into(),
+            retry_after_secs: code.fixed_retry_after_secs(),
+            reason,
+        }
+    }
+
+    /// The marked `421 not_here`.
+    pub fn not_here() -> Self {
+        Refusal {
+            answer: Answer::NotHere,
+            message: Cow::Borrowed("this node does not hold the sandbox"),
+            retry_after_secs: None,
+            reason: RefusalReason::Route,
+        }
+    }
+
+    /// `400 invalid_ingress_request`.
+    pub fn invalid(message: impl Into<Cow<'static, str>>) -> Self {
+        Refusal::code(
+            DataPlaneCode::InvalidIngressRequest,
+            RefusalReason::Request,
+            message,
+        )
+    }
+
+    /// `503 owner_unavailable`, `Retry-After: 1`.
+    pub fn unavailable(reason: RefusalReason, message: impl Into<Cow<'static, str>>) -> Self {
+        Refusal::code(DataPlaneCode::OwnerUnavailable, reason, message)
+    }
+
+    /// The same refusal with another `Retry-After`, at least one second; only a retryable code
+    /// carries one.
+    pub fn with_retry_after_secs(mut self, secs: u32) -> Self {
+        if let Answer::Code(code) = self.answer
+            && code.retryable()
+        {
+            self.retry_after_secs = Some(secs.max(1));
+        }
+        self
+    }
+
+    /// What the refusal answers.
+    pub fn answer(&self) -> Answer {
+        self.answer
+    }
+
+    /// The data-plane code, unless the refusal is `not_here`.
+    pub fn data_plane_code(&self) -> Option<DataPlaneCode> {
+        match self.answer {
+            Answer::Code(code) => Some(code),
+            Answer::NotHere => None,
+        }
+    }
+
+    /// Why the session was refused.
+    pub fn reason(&self) -> RefusalReason {
+        self.reason
+    }
+
+    /// The human text.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// The `Retry-After` seconds, if any.
+    pub fn retry_after_secs(&self) -> Option<u32> {
+        self.retry_after_secs
+    }
+
+    /// The HTTP status.
+    pub fn status(&self) -> StatusCode {
+        match self.answer {
+            Answer::Code(code) => {
+                StatusCode::from_u16(code.status().0).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
+            }
+            Answer::NotHere => StatusCode::MISDIRECTED_REQUEST,
+        }
+    }
+
+    /// The response: the native error body, `Retry-After` where it has one, and the marker on
+    /// `not_here`.
+    pub fn into_response(self, request_id: RequestId) -> Response<Body> {
+        let status = self.status();
+        let body = match self.answer {
+            Answer::Code(code) => {
+                let body = ErrorBody {
+                    code: BodyCode::DataPlane(code),
+                    message: self.message.into_owned(),
+                    retryable: code.retryable(),
+                    request_id: request_id.to_string(),
+                    sandbox_ids: None,
+                    retry_after_ms: self.retry_after_secs.map(|secs| u64::from(secs) * 1_000),
+                };
+                serde_json::to_vec(&body)
+                    .map(Bytes::from)
+                    .unwrap_or_default()
+            }
+            Answer::NotHere => Bytes::new(),
+        };
+        let mut response = Response::new(full(body));
+        *response.status_mut() = status;
+        let headers = response.headers_mut();
+        if let Answer::Code(_) = self.answer {
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        }
+        if let Some(secs) = self.retry_after_secs {
+            headers.insert(RETRY_AFTER, HeaderValue::from(secs));
+        }
+        if self.answer == Answer::NotHere {
+            headers.insert(NOT_HERE_HEADER, HeaderValue::from_static("1"));
+        }
+        response
+    }
+}
+
+impl fmt::Debug for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Refusal")
+            .field("answer", &self.answer)
+            .field("message", &self.message)
+            .field("retry_after_secs", &self.retry_after_secs)
+            .field("reason", &self.reason)
+            .finish()
+    }
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.answer {
+            Answer::Code(code) => write!(f, "{code}: {}", self.message),
+            Answer::NotHere => write!(f, "not_here: {}", self.message),
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "refusal.test.rs"]
+mod tests;

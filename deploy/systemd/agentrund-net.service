@@ -1,0 +1,47 @@
+# The node's network process: owner ingress, the relay to guest agents, desktop routes and
+# ticket verification. It reads no secret and no store. A restart cuts connections and stalls no
+# guest, so it always restarts; its data-plane listener and channel socket outlive it in the
+# descriptor store. SIGHUP reloads the ticket keys; SIGUSR2 starts a hot upgrade, whose
+# candidate becomes the unit's main process (hence NotifyAccess=all).
+[Unit]
+Description=AgentRun node: the network process
+After=network-online.target systemd-sysusers.service systemd-tmpfiles-setup.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+NotifyAccess=all
+User=agentrun-net
+Group=agentrun-net
+ExecStart=/usr/bin/agentrund net --config /etc/agentrun/config.toml
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=100ms
+TimeoutStopSec=60s
+WatchdogSec=20s
+# The data-plane listener and the channel socket.
+FileDescriptorStoreMax=2
+# Equal to capacity.components.network.memory_mib, which admission takes out of what the node
+# sells. MemoryMax holds network.ingress.max_node_connections sessions' buffers; lower that
+# limit rather than this one on a smaller host.
+MemoryLow=256M
+MemoryMax=4G
+OOMScoreAdjust=-500
+TasksMax=infinity
+AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_DAC_OVERRIDE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_DAC_OVERRIDE
+NoNewPrivileges=yes
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+RestrictNamespaces=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/run/agentrun/net
+# The egress audit files.
+LogsDirectory=agentrun-net
+LogsDirectoryMode=0700
+
+[Install]
+WantedBy=multi-user.target

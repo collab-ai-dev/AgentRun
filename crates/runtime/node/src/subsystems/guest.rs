@@ -1,0 +1,632 @@
+//! What the engine needs of a guest's agent: the opening exchange of a start (with a restore's
+//! seed), the probe, the hooks around a capture and a restore, the memory shed before a capture,
+//! the onlining of a resized guest, the sandbox environment and the template's application, and
+//! the memory guard a create asks for.
+//!
+//! The agent link implements it over the VMM's hybrid vsock socket; the engine never speaks the
+//! guest wire itself.
+
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use agentrun_error::BoxError;
+use agentrun_guest_wire::{HelloAck, RestoreSeed};
+use agentrun_identity::{BackendId, ExecutionGeneration, ExecutionId, SandboxId, Tenancy};
+use agentrun_mounts::live::GuestLiveMount;
+
+/// A flag a call polls to learn that its attempt was cancelled. Cloning it shares it.
+#[derive(Clone, Default)]
+pub struct CancelFlag(Arc<AtomicBool>);
+
+impl CancelFlag {
+    /// A flag not set.
+    pub fn new() -> Self {
+        CancelFlag::default()
+    }
+
+    /// Sets the flag.
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the flag is set.
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+impl fmt::Debug for CancelFlag {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("CancelFlag")
+            .field(&self.is_cancelled())
+            .finish()
+    }
+}
+
+/// The run of a guest the engine addresses: the agent answers only the run it is bound to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GuestTarget {
+    /// The sandbox.
+    pub sandbox_id: SandboxId,
+    /// The run's tenancy.
+    pub tenancy: Tenancy,
+    /// The run's execution.
+    pub execution_id: ExecutionId,
+    /// The row's execution generation of the start.
+    pub generation: ExecutionGeneration,
+    /// The VMM.
+    pub backend_id: BackendId,
+    /// The VMM's hybrid vsock socket.
+    pub vsock: PathBuf,
+    /// The address the guest reaches the node's servers at: its gateway, on a node with a
+    /// native network.
+    pub gateway: Option<std::net::IpAddr>,
+}
+
+/// Where a hook runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HookPoint {
+    /// Before a capture.
+    BeforeCheckpoint,
+    /// After a restore.
+    AfterRestore,
+    /// On a source whose capture went on with it running.
+    SourceResumed,
+}
+
+impl HookPoint {
+    /// The point's text in a hook's key.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            HookPoint::BeforeCheckpoint => "before_checkpoint",
+            HookPoint::AfterRestore => "after_restore",
+            HookPoint::SourceResumed => "source_resumed",
+        }
+    }
+}
+
+/// What a hook's run gave.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HookOutcome {
+    /// It ran (`none`, `passed` or `started`).
+    Ran,
+    /// It failed or timed out where the hook does not declare `on_failure: abort`: recorded,
+    /// and the operation goes on.
+    Ignored,
+    /// It failed or timed out and declares `on_failure: abort`.
+    Aborted {
+        /// What the guest said.
+        reason: String,
+        /// The hook's declaration asks, at an expiry, for a pause of the disks alone in place
+        /// of the kill (`on_expiry_abort: filesystem_only`).
+        disks_alone_at_expiry: bool,
+    },
+    /// No answer within the bound: recorded as a failure, and the operation goes on.
+    Unanswered,
+}
+
+/// How a delivery of the sandbox environment applies its entries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum EnvironmentMode {
+    /// Answers the guest's map as it stands; the entries are ignored.
+    Read,
+    /// Overlays the entries on the guest's map.
+    Merge,
+    /// The entries are the whole map.
+    Replace,
+}
+
+/// A delivery of the sandbox environment to the guest: a versioned map. The agent refuses
+/// another guest run than `epoch` names and a revision below the one it holds; an equal revision
+/// needs equal values, so a retry of a delivery that landed is answered as it was.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnvironmentDelivery {
+    /// How the entries apply.
+    pub mode: EnvironmentMode,
+    /// The entries.
+    pub entries: std::collections::BTreeMap<String, String>,
+    /// The guest run the delivery is for; none for a run's first delivery.
+    pub epoch: Option<String>,
+    /// The revision the guest's map reaches; none lets the agent count.
+    pub revision: Option<u64>,
+    /// The group that may read the guest's environment file; none keeps the agent's.
+    pub reader_gid: Option<u32>,
+}
+
+/// The guest's environment once a delivery ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GuestEnvironment {
+    /// The guest run's epoch.
+    pub epoch: String,
+    /// The map's revision.
+    pub revision: u64,
+    /// The map; its values never leave the engine.
+    pub entries: std::collections::BTreeMap<String, String>,
+    /// The group that may read the guest's environment file, where one is configured.
+    pub reader_gid: Option<u32>,
+}
+
+/// The template's application as the guest reports it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GuestApplication {
+    /// The application's generation: one more at each launch or replacement.
+    pub generation: u64,
+    /// Its phase: `absent`, `running`, `stopping`, `starting`, `ready` or `failed`.
+    pub phase: String,
+    /// The environment epoch of its launch.
+    pub environment_epoch: String,
+    /// The environment revision of its launch.
+    pub environment_revision: u64,
+    /// Why the last launch or replacement failed.
+    pub failure: Option<String>,
+}
+
+/// A replacement of the template's application under the environment version it expects.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApplicationRestart {
+    /// The environment epoch the guest must hold.
+    pub expected_epoch: String,
+    /// The environment revision the guest must hold.
+    pub expected_revision: u64,
+    /// The application generation the guest must be at; none takes any.
+    pub expected_generation: Option<u64>,
+}
+
+/// How a command the node ran in a guest ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CommandEnd {
+    /// It exited with this code within its bound.
+    Exited {
+        /// Its exit code.
+        exit_code: i64,
+    },
+    /// The guest did not run it: refused, or its setup failed.
+    Refused {
+        /// What the guest said.
+        reason: String,
+    },
+    /// It ran past its bound, the node ended it, and saw it end.
+    TimedOut,
+    /// It started and the node did not see it end: it may run on.
+    Unseen {
+        /// Why its end was not seen.
+        reason: String,
+    },
+}
+
+/// Why the engine could not have what it asked of a guest.
+#[derive(Debug)]
+pub enum GuestError {
+    /// The agent did not answer within the bound, or its socket refused: the outcome says
+    /// nothing about the guest's health.
+    Unanswered {
+        /// What was asked and why it has no answer.
+        reason: String,
+    },
+    /// The guest answered and disqualified itself (another wire major, another run bound): only
+    /// such evidence quarantines a sandbox.
+    Disqualified {
+        /// What the guest answered.
+        reason: String,
+    },
+    /// The attempt that asked was cancelled.
+    Cancelled,
+    /// The link failed.
+    Failed {
+        /// The link's error.
+        error: BoxError,
+    },
+}
+
+impl fmt::Display for GuestError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            GuestError::Unanswered { reason } => write!(f, "the agent did not answer: {reason}"),
+            GuestError::Disqualified { reason } => {
+                write!(f, "the guest disqualified itself: {reason}")
+            }
+            GuestError::Cancelled => f.write_str("the attempt was cancelled"),
+            GuestError::Failed { error } => write!(f, "the agent link failed: {error}"),
+        }
+    }
+}
+
+/// The engine's link to guest agents.
+pub trait GuestAgent: Send + Sync {
+    /// Waits until the agent answers the opening exchange bound to `target`, with the restore's
+    /// `seed` where the start restored a checkpoint, before `deadline`, polling `cancel`.
+    fn wait_ready(
+        &self,
+        target: &GuestTarget,
+        seed: Option<&RestoreSeed>,
+        deadline: Instant,
+        cancel: &CancelFlag,
+    ) -> Result<HelloAck, GuestError>;
+
+    /// One probe: the opening exchange of a connection, bounded by `bound`.
+    fn probe(&self, target: &GuestTarget, bound: Duration) -> Result<(), GuestError>;
+
+    /// Runs the guest's hook at `point` under `key`, bounded by `bound`.
+    fn run_hook(
+        &self,
+        target: &GuestTarget,
+        point: HookPoint,
+        key: &str,
+        bound: Duration,
+    ) -> Result<HookOutcome, GuestError>;
+
+    /// Asks the guest to shed memory before a capture, dropping its clean page cache where
+    /// `drop_page_cache` says; each step of the guest's runs within `step_budget`.
+    fn prepare_capture(
+        &self,
+        target: &GuestTarget,
+        drop_page_cache: bool,
+        step_budget: Duration,
+    ) -> Result<(), GuestError>;
+
+    /// Runs the guest reclaim `request` under `key`, bounded by `bound`; answers each step's
+    /// outcome in request order. A link that speaks no reclaim answers that it has no answer.
+    fn reclaim(
+        &self,
+        _target: &GuestTarget,
+        _key: &str,
+        _request: &agentrun_guest_wire::ReclaimGuestRequest,
+        _bound: Duration,
+    ) -> Result<Vec<agentrun_guest_wire::operations::ReclaimStepOutcome>, GuestError> {
+        Err(GuestError::Unanswered {
+            reason: "the agent link runs no reclaim".to_owned(),
+        })
+    }
+
+    /// Runs `argv` as root under `key` and waits for its end within `bound`; one that runs past
+    /// it is ended. A link that runs no command answers that it has no answer.
+    fn run_command(
+        &self,
+        _target: &GuestTarget,
+        _key: &str,
+        _argv: &[String],
+        _bound: Duration,
+    ) -> Result<CommandEnd, GuestError> {
+        Err(GuestError::Unanswered {
+            reason: "the agent link runs no command".to_owned(),
+        })
+    }
+
+    /// Has the guest freeze its filesystems under `key`, bounded by `bound`: a capture of its
+    /// disks alone, which keeps no page cache, then reads whole filesystems. A link that speaks
+    /// no freeze answers that it has no answer.
+    fn freeze_filesystems(
+        &self,
+        _target: &GuestTarget,
+        _key: &str,
+        _bound: Duration,
+    ) -> Result<(), GuestError> {
+        Err(GuestError::Unanswered {
+            reason: "the agent link freezes no filesystem".to_owned(),
+        })
+    }
+
+    /// Thaws what a freeze under `key` froze, bounded by `bound`.
+    fn thaw_filesystems(
+        &self,
+        _target: &GuestTarget,
+        _key: &str,
+        _bound: Duration,
+    ) -> Result<(), GuestError> {
+        Err(GuestError::Unanswered {
+            reason: "the agent link thaws no filesystem".to_owned(),
+        })
+    }
+
+    /// Has the guest online exactly `vcpus` vCPUs and at least `plugged_mib` of plugged memory
+    /// before `deadline`.
+    fn apply_size(
+        &self,
+        target: &GuestTarget,
+        vcpus: u32,
+        plugged_mib: u64,
+        deadline: Instant,
+    ) -> Result<(), GuestError>;
+
+    /// Has the guest mount its live mounts, before `deadline`. A link that speaks no mount
+    /// answers as having mounted nothing.
+    fn mount_live(
+        &self,
+        _target: &GuestTarget,
+        _mounts: &[GuestLiveMount],
+        _deadline: Instant,
+    ) -> Result<(), GuestError> {
+        Ok(())
+    }
+
+    /// Has the guest place a read-only placeholder at each of `paths` where nothing is mounted,
+    /// before `deadline`. A link that speaks no mount answers as having placed nothing.
+    fn place_placeholders(
+        &self,
+        _target: &GuestTarget,
+        _paths: &[String],
+        _deadline: Instant,
+    ) -> Result<(), GuestError> {
+        Ok(())
+    }
+
+    /// Has the guest mount its toolkit mounts from the export server on `port` of its gateway,
+    /// before `deadline`.
+    fn mount_toolkits(
+        &self,
+        _target: &GuestTarget,
+        _port: u16,
+        _mounts: &[agentrun_guest_wire::operations::ToolkitGuestMount],
+        _deadline: Instant,
+    ) -> Result<(), GuestError> {
+        Err(GuestError::Unanswered {
+            reason: "the agent link mounts no toolkit".to_owned(),
+        })
+    }
+
+    /// Has the guest mount the tree of exports at `path` where it is not mounted, from the
+    /// export server on `port` of its gateway, and look the export `name` up through it, before
+    /// `deadline`.
+    fn mount_export(
+        &self,
+        _target: &GuestTarget,
+        _port: u16,
+        _path: &str,
+        _name: &str,
+        _deadline: Instant,
+    ) -> Result<(), GuestError> {
+        Err(GuestError::Unanswered {
+            reason: "the agent link mounts no export".to_owned(),
+        })
+    }
+
+    /// Has the guest mount its live filesystems (virtio-fs) by their tags at the readiness
+    /// barrier of the run at `generation`, waiting for each device, before `deadline`.
+    fn mount_filesystems(
+        &self,
+        _target: &GuestTarget,
+        _generation: u64,
+        _filesystems: &[agentrun_mounts::plane::GuestFilesystem],
+        _deadline: Instant,
+    ) -> Result<(), GuestError> {
+        Err(GuestError::Unanswered {
+            reason: "the agent link mounts no live filesystem".to_owned(),
+        })
+    }
+
+    /// Has the guest unmount its live filesystems strictly before a checkpoint detaches their
+    /// devices (a busy one refuses, naming its holders), under `key`, before `deadline`.
+    fn unmount_filesystems(
+        &self,
+        _target: &GuestTarget,
+        _key: &str,
+        _filesystems: &[agentrun_mounts::plane::GuestFilesystem],
+        _deadline: Instant,
+    ) -> Result<(), GuestError> {
+        Err(GuestError::Unanswered {
+            reason: "the agent link unmounts no live filesystem".to_owned(),
+        })
+    }
+
+    /// Has the guest mount its live filesystems again once their devices are attached again
+    /// (after a checkpoint, or at a restore whose checkpoint holds none), waiting for each
+    /// device, under `key`, before `deadline`.
+    fn remount_filesystems(
+        &self,
+        _target: &GuestTarget,
+        _key: &str,
+        _filesystems: &[agentrun_mounts::plane::GuestFilesystem],
+        _deadline: Instant,
+    ) -> Result<(), GuestError> {
+        Err(GuestError::Unanswered {
+            reason: "the agent link mounts no live filesystem".to_owned(),
+        })
+    }
+
+    /// Has the guest mount a scratch disk from its device, before `deadline`.
+    fn mount_block(
+        &self,
+        _target: &GuestTarget,
+        _request: &agentrun_guest_wire::operations::MountBlockRequest,
+        _deadline: Instant,
+    ) -> Result<(), GuestError> {
+        Err(GuestError::Unanswered {
+            reason: "the agent link mounts no scratch disk".to_owned(),
+        })
+    }
+
+    /// Has the guest unmount the live mounts `names` strictly (a busy one refuses, naming its
+    /// holders), at the mounts' `generation`, under `key`, before `deadline`. A link that speaks
+    /// no mount answers as having unmounted them.
+    fn unmount_live(
+        &self,
+        _target: &GuestTarget,
+        _key: &str,
+        _generation: u64,
+        _names: &[String],
+        _deadline: Instant,
+    ) -> Result<(), GuestError> {
+        Ok(())
+    }
+
+    /// Has the guest unmount a scratch disk strictly under `key` (a busy one refuses, naming its
+    /// holders; the path is parked on an empty read-only `tmpfs`), before `deadline`. Answers
+    /// the device it was mounted from, where the guest mounted it.
+    fn unmount_block(
+        &self,
+        _target: &GuestTarget,
+        _key: &str,
+        _request: &agentrun_guest_wire::operations::UnmountBlockRequest,
+        _deadline: Instant,
+    ) -> Result<Option<String>, GuestError> {
+        Err(GuestError::Unanswered {
+            reason: "the agent link unmounts no scratch disk".to_owned(),
+        })
+    }
+
+    /// Has the guest mount its live mounts and scratch disks again under `key`, after a capture
+    /// that unmounted them and that it runs on from, before `deadline`.
+    fn mount_again(
+        &self,
+        target: &GuestTarget,
+        _key: &str,
+        live: &[GuestLiveMount],
+        blocks: &[agentrun_guest_wire::operations::MountBlockRequest],
+        deadline: Instant,
+    ) -> Result<(), GuestError> {
+        for block in blocks {
+            self.mount_block(target, block, deadline)?;
+        }
+        self.mount_live(target, live, deadline)
+    }
+
+    /// Restarts the template's application under `key` with the caller's `environment`, and
+    /// waits for its readiness check, before `deadline`. A link that speaks no application
+    /// start answers that it has no answer.
+    fn restart_application(
+        &self,
+        _target: &GuestTarget,
+        _key: &str,
+        _environment: &std::collections::BTreeMap<String, String>,
+        _deadline: Instant,
+    ) -> Result<(), GuestError> {
+        Err(GuestError::Unanswered {
+            reason: "the agent link restarts no application".to_owned(),
+        })
+    }
+
+    /// Delivers the sandbox environment under `key` before `deadline`, and answers the guest's
+    /// map once it is published. A link that speaks no environment answers that it has no
+    /// answer.
+    fn set_environment(
+        &self,
+        _target: &GuestTarget,
+        _key: &str,
+        _delivery: &EnvironmentDelivery,
+        _deadline: Instant,
+    ) -> Result<GuestEnvironment, GuestError> {
+        Err(GuestError::Unanswered {
+            reason: "the agent link delivers no environment".to_owned(),
+        })
+    }
+
+    /// Reads the template's application, bounded by `bound`.
+    fn application(
+        &self,
+        _target: &GuestTarget,
+        _bound: Duration,
+    ) -> Result<GuestApplication, GuestError> {
+        Err(GuestError::Unanswered {
+            reason: "the agent link reads no application".to_owned(),
+        })
+    }
+
+    /// Declares and launches the template's application under `key`, bounded by `bound`;
+    /// answers it `running`, whose readiness the node owns.
+    fn start_application(
+        &self,
+        _target: &GuestTarget,
+        _key: &str,
+        _request: &agentrun_guest_wire::operations::StartApplicationRequest,
+        _bound: Duration,
+    ) -> Result<GuestApplication, GuestError> {
+        Err(GuestError::Unanswered {
+            reason: "the agent link starts no application".to_owned(),
+        })
+    }
+
+    /// Runs one try of the application's readiness probe from the host, bounded by `bound`:
+    /// a TCP or HTTP probe through the guest's port forward, a command through the agent.
+    fn probe_application(
+        &self,
+        _target: &GuestTarget,
+        _probe: &agentrun_guest_wire::operations::ApplicationProbe,
+        _bound: Duration,
+    ) -> Result<bool, GuestError> {
+        Err(GuestError::Unanswered {
+            reason: "the agent link probes no application".to_owned(),
+        })
+    }
+
+    /// Replaces the template's application under `key`, under the environment version
+    /// `restart` expects, and waits for its readiness check before `deadline`; answers the
+    /// application as it then stands.
+    fn replace_application(
+        &self,
+        _target: &GuestTarget,
+        _key: &str,
+        _restart: &ApplicationRestart,
+        _deadline: Instant,
+    ) -> Result<GuestApplication, GuestError> {
+        Err(GuestError::Unanswered {
+            reason: "the agent link restarts no application".to_owned(),
+        })
+    }
+
+    /// Tells the guest's memory guard whether it ends processes early, bounded by `bound`.
+    fn set_memory_guard(
+        &self,
+        _target: &GuestTarget,
+        _early_kill: bool,
+        _bound: Duration,
+    ) -> Result<(), GuestError> {
+        Err(GuestError::Unanswered {
+            reason: "the agent link sets no memory guard".to_owned(),
+        })
+    }
+
+    /// Hands the template's hooks to a booted guest before its start, under `key`, bounded by
+    /// `bound`.
+    fn set_hooks(
+        &self,
+        _target: &GuestTarget,
+        _key: &str,
+        _hooks: &agentrun_guest_wire::operations::SetHooksRequest,
+        _bound: Duration,
+    ) -> Result<(), GuestError> {
+        Err(GuestError::Unanswered {
+            reason: "the agent link hands over no hooks".to_owned(),
+        })
+    }
+
+    /// Reads a dump of each sentry of the guest (only those of `containers` where named),
+    /// bounded by `bound`.
+    fn sentry_dumps(
+        &self,
+        _target: &GuestTarget,
+        _containers: Option<Vec<String>>,
+        _bound: Duration,
+    ) -> Result<Vec<agentrun_guest_wire::operations::SentryDiagnostics>, GuestError> {
+        Err(GuestError::Unanswered {
+            reason: "the agent link reads no sentry dump".to_owned(),
+        })
+    }
+
+    /// Takes what the guest recorded since the offer `request` confirms and renews the
+    /// recording's lease, bounded by `bound`.
+    fn diagnostics(
+        &self,
+        _target: &GuestTarget,
+        _request: &agentrun_guest_wire::operations::GetDiagnosticsRequest,
+        _bound: Duration,
+    ) -> Result<agentrun_guest_wire::operations::GetDiagnosticsResponse, GuestError> {
+        Err(GuestError::Unanswered {
+            reason: "the agent link records no diagnostics".to_owned(),
+        })
+    }
+
+    /// Reads the guest's counters: uptime, load, memory, processes, its kernel's OOM kills, the
+    /// supervised commands and the hooks it ran, bounded by `bound`.
+    fn metrics(
+        &self,
+        _target: &GuestTarget,
+        _bound: Duration,
+    ) -> Result<agentrun_guest_wire::operations::MetricsResponse, GuestError> {
+        Err(GuestError::Unanswered {
+            reason: "the agent link reads no metrics".to_owned(),
+        })
+    }
+}

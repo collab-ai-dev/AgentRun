@@ -1,0 +1,363 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Wed, 2 Dec 2026 08:18:44 +0800
+Subject: [PATCH] vmm: a load is told the data runs of its memory file
+
+A load sought the holes of its memory file, about 98 seeks an image,
+each under the file's inode lock: in bursts of creates from one
+template the VMMs sought the base 96,000 times.
+
+`PUT /snapshot/load` takes `mem_runs`: an array of `[offset, length]`
+pairs of u64 bytes, in order. Outside the runs the file is holes, and
+the load seeks nothing: it takes its holes from the runs, then keeps
+those of at least 2 MiB, the 256 largest, as before.
+
+- Each run must have a non-zero length, start at or after the end of
+  the run before it, and end within the file's size (`BLKGETSIZE64` for
+  a block device, the end of a regular file); otherwise the load fails
+  with 400 and the process exits, as after every failed restore.
+- An empty array means the file is all holes. Absent, the load seeks.
+- The runs belong to the one load request that names them: a load that
+  fails before it maps leaves nothing for a later load of the process.
+
+A VMM that does not know the field refuses the whole request, so a
+load of a missing state file with `mem_runs: []` tells a caller whether
+the binary takes runs.
+
+Logic in `src/vmm/src/vstate/memory/pieces.rs`.
+---
+ .../src/api_server/request/snapshot.rs        |   6 +
+ src/vmm/src/persist.rs                        |   3 +
+ src/vmm/src/rpc_interface.rs                  |   1 +
+ src/vmm/src/vmm_config/snapshot.rs            |   6 +
+ src/vmm/src/vstate/memory.rs                  |   2 +
+ src/vmm/src/vstate/memory/pieces.rs           | 122 ++++++++++++++++--
+ src/vmm/tests/integration_tests.rs            |   3 +
+ 7 files changed, 134 insertions(+), 9 deletions(-)
+
+diff --git a/src/firecracker/src/api_server/request/snapshot.rs b/src/firecracker/src/api_server/request/snapshot.rs
+index 620c206..a4eca4b 100644
+--- a/src/firecracker/src/api_server/request/snapshot.rs
++++ b/src/firecracker/src/api_server/request/snapshot.rs
+@@ -113,6 +113,7 @@ fn parse_put_snapshot_load(body: &Body) -> Result<ParsedRequest, RequestError> {
+         vsock_override: snapshot_config.vsock_override,
+         clock_realtime: snapshot_config.clock_realtime,
+         huge_pages: snapshot_config.huge_pages,
++        mem_runs: snapshot_config.mem_runs,
+     };
+ 
+     // Construct the `ParsedRequest` object.
+@@ -221,6 +222,7 @@ mod tests {
+             vsock_override: None,
+             clock_realtime: false,
+             huge_pages: SnapshotLoadHugePageConfig::Hugetlbfs2M,
++            mem_runs: None,
+         };
+         let mut parsed_request = parse_put_snapshot(&Body::new(body), Some("load")).unwrap();
+         assert!(
+@@ -254,6 +256,7 @@ mod tests {
+             vsock_override: None,
+             clock_realtime: false,
+             huge_pages: SnapshotLoadHugePageConfig::Snapshot,
++            mem_runs: None,
+         };
+         let mut parsed_request = parse_put_snapshot(&Body::new(body), Some("load")).unwrap();
+         assert!(
+@@ -288,6 +291,7 @@ mod tests {
+             vsock_override: None,
+             clock_realtime: false,
+             huge_pages: SnapshotLoadHugePageConfig::Snapshot,
++            mem_runs: None,
+         };
+         let mut parsed_request = parse_put_snapshot(&Body::new(body), Some("load")).unwrap();
+         assert!(
+@@ -330,6 +334,7 @@ mod tests {
+             vsock_override: None,
+             clock_realtime: false,
+             huge_pages: SnapshotLoadHugePageConfig::Snapshot,
++            mem_runs: None,
+         };
+         let mut parsed_request = parse_put_snapshot(&Body::new(body), Some("load")).unwrap();
+         assert!(
+@@ -360,6 +365,7 @@ mod tests {
+             vsock_override: None,
+             clock_realtime: false,
+             huge_pages: SnapshotLoadHugePageConfig::Snapshot,
++            mem_runs: None,
+         };
+         let parsed_request = parse_put_snapshot(&Body::new(body), Some("load")).unwrap();
+         assert_eq!(
+diff --git a/src/vmm/src/persist.rs b/src/vmm/src/persist.rs
+index 8e5699e..9d0391c 100644
+--- a/src/vmm/src/persist.rs
++++ b/src/vmm/src/persist.rs
+@@ -494,6 +494,7 @@ pub fn restore_from_snapshot(
+                     mem_state,
+                     track_dirty_pages,
+                     vm_resources.machine_config.huge_pages,
++                    params.mem_runs.as_deref(),
+                 )
+                 .map_err(RestoreFromSnapshotGuestMemoryError::File)?,
+                 None,
+@@ -558,6 +559,7 @@ fn guest_memory_from_file(
+     mem_state: &GuestMemoryState,
+     track_dirty_pages: bool,
+     huge_pages: HugePageConfig,
++    mem_runs: Option<&[[u64; 2]]>,
+ ) -> Result<Vec<GuestRegionMmap>, GuestMemoryFromFileError> {
+     let mem_file = File::open(mem_file_path)?;
+     let guest_mem = memory::pieces::snapshot_file_in_pieces(
+@@ -565,6 +567,7 @@ fn guest_memory_from_file(
+         &mem_state.regions(),
+         track_dirty_pages,
+         huge_pages.madvise_flags(),
++        mem_runs,
+     )?;
+     Ok(guest_mem)
+ }
+diff --git a/src/vmm/src/rpc_interface.rs b/src/vmm/src/rpc_interface.rs
+index 079c0e8..073d595 100644
+--- a/src/vmm/src/rpc_interface.rs
++++ b/src/vmm/src/rpc_interface.rs
+@@ -1470,6 +1470,7 @@ mod tests {
+                 vsock_override: None,
+                 clock_realtime: false,
+                 huge_pages: SnapshotLoadHugePageConfig::Snapshot,
++                mem_runs: None,
+             },
+         )));
+         check_unsupported(runtime_request(VmmAction::SetEntropyDevice(
+diff --git a/src/vmm/src/vmm_config/snapshot.rs b/src/vmm/src/vmm_config/snapshot.rs
+index 9d4acd7..c28afdc 100644
+--- a/src/vmm/src/vmm_config/snapshot.rs
++++ b/src/vmm/src/vmm_config/snapshot.rs
+@@ -131,6 +131,9 @@ pub struct LoadSnapshotParams {
+     pub clock_realtime: bool,
+     /// Selects the huge-page configuration to use for the restored microVM.
+     pub huge_pages: SnapshotLoadHugePageConfig,
++    /// The data runs of the memory file (byte offset and length, in order); outside them the
++    /// file is holes. Absent, the load seeks the holes.
++    pub mem_runs: Option<Vec<[u64; 2]>>,
+ }
+ 
+ /// Stores the configuration for loading a snapshot that is provided by the user.
+@@ -169,6 +172,9 @@ pub struct LoadSnapshotConfig {
+     /// Selects the huge-page configuration to use for the restored microVM.
+     #[serde(default)]
+     pub huge_pages: SnapshotLoadHugePageConfig,
++    /// The data runs of the memory file, `[offset, length]` pairs in order.
++    #[serde(default)]
++    pub mem_runs: Option<Vec<[u64; 2]>>,
+ }
+ 
+ /// Stores the configuration used for managing snapshot memory.
+diff --git a/src/vmm/src/vstate/memory.rs b/src/vmm/src/vstate/memory.rs
+index fce914c..878fd6c 100644
+--- a/src/vmm/src/vstate/memory.rs
++++ b/src/vmm/src/vstate/memory.rs
+@@ -61,6 +61,8 @@ pub enum MemoryError {
+     MemfdSetLen(std::io::Error),
+     /// Total sum of memory regions exceeds largest possible file offset
+     OffsetTooLarge,
++    /// The data runs of the memory file: {0}
++    DataRuns(String),
+     /// Memory region has zero size
+     ZeroSize,
+     /// Guest memory size of {0} bytes exceeds the architectural maximum of {1} bytes
+diff --git a/src/vmm/src/vstate/memory/pieces.rs b/src/vmm/src/vstate/memory/pieces.rs
+index 403d954..4a194c5 100644
+--- a/src/vmm/src/vstate/memory/pieces.rs
++++ b/src/vmm/src/vstate/memory/pieces.rs
+@@ -11,8 +11,10 @@
+ //! keeps no page of zeros. No mapping of the file is split, so each piece takes the file's
+ //! `i_mmap_rwsem` once.
+ //!
+-//! The holes are sought with `lseek(SEEK_DATA)` and `lseek(SEEK_HOLE)` over each region's range of
+-//! the file (`ENXIO`: the rest is a hole); a block device has no hole and is not sought. Holes are
++//! A load may name the data runs of its memory file (`mem_runs`: byte offset and length, in order,
++//! apart); outside them the file is holes, and the VMM seeks nothing. Otherwise the holes are sought
++//! with `lseek(SEEK_DATA)` and `lseek(SEEK_HOLE)` over each region's range of the file (`ENXIO`:
++//! the rest is a hole); a block device has no hole and is not sought. Holes are
+ //! rounded inward to pages, and those of at least 2 MiB are kept, at most 256, the largest first: a
+ //! remapped hole costs up to two mappings.
+ 
+@@ -90,6 +92,39 @@ pub fn seek_holes(file: &File, ranges: &[(u64, u64)]) -> io::Result<Vec<(u64, u6
+     Ok(holes)
+ }
+ 
++/// The holes of a file of `file_size` bytes whose data is `runs` (byte offset and length), within
++/// `[0, end)`. Each run must have a non-zero length, start at or after the end of the run before
++/// it, and end within the file.
++pub fn holes_of_runs(
++    runs: &[[u64; 2]],
++    file_size: u64,
++    end: u64,
++) -> Result<Vec<(u64, u64)>, MemoryError> {
++    let refuse = |i: usize, reason: &str| MemoryError::DataRuns(format!("run {i}: {reason}"));
++    let mut holes = Vec::new();
++    let mut at = 0u64;
++    for (i, &[start, len]) in runs.iter().enumerate() {
++        if len == 0 {
++            return Err(refuse(i, "empty"));
++        }
++        if start < at {
++            return Err(refuse(i, "out of order or overlapping"));
++        }
++        let run_end = start
++            .checked_add(len)
++            .filter(|&e| e <= file_size)
++            .ok_or_else(|| refuse(i, "ends past the file"))?;
++        if start > at && at < end {
++            holes.push((at, start.min(end) - at));
++        }
++        at = run_end;
++    }
++    if at < end {
++        holes.push((at, end - at));
++    }
++    Ok(holes)
++}
++
+ /// The holes mapped as anonymous memory: each of `holes` cut at the regions' bounds and rounded
+ /// inward to pages, those of at least 2 MiB, at most 256, the largest first; sorted by offset.
+ pub fn select_holes(holes: &[(u64, u64)], ranges: &[(u64, u64)], page: u64) -> Vec<(u64, u64)> {
+@@ -264,6 +299,7 @@ pub fn snapshot_file_in_pieces(
+     regions: &[(GuestAddress, usize)],
+     track_dirty_pages: bool,
+     madvise_flags: libc::c_int,
++    mem_runs: Option<&[[u64; 2]]>,
+ ) -> Result<Vec<GuestRegionMmap>, MemoryError> {
+     let ranges = file_ranges(regions);
+     let end = ranges.last().map_or(0, |(start, len)| start + len);
+@@ -271,11 +307,22 @@ pub fn snapshot_file_in_pieces(
+     if end > file_size {
+         return Err(MemoryError::OffsetTooLarge);
+     }
+-    let holes = if is_block_device(&file).map_err(MemoryError::SeekError)? {
+-        Vec::new()
+-    } else {
+-        let found = seek_holes(&file, &ranges).map_err(MemoryError::SeekError)?;
+-        select_holes(&found, &ranges, host_page_size() as u64)
++    let block_device = is_block_device(&file).map_err(MemoryError::SeekError)?;
++    let holes = match mem_runs {
++        // The runs are checked against the file whatever it is.
++        Some(runs) => {
++            let found = holes_of_runs(runs, file_size, end)?;
++            if block_device {
++                Vec::new()
++            } else {
++                select_holes(&found, &ranges, host_page_size() as u64)
++            }
++        }
++        None if block_device => Vec::new(),
++        None => {
++            let found = seek_holes(&file, &ranges).map_err(MemoryError::SeekError)?;
++            select_holes(&found, &ranges, host_page_size() as u64)
++        }
+     };
+     let file = Arc::new(file);
+     regions
+@@ -383,7 +430,8 @@ mod tests {
+             (GuestAddress(0), u64_to_usize(8 * MIB)),
+             (GuestAddress(1 << 32), u64_to_usize(8 * MIB)),
+         ];
+-        let mapped = snapshot_file_in_pieces(file, &regions, true, libc::MADV_NORMAL).unwrap();
++        let mapped =
++            snapshot_file_in_pieces(file, &regions, true, libc::MADV_NORMAL, None).unwrap();
+         assert_eq!(mapped.len(), 2);
+         let mut byte = [0u8; 1];
+         mapped[0]
+@@ -410,8 +458,64 @@ mod tests {
+     fn test_snapshot_file_too_short() {
+         let file = sparse_file(MIB, &[]);
+         assert!(matches!(
+-            snapshot_file_in_pieces(file, &[(GuestAddress(0), u64_to_usize(2 * MIB))], false, 0),
++            snapshot_file_in_pieces(
++                file,
++                &[(GuestAddress(0), u64_to_usize(2 * MIB))],
++                false,
++                0,
++                None
++            ),
+             Err(MemoryError::OffsetTooLarge)
+         ));
+     }
++
++    #[test]
++    fn test_holes_of_runs() {
++        assert_eq!(
++            holes_of_runs(&[], 16 * MIB, 16 * MIB).unwrap(),
++            vec![(0, 16 * MIB)]
++        );
++        assert_eq!(
++            holes_of_runs(&[[MIB, MIB], [4 * MIB, 4096]], 16 * MIB, 16 * MIB).unwrap(),
++            vec![
++                (0, MIB),
++                (2 * MIB, 2 * MIB),
++                (4 * MIB + 4096, 12 * MIB - 4096)
++            ]
++        );
++        // Adjacent runs leave no hole between them.
++        assert_eq!(
++            holes_of_runs(&[[0, MIB], [MIB, MIB]], 2 * MIB, 2 * MIB).unwrap(),
++            vec![]
++        );
++        holes_of_runs(&[[0, 0]], MIB, MIB).unwrap_err();
++        holes_of_runs(&[[MIB, 4096], [0, 4096]], 2 * MIB, 2 * MIB).unwrap_err();
++        holes_of_runs(&[[0, 8192], [4096, 4096]], 2 * MIB, 2 * MIB).unwrap_err();
++        holes_of_runs(&[[MIB, 2 * MIB]], 2 * MIB, 2 * MIB).unwrap_err();
++        holes_of_runs(&[[u64::MAX, 2]], 2 * MIB, 2 * MIB).unwrap_err();
++    }
++
++    #[test]
++    fn test_named_runs_seek_nothing() {
++        // The file holds data everywhere, but the load says it is holes past its first MiB: the
++        // VMM maps what the load names.
++        let file = sparse_file(8 * MIB, &[(0, 8 * MIB)]);
++        let mapped = snapshot_file_in_pieces(
++            file,
++            &[(GuestAddress(0), u64_to_usize(8 * MIB))],
++            false,
++            libc::MADV_NORMAL,
++            Some(&[[0, MIB]]),
++        )
++        .unwrap();
++        let mut byte = [0u8; 1];
++        mapped[0]
++            .read_slice(&mut byte, vm_memory::MemoryRegionAddress(0))
++            .unwrap();
++        assert_eq!(byte[0], 0x5a);
++        mapped[0]
++            .read_slice(&mut byte, vm_memory::MemoryRegionAddress(4 * MIB))
++            .unwrap();
++        assert_eq!(byte[0], 0);
++    }
+ }
+diff --git a/src/vmm/tests/integration_tests.rs b/src/vmm/tests/integration_tests.rs
+index 2d84b87..8469edd 100644
+--- a/src/vmm/tests/integration_tests.rs
++++ b/src/vmm/tests/integration_tests.rs
+@@ -391,6 +391,7 @@ fn verify_load_snapshot(
+             vsock_override: None,
+             clock_realtime: false,
+             huge_pages,
++            mem_runs: None,
+         }))
+         .unwrap();
+ 
+@@ -463,6 +464,7 @@ fn test_load_snapshot_rejects_hugetlbfs_with_file_backend() {
+             vsock_override: None,
+             clock_realtime: false,
+             huge_pages: SnapshotLoadHugePageConfig::Hugetlbfs2M,
++            mem_runs: None,
+         }))
+         .unwrap_err();
+ 
+@@ -536,6 +538,7 @@ fn verify_load_snap_disallowed_after_boot_resources(res: VmmAction, res_name: &s
+         vsock_override: None,
+         clock_realtime: false,
+         huge_pages: SnapshotLoadHugePageConfig::Snapshot,
++        mem_runs: None,
+     });
+     let err = preboot_api_controller.handle_preboot_request(req);
+     assert!(

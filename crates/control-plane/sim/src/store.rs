@@ -1,0 +1,588 @@
+//! The control store of a run: the production store's logic layer on an in-memory SQLite
+//! database whose clock is the run's, called in process with the admin worker's routes
+//! ([`StoreApi`]). Each call is one transaction of the route the admin worker would have called,
+//! with the same answer, and a refusal is the error body the route would have answered.
+//!
+//! Faults: an outage, or a drawn error, refuses a call before its transaction (`503`, nothing
+//! written); a lost reply commits the transaction and answers no reply (the caller cannot tell
+//! whether it happened).
+
+use std::sync::Arc;
+
+use agentrun_cp_admin::CallError;
+use agentrun_cp_admin::CallResult;
+use agentrun_cp_admin::store::{PolicyRead, StoreApi};
+use agentrun_cp_store::backend::sqlite::SqliteDatabase;
+use agentrun_cp_store::backend::{Access, Database, Lock, Row, Tx, Value};
+use agentrun_cp_store::logic::{
+    anchors, archives, artifacts, evacuations, handoffs, nodes, notices, operations, page,
+    templates, tenants, tenures, toolkits,
+};
+use agentrun_cp_store::schema::Table;
+use agentrun_cp_store::{CallBounds, Store, StoreError};
+use agentrun_identity::TenantId;
+use agentrun_internal_api::models::{
+    AnchorCommand, AnchorPruneAnswer, AnchorPruneRequest, AnchorStateQuery, AnchorStates,
+    AnchorWrite, ArchivedAnchorCounts, ArtifactReadyRequest, ArtifactSealRequest, Evacuation,
+    EvacuationPage, EvacuationProgress, HandoffRecoveryPage, InternalArtifactRecord,
+    InternalOperationView, NodeContactRecord, NodeNoticeBatch, NodeNoticePage, NodeRecord,
+    NodeRegistrySnapshot, OperationEventBatch, OperationFailureRequest, OperationLease,
+    OperationLeaseRequest, OperationUpdateRequest, PushedToolkits, ReapLease, ReapLeaseClaim,
+    SandboxAnchor, SandboxAnchorSnapshot, StoreArtifactIndex, StoreDistributedTemplates,
+    StoreTemplateRecord, StoreTemplateStartupRecord, StoreToolkit, StoreWarmFailureRecord,
+    StoreWarmProfile, StoreWarmProfileSet, TenantPolicy, TenantPolicySnapshot, TenantRecord,
+    ToolkitFailRequest, ToolkitReadyRequest, ToolsReleases,
+};
+use parking_lot::Mutex;
+use snafu::ResultExt;
+
+use crate::error::{Result, StoreSnafu};
+use crate::rng::SimRng;
+use crate::time::SimClock;
+
+/// The faults the store's calls meet.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StoreFaults {
+    /// The database is unreachable: every call is refused.
+    pub outage: bool,
+    /// Parts per million of calls refused before their transaction.
+    pub error_ppm: u32,
+    /// Parts per million of calls whose reply is lost after their transaction committed.
+    pub lost_reply_ppm: u32,
+}
+
+/// A tombstone the reap wrote: what an invariant checks of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tombstone {
+    /// The sandbox.
+    pub sandbox_id: String,
+    /// When the store wrote it.
+    pub at_ms: i64,
+    /// The tenure's fence it carried.
+    pub fence: u64,
+    /// The incarnation it names.
+    pub node_id: String,
+    /// Its incarnation.
+    pub instance_uid: agentrun_identity::Uuid,
+    /// The probe's instant it carried.
+    pub probed_at_ms: i64,
+}
+
+/// What the store saw, for the report and the invariants.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StoreLog {
+    /// Calls made.
+    pub calls: u64,
+    /// Calls refused by a fault.
+    pub refused: u64,
+    /// Calls whose reply was lost.
+    pub lost: u64,
+    /// Tombstones written.
+    pub tombstones: Vec<Tombstone>,
+    /// Tenure leases answered, by fence: the holder each fence named.
+    pub tenures: Vec<(u64, String, i64)>,
+}
+
+struct Inner {
+    store: Store,
+    clock: SimClock,
+    faults: Mutex<(StoreFaults, SimRng)>,
+    log: Mutex<StoreLog>,
+}
+
+/// The control store of a run. Cloning shares it.
+#[derive(Clone)]
+pub struct SimStore {
+    inner: Arc<Inner>,
+}
+
+impl std::fmt::Debug for SimStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SimStore")
+            .field("faults", &self.inner.faults.lock().0)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The error body a route answers for a store error.
+pub fn refusal_of(what: &'static str, error: &StoreError) -> CallError {
+    CallError::refused(
+        what,
+        error.http_status(),
+        error.wire_code(),
+        &error.to_string(),
+    )
+}
+
+impl SimStore {
+    /// An empty store on an in-memory database read by `clock`; faults draw from `rng`.
+    pub fn open(clock: SimClock, rng: SimRng) -> Result<Self> {
+        let db = SqliteDatabase::open_in_memory(Arc::new(clock.clone())).context(StoreSnafu {
+            what: "an in-memory database",
+        })?;
+        Ok(SimStore {
+            inner: Arc::new(Inner {
+                store: Store::new(Database::Sqlite(db), CallBounds::default()),
+                clock,
+                faults: Mutex::new((StoreFaults::default(), rng)),
+                log: Mutex::new(StoreLog::default()),
+            }),
+        })
+    }
+
+    /// Sets the faults calls meet from now.
+    pub fn set_faults(&self, faults: StoreFaults) {
+        self.inner.faults.lock().0 = faults;
+    }
+
+    /// The faults calls meet now.
+    pub fn faults(&self) -> StoreFaults {
+        self.inner.faults.lock().0
+    }
+
+    /// What the store saw.
+    pub fn log(&self) -> StoreLog {
+        self.inner.log.lock().clone()
+    }
+
+    /// One transaction with no fault: the simulation's own setup and reads.
+    pub fn direct<T>(
+        &self,
+        access: Access,
+        body: &dyn Fn(&mut dyn Tx) -> agentrun_cp_store::error::Result<T>,
+    ) -> agentrun_cp_store::error::Result<T> {
+        self.inner.store.call_blocking(access, body)
+    }
+
+    /// One call of a route: refused by a fault before its transaction, or run, with its reply
+    /// lost by a fault after.
+    fn call<T>(
+        &self,
+        what: &'static str,
+        access: Access,
+        body: &dyn Fn(&mut dyn Tx) -> agentrun_cp_store::error::Result<T>,
+    ) -> CallResult<T> {
+        let (refuse, lose) = {
+            let mut guard = self.inner.faults.lock();
+            let (faults, rng) = &mut *guard;
+            let refuse = faults.outage || rng.chance(faults.error_ppm);
+            let lose = !refuse && rng.chance(faults.lost_reply_ppm);
+            (refuse, lose)
+        };
+        let mut log = self.inner.log.lock();
+        log.calls += 1;
+        if refuse {
+            log.refused += 1;
+            return Err(CallError::refused(
+                what,
+                503,
+                agentrun_internal_api::models::InternalErrorCode::Internal,
+                "the database is unavailable",
+            ));
+        }
+        drop(log);
+        let result = self.inner.store.call_blocking(access, body);
+        if lose {
+            self.inner.log.lock().lost += 1;
+            return Err(CallError::transport(what, "the reply was lost"));
+        }
+        result.map_err(|e| refusal_of(what, &e))
+    }
+
+    /// Registers a tenant under an ID the run drew. The store's registration draws a tenant
+    /// ID from the operating system's generator, which no seed replays; this writes the row that
+    /// registration writes, with the run's ID, and answers the record registration answers.
+    pub fn register_tenant(&self, name: &str, id: TenantId) -> Result<TenantRecord> {
+        self.direct(Access::Write, &|tx| {
+            if let Some(row) = tx.get(Table::Tenants, &[Value::text(id.as_str())], Lock::Share)? {
+                return Ok(TenantRecord {
+                    tenant_id: row.text("tenant_id")?.to_owned(),
+                    name: row.text("name")?.to_owned(),
+                    created_at: row.int("created_at")?,
+                });
+            }
+            let now = tx.now_ms()?;
+            tx.insert(&Row::new(
+                Table::Tenants,
+                vec![
+                    Value::text(id.as_str()),
+                    Value::text(name),
+                    Value::Int(now),
+                    Value::Int(0),
+                ],
+            )?)?;
+            Ok(TenantRecord {
+                tenant_id: id.to_string(),
+                name: name.to_owned(),
+                created_at: now,
+            })
+        })
+        .context(StoreSnafu {
+            what: "a tenant's registration",
+        })
+    }
+
+    /// Writes a tenant's policy.
+    pub fn put_policy(&self, policy: &TenantPolicy) -> Result<TenantPolicy> {
+        self.direct(Access::Write, &|tx| tenants::put_policy(tx, policy))
+            .context(StoreSnafu {
+                what: "a tenant's policy",
+            })
+    }
+
+    /// Writes a tenant's warm profile.
+    pub fn put_profile(
+        &self,
+        tenant_id: &str,
+        profile_id: &str,
+        set: &StoreWarmProfileSet,
+    ) -> Result<StoreWarmProfile> {
+        self.direct(Access::Write, &|tx| {
+            tenants::put_profile(tx, tenant_id, profile_id, set)
+        })
+        .context(StoreSnafu {
+            what: "a warm profile",
+        })
+    }
+
+    /// Registers a node incarnation as the API server does: through faults, as a call.
+    pub fn register_node(&self, record: &NodeRecord) -> CallResult<NodeRecord> {
+        self.call("register a node", Access::Write, &|tx| {
+            nodes::register(tx, record)
+        })
+    }
+
+    /// The registry, read past faults (the simulation's own view).
+    pub fn registry(&self) -> Result<NodeRegistrySnapshot> {
+        self.direct(Access::Read, &nodes::snapshot)
+            .context(StoreSnafu {
+                what: "the registry",
+            })
+    }
+
+    /// The registry as a replica's membership reads it: through faults.
+    pub fn registry_call(&self) -> CallResult<NodeRegistrySnapshot> {
+        self.call("read the node registry", Access::Read, &nodes::snapshot)
+    }
+
+    /// One anchor, read past faults.
+    pub fn anchor_direct(&self, sandbox_id: &str) -> Option<SandboxAnchor> {
+        self.direct(Access::Read, &|tx| anchors::get(tx, sandbox_id))
+            .ok()
+    }
+
+    /// The clock the store reads.
+    pub fn clock(&self) -> &SimClock {
+        &self.inner.clock
+    }
+}
+
+impl StoreApi for SimStore {
+    async fn claim_tenure(&self, name: &str, claim: &ReapLeaseClaim) -> CallResult<ReapLease> {
+        let lease = self.call("claim the tenure", Access::Write, &|tx| {
+            tenures::claim(tx, name, claim)
+        });
+        if let Ok(lease) = &lease {
+            self.inner.log.lock().tenures.push((
+                lease.fence,
+                lease.holder.clone(),
+                lease.lease_until,
+            ));
+        }
+        lease
+    }
+
+    async fn node_snapshot(&self) -> CallResult<NodeRegistrySnapshot> {
+        self.call("read the node registry", Access::Read, &nodes::snapshot)
+    }
+
+    async fn record_contact(&self, contact: &NodeContactRecord) -> CallResult<()> {
+        self.call("record a node's contact", Access::Write, &|tx| {
+            nodes::contact(tx, contact)
+        })
+    }
+
+    async fn pending_operations(&self, limit: u32) -> CallResult<OperationEventBatch> {
+        let limit = page(Some(i64::from(limit)));
+        self.call("read pending operations", Access::Read, &|tx| {
+            operations::pending(tx, limit)
+        })
+    }
+
+    async fn operation(
+        &self,
+        operation_id: agentrun_identity::Uuid,
+    ) -> CallResult<InternalOperationView> {
+        self.call("read an operation", Access::Read, &|tx| {
+            operations::get(tx, &operation_id)
+        })
+    }
+
+    async fn update_operation(
+        &self,
+        operation_id: agentrun_identity::Uuid,
+        update: &OperationUpdateRequest,
+    ) -> CallResult<InternalOperationView> {
+        self.call("update an operation", Access::Write, &|tx| {
+            operations::update(tx, &operation_id, update)
+        })
+    }
+
+    async fn fail_operation(
+        &self,
+        operation_id: agentrun_identity::Uuid,
+        failure: &OperationFailureRequest,
+    ) -> CallResult<InternalOperationView> {
+        self.call("fail an operation", Access::Write, &|tx| {
+            operations::fail(tx, &operation_id, failure)
+        })
+    }
+
+    async fn lease_operation(
+        &self,
+        operation_id: agentrun_identity::Uuid,
+        request: &OperationLeaseRequest,
+    ) -> CallResult<OperationLease> {
+        self.call("lease an operation", Access::Write, &|tx| {
+            operations::lease(tx, &operation_id, request)
+        })
+    }
+
+    async fn pending_anchors(
+        &self,
+        after: Option<&str>,
+        limit: u32,
+    ) -> CallResult<SandboxAnchorSnapshot> {
+        let limit = page(Some(i64::from(limit)));
+        self.call("read pending anchors", Access::Read, &|tx| {
+            anchors::pending(tx, after, limit)
+        })
+    }
+
+    async fn replicated_anchors(
+        &self,
+        node_id: &str,
+        instance_uid: agentrun_identity::Uuid,
+        after: Option<&str>,
+        limit: u32,
+    ) -> CallResult<SandboxAnchorSnapshot> {
+        let limit = page(Some(i64::from(limit)));
+        let instance = instance_uid.to_string();
+        self.call("read replicated anchors", Access::Read, &|tx| {
+            anchors::replicated(tx, node_id, &instance, after, limit)
+        })
+    }
+
+    async fn anchor(&self, sandbox_id: &str) -> CallResult<SandboxAnchor> {
+        self.call("read an anchor", Access::Read, &|tx| {
+            anchors::get(tx, sandbox_id)
+        })
+    }
+
+    async fn put_anchor(
+        &self,
+        sandbox_id: &str,
+        command: &AnchorCommand,
+    ) -> CallResult<AnchorWrite> {
+        let written = self.call("write an anchor", Access::Write, &|tx| {
+            anchors::put(tx, sandbox_id, command)
+        });
+        if let (Ok(_), AnchorCommand::DeleteAnchorCommand(delete)) = (&written, command)
+            && let Some(fence) = &delete.node_fence
+        {
+            let at_ms = self.inner.clock.now_i64();
+            self.inner.log.lock().tombstones.push(Tombstone {
+                sandbox_id: sandbox_id.to_owned(),
+                at_ms,
+                fence: fence.reap_fence,
+                node_id: fence.instance.node_id.clone(),
+                instance_uid: fence.instance.instance_uid,
+                probed_at_ms: fence.probe.probed_at,
+            });
+        }
+        written
+    }
+
+    async fn archived_counts(&self) -> CallResult<ArchivedAnchorCounts> {
+        self.call(
+            "read archived counts",
+            Access::Read,
+            &anchors::archived_counts,
+        )
+    }
+
+    async fn anchor_states(&self, query: &AnchorStateQuery) -> CallResult<AnchorStates> {
+        self.call("read anchor states", Access::Read, &|tx| {
+            anchors::states(tx, query)
+        })
+    }
+
+    async fn prune(&self, request: &AnchorPruneRequest) -> CallResult<AnchorPruneAnswer> {
+        self.call("prune tombstones", Access::Write, &|tx| {
+            let answer = anchors::prune(tx, request)?;
+            operations::prune(tx, operations::RETENTION_MS, i64::from(request.limit))?;
+            Ok(answer)
+        })
+    }
+
+    async fn handoffs(&self, after: Option<&str>, limit: u32) -> CallResult<HandoffRecoveryPage> {
+        let limit = page(Some(i64::from(limit)));
+        self.call("read handoffs", Access::Read, &|tx| {
+            handoffs::list(tx, after, limit)
+        })
+    }
+
+    async fn evacuations(&self, after: Option<&str>, limit: u32) -> CallResult<EvacuationPage> {
+        let limit = page(Some(i64::from(limit)));
+        self.call("read evacuations", Access::Read, &|tx| {
+            evacuations::list(tx, after, limit)
+        })
+    }
+
+    async fn evacuation_progress(
+        &self,
+        node_id: &str,
+        progress: &EvacuationProgress,
+    ) -> CallResult<Evacuation> {
+        self.call("record an evacuation's progress", Access::Write, &|tx| {
+            evacuations::progress(tx, node_id, progress)
+        })
+    }
+
+    async fn notices(&self, after: u64, limit: u32) -> CallResult<NodeNoticePage> {
+        let after = i64::try_from(after).unwrap_or(i64::MAX);
+        let limit = page(Some(i64::from(limit)));
+        self.call("read node notices", Access::Read, &|tx| {
+            notices::page(tx, after, limit)
+        })
+    }
+
+    async fn owe_notices(&self, batch: &NodeNoticeBatch) -> CallResult<()> {
+        self.call("owe node notices", Access::Write, &|tx| {
+            notices::owe_batch(tx, batch)
+        })
+    }
+
+    async fn forget_notice(&self, notice_id: u64) -> CallResult<()> {
+        let id = i64::try_from(notice_id).unwrap_or(i64::MAX);
+        self.call("forget a node notice", Access::Write, &|tx| {
+            notices::forget(tx, id)
+        })
+    }
+
+    async fn artifact(&self, artifact_id: &str) -> CallResult<InternalArtifactRecord> {
+        self.call("read an artifact", Access::Read, &|tx| {
+            artifacts::read(tx, artifact_id, None)
+        })
+    }
+
+    async fn seal_artifact(
+        &self,
+        artifact_id: &str,
+        request: &ArtifactSealRequest,
+    ) -> CallResult<InternalArtifactRecord> {
+        self.call("seal an artifact", Access::Write, &|tx| {
+            artifacts::seal(tx, artifact_id, request)
+        })
+    }
+
+    async fn index_objects(
+        &self,
+        artifact_id: &str,
+        request: &StoreArtifactIndex,
+    ) -> CallResult<()> {
+        self.call("index an artifact's objects", Access::Write, &|tx| {
+            archives::index(tx, artifact_id, request)
+        })
+    }
+
+    async fn ready_artifact(
+        &self,
+        artifact_id: &str,
+        request: &ArtifactReadyRequest,
+    ) -> CallResult<InternalArtifactRecord> {
+        self.call("ready an artifact", Access::Write, &|tx| {
+            artifacts::ready(tx, artifact_id, request)
+        })
+    }
+
+    async fn distributed_templates(&self) -> CallResult<StoreDistributedTemplates> {
+        self.call(
+            "read the distributed templates",
+            Access::Read,
+            &templates::distributed,
+        )
+    }
+
+    async fn record_startup(
+        &self,
+        record: &StoreTemplateStartupRecord,
+    ) -> CallResult<StoreTemplateRecord> {
+        self.call("record a startup checkpoint", Access::Write, &|tx| {
+            templates::record_startup(tx, record)
+        })
+    }
+
+    async fn pushed_toolkits(&self) -> CallResult<PushedToolkits> {
+        self.call("read the pushed toolkits", Access::Read, &toolkits::pushed)
+    }
+
+    async fn toolkit_ready(
+        &self,
+        artifact_id: &str,
+        request: &ToolkitReadyRequest,
+    ) -> CallResult<StoreToolkit> {
+        self.call("settle a toolkit ready", Access::Write, &|tx| {
+            toolkits::ready(tx, artifact_id, request)
+        })
+    }
+
+    async fn toolkit_fail(
+        &self,
+        artifact_id: &str,
+        request: &ToolkitFailRequest,
+    ) -> CallResult<StoreToolkit> {
+        self.call("settle a toolkit failed", Access::Write, &|tx| {
+            toolkits::fail(tx, artifact_id, request)
+        })
+    }
+
+    async fn tools_releases(&self) -> CallResult<ToolsReleases> {
+        self.call("read the tools releases", Access::Read, &toolkits::releases)
+    }
+
+    async fn policy_snapshot(&self, held: Option<u64>) -> CallResult<PolicyRead> {
+        enum Snapshot {
+            Unchanged(i64),
+            Full(Box<TenantPolicySnapshot>),
+        }
+        let read = self.call("read the policy snapshot", Access::Read, &|tx| {
+            let (revision, generation) = tenants::revision(tx)?;
+            if held.is_some_and(|h| i64::try_from(h).is_ok_and(|h| h == revision)) {
+                return Ok(Snapshot::Unchanged(generation));
+            }
+            Ok(Snapshot::Full(Box::new(tenants::snapshot(tx)?)))
+        })?;
+        Ok(match read {
+            Snapshot::Unchanged(generation) => PolicyRead::Unchanged {
+                template_generation: u64::try_from(generation).unwrap_or(0),
+            },
+            Snapshot::Full(snapshot) => PolicyRead::Changed(snapshot),
+        })
+    }
+
+    async fn put_warm_failure(
+        &self,
+        tenant_id: &str,
+        profile_id: &str,
+        record: &StoreWarmFailureRecord,
+    ) -> CallResult<StoreWarmProfile> {
+        self.call("record a warm profile's failure", Access::Write, &|tx| {
+            tenants::put_failure(tx, tenant_id, profile_id, record)
+        })
+    }
+}
+
+#[cfg(test)]
+#[path = "store.test.rs"]
+mod tests;

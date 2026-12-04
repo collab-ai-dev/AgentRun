@@ -1,0 +1,234 @@
+# gVisor syscall-test cases that pass natively and fail in the sentry, at gVisor f146ea385.
+# One line per case: binary<TAB>case, or binary<TAB>* for a whole binary. The gate excuses only these.
+# Remove a line when its case passes. Page: docs/sentry/gates.md
+# A whole binary tests a feature that the sentry refuses or does not build yet:
+# netfilter, raw and packet sockets, TUN and TAP, a socket bound to a
+# device, cgroups, FUSE, io_uring, kcov, 32-bit entry and a tenant's overlay mount.
+# The single cases, among them: an overlay as a layer or a mount root (posix_acl_test,
+# stat_test, mount_fd_test, the overlay cases of mount_test), since a tenant's overlay
+# mount is refused; shared, slave and peer-group propagation (mount_test,
+# pivot_root_test), since MS_SHARED answers EINVAL and the sentry makes no peer group,
+# and with them each case of mount_test that makes a mount shared on its way to what it
+# tests (ArgumentsAreIgnored, BindMountNamespaceFile, BindMountNamespaceFileInTree,
+# BindParentToChild, MaxMounts, MaxMountsWithSlave, UmountReparentsCoveredMounts and the
+# other Bind*, Make*, Propagat* and Umount* cases);
+# an inheritable CAP_NET_RAW (capabilities_test AmbientCapabilitiesTest.ClearAll), since
+# root in the sentry holds no CAP_NET_RAW; SIOCETHTOOL (socket_netdevice_test
+# NetdeviceTest.EthtoolGetTSInfo), which answers EOPNOTSUPP on a socket by decision, so
+# the guest kernel's ethtool dispatch stays shut to a tenant;
+# FUSE (dev_test, ioctl_test); a single step of ptrace, which answers EIO, and a write
+# into read-only private text, which the switcher makes with the application's
+# protection (ptrace_test, exec_binary_test); the attach of a classic BPF filter to a
+# socket, which never reaches the guest kernel (udp_socket_test); the ring magic that
+# AIO's context names, where the sentry maps a page of zeroes as gVisor does (aio_test);
+# a ".." after the link of a deleted directory, which answers ENOENT because the sentry
+# names a directory by its path (unlink_test);
+# a write of net/ipv4/ip_local_port_range (socket_stress_test,
+# socket_inet_loopback_nogotsan_test, socket_ipv4_udp_unbound_loopback_nogotsan_test,
+# proc_net_test), since /proc/sys/net is the guest's and read-only to a tenant: a
+# tenant changes no setting of the guest's network that the guest's own services share.
+32bit_test	*
+aio_test	AIOTest.BasicWrite
+cgroup2_ebpf_test	*
+cgroup2_test	*
+cgroup2_transfer_test	*
+cgroup_test	*
+fuse_test	*
+iouring_test	*
+ip6tables_test	*
+iptables_test	*
+kcov_test	*
+mount_fd_test	OpenTreeTest.OpenTreeCloneAsOverlayLowerdir
+overlay_test	*
+packet_mmap_test	*
+packet_socket_dgram_test	*
+packet_socket_raw_test	*
+packet_socket_test	*
+proc_net_test	ProcSysNetPortRange.CanReadAndWrite
+ptrace_test	PtraceTest.SingleStep
+raw_socket_hdrincl_test	*
+raw_socket_icmp_test	*
+raw_socket_test	*
+socket_bind_to_device_distribution_test	*
+socket_bind_to_device_sequence_test	*
+socket_bind_to_device_test	*
+socket_inet_loopback_nogotsan_test	AllFamilies/SocketMultiProtocolInetLoopbackTest.TCPBindAvoidsOtherBoundPortsReuseAddr/TCP
+socket_inet_loopback_nogotsan_test	AllFamilies/SocketMultiProtocolInetLoopbackTest.UDPBindMayBindOtherBoundPortsReuseAddr/UDP
+socket_ipv4_udp_unbound_loopback_nogotsan_test	IPv4UDPSockets/IPv4UDPUnboundSocketNogotsanTest.UDPBindPortExhaustion/0
+socket_ipv4_udp_unbound_loopback_nogotsan_test	IPv4UDPSockets/IPv4UDPUnboundSocketNogotsanTest.UDPBindPortExhaustion/1
+socket_ipv4_udp_unbound_loopback_nogotsan_test	IPv4UDPSockets/IPv4UDPUnboundSocketNogotsanTest.UDPConnectPortExhaustion/0
+socket_ipv4_udp_unbound_loopback_nogotsan_test	IPv4UDPSockets/IPv4UDPUnboundSocketNogotsanTest.UDPConnectPortExhaustion/1
+socket_netlink_netfilter_test	*
+socket_stress_test	AllConnectedSockets/ConnectStressTest.Reset/0
+socket_stress_test	AllConnectedSockets/ConnectStressTest.Reset/1
+socket_stress_test	AllConnectedSockets/ConnectStressTest.Reset/2
+socket_stress_test	AllConnectedSockets/ConnectStressTest.Reset/3
+socket_stress_test	AllConnectedSockets/ConnectStressTest.Reset/4
+socket_stress_test	AllConnectedSockets/ConnectStressTest.Reset/5
+socket_stress_test	AllConnectedSockets/ConnectStressTest.TooManyOpen/0
+socket_stress_test	AllConnectedSockets/ConnectStressTest.TooManyOpen/1
+socket_stress_test	AllConnectedSockets/ConnectStressTest.TooManyOpen/2
+socket_stress_test	AllConnectedSockets/ConnectStressTest.TooManyOpen/3
+socket_stress_test	AllConnectedSockets/ConnectStressTest.TooManyOpen/4
+socket_stress_test	AllConnectedSockets/ConnectStressTest.TooManyOpen/5
+socket_stress_test	AllConnectedSockets/PersistentListenerConnectStressTest.Close/0
+socket_stress_test	AllConnectedSockets/PersistentListenerConnectStressTest.Close/1
+socket_stress_test	AllConnectedSockets/PersistentListenerConnectStressTest.Close/2
+socket_stress_test	AllConnectedSockets/PersistentListenerConnectStressTest.Close/3
+socket_stress_test	AllConnectedSockets/PersistentListenerConnectStressTest.Close/4
+socket_stress_test	AllConnectedSockets/PersistentListenerConnectStressTest.Close/5
+socket_stress_test	AllConnectedSockets/PersistentListenerConnectStressTest.ShutdownCloseFirst/0
+socket_stress_test	AllConnectedSockets/PersistentListenerConnectStressTest.ShutdownCloseFirst/1
+socket_stress_test	AllConnectedSockets/PersistentListenerConnectStressTest.ShutdownCloseFirst/2
+socket_stress_test	AllConnectedSockets/PersistentListenerConnectStressTest.ShutdownCloseFirst/3
+socket_stress_test	AllConnectedSockets/PersistentListenerConnectStressTest.ShutdownCloseFirst/4
+socket_stress_test	AllConnectedSockets/PersistentListenerConnectStressTest.ShutdownCloseFirst/5
+socket_stress_test	AllConnectedSockets/PersistentListenerConnectStressTest.ShutdownCloseSecond/0
+socket_stress_test	AllConnectedSockets/PersistentListenerConnectStressTest.ShutdownCloseSecond/1
+socket_stress_test	AllConnectedSockets/PersistentListenerConnectStressTest.ShutdownCloseSecond/2
+socket_stress_test	AllConnectedSockets/PersistentListenerConnectStressTest.ShutdownCloseSecond/3
+socket_stress_test	AllConnectedSockets/PersistentListenerConnectStressTest.ShutdownCloseSecond/4
+socket_stress_test	AllConnectedSockets/PersistentListenerConnectStressTest.ShutdownCloseSecond/5
+tuntap_hostinet_test	*
+tuntap_test	*
+capabilities_test	AmbientCapabilitiesTest.ClearAll
+dev_test	DevTest.OpenDevFuse
+dev_test	DevTest.ReadDevFuseWithoutMount
+exec_binary_test	ElfTest.PtraceExecuteOnlyBinary
+ioctl_test	IoctlTest.FIOASYNCHandlesFuseFD
+mount_test	MountTest.ArgumentsAreIgnored
+mount_test	MountTest.BindMountNamespaceFile
+mount_test	MountTest.BindMountNamespaceFileInTree
+mount_test	MountTest.BindParentToChild
+mount_test	MountTest.BindPeerGroupsWithChildren
+mount_test	MountTest.BindSharedOnPrivate
+mount_test	MountTest.BindSharedOnShared
+mount_test	MountTest.BindSharedToSlave
+mount_test	MountTest.BindSlaveToShared
+mount_test	MountTest.BindSlaveToSlave
+mount_test	MountTest.FailedBindDoesNotBreakPropagation
+mount_test	MountTest.InerheritPropagation
+mount_test	MountTest.LargeTreePropagationEvent
+mount_test	MountTest.LockedMountStopsOverlayLowerdir
+mount_test	MountTest.LockedMountStopsOverlayOfSysfs
+mount_test	MountTest.LockedMountStopsOverlayUpperdir
+mount_test	MountTest.MakeMultipleShared
+mount_test	MountTest.MakePeer
+mount_test	MountTest.MakePrivate
+mount_test	MountTest.MakeShared
+mount_test	MountTest.MakeSharedSlave
+mount_test	MountTest.MakeSlave
+mount_test	MountTest.MaxMounts
+mount_test	MountTest.MaxMountsWithSlave
+mount_test	MountTest.MountMoveSharedParent
+mount_test	MountTest.MountNamespacePropagation
+mount_test	MountTest.MountNamespaceSlavesNewUserNamespace
+mount_test	MountTest.OverlayRefusesLayerFromAnotherMountNamespace
+mount_test	MountTest.OverlayfsDirectoryRenameInUserNamespace
+mount_test	MountTest.OverlayfsRejectsEmptyOptions
+mount_test	MountTest.OverlayfsRelativePaths
+mount_test	MountTest.OverlayfsRenameFromDeletedDirFails
+mount_test	MountTest.OverlayfsRenameOverWhiteoutInStickyDir
+mount_test	MountTest.OverlayfsRenameWhiteoutOnlyWhenLowerExists
+mount_test	MountTest.OverlayfsSgidBitIsCopiedUp
+mount_test	MountTest.OverlayfsUnlinkInDeletedDirFails
+mount_test	MountTest.PrivateMasterUnslaves
+mount_test	MountTest.PropagateChildUmountEvent
+mount_test	MountTest.PropagateMountEvent
+mount_test	MountTest.PropagateToSameMountpointStacksMounts
+mount_test	MountTest.PropagateUmountEvent
+mount_test	MountTest.RecursiveBindPropagation
+mount_test	MountTest.ReuseGroupIDs
+mount_test	MountTest.SetMountPropagationOfStackedMounts
+mount_test	MountTest.SetPropagationRecursive
+mount_test	MountTest.SetSlaveRecursive
+mount_test	MountTest.SlaveMaster
+mount_test	MountTest.SlavePropagationEvent
+mount_test	MountTest.UmountIgnoresPeersWithChildren
+mount_test	MountTest.UmountPropagatedSubtreeFromPrivilegedNS
+mount_test	MountTest.UmountReparentsCoveredMounts
+mount_test	MountTest.UmountSharedBind
+pivot_root_test	PivotRootTest.OnSharedNewRoot
+pivot_root_test	PivotRootTest.OnSharedNewRootParent
+pivot_root_test	PivotRootTest.OnSharedPutOldMountpoint
+posix_acl_test	All/PosixACLTest.AccessACLUpdatesMode/OverlayLower
+posix_acl_test	All/PosixACLTest.AccessACLUpdatesMode/OverlayUpper
+posix_acl_test	All/PosixACLTest.ChmodUpdate/OverlayLower
+posix_acl_test	All/PosixACLTest.ChmodUpdate/OverlayUpper
+posix_acl_test	All/PosixACLTest.ClearDefaultACLNonOwner/OverlayLower
+posix_acl_test	All/PosixACLTest.ClearDefaultACLNonOwner/OverlayUpper
+posix_acl_test	All/PosixACLTest.CopyUpDirectoryDoesNotInheritDefaultACL/OverlayLower
+posix_acl_test	All/PosixACLTest.CopyUpDirectoryDoesNotInheritDefaultACL/OverlayUpper
+posix_acl_test	All/PosixACLTest.DefaultACLInheritance/OverlayLower
+posix_acl_test	All/PosixACLTest.DefaultACLInheritance/OverlayUpper
+posix_acl_test	All/PosixACLTest.DefaultACLOnFileFails/OverlayLower
+posix_acl_test	All/PosixACLTest.DefaultACLOnFileFails/OverlayUpper
+posix_acl_test	All/PosixACLTest.DeviceFileModeUnaffectedByPostCopyUpParentDefaultACL/OverlayLower
+posix_acl_test	All/PosixACLTest.DeviceFileModeUnaffectedByPostCopyUpParentDefaultACL/OverlayUpper
+posix_acl_test	All/PosixACLTest.GetACLThroughStackedOverlay/OverlayLower
+posix_acl_test	All/PosixACLTest.GetACLThroughStackedOverlay/OverlayUpper
+posix_acl_test	All/PosixACLTest.GetAccessACLNoData/OverlayLower
+posix_acl_test	All/PosixACLTest.GetAccessACLNoData/OverlayUpper
+posix_acl_test	All/PosixACLTest.GetAccessACLSize/OverlayLower
+posix_acl_test	All/PosixACLTest.GetAccessACLSize/OverlayUpper
+posix_acl_test	All/PosixACLTest.ListAndRemoveAccessACL/OverlayLower
+posix_acl_test	All/PosixACLTest.ListAndRemoveAccessACL/OverlayUpper
+posix_acl_test	All/PosixACLTest.MinimalAccessACLFoldsToMode/OverlayLower
+posix_acl_test	All/PosixACLTest.MinimalAccessACLFoldsToMode/OverlayUpper
+posix_acl_test	All/PosixACLTest.NamedGroupEnforcement/OverlayLower
+posix_acl_test	All/PosixACLTest.NamedGroupEnforcement/OverlayUpper
+posix_acl_test	All/PosixACLTest.NamedUserEnforcement/OverlayLower
+posix_acl_test	All/PosixACLTest.NamedUserEnforcement/OverlayUpper
+posix_acl_test	All/PosixACLTest.NamedUserLocksSelfOutEnforcement/OverlayLower
+posix_acl_test	All/PosixACLTest.NamedUserLocksSelfOutEnforcement/OverlayUpper
+posix_acl_test	All/PosixACLTest.RemoveACLClearsSGID/OverlayLower
+posix_acl_test	All/PosixACLTest.RemoveACLClearsSGID/OverlayUpper
+posix_acl_test	All/PosixACLTest.RemoveACLOnFileNotCopiedUp/OverlayLower
+posix_acl_test	All/PosixACLTest.RemoveACLOnFileNotCopiedUp/OverlayUpper
+posix_acl_test	All/PosixACLTest.RemoveACLUpdatesCTime/OverlayLower
+posix_acl_test	All/PosixACLTest.RemoveACLUpdatesCTime/OverlayUpper
+posix_acl_test	All/PosixACLTest.SetACLClearsSGID/OverlayLower
+posix_acl_test	All/PosixACLTest.SetACLClearsSGID/OverlayUpper
+posix_acl_test	All/PosixACLTest.SetACLEmpty/OverlayLower
+posix_acl_test	All/PosixACLTest.SetACLEmpty/OverlayUpper
+posix_acl_test	All/PosixACLTest.SetACLEmptyHeaderOnly/OverlayLower
+posix_acl_test	All/PosixACLTest.SetACLEmptyHeaderOnly/OverlayUpper
+posix_acl_test	All/PosixACLTest.SetACLIncompleteHeader/OverlayLower
+posix_acl_test	All/PosixACLTest.SetACLIncompleteHeader/OverlayUpper
+posix_acl_test	All/PosixACLTest.SetACLInvalidPermissionBits/OverlayLower
+posix_acl_test	All/PosixACLTest.SetACLInvalidPermissionBits/OverlayUpper
+posix_acl_test	All/PosixACLTest.SetACLMultipleObj/OverlayLower
+posix_acl_test	All/PosixACLTest.SetACLMultipleObj/OverlayUpper
+posix_acl_test	All/PosixACLTest.SetACLNoMask/OverlayLower
+posix_acl_test	All/PosixACLTest.SetACLNoMask/OverlayUpper
+posix_acl_test	All/PosixACLTest.SetACLNoObj/OverlayLower
+posix_acl_test	All/PosixACLTest.SetACLNoObj/OverlayUpper
+posix_acl_test	All/PosixACLTest.SetACLNonUniqueID/OverlayLower
+posix_acl_test	All/PosixACLTest.SetACLNonUniqueID/OverlayUpper
+posix_acl_test	All/PosixACLTest.SetACLNonWholeNumberEntries/OverlayLower
+posix_acl_test	All/PosixACLTest.SetACLNonWholeNumberEntries/OverlayUpper
+posix_acl_test	All/PosixACLTest.SetACLRequiresOwnership/OverlayLower
+posix_acl_test	All/PosixACLTest.SetACLRequiresOwnership/OverlayUpper
+posix_acl_test	All/PosixACLTest.SetACLThroughStackedOverlay/OverlayLower
+posix_acl_test	All/PosixACLTest.SetACLThroughStackedOverlay/OverlayUpper
+posix_acl_test	All/PosixACLTest.SetACLUpdatesCTime/OverlayLower
+posix_acl_test	All/PosixACLTest.SetACLUpdatesCTime/OverlayUpper
+posix_acl_test	All/PosixACLTest.SetACLWrongVersion/OverlayLower
+posix_acl_test	All/PosixACLTest.SetACLWrongVersion/OverlayUpper
+posix_acl_test	All/PosixACLTest.SetAccessACLSymlink/OverlayLower
+posix_acl_test	All/PosixACLTest.SetAccessACLSymlink/OverlayUpper
+posix_acl_test	All/PosixACLTest.SetDefaultACLSymlink/OverlayLower
+posix_acl_test	All/PosixACLTest.SetDefaultACLSymlink/OverlayUpper
+posix_acl_test	All/PosixACLTest.SetGetAccessACL/OverlayLower
+posix_acl_test	All/PosixACLTest.SetGetAccessACL/OverlayUpper
+posix_acl_test	All/PosixACLTest.SetGetDefaultACLOnDir/OverlayLower
+posix_acl_test	All/PosixACLTest.SetGetDefaultACLOnDir/OverlayUpper
+posix_acl_test	All/PosixACLTest.UserObjLocksSelfOutEnforcement/OverlayLower
+posix_acl_test	All/PosixACLTest.UserObjLocksSelfOutEnforcement/OverlayUpper
+socket_netdevice_test	NetdeviceTest.EthtoolGetTSInfo
+stat_test	All/StatxMountRootTest.ClearBelowMountRoot/Overlay
+stat_test	All/StatxMountRootTest.EmptyPathFd/Overlay
+stat_test	All/StatxMountRootTest.SetOnMountRoot/Overlay
+udp_socket_test	AllInetTests/UdpSocketTest.SetSocketDetachFilter/0
+udp_socket_test	AllInetTests/UdpSocketTest.SetSocketDetachFilter/1
+unlink_test	UnlinkTest.ChdirProcSelfFdParentDeleted

@@ -1,0 +1,63 @@
+[
+  {
+    "name": "connect",
+    "token": "atk1.eyJleHAiOjE3NjcyMjU4OTAsImlhdCI6MTc2NzIyNTU5MCwia2lkIjoiazEiLCJwcm9maWxlIjoiY29ubmVjdCIsInNhbmRib3hfaWQiOiJhcjEtdDBhMWIyYzMtMDNjNjF1ZGZ5NnZubGt4dHNsOXpjdzZ2Ny1uOXg4eTd3NiIsInRlbmFudCI6InQwYTFiMmMzIiwidmVyIjoxfQ.d92lfydx7RuTlHDtnnx35tVt4u5p7aPONT4Y5Ai6hmGmXpLhlv5EOf-HXnnM3m7N0ry6GGoGt0OeWTHQEPJrAg",
+    "expect": {
+      "claims": {
+        "ver": 1,
+        "kid": "k1",
+        "profile": "connect",
+        "tenant": "t0a1b2c3",
+        "sandbox_id": "ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6",
+        "iat": 1767225590,
+        "exp": 1767225890
+      }
+    },
+    "keys": {
+      "k1": "mFgHgLTIu_tSJb4nzNB9DpAB_ABFYTeLZR52T2JAWSg"
+    },
+    "now": 1767225600,
+    "skew_secs": 30
+  },
+  {
+    "name": "ingress",
+    "token": "atk1.eyJleHAiOjE3NjcyMjkyMDAsImlhdCI6MTc2NzIyNTU5MCwia2lkIjoiazEiLCJwb3J0Ijo4MDgwLCJwcm9maWxlIjoiaW5ncmVzcyIsInNhbmRib3hfaWQiOiJhcjEtdDBhMWIyYzMtMDNjNjF1ZGZ5NnZubGt4dHNsOXpjdzZ2Ny1uOXg4eTd3NiIsInRlbmFudCI6InQwYTFiMmMzIiwidmVyIjoxfQ.BpBcvLpLZTNlrAzviSnInJvBNydVaapvyyyVOEpwJILCnXZUCwtO8GxxTfVDRkp22ymUZGp8Ql9GGCtOQZRIBg",
+    "expect": {
+      "claims": {
+        "ver": 1,
+        "kid": "k1",
+        "profile": "ingress",
+        "tenant": "t0a1b2c3",
+        "sandbox_id": "ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6",
+        "iat": 1767225590,
+        "exp": 1767229200,
+        "port": 8080
+      }
+    },
+    "keys": {
+      "k1": "mFgHgLTIu_tSJb4nzNB9DpAB_ABFYTeLZR52T2JAWSg"
+    },
+    "now": 1767225600,
+    "skew_secs": 30
+  },
+  {
+    "name": "expired inside the skew",
+    "token": "atk1.eyJleHAiOjE3NjcyMjU1ODAsImlhdCI6MTc2NzIyNTU5MCwia2lkIjoiazEiLCJwcm9maWxlIjoiY29ubmVjdCIsInNhbmRib3hfaWQiOiJhcjEtdDBhMWIyYzMtMDNjNjF1ZGZ5NnZubGt4dHNsOXpjdzZ2Ny1uOXg4eTd3NiIsInRlbmFudCI6InQwYTFiMmMzIiwidmVyIjoxfQ.Gp1tq6gJ7WFu7qaj8WvIXdxVW1YyCahBkWG4DnsAoo52Ibz5UVLbZ-lvhwDwQu0lI4jgq3A0lxxcVLdKqhH_BA",
+    "expect": {
+      "claims": {
+        "ver": 1,
+        "kid": "k1",
+        "profile": "connect",
+        "tenant": "t0a1b2c3",
+        "sandbox_id": "ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6",
+        "iat": 1767225590,
+        "exp": 1767225580
+      }
+    },
+    "keys": {
+      "k1": "mFgHgLTIu_tSJb4nzNB9DpAB_ABFYTeLZR52T2JAWSg"
+    },
+    "now": 1767225600,
+    "skew_secs": 30
+  }
+]

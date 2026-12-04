@@ -1,0 +1,227 @@
+[
+  {
+    "name": "a page size of 8192",
+    "document": {
+      "major": 2,
+      "minimum_reader_major": 2,
+      "subject": "art1-t0a1b2c3-0190f1e2d3c47a5b8c6d7e8f90a1b2c3",
+      "geometry": {
+        "page_size": 8192,
+        "regions": [
+          {
+            "guest_base": 0,
+            "len": 1073741824
+          }
+        ]
+      },
+      "vmm": {
+        "backend": "firecracker",
+        "snapshot_format": "firecracker-14",
+        "cpu_template": "T2S"
+      },
+      "generations": [
+        {
+          "owned": {
+            "media_type": "application/vnd.agentrun.bitmap.v1",
+            "digest": "f5e6d024c05c9cc2746a3e127408b91a8b7a7f2a30da0c259bc54265502ddef4",
+            "size": 32772
+          },
+          "zero": {
+            "media_type": "application/vnd.agentrun.bitmap.v1",
+            "digest": "f9194e73f9e9459e3450ea10a179cdf77aafa695beecd3b9344a98d111622243",
+            "size": 32772
+          },
+          "data": {
+            "encoding": "raw",
+            "object": {
+              "media_type": "application/octet-stream",
+              "digest": "bfa062de040f55a15ce910800757061ec3d2fc31d6b7c72d9fa02b75a9ad1133",
+              "size": 536870912
+            }
+          },
+          "owned_pages": 262144,
+          "zero_pages": 131072
+        }
+      ],
+      "state": {
+        "media_type": "application/octet-stream",
+        "digest": "b8466e67c53096b7f01230eb4a42ec6087c3d0027a15fa1c9d1badae79b04f66",
+        "size": 65536
+      },
+      "max_generation_depth": 8,
+      "producer": "agentrun 1.0.0",
+      "prefetch": []
+    }
+  },
+  {
+    "name": "no prefetch key",
+    "document": {
+      "major": 2,
+      "minimum_reader_major": 2,
+      "subject": "art1-t0a1b2c3-0190f1e2d3c47a5b8c6d7e8f90a1b2c3",
+      "geometry": {
+        "page_size": 4096,
+        "regions": [
+          {
+            "guest_base": 0,
+            "len": 1073741824
+          }
+        ]
+      },
+      "vmm": {
+        "backend": "firecracker",
+        "snapshot_format": "firecracker-14",
+        "cpu_template": "T2S"
+      },
+      "generations": [
+        {
+          "owned": {
+            "media_type": "application/vnd.agentrun.bitmap.v1",
+            "digest": "f5e6d024c05c9cc2746a3e127408b91a8b7a7f2a30da0c259bc54265502ddef4",
+            "size": 32772
+          },
+          "zero": {
+            "media_type": "application/vnd.agentrun.bitmap.v1",
+            "digest": "f9194e73f9e9459e3450ea10a179cdf77aafa695beecd3b9344a98d111622243",
+            "size": 32772
+          },
+          "data": {
+            "encoding": "raw",
+            "object": {
+              "media_type": "application/octet-stream",
+              "digest": "bfa062de040f55a15ce910800757061ec3d2fc31d6b7c72d9fa02b75a9ad1133",
+              "size": 536870912
+            }
+          },
+          "owned_pages": 262144,
+          "zero_pages": 131072
+        }
+      ],
+      "state": {
+        "media_type": "application/octet-stream",
+        "digest": "b8466e67c53096b7f01230eb4a42ec6087c3d0027a15fa1c9d1badae79b04f66",
+        "size": 65536
+      },
+      "max_generation_depth": 8,
+      "producer": "agentrun 1.0.0"
+    }
+  },
+  {
+    "name": "overlapping regions",
+    "document": {
+      "major": 2,
+      "minimum_reader_major": 2,
+      "subject": "art1-t0a1b2c3-0190f1e2d3c47a5b8c6d7e8f90a1b2c3",
+      "geometry": {
+        "page_size": 4096,
+        "regions": [
+          {
+            "guest_base": 0,
+            "len": 8192
+          },
+          {
+            "guest_base": 4096,
+            "len": 4096
+          }
+        ]
+      },
+      "vmm": {
+        "backend": "firecracker",
+        "snapshot_format": "firecracker-14",
+        "cpu_template": "T2S"
+      },
+      "generations": [
+        {
+          "owned": {
+            "media_type": "application/vnd.agentrun.bitmap.v1",
+            "digest": "f5e6d024c05c9cc2746a3e127408b91a8b7a7f2a30da0c259bc54265502ddef4",
+            "size": 32772
+          },
+          "zero": {
+            "media_type": "application/vnd.agentrun.bitmap.v1",
+            "digest": "f9194e73f9e9459e3450ea10a179cdf77aafa695beecd3b9344a98d111622243",
+            "size": 32772
+          },
+          "data": {
+            "encoding": "raw",
+            "object": {
+              "media_type": "application/octet-stream",
+              "digest": "bfa062de040f55a15ce910800757061ec3d2fc31d6b7c72d9fa02b75a9ad1133",
+              "size": 536870912
+            }
+          },
+          "owned_pages": 262144,
+          "zero_pages": 131072
+        }
+      ],
+      "state": {
+        "media_type": "application/octet-stream",
+        "digest": "b8466e67c53096b7f01230eb4a42ec6087c3d0027a15fa1c9d1badae79b04f66",
+        "size": 65536
+      },
+      "max_generation_depth": 8,
+      "producer": "agentrun 1.0.0",
+      "prefetch": []
+    }
+  },
+  {
+    "name": "frames of 16 KiB",
+    "document": {
+      "major": 2,
+      "minimum_reader_major": 2,
+      "subject": "art1-t0a1b2c3-0190f1e2d3c47a5b8c6d7e8f90a1b2c3",
+      "geometry": {
+        "page_size": 4096,
+        "regions": [
+          {
+            "guest_base": 0,
+            "len": 1073741824
+          }
+        ]
+      },
+      "vmm": {
+        "backend": "firecracker",
+        "snapshot_format": "firecracker-14",
+        "cpu_template": "T2S"
+      },
+      "generations": [
+        {
+          "owned": {
+            "media_type": "application/vnd.agentrun.bitmap.v1",
+            "digest": "f5e6d024c05c9cc2746a3e127408b91a8b7a7f2a30da0c259bc54265502ddef4",
+            "size": 32772
+          },
+          "zero": {
+            "media_type": "application/vnd.agentrun.bitmap.v1",
+            "digest": "f9194e73f9e9459e3450ea10a179cdf77aafa695beecd3b9344a98d111622243",
+            "size": 32772
+          },
+          "data": {
+            "encoding": "zfile_lz4",
+            "object": {
+              "media_type": "application/octet-stream",
+              "digest": "bfa062de040f55a15ce910800757061ec3d2fc31d6b7c72d9fa02b75a9ad1133",
+              "size": 536870912
+            },
+            "index": {
+              "media_type": "application/vnd.agentrun.bitmap.v1",
+              "digest": "f5e6d024c05c9cc2746a3e127408b91a8b7a7f2a30da0c259bc54265502ddef4",
+              "size": 32772
+            },
+            "frame_bytes": 16384
+          },
+          "owned_pages": 262144,
+          "zero_pages": 131072
+        }
+      ],
+      "state": {
+        "media_type": "application/octet-stream",
+        "digest": "b8466e67c53096b7f01230eb4a42ec6087c3d0027a15fa1c9d1badae79b04f66",
+        "size": 65536
+      },
+      "max_generation_depth": 8,
+      "producer": "agentrun 1.0.0",
+      "prefetch": []
+    }
+  }
+]

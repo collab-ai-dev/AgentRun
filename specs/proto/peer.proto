@@ -1,0 +1,102 @@
+// Peer transport: one remote process reads artifact bytes from another.
+// Each request is an HTTP/2 POST on TLS 1.3 with raw Ed25519 keys; the path carries the major (`/artifact-range/1`).
+// The request body is one message; a 200 answer starts with one answer message framed by a 4-byte big-endian length,
+// then exactly the answer's stated byte count of raw bytes. Any other status is a refusal with no body.
+// Rules: proto3; unknown fields are ignored; `version` is field 1 (major 1, any minor).
+syntax = "proto3";
+
+package agentrun.peer.v1;
+
+import "common.proto";
+
+enum ReadStatus {
+  READ_STATUS_UNSPECIFIED = 0;
+  READ_STATUS_SERVED = 1;
+  READ_STATUS_REFUSED = 2;   // `retryable` says whether the provider failed to read an object it holds
+  READ_STATUS_BUSY = 3;      // not served now; ask later, hold nothing against the provider
+}
+
+enum RangePriority {
+  RANGE_PRIORITY_UNSPECIFIED = 0;
+  RANGE_PRIORITY_FOREGROUND = 1;
+  RANGE_PRIORITY_BACKGROUND = 2;
+}
+
+// Common to every read: the two ends as the transport and cluster membership bind them.
+message Ends {
+  string consumer_endpoint = 1;      // 64 lowercase hex: the consumer's Ed25519 public key
+  string consumer_node_instance = 2; // "node_id/instance_uid"
+  string provider_endpoint = 3;
+  string provider_node_instance = 4;
+}
+
+// POST /artifact-range/1
+message RangeRead {
+  agentrun.common.v1.ContractVersion version = 1;
+  bytes request_id = 2;              // 16 UUID bytes
+  string artifact_id = 3;
+  bytes manifest_digest = 4;         // 32 bytes
+  string blob = 5;
+  bytes object_digest = 6;           // 32 bytes
+  uint64 object_size = 7;
+  uint64 first_chunk = 8;
+  uint64 chunk_count = 9;
+  uint64 offset = 10;
+  uint64 length = 11;
+  string tenant_id = 12;             // the authorized reader
+  Ends ends = 13;
+  uint64 max_returned_bytes = 14;
+  uint64 deadline_ms = 15;           // a duration from receipt
+  RangePriority priority = 16;
+}
+
+message RangeAnswer {
+  agentrun.common.v1.ContractVersion version = 1;
+  bytes request_id = 2;
+  ReadStatus status = 3;
+  uint64 offset = 4;                 // of the bytes that follow; echoed for the consumer's check; 0 on a refusal
+  uint64 length = 5;                 // the raw byte count that follows; 0 on a refusal
+  string reason = 6;                 // a refusal only, for logs
+  bool retryable = 7;
+  uint32 granted_reads = 8;
+}
+
+// POST /artifact-root/1
+message RootRead {
+  agentrun.common.v1.ContractVersion version = 1;
+  bytes request_id = 2;
+  string artifact_id = 3;
+  bytes manifest_digest = 4;         // 32 bytes
+  bytes root_digest = 5;             // 32 bytes
+  string tenant_id = 6;              // the authorized reader, not necessarily the owner
+  Ends ends = 7;
+  bytes operation_id = 8;            // 16 UUID bytes, or empty
+  uint64 maximum_bytes = 9;          // 1 to 16 MiB: a ceiling, never an exact size
+}
+
+message RootAnswer {
+  agentrun.common.v1.ContractVersion version = 1;
+  bytes request_id = 2;
+  ReadStatus status = 3;
+  bytes root_digest = 4;
+  uint64 body_bytes = 5;             // at most the ceiling; 0 on a refusal
+  bool retryable = 6;
+}
+
+// POST /artifact-document/1
+message DocumentRead {
+  agentrun.common.v1.ContractVersion version = 1;
+  bytes request_id = 2;
+  bytes digest = 3;                  // 32 bytes: SHA-256 of the canonical document
+  Ends ends = 4;
+  uint64 maximum_bytes = 5;          // 1 to 16 MiB
+}
+
+message DocumentAnswer {
+  agentrun.common.v1.ContractVersion version = 1;
+  bytes request_id = 2;
+  ReadStatus status = 3;
+  bytes digest = 4;
+  uint64 body_bytes = 5;
+  bool retryable = 6;
+}

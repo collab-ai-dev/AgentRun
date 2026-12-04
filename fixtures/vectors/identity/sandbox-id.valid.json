@@ -1,0 +1,34 @@
+[
+  {
+    "text": "ar1-t0a1b2c3-0000000000000000000000000-n9x8y7w6",
+    "expect": {
+      "tenant": "t0a1b2c3",
+      "id_hex": "00000000000000000000000000000000",
+      "tag": "n9x8y7w6"
+    }
+  },
+  {
+    "text": "ar1-t0a1b2c3-0000000000000000000000001-n9x8y7w6",
+    "expect": {
+      "tenant": "t0a1b2c3",
+      "id_hex": "00000000000000000000000000000001",
+      "tag": "n9x8y7w6"
+    }
+  },
+  {
+    "text": "ar1-t0a1b2c3-f5lxx1zz5pnorynqglhzmsp33-n9x8y7w6",
+    "expect": {
+      "tenant": "t0a1b2c3",
+      "id_hex": "ffffffffffffffffffffffffffffffff",
+      "tag": "n9x8y7w6"
+    }
+  },
+  {
+    "text": "ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6",
+    "expect": {
+      "tenant": "t0a1b2c3",
+      "id_hex": "0190f1e2d3c47a5b8c6d7e8f90a1b2c3",
+      "tag": "n9x8y7w6"
+    }
+  }
+]

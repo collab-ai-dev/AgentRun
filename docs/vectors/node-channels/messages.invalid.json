@@ -1,0 +1,20 @@
+[
+  {
+    "name": "a truncated length-delimited field",
+    "message": "agentrun.remote.v1.Request",
+    "bytes_hex": "0a02080112",
+    "expect": "refused"
+  },
+  {
+    "name": "a varint of 11 bytes",
+    "message": "agentrun.remote.v1.Request",
+    "bytes_hex": "08ffffffffffffffffffff01",
+    "expect": "refused"
+  },
+  {
+    "name": "wire type 2 for a varint or enum field",
+    "message": "agentrun.remote.v1.Version",
+    "bytes_hex": "0a0100",
+    "expect": "refused"
+  }
+]

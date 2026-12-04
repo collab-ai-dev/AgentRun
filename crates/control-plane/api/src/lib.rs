@@ -1,0 +1,53 @@
+//! The API server (`agentrun-api-server`): one binary serves every route of a cell's API on one
+//! listener, and every replica is the same as every other.
+//!
+//! - The configuration file and the rules that refuse a start or a reload live in [`config`].
+//! - Who a token proves the caller is lives in [`keyring`]; the tenant policy snapshot each tenant
+//!   request is authorized against in [`policy`]; both together, swapped by a reload, in [`auth`].
+//! - `TenantRate`, each tenant's request budgets in this replica's memory, is [`rate`].
+//! - The peers (the control store and the nodes' control routes) are reached through
+//!   [`transport`], [`store`] and [`nodes`].
+//! - `OwnerResolution` (local view, directory, tag node, anchor) is [`owner`].
+//! - `CreateBoundary`, the synchronous create, is [`create`] over the placement step of
+//!   [`placement`] and the approximate quota of [`quota`].
+//! - `TicketIssue` is [`tickets`].
+//! - Every native operation, shared by the native routes and the E2B facade, is in [`service`];
+//!   the store-backed tenant resources in [`resources`].
+//! - The routers are [`routes`]; the facade's backend is [`facade`].
+//! - `ApiServer` (boot, tasks, readiness and `Reload`) is [`server`].
+
+#![forbid(unsafe_code)]
+
+pub mod answer;
+pub mod auth;
+pub mod catalog;
+pub mod clock;
+pub mod config;
+pub mod convert;
+pub mod create;
+pub mod derived;
+mod error;
+pub mod events;
+pub mod facade;
+pub mod keyring;
+pub mod metrics;
+pub mod migration;
+pub mod nodes;
+pub mod owner;
+pub mod placement;
+pub mod policy;
+pub mod quota;
+pub mod rate;
+pub mod resources;
+pub mod routes;
+pub mod server;
+pub mod service;
+pub mod store;
+pub mod tickets;
+pub mod tools;
+pub mod transport;
+
+#[cfg(test)]
+mod testkit;
+
+pub use error::{ApiError, Peer, Result, generic_message, native, peer_status};

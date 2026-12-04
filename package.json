@@ -1,0 +1,27 @@
+{
+  "name": "agentrun-contracts",
+  "version": "0.0.0",
+  "private": true,
+  "description": "The pinned code generation toolchain of the AgentRun repository",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=20.19.0"
+  },
+  "scripts": {
+    "codegen": "npm run codegen:openapi && npm run codegen:openapi-e2b && npm run codegen:agent-operations && cargo run --locked -q -p agentrun-codegen -- write",
+    "codegen:openapi": "node tools/codegen/openapi.mjs write",
+    "codegen:openapi-e2b": "node tools/codegen/openapi-e2b.mjs write",
+    "codegen:agent-operations": "node tools/codegen/agent-operations.mjs write",
+    "check:codegen": "npm run check:codegen:openapi && npm run check:codegen:openapi-e2b && npm run check:codegen:agent-operations && cargo run --locked -q -p agentrun-codegen -- check",
+    "check:codegen:openapi": "node tools/codegen/openapi.mjs check",
+    "check:codegen:openapi-e2b": "node tools/codegen/openapi-e2b.mjs check",
+    "check:codegen:agent-operations": "node tools/codegen/agent-operations.mjs check",
+    "check:spec-routes": "node tools/codegen/spec-routes.mjs",
+    "test:codegen": "node --test tools/codegen/test/*.test.mjs"
+  },
+  "devDependencies": {
+    "@openapitools/openapi-generator-cli": "2.35.0",
+    "yaml": "2.9.1"
+  }
+}

@@ -1,0 +1,256 @@
+//! The control store's client: the store API over JSON/HTTP with the API server role's token,
+//! every call within the fast deadline (15 s). Bodies are the generated models both ways; an
+//! answer that does not decode is a store that did not answer.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use agentrun_identity::SandboxId;
+use agentrun_internal_api::models::{
+    InternalError, InternalOperationView, NodeRecord, NodeRegistrySnapshot, OperationCreateRequest,
+    SandboxAnchor, TenantPolicy, TenantPolicySnapshot, TenantRecord, TenantRegistration,
+};
+use agentrun_internal_api::validate::Validated;
+use http::{HeaderValue, Method, StatusCode, header};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use std::sync::{PoisonError, RwLock};
+
+use crate::error::{ApiError, Peer, Result};
+use crate::transport::{PeerReply, PeerRequest, PeerTransport};
+
+/// The deadline of every store call.
+pub const STORE_DEADLINE: Duration = Duration::from_secs(15);
+
+/// The error a peer's non-success answer carries: its internal error body, or, when the body does
+/// not decode, a peer that did not answer.
+pub fn refusal_of(peer: Peer, reply: &PeerReply) -> ApiError {
+    let retry_after = reply
+        .headers
+        .get(header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(Duration::from_secs);
+    match serde_json::from_slice::<InternalError>(&reply.body) {
+        Ok(body) => ApiError::Answered {
+            peer,
+            code: body.code,
+            message: body.message,
+            retryable: body.retryable,
+            retry_after,
+            location: snafu::location!(),
+        },
+        Err(_) => ApiError::Unreachable {
+            peer,
+            reason: format!("a {} answer whose body is not an error body", reply.status),
+            location: snafu::location!(),
+        },
+    }
+}
+
+/// Decodes a peer's success answer as `T`.
+pub fn decode_reply<T: Validated + DeserializeOwned>(peer: Peer, reply: &PeerReply) -> Result<T> {
+    agentrun_internal_api::boundary::from_slice(&reply.body).map_err(|error| {
+        ApiError::Unreachable {
+            peer,
+            reason: format!("the answer does not decode: {error}"),
+            location: snafu::location!(),
+        }
+    })
+}
+
+/// Encodes a model as a request body.
+pub fn encode<T: Serialize>(what: &'static str, value: &T) -> Result<Vec<u8>> {
+    serde_json::to_vec(value).map_err(|error| ApiError::Encode {
+        what,
+        error,
+        location: snafu::location!(),
+    })
+}
+
+/// The control store's client.
+#[derive(Debug)]
+pub struct StoreClient {
+    transport: Arc<dyn PeerTransport>,
+    origin: String,
+    token: RwLock<Arc<str>>,
+}
+
+impl StoreClient {
+    /// A client of the store at `origin` presenting `token`.
+    pub fn new(
+        transport: Arc<dyn PeerTransport>,
+        origin: impl Into<String>,
+        token: Arc<str>,
+    ) -> Self {
+        StoreClient {
+            transport,
+            origin: origin.into(),
+            token: RwLock::new(token),
+        }
+    }
+
+    /// Installs the token a reload read.
+    pub fn set_token(&self, token: Arc<str>) {
+        *self.token.write().unwrap_or_else(PoisonError::into_inner) = token;
+    }
+
+    /// Sends one call and answers the store's reply as it is: a reply of any status, or the
+    /// store not answering.
+    pub async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Vec<u8>>,
+    ) -> Result<PeerReply> {
+        self.send_with(method, path, body, None).await
+    }
+
+    async fn send_with(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Vec<u8>>,
+        if_none_match: Option<u64>,
+    ) -> Result<PeerReply> {
+        let token = Arc::clone(&self.token.read().unwrap_or_else(PoisonError::into_inner));
+        let mut request = PeerRequest::new(method, path, STORE_DEADLINE).bearer(token);
+        if let Some(body) = body {
+            request = request.json(body);
+        }
+        if let Some(revision) = if_none_match
+            && let Ok(value) = HeaderValue::from_str(&format!("\"{revision}\""))
+        {
+            request = request.header(header::IF_NONE_MATCH, value);
+        }
+        self.transport
+            .send(&self.origin, request)
+            .await
+            .map_err(|no| ApiError::Unreachable {
+                peer: Peer::Store,
+                reason: no.0,
+                location: snafu::location!(),
+            })
+    }
+
+    /// One call whose success answers `T`; a non-success answer is the store's refusal.
+    pub async fn call<T: Validated + DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Vec<u8>>,
+    ) -> Result<(StatusCode, T)> {
+        let reply = self.send(method, path, body).await?;
+        if !reply.status.is_success() {
+            return Err(refusal_of(Peer::Store, &reply));
+        }
+        Ok((reply.status, decode_reply(Peer::Store, &reply)?))
+    }
+
+    /// One call whose answer is `T`, or `None` where the store answers `404 not_found`.
+    pub async fn find<T: Validated + DeserializeOwned>(&self, path: &str) -> Result<Option<T>> {
+        let reply = self.send(Method::GET, path, None).await?;
+        if reply.status == StatusCode::NOT_FOUND {
+            let refusal = refusal_of(Peer::Store, &reply);
+            if refusal.peer_code()
+                == Some(agentrun_internal_api::models::InternalErrorCode::NotFound)
+            {
+                return Ok(None);
+            }
+            return Err(refusal);
+        }
+        if !reply.status.is_success() {
+            return Err(refusal_of(Peer::Store, &reply));
+        }
+        decode_reply(Peer::Store, &reply).map(Some)
+    }
+
+    /// Registers a tenant's name: the store draws its ID once, and a repeat answers the same.
+    pub async fn register_tenant(&self, name: &str) -> Result<TenantRecord> {
+        let body = encode(
+            "tenant registration",
+            &TenantRegistration {
+                name: name.to_owned(),
+            },
+        )?;
+        let (_, record) = self
+            .call(Method::POST, "/internal/v1/tenants", Some(body))
+            .await?;
+        Ok(record)
+    }
+
+    /// Upserts a tenant's policy.
+    pub async fn put_policy(&self, policy: &TenantPolicy) -> Result<TenantPolicy> {
+        let body = encode("tenant policy", policy)?;
+        let (_, policy) = self
+            .call(Method::POST, "/internal/v1/tenants/policies", Some(body))
+            .await?;
+        Ok(policy)
+    }
+
+    /// The policy snapshot, or `None` when the held revision is still current.
+    pub async fn policy_snapshot(&self, held: Option<u64>) -> Result<Option<TenantPolicySnapshot>> {
+        let reply = self
+            .send_with(
+                Method::GET,
+                "/internal/v1/tenants/policies/snapshot",
+                None,
+                held,
+            )
+            .await?;
+        if reply.status == StatusCode::NOT_MODIFIED {
+            return Ok(None);
+        }
+        if !reply.status.is_success() {
+            return Err(refusal_of(Peer::Store, &reply));
+        }
+        decode_reply(Peer::Store, &reply).map(Some)
+    }
+
+    /// The admitted-node snapshot.
+    pub async fn nodes_snapshot(&self) -> Result<NodeRegistrySnapshot> {
+        let (_, snapshot) = self
+            .call(Method::GET, "/internal/v1/nodes/snapshot", None)
+            .await?;
+        Ok(snapshot)
+    }
+
+    /// Persists a node incarnation the server verified.
+    pub async fn register_node(&self, record: &NodeRecord) -> Result<NodeRecord> {
+        let body = encode("node record", record)?;
+        let (_, record) = self
+            .call(Method::POST, "/internal/v1/registry/nodes", Some(body))
+            .await?;
+        Ok(record)
+    }
+
+    /// A sandbox's anchor, or `None` where it has none.
+    pub async fn anchor(&self, sandbox: &SandboxId) -> Result<Option<SandboxAnchor>> {
+        self.find(&format!("/internal/v1/anchors/{sandbox}")).await
+    }
+
+    /// A cluster operation.
+    pub async fn operation(
+        &self,
+        operation: agentrun_identity::Uuid,
+    ) -> Result<Option<InternalOperationView>> {
+        self.find(&format!("/internal/v1/operations/{operation}"))
+            .await
+    }
+
+    /// Creates a cluster operation, or replays the one its ID names; whether it was created.
+    pub async fn create_operation(
+        &self,
+        request: &OperationCreateRequest,
+    ) -> Result<(InternalOperationView, bool)> {
+        let body = encode("operation", request)?;
+        let (status, view) = self
+            .call(Method::POST, "/internal/v1/operations", Some(body))
+            .await?;
+        Ok((view, status == StatusCode::CREATED))
+    }
+}
+
+#[cfg(test)]
+#[path = "store.test.rs"]
+mod tests;

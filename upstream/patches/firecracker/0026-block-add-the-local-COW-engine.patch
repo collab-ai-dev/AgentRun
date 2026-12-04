@@ -1,0 +1,940 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Wed, 2 Dec 2026 09:04:38 +0800
+Subject: [PATCH] block: add the local COW engine
+
+Every writable disk of a node's guest is a local delta: a writer over a
+chain of sealed deltas and a base, with no reflink clone to fall back
+to. The first-party engine both VMMs link (`agentrun-cow`) serves it.
+
+`PUT /drives/{id}` takes `io_engine: "LocalCow"`, and the snapshot state
+saves the engine:
+
+- The drive is opened by its path, a symlink to the writer; opening
+  from a descriptor is refused. The engine opens the writer read-write
+  and locks it (`flock(LOCK_EX | LOCK_NB)`), so no second engine writes
+  a delta a VMM writes; it opens the writer's direct descriptor where
+  its header says so, and each parent of its chain read-only by name.
+  The drive's size comes from the delta header. A read-only drive, an
+  image format other than a delta, or several queues are refused.
+- A read, a write, a flush, a discard and a write of zeros each map to
+  one engine operation, run whole on the thread that serves the queue,
+  each kernel call through that thread's io_uring ring. A read marks
+  the guest pages it names dirty when the engine admits it and again
+  when it completes, whether it succeeded or not.
+- A local delta drive refuses an explicit direct I/O policy: its header
+  decides its payload cache.
+
+The engine is linked behind the `local-cow` feature of the `vmm` crate,
+a default feature, so every release build carries it. The VMM thread's
+and the block workers' seccomp filters allow `flock` and the read-only
+identity queries of a device base (`BLKROGET`, `BLKGETDISKSEQ`, and
+`BLKGETSIZE64` on the workers).
+
+Logic in `src/vmm/src/devices/virtio/block/virtio/io/local_cow.rs` and
+`src/vmm/src/devices/virtio/block/virtio/local_cow_drive.rs`.
+---
+ .../seccomp/aarch64-unknown-linux-musl.json   |  73 +++++
+ .../seccomp/x86_64-unknown-linux-musl.json    |  73 +++++
+ src/vmm/Cargo.toml                            |   3 +-
+ .../src/devices/virtio/block/virtio/device.rs |  15 +
+ .../devices/virtio/block/virtio/io/direct.rs  |  19 ++
+ .../virtio/block/virtio/io/local_cow.rs       | 303 ++++++++++++++++++
+ .../src/devices/virtio/block/virtio/io/mod.rs |  59 ++++
+ .../virtio/block/virtio/local_cow_drive.rs    |  33 ++
+ .../src/devices/virtio/block/virtio/mod.rs    |   2 +
+ .../devices/virtio/block/virtio/persist.rs    |   7 +
+ .../devices/virtio/block/virtio/test_utils.rs |   4 +
+ .../src/devices/virtio/block/virtio/worker.rs |   5 +
+ .../src/devices/virtio/block/virtio/zeroes.rs |   4 +
+ 13 files changed, 599 insertions(+), 1 deletion(-)
+ create mode 100644 src/vmm/src/devices/virtio/block/virtio/io/local_cow.rs
+ create mode 100644 src/vmm/src/devices/virtio/block/virtio/local_cow_drive.rs
+
+diff --git a/resources/seccomp/aarch64-unknown-linux-musl.json b/resources/seccomp/aarch64-unknown-linux-musl.json
+index e540a41..73c901f 100644
+--- a/resources/seccomp/aarch64-unknown-linux-musl.json
++++ b/resources/seccomp/aarch64-unknown-linux-musl.json
+@@ -1012,6 +1012,36 @@
+                         "comment": "PAGEMAP_SCAN"
+                     }
+                 ]
++            },
++            {
++                "syscall": "flock",
++                "comment": "Used by the local COW engine to lock the writer it serves"
++            },
++            {
++                "syscall": "ioctl",
++                "comment": "Used by the local COW engine to check a read-only device base",
++                "args": [
++                    {
++                        "index": 1,
++                        "type": "dword",
++                        "op": "eq",
++                        "val": 4702,
++                        "comment": "BLKROGET"
++                    }
++                ]
++            },
++            {
++                "syscall": "ioctl",
++                "comment": "Used by the local COW engine to check a device base incarnation",
++                "args": [
++                    {
++                        "index": 1,
++                        "type": "dword",
++                        "op": "eq",
++                        "val": 2148012672,
++                        "comment": "BLKGETDISKSEQ"
++                    }
++                ]
+             }
+         ]
+     },
+@@ -1938,6 +1968,49 @@
+             {
+                 "syscall": "fstat",
+                 "comment": "Used by disk update"
++            },
++            {
++                "syscall": "flock",
++                "comment": "Used by the local COW engine to lock the writer it serves"
++            },
++            {
++                "syscall": "ioctl",
++                "comment": "Used by the local COW engine to check a read-only device base",
++                "args": [
++                    {
++                        "index": 1,
++                        "type": "dword",
++                        "op": "eq",
++                        "val": 4702,
++                        "comment": "BLKROGET"
++                    }
++                ]
++            },
++            {
++                "syscall": "ioctl",
++                "comment": "Used by the local COW engine to check a device base incarnation",
++                "args": [
++                    {
++                        "index": 1,
++                        "type": "dword",
++                        "op": "eq",
++                        "val": 2148012672,
++                        "comment": "BLKGETDISKSEQ"
++                    }
++                ]
++            },
++            {
++                "syscall": "ioctl",
++                "comment": "Used by the local COW engine to size a device base",
++                "args": [
++                    {
++                        "index": 1,
++                        "type": "dword",
++                        "op": "eq",
++                        "val": 2148012658,
++                        "comment": "BLKGETSIZE64"
++                    }
++                ]
+             }
+         ]
+     }
+diff --git a/resources/seccomp/x86_64-unknown-linux-musl.json b/resources/seccomp/x86_64-unknown-linux-musl.json
+index 89e0f95..8af133c 100644
+--- a/resources/seccomp/x86_64-unknown-linux-musl.json
++++ b/resources/seccomp/x86_64-unknown-linux-musl.json
+@@ -1015,6 +1015,36 @@
+                         "comment": "PAGEMAP_SCAN"
+                     }
+                 ]
++            },
++            {
++                "syscall": "flock",
++                "comment": "Used by the local COW engine to lock the writer it serves"
++            },
++            {
++                "syscall": "ioctl",
++                "comment": "Used by the local COW engine to check a read-only device base",
++                "args": [
++                    {
++                        "index": 1,
++                        "type": "dword",
++                        "op": "eq",
++                        "val": 4702,
++                        "comment": "BLKROGET"
++                    }
++                ]
++            },
++            {
++                "syscall": "ioctl",
++                "comment": "Used by the local COW engine to check a device base incarnation",
++                "args": [
++                    {
++                        "index": 1,
++                        "type": "dword",
++                        "op": "eq",
++                        "val": 2148012672,
++                        "comment": "BLKGETDISKSEQ"
++                    }
++                ]
+             }
+         ]
+     },
+@@ -2064,6 +2094,49 @@
+             {
+                 "syscall": "fstat",
+                 "comment": "Used by disk update"
++            },
++            {
++                "syscall": "flock",
++                "comment": "Used by the local COW engine to lock the writer it serves"
++            },
++            {
++                "syscall": "ioctl",
++                "comment": "Used by the local COW engine to check a read-only device base",
++                "args": [
++                    {
++                        "index": 1,
++                        "type": "dword",
++                        "op": "eq",
++                        "val": 4702,
++                        "comment": "BLKROGET"
++                    }
++                ]
++            },
++            {
++                "syscall": "ioctl",
++                "comment": "Used by the local COW engine to check a device base incarnation",
++                "args": [
++                    {
++                        "index": 1,
++                        "type": "dword",
++                        "op": "eq",
++                        "val": 2148012672,
++                        "comment": "BLKGETDISKSEQ"
++                    }
++                ]
++            },
++            {
++                "syscall": "ioctl",
++                "comment": "Used by the local COW engine to size a device base",
++                "args": [
++                    {
++                        "index": 1,
++                        "type": "dword",
++                        "op": "eq",
++                        "val": 2148012658,
++                        "comment": "BLKGETSIZE64"
++                    }
++                ]
+             }
+         ]
+     }
+diff --git a/src/vmm/Cargo.toml b/src/vmm/Cargo.toml
+index d59c722..997f3cb 100644
+--- a/src/vmm/Cargo.toml
++++ b/src/vmm/Cargo.toml
+@@ -9,7 +9,8 @@ license = "Apache-2.0"
+ bench = false
+ 
+ [features]
+-default = []
++default = ["local-cow"]
++local-cow = []
+ tracing = ["log-instrument"]
+ gdb = ["arrayvec", "gdbstub", "gdbstub_arch"]
+ fuzzing = []
+diff --git a/src/vmm/src/devices/virtio/block/virtio/device.rs b/src/vmm/src/devices/virtio/block/virtio/device.rs
+index 544d8f7..39e7f32 100644
+--- a/src/vmm/src/devices/virtio/block/virtio/device.rs
++++ b/src/vmm/src/devices/virtio/block/virtio/device.rs
+@@ -58,6 +58,9 @@ pub enum FileEngineType {
+     /// Use a Sync engine, based on blocking system calls.
+     #[default]
+     Sync,
++    /// Use the local COW engine over a local delta.
++    #[cfg(feature = "local-cow")]
++    LocalCow,
+ }
+ 
+ /// Helper object for setting up all `Block` fields derived from its backing file.
+@@ -125,6 +128,14 @@ impl DiskProperties {
+                 let disk_size = vmdk_engine.disk_size();
+                 Ok((FileEngine::Vmdk(vmdk_engine), disk_size))
+             }
++            #[cfg(feature = "local-cow")]
++            DiskImageFormat::Raw if file_engine_type == FileEngineType::LocalCow => {
++                let engine =
++                    block_io::local_cow::LocalCowEngine::open(Path::new(disk_image_path), disk_image)
++                        .map_err(|err| VirtioBlockError::FileEngine(block_io::BlockIoError::LocalCow(err)))?;
++                let disk_size = engine.size();
++                Ok((FileEngine::LocalCow(engine), disk_size))
++            }
+             DiskImageFormat::Raw => {
+                 let disk_size = Self::file_size(disk_image_path, &mut disk_image)?;
+                 let engine = FileEngine::from_file(disk_image, file_engine_type)
+@@ -138,6 +149,8 @@ impl DiskProperties {
+         match self.file_engine {
+             FileEngine::Async(_) => FileEngineType::Async,
+             FileEngine::Sync(_) | FileEngine::Vmdk(_) => FileEngineType::Sync,
++            #[cfg(feature = "local-cow")]
++            FileEngine::LocalCow(_) => FileEngineType::LocalCow,
+         }
+     }
+ 
+@@ -152,6 +165,7 @@ impl DiskProperties {
+         let (disk_image, direct) =
+             block_io::direct::open_drive(disk_image_path, disk_image, is_disk_read_only)
+                 .map_err(VirtioBlockError::DirectIo)?;
++        block_io::direct::check_engine(file_engine_type, direct).map_err(VirtioBlockError::DirectIo)?;
+         let image_id = Self::build_disk_image_id(&disk_image);
+         let (mut file_engine, disk_size) = Self::from_disk_image(
+             disk_image_path,
+@@ -555,6 +569,7 @@ impl VirtioBlock {
+     ///
+     /// The given file must be seekable and sizable.
+     pub fn new(mut config: VirtioBlockConfig) -> Result<VirtioBlock, VirtioBlockError> {
++        super::local_cow_drive::check_config(&config)?;
+         if config.discard && config.is_read_only {
+             return Err(VirtioBlockError::DiscardReadOnlyUnsupported);
+         }
+diff --git a/src/vmm/src/devices/virtio/block/virtio/io/direct.rs b/src/vmm/src/devices/virtio/block/virtio/io/direct.rs
+index 2000acc..7bf1983 100644
+--- a/src/vmm/src/devices/virtio/block/virtio/io/direct.rs
++++ b/src/vmm/src/devices/virtio/block/virtio/io/direct.rs
+@@ -72,6 +72,8 @@ pub enum DirectError {
+     DioAlign(String, String),
+     /// --direct-io-file was given twice
+     FileTwice,
++    /// A local delta drive takes no explicit direct I/O: its header decides its payload cache
++    LocalCow,
+ }
+ 
+ /// The alignment direct I/O needs of a transfer.
+@@ -241,6 +243,21 @@ pub fn open_drive(
+     Ok((direct, Some(align)))
+ }
+ 
++/// Refuses an explicit direct I/O policy on a local delta drive: its header decides.
++pub fn check_engine(
++    engine: crate::devices::virtio::block::virtio::device::FileEngineType,
++    direct: Option<Alignment>,
++) -> Result<(), DirectError> {
++    #[cfg(feature = "local-cow")]
++    if engine == crate::devices::virtio::block::virtio::device::FileEngineType::LocalCow
++        && direct.is_some()
++    {
++        return Err(DirectError::LocalCow);
++    }
++    let _ = (engine, direct);
++    Ok(())
++}
++
+ /// Checks that the guest's block size is a non-zero multiple of the logical block size of a drive
+ /// that takes direct I/O.
+ pub fn check_blk_size(direct: Option<Alignment>, blk_size: u32) -> Result<(), DirectError> {
+@@ -439,6 +456,8 @@ impl FileEngine {
+             FileEngine::Sync(engine) => engine.direct = align.map(SyncDirect::new),
+             FileEngine::Async(engine) => engine.set_direct(align),
+             FileEngine::Vmdk(_) => {}
++            #[cfg(feature = "local-cow")]
++            FileEngine::LocalCow(_) => {}
+         }
+     }
+ }
+diff --git a/src/vmm/src/devices/virtio/block/virtio/io/local_cow.rs b/src/vmm/src/devices/virtio/block/virtio/io/local_cow.rs
+new file mode 100644
+index 0000000..afef261
+--- /dev/null
++++ b/src/vmm/src/devices/virtio/block/virtio/io/local_cow.rs
+@@ -0,0 +1,303 @@
++// Copyright 2026 AgentRun authors.
++// SPDX-License-Identifier: Apache-2.0
++
++//! The local COW engine of a drive: `io_engine: "LocalCow"`.
++//!
++//! The drive's path is a symlink to the writer of a local delta; the first-party engine
++//! (`agentrun-cow`) opens the writer read-write and locks it (`flock(LOCK_EX | LOCK_NB)`), opens
++//! its direct descriptor where its header says so, and reads each parent of its chain by name. The
++//! drive's size is the delta header's. A read, a write, a flush, a discard and a write of zeros
++//! each map to one engine operation, run on the thread that serves the queue, each kernel call
++//! through that thread's ring. A read marks the guest pages it names dirty when the engine admits
++//! it and again when it completes, whether it succeeded or not.
++
++use std::fs::File;
++use std::io::{IoSlice, IoSliceMut};
++use std::path::Path;
++use std::sync::Arc;
++
++use agentrun_cow::{CowEngine, EngineOptions, EngineRequest};
++use vm_memory::GuestMemoryBackend;
++
++use crate::vstate::memory::{GuestAddress, GuestMemoryExtension, GuestMemoryMmap};
++
++/// Errors of the local COW engine.
++#[derive(Debug, thiserror::Error, displaydoc::Display)]
++pub enum LocalCowError {
++    /// The local COW engine: {0}
++    Engine(String),
++    /// No io_uring for the local COW engine: {0}
++    NoRing(std::io::Error),
++    /// A request names guest memory outside the guest: {0}
++    GuestMemory(vm_memory::GuestMemoryError),
++    /// The local COW engine takes no {0}
++    Unsupported(&'static str),
++}
++
++/// A drive's local COW engine.
++#[derive(Debug)]
++pub struct LocalCowEngine {
++    engine: CowEngine,
++    /// The writer as the drive opened it: its identity, and the queries of its file.
++    file: File,
++}
++
++fn engine_err(err: agentrun_cow::EngineError) -> LocalCowError {
++    LocalCowError::Engine(err.to_string())
++}
++
++/// The options of every engine a VMM runs: each kernel call through the calling thread's ring
++/// (the seccomp filters of the VMM and of the block workers allow io_uring and no positional
++/// call).
++pub fn engine_options() -> Result<EngineOptions, LocalCowError> {
++    let factory =
++        agentrun_cow::engine::uring::UringFactory::probe().map_err(LocalCowError::NoRing)?;
++    Ok(EngineOptions {
++        factory: Arc::new(factory),
++        ..EngineOptions::default()
++    })
++}
++
++/// The guest memory of `segments`, as slices the engine reads into.
++fn guest_slices_mut<'m>(
++    mem: &'m GuestMemoryMmap,
++    segments: &[(GuestAddress, u32)],
++) -> Result<Vec<IoSliceMut<'m>>, LocalCowError> {
++    segments
++        .iter()
++        .map(|&(addr, len)| {
++            let slice = mem
++                .get_slice(addr, len as usize)
++                .map_err(LocalCowError::GuestMemory)?;
++            // SAFETY: `get_slice` checked that the range is guest memory of one region, which
++            // the VMM keeps mapped while a request runs; the guest gave the buffer to the device
++            // for the request, and the engine writes it before the request completes.
++            let bytes = unsafe {
++                std::slice::from_raw_parts_mut(slice.ptr_guard_mut().as_ptr(), len as usize)
++            };
++            Ok(IoSliceMut::new(bytes))
++        })
++        .collect()
++}
++
++/// The guest memory of `segments`, as slices the engine writes from.
++fn guest_slices<'m>(
++    mem: &'m GuestMemoryMmap,
++    segments: &[(GuestAddress, u32)],
++) -> Result<Vec<IoSlice<'m>>, LocalCowError> {
++    segments
++        .iter()
++        .map(|&(addr, len)| {
++            let slice = mem
++                .get_slice(addr, len as usize)
++                .map_err(LocalCowError::GuestMemory)?;
++            // SAFETY: as above; the engine only reads the buffer.
++            let bytes =
++                unsafe { std::slice::from_raw_parts(slice.ptr_guard().as_ptr(), len as usize) };
++            Ok(IoSlice::new(bytes))
++        })
++        .collect()
++}
++
++fn total(segments: &[(GuestAddress, u32)]) -> u32 {
++    segments
++        .iter()
++        .fold(0u32, |sum, &(_, len)| sum.saturating_add(len))
++}
++
++impl LocalCowEngine {
++    /// Opens the writer the drive at `path` names; `file` is the drive as the device opened it.
++    pub fn open(path: &Path, file: File) -> Result<Self, LocalCowError> {
++        let engine = CowEngine::open(path, engine_options()?).map_err(engine_err)?;
++        Ok(LocalCowEngine { engine, file })
++    }
++
++    /// The engine of another queue of the drive, over the same image.
++    pub fn attach(&self) -> Result<Self, LocalCowError> {
++        let engine = self.engine.attach().map_err(engine_err)?;
++        let file = self
++            .file
++            .try_clone()
++            .map_err(|err| LocalCowError::Engine(err.to_string()))?;
++        Ok(LocalCowEngine { engine, file })
++    }
++
++    /// The drive's size in bytes: the delta header's.
++    pub fn size(&self) -> u64 {
++        self.engine.size()
++    }
++
++    /// The drive as the device opened it.
++    pub fn file(&self) -> &File {
++        &self.file
++    }
++
++    /// The engine.
++    pub fn engine(&mut self) -> &mut CowEngine {
++        &mut self.engine
++    }
++
++    /// Reads into the guest's `segments` at `offset`; marks them dirty before and after.
++    pub fn read(
++        &mut self,
++        offset: u64,
++        mem: &GuestMemoryMmap,
++        segments: &[(GuestAddress, u32)],
++    ) -> Result<u32, LocalCowError> {
++        let mark = || {
++            for &(addr, len) in segments {
++                mem.mark_dirty(addr, len as usize);
++            }
++        };
++        mark();
++        let result = guest_slices_mut(mem, segments).and_then(|mut bufs| {
++            self.engine
++                .execute(EngineRequest::Read {
++                    offset,
++                    bufs: &mut bufs,
++                })
++                .map_err(engine_err)
++        });
++        mark();
++        result.map(|_| total(segments))
++    }
++
++    /// Writes the guest's `segments` at `offset`.
++    pub fn write(
++        &mut self,
++        offset: u64,
++        mem: &GuestMemoryMmap,
++        segments: &[(GuestAddress, u32)],
++    ) -> Result<u32, LocalCowError> {
++        let bufs = guest_slices(mem, segments)?;
++        self.engine
++            .execute(EngineRequest::Write {
++                offset,
++                bufs: &bufs,
++            })
++            .map_err(engine_err)?;
++        Ok(total(segments))
++    }
++
++    /// Flushes the drive.
++    pub fn flush(&mut self) -> Result<(), LocalCowError> {
++        self.engine.flush().map_err(engine_err)
++    }
++
++    /// An owned zero of `len` bytes at `offset`: a discard or a write of zeros.
++    pub fn zero(&mut self, offset: u64, len: u32, discard: bool) -> Result<u32, LocalCowError> {
++        let len_u64 = u64::from(len);
++        let request = if discard {
++            EngineRequest::Discard {
++                offset,
++                len: len_u64,
++            }
++        } else {
++            EngineRequest::WriteZeroes {
++                offset,
++                len: len_u64,
++            }
++        };
++        self.engine.execute(request).map_err(engine_err)?;
++        Ok(len)
++    }
++}
++
++#[cfg(test)]
++pub(crate) mod tests {
++    use std::path::PathBuf;
++
++    use agentrun_cow::DeltaHeader;
++    use agentrun_cow::delta::{FlushPolicy, ParentKind, PartKind, PayloadCache};
++    use vm_memory::Bytes;
++    use vmm_sys_util::tempdir::TempDir;
++
++    use super::*;
++    use crate::vmm_config::machine_config::HugePageConfig;
++    use crate::vstate::memory::{self, GuestRegionMmapExt};
++
++    /// A writer over a raw base of `size` bytes in a fresh directory, and the drive's symlink.
++    pub(crate) fn delta_drive(size: u64) -> (TempDir, PathBuf) {
++        let dir = TempDir::new().unwrap();
++        let base = dir.as_path().join("base.raw");
++        let base_file = File::create(&base).unwrap();
++        base_file.set_len(size).unwrap();
++        let writer = dir.as_path().join("disk.cow");
++        let header = DeltaHeader {
++            size,
++            sealed: false,
++            parent_kind: ParentKind::RawFile,
++            parent_name: "base.raw".into(),
++            flush_policy: FlushPolicy::Order,
++            payload_cache: PayloadCache::PageCache,
++            level: 0,
++            part_kind: PartKind::Payload,
++            allocate_ahead: 0,
++            rebase: false,
++            remote: None,
++        };
++        agentrun_cow::file::create_delta(&writer, &header).unwrap();
++        let drive = dir.as_path().join("drive");
++        std::os::unix::fs::symlink(&writer, &drive).unwrap();
++        (dir, drive)
++    }
++
++    fn mem(len: usize) -> GuestMemoryMmap {
++        GuestMemoryMmap::from_regions(
++            memory::anonymous(&[(GuestAddress(0), len)], true, HugePageConfig::None)
++                .unwrap()
++                .into_iter()
++                .map(|region| GuestRegionMmapExt::dram_from_mmap_region(region, 0))
++                .collect(),
++        )
++        .unwrap()
++    }
++
++    #[test]
++    fn test_write_read_zero_flush() {
++        let (_dir, drive) = delta_drive(8 << 20);
++        let file = File::open(&drive).unwrap();
++        let mut engine = LocalCowEngine::open(&drive, file).unwrap();
++        assert_eq!(engine.size(), 8 << 20);
++        let mem = mem(1 << 20);
++        mem.write_slice(&[0xab; 8192], GuestAddress(0x1000))
++            .unwrap();
++        // Two segments, one request.
++        let segments = [(GuestAddress(0x1000), 4096), (GuestAddress(0x2000), 4096)];
++        assert_eq!(engine.write(65536, &mem, &segments).unwrap(), 8192);
++        assert_eq!(
++            engine
++                .read(65536, &mem, &[(GuestAddress(0x10000), 8192)])
++                .unwrap(),
++            8192
++        );
++        let mut back = vec![0u8; 8192];
++        mem.read_slice(&mut back, GuestAddress(0x10000)).unwrap();
++        assert!(back.iter().all(|&b| b == 0xab));
++        engine.zero(65536, 4096, true).unwrap();
++        engine.zero(69632, 4096, false).unwrap();
++        engine
++            .read(65536, &mem, &[(GuestAddress(0x10000), 8192)])
++            .unwrap();
++        mem.read_slice(&mut back, GuestAddress(0x10000)).unwrap();
++        assert!(back.iter().all(|&b| b == 0));
++        engine.flush().unwrap();
++    }
++
++    #[test]
++    fn test_second_engine_refused_by_the_lock() {
++        let (_dir, drive) = delta_drive(1 << 20);
++        let _first = LocalCowEngine::open(&drive, File::open(&drive).unwrap()).unwrap();
++        LocalCowEngine::open(&drive, File::open(&drive).unwrap()).unwrap_err();
++    }
++
++    #[test]
++    fn test_read_outside_guest_memory_is_refused() {
++        let (_dir, drive) = delta_drive(1 << 20);
++        let mut engine = LocalCowEngine::open(&drive, File::open(&drive).unwrap()).unwrap();
++        let mem = mem(1 << 20);
++        engine
++            .read(0, &mem, &[(GuestAddress(1 << 20), 4096)])
++            .unwrap_err();
++    }
++}
+diff --git a/src/vmm/src/devices/virtio/block/virtio/io/mod.rs b/src/vmm/src/devices/virtio/block/virtio/io/mod.rs
+index c4a432a..8fea2c9 100644
+--- a/src/vmm/src/devices/virtio/block/virtio/io/mod.rs
++++ b/src/vmm/src/devices/virtio/block/virtio/io/mod.rs
+@@ -4,6 +4,8 @@
+ pub mod async_io;
+ pub mod direct;
+ pub mod format;
++#[cfg(feature = "local-cow")]
++pub mod local_cow;
+ pub mod sync_io;
+ 
+ use std::fmt::Debug;
+@@ -36,6 +38,9 @@ pub enum BlockIoError {
+     Async(AsyncIoError),
+     /// VMDK error: {0}
+     Vmdk(VmdkIoError),
++    /// Local COW error: {0}
++    #[cfg(feature = "local-cow")]
++    LocalCow(local_cow::LocalCowError),
+ }
+ 
+ impl BlockIoError {
+@@ -60,6 +65,8 @@ pub enum FileEngine {
+     Async(AsyncFileEngine),
+     Sync(SyncFileEngine),
+     Vmdk(VmdkFileEngine),
++    #[cfg(feature = "local-cow")]
++    LocalCow(local_cow::LocalCowEngine),
+ }
+ 
+ impl From<&FileEngine> for DiskImageFormat {
+@@ -67,6 +74,8 @@ impl From<&FileEngine> for DiskImageFormat {
+         match engine {
+             FileEngine::Vmdk(_) => DiskImageFormat::Vmdk,
+             FileEngine::Async(_) | FileEngine::Sync(_) => DiskImageFormat::Raw,
++            #[cfg(feature = "local-cow")]
++            FileEngine::LocalCow(_) => DiskImageFormat::Raw,
+         }
+     }
+ }
+@@ -78,6 +87,11 @@ impl FileEngine {
+                 AsyncFileEngine::from_file(file).map_err(BlockIoError::Async)?,
+             )),
+             FileEngineType::Sync => Ok(FileEngine::Sync(SyncFileEngine::from_file(file))),
++            // A local COW engine opens its drive by path.
++            #[cfg(feature = "local-cow")]
++            FileEngineType::LocalCow => Err(BlockIoError::LocalCow(
++                local_cow::LocalCowError::Unsupported("open from a descriptor"),
++            )),
+         }
+     }
+ 
+@@ -88,6 +102,12 @@ impl FileEngine {
+             FileEngine::Vmdk(_) => {
+                 return Err(BlockIoError::Vmdk(VmdkIoError::UnsupportedOperation));
+             }
++            #[cfg(feature = "local-cow")]
++            FileEngine::LocalCow(_) => {
++                return Err(BlockIoError::LocalCow(
++                    local_cow::LocalCowError::Unsupported("file replacement"),
++                ));
++            }
+         };
+ 
+         Ok(())
+@@ -100,6 +120,8 @@ impl FileEngine {
+             FileEngine::Vmdk(_) => {
+                 panic!("file() is not supported for VMDK engine")
+             }
++            #[cfg(feature = "local-cow")]
++            FileEngine::LocalCow(engine) => engine.file(),
+         }
+     }
+ 
+@@ -133,6 +155,14 @@ impl FileEngine {
+                     error: BlockIoError::Vmdk(err),
+                 }),
+             },
++            #[cfg(feature = "local-cow")]
++            FileEngine::LocalCow(engine) => match engine.read(offset, mem, &[(addr, count)]) {
++                Ok(count) => Ok(FileEngineOk::Executed(RequestOk { req, count })),
++                Err(err) => Err(RequestError {
++                    req,
++                    error: BlockIoError::LocalCow(err),
++                }),
++            },
+         }
+     }
+ 
+@@ -166,6 +196,14 @@ impl FileEngine {
+                     error: BlockIoError::Vmdk(err),
+                 }),
+             },
++            #[cfg(feature = "local-cow")]
++            FileEngine::LocalCow(engine) => match engine.write(offset, mem, &[(addr, count)]) {
++                Ok(count) => Ok(FileEngineOk::Executed(RequestOk { req, count })),
++                Err(err) => Err(RequestError {
++                    req,
++                    error: BlockIoError::LocalCow(err),
++                }),
++            },
+         }
+     }
+ 
+@@ -195,6 +233,14 @@ impl FileEngine {
+                     error: BlockIoError::Vmdk(err),
+                 }),
+             },
++            #[cfg(feature = "local-cow")]
++            FileEngine::LocalCow(engine) => match engine.flush() {
++                Ok(()) => Ok(FileEngineOk::Executed(RequestOk { req, count: 0 })),
++                Err(err) => Err(RequestError {
++                    req,
++                    error: BlockIoError::LocalCow(err),
++                }),
++            },
+         }
+     }
+ 
+@@ -222,6 +268,14 @@ impl FileEngine {
+                 req,
+                 error: BlockIoError::Vmdk(VmdkIoError::WriteNotSupported),
+             }),
++            #[cfg(feature = "local-cow")]
++            FileEngine::LocalCow(engine) => match engine.zero(range.0, range.1, true) {
++                Ok(count) => Ok(FileEngineOk::Executed(RequestOk { req, count })),
++                Err(err) => Err(RequestError {
++                    req,
++                    error: BlockIoError::LocalCow(err),
++                }),
++            },
+         }
+     }
+ 
+@@ -230,6 +284,9 @@ impl FileEngine {
+             FileEngine::Async(engine) => engine.drain(discard).map_err(BlockIoError::Async),
+             FileEngine::Sync(_engine) => Ok(()),
+             FileEngine::Vmdk(_engine) => Ok(()),
++            // Requests run whole on the queue's thread: nothing is in flight.
++            #[cfg(feature = "local-cow")]
++            FileEngine::LocalCow(_engine) => Ok(()),
+         }
+     }
+ 
+@@ -240,6 +297,8 @@ impl FileEngine {
+             }
+             FileEngine::Sync(engine) => engine.flush().map_err(BlockIoError::Sync),
+             FileEngine::Vmdk(engine) => engine.flush().map_err(BlockIoError::Vmdk),
++            #[cfg(feature = "local-cow")]
++            FileEngine::LocalCow(engine) => engine.flush().map_err(BlockIoError::LocalCow),
+         }
+     }
+ }
+diff --git a/src/vmm/src/devices/virtio/block/virtio/local_cow_drive.rs b/src/vmm/src/devices/virtio/block/virtio/local_cow_drive.rs
+new file mode 100644
+index 0000000..0fc08f2
+--- /dev/null
++++ b/src/vmm/src/devices/virtio/block/virtio/local_cow_drive.rs
+@@ -0,0 +1,33 @@
++// Copyright 2026 AgentRun authors.
++// SPDX-License-Identifier: Apache-2.0
++
++//! The drive configurations a local COW engine takes.
++
++use super::VirtioBlockError;
++#[cfg(feature = "local-cow")]
++use super::device::FileEngineType;
++use super::device::VirtioBlockConfig;
++#[cfg(feature = "local-cow")]
++use super::io::{BlockIoError, DiskImageFormat, local_cow::LocalCowError};
++
++/// Refuses a local COW drive the engine does not take: a read-only one (the engine writes its
++/// writer), one of another image format, or one of several queues.
++pub(crate) fn check_config(config: &VirtioBlockConfig) -> Result<(), VirtioBlockError> {
++    #[cfg(feature = "local-cow")]
++    if config.file_engine_type == FileEngineType::LocalCow {
++        let refuse = |what| {
++            VirtioBlockError::FileEngine(BlockIoError::LocalCow(LocalCowError::Unsupported(what)))
++        };
++        if config.is_read_only {
++            return Err(refuse("read-only drive"));
++        }
++        if config.image_format != DiskImageFormat::Raw {
++            return Err(refuse("image format but a local delta"));
++        }
++        if config.num_queues.is_some_and(|n| n.get() > 1) {
++            return Err(refuse("queue but one"));
++        }
++    }
++    let _ = config;
++    Ok(())
++}
+diff --git a/src/vmm/src/devices/virtio/block/virtio/mod.rs b/src/vmm/src/devices/virtio/block/virtio/mod.rs
+index 66fcf54..2111543 100644
+--- a/src/vmm/src/devices/virtio/block/virtio/mod.rs
++++ b/src/vmm/src/devices/virtio/block/virtio/mod.rs
+@@ -10,6 +10,8 @@ pub mod metrics;
+ pub mod persist;
+ pub mod request;
+ pub mod test_utils;
++#[cfg_attr(not(feature = "local-cow"), allow(unused))]
++mod local_cow_drive;
+ mod worker;
+ mod zeroes;
+ 
+diff --git a/src/vmm/src/devices/virtio/block/virtio/persist.rs b/src/vmm/src/devices/virtio/block/virtio/persist.rs
+index d0a2220..c24beaa 100644
+--- a/src/vmm/src/devices/virtio/block/virtio/persist.rs
++++ b/src/vmm/src/devices/virtio/block/virtio/persist.rs
+@@ -38,6 +38,9 @@ pub enum FileEngineTypeState {
+     Sync,
+     /// Async File Engine.
+     Async,
++    /// Local COW engine.
++    #[cfg(feature = "local-cow")]
++    LocalCow,
+ }
+ 
+ impl From<FileEngineType> for FileEngineTypeState {
+@@ -45,6 +48,8 @@ impl From<FileEngineType> for FileEngineTypeState {
+         match file_engine_type {
+             FileEngineType::Sync => FileEngineTypeState::Sync,
+             FileEngineType::Async => FileEngineTypeState::Async,
++            #[cfg(feature = "local-cow")]
++            FileEngineType::LocalCow => FileEngineTypeState::LocalCow,
+         }
+     }
+ }
+@@ -54,6 +59,8 @@ impl From<FileEngineTypeState> for FileEngineType {
+         match file_engine_type_state {
+             FileEngineTypeState::Sync => FileEngineType::Sync,
+             FileEngineTypeState::Async => FileEngineType::Async,
++            #[cfg(feature = "local-cow")]
++            FileEngineTypeState::LocalCow => FileEngineType::LocalCow,
+         }
+     }
+ }
+diff --git a/src/vmm/src/devices/virtio/block/virtio/test_utils.rs b/src/vmm/src/devices/virtio/block/virtio/test_utils.rs
+index dea0f92..b821f58 100644
+--- a/src/vmm/src/devices/virtio/block/virtio/test_utils.rs
++++ b/src/vmm/src/devices/virtio/block/virtio/test_utils.rs
+@@ -147,6 +147,10 @@ pub fn simulate_queue_and_async_completion_events(b: &mut VirtioBlock, expected_
+         FileEngine::Sync(_) | FileEngine::Vmdk(_) => {
+             simulate_queue_event(b, Some(expected_irq));
+         }
++        #[cfg(feature = "local-cow")]
++        FileEngine::LocalCow(_) => {
++            simulate_queue_event(b, Some(expected_irq));
++        }
+     }
+ }
+ 
+diff --git a/src/vmm/src/devices/virtio/block/virtio/worker.rs b/src/vmm/src/devices/virtio/block/virtio/worker.rs
+index 7c6bc21..b07f2ee 100644
+--- a/src/vmm/src/devices/virtio/block/virtio/worker.rs
++++ b/src/vmm/src/devices/virtio/block/virtio/worker.rs
+@@ -103,6 +103,11 @@ macro_rules! unwrap_async_file_engine_or_return {
+                 error!("The block device doesn't use an async IO engine");
+                 return;
+             }
++            #[cfg(feature = "local-cow")]
++            FileEngine::LocalCow(_) => {
++                error!("The block device doesn't use an async IO engine");
++                return;
++            }
+         }
+     };
+ }
+diff --git a/src/vmm/src/devices/virtio/block/virtio/zeroes.rs b/src/vmm/src/devices/virtio/block/virtio/zeroes.rs
+index 1d83158..17d779d 100644
+--- a/src/vmm/src/devices/virtio/block/virtio/zeroes.rs
++++ b/src/vmm/src/devices/virtio/block/virtio/zeroes.rs
+@@ -107,6 +107,10 @@ impl FileEngine {
+             FileEngine::Sync(engine) => file_write_zeroes(engine.file(), range)
+                 .map_err(|e| BlockIoError::Sync(SyncIoError::Discard(e))),
+             FileEngine::Vmdk(_) => Err(BlockIoError::Vmdk(VmdkIoError::WriteNotSupported)),
++            #[cfg(feature = "local-cow")]
++            FileEngine::LocalCow(engine) => engine
++                .zero(range.0, range.1, false)
++                .map_err(BlockIoError::LocalCow),
+         };
+         match result {
+             Ok(count) => Ok(FileEngineOk::Executed(RequestOk { req, count })),

@@ -1,0 +1,24 @@
+# The dependencies of the qualified E2B SDK release, pinned by exact version, each installed without its
+# own dependencies (the list is the whole closure). The SDK's wheel is pinned by its digest beside the gate.
+anyio==4.16.0
+attrs==26.1.0
+bracex==3.2.4
+certifi==2026.11.20
+dockerfile-parse==2.0.1
+h11==0.16.0
+h2==4.4.1
+hpack==4.2.0
+httpcore==1.0.9
+httpx==0.29.0
+hyperframe==6.1.0
+idna==3.20
+markdown-it-py==4.3.0
+mdurl==0.1.2
+packaging==26.4
+protobuf==7.36.2
+Pygments==2.21.0
+python-dateutil==4.0.0
+rich==15.0.0
+typing_extensions==4.16.0
+tzdata==2026.6
+wcmatch==10.2.1

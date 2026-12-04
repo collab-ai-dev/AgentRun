@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Wed, 2 Dec 2026 08:27:59 +0800
+Subject: [PATCH] vmm: a process started with --create-vm-ahead creates its VM
+ as it starts
+
+A pooled process created its KVM VM on the request's path, and VM
+creation takes every lock of the process's mappings under one host-wide
+mutex: 1,000 VM creates in the first 15 s of a burst over 20 templates
+took 22.4 s in all, 24 of them 256 ms to 1 s.
+
+`--create-vm-ahead` (no value) creates the process's KVM VM as it
+starts, with no capability modifier, before the API serves a request.
+A boot or a restore takes it where its capability modifiers are equal
+(a restore of other modifiers replaces it before it maps its memory),
+and creates its own otherwise. A VM that cannot be created ahead is
+left to the build, which reports the upstream error; the process does
+not exit. About 69 KB of kernel memory per waiting process.
+
+No seccomp rule changes: the VM is created before any filter.
+---
+ src/firecracker/src/main.rs    |  8 ++++++++
+ src/vmm/src/builder.rs         |  6 ++++--
+ src/vmm/src/vstate/vm_ahead.rs | 10 ++++++++++
+ 3 files changed, 22 insertions(+), 2 deletions(-)
+
+diff --git a/src/firecracker/src/main.rs b/src/firecracker/src/main.rs
+index a1dd4b7..0b45cd0 100644
+--- a/src/firecracker/src/main.rs
++++ b/src/firecracker/src/main.rs
+@@ -297,6 +297,11 @@ fn main_exec() -> Result<(), MainError> {
+                 Argument::new("vcpu-cgroup-fd")
+                     .takes_value(true)
+                     .help("An inherited descriptor of a threaded cgroup's cgroup.threads."),
++            )
++            .arg(
++                Argument::new("create-vm-ahead")
++                    .takes_value(false)
++                    .help("Creates the KVM VM as the process starts, before the API serves."),
+             );
+ 
+     arg_parser.parse_from_cmdline()?;
+@@ -361,6 +366,9 @@ fn main_exec() -> Result<(), MainError> {
+     if let Some(value) = arguments.single_value("vcpu-cgroup-fd") {
+         vmm::vstate::vcpu_cgroup::set_descriptor(value).map_err(MainError::VcpuCgroup)?;
+     }
++    if arguments.flag_present("create-vm-ahead") {
++        vmm::vstate::vm_ahead::create_ahead();
++    }
+ 
+     #[cfg(feature = "fuzzing")]
+     warn_unrestricted!(
+diff --git a/src/vmm/src/builder.rs b/src/vmm/src/builder.rs
+index 598d672..a5d20d8 100644
+--- a/src/vmm/src/builder.rs
++++ b/src/vmm/src/builder.rs
+@@ -200,10 +200,12 @@ pub fn build_microvm_for_boot(
+         .cpu_template
+         .get_cpu_template()?;
+ 
+-    let kvm = Kvm::new(cpu_template.kvm_capabilities.clone())?;
+     // Set up KVM VM and register memory regions.
+     // Build custom CPU config if a custom template is provided.
+-    let mut vm = KvmVm::new(kvm)?;
++    let mut vm = match crate::vstate::vm_ahead::take(&cpu_template.kvm_capabilities) {
++        Some(vm) => vm,
++        None => KvmVm::new(Kvm::new(cpu_template.kvm_capabilities.clone())?)?,
++    };
+     let mut vcpus = vm.create_vcpus(vcpu_count)?;
+     vm.register_dram_memory_regions(guest_memory)?;
+ 
+diff --git a/src/vmm/src/vstate/vm_ahead.rs b/src/vmm/src/vstate/vm_ahead.rs
+index 6c24215..a1e4ac0 100644
+--- a/src/vmm/src/vstate/vm_ahead.rs
++++ b/src/vmm/src/vstate/vm_ahead.rs
+@@ -10,6 +10,10 @@
+ //! then maps its memory; the build takes the kept VM. One process-wide slot owns the `/dev/kvm`
+ //! and VM descriptors until the build takes them. A VM that cannot be created ahead is left to
+ //! the build, which reports the upstream error.
++//!
++//! A process started with `--create-vm-ahead` creates its VM as it starts, with no capability
++//! modifier, before its API serves a request, so a pooled process does that work off the request's
++//! path; a boot or a restore takes it where the modifiers are equal.
+ 
+ use std::sync::Mutex;
+ 
+@@ -59,6 +63,12 @@ pub fn take(modifiers: &[KvmCapability]) -> Option<KvmVm> {
+     None
+ }
+ 
++/// `--create-vm-ahead`: creates the process's VM as it starts, with no capability modifier. A VM
++/// that cannot be created is left to the build; the process goes on.
++pub fn create_ahead() {
++    keep_for(&[]);
++}
++
+ /// Whether a VM is kept.
+ pub fn is_kept() -> bool {
+     KEPT.lock().expect("Poisoned lock").is_some()

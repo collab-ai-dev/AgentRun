@@ -1,0 +1,539 @@
+//! The invariants a run checks after every step, and at its end.
+//!
+//! | Invariant | Broken when |
+//! |---|---|
+//! | No sandbox placed twice | a sandbox ID is admitted while it lives, given to two creates, or a create is answered twice; a create keeps a second running sandbox past the grace a stray's kill needs |
+//! | Quota within its margin | a tenant's sandboxes on live nodes, less those no reconcile could count, exceed its limit plus its margin |
+//! | Fair share within the policy | a replica's filed order decides other than the decision that compares every tenant; a grant takes a tenant past its maximum share |
+//! | Every create resolved | a create is not answered by its timeout; a refused create leaves a running sandbox past the grace; an ambiguous answer omits a sandbox its create left |
+//! | One tenure holder | two admin workers hold the cell tenure at one fence |
+//! | Silence never ends a sandbox | a tombstone names a sandbox whose node answered within the eviction window, or whose expiry had not passed |
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use agentrun_cp_admin::facts::FactView;
+use agentrun_identity::{OperationId, SandboxId, TenantId};
+use agentrun_scheduling::{QuotaMode, ResourceVector, UnixMs};
+
+use crate::client::{Charge, ClientOutcome};
+use crate::node::{Life, SandboxState};
+use crate::sim::{Simulation, millis};
+
+/// How long a create may hold a second running sandbox, or a refused one a running sandbox,
+/// once its node is reachable: a stray's kill lands well within it.
+pub const ORPHAN_GRACE_MS: u64 = 10_000;
+/// How long after its answer a create's local charge may still be held: every report that
+/// can end it arrives well within it.
+pub const CHARGE_GRACE_MS: u64 = 20_000;
+/// How far past its timeout a caller may wait for its answer.
+pub const ANSWER_SLACK_MS: u64 = 50;
+
+/// The kind of a broken invariant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ViolationKind {
+    /// A sandbox was placed twice.
+    PlacedTwice,
+    /// A tenant went above its quota beyond the margin.
+    Quota,
+    /// A decision broke the fair order or a tenant's maximum share.
+    Fairness,
+    /// A create was not resolved as placed, refused with its code, or ambiguous with its IDs.
+    Unresolved,
+    /// A create left a running sandbox it was not answered with.
+    Orphan,
+    /// Two admin workers held the tenure at one fence.
+    Tenure,
+    /// A tombstone was written for a sandbox silence alone did not end.
+    Tombstone,
+    /// A production state machine refused what it was handed.
+    Engine,
+}
+
+impl ViolationKind {
+    /// The kind's name.
+    pub fn name(self) -> &'static str {
+        match self {
+            ViolationKind::PlacedTwice => "placed-twice",
+            ViolationKind::Quota => "quota",
+            ViolationKind::Fairness => "fairness",
+            ViolationKind::Unresolved => "unresolved",
+            ViolationKind::Orphan => "orphan",
+            ViolationKind::Tenure => "tenure",
+            ViolationKind::Tombstone => "tombstone",
+            ViolationKind::Engine => "engine",
+        }
+    }
+}
+
+/// A broken invariant.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Violation {
+    /// When it was found.
+    pub at: UnixMs,
+    /// What broke.
+    pub kind: ViolationKind,
+    /// The details.
+    pub detail: String,
+}
+
+/// What the last applied quota reconcile counted.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Counted {
+    /// When it was written.
+    pub at: Option<UnixMs>,
+    /// The sandboxes the live rosters it read held.
+    pub sandboxes: BTreeSet<SandboxId>,
+}
+
+/// The state of the incremental checks.
+#[derive(Clone, Debug, Default)]
+pub struct Checks {
+    /// Whether sandboxes or outcomes changed since the last full sandbox check.
+    pub dirty: bool,
+    /// Tombstones checked so far.
+    pub tombstones: usize,
+    /// Reconciles seen so far.
+    pub reconciles: usize,
+    /// What the last applied reconcile counted.
+    pub counted: Counted,
+    /// Each node's life changes, oldest first.
+    pub history: BTreeMap<usize, Vec<(UnixMs, Life)>>,
+    /// The largest excess over a tenant's limit plus margin no reconcile excuses, per tenant.
+    pub quota_excess: BTreeMap<TenantId, u64>,
+    /// Sandboxes excused from the quota count at the last check, largest seen.
+    pub quota_excused: u64,
+    /// When the time-bound checks last ran.
+    pub timed_at: UnixMs,
+    /// Sandboxes already reported, so a sandbox breaks an invariant once in a report.
+    pub reported: BTreeSet<SandboxId>,
+}
+
+impl Simulation {
+    /// Every check of one step.
+    pub(crate) fn check_step(&mut self) {
+        self.check_tenure();
+        self.check_reconciles();
+        self.check_tombstones();
+        let now = self.clock.now();
+        let timed = now.since(self.checks.timed_at) >= 1_000;
+        if self.checks.dirty || timed {
+            self.check_quota();
+            self.check_sandboxes();
+            self.checks.dirty = false;
+        }
+        if timed {
+            self.check_answers();
+            self.checks.timed_at = now;
+        }
+    }
+
+    /// The checks of a run's end, once every fault healed and the creates settled.
+    pub(crate) fn check_end(&mut self) {
+        self.check_answers();
+        let now = self.clock.now();
+        let unanswered: Vec<OperationId> = self
+            .creates
+            .values()
+            .filter(|c| {
+                let timeout = if c.stock.is_some() {
+                    crate::client::STOCK_BUILD_TIMEOUT_MS
+                } else {
+                    self.config.create_timeout_ms
+                };
+                c.outcome.is_none() && c.arrival.plus(timeout) < now
+            })
+            .map(|c| c.operation)
+            .collect();
+        for op in unanswered {
+            self.violate(
+                ViolationKind::Unresolved,
+                format!("create {op} was never answered"),
+            );
+        }
+        // Every create ended long ago and every node reports again: a replica's local charges
+        // must have left with the reports, or the fairness counts sandboxes no node holds.
+        let mut leaks = Vec::new();
+        for replica in self.replicas.iter().filter(|r| r.up) {
+            let held = replica
+                .engine()
+                .fairness()
+                .unreported_charges()
+                .unwrap_or_default();
+            if !held.is_zero() {
+                let fairness = replica.engine().fairness();
+                // A charge of a create answered long ago, every fault healed since: nothing
+                // will end it.
+                let holders: Vec<String> = self
+                    .creates
+                    .values()
+                    .filter(|c| c.replica == (replica.index, replica.generation))
+                    .filter(|c| {
+                        c.answered_at
+                            .is_some_and(|at| now.since(at) >= CHARGE_GRACE_MS)
+                    })
+                    .filter_map(|c| {
+                        fairness
+                            .charge_phase(c.operation)
+                            .map(|phase| format!("{} {phase:?}", c.operation))
+                    })
+                    .take(4)
+                    .collect();
+                if holders.is_empty() {
+                    continue;
+                }
+                leaks.push(format!(
+                    "replica {} still holds local charges ({held:?} in all) of creates answered long ago: {}",
+                    replica.index,
+                    holders.join(", ")
+                ));
+            }
+        }
+        for detail in leaks {
+            self.violate(ViolationKind::Fairness, detail);
+        }
+    }
+
+    /// A node's life changed.
+    pub(crate) fn life_changed(&mut self, n: usize) {
+        let now = self.clock.now();
+        let life = self.nodes[n].life;
+        self.checks.history.entry(n).or_default().push((now, life));
+        self.checks.dirty = true;
+    }
+
+    /// Whether node `n` was up at any instant of `(from, to]`.
+    fn up_within(&self, n: usize, from: u64, to: u64) -> bool {
+        let Some(history) = self.checks.history.get(&n) else {
+            // A node whose life never changed ran the whole run.
+            return true;
+        };
+        let mut life = Life::Up;
+        let mut since = self.start.0;
+        for (at, next) in history {
+            // The interval [since, at) had `life`.
+            if life == Life::Up && since <= to && at.0 > from {
+                return true;
+            }
+            life = *next;
+            since = at.0;
+        }
+        life == Life::Up && since <= to
+    }
+
+    fn check_tenure(&mut self) {
+        let mut held: BTreeMap<u64, usize> = BTreeMap::new();
+        let mut found = None;
+        for admin in self.admins.iter().filter(|a| a.up) {
+            if let Some(tenure) = admin.tenure()
+                && let Some(other) = held.insert(tenure.fence, admin.index)
+            {
+                found = Some((tenure.fence, other, admin.index));
+            }
+        }
+        if let Some((fence, a, b)) = found {
+            self.violate(
+                ViolationKind::Tenure,
+                format!("admin workers {a} and {b} both hold the tenure at fence {fence}"),
+            );
+        }
+    }
+
+    /// Notes what a newly applied reconcile counted: the live rosters its holder read in the
+    /// same poll.
+    fn check_reconciles(&mut self) {
+        let entries = self.quota_log.entries();
+        if entries.len() == self.checks.reconciles {
+            return;
+        }
+        let fresh = entries[self.checks.reconciles..].to_vec();
+        self.checks.reconciles = entries.len();
+        for entry in fresh.into_iter().filter(|e| e.applied) {
+            let now_ms = self.clock.now_i64();
+            let holder = self
+                .admins
+                .iter()
+                .find(|a| a.up && a.tenure().is_some_and(|t| t.fence == entry.fence));
+            let Some(holder) = holder else {
+                continue;
+            };
+            let mut sandboxes = BTreeSet::new();
+            for view in holder.facts().views() {
+                if let Some(roster) = view.fresh_roster(now_ms) {
+                    sandboxes.extend(
+                        roster
+                            .iter()
+                            .filter_map(|s| SandboxId::parse(&s.sandbox_id).ok()),
+                    );
+                }
+            }
+            self.checks.counted = Counted {
+                at: Some(UnixMs(u64::try_from(entry.at_ms).unwrap_or(0))),
+                sandboxes,
+            };
+            self.stats.reconciles += 1;
+            self.checks.dirty = true;
+        }
+    }
+
+    /// No tenant above its quota beyond the margin. A tenant's count is its sandboxes on live
+    /// nodes; the sandboxes no reconcile could count are excused: those its last reconcile did not
+    /// see although their charge was taken before it (on a node the reconcile did not hear from,
+    /// or not yet on any roster), and those a replica admitted from its local bucket.
+    fn check_quota(&mut self) {
+        let mut counts: BTreeMap<TenantId, (u64, u64)> = BTreeMap::new();
+        let counted_at = self.checks.counted.at;
+        for id in &self.alive {
+            let Some(life) = self.lives.get(id) else {
+                continue;
+            };
+            if life.ended.is_some() || self.nodes[life.node].life != Life::Up {
+                continue;
+            }
+            let entry = counts.entry(life.tenant).or_default();
+            entry.0 += 1;
+            let record = self.creates.get(&life.operation);
+            let local = record.is_some_and(|r| r.charge == Charge::Local);
+            let before = match (record.and_then(|r| r.acquired_at), counted_at) {
+                (Some(acquired), Some(at)) => acquired <= at,
+                _ => false,
+            };
+            let unseen = !self.checks.counted.sandboxes.contains(id);
+            if local || (before && unseen) {
+                entry.1 += 1;
+            }
+        }
+        let mut found = Vec::new();
+        for tenant in &self.tenants {
+            if tenant.quota.mode != QuotaMode::Approx {
+                continue;
+            }
+            let (count, excused) = counts.get(&tenant.id).copied().unwrap_or_default();
+            self.checks.quota_excused = self.checks.quota_excused.max(excused);
+            let bound = tenant.quota.bound();
+            if count > bound {
+                let excess = count - bound;
+                let worst = self.checks.quota_excess.entry(tenant.id).or_default();
+                *worst = (*worst).max(excess.saturating_sub(excused));
+            }
+            if count.saturating_sub(excused) > bound {
+                found.push(format!(
+                    "tenant {} holds {count} sandboxes on live nodes ({excused} no reconcile could count) over its limit {} plus margin {}",
+                    tenant.id, tenant.quota.limit, tenant.quota.margin
+                ));
+            }
+        }
+        for detail in found {
+            self.violate(ViolationKind::Quota, detail);
+        }
+    }
+
+    /// Every sandbox a create left is the one it was answered with, one its refusal or ambiguous
+    /// answer lists, or a stray being killed.
+    fn check_sandboxes(&mut self) {
+        let now = self.clock.now();
+        let mut found = Vec::new();
+        for id in &self.alive {
+            let Some(life) = self.lives.get(id) else {
+                continue;
+            };
+            if life.ended.is_some() || self.checks.reported.contains(id) {
+                continue;
+            }
+            let node = &self.nodes[life.node];
+            let Some(sandbox) = node.sandbox(id) else {
+                continue;
+            };
+            let op = life.taken_by.unwrap_or(life.operation);
+            let Some(record) = self.creates.get(&op) else {
+                continue;
+            };
+            let Some(outcome) = &record.outcome else {
+                continue;
+            };
+            let settled = sandbox.state == SandboxState::Running
+                && life
+                    .ready
+                    .is_some_and(|at| now.since(at) >= ORPHAN_GRACE_MS)
+                && node.life == Life::Up
+                && now.since(node.life_since) >= ORPHAN_GRACE_MS
+                && !self.killing.contains(id);
+            match outcome {
+                ClientOutcome::Placed { sandbox: given, .. }
+                | ClientOutcome::Taken { sandbox: given, .. } => {
+                    if given != id && settled {
+                        found.push((
+                            *id,
+                            ViolationKind::Orphan,
+                            format!(
+                                "create {op} was answered {given} and still holds running sandbox {id} on {} (stray reported: {})",
+                                node.node_id,
+                                self.strays.contains(id)
+                            ),
+                        ));
+                    }
+                }
+                ClientOutcome::Refused { answer, .. } => {
+                    if settled {
+                        found.push((
+                            *id,
+                            ViolationKind::Orphan,
+                            format!(
+                                "create {op} was refused {} and left running sandbox {id} on {} (stray reported: {})",
+                                answer.code.as_str(),
+                                node.node_id,
+                                self.strays.contains(id)
+                            ),
+                        ));
+                    }
+                }
+                ClientOutcome::Ambiguous { sandboxes } | ClientOutcome::Lost { sandboxes } => {
+                    if !sandboxes.contains(id) && life.taken_by.is_none() {
+                        found.push((
+                            *id,
+                            ViolationKind::Unresolved,
+                            format!(
+                                "create {op} was answered {} without sandbox {id} it left on {}",
+                                outcome.name(),
+                                node.node_id
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        for (id, kind, detail) in found {
+            self.checks.reported.insert(id);
+            self.violate(kind, detail);
+        }
+    }
+
+    /// Every create is answered by its timeout.
+    fn check_answers(&mut self) {
+        let now = self.clock.now();
+        let late: Vec<OperationId> = self
+            .creates
+            .values()
+            .filter(|c| {
+                let timeout = if c.stock.is_some() {
+                    crate::client::STOCK_BUILD_TIMEOUT_MS
+                } else {
+                    self.config.create_timeout_ms
+                };
+                c.outcome.is_none() && now > c.arrival.plus(timeout + ANSWER_SLACK_MS)
+            })
+            .map(|c| c.operation)
+            .collect();
+        for op in late {
+            self.violate(
+                ViolationKind::Unresolved,
+                format!("create {op} is unanswered past its timeout"),
+            );
+            if let Some(record) = self.creates.get_mut(&op) {
+                // Reported once.
+                record.arrival = UnixMs(u64::MAX / 4);
+            }
+        }
+    }
+
+    /// Silence never ends a sandbox: each tombstone names a sandbox of an incarnation that was
+    /// not up through the eviction window up to its probe, and whose expiry had passed.
+    fn check_tombstones(&mut self) {
+        let log = self.store.log();
+        if log.tombstones.len() == self.checks.tombstones {
+            return;
+        }
+        let evict = millis(self.admin_settings.evict_after);
+        let fresh = log.tombstones[self.checks.tombstones..].to_vec();
+        self.checks.tombstones = log.tombstones.len();
+        for tombstone in fresh {
+            self.stats.tombstones += 1;
+            let Ok(sandbox) = SandboxId::parse(&tombstone.sandbox_id) else {
+                continue;
+            };
+            let Some(life) = self.lives.get(&sandbox).cloned() else {
+                self.violate(
+                    ViolationKind::Tombstone,
+                    format!("a tombstone names {sandbox}, which no node ever held"),
+                );
+                continue;
+            };
+            let at = u64::try_from(tombstone.at_ms).unwrap_or(0);
+            let probed = u64::try_from(tombstone.probed_at_ms).unwrap_or(0);
+            // A frame in flight when the node went quiet may still have arrived: one beat's slack.
+            let from = at.saturating_sub(evict).saturating_add(2_000);
+            if self.up_within(life.node, from, probed) {
+                self.violate(
+                    ViolationKind::Tombstone,
+                    format!(
+                        "a tombstone of {sandbox} at {at} follows a probe at {probed} of node {} that was up within the eviction window",
+                        self.nodes[life.node].node_id
+                    ),
+                );
+            }
+            if life.expires_at.is_none_or(|e| e.0 > at) {
+                self.violate(
+                    ViolationKind::Tombstone,
+                    format!(
+                        "a tombstone of {sandbox} at {at} precedes its expiry {:?}",
+                        life.expires_at
+                    ),
+                );
+            }
+        }
+    }
+
+    /// After a round of replica `r`: the filed order decides as the reference does, and each
+    /// tenant granted stays within its maximum share.
+    pub(crate) fn check_grants(&mut self, r: usize, granted: &[OperationId]) {
+        let fairness = self.replicas[r].engine().fairness();
+        let capacity = fairness.capacity().clone();
+        let headroom = self.replicas[r].view().totals().headroom.clone();
+        let unreported = fairness.unreported_charges().unwrap_or_default();
+        let rooms = [
+            headroom.saturating_sub(&unreported),
+            capacity.clone(),
+            ResourceVector::new(),
+        ];
+        let mut found = Vec::new();
+        for room in &rooms {
+            let filed = fairness.decide(room);
+            let reference = fairness.decide_by_scan(room);
+            match (filed, reference) {
+                (Ok(a), Ok(b)) if a == b => {}
+                (a, b) => found.push(format!(
+                    "replica {r}: the filed order decided {a:?} where every tenant compared decides {b:?} (room {room:?})"
+                )),
+            }
+        }
+        let mut tenants = BTreeSet::new();
+        for op in granted {
+            if let Some(record) = self.creates.get(op) {
+                tenants.insert(record.tenant);
+            }
+        }
+        for tenant in tenants {
+            let terms = fairness.terms(tenant);
+            let Ok(usage) = fairness.usage(tenant) else {
+                continue;
+            };
+            if !terms.within_max_share(&usage, &capacity) {
+                found.push(format!(
+                    "replica {r} granted tenant {tenant} past its maximum share: {usage:?} of {capacity:?}"
+                ));
+            }
+        }
+        for detail in found {
+            self.violate(ViolationKind::Fairness, detail);
+        }
+    }
+
+    /// A node admitted a create of `tenant`.
+    pub(crate) fn admitted(&mut self, _node: usize, tenant: TenantId) {
+        *self.stats.admitted_by_tenant.entry(tenant).or_default() += 1;
+        self.checks.dirty = true;
+    }
+}
+
+#[cfg(test)]
+#[path = "invariants.test.rs"]
+mod tests;

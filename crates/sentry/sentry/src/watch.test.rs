@@ -1,0 +1,168 @@
+use std::cell::{Cell, RefCell};
+
+use super::*;
+
+type OnPause = RefCell<Option<Box<dyn Fn(&Fake)>>>;
+
+/// A cgroup whose files are set by the test; each pause moves the clock.
+#[derive(Default)]
+struct Fake {
+    events: RefCell<String>,
+    stat: RefCell<String>,
+    high: RefCell<String>,
+    max: RefCell<String>,
+    clock: Cell<u64>,
+    on_pause: OnPause,
+}
+
+impl Cgroup for Fake {
+    fn read(&self, file: File, buf: &mut [u8]) -> Result<usize, i32> {
+        let text = match file {
+            File::Events => self.events.borrow().clone(),
+            File::Stat => self.stat.borrow().clone(),
+            File::High => self.high.borrow().clone(),
+            File::Max => self.max.borrow().clone(),
+        };
+        if text.is_empty() {
+            return Err(2);
+        }
+        buf[..text.len()].copy_from_slice(text.as_bytes());
+        Ok(text.len())
+    }
+    fn wait(&self, _: Option<Duration>) {}
+    fn now(&self) -> Duration {
+        Duration::from_millis(self.clock.get())
+    }
+    fn pause(&self, d: Duration) {
+        self.clock.set(self.clock.get() + d.as_millis() as u64);
+        if let Some(f) = &*self.on_pause.borrow() {
+            f(self);
+        }
+    }
+}
+
+#[derive(Default)]
+struct Table {
+    procs: Vec<Victim>,
+    ended: RefCell<Vec<(i32, Cause)>>,
+}
+
+impl Ender for Table {
+    fn candidates(&self, out: &mut Vec<Victim>) {
+        out.clear();
+        out.extend(self.procs.iter().cloned());
+    }
+    fn end(&self, v: &Victim, cause: Cause) {
+        self.ended.borrow_mut().push((v.pid, cause));
+    }
+}
+
+const MIB: u64 = 1 << 20;
+
+fn fake(anon: u64, high_events: u64) -> Fake {
+    let f = Fake::default();
+    set(&f, anon, high_events);
+    *f.high.borrow_mut() = format!("{}\n", 100 * MIB);
+    *f.max.borrow_mut() = format!("{}\n", 107 * MIB);
+    f
+}
+
+fn set(f: &Fake, anon: u64, high_events: u64) {
+    *f.events.borrow_mut() = format!("low 0\nhigh {high_events}\nmax 0\noom 0\noom_kill 0\n");
+    *f.stat.borrow_mut() = format!("anon {anon}\nfile 0\nshmem 0\nkernel 0\n");
+}
+
+fn table() -> Table {
+    Table {
+        procs: vec![
+            Victim {
+                pid: 2,
+                comm: "sh".into(),
+                pages: 100,
+                oom_score_adj: 0,
+            },
+            Victim {
+                pid: 3,
+                comm: "big".into(),
+                pages: 20_000,
+                oom_score_adj: 0,
+            },
+            Victim {
+                pid: 4,
+                comm: "kept".into(),
+                pages: 30_000,
+                oom_score_adj: -1000,
+            },
+        ],
+        ..Table::default()
+    }
+}
+
+#[test]
+fn a_wall_at_the_soft_limit_ends_the_heaviest_process() {
+    let f = fake(10 * MIB, 0);
+    let t = table();
+    let mut w = MemoryWatch::new(Arc::new(AtomicBool::new(false)));
+    w.first_look(&f);
+    set(&f, 99 * MIB, 1);
+    assert_eq!(w.look(&f, &t), Look::Ended(Cause::Wall));
+    assert_eq!(*t.ended.borrow(), vec![(3, Cause::Wall)]);
+}
+
+#[test]
+fn early_kills_off_ends_nothing() {
+    let f = fake(10 * MIB, 0);
+    let t = table();
+    let mut w = MemoryWatch::new(Arc::new(AtomicBool::new(true)));
+    w.first_look(&f);
+    set(&f, 99 * MIB, 1);
+    assert_eq!(w.look(&f, &t), Look::Nothing);
+    assert!(t.ended.borrow().is_empty());
+}
+
+#[test]
+fn no_soft_limit_or_no_rise_ends_nothing() {
+    let f = fake(99 * MIB, 0);
+    let t = table();
+    let mut w = MemoryWatch::new(Arc::new(AtomicBool::new(false)));
+    w.first_look(&f);
+    assert_eq!(w.look(&f, &t), Look::Nothing, "no event rose");
+    *f.high.borrow_mut() = "max\n".into();
+    set(&f, 99 * MIB, 5);
+    assert_eq!(
+        w.look(&f, &t),
+        Look::Nothing,
+        "a high of max is no soft limit"
+    );
+}
+
+#[test]
+fn the_gap_is_lifted_when_the_memory_comes_back() {
+    let f = fake(10 * MIB, 0);
+    let t = table();
+    let mut w = MemoryWatch::new(Arc::new(AtomicBool::new(false)));
+    w.first_look(&f);
+    set(&f, 99 * MIB, 1);
+    *f.on_pause.borrow_mut() = Some(Box::new(|f: &Fake| set(f, 10 * MIB, 1)));
+    assert_eq!(w.look(&f, &t), Look::Ended(Cause::Wall));
+    *f.on_pause.borrow_mut() = None;
+    set(&f, 99 * MIB, 2);
+    assert_eq!(
+        w.look(&f, &t),
+        Look::Ended(Cause::Wall),
+        "the lifted gap lets a second end through"
+    );
+    assert_eq!(t.ended.borrow().len(), 2);
+}
+
+#[test]
+fn without_the_lift_the_wait_reads_every_20_ms_for_2_s() {
+    let f = fake(10 * MIB, 0);
+    let t = table();
+    let mut w = MemoryWatch::new(Arc::new(AtomicBool::new(false)));
+    w.first_look(&f);
+    set(&f, 99 * MIB, 1);
+    let before = f.clock.get();
+    assert_eq!(w.look(&f, &t), Look::Ended(Cause::Wall));
+    assert_eq!(f.clock.get() - before, 2000);
+}

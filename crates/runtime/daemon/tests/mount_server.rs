@@ -1,0 +1,231 @@
+//! The node's live mount provider over the real mount server binary (`agentrund mount-server`)
+//! and a fake S3 store: the plane's first acquire starts the daemon; a restarted node adopts the
+//! daemon and its sessions as they run; a daemon killed with a write its store never saw leaves its
+//! session's journal, which the reconciliation's reacquire adopts, and the write reaches the store
+//! at the release.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use agentrun_daemon::mounts::{LiveProviders, ServerProviders, UnformattedBases, mount_server_dir};
+use agentrun_domain::{GuestPath, MountAccess, ProviderName, Volume};
+use agentrun_identity::{ExecutionGeneration, OperationId, SandboxId, Tenancy};
+use agentrun_mount_server::client::{Client, probe};
+use agentrun_mount_server::fake_s3::FakeS3;
+use agentrun_mount_server::test_nfs::Nfs;
+use agentrun_mounts::credential::Credentials;
+use agentrun_mounts::declaration::{ProviderMount, SecretRef, SnapshotPolicy};
+use agentrun_mounts::scratch::SparseDeltas;
+use agentrun_mounts::{
+    AdmissionRequest, Declaration, DeclarationFields, LiveFsCapture, LiveProviderSpec,
+    MemoryLedger, MountLedger, MountName, MountPlane, PlaneSettings, Providers, RemountGeneration,
+    ScratchBases, Source, StartKind,
+};
+use agentrun_node_config::{MountProvider, ProviderKind};
+use agentrun_vmm_ir::{CapabilityMatrix, GuestOs, HostPath};
+
+const BINARY: &str = env!("CARGO_BIN_EXE_agentrund");
+
+fn sandbox() -> SandboxId {
+    SandboxId::parse("ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6").unwrap()
+}
+
+fn settings(s3: &FakeS3) -> MountProvider {
+    MountProvider {
+        kind: ProviderKind::S3,
+        max_mounts: 4,
+        server: BINARY.into(),
+        endpoint: s3.endpoint(),
+        region: None,
+        product: None,
+        cache_max_bytes: Some(16 << 20),
+    }
+}
+
+/// A plane of the node whose system directory is `system`, over `ledger`.
+fn plane(root: &Path, s3: &FakeS3, ledger: Arc<MemoryLedger>) -> MountPlane {
+    let lake = ProviderName::parse("lake").unwrap();
+    let provider = ServerProviders::new(mount_server_dir(&root.join("system")))
+        .provider(&lake, &settings(s3))
+        .unwrap();
+    let mut matrix = CapabilityMatrix::simulated();
+    matrix.backend = agentrun_vmm_ir::Backend::Firecracker;
+    MountPlane::new(
+        ledger,
+        Providers::new(Arc::new(ScratchBases::new(
+            HostPath::from_path(&root.join("bases")).unwrap(),
+            Arc::new(UnformattedBases),
+        )))
+        .with_live(
+            lake,
+            LiveProviderSpec {
+                driver: "s3".into(),
+                max_mounts: 4,
+                node_local: false,
+            },
+            provider,
+        ),
+        Credentials::new(Some(root.join("credentials"))),
+        Arc::new(SparseDeltas),
+        matrix,
+        PlaneSettings::new(HostPath::from_path(&root.join("deltas")).unwrap(), 8 << 30),
+    )
+}
+
+fn declaration() -> Declaration {
+    Declaration::new(DeclarationFields {
+        name: MountName::parse("data").unwrap(),
+        guest_path: GuestPath::parse("/data").unwrap(),
+        source: Source::Provider(ProviderMount {
+            provider: ProviderName::parse("lake").unwrap(),
+            volume: Volume::parse("lake-volume").unwrap(),
+            subpath: None,
+            secret_ref: Some(SecretRef::parse("key").unwrap()),
+            access: MountAccess::Exclusive,
+        }),
+        snapshot_policy: SnapshotPolicy::Excluded,
+        device_profile: None,
+        cache: None,
+    })
+    .unwrap()
+}
+
+/// The server port of the sandbox's one live mount, its mount set up.
+fn set_up(plane: &MountPlane) -> u16 {
+    let declaration = declaration();
+    let admitted = plane
+        .admit(&AdmissionRequest {
+            sandbox: sandbox(),
+            start: StartKind::Boot,
+            template: &[],
+            request: std::slice::from_ref(&declaration),
+            live_fs: Some(LiveFsCapture::DetachOnPause),
+            os: GuestOs::Linux,
+            networked: true,
+            on_expiry_pause: false,
+            replication: false,
+        })
+        .unwrap();
+    plane.prepare(sandbox(), &admitted.set).unwrap();
+    plane.acquire(sandbox(), OperationId::new_create()).unwrap();
+    let armed = plane
+        .arm(
+            sandbox(),
+            RemountGeneration::new(Tenancy(1), ExecutionGeneration(1)),
+        )
+        .unwrap();
+    armed.forwards[0].server_port
+}
+
+fn kill(pid: u32) {
+    let status = std::process::Command::new("kill")
+        .args(["-9", &pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+/// A short root: the control socket's path is bounded.
+fn short_root() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix("ms")
+        .tempdir_in("/tmp")
+        .unwrap()
+}
+
+#[test]
+fn the_provider_starts_the_daemon_a_restart_adopts_it_and_a_killed_daemon_s_writes_are_adopted() {
+    let root = short_root();
+    let s3 = FakeS3::start("lake-volume", "AKBINARYTEST");
+    let tenant = root
+        .path()
+        .join("credentials")
+        .join(sandbox().tenant().as_str());
+    std::fs::create_dir_all(&tenant).unwrap();
+    std::fs::write(tenant.join("key"), s3.credential()).unwrap();
+    std::fs::set_permissions(
+        tenant.join("key"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .unwrap();
+    let ledger = Arc::new(MemoryLedger::new());
+    let first = plane(root.path(), &s3, Arc::clone(&ledger));
+    first.reconcile(&|_| false).unwrap();
+    // The first acquire starts the daemon from the provider's binary.
+    let port = set_up(&first);
+    let client = Client::new(mount_server_dir(&root.path().join("system")), BINARY);
+    let daemon = client.hello().expect("the provider started the daemon");
+    let mut nfs = Nfs::connect(port);
+    let root_handle = nfs.mount_root();
+    let file = nfs.create(&root_handle, "first.txt").unwrap();
+    nfs.write(&file, 0, b"before the node restarted").unwrap();
+    drop(nfs);
+
+    // A restarted node: a new plane over the same ledger adopts the daemon as it runs.
+    drop(first);
+    let second = plane(root.path(), &s3, Arc::clone(&ledger));
+    let report = second.reconcile(&|_| true).unwrap();
+    assert_eq!(client.hello().unwrap(), daemon, "the same daemon serves on");
+    assert!(probe(port, Duration::from_secs(2)), "{report:?}");
+
+    // The daemon dies with a write the store never saw.
+    let mut nfs = Nfs::connect(port);
+    let root_handle = nfs.mount_root();
+    let file = nfs.create(&root_handle, "second.txt").unwrap();
+    nfs.write(&file, 0, b"held when the daemon was killed")
+        .unwrap();
+    drop(nfs);
+    kill(daemon.pid);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while client.hello().is_ok() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the daemon outlived its kill"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(s3.get("second.txt"), None);
+
+    // The reconciliation finds the server missing with no VM holding it, and reacquires it: the
+    // provider starts a daemon again, which adopts the session's journal.
+    let report = second.reconcile(&|_| false).unwrap();
+    let restarted = client.hello().expect("the reacquire started a daemon");
+    assert_ne!(restarted.pid, daemon.pid);
+    let sessions = ledger.sessions().unwrap();
+    assert_eq!(sessions.len(), 1, "{report:?}");
+    let Some(agentrun_mounts::Endpoint::NfsServer { port: again }) = sessions[0].endpoint else {
+        panic!("no endpoint: {sessions:?}");
+    };
+    let mut nfs = Nfs::connect(again);
+    let root_handle = nfs.mount_root();
+    let file = nfs.lookup(&root_handle, "second.txt").unwrap();
+    assert_eq!(
+        nfs.read(&file, 0, 100).unwrap(),
+        b"held when the daemon was killed"
+    );
+    drop(nfs);
+
+    // The release sends both writes to the store and stops the server.
+    second.teardown(sandbox()).unwrap();
+    assert_eq!(s3.get("first.txt").unwrap(), b"before the node restarted");
+    assert_eq!(
+        s3.get("second.txt").unwrap(),
+        b"held when the daemon was killed"
+    );
+    assert!(!probe(again, Duration::from_millis(300)));
+    // No file of the server's directory holds the credential.
+    let text = String::from_utf8_lossy(
+        &std::process::Command::new("grep")
+            .args(["-rl", "fake-secret-AKBINARYTEST"])
+            .arg(mount_server_dir(&root.path().join("system")))
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .into_owned();
+    assert!(text.is_empty(), "{text}");
+    kill(restarted.pid);
+}

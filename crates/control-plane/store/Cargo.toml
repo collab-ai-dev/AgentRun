@@ -1,0 +1,52 @@
+[package]
+name = "agentrun-cp-store"
+description = "The control store: one logic layer over PostgreSQL or SQLite, calls and transactions, the schema, stamps, the horizon and feeds, access roles, and the store API"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "agentrun-store"
+path = "src/main.rs"
+
+[[bin]]
+name = "agentrun-store-maintenance"
+path = "src/bin/agentrun-store-maintenance.rs"
+
+[dependencies]
+agentrun-allocator.workspace = true
+agentrun-artifact-format.workspace = true
+agentrun-error.workspace = true
+agentrun-identity.workspace = true
+agentrun-internal-api.workspace = true
+agentrun-metrics.workspace = true
+agentrun-network-policy.workspace = true
+ahash.workspace = true
+axum.workspace = true
+bytes.workspace = true
+clap.workspace = true
+hex.workspace = true
+parking_lot.workspace = true
+postgres.workspace = true
+rusqlite.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+snafu.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+http-body-util.workspace = true
+rcgen.workspace = true
+tempfile.workspace = true
+tower.workspace = true
+
+[lints]
+workspace = true

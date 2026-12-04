@@ -1,0 +1,147 @@
+#!/usr/bin/env bash
+# The privileged Linux suites: every test that needs root or a kernel feature (ublk,
+# userfaultfd, nf_tables and network namespaces, cgroup v2, clone3 into a cgroup with Landlock,
+# EROFS mounts, vsock, the host probes), built as the calling user and run as root through
+# `sudo` (a cargo runner), so the build tree never holds a file root owns.
+#
+# Usage: scripts/privileged-tests.sh [--allow-skips]
+#
+# Each of these tests skips itself, printing "skipped:" and why, where its
+# kernel feature, device or tool is missing. On a host qualified to run them none may skip: a
+# skip fails the run unless --allow-skips is given. The last lines list every suite's result.
+#
+# Environment: CARGO_TARGET_DIR and the usual cargo variables are passed through, and so are the
+# tests' own: AGENTRUN_FIRECRACKER_BINARY, AGENTRUN_FIRECRACKER_KERNEL, AGENTRUN_FIRECRACKER_ROOTFS,
+# AGENTRUN_FIRECRACKER_MMIO, AGENTRUN_CLOUD_HYPERVISOR_BINARY and AGENTRUN_TEST_STATIC_BINARY.
+set -euo pipefail
+export LC_ALL=C
+
+allow_skips=0
+case "${1:-}" in
+    --allow-skips) allow_skips=1 ;;
+    "") ;;
+    *) echo "usage: $0 [--allow-skips]" >&2; exit 2 ;;
+esac
+
+fail() {
+    echo "privileged-tests: $*" >&2
+    exit 1
+}
+
+[ "$(uname -s)" = Linux ] || fail "the privileged suites run on Linux only"
+command -v cargo >/dev/null 2>&1 || fail "cargo is not on PATH"
+sudo -n true 2>/dev/null || fail "sudo must run without a password"
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$here/.."
+
+host="$(rustc -vV | sed -n 's/^host: //p')"
+[ -n "$host" ] || fail "cannot read the host triple from rustc"
+# The runner: sudo, then env with the tests' own variables (sudo may refuse to keep the caller's
+# environment whole).
+words=("\"sudo\"" "\"-n\"" "\"/usr/bin/env\"")
+while IFS= read -r name; do
+    value="${!name}"
+    value="${value//\\/\\\\}"
+    value="${value//\"/\\\"}"
+    words+=("\"$name=$value\"")
+done < <(compgen -e | grep -E '^(AGENTRUN_|RUST_BACKTRACE$|RUST_LOG$|TMPDIR$)' || true)
+runner="target.${host}.runner=[$(IFS=,; echo "${words[*]}")]"
+
+# Each suite: a package, the cargo test target that holds its privileged tests, and a test name
+# filter (empty for every test of the target).
+suites=(
+    "agentrun-net|--test kernel|"
+    "agentrun-ublk|--test device|"
+    "agentrun-uffd-sys|--lib|"
+    "agentrun-pager|--test paging|"
+    "agentrun-vmm-driver|--test cgroup|"
+    "agentrun-vmm-firecracker|--test spawn|"
+    "agentrun-vmm-firecracker|--test binary|"
+    "agentrun-vmm-cloud-hypervisor|--test spawn|"
+    "agentrun-vmm-cloud-hypervisor|--test binary|"
+    "agentrun-egress|--test interception|"
+    "agentrun-image-builder|--lib|kernel"
+    "agentrun-image-builder|--lib|an_image_of_a_recipe_passes_fsck_and_mounts"
+    "agentrun-image-tools|--lib|the_kernel_and_fsck_read_a_templates_images"
+    "agentrun-image-tools|--lib|the_build_makes_the_writable_disk"
+    "agentrun-linux-agent|--lib|vsock"
+    "agentrun-capability|--lib|probe"
+)
+
+results=()
+failures=0
+for suite in "${suites[@]}"; do
+    IFS='|' read -r package target filter <<<"$suite"
+    read -r -a selection <<<"$target"
+    echo "==> $package $target $filter"
+    log="$(mktemp)"
+    status=0
+    # shellcheck disable=SC2086
+    cargo test --locked --config "$runner" -p "$package" "${selection[@]}" -- \
+        $filter --nocapture --test-threads=1 2>&1 | tee "$log" || status=$?
+    passed="$(sed -n 's/^test result: ok\. \([0-9]*\) passed.*/\1/p' "$log" | awk '{s += $1} END {print s + 0}')"
+    skips="$(grep -c 'skipped:' "$log" || true)"
+    rm -f "$log"
+    if [ "$status" -ne 0 ]; then
+        results+=("FAIL $suite")
+        failures=$((failures + 1))
+    elif [ "$passed" -eq 0 ]; then
+        results+=("FAIL $suite: no test ran")
+        failures=$((failures + 1))
+    elif [ "$skips" -gt 0 ] && [ "$allow_skips" -eq 0 ]; then
+        results+=("FAIL $suite: $skips skipped ($passed passed)")
+        failures=$((failures + 1))
+    else
+        results+=("ok   $suite: $passed passed, $skips skipped")
+    fi
+done
+
+# The engine's, the chains' and the block layer's own tests again on the filesystems a node's
+# data directories may be: ext4, XFS with reflinks and btrfs, each a loop mount made here, the
+# tests run as the calling user with their scratch files there.
+filesystems=0
+for fs in ext4 xfs btrfs; do
+    filesystems=$((filesystems + 1))
+    label="filesystem $fs: agentrun-cow, agentrun-chains, agentrun-block-sys"
+    case "$fs" in
+        ext4) mkfs=(mkfs.ext4 -q -F) ;;
+        xfs) mkfs=(mkfs.xfs -q -m reflink=1) ;;
+        btrfs) mkfs=(mkfs.btrfs -q) ;;
+    esac
+    if ! command -v "${mkfs[0]}" >/dev/null 2>&1; then
+        if [ "$allow_skips" -eq 1 ]; then
+            results+=("ok   $label: skipped, ${mkfs[0]} is not installed")
+        else
+            results+=("FAIL $label: ${mkfs[0]} is not installed")
+            failures=$((failures + 1))
+        fi
+        continue
+    fi
+    echo "==> $label"
+    scratch="$(mktemp -d)"
+    status=0
+    {
+        truncate -s 1G "$scratch/image" &&
+            "${mkfs[@]}" "$scratch/image" &&
+            mkdir "$scratch/mnt" &&
+            sudo -n mount -o loop "$scratch/image" "$scratch/mnt" &&
+            sudo -n chmod 1777 "$scratch/mnt" &&
+            TMPDIR="$scratch/mnt" cargo test --locked -p agentrun-cow -p agentrun-chains \
+                -p agentrun-block-sys
+    } || status=$?
+    sudo -n umount "$scratch/mnt" 2>/dev/null || true
+    rm -rf "$scratch"
+    if [ "$status" -ne 0 ]; then
+        results+=("FAIL $label")
+        failures=$((failures + 1))
+    else
+        results+=("ok   $label")
+    fi
+done
+
+echo
+printf '%s\n' "${results[@]}"
+total=$((${#suites[@]} + filesystems))
+[ "$failures" -eq 0 ] || fail "$failures of $total suites failed"
+echo "privileged-tests: $total suites passed"

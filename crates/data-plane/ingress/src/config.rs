@@ -1,0 +1,313 @@
+//! The public ingress's configuration file (`ingress.toml`): the listener and the scheme it seals,
+//! the trusted proxies, the ticket keys, the forwarding key file, the bounds, the SDK domain, the
+//! control plane it reads the owners from, and the transport identity for `https` peers. Every
+//! unknown key, value out of range and incompatible combination is refused at start; a check
+//! reads no secret.
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use agentrun_ticket::{ForwardedScheme, IssuerKey, KeySet};
+use agentrun_tls::IdentityFiles;
+use ipnet::IpNet;
+use serde::Deserialize;
+use snafu::ResultExt;
+
+use crate::error::{IngressError, InvalidConfigSnafu, KeySnafu, ParseConfigSnafu, ReadConfigSnafu};
+
+/// The configuration file.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IngressConfig {
+    /// The public listener (HTTP/1.1).
+    pub listen: SocketAddr,
+    /// The scheme the clients use, sealed into the forwarded metadata.
+    #[serde(default = "default_scheme")]
+    pub public_scheme: String,
+    /// Peers whose `X-Forwarded-For` is trusted.
+    #[serde(default)]
+    pub trusted_proxy_cidrs: Vec<String>,
+    /// The public half of every ticket key; at least one.
+    pub ticket_keys: Vec<TicketKeyConfig>,
+    /// The forwarding key shared with every owner: a secret file.
+    pub metadata_key_file: PathBuf,
+    /// Relays (requests to owners and bridged upgrades) at once.
+    #[serde(default = "default_max_connections")]
+    pub max_connections: usize,
+    /// The wait for an owner's response head, restarted by request body progress.
+    #[serde(default = "default_handshake_timeout_ms")]
+    pub handshake_timeout_ms: u64,
+    /// The wait for a connection to an owner.
+    #[serde(default = "default_owner_connect_timeout_ms")]
+    pub owner_connect_timeout_ms: u64,
+    /// How long a stop lets relays finish.
+    #[serde(default = "default_drain_secs")]
+    pub drain_secs: u64,
+    /// How far past `exp` a ticket is still taken.
+    #[serde(default = "default_clock_skew_secs")]
+    pub clock_skew_secs: u32,
+    /// The domain of the SDK origin, `<port>-<sandbox_id>.<sdk_domain>`; none serves no SDK origin.
+    #[serde(default)]
+    pub sdk_domain: Option<String>,
+    /// The control plane the owners are read from.
+    pub control_plane: ControlPlaneConfig,
+    /// The transport identity for `https` API servers and TLS owners.
+    #[serde(default)]
+    pub tls: Option<TlsConfig>,
+}
+
+/// One ticket key.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TicketKeyConfig {
+    /// The key ID.
+    pub kid: String,
+    /// The Ed25519 public key, 32 bytes as unpadded base64url.
+    pub public_key: String,
+}
+
+/// `[control_plane]`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControlPlaneConfig {
+    /// API server origins (`http://` or `https://`); at least one.
+    pub endpoints: Vec<String>,
+    /// The data plane role's token: a secret file.
+    pub service_token_file: PathBuf,
+    /// Where the last node table is kept.
+    #[serde(default)]
+    pub node_table_file: Option<PathBuf>,
+    /// The node table's refresh period.
+    #[serde(default = "default_node_table_refresh_secs")]
+    pub node_table_refresh_secs: u64,
+    /// The shortest wait between two refreshes for an unknown tag.
+    #[serde(default = "default_unknown_tag_refresh_ms")]
+    pub unknown_tag_refresh_ms: u64,
+    /// Owners the route cache keeps at most.
+    #[serde(default = "default_route_cache_entries")]
+    pub route_cache_entries: usize,
+    /// The bound of each control-plane read.
+    #[serde(default = "default_lookup_timeout_ms")]
+    pub lookup_timeout_ms: u64,
+}
+
+/// `[tls]`: the files of the process's transport identity.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TlsConfig {
+    /// The certificate chain, PEM, leaf first.
+    pub certificate: PathBuf,
+    /// The private key, PEM: a secret file.
+    pub key: PathBuf,
+    /// The CA the peers' certificates chain to, PEM.
+    pub ca: PathBuf,
+}
+
+impl TlsConfig {
+    /// The identity's files.
+    pub fn files(&self) -> IdentityFiles {
+        IdentityFiles {
+            certificate: self.certificate.clone(),
+            key: self.key.clone(),
+            ca: self.ca.clone(),
+        }
+    }
+}
+
+fn default_scheme() -> String {
+    "https".to_owned()
+}
+fn default_max_connections() -> usize {
+    16_384
+}
+fn default_handshake_timeout_ms() -> u64 {
+    5_000
+}
+fn default_owner_connect_timeout_ms() -> u64 {
+    1_000
+}
+fn default_drain_secs() -> u64 {
+    10
+}
+fn default_clock_skew_secs() -> u32 {
+    agentrun_ticket::DEFAULT_CLOCK_SKEW_SECS
+}
+fn default_node_table_refresh_secs() -> u64 {
+    10
+}
+fn default_unknown_tag_refresh_ms() -> u64 {
+    1_000
+}
+fn default_route_cache_entries() -> usize {
+    65_536
+}
+fn default_lookup_timeout_ms() -> u64 {
+    1_000
+}
+
+fn refuse<T>(reason: String) -> Result<T, IngressError> {
+    InvalidConfigSnafu { reason }.fail()
+}
+
+/// Checks an origin URL: `http://` or `https://`, an authority, and no path beyond `/`.
+pub(crate) fn check_origin_url(what: &str, url: &str) -> Result<http::Uri, String> {
+    let uri: http::Uri = url
+        .parse()
+        .map_err(|_| format!("{what} {url:?} does not parse"))?;
+    match uri.scheme_str() {
+        Some("http" | "https") => {}
+        _ => return Err(format!("{what} {url:?} is not an http or https URL")),
+    }
+    if uri.authority().is_none() {
+        return Err(format!("{what} {url:?} names no host"));
+    }
+    if !matches!(uri.path(), "" | "/") || uri.query().is_some() {
+        return Err(format!("{what} {url:?} is an origin, with no path"));
+    }
+    Ok(uri)
+}
+
+impl IngressConfig {
+    /// Parses and checks the text of a configuration file.
+    pub fn parse(text: &str, path: &Path) -> Result<Self, IngressError> {
+        let config: IngressConfig = toml::from_str(text).context(ParseConfigSnafu { path })?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Reads, parses and checks a configuration file. It reads no secret.
+    pub fn load(path: &Path) -> Result<Self, IngressError> {
+        let text = std::fs::read_to_string(path).context(ReadConfigSnafu { path })?;
+        Self::parse(&text, path)
+    }
+
+    /// Checks the whole configuration.
+    pub fn validate(&self) -> Result<(), IngressError> {
+        self.scheme()?;
+        self.trusted_proxies()?;
+        self.key_set()?;
+        if self.max_connections == 0 {
+            return refuse("max_connections is above 0".to_owned());
+        }
+        if self.handshake_timeout_ms == 0 {
+            return refuse("handshake_timeout_ms is above 0".to_owned());
+        }
+        if self.owner_connect_timeout_ms == 0
+            || self.owner_connect_timeout_ms >= self.handshake_timeout_ms
+        {
+            return refuse(format!(
+                "owner_connect_timeout_ms is above 0 and below the handshake timeout ({} ms), not {}",
+                self.handshake_timeout_ms, self.owner_connect_timeout_ms
+            ));
+        }
+        if self.clock_skew_secs > 3_600 {
+            return refuse(format!(
+                "clock_skew_secs is at most 3600, not {}",
+                self.clock_skew_secs
+            ));
+        }
+        if let Some(domain) = &self.sdk_domain {
+            let ok = !domain.is_empty()
+                && domain.len() <= 253
+                && domain.split('.').all(|label| {
+                    !label.is_empty()
+                        && label.len() <= 63
+                        && label
+                            .bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                        && !label.starts_with('-')
+                        && !label.ends_with('-')
+                });
+            if !ok {
+                return refuse(format!(
+                    "sdk_domain {domain:?} is not a lower-case DNS name"
+                ));
+            }
+        }
+        let cp = &self.control_plane;
+        if cp.endpoints.is_empty() {
+            return refuse("control_plane.endpoints names at least one API server".to_owned());
+        }
+        let mut https = false;
+        for endpoint in &cp.endpoints {
+            let uri = check_origin_url("control_plane.endpoints", endpoint)
+                .map_err(|reason| InvalidConfigSnafu { reason }.build())?;
+            https |= uri.scheme_str() == Some("https");
+        }
+        if https && self.tls.is_none() {
+            return refuse("an https API server needs [tls]".to_owned());
+        }
+        if cp.node_table_refresh_secs == 0 {
+            return refuse("control_plane.node_table_refresh_secs is above 0".to_owned());
+        }
+        if cp.route_cache_entries == 0 {
+            return refuse("control_plane.route_cache_entries is above 0".to_owned());
+        }
+        if cp.lookup_timeout_ms == 0 {
+            return refuse("control_plane.lookup_timeout_ms is above 0".to_owned());
+        }
+        Ok(())
+    }
+
+    /// The scheme sealed into the forwarded metadata.
+    pub fn scheme(&self) -> Result<ForwardedScheme, IngressError> {
+        ForwardedScheme::parse(&self.public_scheme).map_err(|_| {
+            InvalidConfigSnafu {
+                reason: format!(
+                    "public_scheme is http or https, not {:?}",
+                    self.public_scheme
+                ),
+            }
+            .build()
+        })
+    }
+
+    /// The trusted proxies' networks.
+    pub fn trusted_proxies(&self) -> Result<Vec<IpNet>, IngressError> {
+        self.trusted_proxy_cidrs
+            .iter()
+            .map(|text| {
+                text.parse::<IpNet>().map_err(|_| {
+                    InvalidConfigSnafu {
+                        reason: format!("trusted_proxy_cidrs: {text:?} is not a CIDR"),
+                    }
+                    .build()
+                })
+            })
+            .collect()
+    }
+
+    /// The ticket keys.
+    pub fn key_set(&self) -> Result<KeySet, IngressError> {
+        if self.ticket_keys.is_empty() {
+            return refuse("ticket_keys names at least one key".to_owned());
+        }
+        let keys = self
+            .ticket_keys
+            .iter()
+            .map(|k| IssuerKey::parse(&k.kid, &k.public_key))
+            .collect::<Result<Vec<_>, _>>()
+            .context(KeySnafu)?;
+        KeySet::new(keys).context(KeySnafu)
+    }
+
+    /// The bound of an owner's response head.
+    pub fn handshake_timeout(&self) -> Duration {
+        Duration::from_millis(self.handshake_timeout_ms)
+    }
+
+    /// The bound of a connection to an owner.
+    pub fn owner_connect_timeout(&self) -> Duration {
+        Duration::from_millis(self.owner_connect_timeout_ms)
+    }
+
+    /// How long a stop lets relays finish.
+    pub fn drain(&self) -> Duration {
+        Duration::from_secs(self.drain_secs)
+    }
+}
+
+#[cfg(test)]
+#[path = "config.test.rs"]
+mod tests;

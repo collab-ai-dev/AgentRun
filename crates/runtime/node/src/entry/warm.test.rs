@@ -1,0 +1,623 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use agentrun_identity::{OperationId, Uuid};
+use agentrun_node_store::{NodeState, ServedFrom};
+
+use super::{TakeRequest, WarmKillOutcome, warm_request};
+use crate::subsystems::{HookPoint, TemplateHooks};
+use crate::testing::{FakeNode, mutation, sandbox, tenant};
+use crate::{EngineError, LifecyclePolicy, SnapshotRequest};
+
+const KEY: &str = "boot:t0a1b2c3:none:2x2048:none.1:latency_sensitive:unlimited";
+
+fn take(key: &str) -> TakeRequest {
+    TakeRequest {
+        operation_id: OperationId::from_uuid(Uuid::now_v7()),
+        target_instance: None,
+        tenant: tenant(),
+        key: key.to_owned(),
+        offered: None,
+        budget: Duration::from_secs(5),
+        lifecycle: LifecyclePolicy {
+            ttl_secs: Some(600),
+            ..LifecyclePolicy::default()
+        },
+        labels: BTreeMap::from([("team".to_owned(), "a".to_owned())]),
+        metadata: BTreeMap::new(),
+        restart_application: false,
+    }
+}
+
+fn build(node: &FakeNode) -> agentrun_identity::SandboxId {
+    let id = sandbox();
+    let built = node
+        .engine()
+        .build_warm(warm_request(node.boot_request(id), KEY))
+        .unwrap();
+    assert_eq!(built.sandbox.state(), NodeState::Warm);
+    id
+}
+
+#[test]
+fn a_build_commits_warm_stock_with_no_deadline_and_a_take_hands_it_over() {
+    let node = FakeNode::new();
+    let id = build(&node);
+    let engine = node.engine();
+    let row = engine.get(id).unwrap();
+    assert_eq!(
+        row.deadline_ms(),
+        i64::MAX,
+        "stock has no business deadline"
+    );
+    assert!(row.entry().record.warm.is_some());
+    assert_eq!(engine.warm_index().list().len(), 1);
+
+    let request = take(KEY);
+    let taken = engine.take(request.clone()).unwrap();
+    assert_eq!(taken.sandbox.sandbox_id(), id);
+    assert_eq!(taken.sandbox.state(), NodeState::Running);
+    assert_eq!(taken.served_from, ServedFrom::Warm);
+    assert!(!taken.replayed);
+    let entry = taken.sandbox.entry();
+    assert_eq!(entry.take_operation_id, Some(request.operation_id));
+    assert_eq!(
+        entry.record.labels.get("team").map(String::as_str),
+        Some("a")
+    );
+    assert_eq!(
+        taken.sandbox.deadline_ms(),
+        crate::testing::START_MS + 600_000,
+        "the TTL counts from the take"
+    );
+    assert!(engine.warm_index().list().is_empty());
+
+    // A replay answers the sandbox it took; the next take finds no stock.
+    let replay = engine.take(request).unwrap();
+    assert!(replay.replayed);
+    assert_eq!(replay.sandbox.sandbox_id(), id);
+    let none = engine.take(take(KEY)).unwrap_err();
+    assert!(
+        matches!(
+            none,
+            EngineError::NoWarm {
+                stock_held: false,
+                ..
+            }
+        ),
+        "{none}"
+    );
+    // The taken sandbox is an ordinary running sandbox.
+    engine
+        .pause(
+            id,
+            crate::PauseRequest {
+                mutation: mutation(),
+                filesystem_only: false,
+                drop_page_cache: false,
+                hook_timeout_ms: None,
+                archived: false,
+            },
+        )
+        .unwrap();
+}
+
+#[test]
+fn a_take_of_another_key_or_tenant_costs_nothing() {
+    let node = FakeNode::new();
+    let id = build(&node);
+    let engine = node.engine();
+    assert!(matches!(
+        engine.take(take("restore:other:none.1:latency_sensitive:unlimited")),
+        Err(EngineError::NoWarm { .. })
+    ));
+    let mut other = take(KEY);
+    other.tenant = agentrun_identity::TenantId::from_value(7).unwrap();
+    assert!(matches!(
+        engine.take(other),
+        Err(EngineError::NoWarm { .. })
+    ));
+    assert_eq!(engine.get(id).unwrap().state(), NodeState::Warm);
+}
+
+#[test]
+fn a_take_for_another_incarnation_is_refused() {
+    let node = FakeNode::new();
+    build(&node);
+    let mut request = take(KEY);
+    request.target_instance = Some(agentrun_identity::InstanceId::from_uuid(Uuid::now_v7()));
+    assert!(matches!(
+        node.engine().take(request),
+        Err(EngineError::StaleInstance { .. })
+    ));
+}
+
+#[test]
+fn a_warm_kill_ends_only_idle_stock_of_its_tenant() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let id = build(&node);
+    let held = build(&node);
+    let offer = OperationId::from_uuid(Uuid::now_v7());
+    assert_eq!(
+        engine.warm_index().hold_for_offer(tenant(), KEY, offer),
+        Some(id)
+    );
+    assert_eq!(
+        engine.kill_warm(tenant(), id).unwrap(),
+        WarmKillOutcome::HeldForOffer
+    );
+    let stranger = agentrun_identity::TenantId::from_value(7).unwrap();
+    assert_eq!(
+        engine.kill_warm(stranger, held).unwrap(),
+        WarmKillOutcome::NotFound
+    );
+    assert_eq!(
+        engine.kill_warm(tenant(), held).unwrap(),
+        WarmKillOutcome::Ended
+    );
+    assert_eq!(engine.get(held).unwrap().state(), NodeState::Ended);
+    assert_eq!(
+        engine.kill_warm(tenant(), held).unwrap(),
+        WarmKillOutcome::NotFound
+    );
+    // An offer's take names its sandbox and considers only it.
+    let mut redeem = take(KEY);
+    redeem.operation_id = offer;
+    redeem.offered = Some(id);
+    assert_eq!(engine.take(redeem).unwrap().sandbox.sandbox_id(), id);
+}
+
+#[test]
+fn the_warm_ceiling_refuses_a_build_past_it() {
+    // The test ceiling sells 1,000 vCPUs: 0.7 % of them holds three guests of 2 vCPUs.
+    let node = FakeNode::with(TemplateHooks::default(), |settings| {
+        settings.warm_max_fraction = 0.007;
+    });
+    let engine = node.engine();
+    for _ in 0..3 {
+        build(&node);
+    }
+    let refused = engine
+        .build_warm(warm_request(node.boot_request(sandbox()), KEY))
+        .unwrap_err();
+    assert_eq!(
+        refused.refusal().map(agentrun_launch::Refusal::code),
+        Some(agentrun_launch::RefusalCode::WarmCeiling),
+        "{refused}"
+    );
+    // A take frees its room.
+    engine.take(take(KEY)).unwrap();
+    build(&node);
+}
+
+#[test]
+fn a_failed_probe_destroys_stock_and_a_silent_vmm_is_never_taken() {
+    let node = FakeNode::with(TemplateHooks::default(), |settings| {
+        settings.warm_probe_period = Duration::ZERO;
+    });
+    let engine = node.engine();
+    let healthy = build(&node);
+    let silent = build(&node);
+    let backend = engine.get(silent).unwrap().backend_id().unwrap();
+    node.host.set_silent(backend, true);
+    let report = engine.probe_warm(16);
+    assert_eq!(report.answered, 1);
+    assert_eq!(report.destroyed, 1);
+    assert_eq!(engine.get(silent).unwrap().state(), NodeState::Ended);
+    assert_eq!(engine.get(healthy).unwrap().state(), NodeState::Warm);
+    assert_eq!(
+        engine.take(take(KEY)).unwrap().sandbox.sandbox_id(),
+        healthy
+    );
+}
+
+#[test]
+fn a_restart_keeps_stock_and_rebuilds_the_index() {
+    let mut node = FakeNode::new();
+    let id = build(&node);
+    node.restart();
+    let engine = node.engine();
+    assert_eq!(engine.get(id).unwrap().state(), NodeState::Warm);
+    assert_eq!(engine.warm_index().list().len(), 1);
+    assert_eq!(engine.take(take(KEY)).unwrap().sandbox.sandbox_id(), id);
+}
+
+#[test]
+fn stock_restored_from_a_checkpoint_owes_its_hook_to_the_take() {
+    let node = FakeNode::with(
+        TemplateHooks {
+            before_checkpoint: false,
+            after_restore: true,
+        },
+        |_| {},
+    );
+    let engine = node.engine();
+    let source = node.create();
+    let artifact = engine
+        .snapshot(
+            source,
+            SnapshotRequest {
+                mutation: mutation(),
+                hook_timeout_ms: None,
+            },
+        )
+        .unwrap()
+        .artifact_id;
+    let id = sandbox();
+    let mut create = node.boot_request(id);
+    create.source = crate::StartSource::Checkpoint {
+        artifact_id: artifact,
+    };
+    engine.build_warm(warm_request(create, KEY)).unwrap();
+    let ran = |node: &FakeNode| {
+        node.guest
+            .script
+            .lock()
+            .hooks
+            .iter()
+            .filter(|(sandbox, point, _)| *sandbox == id && *point == HookPoint::AfterRestore)
+            .count()
+    };
+    assert_eq!(ran(&node), 0, "a build owes the hook");
+    assert!(engine.get(id).unwrap().entry().record.after_restore_owed);
+    let taken = engine.take(take(KEY)).unwrap();
+    assert_eq!(ran(&node), 1, "the take runs it");
+    assert!(!taken.sandbox.entry().record.after_restore_owed);
+}
+
+#[test]
+fn a_profile_refills_its_stock() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    engine.set_warm_profiles(vec![profile(&node, 2, 0)]);
+    let built = engine.refill_warm();
+    assert_eq!(built.len(), 2);
+    assert!(built.iter().all(Result::is_ok));
+    assert!(engine.refill_warm().is_empty(), "the profile is full");
+    engine.take(take(KEY)).unwrap();
+    assert_eq!(engine.refill_warm().len(), 1, "a take is replaced");
+}
+
+fn profile(node: &FakeNode, count: usize, frozen_count: usize) -> crate::WarmProfile {
+    crate::WarmProfile {
+        key: KEY.to_owned(),
+        count,
+        frozen_key: FROZEN.to_owned(),
+        frozen_count,
+        create: node.boot_request(sandbox()),
+        network_open: false,
+        options: crate::StartOptions::default(),
+        last_failure: None,
+    }
+}
+
+#[test]
+fn a_profile_keeps_its_frozen_stock_beside_its_running_stock() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    engine.set_warm_profiles(vec![profile(&node, 1, 1)]);
+    let built = engine.refill_warm();
+    assert_eq!(built.len(), 2);
+    assert!(built.iter().all(Result::is_ok));
+    node.engine().run_chores();
+    let stock = engine.warm_index().list();
+    assert_eq!(stock.iter().filter(|s| s.frozen).count(), 1);
+    assert_eq!(stock.iter().filter(|s| !s.frozen).count(), 1);
+    assert!(engine.refill_warm().is_empty(), "both tiers are full");
+    engine.take(take(FROZEN)).unwrap();
+    assert_eq!(engine.refill_warm().len(), 1, "a frozen take is replaced");
+}
+
+#[test]
+fn a_profile_whose_build_fails_keeps_the_failure() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let mut failing = profile(&node, 1, 0);
+    failing.create.source = crate::StartSource::Template {
+        reference: "missing".to_owned(),
+    };
+    engine.set_warm_profiles(vec![failing]);
+    let built = engine.refill_warm();
+    assert_eq!(built.len(), 1);
+    assert!(built[0].is_err());
+    let failure = engine.warm_profiles()[0].last_failure.clone().unwrap();
+    assert!(!failure.code.is_empty());
+    assert!(failure.message.contains("not held"), "{}", failure.message);
+    // A profile set again under the same key keeps it.
+    engine.set_warm_profiles(vec![profile(&node, 1, 0)]);
+    assert!(engine.warm_profiles()[0].last_failure.is_some());
+}
+
+#[test]
+fn stock_is_built_with_no_mount_and_is_never_resizable() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let mut create = node.boot_request(sandbox());
+    create.vcpus_resize = Some(agentrun_domain::VcpusResize::new(4).unwrap());
+    let build = super::StockBuild {
+        key: KEY.to_owned(),
+        network_open: false,
+        frozen: false,
+    };
+    assert!(matches!(
+        engine.build_stock(create, build.clone(), None, crate::StartOptions::default()),
+        Err(EngineError::InvalidRequest { .. })
+    ));
+    let built = engine
+        .build_stock(
+            node.boot_request(sandbox()),
+            build,
+            None,
+            crate::StartOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(built.sandbox.state(), NodeState::Warm);
+}
+
+// ---------------------------------------------------------------- frozen stock and restarts
+
+const FROZEN: &str =
+    "frozen:sha256:0000000000000000000000000000000000000000000000000000000000000009";
+
+fn build_frozen(node: &FakeNode) -> agentrun_identity::SandboxId {
+    let id = sandbox();
+    let built = node
+        .engine()
+        .build_frozen(warm_request(node.boot_request(id), FROZEN))
+        .unwrap();
+    assert_eq!(built.sandbox.state(), NodeState::Paused);
+    node.engine().run_chores();
+    id
+}
+
+#[test]
+fn a_frozen_build_enters_the_index_paused_and_charges_no_running_shape() {
+    let node = FakeNode::with(
+        TemplateHooks {
+            after_restore: true,
+            ..TemplateHooks::default()
+        },
+        |_| {},
+    );
+    let id = build_frozen(&node);
+    let engine = node.engine();
+    let row = engine.get(id).unwrap();
+    assert!(row.checkpoint().is_some(), "its local checkpoint");
+    assert!(
+        row.entry().record.after_restore_owed,
+        "the take owes the hook"
+    );
+    assert!(node.host.live().is_empty(), "no VMM runs frozen stock");
+    let stock = engine.warm_index().list();
+    assert_eq!(stock.len(), 1);
+    assert!(stock[0].frozen);
+    // Frozen stock is never probed and serves no offer.
+    assert_eq!(engine.probe_warm(16), super::WarmProbeReport::default());
+    assert!(
+        engine
+            .warm_index()
+            .hold_for_offer(tenant(), FROZEN, OperationId::new_create())
+            .is_none()
+    );
+    let view = engine.ledger_view();
+    assert_eq!(
+        view.committed.get(agentrun_launch::Resource::Vcpu),
+        0,
+        "the paused row keeps its disk alone"
+    );
+}
+
+#[test]
+fn a_take_of_frozen_stock_restores_it_and_runs_the_owed_hook() {
+    let node = FakeNode::with(
+        TemplateHooks {
+            after_restore: true,
+            ..TemplateHooks::default()
+        },
+        |_| {},
+    );
+    let id = build_frozen(&node);
+    let engine = node.engine();
+    let request = take(FROZEN);
+    let taken = engine.take(request.clone()).unwrap();
+    assert_eq!(taken.sandbox.sandbox_id(), id);
+    assert_eq!(taken.sandbox.state(), NodeState::Running);
+    assert_eq!(taken.served_from, ServedFrom::Warm);
+    assert!(!taken.replayed);
+    let row = engine.get(id).unwrap();
+    assert!(!row.entry().record.after_restore_owed);
+    assert_eq!(row.entry().take_operation_id, Some(request.operation_id));
+    assert_eq!(
+        row.entry().record.labels.get("team").map(String::as_str),
+        Some("a")
+    );
+    let hooks = node.guest.script.lock().hooks.clone();
+    let key = format!("{}:after_restore", request.operation_id);
+    assert_eq!(
+        hooks
+            .iter()
+            .filter(|(sandbox, point, at)| *sandbox == id
+                && *point == HookPoint::AfterRestore
+                && *at == key)
+            .count(),
+        1,
+        "the owed hook ran once, under the take's key: {hooks:?}"
+    );
+    assert!(engine.warm_index().list().is_empty());
+    // A second delivery answers the sandbox it took.
+    let again = engine.take(request).unwrap();
+    assert!(again.replayed);
+    assert_eq!(again.sandbox.sandbox_id(), id);
+}
+
+#[test]
+fn a_frozen_take_the_host_refuses_leaves_the_checkpoint_takeable() {
+    let node = FakeNode::new();
+    let id = build_frozen(&node);
+    node.host.inject(crate::testing::FakeFault::RestoreFails(
+        agentrun_error::Disposition::NotApplied,
+    ));
+    assert!(node.engine().take(take(FROZEN)).is_err());
+    let row = node.engine().get(id).unwrap();
+    assert_eq!(row.state(), NodeState::Paused);
+    let stock = node.engine().warm_index().list();
+    assert_eq!(stock.len(), 1);
+    assert!(stock[0].claim.is_none(), "the stock is idle again");
+    node.engine().run_chores();
+    let taken = node.engine().take(take(FROZEN)).unwrap();
+    assert_eq!(taken.sandbox.sandbox_id(), id);
+}
+
+#[test]
+fn a_restart_keeps_completed_frozen_stock() {
+    let mut node = FakeNode::new();
+    let id = build_frozen(&node);
+    node.restart();
+    let stock = node.engine().warm_index().list();
+    assert_eq!(stock.len(), 1);
+    assert!(stock[0].frozen);
+    assert_eq!(stock[0].sandbox_id, id);
+    node.engine().take(take(FROZEN)).unwrap();
+}
+
+#[test]
+fn a_warm_kill_ends_frozen_stock() {
+    let node = FakeNode::new();
+    let id = build_frozen(&node);
+    assert_eq!(
+        node.engine().kill_warm(tenant(), id).unwrap(),
+        WarmKillOutcome::Ended
+    );
+    assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Ended);
+}
+
+#[test]
+fn a_take_that_restarts_the_application_delivers_the_environment() {
+    let node = FakeNode::new();
+    let id = build(&node);
+    let mut request = take(KEY);
+    request.restart_application = true;
+    let mut options = crate::StartOptions::default();
+    options
+        .environment
+        .insert("MODE".to_owned(), "taken".to_owned());
+    let taken = node
+        .engine()
+        .take_with(request.clone(), options.clone())
+        .unwrap();
+    assert_eq!(taken.sandbox.sandbox_id(), id);
+    assert!(
+        taken.sandbox.entry().record.application.is_none(),
+        "the intent ends with the commit"
+    );
+    let restarts = node.guest.script.lock().restarts.clone();
+    assert_eq!(restarts.len(), 1);
+    assert_eq!(
+        restarts[0].1,
+        format!("{}:application", request.operation_id)
+    );
+    assert_eq!(restarts[0].2.get("MODE").map(String::as_str), Some("taken"));
+    // A repeated delivery answers the completed take and restarts nothing again.
+    assert!(node.engine().take_with(request, options).unwrap().replayed);
+    assert_eq!(node.guest.script.lock().restarts.len(), 1);
+}
+
+#[test]
+fn a_take_whose_application_does_not_restart_destroys_the_stock() {
+    let node = FakeNode::new();
+    let id = build(&node);
+    node.guest.script.lock().fail_restart.push(id);
+    let mut request = take(KEY);
+    request.restart_application = true;
+    assert!(node.engine().take(request).is_err());
+    assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Ended);
+}
+
+#[test]
+fn a_frozen_take_restarts_the_application_after_its_restore() {
+    let node = FakeNode::new();
+    let id = build_frozen(&node);
+    let mut request = take(FROZEN);
+    request.restart_application = true;
+    let taken = node.engine().take(request).unwrap();
+    assert_eq!(taken.sandbox.sandbox_id(), id);
+    assert_eq!(node.guest.script.lock().restarts.len(), 1);
+}
+
+#[test]
+fn a_take_binds_live_mounts_and_one_with_no_room_gives_the_stock_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = FakeNode::with_mounts(
+        TemplateHooks::default(),
+        crate::testing::live_mounts(dir.path(), 1),
+    );
+    let first = build(&node);
+    let second = build(&node);
+    let options =
+        crate::testing::mounted(vec![crate::testing::live_mount("data", "/data", "vol-a")]);
+    let taken = node.engine().take_with(take(KEY), options.clone()).unwrap();
+    let id = taken.sandbox.sandbox_id();
+    assert!([first, second].contains(&id));
+    assert_eq!(node.guest.script.lock().mounted.len(), 1);
+    // The provider serves its one mount: the next take gives its stock back, idle.
+    let error = node.engine().take_with(take(KEY), options).unwrap_err();
+    assert!(error.refusal().is_some(), "{error}");
+    let left = if id == first { second } else { first };
+    assert_eq!(node.engine().get(left).unwrap().state(), NodeState::Warm);
+    let stock = node.engine().warm_index().list();
+    assert_eq!(stock.len(), 1);
+    assert!(stock[0].claim.is_none());
+}
+
+#[test]
+fn a_take_binds_its_guard_replicas_recording_and_source_policy() {
+    let node = FakeNode::new();
+    let id = build(&node);
+    let options = crate::StartOptions {
+        early_kill: Some(false),
+        replica_period_secs: Some(60),
+        diagnostics: Some(crate::DiagnosticsAsk {
+            period_secs: Some(5),
+            ..crate::DiagnosticsAsk::default()
+        }),
+        source_policy: Some(serde_json::json!({ "kind": "local_only" })),
+        ..crate::StartOptions::default()
+    };
+    let taken = node.engine().take_with(take(KEY), options).unwrap();
+    assert_eq!(taken.sandbox.sandbox_id(), id);
+    let record = &taken.sandbox.entry().record;
+    assert_eq!(record.replica_period_secs, Some(60));
+    let diagnostics = serde_json::to_value(record.diagnostics.as_ref().unwrap()).unwrap();
+    assert_eq!(diagnostics["period_secs"], 5);
+    assert_eq!(
+        serde_json::to_value(record.start.source_policy.as_ref().unwrap()).unwrap(),
+        serde_json::json!({ "kind": "local_only" })
+    );
+    assert_eq!(node.guest.script.lock().guards, vec![(id, false)]);
+}
+
+#[test]
+fn a_take_that_names_none_of_them_leaves_the_stock_as_built() {
+    let node = FakeNode::new();
+    let id = build(&node);
+    let taken = node
+        .engine()
+        .take_with(take(KEY), crate::StartOptions::default())
+        .unwrap();
+    let record = &taken.sandbox.entry().record;
+    assert_eq!(record.replica_period_secs, None);
+    assert!(record.diagnostics.is_none());
+    assert!(record.start.source_policy.is_none());
+    assert!(
+        !node
+            .guest
+            .script
+            .lock()
+            .guards
+            .iter()
+            .any(|(guarded, _)| *guarded == id)
+    );
+}

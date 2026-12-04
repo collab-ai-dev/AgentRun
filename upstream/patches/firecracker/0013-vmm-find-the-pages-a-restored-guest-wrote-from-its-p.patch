@@ -1,0 +1,850 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Wed, 2 Dec 2026 08:10:28 +0800
+Subject: [PATCH] vmm: find the pages a restored guest wrote from its pagemap
+
+A slot with `KVM_MEM_LOG_DIRTY_PAGES` is mapped by KVM in 4 KiB pages,
+an exit for each 4 KiB the guest first touches, whatever the host maps.
+In memory mapped privately from a file, every page the guest wrote is
+an anonymous copy that the VMM's pagemap can find.
+
+`PUT /written-pages {"source": "pagemap"}`, before a load or a boot,
+with exactly one descriptor (`SCM_RIGHTS`): the VMM's own
+`/proc/<pid>/pagemap`, which the parent opened with `CAP_SYS_ADMIN`
+lowered, so it shows no page frame number. The API thread keeps the
+descriptor with `fcntl(F_DUPFD_CLOEXEC)`; the request's own copy closes
+with the request.
+
+- Arming: the VMM maps two private anonymous pages, writes the first,
+  reads the second, and scans them: exactly page 0 must be found, which
+  proves `PAGEMAP_SCAN` and that the descriptor is this process's. It
+  then keeps the descriptor for its life.
+- The source is one of `dirty_log`, `pagemap` and `pagemap_then_log`.
+  While `pagemap`, the slots of a VM that tracks dirty pages are
+  registered without the log flag, and a read of a slot's dirty bitmap
+  (a diff snapshot's) answers the slot's scan. A load must track dirty
+  pages.
+- A scan is `PAGEMAP_SCAN` with the file and zero-page categories
+  inverted and required, and present or swapped required: the pages
+  present or swapped that are neither file pages nor the zero page.
+- The first harvest of a round swaps `pagemap` for `pagemap_then_log`,
+  registers each slot again with the log flag, then scans and joins the
+  pages into the set; a scan that fails after the switch puts the VM
+  back on its pagemap.
+
+Seccomp: the VMM thread's filter allows `ioctl(PAGEMAP_SCAN)`, and the
+API thread's `fcntl(F_DUPFD_CLOEXEC)`.
+
+Logic in `src/vmm/src/vstate/written_pages.rs`.
+---
+ .../seccomp/aarch64-unknown-linux-musl.json   |  26 +
+ .../seccomp/x86_64-unknown-linux-musl.json    |  26 +
+ .../src/api_server/parsed_request.rs          |   4 +
+ src/firecracker/src/api_server/request/mod.rs |   1 +
+ .../src/api_server/request/written_pages.rs   |  69 +++
+ src/vmm/src/persist.rs                        |   3 +
+ src/vmm/src/rpc_interface.rs                  |   8 +
+ src/vmm/src/vstate/dirty_rounds.rs            |   9 +
+ src/vmm/src/vstate/memory.rs                  |   4 +-
+ src/vmm/src/vstate/mod.rs                     |   2 +
+ src/vmm/src/vstate/vm.rs                      |   5 +
+ src/vmm/src/vstate/written_pages.rs           | 451 ++++++++++++++++++
+ 12 files changed, 607 insertions(+), 1 deletion(-)
+ create mode 100644 src/firecracker/src/api_server/request/written_pages.rs
+ create mode 100644 src/vmm/src/vstate/written_pages.rs
+
+diff --git a/resources/seccomp/aarch64-unknown-linux-musl.json b/resources/seccomp/aarch64-unknown-linux-musl.json
+index e13df67..e540a41 100644
+--- a/resources/seccomp/aarch64-unknown-linux-musl.json
++++ b/resources/seccomp/aarch64-unknown-linux-musl.json
+@@ -999,6 +999,19 @@
+                         "comment": "BLKGETSIZE64"
+                     }
+                 ]
++            },
++            {
++                "syscall": "ioctl",
++                "comment": "Used to find the pages a guest wrote in the VMM pagemap",
++                "args": [
++                    {
++                        "index": 1,
++                        "type": "dword",
++                        "op": "eq",
++                        "val": 3227543056,
++                        "comment": "PAGEMAP_SCAN"
++                    }
++                ]
+             }
+         ]
+     },
+@@ -1298,6 +1311,19 @@
+             {
+                 "syscall": "restart_syscall",
+                 "comment": "automatically issued by the kernel when specific timing-related syscalls (e.g. nanosleep) get interrupted by SIGSTOP"
++            },
++            {
++                "syscall": "fcntl",
++                "comment": "Used to keep a descriptor a request lent",
++                "args": [
++                    {
++                        "index": 1,
++                        "type": "dword",
++                        "op": "eq",
++                        "val": 1030,
++                        "comment": "F_DUPFD_CLOEXEC"
++                    }
++                ]
+             }
+         ]
+     },
+diff --git a/resources/seccomp/x86_64-unknown-linux-musl.json b/resources/seccomp/x86_64-unknown-linux-musl.json
+index 5ab68a7..89e0f95 100644
+--- a/resources/seccomp/x86_64-unknown-linux-musl.json
++++ b/resources/seccomp/x86_64-unknown-linux-musl.json
+@@ -1002,6 +1002,19 @@
+                         "comment": "BLKGETSIZE64"
+                     }
+                 ]
++            },
++            {
++                "syscall": "ioctl",
++                "comment": "Used to find the pages a guest wrote in the VMM pagemap",
++                "args": [
++                    {
++                        "index": 1,
++                        "type": "dword",
++                        "op": "eq",
++                        "val": 3227543056,
++                        "comment": "PAGEMAP_SCAN"
++                    }
++                ]
+             }
+         ]
+     },
+@@ -1301,6 +1314,19 @@
+             {
+                 "syscall": "restart_syscall",
+                 "comment": "automatically issued by the kernel when specific timing-related syscalls (e.g. nanosleep) get interrupted by SIGSTOP"
++            },
++            {
++                "syscall": "fcntl",
++                "comment": "Used to keep a descriptor a request lent",
++                "args": [
++                    {
++                        "index": 1,
++                        "type": "dword",
++                        "op": "eq",
++                        "val": 1030,
++                        "comment": "F_DUPFD_CLOEXEC"
++                    }
++                ]
+             }
+         ]
+     },
+diff --git a/src/firecracker/src/api_server/parsed_request.rs b/src/firecracker/src/api_server/parsed_request.rs
+index b1aa823..6789b7b 100644
+--- a/src/firecracker/src/api_server/parsed_request.rs
++++ b/src/firecracker/src/api_server/parsed_request.rs
+@@ -32,6 +32,7 @@ use super::request::snapshot::{parse_patch_vm_state, parse_put_snapshot};
+ use super::request::vcpu_cgroup::parse_put_vcpu_cgroup;
+ use super::request::version::parse_get_version;
+ use super::request::vsock::parse_put_vsock;
++use super::request::written_pages::parse_put_written_pages;
+ use crate::api_server::request::hotplug::memory::{
+     parse_get_memory_hotplug, parse_patch_memory_hotplug, parse_put_memory_hotplug,
+ };
+@@ -119,6 +120,9 @@ impl TryFrom<&Request> for ParsedRequest {
+             (Method::Put, "dirty-pages", Some(body)) => {
+                 parse_put_dirty_pages(body, path_tokens.next())
+             }
++            (Method::Put, "written-pages", Some(body)) => {
++                parse_put_written_pages(body, &request.files)
++            }
+             (Method::Put, "entropy", Some(body)) => parse_put_entropy(body),
+             (Method::Put, "hotplug", Some(body)) if path_tokens.next() == Some("memory") => {
+                 parse_put_memory_hotplug(body)
+diff --git a/src/firecracker/src/api_server/request/mod.rs b/src/firecracker/src/api_server/request/mod.rs
+index 55ad394..32f25d3 100644
+--- a/src/firecracker/src/api_server/request/mod.rs
++++ b/src/firecracker/src/api_server/request/mod.rs
+@@ -22,4 +22,5 @@ pub mod snapshot;
+ pub mod vcpu_cgroup;
+ pub mod version;
+ pub mod vsock;
++pub mod written_pages;
+ pub use micro_http::{Body, Method, StatusCode};
+diff --git a/src/firecracker/src/api_server/request/written_pages.rs b/src/firecracker/src/api_server/request/written_pages.rs
+new file mode 100644
+index 0000000..f6b4432
+--- /dev/null
++++ b/src/firecracker/src/api_server/request/written_pages.rs
+@@ -0,0 +1,69 @@
++// Copyright 2026 AgentRun authors.
++// SPDX-License-Identifier: Apache-2.0
++
++use std::fs::File;
++
++use micro_http::StatusCode;
++use vmm::rpc_interface::VmmAction;
++use vmm::vstate::written_pages::{WrittenPagesConfig, WrittenPagesRequest};
++
++use super::super::parsed_request::{ParsedRequest, RequestError};
++use super::Body;
++
++/// Keeps the descriptors a request lent, each duplicated close-on-exec (`F_DUPFD_CLOEXEC`); the
++/// request's own copies close with the request.
++pub(crate) fn keep_lent(files: &[File]) -> Result<Vec<File>, RequestError> {
++    files
++        .iter()
++        .map(|file| {
++            file.try_clone().map_err(|err| {
++                RequestError::Generic(
++                    StatusCode::BadRequest,
++                    format!("Cannot keep a lent descriptor: {err}"),
++                )
++            })
++        })
++        .collect()
++}
++
++pub(crate) fn parse_put_written_pages(
++    body: &Body,
++    files: &[File],
++) -> Result<ParsedRequest, RequestError> {
++    let config = serde_json::from_slice::<WrittenPagesConfig>(body.raw())?;
++    Ok(ParsedRequest::new_sync(VmmAction::SetWrittenPages(
++        WrittenPagesRequest {
++            config,
++            files: keep_lent(files)?,
++        },
++    )))
++}
++
++#[cfg(test)]
++mod tests {
++    use std::os::fd::AsRawFd;
++
++    use vmm::vstate::written_pages::WrittenPagesSource;
++
++    use super::*;
++    use crate::api_server::parsed_request::tests::vmm_action_from_request;
++
++    #[test]
++    fn test_parse_put_written_pages() {
++        let lent = File::open("/dev/null").unwrap();
++        let parsed = parse_put_written_pages(
++            &Body::new(r#"{"source": "pagemap"}"#),
++            std::slice::from_ref(&lent),
++        )
++        .unwrap();
++        match vmm_action_from_request(parsed) {
++            VmmAction::SetWrittenPages(request) => {
++                assert_eq!(request.config.source, WrittenPagesSource::Pagemap);
++                assert_eq!(request.files.len(), 1);
++                assert_ne!(request.files[0].as_raw_fd(), lent.as_raw_fd());
++            }
++            other => panic!("unexpected action {other:?}"),
++        }
++        parse_put_written_pages(&Body::new(r#"{"source": "other"}"#), &[]).unwrap_err();
++    }
++}
+diff --git a/src/vmm/src/persist.rs b/src/vmm/src/persist.rs
+index d41d4fa..466cfdc 100644
+--- a/src/vmm/src/persist.rs
++++ b/src/vmm/src/persist.rs
+@@ -364,6 +364,8 @@ pub enum RestoreFromSnapshotError {
+     GuestMemory(#[from] RestoreFromSnapshotGuestMemoryError),
+     /// Failed to build microVM from snapshot: {0}
+     Build(#[from] BuildMicrovmFromSnapshotError),
++    /// Written pages: {0}
++    WrittenPages(#[from] crate::vstate::written_pages::WrittenPagesError),
+ }
+ /// Sub-Error type for [`restore_from_snapshot`] to contain either [`GuestMemoryFromFileError`] or
+ /// [`GuestMemoryFromUffdError`] within [`RestoreFromSnapshotError`].
+@@ -428,6 +430,7 @@ pub fn restore_from_snapshot(
+     }
+ 
+     let track_dirty_pages = params.track_dirty_pages;
++    crate::vstate::written_pages::check_load(track_dirty_pages)?;
+ 
+     let vcpu_count = microvm_state
+         .vcpu_states
+diff --git a/src/vmm/src/rpc_interface.rs b/src/vmm/src/rpc_interface.rs
+index 15bc443..6214dda 100644
+--- a/src/vmm/src/rpc_interface.rs
++++ b/src/vmm/src/rpc_interface.rs
+@@ -167,6 +167,8 @@ pub enum VmmAction {
+     HarvestDirtyPages(crate::vstate::dirty_rounds::DirtyPagesConfig),
+     /// Give the pages of a dirty set file back to the device dirty record. Post-boot only.
+     RestoreDirtyPages(crate::vstate::dirty_rounds::DirtyPagesConfig),
++    /// Choose where the VM finds the pages its guest wrote.
++    SetWrittenPages(crate::vstate::written_pages::WrittenPagesRequest),
+ }
+ 
+ /// Wrapper for all errors associated with VMM actions.
+@@ -220,6 +222,8 @@ pub enum VmmActionError {
+     VcpuCgroup(#[from] crate::vstate::vcpu_cgroup::VcpuCgroupError),
+     /// Dirty pages error: {0}
+     DirtyRounds(#[from] crate::vstate::dirty_rounds::DirtyRoundsError),
++    /// Written pages error: {0}
++    WrittenPages(#[from] crate::vstate::written_pages::WrittenPagesError),
+     /// The requested operation is not supported before starting the microVM.
+     OperationNotSupportedPreBoot,
+     /// Start microvm error: {0}
+@@ -537,6 +541,9 @@ impl<'a> PrebootApiController<'a> {
+             ConfineVcpus(config) => crate::vstate::vcpu_cgroup::confine(&config)
+                 .map(|()| VmmData::Empty)
+                 .map_err(VmmActionError::VcpuCgroup),
++            SetWrittenPages(request) => crate::vstate::written_pages::set_before_load(request)
++                .map(|()| VmmData::Empty)
++                .map_err(VmmActionError::WrittenPages),
+             // Operations not allowed pre-boot.
+             CreateSnapshot(_)
+             | FlushMetrics
+@@ -944,6 +951,7 @@ impl RuntimeApiController {
+             | SetMemoryHotplugDevice(_)
+             | StartMicroVm
+             | ConfineVcpus(_)
++            | SetWrittenPages(_)
+             | UpdateMachineConfiguration(_) => Err(VmmActionError::OperationNotSupportedPostBoot),
+         }
+     }
+diff --git a/src/vmm/src/vstate/dirty_rounds.rs b/src/vmm/src/vstate/dirty_rounds.rs
+index e624020..3246592 100644
+--- a/src/vmm/src/vstate/dirty_rounds.rs
++++ b/src/vmm/src/vstate/dirty_rounds.rs
+@@ -57,6 +57,8 @@ pub enum DirtyRoundsError {
+     Format(String),
+     /// The dirty set file {0}: {1}
+     Io(String, io::Error),
++    /// Written pages: {0}
++    WrittenPages(#[from] crate::vstate::written_pages::WrittenPagesError),
+ }
+ 
+ /// The words of a region's device dirty record, taken and cleared one word at a time.
+@@ -111,6 +113,8 @@ fn slot_words(words: &[u64], first_page: usize, pages: usize) -> Vec<u64> {
+ /// diff snapshot, slot by slot.
+ pub fn take_set(vm: &KvmVm) -> Result<DirtySet, DirtyRoundsError> {
+     let page_size = host_page_size();
++    // A VM on its pagemap moves to the log, and its first set holds every page its pagemap finds.
++    let scanned = crate::vstate::written_pages::first_harvest(vm)?.unwrap_or_default();
+     let mut slots = Vec::new();
+     for region in vm.guest_memory().iter() {
+         let plugged: Vec<_> = region.plugged_slots().collect();
+@@ -131,6 +135,11 @@ pub fn take_set(vm: &KvmVm) -> Result<DirtySet, DirtyRoundsError> {
+             for (word, kvm) in words.iter_mut().zip(log) {
+                 *word |= kvm;
+             }
++            if let Some(found) = scanned.get(&mem_slot.slot) {
++                for (word, page) in words.iter_mut().zip(found) {
++                    *word |= page;
++                }
++            }
+             slots.push(DirtySlot {
+                 slot: mem_slot.slot,
+                 guest_address: mem_slot.guest_addr.0,
+diff --git a/src/vmm/src/vstate/memory.rs b/src/vmm/src/vstate/memory.rs
+index 960992c..979440a 100644
+--- a/src/vmm/src/vstate/memory.rs
++++ b/src/vmm/src/vstate/memory.rs
+@@ -426,7 +426,9 @@ pub struct GuestMemorySlot<'a> {
+ 
+ impl From<&GuestMemorySlot<'_>> for kvm_userspace_memory_region {
+     fn from(mem_slot: &GuestMemorySlot) -> Self {
+-        let flags = if mem_slot.slice.bitmap().is_some() {
++        let flags = if mem_slot.slice.bitmap().is_some()
++            && crate::vstate::written_pages::slots_log()
++        {
+             KVM_MEM_LOG_DIRTY_PAGES
+         } else {
+             0
+diff --git a/src/vmm/src/vstate/mod.rs b/src/vmm/src/vstate/mod.rs
+index 8f1dc86..b784755 100644
+--- a/src/vmm/src/vstate/mod.rs
++++ b/src/vmm/src/vstate/mod.rs
+@@ -21,3 +21,5 @@ pub mod vcpu;
+ pub mod vcpu_cgroup;
+ /// Module with Vm implementation.
+ pub mod vm;
++/// Where a VM finds the pages its guest wrote.
++pub mod written_pages;
+diff --git a/src/vmm/src/vstate/vm.rs b/src/vmm/src/vstate/vm.rs
+index 9105841..dc56885 100644
+--- a/src/vmm/src/vstate/vm.rs
++++ b/src/vmm/src/vstate/vm.rs
+@@ -130,6 +130,8 @@ pub enum VmError {
+     ResourceAllocator(#[from] vm_allocator::Error),
+     /// MemoryError error: {0}
+     MemoryError(#[from] MemoryError),
++    /// Written pages: {0}
++    WrittenPages(#[from] crate::vstate::written_pages::WrittenPagesError),
+ }
+ 
+ /// VM abstraction: either a KVM-based VM or a Nitro Enclave.
+@@ -611,6 +613,9 @@ impl KvmVm {
+ 
+     /// Retrieves the KVM dirty bitmap for each of the guest's memory regions.
+     pub fn get_dirty_bitmap(&self) -> Result<DirtyBitmap, VmError> {
++        if let Some(bitmap) = crate::vstate::written_pages::pagemap_dirty_bitmap(self)? {
++            return Ok(bitmap);
++        }
+         self.guest_memory()
+             .iter()
+             .flat_map(|region| region.plugged_slots())
+diff --git a/src/vmm/src/vstate/written_pages.rs b/src/vmm/src/vstate/written_pages.rs
+new file mode 100644
+index 0000000..7074785
+--- /dev/null
++++ b/src/vmm/src/vstate/written_pages.rs
+@@ -0,0 +1,451 @@
++// Copyright 2026 AgentRun authors.
++// SPDX-License-Identifier: Apache-2.0
++
++//! Where a VM finds the pages its guest wrote: KVM's dirty log, or the VMM's pagemap.
++//!
++//! A slot with `KVM_MEM_LOG_DIRTY_PAGES` is mapped by KVM in 4 KiB pages, an exit for each 4 KiB
++//! first touched. In memory mapped privately from a file, every page the guest wrote is an
++//! anonymous copy that the VMM's pagemap finds (`PAGEMAP_SCAN`, Linux 6.7). A VM whose source is
++//! `pagemap` registers its slots without the log flag, and a read of a slot's dirty bitmap answers
++//! the slot's scan: the pages present or swapped that are neither file pages nor the zero page.
++//!
++//! `PUT /written-pages {"source": "pagemap"}`, before a load or a boot, lends the VMM its own
++//! `/proc/<pid>/pagemap` (a descriptor its parent opened with `CAP_SYS_ADMIN` lowered, so it shows
++//! no page frame number). The VMM arms it first: it maps two private anonymous pages, writes the
++//! first, reads the second, and scans them; exactly page 0 must be found, which proves the scan and
++//! that the descriptor is this process's. It keeps the descriptor for its life.
++//!
++//! The first harvest of a round moves the VM to the log: it swaps `pagemap` for
++//! `pagemap_then_log`, registers each slot again with the log flag, then scans and joins the pages
++//! into the set; a scan that fails after the switch puts the VM back on `pagemap`.
++
++use std::collections::HashMap;
++use std::fs::File;
++use std::os::fd::AsRawFd;
++use std::sync::Mutex;
++use std::sync::atomic::{AtomicU8, Ordering};
++
++use serde::{Deserialize, Serialize};
++use vm_memory::GuestMemoryBackend;
++
++use crate::arch::host_page_size;
++use crate::logger::warn;
++use crate::vstate::memory::GuestMemorySlot;
++use crate::vstate::vm::KvmVm;
++
++/// `PAGEMAP_SCAN`: `_IOWR('f', 16, struct pm_scan_arg)`.
++const PAGEMAP_SCAN: u64 = 0xc060_6610;
++const PAGE_IS_FILE: u64 = 1 << 2;
++const PAGE_IS_PRESENT: u64 = 1 << 3;
++const PAGE_IS_SWAPPED: u64 = 1 << 4;
++const PAGE_IS_PFNZERO: u64 = 1 << 5;
++/// The regions one scan call returns at most.
++const SCAN_VEC: usize = 512;
++
++const DIRTY_LOG: u8 = 0;
++const PAGEMAP: u8 = 1;
++const PAGEMAP_THEN_LOG: u8 = 2;
++
++static SOURCE: AtomicU8 = AtomicU8::new(DIRTY_LOG);
++static PAGEMAP_FILE: Mutex<Option<File>> = Mutex::new(None);
++
++/// Where a VM finds the pages its guest wrote.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
++#[serde(rename_all = "snake_case")]
++pub enum WrittenPagesSource {
++    /// KVM's dirty log of each slot.
++    DirtyLog,
++    /// The VMM's pagemap, lent with the request.
++    Pagemap,
++}
++
++/// The body of `PUT /written-pages`.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
++#[serde(deny_unknown_fields)]
++pub struct WrittenPagesConfig {
++    /// The source of the written pages.
++    pub source: WrittenPagesSource,
++}
++
++/// A request of `PUT /written-pages` with the descriptors it lent.
++#[derive(Debug)]
++pub struct WrittenPagesRequest {
++    /// The request's body.
++    pub config: WrittenPagesConfig,
++    /// The descriptors lent with the request, duplicated close-on-exec.
++    pub files: Vec<File>,
++}
++
++impl PartialEq for WrittenPagesRequest {
++    fn eq(&self, other: &Self) -> bool {
++        self.config == other.config
++            && self.files.len() == other.files.len()
++            && self
++                .files
++                .iter()
++                .zip(&other.files)
++                .all(|(a, b)| a.as_raw_fd() == b.as_raw_fd())
++    }
++}
++
++impl Eq for WrittenPagesRequest {}
++
++/// Errors of the written pages.
++#[derive(Debug, thiserror::Error, displaydoc::Display)]
++pub enum WrittenPagesError {
++    /// The source {0:?} takes exactly {1} descriptor(s), and the request lent {2}
++    Descriptors(WrittenPagesSource, usize, usize),
++    /// The source {0:?} is not taken here
++    WrongTime(WrittenPagesSource),
++    /// The pagemap descriptor failed its check: {0}
++    Arming(String),
++    /// PAGEMAP_SCAN: {0}
++    Scan(std::io::Error),
++    /// KVM refused to change the log flag of slot {0}: {1}
++    SetSlot(u32, String),
++    /// A VM that finds its written pages in its pagemap must load with dirty tracking on
++    NoTracking,
++}
++
++#[repr(C)]
++#[derive(Debug, Default, Clone, Copy)]
++struct PmScanArg {
++    size: u64,
++    flags: u64,
++    start: u64,
++    end: u64,
++    walk_end: u64,
++    vec: u64,
++    vec_len: u64,
++    max_pages: u64,
++    category_inverted: u64,
++    category_mask: u64,
++    category_anyof_mask: u64,
++    return_mask: u64,
++}
++
++#[repr(C)]
++#[derive(Debug, Default, Clone, Copy)]
++struct PageRegion {
++    start: u64,
++    end: u64,
++    categories: u64,
++}
++
++/// The ranges of `[start, end)` whose pages are present or swapped and neither file pages nor the
++/// zero page: the pages written in memory mapped privately from a file, or anonymous.
++fn scan(pagemap: &File, start: u64, end: u64) -> Result<Vec<(u64, u64)>, std::io::Error> {
++    let mut found = Vec::new();
++    let mut vec = [PageRegion::default(); SCAN_VEC];
++    let mut at = start;
++    while at < end {
++        let mut arg = PmScanArg {
++            size: std::mem::size_of::<PmScanArg>() as u64,
++            start: at,
++            end,
++            vec: vec.as_mut_ptr() as u64,
++            vec_len: SCAN_VEC as u64,
++            category_inverted: PAGE_IS_FILE | PAGE_IS_PFNZERO,
++            category_mask: PAGE_IS_FILE | PAGE_IS_PFNZERO,
++            category_anyof_mask: PAGE_IS_PRESENT | PAGE_IS_SWAPPED,
++            return_mask: PAGE_IS_PRESENT | PAGE_IS_SWAPPED,
++            ..Default::default()
++        };
++        // SAFETY: the argument and the vector it names live for the call, and the kernel writes
++        // at most `vec_len` regions into the vector.
++        #[allow(clippy::cast_possible_truncation, clippy::useless_conversion)]
++        let ret = unsafe { libc::ioctl(pagemap.as_raw_fd(), PAGEMAP_SCAN as _, &mut arg) };
++        if ret < 0 {
++            return Err(std::io::Error::last_os_error());
++        }
++        let count = usize::try_from(ret).unwrap_or(0).min(SCAN_VEC);
++        found.extend(vec[..count].iter().map(|r| (r.start, r.end)));
++        if arg.walk_end <= at {
++            break;
++        }
++        at = arg.walk_end;
++    }
++    Ok(found)
++}
++
++/// Checks a lent pagemap: two private anonymous pages, the first written and the second read,
++/// must scan as exactly the first.
++fn arm(pagemap: &File) -> Result<(), WrittenPagesError> {
++    let page = host_page_size();
++    // SAFETY: a fresh private anonymous mapping of two pages, unmapped below.
++    let addr = unsafe {
++        libc::mmap(
++            std::ptr::null_mut(),
++            2 * page,
++            libc::PROT_READ | libc::PROT_WRITE,
++            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
++            -1,
++            0,
++        )
++    };
++    if addr == libc::MAP_FAILED {
++        return Err(WrittenPagesError::Arming(
++            std::io::Error::last_os_error().to_string(),
++        ));
++    }
++    let base = addr as usize;
++    // SAFETY: both pages are mapped readable and writable.
++    unsafe {
++        std::ptr::write_volatile(base as *mut u8, 1);
++        std::ptr::read_volatile((base + page) as *const u8);
++    }
++    let result = scan(pagemap, base as u64, (base + 2 * page) as u64);
++    // SAFETY: the mapping made above.
++    unsafe { libc::munmap(addr, 2 * page) };
++    match result {
++        Ok(found) if found == [(base as u64, (base + page) as u64)] => Ok(()),
++        Ok(found) => Err(WrittenPagesError::Arming(format!(
++            "the scan found {found:x?} for one written page at {base:#x}: not this process's \
++             pagemap"
++        ))),
++        Err(err) => Err(WrittenPagesError::Arming(err.to_string())),
++    }
++}
++
++/// `PUT /written-pages` before a load or a boot.
++pub fn set_before_load(request: WrittenPagesRequest) -> Result<(), WrittenPagesError> {
++    match request.config.source {
++        WrittenPagesSource::Pagemap => {
++            let [pagemap]: [File; 1] = request.files.try_into().map_err(|files: Vec<File>| {
++                WrittenPagesError::Descriptors(WrittenPagesSource::Pagemap, 1, files.len())
++            })?;
++            arm(&pagemap)?;
++            *PAGEMAP_FILE.lock().expect("Poisoned lock") = Some(pagemap);
++            SOURCE.store(PAGEMAP, Ordering::Release);
++            Ok(())
++        }
++        WrittenPagesSource::DirtyLog => {
++            Err(WrittenPagesError::WrongTime(WrittenPagesSource::DirtyLog))
++        }
++    }
++}
++
++/// Whether the VM takes its written pages from its pagemap (and not yet from the log).
++pub fn on_pagemap() -> bool {
++    SOURCE.load(Ordering::Acquire) == PAGEMAP
++}
++
++/// Whether the slots of a VM that tracks dirty pages log them in KVM.
++pub fn slots_log() -> bool {
++    !on_pagemap()
++}
++
++/// Refuses a load that tracks no dirty pages where the VM takes its written pages from its
++/// pagemap.
++pub fn check_load(track_dirty_pages: bool) -> Result<(), WrittenPagesError> {
++    if on_pagemap() && !track_dirty_pages {
++        return Err(WrittenPagesError::NoTracking);
++    }
++    Ok(())
++}
++
++/// The bitmap of the pages of `slot` its pagemap finds.
++fn slot_bitmap(pagemap: &File, slot: &GuestMemorySlot<'_>) -> Result<Vec<u64>, std::io::Error> {
++    let page = host_page_size() as u64;
++    let start = slot.slice.ptr_guard().as_ptr() as u64;
++    let len = slot.slice.len() as u64;
++    let pages = len / page;
++    let mut words = vec![0u64; usize::try_from(pages.div_ceil(64)).unwrap_or(0)];
++    for (from, to) in scan(pagemap, start, start + len)? {
++        let (first, last) = (
++            (from - start) / page,
++            (to - start).div_ceil(page).min(pages),
++        );
++        for p in first..last {
++            words[usize::try_from(p / 64).unwrap_or(0)] |= 1 << (p % 64);
++        }
++    }
++    Ok(words)
++}
++
++/// The dirty bitmap of every plugged slot from the pagemap, where the VM takes its written pages
++/// from it; none otherwise.
++pub fn pagemap_dirty_bitmap(
++    vm: &KvmVm,
++) -> Result<Option<HashMap<u32, Vec<u64>>>, WrittenPagesError> {
++    if !on_pagemap() {
++        return Ok(None);
++    }
++    let guard = PAGEMAP_FILE.lock().expect("Poisoned lock");
++    let Some(pagemap) = guard.as_ref() else {
++        return Ok(None);
++    };
++    let mut bitmaps = HashMap::new();
++    for slot in vm.guest_memory().iter().flat_map(|r| r.plugged_slots()) {
++        bitmaps.insert(
++            slot.slot,
++            slot_bitmap(pagemap, &slot).map_err(WrittenPagesError::Scan)?,
++        );
++    }
++    Ok(Some(bitmaps))
++}
++
++/// Registers every plugged slot of `vm` again, with the log flag where `log` says. All or
++/// nothing: where KVM refuses a slot, the slots changed before it go back.
++pub(crate) fn set_slots_log(vm: &KvmVm, log: bool) -> Result<(), WrittenPagesError> {
++    let slots: Vec<_> = vm
++        .guest_memory()
++        .iter()
++        .flat_map(|r| r.plugged_slots())
++        .filter(|slot| slot.slice.bitmap().is_some())
++        .collect();
++    let flags = |on: bool| {
++        if on {
++            kvm_bindings::KVM_MEM_LOG_DIRTY_PAGES
++        } else {
++            0
++        }
++    };
++    for (i, slot) in slots.iter().enumerate() {
++        let mut region = kvm_bindings::kvm_userspace_memory_region::from(slot);
++        region.flags = flags(log);
++        if let Err(err) = vm.set_user_memory_region(region) {
++            for done in &slots[..i] {
++                let mut back = kvm_bindings::kvm_userspace_memory_region::from(done);
++                back.flags = flags(!log);
++                if let Err(back_err) = vm.set_user_memory_region(back) {
++                    warn!("Slot {} kept its new log flag: {back_err}", done.slot);
++                }
++            }
++            return Err(WrittenPagesError::SetSlot(slot.slot, err.to_string()));
++        }
++    }
++    Ok(())
++}
++
++/// The first harvest of a VM on its pagemap: swaps `pagemap` for `pagemap_then_log`, registers
++/// each slot again with the log flag, then answers the pages each slot's scan finds. A scan that
++/// fails puts the VM back on its pagemap. Answers none where the VM is not on its pagemap.
++pub fn first_harvest(vm: &KvmVm) -> Result<Option<HashMap<u32, Vec<u64>>>, WrittenPagesError> {
++    if SOURCE
++        .compare_exchange(
++            PAGEMAP,
++            PAGEMAP_THEN_LOG,
++            Ordering::AcqRel,
++            Ordering::Acquire,
++        )
++        .is_err()
++    {
++        return Ok(None);
++    }
++    let back_to_pagemap = || SOURCE.store(PAGEMAP, Ordering::Release);
++    if let Err(err) = set_slots_log(vm, true) {
++        back_to_pagemap();
++        return Err(err);
++    }
++    let guard = PAGEMAP_FILE.lock().expect("Poisoned lock");
++    let scanned = guard.as_ref().map_or_else(
++        || Ok(HashMap::new()),
++        |pagemap| {
++            vm.guest_memory()
++                .iter()
++                .flat_map(|r| r.plugged_slots())
++                .map(|slot| slot_bitmap(pagemap, &slot).map(|words| (slot.slot, words)))
++                .collect::<Result<HashMap<_, _>, _>>()
++        },
++    );
++    drop(guard);
++    match scanned {
++        Ok(bitmaps) => Ok(Some(bitmaps)),
++        Err(err) => {
++            if let Err(back) = set_slots_log(vm, false) {
++                warn!("A failed first harvest left the slots on the log: {back}");
++            }
++            back_to_pagemap();
++            Err(WrittenPagesError::Scan(err))
++        }
++    }
++}
++
++#[cfg(test)]
++pub(crate) fn reset_for_tests() {
++    SOURCE.store(DIRTY_LOG, Ordering::Release);
++    *PAGEMAP_FILE.lock().unwrap() = None;
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn own_pagemap() -> File {
++        File::open("/proc/self/pagemap").unwrap()
++    }
++
++    fn scan_supported() -> bool {
++        let file = own_pagemap();
++        scan(&file, 0, 0).is_ok() || {
++            let page = host_page_size() as u64;
++            !matches!(scan(&file, page, 2 * page), Err(e) if e.raw_os_error() == Some(libc::ENOTTY))
++        }
++    }
++
++    #[test]
++    fn test_arm_own_pagemap() {
++        if !scan_supported() {
++            return;
++        }
++        arm(&own_pagemap()).unwrap();
++    }
++
++    #[test]
++    fn test_arm_refuses_another_file() {
++        let file = File::open("/dev/null").unwrap();
++        arm(&file).unwrap_err();
++    }
++
++    #[test]
++    fn test_scan_finds_written_pages_only() {
++        if !scan_supported() {
++            return;
++        }
++        let page = host_page_size();
++        let mut buf = vec![0u8; 16 * page + page];
++        let start = (buf.as_mut_ptr() as usize).next_multiple_of(page);
++        let base = start as *mut u8;
++        // SAFETY: within the buffer.
++        unsafe {
++            std::ptr::write_volatile(base.add(3 * page), 7);
++            std::ptr::write_volatile(base.add(4 * page), 7);
++        }
++        let found = scan(&own_pagemap(), start as u64, (start + 16 * page) as u64).unwrap();
++        let written = (start + 3 * page) as u64;
++        assert!(
++            found
++                .iter()
++                .any(|&(from, to)| from <= written && written + 2 * page as u64 <= to)
++        );
++    }
++
++    #[test]
++    fn test_descriptor_count() {
++        let request = WrittenPagesRequest {
++            config: WrittenPagesConfig {
++                source: WrittenPagesSource::Pagemap,
++            },
++            files: vec![],
++        };
++        assert!(matches!(
++            set_before_load(request),
++            Err(WrittenPagesError::Descriptors(
++                WrittenPagesSource::Pagemap,
++                1,
++                0
++            ))
++        ));
++    }
++
++    #[test]
++    fn test_config_parse() {
++        let config: WrittenPagesConfig = serde_json::from_str(r#"{"source": "pagemap"}"#).unwrap();
++        assert_eq!(config.source, WrittenPagesSource::Pagemap);
++        let config: WrittenPagesConfig =
++            serde_json::from_str(r#"{"source": "dirty_log"}"#).unwrap();
++        assert_eq!(config.source, WrittenPagesSource::DirtyLog);
++        serde_json::from_str::<WrittenPagesConfig>(r#"{"source": "pagemap", "x": 1}"#).unwrap_err();
++    }
++}

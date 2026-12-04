@@ -1,0 +1,1409 @@
+//! Captures, rounds, resizes and the disk steps the driver runs inside a pause.
+//!
+//! A capture, in order: settle a harvest left unsettled; give back the rounds where the capture is
+//! not held; raise `memory.max` by the guest's memory for buffered writes; pause; take the last
+//! round's set into the memory file where a held capture follows rounds; `PUT /snapshot/create`
+//! as a Diff (a full dump is refused); read the ranges a guest mapped from files gave back; seal
+//! each writable delta, then name its child where the guest runs on; start the dirty log while
+//! still paused where the VM took its written pages from pagemap; resume (a held capture stays
+//! paused); give `memory.max` back.
+
+use std::fs::{self, File, OpenOptions};
+use std::io;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use agentrun_chains::names::{hold_of_checkpoint, next_writer_name, sealed_name};
+use agentrun_chains::{Cut, Drive, DriveUpdater, VmDir, Writer, ensure_parent_index};
+use agentrun_cow::{DirtySet, DirtySlot, DriveUpdate};
+use agentrun_error::{BoxError, Disposition};
+use agentrun_identity::OperationId;
+use agentrun_vmm_driver::jail::cgroup::owed_weight;
+use agentrun_vmm_driver::timeouts::RESIZE_POLL;
+use agentrun_vmm_driver::{
+    Capture, CaptureForm, CaptureRequest, CapturedDisk, CapturedFile, DriverError, MemoryForm,
+    ResizeRequest, Resized, Result, RootCut, Round, RoundRequest,
+};
+use agentrun_vmm_ir::{DriveRole, DriveSlot, HostPath, MemoryState, VmDescription, WrittenPages};
+
+use crate::api::model::{
+    DirtyBitmap, DriveUpdate as DrivePatch, HotplugMemoryStatus, HotplugMemoryUpdate,
+    SnapshotCreate, SnapshotType, WrittenPagesSource,
+};
+use crate::api::{ApiCall, ApiClient};
+use crate::config::CaptureWrites;
+use crate::driver::{FirecrackerDriver, backend, delete_checkpoint, host_error};
+use crate::error::FirecrackerError;
+use crate::manifest::{
+    BACKEND, CheckpointManifest, MEMORY_FILE, MemoryForm as ManifestForm, SCHEMA_VERSION,
+    SNAPSHOT_FORMAT, SNAPSHOT_MODE, STATE_FILE, Scratch, ScratchFate, WritableDisk, WritableRootfs,
+};
+use crate::memory_layout::MemoryLayout;
+use crate::plan;
+use crate::process::VmmHost;
+use crate::rounds::{
+    self, LentSet, ProcessMemory, ROUND_MEMORY_FILE, ROUND_SET_FILE, copy_runs, page_runs,
+    set_of_extents,
+};
+use crate::vm::{HeldCapture, Phase, SealedDrive, VmInner, VmState};
+use agentrun_vmm_driver::jail::account::VmmAccount;
+
+/// The name of the writer of a layered guest's next layer, beside its base.
+pub const MEMORY_WRITER: &str = "memory.cow";
+/// How long a shrink waits once the guest unplugged nothing.
+pub const UNPLUG_STALL: Duration = Duration::from_millis(2000);
+/// The step a memory resize plugs or unplugs.
+pub const MEMORY_STEP_MIB: u64 = 128;
+
+/// A drive update the VMM applies: `PATCH /drives/{id}` naming the writer itself (a seal) or a
+/// child made over it (a switch).
+struct ApiDriveUpdater {
+    api: ApiClient,
+    drive_id: String,
+    own_path: String,
+    bound: Duration,
+    /// The host that gives a new writer to the VMM's account.
+    host: Arc<dyn VmmHost>,
+    account: Option<VmmAccount>,
+}
+
+impl DriveUpdater for ApiDriveUpdater {
+    fn update(&mut self, update: &DriveUpdate) -> std::result::Result<(), BoxError> {
+        let path = match update {
+            DriveUpdate::Seal => self.own_path.clone(),
+            DriveUpdate::Switch { child } => {
+                // The VMM opens its new writer to read and write it.
+                self.host
+                    .give(child, self.account.as_ref())
+                    .map_err(|error| {
+                        BoxError::new(FirecrackerError::host(
+                            format!("give {}", child.display()),
+                            error,
+                        ))
+                    })?;
+                child.to_string_lossy().into_owned()
+            }
+            DriveUpdate::Unseal => {
+                return Err(BoxError::new(FirecrackerError::refused(
+                    "the VMM is never asked to unseal a writer",
+                )));
+            }
+        };
+        let call = ApiCall::PatchDrive(DrivePatch {
+            drive_id: self.drive_id.clone(),
+            path_on_host: Some(path),
+            rate_limiter: None,
+        });
+        self.api
+            .call(&call, &[], self.bound)
+            .map(drop)
+            .map_err(BoxError::new)
+    }
+}
+
+/// A writable delta drive of the VM: its slot and its chain.
+struct DeltaDrive {
+    slot: DriveSlot,
+    drive: Drive,
+}
+
+impl DeltaDrive {
+    fn updater(
+        &self,
+        api: ApiClient,
+        bound: Duration,
+        host: &Arc<dyn VmmHost>,
+        account: Option<VmmAccount>,
+    ) -> ApiDriveUpdater {
+        ApiDriveUpdater {
+            api,
+            drive_id: self.slot.drive_id(),
+            own_path: plan::drive_link(self.slot.index),
+            bound,
+            host: Arc::clone(host),
+            account,
+        }
+    }
+
+    fn chain_dir(&self) -> PathBuf {
+        self.drive.vm().path().to_path_buf()
+    }
+}
+
+fn delta_drives(inner: &VmInner, description: &VmDescription) -> Vec<DeltaDrive> {
+    description
+        .layout()
+        .drives()
+        .iter()
+        .filter(|slot| !slot.read_only && is_delta(slot.path.as_path()))
+        .filter_map(|slot| {
+            let dir = slot.path.as_path().parent()?;
+            let index = u32::try_from(slot.index).ok()?;
+            Some(DeltaDrive {
+                slot: slot.clone(),
+                drive: Drive::new(
+                    VmDir::at(dir),
+                    index,
+                    &inner.run_dir.path().join(plan::drive_link(slot.index)),
+                ),
+            })
+        })
+        .collect()
+}
+
+fn is_delta(path: &Path) -> bool {
+    use std::io::Read;
+    let mut header = vec![0u8; agentrun_cow::delta::HEADER as usize];
+    File::open(path)
+        .and_then(|mut file| file.read_exact(&mut header))
+        .is_ok()
+        && agentrun_cow::DeltaHeader::decode(&header).is_ok()
+}
+
+/// The memory file's size: the memory layout's image, else the memory ceiling.
+pub fn image_bytes(description: &VmDescription) -> u64 {
+    MemoryLayout::of(description).map_or_else(
+        || {
+            let boot = description.spec().boot;
+            boot.mem_max_mib()
+                .unwrap_or(boot.boot_mem_mib())
+                .saturating_mul(1 << 20)
+        },
+        |layout| layout.image_bytes,
+    )
+}
+
+/// Where a capture writes the guest's memory.
+#[derive(Debug)]
+struct MemoryTarget {
+    /// The file, and the path the VMM opens it by.
+    file: PathBuf,
+    vmm_path: String,
+    offset: Option<u64>,
+    direct: bool,
+    /// Whether the checkpoint directory holds the file.
+    own: bool,
+    form: ManifestForm,
+}
+
+fn chain_error(
+    operation: &'static str,
+    disposition: Disposition,
+    what: &str,
+    error: agentrun_chains::ChainError,
+) -> DriverError {
+    backend(
+        operation,
+        disposition,
+        snafu::IntoError::into_error(
+            crate::error::ChainSnafu {
+                what: what.to_string(),
+            },
+            error,
+        ),
+    )
+}
+
+fn create_empty(path: &Path, size: u64) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    if size > 0 {
+        file.set_len(size)?;
+    }
+    Ok(file)
+}
+
+impl FirecrackerDriver {
+    /// Decides where a capture writes the memory, before anything changes.
+    fn memory_target(
+        &self,
+        state: &VmState,
+        request: &CaptureRequest<'_>,
+        run_capture_dir: &Path,
+        image: u64,
+        operation: &'static str,
+    ) -> Result<MemoryTarget> {
+        let own = |form| MemoryTarget {
+            file: request.dir.join(MEMORY_FILE),
+            vmm_path: format!(
+                "{}/{MEMORY_FILE}",
+                run_capture_dir
+                    .file_name()
+                    .map(|n| n.to_string_lossy())
+                    .unwrap_or_default()
+            ),
+            offset: None,
+            direct: self.config.capture_writes == CaptureWrites::Direct,
+            own: true,
+            form,
+        };
+        match request.memory {
+            MemoryForm::Image => {
+                let fresh_boot = matches!(
+                    state.manifest.memory,
+                    MemoryState::Booted {
+                        base: None,
+                        top: None
+                    }
+                );
+                if !fresh_boot || state.captured {
+                    return Err(DriverError::unsupported(
+                        operation,
+                        "an image holds every page only at a booted guest's first capture; a full dump is refused",
+                    ));
+                }
+                Ok(own(ManifestForm::Image))
+            }
+            MemoryForm::Diff => Ok(own(ManifestForm::Diff)),
+            MemoryForm::Layered => {
+                // A restored guest stands on its base; a booted guest that runs on after its
+                // first capture stands on the image that capture wrote. The writer of its next
+                // layer is in the VM's chain directory.
+                let base = match &state.manifest.memory {
+                    MemoryState::Layered { base, .. }
+                    | MemoryState::Booted {
+                        base: Some(base), ..
+                    } => base,
+                    _ => {
+                        return Err(DriverError::unsupported(
+                            operation,
+                            "the guest's memory stands on no base a layer can lie over",
+                        ));
+                    }
+                };
+                let writer = crate::driver::chain_dir(&state.manifest.spec)
+                    .or_else(|| base.as_path().parent().map(Path::to_path_buf))
+                    .map(|dir| dir.join(MEMORY_WRITER))
+                    .ok_or_else(|| {
+                        DriverError::unsupported(operation, "the base has no directory")
+                    })?;
+                let mut header = vec![0u8; agentrun_cow::delta::HEADER as usize];
+                let read = File::open(&writer).and_then(|mut file| {
+                    use std::io::Read;
+                    file.read_exact(&mut header)
+                });
+                if let Err(error) = read {
+                    return Err(DriverError::io(operation, Disposition::NotApplied, error));
+                }
+                let header = agentrun_cow::DeltaHeader::decode(&header).map_err(|error| {
+                    DriverError::unsupported(operation, format!("the memory writer: {error}"))
+                })?;
+                if header.sealed || header.size < image {
+                    return Err(DriverError::unsupported(
+                        operation,
+                        "the memory writer is sealed or smaller than the guest's memory",
+                    ));
+                }
+                Ok(MemoryTarget {
+                    vmm_path: writer.to_string_lossy().into_owned(),
+                    file: writer,
+                    offset: Some(agentrun_cow::delta::payload_offset(header.size)),
+                    direct: self.config.capture_writes == CaptureWrites::Direct,
+                    own: false,
+                    form: ManifestForm::Layered,
+                })
+            }
+        }
+    }
+
+    /// Resumes a VM after a capture failed past its pause: `still_running` where it runs again,
+    /// `indeterminate` where it does not.
+    fn after_failed_capture(
+        &self,
+        inner: &VmInner,
+        was_running: bool,
+        operation: &'static str,
+        error: FirecrackerError,
+        disposition: Disposition,
+    ) -> DriverError {
+        if was_running && self.resume(inner, operation).is_err() {
+            return backend(operation, Disposition::Indeterminate, error);
+        }
+        backend(operation, disposition, error)
+    }
+
+    /// One capture of any form.
+    pub(crate) fn capture(
+        &self,
+        op: OperationId,
+        inner: &Arc<VmInner>,
+        request: &CaptureRequest<'_>,
+        form: CaptureForm,
+    ) -> Result<Capture> {
+        let operation = form.operation();
+        let mut state = inner.state.lock();
+        if inner.process.exit().status().is_some() {
+            return Err(DriverError::failed(
+                operation,
+                Disposition::Gone,
+                "the VMM exited",
+            ));
+        }
+        let was_running = match state.phase {
+            Phase::Running => true,
+            Phase::Suspended => false,
+            other => {
+                return Err(DriverError::failed(
+                    operation,
+                    Disposition::NotApplied,
+                    format!("the VM is {other:?}"),
+                ));
+            }
+        };
+        if state.rounds.unsettled {
+            self.settle_rounds(inner, &mut state, operation)?;
+        }
+        let description = state.manifest.spec.clone();
+        let image = image_bytes(&description);
+        let name = op.to_string();
+        let run_capture_dir = inner
+            .run_dir
+            .capture_dir(&name)
+            .map_err(|error| DriverError::unsupported(operation, error.to_string()))?;
+        let target = self.memory_target(&state, request, &run_capture_dir, image, operation)?;
+        // The files the VMM writes: made empty for its account, linked into a directory of its
+        // run directory for the request.
+        let state_file = request.dir.join(STATE_FILE);
+        let prepared = (|| -> std::result::Result<(), FirecrackerError> {
+            create_empty(&state_file, 0)
+                .map_err(|e| FirecrackerError::host("make the state file", e))?;
+            self.host
+                .give(&state_file, inner.account.as_ref())
+                .map_err(|e| FirecrackerError::host("give the state file", e))?;
+            if target.own {
+                create_empty(&target.file, image)
+                    .map_err(|e| FirecrackerError::host("make the memory file", e))?;
+            }
+            // The VMM opens the memory file to write it: its own file, or the writer of the
+            // layer, each given to the VMM's account for the request.
+            self.host
+                .give(&target.file, inner.account.as_ref())
+                .map_err(|e| FirecrackerError::host("give the memory file", e))?;
+            fs::create_dir(&run_capture_dir)
+                .map_err(|e| FirecrackerError::host("make the capture directory", e))?;
+            link(&state_file, &run_capture_dir.join(STATE_FILE))?;
+            if target.own {
+                link(&target.file, &run_capture_dir.join(MEMORY_FILE))?;
+            }
+            Ok(())
+        })();
+        let cleanup = |dir: &Path| {
+            let _ = fs::remove_dir_all(dir);
+            if !target.own {
+                let _ = self.host.give(&target.file, None);
+            }
+        };
+        if let Err(error) = prepared {
+            cleanup(&run_capture_dir);
+            let _ = delete_checkpoint(request.dir);
+            return Err(backend(operation, Disposition::NotApplied, error));
+        }
+        let fail_before_pause = |error: DriverError| {
+            cleanup(&run_capture_dir);
+            let _ = delete_checkpoint(request.dir);
+            error
+        };
+        if form != CaptureForm::Held && !state.rounds.journal.is_empty() {
+            self.give_back_journal(inner, &mut state, operation)
+                .map_err(fail_before_pause)?;
+        }
+        let buffered = self.config.capture_writes == CaptureWrites::Buffered;
+        if buffered {
+            let raised = state
+                .memory_max_bytes
+                .saturating_add(description.memory_bytes());
+            self.host
+                .set_memory_max(&inner.leaf, inner.memory_max.as_ref(), raised)
+                .map_err(|error| {
+                    fail_before_pause(host_error(
+                        operation,
+                        Disposition::NotApplied,
+                        "raise memory.max",
+                        error,
+                    ))
+                })?;
+        }
+        let restore_limit = |driver: &FirecrackerDriver, state: &VmState| {
+            if buffered
+                && let Err(error) = driver.host.set_memory_max(
+                    &inner.leaf,
+                    inner.memory_max.as_ref(),
+                    state.memory_max_bytes,
+                )
+            {
+                tracing::warn!(backend_id = %inner.backend_id, %error, "memory.max was not given back after a capture");
+            }
+        };
+        if was_running && let Err(error) = self.pause(inner, operation) {
+            restore_limit(self, &state);
+            cleanup(&run_capture_dir);
+            let _ = delete_checkpoint(request.dir);
+            return Err(error);
+        }
+        // Past the pause: every failure resumes the guest where it ran.
+        if form == CaptureForm::Held
+            && state.rounds.taken > 0
+            && let Err(error) = self.harvest_into(inner, &mut state, &target, image)
+        {
+            restore_limit(self, &state);
+            cleanup(&run_capture_dir);
+            let _ = delete_checkpoint(request.dir);
+            return Err(self.after_failed_capture(
+                inner,
+                was_running,
+                operation,
+                error,
+                Disposition::StillRunning,
+            ));
+        }
+        let create = ApiCall::SnapshotCreate(SnapshotCreate {
+            snapshot_type: SnapshotType::Diff,
+            snapshot_path: format!(
+                "{}/{STATE_FILE}",
+                run_capture_dir
+                    .file_name()
+                    .map(|n| n.to_string_lossy())
+                    .unwrap_or_default()
+            ),
+            mem_file_path: target.vmm_path.clone(),
+            sync_snapshot_files: false,
+            mem_file_offset: target.offset,
+            mem_file_direct: target.direct,
+        });
+        if let Err(error) = inner
+            .api()
+            .call(&create, &[], self.config.timeouts.snapshot(image))
+        {
+            restore_limit(self, &state);
+            cleanup(&run_capture_dir);
+            let _ = delete_checkpoint(request.dir);
+            return Err(self.after_failed_capture(
+                inner,
+                was_running,
+                operation,
+                error,
+                Disposition::StillRunning,
+            ));
+        }
+        cleanup(&run_capture_dir);
+        let _ = self.host.give(&state_file, None);
+        let _ = self.host.give(&target.file, None);
+        let discarded = self.given_back(inner, &state, &target, image);
+        // The disks, inside the same pause.
+        let drives = delta_drives(inner, &description);
+        let mut disks = Vec::new();
+        let mut sealed = Vec::new();
+        let mut rootfs = None;
+        let mut writable = Vec::new();
+        for drive in &drives {
+            let mut updater = drive.updater(
+                inner.api(),
+                self.config.timeouts.control,
+                &self.host,
+                inner.account,
+            );
+            let result = match form {
+                CaptureForm::Resumes => {
+                    // A sealed delta is named for its hold: the checkpoint directory's name.
+                    let hold = hold_of_checkpoint(request.dir).unwrap_or_else(|| name.clone());
+                    let name = sealed_name(&hold, drive.drive.index(), None);
+                    Cut::run(&drive.drive, &name, false, &mut updater).map(|cut| cut.sealed)
+                }
+                CaptureForm::Ends | CaptureForm::Held => drive.drive.seal_in_place(&mut updater),
+            };
+            let sealed_name = match result {
+                Ok(name) => name,
+                Err(error) => {
+                    restore_limit(self, &state);
+                    let error = snafu::IntoError::into_error(
+                        crate::error::ChainSnafu {
+                            what: format!("seal drive {}", drive.slot.index),
+                        },
+                        error,
+                    );
+                    let _ = delete_checkpoint(request.dir);
+                    // A drive a seal in place already sealed is moved onto a new writer before
+                    // the guest runs again; where that fails the guest stays paused.
+                    if form != CaptureForm::Resumes
+                        && !sealed.is_empty()
+                        && self.move_drives_on(inner, &sealed, operation).is_err()
+                    {
+                        return Err(backend(operation, Disposition::Indeterminate, error));
+                    }
+                    return Err(self.after_failed_capture(
+                        inner,
+                        was_running,
+                        operation,
+                        error,
+                        Disposition::NotApplied,
+                    ));
+                }
+            };
+            let path = drive.chain_dir().join(&sealed_name);
+            if drive.slot.role == DriveRole::TemplateDisk {
+                rootfs = Some(
+                    if matches!(
+                        description.spec().root,
+                        agentrun_vmm_ir::Root::Block {
+                            backing: agentrun_vmm_ir::RootBacking::DeviceUnderWriter { .. },
+                            ..
+                        }
+                    ) {
+                        WritableRootfs::Device {
+                            size: drive.slot.size_bytes,
+                            node_local: Some(path.to_string_lossy().into_owned()),
+                        }
+                    } else {
+                        WritableRootfs::File {
+                            path: path.to_string_lossy().into_owned(),
+                            size: drive.slot.size_bytes,
+                            node_local: None,
+                        }
+                    },
+                );
+            } else {
+                writable.push(WritableDisk {
+                    index: drive.slot.index,
+                    path: path.to_string_lossy().into_owned(),
+                    size: drive.slot.size_bytes,
+                    node_local: None,
+                });
+            }
+            sealed.push(SealedDrive {
+                index: drive.slot.index,
+                chain_dir: drive.chain_dir(),
+                writer: sealed_name,
+            });
+            disks.push(CapturedDisk {
+                drive: drive.slot.index,
+                fate: form.disks(),
+            });
+        }
+        // The next boundary: a VM that took its written pages from pagemap moves to the dirty
+        // log while still paused; the record commits first.
+        if form == CaptureForm::Resumes
+            && state.manifest.written_pages == Some(WrittenPages::Pagemap)
+            && self
+                .update_manifest(inner, &mut state, |m| {
+                    m.written_pages = Some(WrittenPages::DirtyLog)
+                })
+                .is_ok()
+        {
+            let switch = ApiCall::WrittenPages(crate::api::model::WrittenPages {
+                source: WrittenPagesSource::DirtyLog,
+            });
+            if let Err(error) = inner.api().call(&switch, &[], self.config.timeouts.control) {
+                tracing::warn!(backend_id = %inner.backend_id, %error, "the dirty log did not start; the VM stays on pagemap");
+                if error.answered() {
+                    let _ = self.update_manifest(inner, &mut state, |m| {
+                        m.written_pages = Some(WrittenPages::Pagemap)
+                    });
+                }
+            }
+        }
+        if form == CaptureForm::Resumes && was_running {
+            self.resume(inner, operation).map_err(|error| {
+                DriverError::failed(
+                    operation,
+                    Disposition::Indeterminate,
+                    format!("the capture stood and the resume failed: {error}"),
+                )
+            })?;
+        }
+        restore_limit(self, &state);
+        let scratch = description
+            .layout()
+            .drives()
+            .iter()
+            .filter(|slot| matches!(slot.role, DriveRole::DataDisk { position } if description.spec().data_disks.get(position).is_some_and(|disk| disk.scratch)))
+            .map(|slot| Scratch { index: slot.index, fate: ScratchFate::Kept })
+            .collect();
+        let state_size = fs::metadata(&state_file).map(|m| m.len()).unwrap_or(0);
+        let manifest = CheckpointManifest {
+            schema_version: SCHEMA_VERSION,
+            backend: BACKEND.into(),
+            format_key: self.restore_format_key_of(),
+            snapshot_format: SNAPSHOT_FORMAT.into(),
+            snapshot_mode: SNAPSHOT_MODE.into(),
+            architecture: description.spec().runtime.architecture,
+            page_size: 4096,
+            template: state.manifest.template.clone(),
+            agent_version: description.spec().tools.agent_wire.to_string(),
+            network_adapter_profile_version: state.manifest.network_adapter_profile_version,
+            io_engine: self.config.features.io_engine,
+            track_dirty_pages: state.manifest.track_dirty_pages.unwrap_or(false),
+            state_path: STATE_FILE.into(),
+            state_size,
+            memory_path: if target.own {
+                MEMORY_FILE.into()
+            } else {
+                target.file.to_string_lossy().into_owned()
+            },
+            memory_size: image,
+            memory_form: target.form,
+            node_local: (!target.own).then(|| target.file.to_string_lossy().into_owned()),
+            remote_base: false,
+            discarded: discarded.clone(),
+            rounds: if form == CaptureForm::Held {
+                state.rounds.taken
+            } else {
+                0
+            },
+            writable_rootfs: rootfs,
+            writable_disks: writable,
+            scratch,
+            spec: CheckpointManifest::spec_of(&description)
+                .map_err(|error| backend(operation, Disposition::Applied, error))?,
+        };
+        manifest
+            .write(request.dir)
+            .map_err(|error| backend(operation, Disposition::Applied, error))?;
+        state.captured = true;
+        if form != CaptureForm::Held {
+            state.rounds = rounds::Rounds {
+                slots: state.rounds.slots.take(),
+                ..rounds::Rounds::default()
+            };
+        }
+        if target.form == ManifestForm::Image {
+            let base = HostPath::from_path(&target.file).ok();
+            let _ = self.update_manifest(inner, &mut state, |m| {
+                m.memory = MemoryState::Booted { base, top: None }
+            });
+        }
+        match form {
+            CaptureForm::Resumes => {}
+            CaptureForm::Ends | CaptureForm::Held => {
+                state.phase = Phase::Held;
+                state.held = Some(HeldCapture {
+                    dir: request.dir.to_path_buf(),
+                    sealed,
+                    memory: target.file.clone(),
+                    memory_offset: target.offset.unwrap_or(0),
+                });
+            }
+        }
+        let mut files = vec![CapturedFile {
+            name: STATE_FILE.into(),
+            size_bytes: state_size,
+        }];
+        if target.own {
+            files.push(CapturedFile {
+                name: MEMORY_FILE.into(),
+                size_bytes: image,
+            });
+        }
+        files.push(CapturedFile {
+            name: crate::manifest::MANIFEST_FILE.into(),
+            size_bytes: fs::metadata(request.dir.join(crate::manifest::MANIFEST_FILE))
+                .map(|m| m.len())
+                .unwrap_or(0),
+        });
+        Ok(Capture {
+            form,
+            dir: request.dir.to_path_buf(),
+            files,
+            memory: request.memory,
+            memory_bytes: image,
+            disks,
+            description,
+            given_back: discarded.iter().map(|[start, end]| *start..*end).collect(),
+            drops_scratch: false,
+        })
+    }
+
+    fn restore_format_key_of(&self) -> agentrun_vmm_ir::RestoreFormatKey {
+        agentrun_vmm_driver::Driver::restore_format_key(self)
+    }
+
+    /// The image ranges a guest mapped from files gave back, read from the paused VMM's maps;
+    /// only where the VM took its written pages from pagemap. A read that fails gives none.
+    fn given_back(
+        &self,
+        inner: &VmInner,
+        state: &VmState,
+        target: &MemoryTarget,
+        image: u64,
+    ) -> Vec<[u64; 2]> {
+        if state.manifest.written_pages != Some(WrittenPages::Pagemap) {
+            return Vec::new();
+        }
+        let MemoryState::Layered { base, .. } = &state.manifest.memory else {
+            return Vec::new();
+        };
+        let read = (|| -> std::result::Result<Vec<std::ops::Range<u64>>, FirecrackerError> {
+            let maps = fs::read_to_string(format!("/proc/{}/maps", inner.process.pid()))
+                .map_err(|error| FirecrackerError::host("read the VMM's maps", error))?;
+            let lines = crate::written::parse_maps(&maps)?;
+            let identity = agentrun_vmm_driver::FileIdentity::of_path(base.as_path())
+                .map_err(|error| FirecrackerError::host("stat the base", error))?;
+            let sources = [crate::written::MappedSource {
+                identity,
+                shift: 0,
+                holds_data: true,
+            }];
+            let written = written_ranges(target, image);
+            crate::written::given_back(&lines, &sources, image, &written)
+        })();
+        match read {
+            Ok(ranges) => ranges
+                .into_iter()
+                .map(|range| [range.start, range.end])
+                .collect(),
+            Err(error) => {
+                tracing::warn!(backend_id = %inner.backend_id, %error, "the given-back ranges were not read");
+                Vec::new()
+            }
+        }
+    }
+
+    /// Harvests the last round's set with the guest stopped and copies its pages into the
+    /// memory file, where the VMM merges its own diff.
+    fn harvest_into(
+        &self,
+        inner: &VmInner,
+        state: &mut VmState,
+        target: &MemoryTarget,
+        image: u64,
+    ) -> std::result::Result<DirtySet, FirecrackerError> {
+        let set = self
+            .harvest(inner, state, image)
+            .map_err(|(error, _)| error)?;
+        let layout = MemoryLayout::of(&state.manifest.spec)
+            .ok_or_else(|| FirecrackerError::refused("the guest's memory has no layout"))?;
+        let mut runs = page_runs(&set, &layout)?;
+        let offset = target.offset.unwrap_or(0);
+        for run in &mut runs {
+            run.file_offset = run.file_offset.saturating_add(offset);
+        }
+        let file = OpenOptions::new()
+            .write(true)
+            .open(&target.file)
+            .map_err(|error| FirecrackerError::host("open the memory file", error))?;
+        copy_runs(
+            &ProcessMemory {
+                pid: inner.process.pid(),
+            },
+            &runs,
+            set.page_size,
+            &file,
+        )?;
+        Ok(set)
+    }
+
+    /// One harvest: lends `round-set/`, asks the VMM, and moves the set into the journal. A
+    /// harvest whose answer never came stays unsettled.
+    fn harvest(
+        &self,
+        inner: &VmInner,
+        state: &mut VmState,
+        image: u64,
+    ) -> std::result::Result<DirtySet, (FirecrackerError, Disposition)> {
+        let owner = inner.account.map(|account| (account.uid, account.gid));
+        let lent = LentSet::prepare(inner.run_dir.path(), owner, &[]).map_err(|error| {
+            (
+                FirecrackerError::host("lend round-set/", error),
+                Disposition::NotApplied,
+            )
+        })?;
+        let call = ApiCall::DirtyPagesHarvest(DirtyBitmap {
+            bitmap_path: rounds::bitmap_path(),
+        });
+        if let Err(error) = inner
+            .api()
+            .call(&call, &[], self.config.timeouts.snapshot(image))
+        {
+            if error.answered() {
+                let _ = lent.remove();
+                return Err((error, Disposition::NotApplied));
+            }
+            state.rounds.unsettled = true;
+            state.rounds.failed = true;
+            return Err((error, Disposition::Indeterminate));
+        }
+        let set = match lent.read() {
+            Ok(set) => set,
+            Err(error) => {
+                let _ = lent.remove();
+                state.rounds.failed = true;
+                return Err((error, Disposition::Indeterminate));
+            }
+        };
+        let number = rounds::next_number(&state.rounds);
+        match lent.journal(inner.run_dir.path(), number) {
+            Ok(path) => state.rounds.journal.push(path),
+            Err(error) => {
+                let _ = lent.remove();
+                state.rounds.failed = true;
+                return Err((
+                    FirecrackerError::host("journal a set", error),
+                    Disposition::Indeterminate,
+                ));
+            }
+        }
+        let _ = lent.remove();
+        state.rounds.taken = state.rounds.taken.saturating_add(1);
+        state.rounds.slots = Some((set.page_size, set.slots.clone()));
+        Ok(set)
+    }
+
+    /// A round: a harvest while the guest runs, its pages copied into `round.memory` at their
+    /// image offsets, and its set copied as `round.set`.
+    pub(crate) fn harvest_round(
+        &self,
+        op: OperationId,
+        inner: &VmInner,
+        request: &RoundRequest<'_>,
+    ) -> Result<Round> {
+        let _ = op;
+        let operation = "take_round";
+        let mut state = inner.state.lock();
+        if state.phase != Phase::Running {
+            return Err(DriverError::failed(
+                operation,
+                Disposition::NotApplied,
+                format!("the VM is {:?}", state.phase),
+            ));
+        }
+        self.settle_rounds(inner, &mut state, operation)?;
+        if state.manifest.written_pages == Some(WrittenPages::Pagemap) {
+            // The VMM moves to the dirty log at its first harvest; the record commits first.
+            self.update_manifest(inner, &mut state, |m| {
+                m.written_pages = Some(WrittenPages::DirtyLog)
+            })?;
+        }
+        let description = state.manifest.spec.clone();
+        let image = image_bytes(&description);
+        let set = self
+            .harvest(inner, &mut state, image)
+            .map_err(|(error, disposition)| backend(operation, disposition, error))?;
+        let number = state.rounds.taken;
+        let copied = (|| -> std::result::Result<u64, FirecrackerError> {
+            let layout = MemoryLayout::of(&description)
+                .ok_or_else(|| FirecrackerError::refused("the guest's memory has no layout"))?;
+            let runs = page_runs(&set, &layout)?;
+            let out = create_empty(&request.dir.join(ROUND_MEMORY_FILE), image)
+                .map_err(|error| FirecrackerError::host("make the round's file", error))?;
+            let report = copy_runs(
+                &ProcessMemory {
+                    pid: inner.process.pid(),
+                },
+                &runs,
+                set.page_size,
+                &out,
+            )?;
+            if let Some(journaled) = state.rounds.journal.last() {
+                fs::copy(journaled, request.dir.join(ROUND_SET_FILE))
+                    .map_err(|error| FirecrackerError::host("copy the round's set", error))?;
+            }
+            Ok(report.pages)
+        })();
+        match copied {
+            Ok(pages) => Ok(Round { number, pages }),
+            Err(error) => {
+                // The set stays in the journal; the stop captures every page.
+                state.rounds.failed = true;
+                Err(backend(operation, Disposition::NotApplied, error))
+            }
+        }
+    }
+
+    /// Runs a held VM again: with the guest still stopped, gives back the rounds and the
+    /// capture's pages and moves each sealed drive onto a new writer; then unpauses and removes
+    /// the checkpoint's files. A VM that cannot take its pages back answers `not_applied` and
+    /// does not run.
+    pub(crate) fn run_held_again(
+        &self,
+        op: OperationId,
+        inner: &VmInner,
+        capture: &Capture,
+    ) -> Result<()> {
+        let _ = op;
+        let operation = "resume_held";
+        let mut state = inner.state.lock();
+        if state.phase != Phase::Held {
+            return Err(DriverError::failed(
+                operation,
+                Disposition::NotApplied,
+                format!("the VM is {:?}", state.phase),
+            ));
+        }
+        let Some(held) = state.held.clone() else {
+            return Err(DriverError::failed(
+                operation,
+                Disposition::NotApplied,
+                "no capture holds the VM",
+            ));
+        };
+        // The node places a staged capture under its final name before it runs the VM again.
+        let Some(held) = held.placed_at(&capture.dir) else {
+            return Err(DriverError::unsupported(
+                operation,
+                "the capture is not the one that holds the VM",
+            ));
+        };
+        self.give_back_journal(inner, &mut state, operation)?;
+        let description = state.manifest.spec.clone();
+        let image = image_bytes(&description);
+        if let Some(layout) = MemoryLayout::of(&description) {
+            let (page_size, slots) = state
+                .rounds
+                .slots
+                .clone()
+                .unwrap_or_else(|| (4096, layout_slots(&layout)));
+            let extents =
+                file_extents(&held.memory, held.memory_offset, image).map_err(|error| {
+                    host_error(
+                        operation,
+                        Disposition::NotApplied,
+                        "read the capture's extents",
+                        error,
+                    )
+                })?;
+            let set = set_of_extents(page_size, &slots, &layout, &extents)
+                .map_err(|error| backend(operation, Disposition::NotApplied, error))?;
+            let bytes = set.encode().map_err(|error| {
+                backend(
+                    operation,
+                    Disposition::NotApplied,
+                    FirecrackerError::refused(error.to_string()),
+                )
+            })?;
+            self.give_back_set(
+                inner,
+                &bytes,
+                self.config.timeouts.snapshot(image),
+                operation,
+            )?;
+        }
+        self.move_drives_on(inner, &held.sealed, operation)?;
+        self.resume(inner, operation)?;
+        state.phase = Phase::Running;
+        state.held = None;
+        if let Err(error) = delete_checkpoint(&held.dir) {
+            tracing::warn!(dir = %held.dir.display(), %error, "a held capture's files were not removed");
+        }
+        Ok(())
+    }
+
+    /// Moves each drive onto a new writer made over the writer a capture sealed, so the guest
+    /// never writes a sealed delta.
+    fn move_drives_on(
+        &self,
+        inner: &VmInner,
+        sealed: &[SealedDrive],
+        operation: &'static str,
+    ) -> Result<()> {
+        for drive in sealed {
+            let index = u32::try_from(drive.index).unwrap_or(u32::MAX);
+            let child = next_writer_name(&drive.chain_dir, index);
+            Writer::create_child(&drive.chain_dir, &child, &drive.writer, false).map_err(
+                |error| {
+                    chain_error(
+                        operation,
+                        Disposition::NotApplied,
+                        "make a writer over a sealed one",
+                        error,
+                    )
+                },
+            )?;
+            let chain = Drive::new(
+                VmDir::at(&drive.chain_dir),
+                index,
+                &inner.run_dir.path().join(plan::drive_link(drive.index)),
+            );
+            let child_path = drive.chain_dir.join(&child);
+            self.host
+                .give(&child_path, inner.account.as_ref())
+                .map_err(|error| {
+                    host_error(
+                        operation,
+                        Disposition::NotApplied,
+                        "give a new writer to the VMM",
+                        error,
+                    )
+                })?;
+            let call = ApiCall::PatchDrive(DrivePatch {
+                drive_id: format!("d{}", drive.index),
+                path_on_host: Some(child_path.to_string_lossy().into_owned()),
+                rate_limiter: None,
+            });
+            inner
+                .api()
+                .call(&call, &[], self.config.timeouts.control)
+                .map_err(|error| backend(operation, Disposition::Indeterminate, error))?;
+            chain.point_at(&child).map_err(|error| {
+                chain_error(
+                    operation,
+                    Disposition::Indeterminate,
+                    "point the drive's link",
+                    error,
+                )
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Moves a checkpointed VMM whose `SIGKILL` could not be sent off each writer the snapshot
+    /// sealed.
+    pub(crate) fn move_off_sealed(&self, inner: &VmInner) -> Result<()> {
+        let sealed = inner
+            .state
+            .lock()
+            .held
+            .as_ref()
+            .map(|held| held.sealed.clone())
+            .unwrap_or_default();
+        self.move_drives_on(inner, &sealed, "checkpoint")
+    }
+
+    /// Waits for a checkpointed VMM's exit off the caller's thread: an error every 30 s while it
+    /// lives, then its run directory goes and its leaf is retired.
+    pub(crate) fn watch_checkpointed(&self, inner: Arc<VmInner>) {
+        self.release_counters(&inner);
+        let host = Arc::clone(&self.host);
+        let spawned = std::thread::Builder::new()
+            .name("fc-checkpointed".into())
+            .spawn(move || {
+                let exit = inner.process.exit();
+                while exit.wait(crate::driver::SURVIVOR_LOG_EVERY).is_none() {
+                    tracing::error!(backend_id = %inner.backend_id, "the VMM is alive after its checkpoint's SIGKILL");
+                }
+                if inner.release_once() {
+                    if let Err(error) = inner.run_dir.remove() {
+                        tracing::warn!(backend_id = %inner.backend_id, %error, "a run directory was not removed");
+                    }
+                    host.retire(inner.leaf.clone(), true);
+                }
+            });
+        if let Err(error) = spawned {
+            tracing::error!(%error, "a checkpointed VMM's exit is not watched");
+        }
+    }
+
+    /// Cuts the root's delta while the guest runs.
+    pub(crate) fn cut_root_drive(&self, op: OperationId, inner: &VmInner) -> Result<RootCut> {
+        let operation = "cut_root";
+        let state = inner.state.lock();
+        if !matches!(state.phase, Phase::Running | Phase::Suspended) {
+            return Err(DriverError::failed(
+                operation,
+                Disposition::NotApplied,
+                format!("the VM is {:?}", state.phase),
+            ));
+        }
+        let description = state.manifest.spec.clone();
+        let Some(root) = delta_drives(inner, &description)
+            .into_iter()
+            .find(|drive| drive.slot.role == DriveRole::TemplateDisk)
+        else {
+            return Err(DriverError::unsupported(
+                operation,
+                "the root is not a local delta",
+            ));
+        };
+        let name = sealed_name(&format!("cut-{op}"), root.drive.index(), None);
+        let mut updater = root.updater(
+            inner.api(),
+            self.config.timeouts.control,
+            &self.host,
+            inner.account,
+        );
+        let cut = Cut::run(&root.drive, &name, false, &mut updater).map_err(|error| {
+            chain_error(operation, Disposition::Indeterminate, "cut the root", error)
+        })?;
+        let path = |name: &str| {
+            HostPath::from_path(&root.chain_dir().join(name))
+                .map_err(|error| DriverError::unsupported(operation, error.to_string()))
+        };
+        Ok(RootCut {
+            sealed: path(&cut.sealed)?,
+            writer: path(&cut.child)?,
+        })
+    }
+
+    /// Builds each writer's parent index again where it no longer names the files its names
+    /// give; the guest runs on.
+    pub(crate) fn index_writable(&self, inner: &VmInner) -> Result<()> {
+        let description = inner.description();
+        for drive in delta_drives(inner, &description) {
+            ensure_parent_index(&drive.drive).map_err(|error| {
+                chain_error(
+                    "index_disks",
+                    Disposition::NotApplied,
+                    "index a drive's chain",
+                    error,
+                )
+            })?;
+        }
+        Ok(())
+    }
+
+    /// A resize within the boot shape: the leaf's limit raised before a grow, the vCPU cap and
+    /// weight, the plugged memory asked and waited for, a shrink's limit lowered to what the guest
+    /// kept, the limiters, and the size reached recorded.
+    pub(crate) fn resize_vm(
+        &self,
+        op: OperationId,
+        inner: &VmInner,
+        request: ResizeRequest,
+    ) -> Result<Resized> {
+        let _ = op;
+        let operation = "resize";
+        let mut state = inner.state.lock();
+        if state.phase != Phase::Running {
+            return Err(DriverError::failed(
+                operation,
+                Disposition::NotApplied,
+                format!("the VM is {:?}", state.phase),
+            ));
+        }
+        let description = state.manifest.spec.clone();
+        let spec = description.spec();
+        let boot = spec.boot;
+        let from = spec.size;
+        let to = request.target;
+        description
+            .with_size(to)
+            .map_err(|error| DriverError::unsupported(operation, error.to_string()))?;
+        let vcpus_change = to.vcpus() != from.vcpus();
+        let memory_change = to.mem_mib() != from.mem_mib();
+        if vcpus_change && !boot.resizable() {
+            return Err(DriverError::unsupported(
+                operation,
+                "the VM's vCPUs are fixed",
+            ));
+        }
+        if memory_change && boot.mem_max_mib().is_none() {
+            return Err(DriverError::unsupported(
+                operation,
+                "the VM's memory does not grow",
+            ));
+        }
+        if to.mem_mib() < from.mem_mib() && !boot.mem_movable() {
+            return Err(DriverError::unsupported(
+                operation,
+                "the VM's memory does not shrink",
+            ));
+        }
+        let grows = to.vcpus() > from.vcpus() || to.mem_mib() > from.mem_mib();
+        let shrinks = to.vcpus() < from.vcpus() || to.mem_mib() < from.mem_mib();
+        if grows && shrinks {
+            return Err(DriverError::unsupported(
+                operation,
+                "a grow and a shrink are asked as two resizes",
+            ));
+        }
+        let overhead = self.config.overhead;
+        // 1. A memory grow raises the leaf's limit first.
+        if to.mem_mib() > from.mem_mib() {
+            let raised = overhead.memory_max_bytes(to.mem_mib(), to.vcpus().max(from.vcpus()));
+            self.host
+                .set_memory_max(&inner.leaf, inner.memory_max.as_ref(), raised)
+                .map_err(|error| {
+                    host_error(
+                        operation,
+                        Disposition::NotApplied,
+                        "raise memory.max",
+                        error,
+                    )
+                })?;
+            state.memory_max_bytes = raised;
+        }
+        let moved = to.mem_mib() > from.mem_mib();
+        let after_move = |moved: bool| {
+            if moved {
+                Disposition::Indeterminate
+            } else {
+                Disposition::NotApplied
+            }
+        };
+        // 2. The vCPU cap, then the weight.
+        if vcpus_change {
+            self.host
+                .set_vcpu_cap(&inner.leaf, to.vcpus())
+                .map_err(|error| {
+                    host_error(operation, after_move(moved), "write the vCPU cap", error)
+                })?;
+            let share = agentrun_vmm_driver::jail::cgroup::owed_share(spec.priority, to.vcpus());
+            if let Err(error) = self.host.write_share(&inner.leaf, share) {
+                tracing::warn!(backend_id = %inner.backend_id, %error, weight = owed_weight(to.vcpus()), "a resize's CPU share was not written");
+            }
+        }
+        // 3. The plugged memory.
+        let mut reached = to;
+        if memory_change {
+            let requested = to.mem_mib().saturating_sub(boot.boot_mem_mib());
+            self.plug(inner, requested)
+                .map_err(|error| backend(operation, Disposition::Indeterminate, error))?;
+            let kept = self
+                .wait_plugged(
+                    inner,
+                    requested,
+                    to.mem_mib() < from.mem_mib(),
+                    request.deadline,
+                )
+                .map_err(|error| backend(operation, Disposition::Indeterminate, error))?;
+            if to.mem_mib() > from.mem_mib() && kept < requested {
+                return Err(DriverError::failed(
+                    operation,
+                    Disposition::Indeterminate,
+                    "the guest did not plug the grow's memory by the deadline",
+                ));
+            }
+            if to.mem_mib() < from.mem_mib() {
+                // 4. A shrink asks for what the guest kept, rounded up to the step, and lowers
+                // the limit to that size's, never below memory.current.
+                let kept = kept.div_ceil(MEMORY_STEP_MIB) * MEMORY_STEP_MIB;
+                if kept != requested {
+                    self.plug(inner, kept)
+                        .map_err(|error| backend(operation, Disposition::Indeterminate, error))?;
+                }
+                let mem = boot.boot_mem_mib().saturating_add(kept);
+                reached = agentrun_domain::Size::new(to.vcpus(), mem).map_err(|error| {
+                    DriverError::failed(operation, Disposition::Indeterminate, error.to_string())
+                })?;
+                let lowered = overhead.memory_max_bytes(mem, to.vcpus());
+                let current = self.host.memory_current(&inner.leaf).unwrap_or(0);
+                let lowered = lowered.max(current);
+                if self
+                    .host
+                    .set_memory_max(&inner.leaf, inner.memory_max.as_ref(), lowered)
+                    .is_ok()
+                {
+                    state.memory_max_bytes = lowered;
+                }
+            }
+        }
+        // 5. The limiters, where the request names limits.
+        if let Some(limits) = request.limits {
+            for call in plan::limiter_calls(&description, &spec.limits, &limits) {
+                inner
+                    .api()
+                    .call(&call, &[], self.config.timeouts.control)
+                    .map_err(|error| backend(operation, Disposition::Indeterminate, error))?;
+            }
+        }
+        // 6. The size reached, recorded.
+        let resized = description.with_size(reached).map_err(|error| {
+            DriverError::failed(operation, Disposition::Indeterminate, error.to_string())
+        })?;
+        let resized = match request.limits {
+            Some(limits) => {
+                let mut spec = resized.into_spec();
+                spec.limits = limits;
+                VmDescription::new(spec).map_err(|error| {
+                    DriverError::failed(operation, Disposition::Indeterminate, error.to_string())
+                })?
+            }
+            None => resized,
+        };
+        self.update_manifest(inner, &mut state, |m| m.spec = resized)
+            .map_err(|error| {
+                DriverError::failed(operation, Disposition::Applied, error.to_string())
+            })?;
+        Ok(Resized { reached })
+    }
+
+    fn plug(
+        &self,
+        inner: &VmInner,
+        requested_size_mib: u64,
+    ) -> std::result::Result<(), FirecrackerError> {
+        let call = ApiCall::PatchHotplugMemory(HotplugMemoryUpdate { requested_size_mib });
+        inner
+            .api()
+            .call(&call, &[], self.config.timeouts.control)
+            .map(drop)
+    }
+
+    /// Polls the plugged size every 5 ms until it reaches `requested`, the deadline passes, or a
+    /// shrink unplugged nothing for 2 s; answers the plugged size.
+    fn wait_plugged(
+        &self,
+        inner: &VmInner,
+        requested: u64,
+        shrink: bool,
+        deadline: Instant,
+    ) -> std::result::Result<u64, FirecrackerError> {
+        let mut last: Option<(u64, Instant)> = None;
+        loop {
+            let status: HotplugMemoryStatus = inner
+                .api()
+                .get(&ApiCall::GetHotplugMemory, self.config.timeouts.control)?;
+            let plugged = status.plugged_size_mib;
+            let now = Instant::now();
+            if plugged == requested || now >= deadline {
+                return Ok(plugged);
+            }
+            match last {
+                Some((before, since)) if before == plugged => {
+                    if shrink && now.duration_since(since) >= UNPLUG_STALL {
+                        return Ok(plugged);
+                    }
+                }
+                _ => last = Some((plugged, now)),
+            }
+            std::thread::sleep(RESIZE_POLL.min(deadline.saturating_duration_since(now)));
+        }
+    }
+}
+
+fn link(from: &Path, to: &Path) -> std::result::Result<(), FirecrackerError> {
+    fs::hard_link(from, to).map_err(|error| {
+        if error.raw_os_error() == Some(18) {
+            FirecrackerError::refused(format!(
+                "{} is not on the filesystem of the run directory; keep the checkpoints on the data directory's filesystem",
+                from.display()
+            ))
+        } else {
+            FirecrackerError::host(format!("link {} as {}", from.display(), to.display()), error)
+        }
+    })
+}
+
+/// The data ranges of the image in a memory file whose image starts at `offset`, as image
+/// offsets.
+fn file_extents(path: &Path, offset: u64, image: u64) -> io::Result<Vec<std::ops::Range<u64>>> {
+    let file = File::open(path)?;
+    let extents =
+        agentrun_block_sys::DataExtents::collect(&file, offset..offset.saturating_add(image))
+            .map_err(|error| io::Error::other(error.to_string()))?;
+    Ok(extents
+        .into_iter()
+        .map(|range| range.start.saturating_sub(offset)..range.end.saturating_sub(offset))
+        .collect())
+}
+
+/// The ranges of image a capture wrote: the data extents of its memory file.
+fn written_ranges(target: &MemoryTarget, image: u64) -> Vec<std::ops::Range<u64>> {
+    file_extents(&target.file, target.offset.unwrap_or(0), image).unwrap_or_default()
+}
+
+/// The slots of a layout, numbered in file order, where no harvest named the VMM's own.
+fn layout_slots(layout: &MemoryLayout) -> Vec<DirtySlot> {
+    layout
+        .regions
+        .iter()
+        .enumerate()
+        .filter_map(|(index, region)| {
+            DirtySlot::new(
+                u32::try_from(index).ok()?,
+                region.guest_address,
+                region.size,
+                0,
+                4096,
+            )
+            .ok()
+        })
+        .collect()
+}
+
+#[cfg(test)]
+#[path = "capture.test.rs"]
+mod tests;

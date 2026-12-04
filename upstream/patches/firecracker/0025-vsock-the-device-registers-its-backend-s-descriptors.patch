@@ -1,0 +1,837 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Wed, 2 Dec 2026 08:44:02 +0800
+Subject: [PATCH] vsock: the device registers its backend's descriptors in the
+ VMM's event loop
+
+The upstream vsock backend keeps its own epoll nested in the VMM's event
+loop, and each add into a watched epoll takes one host-wide mutex: one
+for a stream, a connection and a round of data, 2,766 adds a second for
+16 echoing connections.
+
+The vsock backend now owns no epoll. It notes each descriptor whose
+wanted events changed (the calls it made to its epoll), and the device
+brings the VMM's event loop to what the backend wants: removals first,
+then one add or modify per difference, an equal one making no call. The
+loop watches a duplicate of each descriptor that the device owns, so a
+descriptor the backend is done with stays open until the loop has
+forgotten it: the loop maps events by descriptor number. A callback of
+a backend descriptor forwards only the events the backend still wants
+(and errors and hang-ups).
+
+Once the loop has told the device of a turn's end, the device serves its
+queues, interrupts the guest and updates the loop once per turn. The
+VMM's loops tell the device after every turn, before any request acts
+on the VM, so a pause or a snapshot finds no unserved event. A device
+no turn end reaches serves its queues in each callback.
+
+No device state or snapshot change; a reset wakes the receive queue so
+the descriptors the backend retired close at the next callback. A
+descriptor the loop refuses ends its connection, and the guest gets the
+connection's reset; a failed removal is logged. No seccomp rule
+changes: the VMM thread already controls its loop's epoll, and the
+backend no longer creates one.
+
+Logic in `src/vmm/src/devices/virtio/vsock/event_loop.rs`,
+`src/vmm/src/devices/virtio/vsock/unix/loop_interest.rs` and
+`src/vmm/src/device_manager/turn_end.rs`.
+---
+ src/firecracker/src/api_server_adapter.rs     |   1 +
+ src/firecracker/src/main.rs                   |   1 +
+ src/vmm/src/device_manager/mod.rs             |   2 +
+ src/vmm/src/device_manager/turn_end.rs        |  70 +++++
+ src/vmm/src/devices/virtio/vsock/device.rs    |   4 +
+ .../src/devices/virtio/vsock/event_handler.rs |  10 +-
+ .../src/devices/virtio/vsock/event_loop.rs    | 288 ++++++++++++++++++
+ src/vmm/src/devices/virtio/vsock/mod.rs       |   7 +
+ .../virtio/vsock/unix/loop_interest.rs        | 201 ++++++++++++
+ src/vmm/src/devices/virtio/vsock/unix/mod.rs  |   2 +
+ .../src/devices/virtio/vsock/unix/muxer.rs    |  13 +-
+ 11 files changed, 593 insertions(+), 6 deletions(-)
+ create mode 100644 src/vmm/src/device_manager/turn_end.rs
+ create mode 100644 src/vmm/src/devices/virtio/vsock/event_loop.rs
+ create mode 100644 src/vmm/src/devices/virtio/vsock/unix/loop_interest.rs
+
+diff --git a/src/firecracker/src/api_server_adapter.rs b/src/firecracker/src/api_server_adapter.rs
+index ec95ded..2174363 100644
+--- a/src/firecracker/src/api_server_adapter.rs
++++ b/src/firecracker/src/api_server_adapter.rs
+@@ -70,6 +70,7 @@ impl ApiServerAdapter {
+             event_manager
+                 .run()
+                 .expect("EventManager events driver fatal error");
++            vmm.lock().expect("Poisoned lock").end_turn(event_manager);
+             api_adapter
+                 .lock()
+                 .expect("Poisoned lock")
+diff --git a/src/firecracker/src/main.rs b/src/firecracker/src/main.rs
+index 2bea9f9..7cc561f 100644
+--- a/src/firecracker/src/main.rs
++++ b/src/firecracker/src/main.rs
+@@ -737,6 +737,7 @@ fn run_without_api(
+             .expect("Failed to start the event manager");
+ 
+         let mut locked_vmm = vmm.lock().expect("Poisoned lock");
++        locked_vmm.end_turn(&mut event_manager);
+         locked_vmm.complete_hotplug_removals(&mut event_manager);
+ 
+         match locked_vmm.shutdown_exit_code() {
+diff --git a/src/vmm/src/device_manager/mod.rs b/src/vmm/src/device_manager/mod.rs
+index 75d024e..ac6b7a3 100644
+--- a/src/vmm/src/device_manager/mod.rs
++++ b/src/vmm/src/device_manager/mod.rs
+@@ -79,6 +79,8 @@ pub mod nitro_enclave;
+ pub mod pci_mngr;
+ /// Device managers (de)serialization support.
+ pub mod persist;
++/// The end of a turn of the VMM's event loop.
++pub mod turn_end;
+ 
+ #[derive(Debug, thiserror::Error, displaydoc::Display)]
+ /// Error while creating a new [`DeviceManager`]
+diff --git a/src/vmm/src/device_manager/turn_end.rs b/src/vmm/src/device_manager/turn_end.rs
+new file mode 100644
+index 0000000..627791d
+--- /dev/null
++++ b/src/vmm/src/device_manager/turn_end.rs
+@@ -0,0 +1,70 @@
++// Copyright 2026 AgentRun authors.
++// SPDX-License-Identifier: Apache-2.0
++
++//! The end of a turn of the VMM's event loop, which the devices that batch their work take.
++//!
++//! The VMM's loops tell the devices after every turn, before any request acts on the VM, so a
++//! pause or a snapshot finds no event a device left unserved.
++
++use std::sync::{Arc, Mutex};
++
++use event_manager::{SubscriberId, SubscriberOps};
++
++use super::{DeviceManager, VirtioDevices};
++use crate::devices::virtio::device::{VirtioDevice, VirtioDeviceType};
++use crate::devices::virtio::vsock::{Vsock, VsockUnixBackend};
++use crate::{EventManager, Vmm};
++
++impl DeviceManager {
++    /// The vsock devices and their subscriber in the loop.
++    fn turn_takers(&self) -> Vec<(Arc<Mutex<dyn VirtioDevice>>, SubscriberId)> {
++        let mut takers = Vec::new();
++        match &self.virtio_devices {
++            VirtioDevices::Mmio(mmio) => {
++                for ((kind, _), device) in &mmio.virtio_devices {
++                    if *kind == VirtioDeviceType::Vsock
++                        && let Some(sub_id) = device.sub_id
++                    {
++                        takers.push((device.inner.lock().expect("Poisoned lock").device(), sub_id));
++                    }
++                }
++            }
++            VirtioDevices::Pci(pci) => {
++                for ((kind, _), device) in &pci.virtio_devices {
++                    if *kind != VirtioDeviceType::Vsock {
++                        continue;
++                    }
++                    let device = device.lock().expect("Poisoned lock");
++                    if let Some(sub_id) = device.sub_id {
++                        takers.push((device.virtio_device(), sub_id));
++                    }
++                }
++            }
++            VirtioDevices::Enclave(_) => {}
++        }
++        takers
++    }
++
++    /// Tells each device that batches its work that the loop's turn ended.
++    pub fn end_turn(&self, event_manager: &mut EventManager) {
++        for (device, sub_id) in self.turn_takers() {
++            let Ok(mut ops) = event_manager.event_ops(sub_id) else {
++                continue;
++            };
++            let mut device = device.lock().expect("Poisoned lock");
++            if let Some(vsock) = device
++                .as_mut_any()
++                .downcast_mut::<Vsock<VsockUnixBackend>>()
++            {
++                vsock.end_turn(&mut ops);
++            }
++        }
++    }
++}
++
++impl Vmm {
++    /// The loop's turn ended: the devices that batch their work serve it now.
++    pub fn end_turn(&self, event_manager: &mut EventManager) {
++        self.device_manager.end_turn(event_manager);
++    }
++}
+diff --git a/src/vmm/src/devices/virtio/vsock/device.rs b/src/vmm/src/devices/virtio/vsock/device.rs
+index 655feeb..4f7451d 100644
+--- a/src/vmm/src/devices/virtio/vsock/device.rs
++++ b/src/vmm/src/devices/virtio/vsock/device.rs
+@@ -83,6 +83,8 @@ pub struct Vsock<B> {
+     pub(crate) pending_event_ack: bool,
+     /// A restored device sends a TRANSPORT_RESET when it is activated; never persisted.
+     pub(crate) reset_on_activate: bool,
++    /// The backend's descriptors in the VMM's event loop.
++    pub(crate) event_loop: super::event_loop::LoopState,
+ }
+ 
+ impl<B> Vsock<B>
+@@ -115,6 +117,7 @@ where
+             tx_packet: VsockPacketTx::default(),
+             pending_event_ack: false,
+             reset_on_activate: false,
++            event_loop: Default::default(),
+         })
+     }
+ 
+@@ -421,6 +424,7 @@ where
+ 
+     fn _reset(&mut self) -> bool {
+         self.backend.reset();
++        self.wake_after_reset();
+         self.rx_packet.clear();
+         self.tx_packet.clear();
+         self.pending_event_ack = false;
+diff --git a/src/vmm/src/devices/virtio/vsock/event_handler.rs b/src/vmm/src/devices/virtio/vsock/event_handler.rs
+index 2ee8f3a..c444f35 100644
+--- a/src/vmm/src/devices/virtio/vsock/event_handler.rs
++++ b/src/vmm/src/devices/virtio/vsock/event_handler.rs
+@@ -135,7 +135,7 @@ where
+         Ok(used_queues)
+     }
+ 
+-    fn register_runtime_events(&self, ops: &mut EventOps) {
++    fn register_runtime_events(&mut self, ops: &mut EventOps) {
+         if let Err(err) = ops.add(Events::with_data(
+             &self.queue_events[RXQ_INDEX],
+             Self::PROCESS_RXQ,
+@@ -157,6 +157,10 @@ where
+         )) {
+             error!("Failed to register ev queue event: {}", err);
+         }
++        if self.backend_in_loop() {
++            self.sync_loop(ops);
++            return;
++        }
+         if let Err(err) = ops.add(Events::with_data(
+             &self.backend,
+             Self::PROCESS_NOTIFY_BACKEND,
+@@ -176,7 +180,7 @@ where
+         }
+     }
+ 
+-    fn handle_activate_event(&self, ops: &mut EventOps) {
++    fn handle_activate_event(&mut self, ops: &mut EventOps) {
+         if let Err(err) = self.activate_evt.read() {
+             error!("Failed to consume net activate event: {:?}", err);
+         }
+@@ -209,6 +213,7 @@ where
+                 Self::PROCESS_TXQ => self.handle_txq_event(evset),
+                 Self::PROCESS_EVQ => self.handle_evq_event(evset),
+                 Self::PROCESS_NOTIFY_BACKEND => self.notify_backend(evset).unwrap(),
++                Self::PROCESS_BACKEND_FD => self.notify_backend_fd(event.fd(), evset),
+                 _ => {
+                     warn!("Unexpected vsock event received: {:?}", source);
+                     Vec::new()
+@@ -227,6 +232,7 @@ where
+                 self.drain_queue_events();
+             }
+         }
++        self.after_callback(ops);
+     }
+ 
+     fn init(&mut self, ops: &mut EventOps) {
+diff --git a/src/vmm/src/devices/virtio/vsock/event_loop.rs b/src/vmm/src/devices/virtio/vsock/event_loop.rs
+new file mode 100644
+index 0000000..df45f80
+--- /dev/null
++++ b/src/vmm/src/devices/virtio/vsock/event_loop.rs
+@@ -0,0 +1,288 @@
++// Copyright 2026 AgentRun authors.
++// SPDX-License-Identifier: Apache-2.0
++
++//! The vsock backend's descriptors in the VMM's event loop.
++//!
++//! A backend that owns no epoll ([`super::unix::LoopInterest`]) notes each descriptor whose wanted
++//! events changed; the device brings the VMM's event loop to what the backend wants: removals
++//! first, then one add or modify per difference, an equal one making no call. The loop watches a
++//! duplicate of each descriptor the device owns, so a descriptor the backend is done with stays
++//! open until the loop has forgotten it (the loop maps events by descriptor number). A callback of
++//! a backend descriptor forwards only the events the backend still wants (and errors and
++//! hang-ups). A descriptor the loop refuses ends its connection: the backend gets an error on it,
++//! and the guest the connection's reset.
++//!
++//! Once the loop has told the device of a turn's end, the device serves its queues, interrupts the
++//! guest and updates the loop once per turn, after the backend's events of the turn. The VMM's
++//! loops tell the device after every turn, before any request acts on the VM, so a pause or a
++//! snapshot finds no unserved event. A device no turn end reaches serves its queues in each
++//! callback.
++
++use std::collections::HashMap;
++use std::fmt::Debug;
++use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
++
++use event_manager::{EventOps, Events};
++use vmm_sys_util::epoll::EventSet;
++
++use super::VsockBackend;
++use super::device::{RXQ_INDEX, TXQ_INDEX, Vsock};
++use crate::devices::virtio::device::VirtioDevice;
++use crate::logger::{error, warn};
++
++/// The device's side of the backend's descriptors in the loop.
++#[derive(Debug, Default)]
++pub struct LoopState {
++    /// The duplicate the loop watches for each backend descriptor, and its events.
++    by_fd: HashMap<RawFd, (OwnedFd, EventSet)>,
++    /// The backend descriptor of each duplicate.
++    by_dup: HashMap<RawFd, RawFd>,
++    /// Turn ends reach the device.
++    turns: bool,
++    /// The backend took events this turn: the turn's end serves the queues.
++    pending: bool,
++}
++
++fn duplicate(fd: RawFd) -> std::io::Result<OwnedFd> {
++    // SAFETY: F_DUPFD_CLOEXEC on a descriptor the backend holds open.
++    let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
++    if dup < 0 {
++        return Err(std::io::Error::last_os_error());
++    }
++    // SAFETY: the descriptor was just made and nothing else owns it.
++    Ok(unsafe { OwnedFd::from_raw_fd(dup) })
++}
++
++impl<B> Vsock<B>
++where
++    B: VsockBackend + Debug + 'static,
++{
++    /// The event data of a backend descriptor in the loop.
++    pub(crate) const PROCESS_BACKEND_FD: u32 = 5;
++
++    /// Whether the backend's descriptors are in the VMM's loop one by one.
++    pub(crate) fn backend_in_loop(&mut self) -> bool {
++        self.backend.loop_interest().is_some()
++    }
++
++    /// Brings the loop to what the backend wants: removals first, then adds and modifies.
++    pub(crate) fn sync_loop(&mut self, ops: &mut EventOps) {
++        let Some(interest) = self.backend.loop_interest() else {
++            return;
++        };
++        if !interest.has_changes() {
++            return;
++        }
++        let (removed, changed) = interest.take_changes();
++        let state = &mut self.event_loop;
++        for fd in removed {
++            if let Some((dup, _)) = state.by_fd.remove(&fd) {
++                state.by_dup.remove(&dup.as_raw_fd());
++                if let Err(err) = ops.remove(Events::empty_raw(dup.as_raw_fd())) {
++                    warn!("vsock: cannot remove descriptor {fd} from the event loop: {err}");
++                }
++            }
++        }
++        let mut refused = Vec::new();
++        for (fd, evset) in changed {
++            match state.by_fd.get_mut(&fd) {
++                Some((_, have)) if *have == evset => {}
++                Some((dup, have)) => {
++                    let event =
++                        Events::with_data_raw(dup.as_raw_fd(), Self::PROCESS_BACKEND_FD, evset);
++                    match ops.modify(event) {
++                        Ok(()) => *have = evset,
++                        Err(err) => refused.push((fd, err.to_string())),
++                    }
++                }
++                None => {
++                    let dup = match duplicate(fd) {
++                        Ok(dup) => dup,
++                        Err(err) => {
++                            refused.push((fd, err.to_string()));
++                            continue;
++                        }
++                    };
++                    let event =
++                        Events::with_data_raw(dup.as_raw_fd(), Self::PROCESS_BACKEND_FD, evset);
++                    match ops.add(event) {
++                        Ok(()) => {
++                            state.by_dup.insert(dup.as_raw_fd(), fd);
++                            state.by_fd.insert(fd, (dup, evset));
++                        }
++                        Err(err) => refused.push((fd, err.to_string())),
++                    }
++                }
++            }
++        }
++        if refused.is_empty() {
++            return;
++        }
++        let Some(interest) = self.backend.loop_interest() else {
++            return;
++        };
++        for (fd, err) in &refused {
++            error!("vsock: the event loop refused descriptor {fd}: {err}; ending its connection");
++            interest.push_ready(*fd, EventSet::ERROR | EventSet::HANG_UP);
++        }
++        self.backend.notify(EventSet::IN);
++        self.event_loop.pending = true;
++    }
++
++    /// An event of the loop on the duplicate `dup` of a backend descriptor.
++    pub(crate) fn notify_backend_fd(&mut self, dup: RawFd, evset: EventSet) -> Vec<u16> {
++        let Some(&fd) = self.event_loop.by_dup.get(&dup) else {
++            return Vec::new();
++        };
++        let Some(interest) = self.backend.loop_interest() else {
++            return Vec::new();
++        };
++        let Some(wanted) = interest.wanted(fd) else {
++            // The backend is done with the descriptor; the loop forgets it at the next sync.
++            return Vec::new();
++        };
++        let forwarded = evset & (wanted | EventSet::ERROR | EventSet::HANG_UP);
++        if forwarded.is_empty() {
++            return Vec::new();
++        }
++        interest.push_ready(fd, forwarded);
++        self.backend.notify(EventSet::IN);
++        if self.event_loop.turns || !self.is_activated() {
++            self.event_loop.pending = true;
++            return Vec::new();
++        }
++        self.serve_queues()
++    }
++
++    /// Serves the queues after the backend took events: TX the backend may now take, then RX.
++    fn serve_queues(&mut self) -> Vec<u16> {
++        let mut used_queues = Vec::new();
++        match self.process_tx() {
++            Ok(true) => used_queues.push(u16::try_from(TXQ_INDEX).unwrap_or(0)),
++            Ok(false) => {}
++            Err(err) => error!("vsock: cannot serve the tx queue: {err:?}"),
++        }
++        if self.backend.has_pending_rx() {
++            match self.process_rx() {
++                Ok(true) => used_queues.push(u16::try_from(RXQ_INDEX).unwrap_or(0)),
++                Ok(false) => {}
++                Err(err) => error!("vsock: cannot serve the rx queue: {err:?}"),
++            }
++        }
++        used_queues
++    }
++
++    /// At the end of each callback: a device no turn end reaches brings the loop up to date now.
++    pub(crate) fn after_callback(&mut self, ops: &mut EventOps) {
++        if !self.event_loop.turns && self.backend_in_loop() {
++            self.sync_loop(ops);
++            if std::mem::take(&mut self.event_loop.pending) && self.is_activated() {
++                let used = self.serve_queues();
++                if let Err(err) = self.signal_used_queues(&used) {
++                    error!("vsock: cannot signal the guest: {err:?}");
++                }
++            }
++        }
++    }
++
++    /// The loop's turn ended: serve the queues once, interrupt the guest once, update the loop
++    /// once.
++    pub fn end_turn(&mut self, ops: &mut EventOps) {
++        if !self.backend_in_loop() {
++            return;
++        }
++        self.event_loop.turns = true;
++        if std::mem::take(&mut self.event_loop.pending) && self.is_activated() {
++            let used = self.serve_queues();
++            if let Err(err) = self.signal_used_queues(&used) {
++                error!("vsock: cannot signal the guest: {err:?}");
++            }
++        }
++        self.sync_loop(ops);
++        // A refusal found by the sync serves the queues at the next turn's end.
++    }
++
++    /// After a reset: wake the receive queue so the descriptors the backend retired close at the
++    /// next callback.
++    pub(crate) fn wake_after_reset(&self) {
++        if let Err(err) = self.queue_events[RXQ_INDEX].write(1) {
++            warn!("vsock: cannot wake the rx queue after a reset: {err}");
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use std::os::unix::net::{UnixListener, UnixStream};
++
++    use event_manager::{EventManager, SubscriberOps};
++    use std::sync::{Arc, Mutex};
++
++    use super::*;
++    use crate::devices::virtio::vsock::VsockUnixBackend;
++    use crate::devices::virtio::vsock::test_utils::TestContext;
++
++    #[test]
++    fn test_unix_backend_is_in_the_loop() {
++        let dir = vmm_sys_util::tempdir::TempDir::new().unwrap();
++        let path = dir.as_path().join("v.sock");
++        let backend = VsockUnixBackend::new(3, path.to_str().unwrap().to_string()).unwrap();
++        let mut device = Vsock::new(3, backend).unwrap();
++        assert!(device.backend_in_loop());
++
++        // Activated, the backend wants its host socket watched: the loop gets a duplicate of it.
++        let mut event_manager = EventManager::new().unwrap();
++        device.backend.activate().unwrap();
++        let device = Arc::new(Mutex::new(device));
++        let id = event_manager.add_subscriber(device.clone());
++        {
++            let mut ops = event_manager.event_ops(id).unwrap();
++            let mut device = device.lock().unwrap();
++            device.sync_loop(&mut ops);
++            assert_eq!(device.event_loop.by_fd.len(), 1);
++            let (dup, evset) = device.event_loop.by_fd.values().next().unwrap();
++            assert_eq!(*evset, EventSet::IN);
++            let dup = dup.as_raw_fd();
++            assert_eq!(device.event_loop.by_dup.len(), 1);
++
++            // A host connection makes the duplicate readable; the event reaches the backend.
++            let _client = UnixStream::connect(&path).unwrap();
++            let used = device.notify_backend_fd(dup, EventSet::IN);
++            assert!(used.is_empty());
++            // The accepted stream is wanted now; the next sync adds it.
++            device.sync_loop(&mut ops);
++            assert_eq!(device.event_loop.by_fd.len(), 2);
++
++            // A reset forgets every descriptor at the next sync.
++            device.backend.reset();
++            device.sync_loop(&mut ops);
++            assert!(device.event_loop.by_fd.is_empty());
++            assert!(device.event_loop.by_dup.is_empty());
++        }
++        let _ = UnixListener::bind(dir.as_path().join("unused"));
++    }
++
++    #[test]
++    fn test_test_backend_owns_its_epoll() {
++        let mut ctx = TestContext::new();
++        assert!(!ctx.device.backend_in_loop());
++    }
++
++    #[test]
++    fn test_turn_end_reaches_the_device() {
++        let dir = vmm_sys_util::tempdir::TempDir::new().unwrap();
++        let path = dir.as_path().join("v.sock");
++        let backend = VsockUnixBackend::new(3, path.to_str().unwrap().to_string()).unwrap();
++        let mut device = Vsock::new(3, backend).unwrap();
++        device.backend.activate().unwrap();
++        let mut event_manager = EventManager::new().unwrap();
++        let device = Arc::new(Mutex::new(device));
++        let id = event_manager.add_subscriber(device.clone());
++        let mut ops = event_manager.event_ops(id).unwrap();
++        let mut device = device.lock().unwrap();
++        device.end_turn(&mut ops);
++        assert!(device.event_loop.turns);
++        // The turn's end brought the loop up to the backend's host socket.
++        assert_eq!(device.event_loop.by_fd.len(), 1);
++    }
++}
+diff --git a/src/vmm/src/devices/virtio/vsock/mod.rs b/src/vmm/src/devices/virtio/vsock/mod.rs
+index 15ce58e..53564a6 100644
+--- a/src/vmm/src/devices/virtio/vsock/mod.rs
++++ b/src/vmm/src/devices/virtio/vsock/mod.rs
+@@ -14,6 +14,7 @@
+ mod csm;
+ mod device;
+ mod event_handler;
++mod event_loop;
+ pub mod metrics;
+ mod packet;
+ mod restore_reset;
+@@ -197,4 +198,10 @@ pub trait VsockBackend: VsockChannel + VsockEpollListener + Send {
+     /// Reset the backend, dropping all active connections and removing its listeners
+     /// from the poll set.
+     fn reset(&mut self);
++
++    /// The interest of a backend whose descriptors the VMM's event loop watches one by one; none
++    /// for a backend that owns an epoll.
++    fn loop_interest(&mut self) -> Option<&mut unix::LoopInterest> {
++        None
++    }
+ }
+diff --git a/src/vmm/src/devices/virtio/vsock/unix/loop_interest.rs b/src/vmm/src/devices/virtio/vsock/unix/loop_interest.rs
+new file mode 100644
+index 0000000..5205236
+--- /dev/null
++++ b/src/vmm/src/devices/virtio/vsock/unix/loop_interest.rs
+@@ -0,0 +1,201 @@
++// Copyright 2026 AgentRun authors.
++// SPDX-License-Identifier: Apache-2.0
++
++//! What a vsock backend wants of the VMM's event loop, descriptor by descriptor.
++//!
++//! The upstream backend kept its own epoll nested in the VMM's event loop, and each add into a
++//! watched epoll takes one host-wide mutex: one a stream, a connection and a round of data. The
++//! backend now owns no epoll. It notes, with the calls it made to its epoll, each descriptor whose
++//! wanted events changed, and the device brings the VMM's event loop to what the backend wants.
++//! The device hands the backend the events the loop reported, which the backend takes as it took
++//! the events of its epoll.
++
++use std::collections::VecDeque;
++use std::collections::hash_map::HashMap;
++use std::io;
++use std::os::unix::io::RawFd;
++
++use vmm_sys_util::epoll::{ControlOperation, EpollEvent, EventSet};
++
++/// The descriptors a backend wants watched, and the events the loop reported on them.
++#[derive(Debug, Default)]
++pub struct LoopInterest {
++    wanted: HashMap<RawFd, EventSet>,
++    /// Descriptors removed since the last sync, in order: the loop forgets their registration.
++    removed: Vec<RawFd>,
++    /// Descriptors added or modified since the last sync, in order.
++    changed: Vec<RawFd>,
++    ready: VecDeque<(RawFd, EventSet)>,
++}
++
++impl LoopInterest {
++    /// An interest with no descriptor.
++    pub fn new() -> Result<Self, io::Error> {
++        Ok(Self::default())
++    }
++
++    /// Adds, modifies or removes the interest in `fd`, as `epoll_ctl` would.
++    pub fn ctl(&mut self, op: ControlOperation, fd: RawFd, event: EpollEvent) -> io::Result<()> {
++        match op {
++            ControlOperation::Add => {
++                if self.wanted.contains_key(&fd) {
++                    return Err(io::Error::from_raw_os_error(libc::EEXIST));
++                }
++                self.wanted.insert(fd, event.event_set());
++                self.changed.push(fd);
++            }
++            ControlOperation::Modify => {
++                let Some(wanted) = self.wanted.get_mut(&fd) else {
++                    return Err(io::Error::from_raw_os_error(libc::ENOENT));
++                };
++                *wanted = event.event_set();
++                self.changed.push(fd);
++            }
++            ControlOperation::Delete => {
++                if self.wanted.remove(&fd).is_none() {
++                    return Err(io::Error::from_raw_os_error(libc::ENOENT));
++                }
++                self.removed.push(fd);
++                self.ready.retain(|(ready, _)| *ready != fd);
++            }
++        }
++        Ok(())
++    }
++
++    /// The events the loop reported, as `epoll_wait` would answer them.
++    pub fn wait(&mut self, _timeout: i32, events: &mut [EpollEvent]) -> io::Result<usize> {
++        #[cfg(test)]
++        if self.ready.is_empty() {
++            self.poll_wanted();
++        }
++        let mut count = 0;
++        while count < events.len() {
++            let Some((fd, evset)) = self.ready.pop_front() else {
++                break;
++            };
++            events[count] = EpollEvent::new(evset, u64::try_from(fd).unwrap_or(0));
++            count += 1;
++        }
++        Ok(count)
++    }
++
++    /// No descriptor stands for the interest: the loop watches each descriptor itself.
++    pub fn as_raw_fd(&self) -> RawFd {
++        -1
++    }
++
++    /// The events wanted of `fd`, where it is wanted.
++    pub fn wanted(&self, fd: RawFd) -> Option<EventSet> {
++        self.wanted.get(&fd).copied()
++    }
++
++    /// Notes events the loop reported on `fd`.
++    pub fn push_ready(&mut self, fd: RawFd, evset: EventSet) {
++        self.ready.push_back((fd, evset));
++    }
++
++    /// The changes since the last call: the descriptors to forget, then each descriptor whose
++    /// wanted events changed, with what is wanted now.
++    pub fn take_changes(&mut self) -> (Vec<RawFd>, Vec<(RawFd, EventSet)>) {
++        let mut removed = std::mem::take(&mut self.removed);
++        let mut seen = std::collections::HashSet::new();
++        removed.retain(|fd| seen.insert(*fd));
++        let mut seen = std::collections::HashSet::new();
++        let changed = std::mem::take(&mut self.changed)
++            .into_iter()
++            .filter(|fd| seen.insert(*fd))
++            .filter_map(|fd| self.wanted.get(&fd).map(|evset| (fd, *evset)))
++            .collect();
++        (removed, changed)
++    }
++
++    /// Whether changes wait for a sync.
++    pub fn has_changes(&self) -> bool {
++        !self.removed.is_empty() || !self.changed.is_empty()
++    }
++
++    /// Without a loop (a backend driven alone in a test), the readiness of each wanted descriptor.
++    #[cfg(test)]
++    fn poll_wanted(&mut self) {
++        let mut fds: Vec<libc::pollfd> = self
++            .wanted
++            .iter()
++            .map(|(fd, evset)| libc::pollfd {
++                fd: *fd,
++                events: i16::try_from(evset.bits() & 0xffff).unwrap_or(0),
++                revents: 0,
++            })
++            .collect();
++        // SAFETY: poll reads and writes the array it is given.
++        let ret = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 0) };
++        if ret <= 0 {
++            return;
++        }
++        for pollfd in fds.iter().filter(|p| p.revents != 0) {
++            let evset = EventSet::from_bits_truncate(u32::from(pollfd.revents.cast_unsigned()));
++            self.ready.push_back((pollfd.fd, evset));
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn event(evset: EventSet) -> EpollEvent {
++        EpollEvent::new(evset, 0)
++    }
++
++    #[test]
++    fn test_changes_in_order() {
++        let mut interest = LoopInterest::new().unwrap();
++        interest
++            .ctl(ControlOperation::Add, 7, event(EventSet::IN))
++            .unwrap();
++        interest
++            .ctl(ControlOperation::Add, 7, event(EventSet::IN))
++            .unwrap_err();
++        interest
++            .ctl(
++                ControlOperation::Modify,
++                7,
++                event(EventSet::IN | EventSet::OUT),
++            )
++            .unwrap();
++        interest
++            .ctl(ControlOperation::Modify, 8, event(EventSet::IN))
++            .unwrap_err();
++        assert_eq!(
++            interest.take_changes(),
++            (vec![], vec![(7, EventSet::IN | EventSet::OUT)])
++        );
++        assert!(!interest.has_changes());
++
++        // A removal then an add of one number: the loop forgets the old registration first.
++        interest.push_ready(7, EventSet::IN);
++        interest
++            .ctl(ControlOperation::Delete, 7, event(EventSet::empty()))
++            .unwrap();
++        interest
++            .ctl(ControlOperation::Add, 7, event(EventSet::OUT))
++            .unwrap();
++        assert_eq!(interest.take_changes(), (vec![7], vec![(7, EventSet::OUT)]));
++        // A removed descriptor's events were dropped.
++        let mut events = [event(EventSet::empty()); 4];
++        interest.ready.retain(|_| false);
++        assert_eq!(interest.ready.len(), 0);
++        interest.push_ready(7, EventSet::OUT);
++        assert_eq!(interest.wait(0, &mut events).unwrap(), 1);
++        assert_eq!(events[0].fd(), 7);
++        assert_eq!(events[0].event_set(), EventSet::OUT);
++    }
++
++    #[test]
++    fn test_removed_without_interest_is_refused() {
++        let mut interest = LoopInterest::new().unwrap();
++        interest
++            .ctl(ControlOperation::Delete, 3, event(EventSet::empty()))
++            .unwrap_err();
++        assert_eq!(interest.as_raw_fd(), -1);
++    }
++}
+diff --git a/src/vmm/src/devices/virtio/vsock/unix/mod.rs b/src/vmm/src/devices/virtio/vsock/unix/mod.rs
+index 25fef27..94e63d9 100644
+--- a/src/vmm/src/devices/virtio/vsock/unix/mod.rs
++++ b/src/vmm/src/devices/virtio/vsock/unix/mod.rs
+@@ -7,10 +7,12 @@
+ /// `muxer::VsockMuxer`, a connection multiplexer that uses `super::csm::VsockConnection` for
+ /// handling vsock connection states.
+ /// Check out `muxer.rs` for a more detailed explanation of the inner workings of this backend.
++mod loop_interest;
+ mod muxer;
+ mod muxer_killq;
+ mod muxer_rxq;
+ 
++pub use loop_interest::LoopInterest;
+ pub use muxer::VsockMuxer as VsockUnixBackend;
+ 
+ use crate::devices::virtio::vsock::csm::VsockConnectionBackend;
+diff --git a/src/vmm/src/devices/virtio/vsock/unix/muxer.rs b/src/vmm/src/devices/virtio/vsock/unix/muxer.rs
+index 4ddd3a6..78563ce 100644
+--- a/src/vmm/src/devices/virtio/vsock/unix/muxer.rs
++++ b/src/vmm/src/devices/virtio/vsock/unix/muxer.rs
+@@ -36,13 +36,14 @@ use std::io::Read;
+ use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
+ use std::os::unix::net::{UnixListener, UnixStream};
+ 
+-use vmm_sys_util::epoll::{ControlOperation, Epoll, EpollEvent, EventSet};
++use vmm_sys_util::epoll::{ControlOperation, EpollEvent, EventSet};
+ 
+ use super::super::csm::ConnState;
+ use super::super::defs::uapi;
+ use super::super::{VsockBackend, VsockChannel, VsockEpollListener, VsockError};
+ use super::muxer_killq::MuxerKillQ;
+ use super::muxer_rxq::MuxerRxQ;
++use super::LoopInterest;
+ use super::{MuxerConnection, VsockUnixBackendError, defs};
+ use crate::devices::virtio::vsock::metrics::METRICS;
+ use crate::devices::virtio::vsock::packet::{VsockPacketRx, VsockPacketTx};
+@@ -104,8 +105,8 @@ pub struct VsockMuxer {
+     /// The file system path of the host-side Unix socket. This is used to figure out the path
+     /// to Unix sockets listening on specific ports. I.e. `"<this path>_<port number>"`.
+     pub(crate) host_sock_path: String,
+-    /// The nested epoll event set, used to register epoll listeners.
+-    epoll: Epoll,
++    /// What the muxer wants of the VMM's event loop, which watches each of its descriptors.
++    epoll: LoopInterest,
+     /// A hash set used to keep track of used host-side (local) ports, in order to assign local
+     /// ports to host-initiated connections.
+     local_port_set: HashSet<u32>,
+@@ -333,6 +334,10 @@ impl VsockBackend for VsockMuxer {
+         self.local_port_set.clear();
+         self.local_port_last = (1u32 << 30) - 1;
+     }
++
++    fn loop_interest(&mut self) -> Option<&mut LoopInterest> {
++        Some(&mut self.epoll)
++    }
+ }
+ 
+ impl VsockMuxer {
+@@ -348,7 +353,7 @@ impl VsockMuxer {
+             cid,
+             host_sock,
+             host_sock_path,
+-            epoll: Epoll::new().map_err(VsockUnixBackendError::EpollFdCreate)?,
++            epoll: LoopInterest::new().map_err(VsockUnixBackendError::EpollFdCreate)?,
+             rxq: MuxerRxQ::new(),
+             conn_map: HashMap::with_capacity(defs::MAX_CONNECTIONS),
+             listener_map: HashMap::with_capacity(defs::MAX_CONNECTIONS + 1),

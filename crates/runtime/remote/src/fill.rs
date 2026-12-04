@@ -1,0 +1,707 @@
+//! Fills: a job's objects read one at a time, in the Fill class, with 8 extents of 4 MiB in
+//! flight, into one directory of the hydration store (or the publication store).
+//!
+//! - **Placement**: the directory that holds the object already; in a store of one directory,
+//!   that directory; otherwise the first by name whose filesystem, as the last measurement says,
+//!   stays at or below `capacity.disk.refuse_above` with it, and where none has room the first
+//!   anyway (whether to fill is the control process's call). Only a store of no directory
+//!   refuses.
+//! - **A pass**: the staging name is held under an exclusive lock, which is the cross-process
+//!   "busy" answer, and a busy pass fetches nothing. An interrupted assembly resumes from its
+//!   whole chunks (in digest mode its prefix is hashed again). A digest mismatch discards the
+//!   file and withdraws its chunks. A publish is tried 4 times.
+//! - Each 16 KiB chunk read back from the sparse cache is checked against its CRC32C by the
+//!   broker; the whole object against its digest only where `hydration.verify_digest` is set.
+//! - Each object is reported filled, held, warmed, busy or failed.
+//! - A fill into the publication store refuses memory jobs, hot ranges and partial objects, and
+//!   cancels when its last caller leaves.
+
+use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom};
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use agentrun_artifact_format::ObjectName;
+use agentrun_identity::ObjectDigest;
+use agentrun_remote_reads::{
+    BrokerConfig, BrokerKind, BrokerSettings, CHUNK, ChunkStore, Engine, ObjectRef, PeerSources,
+    RangeBroker, ReadKind, RemoteSource, RequestClass,
+};
+use parking_lot::Mutex;
+use sha2::{Digest, Sha256};
+use tokio::runtime::Handle;
+use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
+
+use crate::error::{RemoteError, Result};
+use crate::metrics::METRICS;
+use crate::records::RecordVersion;
+use crate::records::jobs::{
+    Fate, HotOutcome, HotRange, HydrationJob, HydratorOutcome, JobKind, ObjectFate, valid_key,
+};
+
+/// Extents in flight for one object.
+pub const EXTENTS_IN_FLIGHT: usize = 8;
+/// The bytes of one extent.
+pub const EXTENT_BYTES: u64 = 4 << 20;
+/// Times a publish is tried.
+pub const PUBLISH_ATTEMPTS: u32 = 4;
+/// The staging directory inside a store directory.
+pub const STAGING_DIR: &str = ".staging";
+
+/// Which store a fill fills.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FillTarget {
+    Hydration,
+    Publication,
+}
+
+/// The directories of one store, ranked by name, and the last measurement of each one's
+/// filesystem.
+#[derive(Debug)]
+pub struct StoreDirs {
+    dirs: Vec<PathBuf>,
+    refuse_above_percent: u64,
+    measured: Mutex<HashMap<PathBuf, (u64, u64)>>,
+}
+
+impl StoreDirs {
+    /// A store over `dirs`, refusing room past `refuse_above_percent` used.
+    pub fn new(mut dirs: Vec<PathBuf>, refuse_above_percent: u64) -> Self {
+        dirs.sort();
+        dirs.dedup();
+        StoreDirs {
+            dirs,
+            refuse_above_percent,
+            measured: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The directories, ranked.
+    pub fn dirs(&self) -> &[PathBuf] {
+        &self.dirs
+    }
+
+    /// Records a measurement: `used` of `total` bytes of `dir`'s filesystem.
+    pub fn note(&self, dir: &Path, used: u64, total: u64) {
+        self.measured
+            .lock()
+            .insert(dir.to_path_buf(), (used, total));
+    }
+
+    /// Measures every directory's filesystem now. Blocking.
+    pub fn measure(&self) {
+        for dir in &self.dirs {
+            if let Ok(stat) = rustix::fs::statvfs(dir) {
+                let total = stat.f_blocks.saturating_mul(stat.f_frsize);
+                let free = stat.f_bavail.saturating_mul(stat.f_frsize);
+                self.note(dir, total.saturating_sub(free), total);
+            }
+        }
+    }
+
+    /// The directory that holds `name` whole at `size`, if one does.
+    pub fn holder(&self, name: &ObjectName, size: u64) -> Option<PathBuf> {
+        self.dirs.iter().find_map(|dir| {
+            let path = dir.join(name.to_string());
+            std::fs::metadata(&path)
+                .ok()
+                .filter(|m| m.is_file() && m.len() == size)
+                .map(|_| dir.clone())
+        })
+    }
+
+    /// The directory a new object of `size` bytes goes to: in a store of one directory, that
+    /// one, measuring nothing; otherwise the first whose filesystem stays at or below the bound
+    /// with it (one not measured has no room), and the first anyway where none has room.
+    pub fn place(&self, size: u64) -> Option<PathBuf> {
+        match self.dirs.as_slice() {
+            [] => None,
+            [only] => Some(only.clone()),
+            [first, ..] => {
+                let measured = self.measured.lock();
+                let fits = self.dirs.iter().find(|dir| {
+                    measured.get(*dir).is_some_and(|(used, total)| {
+                        *total > 0
+                            && used.saturating_add(size).saturating_mul(100)
+                                <= total.saturating_mul(self.refuse_above_percent)
+                    })
+                });
+                Some(fits.unwrap_or(first).clone())
+            }
+        }
+    }
+}
+
+/// What fills read with.
+#[derive(Debug, Clone)]
+pub struct FillSources {
+    /// The engine every broker draws from.
+    pub engine: Arc<Engine>,
+    /// The sparse cache.
+    pub cache: Option<Arc<dyn ChunkStore>>,
+    /// The admitted remote sources, an origin first.
+    pub sources: Vec<Arc<dyn RemoteSource>>,
+    /// The peers, if dynamic peers are on.
+    pub peers: Option<Arc<dyn PeerSources>>,
+}
+
+/// How fills behave.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FillSettings {
+    /// Check each whole object against its digest.
+    pub verify_digest: bool,
+}
+
+struct Running {
+    cancel: CancellationToken,
+    done: watch::Receiver<Option<HydratorOutcome>>,
+    callers: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// The fills of one process.
+pub struct Fills {
+    hydration: Arc<StoreDirs>,
+    publication: Option<Arc<StoreDirs>>,
+    sources: FillSources,
+    settings: FillSettings,
+    runtime: Handle,
+    running: Mutex<HashMap<(FillTarget, String), Running>>,
+}
+
+impl std::fmt::Debug for Fills {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Fills")
+            .field("hydration", &self.hydration.dirs())
+            .field("running", &self.running.lock().len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// A caller of a fill: its leaving cancels a publication-store fill no caller waits for.
+struct Caller {
+    callers: Arc<std::sync::atomic::AtomicUsize>,
+    cancel: CancellationToken,
+    target: FillTarget,
+}
+
+impl Drop for Caller {
+    fn drop(&mut self) {
+        let left = self
+            .callers
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
+            == 1;
+        if left && self.target == FillTarget::Publication {
+            self.cancel.cancel();
+        }
+    }
+}
+
+impl Fills {
+    /// Fills into `hydration` (and `publication` where the node keeps one) from `sources`.
+    pub fn new(
+        hydration: Arc<StoreDirs>,
+        publication: Option<Arc<StoreDirs>>,
+        sources: FillSources,
+        settings: FillSettings,
+        runtime: Handle,
+    ) -> Arc<Self> {
+        Arc::new(Fills {
+            hydration,
+            publication,
+            sources,
+            settings,
+            runtime,
+            running: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// The hydration store.
+    pub fn hydration(&self) -> &Arc<StoreDirs> {
+        &self.hydration
+    }
+
+    /// A broker of the Fill class over the process's sources and `complete` stores.
+    pub fn broker(&self, class: RequestClass) -> Result<RangeBroker> {
+        let settings = BrokerSettings {
+            kind: BrokerKind::Fill,
+            background_class: class,
+            readahead: false,
+            ..BrokerSettings::default()
+        };
+        RangeBroker::new(
+            Arc::clone(&self.sources.engine),
+            BrokerConfig {
+                settings,
+                complete: Vec::new(),
+                cache: self.sources.cache.clone(),
+                sources: self.sources.sources.clone(),
+                peers: self.sources.peers.clone(),
+            },
+            self.runtime.clone(),
+        )
+        .map_err(|source| RemoteError::Read {
+            source,
+            location: snafu::location!(),
+        })
+    }
+
+    /// Fills `job` into `target`, or waits for the fill of its key already running.
+    pub async fn fill(
+        self: &Arc<Self>,
+        job: HydrationJob,
+        target: FillTarget,
+    ) -> Result<HydratorOutcome> {
+        if !valid_key(&job.key) {
+            return Err(RemoteError::refused(
+                format!("a fill key {:?} is not valid", job.key),
+                false,
+            ));
+        }
+        if target == FillTarget::Publication {
+            if job.kind != JobKind::Rootfs || job.hot.is_some() {
+                return Err(RemoteError::refused(
+                    "a fill into the publication store takes complete disk objects only",
+                    false,
+                ));
+            }
+            if job.objects.iter().any(|o| !o.extents.is_empty()) {
+                return Err(RemoteError::refused(
+                    "a fill into the publication store takes no partial object",
+                    false,
+                ));
+            }
+            if self.publication.is_none() {
+                return Err(RemoteError::refused(
+                    "this node keeps no publication store",
+                    false,
+                ));
+            }
+        }
+        let key = (target, job.key.clone());
+        let (mut done, caller) = {
+            let mut running = self.running.lock();
+            match running.get(&key) {
+                Some(run) => {
+                    run.callers
+                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    (
+                        run.done.clone(),
+                        Caller {
+                            callers: Arc::clone(&run.callers),
+                            cancel: run.cancel.clone(),
+                            target,
+                        },
+                    )
+                }
+                None => {
+                    let cancel = CancellationToken::new();
+                    let (sender, receiver) = watch::channel(None);
+                    let callers = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+                    running.insert(
+                        key.clone(),
+                        Running {
+                            cancel: cancel.clone(),
+                            done: receiver.clone(),
+                            callers: Arc::clone(&callers),
+                        },
+                    );
+                    let this = Arc::clone(self);
+                    let stop = cancel.clone();
+                    let run_key = key.clone();
+                    tokio::spawn(async move {
+                        let outcome = this.run(&job, target, &stop).await;
+                        sender.send_replace(Some(outcome));
+                        this.running.lock().remove(&run_key);
+                    });
+                    (
+                        receiver,
+                        Caller {
+                            callers,
+                            cancel,
+                            target,
+                        },
+                    )
+                }
+            }
+        };
+        let outcome = loop {
+            if let Some(outcome) = done.borrow_and_update().clone() {
+                break Ok(outcome);
+            }
+            if done.changed().await.is_err() {
+                break Err(RemoteError::refused(
+                    "the fill ended without an outcome",
+                    true,
+                ));
+            }
+        };
+        drop(caller);
+        outcome
+    }
+
+    /// Stops the fill of `key`, if one runs; what it assembled stays.
+    pub fn cancel(&self, target: FillTarget, key: &str) -> bool {
+        match self.running.lock().get(&(target, key.to_string())) {
+            Some(run) => {
+                run.cancel.cancel();
+                true
+            }
+            None => false,
+        }
+    }
+
+    async fn run(
+        self: &Arc<Self>,
+        job: &HydrationJob,
+        target: FillTarget,
+        stop: &CancellationToken,
+    ) -> HydratorOutcome {
+        let store = match target {
+            FillTarget::Hydration => Arc::clone(&self.hydration),
+            FillTarget::Publication => match &self.publication {
+                Some(store) => Arc::clone(store),
+                None => Arc::clone(&self.hydration),
+            },
+        };
+        let mut fates = Vec::with_capacity(job.objects.len());
+        let broker = self.broker(RequestClass::Fill);
+        for object in &job.objects {
+            let fate = if stop.is_cancelled() {
+                Fate::Failed {
+                    reason: "the fill was cancelled".into(),
+                }
+            } else {
+                match &broker {
+                    Ok(broker) => self.fill_object(broker, &store, object, stop).await,
+                    Err(error) => Fate::Failed {
+                        reason: error.to_string(),
+                    },
+                }
+            };
+            match &fate {
+                Fate::Filled => METRICS.fill_objects_total.inc(),
+                Fate::Failed { .. } => METRICS.fill_failures_total.inc(),
+                _ => {}
+            }
+            fates.push(ObjectFate {
+                digest: object.digest,
+                fate,
+            });
+        }
+        let hot = job.hot.as_ref().map(|_| HotOutcome {
+            failure: Some("hot fills are not served by this remote process".into()),
+            ..HotOutcome::default()
+        });
+        HydratorOutcome {
+            version: RecordVersion::CURRENT,
+            objects: fates,
+            hot,
+        }
+    }
+
+    async fn fill_object(
+        &self,
+        broker: &RangeBroker,
+        store: &Arc<StoreDirs>,
+        object: &crate::records::jobs::JobObject,
+        stop: &CancellationToken,
+    ) -> Fate {
+        let name = ObjectName::Content(object.digest);
+        let reference = ObjectRef::new(name, object.size).with_copy(object.copy);
+        if !object.extents.is_empty() {
+            return self.warm(broker, &reference, object, stop).await;
+        }
+        if store.holder(&name, object.size).is_some() {
+            return Fate::Held;
+        }
+        let Some(dir) = store.place(object.size) else {
+            return Fate::Failed {
+                reason: "the store has no directory".into(),
+            };
+        };
+        let verify = self.settings.verify_digest;
+        let staging_dir = dir.join(STAGING_DIR);
+        let staging = staging_dir.join(name.to_string());
+        let size = object.size;
+        let claimed =
+            tokio::task::spawn_blocking(move || Staging::claim(&staging, size, verify)).await;
+        let mut staging = match claimed {
+            Ok(Ok(Some(staging))) => staging,
+            Ok(Ok(None)) => return Fate::Busy,
+            Ok(Err(error)) => {
+                return Fate::Failed {
+                    reason: format!("cannot stage {name}: {error}"),
+                };
+            }
+            Err(error) => {
+                return Fate::Failed {
+                    reason: error.to_string(),
+                };
+            }
+        };
+        let before = broker.stats().fetched_bytes;
+        let assembled = assemble(
+            broker,
+            &reference,
+            ReadKind::Fill,
+            &staging.file,
+            staging.whole,
+            staging.hasher.as_mut(),
+            stop,
+        )
+        .await;
+        match assembled {
+            Ok(whole) => staging.whole = whole,
+            Err(reason) => return Fate::Failed { reason },
+        }
+        METRICS
+            .fill_bytes_total
+            .add(broker.stats().fetched_bytes.saturating_sub(before));
+        let target = dir.join(name.to_string());
+        let digest = object.digest;
+        let published = tokio::task::spawn_blocking(move || staging.publish(&target, digest)).await;
+        match published {
+            Ok(Ok(())) => Fate::Filled,
+            Ok(Err(PublishError::Digest)) => {
+                let _ = broker.withdraw(&reference, 0, size).await;
+                Fate::Failed {
+                    reason: format!("{name} does not hash to its digest"),
+                }
+            }
+            Ok(Err(PublishError::Io(error))) => Fate::Failed {
+                reason: format!("cannot publish {name}: {error}"),
+            },
+            Err(error) => Fate::Failed {
+                reason: error.to_string(),
+            },
+        }
+    }
+
+    async fn warm(
+        &self,
+        broker: &RangeBroker,
+        reference: &ObjectRef,
+        object: &crate::records::jobs::JobObject,
+        stop: &CancellationToken,
+    ) -> Fate {
+        let before = broker.stats().fetched_bytes;
+        for extent in &object.extents {
+            let end = extent.offset.saturating_add(extent.length).min(object.size);
+            let mut at = extent.offset;
+            while at < end {
+                if stop.is_cancelled() {
+                    return Fate::Failed {
+                        reason: "the fill was cancelled".into(),
+                    };
+                }
+                let len = (end - at).min(EXTENT_BYTES);
+                let mut buf = vec![0u8; len as usize];
+                if let Err(error) = broker.read(reference, at, &mut buf, ReadKind::Fill).await {
+                    return Fate::Failed {
+                        reason: error.to_string(),
+                    };
+                }
+                at += len;
+            }
+        }
+        Fate::Warmed {
+            fetched_bytes: broker.stats().fetched_bytes.saturating_sub(before),
+        }
+    }
+
+    /// Withdraws `ranges` a hot fill brought into the sparse cache: answers the chunks
+    /// withdrawn and the bytes handed back.
+    pub async fn forget(&self, ranges: &[HotRange]) -> Result<(u64, u64)> {
+        let broker = self.broker(RequestClass::Fill)?;
+        let mut chunks = 0;
+        let mut bytes = 0;
+        for range in ranges {
+            let reference = ObjectRef::new(ObjectName::Content(range.digest), range.size);
+            for extent in &range.extents {
+                let span = reference.chunk_span(extent.offset, extent.length);
+                let (_, length) = reference.byte_span(&span);
+                broker
+                    .withdraw(&reference, extent.offset, extent.length)
+                    .await
+                    .map_err(|source| RemoteError::Read {
+                        source,
+                        location: snafu::location!(),
+                    })?;
+                chunks += span.end - span.start;
+                bytes += length;
+            }
+        }
+        Ok((chunks, bytes))
+    }
+}
+
+/// A staged object: its file, under an exclusive lock, and how much of it is whole.
+struct Staging {
+    file: File,
+    path: PathBuf,
+    size: u64,
+    whole: u64,
+    hasher: Option<Sha256>,
+}
+
+enum PublishError {
+    Digest,
+    Io(io::Error),
+}
+
+impl Staging {
+    /// Claims `path` for an object of `size` bytes; `None` where another pass holds it. An
+    /// interrupted assembly resumes from its whole chunks.
+    fn claim(path: &Path, size: u64, verify: bool) -> io::Result<Option<Staging>> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => {}
+            Err(rustix::io::Errno::WOULDBLOCK) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        }
+        let held = file.metadata()?.len();
+        let whole = if held == size {
+            size
+        } else {
+            (held.min(size) / CHUNK) * CHUNK
+        };
+        if held != whole {
+            file.set_len(whole)?;
+        }
+        let mut staging = Staging {
+            file,
+            path: path.to_path_buf(),
+            size,
+            whole,
+            hasher: verify.then(Sha256::new),
+        };
+        if verify && whole > 0 {
+            staging.rehash()?;
+        }
+        Ok(Some(staging))
+    }
+
+    fn rehash(&mut self) -> io::Result<()> {
+        let Some(hasher) = self.hasher.as_mut() else {
+            return Ok(());
+        };
+        let mut file = &self.file;
+        file.seek(SeekFrom::Start(0))?;
+        let mut left = self.whole;
+        let mut buf = vec![0u8; 1 << 20];
+        while left > 0 {
+            let want = left.min(buf.len() as u64) as usize;
+            file.read_exact(&mut buf[..want])?;
+            hasher.update(&buf[..want]);
+            left -= want as u64;
+        }
+        Ok(())
+    }
+
+    fn publish(self, target: &Path, digest: ObjectDigest) -> Result<(), PublishError> {
+        if self.whole != self.size {
+            return Err(PublishError::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "the staged object is not whole",
+            )));
+        }
+        if let Some(hasher) = self.hasher {
+            let hashed: [u8; 32] = hasher.finalize().into();
+            if hashed != *digest.as_bytes() {
+                let _ = std::fs::remove_file(&self.path);
+                return Err(PublishError::Digest);
+            }
+        }
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            match std::fs::rename(&self.path, target) {
+                Ok(()) => return Ok(()),
+                Err(error) if attempt < PUBLISH_ATTEMPTS => {
+                    tracing::debug!(%error, attempt, "a fill's publish is tried again");
+                    std::thread::sleep(Duration::from_millis(10 * u64::from(attempt)));
+                }
+                Err(error) => return Err(PublishError::Io(error)),
+            }
+        }
+    }
+}
+
+/// Reads `object` from byte `from` to its end through `broker` as `kind`, 8 extents in flight,
+/// writing each into `file` in order (and into `hasher` where given); answers the bytes whole.
+pub(crate) async fn assemble(
+    broker: &RangeBroker,
+    object: &ObjectRef,
+    kind: ReadKind,
+    file: &File,
+    from: u64,
+    mut hasher: Option<&mut Sha256>,
+    stop: &CancellationToken,
+) -> std::result::Result<u64, String> {
+    let size = object.size;
+    let mut next = from;
+    let mut whole = from;
+    let mut reads = tokio::task::JoinSet::new();
+    let mut landed: std::collections::BTreeMap<u64, Vec<u8>> = std::collections::BTreeMap::new();
+    loop {
+        while reads.len() < EXTENTS_IN_FLIGHT && next < size {
+            let offset = next;
+            let len = (size - offset).min(EXTENT_BYTES);
+            next += len;
+            let broker = broker.clone();
+            let object = *object;
+            reads.spawn(async move {
+                let mut buf = vec![0u8; len as usize];
+                broker
+                    .read(&object, offset, &mut buf, kind)
+                    .await
+                    .map(|()| (offset, buf))
+                    .map_err(|e| e.to_string())
+            });
+        }
+        let Some(joined) = (tokio::select! {
+            joined = reads.join_next() => joined,
+            () = stop.cancelled() => return Err("the read was cancelled".into()),
+        }) else {
+            break;
+        };
+        let (offset, buf) = joined.map_err(|e| e.to_string())??;
+        landed.insert(offset, buf);
+        while let Some(buf) = landed.remove(&whole) {
+            let at = whole;
+            let target = file.try_clone().map_err(|e| e.to_string())?;
+            let written =
+                tokio::task::spawn_blocking(move || target.write_all_at(&buf, at).map(|()| buf))
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .map_err(|e| e.to_string())?;
+            whole += written.len() as u64;
+            if let Some(hasher) = hasher.as_deref_mut() {
+                hasher.update(&written);
+            }
+        }
+    }
+    if whole != size {
+        return Err(format!(
+            "{whole} of {size} bytes of {} were assembled",
+            object.name
+        ));
+    }
+    Ok(whole)
+}
+
+#[cfg(test)]
+#[path = "fill.test.rs"]
+mod tests;

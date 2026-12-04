@@ -1,0 +1,366 @@
+use agentrun_cp_placement::engine::{Reason, Unplaceable};
+use agentrun_error::{HttpStatus, OperationKind, PublicCode};
+use agentrun_scheduling::{FailureClass, NodeErrorCode, RejectionCode, Unplaced};
+
+use super::*;
+
+fn code(why: Reason) -> (PublicCode, HttpStatus, bool) {
+    let answer = refusal(&why).public_answer(OperationKind::Create);
+    (answer.code, answer.status, answer.retryable)
+}
+
+#[test]
+fn every_unplaced_create_has_its_public_answer() {
+    assert_eq!(
+        code(Reason::QueueFull),
+        (
+            PublicCode::CapacityUnavailable,
+            HttpStatus::TOO_MANY_REQUESTS,
+            true
+        ),
+        "the tenant's own queue is full"
+    );
+    assert_eq!(code(Reason::QuotaExceeded).0, PublicCode::QuotaExceeded);
+    assert_eq!(
+        code(Reason::Unsupported).0,
+        PublicCode::UnsupportedCombination
+    );
+    assert_eq!(
+        code(Reason::Unplaced(Unplaced::OutcomeAmbiguous)),
+        (
+            PublicCode::CreateOutcomeAmbiguous,
+            HttpStatus::INTERNAL_SERVER_ERROR,
+            false
+        )
+    );
+    assert_eq!(
+        code(Reason::Failed {
+            class: FailureClass::Ambiguous,
+            code: NodeErrorCode::Ambiguous
+        })
+        .0,
+        PublicCode::CreateOutcomeAmbiguous
+    );
+    assert_eq!(
+        code(Reason::Failed {
+            class: FailureClass::GuestFault,
+            code: NodeErrorCode::GuestNotReady
+        })
+        .0,
+        PublicCode::SandboxNotReady
+    );
+    assert_eq!(
+        code(Reason::Unplaced(Unplaced::NoCapacity)),
+        (
+            PublicCode::CapacityUnavailable,
+            HttpStatus::SERVICE_UNAVAILABLE,
+            true
+        )
+    );
+    assert_eq!(
+        code(Reason::DeadlineExceeded).0,
+        PublicCode::CapacityUnavailable
+    );
+    assert_eq!(
+        code(Reason::Unplaced(Unplaced::SnapshotNotReady)).0,
+        PublicCode::SnapshotNotReady
+    );
+    assert_eq!(
+        code(Reason::Rejected(RejectionCode::InvalidRequest)).0,
+        PublicCode::InvalidRequest
+    );
+}
+
+#[test]
+fn the_default_network_is_native_with_an_empty_selection() {
+    let network = default_network();
+    assert_eq!(network.egress_mode, public::EgressMode::Native);
+    assert_eq!(network.adapter_profile_version, 1);
+    assert!(network.policy.restrictions.is_empty());
+    assert!(network.policy.grants.is_none());
+    let value = serde_json::to_value(&network).unwrap();
+    agentrun_api::models::NetworkInput::validate(&value).unwrap();
+}
+
+use agentrun_api::validate::Validated;
+
+#[test]
+fn only_a_create_that_left_no_sandbox_gives_its_quota_charge_back() {
+    let node = agentrun_scheduling::NodeKey::new(
+        agentrun_identity::NodeId::parse("nodea").unwrap(),
+        agentrun_identity::InstanceId::from_uuid(agentrun_identity::Uuid::from_bytes(
+            1u128.to_be_bytes(),
+        )),
+    );
+    let after = |reason: Reason, attempts: Vec<NodeKey>| Unplaceable { reason, attempts };
+    // Nothing dispatched: nothing can be left.
+    assert!(leaves_no_sandbox(&after(
+        Reason::Unplaced(Unplaced::OutcomeAmbiguous),
+        Vec::new()
+    )));
+    // Every attempt ended for sure.
+    assert!(leaves_no_sandbox(&after(
+        Reason::Unplaced(Unplaced::NoCapacity),
+        vec![node.clone()]
+    )));
+    assert!(leaves_no_sandbox(&after(
+        Reason::DeadlineExceeded,
+        vec![node.clone()]
+    )));
+    // An attempt may still hold a sandbox: the charge waits for the reconcile.
+    assert!(!leaves_no_sandbox(&after(
+        Reason::Unplaced(Unplaced::OutcomeAmbiguous),
+        vec![node.clone()]
+    )));
+    assert!(!leaves_no_sandbox(&after(
+        Reason::Failed {
+            class: FailureClass::Ambiguous,
+            code: NodeErrorCode::Ambiguous,
+        },
+        vec![node.clone()]
+    )));
+    assert!(!leaves_no_sandbox(&after(Reason::Cancelled, vec![node])));
+}
+
+fn node(
+    name: &str,
+    format: Option<(&str, u64)>,
+    templates: &[&str],
+    memory_mib: u64,
+) -> crate::nodes::NodeEntry {
+    crate::nodes::NodeEntry {
+        node_id: agentrun_identity::NodeId::parse(name).unwrap(),
+        instance: agentrun_identity::Uuid::now_v7(),
+        tag: agentrun_identity::NodeTag::parse("node0001").unwrap(),
+        control_origin: format!("https://{name}.test"),
+        data_plane_address: format!("https://{name}.data.test:443"),
+        fact_address: None,
+        peer: None,
+        restore_format: format.map(|(f, r)| (f.to_owned(), r)),
+        cpu_templates: templates.iter().map(|t| (*t).to_owned()).collect(),
+        memory_bytes: memory_mib * MIB,
+    }
+}
+
+fn class(family: &str, revision: u64, template: &str) -> internal::NodeClass {
+    internal::NodeClass {
+        restore_format: internal::RestoreFormat {
+            family: family.to_owned(),
+            revision,
+            virt: None,
+        },
+        cpu_template: template.to_owned(),
+    }
+}
+
+fn shape(adapter: u32) -> internal::GuestNetworkShape {
+    internal::GuestNetworkShape {
+        egress_mode: internal::EgressMode::Native,
+        adapter_profile_version: adapter,
+    }
+}
+
+/// A version with one startup checkpoint per `(class, network, built_at, ready)`.
+fn version(startups: &[(internal::NodeClass, u32, i64, bool)]) -> internal::StoreTemplateRecord {
+    let mut record = internal::StoreTemplateRecord {
+        owner: "t0a1b2c3".to_owned(),
+        name: "python".to_owned(),
+        version: 3,
+        ..internal::StoreTemplateRecord::default()
+    };
+    for (i, (class, adapter, built_at, ready)) in startups.iter().enumerate() {
+        let artifact_id = format!("art1-t0a1b2c3-0190000{i}-0000-8000-8000-000000000000");
+        record.startups.push(internal::TemplateStartup {
+            artifact_id: artifact_id.clone(),
+            vcpus: 2,
+            mem_mib: 1024,
+            network: shape(*adapter),
+            class: class.clone(),
+            built_at: *built_at,
+            ..internal::TemplateStartup::default()
+        });
+        record
+            .startup_artifacts
+            .push(internal::InternalArtifactRecord {
+                artifact_id,
+                tenant_id: "t0a1b2c3".to_owned(),
+                kind: internal::ArtifactKind::Snapshot,
+                state: if *ready {
+                    internal::ArtifactState::Ready
+                } else {
+                    internal::ArtifactState::Staging
+                },
+                manifest_digest: Some(format!("sha256:{}", "a".repeat(64))),
+                compatibility_fingerprint: Some("fp".to_owned()),
+                cpu_template: Some(class.cpu_template.clone()),
+                restore_format: Some(class.restore_format.clone()),
+                agent_wire: Some("1.0".to_owned()),
+                boot_fingerprint: Some("boot".to_owned()),
+                ready_revision: Some(1),
+                durable_locations: vec!["s3://bucket/x".to_owned()],
+                ..internal::InternalArtifactRecord::default()
+            });
+    }
+    record
+}
+
+#[test]
+fn a_startup_restore_takes_the_class_most_nodes_restore_under_its_network() {
+    let a = class("fc", 2, "t2");
+    let b = class("fc", 1, "t3");
+    let record = version(&[
+        (a.clone(), 1, 10, true),
+        (b.clone(), 1, 20, true),
+        (b.clone(), 2, 30, true),
+        (a.clone(), 1, 40, false),
+    ]);
+    assert!(has_ready_startup(&record));
+    let n1 = node("nodea", Some(("fc", 2)), &["t2"], 4096);
+    let n2 = node("nodeb", Some(("fc", 3)), &["t2", "t3"], 4096);
+    let n3 = node("nodec", Some(("fc", 1)), &["t3"], 4096);
+    let n4 = node("noded", None, &["t3"], 4096);
+    // A newer revision of the family restores; an older one, another template, or none does not.
+    assert!(restores_class(&n2, &a) && restores_class(&n2, &b));
+    assert!(!restores_class(&n3, &a) && !restores_class(&n4, &b));
+
+    // Two nodes restore `b`, two `a`: the newest among equals, under the create's network.
+    let (picked, ready) = pick_startup(&record, &shape(1), &[&n1, &n2, &n3]).unwrap();
+    assert_eq!(picked.built_at, 20);
+    assert_eq!(ready.artifact_id, picked.artifact_id);
+    let (picked, _) = pick_startup(&record, &shape(1), &[&n1, &n2]).unwrap();
+    assert_eq!(
+        picked.class, a,
+        "the class two nodes restore over the one of one"
+    );
+    let (picked, _) = pick_startup(&record, &shape(2), &[&n3]).unwrap();
+    assert_eq!(picked.built_at, 30);
+
+    let refused = pick_startup(&record, &shape(9), &[&n1]).unwrap_err();
+    assert_eq!(
+        refused.public_answer(OperationKind::Create).code,
+        PublicCode::SnapshotNotReady
+    );
+    let refused = pick_startup(&record, &shape(1), &[&n4]).unwrap_err();
+    let answer = refused.public_answer(OperationKind::Create);
+    assert_eq!(answer.code, PublicCode::SnapshotNotRestorable);
+    assert!(answer.retryable);
+    assert!(!has_ready_startup(&version(&[(a, 1, 1, false)])));
+}
+
+#[test]
+fn a_version_whose_checkpoint_is_its_source_s_carries_its_memory() {
+    let mut record = version(&[(class("fc", 1, "t2"), 1, 10, true)]);
+    record.startups[0].producer = internal::TemplateStartupProducer::Start;
+    assert!(!carries_source_memory(&record));
+    record.startups[0].producer = internal::TemplateStartupProducer::Source;
+    assert!(carries_source_memory(&record));
+}
+
+#[test]
+fn a_startup_build_runs_on_the_node_with_the_most_memory_of_a_class_the_version_may_take() {
+    let record = version(&[(class("fc", 1, "t1"), 1, 1, true)]);
+    let small = node("nodea", Some(("fc", 1)), &["t1"], 2048);
+    let large = node("nodeb", Some(("fc", 1)), &["t2"], 8192);
+    let classless = node("nodec", None, &["t1"], 65536);
+    let picked = pick_build_node(&record, &[&small, &large, &classless], 1024 * MIB).unwrap();
+    assert_eq!(picked.node_id, large.node_id);
+    let picked = pick_build_node(&record, &[&small, &large], 4096 * MIB).unwrap();
+    assert_eq!(picked.node_id, large.node_id);
+    let refused = pick_build_node(&record, &[&small], 4096 * MIB).unwrap_err();
+    assert_eq!(
+        refused.public_answer(OperationKind::Other).code,
+        PublicCode::CapacityUnavailable
+    );
+
+    // A version of eight classes builds only on a node of one of them.
+    let full: Vec<_> = (0..STARTUP_CLASSES_MAX)
+        .map(|i| (class("fc", 1, &format!("t{i}")), 1, 1, true))
+        .collect();
+    let record = version(&full);
+    let ninth = node("noded", Some(("fc", 1)), &["t9"], 8192);
+    let picked = pick_build_node(&record, &[&small, &ninth], MIB).unwrap();
+    assert_eq!(
+        picked.node_id, small.node_id,
+        "t1 is held, t9 would be a ninth"
+    );
+    let refused = pick_build_node(&record, &[&ninth], MIB).unwrap_err();
+    assert_eq!(
+        refused.public_answer(OperationKind::Other).code,
+        PublicCode::InvalidRequest
+    );
+}
+
+fn catalog(states: &[(&str, &str, internal::StoreToolkitState)]) -> internal::StoreToolkitCatalog {
+    internal::StoreToolkitCatalog {
+        toolkits: states
+            .iter()
+            .map(|(id, tenant, state)| internal::StoreToolkit {
+                id: (*id).to_owned(),
+                tenant_id: (*tenant).to_owned(),
+                state: *state,
+                digest: Some(format!("sha256:{}", "c".repeat(64))),
+                size_bytes: Some(8192),
+                ..internal::StoreToolkit::default()
+            })
+            .collect(),
+        hosts: Vec::new(),
+    }
+}
+
+fn mount(toolkit: &str, path: &str) -> public::ToolkitMountRequest {
+    public::ToolkitMountRequest {
+        toolkit: toolkit.to_owned(),
+        path: path.to_owned(),
+        mode: None,
+    }
+}
+
+#[test]
+fn a_create_s_toolkit_mounts_are_the_caller_s_ready_toolkits_in_order() {
+    let tenant = TenantId::parse("t0a1b2c3").unwrap();
+    let toolkits = catalog(&[
+        ("ka", "t0a1b2c3", internal::StoreToolkitState::Ready),
+        ("kb", "t0a1b2c3", internal::StoreToolkitState::Ready),
+        ("kc", "t0a1b2c3", internal::StoreToolkitState::Building),
+        ("kd", "t0a1b2c3", internal::StoreToolkitState::Failed),
+        ("ke", "t0b1c2d3", internal::StoreToolkitState::Ready),
+    ]);
+    let mut rw = mount("kb", "/opt/b");
+    rw.mode = Some(public::ToolkitMountMode::Rw);
+    let mounts = toolkit_mounts(tenant, &[mount("ka", "/opt/a"), rw], Some(&toolkits)).unwrap();
+    assert_eq!(
+        mounts.iter().map(|m| (m.index, m.mode)).collect::<Vec<_>>(),
+        [
+            (0, internal::NodeToolkitMountMode::Ro),
+            (1, internal::NodeToolkitMountMode::Rw)
+        ]
+    );
+    assert_eq!(mounts[0].size_bytes, 8192);
+    let answer = |id: &str| {
+        toolkit_mounts(tenant, &[mount(id, "/opt/x")], Some(&toolkits))
+            .unwrap_err()
+            .public_answer(OperationKind::Create)
+    };
+    let building = answer("kc");
+    assert_eq!(building.code, PublicCode::LifecycleConflict);
+    assert!(building.retryable, "another replica may read it ready");
+    let failed = answer("kd");
+    assert_eq!(failed.code, PublicCode::LifecycleConflict);
+    assert!(!failed.retryable);
+    assert_eq!(answer("ke").code, PublicCode::NotFound);
+    assert_eq!(answer("kz").code, PublicCode::NotFound);
+    let twice = toolkit_mounts(
+        tenant,
+        &[mount("ka", "/opt/a"), mount("ka", "/opt/b")],
+        Some(&toolkits),
+    )
+    .unwrap_err();
+    assert_eq!(
+        twice.public_answer(OperationKind::Create).code,
+        PublicCode::InvalidRequest
+    );
+    let nine: Vec<_> = (0..=TOOLKIT_MOUNTS_MAX)
+        .map(|i| mount("ka", &format!("/opt/{i}")))
+        .collect();
+    assert!(toolkit_mounts(tenant, &nine, Some(&toolkits)).is_err());
+}

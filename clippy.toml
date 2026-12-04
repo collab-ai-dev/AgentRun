@@ -1,0 +1,21 @@
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+large-error-threshold = 256
+
+# A disk sync is allowed only where data is explicitly published, backed up or cut for
+# consistency; such a call site carries `#[allow(clippy::disallowed_methods)]` with its reason.
+disallowed-methods = [
+    { path = "std::fs::File::sync_all", reason = "no sync on a hot path; allow it only where data is published, backed up or cut" },
+    { path = "std::fs::File::sync_data", reason = "no sync on a hot path; allow it only where data is published, backed up or cut" },
+    { path = "tokio::fs::File::sync_all", reason = "no sync on a hot path; allow it only where data is published, backed up or cut", allow-invalid = true },
+    { path = "tokio::fs::File::sync_data", reason = "no sync on a hot path; allow it only where data is published, backed up or cut", allow-invalid = true },
+    { path = "rustix::fs::fsync", reason = "no sync on a hot path; allow it only where data is published, backed up or cut", allow-invalid = true },
+    { path = "rustix::fs::fdatasync", reason = "no sync on a hot path; allow it only where data is published, backed up or cut", allow-invalid = true },
+]
+
+disallowed-types = [
+    { path = "std::sync::Mutex", reason = "use parking_lot::Mutex, which does not poison" },
+    { path = "std::sync::Condvar", reason = "use parking_lot::Condvar, which does not poison" },
+    { path = "parking_lot::RwLock", reason = "use std::sync::RwLock: the fair hand-off made writers and readers wait longer under contention", allow-invalid = true },
+]

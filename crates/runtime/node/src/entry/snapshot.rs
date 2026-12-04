@@ -1,0 +1,368 @@
+//! Snapshot: an online capture, a fork source with no children. The guest keeps running and
+//! keeps its data plane. The seal commits the checkpoint in the node database, then `running`
+//! and the operation in the shard; the answer is final there.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+
+use agentrun_error::Disposition;
+use agentrun_identity::{ArtifactId, ArtifactPurpose, OperationId, SandboxId};
+use agentrun_node_store::{NodeState, OperationDraft, OperationPhase, SandboxEntry, WriterUse};
+use agentrun_vmm_driver::{CaptureRequest, Driver};
+
+use crate::engine::{
+    Access, Core, Engine, ErrorRecord, OperationRequest, SNAPSHOT_KIND, advance, applied, begin,
+    failed, replay,
+};
+use crate::entry::capture::{
+    Captured, capture_dirs, checkpoint_record, place, prepare_staging, record_checkpoint,
+};
+use crate::entry::pause::{before_checkpoint, capture_failed, hook_bound, source_resumed};
+use crate::entry::{Command, SnapshotOutcome, SnapshotRequest, check_accepts, check_run, live_row};
+use crate::error::{EngineError, NotCapturableSnafu, Result};
+use crate::kp;
+
+/// A snapshot to run: what its journal entry keeps.
+#[derive(Clone, Debug)]
+pub(crate) struct SnapshotRun {
+    pub operation: OperationDraft,
+    pub artifact_id: ArtifactId,
+    pub directory: PathBuf,
+    pub staging: PathBuf,
+}
+
+impl SnapshotRun {
+    /// The snapshot a journal entry keeps.
+    pub(crate) fn of(operation: &agentrun_node_store::OperationEntry) -> Result<SnapshotRun> {
+        match OperationRequest::of(operation)? {
+            OperationRequest::ForkSource {
+                artifact_id,
+                directory,
+                ..
+            } => {
+                let directory = PathBuf::from(directory);
+                Ok(SnapshotRun {
+                    operation: operation.to_draft(),
+                    artifact_id,
+                    staging: crate::entry::pause::staging_of(&directory),
+                    directory,
+                })
+            }
+            _ => Err(EngineError::ambiguous(format!(
+                "operation {} is not a fork source",
+                operation.operation_id
+            ))),
+        }
+    }
+}
+
+fn artifact_of(answer: Option<serde_json::Value>) -> Option<ArtifactId> {
+    answer
+        .as_ref()
+        .and_then(|value| value.get("artifact_id"))
+        .and_then(serde_json::Value::as_str)
+        .and_then(|text| ArtifactId::parse(text).ok())
+}
+
+impl<D: Driver + 'static> Engine<D> {
+    /// Captures a running sandbox online; it runs on.
+    pub fn snapshot(
+        &self,
+        sandbox: SandboxId,
+        request: SnapshotRequest,
+    ) -> Result<SnapshotOutcome> {
+        self.snapshot_as(sandbox, request, None, true)
+    }
+
+    /// An online capture sealed as `artifact`, running no hook of the guest: a published
+    /// version's startup checkpoint, captured from its build sandbox.
+    pub fn snapshot_named(
+        &self,
+        sandbox: SandboxId,
+        request: SnapshotRequest,
+        artifact: ArtifactId,
+    ) -> Result<SnapshotOutcome> {
+        self.snapshot_as(sandbox, request, Some(artifact), false)
+    }
+
+    /// An online capture named `artifact` where one is given (a replica round's recovery
+    /// checkpoint), running the guest's hooks only where `hooks` says.
+    pub(crate) fn snapshot_as(
+        &self,
+        sandbox: SandboxId,
+        request: SnapshotRequest,
+        artifact: Option<ArtifactId>,
+        hooks: bool,
+    ) -> Result<SnapshotOutcome> {
+        let core = &self.core;
+        core.check_alive()?;
+        let _lock = core.lock(sandbox, Access::Mutate)?;
+        let mutation = request.mutation;
+        if let Some(entry) = core.operation(&sandbox, &mutation.operation_id)? {
+            if entry.record.digest != Some(mutation.digest) {
+                return Err(EngineError::IdempotencyConflict {
+                    operation: mutation.operation_id,
+                    location: snafu::location!(),
+                });
+            }
+            let answer = replay(&entry)?;
+            let artifact_id = artifact_of(answer)
+                .ok_or_else(|| EngineError::ambiguous("a sealed snapshot names no artifact"))?;
+            return Ok(SnapshotOutcome {
+                artifact_id,
+                sandbox: self.view(live_row(core, sandbox)?),
+            });
+        }
+        let entry = live_row(core, sandbox)?;
+        check_accepts(&entry, Command::Snapshot)?;
+        check_run(&entry, mutation.run)?;
+        if let Err(reason) = core.mounts.capturable(sandbox) {
+            return NotCapturableSnafu { sandbox, reason }.fail();
+        }
+        let Some((backend, generation)) = core.live.filed(&sandbox) else {
+            return Err(EngineError::recovering(format!(
+                "sandbox {sandbox}: the node does not hold its VM"
+            )));
+        };
+        let target = core
+            .target(&entry, backend, generation)
+            .ok_or_else(|| EngineError::invalid("a running row names no execution"))?;
+        let bound = hook_bound(core, request.hook_timeout_ms, false);
+        if hooks
+            && let Err(abort) =
+                before_checkpoint(core, &entry, &target, mutation.operation_id, bound)
+        {
+            source_resumed(core, &entry, &target, mutation.operation_id);
+            return Err(EngineError::HookAborted {
+                sandbox,
+                reason: abort.reason,
+                disks_alone_at_expiry: false,
+                location: snafu::location!(),
+            });
+        }
+        let artifact_id = artifact.unwrap_or_else(|| {
+            ArtifactId::of_operation(
+                false,
+                sandbox.tenant(),
+                mutation.operation_id,
+                ArtifactPurpose::ForkSource,
+            )
+        });
+        let (directory, staging) = capture_dirs(core, backend, mutation.operation_id);
+        let request = OperationRequest::ForkSource {
+            artifact_id,
+            directory: directory.display().to_string(),
+            child_plan: None,
+        };
+        let operation = begin(
+            mutation.operation_id,
+            sandbox,
+            &request,
+            Some(mutation.digest),
+        )?;
+        let mut snapshotting = entry.to_draft();
+        snapshotting.state = NodeState::Snapshotting;
+        snapshotting.updated_at_ms = core.now_ms();
+        let checkpointing = advance(&operation, OperationPhase::Checkpointing);
+        core.journal(WriterUse::Step, &checkpointing, Some(snapshotting))?;
+        let snapshotting = live_row(core, sandbox)?;
+        let run = SnapshotRun {
+            operation: checkpointing,
+            artifact_id,
+            directory,
+            staging,
+        };
+        let running = run_snapshot(core, &snapshotting, &run)?;
+        if hooks {
+            source_resumed(core, &running, &target, mutation.operation_id);
+        }
+        Ok(SnapshotOutcome {
+            artifact_id,
+            sandbox: self.view(running),
+        })
+    }
+}
+
+/// Steps 4 and 5 of a snapshot of a `snapshotting` row, under the caller's lock: the online
+/// capture and the seal. Answers the row, `running` again.
+pub(crate) fn run_snapshot<D: Driver + 'static>(
+    core: &Arc<Core<D>>,
+    snapshotting: &Arc<SandboxEntry>,
+    run: &SnapshotRun,
+) -> Result<Arc<SandboxEntry>> {
+    let sandbox = snapshotting.sandbox_id;
+    let operation: OperationId = run.operation.operation_id;
+    let Some(live) = core.live.take(&sandbox) else {
+        return Err(EngineError::recovering(format!(
+            "sandbox {sandbox}: the node does not hold its VM"
+        )));
+    };
+    // The guest runs on: its live mounts' servers stay, and it unmounts them, and the scratch
+    // disks a fork's children do not carry, for the capture alone.
+    let target = core.target(snapshotting, live.backend_id, live.generation);
+    let unmounted = match &target {
+        Some(target) => {
+            crate::entry::capture_mounts::unmount(core, target, &live.vm, &operation, true)
+        }
+        None => Ok(()),
+    };
+    if let Err(error) = unmounted {
+        // Refused before the capture: the guest runs on, unless a live filesystem's detach was
+        // not rolled back.
+        let disposition = crate::entry::capture_mounts::disposition_of(&error);
+        return Err(capture_failed(
+            core,
+            snapshotting,
+            &run.operation,
+            Some(live),
+            disposition,
+            error,
+        )?);
+    }
+    prepare_staging(&run.staging)?;
+    kp::kp_s1(&operation);
+    let captured = core.driver.snapshot(
+        operation,
+        &live.vm,
+        CaptureRequest {
+            dir: &run.staging,
+            memory: core.assembly.memory_form(sandbox, live.generation),
+            deadline: Instant::now() + core.settings.hook_bound,
+        },
+    );
+    crate::entry::capture_mounts::mount_again(
+        core,
+        snapshotting,
+        target.as_ref(),
+        &live.vm,
+        &operation,
+        false,
+    );
+    let capture = match captured {
+        Ok(capture) => {
+            kp::kp_s2(&operation);
+            core.live.file(sandbox, live);
+            capture
+        }
+        Err(error) => {
+            let disposition = error.disposition();
+            let error = EngineError::Driver {
+                operation: "snapshot",
+                source: error,
+                location: snafu::location!(),
+            };
+            let handle = (disposition != Disposition::Gone).then_some(live);
+            return Err(capture_failed(
+                core,
+                snapshotting,
+                &run.operation,
+                handle,
+                disposition,
+                error,
+            )?);
+        }
+    };
+    if let Err(error) = place(&run.staging, &run.directory) {
+        return Err(snapshot_seal_failed(
+            core,
+            snapshotting,
+            &run.operation,
+            error,
+        )?);
+    }
+    let mut capture = capture;
+    capture.dir = run.directory.clone();
+    // Any snapshot may be a fork's source: it keeps no scratch disk's data.
+    capture.drops_scratch = true;
+    let captured = Captured {
+        capture,
+        directory: run.directory.clone(),
+    };
+    seal_snapshot(core, snapshotting, run, &captured)
+}
+
+/// The seal of a snapshot: the node database records the checkpoint, then the shard commits
+/// `running` and the operation. A preparation that fails leaves the sandbox running and the
+/// operation failed; its files are named by no row and the sweep removes them.
+pub(crate) fn seal_snapshot<D: Driver + 'static>(
+    core: &Arc<Core<D>>,
+    snapshotting: &Arc<SandboxEntry>,
+    run: &SnapshotRun,
+    captured: &Captured,
+) -> Result<Arc<SandboxEntry>> {
+    let sandbox = snapshotting.sandbox_id;
+    let operation = run.operation.operation_id;
+    let disk_chain = match core.assembly.seal(sandbox, &captured.capture) {
+        Ok(chain) => chain,
+        Err(error) => {
+            let error = Core::<D>::subsystem("start assembly", "retain a capture's disks", error);
+            return Err(snapshot_seal_failed(
+                core,
+                snapshotting,
+                &run.operation,
+                error,
+            )?);
+        }
+    };
+    let record = checkpoint_record(snapshotting, operation, captured, disk_chain);
+    let sealing = match record_checkpoint(core, run.artifact_id, SNAPSHOT_KIND, &record, &operation)
+    {
+        Ok(guard) => guard,
+        Err(error) => {
+            return Err(snapshot_seal_failed(
+                core,
+                snapshotting,
+                &run.operation,
+                error,
+            )?);
+        }
+    };
+    let now = core.now_ms();
+    let mut running = snapshotting.to_draft();
+    running.state = NodeState::Running;
+    running.updated_at_ms = now;
+    let done = applied(
+        &run.operation,
+        Some(serde_json::json!({ "artifact_id": run.artifact_id.to_string() })),
+        now,
+    );
+    let committed = core.commit(
+        &operation,
+        WriterUse::Seal,
+        sandbox,
+        Some(running),
+        &[done],
+        None,
+    );
+    drop(sealing);
+    committed?.ok_or_else(|| EngineError::invalid("a seal wrote no row"))
+}
+
+fn snapshot_seal_failed<D: Driver + 'static>(
+    core: &Core<D>,
+    snapshotting: &Arc<SandboxEntry>,
+    operation: &OperationDraft,
+    error: EngineError,
+) -> Result<EngineError> {
+    let sandbox = snapshotting.sandbox_id;
+    let now = core.now_ms();
+    let mut running = snapshotting.to_draft();
+    running.state = NodeState::Running;
+    running.updated_at_ms = now;
+    let record = failed(
+        operation,
+        Disposition::NotApplied,
+        &ErrorRecord::of(&error),
+        now,
+    )?;
+    core.commit(
+        &operation.operation_id,
+        WriterUse::Step,
+        sandbox,
+        Some(running),
+        &[record],
+        None,
+    )?;
+    Ok(error)
+}

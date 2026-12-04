@@ -1,0 +1,950 @@
+//! A cell in one process: the real control store on an in-memory SQLite database, two fake nodes
+//! (in-memory records and an operation journal behind the node control routes), a scripted
+//! placement step, and an API server booted over them. Every call goes through routers in the
+//! process.
+
+#![allow(dead_code)]
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use agentrun_cp_api::clock::SystemClock;
+use agentrun_cp_api::config::ServerConfig;
+use agentrun_cp_api::derived::AnyBackend;
+use agentrun_cp_api::placement::Placer;
+use agentrun_cp_api::server::{ApiServer, MapSecrets, Parts};
+use agentrun_cp_api::transport::{BoxFuture, RouterTransport};
+use agentrun_cp_derived::MemoryBackend;
+use agentrun_cp_placement::engine::{Outcome, PlaceRequest, Placed, Reason, Unplaceable};
+use agentrun_cp_store::backend::Database;
+use agentrun_cp_store::backend::sqlite::SqliteDatabase;
+use agentrun_cp_store::http::{AppState, Tokens};
+use agentrun_cp_store::{CallBounds, Store};
+use agentrun_identity::{InstanceId, NodeId, NodeTag, SandboxId, TenantId};
+use agentrun_internal_api::models as internal;
+use agentrun_metrics::Registry;
+use agentrun_scheduling::{AdmissionGeneration, NodeKey, TenantTerms};
+use axum::Router;
+use axum::body::{Body, Bytes, to_bytes};
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, Method, Request, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use parking_lot::Mutex;
+use serde::Serialize;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+pub const STORE: &str = "http://store";
+pub const STORE_TOKEN: &str = "store-api-token-0123456789";
+pub const TENANT_TOKEN: &str = "acme-token-0123456789";
+pub const OTHER_TOKEN: &str = "globex-token-0123456789";
+pub const DP_TOKEN: &str = "data-plane-token-0123456789";
+pub const SCRAPER_TOKEN: &str = "scraper-token-0123456789";
+pub const OPERATOR_TOKEN: &str = "operator-token-0123456789";
+pub const E2B_KEY: &str = "e2b_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+pub const SEED: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
+pub const TOOLS_DIGEST: &str =
+    "sha256:7777777777777777777777777777777777777777777777777777777777777777";
+
+pub static REGISTRY: Registry = Registry::new();
+
+/// One fake node: its records, its operation journal, and its control routes.
+pub struct FakeNode {
+    pub node_id: String,
+    pub instance: agentrun_identity::Uuid,
+    pub tag: String,
+    pub origin: String,
+    pub control_token: String,
+    pub identity_token: String,
+    pub records: Mutex<HashMap<String, internal::NodeSandboxRecord>>,
+    journal: Mutex<HashMap<agentrun_identity::Uuid, (String, Value)>>,
+    /// Every live policy update the node was sent.
+    pub policy_updates: Mutex<Vec<internal::NodeUpdateNetworkPolicyRequest>>,
+    /// Every toolkit build the node was sent.
+    pub toolkit_builds: Mutex<Vec<internal::NodeToolkitBuildRequest>>,
+    /// Every export the node was sent.
+    pub exports: Mutex<Vec<internal::NodeExportRequest>>,
+}
+
+impl FakeNode {
+    pub fn new(index: u128, name: &str, tag: &str) -> Arc<Self> {
+        Arc::new(FakeNode {
+            node_id: name.to_owned(),
+            instance: agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(index)),
+            tag: tag.to_owned(),
+            origin: format!("http://{name}"),
+            control_token: format!("{name}-control-0123456789"),
+            identity_token: format!("{name}-identity-0123456789"),
+            records: Mutex::new(HashMap::new()),
+            journal: Mutex::new(HashMap::new()),
+            policy_updates: Mutex::new(Vec::new()),
+            toolkit_builds: Mutex::new(Vec::new()),
+            exports: Mutex::new(Vec::new()),
+        })
+    }
+
+    pub fn key(&self) -> NodeKey {
+        NodeKey::new(
+            NodeId::parse(&self.node_id).unwrap(),
+            InstanceId::from_uuid(agentrun_identity::Uuid::from_bytes(
+                *self.instance.as_bytes(),
+            )),
+        )
+    }
+
+    /// The attempt sandbox ID of `operation` on this node.
+    pub fn attempt(
+        &self,
+        tenant: TenantId,
+        operation: agentrun_identity::OperationId,
+    ) -> SandboxId {
+        SandboxId::create_attempt(
+            tenant,
+            operation,
+            InstanceId::from_uuid(agentrun_identity::Uuid::from_bytes(
+                *self.instance.as_bytes(),
+            )),
+            NodeTag::parse(&self.tag).unwrap(),
+        )
+    }
+
+    pub fn registration(&self) -> Value {
+        json!({
+            "instance": {"node_id": self.node_id, "instance_uid": self.instance},
+            "node_tag": self.tag,
+            "control_address": self.origin,
+            "data_plane_address": format!("https://{}.data.test:443", self.node_id),
+            "fact_address": format!("https://{}.facts.test:7443", self.node_id),
+            "beat_interval_secs": 5,
+            "sent_at": 0,
+            "catalog": {"revision": 1, "descriptors": []},
+            "capabilities": [],
+            "allocatable": {},
+            "network": {
+                "egress_connect_v4": true, "egress_connect_v6": false, "nat64": false,
+                "native_guest_families": [], "dns": true, "mtu": 1500, "probe_generation": 1,
+                "observed_at": 0, "valid_until": 0
+            },
+            "cpu": {"vendor": "v", "family": "f", "model": "m", "current_template": "t2", "qualified_templates": []},
+            "restore_format": null,
+            "remote_memory": [],
+            "rootfs": []
+        })
+    }
+
+    /// A running record of `sandbox` owned by this node.
+    pub fn record(&self, sandbox: &SandboxId) -> internal::NodeSandboxRecord {
+        let mut record: internal::NodeSandboxRecord = serde_json::from_value(json!({
+            "sandbox_id": sandbox.to_string(),
+            "execution_id": agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(77)),
+            "tenant_id": sandbox.tenant().to_string(),
+            "template_ref": "base",
+            "tools_image": TOOLS_DIGEST,
+            "backend": "simulated",
+            "cpu_template": "t2",
+            "state": "running",
+            "tenancy": "0",
+            "owner": {"node_id": self.node_id, "instance_uid": self.instance},
+            "seq": "1",
+            "resources": {"vcpus": 2, "mem_mib": 2048, "disk_mib": 4096},
+            "class": "latency_sensitive",
+            "limits": {"disk": null, "egress": null},
+            "labels": {},
+            "effective_lifecycle": {"ttl_secs": 3600, "on_expiry": "kill", "auto_resume": true},
+            "effective_network": {
+                "egress_mode": "native",
+                "policy_digest": format!("sha256:{}", "0".repeat(64)),
+                "required_capabilities": [],
+                "adapter_profile_version": 1,
+                "inspection": "http_tls_sni",
+                "policy": {"mandatory_epoch": 0, "restrictions": []},
+                "binding_revision": 1
+            },
+            "pause_kind": null,
+            "resume_mode": null,
+            "checkpoint_artifact_id": null,
+            "created_at": 1,
+            "updated_at": 2,
+            "expires_at": 3
+        }))
+        .unwrap();
+        record.labels.insert("node".into(), self.node_id.clone());
+        record
+    }
+
+    /// The ready answer of a resume that left `record`.
+    pub fn ready(&self, record: &internal::NodeSandboxRecord) -> internal::NodeResumeReady {
+        internal::NodeResumeReady {
+            sandbox_id: record.sandbox_id.clone(),
+            execution_id: record.execution_id.unwrap(),
+            tenancy: record.tenancy.clone(),
+            seq: record.seq.clone(),
+            resume_mode: internal::ResumeMode::MemoryRestore,
+            effective_lifecycle: record.effective_lifecycle.clone(),
+            effective_network: record.effective_network.clone(),
+            data_plane: internal::DataPlaneEndpoint {
+                mode: internal::data_plane_endpoint::Mode::Redirect,
+                endpoint: format!("https://{}.data.test:443", self.node_id),
+                protocol: internal::data_plane_endpoint::Protocol::SandboxVsockHttpUpgradeV1,
+            },
+            expires_at: record.expires_at,
+            application_start: internal::ApplicationStart::Restored,
+            resources: Some(record.resources.clone()),
+        }
+    }
+
+    pub fn hold(&self, record: internal::NodeSandboxRecord) {
+        self.records
+            .lock()
+            .insert(record.sandbox_id.clone(), record);
+    }
+
+    pub fn router(self: &Arc<Self>) -> Router {
+        Router::new()
+            .route("/internal/v1/sandboxes/query", post(node_query))
+            .route(
+                "/internal/v1/sandboxes/{segment}",
+                get(node_get).post(node_verb).patch(node_patch),
+            )
+            .route(
+                "/internal/v1/sandboxes/{segment}/network-policy",
+                axum::routing::put(node_policy_update),
+            )
+            .route(
+                "/internal/v1/sandboxes/{segment}/exports",
+                post(node_export),
+            )
+            .route("/internal/v1/toolkits:build", post(node_toolkit_build))
+            .with_state(Arc::clone(self))
+    }
+
+    fn authorized(&self, headers: &HeaderMap) -> bool {
+        headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            == Some(format!("Bearer {}", self.control_token).as_str())
+    }
+
+    /// Journals a mutation: a repeat with the same digest replays the answer, another digest is a
+    /// conflict.
+    fn journaled(
+        &self,
+        mutation: &internal::NodeMutationRequest,
+        apply: impl FnOnce() -> Response,
+    ) -> Response {
+        if let Some((digest, answer)) = self.journal.lock().get(&mutation.operation_id).cloned() {
+            if digest != mutation.operation_digest {
+                return refusal(StatusCode::CONFLICT, "idempotency_conflict");
+            }
+            let mut response = (StatusCode::OK, axum::Json(answer)).into_response();
+            response
+                .headers_mut()
+                .insert("idempotency-replayed", "true".parse().unwrap());
+            return response;
+        }
+        apply()
+    }
+
+    fn remember(&self, mutation: &internal::NodeMutationRequest, answer: &impl Serialize) {
+        self.journal.lock().insert(
+            mutation.operation_id,
+            (
+                mutation.operation_digest.clone(),
+                serde_json::to_value(answer).unwrap(),
+            ),
+        );
+    }
+}
+
+pub fn refusal(status: StatusCode, code: &str) -> Response {
+    (
+        status,
+        axum::Json(json!({
+            "code": code,
+            "message": format!("the node refuses: {code}"),
+            "retryable": false,
+            "request_id": agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(1)),
+        })),
+    )
+        .into_response()
+}
+
+async fn node_get(
+    State(node): State<Arc<FakeNode>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    if !node.authorized(&headers) {
+        return refusal(StatusCode::UNAUTHORIZED, "unauthenticated");
+    }
+    match node.records.lock().get(&id) {
+        Some(record) if q.get("tenant_id") == Some(&record.tenant_id) => {
+            axum::Json(record.clone()).into_response()
+        }
+        _ => refusal(StatusCode::NOT_FOUND, "not_found"),
+    }
+}
+
+async fn node_query(
+    State(node): State<Arc<FakeNode>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !node.authorized(&headers) {
+        return refusal(StatusCode::UNAUTHORIZED, "unauthenticated");
+    }
+    let request: internal::NodeSandboxQueryRequest = serde_json::from_slice(&body).unwrap();
+    let mut records: Vec<_> = node
+        .records
+        .lock()
+        .values()
+        .filter(|r| r.tenant_id == request.tenant_id)
+        .filter(|r| request.states.as_ref().is_none_or(|s| s.contains(&r.state)))
+        .filter(|r| {
+            request
+                .labels
+                .as_ref()
+                .is_none_or(|l| l.iter().all(|(k, v)| r.labels.get(k) == Some(v)))
+        })
+        .cloned()
+        .collect();
+    records.sort_by(|a, b| a.sandbox_id.cmp(&b.sandbox_id));
+    axum::Json(internal::NodeSandboxQueryResponse {
+        sandboxes: records,
+        next_cursor: None,
+    })
+    .into_response()
+}
+
+/// A live policy update: the binding moves to the next revision, applied.
+fn valid<T: serde::de::DeserializeOwned>(schema: &str, body: &Bytes) -> T {
+    let value: Value = serde_json::from_slice(body).unwrap();
+    assert!(
+        matches!(
+            agentrun_internal_api::validate::validate(schema, &value),
+            Some(Ok(()))
+        ),
+        "{value:#}"
+    );
+    serde_json::from_value(value).unwrap()
+}
+
+async fn node_toolkit_build(
+    State(node): State<Arc<FakeNode>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !node.authorized(&headers) {
+        return refusal(StatusCode::UNAUTHORIZED, "unauthenticated");
+    }
+    let request: internal::NodeToolkitBuildRequest = valid("NodeToolkitBuildRequest", &body);
+    let status = internal::NodeToolkitBuild::new(
+        request.operation_id,
+        internal::NodeToolkitBuildState::Building,
+    );
+    node.toolkit_builds.lock().push(request);
+    (StatusCode::ACCEPTED, axum::Json(status)).into_response()
+}
+
+async fn node_export(
+    State(node): State<Arc<FakeNode>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    if !node.authorized(&headers) {
+        return refusal(StatusCode::UNAUTHORIZED, "unauthenticated");
+    }
+    let request: internal::NodeExportRequest = valid("NodeExportRequest", &body);
+    if !node.records.lock().contains_key(&id) {
+        return refusal(StatusCode::NOT_FOUND, "not_found");
+    }
+    let mut exports = node.exports.lock();
+    exports.push(request);
+    let answer = internal::NodeSandboxExports {
+        export_path: Some("/opt/exports".to_owned()),
+        exports: exports
+            .iter()
+            .enumerate()
+            .map(|(index, e)| internal::NodeExport {
+                toolkit: e.toolkit.clone(),
+                name: e.name.clone(),
+                digest: e.digest.clone(),
+                size_bytes: e.size_bytes,
+                index: u32::try_from(index).unwrap(),
+            })
+            .collect(),
+    };
+    (StatusCode::OK, axum::Json(answer)).into_response()
+}
+
+/// A store call with the admin worker's token; answers the body.
+pub async fn store_admin(store: &Router, method: Method, path: &str, body: Value) -> Value {
+    let request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(
+            header::AUTHORIZATION,
+            "Bearer admin-worker-token-0123456789",
+        )
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(serde_json::to_vec(&body).unwrap()))
+        .unwrap();
+    let response = store.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    assert!(
+        status.is_success(),
+        "{status}: {}",
+        String::from_utf8_lossy(&bytes)
+    );
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+async fn node_policy_update(
+    State(node): State<Arc<FakeNode>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    if !node.authorized(&headers) {
+        return refusal(StatusCode::UNAUTHORIZED, "unauthenticated");
+    }
+    let value: Value = serde_json::from_slice(&body).unwrap();
+    assert!(
+        matches!(
+            agentrun_internal_api::validate::validate("NodeUpdateNetworkPolicyRequest", &value),
+            Some(Ok(()))
+        ),
+        "{value:#}"
+    );
+    let request: internal::NodeUpdateNetworkPolicyRequest = serde_json::from_value(value).unwrap();
+    node.journaled(&request.mutation, || {
+        let records = node.records.lock();
+        let Some(record) = records.get(&id) else {
+            return refusal(StatusCode::NOT_FOUND, "not_found");
+        };
+        let Some(run) = record.execution_id else {
+            return refusal(StatusCode::CONFLICT, "conflict");
+        };
+        if request.expected_revision != record.effective_network.binding_revision {
+            return refusal(StatusCode::CONFLICT, "conflict");
+        }
+        let revision = request.expected_revision + 1;
+        let answer = json!({
+            "run_id": run,
+            "operation_id": request.mutation.operation_id,
+            "desired_revision": revision,
+            "active_revision": revision,
+            "last_applied_revision": revision,
+            "recorded_revision": revision,
+            "phase": "applied",
+            "observed_at_ms": 0,
+        });
+        drop(records);
+        node.policy_updates.lock().push(request.clone());
+        node.remember(&request.mutation, &answer);
+        axum::Json(answer).into_response()
+    })
+}
+
+async fn node_patch(
+    State(node): State<Arc<FakeNode>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    if !node.authorized(&headers) {
+        return refusal(StatusCode::UNAUTHORIZED, "unauthenticated");
+    }
+    let request: internal::NodeSandboxPatchRequest = serde_json::from_slice(&body).unwrap();
+    node.journaled(&request.mutation, || {
+        let mut records = node.records.lock();
+        let Some(record) = records.get_mut(&id) else {
+            return refusal(StatusCode::NOT_FOUND, "not_found");
+        };
+        if let Some(labels) = &request.labels {
+            record.labels = labels.clone();
+        }
+        if let Some(lifecycle) = &request.effective_lifecycle {
+            record.effective_lifecycle = lifecycle.clone();
+        }
+        let answer = record.clone();
+        drop(records);
+        node.remember(&request.mutation, &answer);
+        axum::Json(answer).into_response()
+    })
+}
+
+async fn node_verb(
+    State(node): State<Arc<FakeNode>>,
+    headers: HeaderMap,
+    Path(segment): Path<String>,
+    body: Bytes,
+) -> Response {
+    if !node.authorized(&headers) {
+        return refusal(StatusCode::UNAUTHORIZED, "unauthenticated");
+    }
+    let Some((id, verb)) = segment.rsplit_once(':') else {
+        return refusal(StatusCode::NOT_FOUND, "not_found");
+    };
+    let (mutation, change): (internal::NodeMutationRequest, Change) = match verb {
+        "touch" => (
+            serde_json::from_slice(&body).unwrap(),
+            Box::new(|r| r.expires_at += 1_000),
+        ),
+        "kill" => {
+            let request: internal::NodeKillRequest = serde_json::from_slice(&body).unwrap();
+            (
+                request.mutation,
+                Box::new(|r| {
+                    r.state = internal::NodeSandboxLifecycle::TerminalLocal;
+                    r.ended_here = Some(true);
+                }),
+            )
+        }
+        "pause" => {
+            let request: internal::NodePauseRequest = serde_json::from_slice(&body).unwrap();
+            let kind = request.kind;
+            (
+                request.mutation,
+                Box::new(move |r| {
+                    r.state = internal::NodeSandboxLifecycle::PausedLocalReady;
+                    r.pause_kind = Some(kind);
+                    r.execution_id = None;
+                }),
+            )
+        }
+        "resume" => {
+            let request: internal::NodeResumeRequest = serde_json::from_slice(&body).unwrap();
+            (
+                internal::NodeMutationRequest {
+                    request_id: request.request_id,
+                    operation_id: request.operation_id,
+                    operation_digest: request.operation_digest,
+                    tenant_id: request.tenant_id,
+                },
+                Box::new(|r| {
+                    r.state = internal::NodeSandboxLifecycle::Running;
+                    r.pause_kind = None;
+                    r.execution_id =
+                        Some(agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(78)));
+                }),
+            )
+        }
+        "resize" => {
+            let request: internal::NodeResizeRequest = serde_json::from_slice(&body).unwrap();
+            let vcpus = request.vcpus;
+            (
+                request.mutation,
+                Box::new(move |r| {
+                    if let Some(v) = vcpus {
+                        r.resources.vcpus = v;
+                    }
+                }),
+            )
+        }
+        _ => return refusal(StatusCode::NOT_FOUND, "not_found"),
+    };
+    node.journaled(&mutation, || {
+        let mut records = node.records.lock();
+        let Some(record) = records.get_mut(id) else {
+            return refusal(StatusCode::NOT_FOUND, "not_found");
+        };
+        if record.state == internal::NodeSandboxLifecycle::TerminalLocal {
+            return refusal(StatusCode::GONE, "gone");
+        }
+        change(record);
+        let answer = record.clone();
+        drop(records);
+        if verb == "resume" {
+            let ready = node.ready(&answer);
+            node.remember(&mutation, &ready);
+            return axum::Json(ready).into_response();
+        }
+        node.remember(&mutation, &answer);
+        axum::Json(answer).into_response()
+    })
+}
+
+/// What a verb does to a record.
+type Change = Box<dyn FnOnce(&mut internal::NodeSandboxRecord) + Send>;
+
+/// What the placement step does with the next create.
+pub enum Script {
+    /// Ready on node `on` (an index of the cell's nodes).
+    Ready { on: usize },
+    /// Not placed after attempts on `attempts` (indexes of the cell's nodes).
+    Fail { attempts: Vec<usize>, why: Reason },
+}
+
+/// A scripted placement step.
+pub struct FakePlacer {
+    pub ready: AtomicBool,
+    pub nodes: Vec<Arc<FakeNode>>,
+    script: Mutex<VecDeque<Script>>,
+    pub requests: Mutex<Vec<PlaceRequest>>,
+    pub terms: Mutex<Vec<(TenantId, TenantTerms)>>,
+}
+
+impl std::fmt::Debug for FakePlacer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FakePlacer")
+    }
+}
+
+impl FakePlacer {
+    pub fn push(&self, script: Script) {
+        self.script.lock().push_back(script);
+    }
+}
+
+impl Placer for FakePlacer {
+    fn place(&self, request: PlaceRequest) -> BoxFuture<'_, Outcome> {
+        Box::pin(async move {
+            self.requests.lock().push(request.clone());
+            let script = self
+                .script
+                .lock()
+                .pop_front()
+                .unwrap_or(Script::Ready { on: 0 });
+            match script {
+                Script::Ready { on } => {
+                    let node = &self.nodes[on];
+                    let sandbox = node.attempt(request.tenant, request.operation);
+                    let record = node.record(&sandbox);
+                    node.hold(record.clone());
+                    Ok(Placed {
+                        operation: request.operation,
+                        node: node.key(),
+                        sandbox,
+                        record: serde_json::to_vec(&record).unwrap(),
+                        generation: AdmissionGeneration::FIRST,
+                    })
+                }
+                Script::Fail { attempts, why } => Err(Unplaceable {
+                    reason: why,
+                    attempts: attempts.iter().map(|i| self.nodes[*i].key()).collect(),
+                }),
+            }
+        })
+    }
+
+    fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::SeqCst)
+    }
+
+    fn set_terms(&self, tenant: TenantId, terms: TenantTerms) -> agentrun_cp_api::Result<()> {
+        self.terms.lock().push((tenant, terms));
+        Ok(())
+    }
+}
+
+/// The cell.
+pub struct Cell {
+    pub server: Arc<ApiServer>,
+    pub router: Router,
+    pub transport: RouterTransport,
+    pub store: Router,
+    pub nodes: Vec<Arc<FakeNode>>,
+    pub placer: Arc<FakePlacer>,
+    pub secrets: MapSecrets,
+    pub dir: tempfile::TempDir,
+}
+
+pub fn config_text(dir: &std::path::Path, extra_tenant: &str) -> String {
+    format!(
+        r#"
+[api]
+listen = "127.0.0.1:8443"
+transport = "loopback-cleartext"
+
+[api_server]
+replica_id = "api-0"
+public_endpoint = "https://api.example.test"
+ingress_endpoint = "https://ingress.example.test"
+boot_snapshot_file = "{boot}"
+boot_store_deadline_ms = 2000
+
+[placement]
+domain = "cell-a"
+create_wait_timeout_secs = 30
+
+[store]
+url = "{STORE}"
+token_file = "/s/store"
+
+[ticket]
+signing_key_id = "k1"
+signing_seed_file = "/s/seed"
+
+[e2b]
+path_prefix = "/e2b"
+sdk_domain = "sdk.example.test"
+
+[data_plane]
+token_file = "/s/dp"
+
+[metrics_scraper]
+token_file = "/s/scraper"
+
+[operator]
+token_file = "/s/operator"
+
+[[tenants]]
+name = "acme"
+token_file = "/s/acme"
+auth_epoch = 1
+e2b_key_file = "/s/acme-e2b"
+
+[tenants.rate_limits]
+ticket = {{ rate = 1, burst = 2, period_secs = 60 }}
+
+[[tenants]]
+name = "globex"
+token_file = "/s/globex"
+auth_epoch = 1
+{extra_tenant}
+
+[[nodes]]
+node_id = "nodea"
+instance_uid = "00000000000000000000000000000001"
+identity_token_file = "/s/nodea-id"
+control_token_file = "/s/nodea-control"
+
+[[nodes]]
+node_id = "nodeb"
+instance_uid = "00000000000000000000000000000002"
+identity_token_file = "/s/nodeb-id"
+control_token_file = "/s/nodeb-control"
+"#,
+        boot = dir.join("boot.json").display(),
+    )
+}
+
+/// Stages a tools release whose image runs SDK daemon 0.4.0, as the admin worker does.
+pub async fn stage_tools(store: &Router) {
+    let body = json!({"images": [{
+        "system": "linux", "architecture": "x86_64", "flavor": "envd", "digest": TOOLS_DIGEST,
+        "size_bytes": 1, "format": "tools-erofs", "agent_wire": "1.2", "envd_version": "0.4.0"
+    }]});
+    let request = Request::builder()
+        .method(Method::PUT)
+        .uri("/internal/v1/tools-releases/r1")
+        .header(
+            header::AUTHORIZATION,
+            "Bearer admin-worker-token-0123456789",
+        )
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(serde_json::to_vec(&body).unwrap()))
+        .unwrap();
+    let response = store.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    assert!(
+        status.is_success(),
+        "{status}: {}",
+        String::from_utf8_lossy(&bytes)
+    );
+}
+
+pub fn store_router() -> Router {
+    store_router_and_store().0
+}
+
+/// The store's router, and the store under it for a test to write rows no route writes.
+pub fn store_router_and_store() -> (Router, Store) {
+    let db =
+        SqliteDatabase::open_in_memory(Arc::new(agentrun_cp_store::backend::SystemClock)).unwrap();
+    let store = Store::new(Database::Sqlite(db), CallBounds::default());
+    let tokens = Tokens::new(
+        STORE_TOKEN.to_owned(),
+        "admin-worker-token-0123456789".to_owned(),
+        "collector-token-0123456789".to_owned(),
+        "store-scraper-token-0123456789".to_owned(),
+    )
+    .unwrap();
+    let router = agentrun_cp_store::http::router(AppState {
+        store: store.clone(),
+        tokens: Arc::new(tokens),
+        registry: &REGISTRY,
+    });
+    (router, store)
+}
+
+impl Cell {
+    pub async fn new() -> Cell {
+        Self::with(store_router(), "").await
+    }
+
+    pub async fn with(store: Router, extra_tenant: &str) -> Cell {
+        let dir = tempfile::tempdir().unwrap();
+        stage_tools(&store).await;
+        let nodes = vec![
+            FakeNode::new(1, "nodea", "node0001"),
+            FakeNode::new(2, "nodeb", "node0002"),
+        ];
+        let transport = RouterTransport::new();
+        transport.serve(STORE, store.clone());
+        for node in &nodes {
+            transport.serve(node.origin.clone(), node.router());
+        }
+        let secrets = MapSecrets::new();
+        for (path, value) in [
+            ("/s/store", STORE_TOKEN),
+            ("/s/seed", SEED),
+            ("/s/dp", DP_TOKEN),
+            ("/s/scraper", SCRAPER_TOKEN),
+            ("/s/operator", OPERATOR_TOKEN),
+            ("/s/acme", TENANT_TOKEN),
+            ("/s/acme-e2b", E2B_KEY),
+            ("/s/globex", OTHER_TOKEN),
+        ] {
+            secrets.put(path, value);
+        }
+        for node in &nodes {
+            secrets.put(
+                format!("/s/{}-id", node.node_id),
+                node.identity_token.clone(),
+            );
+            secrets.put(
+                format!("/s/{}-control", node.node_id),
+                node.control_token.clone(),
+            );
+        }
+        let placer = Arc::new(FakePlacer {
+            ready: AtomicBool::new(true),
+            nodes: nodes.clone(),
+            script: Mutex::new(VecDeque::new()),
+            requests: Mutex::new(Vec::new()),
+            terms: Mutex::new(Vec::new()),
+        });
+        let config = ServerConfig::parse(&config_text(dir.path(), extra_tenant)).unwrap();
+        let server = Self::boot(config, &transport, &secrets, &placer)
+            .await
+            .unwrap();
+        let mut cell = Cell {
+            router: server.router(),
+            server,
+            transport,
+            store,
+            nodes,
+            placer,
+            secrets,
+            dir,
+        };
+        for index in 0..cell.nodes.len() {
+            let node = Arc::clone(&cell.nodes[index]);
+            let reply = cell
+                .call(
+                    Method::POST,
+                    "/internal/v1/nodes/register",
+                    Some(&node.identity_token),
+                    Some(node.registration()),
+                )
+                .await;
+            assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        }
+        cell.router = cell.server.router();
+        cell
+    }
+
+    pub async fn boot(
+        config: ServerConfig,
+        transport: &RouterTransport,
+        secrets: &MapSecrets,
+        placer: &Arc<FakePlacer>,
+    ) -> agentrun_cp_api::Result<Arc<ApiServer>> {
+        let placer = Arc::clone(placer);
+        ApiServer::boot(
+            config,
+            Parts {
+                transport: Arc::new(transport.clone()),
+                clock: Arc::new(SystemClock::new()),
+                registry: &REGISTRY,
+                secrets: Arc::new(secrets.clone()),
+                derived: AnyBackend::Memory(MemoryBackend::default()),
+                placer: Box::new(move |_, _| Ok(placer as Arc<dyn Placer>)),
+            },
+        )
+        .await
+    }
+
+    pub fn tenant(&self) -> TenantId {
+        self.server.tenants()["acme"]
+    }
+
+    pub async fn call(
+        &self,
+        method: Method,
+        path: &str,
+        token: Option<&str>,
+        body: Option<Value>,
+    ) -> Reply {
+        self.call_with(method, path, token, body, &[]).await
+    }
+
+    pub async fn call_with(
+        &self,
+        method: Method,
+        path: &str,
+        token: Option<&str>,
+        body: Option<Value>,
+        headers: &[(&str, &str)],
+    ) -> Reply {
+        let mut request = Request::builder().method(method).uri(path);
+        if let Some(token) = token {
+            request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        for (k, v) in headers {
+            request = request.header(*k, *v);
+        }
+        let request = match body {
+            Some(body) => request
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                .unwrap(),
+            None => request.body(Body::empty()).unwrap(),
+        };
+        let response = self.router.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = to_bytes(response.into_body(), 64 << 20).await.unwrap();
+        let body = serde_json::from_slice(&bytes)
+            .unwrap_or(Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+        Reply {
+            status,
+            headers,
+            body,
+        }
+    }
+
+    /// Creates a sandbox and answers its ID.
+    pub async fn create(&self) -> SandboxId {
+        let reply = self
+            .call(
+                Method::POST,
+                "/v1/sandboxes",
+                Some(TENANT_TOKEN),
+                Some(json!({"source": {"kind": "boot", "template": "base"}})),
+            )
+            .await;
+        assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+        SandboxId::parse(reply.body["sandbox_id"].as_str().unwrap()).unwrap()
+    }
+}
+
+pub struct Reply {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub body: Value,
+}
+
+impl Reply {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(name).and_then(|v| v.to_str().ok())
+    }
+}

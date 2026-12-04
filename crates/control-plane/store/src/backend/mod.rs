@@ -1,0 +1,457 @@
+//! The one transaction interface both backends implement: typed rows of the declared tables, row
+//! locks, the clock, the stamp and the horizon. Every table, fence, validation and transition is
+//! written once over [`Tx`]; SQL lives only in [`sqlite`] and [`postgres`].
+
+use std::sync::Arc;
+
+use crate::error::{InvariantSnafu, Result};
+use crate::schema::{Table, TableDef};
+
+pub mod postgres;
+mod postgres_tls;
+pub mod sqlite;
+
+/// One value of a column.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Value {
+    Null,
+    Int(i64),
+    Text(String),
+}
+
+impl Value {
+    /// A text value.
+    pub fn text(text: impl Into<String>) -> Self {
+        Value::Text(text.into())
+    }
+
+    /// A text value, or null.
+    pub fn opt_text(text: Option<impl Into<String>>) -> Self {
+        text.map_or(Value::Null, |t| Value::Text(t.into()))
+    }
+
+    /// An integer value, or null.
+    pub fn opt_int(value: Option<i64>) -> Self {
+        value.map_or(Value::Null, Value::Int)
+    }
+}
+
+impl From<i64> for Value {
+    fn from(value: i64) -> Self {
+        Value::Int(value)
+    }
+}
+
+impl From<bool> for Value {
+    fn from(value: bool) -> Self {
+        Value::Int(i64::from(value))
+    }
+}
+
+impl From<&str> for Value {
+    fn from(value: &str) -> Self {
+        Value::Text(value.to_owned())
+    }
+}
+
+impl From<String> for Value {
+    fn from(value: String) -> Self {
+        Value::Text(value)
+    }
+}
+
+impl From<&String> for Value {
+    fn from(value: &String) -> Self {
+        Value::Text(value.clone())
+    }
+}
+
+/// One row of a table: its values in the table's column order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Row {
+    table: Table,
+    values: Vec<Value>,
+}
+
+impl Row {
+    /// A row of `table` from its values in column order.
+    pub fn new(table: Table, values: Vec<Value>) -> Result<Self> {
+        let def = table.def();
+        if values.len() != def.columns.len() {
+            return InvariantSnafu {
+                what: def.name,
+                detail: format!("{} values for {} columns", values.len(), def.columns.len()),
+            }
+            .fail();
+        }
+        Ok(Row { table, values })
+    }
+
+    /// The row's table.
+    pub fn table(&self) -> Table {
+        self.table
+    }
+
+    /// The values in column order.
+    pub fn values(&self) -> &[Value] {
+        &self.values
+    }
+
+    /// The values of the key's columns.
+    pub fn key(&self) -> Vec<Value> {
+        self.table
+            .def()
+            .key_positions()
+            .filter_map(|i| self.values.get(i).cloned())
+            .collect()
+    }
+
+    fn at(&self, column: &str) -> Result<&Value> {
+        let def = self.table.def();
+        def.position(column)
+            .and_then(|i| self.values.get(i))
+            .ok_or_else(|| {
+                InvariantSnafu {
+                    what: def.name,
+                    detail: format!("no column {column}"),
+                }
+                .build()
+            })
+    }
+
+    /// An integer column.
+    pub fn int(&self, column: &str) -> Result<i64> {
+        match self.at(column)? {
+            Value::Int(v) => Ok(*v),
+            other => self.mistyped(column, other),
+        }
+    }
+
+    /// An integer column that may be null.
+    pub fn opt_int(&self, column: &str) -> Result<Option<i64>> {
+        match self.at(column)? {
+            Value::Int(v) => Ok(Some(*v)),
+            Value::Null => Ok(None),
+            other => self.mistyped(column, other),
+        }
+    }
+
+    /// A text column.
+    pub fn text(&self, column: &str) -> Result<&str> {
+        match self.at(column)? {
+            Value::Text(v) => Ok(v),
+            other => self.mistyped(column, other),
+        }
+    }
+
+    /// A text column that may be null.
+    pub fn opt_text(&self, column: &str) -> Result<Option<&str>> {
+        match self.at(column)? {
+            Value::Text(v) => Ok(Some(v)),
+            Value::Null => Ok(None),
+            other => self.mistyped(column, other),
+        }
+    }
+
+    /// Replaces one column's value.
+    pub fn set(&mut self, column: &str, value: impl Into<Value>) -> Result<()> {
+        let def = self.table.def();
+        let Some(i) = def.position(column) else {
+            return InvariantSnafu {
+                what: def.name,
+                detail: format!("no column {column}"),
+            }
+            .fail();
+        };
+        if let Some(slot) = self.values.get_mut(i) {
+            *slot = value.into();
+        }
+        Ok(())
+    }
+
+    fn mistyped<T>(&self, column: &str, value: &Value) -> Result<T> {
+        InvariantSnafu {
+            what: self.table.def().name,
+            detail: format!("column {column} holds {value:?}"),
+        }
+        .fail()
+    }
+}
+
+/// How a statement locks the rows it reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lock {
+    /// No lock: a read, or a row whose decision is not this transaction's.
+    None,
+    /// A fence checked without changing it (`FOR SHARE`).
+    Share,
+    /// A row the decision depends on (`FOR NO KEY UPDATE`).
+    Update,
+    /// Bounded collection that never waits on another writer (`FOR UPDATE SKIP LOCKED`).
+    UpdateSkipLocked,
+}
+
+/// A comparison of one column.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Cond {
+    Eq(&'static str, Value),
+    Ne(&'static str, Value),
+    Lt(&'static str, Value),
+    Le(&'static str, Value),
+    Gt(&'static str, Value),
+    Ge(&'static str, Value),
+    In(&'static str, Vec<Value>),
+    IsNull(&'static str),
+    NotNull(&'static str),
+}
+
+impl Cond {
+    /// The column the condition reads.
+    pub fn column(&self) -> &'static str {
+        match self {
+            Cond::Eq(c, _)
+            | Cond::Ne(c, _)
+            | Cond::Lt(c, _)
+            | Cond::Le(c, _)
+            | Cond::Gt(c, _)
+            | Cond::Ge(c, _)
+            | Cond::In(c, _)
+            | Cond::IsNull(c)
+            | Cond::NotNull(c) => c,
+        }
+    }
+}
+
+/// The order of one column.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Order {
+    Asc,
+    Desc,
+}
+
+/// A read of rows of one table.
+#[derive(Clone, Debug)]
+pub struct Select {
+    pub table: Table,
+    pub filter: Vec<Cond>,
+    pub order: Vec<(&'static str, Order)>,
+    pub limit: Option<i64>,
+    pub lock: Lock,
+}
+
+impl Select {
+    /// Every row of `table`, unordered.
+    pub fn from(table: Table) -> Self {
+        Select {
+            table,
+            filter: Vec::new(),
+            order: Vec::new(),
+            limit: None,
+            lock: Lock::None,
+        }
+    }
+
+    /// Adds a condition.
+    pub fn when(mut self, cond: Cond) -> Self {
+        self.filter.push(cond);
+        self
+    }
+
+    /// Orders by a column, ascending.
+    pub fn asc(mut self, column: &'static str) -> Self {
+        self.order.push((column, Order::Asc));
+        self
+    }
+
+    /// Orders by a column, descending.
+    pub fn desc(mut self, column: &'static str) -> Self {
+        self.order.push((column, Order::Desc));
+        self
+    }
+
+    /// Reads at most `limit` rows.
+    pub fn limit(mut self, limit: i64) -> Self {
+        self.limit = Some(limit);
+        self
+    }
+
+    /// Locks the rows read.
+    pub fn lock(mut self, lock: Lock) -> Self {
+        self.lock = lock;
+        self
+    }
+}
+
+/// What a transaction may do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    /// One snapshot, no writes.
+    Read,
+    /// Writes with explicit row locks.
+    Write,
+}
+
+/// One transaction of a store call. Every method runs inside it; nothing it does is seen outside
+/// before the commit.
+pub trait Tx {
+    /// What the transaction may do.
+    fn access(&self) -> Access;
+
+    /// The store's clock in Unix milliseconds, read once per transaction: the first call reads it
+    /// (after the caller's locks are held), and later calls answer the same time.
+    fn now_ms(&mut self) -> Result<i64>;
+
+    /// The stamp of this (write) transaction.
+    fn stamp(&mut self) -> Result<i64>;
+
+    /// The highest stamp at or below which every transaction has ended.
+    fn horizon(&mut self) -> Result<i64>;
+
+    /// One row by its key.
+    fn get(&mut self, table: Table, key: &[Value], lock: Lock) -> Result<Option<Row>>;
+
+    /// The rows a select names.
+    fn select(&mut self, select: &Select) -> Result<Vec<Row>>;
+
+    /// How many rows match.
+    fn count(&mut self, table: Table, filter: &[Cond]) -> Result<i64>;
+
+    /// How many rows match, by the values of one column, in that column's order.
+    fn count_by(
+        &mut self,
+        table: Table,
+        column: &'static str,
+        filter: &[Cond],
+    ) -> Result<Vec<(Value, i64)>>;
+
+    /// The largest value of an integer column among the matching rows.
+    fn max(&mut self, table: Table, column: &'static str, filter: &[Cond]) -> Result<Option<i64>>;
+
+    /// Inserts a row; a key inserted first by another transaction is `contended`.
+    fn insert(&mut self, row: &Row) -> Result<()>;
+
+    /// Replaces the row with the same key; whether one was there.
+    fn update(&mut self, row: &Row) -> Result<bool>;
+
+    /// Deletes the row with this key; whether one was there.
+    fn delete(&mut self, table: Table, key: &[Value]) -> Result<bool>;
+
+    /// Deletes the matching rows; how many.
+    fn delete_where(&mut self, table: Table, filter: &[Cond]) -> Result<u64>;
+
+    /// Adds `delta` to an integer column in place; the new value, or `None` with no row.
+    fn add(
+        &mut self,
+        table: Table,
+        key: &[Value],
+        column: &'static str,
+        delta: i64,
+    ) -> Result<Option<i64>>;
+}
+
+/// A source of the store's time, for the backend that has no clock of its own.
+pub trait Clock: Send + Sync + std::fmt::Debug {
+    /// Unix milliseconds.
+    fn now_ms(&self) -> i64;
+}
+
+/// The process's clock.
+#[derive(Debug, Default)]
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now_ms(&self) -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+            .unwrap_or(0)
+    }
+}
+
+/// A clock a test sets.
+#[derive(Debug)]
+pub struct ManualClock {
+    now: std::sync::atomic::AtomicI64,
+}
+
+impl ManualClock {
+    /// A clock at `now_ms`.
+    pub fn new(now_ms: i64) -> Self {
+        ManualClock {
+            now: std::sync::atomic::AtomicI64::new(now_ms),
+        }
+    }
+
+    /// Moves the clock to `now_ms`.
+    pub fn set(&self, now_ms: i64) {
+        self.now.store(now_ms, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Moves the clock forward by `ms`.
+    pub fn advance(&self, ms: i64) {
+        self.now.fetch_add(ms, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Clock for ManualClock {
+    fn now_ms(&self) -> i64 {
+        self.now.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// An open database of either backend.
+#[derive(Debug)]
+pub enum Database {
+    Sqlite(sqlite::SqliteDatabase),
+    Postgres(Box<postgres::PostgresDatabase>),
+}
+
+impl Database {
+    /// Runs `body` as one transaction of `access`: commits when it answers `Ok`, rolls back
+    /// otherwise.
+    pub fn transaction(
+        &self,
+        access: Access,
+        body: &mut dyn FnMut(&mut dyn Tx) -> Result<()>,
+    ) -> Result<()> {
+        match self {
+            Database::Sqlite(db) => db.transaction(access, body),
+            Database::Postgres(db) => db.transaction(access, body),
+        }
+    }
+
+    /// Drops every idle connection: a call that found the database unavailable runs again on a
+    /// fresh one.
+    pub fn drop_idle(&self) {
+        match self {
+            Database::Sqlite(_) => {}
+            Database::Postgres(db) => db.drop_idle(),
+        }
+    }
+
+    /// The backend's own checks of the database's storage: SQLite's integrity and foreign-key
+    /// checks. PostgreSQL holds every foreign key as a constraint and owns its storage's recovery,
+    /// so it answers none.
+    pub fn storage_problems(&self) -> Result<Vec<String>> {
+        match self {
+            Database::Sqlite(db) => db.integrity(),
+            Database::Postgres(_) => Ok(Vec::new()),
+        }
+    }
+
+    /// The backend's name.
+    pub fn backend(&self) -> &'static str {
+        match self {
+            Database::Sqlite(_) => "sqlite",
+            Database::Postgres(_) => "postgres",
+        }
+    }
+}
+
+/// A shared database.
+pub type SharedDatabase = Arc<Database>;
+
+/// The SQL type of a declared column, shared by both renderers' tests.
+pub(crate) fn column_def<'a>(def: &'a TableDef, name: &str) -> Option<&'a crate::schema::Column> {
+    def.columns.iter().find(|c| c.name == name)
+}

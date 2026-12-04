@@ -1,0 +1,483 @@
+use super::*;
+use crate::capacity::{VolumeRole, VolumeSettings};
+use crate::error::NodeConfigError;
+use crate::node::TenantEntry;
+
+/// The smallest valid standalone file.
+const STANDALONE: &str = r#"
+[api]
+listen = "127.0.0.1:2670"
+
+[vmm]
+backend = "simulated"
+
+[auth]
+ticket_seed_file = "/etc/agentrun/ticket.seed"
+ticket_kid = "k1"
+ticket_keys = [{ kid = "k1", public_key_file = "/etc/agentrun/ticket-k1.pub" }]
+"#;
+
+fn standalone() -> NodeConfiguration {
+    NodeConfiguration::parse(STANDALONE).unwrap()
+}
+
+fn managed() -> NodeConfiguration {
+    let mut c = NodeConfiguration::default();
+    c.node.managed = true;
+    c.node.control_plane_url = Some("https://cp.example.net".into());
+    c.node.fact_listen = Some("10.0.0.5:2675".parse().unwrap());
+    c.node.node_token_file = Some("/etc/agentrun/node.token".into());
+    c.api.listen = Some("10.0.0.5:2670".parse().unwrap());
+    c.api.transport = Transport::Tls;
+    c.tls = Some(TlsSettings {
+        cert_file: "/etc/agentrun/node.crt".into(),
+        key_file: "/etc/agentrun/node.key".into(),
+        ca_file: "/etc/agentrun/ca.crt".into(),
+    });
+    c.vmm.backend = Some(Backend::Simulated);
+    c.auth.ticket_keys = vec![TicketKey {
+        kid: "cell".into(),
+        public_key_file: "/etc/agentrun/cell.pub".into(),
+    }];
+    c
+}
+
+fn violations(configuration: &NodeConfiguration) -> Vec<String> {
+    match configuration.validate() {
+        Ok(()) => Vec::new(),
+        Err(error) => error
+            .violations()
+            .iter()
+            .map(|violation| violation.key.clone())
+            .collect(),
+    }
+}
+
+#[test]
+fn a_minimal_file_takes_every_default() {
+    let c = standalone();
+    assert_eq!(c.node, NodeSettings::default());
+    assert_eq!(c.capacity, CapacitySettings::default());
+    assert_eq!(c.machine, MachineSettings::default());
+    assert_eq!(c.lifecycle, LifecycleSettings::default());
+    assert_eq!(c.network, NetworkSettings::default());
+    assert_eq!(c.remote_block, RemoteBlockSettings::default());
+    assert_eq!(c.pool, PoolSettings::default());
+    assert_eq!(c.migration, MigrationSettings::default());
+    assert_eq!(c.tls, None);
+    assert_eq!(c.api.transport, Transport::LoopbackCleartext);
+    assert!(
+        violations(&managed()).is_empty(),
+        "{:?}",
+        violations(&managed())
+    );
+}
+
+#[test]
+fn the_default_configuration_names_what_has_no_default() {
+    assert_eq!(
+        violations(&NodeConfiguration::default()),
+        ["vmm.backend", "auth.ticket_seed_file", "api.listen"]
+    );
+}
+
+#[test]
+fn an_unknown_key_is_refused_at_every_level() {
+    for unknown in [
+        "surprise = 1\n",
+        "[node]\nnode_name = \"a\"\n",
+        "[node.lanes]\nwrites = 4\n",
+        "[node.placement]\noffers = 4\n",
+        "[capacity.memory]\nswap_mib = 1\n",
+        "[capacity.disk]\nwatermark = 0.5\n",
+        "[capacity.overhead]\nmemory_gpu_mib = 1\n",
+        "[capacity.components.control]\nmemory_mib = 1\ncpu_millicores = 1\nio = 1\n",
+        "[machine]\nmax_gpus = 1\n",
+        "[diagnostics]\nkeep = 1\n",
+        "[lifecycle]\nttl_secs = 1\n",
+        "[classes.latency_sensitive.limits]\nnet_iops = 1\n",
+        "[classes.gold]\nreclaim_min_age_ms = 1\n",
+        "[warm]\nmin_fraction = 0.1\n",
+        "[snapshot]\nlevel = 3\n",
+        "[reclaim]\nbudget = 1\n",
+        "[local_cow]\nfold = 1\n",
+        "[vmm.firecracker]\njailer = \"/usr/bin/jailer\"\n",
+        "[vmm.cloud_hv]\nprocess_pool = 4\n",
+        "[vmm.firecracker.kernel_features]\nkvm_clock = true\n",
+        "[remote]\nthreads = 4\n",
+        "[remote_block.device]\nqueue = 4\n",
+        "[remote_block.range_provider.limits]\nmax_peers = 4\n",
+        "[remote_memory]\npager = true\n",
+        "[remote_read.stream]\nwindow = 4\n",
+        "[pool.device]\nlow_watermark = 1\n",
+        "[pool.ublk.disk]\nhigh_watermark = 1\n",
+        "[network.native]\nnat = true\n",
+        "[network.native.workers]\nthreads = 1\n",
+        "[network.ingress]\nport = 1\n",
+        "[network.audit]\npath = \"/x\"\n",
+        "[network.probes]\nendpoint = \"1.1.1.1:80\"\n",
+        "[mounts]\nproviders_dir = \"/x\"\n",
+        "[migration]\nrounds_max = 4\n",
+        "[replica]\nrounds = 2\n",
+        "[template.startup_settle]\nbudget_ms = 1\n",
+        "[hydration]\nmin_bytes = 1\n",
+        "[publication]\nthreads = 1\n",
+        "[admission]\nmax_sandboxes = 1\n",
+        "[tls]\ncert_file = \"/c\"\nkey_file = \"/k\"\nca_file = \"/a\"\nciphers = \"all\"\n",
+    ] {
+        let text = format!("{STANDALONE}\n{unknown}");
+        let error = NodeConfiguration::parse(&text).unwrap_err();
+        assert!(
+            matches!(error, NodeConfigError::Parse { .. }),
+            "{unknown}: {error:?}"
+        );
+    }
+    // Unknown keys in an inline table of the base text are refused too.
+    let text = STANDALONE.replace(
+        "public_key_file = \"/etc/agentrun/ticket-k1.pub\" }",
+        "public_key_file = \"/etc/agentrun/ticket-k1.pub\", public_key = \"x\" }",
+    );
+    assert!(NodeConfiguration::parse(&text).is_err());
+    // A value of the wrong type is refused.
+    let text = format!("{STANDALONE}\n[warm]\nmax_fraction = \"a quarter\"\n");
+    assert!(NodeConfiguration::parse(&text).is_err());
+}
+
+#[test]
+fn every_violation_is_named_at_once() {
+    let text = format!(
+        "{STANDALONE}\n[warm]\nmax_fraction = 0.0\n[snapshot]\nencode_threads = 0\n\
+         [capacity.cpu]\novercommit = 33\n"
+    );
+    let error = NodeConfiguration::parse(&text).unwrap_err();
+    let keys: Vec<&str> = error.violations().iter().map(|v| v.key.as_str()).collect();
+    assert_eq!(
+        keys,
+        [
+            "capacity.cpu.overcommit",
+            "warm.max_fraction",
+            "snapshot.encode_threads"
+        ]
+    );
+    assert!(error.to_string().contains("3 rule(s)"), "{error}");
+}
+
+#[test]
+fn a_managed_node_names_its_control_plane_and_signs_nothing() {
+    let mut c = managed();
+    c.node.control_plane_url = None;
+    c.node.fact_listen = None;
+    c.node.node_token_file = None;
+    assert_eq!(
+        violations(&c),
+        [
+            "node.control_plane_url",
+            "node.fact_listen",
+            "node.node_token_file"
+        ]
+    );
+
+    let mut c = managed();
+    c.auth.tenants = vec![TenantEntry {
+        name: "acme0001".into(),
+        token_file: Some("/etc/agentrun/acme.token".into()),
+        token_env: None,
+    }];
+    c.auth.ticket_keys.clear();
+    c.auth.ticket_seed_file = Some("/etc/agentrun/ticket.seed".into());
+    assert_eq!(
+        violations(&c),
+        ["auth.tenants", "auth.ticket_keys", "auth.ticket_seed_file"]
+    );
+    assert!(c.tenants().is_empty());
+
+    let mut c = managed();
+    c.classes.best_effort.limits.disk_iops = Some(100);
+    assert_eq!(violations(&c), ["classes"]);
+
+    let mut c = managed();
+    c.api.listen = Some("/run/agentrun/control.sock".parse().unwrap());
+    assert_eq!(violations(&c), ["api.listen"]);
+
+    let mut c = managed();
+    c.api.listen = Some("0.0.0.0:2670".parse().unwrap());
+    assert_eq!(violations(&c), ["api.advertise"]);
+    c.api.advertise = Some("node-a.cell.example.net:2670".into());
+    assert!(violations(&c).is_empty());
+}
+
+#[test]
+fn a_standalone_node_registers_nowhere_and_signs_its_tickets() {
+    let mut c = standalone();
+    c.node.control_plane_url = Some("http://cp:2680".into());
+    c.node.node_token_file = Some("/etc/agentrun/node.token".into());
+    assert_eq!(
+        violations(&c),
+        ["node.control_plane_url", "node.node_token_file"]
+    );
+
+    let mut c = standalone();
+    c.auth.ticket_seed_file = None;
+    assert_eq!(violations(&c), ["auth.ticket_seed_file"]);
+    let mut c = standalone();
+    c.auth.ticket_kid = Some("k2".into());
+    assert_eq!(violations(&c), ["auth.ticket_keys"]);
+}
+
+#[test]
+fn an_https_control_plane_needs_tls() {
+    let mut c = managed();
+    c.tls = None;
+    c.api.transport = Transport::TrustedProxy;
+    c.node.fact_transport = Transport::TrustedProxy;
+    assert_eq!(violations(&c), ["tls"]);
+    c.node.control_plane_url = Some("http://cp.example.net".into());
+    assert!(violations(&c).is_empty());
+    c.node.control_plane_url = Some("ftp://cp.example.net".into());
+    assert_eq!(violations(&c), ["node.control_plane_url"]);
+    c.node.control_plane_url = Some("https://".into());
+    assert_eq!(violations(&c), ["tls", "node.control_plane_url"]);
+}
+
+#[test]
+fn listeners_and_their_transports_agree() {
+    let mut c = standalone();
+    c.api.listen = Some("0.0.0.0:2670".parse().unwrap());
+    assert_eq!(violations(&c), ["api.transport"]);
+    c.api.transport = Transport::Tls;
+    assert_eq!(violations(&c), ["tls"]);
+    c.api.transport = Transport::TrustedProxy;
+    assert!(violations(&c).is_empty());
+
+    let mut c = standalone();
+    c.node.fact_listen = Some("0.0.0.0:2675".parse().unwrap());
+    assert_eq!(violations(&c), ["tls"]);
+    c.node.fact_transport = Transport::LoopbackCleartext;
+    assert_eq!(violations(&c), ["node.fact_transport"]);
+    c.node.fact_listen = Some("127.0.0.1:2675".parse().unwrap());
+    assert!(violations(&c).is_empty());
+    c.api.advertise = Some("missing-port".into());
+    assert_eq!(violations(&c), ["api.advertise"]);
+}
+
+#[test]
+fn memory_overcommit_needs_free_page_reporting() {
+    let mut c = standalone();
+    c.machine.balloon_free_page_reporting = false;
+    assert_eq!(violations(&c), ["capacity.memory.overcommit"]);
+    c.capacity.memory.overcommit = 1.0;
+    assert!(violations(&c).is_empty());
+}
+
+#[test]
+fn firecracker_needs_native_networking_and_refuses_full_captures() {
+    let mut c = standalone();
+    c.vmm.backend = Some(Backend::Firecracker);
+    c.vmm.firecracker.binary = Some("/opt/agentrun/firecracker".into());
+    c.vmm.firecracker.kernel = Some("/opt/agentrun/vmlinux".into());
+    assert_eq!(violations(&c), ["network.native.enabled"]);
+    c.network.native.enabled = true;
+    c.network.native.net_uid = Some(990);
+    c.network.native.control_uid = Some(0);
+    c.network.native.marks = Some("0x10000-0x1ffff".into());
+    c.network.native.claim_directory = Some("/run/agentrun-host".into());
+    assert!(violations(&c).is_empty(), "{:?}", violations(&c));
+    c.snapshot.mode = SnapshotMode::Full;
+    assert_eq!(violations(&c), ["snapshot.mode"]);
+}
+
+#[test]
+fn cloud_hypervisor_runs_only_full_or_anon_and_applies_no_rate() {
+    let mut c = standalone();
+    c.vmm.backend = Some(Backend::CloudHv);
+    c.vmm.cloud_hv.binary = Some("/opt/agentrun/cloud-hypervisor".into());
+    c.vmm.cloud_hv.kernel = Some("/opt/agentrun/vmlinux".into());
+    assert_eq!(violations(&c), ["snapshot.mode"]);
+    for mode in [SnapshotMode::Full, SnapshotMode::Anon] {
+        c.snapshot.mode = mode;
+        assert!(violations(&c).is_empty());
+    }
+    c.classes.latency_sensitive.limits.egress_mbit_per_sec = Some(100);
+    assert_eq!(violations(&c), ["classes"]);
+}
+
+#[test]
+fn native_slots_pooled_jails_and_the_uplink_fit_the_transit_pool() {
+    let mut c = standalone();
+    c.network.native.enabled = true;
+    c.network.native.net_uid = Some(990);
+    c.network.native.control_uid = Some(0);
+    c.network.native.marks = Some("100-200".into());
+    c.network.native.claim_directory = Some("/run/agentrun-host".into());
+    // A /20 holds 2,048 /31s: 1,023 slots + 1,024 jails + the uplink fit exactly.
+    c.network.native.ipv4_cidr = "10.240.0.0/20".into();
+    c.network.native.guest_profile = crate::network::GuestProfile::Ipv4Only;
+    c.pool.process.high_watermark = 1_024;
+    c.pool.process.low_watermark = 1_024;
+    c.admission.max_network_slots = 1_023;
+    assert!(violations(&c).is_empty(), "{:?}", violations(&c));
+    c.admission.max_network_slots = 1_024;
+    assert_eq!(violations(&c), ["admission.max_network_slots"]);
+    c.admission.max_network_slots = 0;
+    assert_eq!(violations(&c), ["admission.max_network_slots"]);
+    let mut off = standalone();
+    off.admission.max_network_slots = MAX_NETWORK_SLOTS_LIMIT + 1;
+    assert_eq!(violations(&off), ["admission.max_network_slots"]);
+    off.admission.max_network_slots = MAX_NETWORK_SLOTS_LIMIT;
+    assert!(violations(&off).is_empty());
+}
+
+#[test]
+fn data_directories_are_absolute_apart_and_beside_the_system_directory() {
+    let dirs = |system: &str, data: &[&str]| {
+        let mut c = standalone();
+        c.node.system_dir = system.into();
+        c.node.data_dirs = data.iter().map(PathBuf::from).collect();
+        violations(&c)
+    };
+    assert!(dirs("/var/lib/agentrun", &[]).is_empty());
+    assert!(dirs("/var/lib/agentrun", &["/var/lib/agentrun", "/data1"]).is_empty());
+    assert!(dirs("/var/lib/agentrun", &["/data1", "/data2"]).is_empty());
+    assert_eq!(dirs("/var/lib/agentrun", &["data1"]), ["node.data_dirs"]);
+    assert_eq!(dirs("var/lib/agentrun", &["/data1"]), ["node.system_dir"]);
+    assert_eq!(
+        dirs("/var/lib/agentrun", &["/data", "/data/a"]),
+        ["node.data_dirs"]
+    );
+    assert_eq!(
+        dirs("/var/lib/agentrun", &["/data", "/data"]),
+        ["node.data_dirs"]
+    );
+    // Inside a data directory it does not equal, or holding one.
+    assert_eq!(dirs("/data/system", &["/data"]), ["node.system_dir"]);
+    assert_eq!(dirs("/srv", &["/srv/data"]), ["node.system_dir"]);
+    // A prefix that is not a parent is no nesting.
+    assert!(dirs("/srv/agentrun", &["/srv/agentrun-data"]).is_empty());
+}
+
+#[test]
+fn every_per_vm_socket_fits_sun_path() {
+    let fits = SUN_PATH_MAX - 1 - VM_SOCKET_SUFFIX_MAX;
+    let path = |len: usize| format!("/{}", "a".repeat(len - 1));
+    let mut c = standalone();
+    c.node.system_dir = path(fits).into();
+    assert!(violations(&c).is_empty(), "{:?}", violations(&c));
+    c.node.system_dir = path(fits + 1).into();
+    assert_eq!(violations(&c), ["node.system_dir"]);
+}
+
+#[test]
+fn a_managed_nodes_artifact_root_is_under_no_node_directory() {
+    let mut c = managed();
+    c.artifact_storage.root = Some("/var/lib/agentrun/artifacts".into());
+    assert_eq!(violations(&c), ["artifact_storage.root"]);
+    c.artifact_storage.root = Some("/run/agentrun/artifacts".into());
+    assert_eq!(violations(&c), ["artifact_storage.root"]);
+    c.artifact_storage.root = Some("/srv/agentrun-artifacts".into());
+    assert!(violations(&c).is_empty());
+    // A standalone node may keep it in a node directory.
+    let mut s = standalone();
+    s.artifact_storage.root = Some("/var/lib/agentrun/artifacts".into());
+    assert!(violations(&s).is_empty());
+    assert_eq!(
+        s.artifact_root(),
+        PathBuf::from("/var/lib/agentrun/artifacts")
+    );
+    assert_eq!(
+        standalone().artifact_root(),
+        PathBuf::from("/var/lib/agentrun/artifacts")
+    );
+}
+
+#[test]
+fn a_volume_that_holds_guests_holds_a_data_directory() {
+    let volume = |mount: &str, role, reserve_mib| VolumeSettings {
+        mount: mount.into(),
+        role,
+        reserve_mib,
+    };
+    let mut c = standalone();
+    c.node.data_dirs = vec!["/data1/agentrun".into()];
+    c.capacity.disk.volumes = vec![
+        volume("/", VolumeRole::Internal, None),
+        volume("/data1", VolumeRole::Sellable, None),
+    ];
+    assert!(violations(&c).is_empty(), "{:?}", violations(&c));
+    c.capacity
+        .disk
+        .volumes
+        .push(volume("/data2", VolumeRole::Mixed, Some(1_024)));
+    assert_eq!(violations(&c), ["capacity.disk.volumes"]);
+    // A data directory on an internal volume sells nothing.
+    let mut c = standalone();
+    c.node.data_dirs = vec!["/var/lib/agentrun".into()];
+    c.capacity.disk.volumes = vec![volume("/", VolumeRole::Internal, None)];
+    assert_eq!(violations(&c), ["node.data_dirs"]);
+    // The deepest mount decides.
+    c.capacity
+        .disk
+        .volumes
+        .push(volume("/var/lib", VolumeRole::Mixed, Some(10)));
+    assert!(violations(&c).is_empty());
+}
+
+#[test]
+fn the_tenants_a_standalone_node_serves() {
+    let text = format!(
+        "{STANDALONE}\n[[auth.tenants]]\nname = \"acme0001\"\ntoken_file = \"/etc/agentrun/acme.token\"\n\
+         [[auth.tenants]]\nname = \"beta0002\"\ntoken_env = \"BETA_TOKEN\"\n"
+    );
+    let c = NodeConfiguration::parse(&text).unwrap();
+    let tenants = c.tenants();
+    assert_eq!(tenants.len(), 2);
+    assert_eq!(tenants[0].id, TenantId::parse("acme0001").unwrap());
+    assert_eq!(
+        tenants[0].token,
+        TokenSource::File("/etc/agentrun/acme.token".into())
+    );
+    assert_eq!(tenants[1].token, TokenSource::Env("BETA_TOKEN".into()));
+    let none = format!("{STANDALONE}\n[[auth.tenants]]\nname = \"acme0001\"\n");
+    let error = NodeConfiguration::parse(&none).unwrap_err();
+    assert_eq!(error.violations()[0].key, "auth.tenants");
+}
+
+#[test]
+fn each_process_reads_its_own_view() {
+    let c = managed();
+    let control = c.control();
+    assert_eq!(control.node.node_id, "node1");
+    assert!(control.tls.is_some());
+    assert_eq!(control.auth.ticket_keys.len(), 1);
+    let remote = c.remote();
+    assert_eq!(remote.remote.demand_ceiling, 1_024);
+    assert_eq!(remote.remote_block.realizations.len(), 2);
+    let net = c.net();
+    assert_eq!(net.node_id, "node1");
+    assert_eq!(net.run_dir, Path::new("/run/agentrun"));
+    assert_eq!(net.ticket_keys.len(), 1);
+    assert_eq!(net.ticket_clock_skew_secs, 30);
+    assert_eq!(net.network.ingress.listen.to_string(), "127.0.0.1:8443");
+}
+
+#[test]
+fn the_development_profile_is_valid_as_it_is() {
+    let profile = DevProfile {
+        root: "/tmp/agentrun-dev".into(),
+        listen: "127.0.0.1:2670".parse().unwrap(),
+    };
+    let c = profile.configuration();
+    assert!(violations(&c).is_empty(), "{:?}", violations(&c));
+    assert_eq!(c.vmm.backend, Some(Backend::Simulated));
+    assert!(!c.node.managed);
+    assert_eq!(c.node.system_dir, PathBuf::from("/tmp/agentrun-dev/system"));
+    assert_eq!(
+        c.node.data_dirs(),
+        [PathBuf::from("/tmp/agentrun-dev/system")]
+    );
+    assert!(c.api.listen.as_ref().is_some_and(Listen::is_loopback));
+}
+
+#[test]
+fn the_default_path_is_the_node_file() {
+    assert_eq!(DEFAULT_PATH, "/etc/agentrun/config.toml");
+}

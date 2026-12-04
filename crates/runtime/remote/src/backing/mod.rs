@@ -1,0 +1,272 @@
+//! Backings: what the remote process serves for one execution, and their records.
+//!
+//! A **backing** is a memory backing (a memory device membership, or a pager) or a root backing
+//! (a shared disk device and its overlay images). The control process opens it with a
+//! specification that holds no secret; the backing writes its records before it answers ready
+//! and removes them at close. What serves a backing's bytes is a [`BackingDriver`]: ublk
+//! devices and the pager on Linux, fakes in tests.
+
+pub mod liveness;
+mod table;
+
+use std::fmt;
+use std::os::fd::OwnedFd;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use agentrun_identity::SandboxId;
+use tokio::sync::watch;
+
+use crate::error::Result;
+use crate::records::RecordDir;
+use crate::records::backing::{DeviceRecord, MemoryBackingSpec, RootfsBackingSpec};
+
+pub use liveness::{LIVENESS_INTERVAL, Liveness};
+pub use table::{Backings, BackingsSettings, CLOSE_WAIT, Opened, OpenedKind, Recovered};
+
+/// What a backing serves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum BackingKind {
+    Memory,
+    Rootfs,
+}
+
+impl BackingKind {
+    /// The directory of its records under the system directory.
+    pub fn dir_name(self) -> &'static str {
+        match self {
+            BackingKind::Memory => "memory-backings",
+            BackingKind::Rootfs => "root-backings",
+        }
+    }
+}
+
+/// One execution's backing of one kind.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct BackingKey {
+    pub kind: BackingKind,
+    pub sandbox: SandboxId,
+    pub execution: u64,
+}
+
+impl BackingKey {
+    /// The name of its records' directory: `<sandbox>-<execution>`.
+    pub fn dir_name(&self) -> String {
+        format!("{}-{}", self.sandbox, self.execution)
+    }
+
+    /// Parses a records directory's name.
+    pub fn parse_dir(kind: BackingKind, name: &str) -> Option<BackingKey> {
+        let (sandbox, execution) = name.rsplit_once('-')?;
+        Some(BackingKey {
+            kind,
+            sandbox: SandboxId::parse(sandbox).ok()?,
+            execution: execution.parse().ok()?,
+        })
+    }
+}
+
+impl fmt::Display for BackingKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let kind = match self.kind {
+            BackingKind::Memory => "memory",
+            BackingKind::Rootfs => "rootfs",
+        };
+        write!(f, "{kind} backing {}-{}", self.sandbox, self.execution)
+    }
+}
+
+/// Where backings keep their records.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BackingPaths {
+    system_dir: PathBuf,
+}
+
+impl BackingPaths {
+    /// The records under `system_dir`.
+    pub fn new(system_dir: &Path) -> Self {
+        BackingPaths {
+            system_dir: system_dir.to_path_buf(),
+        }
+    }
+
+    /// The directory of every backing of `kind`.
+    pub fn kind_dir(&self, kind: BackingKind) -> PathBuf {
+        self.system_dir.join(kind.dir_name())
+    }
+
+    /// The records' directory of `key`.
+    pub fn dir(&self, key: &BackingKey) -> PathBuf {
+        self.kind_dir(key.kind).join(key.dir_name())
+    }
+}
+
+/// The device a backing presents to its guest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PresentedDevice {
+    /// The device's record, which a replacement takes it back by.
+    pub record: DeviceRecord,
+    /// Its block device.
+    pub block_device: PathBuf,
+}
+
+/// The VMM a backing's guest runs in, as the control process names it on the backing's
+/// connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExpectedVmm {
+    pub pid: i32,
+    pub start_time: u64,
+    pub uid: u32,
+}
+
+/// What a served backing reports to its table: its end.
+#[derive(Clone, Debug)]
+pub struct BackingEvents {
+    ended: Arc<watch::Sender<Option<String>>>,
+}
+
+impl BackingEvents {
+    /// Events and their watching end.
+    pub fn new() -> (BackingEvents, watch::Receiver<Option<String>>) {
+        let (sender, receiver) = watch::channel(None);
+        (
+            BackingEvents {
+                ended: Arc::new(sender),
+            },
+            receiver,
+        )
+    }
+
+    /// The backing ended, failing for `reason`.
+    pub fn end(&self, reason: impl Into<String>) {
+        let reason = reason.into();
+        self.ended.send_if_modified(|ended| {
+            if ended.is_some() {
+                return false;
+            }
+            *ended = Some(reason);
+            true
+        });
+    }
+
+    /// Why the backing ended, if it did.
+    pub fn ended(&self) -> Option<String> {
+        self.ended.borrow().clone()
+    }
+
+    /// Another watching end.
+    pub fn subscribe(&self) -> watch::Receiver<Option<String>> {
+        self.ended.subscribe()
+    }
+}
+
+/// What a driver opens a backing with.
+#[derive(Debug)]
+pub struct OpenContext {
+    /// The backing's ID.
+    pub backing: u64,
+    /// Its records' directory: the driver publishes the records the control process waits on
+    /// through it.
+    pub records: RecordDir,
+    /// Its liveness: the driver moves it each time the backing answers its guest.
+    pub liveness: Arc<Liveness>,
+    /// Its end.
+    pub events: BackingEvents,
+    /// The device an earlier process served it on, for a replacement to take back.
+    pub resume: Option<DeviceRecord>,
+}
+
+/// A backing being served.
+pub trait ServedBacking: Send + Sync + fmt::Debug {
+    /// The device it presents, if it presents one.
+    fn device(&self) -> Option<PresentedDevice>;
+
+    /// A descriptor of the presented device for the control process, opened by this process.
+    fn descriptor(&self) -> Result<Option<OwnedFd>>;
+
+    /// The VMM its guest runs in (a pager arms for it).
+    fn expect_vmm(&self, vmm: ExpectedVmm) -> Result<()>;
+
+    /// Publishes its read record now.
+    fn flush_reads(&self) -> Result<()>;
+
+    /// Requests or faults it holds unanswered now.
+    fn in_flight(&self) -> u64 {
+        0
+    }
+
+    /// Stops serving and takes its devices down. Blocking.
+    fn close(self: Box<Self>) -> Result<()>;
+
+    /// Stops serving at the process's stop and leaves its devices for the next process.
+    /// Blocking.
+    fn leave(self: Box<Self>);
+}
+
+/// What serves backings' bytes.
+pub trait BackingDriver: Send + Sync + fmt::Debug {
+    /// Opens a memory backing, or takes one back where `ctx.resume` names its device. Blocking.
+    fn open_memory(
+        &self,
+        spec: &MemoryBackingSpec,
+        ctx: OpenContext,
+    ) -> Result<Box<dyn ServedBacking>>;
+
+    /// Opens a root backing, or takes one back where `ctx.resume` names its device. Blocking.
+    fn open_rootfs(
+        &self,
+        spec: &RootfsBackingSpec,
+        ctx: OpenContext,
+    ) -> Result<Box<dyn ServedBacking>>;
+
+    /// What a device this driver creates does when its server dies; `None` where it creates
+    /// none.
+    fn device_recovery(&self) -> Option<agentrun_node_channel::remote::v1::DeviceRecovery> {
+        None
+    }
+
+    /// Ends every shared device that failed, telling its members. Called by the process's
+    /// probe and on each look at a backing.
+    fn check_devices(&self) {}
+
+    /// Whether a start that adds a device would take one of the host's last.
+    fn device_room_low(&self) -> bool {
+        false
+    }
+}
+
+/// A driver that serves nothing: every open is refused as unsupported (a host whose kernel
+/// serves no remote memory and no remote root).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoDriver;
+
+impl BackingDriver for NoDriver {
+    fn open_memory(
+        &self,
+        _spec: &MemoryBackingSpec,
+        _ctx: OpenContext,
+    ) -> Result<Box<dyn ServedBacking>> {
+        crate::error::UnsupportedSnafu {
+            what: "remote memory on this host",
+        }
+        .fail()
+    }
+
+    fn open_rootfs(
+        &self,
+        _spec: &RootfsBackingSpec,
+        _ctx: OpenContext,
+    ) -> Result<Box<dyn ServedBacking>> {
+        crate::error::UnsupportedSnafu {
+            what: "a remote root on this host",
+        }
+        .fail()
+    }
+}
+
+/// A shared handle on a served backing: the table's, a connection's, a close's.
+pub type ServedHandle = Arc<parking_lot::Mutex<Option<Box<dyn ServedBacking>>>>;
+
+#[cfg(test)]
+#[path = "mod.test.rs"]
+mod tests;

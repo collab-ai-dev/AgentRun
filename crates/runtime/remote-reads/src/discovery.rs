@@ -1,0 +1,369 @@
+//! Peer discovery data: which peers hold an object and which nodes are members, learned from
+//! the control plane off the read path. No read waits for discovery: when it fails, admitted
+//! origins and unexpired hints stay usable, and members expire within 125 s.
+//!
+//! | Bound | Value |
+//! |---|---|
+//! | Digests per inventory list | 1,024 |
+//! | Inventory validity | At most 120 s |
+//! | Hints per interest | 8 |
+//! | Interests per request | 64 |
+//! | Member, hint and seed expiry | At most 125 s ahead |
+//! | Members kept on a node | 4,096 |
+//! | A seed | 8 digests and 8 peers, for 120 s; 256 digests held |
+
+use std::collections::{BTreeSet, VecDeque};
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use agentrun_identity::ObjectDigest;
+use ahash::{AHashMap, AHashSet};
+use tokio::time::Instant;
+
+use crate::error::{DiscoverySnafu, Result};
+use crate::source::ProviderKey;
+
+pub const MAX_INVENTORY_DIGESTS: usize = 1024;
+pub const INVENTORY_VALIDITY: Duration = Duration::from_secs(120);
+pub const MAX_HINTS: usize = 8;
+pub const MAX_INTERESTS: usize = 64;
+pub const MAX_EXPIRY_AHEAD: Duration = Duration::from_secs(125);
+pub const MAX_MEMBERS: usize = 4096;
+pub const SEED_TTL: Duration = Duration::from_secs(120);
+pub const MAX_SEED_DIGESTS: usize = 8;
+pub const MAX_SEED_PEERS: usize = 8;
+pub const MAX_SEEDED_DIGESTS: usize = 256;
+/// The wait after a change before the inventory is stated.
+pub const INVENTORY_SETTLE: Duration = Duration::from_millis(200);
+/// The least time between two statements.
+pub const INVENTORY_SPACING: Duration = Duration::from_secs(2);
+/// A statement with no change.
+pub const INVENTORY_REFRESH: Duration = Duration::from_secs(30);
+
+/// A peer's endpoint: its range identity (an Ed25519 public key), its node and incarnation, and
+/// the addresses it is dialed at.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PeerEndpoint {
+    endpoint_id: String,
+    node: String,
+    instance: String,
+    addresses: Vec<SocketAddr>,
+}
+
+impl PeerEndpoint {
+    /// Parses an endpoint ID (64 lower-case hex digits) and a `<node>/<instance>` key.
+    pub fn parse(
+        endpoint_id: &str,
+        node_instance: &str,
+        addresses: Vec<SocketAddr>,
+    ) -> Result<Self> {
+        let hex_ok = endpoint_id.len() == 64
+            && endpoint_id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        if !hex_ok {
+            return DiscoverySnafu {
+                reason: format!("endpoint ID {endpoint_id:?} is not 64 lower-case hex digits"),
+            }
+            .fail();
+        }
+        let Some((node, instance)) = node_instance.split_once('/') else {
+            return DiscoverySnafu {
+                reason: format!("{node_instance:?} is not <node>/<instance>"),
+            }
+            .fail();
+        };
+        if node.is_empty() || instance.is_empty() || instance.contains('/') {
+            return DiscoverySnafu {
+                reason: format!("{node_instance:?} is not <node>/<instance>"),
+            }
+            .fail();
+        }
+        Ok(PeerEndpoint {
+            endpoint_id: endpoint_id.to_owned(),
+            node: node.to_owned(),
+            instance: instance.to_owned(),
+            addresses,
+        })
+    }
+
+    /// The endpoint ID.
+    pub fn endpoint_id(&self) -> &str {
+        &self.endpoint_id
+    }
+
+    /// The node.
+    pub fn node(&self) -> &str {
+        &self.node
+    }
+
+    /// The addresses it is dialed at.
+    pub fn addresses(&self) -> &[SocketAddr] {
+        &self.addresses
+    }
+
+    /// The provider this endpoint is: endpoint and incarnation.
+    pub fn provider(&self) -> ProviderKey {
+        ProviderKey {
+            endpoint: self.endpoint_id.clone(),
+            instance: format!("{}/{}", self.node, self.instance),
+        }
+    }
+}
+
+/// A peer that holds an object, as a hint or a seed names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Holder {
+    pub endpoint: PeerEndpoint,
+    /// Its stated headroom.
+    pub weight: u32,
+    /// Until when the hint holds.
+    pub expires: Instant,
+}
+
+/// The holders a restore is told before it reads: `SeedPeers`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Seed {
+    /// The manifest's and each chain document's digest.
+    pub digests: Vec<ObjectDigest>,
+    /// The holders.
+    pub holders: Vec<PeerEndpoint>,
+}
+
+#[derive(Debug)]
+struct HeldSeed {
+    digests: Vec<ObjectDigest>,
+    holders: Vec<PeerEndpoint>,
+    expires: Instant,
+}
+
+/// What a remote process knows of other nodes' holdings.
+#[derive(Debug, Default)]
+pub struct Discovery {
+    hints: AHashMap<ObjectDigest, Vec<Holder>>,
+    members: AHashMap<String, (PeerEndpoint, Instant)>,
+    seeds: VecDeque<HeldSeed>,
+    interests: Vec<ObjectDigest>,
+    interested: AHashSet<ObjectDigest>,
+}
+
+impl Discovery {
+    /// Nothing known.
+    pub fn new() -> Self {
+        Discovery::default()
+    }
+
+    /// Takes the hints answered for `digest`: at most 8, each expiring at most 125 s ahead.
+    pub fn apply_hints(&mut self, digest: ObjectDigest, mut holders: Vec<Holder>, now: Instant) {
+        holders.truncate(MAX_HINTS);
+        for holder in &mut holders {
+            holder.expires = holder.expires.min(now + MAX_EXPIRY_AHEAD);
+        }
+        holders.retain(|h| h.expires > now);
+        if holders.is_empty() {
+            self.hints.remove(&digest);
+        } else {
+            self.hints.insert(digest, holders);
+        }
+    }
+
+    /// Takes a page of members; past 4,096, the soonest to expire go.
+    pub fn apply_members(&mut self, page: Vec<(PeerEndpoint, Instant)>, now: Instant) {
+        for (endpoint, expires) in page {
+            let expires = expires.min(now + MAX_EXPIRY_AHEAD);
+            if expires > now {
+                self.members
+                    .insert(endpoint.endpoint_id.clone(), (endpoint, expires));
+            }
+        }
+        if self.members.len() > MAX_MEMBERS {
+            let mut by_expiry: Vec<(Instant, String)> = self
+                .members
+                .iter()
+                .map(|(id, (_, at))| (*at, id.clone()))
+                .collect();
+            by_expiry.sort();
+            let excess = self.members.len() - MAX_MEMBERS;
+            for (_, id) in by_expiry.into_iter().take(excess) {
+                self.members.remove(&id);
+            }
+        }
+    }
+
+    /// Whether `endpoint_id` is a member at `now`.
+    pub fn is_member(&self, endpoint_id: &str, now: Instant) -> bool {
+        self.members
+            .get(endpoint_id)
+            .is_some_and(|(_, expires)| *expires > now)
+    }
+
+    /// The members known at `now`.
+    pub fn members(&self, now: Instant) -> usize {
+        self.members.values().filter(|(_, at)| *at > now).count()
+    }
+
+    /// Takes a seed for 120 s; past 256 seeded digests, the oldest seeds go.
+    pub fn seed(&mut self, seed: Seed, now: Instant) -> Result<()> {
+        if seed.digests.len() > MAX_SEED_DIGESTS || seed.holders.len() > MAX_SEED_PEERS {
+            return DiscoverySnafu {
+                reason: format!(
+                    "a seed of {} digests and {} peers passes 8 and 8",
+                    seed.digests.len(),
+                    seed.holders.len()
+                ),
+            }
+            .fail();
+        }
+        self.seeds.push_back(HeldSeed {
+            digests: seed.digests,
+            holders: seed.holders,
+            expires: now + SEED_TTL,
+        });
+        while self.seeds.iter().map(|s| s.digests.len()).sum::<usize>() > MAX_SEEDED_DIGESTS {
+            self.seeds.pop_front();
+        }
+        Ok(())
+    }
+
+    /// The holders of `digest` at `now`: unexpired hints, then seeded holders, each endpoint once.
+    pub fn holders(&self, digest: &ObjectDigest, now: Instant) -> Vec<Holder> {
+        let mut out: Vec<Holder> = self
+            .hints
+            .get(digest)
+            .map(|holders| {
+                holders
+                    .iter()
+                    .filter(|h| h.expires > now)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        for seed in self.seeds.iter().filter(|s| s.expires > now) {
+            if !seed.digests.contains(digest) {
+                continue;
+            }
+            for endpoint in &seed.holders {
+                if out
+                    .iter()
+                    .all(|h| h.endpoint.endpoint_id != endpoint.endpoint_id)
+                {
+                    out.push(Holder {
+                        endpoint: endpoint.clone(),
+                        weight: 1,
+                        expires: seed.expires,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    /// Notes a digest read without a hint: an interest to post.
+    pub fn note_interest(&mut self, digest: ObjectDigest) {
+        if self.interested.insert(digest) {
+            self.interests.push(digest);
+        }
+    }
+
+    /// The interests of the next post: at most 64, oldest first; they stay noted until
+    /// [`Discovery::forget_interest`].
+    pub fn interests(&self) -> Vec<ObjectDigest> {
+        self.interests.iter().take(MAX_INTERESTS).copied().collect()
+    }
+
+    /// Drops an interest (its object was read, or hinted).
+    pub fn forget_interest(&mut self, digest: &ObjectDigest) {
+        if self.interested.remove(digest) {
+            self.interests.retain(|d| d != digest);
+        }
+    }
+
+    /// Drops what expired by `now`.
+    pub fn expire(&mut self, now: Instant) {
+        self.hints.retain(|_, holders| {
+            holders.retain(|h| h.expires > now);
+            !holders.is_empty()
+        });
+        self.members.retain(|_, (_, at)| *at > now);
+        self.seeds.retain(|s| s.expires > now);
+    }
+}
+
+/// The digests a remote process states it holds whole: the manifests and chain documents.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProviderInventory {
+    digests: BTreeSet<ObjectDigest>,
+}
+
+impl ProviderInventory {
+    /// An inventory of `digests`; more than 1,024 are refused.
+    pub fn new(digests: impl IntoIterator<Item = ObjectDigest>) -> Result<Self> {
+        let digests: BTreeSet<ObjectDigest> = digests.into_iter().collect();
+        if digests.len() > MAX_INVENTORY_DIGESTS {
+            return DiscoverySnafu {
+                reason: format!("{} digests pass the list's 1,024", digests.len()),
+            }
+            .fail();
+        }
+        Ok(ProviderInventory { digests })
+    }
+
+    /// The digests, in order.
+    pub fn digests(&self) -> impl Iterator<Item = &ObjectDigest> {
+        self.digests.iter()
+    }
+
+    /// The number of digests.
+    pub fn len(&self) -> usize {
+        self.digests.len()
+    }
+
+    /// Whether it states nothing.
+    pub fn is_empty(&self) -> bool {
+        self.digests.is_empty()
+    }
+}
+
+/// When the inventory is stated: 200 ms after a change, at most every 2 s, and every 30 s with no
+/// change.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct InventoryClock {
+    last_stated: Option<Instant>,
+    changed_at: Option<Instant>,
+}
+
+impl InventoryClock {
+    /// Never stated.
+    pub fn new() -> Self {
+        InventoryClock::default()
+    }
+
+    /// The inventory changed at `now`.
+    pub fn changed(&mut self, now: Instant) {
+        if self.changed_at.is_none() {
+            self.changed_at = Some(now);
+        }
+    }
+
+    /// When the next statement is due, given `now`.
+    pub fn due(&self, now: Instant) -> Instant {
+        match (self.last_stated, self.changed_at) {
+            (None, Some(changed)) => changed + INVENTORY_SETTLE,
+            (None, None) => now,
+            (Some(last), Some(changed)) => {
+                (changed + INVENTORY_SETTLE).max(last + INVENTORY_SPACING)
+            }
+            (Some(last), None) => last + INVENTORY_REFRESH,
+        }
+    }
+
+    /// The inventory was stated at `now`.
+    pub fn stated(&mut self, now: Instant) {
+        self.last_stated = Some(now);
+        self.changed_at = None;
+    }
+}
+
+#[cfg(test)]
+#[path = "discovery.test.rs"]
+mod tests;

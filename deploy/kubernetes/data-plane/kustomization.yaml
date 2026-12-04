@@ -1,0 +1,10 @@
+# The data plane: the public ingress (two replicas and a disruption budget), its configuration and
+# a Secret of its own.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: agentrun
+      app.kubernetes.io/component: data-plane
+resources:
+  - ingress.yaml

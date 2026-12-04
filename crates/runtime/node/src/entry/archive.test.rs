@@ -1,0 +1,323 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use agentrun_node_store::NodeState;
+
+use super::{ArchiveOwner, ArchivePlan, ArchiveStage};
+use crate::subsystems::ArchiveAnswer;
+use crate::testing::{FakeNode, mutation};
+use crate::{Clock, EngineError, PauseRequest};
+
+fn archived() -> PauseRequest {
+    PauseRequest {
+        mutation: mutation(),
+        filesystem_only: false,
+        drop_page_cache: false,
+        hook_timeout_ms: None,
+        archived: true,
+    }
+}
+
+fn stage(node: &FakeNode, id: agentrun_identity::SandboxId) -> Option<ArchiveStage> {
+    super::read_archive(&node.engine().core, &id)
+        .unwrap()
+        .map(|archive| archive.stage)
+}
+
+/// Runs the archives and the publication jobs until nothing moves.
+fn settle(node: &FakeNode) {
+    for _ in 0..8 {
+        let engine = node.engine();
+        engine.run_archives();
+        for status in engine.owed_publications().unwrap() {
+            engine.turn_publication(status.artifact_id).unwrap();
+        }
+    }
+}
+
+#[test]
+fn an_archived_pause_publishes_commits_and_keeps_its_checkpoint_as_a_copy() {
+    let node = FakeNode::new();
+    let id = node.create();
+    let paused = node.engine().pause(id, archived()).unwrap();
+    assert_eq!(paused.state(), NodeState::Paused);
+    assert_eq!(stage(&node, id), Some(ArchiveStage::Due));
+    let artifact = paused.checkpoint().unwrap();
+    settle(&node);
+    let row = node.engine().get(id).unwrap();
+    assert_eq!(row.state(), NodeState::Ended);
+    assert_eq!(row.end_reason(), Some("archived"));
+    assert_eq!(stage(&node, id), None);
+    let commits = node.archives.commits.lock().clone();
+    assert_eq!(commits.len(), 1);
+    assert_eq!(commits[0].artifact, artifact);
+    assert!(
+        commits[0].location.is_some(),
+        "the commit names the published root"
+    );
+    assert!(
+        commits[0].operation.is_some(),
+        "an operation owns an archived pause"
+    );
+    let kept = node
+        .engine()
+        .store()
+        .node()
+        .read(|view| view.kept_copy(&artifact))
+        .unwrap();
+    assert!(kept.is_some(), "the checkpoint stays as a kept copy");
+    // The kept copy goes at its age.
+    node.clock.advance(301_000);
+    let report = node.engine().sweep();
+    assert_eq!(report.kept_copies_removed, 1);
+}
+
+#[test]
+fn the_nodes_own_archive_waits_for_its_delay() {
+    let node = FakeNode::new();
+    let id = node.create();
+    let engine = node.engine();
+    let error = engine
+        .pause_archived(
+            id,
+            PauseRequest {
+                archived: false,
+                ..archived()
+            },
+            Some(ArchivePlan {
+                owner: ArchiveOwner::Node,
+                delay_secs: 60,
+            }),
+        )
+        .map(|view| view.state());
+    assert_eq!(error.unwrap(), NodeState::Paused);
+    assert_eq!(stage(&node, id), Some(ArchiveStage::Due));
+    // The node's own archive waits for its delay.
+    engine.run_archives();
+    assert_eq!(stage(&node, id), Some(ArchiveStage::Due));
+    node.clock.advance(60_000);
+    settle(&node);
+    assert_eq!(engine.get(id).unwrap().state(), NodeState::Ended);
+    assert!(node.archives.commits.lock()[0].operation.is_none());
+}
+
+#[test]
+fn a_transport_error_is_sent_again_after_a_doubling_wait() {
+    let node = FakeNode::new();
+    let id = node.create();
+    node.engine().pause(id, archived()).unwrap();
+    node.archives.answers.lock().extend([None, None]);
+    settle(&node);
+    assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Archiving);
+    let row = node
+        .engine()
+        .store()
+        .node()
+        .read(|view| view.archive(&id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.next_at_ms - node.clock.now_ms(), 2_000);
+    node.clock.advance(2_000);
+    settle(&node);
+    let row = node
+        .engine()
+        .store()
+        .node()
+        .read(|view| view.archive(&id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        row.next_at_ms - node.clock.now_ms(),
+        4_000,
+        "the wait doubles"
+    );
+    node.clock.advance(4_000);
+    settle(&node);
+    assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Ended);
+    assert_eq!(node.archives.commits.lock().len(), 3);
+}
+
+#[test]
+fn a_commit_that_runs_to_its_timeout_waits_from_its_failure() {
+    let node = FakeNode::new();
+    let id = node.create();
+    node.engine().pause(id, archived()).unwrap();
+    // Each commit runs 5 s before its transport fails.
+    *node.archives.slow.lock() = Some((node.clock.clone(), 5_000));
+    node.archives.answers.lock().extend([None, None]);
+    settle(&node);
+    assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Archiving);
+    let next = |node: &FakeNode| {
+        node.engine()
+            .store()
+            .node()
+            .read(|view| view.archive(&id))
+            .unwrap()
+            .unwrap()
+            .next_at_ms
+            - node.clock.now_ms()
+    };
+    assert_eq!(next(&node), 2_000, "the wait counts from the failure");
+    let sent = node.archives.commits.lock().len();
+    settle(&node);
+    assert_eq!(
+        node.archives.commits.lock().len(),
+        sent,
+        "sent again at once"
+    );
+    node.clock.advance(2_000);
+    settle(&node);
+    assert_eq!(next(&node), 4_000, "the wait doubles from the failure");
+}
+
+#[test]
+fn a_superseded_archive_ends_with_the_sandbox_paused() {
+    let node = FakeNode::new();
+    let id = node.create();
+    node.engine().pause(id, archived()).unwrap();
+    node.archives
+        .answers
+        .lock()
+        .push(Some(ArchiveAnswer::Superseded));
+    settle(&node);
+    assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Paused);
+    assert_eq!(stage(&node, id), None);
+}
+
+#[test]
+fn an_abandoned_operations_archive_ends_and_the_nodes_own_arms_a_fresh_attempt() {
+    let node = FakeNode::new();
+    let operation_owned = node.create();
+    node.engine().pause(operation_owned, archived()).unwrap();
+    node.archives
+        .answers
+        .lock()
+        .push(Some(ArchiveAnswer::Abandoned));
+    settle(&node);
+    assert_eq!(
+        node.engine().get(operation_owned).unwrap().state(),
+        NodeState::Paused
+    );
+    assert_eq!(stage(&node, operation_owned), None);
+    assert_eq!(node.archives.failures.lock().len(), 1);
+
+    let node_owned = node.create();
+    node.engine()
+        .pause_archived(
+            node_owned,
+            PauseRequest {
+                archived: false,
+                ..archived()
+            },
+            Some(ArchivePlan {
+                owner: ArchiveOwner::Node,
+                delay_secs: 0,
+            }),
+        )
+        .unwrap();
+    node.archives
+        .answers
+        .lock()
+        .push(Some(ArchiveAnswer::Abandoned));
+    settle(&node);
+    let archive = super::read_archive(&node.engine().core, &node_owned)
+        .unwrap()
+        .unwrap();
+    assert_eq!(archive.stage, ArchiveStage::Due);
+    assert_eq!(archive.attempt, 2, "a fresh attempt");
+    node.clock.advance(10_000);
+    settle(&node);
+    assert_eq!(
+        node.engine().get(node_owned).unwrap().state(),
+        NodeState::Ended
+    );
+}
+
+#[test]
+fn a_deleted_answer_kills_the_sandbox() {
+    let node = FakeNode::new();
+    let id = node.create();
+    node.engine().pause(id, archived()).unwrap();
+    node.archives
+        .answers
+        .lock()
+        .push(Some(ArchiveAnswer::Deleted));
+    settle(&node);
+    let row = node.engine().get(id).unwrap();
+    assert_eq!(row.state(), NodeState::Ended);
+    assert_eq!(row.end_reason(), Some("deleted"));
+}
+
+#[test]
+fn a_resume_clears_a_due_archive_and_goes_on() {
+    let node = FakeNode::new();
+    let id = node.create();
+    node.engine().pause(id, archived()).unwrap();
+    node.engine().run_chores();
+    let resumed = node.engine().resume(id, mutation()).unwrap();
+    assert_eq!(resumed.state(), NodeState::Running);
+    assert_eq!(stage(&node, id), None);
+}
+
+#[test]
+fn a_resume_of_a_committing_archive_abandons_it_first() {
+    let node = FakeNode::new();
+    let id = node.create();
+    node.engine().pause(id, archived()).unwrap();
+    node.engine().run_chores();
+    // The commit's answer is lost: the archive stays committing, the row archiving.
+    node.archives.answers.lock().push(None);
+    settle(&node);
+    assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Archiving);
+    // The abandon answers `abandoned`: the resume goes on.
+    node.archives
+        .answers
+        .lock()
+        .push(Some(ArchiveAnswer::Abandoned));
+    let resumed = node.engine().resume(id, mutation()).unwrap();
+    assert_eq!(resumed.state(), NodeState::Running);
+    assert_eq!(node.archives.abandons.lock().len(), 1);
+}
+
+#[test]
+fn a_resume_whose_abandon_finds_the_archive_committed_is_refused() {
+    let node = FakeNode::new();
+    let id = node.create();
+    node.engine().pause(id, archived()).unwrap();
+    node.engine().run_chores();
+    node.archives.answers.lock().push(None);
+    settle(&node);
+    node.archives
+        .answers
+        .lock()
+        .push(Some(ArchiveAnswer::Committed));
+    let error = node.engine().resume(id, mutation()).unwrap_err();
+    assert!(matches!(error, EngineError::Archived { .. }), "{error}");
+    assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Ended);
+}
+
+#[test]
+fn a_resume_with_no_answer_is_refused_as_settling() {
+    let node = FakeNode::new();
+    let id = node.create();
+    node.engine().pause(id, archived()).unwrap();
+    node.engine().run_chores();
+    node.archives.answers.lock().extend([None, None]);
+    settle(&node);
+    let error = node.engine().resume(id, mutation()).unwrap_err();
+    assert!(
+        matches!(error, EngineError::ArchiveSettling { .. }),
+        "{error}"
+    );
+    assert!(agentrun_error::ErrorExt::is_retryable(&error));
+}
+
+#[test]
+fn a_node_with_no_control_store_refuses_an_archived_pause() {
+    let node = FakeNode::new();
+    node.archives
+        .unavailable
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let id = node.create();
+    let error = node.engine().pause(id, archived()).unwrap_err();
+    assert!(matches!(error, EngineError::Unsupported { .. }), "{error}");
+}

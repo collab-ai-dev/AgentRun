@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Wed, 2 Dec 2026 07:31:46 +0800
+Subject: [PATCH] vmm: return the error of a failed vCPU creation
+
+`Vcpu::new` unwrapped the result of `KvmVcpu::new`, so a `KVM_CREATE_VCPU`
+that failed (for example with `ENOMEM` on a host whose memory is
+fragmented) panicked the VMM process instead of failing the boot or the
+restore that asked for the VM. The error now travels up as the error of
+the request, which answers 400; a boot leaves the process serving.
+---
+ src/vmm/src/vstate/vcpu.rs | 12 +++++++++++-
+ 1 file changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/src/vmm/src/vstate/vcpu.rs b/src/vmm/src/vstate/vcpu.rs
+index 4c2a1f7..f8cfdda 100644
+--- a/src/vmm/src/vstate/vcpu.rs
++++ b/src/vmm/src/vstate/vcpu.rs
+@@ -141,7 +141,7 @@ impl Vcpu {
+     pub fn new(index: u8, vm: &KvmVm, exit_evt: EventFd) -> Result<Self, VcpuError> {
+         let (event_sender, event_receiver) = channel();
+         let (response_sender, response_receiver) = channel();
+-        let kvm_vcpu = KvmVcpu::new(index, vm).unwrap();
++        let kvm_vcpu = KvmVcpu::new(index, vm).map_err(VcpuError::VcpuResponse)?;
+ 
+         Ok(Vcpu {
+             exit_evt,
+@@ -1181,4 +1181,14 @@ pub(crate) mod tests {
+     fn test_vcpu_rtsig_offset() {
+         validate_signal_num(sigrtmin() + VCPU_RTSIG_OFFSET).unwrap();
+     }
++
++    #[test]
++    fn test_failed_vcpu_creation_is_an_error() {
++        // KVM refuses a second vCPU of an index that exists (EEXIST): the creation answers the
++        // error instead of panicking the process.
++        let (vm, _vcpu) = setup_vcpu(0x1000);
++        let exit_evt = EventFd::new(libc::EFD_NONBLOCK).unwrap();
++        let err = Vcpu::new(0, &vm, exit_evt).unwrap_err();
++        assert!(matches!(err, VcpuError::VcpuResponse(_)), "{err:?}");
++    }
+ }

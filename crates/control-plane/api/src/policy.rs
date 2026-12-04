@@ -1,0 +1,164 @@
+//! The tenant policy snapshot a replica serves from, and the authorization of a tenant's request.
+//!
+//! The snapshot is the last known good one: only a strictly higher revision replaces it, and it
+//! never expires, so a store outage costs freshness, never creates. A tenant's credential is
+//! checked against its policy at every route: a revoked tenant, a credential of another epoch, and
+//! a credential whose policy has not arrived each answer `403 forbidden`.
+
+use std::sync::Arc;
+
+use agentrun_error::{Condition, PublicCode};
+use agentrun_identity::TenantId;
+use agentrun_internal_api::models::{TenantPolicy, TenantPolicySnapshot};
+use ahash::{AHashMap, AHashSet};
+use arc_swap::ArcSwapOption;
+
+use crate::error::{ApiError, Result};
+use crate::keyring::Credential;
+
+/// One installed snapshot, indexed by tenant.
+#[derive(Debug)]
+pub struct PolicyView {
+    snapshot: TenantPolicySnapshot,
+    by_tenant: AHashMap<TenantId, Arc<TenantPolicy>>,
+}
+
+impl PolicyView {
+    fn of(snapshot: TenantPolicySnapshot) -> Self {
+        let by_tenant = snapshot
+            .policies
+            .iter()
+            .filter_map(|policy| {
+                TenantId::parse(&policy.tenant_id)
+                    .ok()
+                    .map(|tenant| (tenant, Arc::new(policy.clone())))
+            })
+            .collect();
+        PolicyView {
+            snapshot,
+            by_tenant,
+        }
+    }
+
+    /// The snapshot's revision.
+    pub fn revision(&self) -> u64 {
+        self.snapshot.revision
+    }
+
+    /// The whole snapshot, as the store answered it.
+    pub fn snapshot(&self) -> &TenantPolicySnapshot {
+        &self.snapshot
+    }
+
+    /// A tenant's policy.
+    pub fn get(&self, tenant: TenantId) -> Option<&Arc<TenantPolicy>> {
+        self.by_tenant.get(&tenant)
+    }
+}
+
+/// The last known good policy snapshot.
+#[derive(Debug, Default)]
+pub struct PolicyHolder {
+    view: ArcSwapOption<PolicyView>,
+}
+
+impl PolicyHolder {
+    /// A holder with no snapshot.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Installs `snapshot` when nothing is held or its revision is strictly higher than the held
+    /// one's; whether it was installed.
+    pub fn install(&self, snapshot: TenantPolicySnapshot) -> bool {
+        let held = self.view.load();
+        if let Some(held) = held.as_ref()
+            && snapshot.revision <= held.revision()
+        {
+            return false;
+        }
+        self.view.store(Some(Arc::new(PolicyView::of(snapshot))));
+        true
+    }
+
+    /// The held view.
+    pub fn view(&self) -> Option<Arc<PolicyView>> {
+        self.view.load_full()
+    }
+
+    /// The held revision.
+    pub fn revision(&self) -> Option<u64> {
+        self.view.load().as_ref().map(|view| view.revision())
+    }
+
+    /// A tenant's policy.
+    pub fn get(&self, tenant: TenantId) -> Option<Arc<TenantPolicy>> {
+        self.view.load().as_ref()?.get(tenant).cloned()
+    }
+}
+
+/// An authorized tenant caller.
+#[derive(Clone, Debug)]
+pub struct TenantCaller {
+    /// The tenant.
+    pub tenant: TenantId,
+    /// The credential epoch its token was checked at.
+    pub epoch: u64,
+    /// The tenant's policy at the check.
+    pub policy: Arc<TenantPolicy>,
+}
+
+/// Authorizes a credential on a tenant's route. `revoked` holds the tenants the configuration
+/// revokes, which stop at once, before the store's policy says so.
+pub fn authorize_tenant(
+    credential: &Credential,
+    policies: &PolicyHolder,
+    revoked: &AHashSet<TenantId>,
+) -> Result<TenantCaller> {
+    match credential {
+        Credential::Tenant { tenant, epoch } => {
+            if revoked.contains(tenant) {
+                return Err(ApiError::refused(
+                    PublicCode::Forbidden,
+                    "the tenant is revoked",
+                ));
+            }
+            let Some(policy) = policies.get(*tenant) else {
+                return Err(ApiError::refused(
+                    PublicCode::Forbidden,
+                    "the tenant's policy has not arrived",
+                ));
+            };
+            if policy.revoked {
+                return Err(ApiError::refused(
+                    PublicCode::Forbidden,
+                    "the tenant is revoked",
+                ));
+            }
+            if policy.auth_epoch != *epoch {
+                return Err(ApiError::refused(
+                    PublicCode::Forbidden,
+                    "the credential belongs to another epoch",
+                ));
+            }
+            Ok(TenantCaller {
+                tenant: *tenant,
+                epoch: *epoch,
+                policy,
+            })
+        }
+        Credential::PendingTenant { name } => Err(ApiError::refused_when(
+            PublicCode::Internal,
+            Condition::RetryableDependency,
+            format!("tenant {name} waits for the control store to register it"),
+        )),
+        Credential::Role(_) | Credential::Node(_) => Err(ApiError::refused(
+            PublicCode::Unauthenticated,
+            "the credential is not a tenant's",
+        )),
+    }
+}
+
+#[cfg(test)]
+#[path = "policy.test.rs"]
+mod tests;

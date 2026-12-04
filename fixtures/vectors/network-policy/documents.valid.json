@@ -1,0 +1,71 @@
+[
+  {
+    "document": {
+      "allow": {
+        "mode": "none"
+      },
+      "deny": []
+    },
+    "canonical_hex": "6167656e7472756e2d6e6574776f726b2d706f6c6963790002010000000000",
+    "digest": "sha256:3c83a7438b5149312640e4747548deb3c896899ebd5be4620fd1669e1e8301f9"
+  },
+  {
+    "document": {
+      "allow": {
+        "mode": "unrestricted"
+      },
+      "deny": [
+        {
+          "transport": "any",
+          "cidrs": [
+            "10.0.0.0/8"
+          ]
+        }
+      ],
+      "audit": "metadata"
+    },
+    "canonical_hex": "6167656e7472756e2d6e6574776f726b2d706f6c69637900020000000001000000000000000001040a000000080000000001",
+    "digest": "sha256:4a48382fcf98fa3105136daf934ad8bc218cbb354018959dcba73e19d0635d9d"
+  },
+  {
+    "document": {
+      "allow": {
+        "mode": "rules",
+        "rules": [
+          {
+            "transport": "tcp",
+            "domains": [
+              "API.Example.com.",
+              "*.example.org"
+            ],
+            "ports": [
+              {
+                "first": 443,
+                "last": 443
+              },
+              {
+                "first": 80,
+                "last": 80
+              },
+              {
+                "first": 81,
+                "last": 90
+              }
+            ]
+          },
+          {
+            "transport": "udp",
+            "cidrs": [
+              "192.0.2.7/24",
+              "192.0.3.0/24",
+              "::ffff:198.51.100.0/120"
+            ]
+          }
+        ]
+      },
+      "deny": []
+    },
+    "canonical_hex": "6167656e7472756e2d6e6574776f726b2d706f6c696379000202000000020100000002000000000f6170692e6578616d706c652e636f6d010000000b6578616d706c652e6f726700000000000000020050005a01bb01bb02000000000000000204c00002001704c633640018000000000000000000",
+    "digest": "sha256:7109569447b183fee283a228883d34bd2cb82fc8ee95f457a3f0c308b925082e"
+  }
+]

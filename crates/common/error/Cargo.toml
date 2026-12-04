@@ -1,0 +1,19 @@
+[package]
+name = "agentrun-error"
+description = "The error model: the virtual stack, ErrorExt, the boxed error, and the public and internal code tables"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+agentrun-error-macro.workspace = true
+serde.workspace = true
+snafu.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

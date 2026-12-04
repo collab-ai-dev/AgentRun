@@ -1,0 +1,45 @@
+// Generated from specs/openapi/public.yaml by `npm run codegen`. Never edit by hand.
+
+use crate::models;
+use serde::{Deserialize, Serialize};
+
+/// ErrorBody : The body of every public error.
+#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ErrorBody {
+    #[serde(rename = "code")]
+    pub code: models::ErrorCode,
+    /// Human text; never a dependency's raw message.
+    #[serde(rename = "message")]
+    pub message: String,
+    /// Whether the same request may succeed later.
+    #[serde(rename = "retryable")]
+    pub retryable: bool,
+    /// The request's ID, as `X-AgentRun-Request-Id` carries it.
+    #[serde(rename = "request_id")]
+    pub request_id: String,
+    /// Only on a failed create: every attempt it dispatched. A delete of each is safe.
+    #[serde(rename = "sandbox_ids", skip_serializing_if = "Option::is_none")]
+    pub sandbox_ids: Option<Vec<String>>,
+    /// Present where `Retry-After` is sent.
+    #[serde(rename = "retry_after_ms", skip_serializing_if = "Option::is_none")]
+    pub retry_after_ms: Option<u64>,
+}
+
+impl ErrorBody {
+    /// The body of every public error.
+    pub fn new(
+        code: models::ErrorCode,
+        message: String,
+        retryable: bool,
+        request_id: String,
+    ) -> ErrorBody {
+        ErrorBody {
+            code,
+            message,
+            retryable,
+            request_id,
+            sandbox_ids: None,
+            retry_after_ms: None,
+        }
+    }
+}

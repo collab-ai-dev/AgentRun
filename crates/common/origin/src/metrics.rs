@@ -1,0 +1,44 @@
+//! The origin client's metrics. A process registers [`METRICS`] in its registry.
+
+use agentrun_metrics::{Collection, Counter, LabelSet};
+
+/// How one origin request ended.
+#[derive(Clone, Copy, Debug, LabelSet)]
+pub enum RequestOutcome {
+    /// An answer the caller reads (success or a status it handles).
+    Answered,
+    /// Every attempt failed.
+    Failed,
+    /// The origin refused the credential.
+    Refused,
+}
+
+/// The origin client's families.
+#[derive(Collection)]
+#[metrics(prefix = "agentrun_origin_")]
+pub struct OriginMetrics {
+    /// Requests to a durable origin, by how they ended.
+    pub requests_total: Counter<RequestOutcome, { RequestOutcome::CARDINALITY }>,
+    /// Attempts of a request sent again after a transient failure.
+    pub retries_total: Counter,
+    /// Bytes stored on a durable origin.
+    pub uploaded_bytes_total: Counter,
+    /// Objects found already present, so not stored again.
+    pub already_present_total: Counter,
+    /// Copies the fenced delete deleted.
+    pub deleted_copies_total: Counter,
+    /// Delete batches a fence or a short lease stopped.
+    pub delete_batches_stopped_total: Counter,
+}
+
+impl std::fmt::Debug for OriginMetrics {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OriginMetrics")
+            .field("retries_total", &self.retries_total.value())
+            .field("uploaded_bytes_total", &self.uploaded_bytes_total.value())
+            .finish_non_exhaustive()
+    }
+}
+
+/// The process's origin client metrics.
+pub static METRICS: OriginMetrics = OriginMetrics::new();

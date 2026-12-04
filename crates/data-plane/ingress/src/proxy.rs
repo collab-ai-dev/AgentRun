@@ -1,0 +1,646 @@
+//! The request flow of the public ingress.
+//!
+//! 1. Check the head: at most 64 KiB, one `Host`, unambiguous framing, an upgrade only as a
+//!    complete WebSocket handshake.
+//! 2. Parse the route and take the ticket from the origin's carrier; refuse a second
+//!    `Authorization` (a caller's single one travels to the owner).
+//! 3. Verify the ticket offline and require the `ingress` profile for this sandbox and port.
+//! 4. Take a connection permit, or answer `429 connection_limit`.
+//! 5. Derive the client's address.
+//! 6. Seal the forwarded metadata, set the capability header to the verified ticket, and remove
+//!    every cookie (and `X-Access-Token` on the SDK origin).
+//! 7. Send the request to the next owner candidate's `/internal/v1/ingress/{id}/{port}/{path}`; a
+//!    marked `not_here` or a connection that never opened passes to the next, up to three, while
+//!    none of the body went. Once any of it went, the request is never sent again.
+//! 8. Any other answer, a guest's own 421 included, goes to the client; a `101` is bridged byte for
+//!    byte.
+//!
+//! The ingress never wakes, resumes or restores a sandbox, holds no tenant, node or store
+//! credential, and never decides that a sandbox is gone: only an API server's answer says so.
+
+use std::error::Error as StdError;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use agentrun_identity::RequestId;
+use agentrun_telemetry::{REQUEST_ID_HEADER, request_id_from_header};
+use agentrun_ticket::{
+    Access, FORWARDED_AT_HEADER, FORWARDED_FOR_HEADER, FORWARDED_PROTO_HEADER,
+    FORWARDED_SIGNATURE_HEADER, ForwardedMetadata, ForwardedScheme, ForwardingKey, OfflineVerifier,
+};
+use bytes::Bytes;
+use http::header::{CONNECTION, CONTENT_LENGTH, COOKIE, SET_COOKIE, TRANSFER_ENCODING, UPGRADE};
+use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode};
+use http_body_util::combinators::UnsyncBoxBody;
+use http_body_util::{BodyExt, Empty};
+use hyper::body::{Body, Frame, Incoming, SizeHint};
+use hyper::upgrade::OnUpgrade;
+use hyper_util::rt::TokioIo;
+use snafu::ResultExt;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+use crate::body::{BodySlot, client_body};
+use crate::checks::{self, connection_tokens};
+use crate::client::TrustedProxies;
+use crate::drain::{Drain, wait_phase};
+use crate::error::{ConnectionLimitSnafu, RequestError, SdkPortSnafu, TicketSnafu};
+use crate::metrics::{AnswerCode, ForwardOutcome, METRICS};
+use crate::owner_client::{OwnerClients, Sent};
+use crate::owners::{Attempts, Candidate, ControlPlane, MAX_CANDIDATES, OwnerLookup};
+use crate::route::{
+    self, ACCESS_TOKEN_HEADER, IngressOrigin, Route, SDK_DAEMON_PORT, host_name, sdk_label,
+};
+
+/// The header that carries the verified ticket to the owner.
+pub const CAPABILITY_HEADER: &str = "x-agentrun-capability";
+
+/// The header that marks an owner's own `not_here`.
+pub const NOT_HERE_HEADER: &str = "x-agentrun-owner-not-here";
+
+/// The prefix of the headers only the ingress and owners write.
+const INTERNAL_PREFIX: &str = "x-agentrun-";
+
+/// Hop-by-hop headers: never forwarded either way.
+const HOP_BY_HOP: [&str; 9] = [
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+];
+
+/// The forwarding headers a client may send; the owner regenerates them for the guest.
+const CLIENT_FORWARDING: [&str; 4] = [
+    "forwarded",
+    "x-forwarded-for",
+    "x-forwarded-proto",
+    "x-forwarded-host",
+];
+
+/// The body of every answer of the ingress.
+pub type ProxyBody = UnsyncBoxBody<Bytes, Box<dyn StdError + Send + Sync>>;
+
+fn boxed<B>(body: B) -> ProxyBody
+where
+    B: Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<Box<dyn StdError + Send + Sync>>,
+{
+    body.map_err(Into::into).boxed_unsync()
+}
+
+fn empty() -> ProxyBody {
+    boxed(Empty::<Bytes>::new())
+}
+
+/// The settings of the request flow.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IngressSettings {
+    /// The scheme sealed into the forwarded metadata.
+    pub scheme: ForwardedScheme,
+    /// The SDK origin's domain, if served.
+    pub sdk_domain: Option<String>,
+    /// The bound of an owner's response head, restarted by body progress.
+    pub handshake_timeout: Duration,
+    /// Relays at once.
+    pub max_connections: usize,
+}
+
+/// The public ingress of one replica.
+pub struct PublicIngress<C> {
+    settings: IngressSettings,
+    verifier: OfflineVerifier,
+    forwarding: ForwardingKey,
+    trusted: TrustedProxies,
+    permits: Arc<Semaphore>,
+    owners: Arc<OwnerLookup<C>>,
+    clients: OwnerClients,
+    drain: Arc<Drain>,
+}
+
+impl<C> std::fmt::Debug for PublicIngress<C> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PublicIngress")
+            .field("settings", &self.settings)
+            .field("permits", &self.permits.available_permits())
+            .finish_non_exhaustive()
+    }
+}
+
+/// A connection permit: counted while held.
+struct RelayPermit {
+    _permit: OwnedSemaphorePermit,
+}
+
+impl RelayPermit {
+    fn new(permit: OwnedSemaphorePermit) -> Self {
+        METRICS.relays.inc();
+        RelayPermit { _permit: permit }
+    }
+}
+
+impl Drop for RelayPermit {
+    fn drop(&mut self) {
+        METRICS.relays.dec();
+    }
+}
+
+/// An owner's answer on its way to the client: the permit is held until it ends.
+struct RelayBody {
+    inner: Incoming,
+    _permit: Option<RelayPermit>,
+}
+
+impl Body for RelayBody {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
+        Pin::new(&mut self.inner).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+struct Tunnel;
+
+impl Tunnel {
+    fn open() -> Self {
+        METRICS.tunnels.inc();
+        Tunnel
+    }
+}
+
+impl Drop for Tunnel {
+    fn drop(&mut self) {
+        METRICS.tunnels.dec();
+    }
+}
+
+/// One request on its way to an owner.
+struct Forward {
+    method: Method,
+    headers: HeaderMap,
+    route: Route,
+    upgrade: bool,
+    on_upgrade: Option<OnUpgrade>,
+    cookie: Option<String>,
+    permit: Option<RelayPermit>,
+    slot: Arc<BodySlot>,
+}
+
+/// The time now, in Unix seconds.
+pub fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+/// Removes the hop-by-hop headers and every header `Connection` names.
+pub fn strip_hop_by_hop(headers: &mut HeaderMap) {
+    for token in connection_tokens(headers) {
+        if let Ok(name) = HeaderName::from_bytes(token.as_bytes()) {
+            headers.remove(name);
+        }
+    }
+    for name in HOP_BY_HOP {
+        headers.remove(name);
+    }
+}
+
+fn is_not_here(response: &Response<Incoming>) -> bool {
+    response.status() == StatusCode::MISDIRECTED_REQUEST
+        && response
+            .headers()
+            .get(NOT_HERE_HEADER)
+            .is_some_and(|v| v.as_bytes() == b"1")
+}
+
+fn text(body: &'static str, status: StatusCode) -> Response<ProxyBody> {
+    let mut response = Response::new(boxed(http_body_util::Full::new(Bytes::from_static(
+        body.as_bytes(),
+    ))));
+    *response.status_mut() = status;
+    response
+}
+
+impl<C: ControlPlane> PublicIngress<C> {
+    /// The ingress of one replica.
+    pub fn new(
+        settings: IngressSettings,
+        verifier: OfflineVerifier,
+        forwarding: ForwardingKey,
+        trusted: TrustedProxies,
+        owners: Arc<OwnerLookup<C>>,
+        clients: OwnerClients,
+        drain: Arc<Drain>,
+    ) -> Self {
+        PublicIngress {
+            permits: Arc::new(Semaphore::new(settings.max_connections)),
+            settings,
+            verifier,
+            forwarding,
+            trusted,
+            owners,
+            clients,
+            drain,
+        }
+    }
+
+    /// The owner lookup.
+    pub fn owners(&self) -> &Arc<OwnerLookup<C>> {
+        &self.owners
+    }
+
+    /// The drain.
+    pub fn drain(&self) -> &Arc<Drain> {
+        &self.drain
+    }
+
+    /// Answers one request from `peer`.
+    pub async fn handle(
+        &self,
+        request: Request<Incoming>,
+        peer: SocketAddr,
+    ) -> Response<ProxyBody> {
+        let (request_id, _) = request_id_from_header(request.headers().get(REQUEST_ID_HEADER));
+        match self.serve(request, peer, request_id).await {
+            Ok(response) => response,
+            Err(error) => {
+                let code = error.data_plane_code();
+                METRICS.refusals_total.with(AnswerCode::from(code)).inc();
+                tracing::debug!(code = %code, error = %error, "answered a request");
+                error.answer(request_id).map(boxed)
+            }
+        }
+    }
+
+    fn health(&self, parts: &http::request::Parts, host: &str) -> Option<Response<ProxyBody>> {
+        if !matches!(parts.method, Method::GET | Method::HEAD) {
+            return None;
+        }
+        if let Some(domain) = &self.settings.sdk_domain
+            && sdk_label(&host_name(host), domain).is_some()
+        {
+            return None;
+        }
+        match parts.uri.path() {
+            "/livez" => Some(text("ok\n", StatusCode::OK)),
+            "/readyz" if self.owners.ready() => Some(text("ready\n", StatusCode::OK)),
+            "/readyz" => Some(text("no node table yet\n", StatusCode::SERVICE_UNAVAILABLE)),
+            _ => None,
+        }
+    }
+
+    async fn serve(
+        &self,
+        request: Request<Incoming>,
+        peer: SocketAddr,
+        request_id: RequestId,
+    ) -> Result<Response<ProxyBody>, RequestError> {
+        if !self.drain.is_open() {
+            return Err(RequestError::owner_unavailable(
+                "the ingress replica is draining",
+            ));
+        }
+        let (mut parts, body) = request.into_parts();
+        let shape = checks::check(&parts)?;
+        if let Some(health) = self.health(&parts, &shape.host) {
+            return Ok(health);
+        }
+        let route = route::parse(
+            parts.uri.path(),
+            parts.uri.query(),
+            &shape.host,
+            self.settings.sdk_domain.as_deref(),
+        )?;
+        if route.port == SDK_DAEMON_PORT {
+            match route.origin {
+                IngressOrigin::Path => return SdkPortSnafu { port: route.port }.fail(),
+                IngressOrigin::Sdk if shape.upgrade.is_some() => {
+                    return Err(RequestError::malformed("an upgrade on the SDK route"));
+                }
+                IngressOrigin::Sdk => {}
+            }
+        }
+        let token = route::ticket(&route, &parts.headers)?;
+        let now = unix_now();
+        let ticket = self
+            .verifier
+            .authorize(
+                token.as_bytes(),
+                now,
+                &route.sandbox,
+                Access::Ingress(route.port),
+            )
+            .context(TicketSnafu)?;
+        let permit = Arc::clone(&self.permits)
+            .try_acquire_owned()
+            .map_err(|_| ConnectionLimitSnafu.build())?;
+        let permit = RelayPermit::new(permit);
+        let client = self.trusted.client(peer.ip(), &parts.headers).to_string();
+        let upgrade = shape.upgrade.is_some();
+        let on_upgrade = if upgrade {
+            parts.extensions.remove::<OnUpgrade>()
+        } else {
+            None
+        };
+        let headers = self.forward_headers(
+            &parts,
+            &route,
+            &shape.host,
+            upgrade,
+            &token,
+            &client,
+            now,
+            request_id,
+        )?;
+        let cookie = route
+            .cap
+            .as_ref()
+            .map(|_| route::set_cookie(&route, &token, ticket.remaining_secs(now)));
+        let forward = Forward {
+            method: parts.method,
+            headers,
+            route,
+            upgrade,
+            on_upgrade,
+            cookie,
+            permit: Some(permit),
+            slot: BodySlot::new(client_body(body)),
+        };
+        self.forward(forward).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_headers(
+        &self,
+        parts: &http::request::Parts,
+        route: &Route,
+        host: &str,
+        upgrade: bool,
+        token: &str,
+        client: &str,
+        now: i64,
+        request_id: RequestId,
+    ) -> Result<HeaderMap, RequestError> {
+        let mut headers = parts.headers.clone();
+        strip_hop_by_hop(&mut headers);
+        headers.remove(COOKIE);
+        if route.origin == IngressOrigin::Sdk {
+            headers.remove(ACCESS_TOKEN_HEADER);
+        }
+        for name in CLIENT_FORWARDING {
+            headers.remove(name);
+        }
+        let internal: Vec<HeaderName> = headers
+            .keys()
+            .filter(|name| name.as_str().starts_with(INTERNAL_PREFIX))
+            .cloned()
+            .collect();
+        for name in internal {
+            headers.remove(name);
+        }
+        let metadata = ForwardedMetadata {
+            at: now,
+            client,
+            scheme: self.settings.scheme,
+            sandbox_id: &route.sandbox_text,
+            port: route.port,
+            method: parts.method.as_str(),
+            path: &route.guest_path,
+            host,
+            ticket: token,
+        };
+        let signature = metadata.sign(&self.forwarding);
+        let value = |text: &str| {
+            HeaderValue::from_str(text)
+                .map_err(|_| RequestError::malformed("a forwarded value is not a header value"))
+        };
+        headers.insert(CAPABILITY_HEADER, value(token)?);
+        headers.insert(FORWARDED_FOR_HEADER, value(client)?);
+        headers.insert(
+            FORWARDED_PROTO_HEADER,
+            HeaderValue::from_static(self.settings.scheme.as_str()),
+        );
+        headers.insert(FORWARDED_AT_HEADER, HeaderValue::from(now));
+        headers.insert(FORWARDED_SIGNATURE_HEADER, value(signature.as_str())?);
+        headers.insert(REQUEST_ID_HEADER, value(&request_id.to_string())?);
+        if upgrade {
+            headers.insert(CONNECTION, HeaderValue::from_static("upgrade"));
+            headers.insert(UPGRADE, HeaderValue::from_static("websocket"));
+        }
+        Ok(headers)
+    }
+
+    fn owner_request(
+        &self,
+        origin: &str,
+        forward: &Forward,
+    ) -> Result<Request<crate::body::LentBody>, RequestError> {
+        let uri = format!(
+            "{origin}/internal/v1/ingress/{}/{}{}",
+            forward.route.sandbox_text, forward.route.port, forward.route.guest_path
+        );
+        let mut request = Request::new(forward.slot.lend());
+        *request.uri_mut() = uri
+            .parse()
+            .map_err(|_| RequestError::malformed("the path cannot be forwarded"))?;
+        *request.headers_mut() = forward.headers.clone();
+        *request.method_mut() = forward.method.clone();
+        if OwnerClients::is_tls(origin) {
+            let headers = request.headers_mut();
+            headers.remove(CONNECTION);
+            headers.remove(UPGRADE);
+            if forward.upgrade {
+                // An upgrade to a TLS owner is an extended CONNECT stream.
+                *request.method_mut() = Method::CONNECT;
+                request
+                    .extensions_mut()
+                    .insert(hyper::ext::Protocol::from("websocket"));
+            }
+        }
+        Ok(request)
+    }
+
+    /// Waits for an owner's answer head; the wait restarts whenever the request body progresses.
+    async fn send(
+        &self,
+        origin: &str,
+        forward: &Forward,
+        request: Request<crate::body::LentBody>,
+    ) -> Option<Sent> {
+        let sent = self.clients.send(origin, &forward.route.sandbox, request);
+        tokio::pin!(sent);
+        let mut seen = forward.slot.progress();
+        loop {
+            tokio::select! {
+                sent = &mut sent => return Some(sent),
+                _ = tokio::time::sleep(self.settings.handshake_timeout) => {
+                    let now = forward.slot.progress();
+                    if now == seen {
+                        return None;
+                    }
+                    seen = now;
+                }
+            }
+        }
+    }
+
+    async fn forward(&self, mut forward: Forward) -> Result<Response<ProxyBody>, RequestError> {
+        let sandbox = forward.route.sandbox;
+        let mut attempts = Attempts::default();
+        for _ in 0..MAX_CANDIDATES {
+            let origin = match self.owners.next(&sandbox, &attempts).await {
+                Candidate::Owner { origin, .. } => origin,
+                Candidate::Refuse(refusal) => return Err(refusal.error()),
+            };
+            if attempts.count() > 0 && !forward.slot.take_back() {
+                return Err(RequestError::owner_unavailable(
+                    "the request's body already went",
+                ));
+            }
+            let request = self.owner_request(&origin, &forward)?;
+            match self.send(&origin, &forward, request).await {
+                Some(Sent::Answered(response)) if is_not_here(&response) => {
+                    METRICS.forwards_total.with(ForwardOutcome::NotHere).inc();
+                    self.owners.passed(&sandbox, &origin);
+                    attempts.not_here(&origin);
+                    if forward.slot.was_read() {
+                        // Find the owner for the client's retry; this request is not sent again.
+                        let _ = self.owners.resolve(&sandbox, &attempts).await;
+                        return Err(RequestError::owner_unavailable(
+                            "the sandbox moved after the request's body went",
+                        ));
+                    }
+                }
+                Some(Sent::Answered(response)) => return self.answer(response, &mut forward),
+                Some(Sent::NeverConnected(reason)) => {
+                    METRICS
+                        .forwards_total
+                        .with(ForwardOutcome::Unreachable)
+                        .inc();
+                    tracing::debug!(owner = %origin, reason = %reason, "an owner could not be reached");
+                    self.owners.passed(&sandbox, &origin);
+                    attempts.unreachable(&origin);
+                }
+                Some(Sent::Failed(reason)) => {
+                    METRICS.forwards_total.with(ForwardOutcome::Failed).inc();
+                    tracing::debug!(owner = %origin, reason = %reason, "an owner did not answer");
+                    return Err(RequestError::owner_unavailable("the owner did not answer"));
+                }
+                None => {
+                    METRICS.forwards_total.with(ForwardOutcome::TimedOut).inc();
+                    return Err(RequestError::owner_unavailable(
+                        "the owner did not answer in time",
+                    ));
+                }
+            }
+        }
+        Err(RequestError::owner_unavailable(
+            "no candidate owner holds the sandbox",
+        ))
+    }
+
+    fn answer(
+        &self,
+        mut response: Response<Incoming>,
+        forward: &mut Forward,
+    ) -> Result<Response<ProxyBody>, RequestError> {
+        let switched = response.status() == StatusCode::SWITCHING_PROTOCOLS
+            || (forward.upgrade
+                && response.version() == http::Version::HTTP_2
+                && response.status() == StatusCode::OK);
+        if switched {
+            let Some(client_upgrade) = forward.on_upgrade.take() else {
+                METRICS.forwards_total.with(ForwardOutcome::Failed).inc();
+                return Err(RequestError::owner_unavailable(
+                    "the owner switched protocols unasked",
+                ));
+            };
+            METRICS.forwards_total.with(ForwardOutcome::Upgraded).inc();
+            let owner_upgrade = hyper::upgrade::on(&mut response);
+            let (mut parts, _) = response.into_parts();
+            parts.status = StatusCode::SWITCHING_PROTOCOLS;
+            parts.version = http::Version::HTTP_11;
+            strip_hop_by_hop(&mut parts.headers);
+            parts.headers.remove(NOT_HERE_HEADER);
+            parts.headers.remove(CONTENT_LENGTH);
+            parts
+                .headers
+                .insert(CONNECTION, HeaderValue::from_static("upgrade"));
+            parts
+                .headers
+                .insert(UPGRADE, HeaderValue::from_static("websocket"));
+            if let Some(cookie) = &forward.cookie
+                && let Ok(value) = HeaderValue::from_str(cookie)
+            {
+                parts.headers.append(SET_COOKIE, value);
+            }
+            let guard = self.drain.guard();
+            let mut phase = self.drain.subscribe();
+            let permit = forward.permit.take();
+            tokio::spawn(async move {
+                let _permit = permit;
+                let _guard = guard;
+                let _tunnel = Tunnel::open();
+                let (client, owner) = tokio::join!(client_upgrade, owner_upgrade);
+                let (Ok(client), Ok(owner)) = (client, owner) else {
+                    tracing::debug!("an upgrade did not complete on both sides");
+                    return;
+                };
+                let mut client = TokioIo::new(client);
+                let mut owner = TokioIo::new(owner);
+                tokio::select! {
+                    copied = tokio::io::copy_bidirectional(&mut client, &mut owner) => {
+                        if let Ok((up, down)) = copied {
+                            tracing::debug!(up, down, "a bridged stream ended");
+                        }
+                    }
+                    _ = wait_phase(&mut phase, true) => {}
+                }
+            });
+            return Ok(Response::from_parts(parts, empty()));
+        }
+        METRICS.forwards_total.with(ForwardOutcome::Answered).inc();
+        let (mut parts, body) = response.into_parts();
+        strip_hop_by_hop(&mut parts.headers);
+        parts.headers.remove(NOT_HERE_HEADER);
+        if parts.headers.contains_key(TRANSFER_ENCODING) {
+            parts.headers.remove(CONTENT_LENGTH);
+        }
+        if let Some(cookie) = &forward.cookie
+            && let Ok(value) = HeaderValue::from_str(cookie)
+        {
+            parts.headers.append(SET_COOKIE, value);
+        }
+        let permit = forward.permit.take();
+        Ok(Response::from_parts(
+            parts,
+            boxed(RelayBody {
+                inner: body,
+                _permit: permit,
+            }),
+        ))
+    }
+}
+
+#[cfg(test)]
+#[path = "proxy.test.rs"]
+mod tests;

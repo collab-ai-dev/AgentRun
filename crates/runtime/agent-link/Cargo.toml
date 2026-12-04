@@ -1,0 +1,29 @@
+[package]
+name = "agentrun-agent-link"
+description = "The node's link to a guest agent: the vsock dial, the handshake, the agent session, port forwards and the byte relay"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+agentrun-error.workspace = true
+agentrun-guest-wire.workspace = true
+ahash.workspace = true
+base64.workspace = true
+bytes.workspace = true
+parking_lot.workspace = true
+snafu.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,383 @@
+// The fact plane: a node's facts to each consumer that dials it.
+// This file fixes types and field numbers.
+// Rules: proto3; unknown fields are ignored, never acted on; a stream carries its contract
+// version in the opening message of each direction (FactSubscribe; the first NodeInventory).
+syntax = "proto3";
+
+package agentrun.node.v1;
+
+import "common.proto";
+
+service NodeFacts {
+  // Bidirectional: the consumer sends FactSubscribe first, then FactAck or StateResync; the node sends NodeFact frames.
+  rpc Subscribe(stream FactRequest) returns (stream NodeFact);
+}
+
+// ---- Consumer to node ----
+
+message FactRequest {
+  oneof body {
+    FactSubscribe subscribe = 1; // exactly once, first
+    FactAck ack = 2;
+    StateResync resync = 3;
+  }
+}
+
+message FactSubscribe {
+  agentrun.common.v1.ContractVersion version = 1; // this contract: major 1
+  string consumer_id = 2;                          // 1..64 bytes [a-z0-9._-]
+  uint64 roster_cursor = 3;                        // 0: a new consumer, served a reset
+  repeated StateSection sections = 4;              // at least one; an unknown value is refused (invalid_argument)
+}
+
+message FactAck {
+  uint64 acked_sequence = 1; // cumulative; the node answers at once with a state report and any roster delta
+}
+
+message StateResync {}
+
+// ---- Node to consumer ----
+
+message NodeFact {
+  uint64 sequence = 1; // rises strictly on each stream
+  oneof payload {
+    NodeInventory inventory = 2; // the first frame of a stream
+    StateReport state = 3;
+    RosterDelta roster = 4;      // fact streams only, never on the placement channel
+    CompressedFact compressed = 5;
+  }
+}
+
+message CompressedFact {
+  FactKind kind = 1;
+  uint32 uncompressed_bytes = 2; // refused above 8 MiB before any allocation; the inflated size must equal it
+  bytes data = 3;                // zlib container (RFC 1950) of the inner message, deflate level 1
+}
+
+enum FactKind {
+  FACT_KIND_UNSPECIFIED = 0;
+  FACT_KIND_INVENTORY = 1;
+  FACT_KIND_STATE = 2;
+  FACT_KIND_ROSTER = 3;
+}
+
+// ---- Inventory ----
+
+message NodeInventory {
+  agentrun.common.v1.ContractVersion version = 1;
+  string node_id = 2;
+  string instance_uid = 3;                  // UUID text; a consumer refuses an inventory of another node or incarnation
+  string node_tag = 4;                      // 8 characters [a-z0-9]
+  string domain_id = 5;                     // placement domain
+  uint64 inventory_revision = 6;
+  ResourceCatalog catalog = 7;
+  ResourceVector allocatable = 8;
+  repeated string capabilities = 9;         // e.g. "virt.hardware", "virt.pvm", "backend.firecracker"
+  uint32 beat_interval_secs = 10;
+  NodeCpu cpu = 11;
+  repeated RestoreFormat restore_formats = 12;
+  repeated string origins = 13;             // durable origin names this node reads and writes
+  repeated MemoryBackend memory_backends = 14;
+  repeated MemoryBackend withdrawn_memory_backends = 15; // while the remote process is down
+  repeated RootRealization root_realizations = 16;
+  repeated RootRealization withdrawn_root_realizations = 17;
+  repeated string agent_wires = 18;         // "major.minor" of each guest agent wire it restores
+  repeated MountProvider mount_providers = 19;
+  bytes peer_endpoint_key = 20;             // 32-byte Ed25519 public key of the remote process; empty without one
+}
+
+message ResourceCatalog {
+  uint64 revision = 1;
+  repeated ResourceDescriptor descriptors = 2; // ordinal = index in this list, from 0
+}
+
+message ResourceDescriptor {
+  string name = 1;               // e.g. "cpu", "memory", "disk", "sandboxes"
+  ResourceUnit unit = 2;
+  uint64 quantum = 3;            // quantities are multiples of it
+  string capacity_family = 4;
+  AllocationModel allocation = 5;
+  AccountingPolicy accounting = 6;
+}
+
+enum ResourceUnit {
+  RESOURCE_UNIT_UNSPECIFIED = 0;
+  RESOURCE_UNIT_MILLICORES = 1;
+  RESOURCE_UNIT_BYTES = 2;
+  RESOURCE_UNIT_COUNT = 3;
+}
+
+enum AllocationModel {
+  ALLOCATION_MODEL_UNSPECIFIED = 0;
+  ALLOCATION_MODEL_DIVISIBLE_SCALAR = 1;
+  ALLOCATION_MODEL_INTEGRAL_SCALAR = 2;
+}
+
+enum AccountingPolicy {
+  ACCOUNTING_POLICY_UNSPECIFIED = 0;
+  ACCOUNTING_POLICY_RESERVE_REQUEST = 1;
+  ACCOUNTING_POLICY_RESERVE_LIMIT = 2;
+  ACCOUNTING_POLICY_RESERVE_MAX = 3;
+}
+
+message ResourceVector { repeated ResourceEntry entries = 1; } // names unique, sorted by byte value
+message ResourceEntry { string name = 1; uint64 quantity = 2; }
+message OccupancyVector { repeated OccupancyEntry entries = 1; } // by catalog ordinal, ascending
+message OccupancyEntry { uint32 catalog_ordinal = 1; uint64 quantity = 2; }
+
+message NodeCpu {
+  string current_template = 1;
+  repeated string qualified_templates = 2;
+}
+
+message RestoreFormat {
+  string family = 1;   // "firecracker" or "cloud-hypervisor"
+  uint64 revision = 2;
+}
+
+enum MemoryBackend {
+  MEMORY_BACKEND_UNSPECIFIED = 0;
+  MEMORY_BACKEND_DEVICE = 1;     // remote memory through a ublk device
+}
+
+enum RootRealization {
+  ROOT_REALIZATION_UNSPECIFIED = 0;
+  ROOT_REALIZATION_SERVED = 1;     // a ublk device
+  ROOT_REALIZATION_ASSEMBLED = 2;  // a local flat image
+}
+
+message MountProvider {
+  string name = 1;
+  uint32 max_mounts = 2;
+  bool withdrawn = 3;
+}
+
+// ---- State reports ----
+
+enum StateSection {
+  STATE_SECTION_UNSPECIFIED = 0;
+  STATE_SECTION_TOTALS = 1;
+  STATE_SECTION_TENANTS = 2;
+  STATE_SECTION_HOST = 3;
+  STATE_SECTION_COUNTS = 4;
+  STATE_SECTION_HOLDINGS = 5;
+  STATE_SECTION_IMAGES = 6;
+  STATE_SECTION_WARM = 7;
+  STATE_SECTION_DISK = 8;
+  STATE_SECTION_NETWORK = 9;
+  STATE_SECTION_RANGE_PROVIDER = 10;
+  STATE_SECTION_MOUNTS = 11;
+}
+
+message StateReport {
+  uint64 state_seq = 1;  // the state published
+  uint64 base_seq = 2;   // the state of the last report on this stream; 0 for a full report
+  uint64 beat_seq = 3;
+  // A section is present where the consumer subscribed to it and it differs from the base.
+  optional StateTotals totals = 4;
+  optional TenantSection tenants = 5;
+  optional HostState host = 6;
+  optional SandboxCounts counts = 7;
+  optional HoldingsSection holdings = 8;
+  optional MemoryImages images = 9;
+  optional WarmSection warm = 10;
+  optional DiskState disk = 11;
+  optional NetworkState network = 12;
+  optional RangeProviderSection range_provider = 13;
+  optional MountsSection mounts = 14;
+  repeated TenantDictEntry tenant_dict = 15;   // additions, in the report that first uses them
+  repeated WarmKeyDictEntry warm_keys = 16;
+  bool warm_keys_reset = 17;                   // full reports only: the warm-key dictionary starts again
+}
+
+message StateTotals {
+  uint64 capacity_revision = 1;
+  uint64 queue_revision = 2;
+  OccupancyVector committed = 3;
+  OccupancyVector offered = 4;
+  uint32 queued_tickets = 5;
+  uint32 live_offers = 6;
+}
+
+// Section digests (tenants, holdings, warm) are the wrapping u64 sum of hash64 over each entry, so an entry moves the
+// digest in constant time and order never does. hash64(parts): h = 0xcbf29ce484222325; for each part, for each byte
+// b: h = (h ^ b) * 0x100000001b3; then h = (h ^ 0xff) * 0x100000001b3 (a separator); finally
+// h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9; h = (h ^ (h >> 27)) * 0x94d049bb133111eb; h ^ (h >> 31). All mod 2^64.
+// Tenant entry: parts [tenant ID text, for each held resource in name order: name bytes, 0x00, quantity u64 LE].
+// Holding entry: parts [template reference text, identity digest text, readiness byte (head 1, encoded 2, realized 4,
+// hot 8, flat_disk 16, flat_memory 32)]. Warm entry: parts [tenant ID text, warm key text, ready u64 LE, creating u64 LE,
+// age (9 bytes: 0x01 then the age u64 LE, or nine 0x00 when there is none)].
+
+message TenantSection {
+  repeated TenantOccupancy upserts = 1;
+  repeated uint32 removed = 2; // tenant ordinals
+  uint64 digest = 3;           // of the whole map after this change
+}
+
+message TenantOccupancy {
+  uint32 tenant_ordinal = 1;
+  OccupancyVector held = 2;
+}
+
+message TenantDictEntry { uint32 ordinal = 1; string tenant_id = 2; } // ordinals 0..1023 per connection
+
+message HostState {
+  Pressure pressure = 1;
+  optional HostMemory host_memory = 2;
+  bool traffic_degraded = 3;
+  bool draining = 4;
+  DrainProgress drain_progress = 5;
+}
+
+enum Pressure {
+  PRESSURE_UNSPECIFIED = 0;
+  PRESSURE_NORMAL = 1;
+  PRESSURE_ELEVATED = 2;
+  PRESSURE_HIGH = 3;
+  PRESSURE_CRITICAL = 4;
+}
+
+enum DrainProgress {
+  DRAIN_PROGRESS_UNSPECIFIED = 0;
+  DRAIN_PROGRESS_OPEN = 1;
+  DRAIN_PROGRESS_DRAINING = 2;
+  DRAIN_PROGRESS_EMPTY = 3;
+}
+
+message HostMemory {
+  uint64 total_mib = 1;
+  uint64 used_mib = 2; // in steps of total_mib / 64
+}
+
+message SandboxCounts {
+  uint64 running = 1;
+  uint64 paused = 2;
+  uint32 inflight = 3;
+}
+
+message HoldingsSection {
+  uint64 revision = 1;
+  repeated TemplateHolding upserts = 2;
+  repeated string removed = 3; // template references
+  uint64 digest = 4;
+}
+
+message TemplateHolding {
+  string template = 1;          // "owner/name@N"
+  string identity_digest = 2;   // "sha256:" + 64 hex
+  bool head = 3;
+  bool encoded = 4;
+  bool realized = 5;
+  bool hot = 6;
+  bool flat_disk = 7;
+  bool flat_memory = 8;
+}
+
+message MemoryImages { repeated MemoryImage images = 1; }
+message MemoryImage {
+  string checkpoint = 1; // artifact ID
+  bool mapped = 2;
+}
+
+message WarmSection {
+  repeated WarmStockEntry upserts = 1;
+  repeated WarmStockRef removed = 2;
+  uint64 digest = 3;
+}
+
+message WarmStockEntry {
+  uint32 tenant_ordinal = 1;
+  uint32 key_ordinal = 2;
+  uint64 ready = 3;
+  uint64 creating = 4;
+  optional uint64 oldest_ready_age_secs = 5;
+}
+
+message WarmStockRef { uint32 tenant_ordinal = 1; uint32 key_ordinal = 2; }
+message WarmKeyDictEntry { uint32 ordinal = 1; string key = 2; } // ordinals 0..4095 per connection
+
+message DiskState {
+  uint64 free_sandbox_bytes = 1;
+  uint64 free_artifact_bytes = 2;
+}
+
+message NetworkState {
+  bool egress_connect_v4 = 1;
+  bool egress_connect_v6 = 2;
+  bool nat64 = 3;
+  bool guest_ipv4 = 4;
+  bool guest_ipv6 = 5;
+  bool dns = 6;
+  uint32 mtu = 7;
+  uint64 probe_generation = 8;
+  int64 observed_at_ms = 9;
+  int64 valid_until_ms = 10;
+}
+
+message RangeProviderSection {
+  optional RangeProviderInventory inventory = 1; // absent: the node withdraws its hints
+}
+
+message RangeProviderInventory {
+  string endpoint_id = 1;
+  string node_instance = 2;
+  repeated string direct_addresses = 3;    // at most 32, "host:port"
+  uint64 generation = 4;
+  uint64 sequence = 5;
+  repeated bytes manifest_digests = 6;     // 32-byte SHA-256 each, at most 1,024
+  bool truncated = 7;
+  uint32 available_read_permits = 8;
+  uint64 available_buffer_bytes = 9;
+  bool draining = 10;
+  int64 sampled_at_ms = 11;
+  uint32 valid_for_secs = 12;              // at most 120
+  map<string, string> artifact_bindings = 13;
+  repeated bytes root_manifests = 14;      // 32-byte SHA-256 each, at most 1,024
+  repeated bytes document_digests = 15;    // 32-byte SHA-256 each, at most 1,024
+}
+
+message MountsSection {
+  repeated uint32 counts = 1; // live mounts held per provider, in the inventory's provider order
+}
+
+// ---- Roster ----
+
+enum SandboxState {
+  SANDBOX_STATE_UNSPECIFIED = 0;
+  SANDBOX_STATE_CREATING = 1;
+  SANDBOX_STATE_RESTORING = 2;
+  SANDBOX_STATE_RUNNING = 3;
+  SANDBOX_STATE_SNAPSHOTTING = 4;
+  SANDBOX_STATE_PAUSING = 5;
+  SANDBOX_STATE_PAUSED = 6;
+  SANDBOX_STATE_RESUMING = 7;
+  SANDBOX_STATE_FORKING = 8;
+  SANDBOX_STATE_ROLLING_BACK = 9;
+  SANDBOX_STATE_KILLING = 10;
+  SANDBOX_STATE_ARCHIVING = 11;
+  reserved 12;
+  SANDBOX_STATE_QUARANTINED = 13;
+  SANDBOX_STATE_WARM = 14;
+}
+
+message RosterEntry {
+  bytes sandbox_key = 1;        // 16 bytes, big-endian {id}
+  uint32 tenant_ordinal = 2;
+  bytes execution = 3;          // 16 UUID bytes; empty for none
+  SandboxState state = 4;
+  sfixed64 expires_at_bucket = 5; // Unix seconds, ceil(expires_at / 600) * 600; 0 for none
+  string node_tag = 6;          // empty when it is the reporting node's own
+  uint64 tenancy = 7;
+  uint64 seq = 8;               // the node's roster sequence at the change
+}
+
+message RosterDelta {
+  uint64 from_seq = 1;
+  uint64 to_seq = 2;
+  bool reset = 3;
+  repeated RosterEntry upserts = 4;
+  repeated bytes removed = 5;            // sandbox keys
+  repeated TenantDictEntry tenants = 6;  // dictionary additions
+  uint64 count = 7;                      // entries of the whole roster at to_seq
+  bytes digest = 8;                      // 16 bytes: the set digest at to_seq, u128 little-endian
+}

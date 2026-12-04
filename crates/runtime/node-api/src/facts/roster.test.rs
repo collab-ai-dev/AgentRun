@@ -1,0 +1,218 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use agentrun_fact_wire::RosterView;
+use agentrun_fact_wire::TenantDictionary;
+use agentrun_identity::{SandboxId, TenantId};
+
+use super::*;
+
+fn tag() -> NodeTag {
+    NodeTag::from_value(42).unwrap()
+}
+
+fn tenant(n: u64) -> TenantId {
+    TenantId::from_value(100 + n).unwrap()
+}
+
+fn entry(key: u128, tenant: TenantId, seq: u64, state: u8) -> FeedEntry {
+    let canonical = CanonicalRosterEntry {
+        sandbox_key: key,
+        tenant,
+        execution: [7; 16],
+        tenancy: 0,
+        roster_seq: seq,
+        state,
+        expiry_bucket: 600,
+        birth_tag: tag(),
+    };
+    FeedEntry {
+        hash: canonical.hash(),
+        canonical,
+    }
+}
+
+fn feed() -> RosterFeed {
+    RosterFeed {
+        state: Mutex::new(FeedState::default()),
+        changed: Notify::new(),
+    }
+}
+
+fn change(feed: &RosterFeed, seq: u64, key: u128, entry: Option<FeedEntry>) {
+    feed.state
+        .lock()
+        .pending
+        .insert(seq, Pending { key, entry });
+}
+
+/// A consumer's view of the feed, through the wire.
+struct View {
+    view: RosterView,
+    tenants: TenantDictionary,
+    ordinals: TenantOrdinals,
+    cursor: Option<u64>,
+}
+
+impl View {
+    fn new() -> Self {
+        View {
+            view: RosterView::new(tag()),
+            tenants: TenantDictionary::tenants(),
+            ordinals: TenantOrdinals::default(),
+            cursor: None,
+        }
+    }
+
+    fn follow(&mut self, feed: &RosterFeed) -> Option<agentrun_fact_wire::RosterOutcome> {
+        let delta = feed
+            .delta(self.cursor, tag(), &mut self.ordinals)
+            .unwrap()?;
+        self.cursor = Some(delta.to_seq);
+        Some(self.view.apply(&delta, &mut self.tenants).unwrap())
+    }
+}
+
+#[test]
+fn every_live_state_has_its_roster_number_and_an_ended_row_none() {
+    use NodeState as S;
+    let numbers: Vec<_> = NodeState::ALL
+        .iter()
+        .map(|state| state_number(*state))
+        .collect();
+    assert_eq!(state_number(S::Running), Some(3));
+    assert_eq!(state_number(S::Paused), Some(6));
+    assert_eq!(state_number(S::Quarantined), Some(13));
+    assert_eq!(state_number(S::Warm), Some(14));
+    assert_eq!(state_number(S::Ended), None);
+    assert!(!numbers.contains(&Some(12)), "12 is reserved");
+}
+
+#[test]
+fn the_expiry_bucket_rounds_up_to_600_seconds() {
+    assert_eq!(bucket_of(i64::MAX, false), 0);
+    assert_eq!(
+        bucket_of(1_800_000_000_000, true),
+        0,
+        "a node may pause it alone"
+    );
+    assert_eq!(bucket_of(1_800_000_000_000, false), 1_800_000_000);
+    assert_eq!(bucket_of(1_800_000_000_001, false), 1_800_000_600);
+    assert_eq!(bucket_of(1_799_999_999_000, false), 1_800_000_000);
+    assert_eq!(bucket_of(0, false), 0);
+}
+
+#[test]
+fn a_change_waits_for_the_cursor_before_a_stream_sees_it() {
+    let feed = feed();
+    let mut view = View::new();
+    assert!(matches!(
+        view.follow(&feed),
+        Some(agentrun_fact_wire::RosterOutcome::Reset { .. })
+    ));
+    change(&feed, 5, 1, Some(entry(1, tenant(0), 5, 3)));
+    change(&feed, 6, 2, Some(entry(2, tenant(1), 6, 3)));
+    feed.advance(5);
+    let outcome = view.follow(&feed).unwrap();
+    assert_eq!(
+        outcome,
+        agentrun_fact_wire::RosterOutcome::Applied {
+            upserted: vec![1],
+            removed: vec![]
+        }
+    );
+    assert!(feed.has_pending());
+    assert!(view.follow(&feed).is_none(), "nothing past the cursor");
+    feed.advance(6);
+    assert!(feed.newer_than(Some(5)));
+    view.follow(&feed).unwrap();
+    assert_eq!(view.view.len(), 2);
+    assert_eq!(view.view.digest(), feed.digest().1);
+}
+
+#[test]
+fn a_removal_and_a_replace_fold_into_the_digest() {
+    let feed = feed();
+    let mut view = View::new();
+    change(&feed, 1, 1, Some(entry(1, tenant(0), 1, 3)));
+    change(&feed, 2, 2, Some(entry(2, tenant(0), 2, 3)));
+    feed.advance(2);
+    view.follow(&feed).unwrap();
+    change(&feed, 3, 1, Some(entry(1, tenant(0), 3, 6)));
+    change(&feed, 4, 2, None);
+    feed.advance(4);
+    let outcome = view.follow(&feed).unwrap();
+    assert_eq!(
+        outcome,
+        agentrun_fact_wire::RosterOutcome::Applied {
+            upserted: vec![1],
+            removed: vec![2]
+        }
+    );
+    assert_eq!(view.view.len(), 1);
+    assert_eq!(view.view.entries().next().unwrap().canonical.state, 6);
+    assert_eq!(view.view.digest(), feed.digest().1);
+}
+
+#[test]
+fn an_older_change_of_a_sandbox_never_replaces_a_newer_one() {
+    let feed = feed();
+    change(&feed, 9, 1, Some(entry(1, tenant(0), 9, 6)));
+    feed.advance(9);
+    feed.state.lock().apply(
+        4,
+        Pending {
+            key: 1,
+            entry: Some(entry(1, tenant(0), 4, 3)),
+        },
+    );
+    let state = feed.state.lock();
+    assert_eq!(state.entries[&1].canonical.state, 6);
+}
+
+#[test]
+fn a_stream_below_the_journal_s_low_water_mark_is_reset() {
+    let feed = feed();
+    let mut view = View::new();
+    view.follow(&feed);
+    let total = JOURNAL_CAPACITY as u64 + 10;
+    for seq in 1..=total {
+        let key = u128::from(seq);
+        change(&feed, seq, key, Some(entry(key, tenant(seq % 3), seq, 3)));
+    }
+    feed.advance(total);
+    assert_eq!(feed.state.lock().journal.len(), JOURNAL_CAPACITY);
+    let outcome = view.follow(&feed).unwrap();
+    assert!(matches!(
+        outcome,
+        agentrun_fact_wire::RosterOutcome::Reset { .. }
+    ));
+    assert_eq!(view.view.len(), JOURNAL_CAPACITY + 10);
+    assert_eq!(view.view.digest(), feed.digest().1);
+}
+
+#[test]
+fn a_reset_binds_the_tenants_again_and_names_a_foreign_birth_tag() {
+    let feed = feed();
+    let mut foreign = entry(3, tenant(2), 1, 3);
+    foreign.canonical.birth_tag = NodeTag::from_value(7).unwrap();
+    foreign.hash = foreign.canonical.hash();
+    change(&feed, 1, 3, Some(foreign));
+    feed.advance(1);
+    let mut ordinals = TenantOrdinals::default();
+    ordinals.ordinal(tenant(9)).unwrap();
+    let delta = feed.delta(None, tag(), &mut ordinals).unwrap().unwrap();
+    assert!(delta.reset);
+    assert_eq!(
+        delta.tenants.len(),
+        1,
+        "a reset starts the dictionary again"
+    );
+    assert_eq!(delta.tenants[0].ordinal, 0);
+    assert_eq!(
+        delta.upserts[0].node_tag,
+        NodeTag::from_value(7).unwrap().to_string()
+    );
+    assert_eq!(delta.count, 1);
+    let sandbox = SandboxId::new(tenant(2), 3, tag());
+    assert_eq!(delta.upserts[0].sandbox_key, sandbox.id().to_be_bytes());
+}

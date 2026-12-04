@@ -1,0 +1,216 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::path::PathBuf;
+
+use super::{Command, DEV_LISTEN, DEV_ROOT, parse};
+
+fn args(text: &str) -> Vec<String> {
+    text.split_whitespace().map(str::to_owned).collect()
+}
+
+fn path(text: &str) -> PathBuf {
+    PathBuf::from(text)
+}
+
+#[test]
+fn every_form_parses() {
+    let node = "/etc/agentrun/config.toml";
+    assert_eq!(
+        parse(args(&format!("--config {node}"))).unwrap(),
+        Command::Run { config: path(node) }
+    );
+    assert_eq!(
+        parse(args(&format!("remote --config {node}"))).unwrap(),
+        Command::Remote { config: path(node) }
+    );
+    assert_eq!(
+        parse(args(&format!("net --config {node}"))).unwrap(),
+        Command::Net { config: path(node) }
+    );
+    let id = "0190f3a27c4e7d1a9a7b2f1c3d4e5f60";
+    assert_eq!(
+        parse(args(&format!(
+            "egress --settings /s/settings.json --id {id} --socket /run/agentrun/net/e/x/m.sock"
+        )))
+        .unwrap(),
+        Command::Egress {
+            settings: path("/s/settings.json"),
+            id: id.parse().unwrap(),
+            socket: path("/run/agentrun/net/e/x/m.sock"),
+        }
+    );
+    assert_eq!(
+        parse(args("mount-server --dir /var/lib/agentrun/mount-server")).unwrap(),
+        Command::MountServer {
+            dir: path("/var/lib/agentrun/mount-server")
+        }
+    );
+    assert!(parse(args("mount-server")).is_err());
+    assert_eq!(
+        parse(args(&format!("--check --config {node}"))).unwrap(),
+        Command::Check { config: path(node) }
+    );
+    assert_eq!(
+        parse(args("--doctor --json")).unwrap(),
+        Command::Doctor {
+            config: None,
+            json: true
+        }
+    );
+    assert_eq!(
+        parse(args(&format!("--doctor --config {node}"))).unwrap(),
+        Command::Doctor {
+            config: Some(path(node)),
+            json: false
+        }
+    );
+    assert_eq!(
+        parse(args(&format!("--setup-host --config {node}"))).unwrap(),
+        Command::SetupHost {
+            config: Some(path(node))
+        }
+    );
+    assert_eq!(
+        parse(args("--setup-host")).unwrap(),
+        Command::SetupHost { config: None }
+    );
+    assert_eq!(
+        parse(args("--dev /tmp/x --listen 127.0.0.1:9000")).unwrap(),
+        Command::Dev {
+            root: path("/tmp/x"),
+            listen: "127.0.0.1:9000".parse().unwrap()
+        }
+    );
+    assert_eq!(
+        parse(args("--dev")).unwrap(),
+        Command::Dev {
+            root: path(DEV_ROOT),
+            listen: DEV_LISTEN.parse().unwrap()
+        }
+    );
+}
+
+#[test]
+fn the_order_of_flags_does_not_matter() {
+    assert_eq!(
+        parse(args("--config /c --check")).unwrap(),
+        Command::Check { config: path("/c") }
+    );
+    assert_eq!(
+        parse(args("--listen 127.0.0.1:1 --dev")).unwrap(),
+        Command::Dev {
+            root: path(DEV_ROOT),
+            listen: "127.0.0.1:1".parse().unwrap()
+        }
+    );
+}
+
+#[test]
+fn a_flag_a_form_does_not_take_is_refused() {
+    for line in [
+        "",
+        "--check",
+        "--config",
+        "--config /c --json",
+        "--config /c --listen 127.0.0.1:1",
+        "--config /c extra",
+        "--config /c --config /d",
+        "--check --config /c --json",
+        "--setup-host --json",
+        "--dev /a /b",
+        "--dev --config /c",
+        "--dev --listen nowhere",
+        "--doctor --dev",
+        "--verbose",
+        "remote",
+        "remote --config /c --dev",
+        "net --settings /s",
+        "egress --settings /s --id 1 --socket /m",
+        "egress --settings /s --id 0190f3a2-7c4e-7d1a-9a7b-2f1c3d4e5f60 --socket /m",
+        "egress --settings /s --socket /m",
+        "control --config /c",
+        "remote-ask --socket /s serving",
+    ] {
+        assert!(parse(args(line)).is_err(), "{line:?} parsed");
+    }
+}
+
+#[test]
+fn each_form_names_itself() {
+    assert_eq!(parse(args("net --config /c")).unwrap().form(), "net");
+    assert_eq!(parse(args("--config /c")).unwrap().form(), "control");
+    assert_eq!(parse(args("--dev")).unwrap().form(), "dev");
+}
+
+#[test]
+fn the_confined_children_and_the_warm_up_parse() {
+    let operation = "0190f3a27c4e7d1a9a7b2f1c3d4e5f60";
+    assert_eq!(
+        parse(args(&format!(
+            "toolkit-build --operation {operation} --out /t/image --work /t/work --owner 1000:1000 --user 65534:65534 --heap-mib 512"
+        )))
+        .unwrap(),
+        Command::ToolkitBuild {
+            operation: operation.parse().unwrap(),
+            out: path("/t/image"),
+            work: path("/t/work"),
+            owner: (1000, 1000),
+            max_image_bytes: None,
+            confinement: super::Confinement {
+                netns: None,
+                user: Some((65534, 65534)),
+                heap_mib: Some(512),
+            },
+        }
+    );
+    assert!(parse(args("toolkit-build --out /t/image --work /t/work")).is_err());
+    assert!(
+        parse(args(&format!(
+            "toolkit-build --operation {operation} --out /t/i --work /w --owner 1000"
+        )))
+        .is_err()
+    );
+    assert_eq!(
+        parse(args(
+            "layer-encode --plan /p.json --out /l.tar --direct-out /d.tar --netns /run/netns/empty"
+        ))
+        .unwrap(),
+        Command::LayerEncode {
+            plan: path("/p.json"),
+            out: path("/l.tar"),
+            direct_out: path("/d.tar"),
+            confinement: super::Confinement {
+                netns: Some(path("/run/netns/empty")),
+                user: None,
+                heap_mib: None,
+            },
+        }
+    );
+    let node = "/etc/agentrun/config.toml";
+    // The runbook's form: both sets, read from the cell.
+    assert_eq!(
+        parse(args(&format!(
+            "--warm-up-templates --warm-up-toolkits --config {node}"
+        )))
+        .unwrap(),
+        Command::WarmUp {
+            config: path(node),
+            templates: Some(None),
+            toolkits: Some(None),
+        }
+    );
+    // The control process page's form: a set from its file.
+    assert_eq!(
+        parse(args(&format!(
+            "--warm-up-templates /t.json --config {node}"
+        )))
+        .unwrap(),
+        Command::WarmUp {
+            config: path(node),
+            templates: Some(Some(path("/t.json"))),
+            toolkits: None,
+        }
+    );
+    assert!(parse(args("--warm-up-toolkits")).is_err());
+    assert!(parse(args(&format!("--warm-up-toolkits --dev --config {node}"))).is_err());
+}

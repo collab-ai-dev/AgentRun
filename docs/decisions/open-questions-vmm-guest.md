@@ -1,0 +1,285 @@
+# Open questions: the VMM and the guest
+
+| Field | Value |
+|---|---|
+| Status | Register. Proposed target design; no implementation exists. |
+| Scope | The gaps the VMM backends, the runs on real KVM, the VMM process pool and the guest agent met, with the reading each took |
+| Owner area | decisions |
+| Depends on | [decisions/open-questions.md](open-questions.md), [decisions/register.md](register.md) |
+
+A part of [open-questions.md](open-questions.md). Each entry is a gap or a conflict that an implementation step met in this design; **Meanwhile** or **Reading taken** names what the implementation does until the owning page decides it.
+
+## Found while building the Cloud Hypervisor series
+
+### Cells of the Cloud Hypervisor page cut at a `|`
+
+Several table cells of [vmm/cloud-hypervisor.md](../vmm/cloud-hypervisor.md) end at a `|` inside code (the pagemap check
+after the write of `0xA5`, `MAP_FIXED |`, the input kinds, the read advice values). **Meanwhile**: the series reads them
+from [vmm/firecracker.md](../vmm/firecracker.md) and [node/memory/layers.md](../node/memory/layers.md#mapping): a written
+page must read `PRESENT`; pieces map `MAP_PRIVATE | MAP_FIXED`; the input kinds are `Tablet` and `Mouse`; the advice is
+`random` or `normal`.
+
+### `local_cow_update` is not in the required feature table
+
+The Local COW engine section gives the change the feature `local_cow_update`, which the page's required list leaves out.
+**Meanwhile**: the binary lists it and the driver requires it with the others; `local-cow` is listed as a build feature
+beside `io_uring` and `kvm`.
+
+### Holes and zero runs of a copy-on-write restore
+
+The mapping rule maps each kept hole and each zero run as private anonymous memory. A Cloud Hypervisor restore maps its
+file over guest RAM the VMM created as private anonymous memory and has not touched. **Meanwhile**: the VMM leaves holes
+and zero runs as that memory (advised against huge pages unless the VM takes them) instead of mapping it again: the same
+pages, two fewer system calls each, and still no mapping of the file is split.
+
+### The patched Cloud Hypervisor tree builds only staged
+
+`vmm` names `agentrun-cow` for the run table, and Cargo resolves every path dependency, so the tree in the repository does
+not build in place. **Meanwhile**: `vmm` depends on `agentrun-cow` always (the run table is not a local COW engine
+matter), and every build and the upstream-tests gate stage the tree.
+
+### Runtime proofs on a nested aarch64 host
+
+Guests on the round's nested aarch64 VM stop a few seconds after boot once virtio-pci uses MSI. **Meanwhile**: the
+series' memory, restore, pause and stock proofs boot their guest with `pci=nomsi` and a PL011 console; the receive path,
+the rate a guest sees, and the interrupt routes a restore gives at once are proved by unit tests only, until an x86_64
+or bare-metal aarch64 host runs them.
+
+## Found while running the acceptance scenarios on real KVM
+
+### The KVM check on an arm64 host
+
+[vmm/host-qualification.md](../vmm/host-qualification.md) asks for exactly one KVM module kind: `kvm_intel`, `kvm_amd` or
+`kvm_pvm`. An arm64 host has no vendor module: the core `kvm` module (usually built in) serves `/dev/kvm`, so every arm64 host was
+refused. **Reading taken**: on an architecture without vendor modules (arm64) the core module counts as the one kind, named `kvm`; on
+x86_64 the rule stands.
+
+### Which account the VMM-account check judges
+
+The `vmm_accounts` check judges whether "a VMM account" can use the binary, the kernel, `/dev/kvm` and each node directory, but no page
+says which account a check made before any VMM exists stands for, and the probes were never given one (the check refused every host).
+**Reading taken**: the first account of the configured backend's range (`account_base`, which owns no file), a member of
+`account_group` and of `/dev/kvm`'s group as the host names them; a group the host lacks is left out.
+
+### What a VMM reads of the tools
+
+[vmm/jail.md](../vmm/jail.md#filesystem-ruleset) grants read of "the tools store" but a node-configured template boots the node
+file's `vmm.tools_drive`, which may lie anywhere, and Cloud Hypervisor's ruleset was given no read-only directory at all.
+**Reading taken**: both backends grant the kernel's directory, the directories of `vmm.tools_drive` and `vmm.tools_drive_envd`,
+and each data directory's `tools/`, `decoded/` and `materialized/` (the first one's `scratch-bases/` too).
+
+### The chain directory a VMM may write
+
+[node/disks/chains.md](../node/disks/chains.md) names a VM's chain directory `vms/<backend id>/` and
+[node/disks/roots.md](../node/disks/roots.md) gives a pooled VMM a `vms/<id>` in every root, which its ruleset grants. The node lays a
+start's writers out before any process is taken, in `vms/<sandbox>.g<generation>/`, and links `vms/<backend id>` to it only once the
+VM runs, so a VMM's ruleset granted a directory its VM's chain was never in. **Reading taken** (until a start takes its process before it lays out its disks): a VMM spawned for a start is
+granted the chain directory of the start's writable drives; a pooled process, made for no VM, serves only a start that has none. The
+driver gives each writer to the VMM's account at the claim and at every switch to a new writer, and shares the chain directory's
+other files (the sealed deltas) with `account_group` to read.
+
+### The base a restored drive stands on
+
+A restore laid each held chain over `<checkpoint>/drive-<i>.img`, a link the checkpoint keeps of the store's file, which no VMM may
+read. [node/disks/chains.md](../node/disks/chains.md) says a base that is a link of a store's file is found by (device, inode) among
+the store's top-level files and reached by a symlink to the store's file, any other raw base hard-linked into the run directory.
+**Reading taken**: as written, over the tools and decoded stores of the node's data directory; the scan is not cached.
+
+### The name of a sealed delta when the checkpoint is staged
+
+A capture writes into the staging directory `.<checkpoint>.tmp`; a sealed delta is `<hold>.d<i>.cow` with the hold named for the
+checkpoint directory. **Reading taken**: the hold of a staging directory is its final name; the Firecracker driver named the delta for
+the operation, which the node never found.
+
+### The memory form of each capture
+
+[node/memory/README.md](../node/memory/README.md#memory-forms-of-a-checkpoint) makes every capture but a startup build's
+Layered, a booted guest's over the empty base, while the node asked every capture for an image, which Firecracker allows only at a
+booted guest's first capture, so a second snapshot, a capture after a resume and a fork of a resumed guest all failed. **Reading
+taken**: a booted guest's first capture is an image (the VMM writes the pages written since boot into a sparse file of the guest's
+size: the same bytes as a layer over the empty base, at no copy); every later capture is a layer. A restore of an image stands a
+memory writer on it (the image linked into the run's chain directory as `memory.base`, a writer of its size over it), and a guest
+that runs on after a capture stands a new writer on what that capture held (its image, or the sealed layer laid out as the hold
+keeps the chain). The node asks for a layer exactly where the run stands a writer. A node over Cloud Hypervisor, which writes full
+images, stands none. The simulated backend now refuses an image where Firecracker does.
+
+### The base command line a node file leaves out
+
+[guest/boot-contract.md](../guest/boot-contract.md) gives a default base command line; the node used an empty one, so every guest
+printed its boot on a serial console. **Reading taken**: the default is the page's line without the `root=` the driver renders
+(`agentrun_root` names the root here).
+
+### Disk queues on Cloud Hypervisor
+
+[vmm/cloud-hypervisor.md](../vmm/cloud-hypervisor.md) gives a writable disk `disk_queues` (4) queues; the pinned VMM refuses
+`vm.boot` of a disk with more queues than boot vCPUs ("Queue count (4) must not exceed boot vCPUs (1)"), so every guest of fewer
+than 4 vCPUs failed to boot with an empty log. **Reading taken**: as on Firecracker, one queue per boot vCPU up to `disk_queues`.
+
+### A create whose node failed it after its report
+
+A create a node took (`creating`) leaves the scheduler's charge once the node's state report shows it; when the node then failed
+the create for a host fault, the scheduler's requeue found no charge and the API answered `500 internal`. **Reading taken**: such a
+create enters its tenant's queue again with the grant of its failed attempt (the next grant raises its generation), and is retried
+or answered `capacity_unavailable` as any host fault is.
+
+### An egress worker of a removed node
+
+A worker's unit restarts always; once its node's system directory is gone the unit failed every 200 ms forever (`226/NAMESPACE`:
+its bound paths are gone). **Reading taken**: the unit restarts on every exit but three it can never recover from: its executable
+gone (`203`), its sandbox's paths gone (`226`), and a worker that finds its version's settings file gone (`78`, which it answers
+before anything else).
+
+### The vCPU cgroup proof's VM
+
+[lifecycle/resize.md](../lifecycle/resize.md) defines the vCPU cgroup proof but no page says what the VM boots. **Reading taken**: at
+control-process start, before the node serves, a VM of 2 vCPUs and 128 MiB in a resizable process whose `vcpus` child is capped at
+one, booted on `vmm.firecracker.kernel` with no drive and `console=off panic=0` (its kernel stops at its missing root and its vCPU
+threads stay); the proof passes when both `fc_vcpu` threads, and no other thread named for the VMM, are in the child. The memory
+hotplug proofs stay unrun: a sandbox whose memory grows or shrinks is refused.
+
+### `SetOnlineMemory` in the Linux agent
+
+**Meanwhile**: the agent waits until the plugged memory is online (`System RAM (virtio_mem)` ranges of `/proc/iomem`) and answers;
+it does not yet commit the ranges to its reclaim, raise `/dev/shm` or write `memory.max` of `user` again. `SetOnlineVcpus` is as
+written.
+
+## Found while running migrations and the VMM process pool on Firecracker
+
+### A jailed VMM and a memory device's node
+
+A restore whose memory is a started memory device names `/dev/ublkbN`, which the jailed VMM cannot open: its account holds no
+access to the host's device. **Reading taken**: the driver makes a block-device node of the same device number in the run directory
+(user 0, mode 0440, shared with the VMM's group, as every device node of the jail) and loads from it. The VMM asks a block device its
+size (`BLKGETSIZE64`), which Landlock (ABI 5 and later) refuses on a device beneath no rule that grants `ioctl_dev`; since a pooled
+VMM's ruleset is fixed before any restore names its device, the run directory's rule grants `ioctl_dev` (the VMM makes no device
+node anywhere, so the only devices there are the node's). **Still open**: the start-up proof of the memory device runs its VMMs
+unjailed, so it proves the binary and the kernel, not the jail; whether it should run under the jail of a VMM account.
+
+### How often a node reads its range members
+
+The cell hands each member entry 120 s and the provider admits no caller whose entry passed; a node that read its members each
+minute admitted a new peer (a move's target) only up to a minute after it joined, and a wall clock that stepped forward (a host that
+slept) expired every entry at once. **Reading taken**: a node reads its members every 2 s, writes them when an endpoint or incarnation
+changes, and writes the same members again once the wall clock comes within 60 s of the earliest written expiry. A hold sent again
+(a commit the API server did not answer in time, sent again every second) imports the closure again under a fresh attempt; the
+import links every object the node already holds (its hydration store, its publication store, and the objects it installed from
+earlier imports) and fetches only the rest, so a repeated hold costs a lookup per object, not the closure. A provider that
+answers a caller `busy` because it is no member logs the caller, since the answer carries no reason on the wire.
+
+### When a start takes its VMM process
+
+A pooled VMM process is spawned with the jail of its shape (its NICs' TAP queues and whether its memory is resizable), so a start
+must know its TAPs before it takes a process. **Reading taken**: a start lends its network first, takes a process of its shape from
+the driver (`take_process`, which spawns one where no pooled process fits; a driver without a pool answers none), lays its run out
+into that process's directory with `vms/<sandbox>.g<generation>` as a link to it, and hands the process to `start`; a start that fails
+before the driver claims the process gives it back (`give_back_process`), which ends it. A release removes the link and the directory.
+Cloud Hypervisor keeps its own pool, which its `start` takes from after the layout, since it hands its VMM the layout's
+files by path and gives the chain to the process it takes; the simulated backend has no process to take. Both answer none.
+
+### Committing plugged memory to reclaim
+
+`SetOnlineMemory` waits for the plugged memory, then writes the workload's `memory.max` (and `memory.high` under the sentry) again
+from the new `MemTotal`, rebases the memory guard, and raises `/dev/shm` (never lowers it) where the command line did not size it.
+The plugged ranges are committed to reclaim only where a DAMON context runs (`kdamonds/0` `on`): the guest's ranges of `System RAM`,
+those within 1 GiB joined, written as the context's target regions and committed. The agent's start runs that context where the
+command line names `agentrun_reclaim_min_age_ms` (see the reclaim pacer below), so a guest whose memory grows commits its ranges.
+
+## Found while building the guest agent's hooks, reclaim, supervision and diagnostics
+
+### Where hooks and supervision live
+
+**Reading taken**: [crates.md](../architecture/crates.md) names `Hook` and `Supervisor` in `agentrun-agent-core`, so both run in
+the core and the macOS agent has them too. A platform gives the hook's process the sandbox environment and says when the checks of
+supervision are held (the Linux agent: while its freezer holds the guest). The node hands the hooks over (`SetHooks`) on a boot
+before the application and on a cold boot from its boot record; a start whose hooks do not parse fails registration.
+
+### A hook's key within a restore
+
+**Reading taken**: the core remembers a `run_hook` answer under its key like every remembered request, and a new restore (a seed
+that writes a machine ID) forgets the answered `run_hook` keys. A hello retried within the same restore keeps them, so a retry
+takes the answer, while the same key after a restore runs the hook again
+([guest/linux-agent.md](../guest/linux-agent.md#hooks)).
+
+### Readings of `ReclaimGuest`
+
+- `drop_caches` writes `3`; `compact_memory` writes `1`; each step that blocks runs on a thread of its own and answers `timed_out`
+  past its budget.
+- `fstrim` sweeps the writable, trimmable `/dev` filesystems once per device, excluding scratch drives, as one line of bytes from a
+  cursor, in ranges of 128 MiB (the VMM's discard cap). Outside a named round the least extent is 1 MiB.
+- `stop_reclaim` turns off DAMON context 0 where one exists, else the `damon_reclaim` module where it is enabled, and answers
+  `unsupported` where neither is there; a kdamond still running at the budget answers `failed`. It records the hold and the floor
+  (the file pages at the stop).
+- The start's reclaim step runs only in an agent that is the guest's PID 1. Its context's scheme is DAMON sysfs's: `paddr`,
+  action `pageout`, `nr_accesses` 0 to 0, a minimum age of the given age in aggregation intervals, the quotas and watermarks of
+  the boot contract's reclaim module, and one `anon` filter that matches (so anonymous pages are left alone). A write the kernel
+  refuses during the start is logged and the agent starts without reclaim.
+- The pacer counts a reclaim's run in its looks since the start it saw, and the bytes given back between two looks; the first look
+  of a run has no difference and is not quiet. The module is paced only once a look found it enabled. A stop the pacer makes records
+  the floor as a capture's stop does; a capture's hold keeps it from starting until the seed releases it.
+- A seed's reclaim age is written to the context's scheme at the next look and committed at once where the context runs; where no
+  reclaim runs at all, a seed's age starts the context then (once per guest run).
+
+### Supervision beside the template's application
+
+The supervision of named executions has liveness (TCP or HTTP), restarts with a 10 s pause doubling to 300 s and reset by a run of
+600 s, and a SIGKILL 10 s after the SIGTERM of a liveness end. Its checks are held while the guest is frozen and from a
+`before_checkpoint` run until the next `after_restore` run or 600 s past the run's wait. The template's application keeps its own
+restart and checks its declared liveness the same way: the same probe, threshold, SIGTERM and SIGKILL 10 s later, the same holds,
+and the initial delay again after a restore's seed; a liveness end counts as a failure for `on_failure`. It is not named in the
+`supervised` list (see the application beside the core's processes).
+
+### Readings of the diagnostics recorder
+
+- Memory the kernel cannot reclaim is the workload cgroup's `anon + shmem + kernel` of `memory.stat` against `memory.max`, or the
+  guest's `AnonPages + Shmem` against `MemTotal` where the agent made no workload cgroup. CPU busy is permille of all CPUs' time
+  since the look before. A look samples whatever the watermark says when a kill is new, the memory guard acted or the workload's
+  `memory.events` changed.
+- A look below the watermark reads no process, for its cost; so a process's CPU in a sample is since the sample before, or since
+  the process started where no sample saw it.
+- An answer that drains the sentries keeps 128 KiB for samples (512 KiB less the drain's 384 KiB); one that does not keeps 508 KiB.
+  `kernel_tasks` is not sampled.
+- The answer's offer also names where each sentry's log was read to; one sequence of offers serves both, and a restore forgets the
+  samples and offers but keeps the log cursors.
+- The OCI runtime's index is parsed and listed by `SentryIndex` of `agentrun-sentry-control`, which the agent's diagnostics and
+  the OCI runtime's lister both use; the writer stays in `agentrun-sentry-oci`, the only process that writes entries.
+- **Still open**: the agent starts no sentry of its own, so `sentries` lists only the OCI runtime's sentries, and a request of the
+  lease paces no watchdog.
+
+## Found while building Cloud Hypervisor's layered captures
+
+### The memory form of each capture on Cloud Hypervisor
+
+"The memory form of each capture" above left a Cloud Hypervisor node standing no memory writer, so every capture wrote the
+guest's whole memory, while [vmm/cloud-hypervisor.md](../vmm/cloud-hypervisor.md#written-pages) carries layer captures, a cold
+guest's zero baseline and the dirty log after a capture. **Reading taken**: a Cloud Hypervisor node stands writers as a
+Firecracker node does, and the driver chooses what the VMM is lent:
+
+- An image of a guest that runs on its boot's private memory is written as a layer at offset 0 over a zero baseline
+  (`memory_zero_base`, the VMM's pagemap lent after it) into the checkpoint's `memory-ranges`, made empty at the boot memory
+  plus the whole virtio-mem region: a sparse file with the bytes of a full image, after which the dirty log can start.
+- A layer goes into the writer at its payload offset: the dirty log's pages where the log runs, the pagemap's private pages over
+  the restore's source before it does, and, for a booted guest whose log never started, every present page over a zero
+  baseline (a superset of what it wrote, which a layer over the earlier image may hold).
+- Shared memory (a guest with filesystems), and a guest restored with no copy-on-write source, take no layer: the capture
+  writes upstream's whole memory file and answers an image, whatever form the node asked, so the node seals no writer.
+- A restore over a base with no layer (a writer stood on an image) maps the base as an image, its holes anonymous.
+- A cold guest's first round records the dirty log before it asks, as the first capture does.
+
+### The frozen cut on Cloud Hypervisor
+
+[node/disks/chains.md](../node/disks/chains.md#frozen-cuts) says Cloud Hypervisor refuses both frozen cuts before the guest is
+touched. The driver now has every step of one: `vm.pause`, the root's cut by `vm.local-cow-update` (switch) while the vCPUs
+stand, `vm.resume`. **Reading taken**: a template publication's frozen cut runs on Cloud Hypervisor as on Firecracker. A
+publication whose root chain stands on a served device stays refused, for the reason "A root served from a device has no chain
+document to encode over" gives. The persistent root-disk checkpoint keeps its own refusal until its owner lifts it.
+
+### What `memory: source` captures, and when
+
+[artifacts/template-images.md](../artifacts/template-images.md#layers-from-a-sandbox) captures the source "with its disk in one pause"
+for a publication with `memory: source`, and the layer encoder refuses an ext4 cut that was not frozen. **Reading taken**: the version's
+images still come from the frozen cut. The publication then captures the source itself as the version's one startup checkpoint: its
+memory and its disks in one pause, an online snapshot after which the guest runs on. No build sandbox boots. The checkpoint holds the
+source's own disks (its version's lowers and its sealed upper), never the new version's images. A source with a scratch disk is
+refused before the guest is touched. The registration records the checkpoint as produced by its source. A `boot` of such a version is
+refused `unsupported_combination`, as its prepare already was. The cell knows no scratch disk of a sandbox, so that refusal comes from
+the node. Warm boot stock is refused only where its build goes through a create's boot.

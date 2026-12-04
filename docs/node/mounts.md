@@ -1,0 +1,379 @@
+# Mounts
+
+| Field | Value |
+|---|---|
+| Status | Normative. Proposed target design; no implementation exists. |
+| Scope | Directories whose data lives outside a guest's root: declarations, snapshot policy, delivery by data semantics, backend support, providers and sessions, the mount ledger, the create flow, which start may carry mounts, capture eligibility, checkpoints with live filesystems, scratch disks, live mounts and their remount generations, teardown, reconciliation at start, invariants, failures and settings |
+| Owner area | node |
+| Depends on | [node/store.md](store.md), [node/network/egress-workers.md](network/egress-workers.md#forwards), [guest/linux-agent.md](../guest/linux-agent.md), [node/disks/README.md](disks/README.md) |
+
+## Purpose
+
+A mount gives a guest a directory whose data lives outside its root. **The host acquires the data**, so
+the guest needs no access of its own to it and no egress for it. One orchestrator records each step in the
+node database before it acts, so a restart replays a half-done mount or teardown. Three deliveries reach a
+guest:
+
+| Delivery | Backend | What it is |
+|---|---|---|
+| A live filesystem over vhost-user-fs | Cloud Hypervisor only | A host directory or a socket someone else serves |
+| A scratch disk | Firecracker | A disk no snapshot that may move carries |
+| A live mount | Firecracker (native network) | A provider's volume that the guest mounts over NFSv3 from a server of the node |
+
+A tenant's immutable toolkit is not a mount declaration: it reaches a guest as a toolkit mount or an export
+([node/toolkits-and-exports.md](toolkits-and-exports.md)).
+
+## Declarations
+
+A declaration has a name (1 to 32 characters, also the virtio-fs tag), an absolute guest path, a delivery
+and a snapshot policy. The guest path may not be `/`, a pseudo-filesystem or the agent's state directory
+(one reserved-prefix list, which the toolkit mount check reads too).
+
+| Delivery | Source kind | Data | Access |
+|---|---|---|---|
+| `device` | `host_directory` | A live host directory | `read_only`, `exclusive`, `shared_write` |
+| `device` | `external_socket` | A vhost-user-fs socket someone else's daemon serves | As declared |
+| `device` | `ephemeral` | A scratch disk of a stated size, ext4 or XFS | Exclusive |
+| `nfs` | `provider` | A `volume` of a named `provider`, an optional `subpath`, `secret_ref` and `cache` | `read_only`, `exclusive`, `shared_write` |
+| `in_band` | — | The guest runs its own client of a named provider, volume and options | Not mediated |
+
+**The mount domain is not a declaration field**: the node mints it from the authenticated tenant. A device
+profile names a cache preset, a DAX setting and a queue shape. Validation refuses: a writeback cache without
+exclusive access; a guest cache of a provider's volume with `shared_write` access; `shared_write` without the
+conservative cache; a DAX window that is not read-only or not a
+positive multiple of 2 MiB; a queue size that is not a power of two; a snapshot policy the source cannot carry;
+a relative host path; a `read_only` policy on a writable mount. The guest's mount response is accepted only when
+its tags, access modes and paths match the request.
+
+## Snapshot policy
+
+| Source | Allowed policies |
+|---|---|
+| `ephemeral`, `provider`, in-band | `excluded` |
+| `host_directory`, `external_socket` | `excluded`, `read_only` |
+
+A checkpoint detaches every live filesystem and reattaches it after, so no snapshot carries a live
+filesystem's data. **No policy rolls external data back with a checkpoint**; a declaration naming another
+policy fails to parse.
+
+## Delivery by data semantics
+
+| Source | Family |
+|---|---|
+| `ephemeral` | Block (always) |
+| `host_directory`, `external_socket` | virtio-fs (always) |
+| `provider` | NFS (always: no device carries it) |
+
+No declaration falls back to another family. Any acquired endpoint that is not a vhost-user socket with a
+virtio-fs binding is refused for a device mount.
+
+## Backend support
+
+| Source | Firecracker | Cloud Hypervisor | Simulated |
+|---|---|---|---|
+| `ephemeral` | A scratch disk | Refused | Accepted; no guest mounts it |
+| `host_directory` | Refused | Served when `vmm.virtiofsd` is set | Refused |
+| `external_socket` | Refused | Served | Refused |
+| `provider` | Served over the native network | Refused | Refused |
+| In-band | Accepted, warned | Accepted, warned | Accepted, warned |
+
+A live filesystem needs guest memory shared at boot, so it forces a copy restore; a backend without
+vhost-user refuses it. After a backend's death, guest I/O can stay pending while Cloud Hypervisor tries to
+reconnect; commands outside the mount and the sandbox's destruction stay available; the node promises no I/O
+timeout and restarts no external provider.
+
+## Providers and sessions
+
+| Provider | Registered | Session identity | Daemon owner |
+|---|---|---|---|
+| Host directory | Always | Path, access, domain | — |
+| External socket | Always | Path, access, domain | External |
+| Ephemeral | Always | — (hands out the base of the shape) | — |
+| Exporter | `vmm.virtiofsd` set | Inner session, access, cache | The node |
+| NFS server | One per `mounts.providers.<name>` | Driver, volume, subpath, access, credential, domain, and the holder of a writable mount | The node |
+
+A session is a shared host resource; its ID is a SHA-256 of its identity with a kind prefix (`dir-`, `sock-`,
+`exp-`, `prov-`). Two mounts share a session only when their identities are equal, domain included. Each
+provider implements five verbs, idempotent by identity and operation: acquire, disposition, probe, reacquire,
+release.
+
+| Endpoint | Proof at construction |
+|---|---|
+| A directory | Absolute; opened with `O_NOFOLLOW` and `O_DIRECTORY`; a real directory |
+| A socket | Absolute path of at most 107 bytes; a socket; owned by the node's uid; not group or world writable |
+| A scratch base | A plain read-only file of its shape's size, which no teardown deletes |
+| An NFS server | A loopback port of the node, which only a node process reaches |
+
+The **exporter** starts a node-owned virtiofsd on a directory session (`--socket-path`, `--shared-dir`, a cache
+flag, `--readonly` for a read-only mount), writes an owner manifest with the pid and start time, waits until the
+socket accepts, and identifies the daemon by pid and start time, so a reused pid is never stopped.
+
+| Cache preset | virtiofsd |
+|---|---|
+| `immutable_long_ttl` | `--cache=always` |
+| `exclusive_writeback` | `--cache=auto --writeback` |
+| `shared_conservative` | `--cache=auto` |
+
+## The mount ledger
+
+| Table | Key | Lifetime |
+|---|---|---|
+| `mount_sessions` | Session ID | From the first acquire until the last holder leaves and release succeeds |
+| `mount_attachments` | (sandbox, mount); indexed by session | One frozen declaration bound to one sandbox |
+
+**A holder count is a `COUNT(*)` over attachments, never a stored number**; each phase change is a
+compare-and-set, and a lost one is a conflict.
+
+| Session phase | Next |
+|---|---|
+| `acquiring` | `ready`, `releasing`, `quarantined` |
+| `ready` | `releasing`, `quarantined` |
+| `releasing` | `quarantined` |
+| `quarantined` | `releasing`, `ready` |
+
+| Attachment phase | Meaning | Next |
+|---|---|---|
+| `prepared` | Declaration frozen; no VMM side effect | `armed`, `releasing`, `quarantined` |
+| `armed` | The device is in the VM specification or an attach call is issued | `active`, `degraded`, `releasing`, `quarantined` |
+| `active` | The guest proved the mount works | `degraded`, `releasing`, `quarantined` |
+| `degraded` | The backend died under a live device | `armed`, `releasing`, `quarantined` |
+| `releasing` | Teardown recorded | `quarantined` |
+| `quarantined` | Outcome unknown | `releasing` |
+
+## The create flow
+
+1. Merge the template's mounts with the request's; a name collision fails.
+
+2. Check each scratch disk against the backend and compute the restore cost.
+
+3. Refuse a set with a device mount while the ledger is unreconciled ([Reconciliation](#reconciliation-at-start)).
+
+4. Write one attachment row per mount (`prepared`).
+
+5. Acquire each mount: up to 8 at once per sandbox, 32 provider workers per node, within 30 s for one
+sandbox's mounts. A replayed acquire returns the endpoint the row holds and builds nothing.
+
+6. A directory endpoint goes through the exporter.
+
+7. Record the endpoint and binding into the row, still `prepared`.
+
+8. Arm each row: the virtio-fs devices and scratch disks join the VM specification; the network admission
+forwards each live mount's port to its server.
+
+9. The readiness barrier mounts each filesystem; after it, and before the environment, the SDK daemon or the
+application, the guest mounts each scratch disk, places the placeholder of each template mount slot, then
+mounts each live mount.
+
+10. Activate each row.
+
+## Eligibility
+
+### Which start may carry mounts
+
+| Start | Template mounts | Request mounts |
+|---|---|---|
+| Boot | Yes | Yes |
+| Restore of a startup checkpoint or a checkpoint | Yes | Live mounts alone; a device mount is `unsupported_combination` |
+| Warm stock build | Yes | Refused: stock is built with none |
+| Take of warm stock | As built | Live mounts alone, which the take mounts |
+| Cross-node or archived restore | Yes | The record's live mounts alone; a checkpoint whose device mounts differ fails the compatibility check |
+
+The compatibility fingerprint pins each virtio-fs device's tag, export identity, read-only flag, DAX setting and
+queue shape.
+
+### Captures
+
+A create that names a live mount names its `live_fs` capture: `no_capture`, `detach_on_pause` or
+`remount_on_resume`. The first rule that matches decides each capture:
+
+| Rule | Verdict |
+|---|---|
+| `no_capture` | Refused: `live_fs_no_capture` |
+| An operation with no user present (idle or expiry pause, replica round, running move), unless `remount_on_resume` | Refused: `live_fs_unattended` |
+| A template publication | Refused: `live_fs_template` |
+| A fork of a sandbox with an `exclusive` writable live mount | Refused: `live_fs_exclusive` |
+| A move of a sandbox whose mount lives on this node alone | Refused: `live_fs_node_local` |
+| An archive or a move of a paused sandbox, or `remount_on_resume` | Allowed |
+| Any other | Allowed once no guest process holds a live mount |
+
+A create refuses `on_expiry: pause` or a replication period with a policy the verdict refuses for it; under
+`remount_on_resume` it also refuses a replication period. A refusal is a `409 not_capturable` that names its
+reason, before any side effect. A fork of a sandbox with live mounts fails closed: its children restore their
+template's mounts, not their parent's.
+
+### A checkpoint with live filesystems
+
+1. Refuse a DAX window, and a backend without hotplug and vhost-user.
+
+2. The guest unmounts each filesystem without `MNT_DETACH`, so a busy mount fails the checkpoint.
+
+3. The driver detaches each device and waits until the guest reports it absent.
+
+4. A capture that drops the scratch disks has the guest unmount each strictly.
+
+5. The VMM takes the snapshot.
+
+6. The driver reattaches each device; the guest mounts it again and, where it runs on, its scratch disks.
+
+A detach that fails rolls back what it detached; a rollback that fails is `indeterminate`, and the sandbox is
+quarantined.
+
+## Scratch disks
+
+A scratch disk holds data no snapshot that may move carries: build caches, downloads, temporary datasets. It is
+an `ephemeral` mount: a size, ext4 or XFS, a guest path, policy `excluded`, and optionally the `owner` (a user
+name or decimal uid) and `mode` (0 to 0o7777) of its fresh root.
+
+- **Admission** rounds a request's size up to whole GiB and refuses a disk larger than the guest volume the node
+sells. The sandbox row keeps its scratch disks; the guest volume is charged their size beside the root's, while
+the guest runs, and while paused only where its checkpoint keeps them. Restore compatibility lists them.
+
+- **The base** is a sparse read-only file of the size with an empty filesystem, shared by every guest of that
+shape, built once under a lock of the shape with `mkfs` and 4096-byte blocks (an ext4 base leaves inode tables and
+journal unwritten; the guest mounts it with `noinit_itable`). Bases live in `scratch-bases/` of the first data directory, published
+without a sync (the node claims the directory per host incarnation); the disk guard evicts unused bases.
+
+- **The VM** gets each disk as a drive after the root's, in name order: a local copy-on-write delta of its own over the
+shared base ([node/disks/roots.md](disks/roots.md#scratch-disks)), so a teardown removes nothing of the base.
+
+- **The fresh root** is `root:root` 0755 from `mkfs`; the readiness mount of a fresh disk sets the declared owner
+(resolved in the guest's `/etc/passwd`; an unknown user fails the start) and mode.
+
+| Capture | Disks | Guest |
+|---|---|---|
+| A memory pause with archive target `none` and no move | Kept: the snapshot takes each file; the checkpoint restores only on this node | Holds them mounted |
+| An archived pause, a move | Dropped | Unmounts each before the stop |
+| A pause to the disk alone | Dropped: its resume is a boot | Unmounts each before the freeze |
+| A fork source | Dropped | Unmounts each before the stop, and mounts each again after |
+
+The unmount is strict: a filesystem a process holds refuses it, naming up to eight of the processes; the guest
+then flushes the device and mounts an empty read-only `tmpfs` over the path, so a write in the gap fails with
+`EROFS`. A refused unmount mounts again what it unmounted, and the capture fails with the guest running. The node
+refuses to archive or move a checkpoint that keeps its disks. No template is published from the memory of a sandbox
+with a scratch disk. No capture trims a scratch disk. The tenant owns the consequences of its path: after a capture
+that drops the disk, the guest finds an empty disk with the declared root again; a process holding a file under the
+path fails such a capture (so `/tmp` is a bad path); the mount hides what the root holds at the path.
+
+## Live mounts
+
+A **live mount** is a provider's volume the guest mounts over NFSv3 from a server of the node. Its data stays out
+of every checkpoint.
+
+| Part | Behavior |
+|---|---|
+| Template | A template carries no provider mount, so no warm stock and no startup checkpoint holds one. A template version declares **mount slots**: each create binds them, and every boot of the version places a read-only placeholder at each slot's guest path |
+| Take | Before it moves stock, the node admits the create's live mounts and checks each provider's room (`no_warm` without room); after the move it takes the count, acquires the servers, opens the admission with their forwards, has the guest mount them, and commits; a failure destroys the stock |
+| Provider | An `exclusive` mount's session names its holder, so two sandboxes never share its server. A `read_only` or `shared_write` volume is served once per node to every sandbox that names it |
+| Credential | `secret_ref` names `credentials_dir/<tenant>/<ref>`: a plain file of the node's user with no group or world bits, passed in the call that starts the server over a control socket only the node's account reaches. No command line, environment, copy, log or guest holds it; an error answer is scrubbed of every credential value. The endpoint is the operator's, never the tenant's |
+| Server | A verification provider serves drills against an S3-compatible store: one daemon under `<system_dir>/mount-server` serves every live mount of the node, one NFS server per session on a loopback port, with a cache of at most `cache_max_bytes` per server. Manifests let a restart adopt both. **It is not a production provider**: it holds every credential, runs in the node's cgroup and has no fence |
+| Limit | At most `max_mounts` live mounts per provider. A sandbox holds its count from admission to its end, paused or running, so its resume here finds room. A create past a limit is `infeasible` naming the provider, which placement remembers |
+| Transport | The guest reaches its `i`-th mount's server, in name order, at its gateway's port `2049 + i`; the egress worker forwards it ([node/network/egress-workers.md](network/egress-workers.md#forwards)) |
+| Guest | After readiness and scratch disks, the agent mounts an empty read-only `tmpfs` where none is, then the export over it: `vers=3`, `hard`, `nolock`, `noacl`, `nosharecache`, `nodev`, `nosuid`, synchronous (and read-only for a `read_only` mount). Uncached: `noac`, `lookupcache=none`. Cached: `acregmin=3,acregmax=60,acdirmin=30,acdirmax=60`, every lookup cached, `nocto`, so it may see another writer's change up to 60 s late. The agent mounts as the request says; which mount is cached is the node's rule |
+| Cache | A `read_only` mount is cached unless its declaration says otherwise. An `exclusive` mount is cached only where its declaration asks: its one writer is the tenant's word, which no node checks. A `shared_write` mount that asks is refused at the API server and at the node. The cache holds attributes and names, never a write: a write reaches the server before the guest is answered on every mount. Evidence (sandbox-lab): historical measurement M-296: on a writable mount, a `find` took 0.074 s cached against 0.401 s uncached, and a re-read of 256 MiB 0.304 against 2.421 s |
+| Superblock | `nosharecache` gives each mount a superblock of its own. Without it the guest kernel gives a mount the superblock of an earlier live mount of the same server and options, with what it cached, and a mount detached at a resume stays alive while a process holds a file of it. So no mount answers from what a mount before a pause cached |
+
+### Pause and resume
+
+| Step | Behavior |
+|---|---|
+| Pause under `detach_on_pause`, before egress closes | The agent unmounts each live mount strictly while the network still reaches the servers; a busy mount answers `live_fs_busy` with the holders and the guest runs on |
+| Pause under `remount_on_resume` | The guest keeps its mounts in the capture: the NFS client writes each write through before it answers, so the server holds every write the guest was answered. A store through a shared mapping makes no call: it reaches the server at the `sync` of the pre-pause reclaim steps, which the pause does not wait for past its budget. **Limit**: a store through a shared mapping of a file of a live mount is on its server at the capture only where the guest's pre-pause `sync` ended within its budget |
+| After the capture | The node releases the live mounts' servers (each uploads what it holds and stops); the sandbox keeps its count. A paused sandbox runs no server |
+| Recovery of a pause that died after its capture | Release the live mounts before sealing the pause |
+| Resume, before the network | Release what an interrupted resume left; acquire each mount again from the frozen declarations under the held count; the admission forwards each port to its new server |
+| Resume, after readiness | The guest mounts each live mount at the new **remount generation** |
+
+### Remount generations
+
+A mount from before a restore is detached with `MNT_FORCE` and `MNT_DETACH` and mounted again, so a file opened
+before the pause fails after it and a new open works; a guest that cannot mount is quarantined. The generation the
+node gives the agent is **the run's tenancy above the node's execution generation**: a restore on another node,
+whose execution generations start again, raises the tenancy, so a mount from before it is always of an earlier
+generation.
+
+| Move step | Behavior |
+|---|---|
+| Restore on another node, at admission | Admit the specification's live mounts, refuse past a provider's limit before any side effect, take their count, arm no server |
+| Restore, at its launch | Acquire each mount; the network forwards its port; the guest mounts once ready (a paused move starts them at its later resume) |
+| A running move, at its stop | The held VM keeps its servers: a failed move runs again on them |
+| The commit that ends the sandbox here | Release its live mounts and give the count back |
+| A migration's hold on its target | The hold asks room of each provider; a target without it refuses before the source stops the guest |
+
+The control plane places a restore with mounts only on a node that serves each provider, not withdrawn, with room.
+The resumed guest sees the volume as it is at the resume: **its data does not roll back with the checkpoint.**
+
+## Teardown
+
+1. Move each attachment to `releasing`; delete each per-sandbox file the row lists; delete the row.
+
+2. When a session has no holder and no dependent session, move it to `releasing`, call the provider's `release`,
+and delete it; repeat for an exporter's inner session.
+
+A failed release is logged and kept; the sandbox still ends.
+
+## Reconciliation at start
+
+After VMM inventory (a session's outcome depends on whether a VM still holds its device), the node takes each
+session in turn with a 30 s budget each. A session an acquire left `acquiring` or `quarantined` asks its provider
+for the acquire's disposition instead.
+
+| Probe | No live attachment | Live attachment |
+|---|---|---|
+| Healthy | Healthy | Healthy |
+| Stale or missing | Reacquire | Degraded; never repaired |
+
+A session whose provider is missing, or whose probe or rebuild fails, is reported `unrecoverable`, and the walk goes
+on; only an unreadable ledger fails the pass. **Until a pass has read the whole ledger, a create or restore that
+declares a device mount is refused as `mounts_unreconciled`** (503, retryable, so placement may try another node); a
+create with no device mount is served; the check is one atomic load. A failed pass is retried after 1 s doubling to
+60 s.
+
+## Invariants
+
+1. The host acquires a device mount, and the guest sees a plain directory.
+
+2. The mount domain comes from the authenticated tenant, never from a request.
+
+3. A row is written before each host side effect.
+
+4. Holder counts are relational; phase changes are compare-and-set.
+
+5. No session under a live attachment is reacquired: vhost-user-fs has no transparent reconnect.
+
+6. No declaration falls back to another family or snapshot meaning.
+
+7. No device mount is admitted before the ledger is reconciled since the process started.
+
+## Failures
+
+| Failure | Behavior |
+|---|---|
+| A scratch disk whose policy is not `excluded`; a live filesystem on a backend without vhost-user | Refused at admission |
+| `vmm.virtiofsd` unset and a host directory declared | Acquire fails: no exporter |
+| An acquire fails | Ask the provider for the disposition: `not_applied` frees the identity; `applied` makes the row `ready`; a provider that cannot say leaves it `quarantined` and refuses the mount |
+| A backend dies under a live device | The attachment becomes `degraded`; never remounted |
+| A busy mount at a checkpoint; a busy scratch disk at a capture that drops it | The capture fails as a conflict naming the holders; the guest runs on |
+| A scratch base cannot be built | The start fails before the VM starts, with `mkfs`'s reason |
+| A kept scratch file is missing at a local resume | The snapshot is refused |
+| A provider mount without `live_fs`, or `live_fs` without a provider mount | `invalid` |
+| A provider the node does not register; a create past `max_mounts` | `infeasible`, naming the provider |
+| A credential missing, not a plain file, not the node's, or readable by others | Acquire refused; no server starts |
+| A live mount's server dies under a running guest | Reconciliation reports it degraded; the guest's `hard` mount waits for its server |
+
+## Settings
+
+| Key | Effect |
+|---|---|
+| `vmm.virtiofsd` | The virtiofsd binary; absent, no exporter, and a host directory fails closed |
+| `mounts.credentials_dir` | One subdirectory per tenant; absent, a mount naming a `secret_ref` is refused |
+| `mounts.providers.<name>` | One live mount provider: `kind = "s3"`, `max_mounts`, the server binary, `endpoint`, `region`, `product`, `cache_max_bytes` |
+
+## Open work
+
+| Item | Where |
+|---|---|
+| A Firecracker guest has no live shared directory | Excluded, needs approval ([product/capabilities.md](../product/capabilities.md#excluded)) |
+| No mount reads an external storage product through the product's own daemon | Excluded, needs approval |
+| No production live mount provider: the verification server holds every credential and has no fence, so an upload of a server that stops can land after a later run's write | [decisions/open-questions.md](../decisions/open-questions.md#live-mount-provider) |
+| A take picks a node with stock without reading its mount room (`no_warm`, then placement) | The same |
+| No guest mount for data block or pmem devices other than scratch disks | Excluded, needs approval |

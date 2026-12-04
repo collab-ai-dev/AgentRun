@@ -1,0 +1,68 @@
+//! The subsystems the engine drives through its primitives, each behind a trait its owner
+//! implements: the guest agent link, the realization of a start (templates, disks and memory),
+//! the native network, the mount plane, data-plane session activity and publication, and the
+//! node's own implementations of them: the local disk chains and memory layers
+//! ([`LocalAssembly`]), the network channel ([`NetPlane`]), the mount plane ([`PlaneMounts`]) and
+//! the remote channel ([`RemoteChannel`]).
+//!
+//! A subsystem calls only the engine's primitives: nothing here names the restore path, an entry
+//! point or recovery. The traits whose planes arrive at later milestones come with a type that
+//! does nothing, which is what a node without that plane runs.
+
+mod assembly;
+mod backings;
+mod guest;
+mod link;
+mod local;
+mod mounts;
+mod net;
+mod planes;
+mod published;
+mod remote;
+mod rounds;
+mod runs;
+mod served;
+
+/// The records of reads from named peers the node sends.
+pub use agentrun_node_channel::records::peer::{
+    ImportLimits, NamedPeer, PeerImport, PeerImported, PeerSeed, SeedPeer,
+};
+pub use assembly::{
+    LaidOutRestore, LayeredMemory, PublishedDisk, ResolvedTemplate, RestoreMemory, SERVED_CLOSURE,
+    ServedChain, ServedClosure, ServedDisk, StartAssembly, TemplateHooks,
+};
+pub use backings::{
+    BackingConnection, BackingHold, BackingKind, DeviceIncarnation, ExpectedVmm, OpenedMemory,
+    OpenedRoot, RemoteBackings, ServedBackings, ServedMemory, ServedRoot, records_dir,
+};
+pub use guest::{
+    ApplicationRestart, CancelFlag, CommandEnd, EnvironmentDelivery, EnvironmentMode, GuestAgent,
+    GuestApplication, GuestEnvironment, GuestError, GuestTarget, HookOutcome, HookPoint,
+};
+pub use link::LinkedGuest;
+pub use local::{
+    HeldChains, HeldDrive, LocalAssembly, LocalSettings, MEMORY_BASE, MEMORY_WRITER, TemplateRecord,
+};
+pub use mounts::{PlaneMounts, StoreLedger};
+pub use net::{
+    FRAMEBUFFER, KeptLink, MOUSE, NetConnection, NetLink, NetPlane, NoLink, ResumeAnswer,
+    SlotFacts, TABLET, digest_bytes, export_entry, route_of,
+};
+pub use planes::{
+    ArchiveAnswer, ArchiveAttempt, ArchiveAuthority, CaptureUnmounts, EgressAdmission,
+    ExportTableEntry, ExportTree, LentNetwork, LiveMounts, MountPlane, MountRefusal, MountedLive,
+    NetworkPlane, NoArchives, NoMounts, NoNetwork, NoPublication, NoSessions, PolicyEvidence,
+    PolicyStep, PolicyTransfer, Publication, ReplicaAnswer, ReplicaRound, SessionActivity,
+};
+pub use planes::{EncodedRound, HandoffRound, RoundEncode, RoundFetched, StopEncode};
+pub use published::{
+    KEPT_ROOT_BYTES, PublicationReads, PublishedCheckpoint, PublishedReader, SEED_LIFE_SECS,
+    seed_of,
+};
+pub use remote::{
+    ANSWER_BOUND, BACKGROUND_BOUND, CANCEL_BOUND, FillTarget, Forgotten, NoRemote, OPEN_BOUND,
+    RELEASE_BOUND, RemoteChannel, RemoteFile, RemotePublication, RemoteStore, RemoteWatch,
+    RootRead, StoredObjects,
+};
+pub use rounds::{ROUND_MEMORY, RoundEncoder};
+pub use runs::derive as derive_run_table;

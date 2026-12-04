@@ -1,0 +1,754 @@
+//! A node's state as a consumer applies its reports.
+//!
+//! A full report (`base_seq` 0) replaces the state. A change report applies only to the state
+//! its `base_seq` names; a report whose base is not the state held, whose digest differs after a
+//! section applies, or that removes an entry not held is a **gap**: nothing of it is applied,
+//! and the reader asks for a full report while it keeps placing with the last state. A malformed
+//! report, or one naming an ordinal the stream never bound, ends the stream. A section is
+//! applied whole or by its upserts and removals; each keyed section's digest is moved by the
+//! entries the report names, never recomputed over the whole map.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::node::v1 as facts;
+use agentrun_identity::{ArtifactId, TenantId};
+use agentrun_scheduling::{HoldingFlags, HostMemory, PressureLevel, ResourceVector, WarmKeyText};
+use snafu::ResultExt;
+
+use crate::dictionary::{TenantDictionary, WarmKeyDictionary};
+use crate::digest::{holding_entry_hash, readiness_byte, tenant_entry_hash, warm_entry_hash};
+use crate::error::{Result, SchedulingSnafu, malformed};
+use crate::inventory::Catalog;
+
+/// The totals section: revisions, committed and offered room, tickets and offers.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Totals {
+    /// The capacity revision.
+    pub capacity_revision: u64,
+    /// The queue revision.
+    pub queue_revision: u64,
+    /// Room charged to sandboxes.
+    pub committed: ResourceVector,
+    /// Room held for live offers.
+    pub offered: ResourceVector,
+    /// Tickets queued.
+    pub queued_tickets: u32,
+    /// Offers live.
+    pub live_offers: u32,
+}
+
+/// Where a node's drain stands.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DrainProgress {
+    /// Not draining.
+    #[default]
+    Open,
+    /// Draining.
+    Draining,
+    /// Drained.
+    Empty,
+}
+
+/// The host section.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Host {
+    /// Host pressure.
+    pub pressure: PressureLevel,
+    /// Measured host memory.
+    pub host_memory: Option<HostMemory>,
+    /// The network is degraded.
+    pub traffic_degraded: bool,
+    /// The node drains.
+    pub draining: bool,
+    /// How far the drain is.
+    pub drain_progress: DrainProgress,
+}
+
+/// The counts section.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Counts {
+    /// Running sandboxes.
+    pub running: u64,
+    /// Paused sandboxes.
+    pub paused: u64,
+    /// Starts in flight.
+    pub inflight: u32,
+}
+
+/// One template a node holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Holding {
+    /// Its identity digest text.
+    pub identity_digest: String,
+    /// Its readiness.
+    pub flags: HoldingFlags,
+    hash: u64,
+}
+
+/// The holdings section.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Holdings {
+    /// The holdings revision.
+    pub revision: u64,
+    /// The templates held, by reference.
+    pub templates: BTreeMap<String, Holding>,
+    digest: u64,
+}
+
+/// Warm stock of one tenant and key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WarmStock {
+    /// Idle stock ready to take.
+    pub ready: u64,
+    /// Stock being built.
+    pub creating: u64,
+    /// The age of the oldest ready stock.
+    pub oldest_ready_age_secs: Option<u64>,
+    hash: u64,
+}
+
+/// The disk section.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Disk {
+    /// Free bytes of the sandbox tree.
+    pub free_sandbox_bytes: u64,
+    /// Free bytes of the artifact tree.
+    pub free_artifact_bytes: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct TenantEntry {
+    held: ResourceVector,
+    hash: u64,
+}
+
+/// A node's applied state.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NodeState {
+    initialized: bool,
+    state_seq: u64,
+    beat_seq: u64,
+    totals: Option<Totals>,
+    tenants: BTreeMap<TenantId, TenantEntry>,
+    tenants_digest: u64,
+    host: Option<Host>,
+    counts: Option<Counts>,
+    holdings: Option<Holdings>,
+    images: Option<BTreeMap<ArtifactId, bool>>,
+    warm: BTreeMap<(TenantId, WarmKeyText), WarmStock>,
+    warm_digest: u64,
+    disk: Option<Disk>,
+    network: Option<facts::NetworkState>,
+    range_provider: Option<facts::RangeProviderSection>,
+    mounts: Option<Vec<u32>>,
+}
+
+/// What applying a report did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReportOutcome {
+    /// The report applied.
+    Applied(Changes),
+    /// A gap: nothing applied; the reader asks for a full report.
+    Gap(&'static str),
+}
+
+/// What an applied report changed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Changes {
+    /// The report was full.
+    pub full: bool,
+    /// Tenants whose holdings changed, with what they held before.
+    pub tenants: BTreeMap<TenantId, ResourceVector>,
+    /// Any section other than the tenants changed.
+    pub sections: bool,
+}
+
+/// The dictionaries of one stream.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Dictionaries {
+    /// Tenant ordinals.
+    pub tenants: TenantDictionary,
+    /// Warm key ordinals.
+    pub warm_keys: WarmKeyDictionary,
+}
+
+impl Default for Dictionaries {
+    fn default() -> Self {
+        Dictionaries {
+            tenants: TenantDictionary::tenants(),
+            warm_keys: WarmKeyDictionary::warm_keys(),
+        }
+    }
+}
+
+fn pressure(value: i32) -> Result<PressureLevel> {
+    match facts::Pressure::try_from(value) {
+        Ok(facts::Pressure::Normal) => Ok(PressureLevel::Normal),
+        Ok(facts::Pressure::Elevated) => Ok(PressureLevel::Elevated),
+        Ok(facts::Pressure::High) => Ok(PressureLevel::High),
+        Ok(facts::Pressure::Critical) => Ok(PressureLevel::Critical),
+        _ => malformed("host state", "an unknown pressure"),
+    }
+}
+
+fn drain_progress(value: i32) -> Result<DrainProgress> {
+    match facts::DrainProgress::try_from(value) {
+        Ok(facts::DrainProgress::Open) => Ok(DrainProgress::Open),
+        Ok(facts::DrainProgress::Draining) => Ok(DrainProgress::Draining),
+        Ok(facts::DrainProgress::Empty) => Ok(DrainProgress::Empty),
+        _ => malformed("host state", "an unknown drain progress"),
+    }
+}
+
+fn host(wire: &facts::HostState) -> Result<Host> {
+    Ok(Host {
+        pressure: pressure(wire.pressure)?,
+        host_memory: wire.host_memory.map(|memory| HostMemory {
+            total_mib: memory.total_mib,
+            used_mib: memory.used_mib,
+        }),
+        traffic_degraded: wire.traffic_degraded,
+        draining: wire.draining,
+        drain_progress: drain_progress(wire.drain_progress)?,
+    })
+}
+
+fn totals(wire: &facts::StateTotals, catalog: &Catalog) -> Result<Totals> {
+    Ok(Totals {
+        capacity_revision: wire.capacity_revision,
+        queue_revision: wire.queue_revision,
+        committed: catalog.vector(wire.committed.as_ref())?,
+        offered: catalog.vector(wire.offered.as_ref())?,
+        queued_tickets: wire.queued_tickets,
+        live_offers: wire.live_offers,
+    })
+}
+
+fn tenant_hash(tenant: &TenantId, held: &ResourceVector) -> u64 {
+    tenant_entry_hash(
+        tenant.as_str(),
+        held.iter()
+            .map(|(name, quantity)| (name.as_str(), quantity)),
+    )
+}
+
+fn holding(wire: &facts::TemplateHolding) -> Holding {
+    let flags = HoldingFlags {
+        head: wire.head,
+        encoded: wire.encoded,
+        realized: wire.realized,
+        hot: wire.hot,
+        flat_disk: wire.flat_disk,
+        flat_memory: wire.flat_memory,
+    };
+    let readiness = readiness_byte(
+        flags.head,
+        flags.encoded,
+        flags.realized,
+        flags.hot,
+        flags.flat_disk,
+        flags.flat_memory,
+    );
+    Holding {
+        hash: holding_entry_hash(&wire.template, &wire.identity_digest, readiness),
+        identity_digest: wire.identity_digest.clone(),
+        flags,
+    }
+}
+
+fn images(wire: &facts::MemoryImages) -> Result<BTreeMap<ArtifactId, bool>> {
+    wire.images
+        .iter()
+        .map(|image| {
+            ArtifactId::parse(&image.checkpoint)
+                .map(|id| (id, image.mapped))
+                .or_else(|_| malformed("memory images", "a checkpoint that is not an artifact ID"))
+        })
+        .collect()
+}
+
+/// The staged change of one keyed section: what it upserts and removes, and the digest after.
+struct Staged<K, V> {
+    upserts: Vec<(K, V)>,
+    removed: Vec<K>,
+}
+
+impl NodeState {
+    /// An empty state: no report applied yet.
+    pub fn new() -> Self {
+        NodeState::default()
+    }
+
+    /// Whether a full report has been applied.
+    pub fn is_initialized(&self) -> bool {
+        self.initialized
+    }
+
+    /// The state the node published last.
+    pub fn state_seq(&self) -> u64 {
+        self.state_seq
+    }
+
+    /// The node's beat at its last report.
+    pub fn beat_seq(&self) -> u64 {
+        self.beat_seq
+    }
+
+    /// The totals section.
+    pub fn totals(&self) -> Option<&Totals> {
+        self.totals.as_ref()
+    }
+
+    /// The host section.
+    pub fn host(&self) -> Option<&Host> {
+        self.host.as_ref()
+    }
+
+    /// The counts section.
+    pub fn counts(&self) -> Option<&Counts> {
+        self.counts.as_ref()
+    }
+
+    /// The holdings section.
+    pub fn holdings(&self) -> Option<&Holdings> {
+        self.holdings.as_ref()
+    }
+
+    /// The memory images section.
+    pub fn images(&self) -> Option<&BTreeMap<ArtifactId, bool>> {
+        self.images.as_ref()
+    }
+
+    /// The disk section.
+    pub fn disk(&self) -> Option<&Disk> {
+        self.disk.as_ref()
+    }
+
+    /// The network section.
+    pub fn network(&self) -> Option<&facts::NetworkState> {
+        self.network.as_ref()
+    }
+
+    /// The range provider section.
+    pub fn range_provider(&self) -> Option<&facts::RangeProviderSection> {
+        self.range_provider.as_ref()
+    }
+
+    /// Live mounts held per provider, in the inventory's order.
+    pub fn mounts(&self) -> Option<&[u32]> {
+        self.mounts.as_deref()
+    }
+
+    /// What each tenant holds.
+    pub fn tenants(&self) -> impl Iterator<Item = (&TenantId, &ResourceVector)> {
+        self.tenants
+            .iter()
+            .map(|(tenant, entry)| (tenant, &entry.held))
+    }
+
+    /// What one tenant holds.
+    pub fn tenant(&self, tenant: &TenantId) -> Option<&ResourceVector> {
+        self.tenants.get(tenant).map(|entry| &entry.held)
+    }
+
+    /// Warm stock by tenant and key.
+    pub fn warm(&self) -> impl Iterator<Item = (&(TenantId, WarmKeyText), &WarmStock)> {
+        self.warm.iter()
+    }
+
+    /// The digest of the tenant map.
+    pub fn tenants_digest(&self) -> u64 {
+        self.tenants_digest
+    }
+
+    /// The digest of the warm stock map.
+    pub fn warm_digest(&self) -> u64 {
+        self.warm_digest
+    }
+
+    /// Applies a report against the node's catalog and the stream's dictionaries.
+    pub fn apply(
+        &mut self,
+        report: &facts::StateReport,
+        catalog: &Catalog,
+        dictionaries: &mut Dictionaries,
+    ) -> Result<ReportOutcome> {
+        let full = report.base_seq == 0;
+        if full && report.warm_keys_reset {
+            dictionaries.warm_keys.clear();
+        }
+        if !full && report.warm_keys_reset {
+            return malformed("state report", "a warm key reset in a change report");
+        }
+        for entry in &report.tenant_dict {
+            let tenant = TenantId::parse(&entry.tenant_id)
+                .or_else(|_| malformed("tenant dictionary", "a tenant ID that does not parse"))?;
+            dictionaries.tenants.bind(entry.ordinal, tenant)?;
+        }
+        for entry in &report.warm_keys {
+            let key = WarmKeyText::parse(&entry.key).context(SchedulingSnafu)?;
+            dictionaries.warm_keys.bind(entry.ordinal, key)?;
+        }
+        if !full {
+            if !self.initialized {
+                return Ok(ReportOutcome::Gap("a change report before any full report"));
+            }
+            if report.base_seq != self.state_seq {
+                return Ok(ReportOutcome::Gap("the base is not the state held"));
+            }
+        }
+        let empty;
+        let base: &NodeState = if full {
+            empty = NodeState::default();
+            &empty
+        } else {
+            self
+        };
+        // Stage every keyed section first: a gap applies nothing.
+        let tenants = match &report.tenants {
+            Some(section) => match base.stage_tenants(section, catalog, dictionaries)? {
+                Ok(staged) => Some(staged),
+                Err(gap) => return Ok(ReportOutcome::Gap(gap)),
+            },
+            None => None,
+        };
+        let holdings = match &report.holdings {
+            Some(section) => match base.stage_holdings(section) {
+                Ok(staged) => Some(staged),
+                Err(gap) => return Ok(ReportOutcome::Gap(gap)),
+            },
+            None => None,
+        };
+        let warm = match &report.warm {
+            Some(section) => match base.stage_warm(section, dictionaries)? {
+                Ok(staged) => Some(staged),
+                Err(gap) => return Ok(ReportOutcome::Gap(gap)),
+            },
+            None => None,
+        };
+        let new_totals = report
+            .totals
+            .as_ref()
+            .map(|section| totals(section, catalog))
+            .transpose()?;
+        let new_host = report.host.as_ref().map(host).transpose()?;
+        let new_images = report.images.as_ref().map(images).transpose()?;
+
+        // Every check passed: apply.
+        let mut changes = Changes {
+            full,
+            ..Changes::default()
+        };
+        if full {
+            for (tenant, entry) in &self.tenants {
+                changes.tenants.insert(*tenant, entry.held.clone());
+            }
+            self.tenants.clear();
+            self.tenants_digest = 0;
+            self.warm.clear();
+            self.warm_digest = 0;
+            self.totals = None;
+            self.host = None;
+            self.counts = None;
+            self.holdings = None;
+            self.images = None;
+            self.disk = None;
+            self.network = None;
+            self.range_provider = None;
+            self.mounts = None;
+            changes.sections = true;
+        }
+        if let Some((staged, digest)) = tenants {
+            for tenant in staged.removed {
+                if let Some(old) = self.tenants.remove(&tenant) {
+                    changes.tenants.entry(tenant).or_insert(old.held);
+                }
+            }
+            for (tenant, entry) in staged.upserts {
+                let old = self.tenants.insert(tenant, entry);
+                changes
+                    .tenants
+                    .entry(tenant)
+                    .or_insert_with(|| old.map(|old| old.held).unwrap_or_default());
+            }
+            self.tenants_digest = digest;
+        }
+        // A tenant whose holdings came back equal did not move.
+        changes
+            .tenants
+            .retain(|tenant, before| match self.tenants.get(tenant) {
+                Some(entry) => entry.held != *before,
+                None => !before.is_zero(),
+            });
+        if let Some((staged, revision, digest)) = holdings {
+            let section = self.holdings.get_or_insert_with(Holdings::default);
+            for template in staged.removed {
+                section.templates.remove(&template);
+            }
+            for (template, holding) in staged.upserts {
+                section.templates.insert(template, holding);
+            }
+            section.revision = revision;
+            section.digest = digest;
+            changes.sections = true;
+        }
+        if let Some((staged, digest)) = warm {
+            for key in staged.removed {
+                self.warm.remove(&key);
+            }
+            for (key, stock) in staged.upserts {
+                self.warm.insert(key, stock);
+            }
+            self.warm_digest = digest;
+            changes.sections = true;
+        }
+        if let Some(section) = new_totals {
+            self.totals = Some(section);
+            changes.sections = true;
+        }
+        if let Some(section) = new_host {
+            self.host = Some(section);
+            changes.sections = true;
+        }
+        if let Some(section) = &report.counts {
+            self.counts = Some(Counts {
+                running: section.running,
+                paused: section.paused,
+                inflight: section.inflight,
+            });
+            changes.sections = true;
+        }
+        if let Some(section) = new_images {
+            self.images = Some(section);
+            changes.sections = true;
+        }
+        if let Some(section) = &report.disk {
+            self.disk = Some(Disk {
+                free_sandbox_bytes: section.free_sandbox_bytes,
+                free_artifact_bytes: section.free_artifact_bytes,
+            });
+            changes.sections = true;
+        }
+        if let Some(section) = &report.network {
+            self.network = Some(*section);
+            changes.sections = true;
+        }
+        if let Some(section) = &report.range_provider {
+            self.range_provider = Some(section.clone());
+            changes.sections = true;
+        }
+        if let Some(section) = &report.mounts {
+            self.mounts = Some(section.counts.clone());
+            changes.sections = true;
+        }
+        self.initialized = true;
+        self.state_seq = report.state_seq;
+        self.beat_seq = report.beat_seq;
+        Ok(ReportOutcome::Applied(changes))
+    }
+
+    /// Drops the state: the next report must be full.
+    pub fn reset(&mut self) {
+        *self = NodeState::default();
+    }
+
+    /// Checks what a scheduler checks of a report: committed plus offered fits `allocatable`,
+    /// and the tenants hold what the totals commit. Answers the first failed check.
+    pub fn check(&self, allocatable: &ResourceVector) -> Option<&'static str> {
+        let totals = self.totals.as_ref()?;
+        let promised = totals.committed.checked_add(&totals.offered).ok()?;
+        if !promised.fits_in(allocatable) {
+            return Some("committed plus offered exceeds allocatable");
+        }
+        if !self.tenants.is_empty() || !totals.committed.is_zero() {
+            let mut held = ResourceVector::new();
+            for entry in self.tenants.values() {
+                held = held.checked_add(&entry.held).ok()?;
+            }
+            let held_nonzero = nonzero(&held);
+            if held_nonzero != nonzero(&totals.committed) {
+                return Some("the tenants do not hold what the totals commit");
+            }
+        }
+        None
+    }
+}
+
+fn nonzero(vector: &ResourceVector) -> Vec<(String, u64)> {
+    vector
+        .iter()
+        .filter(|(_, quantity)| *quantity > 0)
+        .map(|(name, quantity)| (name.as_str().to_owned(), quantity))
+        .collect()
+}
+
+type GapOr<T> = std::result::Result<T, &'static str>;
+
+trait Stage {
+    fn tenants_held(&self) -> &BTreeMap<TenantId, TenantEntry>;
+    fn tenants_digest(&self) -> u64;
+    fn holdings(&self) -> Option<&Holdings>;
+    fn warm(&self) -> &BTreeMap<(TenantId, WarmKeyText), WarmStock>;
+    fn warm_digest(&self) -> u64;
+
+    #[allow(clippy::type_complexity)]
+    fn stage_tenants(
+        &self,
+        section: &facts::TenantSection,
+        catalog: &Catalog,
+        dictionaries: &Dictionaries,
+    ) -> Result<GapOr<(Staged<TenantId, TenantEntry>, u64)>> {
+        let mut digest = self.tenants_digest();
+        let mut touched = BTreeSet::new();
+        let mut removed = Vec::with_capacity(section.removed.len());
+        for ordinal in &section.removed {
+            let tenant = *dictionaries.tenants.get(*ordinal)?;
+            if !touched.insert(tenant) {
+                return malformed("tenant section", "a tenant named twice");
+            }
+            let Some(old) = self.tenants_held().get(&tenant) else {
+                return Ok(Err("a removal of a tenant not held"));
+            };
+            digest = digest.wrapping_sub(old.hash);
+            removed.push(tenant);
+        }
+        let mut upserts = Vec::with_capacity(section.upserts.len());
+        for upsert in &section.upserts {
+            let tenant = *dictionaries.tenants.get(upsert.tenant_ordinal)?;
+            if !touched.insert(tenant) {
+                return malformed("tenant section", "a tenant named twice");
+            }
+            let held = catalog.vector(upsert.held.as_ref())?;
+            let hash = tenant_hash(&tenant, &held);
+            if let Some(old) = self.tenants_held().get(&tenant) {
+                digest = digest.wrapping_sub(old.hash);
+            }
+            digest = digest.wrapping_add(hash);
+            upserts.push((tenant, TenantEntry { held, hash }));
+        }
+        if digest != section.digest {
+            return Ok(Err("the tenant digest differs"));
+        }
+        Ok(Ok((Staged { upserts, removed }, digest)))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn stage_holdings(
+        &self,
+        section: &facts::HoldingsSection,
+    ) -> GapOr<(Staged<String, Holding>, u64, u64)> {
+        let empty = BTreeMap::new();
+        let (held, mut digest) = self.holdings().map_or((&empty, 0), |holdings| {
+            (&holdings.templates, holdings.digest)
+        });
+        let mut touched = BTreeSet::new();
+        let mut removed = Vec::with_capacity(section.removed.len());
+        for template in &section.removed {
+            let Some(old) = held.get(template) else {
+                return Err("a removal of a holding not held");
+            };
+            if !touched.insert(template.clone()) {
+                return Err("a holding named twice");
+            }
+            digest = digest.wrapping_sub(old.hash);
+            removed.push(template.clone());
+        }
+        let mut upserts = Vec::with_capacity(section.upserts.len());
+        for upsert in &section.upserts {
+            if !touched.insert(upsert.template.clone()) {
+                return Err("a holding named twice");
+            }
+            let new = holding(upsert);
+            if let Some(old) = held.get(&upsert.template) {
+                digest = digest.wrapping_sub(old.hash);
+            }
+            digest = digest.wrapping_add(new.hash);
+            upserts.push((upsert.template.clone(), new));
+        }
+        if digest != section.digest {
+            return Err("the holdings digest differs");
+        }
+        Ok((Staged { upserts, removed }, section.revision, digest))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn stage_warm(
+        &self,
+        section: &facts::WarmSection,
+        dictionaries: &Dictionaries,
+    ) -> Result<GapOr<(Staged<(TenantId, WarmKeyText), WarmStock>, u64)>> {
+        let mut digest = self.warm_digest();
+        let mut touched = BTreeSet::new();
+        let mut removed = Vec::with_capacity(section.removed.len());
+        for reference in &section.removed {
+            let key = (
+                *dictionaries.tenants.get(reference.tenant_ordinal)?,
+                dictionaries.warm_keys.get(reference.key_ordinal)?.clone(),
+            );
+            if !touched.insert(key.clone()) {
+                return malformed("warm section", "an entry named twice");
+            }
+            let Some(old) = self.warm().get(&key) else {
+                return Ok(Err("a removal of warm stock not held"));
+            };
+            digest = digest.wrapping_sub(old.hash);
+            removed.push(key);
+        }
+        let mut upserts = Vec::with_capacity(section.upserts.len());
+        for upsert in &section.upserts {
+            let key = (
+                *dictionaries.tenants.get(upsert.tenant_ordinal)?,
+                dictionaries.warm_keys.get(upsert.key_ordinal)?.clone(),
+            );
+            if !touched.insert(key.clone()) {
+                return malformed("warm section", "an entry named twice");
+            }
+            let hash = warm_entry_hash(
+                key.0.as_str(),
+                key.1.as_str(),
+                upsert.ready,
+                upsert.creating,
+                upsert.oldest_ready_age_secs,
+            );
+            if let Some(old) = self.warm().get(&key) {
+                digest = digest.wrapping_sub(old.hash);
+            }
+            digest = digest.wrapping_add(hash);
+            upserts.push((
+                key,
+                WarmStock {
+                    ready: upsert.ready,
+                    creating: upsert.creating,
+                    oldest_ready_age_secs: upsert.oldest_ready_age_secs,
+                    hash,
+                },
+            ));
+        }
+        if digest != section.digest {
+            return Ok(Err("the warm stock digest differs"));
+        }
+        Ok(Ok((Staged { upserts, removed }, digest)))
+    }
+}
+
+impl Stage for NodeState {
+    fn tenants_held(&self) -> &BTreeMap<TenantId, TenantEntry> {
+        &self.tenants
+    }
+    fn tenants_digest(&self) -> u64 {
+        self.tenants_digest
+    }
+    fn holdings(&self) -> Option<&Holdings> {
+        self.holdings.as_ref()
+    }
+    fn warm(&self) -> &BTreeMap<(TenantId, WarmKeyText), WarmStock> {
+        &self.warm
+    }
+    fn warm_digest(&self) -> u64 {
+        self.warm_digest
+    }
+}
+
+#[cfg(test)]
+#[path = "state.test.rs"]
+mod tests;

@@ -1,0 +1,308 @@
+use agentrun_vmm_ir::JailNetwork;
+
+use super::*;
+
+const ISOLATED: JailShape = JailShape::new(JailNetwork::Isolated, false);
+const ISOLATED_RESIZABLE: JailShape = JailShape::new(JailNetwork::Isolated, true);
+const JAILED: JailShape = JailShape::new(JailNetwork::Jailed, false);
+const JAILED_RESIZABLE: JailShape = JailShape::new(JailNetwork::Jailed, true);
+
+fn small() -> PoolConfig {
+    PoolConfig {
+        low_watermark: 4,
+        high_watermark: 10,
+        resizable_percent: 25,
+        refill_concurrency: 4,
+        ..PoolConfig::default()
+    }
+}
+
+fn fill<S>(pool: &mut ProcessPool<S>, now: Instant, mut make: impl FnMut() -> S) {
+    loop {
+        let planned = pool.plan_builds(now);
+        if planned.is_empty() {
+            return;
+        }
+        for reservation in planned {
+            let slot = make();
+            assert!(
+                pool.settle(
+                    reservation,
+                    BuildOutcome::Built {
+                        slot,
+                        took: Duration::from_millis(10)
+                    },
+                    now
+                )
+                .is_none()
+            );
+        }
+    }
+}
+
+#[test]
+fn the_default_floors_and_shares_are_the_designs() {
+    let config = PoolConfig::default();
+    config.check().unwrap();
+    assert_eq!(config.resizable_floor(), 103);
+    assert_eq!(config.resizable_share(), 205);
+    let now = Instant::now();
+    let pool: ProcessPool<u32> = ProcessPool::new(config, &JailShape::ALL, now).unwrap();
+    assert_eq!(pool.floor(ISOLATED), Some(1024));
+    assert_eq!(pool.floor(JAILED_RESIZABLE), Some(103));
+    // Every sibling's floor is held: no partition grows past its own floor.
+    assert_eq!(pool.ceiling(ISOLATED), Some(1024));
+    assert_eq!(pool.ceiling(ISOLATED_RESIZABLE), Some(103));
+}
+
+#[test]
+fn bad_settings_are_refused() {
+    let now = Instant::now();
+    for config in [
+        PoolConfig {
+            low_watermark: 3,
+            high_watermark: 2,
+            ..PoolConfig::default()
+        },
+        PoolConfig {
+            resizable_percent: 101,
+            ..PoolConfig::default()
+        },
+        PoolConfig {
+            refill_concurrency: 0,
+            ..PoolConfig::default()
+        },
+        PoolConfig {
+            backoff_min: Duration::ZERO,
+            ..PoolConfig::default()
+        },
+    ] {
+        assert!(ProcessPool::<u32>::new(config, &[ISOLATED], now).is_err());
+    }
+    assert!(ProcessPool::<u32>::new(small(), &[ISOLATED, ISOLATED], now).is_err());
+}
+
+#[test]
+fn a_take_never_waits_and_a_miss_raises_the_target_to_the_ceiling() {
+    let now = Instant::now();
+    let mut pool: ProcessPool<u32> = ProcessPool::new(small(), &[ISOLATED], now).unwrap();
+    assert_eq!(pool.ceiling(ISOLATED), Some(10));
+    assert_eq!(pool.take(ISOLATED, now), Take::Miss);
+    assert_eq!(pool.target(ISOLATED), Some(5));
+    let mut n = 0;
+    fill(&mut pool, now, || {
+        n += 1;
+        n
+    });
+    assert_eq!(pool.ready(ISOLATED), 5);
+    // The oldest ready slot goes first.
+    assert_eq!(pool.take(ISOLATED, now), Take::Slot(1));
+    for _ in 0..20 {
+        let _ = pool.take(ISOLATED, now);
+    }
+    assert_eq!(pool.target(ISOLATED), Some(10));
+    // A shape the pool does not stock is a miss and moves nothing.
+    assert_eq!(pool.take(JAILED, now), Take::Miss);
+    assert_eq!(pool.target(JAILED), None);
+}
+
+#[test]
+fn a_partition_grows_into_what_its_siblings_floors_leave_and_never_takes_one() {
+    let now = Instant::now();
+    let mut pool: ProcessPool<u32> =
+        ProcessPool::new(small(), &[ISOLATED, ISOLATED_RESIZABLE], now).unwrap();
+    // Floors: 4 and ceil(4 * 25%) = 1. Share of resizables: ceil(10 * 25%) = 3.
+    assert_eq!(pool.floor(ISOLATED_RESIZABLE), Some(1));
+    assert_eq!(pool.ceiling(ISOLATED), Some(9));
+    assert_eq!(pool.ceiling(ISOLATED_RESIZABLE), Some(3));
+    for _ in 0..10 {
+        let _ = pool.take(ISOLATED_RESIZABLE, now);
+    }
+    assert_eq!(pool.target(ISOLATED_RESIZABLE), Some(3));
+    assert_eq!(pool.ceiling(ISOLATED), Some(7));
+    for _ in 0..10 {
+        let _ = pool.take(ISOLATED, now);
+    }
+    assert_eq!(pool.target(ISOLATED), Some(7));
+}
+
+#[test]
+fn an_idle_partition_falls_back_to_its_floor_ending_its_oldest() {
+    let start = Instant::now();
+    let mut pool: ProcessPool<u32> = ProcessPool::new(small(), &[ISOLATED], start).unwrap();
+    for _ in 0..3 {
+        let _ = pool.take(ISOLATED, start);
+    }
+    let mut n = 0;
+    fill(&mut pool, start, || {
+        n += 1;
+        n
+    });
+    assert_eq!(pool.ready(ISOLATED), 7);
+    assert!(pool.tick(start + Duration::from_secs(299)).is_empty());
+    let ended = pool.tick(start + Duration::from_secs(300));
+    assert_eq!(ended, [1, 2, 3]);
+    assert_eq!(pool.target(ISOLATED), Some(4));
+    assert_eq!(pool.ready(ISOLATED), 4);
+}
+
+#[test]
+fn refill_is_bounded_split_and_settled_once() {
+    let now = Instant::now();
+    let mut pool: ProcessPool<u32> = ProcessPool::new(small(), &[ISOLATED, JAILED], now).unwrap();
+    let planned = pool.plan_builds(now);
+    assert_eq!(planned.len(), 4);
+    let isolated = planned.iter().filter(|r| r.shape() == ISOLATED).count();
+    assert_eq!(isolated, 2, "the workers are split across the partitions");
+    assert!(pool.plan_builds(now).is_empty(), "every worker is busy");
+    let mut planned = planned.into_iter();
+    let first = planned.next().unwrap();
+    let shape = first.shape();
+    pool.settle(first, BuildOutcome::Failed, now);
+    assert_eq!(pool.building(shape), 1);
+    // The failed partition backs off; the other one takes the free worker.
+    let next = pool.plan_builds(now);
+    assert_eq!(next.len(), 1);
+    assert_ne!(next[0].shape(), shape);
+    let later = pool.plan_builds(now + Duration::from_millis(100));
+    assert!(later.is_empty(), "no worker is free");
+    for r in planned.chain(next) {
+        pool.settle(
+            r,
+            BuildOutcome::Built {
+                slot: 0,
+                took: Duration::from_millis(10),
+            },
+            now,
+        );
+    }
+    let after_backoff = pool.plan_builds(now + Duration::from_millis(100));
+    assert!(after_backoff.iter().any(|r| r.shape() == shape));
+}
+
+#[test]
+fn a_failed_partition_backs_off_doubling_to_the_maximum() {
+    let now = Instant::now();
+    let config = PoolConfig {
+        refill_concurrency: 1,
+        ..small()
+    };
+    let mut pool: ProcessPool<u32> = ProcessPool::new(config, &[ISOLATED], now).unwrap();
+    let mut at = now;
+    let mut reservation = pool.plan_builds(at).pop().unwrap();
+    for wait_ms in [100, 200, 400, 800, 1600, 3200, 5000, 5000] {
+        pool.settle(reservation, BuildOutcome::Failed, at);
+        let wait = Duration::from_millis(wait_ms);
+        assert!(
+            pool.plan_builds(at + wait - Duration::from_millis(1))
+                .is_empty()
+        );
+        at += wait;
+        reservation = pool.plan_builds(at).pop().unwrap();
+    }
+    // A build that lands resets the backoff.
+    pool.settle(
+        reservation,
+        BuildOutcome::Built {
+            slot: 1,
+            took: Duration::from_millis(5),
+        },
+        at,
+    );
+    assert_eq!(pool.plan_builds(at).len(), 1);
+}
+
+#[test]
+fn hot_work_holds_refill_to_one_build_and_slow_builds_halve_it() {
+    let now = Instant::now();
+    let config = PoolConfig {
+        refill_concurrency: 8,
+        low_watermark: 64,
+        high_watermark: 64,
+        ..PoolConfig::default()
+    };
+    let mut pool: ProcessPool<u32> = ProcessPool::new(config, &[ISOLATED], now).unwrap();
+    pool.begin_hot_work();
+    assert_eq!(pool.parallel_builds(now), 1);
+    pool.end_hot_work(now);
+    assert_eq!(pool.parallel_builds(now + Duration::from_millis(99)), 1);
+    assert_eq!(pool.parallel_builds(now + Duration::from_millis(100)), 8);
+
+    let later = now + Duration::from_secs(1);
+    let mut planned = pool.plan_builds(later);
+    assert_eq!(planned.len(), 8);
+    let built = |took| BuildOutcome::Built { slot: 0, took };
+    pool.settle(
+        planned.pop().unwrap(),
+        built(Duration::from_millis(10)),
+        later,
+    );
+    pool.settle(
+        planned.pop().unwrap(),
+        built(Duration::from_millis(40)),
+        later,
+    );
+    assert_eq!(pool.parallel_builds(later), 4);
+    pool.settle(
+        planned.pop().unwrap(),
+        built(Duration::from_millis(50)),
+        later,
+    );
+    assert_eq!(pool.parallel_builds(later), 2);
+    pool.settle(
+        planned.pop().unwrap(),
+        built(Duration::from_millis(12)),
+        later,
+    );
+    assert_eq!(pool.parallel_builds(later), 3);
+}
+
+#[test]
+fn draining_hands_back_every_unit_and_every_late_build() {
+    let now = Instant::now();
+    let mut pool: ProcessPool<u32> = ProcessPool::new(small(), &[ISOLATED], now).unwrap();
+    let mut n = 0;
+    fill(&mut pool, now, || {
+        n += 1;
+        n
+    });
+    let _ = pool.take(ISOLATED, now);
+    let in_flight = pool.plan_builds(now);
+    assert_eq!(in_flight.len(), 1);
+    let ended = pool.drain();
+    assert_eq!(ended, [2, 3, 4]);
+    assert!(pool.draining());
+    assert!(pool.plan_builds(now).is_empty());
+    for r in in_flight {
+        let back = pool.settle(
+            r,
+            BuildOutcome::Built {
+                slot: 50,
+                took: Duration::from_millis(1),
+            },
+            now,
+        );
+        assert_eq!(back, Some(50));
+    }
+    assert_eq!(pool.ready(ISOLATED), 0);
+}
+
+#[test]
+fn a_marker_round_trips() {
+    let marker = PoolMarker {
+        pid: 7,
+        start_ticks: 99,
+        jail: JAILED_RESIZABLE,
+    };
+    let json = serde_json::to_string(&marker).unwrap();
+    assert_eq!(
+        json,
+        r#"{"pid":7,"start_ticks":99,"jail":"jailed_resizable"}"#
+    );
+    assert_eq!(serde_json::from_str::<PoolMarker>(&json).unwrap(), marker);
+    assert!(
+        serde_json::from_str::<PoolMarker>(r#"{"pid":7,"start_ticks":99,"jail":"x"}"#).is_err()
+    );
+    let error = spawn_wait_failed(Duration::from_millis(2000), "no socket");
+    assert_eq!(error.disposition(), Disposition::NotApplied);
+}

@@ -1,0 +1,544 @@
+//! Owner ingress: the order of checks, from a request's ticket to its relayed bytes.
+//!
+//! 1. The ticket, offline.
+//! 2. `not_here` for a sandbox the table does not hold, before the body is read, the sandbox
+//!    woken or a session reserved.
+//! 3. A route on its way to running is waited for, then checked again.
+//! 4. Forwarded metadata is opened and stripped.
+//! 5. A session is reserved within the sandbox's and the node's bounds.
+//! 6. A paused sandbox is woken.
+//! 7. The session is bound to its run and the guest dialled.
+//! 8. Bytes are relayed.
+
+use std::sync::Arc;
+
+use agentrun_error::DataPlaneCode;
+use agentrun_identity::SandboxId;
+use agentrun_telemetry::{REQUEST_ID_HEADER, request_id_from_header};
+use agentrun_ticket::{ForwardedMetadata, ForwardedScheme, ForwardingKey, KeySet, OfflineVerifier};
+use arc_swap::ArcSwap;
+use bytes::Bytes;
+use http::header::{CONNECTION, HOST, UPGRADE};
+use http::{HeaderMap, HeaderValue, Request, Response, StatusCode, Version};
+use hyper::body::Body as HttpBody;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+use crate::body::{Body, BodyError, empty};
+use crate::clock::unix_secs;
+use crate::config::IngressConfig;
+use crate::control::ControlLink;
+use crate::guest::{AGENT_PORT, FORWARD_PORT, Forwarded, GuestDial, forward};
+use crate::metrics::{METRICS, RefusalLabel};
+use crate::refusal::{Refusal, RefusalReason};
+use crate::relay::Liveness;
+use crate::request::{Parsed, Target};
+use crate::route::{Meets, Route};
+use crate::session::{LimitHit, SessionLimits, SessionPermit};
+use crate::table::{Lookup, RouteTable, Slot};
+use crate::wake::Wakes;
+use crate::{forward as forwarding, request, sdk};
+
+/// The stops of a draining process.
+#[derive(Clone, Debug, Default)]
+pub struct Stops {
+    /// Cancelled at a hot upgrade's handoff: agent streams end, so their clients reconnect to
+    /// the candidate.
+    pub agents: CancellationToken,
+    /// Cancelled when the drain ends: every other session ends.
+    pub sessions: CancellationToken,
+}
+
+/// The network process's owner ingress: its route table, bounds, keys and the way to its guests.
+pub struct Ingress<D> {
+    pub(crate) table: Arc<RouteTable>,
+    pub(crate) limits: Arc<SessionLimits>,
+    pub(crate) wakes: Wakes,
+    pub(crate) link: Arc<ControlLink>,
+    verifier: ArcSwap<OfflineVerifier>,
+    forwarding: ForwardingKey,
+    pub(crate) dial: D,
+    pub(crate) config: IngressConfig,
+    pub(crate) stops: Stops,
+}
+
+impl<D> std::fmt::Debug for Ingress<D> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Ingress")
+            .field("routes", &self.table.len())
+            .field("sessions", &self.limits.open())
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<D: GuestDial> Ingress<D> {
+    /// Owner ingress over `table` and `link`, verifying tickets with `keys` and forwarded
+    /// metadata with `forwarding`, reaching guests through `dial`.
+    pub fn new(
+        config: IngressConfig,
+        table: Arc<RouteTable>,
+        link: Arc<ControlLink>,
+        keys: KeySet,
+        forwarding: ForwardingKey,
+        dial: D,
+    ) -> Self {
+        Ingress {
+            limits: Arc::new(SessionLimits::new(
+                config.max_node_connections,
+                config.max_sandbox_connections,
+            )),
+            wakes: Wakes::new(config.wake_timeout),
+            verifier: ArcSwap::from_pointee(OfflineVerifier::new(keys, config.clock_skew_secs)),
+            table,
+            link,
+            forwarding,
+            dial,
+            config,
+            stops: Stops::default(),
+        }
+    }
+
+    /// The route table.
+    pub fn table(&self) -> &Arc<RouteTable> {
+        &self.table
+    }
+
+    /// The way back to the control process.
+    pub fn link(&self) -> &Arc<ControlLink> {
+        &self.link
+    }
+
+    /// The session bounds.
+    pub fn limits(&self) -> &Arc<SessionLimits> {
+        &self.limits
+    }
+
+    /// The wakes in flight.
+    pub fn wakes(&self) -> &Wakes {
+        &self.wakes
+    }
+
+    /// The stops of a drain.
+    pub fn stops(&self) -> &Stops {
+        &self.stops
+    }
+
+    /// Reloads the ticket keys (`SIGHUP`) without cutting a connection: the same keys keep the
+    /// verifier's table, another set starts an empty one.
+    pub fn reload_keys(&self, keys: KeySet) {
+        let next = self
+            .verifier
+            .load()
+            .reload(keys, self.config.clock_skew_secs);
+        self.verifier.store(Arc::new(next));
+    }
+
+    /// Answers one request: the guest's answer, or the refusal of the first check that fails.
+    pub async fn handle<B>(self: Arc<Self>, request: Request<B>) -> Response<Body>
+    where
+        B: HttpBody<Data = Bytes> + Send + Unpin + 'static,
+        B::Error: Into<BodyError>,
+    {
+        let (request_id, _) = request_id_from_header(request.headers().get(REQUEST_ID_HEADER));
+        match self.serve(request).await {
+            Ok(response) => response,
+            Err(refusal) => {
+                METRICS
+                    .session_refusals_total
+                    .with(label(refusal.reason()))
+                    .inc();
+                refusal.into_response(request_id)
+            }
+        }
+    }
+
+    async fn serve<B>(self: &Arc<Self>, mut request: Request<B>) -> Result<Response<Body>, Refusal>
+    where
+        B: HttpBody<Data = Bytes> + Send + Unpin + 'static,
+        B::Error: Into<BodyError>,
+    {
+        let parsed = request::parse(&request)?;
+
+        // 1. The ticket.
+        let token = request::ticket(request.headers(), &parsed.target)?.to_owned();
+        let now = unix_secs();
+        self.verifier
+            .load()
+            .authorize(&token, now, &parsed.sandbox_id, parsed.target.access())
+            .map_err(|error| {
+                Refusal::code(
+                    error.data_plane_code(),
+                    RefusalReason::Request,
+                    error.to_string(),
+                )
+            })?;
+
+        // 2 and 3. The route, waited for while it is on its way to running.
+        let deadline = Instant::now() + self.config.handshake_timeout;
+        let slot = self.settle(&parsed, deadline).await?;
+        let wake = admit_state(&slot.route, &parsed.target)?;
+
+        // 4. Forwarded metadata, and the SDK route's own checks.
+        let forwarded = match &parsed.target {
+            Target::Internal {
+                port,
+                path_and_query,
+            } => Some(forwarding::open(
+                request.headers(),
+                request.uri(),
+                &parsed,
+                *port,
+                path_and_query,
+                &token,
+                &self.forwarding,
+                now,
+                self.config.forwarded_max_age_secs,
+            )?),
+            _ => None,
+        };
+        let sdk_route = match (&parsed.target, &slot.route.sdk) {
+            (
+                Target::Internal {
+                    port,
+                    path_and_query,
+                },
+                Some(sdk),
+            ) if sdk.port == *port => {
+                if sdk.is_closed() {
+                    return Err(Refusal::code(
+                        DataPlaneCode::RouteClosed,
+                        RefusalReason::Guest,
+                        "the SDK route is closed while its daemon starts",
+                    ));
+                }
+                let path = path_and_query.split('?').next().unwrap_or_default();
+                sdk::check(
+                    &parsed.method,
+                    path,
+                    request.headers(),
+                    parsed.upgrade.is_some(),
+                )?;
+                Some(sdk.clone())
+            }
+            (Target::Port(port), Some(sdk)) if sdk.port == *port => {
+                return Err(Refusal::code(
+                    DataPlaneCode::CapabilityScopeDenied,
+                    RefusalReason::Request,
+                    "the SDK daemon's port is reached through the SDK route only",
+                ));
+            }
+            _ => None,
+        };
+
+        // Desktop routes reach the VM's devices with no session.
+        if parsed.target.is_desktop() {
+            return crate::desktop::serve(request, &parsed, &slot.route).await;
+        }
+
+        // 5. A session.
+        let mut permit = self.limits.reserve(&slot.sessions, now).map_err(|hit| {
+            Refusal::code(
+                DataPlaneCode::ConnectionLimit,
+                RefusalReason::Limit,
+                match hit {
+                    LimitHit::Node => "the node's connection bound is reached",
+                    LimitHit::Sandbox => "the sandbox's connection bound is reached",
+                },
+            )
+        })?;
+
+        // 6. Wake.
+        let slot = match wake {
+            None => slot,
+            Some(run) => {
+                self.wakes.wake(&self.link, parsed.sandbox_id, run).await?;
+                let deadline = Instant::now() + self.config.handshake_timeout;
+                let slot = self.settle(&parsed, deadline).await?;
+                if admit_state(&slot.route, &parsed.target)?.is_some() {
+                    return Err(Refusal::unavailable(
+                        RefusalReason::State,
+                        "the sandbox is still paused after its resume",
+                    ));
+                }
+                slot
+            }
+        };
+
+        // 7. Bind and dial; 8. relay.
+        permit.bind(slot.route.run);
+        let route = Arc::clone(&slot.route);
+        match parsed.target.clone() {
+            Target::Agent => {
+                let guest = self.dial_port(&route, AGENT_PORT).await?;
+                let liveness = Liveness::Agent(self.config.agent_silence);
+                let stop = self.stops.agents.clone();
+                Ok(upgrade_to_relay(
+                    &mut request,
+                    guest,
+                    permit,
+                    liveness,
+                    stop,
+                    parsed.sandbox_id,
+                    "agent",
+                ))
+            }
+            Target::Port(port) => {
+                let guest = self.dial_forward(&route, port).await?;
+                let liveness = Liveness::Idle(self.config.stream_idle_timeout);
+                let stop = self.stops.sessions.clone();
+                Ok(upgrade_to_relay(
+                    &mut request,
+                    guest,
+                    permit,
+                    liveness,
+                    stop,
+                    parsed.sandbox_id,
+                    "port",
+                ))
+            }
+            Target::Internal {
+                port,
+                path_and_query,
+            } => {
+                let guest = self.dial_forward(&route, port).await?;
+                let flight = sdk_route.as_ref().map(|_| {
+                    sdk::SdkFlight::start(
+                        Arc::clone(&slot.sessions),
+                        Arc::clone(&route),
+                        Arc::clone(&self.link),
+                    )
+                });
+                crate::exchange::exchange(
+                    self,
+                    request,
+                    guest,
+                    permit,
+                    crate::exchange::Exchange {
+                        parsed: &parsed,
+                        port,
+                        path_and_query: &path_and_query,
+                        forwarded: forwarded.as_ref(),
+                        sdk: sdk_route.as_ref(),
+                        flight,
+                    },
+                )
+                .await
+            }
+            Target::Screen | Target::Pointer => {
+                Err(Refusal::invalid("a desktop route takes no session"))
+            }
+        }
+    }
+
+    /// Steps 2 and 3: the slot of the sandbox, waited for while its route is on its way.
+    async fn settle(&self, parsed: &Parsed, deadline: Instant) -> Result<Slot, Refusal> {
+        match self
+            .table
+            .lookup_settled(&parsed.sandbox_id, deadline)
+            .await
+        {
+            Lookup::NoState => Err(Refusal::unavailable(
+                RefusalReason::Route,
+                "the network process has heard no full state",
+            )),
+            Lookup::Found(slot) if slot.route.meets() != Meets::Ended => Ok(slot),
+            Lookup::Absent | Lookup::Found(_) => Err(not_here(&parsed.target)),
+        }
+    }
+
+    async fn dial_port(&self, route: &Route, port: u32) -> Result<D::Stream, Refusal> {
+        let vsock = route
+            .vsock
+            .as_deref()
+            .ok_or_else(|| Refusal::unavailable(RefusalReason::Guest, "no VMM serves the guest"))?;
+        match tokio::time::timeout(self.config.handshake_timeout, self.dial.dial(vsock, port)).await
+        {
+            Ok(Ok(stream)) => Ok(stream),
+            Ok(Err(_)) | Err(_) => Err(Refusal::unavailable(
+                RefusalReason::Guest,
+                "the guest's agent cannot be reached",
+            )),
+        }
+    }
+
+    /// The forwarder's stream to guest `port`, after its `OK`.
+    pub(crate) async fn dial_forward(
+        &self,
+        route: &Route,
+        port: u16,
+    ) -> Result<D::Stream, Refusal> {
+        let mut stream = self.dial_port(route, FORWARD_PORT).await?;
+        let answer =
+            tokio::time::timeout(self.config.handshake_timeout, forward(&mut stream, port)).await;
+        match answer {
+            Ok(Ok(Forwarded::Ok)) => Ok(stream),
+            Ok(Ok(Forwarded::Refused(code))) => Err(Refusal::unavailable(
+                RefusalReason::Guest,
+                format!("the guest port refused the forward: {code}"),
+            )),
+            Ok(Err(_)) | Err(_) => Err(Refusal::unavailable(
+                RefusalReason::Guest,
+                "the guest's forwarder did not answer",
+            )),
+        }
+    }
+}
+
+/// The refusal of a sandbox the table does not hold: the forwarded route's marked `not_here`,
+/// a retryable `owner_unavailable` on the node's own routes.
+fn not_here(target: &Target) -> Refusal {
+    if target.is_internal() {
+        Refusal::not_here()
+    } else {
+        Refusal::unavailable(RefusalReason::Route, "this node does not hold the sandbox")
+    }
+}
+
+/// What the route's state lets a new session do: reach the guest (`None`), or wake the run it
+/// paused on.
+fn admit_state(route: &Route, target: &Target) -> Result<Option<agentrun_identity::Run>, Refusal> {
+    match route.meets() {
+        Meets::Reach => Ok(None),
+        Meets::Wake(_) | Meets::ExplicitResume if target.is_desktop() => Err(Refusal::unavailable(
+            RefusalReason::State,
+            "a paused desktop guest is not woken by its screen or pointer",
+        )),
+        Meets::Wake(run) => Ok(Some(run)),
+        Meets::ExplicitResume => Err(Refusal::code(
+            DataPlaneCode::ExplicitResumeRequired,
+            RefusalReason::State,
+            "traffic may not wake this paused sandbox",
+        )),
+        Meets::Held => Err(Refusal::unavailable(
+            RefusalReason::Held,
+            "the control process holds the guest's data plane",
+        )),
+        Meets::OnItsWay | Meets::State => Err(Refusal::unavailable(
+            RefusalReason::State,
+            "the sandbox's state takes no session now",
+        )),
+        Meets::Ended => Err(not_here(target)),
+    }
+}
+
+/// Answers an upgrade (`101`, or `200` to an extended CONNECT) and relays the upgraded stream
+/// with `guest` in a task of its own, which holds the session.
+fn upgrade_to_relay<B, S>(
+    request: &mut Request<B>,
+    guest: S,
+    permit: SessionPermit,
+    liveness: Liveness,
+    stop: CancellationToken,
+    sandbox: SandboxId,
+    target: &'static str,
+) -> Response<Body>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let on_upgrade = hyper::upgrade::on(&mut *request);
+    let http2 = request.version() == Version::HTTP_2;
+    tokio::spawn(async move {
+        let client = match on_upgrade.await {
+            Ok(upgraded) => hyper_util::rt::TokioIo::new(upgraded),
+            Err(error) => {
+                tracing::debug!(%sandbox, target, %error, "the client's upgrade failed");
+                return;
+            }
+        };
+        let ended = permit.ended();
+        let outcome = crate::relay::relay(client, guest, liveness, ended, stop).await;
+        tracing::debug!(
+            %sandbox, target, up = outcome.up, down = outcome.down, end = ?outcome.end,
+            "a stream ended"
+        );
+        drop(permit);
+    });
+    upgrade_response(http2, crate::request::VSOCK_UPGRADE, HeaderMap::new())
+}
+
+/// The answer that completes a client's upgrade: `101` with `Upgrade` over HTTP/1.1, `200`
+/// over HTTP/2.
+pub(crate) fn upgrade_response(
+    http2: bool,
+    protocol: &str,
+    mut headers: HeaderMap,
+) -> Response<Body> {
+    let mut response = Response::new(empty());
+    if http2 {
+        headers.remove(UPGRADE);
+        headers.remove(CONNECTION);
+        *response.status_mut() = StatusCode::OK;
+    } else {
+        *response.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
+        headers.insert(CONNECTION, HeaderValue::from_static("upgrade"));
+        if let Ok(value) = HeaderValue::from_str(protocol) {
+            headers.entry(UPGRADE).or_insert(value);
+        }
+    }
+    *response.headers_mut() = headers;
+    response
+}
+
+/// The `Host` a request names: its header, else its authority, else empty.
+pub(crate) fn host_of(headers: &HeaderMap, uri: &http::Uri) -> String {
+    headers
+        .get(HOST)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
+        .or_else(|| {
+            uri.authority()
+                .map(|authority| authority.as_str().to_owned())
+        })
+        .unwrap_or_default()
+}
+
+fn label(reason: RefusalReason) -> RefusalLabel {
+    match reason {
+        RefusalReason::State => RefusalLabel::State,
+        RefusalReason::Held => RefusalLabel::Held,
+        RefusalReason::Limit => RefusalLabel::Limit,
+        RefusalReason::Request => RefusalLabel::Request,
+        RefusalReason::Route => RefusalLabel::Route,
+        RefusalReason::Guest => RefusalLabel::Guest,
+    }
+}
+
+/// The scheme of forwarded metadata, for the guest's headers.
+pub(crate) fn scheme_text(scheme: ForwardedScheme) -> &'static str {
+    scheme.as_str()
+}
+
+/// Forwarded metadata as the guest's headers regenerate it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenedForwarded {
+    /// The client address.
+    pub client: String,
+    /// The scheme.
+    pub scheme: ForwardedScheme,
+    /// The `Host` the client named.
+    pub host: String,
+}
+
+/// Checks forwarded metadata, used by [`crate::forward::open`].
+pub(crate) fn verify_forwarded(
+    metadata: &ForwardedMetadata<'_>,
+    key: &ForwardingKey,
+    signature: &str,
+    now: i64,
+    max_age_secs: u32,
+) -> Result<(), Refusal> {
+    metadata
+        .verify(key, signature, now, max_age_secs)
+        .map_err(|error| {
+            Refusal::code(
+                error.data_plane_code(),
+                RefusalReason::Request,
+                error.to_string(),
+            )
+        })
+}
+
+#[cfg(test)]
+#[path = "service.test.rs"]
+pub(crate) mod tests;

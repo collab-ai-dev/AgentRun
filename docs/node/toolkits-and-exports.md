@@ -1,0 +1,165 @@
+# Toolkits and exports
+
+| Field | Value |
+|---|---|
+| Status | Normative. Proposed target design; no implementation exists. |
+| Scope | A tenant's read-only file trees on a node: the build of a toolkit image, distribution and eviction of images, toolkit mounts at a start, exports into a running sandbox, the export server, captures, restores and moves, invariants and bounds |
+| Owner area | node |
+| Depends on | [node/network/egress-workers.md](network/egress-workers.md#forwards), [contracts/api/toolkits.md](../contracts/api/toolkits.md), [artifacts/formats.md](../artifacts/formats.md#publication-root), [guest/linux-agent.md](../guest/linux-agent.md) |
+
+## What a toolkit is
+
+A **toolkit** is a tenant's tree of files built once into a read-only EROFS image. A sandbox uses it in two ways:
+a create names it as a **toolkit mount** at a guest path, `ro` or `rw`, for the sandbox's life; an **export** call
+adds it, read-only, under the sandbox's export path while it runs. Both reach the guest from one export server in
+the sandbox's egress worker, over NFSv3 on the guest's own network. **No VM holds a device for a toolkit**, so any
+template serves toolkit mounts, and a create with them may take warm stock.
+
+Evidence (sandbox-lab): on a shared host a toolkit mount added about 12 ms to a take and 6 ms to a restore
+([provenance.md](../provenance.md#measurements), M-12).
+
+| Bound | Value |
+|---|---|
+| Toolkits per tenant | 5 |
+| Image size | 20 MiB |
+| Source size | 64 MiB |
+| Entries in a source | 65,536 |
+| Build deadline | 300 s |
+| Toolkit mounts per sandbox | 8 |
+| Exports per sandbox | 16 |
+| Export table entries per admission | 24 |
+
+## Build
+
+1. The API (`POST /v1/toolkits`, [contracts/api/toolkits.md](../contracts/api/toolkits.md)) takes the source key out
+of the request before anything else reads it, checks the source's host against the operator's allow list, picks
+a live placeable node that writes a durable origin (the roomiest first), records the build operation with the
+toolkit's row in one store transaction (its request digest holds no key and no query), sends the build with the
+key to the node, and answers `202`.
+
+2. The node's control process fetches the source into a sealed memory file, at most 64 MiB, resolving the host
+through a resolver that answers no denied address, refusing a denied address literal, following no redirect,
+and signing an S3 request with SigV4. An S3 prefix is listed and written as a tar stream, each object mode 0644.
+
+3. It starts `agentrund toolkit-build` with the memory file as standard input and no key. The child enters the
+node's empty network namespace, gives up root, new privileges and all but a bounded heap, and filters the
+entries into one tar stream: it refuses an absolute path, a `..` component, a device node, a hard link to a
+name not written before it, a path two entries name, and an entry below a name that is no directory; it makes
+each unnamed parent 0755, clears setuid and setgid, writes the publication's owner, and stops at the bounds.
+
+4. `mkfs.erofs -b 4096 -T0 --mkfs-time -U <uuid> --quiet --tar=f -E noinline_data -L <label>` runs over the stream, where
+`<uuid>` is the UUIDv5 of the operation's UUID bytes in the OID namespace, so a build again makes the same bytes, and the
+label names the recipe (the superblock has no field for it). The image's profile is then checked: block size 4,096, no
+inline data, no extra devices, which is the plain layout the export server's user-space reader handles. A child that
+exits non-zero fails the build whatever the image is.
+
+5. The control process refuses an image past the bound, stores it in the durable origin under its digest, and
+keeps it; until the result goes, it claims the object at each condemnation.
+
+6. The settlement worker reads the result from the node and settles the toolkit `ready` or `failed`; a node that
+keeps no result 30 s past the start fails the build, and a build past its deadline fails with its operation.
+
+## Distribution
+
+| Path | When |
+|---|---|
+| Warm-up | Before a node joins its cell, its warm-up fetches the pushed set (optional) |
+| Push | The template-target push names toolkits; the node fetches each image it lacks, one at a time, and retries a failed one |
+| Start | A create, take, restore and cold boot hold each image before the network admission, one flight per digest |
+| Export | The export call fetches the image before it adds the entry |
+| Move | The target's hold of room fetches the sandbox's images while the rounds run; the stop fetches none |
+
+**Every fetch reads the durable origin and checks the SHA-256 of what it read before it keeps the file**; no peer
+serves an image. Images live under `<artifact_root>/toolkits`, one whole copy per digest. A fetch that fails removes
+its partial file and fails each start that waited for it, retryable where the origin's failure is. The node keeps an
+image while a local sandbox or checkpoint names it, while a build reports it, and while the push names it; every
+10 minutes it removes any other image older than an hour.
+
+## Toolkit mounts at a start
+
+1. The API server resolves each toolkit among the caller's in its catalog: a toolkit still building answers a
+retryable conflict (another replica may hold it ready); a failed or deleted one is a conflict; another tenant's
+is not found. It refuses two mounts of one toolkit, more than 8, a path set that fails the path check, and a
+create from a checkpoint (which takes the checkpoint's). **Mount *i* takes index *i*.**
+
+2. The node checks them again, refuses a warm stock build that names any, and refuses a start whose guest has no
+open native network.
+
+3. It holds each image, then admits the network with the export table, whose entries name each image by digest; the
+channel hands each image to the worker as a read-only descriptor before the admission that names it.
+
+4. After the live mounts, the agent mounts the tree of toolkit mounts read-only at
+`/run/agentrun-storage/toolkits`, then each mount: a read-only bind for `ro`; for `rw`, an overlay whose upper is
+on the root's disk under `/run/agentrun-storage/root/toolkit-uppers`, with
+`index=off,metacopy=off,redirect_dir=nofollow,xino=off`, so the upper is a plain tree that a copy can carry to any disk.
+A tree is mounted NFSv3 read-only with `addr=<gateway>,vers=3,proto=tcp|tcp6,port=2048,mountaddr=<gateway>,mountvers=3, mountproto=tcp|tcp6,mountport=2048,<cache>,nocto,noacl,hard,nolock,rsize=1048576`; `<cache>` is
+`acregmin=3600,acregmax=3600,acdirmin=3600,acdirmax=3600,lookupcache=all` for `/mounts` and
+`acregmin=3600,acregmax=3600,lookupcache=positive` for `/exports`. Without `nolock` and a `mountport` the client would
+ask for the lock manager and the port mapper, which the server does not serve.
+
+5. Where the sandbox has an export path, the agent places a read-only placeholder there.
+
+**The path check** (one function the API server and the node both call): no two guest paths of a sandbox's toolkit
+mounts, export path, live mounts and mount slots are equal or nested, and none is under a reserved prefix.
+
+## Exports
+
+`POST /v1/sandboxes/{id}/exports` names a toolkit and a directory name. The owner runs it as an operation of the
+sandbox, so an export never overlaps a capture.
+
+| Case | Answer |
+|---|---|
+| The same toolkit and name again | The exports as they are |
+| The toolkit under another name, or the name for another toolkit | `409` |
+| No export path, not running, or 16 exports held | `409` |
+| A move in progress | Retryable `network_unavailable` |
+
+The owner fetches the image, writes the export into the sandbox's row, adds the entry to the worker's table, and
+has the agent mount the tree of exports at the export path at the first export. The answer is the export path and
+every export. No call removes an export.
+
+## Export server
+
+The guest's client connects to port 2048 on its gateway. The worker serves the flow itself; no egress policy applies.
+It answers the MOUNT protocol for `/mounts` and `/exports` and every NFSv3 read procedure from the images; every write
+procedure answers `NFS3ERR_ROFS`; it checks the guest user's permissions with `AUTH_SYS`.
+
+A file handle is 29 bytes: a file's is `0x01`, the entry's index (u32 big-endian), the first 16 bytes of the image's SHA-256, and the inode number
+(u64 big-endian); a tree root's is `0x02`, the tree (u32 big-endian: 0 `/mounts`, 1 `/exports`) and 24 zero bytes. A handle whose index is
+missing or whose digest prefix differs answers `NFS3ERR_STALE`. There is no secret in a handle: the digest prefix is its check. `fsid` is a constant
+of each tree: `0x7362786d6e740001` for `/mounts` and `0x7362786578700002` for `/exports`. The READDIR cookie verifier is always
+0. A file's ID is `((entry index + 1) << 32) | inode number`, and a tree root's is 1. A tree root lists `.`, `..` and its
+entries with cookies 1, 2 and each entry's index plus 3; an image's directory gives each entry the cookie of the position, in
+the directory's data, of the entry after it, and a directory that omits `.` lists it last, at the position of its size. So
+file IDs, attributes and listing cookies are functions of the image. Bounds: a call record of at most 8 KiB, a `READ` of at
+most 1 MiB (the mounts' `rsize`), a reply of at most 1 MiB + 4,096 bytes. `FSINFO` answers the properties `LINK`, `SYMLINK`
+and `HOMOGENEOUS`; the MOUNT program serves `NULL`, `MNT`, `UMNT`, `UMNTALL` and `EXPORT`. **Two nodes with the same image answer the same handles**, so a guest's open
+files, mappings and listings stay valid across a pause, a resume and a move. Each connection has at most 4 requests
+in flight; reads run on the blocking pool, 4 in the process and 2 per execution. The connection sets `TCP_NODELAY`,
+and each reply leaves with its record marker in one vectored write: a marker sent alone is a small segment the host
+holds until the guest acknowledges the one before, and a guest delays that acknowledgement.
+
+## Captures, restores and moves
+
+| Event | What happens |
+|---|---|
+| Pause, snapshot, fork | The checkpoint's row keeps the toolkit mounts, export path and exports; a publication names each image in its objects and in the root, and the checkpoint's store row indexes each image |
+| Resume, restore elsewhere, fork child, create from a checkpoint | The start takes the checkpoint's toolkit mounts and exports, holds each image before its guest runs, and serves the same indexes |
+| Template publication | Refused for a sandbox with a toolkit mount or an export path |
+| Collection | The node claims each image a local sandbox or checkpoint names, so a running sandbox keeps a deleted toolkit's image in the origin |
+
+## Invariants
+
+1. A node serves an image only from a whole local copy whose digest it checked.
+
+2. Mount *i* has index *i*, and an export takes the count of entries before it: a guest's handles carry the index.
+
+3. No record keeps a source's key or the query of its URL.
+
+4. A guest's write to a toolkit never reaches the server: the image is shared by every sandbox of the node, and an `rw`
+mount's upper is the guest's.
+
+## Open work
+
+A create's fetch of an image runs before its VM's restore, not beside it
+([decisions/open-questions.md](../decisions/open-questions.md#toolkit-fetch-overlap)).

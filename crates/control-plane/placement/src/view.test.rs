@@ -1,0 +1,491 @@
+use std::collections::BTreeMap;
+
+use agentrun_fact_wire::node::v1 as facts;
+use proptest::prelude::*;
+
+use super::*;
+use crate::testkit::{
+    self, MEMORY, SANDBOX, VCPU, full_report, held, key, occupancy, tenant, tenants_digest,
+};
+
+fn view() -> NodeView {
+    NodeView::new(DomainId::default_domain(), 3)
+}
+
+fn members(keys: &[NodeKey]) -> BTreeSet<NodeKey> {
+    keys.iter().cloned().collect()
+}
+
+fn open(view: &mut NodeView, node: &NodeKey, report: facts::StateReport, now: UnixMs) {
+    view.attach(node.clone(), now);
+    view.apply(
+        node,
+        &FactPayload::inventory(testkit::inventory(node.node_id.as_str(), 1)),
+        now,
+    )
+    .unwrap();
+    view.apply(node, &FactPayload::state(report), now).unwrap();
+}
+
+#[test]
+fn a_node_counts_once_its_stream_opened() {
+    let mut view = view();
+    let a = key("node-a", 1);
+    view.set_membership(members(std::slice::from_ref(&a)));
+    view.attach(a.clone(), UnixMs(0));
+    view.apply(
+        &a,
+        &FactPayload::inventory(testkit::inventory("node-a", 1)),
+        UnixMs(0),
+    )
+    .unwrap();
+    assert!(!view.is_live(&a));
+    assert!(view.totals().capacity.is_empty());
+    assert!(view.nodes().is_empty());
+    view.apply(
+        &a,
+        &FactPayload::state(full_report(
+            1,
+            1,
+            &[(0, tenant(0), &[(SANDBOX, 2), (MEMORY, 64)])],
+            &[(MEMORY, 32)],
+        )),
+        UnixMs(10),
+    )
+    .unwrap();
+    assert!(view.is_live(&a));
+    let totals = view.totals();
+    assert_eq!(totals.capacity.get("memory"), 256);
+    assert_eq!(totals.headroom.get("memory"), 160);
+    assert_eq!(totals.usage[&tenant(0)].get("sandbox"), 2);
+    assert_eq!(totals.observed()[&tenant(0)].1, 2);
+    let nodes = view.nodes();
+    assert_eq!(nodes.len(), 1);
+    assert!(nodes[0].placeable);
+    assert_eq!(nodes[0].free.get("memory"), 160);
+    assert_eq!(*view.totals(), view.rebuild_totals());
+}
+
+#[test]
+fn a_silent_node_holds_nothing() {
+    let mut view = view();
+    let a = key("node-a", 1);
+    view.set_membership(members(std::slice::from_ref(&a)));
+    open(
+        &mut view,
+        &a,
+        full_report(1, 1, &[(0, tenant(0), &[(VCPU, 1_000)])], &[]),
+        UnixMs(0),
+    );
+    view.refresh(UnixMs(14_999));
+    assert!(view.is_live(&a));
+    view.refresh(UnixMs(15_000));
+    assert!(!view.is_live(&a));
+    assert_eq!(*view.totals(), LiveTotals::default());
+    assert!(!view.nodes()[0].placeable);
+    // A frame brings it back.
+    view.heard(&a, UnixMs(16_000));
+    assert!(view.is_live(&a));
+    assert_eq!(view.totals().usage[&tenant(0)].get("vcpu"), 1_000);
+}
+
+#[test]
+fn facts_of_another_incarnation_are_dropped_and_leaving_detaches() {
+    let mut view = view();
+    let a = key("node-a", 1);
+    let a2 = key("node-a", 2);
+    view.set_membership(members(std::slice::from_ref(&a)));
+    open(&mut view, &a, full_report(1, 1, &[], &[]), UnixMs(0));
+    assert_eq!(
+        view.apply(
+            &a2,
+            &FactPayload::inventory(testkit::inventory("node-a", 2)),
+            UnixMs(1)
+        )
+        .unwrap(),
+        Applied::NotMember
+    );
+    let gone = view.set_membership(members(std::slice::from_ref(&a2)));
+    assert_eq!(gone, vec![a.clone()]);
+    assert_eq!(*view.totals(), LiveTotals::default());
+    assert_eq!(
+        view.apply(
+            &a2,
+            &FactPayload::inventory(testkit::inventory("node-a", 2)),
+            UnixMs(1)
+        )
+        .unwrap(),
+        Applied::NotAttached
+    );
+}
+
+#[test]
+fn a_draining_node_adds_capacity_and_no_headroom() {
+    let mut view = view();
+    let a = key("node-a", 1);
+    view.set_membership(members(std::slice::from_ref(&a)));
+    let mut report = full_report(1, 1, &[], &[]);
+    report.host = Some(testkit::host(true));
+    open(&mut view, &a, report, UnixMs(0));
+    assert_eq!(view.totals().capacity.get("memory"), 256);
+    assert!(view.totals().headroom.is_empty());
+    assert!(!view.nodes()[0].placeable);
+}
+
+#[test]
+fn an_inventory_clears_refusal_memory_and_snapshots_are_shared() {
+    let mut view = view();
+    let a = key("node-a", 1);
+    view.set_membership(members(std::slice::from_ref(&a)));
+    open(&mut view, &a, full_report(1, 1, &[], &[]), UnixMs(0));
+    let first = view.nodes();
+    let second = view.nodes();
+    assert!(Arc::ptr_eq(&first[0], &second[0]));
+    view.refusals_mut(&a).unwrap().remember(
+        &agentrun_scheduling::Refusal {
+            code: agentrun_scheduling::RejectionCode::StaticInfeasible,
+            subject: None,
+            holdings_revision: 0,
+        },
+        agentrun_scheduling::ShapeDigest([0; 16]),
+        agentrun_scheduling::WorkloadDigest([0; 16]),
+        first[0].revisions(),
+        UnixMs(0),
+    );
+    assert_eq!(view.refusals(&a).unwrap().len(), 1);
+    view.apply(
+        &a,
+        &FactPayload::inventory(testkit::inventory("node-a", 1)),
+        UnixMs(1),
+    )
+    .unwrap();
+    assert!(view.refusals(&a).unwrap().is_empty());
+    let third = view.nodes();
+    assert!(!Arc::ptr_eq(&first[0], &third[0]));
+    assert_eq!(*first[0], *third[0]);
+}
+
+#[test]
+fn a_gap_keeps_the_last_state_and_is_remembered() {
+    let mut view = view();
+    let a = key("node-a", 1);
+    view.set_membership(members(std::slice::from_ref(&a)));
+    open(
+        &mut view,
+        &a,
+        full_report(1, 1, &[(0, tenant(0), &[(VCPU, 1_000)])], &[]),
+        UnixMs(0),
+    );
+    let gap = facts::StateReport {
+        state_seq: 5,
+        base_seq: 4,
+        beat_seq: 5,
+        ..facts::StateReport::default()
+    };
+    let applied = view.apply(&a, &FactPayload::state(gap), UnixMs(7)).unwrap();
+    assert!(matches!(applied, Applied::Applied(FactEvent::Gap(_))));
+    assert_eq!(view.gap_since(&a), Some(UnixMs(7)));
+    assert!(view.is_live(&a));
+    assert_eq!(view.totals().usage[&tenant(0)].get("vcpu"), 1_000);
+    view.apply(
+        &a,
+        &FactPayload::state(full_report(6, 2, &[], &[])),
+        UnixMs(9),
+    )
+    .unwrap();
+    assert_eq!(view.gap_since(&a), None);
+    assert!(view.totals().usage.is_empty());
+}
+
+// ---- The view kept in place against the view built whole.
+
+#[derive(Clone, Debug)]
+enum Step {
+    Members(u8),
+    Attach(usize),
+    Detach(usize),
+    Inventory(usize),
+    Full {
+        node: usize,
+        tenants: Vec<(usize, u64, u64)>,
+        offered: u64,
+        draining: bool,
+    },
+    Upsert {
+        node: usize,
+        tenant: usize,
+        sandboxes: u64,
+        memory: u64,
+    },
+    Remove {
+        node: usize,
+        tenant: usize,
+    },
+    Drain {
+        node: usize,
+        draining: bool,
+    },
+    BadBase(usize),
+    Heard(usize),
+    Advance(u64),
+}
+
+fn step() -> impl Strategy<Value = Step> {
+    prop_oneof![
+        (0..8u8).prop_map(Step::Members),
+        (0..3usize).prop_map(Step::Attach),
+        (0..3usize).prop_map(Step::Detach),
+        (0..3usize).prop_map(Step::Inventory),
+        (
+            0..3usize,
+            proptest::collection::vec((0..3usize, 0..5u64, 0..40u64), 0..3),
+            0..20u64,
+            any::<bool>()
+        )
+            .prop_map(|(node, tenants, offered, draining)| Step::Full {
+                node,
+                tenants,
+                offered,
+                draining
+            }),
+        (0..3usize, 0..3usize, 0..5u64, 0..40u64).prop_map(|(node, tenant, sandboxes, memory)| {
+            Step::Upsert {
+                node,
+                tenant,
+                sandboxes,
+                memory,
+            }
+        }),
+        (0..3usize, 0..3usize).prop_map(|(node, tenant)| Step::Remove { node, tenant }),
+        (0..3usize, any::<bool>()).prop_map(|(node, draining)| Step::Drain { node, draining }),
+        (0..3usize).prop_map(Step::BadBase),
+        (0..3usize).prop_map(Step::Heard),
+        (0..9_000u64).prop_map(Step::Advance),
+    ]
+}
+
+fn node_key(index: usize) -> NodeKey {
+    key(["node-a", "node-b", "node-c"][index], 1)
+}
+
+/// What the test knows each node holds per tenant, to state digests.
+type Model = BTreeMap<usize, BTreeMap<usize, (u64, u64)>>;
+
+fn tenant_vector(sandboxes: u64, memory: u64) -> ResourceVector {
+    held(&[(SANDBOX, sandboxes), (MEMORY, memory)])
+}
+
+fn digest(model: &BTreeMap<usize, (u64, u64)>) -> u64 {
+    tenants_digest(
+        &model
+            .iter()
+            .map(|(t, (s, m))| (tenant(*t), tenant_vector(*s, *m)))
+            .collect::<Vec<_>>(),
+    )
+}
+
+fn committed(model: &BTreeMap<usize, (u64, u64)>) -> facts::OccupancyVector {
+    let (s, m) = model
+        .values()
+        .fold((0, 0), |(s, m), (ts, tm)| (s + ts, m + tm));
+    occupancy(&[(SANDBOX, s), (MEMORY, m)])
+}
+
+fn dict() -> Vec<facts::TenantDictEntry> {
+    (0..3)
+        .map(|t| facts::TenantDictEntry {
+            ordinal: t as u32,
+            tenant_id: tenant(t).to_string(),
+        })
+        .collect()
+}
+
+fn run(view: &mut NodeView, model: &mut Model, now: &mut u64, step: &Step) {
+    let at = UnixMs(*now);
+    match step {
+        Step::Members(mask) => {
+            let keys: BTreeSet<NodeKey> = (0..3)
+                .filter(|i| mask & (1 << i) != 0)
+                .map(node_key)
+                .collect();
+            for gone in view.set_membership(keys) {
+                let index = ["node-a", "node-b", "node-c"]
+                    .iter()
+                    .position(|name| *name == gone.node_id.as_str())
+                    .unwrap();
+                model.remove(&index);
+            }
+        }
+        Step::Attach(node) => {
+            view.attach(node_key(*node), at);
+            model.remove(node);
+        }
+        Step::Detach(node) => {
+            view.detach(&node_key(*node));
+            model.remove(node);
+        }
+        Step::Inventory(node) => {
+            let _ = view.apply(
+                &node_key(*node),
+                &FactPayload::inventory(testkit::inventory(node_key(*node).node_id.as_str(), 1)),
+                at,
+            );
+        }
+        Step::Full {
+            node,
+            tenants,
+            offered,
+            draining,
+        } => {
+            let key = node_key(*node);
+            let seq = view.state(&key).map_or(0, NodeState::state_seq) + 1;
+            let mut holdings = BTreeMap::new();
+            for (t, s, m) in tenants {
+                holdings.insert(*t, (*s, *m));
+            }
+            holdings.retain(|_, (s, m)| *s + *m > 0);
+            let report = facts::StateReport {
+                state_seq: seq,
+                base_seq: 0,
+                beat_seq: seq,
+                totals: Some(facts::StateTotals {
+                    capacity_revision: seq,
+                    committed: Some(committed(&holdings)),
+                    offered: Some(occupancy(&[(MEMORY, *offered)])),
+                    ..facts::StateTotals::default()
+                }),
+                tenants: Some(facts::TenantSection {
+                    upserts: holdings
+                        .iter()
+                        .map(|(t, (s, m))| facts::TenantOccupancy {
+                            tenant_ordinal: *t as u32,
+                            held: Some(occupancy(&[(SANDBOX, *s), (MEMORY, *m)])),
+                        })
+                        .collect(),
+                    removed: Vec::new(),
+                    digest: digest(&holdings),
+                }),
+                host: Some(testkit::host(*draining)),
+                tenant_dict: dict(),
+                ..facts::StateReport::default()
+            };
+            if let Ok(Applied::Applied(FactEvent::State(_))) =
+                view.apply(&key, &FactPayload::state(report), at)
+            {
+                model.insert(*node, holdings);
+            }
+        }
+        Step::Upsert {
+            node,
+            tenant: t,
+            sandboxes,
+            memory,
+        } => {
+            let key = node_key(*node);
+            let Some(state) = view.state(&key).filter(|state| state.is_initialized()) else {
+                return;
+            };
+            let mut next = model.get(node).cloned().unwrap_or_default();
+            next.insert(*t, (*sandboxes, *memory));
+            let report = facts::StateReport {
+                state_seq: state.state_seq() + 1,
+                base_seq: state.state_seq(),
+                beat_seq: state.state_seq() + 1,
+                tenants: Some(facts::TenantSection {
+                    upserts: vec![facts::TenantOccupancy {
+                        tenant_ordinal: *t as u32,
+                        held: Some(occupancy(&[(SANDBOX, *sandboxes), (MEMORY, *memory)])),
+                    }],
+                    removed: Vec::new(),
+                    digest: digest(&next),
+                }),
+                totals: Some(facts::StateTotals {
+                    capacity_revision: state.state_seq() + 1,
+                    committed: Some(committed(&next)),
+                    ..facts::StateTotals::default()
+                }),
+                tenant_dict: dict(),
+                ..facts::StateReport::default()
+            };
+            if let Ok(Applied::Applied(FactEvent::State(_))) =
+                view.apply(&key, &FactPayload::state(report), at)
+            {
+                model.insert(*node, next);
+            }
+        }
+        Step::Remove { node, tenant: t } => {
+            let key = node_key(*node);
+            let Some(state) = view.state(&key).filter(|state| state.is_initialized()) else {
+                return;
+            };
+            let mut next = model.get(node).cloned().unwrap_or_default();
+            if next.remove(t).is_none() {
+                return;
+            }
+            let report = facts::StateReport {
+                state_seq: state.state_seq() + 1,
+                base_seq: state.state_seq(),
+                beat_seq: state.state_seq() + 1,
+                tenants: Some(facts::TenantSection {
+                    upserts: Vec::new(),
+                    removed: vec![*t as u32],
+                    digest: digest(&next),
+                }),
+                ..facts::StateReport::default()
+            };
+            if let Ok(Applied::Applied(FactEvent::State(_))) =
+                view.apply(&key, &FactPayload::state(report), at)
+            {
+                model.insert(*node, next);
+            }
+        }
+        Step::Drain { node, draining } => {
+            let key = node_key(*node);
+            let Some(state) = view.state(&key).filter(|state| state.is_initialized()) else {
+                return;
+            };
+            let report = facts::StateReport {
+                state_seq: state.state_seq() + 1,
+                base_seq: state.state_seq(),
+                beat_seq: state.state_seq() + 1,
+                host: Some(testkit::host(*draining)),
+                ..facts::StateReport::default()
+            };
+            let _ = view.apply(&key, &FactPayload::state(report), at);
+        }
+        Step::BadBase(node) => {
+            let report = facts::StateReport {
+                state_seq: 1_000,
+                base_seq: 999,
+                beat_seq: 1_000,
+                ..facts::StateReport::default()
+            };
+            let _ = view.apply(&node_key(*node), &FactPayload::state(report), at);
+        }
+        Step::Heard(node) => view.heard(&node_key(*node), at),
+        Step::Advance(ms) => {
+            *now += ms;
+            view.refresh(UnixMs(*now));
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    #[test]
+    fn the_view_kept_in_place_equals_the_view_built_whole(
+        steps in proptest::collection::vec(step(), 1..80),
+    ) {
+        let mut view = view();
+        view.set_membership((0..3).map(node_key).collect());
+        let mut model = Model::new();
+        let mut now = 0;
+        for step in &steps {
+            run(&mut view, &mut model, &mut now, step);
+            prop_assert_eq!(view.totals(), &view.rebuild_totals(), "after {:?}", step);
+            let kept: Vec<NodeSnapshot> = view.nodes().iter().map(|node| (**node).clone()).collect();
+            prop_assert_eq!(kept, view.nodes_rebuilt(), "after {:?}", step);
+        }
+    }
+}

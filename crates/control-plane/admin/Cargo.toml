@@ -1,0 +1,51 @@
+[package]
+name = "agentrun-cp-admin"
+description = "The admin worker: cell tenure, operation reconciliation, the master round and the warm controller"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "agentrun-admin"
+path = "src/main.rs"
+
+[dependencies]
+agentrun-allocator.workspace = true
+agentrun-cp-derived = { workspace = true, features = ["redis"] }
+agentrun-domain.workspace = true
+agentrun-error.workspace = true
+agentrun-fact-wire.workspace = true
+agentrun-identity.workspace = true
+agentrun-internal-api.workspace = true
+agentrun-metrics.workspace = true
+agentrun-scheduling.workspace = true
+agentrun-telemetry.workspace = true
+agentrun-tls.workspace = true
+ahash.workspace = true
+bytes.workspace = true
+clap.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper-util = { workspace = true, features = ["client-legacy", "http1", "http2", "tokio"] }
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+snafu.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync", "signal"] }
+tokio-stream.workspace = true
+tonic.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+agentrun-cp-store.workspace = true
+axum.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,411 @@
+//! Folds: a capture keeps its hold within tiers of `fold_fanin` and within `hold_most` sealed
+//! deltas by folding runs of deltas into one. A fold copies each block once from its newest
+//! owner and writes the map that the folded files' maps make; it never rewrites a delta, it
+//! writes a new file, in `merging/`, renamed into the hold under the name of the newest delta it
+//! folds, so its child names it as before.
+
+use std::fs::File;
+use std::os::unix::fs::{FileExt, MetadataExt};
+use std::path::{Path, PathBuf};
+
+use agentrun_cow::PositionalIo;
+use agentrun_cow::delta::{BLOCK, DeltaHeader, MAP_PAGE, Ownership, OwnershipMap, PartKind};
+use agentrun_cow::file::{create_delta, write_map_pages, write_seal_tail};
+use snafu::{ResultExt, ensure};
+
+use crate::chain::{DiskChain, read_exact};
+use crate::error::{DeltaSnafu, FormatSnafu, IoSnafu, RefusedSnafu, Result};
+use crate::index::sealed_map;
+use crate::names::temporary_name;
+use crate::root::{make_read_only, remove_name, rename};
+
+/// The default fan-in of a fold tier (`local_cow.fold_fanin`).
+pub const FOLD_FANIN: usize = 4;
+
+/// The largest copy a fold makes at once: 1 MiB.
+const COPY_BLOCKS: u64 = 256;
+
+/// The bound a capture keeps its hold within.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FoldPolicy {
+    /// The run of deltas of one level a fold takes: at least 2.
+    pub fanin: usize,
+    /// The deepest hold: past it, the oldest deltas fold into one.
+    pub hold_most: usize,
+}
+
+impl Default for FoldPolicy {
+    fn default() -> Self {
+        FoldPolicy {
+            fanin: FOLD_FANIN,
+            hold_most: crate::hold::HOLD_MOST,
+        }
+    }
+}
+
+/// The deltas one fold takes: positions in the chain, newest first, both included.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FoldWindow {
+    /// The newest folded delta's position.
+    pub newest: usize,
+    /// The oldest folded delta's position.
+    pub oldest: usize,
+}
+
+impl FoldPolicy {
+    /// The folds a capture runs on a chain whose deltas have `levels` (newest first), in order,
+    /// each window a position in the chain as the folds before it left it. A window is the whole
+    /// first run of at least `fanin` deltas of the lowest level that has one, so one fold may
+    /// cascade into the next level; past `hold_most`, the oldest deltas fold into one so that
+    /// `hold_most` remain.
+    pub fn plan(&self, levels: &[u8]) -> Vec<FoldWindow> {
+        let fanin = self.fanin.max(2);
+        let hold_most = self.hold_most.max(1);
+        let mut levels = levels.to_vec();
+        let mut windows = Vec::new();
+        loop {
+            let mut best: Option<(u8, usize, usize)> = None;
+            let mut i = 0;
+            while i < levels.len() {
+                let mut j = i;
+                while j + 1 < levels.len() && levels[j + 1] == levels[i] {
+                    j += 1;
+                }
+                if j - i + 1 >= fanin && best.is_none_or(|(level, _, _)| levels[i] < level) {
+                    best = Some((levels[i], i, j));
+                }
+                i = j + 1;
+            }
+            let Some((level, newest, oldest)) = best else {
+                break;
+            };
+            windows.push(FoldWindow { newest, oldest });
+            levels.splice(newest..=oldest, [level.saturating_add(1)]);
+        }
+        if levels.len() > hold_most {
+            let newest = hold_most - 1;
+            let oldest = levels.len() - 1;
+            let level = levels[newest..].iter().copied().max().unwrap_or(0);
+            windows.push(FoldWindow { newest, oldest });
+            levels.splice(newest..=oldest, [level.saturating_add(1)]);
+        }
+        windows
+    }
+}
+
+/// A fold written and renamed into place.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fold {
+    /// Its name: the newest folded delta's.
+    pub name: String,
+    /// The names of the deltas it folds, newest first.
+    pub folded: Vec<String>,
+    /// Its position in the chain: the newest folded delta's.
+    pub position: usize,
+    /// Its level: one more than the highest level it folds.
+    pub level: u8,
+    /// Its file's inode.
+    pub inode: u64,
+    /// The blocks it copied.
+    pub copied_blocks: u64,
+}
+
+/// One folded delta, open for reads.
+struct Source {
+    path: PathBuf,
+    file: File,
+    header: DeltaHeader,
+    map: OwnershipMap,
+}
+
+/// Folds the deltas of `window` of `chain` (walked in `dir`) into one: written in `merging`,
+/// renamed into `dir` under the newest folded delta's name; the other folded names in `dir` go.
+/// A fold that fails removes its output at once and leaves `dir` as it was.
+pub fn fold_window(
+    merging: &Path,
+    dir: &Path,
+    chain: &DiskChain,
+    window: FoldWindow,
+) -> Result<Fold> {
+    let staged = stage_fold(merging, dir, chain, window)?;
+    let to = dir.join(&staged.fold.name);
+    let fold = staged.place(&to)?;
+    for name in &fold.folded[1..] {
+        remove_name(&dir.join(name))?;
+    }
+    Ok(fold)
+}
+
+/// Folds the deltas of `window` of `chain` (walked in `dir`) into one written apart, at `to`:
+/// nothing in `dir` changes, so a fold of the layers a running VMM maps leaves every name it
+/// was given. [`place_kept_fold`] later puts the fold in place of the deltas it folds.
+pub fn fold_apart(
+    merging: &Path,
+    dir: &Path,
+    chain: &DiskChain,
+    window: FoldWindow,
+    to: &Path,
+) -> Result<Fold> {
+    stage_fold(merging, dir, chain, window)?.place(to)
+}
+
+/// A fold written in `merging/`, read-only, not yet named.
+struct StagedFold {
+    path: PathBuf,
+    fold: Fold,
+}
+
+impl StagedFold {
+    /// Renames the fold to `to`; a failure removes it.
+    fn place(self, to: &Path) -> Result<Fold> {
+        if let Err(error) = rename(&self.path, to) {
+            let _ = remove_name(&self.path);
+            return Err(error);
+        }
+        Ok(self.fold)
+    }
+}
+
+/// Writes the fold of `window` of `chain` (walked in `dir`) in `merging`, sealed and read-only.
+fn stage_fold(
+    merging: &Path,
+    dir: &Path,
+    chain: &DiskChain,
+    window: FoldWindow,
+) -> Result<StagedFold> {
+    let folded = chain
+        .sealed()
+        .get(window.newest..=window.oldest)
+        .unwrap_or_default();
+    ensure!(
+        folded.len() >= 2,
+        RefusedSnafu {
+            reason: "a fold takes two deltas or more",
+        }
+    );
+    let mut sources = Vec::with_capacity(folded.len());
+    for delta in folded {
+        let path = dir.join(&delta.name);
+        ensure!(
+            delta.header.part_kind == PartKind::Payload,
+            RefusedSnafu {
+                reason: "a fold takes no remote part's descriptor",
+            }
+        );
+        let file = File::open(&path).context(IoSnafu {
+            op: "open a folded delta",
+            path: &path,
+        })?;
+        sources.push(Source {
+            path: path.clone(),
+            file,
+            header: delta.header.clone(),
+            map: sealed_map(&path)?,
+        });
+    }
+    let (newest, oldest) = (&folded[0], &folded[folded.len() - 1]);
+    let level = folded
+        .iter()
+        .map(|d| d.level())
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
+    let header = DeltaHeader {
+        size: oldest.header.size,
+        sealed: false,
+        parent_kind: oldest.header.parent_kind,
+        parent_name: oldest.header.parent_name.clone(),
+        flush_policy: newest.header.flush_policy,
+        payload_cache: newest.header.payload_cache,
+        level,
+        part_kind: PartKind::Payload,
+        allocate_ahead: newest.header.allocate_ahead,
+        rebase: false,
+        remote: None,
+    };
+    let staged = merging.join(temporary_name(&newest.name, "fold"));
+    let result = write_fold(&staged, &header, &sources).and_then(|copied_blocks| {
+        let inode = std::fs::metadata(&staged)
+            .context(IoSnafu {
+                op: "stat a fold",
+                path: &staged,
+            })?
+            .ino();
+        // A fold is a sealed delta: read-only, as every sealed writer is.
+        make_read_only(&staged)?;
+        Ok((inode, copied_blocks))
+    });
+    let (inode, copied_blocks) = match result {
+        Ok(done) => done,
+        Err(error) => {
+            let _ = remove_name(&staged);
+            return Err(error);
+        }
+    };
+    Ok(StagedFold {
+        path: staged,
+        fold: Fold {
+            name: newest.name.clone(),
+            folded: folded.iter().map(|d| d.name.clone()).collect(),
+            position: window.newest,
+            level,
+            inode,
+            copied_blocks,
+        },
+    })
+}
+
+/// Puts a fold kept apart at `kept` in `dir` in place of the deltas it folds, newest first from
+/// `head`: the fold is renamed onto `head`, then the other folded names and the indexes they
+/// leave stale go. A kept fold that is not a fold of the chain `head` heads (its parent is no
+/// delta below `head`, or no base of it) is removed. Answers whether a fold was placed.
+///
+/// A crash between the rename and the removals leaves names no chain walks; every sealed delta
+/// is unchanged, so the fold stays valid while its file is kept.
+pub fn place_kept_fold(dir: &Path, head: &str, kept: &Path) -> Result<bool> {
+    if std::fs::symlink_metadata(kept).is_err() {
+        return Ok(false);
+    }
+    let chain = DiskChain::from_head(dir, head)?;
+    let fold = crate::chain::header_of(kept)?;
+    let mut folded = Vec::new();
+    let mut found = false;
+    for delta in chain.sealed() {
+        if delta.name == fold.parent_name {
+            found = true;
+            break;
+        }
+        folded.push(delta.name.clone());
+    }
+    let reaches_base = !found
+        && chain
+            .sealed()
+            .last()
+            .is_some_and(|oldest| oldest.header.parent_name == fold.parent_name);
+    if folded.len() < 2 || !(found || reaches_base) || fold.size != chain.size() {
+        remove_name(kept)?;
+        return Ok(false);
+    }
+    rename(kept, &dir.join(head))?;
+    for name in &folded[1..] {
+        remove_name(&dir.join(name))?;
+        remove_name(&dir.join(crate::names::index_name(name)))?;
+    }
+    remove_name(&dir.join(crate::names::index_name(head)))?;
+    Ok(true)
+}
+
+/// Writes the fold of `sources` (newest first) at `path`: each map page after the runs it covers
+/// are copied, then the map CRC table, then the sealed header. Returns the blocks copied.
+fn write_fold(path: &Path, header: &DeltaHeader, sources: &[Source]) -> Result<u64> {
+    let file = create_delta(path, header).context(DeltaSnafu)?;
+    let io = PositionalIo::new(file.try_clone().context(IoSnafu {
+        op: "duplicate a descriptor",
+        path,
+    })?);
+    let layout = header.layout();
+    let mut merged = OwnershipMap::new(header.size).context(FormatSnafu)?;
+    let mut buffer = vec![0u8; (COPY_BLOCKS * BLOCK) as usize];
+    let mut copied = 0;
+    for page in 0..layout.map_pages() {
+        // A page every folded delta inherits whole owns nothing in the fold.
+        if sources.iter().all(|s| s.map.page_is_inherit(page)) {
+            continue;
+        }
+        let first = page * MAP_PAGE;
+        let end = (first + MAP_PAGE).min(layout.blocks);
+        // The newest owner of each block, and the runs of data to copy from one source.
+        let mut run: Option<(usize, u64, u64)> = None;
+        for block in first..=end {
+            let owner = (block < end)
+                .then(|| {
+                    sources
+                        .iter()
+                        .enumerate()
+                        .find_map(|(k, s)| match s.map.get(block) {
+                            Some(Ownership::Inherit) | None => None,
+                            Some(ownership) => Some((k, ownership)),
+                        })
+                })
+                .flatten();
+            if let Some((_, ownership)) = owner {
+                merged.set(block, ownership).context(FormatSnafu)?;
+            }
+            let data = match owner {
+                Some((k, Ownership::Data)) => Some(k),
+                _ => None,
+            };
+            let extends =
+                matches!((run, data), (Some((k, _, len)), Some(d)) if k == d && len < COPY_BLOCKS);
+            if extends {
+                if let Some((_, _, len)) = run.as_mut() {
+                    *len += 1;
+                }
+                continue;
+            }
+            if let Some((k, start, len)) = run.take() {
+                copy_run(&sources[k], &io, path, &layout, start, len, &mut buffer)?;
+                copied += len;
+            }
+            run = data.map(|k| (k, block, 1));
+        }
+        if !merged.page_is_inherit(page) {
+            write_map_pages(&io, &layout, [page], |p, out| {
+                if let Some(bytes) = merged.page(p) {
+                    out.copy_from_slice(bytes);
+                }
+            })
+            .context(DeltaSnafu)?;
+        }
+    }
+    write_seal_tail(&io, header, &merged.encode_crc_table()).context(DeltaSnafu)?;
+    Ok(copied)
+}
+
+/// Copies `len` blocks from `start` of `source`'s payload into the fold's payload.
+fn copy_run(
+    source: &Source,
+    out: &PositionalIo,
+    out_path: &Path,
+    layout: &agentrun_cow::delta::DeltaLayout,
+    start: u64,
+    len: u64,
+    buffer: &mut [u8],
+) -> Result<()> {
+    let bytes = &mut buffer[..(len * BLOCK) as usize];
+    read_exact(
+        &source.file,
+        bytes,
+        source.header.payload_offset() + start * BLOCK,
+    )
+    .context(IoSnafu {
+        op: "read a folded delta",
+        path: &source.path,
+    })?;
+    // A `data` block of zeros stays a hole: a sealed file reads a `data` block it holds no
+    // allocation for as zero, and the fold costs no disk for it.
+    let blocks: Vec<&[u8]> = bytes.chunks(BLOCK as usize).collect();
+    let mut at = 0;
+    while at < blocks.len() {
+        if blocks[at].iter().all(|b| *b == 0) {
+            at += 1;
+            continue;
+        }
+        let from = at;
+        while at < blocks.len() && blocks[at].iter().any(|b| *b != 0) {
+            at += 1;
+        }
+        let run = &bytes[from * BLOCK as usize..at * BLOCK as usize];
+        out.file()
+            .write_all_at(run, layout.payload_offset + (start + from as u64) * BLOCK)
+            .context(IoSnafu {
+                op: "write a fold",
+                path: out_path,
+            })?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "fold.test.rs"]
+mod tests;

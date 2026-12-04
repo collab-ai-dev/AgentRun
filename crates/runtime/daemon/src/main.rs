@@ -1,0 +1,237 @@
+//! `agentrund`: the node's one binary. `--config` runs the control process, `remote` and `net`
+//! the remote and network processes, `egress` an egress worker, `mount-server` the live mount
+//! server; `--dev` runs the development profile; `--check`, `--doctor` and `--setup-host` check,
+//! qualify or set the host up and exit.
+
+#![forbid(unsafe_code)]
+
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use agentrun_allocator as _;
+use agentrun_capability::{HostProber, Prober};
+use agentrun_daemon::backend::{self, BackendKind};
+use agentrun_daemon::command::{self, Command};
+use agentrun_daemon::control;
+use agentrun_daemon::start::RunMode;
+use agentrun_daemon::systemd::Manager;
+use agentrun_daemon::{DaemonError, children, egress, net, remote, setup, warmup};
+use agentrun_node_config::{DevProfile, NodeConfiguration};
+use agentrun_vmm_cloud_hypervisor::CloudHypervisorDriver;
+use agentrun_vmm_firecracker::FirecrackerDriver;
+use agentrun_vmm_simulated::SimBackend;
+use tokio_util::sync::CancellationToken;
+
+fn main() -> ExitCode {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+    let command = match command::parse(std::env::args().skip(1)) {
+        Ok(command) => command,
+        Err(usage) => {
+            eprintln!("{usage}");
+            return ExitCode::from(2);
+        }
+    };
+    match run(command) {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("agentrund: {error}");
+            tracing::debug!("{error:?}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn manager(adopt: bool) -> Result<Arc<Manager>, DaemonError> {
+    Manager::from_env(adopt)
+        .map(Arc::new)
+        .map_err(DaemonError::refused)
+}
+
+fn run(command: Command) -> Result<ExitCode, DaemonError> {
+    match command {
+        Command::Doctor { config, json } => {
+            let configuration = config.as_deref().map(control::load).transpose()?;
+            let (report, passed) = control::doctor(configuration.as_ref(), json);
+            println!("{report}");
+            Ok(if passed {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            })
+        }
+        Command::Check { config } => {
+            control::load(&config)?;
+            println!("{}: valid", config.display());
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::SetupHost { config } => {
+            let configuration = match config {
+                Some(config) => control::load(&config)?,
+                None => NodeConfiguration::default(),
+            };
+            let applied = setup::setup_host(&configuration)?;
+            for made in &applied.made {
+                println!("{made}");
+            }
+            for left in &applied.left {
+                println!("left: {left}");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Dev { root, listen } => {
+            let profile = DevProfile { root, listen };
+            let configuration = profile.configuration();
+            control::mint_dev_ticket_key(&configuration)?;
+            serve_control(configuration, true)
+        }
+        Command::Run { config } => serve_control(control::load(&config)?, false),
+        Command::Remote { config } => {
+            let configuration = control::load(&config)?;
+            remote::run(
+                &configuration,
+                manager(true)?,
+                CancellationToken::new(),
+                RunMode::UNIT,
+            )?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Net { config } => {
+            let configuration = control::load(&config)?;
+            // The network process's inherited listeners are adopted by owner ingress.
+            net::run(
+                &configuration,
+                Some(&config),
+                manager(false)?,
+                CancellationToken::new(),
+                RunMode::UNIT,
+            )?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::ToolkitBuild {
+            operation,
+            out,
+            work,
+            owner,
+            max_image_bytes,
+            confinement,
+        } => {
+            children::confine(&confinement)?;
+            let report = children::toolkit_build(
+                &mut std::io::stdin().lock(),
+                operation,
+                &out,
+                &work,
+                owner,
+                max_image_bytes,
+            )?;
+            print_report(&report)
+        }
+        Command::LayerEncode {
+            plan,
+            out,
+            direct_out,
+            confinement,
+        } => {
+            children::confine(&confinement)?;
+            let report = children::layer_encode(&plan, &out, &direct_out)?;
+            print_report(&report)
+        }
+        Command::WarmUp {
+            config,
+            templates,
+            toolkits,
+        } => {
+            let report = warmup::run(&control::load(&config)?, templates, toolkits)?;
+            print_report(&report)?;
+            Ok(if report.complete {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            })
+        }
+        Command::MountServer { dir } => {
+            agentrun_mount_server::daemon::run(&dir, CancellationToken::new())
+                .map_err(|error| DaemonError::refused(format!("the mount server: {error}")))?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Egress {
+            settings,
+            id,
+            socket,
+        } => {
+            if egress::orphaned(&settings) {
+                // The node that installed this worker is gone: an exit the unit does not
+                // restart, so a removed node leaves no unit starting forever.
+                eprintln!(
+                    "{} is gone: the worker's node was removed",
+                    settings.display()
+                );
+                return Ok(ExitCode::from(egress::ORPHANED_EXIT));
+            }
+            egress::run(
+                &settings,
+                id,
+                &socket,
+                manager(false)?,
+                CancellationToken::new(),
+                RunMode::UNIT,
+            )?;
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+/// Prints a child's report as one JSON line.
+fn print_report<T: serde::Serialize>(report: &T) -> Result<ExitCode, DaemonError> {
+    let line = serde_json::to_string(report)
+        .map_err(|error| DaemonError::refused(format!("the report: {error}")))?;
+    println!("{line}");
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Runs the control process over the backend the node file names until a stop signal.
+fn serve_control(configuration: NodeConfiguration, dev: bool) -> Result<ExitCode, DaemonError> {
+    let manager = manager(true)?;
+    let prober = HostProber::new(backend::probe_context(Some(&configuration)));
+    let kind = backend::choose(&configuration, dev, |kind| {
+        kind.capability()
+            .is_some_and(|capability| prober.probe(capability).present)
+    })?;
+    if kind == BackendKind::Firecracker {
+        // The spawn block's numbers are the lowest: reserved before the runtime, the store and
+        // the listeners open anything.
+        let starts = usize::try_from(configuration.node.lanes.starts.max(1)).unwrap_or(1);
+        agentrun_vmm_firecracker::spawn::SpawnBlock::reserve_at_start(starts)
+            .map_err(|error| DaemonError::refused(format!("the spawn block: {error}")))?;
+    }
+    let threads = usize::try_from(configuration.node.runtime_threads.max(1)).unwrap_or(1);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(threads)
+        .enable_all()
+        .build()
+        .map_err(|error| DaemonError::refused(format!("the runtime cannot start: {error}")))?;
+    runtime.block_on(async move {
+        let stop = CancellationToken::new();
+        tokio::spawn({
+            let stop = stop.clone();
+            async move {
+                remote::stopped(CancellationToken::new(), true).await;
+                stop.cancel();
+            }
+        });
+        match kind {
+            BackendKind::Simulated => {
+                control::serve::<SimBackend>(configuration, manager, stop).await
+            }
+            BackendKind::Firecracker => {
+                control::serve::<FirecrackerDriver>(configuration, manager, stop).await
+            }
+            BackendKind::CloudHypervisor => {
+                control::serve::<CloudHypervisorDriver>(configuration, manager, stop).await
+            }
+        }
+    })?;
+    Ok(ExitCode::SUCCESS)
+}

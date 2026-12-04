@@ -1,0 +1,26 @@
+[package]
+name = "agentrun-node-channel"
+description = "The node's own channels as contracts: versions, frames, records, the remote and network channel messages"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+agentrun-error.workspace = true
+agentrun-identity.workspace = true
+prost.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+snafu.workspace = true
+
+[build-dependencies]
+sha2.workspace = true
+
+[dev-dependencies]
+hex.workspace = true
+prost-reflect.workspace = true
+
+[lints]
+workspace = true

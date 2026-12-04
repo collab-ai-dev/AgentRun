@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Wed, 2 Dec 2026 08:42:53 +0800
+Subject: [PATCH] vmm: restore a guest's memory from a device chained from afar
+
+A manager may serve a checkpoint's memory as a block device whose pages
+another process fetches on demand. The restore maps the device
+copy-on-write like a file (its size comes from the device, which has no
+hole and is never sought); a capture must then never fault in a page the
+guest did not write while the guest is paused, or it waits on the
+network.
+
+`vm.restore` takes `memory_chained: true` (with `pagemap: true`): the
+private ranges a pagemap finds for that VM join no gap between private
+pages, so a capture reads only pages the guest wrote. The setting lives
+until the next restore of the process.
+
+Feature: `mapped_memory_chain`.
+---
+ vmm/src/carried.rs         | 2 ++
+ vmm/src/restore_options.rs | 7 +++++++
+ 2 files changed, 9 insertions(+)
+
+diff --git a/vmm/src/carried.rs b/vmm/src/carried.rs
+index 73c6e40..862adf6 100644
+--- a/vmm/src/carried.rs
++++ b/vmm/src/carried.rs
+@@ -33,6 +33,8 @@
+     "written_pages_from_dirty_log",
+     // A cold private guest captures over a zero baseline (`memory_zero_base`).
+     "cold_memory_layers",
++    // A restore may map a memory device chained from afar (`memory_chained`).
++    "mapped_memory_chain",
+ ];
+ 
+ /// The feature strings of the carried changes.
+diff --git a/vmm/src/restore_options.rs b/vmm/src/restore_options.rs
+index 4a76ab4..ea4b750 100644
+--- a/vmm/src/restore_options.rs
++++ b/vmm/src/restore_options.rs
+@@ -29,6 +29,7 @@
+ use crate::config::{MemoryRestoreMode, RestoreConfig};
+ use crate::interrupt::routes_at_once;
+ use crate::memory_manager::written;
++use crate::pagemap::scan;
+ 
+ /// The options, as the body names them. Fields of upstream's restore
+ /// configuration are upstream's to parse.
+@@ -47,6 +48,8 @@ pub(crate) struct Named {
+     pub(crate) memory_layers: Option<u32>,
+     /// The VMM's pagemap is lent last.
+     pub(crate) pagemap: bool,
++    /// The memory is chained from a device: captures join no gap.
++    pub(crate) memory_chained: bool,
+ }
+ 
+ impl Named {
+@@ -130,6 +133,9 @@ pub(crate) fn accept(
+     if named.maps_its_file() && restore.memory_restore_mode != MemoryRestoreMode::CopyOnWrite {
+         return Err("the restore's options take `memory_restore_mode: CopyOnWrite`".into());
+     }
++    if named.memory_chained && !named.pagemap {
++        return Err("`memory_chained` takes `pagemap: true`".into());
++    }
+     // The count is checked before any descriptor is taken.
+     let layers = named.memory_layers.unwrap_or(0) as usize;
+     let lent = if named.memory_layers.is_some() {
+@@ -189,6 +195,7 @@ pub(crate) fn take() -> Self {
+         owned_tap::set_in_force(options.as_ref().is_some_and(|o| o.named.net_queues_owned));
+         // A restore lays out its own baseline.
+         written::reset();
++        scan::set_chained(options.as_ref().is_some_and(|o| o.named.memory_chained));
+         *lock(&IN_FORCE) = options;
+         InForce(())
+     }

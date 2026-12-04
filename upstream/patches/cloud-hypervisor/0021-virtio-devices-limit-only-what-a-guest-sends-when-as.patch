@@ -1,0 +1,217 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Wed, 2 Dec 2026 09:27:14 +0800
+Subject: [PATCH] virtio-devices: limit only what a guest sends when asked
+
+A NIC's `rate_limiter_config` builds two limiters on each queue pair, one
+for what the guest sends and one for what it receives. A manager that
+holds a guest to an egress limit has no use for the second: what
+arrives is not the guest's choice, and a receive limit only holds
+frames in the host's queue.
+
+`NetConfig.tx_rate_limit_only` (default false) has each queue pair
+build its transmit limiter from `rate_limiter_config` and none for
+receive. The flag is part of the VM's configuration, so a snapshot
+saves it and a restore builds the NIC the same way. The device manager
+tells the device after building it; the choice of the receive limiter
+is in virtio-devices/src/net/limits.rs.
+
+Feature: `net_tx_rate_limit`. Tests: virtio-devices/src/net/limits.rs
+(no receive limiter for a transmit-only NIC; both ways by default). On
+an aarch64 host, a guest booted through vm.create with one transmit-only
+NIC and one without a limiter; the VM's configuration carries the flag.
+---
+ virtio-devices/src/net.rs        |  7 +++-
+ virtio-devices/src/net/limits.rs | 72 ++++++++++++++++++++++++++++++++
+ vmm/src/carried.rs               |  2 +
+ vmm/src/config.rs                |  2 +
+ vmm/src/device_manager.rs        |  4 ++
+ vmm/src/vm_config.rs             |  2 +
+ 6 files changed, 88 insertions(+), 1 deletion(-)
+ create mode 100644 virtio-devices/src/net/limits.rs
+
+diff --git a/virtio-devices/src/net.rs b/virtio-devices/src/net.rs
+index ac3eee5..73a2e1e 100644
+--- a/virtio-devices/src/net.rs
++++ b/virtio-devices/src/net.rs
+@@ -47,6 +47,8 @@
+ use crate::seccomp_filters::Thread;
+ use crate::{GuestMemory, VirtioInterrupt};
+ 
++mod limits;
++
+ /// Control queue
+ // Event available on the control queue.
+ const CTRL_QUEUE_EVENT: u16 = EPOLL_HELPER_EVENT_LAST + 1;
+@@ -513,6 +515,7 @@ pub struct Net {
+     exit_evt: EventFd,
+     device_status: Arc<AtomicU8>,
+     announce: AnnouncementState,
++    limits: limits::Limits,
+ }
+ 
+ #[derive(Serialize, Deserialize)]
+@@ -647,6 +650,7 @@ pub fn new_with_tap(
+             exit_evt,
+             device_status: Arc::new(AtomicU8::new(0)),
+             announce: AnnouncementState::new(announce_pending).map_err(Error::CreateEventFd)?,
++            limits: limits::Limits::default(),
+         })
+     }
+ 
+@@ -969,7 +973,7 @@ fn activate(&mut self, context: ActivationContext) -> ActivateResult {
+             let (kill_evt, pause_evt) = self.common.dup_eventfds()?;
+ 
+             let rx_rate_limiter: Option<rate_limiter::RateLimiter> = self
+-                .rate_limiter_config
++                .rx_rate_limiter_config()
+                 .map(RateLimiterConfig::try_into)
+                 .transpose()
+                 .map_err(ActivateError::CreateRateLimiter)?;
+@@ -1284,6 +1288,7 @@ fn test_net(
+             exit_evt: EventFd::new(libc::EFD_NONBLOCK).unwrap(),
+             device_status: Arc::new(AtomicU8::new(0)),
+             announce: AnnouncementState::new(false).map_err(Error::CreateEventFd)?,
++            limits: limits::Limits::default(),
+         })
+     }
+ 
+diff --git a/virtio-devices/src/net/limits.rs b/virtio-devices/src/net/limits.rs
+new file mode 100644
+index 0000000..1c4856a
+--- /dev/null
++++ b/virtio-devices/src/net/limits.rs
+@@ -0,0 +1,72 @@
++// Copyright © 2026 AgentRun contributors
++//
++// SPDX-License-Identifier: Apache-2.0
++//
++
++//! The limits of a NIC's queue pairs.
++//!
++//! A NIC built with `tx_rate_limit_only` holds only what its guest sends to
++//! its `rate_limiter_config` and makes no limiter for what the guest
++//! receives: what arrives is not the guest's choice, and a receive limit
++//! would only hold frames in the host's queue.
++
++use super::{Net, RateLimiterConfig};
++
++/// How a NIC's configured limiter applies to its queue pairs.
++#[derive(Default)]
++pub(super) struct Limits {
++    /// Whether the configured limiter holds only what the guest sends.
++    tx_only: bool,
++}
++
++impl Limits {
++    /// The limiter a queue pair builds for what its guest receives, from the
++    /// NIC's configured one.
++    fn rx(&self, configured: Option<RateLimiterConfig>) -> Option<RateLimiterConfig> {
++        if self.tx_only { None } else { configured }
++    }
++}
++
++impl Net {
++    /// Has the configured limiter hold only what the guest sends; the queue
++    /// pairs build no limiter for what it receives.
++    pub fn set_tx_rate_limit_only(&mut self, tx_only: bool) {
++        self.limits.tx_only = tx_only;
++    }
++
++    /// The limiter each queue pair builds for what its guest receives.
++    pub(super) fn rx_rate_limiter_config(&self) -> Option<RateLimiterConfig> {
++        self.limits.rx(self.rate_limiter_config)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::TokenBucketConfig;
++
++    fn limit() -> RateLimiterConfig {
++        RateLimiterConfig {
++            bandwidth: Some(TokenBucketConfig {
++                size: 1000,
++                refill_time: 100,
++                ..Default::default()
++            }),
++            ops: None,
++        }
++    }
++
++    #[test]
++    fn a_transmit_only_nic_builds_no_receive_limiter() {
++        let limits = Limits { tx_only: true };
++        assert_eq!(limits.rx(Some(limit())), None);
++        assert_eq!(limits.rx(None), None);
++    }
++
++    #[test]
++    fn a_nic_limits_both_ways_by_default() {
++        let limits = Limits::default();
++        assert_eq!(limits.rx(Some(limit())), Some(limit()));
++        assert_eq!(limits.rx(None), None);
++    }
++}
+diff --git a/vmm/src/carried.rs b/vmm/src/carried.rs
+index 0d0d228..6ad2f8f 100644
+--- a/vmm/src/carried.rs
++++ b/vmm/src/carried.rs
+@@ -43,6 +43,8 @@
+     "memory_rounds",
+     // A cold guest's first round lends its pagemap (`memory_zero_base`).
+     "cold_memory_rounds",
++    // `NetConfig.tx_rate_limit_only` limits only what a guest sends.
++    "net_tx_rate_limit",
+ ];
+ 
+ /// The feature strings of the carried changes.
+diff --git a/vmm/src/config.rs b/vmm/src/config.rs
+index f4aaebf..959be02 100644
+--- a/vmm/src/config.rs
++++ b/vmm/src/config.rs
+@@ -2098,6 +2098,7 @@ pub unsafe fn parse(net: &str) -> Result<Self> {
+             offload_tso,
+             offload_ufo,
+             offload_csum,
++            tx_rate_limit_only: false,
+         };
+         Ok(config)
+     }
+@@ -5820,6 +5821,7 @@ fn net_fixture() -> NetConfig {
+             offload_tso: false,
+             offload_ufo: false,
+             offload_csum: false,
++            tx_rate_limit_only: false,
+         }
+     }
+ 
+diff --git a/vmm/src/device_manager.rs b/vmm/src/device_manager.rs
+index 14eb2a5..9f5a560 100644
+--- a/vmm/src/device_manager.rs
++++ b/vmm/src/device_manager.rs
+@@ -3191,6 +3191,10 @@ fn make_virtio_net_device(
+                     .map_err(DeviceManagerError::CreateVirtioNet)?,
+                 ))
+             };
++            virtio_net
++                .lock()
++                .unwrap()
++                .set_tx_rate_limit_only(net_cfg.tx_rate_limit_only);
+ 
+             (
+                 Arc::clone(&virtio_net) as Arc<Mutex<dyn virtio_devices::VirtioDevice>>,
+diff --git a/vmm/src/vm_config.rs b/vmm/src/vm_config.rs
+index 4b179f3..16a6e45 100644
+--- a/vmm/src/vm_config.rs
++++ b/vmm/src/vm_config.rs
+@@ -603,6 +603,8 @@ pub struct NetConfig {
+     pub offload_ufo: bool,
+     #[serde(default)]
+     pub offload_csum: bool,
++    #[serde(default)]
++    pub tx_rate_limit_only: bool,
+ }
+ 
+ pub fn default_netconfig_tap() -> Option<String> {

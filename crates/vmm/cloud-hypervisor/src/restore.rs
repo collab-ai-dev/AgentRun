@@ -1,0 +1,509 @@
+//! The restore: the one `vm.restore` request and the staging of the checkpoint it names.
+//!
+//! Upstream restores the host paths its `config.json` saved, and `vm.restore` has no path
+//! override, so the node stages the checkpoint for the new VM before it asks: it makes `restore/`
+//! in the VM's delta directory (one already there refuses the restore), hard-links every file of
+//! the checkpoint into it except the manifest, `config.json` and the drive files (never a copy: a
+//! memory file can be gigabytes), rewrites `config.json` for this VM, and names `restore/` in
+//! `source_url`.
+//!
+//! Every option of the request is in force only while that request runs, and `resume` is always
+//! false: the guest runs only at the node's `vm.resume`.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::os::fd::BorrowedFd;
+use std::path::{Path, PathBuf};
+
+use agentrun_block_sys::DataExtents;
+use agentrun_error::Disposition;
+use agentrun_vmm_driver::{DriverError, Result};
+use serde_json::{Map, Value};
+
+use crate::api::model::{
+    DiskConfig, ImageType, MemoryRestoreMode, RateLimiterConfig, RestoreBody, RestoredNet,
+};
+
+/// The checkpoint's Cloud Hypervisor configuration.
+pub const CONFIG_FILE: &str = "config.json";
+/// The checkpoint's memory file.
+pub const MEMORY_FILE: &str = "memory-ranges";
+/// The staging directory's name in the VM's delta directory.
+pub const RESTORE_DIR: &str = "restore";
+/// The checkpoint's own manifest, never staged.
+pub const SANDBOX_MANIFEST_FILE: &str = "sandbox-manifest.json";
+
+const OPERATION: &str = "restore";
+
+fn refuse<T>(reason: impl Into<String>) -> Result<T> {
+    Err(DriverError::unsupported(OPERATION, reason))
+}
+
+fn io_failed(error: io::Error) -> DriverError {
+    DriverError::io(OPERATION, Disposition::NotApplied, error)
+}
+
+/// The data runs of a memory file of this host, in bytes: in order, none empty, none past the
+/// file. A restore told its runs seeks no hole.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemoryRuns {
+    runs: Vec<[u64; 2]>,
+}
+
+impl MemoryRuns {
+    /// Runs checked against a file of `file_size` bytes: each at or after the end of the one
+    /// before, none empty, none past the file.
+    pub fn new(runs: Vec<[u64; 2]>, file_size: u64) -> Result<Self> {
+        let mut end = 0u64;
+        for [offset, length] in &runs {
+            if *length == 0 {
+                return refuse("an empty memory run");
+            }
+            if *offset < end {
+                return refuse("memory runs out of order");
+            }
+            let Some(run_end) = offset.checked_add(*length) else {
+                return refuse("a memory run past the largest offset");
+            };
+            if run_end > file_size {
+                return refuse("a memory run past the memory file");
+            }
+            end = run_end;
+        }
+        Ok(MemoryRuns { runs })
+    }
+
+    /// The data runs of `file`, found with `SEEK_DATA` and `SEEK_HOLE`.
+    pub fn of_file(file: &File) -> Result<Self> {
+        let size = file.metadata().map_err(io_failed)?.len();
+        let runs = DataExtents::collect(file, 0..size).map_err(|error| {
+            crate::error::backend_error(OPERATION, Disposition::NotApplied, error)
+        })?;
+        MemoryRuns::new(
+            runs.into_iter()
+                .filter(|run| run.end > run.start)
+                .map(|run| [run.start, run.end - run.start])
+                .collect(),
+            size,
+        )
+    }
+
+    /// The runs, as `[offset, length]`.
+    pub fn runs(&self) -> &[[u64; 2]] {
+        &self.runs
+    }
+}
+
+/// One NIC of a restore: its ID and its TAP queues, which it takes as its owner left them.
+#[derive(Debug)]
+pub struct RestoredNic<'a> {
+    pub id: String,
+    pub queues: Vec<BorrowedFd<'a>>,
+}
+
+/// A `vm.restore` request: its body's options and the descriptors it lends, in their order.
+#[derive(Debug)]
+pub struct RestoreRequest<'a> {
+    /// The staged checkpoint directory.
+    pub source: PathBuf,
+    pub mode: MemoryRestoreMode,
+    /// The memory file's data runs, where it is a file of this host.
+    pub runs: Option<MemoryRuns>,
+    pub nics: Vec<RestoredNic<'a>>,
+    /// A Linux or Android guest keeps its saved clock.
+    pub clock_continues: bool,
+    /// The memory is a device, or the restore maps it privately.
+    pub chained: bool,
+    /// The run table of a layered memory.
+    pub run_table: Option<BorrowedFd<'a>>,
+    /// The layers of a layered memory, newest first.
+    pub layers: Vec<BorrowedFd<'a>>,
+    /// The VMM's pagemap, lent last.
+    pub pagemap: Option<BorrowedFd<'a>>,
+}
+
+impl RestoreRequest<'_> {
+    /// Checks that each option has what it requires.
+    pub fn check(&self) -> Result<()> {
+        let private = self.mode == MemoryRestoreMode::CopyOnWrite;
+        if self.chained && self.pagemap.is_none() {
+            return refuse("a chained memory needs the VMM's pagemap");
+        }
+        if self.pagemap.is_some() && !private {
+            return refuse("a pagemap needs a copy-on-write restore");
+        }
+        if self.runs.is_some() && !private {
+            return refuse("memory runs need a copy-on-write restore");
+        }
+        match (self.run_table.is_some(), self.layers.is_empty()) {
+            (true, false) if !private => {
+                return refuse("memory layers need a copy-on-write restore");
+            }
+            (true, true) => return refuse("a run table and no layer"),
+            (false, false) => return refuse("memory layers and no run table"),
+            _ => {}
+        }
+        if self.nics.iter().any(|nic| nic.queues.is_empty()) {
+            return refuse("a NIC with no TAP queue");
+        }
+        Ok(())
+    }
+
+    /// The request's body.
+    pub fn body(&self) -> RestoreBody {
+        let layers = u32::try_from(self.layers.len()).unwrap_or(u32::MAX);
+        RestoreBody {
+            source_url: file_url(&self.source),
+            memory_restore_mode: self.mode,
+            resume: false,
+            memory_chained: self.chained,
+            memory_runs: self.runs.as_ref().map(|runs| runs.runs().to_vec()),
+            net_fds: self
+                .nics
+                .iter()
+                .map(|nic| RestoredNet {
+                    id: nic.id.clone(),
+                    num_fds: u32::try_from(nic.queues.len()).unwrap_or(u32::MAX),
+                })
+                .collect(),
+            net_queues_owned: !self.nics.is_empty(),
+            clock_continues: self.clock_continues,
+            irq_routes_at_once: true,
+            memory_layers: (self.run_table.is_some()).then_some(layers),
+            pagemap: self.pagemap.is_some(),
+        }
+    }
+
+    /// The descriptors in the order the VMM takes them: each NIC's queues, the run table, the
+    /// layers newest first, the pagemap last.
+    pub fn descriptors(&self) -> Vec<BorrowedFd<'_>> {
+        let mut out: Vec<BorrowedFd<'_>> = Vec::new();
+        for nic in &self.nics {
+            out.extend(nic.queues.iter().copied());
+        }
+        out.extend(self.run_table);
+        out.extend(self.layers.iter().copied());
+        out.extend(self.pagemap);
+        out
+    }
+}
+
+/// A `file://` URL of a directory.
+pub fn file_url(dir: &Path) -> String {
+    format!("file://{}", dir.display())
+}
+
+/// Whether a checkpoint file is staged by link: everything but the manifest, `config.json`
+/// (rewritten), the drive files and their indexes (this node lays out its own chain), and a
+/// temporary file.
+pub fn staged_by_link(name: &str) -> bool {
+    !(name == SANDBOX_MANIFEST_FILE
+        || name == CONFIG_FILE
+        || name.starts_with("drive-")
+        || name.starts_with('.')
+        || name.ends_with(".cow")
+        || name.ends_with(".img")
+        || name.ends_with(".index")
+        || name.ends_with(".tmp"))
+}
+
+/// What `config.json` becomes for this VM.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfigRewrite {
+    /// This VMM's own vsock socket.
+    pub vsock_socket: PathBuf,
+    /// A desktop guest's framebuffer file, and the pointer's socket.
+    pub framebuffer: Option<PathBuf>,
+    pub pointer_socket: Option<PathBuf>,
+    /// This node's CPU profile file of the VM's template, where one applies.
+    pub cpu_profile: Option<PathBuf>,
+    /// Every drive of this VM, as this node lays it out.
+    pub disks: Vec<DiskConfig>,
+    /// Each NIC's egress limiter, by ID.
+    pub nics: Vec<(String, RateLimiterConfig)>,
+}
+
+fn object<'v>(value: &'v mut Value, what: &str) -> Result<&'v mut Map<String, Value>> {
+    match value.as_object_mut() {
+        Some(map) => Ok(map),
+        None => refuse(format!("the checkpoint's {what} is not an object")),
+    }
+}
+
+fn set_limiter(entry: &mut Map<String, Value>, limiter: &Option<RateLimiterConfig>) -> Result<()> {
+    match limiter {
+        Some(limiter) if !limiter.is_empty() => {
+            let value = serde_json::to_value(limiter)
+                .map_err(|error| DriverError::unsupported(OPERATION, error.to_string()))?;
+            entry.insert("rate_limiter_config".to_string(), value);
+        }
+        _ => {
+            entry.remove("rate_limiter_config");
+        }
+    }
+    Ok(())
+}
+
+impl ConfigRewrite {
+    /// Rewrites a checkpoint's configuration for this VM: no filesystem (they are added after the
+    /// restore), this VMM's sockets, this node's profile (a checkpoint and a node that disagree on
+    /// having one refuse), each drive at this node's path once its saved engine is checked, and
+    /// the limits of the root, each writable disk and each NIC written whole.
+    pub fn apply(&self, config: &mut Value) -> Result<()> {
+        let root = object(config, "configuration")?;
+        root.insert("fs".to_string(), Value::Array(Vec::new()));
+        if let Some(vsock) = root.get_mut("vsock").filter(|v| !v.is_null()) {
+            object(vsock, "vsock")?.insert(
+                "socket".to_string(),
+                Value::String(self.vsock_socket.display().to_string()),
+            );
+        } else {
+            return refuse("the checkpoint has no vsock device");
+        }
+        if let (Some(path), Some(display)) = (
+            &self.framebuffer,
+            root.get_mut("display").filter(|v| !v.is_null()),
+        ) {
+            object(display, "display")?.insert(
+                "path".to_string(),
+                Value::String(path.display().to_string()),
+            );
+        }
+        if let (Some(socket), Some(Value::Array(inputs))) =
+            (&self.pointer_socket, root.get_mut("input"))
+        {
+            for input in inputs {
+                object(input, "input")?.insert(
+                    "socket".to_string(),
+                    Value::String(socket.display().to_string()),
+                );
+            }
+        }
+        let Some(cpus) = root.get_mut("cpus") else {
+            return refuse("the checkpoint has no vCPU configuration");
+        };
+        let cpus = object(cpus, "vCPU configuration")?;
+        let saved_profile = cpus.get("profile").is_some_and(|p| !p.is_null());
+        match (&self.cpu_profile, saved_profile) {
+            (Some(profile), true) => {
+                cpus.insert(
+                    "profile".to_string(),
+                    Value::String(profile.display().to_string()),
+                );
+            }
+            (None, false) => {}
+            (Some(_), false) => {
+                return refuse("the checkpoint has no CPU profile and this node applies one");
+            }
+            (None, true) => {
+                return refuse("the checkpoint has a CPU profile and this node applies none");
+            }
+        }
+        self.rewrite_disks(root)?;
+        self.rewrite_nets(root)
+    }
+
+    fn rewrite_disks(&self, root: &mut Map<String, Value>) -> Result<()> {
+        let saved = match root.get_mut("disks") {
+            Some(Value::Array(disks)) => disks,
+            None | Some(Value::Null) if self.disks.is_empty() => return Ok(()),
+            _ => return refuse("the checkpoint's drives are not a list"),
+        };
+        if saved.len() != self.disks.len() {
+            return refuse(format!(
+                "the checkpoint has {} drives and this VM {}",
+                saved.len(),
+                self.disks.len()
+            ));
+        }
+        for entry in saved.iter_mut() {
+            let entry = object(entry, "drive")?;
+            let id = entry
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let Some(disk) = self.disks.iter().find(|disk| disk.id == id) else {
+                return refuse(format!("the checkpoint's drive `{id}` is not this VM's"));
+            };
+            let saved_engine = entry
+                .get("image_type")
+                .cloned()
+                .and_then(|value| serde_json::from_value::<ImageType>(value).ok())
+                .unwrap_or(ImageType::Raw);
+            if saved_engine != disk.image_type {
+                return refuse(format!(
+                    "the checkpoint's drive `{id}` was saved under {saved_engine:?}, not {:?}",
+                    disk.image_type
+                ));
+            }
+            entry.insert(
+                "path".to_string(),
+                Value::String(disk.path.display().to_string()),
+            );
+            entry.insert(
+                "image_type".to_string(),
+                serde_json::to_value(disk.image_type)
+                    .map_err(|error| DriverError::unsupported(OPERATION, error.to_string()))?,
+            );
+            entry.insert("direct".to_string(), Value::Bool(disk.direct));
+            entry.insert("backing_files".to_string(), Value::Bool(disk.backing_files));
+            set_limiter(entry, &disk.rate_limiter_config)?;
+        }
+        Ok(())
+    }
+
+    fn rewrite_nets(&self, root: &mut Map<String, Value>) -> Result<()> {
+        let saved = match root.get_mut("net") {
+            Some(Value::Array(nets)) => nets,
+            None | Some(Value::Null) if self.nics.is_empty() => return Ok(()),
+            _ => return refuse("the checkpoint's NICs are not a list"),
+        };
+        if saved.len() != self.nics.len() {
+            return refuse(format!(
+                "the checkpoint has {} NICs and this VM {}",
+                saved.len(),
+                self.nics.len()
+            ));
+        }
+        for entry in saved.iter_mut() {
+            let entry = object(entry, "NIC")?;
+            let id = entry
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let Some((_, limiter)) = self.nics.iter().find(|(nic, _)| *nic == id) else {
+                return refuse(format!("the checkpoint's NIC `{id}` is not this VM's"));
+            };
+            entry.remove("tap");
+            entry.remove("fds");
+            let limited = !limiter.is_empty();
+            set_limiter(entry, &Some(*limiter))?;
+            entry.insert("tx_rate_limit_only".to_string(), Value::Bool(limited));
+        }
+        Ok(())
+    }
+}
+
+/// Where a restore's memory comes from, as staged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StagedMemory<'a> {
+    /// The checkpoint's own memory file.
+    Checkpoint,
+    /// Another file (a local image, a layered memory's base) or a memory device's node, linked
+    /// read-only as `memory-ranges`.
+    Linked(&'a Path),
+}
+
+/// Stages `checkpoint` for this VM in `<delta_dir>/restore/` and answers its path. A staging that
+/// fails removes what it made; one that finds `restore/` already there refuses.
+pub fn stage(
+    checkpoint: &Path,
+    delta_dir: &Path,
+    memory: StagedMemory<'_>,
+    rewrite: &ConfigRewrite,
+) -> Result<PathBuf> {
+    let dir = delta_dir.join(RESTORE_DIR);
+    match fs::create_dir(&dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            return refuse(format!("{} is already there", dir.display()));
+        }
+        Err(error) => return Err(io_failed(error)),
+    }
+    match stage_into(checkpoint, &dir, memory, rewrite) {
+        Ok(()) => Ok(dir),
+        Err(error) => {
+            let _ = fs::remove_dir_all(&dir);
+            Err(error)
+        }
+    }
+}
+
+fn stage_into(
+    checkpoint: &Path,
+    dir: &Path,
+    memory: StagedMemory<'_>,
+    rewrite: &ConfigRewrite,
+) -> Result<()> {
+    let config_bytes = fs::read(checkpoint.join(CONFIG_FILE)).map_err(io_failed)?;
+    let mut config: Value = serde_json::from_slice(&config_bytes).map_err(|error| {
+        DriverError::unsupported(
+            OPERATION,
+            format!("the checkpoint's {CONFIG_FILE}: {error}"),
+        )
+    })?;
+    rewrite.apply(&mut config)?;
+    for entry in fs::read_dir(checkpoint).map_err(io_failed)? {
+        let entry = entry.map_err(io_failed)?;
+        let name = entry.file_name();
+        let Some(text) = name.to_str() else {
+            continue;
+        };
+        if !staged_by_link(text) || !entry.file_type().map_err(io_failed)?.is_file() {
+            continue;
+        }
+        if text == MEMORY_FILE && memory != StagedMemory::Checkpoint {
+            continue;
+        }
+        link(&entry.path(), &dir.join(text))?;
+    }
+    if let StagedMemory::Linked(path) = memory {
+        link(path, &dir.join(MEMORY_FILE))?;
+    }
+    let bytes = serde_json::to_vec(&config)
+        .map_err(|error| DriverError::unsupported(OPERATION, error.to_string()))?;
+    write_atomically(&dir.join(CONFIG_FILE), &bytes).map_err(io_failed)
+}
+
+fn link(from: &Path, to: &Path) -> Result<()> {
+    fs::hard_link(from, to).map_err(|error| {
+        DriverError::io(
+            OPERATION,
+            Disposition::NotApplied,
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "{} cannot be linked into the staged checkpoint: {error}",
+                    from.display()
+                ),
+            ),
+        )
+    })
+}
+
+/// Writes `bytes` to a temporary name beside `path` and renames it in place. No sync: the file
+/// is read once by a VMM of this boot.
+pub fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let temporary = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&temporary)?;
+    let written = file.write_all(bytes);
+    drop(file);
+    if let Err(error) = written.and_then(|()| fs::rename(&temporary, path)) {
+        let _ = fs::remove_file(&temporary);
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Removes a staging directory once its restore answered.
+pub fn unstage(dir: &Path) {
+    if let Err(error) = fs::remove_dir_all(dir)
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        tracing::warn!(dir = %dir.display(), %error, "a staged checkpoint cannot be removed");
+    }
+}
+
+#[cfg(test)]
+#[path = "restore.test.rs"]
+mod tests;

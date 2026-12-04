@@ -1,0 +1,587 @@
+# Remote reads
+
+| Field | Value |
+|---|---|
+| Status | Normative. Proposed target design; no implementation exists. |
+| Scope | How a node reads bytes it does not hold: source classes, local reads, the sparse cache, single crossing of a chunk, response pieces, miss widening and sequential streams, readahead, the request scheduler, source plans and racing, hedging one origin, stalled bodies, secondary limits, peer discovery and provider choice, holders a restore is told, a restore's files, invariants, failures and settings |
+| Owner area | artifacts |
+| Depends on | [artifacts/formats.md](formats.md#publication-chunk-and-sparse-chunk-record), [node/remote-process.md](../node/remote-process.md), [contracts/peer-transport.md](../contracts/peer-transport.md), [control-plane/facts.md](../control-plane/facts.md#peer-discovery) |
+
+## Two transfer paths
+
+| Path | Unit | Consumer | Sources |
+|---|---|---|---|
+| Publication bootstrap | One publication root or one canonical document | A restore of a published closure | Peers, the durable origin |
+| Byte range | 16 KiB publication chunks of one object | A guest's block or page fault, a fill, a restore's files | Local classes, peers, the durable origin, an OCI registry |
+
+A node moves artifacts between nodes **only** by these two paths, both drawn from one fetch engine in
+the remote process. No control-plane process carries artifact bytes.
+
+## Source classes
+
+| Class | Local | What it is |
+|---|---|---|
+| Complete local object | Yes | A complete object file in the hydration or publication store |
+| Sparse local chunks | Yes | Chunks this node fetched before, each with its CRC32C record |
+| Peer | No | Another node that holds the object complete and pinned |
+| OCI registry | No | A registry blob read by range |
+| Object storage | No | The durable origin, each request signed |
+
+**A source is trusted.** The broker checks a response's extent and length and hashes no object; a
+fill checks a whole object against its digest only where `hydration.verify_digest` is set. The sparse
+cache detects local disk corruption with its own checksum. A format that checks what its reader reads
+(a compressed frame's checksum, a chain object's own CRC) needs no chunk checksum on its reads.
+
+## Origins
+
+A node configures its read origins in two arrays: `[[remote_block.origin]]` for a root's reads and `[[remote_memory.origin]]` for a
+memory backing's. Each entry is tagged by `kind`, and an unknown field is refused:
+
+| Kind | Fields | A read |
+|---|---|---|
+| `complete-local` | `root` | One file a digest in a directory of complete objects |
+| `oci-registry` | `base_url`, `repository`, `authorization_path?` | `GET {base_url}/v2/{repository}/blobs/sha256:<hex>` |
+| `object-storage` | `base_url`, `prefix` (empty), `authorization_path?` or `signing {region, credentials}` (not both) | `GET {base_url}/{prefix}sha256%3A<hex>` (the `:` percent-encoded, as S3 clients send it) |
+| `peer` | `endpoint_id` (64 hex), `node_instance_key` (`<node>/<instance>`), `direct_addresses` (none) | One exchange of at most the lesser of the deadline left and 5 s; needs this node's range identity; probed every 10 s; never in the discovery pool |
+
+An origin kind this build does not know, arriving on the wire, refuses the broker. `authorization_path` is read whole at every
+open and every admission, trimmed, and sent as `Authorization`; it is written to no record and prints as nothing, and a file
+that cannot be read refuses the open. Signing is SigV4 for service `s3` over `host`, `x-amz-date`, `x-amz-content-sha256` (of the
+empty payload) and `x-amz-security-token` where present; the path is decoded then encoded once, the query is signed, `Range` is
+not. One credentials provider for each signing origin is shared by every broker, warmed when made, and a pending credential
+costs no attempt. Only `206` with an exact `Content-Range` is accepted; `401` or `403` tells the provider its credential was
+refused (it withholds and refreshes it) and fails the attempt as not retryable, the source leaving the plan for that fetch;
+`408`, `425`, `429` and `5xx` mean "not now"; anything else "not here".
+
+**The durable origin as a read origin.** `s3` reads as `object-storage` (base URL by path addressing,
+`{scheme}://{authority}{base_path}/{bucket}`, or virtual-host addressing, `{scheme}://{bucket}.{authority}{base_path}`; the
+origin's own signing); `filesystem` reads as `complete-local` over its blob directory. Under
+[D-2](../decisions/register.md#deviations-from-sandbox-lab) an origin object is a physical copy, `objects/<name>.<copy>`
+([artifacts/publication.md](publication.md)), so every grant that reads one (a memory or root open, a lower device, a fill's
+object, a hot range, a flatten, a fetch into the node) carries the copy the publication root names, a registered template's
+objects the copy its registration names; a peer read needs none, and an object with no known copy is read only from local classes
+and peers.
+
+**Order.** A root reads the publication store's objects (as `complete-local`), then the configured origins, then the durable
+origin; **a memory backing reads the configured origins, then the publication store, then the durable origin**; duplicates are
+dropped, the first kept. Inside a broker one complete-object source for each hydration directory comes first and the
+discovery pool of peers last (only with dynamic peers and an open peer endpoint). A fill leaves out the objects a
+`complete-local` origin already holds whole.
+
+**Read admission.** At a backing's first open the remote process freezes its sources as
+`{version: 1, sources (at most 64), routing, dynamic_peers}`, each source a credential-free identity (`local {root}`,
+`object_storage {base_url, prefix}`, `oci_registry {base_url, repository}`, `peer {endpoint, instance}`), and stores it in the
+backing's record. At a reopen and at each broker build every identity must match exactly one configured origin ("no longer
+configured" or "ambiguous" otherwise) and the routing is checked again; a refusal fails the reopen, the backing ends and the
+keeper ends the VM. A shared immutable device's key is the first 16 bytes, in lowercase hex, of a SHA-256 over the JSON of
+(source, manifest, read admission), so backings admitted differently never share a device.
+
+## Local reads
+
+A read that the node answers by itself reads the extent as asked, not whole chunks:
+
+| Where the bytes are | The read |
+|---|---|
+| A complete object whose descriptor is open | One read of the extent; no chunk, flight or cache write |
+| The sparse cache, for a self-checked format | One read of the extent, after the span's records unless the process knows every chunk is present (one bit per chunk per open entry: 8 KiB per GiB of an open object) |
+| The sparse cache, any other object | One read of the records and one per run of present chunks, each checked against its CRC32C |
+
+A local read runs on the asking thread with `RWF_NOWAIT`. Where the kernel would wait (a dropped page,
+a write on a filesystem that serializes them), the read moves to a blocking thread, at most
+`remote.waiting_read_threads` (32) at once; the rest queue as tasks and hold no thread. Every broker
+reads a directory of complete objects through one source that keeps one descriptor per object while
+any broker holds it open; an object not found is taken as absent for 500 ms, so a fetch of an object
+the node does not hold costs no `open`. A background read of a local complete object takes no scheduler
+place: the background classes share places with remote requests, and a start's local metadata would
+otherwise wait behind other guests' playback.
+
+A **warm** (a playback's or a hot fill's) asks the sparse cache which chunks of its extent are present:
+
+1. Where the process holds the entry open and its records for the span are in memory, the warm answers
+from them where it runs.
+
+2. Otherwise one **look** for the object reads the whole object's records (a few KiB) on a blocking
+thread, and every warm of that object waits for that one look. At most 4 looks run at once, each for
+another object, under permits of their own, so a look queues behind no cache write and no guest's read
+queues behind a look.
+
+3. The warm then answers again; where the records left memory again, it reads its own span's records
+under a look permit. A look that fails counts the chunks as absent, and the warm fetches them.
+
+4. The warm marks the present chunks as warmed and fetches only the rest. A miss's widening and the
+readahead keep the look that never waits: each runs after a read's own look, which opens the entry.
+
+## The sparse cache
+
+One directory per object name with three files: `data`, `records`, `lock`. A chunk is present when its
+record is valid ([artifacts/formats.md](formats.md#publication-chunk-and-sparse-chunk-record)). The writer writes the data,
+then the record: a crash between them leaves an absent chunk. **Nothing in the cache is synced.** The
+writer writes a run in pieces of at most 256 KiB, so a read of the same entry that a buffered write
+holds back waits for one piece at most. **Many processes share the directory**: an open entry holds a shared `flock` on
+`lock` (tried without waiting; finding it held exclusively is a miss, not a wait) and stamps its modification time at
+open and at close, which is the order eviction follows; after locking, the opener checks that the inode it locked is still
+the path's. The evictor takes only exclusive locks it gets without waiting, renames the entry to a tombstone
+(`.evicting-<name>-<suffix>`) and then removes it, so an opener that raced it finds nothing rather than half an entry;
+later passes remove leftover tombstones. An open is tried 3 times; an absent entry is remembered for 500 ms; a cache I/O
+failure is a counted miss. A cache write reserves nothing: one that meets a full disk
+fails, is counted, and the read still answers; the disk guard's watermarks bound the cache. The cache
+has no tenant dimension: two tenants that read one object share its chunks. Accounting keeps
+`faulted_bytes` (what callers asked) apart from `fetched_bytes` (what chunk expansion moved);
+bandwidth uses the second.
+
+## A chunk crosses once
+
+1. A read joins a fetch already in flight for its chunks: each object keeps one table of its flights,
+one entry per run, found from any chunk of it.
+
+2. A fetch stays in flight until its run is in the sparse cache; a read that arrives meanwhile takes the
+delivered bytes from the flight. A run's bytes are published in order and only grow (a retry extends only past what earlier
+attempts published), so a **guest's** read that joins waits only for the chunks it lacks and takes them as they arrive;
+where the flight ends without a result, the bytes already arrived are still answered. Background work (playback, a fill)
+that joins waits for the whole run. Evidence (sandbox-lab): a paged VMM's snapshot load 80 to 50 ms; eight restores of
+distinct checkpoints p50 663/648 against 821/1,024 ms; handing parts to background work too made read-back twice as slow
+(M-343). A guest's run whose write found the write-behind room full is not
+written, and its flight goes at once.
+
+3. A read takes the object's count of released flights before it looks in the cache; when the count
+changed before it claims a run, it looks again before it fetches.
+
+4. A read whose bytes failed their format's check **withdraws** the span: a flight whose write has not
+begun leaves the table and its run is never written; one whose write runs is waited for; the chunks
+are withdrawn from the cache before and after that wait.
+
+**Response pieces.** The HTTP transport copies each response frame into fixed pieces of
+`remote.response_piece_mib` (1, 2 or 4; 2), made as the body reaches them, taken from a piece pool and
+returned when the last slice drops. A run is its pieces in order; nothing joins them at the end. A
+piece is a whole number of chunks, so every chunk is a slice of one piece.
+
+## Miss widening and streams
+
+| Rule | Value |
+|---|---|
+| A foreground miss widens forward to the end of its aligned window | 256 KiB |
+| Sequential streams kept per object | 8 |
+| A miss at a stream's end, or at most four chunks past it, continues the stream | — |
+| A continuing miss widens by the first window once, then by twice the stream's last window | Up to `remote_read.stream.max_window_bytes` (4 MiB) |
+
+The run's flight records the bytes its claiming read lacks; the request gives its demand place back
+when those bytes arrive, and the rest of the window streams on under no place. A claim counts as a run of
+a stream only when the read goes on to fetch it: a claim that the second look answers from the sparse cache
+records nothing to the object's streams, so a sequential reader keeps its doubled window.
+
+**Only a disk's (lower) broker widens.** A memory backing's broker, a fill's and a file fetch's pass a window of 0: a memory
+device's faults have their own playback ([node/memory/README.md](../node/memory/README.md)). **The values are measured**:
+a 256 KiB window read files in order 9.25 to 14.55 times faster than none, at a byte amplification of 7.8 to 18.7 on random
+4 KiB reads (M-71); doubling to 4 MiB read 16 MiB in order in 529 ms against 2,332 ms with a fixed 256 KiB window, where a
+fixed 4 MiB window was faster still (398 ms) but moved 25 times the bytes on random reads (M-72). The 8 streams and the slack
+of four chunks are design goals.
+
+## Readahead
+
+When `remote_read.stream.readahead_percent` (0: at once) of a doubled window has arrived, the broker
+asks for the window after it as a background flight (`remote_read.stream.readahead = false` asks none).
+The first guest that reaches it joins and promotes it. A window ahead asks for the next only after a
+guest joined it, so the readahead stays one window ahead of the reader and stops with it; it ends at
+the object's end and at the first chunk the cache holds or another flight fetches. A window ahead that
+closes with no guest joined arms a trigger at its end: a guest's cache hit at or past it asks for the
+next window, so a slow reader keeps one window ahead. A cache hit with no trigger pays one atomic
+load. Asking at once is measured: 64 MiB read in order in 927 ms against 1,739 ms with no read-ahead, 1,231 ms
+asking at half the window and 987 ms at a quarter, with the same bytes moved (M-73).
+
+## The request scheduler
+
+Every broker of the remote process (memory and root alike) draws its source requests from one
+scheduler.
+
+| Class | Requests | Floor |
+|---|---|---|
+| Demand | A guest is blocked on the read | No budget; the demand ceiling |
+| Startup | A restore's bootstrap and playback, origin fetches for a restore | 8 at start; follows the origin (rule 11) |
+| Fill | Hydration fills and flattens | 1 |
+| Publish | Uploads of publication objects | 1 |
+
+1. Demand never queues behind another class and counts against no budget. Every guest-blocking request
+on the node takes a place under `remote.demand_ceiling` (1,024); past it, demand waits for demand in
+order. A request a second guest joined starts outside it.
+
+2. A guest-blocking request holds its place until the bytes its read lacks have arrived.
+
+3. The three other classes share `remote.background_budget` (128) requests in flight. A request moves
+at most 4 MiB. A playback warm keeps no bytes once its run is cached: its slots hold markers.
+
+4. A class below its floor may always start one more, budget permitting.
+
+5. While any demand request is in flight or any guest is blocked on a read (its own request, a joined
+request, or a backoff between two attempts), no class starts past its floor.
+
+6. A freed slot goes to the highest waiting class, except the slots a waiting lower class's floor keeps.
+
+7. Inside a class, a freed slot goes to the next guest, round robin by request. A background read a
+start waits on (a memory backing's bitmaps and frame indexes, a block device's bootstrap extents)
+goes first, in arrival order.
+
+8. A background request a guest comes to wait on is **promoted** to demand; a demand read joins a
+request in flight for the same range. A promotion restarts an attempt only where the foreground plan
+asks another source or another way.
+
+9. **Write-behind rooms**: runs waiting for their cache writes are bounded to 256 MiB for guests' runs
+and 128 MiB for background runs. A guest's read is answered when its bytes arrive and a task writes
+the run after; with no room, the run is not written and the next read fetches it again. A
+background run is written before its fetch answers; with no room it keeps its place until written,
+so the background fetches no faster than the disk takes runs.
+
+10. **Window budget**: what a doubled window adds past the first window, and each window ahead, share
+`remote.window_budget_mib` (512) while on the wire. A miss always fetches its first window, which
+takes none. A doubled window with no room is cut to the first window; a window ahead with no room is
+cut or not asked. Nothing waits for room.
+
+11. **The startup floor follows the origin**: every `remote.floor_interval_ms` (200) it reads the p10
+and p50 of the busiest origin's times to a first byte, and moves the floor only where it held a
+waiting startup request back while a guest read: a cut to 50 % where the p50 is past 300 % of the
+lowest p10 within 5 s, held for 2 s; otherwise a raise by 25 %. The floor stays within
+`remote.startup_floor_min` (4) and `remote.startup_floor_max` (64, or the budget). Each move is
+logged.
+
+A waiter wakes on the release that makes room, not on a timer. No request is cancelled to make room.
+A backing's broker retires when its last holder drops it; a fetch it ran on a task of its own ends with
+it unless another broker's read joined it. The remote process keeps one decoded block cache for every
+backing (`remote.decoded_cache_mib`, 128, S3-FIFO, aged every 60 s: a block no read touched for two
+ages goes). It keeps no fetched chunk in memory: a read finds a chunk in a flight or in the sparse
+cache. **Cold decodes are coalesced**: every cold decode looks its encoded unit up in one table keyed by (object, encoded
+offset, encoded length, decoded limit, representation, dictionary), sharded 64 ways by the key's hash with each shard on
+cache lines of its own, 64 units a shard (4,096 in flight or still read). The first reader decodes; the others wait for that
+one result, so N guests that miss one block of one template decode it once. A cancelled first reader releases the unit to
+the next waiter. Past the bound a reader decodes on its own. The decoded cache keeps the same allocation, and a reader that
+decodes a chain once, whole, keeps at most 1 MiB of it (design goals, not measured). **Measured**: the class floors 8, 1, 1 against 32, 4, 1 (M-70); the decoded cache at 128 MiB served a second sandbox's
+same reads at 94 % hits against 19 % at 16 MiB, at half the CPU (M-97); the write-behind bound
+against no bound (34.7 GiB held at 100 restores without it, RM-3 of [decisions/remote.md](../decisions/remote.md)). The
+demand ceiling, the write-behind rooms, the window budget's size and the thread counts are design goals, not measured.
+
+## Source plans
+
+A fetch turns one logical read into a bounded number of physical attempts. A plan refers only to
+sources the admitted caller supplied.
+
+| Field | Meaning |
+|---|---|
+| `primary`, `secondaries` | The source launched first; other admitted sources in order |
+| `mode` | `single`, `ordered`, `race` or `hedged` |
+| `hedge_delay` | Delay before a secondary (`hedged` only) |
+| `max_active_attempts` | 1 or 2 |
+| `max_total_attempts` | 1 to 1,024 lifetime starts |
+| `reserved_failover_attempts` | Starts kept for failover |
+| `loser_disposal` | `auto`, `abort` or a bounded drain |
+| `adaptive` | Whether the adaptive policy may suppress optional attempts |
+
+**The built-in plan** (no route configured): local classes first, with no arbiter and no network
+reservation; the first object-storage source is primary; peers are secondaries, at most 31, one per
+provider identity; a foreground read races the primary and one secondary; a background read is
+`ordered`; a single remote source uses `single`. Its numbers: `max_active_attempts` 1 for a single source, else 2;
+`max_total_attempts` 8; `reserved_failover_attempts` 1 when there are secondaries, else 0; `hedge_delay` 0; loser disposal
+`auto`; `adaptive` only for a foreground read with secondaries. With `remote_read.background_peer_first`, a background
+read of an object a peer is known to hold leads with the peer, and the origin follows; a guest who
+comes to wait promotes it to a race in which the peer stays primary.
+
+**Configured routes** (`remote_read.routing`) name sources (`peer_pool`, `object_storage`,
+`oci_registry`, `peer`), profiles and rules by read kind (`bootstrap`, `metadata`, `payload`) and
+purpose (`read`, `prefetch`, `fill`). A route binds only to sources the read admitted; one that matches
+none or two refuses.
+
+## Hedging one origin
+
+Each HTTP origin keeps its recent times to the first byte, shared by every broker: a histogram of 112 buckets, each a
+quarter of a power of two of microseconds wide (buckets 0 to 3 hold 0 to 3 µs; bucket `b` from 8 on holds
+`[(4 + b % 4) << (b / 4 − 2), (5 + b % 4) << (b / 4 − 2))` µs), up to 2^28 µs. Recording is one atomic add. Two halves of
+1,024 samples take turns, so a quantile reads the last 1,024 to 2,048 requests; a quantile needs at least 64 samples and
+answers the upper end of its bucket. Unless
+`remote_read.hedge.enabled = false`, a guest-blocking read with one source asks the origin again once
+the request has been **silent** (no byte since its last byte, or since its start) for the origin's
+`remote_read.hedge.quantile` (0.95) of those times, at most half the attempt timeout. The hedge asks
+only for what the first attempt has not delivered, from the chunk where its bytes stop; the flight keeps
+each byte once by offset; the silent request stays in flight. A body that is slow but keeps arriving is
+never silent. Each such read earns `1 - quantile` of a hedge, and the engine holds at most eight. An
+origin needs 64 requests before it hedges. A read that races the origin against peers hedges the same
+way when its peer is not in play. A background read hedges only once a guest waits on it. **Hedging at the p95 is measured**:
+with every 50th request 1.5 s late, p99 1,532.7 ms without and 74.3 ms with, for 6 hedges in 302 requests ([decisions/remote.md](../decisions/remote.md#rm-4-hedge-one-origin-on-silence-give-up-stalled-bodies)). The 64 samples and the eight held are design goals.
+
+## Stalled bodies
+
+A request whose body delivered no byte for `remote_read.body_stall_percent` (50) of the request's
+timeout is given up as retryable; the connection closes, so the origin stops sending, and the request
+goes whole to the next attempt. A stall bound under 1 s gives nothing up; 0 gives nothing up; above 100
+is refused. A give-up spends a token that completed requests earn (five in a hundred, eight held); a
+stall with no token waits for its attempt's deadline. **Measured**: with every 50th body stopping, p99 was 5,042.3 ms giving
+nothing up and 2,574.1 ms giving up at half the 5 s attempt timeout; with the p95 hedge as well, about 116 ms (M-74).
+
+## Retries
+
+| Rule | Value |
+|---|---|
+| "Not now" (a timeout, a broken connection, `408`, `425`, `429`, `5xx`, an early end of body) | Retried within the read's deadline |
+| "Not here" (`404`, `416`, a wrong interval or length, a bad redirect) | Never retried at that source: the source leaves the plan for the rest of the fetch |
+| Passes | Each pass tries the plan's sources cheapest first; between passes a backoff of 10 ms doubling to 1 s, half of it drawn at random. A pass holds neither its scheduler place nor its grant during the backoff |
+| Promotion to demand | Restarts the backoff and cuts a sleep short |
+| An attempt | Ends at the read's deadline or 5 s, whichever is first; a request is at most 4 MiB |
+| Deadlines | A foreground read 30 s, a background read 120 s; a deadline starts at the grant and covers every retry. A read whose fetch ran on a task of its own waits 250 ms past its deadline for that fetch's reason |
+| Not ready | A source whose credential is still being fetched spends no attempt |
+
+## The origin's HTTP client
+
+HTTP/1 only, one request on a connection at a time, over rustls with the host's native roots. A new connection tries the other address
+family after 50 ms (a client library's default of 300 ms was paid on every new connection to a gateway whose name carried an address
+that never answered). The receive buffer is 4 MiB, set explicitly (unbounded, a busy connection grew to the kernel's 32 MiB ceiling, and
+setting it cost nothing measurable in 100-restore cells). A response is at most 64 MiB. Only a `206` answers a ranged GET: a `200` is
+refused before its body is read, `Content-Range` must name exactly the interval asked (absent is accepted), and a clean body of the wrong
+length is a refusal. At most 5 redirects; the credential is dropped on a redirect to another origin.
+
+## Secondary limits
+
+The primary never waits on these; they bound optional work only.
+
+| Limit (`remote_read.limits`) | Default |
+|---|---|
+| `max_duplicate_requests` | 32 |
+| `secondary_bytes_per_second`, `secondary_burst_bytes` | 0 (unlimited) |
+| `max_discard_tasks` | 32 |
+| `max_discard_bytes` | 256 KiB |
+| `discard_deadline_ms` | 50 |
+
+The adaptive policy samples every 5 s, needs 32 starts, suppresses after 3 low windows, cools down for
+15 s and probes twice; it changes optional concurrency only. **Losing bytes are discarded before any
+checksum, decode or cache write.**
+
+## Peer discovery
+
+A node learns which peers hold an object, and which nodes are members, from the control plane, off the
+read path ([control-plane/facts.md](../control-plane/facts.md#peer-discovery)):
+
+1. The remote process states a **provider inventory** (the manifests and chain documents it holds any
+complete object of; a publication teaches it its encoded objects under each chain's document) and
+its **interests** (digests it reads without a hint) as node-local records. It states the inventory
+200 ms after a change, at most every 2 s, and every 30 s with no change.
+
+2. The control process carries the inventory in its node facts; each API server replica keeps a
+bounded replica-local index of the inventories it sees.
+
+3. The control process posts the interests with the node credential (2 s timeout) when they change and
+every 2 s; the API server checks the caller's peer key is the one its facts reported, and answers
+hints per interest and one page of members.
+
+4. The control process writes the hints and members as node-local records; the remote process reloads
+them on an inotify wake and every 2 s.
+
+| Bound | Value |
+|---|---|
+| Digests per inventory list | 1,024 |
+| Inventory validity | At most 120 s |
+| Providers per replica index | 2,048 |
+| Hints per interest | 8, rotated across equal providers |
+| Interests per request | 64 |
+| Members per page | 128 nodes, up to 256 keys |
+| Member, hint and seed expiry | At most 125 s ahead |
+| Members kept on a node | 4,096 |
+
+A hint excludes the caller, a draining node, a node with no read permits or buffer, and a node whose
+artifact binding for the digest differs. A draining node stops being hinted at once but stays a member
+until it holds no live sandbox and keeps no checkpoint, so it can hand its checkpoints to their
+targets. A control process that restarts states no membership before its first discovery answer, so
+the remote process keeps the members it trusts until they expire. **No read waits for discovery**:
+when discovery fails, admitted origins and unexpired hints stay usable. A standalone node has no
+dynamic discovery: it uses an endpoint allow list and configured `peer` sources, which receive bounded
+background probes (250 ms each).
+
+### Provider choice
+
+A read picks a provider from its hints by two choices: it draws two distinct candidates from a splitmix64 sequence of its
+own and takes the one of lower cost, the first on a tie. A provider's cost is
+`(1 + active_bytes / 64 KiB) × max(latency_µs, 1,000) / weight`, where `active_bytes` are this node's bytes in flight to it,
+`latency_µs` is an average updated as `old − old / 8 + new / 8`, and `weight` is the provider's stated headroom. Unknown
+latency starts neutral at 1 ms, and the bytes in flight keep two readers of one node from stampeding one provider. The remote process keeps one record per provider (endpoint and incarnation) that
+every pool shares. A failed read cools the provider down for 1 s, doubling to 30 s. A provider that
+answers busy is passed over for 100 ms and counts as no failure; a busy answer to a background read
+passes it over for background reads only. A node has at most the reads in flight to one provider that
+the provider last granted it, and `remote_block.range_provider.concurrency_limit` (8) before the first
+answer; a read past it is answered busy by the node itself, with no round trip.
+
+### Holders a restore is told
+
+A fork child on another node than its source reads a checkpoint the source holds:
+
+1. The source's publication status names the node and the peer route its remote process states.
+
+2. The coordinator names it in the ready descriptor of each child it sends to another node.
+
+3. Before the restore reads anything, the control process sends `SeedPeers` to the remote process: the
+holders, the manifest digest and each chain's document digest, for 120 s (8 digests and 8 peers a
+seed; 256 digests held).
+
+4. Discovery offers the seed's peers from the first read. A seed is a hint: the holder admits the child
+on membership, and a route that moved fails the read over to the origin.
+
+Evidence (sandbox-lab): with seeds, children on the node that did not hold the checkpoint read 48 % and
+52 % of 1,042 MiB from the holder in two runs, against 36 % and 41 % without seeds
+([provenance.md](../provenance.md#measurements), M-9).
+
+## A restore's files
+
+A restore lays out the files of a closure, the layers of a disk the node assembles, and a tools image it
+lacks. Each file names the source its holder is found by: the checkpoint's manifest for a closure file
+and a tools image, the disk chain's document for a layer. With an object-storage origin and a tenant:
+
+1. Each distinct object is read once, whatever number of files names it, 4 objects at once.
+
+2. A startup-class broker reads the object, the origin and a peer that holds the source raced, in
+extents of the broker's longest request.
+
+3. It assembles the object in `<artifact_root>/.fetching/<fetch>/`, hashes nothing, and links it into
+each file that names it (copies across filesystems).
+
+4. It removes the staging directory with the fetch, and every file of a failed fetch; a starting
+process removes what an earlier one left staging.
+
+A restore checks a laid-out closure with no lock. The closure stands when this boot of the host laid it out or
+verified it, and every blob has the size its manifest names; any number of restores of one checkpoint check that at
+once. A restore takes the closure's preparation lock only to lay the closure out, to verify one from an earlier boot,
+or to remove one that failed, and it checks again under the lock. A blob at another size fails the check, whatever the
+node remembers of the closure. Evidence (sandbox-lab): historical measurement M-291: the resolve of 1,000 restores of
+one checkpoint fell from a median of 48-51 ms to 0.3 ms.
+
+Restores that name one tools image the node lacks fetch it once: the first runs the fetch, the others
+wait no later than their own deadlines and then find it held; where the first fails, the next waiter
+fetches it itself. Every fetch takes a deadline; work with no deadline of its own (a fill, a keeper, a
+collection, a publication) waits 30 s for a document.
+
+**The root carries what a cold restore reads before its guest runs**: the chain documents, the
+checkpoint's manifest, the closure's other files and the memory chain's bitmaps and frame indexes, up to
+4 MiB. A cold restore reads one object from the origin before admission, and its memory backing reads
+none. Evidence (sandbox-lab): in a burst of 1,000 restores of distinct checkpoints, the resolve took
+739 ms at the median against 4,837 ms before roots carried these objects
+([provenance.md](../provenance.md#measurements), M-8).
+
+## The record of first reads
+
+A startup checkpoint carries the order its first restore read its pages and blocks in, so that a later start
+or a hot fill fetches them in that order:
+
+| Chain | Recorded by | Format and bound | A start (playback) | A hot fill |
+|---|---|---|---|---|
+| A startup checkpoint's memory chain | The build's one recording restore over its memory device, until the guest's reads settle (growth of at most 1/64 over 2 s; at most 30 s) | The pages in first-read order in the manifest's prefetch list, at most 16,384 extents | The memory device's playback warms the plan, cut at `remote_memory.playback_budget_mib` (1 GiB) | Cut at `hydration.hot_cap_bytes` (32 MiB) |
+| A startup checkpoint's disk chain | The served disk of the build's boot (a disk base's read record) | Blocks of the writable disk in order, at most 4,096 ranges | The disk device's playback within its byte budget | Cut at `hydration.hot_cap_bytes` |
+| An overlay root's images | Nothing | The image's own hint (its filesystem metadata) | That hint | Nothing |
+
+Both readers resolve a page to its rank in its generation's packed pages, in frames of 64 KiB, and a block to its
+layer's blocks of 16 KiB. They widen each extent to whole chunks, sort the extents by offset in each object, and
+join two only where they touch or overlap, up to 4 MiB; no gap is joined. Each joined extent is one request,
+placed where its earliest read stood. Evidence (sandbox-lab): historical measurement M-304: the AIO template's
+record is 217 to 245 runs of one object (54.9 to 56.5 MiB); a playback makes 193 to 245 requests where 14 would
+carry it, and holding the whole record saved nothing at a 1 ms origin and 3.2 s of 15.0 s at 30 ms, so no record is
+coalesced further. No build records an overlay root's images' first reads: a first start across nodes fetches each
+of their reads from the origin as the guest faults ([decisions/open-questions.md](../decisions/open-questions.md#first-reads-of-overlay-images)).
+
+### Playback
+
+A restore of memory fetches a **plan** behind its guest. `remote_memory.playback` chooses the plan:
+
+| Value | Plan |
+|---|---|
+| `off` | None; the switch that turns playback off |
+| `newest_generation` | The newest generation's own data runs: what the execution the checkpoint was sealed from wrote |
+| `recorded` | The manifest's prefetch list ([The record of first reads](#the-record-of-first-reads)) |
+| `recorded_or_newest` (default) | The prefetch list where it holds extents, otherwise the newest generation's data runs (for a first checkpoint, its whole base) |
+
+The plan is cut, in order, at `remote_memory.playback_budget_mib` (0 means 1 GiB), the last extent truncated. A restore
+whose first reads are being recorded plays back nothing (it would record its own playback), and neither does a pager that
+replaces another. A part device's plan is clipped to the part. The device and the fault loop play back the same plan.
+
+Playback has two halves. **Fetching** starts when the backing opens, before the VMM restores, while the link is idle.
+**Installing** puts what was fetched in the guest: a memory device's prefault follows the fetch read by read
+([node/memory/layers.md](../node/memory/layers.md#the-memory-device-as-a-source)); the pager's fault loop installs from arming,
+in windows of 256 pages in plan order, up to the broker's background streams (128) windows at once. In each window it skips
+served pages, resolves spans bounded by region and slot, **leaves zero spans to the guest's faults**, fetches data spans at
+background priority under the fault deadline, and installs each piece with `UFFDIO_COPY` under the removal check (`EEXIST`
+marks the page served and goes on; `EAGAIN` or `ESRCH` stops the span). A deadline ends only its window; any other error
+stops playback with a warning and never ends the pager. Playback ends with its loop. A reader with its own budget keeps at
+most min(streams, 16) times its largest read in flight; its reads are the plan's spans joined per object up to the broker's
+largest fetch.
+
+`remote_memory.playback_install` is unset by default: installing then follows the source (on unless `off`), except that a
+fault-loop restore whose chain's data objects are all whole in the hydration store does not install, since there the copy
+before the answer costs more than the faults it saves. Without install the fetched bytes stay in the node's cache. Evidence
+(sandbox-lab): in a fault-loop restore, 451 ms with install against 1,199 ms without, cold; 177 ms against 37 ms with every
+byte local; a device's prefault, warm, took its read-back from 292 to 226 ms. False buys density where it applies: the copy
+into a guest is per guest, the bytes under it shared by the node.
+
+**The read record** a restore keeps is lock-free: one atomic add and one store per read, a slot holding the first page in 48
+bits and the count in 16 (a longer read is recorded as its first 65,535 pages), 16,384 slots in segments of 512 allocated as
+needed; a full record costs one load. It is normalized before it is kept: first-read order, each page once, clipped to the
+image, adjacent runs joined, at most 16,384 extents.
+
+## Invariants
+
+1. A complete object is published only whole: at its size, after its chunks' checks, and after its
+digest where checked. Partial bytes never satisfy a complete lookup.
+
+2. The primary source never waits on a secondary limit.
+
+3. Losing bytes never enter a checksum, decode or cache write.
+
+4. A provider serves only objects it holds complete and pinned, each by its own name, to a current
+member, whatever source a request names.
+
+5. Discovery and membership refresh run off the read path.
+
+6. Control-plane processes never carry artifact bytes.
+
+7. A chunk in flight or in the sparse cache is not fetched again unless a reader withdrew it.
+
+8. No guest's read waits on a disk write, a budget, or a control-plane round trip.
+
+## Failures
+
+| Failure | Behavior |
+|---|---|
+| A peer is unavailable or refuses | The attempt fails; another source in the plan answers within the deadline |
+| A restore's file arrives at another size | The fetch fails; every file it began is removed |
+| A source's signing credential is still being fetched | Not ready: retried within the read's deadline; no attempt is spent |
+| Every source fails | The read fails as unavailable, retryable; a restore's fetch removes its staging |
+| A write meets a full disk | A cache write counts a failure and the chunk is fetched again; a fill or a restore's fetch ends with an error |
+| A cached chunk fails its CRC32C | The record is cleared and the chunk is fetched again within the read's budget |
+| A span fails its format's own check (a frame's checksum) | The span is withdrawn (flights and records), read again from **remote sources only** under a validator, one attempt at a time with a backoff of 10 to 250 ms, within the original read's budget; only validated bytes are cached. A complete local copy of the object is then compared, and renamed aside and removed if it differs; the next fill brings it back. `remote.checksum_checked_formats` (false) adds a CRC check to formats that check themselves |
+| Discovery is unavailable | Origins and unexpired hints; members expire within 125 s |
+| A member expired, or joined and is not in the provider's view yet | The provider answers busy; the consumer passes it over for 100 ms |
+| A root disagrees with the admitted artifact, manifest or chain | The read fails; it is never accepted from another source |
+| A guest's read fails or passes `remote_read.guest_read_deadline_secs` (30) | A served disk's block request answers an I/O error and the device serves on; a page fault (a pager, a mapped pmem device, a memory device under guest memory) cannot return an error, so the VM ends. A pause waits for a fault in progress, for up to the deadline |
+
+## Settings
+
+| Key | Default | Effect |
+|---|---|---|
+| `remote_block.range_provider.enabled` | `true` | Serve ranges to peers |
+| `remote_block.range_provider.bind_addr` | `0.0.0.0:0` | The peer endpoint's TCP listen address |
+| `remote_block.range_provider.concurrency_limit` | 8 | The fewest reads in flight a provider grants one consumer |
+| `remote_block.range_provider.max_read_bytes` | 4 MiB | Bytes per range read |
+| `remote_block.range_provider.limits.max_requests` | 32 | Serves in flight |
+| `remote_block.range_provider.limits.background_percent` | 50 | The share of serves background reads may hold |
+| `remote_read.hedge.enabled`, `.quantile` | `true`, 0.95 | Hedging one origin |
+| `remote_read.background_peer_first` | `false` | Background reads lead with a known holder |
+| `remote_read.stream.max_window_bytes` | 4 MiB | The longest stream window (a chunk multiple, 256 KiB to 4 MiB) |
+| `remote_read.stream.readahead`, `.readahead_percent` | `true`, 0 | Readahead |
+| `remote_read.body_stall_percent` | 50 | Stalled body bound |
+| `remote_read.guest_read_deadline_secs` | 30 | A guest's read deadline; 0 is refused |
+| `remote_memory.playback` | `recorded_or_newest` | What a memory restore plays back ([Playback](#playback)) |
+| `remote_memory.playback_install` | unset | Whether playback installs; unset follows the source, off for a local fault-loop chain |
+| `remote_memory.playback_budget_mib` | 0 (1 GiB) | Bytes one restore plays back |
+| `remote_memory.prefetch_pages` | 0 (64) | The pager's span |
+| `remote_memory.pager_recovery` | `true` | A replacement remote process takes a pager's guest over ([node/memory/layers.md](../node/memory/layers.md#takeover)) |
+| `remote.demand_ceiling` | 1024 | Guest-blocking requests in flight |
+| `remote.background_budget` | 128 | Background requests in flight |
+| `remote.window_budget_mib` | 512 | Window bytes on the wire |
+| `remote.decoded_cache_mib` | 128 | Decoded block cache |
+| `remote.response_piece_mib` | 2 | Response piece size |
+
+## Open work
+
+A read that joins a flight past the bytes the flight delivered waits for the prefix; how such a join is
+served is not decided ([decisions/open-questions.md](../decisions/open-questions.md#far-joins)). The
+time and the provider's CPU of a peer read over HTTP/2 on TLS are not measured
+([decisions/open-questions.md](../decisions/open-questions.md#peer-transport-cost)).

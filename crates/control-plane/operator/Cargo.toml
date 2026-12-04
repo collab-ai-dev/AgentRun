@@ -1,0 +1,45 @@
+[package]
+name = "agentrun-cp-operator"
+description = "The Kubernetes operator: sandbox intents reconciled through the public API"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "agentrun-operator"
+path = "src/main.rs"
+
+[dependencies]
+agentrun-allocator.workspace = true
+agentrun-api.workspace = true
+agentrun-error.workspace = true
+agentrun-telemetry.workspace = true
+bytes.workspace = true
+clap.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper-rustls.workspace = true
+hyper-util = { workspace = true, features = ["client-legacy", "http1", "tokio"] }
+k8s-openapi.workspace = true
+kube.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde-saphyr.workspace = true
+serde_json.workspace = true
+snafu.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync", "signal"] }
+tokio-stream.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+agentrun-cp-admin.workspace = true
+parking_lot.workspace = true
+tower = { workspace = true, features = ["util"] }
+
+[lints]
+workspace = true

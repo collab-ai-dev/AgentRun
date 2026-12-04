@@ -1,0 +1,127 @@
+[
+  {
+    "code": "invalid_request",
+    "http": "400",
+    "retryable": "no"
+  },
+  {
+    "code": "unsupported_combination",
+    "http": "400",
+    "retryable": "no"
+  },
+  {
+    "code": "unauthenticated",
+    "http": "401",
+    "retryable": "no"
+  },
+  {
+    "code": "forbidden",
+    "http": "403",
+    "retryable": "no"
+  },
+  {
+    "code": "not_found",
+    "http": "404",
+    "retryable": "no"
+  },
+  {
+    "code": "lifecycle_conflict",
+    "http": "409",
+    "retryable": "no; yes where the state is transient (a sandbox in a handoff)"
+  },
+  {
+    "code": "idempotency_conflict",
+    "http": "409",
+    "retryable": "no"
+  },
+  {
+    "code": "operation_superseded",
+    "http": "409",
+    "retryable": "no"
+  },
+  {
+    "code": "explicit_resume_required",
+    "http": "409",
+    "retryable": "no"
+  },
+  {
+    "code": "revision_gap",
+    "http": "409",
+    "retryable": "no"
+  },
+  {
+    "code": "snapshot_not_ready",
+    "http": "503 or 409",
+    "retryable": "yes or no"
+  },
+  {
+    "code": "not_capturable",
+    "http": "409",
+    "retryable": "no; yes where its reason is a busy holder"
+  },
+  {
+    "code": "gone",
+    "http": "410",
+    "retryable": "no"
+  },
+  {
+    "code": "sandbox_not_ready",
+    "http": "422",
+    "retryable": "no"
+  },
+  {
+    "code": "quota_exceeded",
+    "http": "429",
+    "retryable": "yes"
+  },
+  {
+    "code": "rate_limited",
+    "http": "429",
+    "retryable": "yes"
+  },
+  {
+    "code": "capacity_unavailable",
+    "http": "503; 429 when the tenant's own create queue is full",
+    "retryable": "yes"
+  },
+  {
+    "code": "owner_unavailable",
+    "http": "503",
+    "retryable": "yes"
+  },
+  {
+    "code": "restoring",
+    "http": "503",
+    "retryable": "yes"
+  },
+  {
+    "code": "artifact_unavailable",
+    "http": "503",
+    "retryable": "yes"
+  },
+  {
+    "code": "snapshot_not_restorable",
+    "http": "503",
+    "retryable": "yes"
+  },
+  {
+    "code": "publication_failed",
+    "http": "409",
+    "retryable": "no"
+  },
+  {
+    "code": "create_outcome_ambiguous",
+    "http": "500",
+    "retryable": "no"
+  },
+  {
+    "code": "operation_outcome_ambiguous",
+    "http": "500",
+    "retryable": "no"
+  },
+  {
+    "code": "internal",
+    "http": "500",
+    "retryable": "no; 503 and yes where a dependency reports a retryable fault"
+  }
+]

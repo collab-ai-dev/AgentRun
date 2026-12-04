@@ -1,0 +1,678 @@
+//! The public ingress end to end, against fake owners and a fake control plane: every data-plane
+//! error answer, ticket checks, forwarding with signed metadata, `not_here` fallback, connection
+//! limits, drain, and an upgrade relayed byte for byte.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod support;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64::Engine;
+use support::*;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::Notify;
+
+const HOST: &str = "ingress.example.com";
+
+fn sdk_host(port: u16) -> String {
+    format!("{port}-{ID}.{SDK_DOMAIN}")
+}
+
+/// A cell with one owner the sandbox's tag names.
+async fn one_owner(options: Options) -> (Harness, FakeOwner) {
+    let owner = fake_owner().await;
+    let control = FakeControl::default();
+    control.route_tag_to(&owner.origin());
+    (start(control, options).await, owner)
+}
+
+fn assert_refusal(raw: &Raw, status: u16, code: &str) {
+    assert_eq!(raw.status, status, "{raw:?}");
+    let body = raw.json();
+    assert_eq!(body["code"], code, "{raw:?}");
+    let retryable = matches!(
+        code,
+        "connection_limit" | "owner_unavailable" | "route_closed"
+    );
+    assert_eq!(body["retryable"], retryable, "{code}");
+    assert!(
+        body["request_id"]
+            .as_str()
+            .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())),
+        "{body}"
+    );
+    assert!(!body["message"].as_str().unwrap().is_empty());
+    if retryable {
+        assert_eq!(raw.header("retry-after"), Some("1"), "{code}");
+        assert_eq!(body["retry_after_ms"], 1000);
+    } else {
+        assert_eq!(raw.header("retry-after"), None, "{code}");
+    }
+    assert_eq!(raw.header("content-type"), Some("application/json"));
+}
+
+#[tokio::test]
+async fn the_path_origin_forwards_with_sealed_metadata_and_keeps_the_ticket_in_a_cookie() {
+    let (h, owner) = one_owner(Options {
+        trusted: vec!["127.0.0.0/8".parse().unwrap()],
+        ..Options::default()
+    })
+    .await;
+    let token = ticket(ID, 8080);
+    let raw = get(
+        h.address,
+        HOST,
+        &path_target(8080, "/api/items?x=1", &token),
+        &[
+            "Cookie: theme=dark",
+            "Authorization: Bearer guest-app-token",
+            "X-Forwarded-For: 198.51.100.7, 127.0.0.2",
+            "X-Agentrun-Forwarded-For: 6.6.6.6",
+            "X-Agentrun-Capability: forged",
+        ],
+    )
+    .await;
+    assert_eq!(raw.status, 200, "{raw:?}");
+    let seen = owner.last();
+    assert_eq!(
+        seen.target,
+        format!("/internal/v1/ingress/{ID}/8080/api/items?x=1")
+    );
+    assert!(
+        seen.sealed,
+        "the owner opens the metadata with the shared key"
+    );
+    let h_ = |name: &str| {
+        seen.headers
+            .get_all(name)
+            .iter()
+            .map(|v| v.to_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(h_("x-agentrun-capability"), vec![token.clone()]);
+    assert_eq!(
+        h_("x-agentrun-forwarded-for"),
+        vec!["198.51.100.7".to_owned()]
+    );
+    assert_eq!(h_("x-agentrun-forwarded-proto"), vec!["https".to_owned()]);
+    assert_eq!(h_("x-agentrun-forwarded-at").len(), 1);
+    assert_eq!(h_("x-agentrun-forwarded-signature").len(), 1);
+    assert!(h_("cookie").is_empty(), "every cookie is removed");
+    assert!(h_("x-forwarded-for").is_empty(), "the owner regenerates it");
+    assert_eq!(
+        h_("authorization"),
+        vec!["Bearer guest-app-token".to_owned()]
+    );
+    assert_eq!(h_("host"), vec![HOST.to_owned()]);
+    let cookie = raw.header("set-cookie").unwrap();
+    assert!(cookie.starts_with(&format!(
+        "__Secure-agentrun-cap={token}; Path=/sandbox/{ID}/8080/; Max-Age="
+    )));
+    for attribute in ["HttpOnly", "Secure", "SameSite=Lax"] {
+        assert!(cookie.contains(attribute), "{cookie}");
+    }
+    // The cookie alone carries the ticket from then on.
+    let raw = get(
+        h.address,
+        HOST,
+        &format!("/sandbox/{ID}/8080/next"),
+        &[&format!("Cookie: a=1; __Secure-agentrun-cap={token}")],
+    )
+    .await;
+    assert_eq!(raw.status, 200);
+    assert!(raw.header("set-cookie").is_none());
+    assert_eq!(
+        owner.last().target,
+        format!("/internal/v1/ingress/{ID}/8080/next")
+    );
+    assert!(owner.last().headers.get("cookie").is_none());
+}
+
+#[tokio::test]
+async fn the_sdk_origin_takes_its_ticket_from_x_access_token() {
+    let (h, owner) = one_owner(Options::default()).await;
+    let token = ticket(ID, 49983);
+    let raw = post(
+        h.address,
+        &sdk_host(49983),
+        "/files?path=/tmp/x",
+        &[&format!("X-Access-Token: {token}"), "Cookie: c=1"],
+        "payload",
+    )
+    .await;
+    assert_eq!(raw.status, 200, "{raw:?}");
+    assert_eq!(raw.body, b"payload");
+    let seen = owner.last();
+    assert_eq!(
+        seen.target,
+        format!("/internal/v1/ingress/{ID}/49983/files?path=/tmp/x")
+    );
+    assert!(seen.sealed);
+    assert!(seen.headers.get("x-access-token").is_none());
+    assert!(seen.headers.get("cookie").is_none());
+    assert_eq!(
+        seen.headers.get("x-agentrun-capability").unwrap(),
+        token.as_str()
+    );
+    assert_eq!(seen.body, "payload");
+    assert_eq!(
+        seen.headers.get("x-agentrun-forwarded-for").unwrap(),
+        "127.0.0.1",
+        "an untrusted peer is the client"
+    );
+}
+
+#[tokio::test]
+async fn malformed_requests_answer_invalid_ingress_request() {
+    let (h, owner) = one_owner(Options::default()).await;
+    let token = ticket(ID, 8080);
+    let cap = format!("cap={token}");
+    let cases: Vec<String> = vec![
+        format!("GET /nope HTTP/1.1\r\nHost: {HOST}\r\nConnection: close\r\n\r\n"),
+        format!("GET /sandbox/{ID}/0/?{cap} HTTP/1.1\r\nHost: {HOST}\r\nConnection: close\r\n\r\n"),
+        format!(
+            "GET /sandbox/bad-id/80/?{cap} HTTP/1.1\r\nHost: {HOST}\r\nConnection: close\r\n\r\n"
+        ),
+        format!(
+            "GET /sandbox/{ID}/8080/../../x?{cap} HTTP/1.1\r\nHost: {HOST}\r\nConnection: close\r\n\r\n"
+        ),
+        format!(
+            "GET /sandbox/{ID}/8080/?{cap}&{cap} HTTP/1.1\r\nHost: {HOST}\r\nConnection: close\r\n\r\n"
+        ),
+        format!(
+            "GET /sandbox/{ID}/8080/?{cap} HTTP/1.1\r\nHost: {HOST}\r\nHost: other\r\nConnection: close\r\n\r\n"
+        ),
+        format!(
+            "GET /sandbox/{ID}/8080/?{cap} HTTP/1.1\r\nHost: {HOST}\r\nAuthorization: a\r\nAuthorization: b\r\nConnection: close\r\n\r\n"
+        ),
+        format!(
+            "GET /sandbox/{ID}/8080/?{cap} HTTP/1.1\r\nHost: {HOST}\r\nConnection: Upgrade, close\r\nUpgrade: websocket\r\n\r\n"
+        ),
+        format!(
+            "GET /files?{cap} HTTP/1.1\r\nHost: {}\r\nX-Access-Token: {token}\r\nConnection: close\r\n\r\n",
+            sdk_host(8080)
+        ),
+        format!(
+            "GET /files HTTP/1.1\r\nHost: {}\r\nX-Access-Token: {token}\r\nX-Access-Token: {token}\r\nConnection: close\r\n\r\n",
+            sdk_host(8080)
+        ),
+        format!(
+            "GET /files HTTP/1.1\r\nHost: {}\r\nX-Access-Token: {}\r\nConnection: Upgrade, close\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            sdk_host(49983),
+            ticket(ID, 49983)
+        ),
+        format!(
+            "GET /sandbox/{ID}/8080/?{cap} HTTP/1.1\r\nHost: {HOST}\r\nX-Big: {}\r\nConnection: close\r\n\r\n",
+            "x".repeat(70 * 1024)
+        ),
+    ];
+    for request in cases {
+        let raw = send_raw(h.address, request.as_bytes()).await;
+        assert_refusal(&raw, 400, "invalid_ingress_request");
+    }
+    assert_eq!(owner.count(), 0, "nothing malformed reaches an owner");
+}
+
+#[tokio::test]
+async fn ticket_refusals_answer_their_codes() {
+    let (h, owner) = one_owner(Options::default()).await;
+    let path = format!("/sandbox/{ID}/8080/");
+    // No ticket.
+    assert_refusal(
+        &get(h.address, HOST, &path, &[]).await,
+        401,
+        "invalid_capability",
+    );
+    let sdk = get(h.address, &sdk_host(8080), "/", &[]).await;
+    assert_refusal(&sdk, 401, "invalid_capability");
+    // A bad signature.
+    let good = ticket(ID, 8080);
+    let (head, signature) = good.rsplit_once('.').unwrap();
+    let flipped = format!(
+        "{head}.{}{}",
+        if signature.starts_with('A') { "B" } else { "A" },
+        &signature[1..]
+    );
+    assert_refusal(
+        &get(h.address, HOST, &path_target(8080, "/", &flipped), &[]).await,
+        401,
+        "invalid_capability",
+    );
+    // An unknown key, and a token of the wrong shape.
+    assert_refusal(
+        &get(
+            h.address,
+            HOST,
+            &path_target(8080, "/", &foreign_ticket(8080)),
+            &[],
+        )
+        .await,
+        401,
+        "invalid_capability",
+    );
+    assert_refusal(
+        &get(
+            h.address,
+            HOST,
+            &path_target(8080, "/", "not-a-ticket"),
+            &[],
+        )
+        .await,
+        401,
+        "invalid_capability",
+    );
+    // Expired, past the clock skew.
+    assert_refusal(
+        &get(
+            h.address,
+            HOST,
+            &path_target(8080, "/", &expired_ticket(8080)),
+            &[],
+        )
+        .await,
+        401,
+        "capability_expired",
+    );
+    // Another claims version.
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let claims = format!(
+        r#"{{"exp":{},"iat":1,"kid":"k1","port":8080,"profile":"ingress","sandbox_id":"{ID}","tenant":"t0a1b2c3","ver":2}}"#,
+        now() + 600
+    );
+    let v2 = format!("atk1.{}.{}", b64.encode(claims), b64.encode([0u8; 64]));
+    assert_refusal(
+        &get(h.address, HOST, &path_target(8080, "/", &v2), &[]).await,
+        401,
+        "unsupported_capability_version",
+    );
+    // Another profile, port or sandbox.
+    for token in [connect_ticket(ID), ticket(ID, 9090), ticket(OTHER_ID, 8080)] {
+        assert_refusal(
+            &get(h.address, HOST, &path_target(8080, "/", &token), &[]).await,
+            403,
+            "capability_scope_denied",
+        );
+    }
+    // The SDK daemon's port on the path origin, even with a ticket for it.
+    assert_refusal(
+        &get(
+            h.address,
+            HOST,
+            &path_target(49983, "/", &ticket(ID, 49983)),
+            &[],
+        )
+        .await,
+        403,
+        "sdk_port_needs_sdk_origin",
+    );
+    assert_eq!(owner.count(), 0, "no refused ticket reaches an owner");
+}
+
+#[tokio::test]
+async fn api_refusals_answer_their_codes_and_are_remembered() {
+    for (code, status, answer, answer_status) in [
+        ("not_found", 404, "not_found", 404),
+        ("attempt_cancelled", 404, "not_found", 404),
+        ("explicit_resume_required", 409, "owner_unresolved", 409),
+        ("gone", 410, "gone", 410),
+        ("restoring", 503, "owner_unavailable", 503),
+        ("owner_unavailable", 503, "owner_unavailable", 503),
+    ] {
+        // No node holds the tag: the API server is asked.
+        let control = FakeControl::default();
+        control.refuse(code, status);
+        let h = start(control, Options::default()).await;
+        let raw = get(
+            h.address,
+            HOST,
+            &path_target(8080, "/", &ticket(ID, 8080)),
+            &[],
+        )
+        .await;
+        assert_refusal(&raw, answer_status, answer);
+        let again = get(
+            h.address,
+            HOST,
+            &path_target(8080, "/", &ticket(ID, 8080)),
+            &[],
+        )
+        .await;
+        assert_refusal(&again, answer_status, answer);
+        assert_eq!(h.control.asked(), 1, "{code} is remembered");
+    }
+    // No API server answers: the owner is unavailable, and nothing is remembered.
+    let h = start(FakeControl::default(), Options::default()).await;
+    for _ in 0..2 {
+        let raw = get(
+            h.address,
+            HOST,
+            &path_target(8080, "/", &ticket(ID, 8080)),
+            &[],
+        )
+        .await;
+        assert_refusal(&raw, 503, "owner_unavailable");
+    }
+    assert_eq!(h.control.asked(), 2);
+}
+
+#[tokio::test]
+async fn a_marked_not_here_passes_to_the_next_candidate_and_the_answer_is_cached() {
+    let birth = fake_owner().await;
+    let current = fake_owner().await;
+    birth.set(Behavior::NotHere);
+    let control = FakeControl::default();
+    control.route_tag_to(&birth.origin());
+    control.answer_owner(&current.origin());
+    let h = start(control, Options::default()).await;
+    let raw = get(
+        h.address,
+        HOST,
+        &path_target(8080, "/x", &ticket(ID, 8080)),
+        &[],
+    )
+    .await;
+    assert_eq!(raw.status, 200, "{raw:?}");
+    assert_eq!((birth.count(), current.count()), (1, 1));
+    assert_eq!(h.control.asked(), 1);
+    // The route cache sends the next request straight to the owner.
+    let raw = get(
+        h.address,
+        HOST,
+        &path_target(8080, "/y", &ticket(ID, 8080)),
+        &[],
+    )
+    .await;
+    assert_eq!(raw.status, 200);
+    assert_eq!((birth.count(), current.count()), (1, 2));
+    assert_eq!(h.control.asked(), 1);
+    assert!(raw.header("x-agentrun-owner-not-here").is_none());
+}
+
+#[tokio::test]
+async fn a_guests_own_421_reaches_the_client() {
+    let (h, owner) = one_owner(Options::default()).await;
+    owner.set(Behavior::GuestMisdirected);
+    let raw = get(
+        h.address,
+        HOST,
+        &path_target(8080, "/", &ticket(ID, 8080)),
+        &[],
+    )
+    .await;
+    assert_eq!(raw.status, 421);
+    assert_eq!(raw.body, b"the guest's own");
+    assert_eq!(h.control.asked(), 0, "an unmarked 421 is no not_here");
+}
+
+#[tokio::test]
+async fn an_owners_answer_passes_through_unchanged() {
+    let (h, owner) = one_owner(Options::default()).await;
+    owner.set(Behavior::Status(
+        409,
+        r#"{"code":"explicit_resume_required","message":"paused","retryable":false,"request_id":"x"}"#,
+    ));
+    let raw = get(
+        h.address,
+        HOST,
+        &path_target(8080, "/", &ticket(ID, 8080)),
+        &[],
+    )
+    .await;
+    assert_eq!(raw.status, 409);
+    assert_eq!(raw.code(), "explicit_resume_required");
+    assert_eq!(raw.header("set-by-guest"), Some("1"));
+}
+
+#[tokio::test]
+async fn a_not_here_after_the_body_went_is_never_sent_again() {
+    let birth = fake_owner().await;
+    let current = fake_owner().await;
+    birth.set(Behavior::NotHereAfterBody);
+    let control = FakeControl::default();
+    control.route_tag_to(&birth.origin());
+    control.answer_owner(&current.origin());
+    let h = start(control, Options::default()).await;
+    let raw = post(
+        h.address,
+        HOST,
+        &path_target(8080, "/upload", &ticket(ID, 8080)),
+        &[],
+        "the body went",
+    )
+    .await;
+    assert_refusal(&raw, 503, "owner_unavailable");
+    assert_eq!(birth.count(), 1);
+    assert_eq!(birth.last().body, "the body went");
+    assert_eq!(current.count(), 0, "the request is never sent again");
+    assert_eq!(
+        h.control.asked(),
+        1,
+        "the owner is found for the client's retry"
+    );
+    // The retry goes to the owner the API server named.
+    let raw = post(
+        h.address,
+        HOST,
+        &path_target(8080, "/upload", &ticket(ID, 8080)),
+        &[],
+        "again",
+    )
+    .await;
+    assert_eq!(raw.status, 200);
+    assert_eq!(current.count(), 1);
+}
+
+#[tokio::test]
+async fn an_unreachable_owner_passes_to_the_next_candidate() {
+    let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_origin = format!("http://{}", dead.local_addr().unwrap());
+    drop(dead);
+    let current = fake_owner().await;
+    let control = FakeControl::default();
+    control.route_tag_to(&dead_origin);
+    control.answer_owner(&current.origin());
+    let h = start(control, Options::default()).await;
+    let raw = post(
+        h.address,
+        HOST,
+        &path_target(8080, "/", &ticket(ID, 8080)),
+        &[],
+        "kept",
+    )
+    .await;
+    assert_eq!(raw.status, 200, "{raw:?}");
+    assert_eq!(current.last().body, "kept", "the body was taken back whole");
+}
+
+#[tokio::test]
+async fn a_failure_after_the_request_went_is_unavailable_and_not_repeated() {
+    let (h, owner) = one_owner(Options::default()).await;
+    owner.set(Behavior::Hangup);
+    let raw = get(
+        h.address,
+        HOST,
+        &path_target(8080, "/", &ticket(ID, 8080)),
+        &[],
+    )
+    .await;
+    assert_refusal(&raw, 503, "owner_unavailable");
+    assert_eq!(owner.count(), 1);
+    assert_eq!(h.control.asked(), 0);
+}
+
+#[tokio::test]
+async fn a_late_owner_answer_times_out() {
+    let (h, owner) = one_owner(Options {
+        handshake_timeout: Duration::from_millis(200),
+        ..Options::default()
+    })
+    .await;
+    owner.set(Behavior::Slow(Duration::from_secs(3)));
+    let raw = get(
+        h.address,
+        HOST,
+        &path_target(8080, "/", &ticket(ID, 8080)),
+        &[],
+    )
+    .await;
+    assert_refusal(&raw, 503, "owner_unavailable");
+}
+
+#[tokio::test]
+async fn the_connection_limit_answers_429() {
+    let (h, owner) = one_owner(Options {
+        max_connections: 1,
+        ..Options::default()
+    })
+    .await;
+    let release = Arc::new(Notify::new());
+    owner.set(Behavior::Held(Arc::clone(&release)));
+    let address = h.address;
+    let first = tokio::spawn(async move {
+        get(
+            address,
+            HOST,
+            &path_target(8080, "/", &ticket(ID, 8080)),
+            &[],
+        )
+        .await
+    });
+    while owner.count() == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let refused = get(
+        h.address,
+        HOST,
+        &path_target(8080, "/", &ticket(ID, 8080)),
+        &[],
+    )
+    .await;
+    assert_refusal(&refused, 429, "connection_limit");
+    release.notify_one();
+    assert_eq!(first.await.unwrap().status, 200);
+    owner.set(Behavior::Echo);
+    // The permit comes back with the answer's end.
+    let mut status = 0;
+    for _ in 0..100 {
+        status = get(
+            h.address,
+            HOST,
+            &path_target(8080, "/", &ticket(ID, 8080)),
+            &[],
+        )
+        .await
+        .status;
+        if status != 429 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(status, 200);
+}
+
+#[tokio::test]
+async fn health_answers_on_the_public_listener_but_not_on_the_sdk_origin() {
+    let (h, owner) = one_owner(Options::default()).await;
+    assert_eq!(get(h.address, HOST, "/livez", &[]).await.status, 200);
+    assert_eq!(get(h.address, HOST, "/readyz", &[]).await.status, 200);
+    let token = ticket(ID, 8080);
+    let raw = get(
+        h.address,
+        &sdk_host(8080),
+        "/readyz",
+        &[&format!("X-Access-Token: {token}")],
+    )
+    .await;
+    assert_eq!(raw.status, 200);
+    assert_eq!(
+        owner.last().target,
+        format!("/internal/v1/ingress/{ID}/8080/readyz")
+    );
+}
+
+#[tokio::test]
+async fn a_draining_replica_lets_relays_finish_and_refuses_new_requests() {
+    let (h, owner) = one_owner(Options::default()).await;
+    let release = Arc::new(Notify::new());
+    owner.set(Behavior::Held(Arc::clone(&release)));
+    let address = h.address;
+    let in_flight = tokio::spawn(async move {
+        get(
+            address,
+            HOST,
+            &path_target(8080, "/", &ticket(ID, 8080)),
+            &[],
+        )
+        .await
+    });
+    while owner.count() == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let drain = Arc::clone(&h.drain);
+    let stopping = tokio::spawn(async move { drain.stop(Duration::from_secs(10)).await });
+    while h.drain.is_open() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    release.notify_one();
+    assert_eq!(
+        in_flight.await.unwrap().status,
+        200,
+        "a relay finishes during the drain"
+    );
+    let stopped = stopping.await.unwrap();
+    assert_eq!(stopped.ended, 0);
+    assert!(
+        tokio::net::TcpStream::connect(h.address).await.is_err(),
+        "admission is closed"
+    );
+}
+
+#[tokio::test]
+async fn an_upgrade_is_relayed_end_to_end() {
+    let (h, owner) = one_owner(Options::default()).await;
+    owner.set(Behavior::Upgrade);
+    let token = ticket(ID, 8080);
+    let mut stream = tokio::net::TcpStream::connect(h.address).await.unwrap();
+    let request = format!(
+        "GET /sandbox/{ID}/8080/ws?cap={token} HTTP/1.1\r\nHost: {HOST}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        stream.read_exact(&mut byte).await.unwrap();
+        head.push(byte[0]);
+    }
+    let head = String::from_utf8(head).unwrap();
+    assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+    let lower = head.to_ascii_lowercase();
+    assert!(lower.contains("upgrade: websocket"), "{head}");
+    assert!(
+        lower.contains("sec-websocket-accept: s3pplmbitxaq9kygzzhzrbk+xoo="),
+        "{head}"
+    );
+    assert!(
+        lower.contains("set-cookie: __secure-agentrun-cap="),
+        "{head}"
+    );
+    let seen = owner.last();
+    assert_eq!(seen.target, format!("/internal/v1/ingress/{ID}/8080/ws"));
+    assert!(seen.sealed);
+    assert_eq!(seen.headers.get("upgrade").unwrap(), "websocket");
+    assert_eq!(
+        seen.headers.get("sec-websocket-key").unwrap(),
+        "dGhlIHNhbXBsZSBub25jZQ=="
+    );
+    for message in [&b"hello"[..], &b"over the bridge"[..]] {
+        stream.write_all(message).await.unwrap();
+        let mut echoed = vec![0u8; message.len()];
+        tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut echoed))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(echoed, message);
+    }
+    drop(stream);
+}

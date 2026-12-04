@@ -1,0 +1,477 @@
+//! The engine's error: every refusal and failure a lifecycle call answers, each with its closed
+//! code, and for a call with a side effect, what is known of that effect.
+
+use std::any::Any;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use agentrun_error::{
+    BoxError, Disposition, ErrorExt, InternalCode, PublicCode, StatusCode, stack_trace_debug,
+};
+use agentrun_identity::{OperationId, SandboxId};
+use agentrun_launch::{LaunchError, Refusal, RefusalCode};
+use agentrun_node_store::{NodeState, StoreError};
+use agentrun_vmm_driver::DriverError;
+use snafu::{Location, Snafu};
+
+/// What a refused or failed call asked the caller to wait before it retries.
+pub const RECOVERING_RETRY_AFTER: Duration = Duration::from_secs(1);
+
+/// An error of the engine.
+#[stack_trace_debug]
+#[derive(Snafu)]
+#[snafu(visibility(pub(crate)))]
+pub enum EngineError {
+    #[snafu(display("the request names another incarnation of this node"))]
+    StaleInstance {
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("{refusal}"))]
+    Refused {
+        refusal: Refusal,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("invalid request: {what}"))]
+    InvalidRequest {
+        what: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("unsupported: {what}"))]
+    Unsupported {
+        what: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("sandbox {sandbox} is not on this node"))]
+    NotFound {
+        sandbox: SandboxId,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("sandbox {sandbox} is {} and refuses {command}", state.short_name()))]
+    Conflict {
+        sandbox: SandboxId,
+        state: NodeState,
+        command: &'static str,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("sandbox {sandbox} holds no run"))]
+    NotHeld {
+        sandbox: SandboxId,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("sandbox {sandbox} runs another run than the request names"))]
+    StaleRun {
+        sandbox: SandboxId,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("operation {operation} was recorded with another request"))]
+    IdempotencyConflict {
+        operation: OperationId,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("the create of {sandbox} was cancelled"))]
+    Cancelled {
+        sandbox: SandboxId,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("the attempt's budget ran out: {what}"))]
+    BudgetExhausted {
+        what: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("the node is recovering {what}"))]
+    Recovering {
+        what: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("the guest of {sandbox} is not ready: {reason}"))]
+    GuestNotReady {
+        sandbox: SandboxId,
+        reason: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("template {template} has no startup checkpoint on this node yet"))]
+    SnapshotNotReady {
+        template: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("template {template} is not held here"))]
+    TemplateNotFound {
+        template: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("the application of {sandbox} did not start: {reason}"))]
+    StartFailed {
+        sandbox: SandboxId,
+        reason: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("sandbox {sandbox} cannot be captured: {reason}"))]
+    NotCapturable {
+        sandbox: SandboxId,
+        reason: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("the guest of {sandbox} aborted the capture in its hook: {reason}"))]
+    HookAborted {
+        sandbox: SandboxId,
+        reason: String,
+        /// The hook asks, at an expiry, for a pause of the disks alone in place of the kill.
+        disks_alone_at_expiry: bool,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("checkpoint unavailable: {what}"))]
+    ArtifactUnavailable {
+        what: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("operation {operation} ended {code}: {message}"))]
+    Recorded {
+        operation: OperationId,
+        code: InternalCode,
+        message: String,
+        retryable: bool,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("the outcome of {what} is not known"))]
+    Ambiguous {
+        what: String,
+        create: bool,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("the VMM failed to {operation}"))]
+    Driver {
+        operation: &'static str,
+        source: DriverError,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("the node store failed"))]
+    Store {
+        source: StoreError,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("the capacity bookkeeping failed"))]
+    Launch {
+        source: LaunchError,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("cannot {what} {}", path.display()))]
+    Io {
+        what: &'static str,
+        path: PathBuf,
+        #[snafu(source)]
+        error: std::io::Error,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("the {subsystem} failed to {what}"))]
+    Subsystem {
+        subsystem: &'static str,
+        what: &'static str,
+        #[snafu(source)]
+        error: BoxError,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("a record of the engine does not encode or decode: {what}"))]
+    Record {
+        what: &'static str,
+        #[snafu(source)]
+        error: serde_json::Error,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("no warm stock serves the take{}", if *stock_held { ": every idle sandbox of the key is held by a probe" } else { "" }))]
+    NoWarm {
+        stock_held: bool,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("the taken stock {sandbox} is not ready: {reason}"))]
+    WarmNotReady {
+        sandbox: SandboxId,
+        reason: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("the remote process refused {what}: {reason}"))]
+    RemoteRefused {
+        what: String,
+        reason: String,
+        retryable: bool,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("the disk chains failed to {what}"))]
+    Chain {
+        what: String,
+        source: agentrun_chains::ChainError,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("sandbox {sandbox} is archived: its resume takes the archived path"))]
+    Archived {
+        sandbox: SandboxId,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("the archive of {sandbox} settles: {reason}"))]
+    ArchiveSettling {
+        sandbox: SandboxId,
+        reason: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("the engine is stopped"))]
+    Halted {
+        #[snafu(implicit)]
+        location: Location,
+    },
+}
+
+impl EngineError {
+    /// The typed refusal this error carries, where it is one.
+    pub fn refusal(&self) -> Option<&Refusal> {
+        match self {
+            EngineError::Refused { refusal, .. } => Some(refusal),
+            _ => None,
+        }
+    }
+
+    /// What is known of the call's side effect: `not_applied` for every refusal before an
+    /// effect, the driver's disposition for a VMM failure, `indeterminate` where the outcome is
+    /// unknown.
+    pub fn disposition(&self) -> Disposition {
+        match self {
+            EngineError::Driver { source, .. } => source.disposition(),
+            EngineError::Ambiguous { .. } => Disposition::Indeterminate,
+            EngineError::Store { .. }
+            | EngineError::Io { .. }
+            | EngineError::Subsystem { .. }
+            | EngineError::Record { .. }
+            | EngineError::Chain { .. }
+            | EngineError::Launch { .. } => Disposition::Indeterminate,
+            _ => Disposition::NotApplied,
+        }
+    }
+
+    /// Whether the store refused the write because its filesystem refuses writes.
+    pub fn is_store_degraded(&self) -> bool {
+        matches!(self, EngineError::Store { source, .. } if source.degraded_reason().is_some())
+    }
+
+    pub(crate) fn conflict(sandbox: SandboxId, state: NodeState, command: &'static str) -> Self {
+        ConflictSnafu {
+            sandbox,
+            state,
+            command,
+        }
+        .build()
+    }
+
+    pub(crate) fn refused(refusal: Refusal) -> Self {
+        RefusedSnafu { refusal }.build()
+    }
+
+    pub(crate) fn invalid(what: impl Into<String>) -> Self {
+        InvalidRequestSnafu { what: what.into() }.build()
+    }
+
+    pub(crate) fn recovering(what: impl Into<String>) -> Self {
+        RecoveringSnafu { what: what.into() }.build()
+    }
+
+    pub(crate) fn ambiguous(what: impl Into<String>) -> Self {
+        AmbiguousSnafu {
+            what: what.into(),
+            create: false,
+        }
+        .build()
+    }
+}
+
+/// The internal code of a typed refusal.
+pub fn refusal_code(code: RefusalCode) -> InternalCode {
+    match code {
+        RefusalCode::CapacityUnavailable
+        | RefusalCode::NodeBusy
+        | RefusalCode::NodeDraining
+        | RefusalCode::StaticInfeasible
+        | RefusalCode::CatalogIncompatible => InternalCode::CapacityUnavailable,
+        RefusalCode::NodeFault => InternalCode::VmmFailed,
+        RefusalCode::WarmCeiling => InternalCode::WarmCeiling,
+        RefusalCode::NodeInfeasible => InternalCode::NodeInfeasible,
+        RefusalCode::SnapshotNotReady => InternalCode::ArtifactUnavailable,
+        RefusalCode::CreateCancelled => InternalCode::AttemptCancelled,
+        RefusalCode::RequestDeadlineExceeded | RefusalCode::OfferInvalidOrExpired => {
+            InternalCode::RequestDeadlineExceeded
+        }
+        RefusalCode::StaleGeneration => InternalCode::StaleRun,
+        RefusalCode::NodeIncarnationMismatch => InternalCode::StaleInstance,
+        RefusalCode::SenderMismatch
+        | RefusalCode::DuplicateConflict
+        | RefusalCode::InvalidRequest => InternalCode::InvalidRequest,
+    }
+}
+
+impl ErrorExt for EngineError {
+    fn status_code(&self) -> StatusCode {
+        use InternalCode as I;
+        let code = match self {
+            EngineError::StaleInstance { .. } => I::StaleInstance,
+            EngineError::Refused { refusal, .. } => refusal_code(refusal.code()),
+            EngineError::InvalidRequest { .. } => I::InvalidRequest,
+            EngineError::Unsupported { .. } => I::Unsupported,
+            EngineError::NotFound { .. } => {
+                return StatusCode::Public(PublicCode::NotFound.answer());
+            }
+            EngineError::Conflict { .. } => I::Conflict,
+            EngineError::NotHeld { .. } => I::NotHeld,
+            EngineError::StaleRun { .. } => I::StaleRun,
+            EngineError::IdempotencyConflict { .. } => I::IdempotencyConflict,
+            EngineError::Cancelled { .. } => I::AttemptCancelled,
+            EngineError::BudgetExhausted { .. } => I::BudgetExhausted,
+            EngineError::Recovering { .. } => {
+                return StatusCode::Public(PublicCode::OwnerUnavailable.answer());
+            }
+            EngineError::GuestNotReady { .. } => I::GuestNotReady,
+            EngineError::StartFailed { .. } => I::StartFailed,
+            EngineError::SnapshotNotReady { .. } => {
+                return StatusCode::Public(PublicCode::SnapshotNotReady.answer());
+            }
+            EngineError::TemplateNotFound { .. } => {
+                return StatusCode::Public(PublicCode::NotFound.answer());
+            }
+            EngineError::NotCapturable { .. } => {
+                return StatusCode::Public(PublicCode::NotCapturable.answer());
+            }
+            EngineError::HookAborted { .. } => I::Conflict,
+            EngineError::ArtifactUnavailable { .. } => I::ArtifactUnavailable,
+            EngineError::Recorded { code, .. } => *code,
+            EngineError::Ambiguous { .. } => I::Ambiguous,
+            EngineError::Driver { source, .. } => return source.status_code(),
+            EngineError::Store { source, .. } => return source.status_code(),
+            EngineError::Launch { source, .. } => return source.status_code(),
+            EngineError::Io { .. } | EngineError::Record { .. } => I::StoreFailed,
+            EngineError::Subsystem { error, .. } => return error.status_code(),
+            EngineError::Chain { source, .. } => return source.status_code(),
+            EngineError::NoWarm { stock_held, .. } => {
+                if *stock_held {
+                    I::StockHeld
+                } else {
+                    I::NoWarm
+                }
+            }
+            EngineError::WarmNotReady { .. } => I::WarmNotReady,
+            EngineError::RemoteRefused { retryable, .. } => {
+                if *retryable {
+                    I::RemoteUnavailable
+                } else {
+                    I::ArtifactUnavailable
+                }
+            }
+            EngineError::Archived { .. } => I::Conflict,
+            EngineError::ArchiveSettling { .. } => I::ArchiveSettling,
+            EngineError::Halted { .. } => {
+                return StatusCode::Public(PublicCode::OwnerUnavailable.answer());
+            }
+        };
+        StatusCode::Internal(code)
+    }
+
+    fn is_retryable(&self) -> bool {
+        match self {
+            EngineError::Refused { refusal, .. } => refusal.code().is_retryable(),
+            EngineError::Recorded { retryable, .. } => *retryable,
+            EngineError::Recovering { .. } | EngineError::Halted { .. } => true,
+            EngineError::NoWarm { stock_held, .. } => *stock_held,
+            EngineError::RemoteRefused { retryable, .. } => *retryable,
+            EngineError::Ambiguous { create, .. } => !create,
+            EngineError::Driver { source, .. } => source.disposition() == Disposition::NotApplied,
+            _ => self
+                .status_code()
+                .public_answer(agentrun_error::OperationKind::Other)
+                .is_some_and(|answer| answer.retryable),
+        }
+    }
+
+    fn retry_after(&self) -> Option<Duration> {
+        match self {
+            EngineError::Recovering { .. } | EngineError::Halted { .. } => {
+                Some(RECOVERING_RETRY_AFTER)
+            }
+            EngineError::Refused { refusal, .. } => {
+                refusal.retry_after_ms().map(Duration::from_millis)
+            }
+            EngineError::Driver { source, .. } => source.retry_after(),
+            _ => None,
+        }
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// The result of an engine call.
+pub type Result<T, E = EngineError> = std::result::Result<T, E>;
+
+#[cfg(test)]
+#[path = "error.test.rs"]
+mod tests;

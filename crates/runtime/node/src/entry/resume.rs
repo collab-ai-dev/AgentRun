@@ -1,0 +1,683 @@
+//! Local resume: a restore of the sandbox's own checkpoint on this node under a new execution.
+//!
+//! The restore is planned before anything is written; the `resuming` commit admits what the
+//! resume adds to the row's charge and journals the operation; the VM is restored and its guest
+//! answers; the `running` commit decides the step. A resume that fails where the node proves no
+//! VM of it runs leaves the row `paused` on the same checkpoint; one whose VM may run is
+//! quarantined. A failed resume never deletes its checkpoint.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use agentrun_domain::Size;
+use agentrun_error::Disposition;
+use agentrun_identity::{ExecutionId, SandboxId};
+use agentrun_launch::StartKind as PlanStart;
+use agentrun_node_store::{NodeState, OperationDraft, OperationPhase, SandboxEntry, WriterUse};
+use agentrun_vmm_driver::Driver;
+
+use crate::engine::{
+    Access, Core, Engine, ErrorRecord, Intent, LiveVm, OperationRequest, StartGuard, advance,
+    applied, begin, failed, next_generation, replay, section,
+};
+use crate::entry::{
+    Command, Mutation, NO_DEADLINE, SandboxView, check_accepts, check_run, live_row,
+    running_deadline,
+};
+use crate::error::{EngineError, Result};
+use crate::kp;
+use crate::restore::{RestoreFailure, RestoreInput, describe, restore_vm};
+use crate::subsystems::CancelFlag;
+
+/// The restore of a sandbox's own checkpoint into a new run: a resume, a rollback, and their
+/// recovery all run it. The row is `resuming` or `rolling_back`, at the generation the new VM's
+/// claim names.
+pub(crate) struct OwnRestore<'a> {
+    pub row: &'a Arc<SandboxEntry>,
+    pub operation: &'a OperationDraft,
+    pub directory: PathBuf,
+    pub execution: ExecutionId,
+    pub deadline: Instant,
+}
+
+/// A local resume that may name a size and replace the template's application.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResumeRequest {
+    /// The mutation.
+    pub mutation: Mutation,
+    /// The vCPUs the resumed sandbox runs at; none keeps the paused size's.
+    pub vcpus: Option<u32>,
+    /// The memory the resumed sandbox runs at, in MiB; none keeps the paused size's.
+    pub mem_mib: Option<u64>,
+    /// Replace the template's application once `after_restore` passed.
+    pub restart_application: bool,
+}
+
+impl ResumeRequest {
+    /// A resume at the paused size that keeps the application.
+    pub fn plain(mutation: Mutation) -> Self {
+        ResumeRequest {
+            mutation,
+            vcpus: None,
+            mem_mib: None,
+            restart_application: false,
+        }
+    }
+}
+
+/// Checks the size a resume of a memory checkpoint names against the row's boot shape, writing
+/// nothing: answers the size the caller resizes to after the restore, where it differs from the
+/// paused one. A vCPU change needs a resizable boot and a count in `1..=vcpus_max`, a memory
+/// change a memory resize and at most its maximum (each `409` otherwise); a memory shrink needs
+/// `grow_and_shrink` (`409`: a filesystem-only pause resizes down); a grow of one and a shrink of
+/// the other is `400`.
+pub fn resume_size(
+    entry: &SandboxEntry,
+    vcpus: Option<u32>,
+    mem_mib: Option<u64>,
+) -> Result<Option<Size>> {
+    if crate::entry::disk_pause::is_cold(entry) {
+        // A cold boot runs at the size it names: nothing is resized after.
+        return crate::entry::disk_pause::cold_size(entry, vcpus, mem_mib).map(|_| None);
+    }
+    let current = entry.record.size;
+    let boot = entry.record.boot_shape;
+    let target_vcpus = vcpus.unwrap_or(current.vcpus());
+    let target_mem = mem_mib.unwrap_or(current.mem_mib());
+    if target_vcpus == current.vcpus() && target_mem == current.mem_mib() {
+        return Ok(None);
+    }
+    let conflict = |what: &'static str| EngineError::conflict(entry.sandbox_id, entry.state, what);
+    if target_vcpus != current.vcpus()
+        && (!boot.resizable() || target_vcpus == 0 || target_vcpus > boot.vcpus_max())
+    {
+        return Err(conflict("a resume to a vCPU count its boot does not hold"));
+    }
+    if target_mem != current.mem_mib() {
+        let Some(resize) = boot.mem_resize() else {
+            return Err(conflict("a resume to a memory its boot does not resize to"));
+        };
+        if target_mem > resize.max_mib() {
+            return Err(conflict("a resume to a memory above its boot's maximum"));
+        }
+        if target_mem < current.mem_mib()
+            && resize.mode() != agentrun_domain::MemResizeMode::GrowAndShrink
+        {
+            return Err(conflict(
+                "a memory restore shrinks only a grow_and_shrink boot: pause it filesystem_only",
+            ));
+        }
+    }
+    let grows = target_vcpus > current.vcpus() || target_mem > current.mem_mib();
+    let shrinks = target_vcpus < current.vcpus() || target_mem < current.mem_mib();
+    if grows && shrinks {
+        return Err(EngineError::invalid(
+            "a resume grows one resource and shrinks the other: send them apart",
+        ));
+    }
+    Size::new(target_vcpus, target_mem)
+        .map(Some)
+        .map_err(|error| EngineError::invalid(error.to_string()))
+}
+
+impl<D: Driver + 'static> Engine<D> {
+    /// Resumes a paused sandbox from its checkpoint, and where the request says so replaces
+    /// its application once `after_restore` passed. A size the request names is checked before
+    /// anything is written; a memory restore runs at the paused size, and the caller resizes it
+    /// after ([`resume_size`] names the target).
+    pub fn resume_with(&self, sandbox: SandboxId, request: ResumeRequest) -> Result<SandboxView> {
+        let core = &self.core;
+        core.check_alive()?;
+        if request.vcpus.is_some() || request.mem_mib.is_some() {
+            let entry = live_row(core, sandbox)?;
+            // A replay is answered by the resume itself; a fresh request is checked first.
+            if core
+                .operation(&sandbox, &request.mutation.operation_id)?
+                .is_none()
+            {
+                resume_size(&entry, request.vcpus, request.mem_mib)?;
+            }
+        }
+        // A cold boot launches the application its boot record holds: a restart asked of one
+        // that holds none is refused before anything is written, and one that holds it is
+        // the boot's own launch.
+        let cold = if request.restart_application {
+            let entry = live_row(core, sandbox)?;
+            let cold = crate::entry::disk_pause::is_cold(&entry);
+            if cold
+                && core
+                    .operation(&sandbox, &request.mutation.operation_id)?
+                    .is_none()
+                && crate::entry::disk_pause::BootRecord::of(&entry.record)?
+                    .and_then(|boot| boot.application)
+                    .is_none()
+            {
+                return Err(EngineError::invalid(
+                    "a cold boot restarts no application: its template declares no start",
+                ));
+            }
+            cold
+        } else {
+            false
+        };
+        let resumed =
+            self.resume_sized(sandbox, request.mutation, request.vcpus, request.mem_mib)?;
+        if !request.restart_application || cold || resumed.state() != NodeState::Running {
+            return Ok(resumed);
+        }
+        let entry = live_row(core, sandbox)?;
+        let (backend, generation) = core.live.filed(&sandbox).ok_or_else(|| {
+            EngineError::recovering(format!("sandbox {sandbox}: the node does not hold its VM"))
+        })?;
+        let target = core
+            .target(&entry, backend, generation)
+            .ok_or_else(|| EngineError::invalid("a running row names no execution"))?;
+        // A restored guest may hold its map under a new epoch: the replacement reads it.
+        let deadline = Instant::now()
+            + core
+                .settings
+                .max_create_budget
+                .min(crate::entry::environment::MAX_RESTART);
+        crate::entry::environment::replace_at_start(
+            core,
+            &target,
+            request.mutation.operation_id,
+            None,
+            deadline,
+        )
+        .map_err(|reason| EngineError::StartFailed {
+            sandbox,
+            reason,
+            location: snafu::location!(),
+        })?;
+        Ok(resumed)
+    }
+
+    /// Resumes a paused sandbox from its checkpoint.
+    pub fn resume(&self, sandbox: SandboxId, mutation: Mutation) -> Result<SandboxView> {
+        self.resume_sized(sandbox, mutation, None, None)
+    }
+
+    /// Resumes a paused sandbox from its checkpoint; a cold boot of a checkpoint of the disks
+    /// alone boots at the size `vcpus` and `mem_mib` name.
+    fn resume_sized(
+        &self,
+        sandbox: SandboxId,
+        mutation: Mutation,
+        vcpus: Option<u32>,
+        mem_mib: Option<u64>,
+    ) -> Result<SandboxView> {
+        let core = &self.core;
+        core.check_alive()?;
+        let _lock = core.lock(sandbox, Access::Mutate)?;
+        if let Some(entry) = core.operation(&sandbox, &mutation.operation_id)? {
+            if entry.record.digest != Some(mutation.digest) {
+                return Err(EngineError::IdempotencyConflict {
+                    operation: mutation.operation_id,
+                    location: snafu::location!(),
+                });
+            }
+            replay(&entry)?;
+            let row = live_row(core, sandbox)?;
+            return Ok(self.view(row));
+        }
+        let entry = live_row(core, sandbox)?;
+        check_accepts(&entry, Command::Resume)?;
+        // The archive is settled first, on the node.
+        self.settle_archive_for_resume(&entry)?;
+        let entry = live_row(core, sandbox)?;
+        check_accepts(&entry, Command::Resume)?;
+        check_run(&entry, mutation.run)?;
+        let Some(snapshot) = entry.record.snapshot.clone() else {
+            return Err(EngineError::conflict(sandbox, entry.state, "resume"));
+        };
+        let directory = PathBuf::from(&snapshot.directory);
+        let Some(saved) = describe(core, &directory) else {
+            return Err(EngineError::conflict(sandbox, entry.state, "resume"));
+        };
+        // A cold boot checks its size and its boot before anything is written.
+        let cold = crate::entry::disk_pause::is_cold(&entry);
+        let (size, boot_shape) = if cold {
+            crate::entry::disk_pause::cold_size(&entry, vcpus, mem_mib)?
+                .unwrap_or((entry.record.size, entry.record.boot_shape))
+        } else {
+            (entry.record.size, entry.record.boot_shape)
+        };
+        let generation = next_generation(entry.record.execution_generation)?;
+        let request = OperationRequest::Resume {
+            artifact_id: snapshot.artifact_id,
+            generation: generation.0,
+        };
+        let operation = begin(
+            mutation.operation_id,
+            sandbox,
+            &request,
+            Some(mutation.digest),
+        )?;
+        if cold
+            && let Err(error) = crate::entry::disk_pause::DiskCheckpoint::read(&directory)
+                .ok_or_else(|| EngineError::conflict(sandbox, entry.state, "resume"))
+                .and_then(|checkpoint| crate::entry::disk_pause::check_boot(core, &checkpoint))
+        {
+            refuse_before_commit(core, &operation, &error)?;
+            return Err(error);
+        }
+        let start = if cold {
+            PlanStart::Boot
+        } else {
+            PlanStart::Restore
+        };
+        let mut guard = StartGuard::new(core);
+        let planned = core
+            .plan_launch_of(start, size.mem_mib(), entry.record.network.is_some())
+            .and_then(|lease| {
+                guard.hold_lease(lease);
+                core.reserve_memory(saved.spec().priority, size.mem_mib())
+            });
+        match planned {
+            Ok(reservation) => guard.hold_reservation(reservation),
+            Err(refusal) => {
+                let error = EngineError::refused(refusal);
+                refuse_before_commit(core, &operation, &error)?;
+                return Err(error);
+            }
+        }
+        if let Err(error) = core.publication.stop(sandbox) {
+            tracing::warn!(%sandbox, %error, "a publication of a resumed sandbox did not stop");
+        }
+        wait_release(core, sandbox, core.settings.resume_release_wait);
+
+        let mut resuming = entry.to_draft();
+        resuming.state = NodeState::Resuming;
+        resuming.updated_at_ms = core.now_ms();
+        resuming.record.execution_generation = generation;
+        // A cold boot commits at its size: the charge rises at this commit.
+        resuming.record.size = size;
+        resuming.record.boot_shape = boot_shape;
+        let restoring = advance(&operation, OperationPhase::Restoring);
+        let resuming = match core.commit_admitted(
+            &mutation.operation_id,
+            WriterUse::Step,
+            resuming,
+            std::slice::from_ref(&restoring),
+        )? {
+            Ok(row) => row,
+            Err(refusal) => {
+                let error = EngineError::refused(refusal);
+                if size != entry.record.size {
+                    // A cold boot refused after it was prepared keeps the size it named.
+                    refuse_resized(core, &entry, &operation, size, boot_shape, &error)?;
+                } else {
+                    refuse_before_commit(core, &operation, &error)?;
+                }
+                return Err(error);
+            }
+        };
+        kp::kp_rs2(&mutation.operation_id);
+        let restore = OwnRestore {
+            row: &resuming,
+            operation: &restoring,
+            directory,
+            execution: ExecutionId::of_local_resume(mutation.operation_id),
+            deadline: Instant::now() + core.settings.max_create_budget,
+        };
+        let running = restore_own(core, &restore, guard)?;
+        Ok(self.view(running))
+    }
+}
+
+/// A cold boot at another size refused at its `resuming` commit: the row is written back
+/// `paused` at the size the resume named, which it keeps, and the operation `not_applied`.
+fn refuse_resized<D: Driver + 'static>(
+    core: &Core<D>,
+    entry: &Arc<SandboxEntry>,
+    operation: &OperationDraft,
+    size: Size,
+    boot_shape: agentrun_domain::BootShape,
+    error: &EngineError,
+) -> Result<()> {
+    let now = core.now_ms();
+    let mut paused = entry.to_draft();
+    paused.updated_at_ms = now;
+    paused.record.size = size;
+    paused.record.boot_shape = boot_shape;
+    let record = failed(
+        operation,
+        Disposition::NotApplied,
+        &ErrorRecord::of(error),
+        now,
+    )?;
+    core.commit(
+        &operation.operation_id,
+        WriterUse::Step,
+        entry.sandbox_id,
+        Some(paused),
+        &[record],
+        None,
+    )?;
+    Ok(())
+}
+
+/// A refusal before the `resuming` commit writes the operation as `not_applied`.
+fn refuse_before_commit<D: Driver + 'static>(
+    core: &Core<D>,
+    operation: &OperationDraft,
+    error: &EngineError,
+) -> Result<()> {
+    let record = failed(
+        operation,
+        Disposition::NotApplied,
+        &ErrorRecord::of(error),
+        core.now_ms(),
+    )?;
+    core.commit(
+        &operation.operation_id,
+        WriterUse::Step,
+        operation.record.sandbox_id,
+        None,
+        &[record],
+        None,
+    )?;
+    Ok(())
+}
+
+/// Waits up to `wait` for the launch of the sandbox's previous VMM to be released: the VMM holds
+/// its capacity until it exits. A launch still held after the wait lets the resume go on.
+pub(crate) fn wait_release<D: Driver + 'static>(
+    core: &Core<D>,
+    sandbox: SandboxId,
+    wait: Duration,
+) {
+    let until = Instant::now() + wait;
+    loop {
+        let held = core
+            .live
+            .launches()
+            .iter()
+            .any(|(_, owner)| *owner == sandbox)
+            && core.live.filed(&sandbox).is_none();
+        if !held || Instant::now() >= until {
+            if held {
+                tracing::info!(%sandbox, "a resume goes on while its previous VMM still exits");
+            }
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Restores the row's checkpoint into its new run and commits `running`; settles a failure.
+pub(crate) fn restore_own<D: Driver + 'static>(
+    core: &Arc<Core<D>>,
+    restore: &OwnRestore<'_>,
+    guard: StartGuard<'_, D>,
+) -> Result<Arc<SandboxEntry>> {
+    let row = restore.row;
+    let sandbox = row.sandbox_id;
+    let operation_id = restore.operation.operation_id;
+    let template = row
+        .record
+        .start
+        .template_version
+        .clone()
+        .unwrap_or_default();
+    // A checkpoint of the disks alone is booted, not restored.
+    if let Some(checkpoint) = crate::entry::disk_pause::DiskCheckpoint::read(&restore.directory) {
+        let boot = crate::entry::disk_pause::ColdBoot {
+            row,
+            operation: operation_id,
+            checkpoint: &checkpoint,
+            directory: &restore.directory,
+            execution: restore.execution,
+            deadline: restore.deadline,
+        };
+        let booted = match crate::entry::disk_pause::cold_boot_vm(core, &boot, guard) {
+            Ok(booted) => booted,
+            Err(failure) => {
+                return Err(settle_failed_restore(
+                    core,
+                    row,
+                    restore.operation,
+                    failure,
+                )?);
+            }
+        };
+        // The booted guest mounts each scratch disk, fresh over its base.
+        let target = core.run_target(
+            sandbox,
+            row.record.tenancy,
+            restore.execution,
+            booted.live.backend_id,
+            booted.live.generation,
+        );
+        crate::entry::capture_mounts::mount_restored_scratch(core, &target, &booted.live.vm);
+        return commit_running(
+            core,
+            row,
+            restore.operation,
+            restore.execution,
+            booted.live,
+            booted.environment,
+        );
+    }
+    let cancel = CancelFlag::new();
+    let input = RestoreInput {
+        sandbox,
+        tenant: sandbox.tenant(),
+        tenancy: row.record.tenancy,
+        operation: operation_id,
+        checkpoint: &restore.directory,
+        template: &template,
+        generation: row.record.execution_generation,
+        execution: restore.execution,
+        deadline: restore.deadline,
+        cancel: &cancel,
+        after_restore: row.record.after_restore,
+    };
+    let live = match restore_vm(core, &input, guard) {
+        Ok(live) => live,
+        Err(failure) => {
+            return Err(settle_failed_restore(
+                core,
+                row,
+                restore.operation,
+                failure,
+            )?);
+        }
+    };
+    commit_restored(core, row, restore.operation, restore.execution, live)
+}
+
+/// The `running` commit of a restored run, with its new execution, and the handle filed.
+pub(crate) fn commit_restored<D: Driver + 'static>(
+    core: &Core<D>,
+    row: &Arc<SandboxEntry>,
+    operation: &OperationDraft,
+    execution: ExecutionId,
+    live: LiveVm<D::Vm>,
+) -> Result<Arc<SandboxEntry>> {
+    // The live filesystems its capture detached: the restored VM holds none of their devices,
+    // so each is attached and the guest mounts it again.
+    let target = core.run_target(
+        row.sandbox_id,
+        row.record.tenancy,
+        execution,
+        live.backend_id,
+        live.generation,
+    );
+    if let Err(error) = crate::entry::capture_mounts::attach_filesystems(
+        core,
+        &target,
+        &live.vm,
+        &operation.operation_id,
+    ) {
+        tracing::error!(sandbox = %row.sandbox_id, %error, "a restored guest's live filesystems were not attached");
+    }
+    // Then each scratch disk, from the restored VM's drive: fresh over its base where the
+    // capture dropped it.
+    crate::entry::capture_mounts::mount_restored_scratch(core, &target, &live.vm);
+    commit_running(core, row, operation, execution, live, None)
+}
+
+/// The `running` commit of a run restored or booted over the row's checkpoint, with its new
+/// execution and the environment a boot delivered, and the handle filed.
+fn commit_running<D: Driver + 'static>(
+    core: &Core<D>,
+    row: &Arc<SandboxEntry>,
+    operation: &OperationDraft,
+    execution: ExecutionId,
+    live: LiveVm<D::Vm>,
+    environment: Option<crate::entry::environment::EnvironmentView>,
+) -> Result<Arc<SandboxEntry>> {
+    let sandbox = row.sandbox_id;
+    let now = core.now_ms();
+    let mut running = row.to_draft();
+    running.state = NodeState::Running;
+    running.updated_at_ms = now;
+    running.record.execution_id = Some(execution);
+    running.record.execution_generation = live.generation;
+    running.record.backend_id = Some(live.backend_id);
+    running.record.deadline_ms = running_deadline(core, row.record.lifecycle.ttl_secs, now);
+    running.record.end_reason = None;
+    // A restored guest holds its environment under its own epoch, which a reseed renews: the
+    // next read asks the guest. A boot holds the revision it was delivered.
+    running.record.environment = match environment {
+        Some(view) => section(&view)?,
+        None => None,
+    };
+    let backend = live.backend_id;
+    let generation = live.generation;
+    // The live mounts' servers, released after the capture, are acquired again before the
+    // network, at the run's remount generation.
+    let mounted = core
+        .mounts
+        .set_up_live(
+            sandbox,
+            operation.operation_id,
+            row.record.tenancy,
+            generation,
+        )
+        .unwrap_or_else(|error| {
+            tracing::warn!(%sandbox, %error, "a restored run's live mounts were not set up");
+            crate::subsystems::MountedLive::default()
+        });
+    let forwards = (!mounted.forwards.is_empty()).then_some(mounted.forwards.as_slice());
+    if let Err(error) = crate::entry::admit::reopen_admission_with(
+        core,
+        &operation.operation_id,
+        row,
+        generation.0,
+        forwards,
+    ) {
+        tracing::warn!(%sandbox, %error, "a restored run was not admitted");
+    }
+    core.live.file(sandbox, live);
+    let done = applied(
+        operation,
+        Some(serde_json::json!({ "execution_id": execution.to_string() })),
+        now,
+    );
+    let running = core
+        .commit(
+            &operation.operation_id,
+            WriterUse::Step,
+            sandbox,
+            Some(running),
+            &[done],
+            None,
+        )?
+        .ok_or_else(|| EngineError::invalid("a running commit wrote no row"))?;
+    core.live.with_launch(&backend, |launch| {
+        if let Some(reservation) = &launch.reservation {
+            core.host_memory.guest_ready(reservation);
+        }
+    });
+    if !mounted.guest.is_empty() {
+        // The guest mounts each live mount at the new generation once it runs.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let remounted = core
+            .target(&running, backend, generation)
+            .ok_or_else(|| "a running row names no execution".to_owned())
+            .and_then(|target| {
+                core.guest
+                    .mount_live(&target, &mounted.guest, deadline)
+                    .map_err(|error| error.to_string())
+            })
+            .and_then(|()| {
+                core.mounts
+                    .activate(sandbox)
+                    .map_err(|error| error.to_string())
+            });
+        if let Err(error) = remounted {
+            tracing::warn!(%sandbox, %error, "a restored guest did not mount its live mounts");
+        }
+    }
+    Ok(running)
+}
+
+/// A restore of the row's own checkpoint that failed: where the node proved no VM of it runs,
+/// the row returns to `paused` on the checkpoint and the operation ends with its cause; where a
+/// VM may run, the row is quarantined and the operation is in doubt.
+pub(crate) fn settle_failed_restore<D: Driver + 'static>(
+    core: &Core<D>,
+    row: &Arc<SandboxEntry>,
+    operation: &OperationDraft,
+    failure: RestoreFailure<D::Vm>,
+) -> Result<EngineError> {
+    let sandbox = row.sandbox_id;
+    let now = core.now_ms();
+    match failure {
+        RestoreFailure::NotStarted(error) => {
+            let mut paused = row.to_draft();
+            paused.state = NodeState::Paused;
+            paused.updated_at_ms = now;
+            paused.record.backend_id = None;
+            paused.record.deadline_ms = NO_DEADLINE;
+            let record = failed(
+                operation,
+                Disposition::NotApplied,
+                &ErrorRecord::of(&error),
+                now,
+            )?;
+            core.commit(
+                &operation.operation_id,
+                WriterUse::Step,
+                sandbox,
+                Some(paused),
+                &[record],
+                None,
+            )?;
+            Ok(error)
+        }
+        RestoreFailure::InDoubt { vm, error } => {
+            let backend = vm.as_ref().map(|live| live.backend_id);
+            if let Some(live) = vm {
+                core.live.file(sandbox, live);
+            }
+            let mut quarantined = row.to_draft();
+            quarantined.state = NodeState::Quarantined;
+            quarantined.updated_at_ms = now;
+            quarantined.record.backend_id = backend;
+            let record = failed(
+                operation,
+                Disposition::Indeterminate,
+                &ErrorRecord::of(&error),
+                now,
+            )?;
+            core.commit(
+                &operation.operation_id,
+                WriterUse::Step,
+                sandbox,
+                Some(quarantined),
+                &[record],
+                Some(Intent::default()),
+            )?;
+            Ok(error)
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "resume.test.rs"]
+mod tests;

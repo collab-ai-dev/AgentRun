@@ -1,0 +1,1078 @@
+//! The engine's create of a start the wire names: the node control API's workload (a node-local
+//! create, a placed create) and the public create of a standalone node.
+//!
+//! A start binds its live mounts and, on a node with native networking, its network beside the
+//! create; a registered template or a published snapshot is resolved into what the engine
+//! fetches first. A boot that names warm stock is a build of stock under its key. A start's
+//! toolkit mounts and export path go to the engine, which checks them again and holds each image
+//! before the admission.
+//!
+//! A standalone public create binds its live mounts, its network (on a node with native
+//! networking; a standalone node holds no network policy, so a selection names an inline document
+//! or nothing) and its rate limits, each rate's burst the node's default; a boot that does not
+//! refuse warm delivery tries a take of the tenant's stock first.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use agentrun_api::models as public;
+use agentrun_domain::{MemResize, SandboxClass, SandboxLimits, Size, TokenRate, VcpusResize};
+use agentrun_error::{ErrorExt as _, InternalCode};
+use agentrun_identity::{ArtifactId, OperationId, SandboxId, SemanticDigest, TenantId, canon};
+use agentrun_internal_api::models as internal;
+use agentrun_mounts::{Declaration, LiveFsCapture};
+use agentrun_node::policies::{BoundPolicy, PolicyCatalog, PolicyError};
+use agentrun_node::subsystems::LiveMounts;
+use agentrun_node::{
+    CreateRequest, LifecyclePolicy, NetworkBinding, StartOptions, StartSource, StockBuild,
+};
+use agentrun_node_store::ExpiryAction;
+use snafu::ResultExt;
+
+use crate::error::{DomainSnafu, EncodeSnafu, IdentitySnafu, NodeApiError, Result};
+use crate::record::same_shape;
+
+/// The default and the ceiling of a create's wait.
+pub(crate) const CREATE_WAIT: Duration = Duration::from_secs(60);
+
+/// The semantic digest of a request body: its canonical JSON.
+pub(crate) fn digest_of<T: serde::Serialize>(
+    what: &'static str,
+    body: &T,
+) -> Result<SemanticDigest> {
+    let value = serde_json::to_value(body).context(EncodeSnafu { what })?;
+    let bytes = canon(&value).map_err(|error| NodeApiError::invalid(error.to_string()))?;
+    Ok(SemanticDigest::of_bytes(&bytes))
+}
+
+/// The artifact an authorized descriptor names.
+pub(crate) fn descriptor_artifact(
+    descriptor: &internal::AuthorizedArtifactDescriptor,
+) -> Result<ArtifactId> {
+    let text = descriptor
+        .held
+        .as_ref()
+        .map(|held| held.artifact_id.as_str())
+        .or_else(|| {
+            descriptor
+                .ready
+                .as_ref()
+                .map(|ready| ready.artifact_id.as_str())
+        })
+        .or_else(|| {
+            descriptor
+                .committed
+                .as_ref()
+                .map(|committed| committed.artifact_id.as_str())
+        })
+        .or_else(|| {
+            descriptor
+                .sealed
+                .as_ref()
+                .map(|sealed| sealed.artifact_id.as_str())
+        })
+        .ok_or_else(|| NodeApiError::invalid("the artifact descriptor names no artifact"))?;
+    ArtifactId::parse(text).context(IdentitySnafu { what: "artifact" })
+}
+
+fn refuse_some<T>(value: &Option<T>, what: &str) -> Result<()> {
+    match value {
+        Some(_) => Err(NodeApiError::unsupported(format!(
+            "{what} is not offered by this node"
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// The recording of the guest's diagnostics a create turns on; a request that turns it off,
+/// or names none, asks for nothing.
+fn diagnostics_ask(
+    enabled: bool,
+    period_secs: Option<u32>,
+    top_n: Option<u32>,
+    watermark_percent: Option<u32>,
+    include_cmdline: Option<bool>,
+) -> Result<Option<agentrun_node::DiagnosticsAsk>> {
+    if !enabled {
+        return Ok(None);
+    }
+    if period_secs.is_some_and(|secs| !(1..=60).contains(&secs))
+        || top_n.is_some_and(|n| !(1..=32).contains(&n))
+        || watermark_percent.is_some_and(|percent| percent > 100)
+    {
+        return Err(NodeApiError::invalid(
+            "diagnostics: a period of 1 to 60 s, a list of 1 to 32 and a watermark of at most 100",
+        ));
+    }
+    Ok(Some(agentrun_node::DiagnosticsAsk {
+        period_secs,
+        top_n,
+        watermark_percent,
+        include_cmdline: include_cmdline == Some(true),
+    }))
+}
+
+/// The recording a request's diagnostics turn on, checked; none asks for nothing.
+pub(crate) fn diagnostics_of(
+    asked: Option<&internal::SandboxDiagnosticsRequest>,
+) -> Result<Option<agentrun_node::DiagnosticsAsk>> {
+    match asked {
+        Some(d) => diagnostics_ask(
+            d.enabled,
+            d.period_secs,
+            d.top_n,
+            d.watermark_percent,
+            d.include_cmdline,
+        ),
+        None => Ok(None),
+    }
+}
+
+/// A start's environment, checked against the environment's bounds.
+fn environment_of(
+    env: Option<&std::collections::HashMap<String, String>>,
+) -> Result<BTreeMap<String, String>> {
+    let environment: BTreeMap<String, String> = env
+        .map(|env| env.clone().into_iter().collect())
+        .unwrap_or_default();
+    agentrun_node::check_environment(&environment)
+        .map_err(|error| NodeApiError::invalid(error.to_string()))?;
+    Ok(environment)
+}
+
+fn refuse_items<T>(value: &Option<Vec<T>>, what: &str) -> Result<()> {
+    match value {
+        Some(items) if !items.is_empty() => Err(NodeApiError::unsupported(format!(
+            "{what} is not offered by this node"
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// The toolkit mounts and export path a start names, as the engine takes them; the node checks
+/// them again before anything is admitted.
+pub(crate) fn toolkit_start(
+    mounts: Option<&Vec<internal::NodeToolkitMount>>,
+    export_path: Option<&String>,
+) -> agentrun_node::ToolkitStart {
+    agentrun_node::ToolkitStart {
+        mounts: mounts
+            .map(|mounts| {
+                mounts
+                    .iter()
+                    .map(|mount| agentrun_node::ToolkitMount {
+                        toolkit: mount.toolkit.clone(),
+                        digest: mount.digest.clone(),
+                        size_bytes: mount.size_bytes,
+                        path: mount.path.clone(),
+                        mode: match mount.mode {
+                            internal::NodeToolkitMountMode::Rw => agentrun_node::ToolkitMode::Rw,
+                            internal::NodeToolkitMountMode::Ro => agentrun_node::ToolkitMode::Ro,
+                        },
+                        index: mount.index,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        export_path: export_path.cloned(),
+        exports: Vec::new(),
+    }
+}
+
+/// [`toolkit_start`] with the exports a restored guest already holds: a restore elsewhere
+/// serves the checkpoint's toolkit mounts and exports at their indexes.
+pub(crate) fn restored_toolkits(
+    mounts: Option<&Vec<internal::NodeToolkitMount>>,
+    export_path: Option<&String>,
+    exports: Option<&Vec<internal::NodeExport>>,
+) -> agentrun_node::ToolkitStart {
+    let mut start = toolkit_start(mounts, export_path);
+    start.exports = exports
+        .map(|exports| {
+            exports
+                .iter()
+                .map(|export| agentrun_node::ExportEntry {
+                    toolkit: export.toolkit.clone(),
+                    name: export.name.clone(),
+                    digest: export.digest.clone(),
+                    size_bytes: export.size_bytes,
+                    index: export.index,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    start
+}
+
+/// The lifecycle policy of the wire's effective lifecycle.
+pub(crate) fn lifecycle_policy(policy: &internal::LifecyclePolicy) -> LifecyclePolicy {
+    LifecyclePolicy {
+        ttl_secs: policy.ttl_secs,
+        on_expiry: match policy.on_expiry {
+            Some(internal::ExpiryAction::Pause) => ExpiryAction::Pause,
+            _ => ExpiryAction::Kill,
+        },
+        expiry_pause_kind: policy.expiry_pause_kind.map(|kind| {
+            match kind {
+                internal::PauseKind::Memory => "memory",
+                internal::PauseKind::FilesystemOnly => "filesystem_only",
+            }
+            .to_owned()
+        }),
+        auto_resume: policy.auto_resume.unwrap_or(true),
+        idle_timeout_secs: policy.idle_timeout_secs,
+    }
+}
+
+/// The sandbox limits of the wire's limits.
+pub(crate) fn limits(limits: &internal::SandboxLimits) -> Result<SandboxLimits> {
+    let public: public::SandboxLimits = same_shape("limits", limits)?;
+    SandboxLimits::try_from(&public).context(DomainSnafu)
+}
+
+pub(crate) fn class(class: internal::SandboxClass) -> SandboxClass {
+    match class {
+        internal::SandboxClass::LatencySensitive => SandboxClass::LatencySensitive,
+        internal::SandboxClass::BestEffort => SandboxClass::BestEffort,
+    }
+}
+
+fn mem_resize(resize: &internal::MemResize) -> Result<MemResize> {
+    let public: public::MemResize = same_shape("a memory resize", resize)?;
+    MemResize::try_from(&public).context(DomainSnafu)
+}
+
+/// What a create runs under besides its start.
+#[derive(Clone, Debug)]
+pub(crate) struct Attempt {
+    /// The sandbox the attempt creates.
+    pub(crate) sandbox: SandboxId,
+    /// The create's placement operation, for a placed create.
+    pub(crate) placement_operation_id: Option<OperationId>,
+    /// The incarnation the request targets.
+    pub(crate) target_instance: Option<agentrun_identity::InstanceId>,
+    /// The last admission instant, Unix milliseconds.
+    pub(crate) not_after_ms: Option<i64>,
+    /// The create's semantic digest.
+    pub(crate) digest: SemanticDigest,
+}
+
+/// A registered artifact a start names, which a resolver turns into what the engine fetches.
+#[derive(Clone, Debug)]
+pub(crate) enum Registered {
+    /// A boot of a registered template the node may not hold.
+    Template(Box<internal::RegisteredTemplateRef>),
+    /// A restore of a published snapshot the node may not hold.
+    Snapshot(Box<internal::AuthorizedArtifactDescriptor>),
+}
+
+/// What a node workload starts: the engine's create, what it binds beside its request, the
+/// registered artifact it names, and the stock it builds where it builds warm stock.
+#[derive(Clone, Debug)]
+pub(crate) struct WorkloadStart {
+    pub(crate) create: CreateRequest,
+    pub(crate) options: StartOptions,
+    pub(crate) registered: Option<Registered>,
+    pub(crate) warm: Option<StockBuild>,
+}
+
+/// The stock a boot's warm specification builds: its key, egress open where it runs under its
+/// network, frozen where it says so. Stock is built with no request mount and never resizable.
+fn stock_build(
+    spec: Option<&internal::NodeWarmSpec>,
+    mounts: &LiveMounts,
+    resizable: bool,
+) -> Result<Option<StockBuild>> {
+    let Some(spec) = spec else {
+        return Ok(None);
+    };
+    if spec.key.is_empty() || spec.key.len() > WARM_KEY_MAX_BYTES {
+        return Err(NodeApiError::invalid("a warm key is 1 to 240 bytes"));
+    }
+    if !mounts.is_empty() {
+        return Err(NodeApiError::invalid(
+            "stock is built with no request mount",
+        ));
+    }
+    if resizable {
+        return Err(NodeApiError::invalid("stock is never resizable"));
+    }
+    Ok(Some(StockBuild {
+        key: spec.key.clone(),
+        network_open: spec.network_open.unwrap_or(false),
+        frozen: spec.frozen.unwrap_or(false),
+    }))
+}
+
+/// The most bytes of a warm key.
+const WARM_KEY_MAX_BYTES: usize = 240;
+
+/// The live mounts a start declares: its mounts bound by the engine's mount plane and the
+/// capture policy of its live filesystem.
+pub(crate) fn live_mounts(
+    mounts: Option<&Vec<internal::NodeMountDeclaration>>,
+    live_fs: Option<&internal::NodeLiveFs>,
+) -> Result<LiveMounts> {
+    let mounts = mounts
+        .map(|mounts| {
+            mounts
+                .iter()
+                .map(|mount| same_shape::<_, Declaration>("a mount declaration", mount))
+                .collect::<Result<Vec<_>>>()
+        })
+        .transpose()?
+        .unwrap_or_default();
+    if mounts.len() > MAX_MOUNTS {
+        return Err(NodeApiError::invalid(format!(
+            "at most {MAX_MOUNTS} mounts"
+        )));
+    }
+    let live_fs = live_fs
+        .map(|live_fs| {
+            same_shape::<_, LiveFsCapture>("a live filesystem capture", &live_fs.capture)
+        })
+        .transpose()?;
+    Ok(LiveMounts { mounts, live_fs })
+}
+
+/// What a start's network is bound with: whether the node runs a native network, and the
+/// policy catalog that names each binding by its effective digest.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Native {
+    /// The node runs a native network.
+    pub enabled: bool,
+    /// The catalog bindings are kept in.
+    pub catalog: Option<PolicyCatalog>,
+}
+
+impl From<bool> for Native {
+    fn from(enabled: bool) -> Self {
+        Native {
+            enabled,
+            catalog: None,
+        }
+    }
+}
+
+/// What synchronizes one tenant's policy catalog from the cell, holding the sync gate's place
+/// for the tenant, asking for `required` (the versions a start's binding misses), before
+/// `deadline`.
+pub trait PolicySync: Send + Sync + std::fmt::Debug {
+    /// Synchronizes `tenant` under `place`.
+    fn sync<'a>(
+        &'a self,
+        place: &'a agentrun_node::policies::SyncPlace,
+        tenant: TenantId,
+        required: Vec<internal::NetworkPolicyReference>,
+        deadline: tokio::time::Instant,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = std::result::Result<(), String>> + Send + 'a>,
+    >;
+}
+
+/// A create miss: a native start whose binding names a version the tenant's scope does not hold
+/// synchronizes the tenant within the start's own `budget`, waiting in the sync gate's queue
+/// while the tenant synchronizes already (whose answer may fill the miss). A start that misses
+/// nothing calls nothing; one whose sync fails or runs out its budget is refused
+/// `network_unavailable`, and the binding then names what is still missing.
+pub(crate) async fn ensure_policies(
+    native: &Native,
+    sync: Option<&Arc<dyn PolicySync>>,
+    tenant: &TenantId,
+    network: &internal::NodeNetworkInput,
+    budget: Duration,
+) -> Result<()> {
+    let (true, Some(catalog), Some(sync)) = (native.enabled, &native.catalog, sync) else {
+        return Ok(());
+    };
+    if catalog.missing_pins(tenant, &network.policy).is_empty() {
+        return Ok(());
+    }
+    let deadline = tokio::time::Instant::now() + budget;
+    let place = catalog
+        .wait_sync(*tenant, deadline)
+        .await
+        .map_err(policy_refusal)?;
+    // The sync this start waited behind may have filled the miss.
+    let missing = catalog.missing_pins(tenant, &network.policy);
+    if missing.is_empty() {
+        return Ok(());
+    }
+    sync.sync(&place, *tenant, missing, deadline)
+        .await
+        .map_err(|why| {
+            NodeApiError::refused(
+                InternalCode::NetworkUnavailable,
+                format!("the policies of tenant {tenant} were not synchronized: {why}"),
+            )
+        })
+}
+
+/// The node's answer to a network its catalog does not bind.
+fn policy_refusal(error: PolicyError) -> NodeApiError {
+    match error.status_code() {
+        agentrun_error::StatusCode::Internal(InternalCode::InvalidRequest) => {
+            NodeApiError::invalid(error.to_string())
+        }
+        agentrun_error::StatusCode::Internal(code) => {
+            NodeApiError::refused(code, error.to_string())
+        }
+        agentrun_error::StatusCode::Public(_) => {
+            NodeApiError::refused(InternalCode::NetworkUnavailable, error.to_string())
+        }
+    }
+}
+
+/// The network a start's egress is admitted under: on a node with native networking, the
+/// network's composition bound in the node's catalog and named by its effective digest (by its
+/// selection's canonical digest on a node that keeps no catalog); elsewhere none, and a start
+/// that requires a capability of the native network is refused.
+pub(crate) fn network_binding(
+    network: &internal::NodeNetworkInput,
+    tenant: &TenantId,
+    native: &Native,
+) -> Result<Option<NetworkBinding>> {
+    if !native.enabled {
+        if !network.required_capabilities.is_empty() {
+            return Err(NodeApiError::unsupported(
+                "a network the node's native network would serve",
+            ));
+        }
+        return Ok(None);
+    }
+    let Some(catalog) = &native.catalog else {
+        return Ok(Some(NetworkBinding {
+            policy_digest: digest_of("a network policy", &network.policy)?.to_string(),
+        }));
+    };
+    let bound = catalog
+        .bind(
+            tenant,
+            &network.policy,
+            network.inline.as_ref(),
+            network.inspection,
+            network.dns.as_ref(),
+        )
+        .map_err(policy_refusal)?;
+    Ok(Some(NetworkBinding {
+        policy_digest: bound.effective.to_string(),
+    }))
+}
+
+/// The binding a live update moves a run to, named as a start's is, and the composition the
+/// node's catalog bound (none on a node that keeps no catalog). A node with no native network
+/// carries no live update.
+pub(crate) fn update_binding(
+    network: &internal::NodeNetworkInput,
+    tenant: &TenantId,
+    native: &Native,
+) -> Result<(NetworkBinding, Option<BoundPolicy>)> {
+    if !native.enabled {
+        return Err(NodeApiError::unsupported(
+            "a live policy update: this node runs no native network",
+        ));
+    }
+    let Some(catalog) = &native.catalog else {
+        return Ok((
+            NetworkBinding {
+                policy_digest: digest_of("a network policy", &network.policy)?.to_string(),
+            },
+            None,
+        ));
+    };
+    let bound = catalog
+        .bind(
+            tenant,
+            &network.policy,
+            network.inline.as_ref(),
+            network.inspection,
+            network.dns.as_ref(),
+        )
+        .map_err(policy_refusal)?;
+    Ok((
+        NetworkBinding {
+            policy_digest: bound.effective.to_string(),
+        },
+        Some(bound),
+    ))
+}
+
+/// The binding a standalone node's live update moves a run to: the selection's inline document
+/// alone, under the inspection profile and the DNS servers of the binding `current` the run is
+/// admitted under (a live update keeps both).
+pub(crate) fn public_update_binding(
+    selection: &public::NetworkPolicySelection,
+    current: Option<&str>,
+    native: &Native,
+) -> Result<(NetworkBinding, Option<BoundPolicy>)> {
+    if !native.enabled {
+        return Err(NodeApiError::unsupported(
+            "a live policy update: this node runs no native network",
+        ));
+    }
+    if !selection.restrictions.is_empty()
+        || selection.grants.as_ref().is_some_and(|g| !g.is_empty())
+    {
+        return Err(NodeApiError::unsupported(
+            "a network policy reference: a standalone node holds no network policy",
+        ));
+    }
+    let Some(catalog) = &native.catalog else {
+        return Ok((
+            NetworkBinding {
+                policy_digest: digest_of("a network policy", selection)?.to_string(),
+            },
+            None,
+        ));
+    };
+    let kept = current
+        .and_then(|digest| catalog.binding(digest))
+        .ok_or_else(|| {
+            NodeApiError::refused(
+                InternalCode::NetworkUnavailable,
+                "the binding the run is admitted under is not held here",
+            )
+        })?;
+    let profile = if kept.inspected {
+        internal::NetworkInspectionProfile::HttpTlsSni
+    } else {
+        internal::NetworkInspectionProfile::Packet
+    };
+    let dns = (!kept.dns.is_empty()).then(|| internal::NetworkDns {
+        servers: kept
+            .dns
+            .iter()
+            .map(|server| internal::NetworkDnsServer {
+                address: server.ip().to_string(),
+                port: Some(u32::from(server.port())),
+            })
+            .collect(),
+    });
+    let inline: Option<internal::NetworkPolicyDocument> = selection
+        .inline
+        .as_ref()
+        .map(|document| same_shape("an inline network policy", document))
+        .transpose()?;
+    let bound = catalog
+        .bind_inline(inline.as_ref(), profile, dns.as_ref())
+        .map_err(policy_refusal)?;
+    Ok((
+        NetworkBinding {
+            policy_digest: bound.effective.to_string(),
+        },
+        Some(bound),
+    ))
+}
+
+/// Refuses a live update from the binding `current` to `next` that changes its DNS servers.
+pub(crate) fn check_update(
+    native: &Native,
+    current: Option<&str>,
+    next: Option<&BoundPolicy>,
+) -> Result<()> {
+    match (&native.catalog, current, next) {
+        (Some(catalog), Some(current), Some(next)) => {
+            catalog.check_update(current, next).map_err(policy_refusal)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The most mounts a start declares.
+const MAX_MOUNTS: usize = 16;
+
+/// The engine's start of a node workload, sized by `resources` where the start boots: its
+/// live mounts and its network beside the create, and the registered artifact a resolver
+/// resolves first.
+pub(crate) fn workload_start(
+    workload: &internal::NodeWorkload,
+    resources: Option<&internal::ResourceRequest>,
+    attempt: Attempt,
+    max_budget: Duration,
+    native: impl Into<Native>,
+) -> Result<WorkloadStart> {
+    let diagnostics = diagnostics_of(workload.diagnostics.as_ref())?;
+    if workload
+        .replica_period_secs
+        .is_some_and(|period| period < crate::mobility::MIN_REPLICA_PERIOD_SECS)
+    {
+        return Err(NodeApiError::invalid(
+            "a replica period is at least 30 seconds",
+        ));
+    }
+    let environment = environment_of(workload.env.as_ref())?;
+    let tenant = attempt.sandbox.tenant();
+    let network = network_binding(&workload.network, &tenant, &native.into())?;
+    if !workload.rootfs.is_empty()
+        && !workload
+            .rootfs
+            .contains(&internal::RootfsRealization::Assembled)
+    {
+        return Err(NodeApiError::unsupported(
+            "a root realization other than an assembled one",
+        ));
+    }
+    if workload.tenant_id != tenant.as_str() {
+        return Err(NodeApiError::invalid(
+            "the workload's tenant is not the sandbox's",
+        ));
+    }
+    let mut toolkits = agentrun_node::ToolkitStart::default();
+    // The start a registered version carries, in the template start's shape.
+    let mut application = None;
+    let (source, vcpus_max, resize, mounts, registered, warm) = match &workload.start {
+        internal::NodeStart::NodeBootConfigured(boot) => {
+            toolkits = toolkit_start(boot.toolkit_mounts.as_ref(), boot.export_path.as_ref());
+            let mounts = live_mounts(boot.mounts.as_ref(), boot.live_fs.as_ref())?;
+            let resizable = boot.vcpus_max.is_some() || boot.mem_resize.is_some();
+            let warm = stock_build(boot.warm.as_ref(), &mounts, resizable)?;
+            (
+                StartSource::Template {
+                    reference: boot.template_ref.clone(),
+                },
+                boot.vcpus_max,
+                boot.mem_resize.as_ref(),
+                mounts,
+                None,
+                warm,
+            )
+        }
+        // The node that holds the snapshot restores it as it lies; any other fetches its
+        // publication, as a restore of a registered template's snapshot does.
+        internal::NodeStart::NodeRestoreSnapshotConfigured(restore) => (
+            StartSource::Checkpoint {
+                artifact_id: descriptor_artifact(&restore.source)?,
+            },
+            None,
+            None,
+            live_mounts(restore.mounts.as_ref(), restore.live_fs.as_ref())?,
+            Some(Registered::Snapshot(Box::new(restore.source.clone()))),
+            None,
+        ),
+        internal::NodeStart::NodeBootRegistered(boot) => {
+            toolkits = toolkit_start(boot.toolkit_mounts.as_ref(), boot.export_path.as_ref());
+            application = start_of(boot.application.as_ref())?;
+            let mounts = live_mounts(boot.mounts.as_ref(), boot.live_fs.as_ref())?;
+            let resizable = boot.vcpus_max.is_some() || boot.mem_resize.is_some();
+            let warm = stock_build(boot.warm.as_ref(), &mounts, resizable)?;
+            (
+                StartSource::Template {
+                    reference: boot.registered.artifact_id.clone(),
+                },
+                boot.vcpus_max,
+                boot.mem_resize.as_ref(),
+                mounts,
+                Some(Registered::Template(Box::new(boot.registered.clone()))),
+                warm,
+            )
+        }
+        internal::NodeStart::NodeRestoreSnapshotRegistered(restore) => {
+            application = start_of(restore.application.as_ref())?;
+            (
+                StartSource::Checkpoint {
+                    artifact_id: descriptor_artifact(&restore.source)?,
+                },
+                None,
+                None,
+                live_mounts(restore.mounts.as_ref(), restore.live_fs.as_ref())?,
+                Some(Registered::Snapshot(Box::new(restore.source.clone()))),
+                None,
+            )
+        }
+        internal::NodeStart::NodeRestoreStartupLocal(restore) => {
+            toolkits = toolkit_start(
+                restore.toolkit_mounts.as_ref(),
+                restore.export_path.as_ref(),
+            );
+            refuse_some(&restore.warm, "warm stock of a startup checkpoint")?;
+            (
+                StartSource::Startup {
+                    template: restore.template_ref.clone(),
+                },
+                None,
+                None,
+                live_mounts(restore.mounts.as_ref(), restore.live_fs.as_ref())?,
+                None,
+                None,
+            )
+        }
+        // A registered template's startup checkpoint is a published checkpoint of its owner:
+        // the node that holds it restores it as it lies, any other fetches its publication.
+        internal::NodeStart::NodeRestoreStartupRegistered(restore) => {
+            toolkits = toolkit_start(
+                restore.toolkit_mounts.as_ref(),
+                restore.export_path.as_ref(),
+            );
+            refuse_some(&restore.warm, "warm stock of a startup checkpoint")?;
+            application = start_of(restore.application.as_ref())?;
+            (
+                StartSource::Checkpoint {
+                    artifact_id: descriptor_artifact(&restore.source)?,
+                },
+                None,
+                None,
+                live_mounts(restore.mounts.as_ref(), restore.live_fs.as_ref())?,
+                Some(Registered::Snapshot(Box::new(restore.source.clone()))),
+                None,
+            )
+        }
+    };
+    let boot = matches!(source, StartSource::Template { .. });
+    let size = match resources.filter(|_| boot) {
+        Some(resources) => {
+            Some(Size::new(resources.vcpus, resources.mem_mib).context(DomainSnafu)?)
+        }
+        None => None,
+    };
+    let budget = Duration::from_millis(workload.budget_ms);
+    if budget.is_zero() || budget > max_budget {
+        return Err(NodeApiError::invalid(
+            "budget_ms is above 0 and at most the node's longest create budget",
+        ));
+    }
+    let create = CreateRequest {
+        sandbox_id: attempt.sandbox,
+        placement_operation_id: attempt.placement_operation_id,
+        target_instance: attempt.target_instance,
+        not_after_ms: attempt.not_after_ms,
+        budget,
+        digest: attempt.digest,
+        source,
+        size,
+        vcpus_resize: vcpus_max
+            .map(VcpusResize::new)
+            .transpose()
+            .context(DomainSnafu)?,
+        mem_resize: resize.map(mem_resize).transpose()?,
+        class: class(workload.class),
+        limits: limits(&workload.limits)?,
+        lifecycle: lifecycle_policy(&workload.effective_lifecycle),
+        labels: workload
+            .labels
+            .clone()
+            .into_iter()
+            .collect::<BTreeMap<_, _>>(),
+        metadata: BTreeMap::new(),
+        disk_mib: resources
+            .filter(|_| boot)
+            .map(|resources| resources.disk_mib)
+            .filter(|disk| *disk > 0),
+    };
+    let restore = matches!(create.source, StartSource::Checkpoint { .. });
+    if workload.restart_application == Some(true) && !restore {
+        return Err(NodeApiError::invalid(
+            "an application is replaced after a restore, not a boot",
+        ));
+    }
+    if workload
+        .archive_after_secs
+        .is_some_and(|_| workload.archive_target == internal::ArchiveTarget::None)
+    {
+        return Err(NodeApiError::invalid(
+            "an archive delay needs an archive target",
+        ));
+    }
+    Ok(WorkloadStart {
+        create,
+        options: StartOptions {
+            mounts,
+            network,
+            environment,
+            archive_target: Some(workload.archive_target.to_string()),
+            archive_after_secs: workload.archive_after_secs.filter(|secs| *secs > 0),
+            early_kill: workload.memory_guard.as_ref().map(|guard| guard.early_kill),
+            restart_application: workload.restart_application == Some(true),
+            diagnostics,
+            replica_period_secs: workload.replica_period_secs,
+            toolkits,
+            start: application,
+            ..StartOptions::default()
+        },
+        registered,
+        warm,
+    })
+}
+
+/// A registered version's start as the engine takes it: the template start's shape.
+fn start_of(start: Option<&internal::TemplateStart>) -> Result<Option<serde_json::Value>> {
+    start
+        .map(|start| {
+            serde_json::to_value(start).map_err(|error| {
+                NodeApiError::invalid(format!("a registered version's start: {error}"))
+            })
+        })
+        .transpose()
+}
+
+/// What a standalone public create starts: the engine's create, what it binds beside it, the
+/// network it names, and whether a take of warm stock goes first.
+#[derive(Clone, Debug)]
+pub(crate) struct PublicStart {
+    pub(crate) create: CreateRequest,
+    pub(crate) options: StartOptions,
+    /// The network the create names; none takes the covering warm profile's.
+    pub(crate) network: Option<public::NetworkInput>,
+    /// A boot that does not refuse warm delivery and asks no resize: a take goes first.
+    pub(crate) take_first: bool,
+}
+
+/// The burst of a standalone create's rate, in seconds: the node's default class burst.
+pub(crate) const RATE_BURST_SECS: u32 = 30;
+
+/// The limits of a public create: each rate as asked, with the node's burst; a rate that limits
+/// nothing is no rate.
+pub(crate) fn public_limits(asked: Option<&public::LimitsRequest>) -> Result<SandboxLimits> {
+    let Some(asked) = asked else {
+        return Ok(SandboxLimits::UNLIMITED);
+    };
+    let rate = |rate: Option<&public::RateRequest>| -> Result<Option<TokenRate>> {
+        match rate {
+            Some(rate) if rate.bytes_per_sec.is_some() || rate.operations_per_sec.is_some() => {
+                TokenRate::new(rate.bytes_per_sec, rate.operations_per_sec, RATE_BURST_SECS)
+                    .map(Some)
+                    .context(DomainSnafu)
+            }
+            _ => Ok(None),
+        }
+    };
+    Ok(SandboxLimits::new(
+        rate(asked.disk.as_ref())?,
+        rate(asked.egress.as_ref())?,
+    ))
+}
+
+/// The network a public create's egress is admitted under: only a node with native networking
+/// gives one, and a standalone node holds no network policy, so the selection names an inline
+/// document or nothing; the binding names the selection by its canonical digest.
+pub(crate) fn public_network_binding(
+    network: &public::NetworkInput,
+    native: &Native,
+) -> Result<NetworkBinding> {
+    if !native.enabled {
+        return Err(NodeApiError::unsupported(
+            "a network: this node runs no native network",
+        ));
+    }
+    let policy = &network.policy;
+    if !policy.restrictions.is_empty() || policy.grants.as_ref().is_some_and(|g| !g.is_empty()) {
+        return Err(NodeApiError::unsupported(
+            "a network policy reference: a standalone node holds no network policy",
+        ));
+    }
+    let Some(catalog) = &native.catalog else {
+        return Ok(NetworkBinding {
+            policy_digest: digest_of("a network policy", policy)?.to_string(),
+        });
+    };
+    let inline: Option<internal::NetworkPolicyDocument> = policy
+        .inline
+        .as_ref()
+        .map(|document| same_shape("an inline network policy", document))
+        .transpose()?;
+    let profile: internal::NetworkInspectionProfile =
+        same_shape("an inspection profile", &network.inspection)?;
+    let dns: Option<internal::NetworkDns> = network
+        .dns
+        .as_ref()
+        .map(|dns| same_shape("a network's DNS servers", dns))
+        .transpose()?;
+    let bound = catalog
+        .bind_inline(inline.as_ref(), profile, dns.as_ref())
+        .map_err(policy_refusal)?;
+    Ok(NetworkBinding {
+        policy_digest: bound.effective.to_string(),
+    })
+}
+
+/// The live mounts of a public create: a create with mounts names `live_fs`, one with none
+/// names none.
+pub(crate) fn public_live_mounts(
+    mounts: Option<&Vec<public::MountDeclaration>>,
+    live_fs: Option<&public::LiveFs>,
+) -> Result<LiveMounts> {
+    let mounts = mounts.map(Vec::as_slice).unwrap_or_default();
+    if mounts.is_empty() != live_fs.is_none() {
+        return Err(NodeApiError::invalid(
+            "a create with mounts names live_fs, and one with none names none",
+        ));
+    }
+    if mounts.len() > MAX_MOUNTS {
+        return Err(NodeApiError::invalid(format!(
+            "at most {MAX_MOUNTS} mounts"
+        )));
+    }
+    let mounts = mounts
+        .iter()
+        .map(|mount| same_shape::<_, Declaration>("a mount declaration", mount))
+        .collect::<Result<Vec<_>>>()?;
+    let live_fs = live_fs
+        .map(|live_fs| {
+            same_shape::<_, LiveFsCapture>("a live filesystem capture", &live_fs.capture)
+        })
+        .transpose()?;
+    Ok(LiveMounts { mounts, live_fs })
+}
+
+/// The engine's start of a standalone public create, on a node with native networking where
+/// `native` says so.
+pub(crate) fn public_start(
+    request: &public::CreateSandboxRequest,
+    sandbox: SandboxId,
+    digest: SemanticDigest,
+    budget: Duration,
+    native: impl Into<Native>,
+) -> Result<PublicStart> {
+    let native = native.into();
+    refuse_some(&request.exports, "an export")?;
+    let diagnostics = match &request.diagnostics {
+        Some(d) => diagnostics_ask(
+            d.enabled,
+            d.period_secs,
+            d.top_n,
+            d.watermark_percent,
+            d.include_cmdline,
+        )?,
+        None => None,
+    };
+    refuse_some(&request.source_policy, "a source policy")?;
+    refuse_items(&request.toolkits, "a toolkit")?;
+    let environment = environment_of(request.env.as_ref())?;
+    if let Some(labels) = &request.labels {
+        agentrun_domain::check_labels(labels.len()).context(DomainSnafu)?;
+    }
+    let mounts = public_live_mounts(request.mounts.as_ref(), request.live_fs.as_ref())?;
+    let network = request
+        .network
+        .as_ref()
+        .map(|network| public_network_binding(network, &native))
+        .transpose()?;
+    let (source, size, vcpus_resize, mem_resize) = match &request.source {
+        public::CreateSource::BootSource(boot) => {
+            let size = match (boot.vcpus, boot.mem_mib) {
+                (None, None) => None,
+                (Some(vcpus), Some(mem_mib)) => {
+                    Some(Size::new(vcpus, mem_mib).context(DomainSnafu)?)
+                }
+                _ => {
+                    return Err(NodeApiError::invalid(
+                        "a boot names vcpus and mem_mib together or neither",
+                    ));
+                }
+            };
+            (
+                StartSource::Template {
+                    reference: boot.template.clone(),
+                },
+                size,
+                boot.vcpus_resize
+                    .as_ref()
+                    .map(VcpusResize::try_from)
+                    .transpose()
+                    .context(DomainSnafu)?,
+                boot.mem_resize
+                    .as_ref()
+                    .map(MemResize::try_from)
+                    .transpose()
+                    .context(DomainSnafu)?,
+            )
+        }
+        public::CreateSource::RestoreSource(restore) => match &restore.from {
+            public::RestoreFrom::SnapshotRestore(snapshot) => (
+                StartSource::Checkpoint {
+                    artifact_id: ArtifactId::parse(&snapshot.snapshot)
+                        .context(IdentitySnafu { what: "snapshot" })?,
+                },
+                None,
+                None,
+                None,
+            ),
+            public::RestoreFrom::StartupRestore(_) => (
+                StartSource::Startup {
+                    template: restore.template.clone(),
+                },
+                None,
+                None,
+                None,
+            ),
+        },
+    };
+    let lifecycle = request
+        .lifecycle
+        .as_ref()
+        .map_or_else(LifecyclePolicy::default, public_lifecycle);
+    let take_first = matches!(source, StartSource::Template { .. })
+        && vcpus_resize.is_none()
+        && mem_resize.is_none()
+        && request
+            .delivery
+            .as_ref()
+            .and_then(|delivery| delivery.warm)
+            .unwrap_or_default()
+            != public::delivery::Warm::Never;
+    let create = CreateRequest {
+        sandbox_id: sandbox,
+        placement_operation_id: None,
+        target_instance: None,
+        not_after_ms: None,
+        budget,
+        digest,
+        source,
+        size,
+        vcpus_resize,
+        mem_resize,
+        class: request
+            .class
+            .map_or(SandboxClass::LatencySensitive, SandboxClass::from),
+        limits: public_limits(request.limits.as_ref())?,
+        lifecycle,
+        labels: request
+            .labels
+            .clone()
+            .unwrap_or_default()
+            .into_iter()
+            .collect(),
+        metadata: BTreeMap::new(),
+        disk_mib: None,
+    };
+    let restart_application = request.restart_application == Some(true);
+    Ok(PublicStart {
+        // Warm stock takes a tenant's environment only with a restart of its application.
+        take_first: take_first && (environment.is_empty() || restart_application),
+        create,
+        options: StartOptions {
+            mounts,
+            network,
+            environment,
+            early_kill: request.memory_guard.as_ref().map(|guard| guard.early_kill),
+            restart_application,
+            diagnostics,
+            ..StartOptions::default()
+        },
+        network: request.network.clone(),
+    })
+}
+
+/// The lifecycle policy a public request names.
+pub(crate) fn public_lifecycle(asked: &public::LifecycleRequest) -> LifecyclePolicy {
+    LifecyclePolicy {
+        ttl_secs: asked.ttl_secs,
+        on_expiry: match asked.on_expiry {
+            Some(public::ExpiryAction::Pause) => ExpiryAction::Pause,
+            _ => ExpiryAction::Kill,
+        },
+        expiry_pause_kind: asked.expiry_pause_kind.map(|kind| {
+            match kind {
+                public::PauseKind::Memory => "memory",
+                public::PauseKind::FilesystemOnly => "filesystem_only",
+            }
+            .to_owned()
+        }),
+        auto_resume: asked.auto_resume.unwrap_or(true),
+        idle_timeout_secs: asked.idle_timeout_secs,
+    }
+}
+
+#[cfg(test)]
+#[path = "start.test.rs"]
+mod tests;

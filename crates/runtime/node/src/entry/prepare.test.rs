@@ -1,0 +1,205 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::time::Duration;
+
+use agentrun_guest_wire::operations::{ReclaimResult, ReclaimStep};
+use agentrun_identity::{ArtifactId, ArtifactPurpose, OperationId, Uuid};
+use agentrun_node_store::NodeState;
+
+use super::{BUILD_GRACE, build_lifecycle};
+use crate::EngineError;
+use crate::entry::StartupBuildSettings;
+use crate::subsystems::CommandEnd;
+use crate::testing::{FakeNode, sandbox};
+
+fn running(node: &FakeNode) -> agentrun_identity::SandboxId {
+    let id = sandbox();
+    node.engine().create(node.boot_request(id)).unwrap();
+    id
+}
+
+fn gone(node: &FakeNode, id: agentrun_identity::SandboxId) -> bool {
+    node.engine()
+        .store()
+        .live_rows()
+        .iter()
+        .all(|row| row.sandbox_id != id || row.state != NodeState::Running)
+}
+
+#[test]
+fn a_build_settles_trims_sheds_stops_and_captures_as_its_artifact() {
+    let node = FakeNode::new();
+    let id = running(&node);
+    let operation = OperationId::from_uuid(Uuid::now_v7());
+    let artifact = ArtifactId::of_operation(
+        false,
+        id.tenant(),
+        operation,
+        ArtifactPurpose::StartupCheckpoint,
+    );
+    let captured = node
+        .engine()
+        .capture_startup(id, operation, Some(artifact), false)
+        .unwrap();
+    assert_eq!(captured, artifact);
+    assert!(node.engine().holds_artifact(&artifact));
+    assert!(gone(&node, id), "the build sandbox ended");
+    let script = node.guest.script.lock();
+    assert_eq!(
+        script.commands,
+        [(id, vec!["ls".to_owned(), "-al".to_owned(), "/".to_owned()])]
+    );
+    let steps: Vec<_> = script
+        .reclaims
+        .iter()
+        .filter(|(sandbox, ..)| *sandbox == id)
+        .map(|(_, _, steps)| steps.clone())
+        .collect();
+    assert_eq!(
+        steps,
+        [vec![ReclaimStep::Fstrim], vec![ReclaimStep::StopReclaim]],
+        "the trim, then the shed with the stop last"
+    );
+    // No hook ran: a registered build's capture runs none.
+    assert!(script.hooks.iter().all(|(sandbox, ..)| *sandbox != id));
+}
+
+#[test]
+fn the_shed_carries_the_configured_steps_before_the_stop() {
+    let node = FakeNode::local_with(|settings| {
+        settings.startup_build.reclaim_steps = vec![ReclaimStep::Sync, ReclaimStep::DropCaches];
+        settings.startup_build.settle_commands = Vec::new();
+    });
+    let id = running(&node);
+    let operation = OperationId::from_uuid(Uuid::now_v7());
+    node.engine()
+        .capture_startup(id, operation, None, false)
+        .unwrap();
+    let script = node.guest.script.lock();
+    assert!(script.commands.is_empty());
+    let (_, key, steps) = script.reclaims.last().unwrap();
+    assert_eq!(
+        steps,
+        &[
+            ReclaimStep::Sync,
+            ReclaimStep::DropCaches,
+            ReclaimStep::StopReclaim
+        ]
+    );
+    assert_eq!(key, &format!("{operation}:shed"));
+}
+
+#[test]
+fn a_stop_answered_unsupported_passes_and_a_failed_step_fails_the_build() {
+    let node = FakeNode::new();
+    node.guest
+        .script
+        .lock()
+        .reclaim_answers
+        .insert(ReclaimStep::StopReclaim, ReclaimResult::Unsupported);
+    let id = running(&node);
+    let operation = OperationId::from_uuid(Uuid::now_v7());
+    assert!(
+        node.engine()
+            .capture_startup(id, operation, None, false)
+            .is_ok()
+    );
+
+    for answer in [ReclaimResult::Failed, ReclaimResult::TimedOut] {
+        node.guest
+            .script
+            .lock()
+            .reclaim_answers
+            .insert(ReclaimStep::StopReclaim, answer);
+        let id = running(&node);
+        let error = node
+            .engine()
+            .capture_startup(id, OperationId::from_uuid(Uuid::now_v7()), None, false)
+            .unwrap_err();
+        assert!(
+            matches!(error, EngineError::StartFailed { .. }),
+            "{answer}: {error}"
+        );
+        assert!(!agentrun_error::ErrorExt::is_retryable(&error));
+        assert!(gone(&node, id), "a failed build ends its sandbox");
+    }
+}
+
+#[test]
+fn a_failed_trim_is_logged_and_the_build_goes_on() {
+    let node = FakeNode::new();
+    node.guest
+        .script
+        .lock()
+        .reclaim_answers
+        .insert(ReclaimStep::Fstrim, ReclaimResult::Failed);
+    let id = running(&node);
+    assert!(
+        node.engine()
+            .capture_startup(id, OperationId::from_uuid(Uuid::now_v7()), None, false)
+            .is_ok()
+    );
+}
+
+#[test]
+fn a_settle_command_whose_end_is_unseen_fails_the_build_and_others_pass() {
+    let node = FakeNode::new();
+    for end in [
+        CommandEnd::Exited { exit_code: 2 },
+        CommandEnd::Refused {
+            reason: "no root in this tenant".to_owned(),
+        },
+        CommandEnd::TimedOut,
+    ] {
+        node.guest.script.lock().command_end = Some(end.clone());
+        let id = running(&node);
+        assert!(
+            node.engine()
+                .capture_startup(id, OperationId::from_uuid(Uuid::now_v7()), None, false)
+                .is_ok(),
+            "{end:?} goes on"
+        );
+    }
+    node.guest.script.lock().command_end = Some(CommandEnd::Unseen {
+        reason: "the stream closed".to_owned(),
+    });
+    let id = running(&node);
+    let error = node
+        .engine()
+        .capture_startup(id, OperationId::from_uuid(Uuid::now_v7()), None, false)
+        .unwrap_err();
+    assert!(matches!(error, EngineError::StartFailed { .. }), "{error}");
+    assert!(gone(&node, id));
+}
+
+#[test]
+fn a_build_sandbox_lives_its_budget_plus_the_grace() {
+    let policy = build_lifecycle(Duration::from_millis(60_500));
+    assert_eq!(policy.ttl_secs, Some(61 + BUILD_GRACE.as_secs()));
+    assert_eq!(policy.on_expiry, agentrun_node_store::ExpiryAction::Kill);
+    assert!(!policy.auto_resume);
+    assert_eq!(policy.idle_timeout_secs, Some(0));
+}
+
+#[test]
+fn the_build_settings_come_from_the_node_file() {
+    let mut template = agentrun_node_config::TemplateSettings::default();
+    let reclaim = agentrun_node_config::ReclaimSettings::default();
+    let settings = StartupBuildSettings::from_config(&template, &reclaim).unwrap();
+    assert_eq!(settings, StartupBuildSettings::default());
+    template.startup_reclaim.steps = vec!["sync".to_owned(), "compact_memory".to_owned()];
+    template.startup_settle.wait_ms = 0;
+    let settings = StartupBuildSettings::from_config(&template, &reclaim).unwrap();
+    assert_eq!(
+        settings.reclaim_steps,
+        [ReclaimStep::Sync, ReclaimStep::CompactMemory]
+    );
+    assert_eq!(settings.settle_wait, Duration::ZERO);
+    for refused in ["stop_reclaim", "fstrim", "nap"] {
+        template.startup_reclaim.steps = vec![refused.to_owned()];
+        assert!(
+            StartupBuildSettings::from_config(&template, &reclaim).is_err(),
+            "{refused}"
+        );
+    }
+}

@@ -1,0 +1,183 @@
+use std::collections::HashMap;
+
+use agentrun_api::models::{CreateSource, ExpiryAction, PauseKind, RestoreFrom};
+use agentrun_identity::{TemplateVersion, TenantId};
+use serde_json::json;
+
+use super::{CreatePlan, check_env_vars, source};
+use crate::backend::ResolvedTemplate;
+use crate::egress::Egress;
+use crate::wire::decode;
+use crate::wire::models::NewSandbox;
+
+fn caller() -> TenantId {
+    TenantId::parse("tenant01").unwrap()
+}
+
+fn body(value: serde_json::Value) -> NewSandbox {
+    decode(value.to_string().as_bytes()).unwrap()
+}
+
+fn plan(value: serde_json::Value) -> crate::error::Result<CreatePlan> {
+    CreatePlan::new(body(value), caller())
+}
+
+#[test]
+fn the_sdk_default_create_translates_to_a_kill_at_fifteen_seconds() {
+    // What the SDK sends when the caller names nothing but the template.
+    let plan = plan(json!({
+        "templateID": "base",
+        "autoPause": false,
+        "autoResume": {"enabled": false},
+        "metadata": {},
+        "envVars": {},
+        "secure": true,
+        "allow_internet_access": true
+    }))
+    .unwrap();
+    assert_eq!(plan.template.to_string(), "tenant01/base");
+    assert_eq!(plan.alias, "base");
+    assert_eq!(plan.lifecycle.ttl_secs, Some(15));
+    assert_eq!(plan.lifecycle.on_expiry, Some(ExpiryAction::Kill));
+    assert_eq!(plan.lifecycle.expiry_pause_kind, None);
+    assert_eq!(plan.lifecycle.auto_resume, Some(false));
+    // Empty maps are absent, so the template's defaults apply.
+    assert_eq!(plan.labels, None);
+    assert_eq!(plan.env, None);
+    assert_eq!(plan.mounts, None);
+    assert_eq!(plan.egress, Egress::Default);
+}
+
+#[test]
+fn every_field_translates() {
+    let plan = plan(json!({
+        "templateID": "other001/py:4",
+        "timeout": 600,
+        "autoPause": true,
+        "autoPauseMemory": false,
+        "autoResume": {"enabled": true},
+        "metadata": {"app": "web"},
+        "envVars": {"MODE": "prod", "_X1": ""},
+        "network": {"denyOut": ["0.0.0.0/0"], "allowOut": ["example.com"], "allowPublicTraffic": false},
+        "volumeMounts": [{"name": "s3://data", "path": "/mnt/data"}]
+    }))
+    .unwrap();
+    assert_eq!(plan.template.to_string(), "other001/py@4");
+    assert_eq!(plan.alias, "other001/py:4");
+    assert_eq!(plan.lifecycle.ttl_secs, Some(600));
+    assert_eq!(plan.lifecycle.on_expiry, Some(ExpiryAction::Pause));
+    assert_eq!(
+        plan.lifecycle.expiry_pause_kind,
+        Some(PauseKind::FilesystemOnly)
+    );
+    assert_eq!(plan.lifecycle.auto_resume, Some(true));
+    assert_eq!(plan.labels.as_ref().unwrap()["app"], "web");
+    assert_eq!(plan.env.as_ref().unwrap()["MODE"], "prod");
+    assert!(matches!(plan.egress, Egress::Inline(_)));
+    let (mounts, _) = plan.mounts.clone().unwrap();
+    assert_eq!(mounts[0].name, "vol0");
+
+    let source = CreateSource::BootSource(Default::default());
+    let request = plan.request(source.clone(), None);
+    assert_eq!(request.source, source);
+    assert_eq!(request.lifecycle.unwrap().ttl_secs, Some(600));
+    assert!(request.labels.is_some());
+    assert!(request.env.is_some());
+    assert!(request.mounts.is_some());
+    assert!(request.live_fs.is_some());
+    assert!(request.network.is_none());
+    assert!(request.timeout_secs.is_none());
+}
+
+#[test]
+fn auto_pause_memory_matters_only_with_auto_pause() {
+    let plan = plan(json!({"templateID": "base", "autoPauseMemory": false})).unwrap();
+    assert_eq!(plan.lifecycle.on_expiry, Some(ExpiryAction::Kill));
+    assert_eq!(plan.lifecycle.expiry_pause_kind, None);
+    let plan = super::CreatePlan::new(
+        body(json!({"templateID": "base", "autoPause": true, "autoPauseMemory": true})),
+        caller(),
+    )
+    .unwrap();
+    assert_eq!(plan.lifecycle.expiry_pause_kind, None);
+}
+
+#[test]
+fn refused_fields_name_themselves() {
+    for (value, field) in [
+        (json!({"templateID": "base", "mcp": {"servers": {}}}), "mcp"),
+        (
+            json!({"templateID": "base", "network": {"maskRequestHost": "${PORT}.example"}}),
+            "network.maskRequestHost",
+        ),
+        (
+            json!({"templateID": "base", "network": {"rules": {"example.com": []}}}),
+            "network.rules",
+        ),
+    ] {
+        let error = plan(value).unwrap_err();
+        let answer = error.answer();
+        assert_eq!(answer.status, 400);
+        assert!(answer.message.starts_with(field), "{}", answer.message);
+    }
+}
+
+#[test]
+fn environment_names_values_and_totals_follow_the_native_rules() {
+    let ok: HashMap<String, String> = [("A".to_owned(), "x".repeat(32_768))].into();
+    assert!(check_env_vars(&ok).is_ok());
+    for name in ["", "1A", "A-B", "A B", "\u{e9}", &"A".repeat(257)] {
+        let env: HashMap<String, String> = [(name.to_owned(), String::new())].into();
+        assert_eq!(
+            check_env_vars(&env).unwrap_err().answer().status,
+            400,
+            "{name:?}"
+        );
+    }
+    let reserved: HashMap<String, String> =
+        [("AGENTRUN_INTERNAL_TOKEN".to_owned(), String::new())].into();
+    assert!(
+        check_env_vars(&reserved)
+            .unwrap_err()
+            .to_string()
+            .contains("reserved")
+    );
+    let long: HashMap<String, String> = [("A".to_owned(), "x".repeat(32_769))].into();
+    assert_eq!(check_env_vars(&long).unwrap_err().answer().status, 400);
+    // Five values of 32 KiB pass each value's bound but not the 128 KiB total.
+    let total: HashMap<String, String> = (0..5)
+        .map(|i| (format!("V{i}"), "x".repeat(32_000)))
+        .collect();
+    assert_eq!(check_env_vars(&total).unwrap_err().answer().status, 400);
+    let many: HashMap<String, String> =
+        (0..129).map(|i| (format!("V{i}"), String::new())).collect();
+    assert_eq!(check_env_vars(&many).unwrap_err().answer().status, 400);
+}
+
+fn resolved(startup_ready: bool) -> ResolvedTemplate {
+    ResolvedTemplate {
+        version: TemplateVersion::parse("tenant01/base@2").unwrap(),
+        artifact_id: "art1-tenant01-0123456789ab7123a123456789abcdef0".to_owned(),
+        envd: true,
+        envd_version: "0.5.28".to_owned(),
+        startup_ready,
+    }
+}
+
+#[test]
+fn a_ready_startup_checkpoint_makes_the_start_a_restore_of_the_exact_version() {
+    match source(&resolved(true)) {
+        CreateSource::RestoreSource(restore) => {
+            assert_eq!(restore.template, "tenant01/base@2");
+            assert!(matches!(restore.from, RestoreFrom::StartupRestore(_)));
+        }
+        other => panic!("expected a restore, got {other:?}"),
+    }
+    match source(&resolved(false)) {
+        CreateSource::BootSource(boot) => {
+            assert_eq!(boot.template, "tenant01/base@2");
+            assert!(boot.vcpus.is_none());
+        }
+        other => panic!("expected a boot, got {other:?}"),
+    }
+}

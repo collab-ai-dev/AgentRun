@@ -1,0 +1,180 @@
+# Runtime test-suite tests whose body passes natively and that fail or skip in the sentry, as
+# runtime<TAB>test, or runtime<TAB>* for a whole runtime. The gate excuses only these; a unit's own line
+# (a module's or a package's status) follows its cases. gVisor's lists of excluded tests only label
+# the tests: each reason here is this design's own. Page: docs/sentry/gates.md
+#
+# UDP-Lite over IPv4 and IPv6: the sentry refuses the protocol, which the kernel deprecates
+# and no workload uses; gVisor refuses it too.
+python3.12.3	test_socket::BasicUDPLITETest.testRecvFrom
+python3.12.3	test_socket::BasicUDPLITETest.testRecvFromNegative
+python3.12.3	test_socket::BasicUDPLITETest.testSendtoAndRecv
+python3.12.3	test_socket::RecvmsgIntoRFC3542AncillaryUDPLITE6Test.testCmsgTruncNoBufSize
+python3.12.3	test_socket::RecvmsgIntoRFC3542AncillaryUDPLITE6Test.testOddCmsgSize
+python3.12.3	test_socket::RecvmsgIntoRFC3542AncillaryUDPLITE6Test.testRecvHopLimit
+python3.12.3	test_socket::RecvmsgIntoRFC3542AncillaryUDPLITE6Test.testRecvHopLimitCMSG_SPACE
+python3.12.3	test_socket::RecvmsgIntoRFC3542AncillaryUDPLITE6Test.testRecvTrafficClassAndHopLimit
+python3.12.3	test_socket::RecvmsgIntoRFC3542AncillaryUDPLITE6Test.testRecvTrafficClassAndHopLimitCMSG_SPACE
+python3.12.3	test_socket::RecvmsgIntoRFC3542AncillaryUDPLITE6Test.testSecondCmsgTrunc0
+python3.12.3	test_socket::RecvmsgIntoRFC3542AncillaryUDPLITE6Test.testSecondCmsgTrunc1
+python3.12.3	test_socket::RecvmsgIntoRFC3542AncillaryUDPLITE6Test.testSecondCmsgTrunc2Int
+python3.12.3	test_socket::RecvmsgIntoRFC3542AncillaryUDPLITE6Test.testSecondCmsgTruncInData
+python3.12.3	test_socket::RecvmsgIntoRFC3542AncillaryUDPLITE6Test.testSecondCmsgTruncLen0Minus1
+python3.12.3	test_socket::RecvmsgIntoRFC3542AncillaryUDPLITE6Test.testSetHopLimit
+python3.12.3	test_socket::RecvmsgIntoRFC3542AncillaryUDPLITE6Test.testSetTrafficClassAndHopLimit
+python3.12.3	test_socket::RecvmsgIntoRFC3542AncillaryUDPLITE6Test.testSingleCmsgTrunc0
+python3.12.3	test_socket::RecvmsgIntoRFC3542AncillaryUDPLITE6Test.testSingleCmsgTrunc1
+python3.12.3	test_socket::RecvmsgIntoRFC3542AncillaryUDPLITE6Test.testSingleCmsgTrunc2Int
+python3.12.3	test_socket::RecvmsgIntoRFC3542AncillaryUDPLITE6Test.testSingleCmsgTruncInData
+python3.12.3	test_socket::RecvmsgIntoRFC3542AncillaryUDPLITE6Test.testSingleCmsgTruncLen0Minus1
+python3.12.3	test_socket::RecvmsgIntoUDPLITE6Test.testRecvmsg
+python3.12.3	test_socket::RecvmsgIntoUDPLITE6Test.testRecvmsgAfterClose
+python3.12.3	test_socket::RecvmsgIntoUDPLITE6Test.testRecvmsgExplicitDefaults
+python3.12.3	test_socket::RecvmsgIntoUDPLITE6Test.testRecvmsgFromSendmsg
+python3.12.3	test_socket::RecvmsgIntoUDPLITE6Test.testRecvmsgIntoArray
+python3.12.3	test_socket::RecvmsgIntoUDPLITE6Test.testRecvmsgIntoBadArgs
+python3.12.3	test_socket::RecvmsgIntoUDPLITE6Test.testRecvmsgIntoGenerator
+python3.12.3	test_socket::RecvmsgIntoUDPLITE6Test.testRecvmsgIntoScatter
+python3.12.3	test_socket::RecvmsgIntoUDPLITE6Test.testRecvmsgLongAncillaryBuf
+python3.12.3	test_socket::RecvmsgIntoUDPLITE6Test.testRecvmsgPeek
+python3.12.3	test_socket::RecvmsgIntoUDPLITE6Test.testRecvmsgShortAncillaryBuf
+python3.12.3	test_socket::RecvmsgIntoUDPLITE6Test.testRecvmsgShorter
+python3.12.3	test_socket::RecvmsgIntoUDPLITE6Test.testRecvmsgTimeout
+python3.12.3	test_socket::RecvmsgIntoUDPLITE6Test.testRecvmsgTrunc
+python3.12.3	test_socket::RecvmsgIntoUDPLITETest.testRecvmsg
+python3.12.3	test_socket::RecvmsgIntoUDPLITETest.testRecvmsgAfterClose
+python3.12.3	test_socket::RecvmsgIntoUDPLITETest.testRecvmsgExplicitDefaults
+python3.12.3	test_socket::RecvmsgIntoUDPLITETest.testRecvmsgFromSendmsg
+python3.12.3	test_socket::RecvmsgIntoUDPLITETest.testRecvmsgIntoArray
+python3.12.3	test_socket::RecvmsgIntoUDPLITETest.testRecvmsgIntoBadArgs
+python3.12.3	test_socket::RecvmsgIntoUDPLITETest.testRecvmsgIntoGenerator
+python3.12.3	test_socket::RecvmsgIntoUDPLITETest.testRecvmsgIntoScatter
+python3.12.3	test_socket::RecvmsgIntoUDPLITETest.testRecvmsgLongAncillaryBuf
+python3.12.3	test_socket::RecvmsgIntoUDPLITETest.testRecvmsgPeek
+python3.12.3	test_socket::RecvmsgIntoUDPLITETest.testRecvmsgShortAncillaryBuf
+python3.12.3	test_socket::RecvmsgIntoUDPLITETest.testRecvmsgShorter
+python3.12.3	test_socket::RecvmsgIntoUDPLITETest.testRecvmsgTimeout
+python3.12.3	test_socket::RecvmsgIntoUDPLITETest.testRecvmsgTrunc
+python3.12.3	test_socket::RecvmsgRFC3542AncillaryUDPLITE6Test.testCmsgTruncNoBufSize
+python3.12.3	test_socket::RecvmsgRFC3542AncillaryUDPLITE6Test.testOddCmsgSize
+python3.12.3	test_socket::RecvmsgRFC3542AncillaryUDPLITE6Test.testRecvHopLimit
+python3.12.3	test_socket::RecvmsgRFC3542AncillaryUDPLITE6Test.testRecvHopLimitCMSG_SPACE
+python3.12.3	test_socket::RecvmsgRFC3542AncillaryUDPLITE6Test.testRecvTrafficClassAndHopLimit
+python3.12.3	test_socket::RecvmsgRFC3542AncillaryUDPLITE6Test.testRecvTrafficClassAndHopLimitCMSG_SPACE
+python3.12.3	test_socket::RecvmsgRFC3542AncillaryUDPLITE6Test.testSecondCmsgTrunc0
+python3.12.3	test_socket::RecvmsgRFC3542AncillaryUDPLITE6Test.testSecondCmsgTrunc1
+python3.12.3	test_socket::RecvmsgRFC3542AncillaryUDPLITE6Test.testSecondCmsgTrunc2Int
+python3.12.3	test_socket::RecvmsgRFC3542AncillaryUDPLITE6Test.testSecondCmsgTruncInData
+python3.12.3	test_socket::RecvmsgRFC3542AncillaryUDPLITE6Test.testSecondCmsgTruncLen0Minus1
+python3.12.3	test_socket::RecvmsgRFC3542AncillaryUDPLITE6Test.testSetHopLimit
+python3.12.3	test_socket::RecvmsgRFC3542AncillaryUDPLITE6Test.testSetTrafficClassAndHopLimit
+python3.12.3	test_socket::RecvmsgRFC3542AncillaryUDPLITE6Test.testSingleCmsgTrunc0
+python3.12.3	test_socket::RecvmsgRFC3542AncillaryUDPLITE6Test.testSingleCmsgTrunc1
+python3.12.3	test_socket::RecvmsgRFC3542AncillaryUDPLITE6Test.testSingleCmsgTrunc2Int
+python3.12.3	test_socket::RecvmsgRFC3542AncillaryUDPLITE6Test.testSingleCmsgTruncInData
+python3.12.3	test_socket::RecvmsgRFC3542AncillaryUDPLITE6Test.testSingleCmsgTruncLen0Minus1
+python3.12.3	test_socket::RecvmsgUDPLITE6Test.testRecvmsg
+python3.12.3	test_socket::RecvmsgUDPLITE6Test.testRecvmsgAfterClose
+python3.12.3	test_socket::RecvmsgUDPLITE6Test.testRecvmsgBadArgs
+python3.12.3	test_socket::RecvmsgUDPLITE6Test.testRecvmsgExplicitDefaults
+python3.12.3	test_socket::RecvmsgUDPLITE6Test.testRecvmsgFromSendmsg
+python3.12.3	test_socket::RecvmsgUDPLITE6Test.testRecvmsgLongAncillaryBuf
+python3.12.3	test_socket::RecvmsgUDPLITE6Test.testRecvmsgPeek
+python3.12.3	test_socket::RecvmsgUDPLITE6Test.testRecvmsgShortAncillaryBuf
+python3.12.3	test_socket::RecvmsgUDPLITE6Test.testRecvmsgShorter
+python3.12.3	test_socket::RecvmsgUDPLITE6Test.testRecvmsgTimeout
+python3.12.3	test_socket::RecvmsgUDPLITE6Test.testRecvmsgTrunc
+python3.12.3	test_socket::RecvmsgUDPLITETest.testRecvmsg
+python3.12.3	test_socket::RecvmsgUDPLITETest.testRecvmsgAfterClose
+python3.12.3	test_socket::RecvmsgUDPLITETest.testRecvmsgBadArgs
+python3.12.3	test_socket::RecvmsgUDPLITETest.testRecvmsgExplicitDefaults
+python3.12.3	test_socket::RecvmsgUDPLITETest.testRecvmsgFromSendmsg
+python3.12.3	test_socket::RecvmsgUDPLITETest.testRecvmsgLongAncillaryBuf
+python3.12.3	test_socket::RecvmsgUDPLITETest.testRecvmsgPeek
+python3.12.3	test_socket::RecvmsgUDPLITETest.testRecvmsgShortAncillaryBuf
+python3.12.3	test_socket::RecvmsgUDPLITETest.testRecvmsgShorter
+python3.12.3	test_socket::RecvmsgUDPLITETest.testRecvmsgTimeout
+python3.12.3	test_socket::RecvmsgUDPLITETest.testRecvmsgTrunc
+python3.12.3	test_socket::SendmsgUDPLITE6Test.testSendmsg
+python3.12.3	test_socket::SendmsgUDPLITE6Test.testSendmsgAfterClose
+python3.12.3	test_socket::SendmsgUDPLITE6Test.testSendmsgAncillaryGenerator
+python3.12.3	test_socket::SendmsgUDPLITE6Test.testSendmsgArray
+python3.12.3	test_socket::SendmsgUDPLITE6Test.testSendmsgBadArgs
+python3.12.3	test_socket::SendmsgUDPLITE6Test.testSendmsgBadCmsg
+python3.12.3	test_socket::SendmsgUDPLITE6Test.testSendmsgBadMultiCmsg
+python3.12.3	test_socket::SendmsgUDPLITE6Test.testSendmsgDataGenerator
+python3.12.3	test_socket::SendmsgUDPLITE6Test.testSendmsgExcessCmsgReject
+python3.12.3	test_socket::SendmsgUDPLITE6Test.testSendmsgGather
+python3.12.3	test_socket::SendmsgUDPLITE6Test.testSendmsgNoDestAddr
+python3.12.3	test_socket::SendmsgUDPLITETest.testSendmsg
+python3.12.3	test_socket::SendmsgUDPLITETest.testSendmsgAfterClose
+python3.12.3	test_socket::SendmsgUDPLITETest.testSendmsgAncillaryGenerator
+python3.12.3	test_socket::SendmsgUDPLITETest.testSendmsgArray
+python3.12.3	test_socket::SendmsgUDPLITETest.testSendmsgBadArgs
+python3.12.3	test_socket::SendmsgUDPLITETest.testSendmsgBadCmsg
+python3.12.3	test_socket::SendmsgUDPLITETest.testSendmsgBadMultiCmsg
+python3.12.3	test_socket::SendmsgUDPLITETest.testSendmsgDataGenerator
+python3.12.3	test_socket::SendmsgUDPLITETest.testSendmsgExcessCmsgReject
+python3.12.3	test_socket::SendmsgUDPLITETest.testSendmsgGather
+python3.12.3	test_socket::SendmsgUDPLITETest.testSendmsgNoDestAddr
+python3.12.3	test_socket::UDPLITETimeoutTest.testTimeoutZero
+python3.12.3	test_socket::UDPLITETimeoutTest.testUDPLITETimeout
+# dnotify (F_NOTIFY) answers EINVAL, as gVisor's; inotify serves its use.
+python3.12.3	test_fcntl::TestFcntl.test_fcntl_64_bit
+# The terminal keeps no flow control: tcflow (TCXONC) and tcsendbreak answer ENOTTY,
+# as gVisor's terminal does.
+python3.12.3	test_termios::TestFunctions.test_tcflow
+python3.12.3	test_termios::TestFunctions.test_tcflow_errors
+python3.12.3	test_termios::TestFunctions.test_tcsendbreak
+# A network namespace that a process makes has no /proc/net, which TestUnshare reads.
+go1.22	syscall::TestUnshare
+# JFR's network utilization reads /sys/class/net, which the sentry's /sys does not have,
+# as gVisor's does not.
+java21	jdk/jfr/event/runtime/TestNetworkUtilizationEvent.java
+# AF_VSOCK answers EAFNOSUPPORT: vsock is the guest's channel to its host, the agent's link to
+# the node and each listener of the VMM, which a tenant socket would reach past the agent.
+python3.12.3	test_socket::BasicVSOCKTest.testCreateSocket
+python3.12.3	test_socket::BasicVSOCKTest.testCrucialConstants
+python3.12.3	test_socket::BasicVSOCKTest.testSocketBufferSize
+python3.12.3	test_socket::BasicVSOCKTest.testVSOCKConstants
+# trusted.* extended attributes answer EPERM, as to an unprivileged process: the guest kernel
+# needs CAP_SYS_ADMIN for them, which the confined sentry does not hold. Python's probe of
+# xattrs sets trusted.foo beside user.*, so these tests of user.* skip.
+python3.12.3	test_shutil::TestCopy.test_copy2_xattr
+python3.12.3	test_shutil::TestCopy.test_copyxattr
+python3.12.3	test_shutil::TestCopy.test_copyxattr_symlinks
+# clock_settime answers EPERM: the guest's clock is the agent's and every process's.
+python3.12.3	test_time::TimeTestCase.test_monotonic_settime
+# Raw IP sockets answer EPERM (ICMP echo sockets serve ping), MPTCP EPROTONOSUPPORT, and
+# CLONE_NEWTIME EINVAL: a process reads its clocks through the guest kernel's vDSO.
+go1.22	net::TestIPConnRemoteName
+go1.22	net::TestIPConnSpecificMethods
+go1.22	net::TestMultiPathTCP
+go1.22	syscall::TestCloneTimeNamespace
+# The sentry's own process 1 stays outside the view, so the probe `ps -p 1` of these tests
+# finds none.
+php8.5.11	ext/standard/tests/general_functions/proc_nice_basic.phpt
+php8.5.11	sapi/cli/tests/cli_process_title_unix.phpt
+# Zero-copy sends are refused, as gVisor refuses them: SO_ZEROCOPY answers ENOPROTOOPT and a
+# send with MSG_ZEROCOPY EOPNOTSUPP. The guest kernel holds the pages of such a send until it
+# reports the send complete, and the sentry may send from a buffer that it uses again.
+php8.5.11	ext/sockets/tests/socket_sendto_zerocopy.phpt
+# Raw IP sockets answer EPERM and packet sockets (AF_PACKET) EAFNOSUPPORT: root in the
+# sentry holds no CAP_NET_RAW, and the guest kernel's raw and packet paths stay closed.
+php8.5.11	ext/sockets/tests/socket_icmp.phpt
+php8.5.11	ext/sockets/tests/socket_afpacket.phpt
+# Root in the sentry holds no CAP_SYS_NICE, so a nice value below the limit of RLIMIT_NICE
+# answers EACCES, and the test that needs it skips.
+php8.5.11	ext/pcntl/tests/pcntl_setpriority_basic.phpt
+# The test asks Google's public resolvers, which it names itself, for ANY records: they answer
+# over UDP with the truncated flag and no record, and answer the retry over TCP with REFUSED at
+# random. The guest's answer is the resolver's: the native run fails as often as the sentry's.
+nodejs22.2.0	internet/test-dns-any.js
+# The tests connect to smtp.gmail.com, ports 465 and 587, from the guest through the host's
+# network. The test host itself reached its port 465 in 6 of 10 tries, the others hung (2026-11-20),
+# and each case skips at random natively as in the sentry ("Resource 'smtp.gmail.com' is not
+# available"): two of six natively and two and four of six in the sentry, in turns.
+python3.12.3	test_smtpnet::SmtpSSLTest.test_connect
+python3.12.3	test_smtpnet::SmtpSSLTest.test_connect_default_port
+python3.12.3	test_smtpnet::SmtpSSLTest.test_connect_using_sslcontext
+python3.12.3	test_smtpnet::SmtpSSLTest.test_connect_using_sslcontext_verified
+python3.12.3	test_smtpnet::SmtpTest.test_connect_starttls

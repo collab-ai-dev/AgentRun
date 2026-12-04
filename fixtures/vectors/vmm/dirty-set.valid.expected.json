@@ -1,0 +1,17 @@
+{
+  "page_size": 4096,
+  "slots": [
+    {
+      "slot": 0,
+      "guest_address": 0,
+      "size": 524288,
+      "host_address": 139637976727552,
+      "written_pages": [
+        0,
+        63,
+        64,
+        127
+      ]
+    }
+  ]
+}

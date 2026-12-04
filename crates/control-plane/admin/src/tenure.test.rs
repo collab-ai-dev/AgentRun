@@ -1,0 +1,86 @@
+use super::*;
+use crate::testkit::{FakeStore, ManualClock};
+
+fn tenure(clock: &std::sync::Arc<ManualClock>, holder: &str) -> Tenure {
+    Tenure::new(
+        "default".to_owned(),
+        holder.to_owned(),
+        Duration::from_secs(15),
+        clock.clone(),
+    )
+}
+
+#[tokio::test]
+async fn a_first_claim_acquires_fence_one_and_renewals_keep_it() {
+    let clock = ManualClock::new();
+    let store = FakeStore::new(clock.clone());
+    let t = tenure(&clock, "a");
+    assert_eq!(t.claim(&store).await, Claim::Acquired { fence: 1 });
+    clock.advance(5_000);
+    assert_eq!(t.claim(&store).await, Claim::Renewed);
+    assert!(t.holds_fence(1));
+    assert!(t.remaining().is_some_and(|r| r <= Duration::from_secs(15)));
+}
+
+#[tokio::test]
+async fn another_holder_s_lease_gives_nothing() {
+    let clock = ManualClock::new();
+    let store = FakeStore::new(clock.clone());
+    let a = tenure(&clock, "a");
+    let b = tenure(&clock, "b");
+    a.claim(&store).await;
+    assert_eq!(b.claim(&store).await, Claim::Elsewhere);
+    assert!(!b.holds());
+}
+
+#[tokio::test]
+async fn a_takeover_after_expiry_raises_the_fence() {
+    let clock = ManualClock::new();
+    let store = FakeStore::new(clock.clone());
+    let a = tenure(&clock, "a");
+    let b = tenure(&clock, "b");
+    a.claim(&store).await;
+    clock.advance(16_000);
+    assert!(!a.holds(), "the lease ran out by the monotonic clock");
+    assert_eq!(b.claim(&store).await, Claim::Acquired { fence: 2 });
+    // The old holder that wakes is told another holds it.
+    assert_eq!(a.claim(&store).await, Claim::Elsewhere);
+}
+
+#[tokio::test]
+async fn an_unanswered_claim_keeps_the_tenure_until_its_lease_runs_out() {
+    let clock = ManualClock::new();
+    let store = FakeStore::new(clock.clone());
+    let t = tenure(&clock, "a");
+    t.claim(&store).await;
+    store.state.lock().claims_fail = true;
+    clock.advance(10_000);
+    assert_eq!(t.claim(&store).await, Claim::Unanswered);
+    assert!(t.holds());
+    clock.advance(5_001);
+    assert!(!t.holds());
+}
+
+#[tokio::test]
+async fn a_lease_off_its_ttl_by_more_than_two_seconds_is_refused() {
+    let clock = ManualClock::new();
+    let store = FakeStore::new(clock.clone());
+    store.state.lock().skew_ms = 2_500;
+    let t = tenure(&clock, "a");
+    assert_eq!(t.claim(&store).await, Claim::Refused);
+    assert!(!t.holds());
+    store.state.lock().skew_ms = -1_500;
+    store.state.lock().tenure = None;
+    assert_eq!(t.claim(&store).await, Claim::Acquired { fence: 1 });
+}
+
+#[tokio::test]
+async fn a_wall_clock_jump_does_not_extend_the_lease() {
+    let clock = ManualClock::new();
+    let store = FakeStore::new(clock.clone());
+    let t = tenure(&clock, "a");
+    t.claim(&store).await;
+    clock.jump_wall(-60_000);
+    clock.advance(15_001);
+    assert!(!t.holds());
+}

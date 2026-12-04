@@ -1,0 +1,1117 @@
+//! The engine and its primitives: what every part of the node reaches for (the store, the VMM
+//! driver, the guest link, the node's identity, the ledgers) and the three primitives that order
+//! every change to a sandbox: the per-sandbox lock, the operation journal, and the start guards.
+
+mod attempts;
+mod book;
+mod chores;
+mod fence;
+mod guards;
+mod identity;
+mod journal;
+mod lanes;
+mod live;
+mod locks;
+mod stock;
+mod unrecorded;
+
+use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
+
+use agentrun_domain::SandboxClass;
+use agentrun_identity::{BackendId, ExecutionGeneration, OperationId, SandboxId};
+use agentrun_launch::{
+    Addition, AdmitConditions, BackendFit, HostMemoryAdmission, HostPressure, LaunchLease,
+    LaunchLedger, LaunchPlan, MemoryReading, MemoryReservation, MemorySources, NodeFacts,
+    PlanConditions, Planes, PressureThresholds, Refusal, Resolution, RestoreGate, RootRealization,
+    RootSources, StartKind as PlanStart, plan,
+};
+use agentrun_node_store::{
+    Begun, NodeState, NodeStore, OperationDraft, PreparedOperation, PreparedRow, RowDraft,
+    SandboxEntry, ShardTxn, WriterUse,
+};
+use agentrun_vmm_driver::cpu_template::CpuTemplateSet;
+use agentrun_vmm_driver::jail::run_dir::RunDir;
+use agentrun_vmm_driver::{Driver, Vm};
+use ahash::{AHashMap, AHashSet};
+use parking_lot::Mutex;
+use snafu::ResultExt;
+
+pub use attempts::{AttemptGuard, AttemptJoin, Attempts, Entered};
+pub use book::{EngineBook, Intent};
+pub use chores::{Chores, Exit};
+pub use fence::{AdmissionFence, DrainProgress, FenceReason};
+pub use guards::{RestoreGates, RestorePlace, StartGuard};
+pub use identity::{NodeIdentity, OWNER_KEY_FILE, load_or_create_owner_key, random_bytes};
+pub use journal::{
+    ArchiveOwner, ArchivePlan, CHECKPOINT_KIND, CheckpointRecord, ErrorRecord, HandoffRecord,
+    OperationRequest, RootfsSection, SNAPSHOT_KIND, TimingSection,
+};
+pub use lanes::{Lane, LaneError, LaneKind, Lanes};
+pub use live::{Launch, Live, LiveVm};
+pub use locks::{Access, GateState, RecoveryGate, SandboxGuard, SandboxLocks};
+pub(crate) use stock::{BuildGuard, Pick};
+pub use stock::{StockClaim, StockCount, StockView, WarmStock};
+pub use unrecorded::{UnrecordedKill, UnrecordedKills};
+
+pub(crate) use book::demand_of;
+pub(crate) use journal::{
+    advance, applied, begin, decode, failed, in_doubt, next_generation, replay, section,
+};
+
+use crate::clock::{Clock, SystemClock};
+use crate::error::{EngineError, HaltedSnafu, IoSnafu, Result, StoreSnafu, SubsystemSnafu};
+use crate::kp;
+use crate::metrics::METRICS;
+use crate::settings::EngineSettings;
+use crate::subsystems::{
+    ArchiveAuthority, GuestAgent, GuestTarget, MountPlane, NetworkPlane, NoArchives, NoMounts,
+    NoNetwork, NoPublication, NoRemote, NoSessions, Publication, RemoteStore, SessionActivity,
+    StartAssembly,
+};
+
+/// Where the engine stands since its start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Phase {
+    /// Inventory runs: every route but health answers `503`.
+    Inventory,
+    /// Adopted guests are asked whether they are usable; admission stays closed.
+    Settling,
+    /// Everything is served.
+    Serving,
+    /// The process stops.
+    Stopping,
+}
+
+impl Phase {
+    /// The phase's text, as health reports it.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Phase::Inventory => "inventory",
+            Phase::Settling => "settling",
+            Phase::Serving => "serving",
+            Phase::Stopping => "stopping",
+        }
+    }
+}
+
+/// An agent's probe record.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProbeState {
+    /// Probes missed in a row.
+    pub misses: u32,
+    /// Since when the agent is reported unresponsive, in Unix milliseconds.
+    pub unresponsive_since_ms: Option<i64>,
+}
+
+/// An own pause that left its VM running, waiting for its retry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OwnPauseRetry {
+    /// The pause's cause.
+    pub cause: agentrun_identity::OwnPauseCause,
+    /// The moment that makes the pause the one it is.
+    pub anchor: i64,
+    /// The next attempt's number.
+    pub attempt: u32,
+    /// When the next attempt is due, in Unix milliseconds.
+    pub next_at_ms: i64,
+}
+
+/// What the engine is built from.
+pub struct EngineParts<D: Driver> {
+    /// The settings.
+    pub settings: EngineSettings,
+    /// The node store, opened with an [`EngineBook`] ([`Engine::open_store`]).
+    pub store: NodeStore,
+    /// The VMM driver.
+    pub driver: D,
+    /// The node's identity.
+    pub identity: NodeIdentity,
+    /// The wall clock.
+    pub clock: Arc<dyn Clock>,
+    /// The link to guest agents.
+    pub guest: Arc<dyn GuestAgent>,
+    /// The realization of starts.
+    pub assembly: Arc<dyn StartAssembly>,
+    /// The native network.
+    pub network: Arc<dyn NetworkPlane>,
+    /// The mount plane.
+    pub mounts: Arc<dyn MountPlane>,
+    /// Data-plane session activity.
+    pub sessions: Arc<dyn SessionActivity>,
+    /// Publication and archives.
+    pub publication: Arc<dyn Publication>,
+    /// Where the node reads objects it does not hold.
+    pub remote: Arc<dyn RemoteStore>,
+    /// The control store's archive calls.
+    pub archives: Arc<dyn ArchiveAuthority>,
+    /// The sampler's first reading of host memory.
+    pub memory: MemoryReading,
+}
+
+impl<D: Driver> EngineParts<D> {
+    /// The parts of a node with no native network, mount plane, data plane or publication, on
+    /// the host's wall clock, whose host memory is not measured.
+    pub fn new(
+        settings: EngineSettings,
+        store: NodeStore,
+        driver: D,
+        identity: NodeIdentity,
+        guest: Arc<dyn GuestAgent>,
+        assembly: Arc<dyn StartAssembly>,
+    ) -> Self {
+        EngineParts {
+            settings,
+            store,
+            driver,
+            identity,
+            clock: Arc::new(SystemClock),
+            guest,
+            assembly,
+            network: Arc::new(NoNetwork),
+            mounts: Arc::new(NoMounts),
+            sessions: Arc::new(NoSessions),
+            publication: Arc::new(NoPublication),
+            remote: Arc::new(NoRemote),
+            archives: Arc::new(NoArchives),
+            memory: MemoryReading {
+                total_bytes: u64::MAX / 2,
+                available_bytes: u64::MAX / 2,
+                stall_centipercent: 0,
+            },
+        }
+    }
+}
+
+impl<D: Driver> fmt::Debug for EngineParts<D> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EngineParts")
+            .field("settings", &self.settings)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The engine's state, shared by every call and thread.
+pub(crate) struct Core<D: Driver> {
+    pub(crate) settings: EngineSettings,
+    pub(crate) store: NodeStore,
+    pub(crate) driver: D,
+    pub(crate) identity: NodeIdentity,
+    pub(crate) clock: Arc<dyn Clock>,
+    pub(crate) guest: Arc<dyn GuestAgent>,
+    pub(crate) assembly: Arc<dyn StartAssembly>,
+    pub(crate) network: Arc<dyn NetworkPlane>,
+    pub(crate) mounts: Arc<dyn MountPlane>,
+    pub(crate) sessions: Arc<dyn SessionActivity>,
+    pub(crate) publication: Arc<dyn Publication>,
+    pub(crate) remote: Arc<dyn RemoteStore>,
+    pub(crate) archives: Arc<dyn ArchiveAuthority>,
+    pub(crate) fence: AdmissionFence,
+    pub(crate) gate: RecoveryGate,
+    pub(crate) locks: SandboxLocks,
+    pub(crate) attempts: Arc<Attempts>,
+    pub(crate) live: Live<D::Vm>,
+    pub(crate) launch_ledger: Mutex<LaunchLedger>,
+    pub(crate) host_memory: HostMemoryAdmission,
+    pub(crate) pressure: Mutex<HostPressure>,
+    pub(crate) restore_gate: RestoreGates,
+    pub(crate) chores: Chores,
+    pub(crate) unrecorded: UnrecordedKills,
+    pub(crate) unrecorded_at_start: Mutex<Vec<UnrecordedKill>>,
+    pub(crate) phase: Mutex<Phase>,
+    pub(crate) alive: AtomicBool,
+    pub(crate) cpu_templates: CpuTemplateSet,
+    pub(crate) probes: Mutex<AHashMap<SandboxId, ProbeState>>,
+    pub(crate) own_pauses: Mutex<AHashMap<SandboxId, OwnPauseRetry>>,
+    pub(crate) unreserved: Mutex<AHashSet<SandboxId>>,
+    /// The memory encodes running, one for each artifact.
+    pub(crate) encodes: crate::entry::encode::EncodeFlights,
+    pub(crate) unaccounted: Mutex<AHashSet<BackendId>>,
+    pub(crate) lanes: Lanes,
+    pub(crate) started_ms: i64,
+    pub(crate) stock: WarmStock,
+    pub(crate) warm_profiles: Mutex<Vec<crate::entry::WarmProfile>>,
+    /// The templates whose startup build runs.
+    pub(crate) startup_builds: Mutex<AHashSet<String>>,
+    pub(crate) jobs: crate::entry::publish::JobTurns,
+    pub(crate) pulls: crate::entry::pull::Pulls,
+    pub(crate) marks: crate::entry::admit::Marks,
+    /// The diagnostics store and the offers its writer confirmed; none where it did not open.
+    pub(crate) diagnostics: crate::entry::diagnostics::Recorder,
+    /// The VMs held paused at a running handoff's stop, the room held for inbound moves, and
+    /// the replica rounds.
+    pub(crate) mobility: crate::entry::handoff::Mobility<D::Vm>,
+}
+
+/// The control process's engine. Cloning it shares it.
+pub struct Engine<D: Driver> {
+    pub(crate) core: Arc<Core<D>>,
+}
+
+impl<D: Driver> Clone for Engine<D> {
+    fn clone(&self) -> Self {
+        Engine {
+            core: Arc::clone(&self.core),
+        }
+    }
+}
+
+impl<D: Driver> fmt::Debug for Engine<D> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Engine")
+            .field("phase", &*self.core.phase.lock())
+            .field("fence", &self.core.fence.reasons())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<D: Driver + 'static> Engine<D> {
+    /// Opens the node store with the engine's book over `settings`' ceiling.
+    pub fn open_store(
+        config: agentrun_node_store::StoreConfig,
+        identity: agentrun_node_store::StoreIdentity,
+        settings: &EngineSettings,
+    ) -> Result<NodeStore> {
+        NodeStore::open(
+            config,
+            identity,
+            Box::new(EngineBook::new(settings.ceiling, settings.charge_policy)),
+        )
+        .context(StoreSnafu)
+    }
+
+    /// Builds the engine over its parts. Nothing is recovered yet: the engine is in the
+    /// inventory phase, its fence closed (`recovering`), until [`Engine::recover`] ran.
+    pub fn new(parts: EngineParts<D>) -> Result<Self> {
+        let EngineParts {
+            settings,
+            store,
+            driver,
+            identity,
+            clock,
+            guest,
+            assembly,
+            network,
+            mounts,
+            sessions,
+            publication,
+            remote,
+            archives,
+            memory,
+        } = parts;
+        if store.ledger().with_book(|_: &mut EngineBook| ()).is_none() {
+            return Err(EngineError::invalid(
+                "the node store was not opened with the engine's book",
+            ));
+        }
+        let cpu_templates = driver.cpu_templates(None).map_err(|source| {
+            crate::error::DriverSnafu {
+                operation: "name its CPU templates",
+            }
+            .into_error(source)
+        })?;
+        let kills_dir = settings.unrecorded_kills_dir();
+        let (unrecorded, entries) = UnrecordedKills::open(&kills_dir).context(IoSnafu {
+            what: "open the unrecorded kills",
+            path: kills_dir.clone(),
+        })?;
+        let facts = NodeFacts {
+            epoch: identity.process_epoch(),
+            max_sandboxes: settings.max_sandboxes,
+            max_network_slots: settings.max_network_slots,
+            mounts_per_sandbox: 0,
+            planes: Planes::default(),
+            profile: settings.launch_profile,
+            mapping_bound_mib: settings.mapping_bound_mib,
+        };
+        let host_memory = HostMemoryAdmission::new(settings.host_memory, &memory)
+            .map_err(|error| EngineError::invalid(error.to_string()))?;
+        let thresholds = PressureThresholds {
+            memory_min_available_mib: settings.host_memory.min_available_mib,
+            ..PressureThresholds::default()
+        };
+        let mut pressure = HostPressure::new(thresholds)
+            .map_err(|error| EngineError::invalid(error.to_string()))?;
+        pressure.observe_memory(&memory);
+        let restore_gate = RestoreGate::new(settings.max_concurrent_restores)
+            .map_err(|error| EngineError::invalid(error.to_string()))?;
+        METRICS
+            .restores_limit
+            .set(i64::try_from(settings.max_concurrent_restores).unwrap_or(i64::MAX));
+        let drain = store
+            .node()
+            .read(|view| view.operator_drain())
+            .context(StoreSnafu)?;
+        let fence = AdmissionFence::new();
+        fence.close(FenceReason::Recovering);
+        if drain.is_some() {
+            fence.close(FenceReason::Drain);
+        }
+        let gate = RecoveryGate::new();
+        gate.begin_inventory();
+        for entry in &entries {
+            gate.kill_unrecorded(entry.sandbox_id);
+        }
+        let started_ms = clock.now_ms();
+        let lanes = Lanes::new(settings.lanes);
+        let core = Core {
+            launch_ledger: Mutex::new(LaunchLedger::new(facts)),
+            host_memory,
+            pressure: Mutex::new(pressure),
+            restore_gate: RestoreGates::new(restore_gate),
+            chores: Chores::new(),
+            unrecorded,
+            unrecorded_at_start: Mutex::new(entries),
+            phase: Mutex::new(Phase::Inventory),
+            alive: AtomicBool::new(true),
+            cpu_templates,
+            probes: Mutex::new(AHashMap::new()),
+            own_pauses: Mutex::new(AHashMap::new()),
+            unreserved: Mutex::new(AHashSet::new()),
+            encodes: crate::entry::encode::EncodeFlights::default(),
+            unaccounted: Mutex::new(AHashSet::new()),
+            lanes,
+            started_ms,
+            stock: WarmStock::new(),
+            warm_profiles: Mutex::new(Vec::new()),
+            startup_builds: Mutex::new(AHashSet::new()),
+            jobs: crate::entry::publish::JobTurns::new(),
+            pulls: crate::entry::pull::Pulls::new(),
+            marks: crate::entry::admit::Marks::new(
+                settings.native_marks.0,
+                settings.native_marks.1,
+            )?,
+            mobility: crate::entry::handoff::Mobility::default(),
+            diagnostics: crate::entry::diagnostics::Recorder::open(&settings),
+            settings,
+            store,
+            driver,
+            identity,
+            clock,
+            guest,
+            assembly,
+            network,
+            mounts,
+            sessions,
+            publication,
+            remote,
+            archives,
+            fence,
+            gate,
+            locks: SandboxLocks::new(),
+            attempts: Arc::new(Attempts::new()),
+            live: Live::default(),
+        };
+        Ok(Engine {
+            core: Arc::new(core),
+        })
+    }
+
+    /// The settings.
+    pub fn settings(&self) -> &EngineSettings {
+        &self.core.settings
+    }
+
+    /// The node store.
+    pub fn store(&self) -> &NodeStore {
+        &self.core.store
+    }
+
+    /// The VMM driver.
+    pub fn driver(&self) -> &D {
+        &self.core.driver
+    }
+
+    /// The node's identity.
+    pub fn identity(&self) -> &NodeIdentity {
+        &self.core.identity
+    }
+
+    /// The admission fence.
+    pub fn fence(&self) -> &AdmissionFence {
+        &self.core.fence
+    }
+
+    /// The recovery gate.
+    pub fn gate(&self) -> &RecoveryGate {
+        &self.core.gate
+    }
+
+    /// The lanes every call runs in.
+    pub fn lanes(&self) -> &Lanes {
+        &self.core.lanes
+    }
+
+    /// The warm index.
+    pub fn warm_index(&self) -> &WarmStock {
+        &self.core.stock
+    }
+
+    /// The phase.
+    pub fn phase(&self) -> Phase {
+        *self.core.phase.lock()
+    }
+
+    /// The ledger's totals.
+    pub fn ledger_view(&self) -> agentrun_launch::LedgerView {
+        self.core.with_book(|book| book.view())
+    }
+
+    /// Runs `f` on the engine's book, under the ledger's lock.
+    pub fn with_book<R>(&self, f: impl FnOnce(&mut EngineBook) -> R) -> R {
+        self.core.with_book(f)
+    }
+
+    /// Whether the node serves published closures from the remote process's devices now: a
+    /// served root and device memory are offered only while it does. The answer may ask the
+    /// remote process, so it blocks for at most that exchange.
+    pub fn serves_remote(&self) -> bool {
+        self.core.assembly.serves_remote()
+    }
+
+    /// The launches the launch ledger holds.
+    pub fn launches_admitted(&self) -> usize {
+        self.core.launch_ledger.lock().len()
+    }
+
+    /// The VMMs whose launches are held: they have not been seen to exit.
+    pub fn launches_held(&self) -> Vec<(BackendId, SandboxId)> {
+        self.core.live.launches()
+    }
+
+    /// The sandboxes whose VM handles the node holds.
+    pub fn live_vms(&self) -> Vec<(SandboxId, BackendId, ExecutionGeneration)> {
+        self.core.live.sandboxes()
+    }
+
+    /// The restores the restore gate holds.
+    pub fn restores_held(&self) -> u64 {
+        self.core.restore_gate.held()
+    }
+
+    /// The fork children waiting at the restore gate for a place.
+    pub fn restores_waiting(&self) -> usize {
+        self.core.restore_gate.waiting()
+    }
+
+    /// The probe record of a sandbox's agent.
+    pub fn probe_state(&self, sandbox: &SandboxId) -> ProbeState {
+        self.core
+            .probes
+            .lock()
+            .get(sandbox)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// The own pause of a sandbox waiting for its retry.
+    pub fn own_pause_retry(&self, sandbox: &SandboxId) -> Option<OwnPauseRetry> {
+        self.core.own_pauses.lock().get(sandbox).copied()
+    }
+
+    /// Records a reading of host memory: host memory admission reserves from it, and host
+    /// pressure follows it.
+    pub fn record_memory(&self, reading: &MemoryReading) {
+        self.core.host_memory.record_reading(reading);
+        self.core.pressure.lock().observe_memory(reading);
+    }
+
+    /// The host's pressure level.
+    pub fn pressure(&self) -> agentrun_launch::PressureLevel {
+        self.core.pressure.lock().level()
+    }
+
+    /// Holds the operator drain: stored before the answer.
+    pub fn hold_drain(&self, reason: &str) -> Result<()> {
+        self.core
+            .store
+            .node()
+            .write(WriterUse::Metadata, |txn| {
+                txn.set_operator_drain(Some(reason))
+            })
+            .context(StoreSnafu)?;
+        self.core.fence.close(FenceReason::Drain);
+        Ok(())
+    }
+
+    /// Ends the operator drain.
+    pub fn end_drain(&self) -> Result<()> {
+        self.core
+            .store
+            .node()
+            .write(WriterUse::Metadata, |txn| txn.set_operator_drain(None))
+            .context(StoreSnafu)?;
+        self.core.fence.clear(FenceReason::Drain);
+        Ok(())
+    }
+
+    /// The operator drain's progress: it reads the ledger, then the live rows.
+    pub fn drain_progress(&self) -> DrainProgress {
+        if !self.core.fence.has(FenceReason::Drain) {
+            return DrainProgress::Open;
+        }
+        let view = self.ledger_view();
+        if view.in_flight > 0 || view.offers > 0 || self.core.attempts.count() > 0 {
+            return DrainProgress::Draining;
+        }
+        let lives = self
+            .core
+            .store
+            .live_rows()
+            .iter()
+            .any(|row| row.state != NodeState::Warm);
+        if lives {
+            DrainProgress::Draining
+        } else {
+            DrainProgress::Empty
+        }
+    }
+
+    /// Stops the engine as a stopping process does: its lanes close, the exit queue stops, and
+    /// nothing it holds writes again. Its VMMs run on: a restart adopts them.
+    pub fn halt(&self) {
+        self.core.alive.store(false, Ordering::SeqCst);
+        *self.core.phase.lock() = Phase::Stopping;
+        self.core.lanes.close();
+        self.core.chores.stop();
+    }
+
+    /// Whether the engine runs.
+    pub fn is_alive(&self) -> bool {
+        self.core.alive.load(Ordering::SeqCst)
+    }
+}
+
+impl<D: Driver + 'static> Core<D> {
+    /// Now, on the wall clock.
+    pub(crate) fn now_ms(&self) -> i64 {
+        self.clock.now_ms()
+    }
+
+    /// Refuses every call once the engine halted.
+    pub(crate) fn check_alive(&self) -> Result<()> {
+        if self.alive.load(Ordering::SeqCst) {
+            Ok(())
+        } else {
+            HaltedSnafu.fail()
+        }
+    }
+
+    /// Takes the sandbox's lock for `access`.
+    pub(crate) fn lock(&self, sandbox: SandboxId, access: Access) -> Result<SandboxGuard> {
+        self.check_alive()?;
+        let guard = self.locks.acquire(sandbox, access, &self.gate)?;
+        self.check_alive()?;
+        Ok(guard)
+    }
+
+    /// The live row of a sandbox.
+    pub(crate) fn row(&self, sandbox: &SandboxId) -> Option<Arc<SandboxEntry>> {
+        self.store.row(sandbox)
+    }
+
+    /// The row of a sandbox, ended rows included.
+    pub(crate) fn row_any(&self, sandbox: &SandboxId) -> Result<Option<Arc<SandboxEntry>>> {
+        self.store.row_any(sandbox).context(StoreSnafu)
+    }
+
+    /// What admission decides on beside the ledger's room.
+    pub(crate) fn conditions(&self) -> AdmitConditions {
+        AdmitConditions {
+            fence_closed: self.fence.is_closed(),
+            data_full: false,
+        }
+    }
+
+    /// Runs `f` on the engine's book under the ledger's lock.
+    pub(crate) fn with_book<R>(&self, f: impl FnOnce(&mut EngineBook) -> R) -> R {
+        let mut f = Some(f);
+        let mut out = None;
+        self.store.ledger().with(|book| {
+            if let (Some(book), Some(f)) =
+                (book.as_any_mut().downcast_mut::<EngineBook>(), f.take())
+            {
+                out = Some(f(book));
+            }
+        });
+        match out {
+            Some(out) => out,
+            None => unreachable_book(),
+        }
+    }
+
+    /// Runs `f` on the engine's book inside a shard transaction.
+    pub(crate) fn book_in<R>(
+        txn: &ShardTxn<'_>,
+        f: impl FnOnce(&mut EngineBook) -> R,
+    ) -> Option<R> {
+        let mut f = Some(f);
+        txn.ledger(|book| {
+            book.as_any_mut()
+                .downcast_mut::<EngineBook>()
+                .and_then(|book| f.take().map(|f| f(book)))
+        })
+    }
+
+    /// Commits one step of `sandbox` under its shard's writer: the row (where given) and then
+    /// each operation, in one transaction, announcing `intent` to the ledger. The bodies are
+    /// encoded before the writer is taken. A failed commit gives back what the intent held.
+    pub(crate) fn commit(
+        &self,
+        operation: &OperationId,
+        use_: WriterUse,
+        sandbox: SandboxId,
+        row: Option<RowDraft>,
+        operations: &[OperationDraft],
+        intent: Option<Intent>,
+    ) -> Result<Option<Arc<SandboxEntry>>> {
+        self.check_alive()?;
+        let row = row.map(PreparedRow::new).transpose().context(StoreSnafu)?;
+        let operations = operations
+            .iter()
+            .cloned()
+            .map(PreparedOperation::new)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .context(StoreSnafu)?;
+        kp::before_commit(operation);
+        let written = self.store.shard_for(&sandbox).write(use_, |txn| {
+            if let Some(intent) = intent {
+                Core::<D>::book_in(txn, |book| book.expect(sandbox, intent));
+            }
+            let entry = row.map(|row| txn.put_row(row)).transpose()?;
+            for operation in operations {
+                txn.put_operation(operation)?;
+            }
+            Ok(entry)
+        });
+        match written {
+            Ok(entry) => {
+                kp::after_commit(operation);
+                Ok(entry)
+            }
+            Err(error) => {
+                if intent.is_some() {
+                    self.with_book(|book| book.forget(&sandbox));
+                }
+                Err(error).context(StoreSnafu)
+            }
+        }
+    }
+
+    /// Commits a step that may charge the row more, through the admitted-step path: in the
+    /// transaction, under the ledger, the step is admitted for what it adds (a refusal writes
+    /// nothing and is answered), then the row and the operations are written.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn commit_admitted(
+        &self,
+        operation: &OperationId,
+        use_: WriterUse,
+        row: RowDraft,
+        operations: &[OperationDraft],
+    ) -> Result<std::result::Result<Arc<SandboxEntry>, Refusal>> {
+        self.check_alive()?;
+        let sandbox = row.sandbox_id;
+        let target = self.with_book(|book| book.charge_in(&row.record, row.state.charge()));
+        let row = PreparedRow::new(row).context(StoreSnafu)?;
+        let operations = operations
+            .iter()
+            .cloned()
+            .map(PreparedOperation::new)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .context(StoreSnafu)?;
+        let conditions = self.conditions();
+        let mut admitted = false;
+        kp::before_commit(operation);
+        let written = self.store.shard_for(&sandbox).write(use_, |txn| {
+            match Core::<D>::book_in(txn, |book| book.admit_step(sandbox, target, conditions)) {
+                Some(Ok(agentrun_launch::StepAdmission::Admitted(_))) => admitted = true,
+                Some(Ok(agentrun_launch::StepAdmission::NotNeeded)) => {}
+                Some(Err(refusal)) => return Ok(Err(refusal)),
+                None => {
+                    return Ok(Err(Refusal::new(
+                        agentrun_launch::RefusalCode::NodeFault,
+                        "the node store's book is not the engine's",
+                    )));
+                }
+            }
+            let entry = txn.put_row(row)?;
+            for operation in operations {
+                txn.put_operation(operation)?;
+            }
+            Ok(Ok(entry))
+        });
+        match written {
+            Ok(Ok(entry)) => {
+                kp::after_commit(operation);
+                Ok(Ok(entry))
+            }
+            Ok(Err(refusal)) => Ok(Err(refusal)),
+            Err(error) => {
+                if admitted {
+                    self.with_book(|book| book.forget(&sandbox));
+                }
+                Err(error).context(StoreSnafu)
+            }
+        }
+    }
+
+    /// Journals a new operation, with the row where given, in one transaction. A replay of the
+    /// operation under the same digest answers its record and writes nothing; another digest is
+    /// refused `idempotency_conflict`.
+    pub(crate) fn journal(
+        &self,
+        use_: WriterUse,
+        operation: &OperationDraft,
+        row: Option<RowDraft>,
+    ) -> Result<Begun> {
+        self.check_alive()?;
+        let sandbox = operation.record.sandbox_id;
+        let prepared = PreparedOperation::new(operation.clone()).context(StoreSnafu)?;
+        let row = row.map(PreparedRow::new).transpose().context(StoreSnafu)?;
+        kp::before_commit(&operation.operation_id);
+        let begun = self
+            .store
+            .shard_for(&sandbox)
+            .write(use_, |txn| {
+                let begun = txn.begin_operation(prepared)?;
+                if !begun.is_replay()
+                    && let Some(row) = row
+                {
+                    txn.put_row(row)?;
+                }
+                Ok(begun)
+            })
+            .map_err(|error| {
+                if error.is_idempotency_conflict() {
+                    crate::error::IdempotencyConflictSnafu {
+                        operation: operation.operation_id,
+                    }
+                    .build()
+                } else {
+                    StoreSnafu.into_error(error)
+                }
+            })?;
+        if !begun.is_replay() {
+            kp::after_commit(&operation.operation_id);
+        }
+        Ok(begun)
+    }
+
+    /// The journal entry of an operation of a sandbox.
+    pub(crate) fn operation(
+        &self,
+        sandbox: &SandboxId,
+        operation: &OperationId,
+    ) -> Result<Option<agentrun_node_store::OperationEntry>> {
+        self.store
+            .shard_for(sandbox)
+            .journal()
+            .get(operation)
+            .context(StoreSnafu)
+    }
+
+    /// The guest target of a run.
+    pub(crate) fn target(
+        &self,
+        entry: &SandboxEntry,
+        backend_id: BackendId,
+        generation: ExecutionGeneration,
+    ) -> Option<GuestTarget> {
+        Some(self.run_target(
+            entry.sandbox_id,
+            entry.record.tenancy,
+            entry.record.execution_id?,
+            backend_id,
+            generation,
+        ))
+    }
+
+    /// The guest of the run `execution` of `sandbox` at `generation` in the VMM `backend_id`,
+    /// before a row names the run.
+    pub(crate) fn run_target(
+        &self,
+        sandbox: SandboxId,
+        tenancy: agentrun_identity::Tenancy,
+        execution: agentrun_identity::ExecutionId,
+        backend_id: BackendId,
+        generation: ExecutionGeneration,
+    ) -> GuestTarget {
+        GuestTarget {
+            sandbox_id: sandbox,
+            tenancy,
+            execution_id: execution,
+            generation,
+            backend_id,
+            vsock: RunDir::new(&self.settings.system_dir, backend_id).vsock_socket(),
+            gateway: self.network.gateway(),
+        }
+    }
+
+    /// Plans a start of `guest_mib` that takes no network slot and admits its top candidate
+    /// on the launch ledger.
+    pub(crate) fn plan_launch(
+        &self,
+        start: PlanStart,
+        guest_mib: u64,
+    ) -> std::result::Result<LaunchLease, Refusal> {
+        self.plan_launch_of(start, guest_mib, false)
+    }
+
+    /// Plans a start of `guest_mib`, which takes a network slot where `native_network` (a
+    /// start with a network binding), and admits its top candidate on the launch ledger.
+    pub(crate) fn plan_launch_of(
+        &self,
+        start: PlanStart,
+        guest_mib: u64,
+        native_network: bool,
+    ) -> std::result::Result<LaunchLease, Refusal> {
+        let resolution = Resolution {
+            start,
+            root: RootSources {
+                local: true,
+                served: false,
+                sealed_chain: start == PlanStart::Restore,
+            },
+            memory: MemorySources {
+                mapped: start == PlanStart::Restore,
+                device: false,
+                pager: false,
+            },
+            accepted_roots: vec![RootRealization::Assembled],
+            accepted_memory: Vec::new(),
+            backend: BackendFit::Qualified,
+            native_network,
+            mounts: 0,
+            guest_memory_mib: guest_mib,
+        };
+        let mut ledger = self.launch_ledger.lock();
+        let launch: LaunchPlan = plan(&resolution, ledger.facts(), PlanConditions::default());
+        let candidate = *launch.top()?;
+        let lease = ledger.admit(&candidate)?;
+        METRICS
+            .launch_plans
+            .set(i64::try_from(ledger.len()).unwrap_or(i64::MAX));
+        Ok(lease)
+    }
+
+    /// Releases a launch ledger lease. Idempotent.
+    pub(crate) fn release_lease(&self, lease: LaunchLease) {
+        let mut ledger = self.launch_ledger.lock();
+        ledger.release(lease);
+        METRICS
+            .launch_plans
+            .set(i64::try_from(ledger.len()).unwrap_or(i64::MAX));
+    }
+
+    /// Reserves host memory for a start of `guest_mib` of `class`, judged by host pressure.
+    pub(crate) fn reserve_memory(
+        &self,
+        class: SandboxClass,
+        guest_mib: u64,
+    ) -> std::result::Result<MemoryReservation, Refusal> {
+        let level = {
+            let pressure = self.pressure.lock();
+            pressure.admits(Addition::Start(class))?;
+            pressure.level()
+        };
+        self.host_memory.reserve(class, level, guest_mib)
+    }
+
+    /// Records the launch a started VMM holds and arms the watch of its exit.
+    pub(crate) fn launched(
+        self: &Arc<Self>,
+        sandbox: SandboxId,
+        generation: ExecutionGeneration,
+        vm: &D::Vm,
+        lease: Option<LaunchLease>,
+        reservation: Option<MemoryReservation>,
+    ) {
+        let backend_id = vm.backend_id();
+        self.assembly.launched(sandbox, generation, backend_id);
+        self.live.launched(
+            backend_id,
+            Launch {
+                sandbox,
+                lease,
+                reservation,
+                exited: false,
+                sealing: false,
+            },
+        );
+        METRICS
+            .launch_release_waiting
+            .set(i64::try_from(self.live.launch_count()).unwrap_or(i64::MAX));
+        let weak: Weak<Core<D>> = Arc::downgrade(self);
+        self.driver.when_ended(vm).on_exit(move |status| {
+            if let Some(core) = weak.upgrade()
+                && core.alive.load(Ordering::SeqCst)
+            {
+                core.chores.push(Exit {
+                    sandbox,
+                    backend_id,
+                    status,
+                });
+            }
+        });
+    }
+
+    /// Releases what an exited VMM held: its launch ledger lease, its host memory reservation,
+    /// what its start laid out, and the charge it kept while it exited.
+    pub(crate) fn release_exit(&self, exit: &Exit) {
+        if let Some(launch) = self.live.exited(&exit.backend_id) {
+            self.release_launch(exit.backend_id, launch);
+        }
+        self.with_book(|book| book.release_exited(exit.backend_id));
+        METRICS
+            .launch_release_waiting
+            .set(i64::try_from(self.live.launch_count()).unwrap_or(i64::MAX));
+    }
+
+    /// Gives back what an exited VMM's launch held: its lease, its reservation, its layout.
+    fn release_launch(&self, backend_id: BackendId, mut launch: Launch) {
+        if let Some(lease) = launch.lease.take() {
+            self.release_lease(lease);
+        }
+        if let Some(reservation) = launch.reservation.take() {
+            self.host_memory.give_back(&reservation);
+        }
+        if let Err(error) = self.assembly.release(launch.sandbox, backend_id) {
+            tracing::warn!(
+                sandbox = %launch.sandbox,
+                %backend_id,
+                %error,
+                "a launch's layout was not released"
+            );
+        }
+    }
+
+    /// Holds the launch release of a VMM a capture ends until the guard drops, after the seal
+    /// retained what the VMM wrote: the layout the seal reads stays while the VMM exits.
+    pub(crate) fn hold_release(&self, backend_id: BackendId) -> ReleaseHold<'_, D> {
+        let held = self.live.hold_release(&backend_id);
+        ReleaseHold {
+            core: self,
+            backend_id: held.then_some(backend_id),
+        }
+    }
+
+    /// Ends a VM and gives its handle up once the VMM exited. `Ok` proves no VM runs; a failure
+    /// gives the handle back where the VM may still exist.
+    // A failure carries the handle back with its error: the rare path pays the size.
+    #[allow(clippy::type_complexity, clippy::result_large_err)]
+    pub(crate) fn end_vm(
+        &self,
+        operation: OperationId,
+        live: LiveVm<D::Vm>,
+    ) -> std::result::Result<(), (Option<LiveVm<D::Vm>>, EngineError)> {
+        let LiveVm {
+            vm,
+            backend_id,
+            generation,
+        } = live;
+        match self.driver.kill(operation, vm) {
+            Ok(_) => Ok(()),
+            Err(back) => {
+                let handle = back.vm.map(|vm| LiveVm {
+                    vm,
+                    backend_id,
+                    generation,
+                });
+                if handle.is_none() {
+                    // No VM remains to address.
+                    return Ok(());
+                }
+                let error = crate::error::DriverSnafu { operation: "kill" }.into_error(back.error);
+                Err((handle, error))
+            }
+        }
+    }
+
+    /// Ends a run's VM for a kill: `SIGKILL`, then a wait of at most the kill exit bound for the
+    /// exit. A VMM that has its signal and outlives the wait ends logically: its handle is kept
+    /// until its exit, which releases it, and the answer names the VMM, whose exit the caller's
+    /// commit keeps the run's charge for. A signal that cannot be sent gives the handle back.
+    // A failure carries the handle back with its error: the rare path pays the size.
+    #[allow(clippy::type_complexity, clippy::result_large_err)]
+    pub(crate) fn kill_vm(
+        &self,
+        operation: OperationId,
+        live: LiveVm<D::Vm>,
+    ) -> std::result::Result<Option<BackendId>, (Option<LiveVm<D::Vm>>, EngineError)> {
+        if let Err(error) = self.driver.end(operation, &live.vm) {
+            let error = crate::error::DriverSnafu { operation: "end" }.into_error(error);
+            return Err((Some(live), error));
+        }
+        if self
+            .driver
+            .wait_ended(&live.vm, self.settings.kill_exit_bound)
+            .is_none()
+        {
+            let backend_id = live.backend_id;
+            tracing::warn!(%backend_id, "a VMM outlives its SIGKILL; its run ends, its release waits for its exit");
+            self.live.outlive(live);
+            // An exit between the wait and the keep finds no handle: take it back here.
+            if let Some(live) = self.live.outlived(&backend_id, |live| {
+                self.driver
+                    .wait_ended(&live.vm, std::time::Duration::ZERO)
+                    .is_some()
+            }) {
+                return self.end_vm(operation, live).map(|()| None);
+            }
+            return Ok(Some(backend_id));
+        }
+        self.end_vm(operation, live).map(|()| None)
+    }
+
+    /// Releases the kept handle of a VMM that outlived its `SIGKILL`, once it exited.
+    pub(crate) fn release_outlived(&self, backend_id: &BackendId) {
+        let Some(live) = self.live.outlived(backend_id, |_| true) else {
+            return;
+        };
+        if let Err((_, error)) = self.end_vm(OperationId::new_create(), live) {
+            tracing::warn!(%backend_id, %error, "an exited VMM's handle was not released");
+        }
+    }
+
+    /// The error of a subsystem's failure.
+    pub(crate) fn subsystem(
+        subsystem: &'static str,
+        what: &'static str,
+        error: agentrun_error::BoxError,
+    ) -> EngineError {
+        SubsystemSnafu { subsystem, what }.into_error(error)
+    }
+}
+
+/// A seal's hold on its VMM's launch release: the launch of a VMM that exited while it held is
+/// released when it drops.
+pub(crate) struct ReleaseHold<'a, D: Driver + 'static> {
+    core: &'a Core<D>,
+    backend_id: Option<BackendId>,
+}
+
+impl<D: Driver + 'static> Drop for ReleaseHold<'_, D> {
+    fn drop(&mut self) {
+        let Some(backend_id) = self.backend_id.take() else {
+            return;
+        };
+        if let Some(launch) = self.core.live.let_release(&backend_id) {
+            self.core.release_launch(backend_id, launch);
+            METRICS
+                .launch_release_waiting
+                .set(i64::try_from(self.core.live.launch_count()).unwrap_or(i64::MAX));
+        }
+    }
+}
+
+fn unreachable_book<R>() -> R {
+    // The engine checks at its build that the store's book is its own.
+    panic!("the node store's ledger book is not the engine's")
+}
+
+use snafu::IntoError;
+
+#[cfg(test)]
+#[path = "mod.test.rs"]
+mod tests;

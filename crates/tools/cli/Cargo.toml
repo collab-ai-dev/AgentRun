@@ -1,0 +1,33 @@
+[package]
+name = "agentrun-cli"
+description = "agentrun: the command line over the SDK: templates, sandboxes, exec, files, PTY, network policies, offline policy compilation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "agentrun"
+path = "src/main.rs"
+
+[dependencies]
+agentrun-allocator.workspace = true
+agentrun-domain.workspace = true
+agentrun-error.workspace = true
+agentrun-network-policy.workspace = true
+agentrun-sdk.workspace = true
+agentrun-telemetry.workspace = true
+clap = { workspace = true, features = ["env"] }
+rustix = { workspace = true, features = ["termios"] }
+serde.workspace = true
+serde_json.workspace = true
+snafu.workspace = true
+tokio = { workspace = true, features = ["fs", "io-std"] }
+
+[dev-dependencies]
+parking_lot.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

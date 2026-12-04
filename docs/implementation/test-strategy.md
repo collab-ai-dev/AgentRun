@@ -1,0 +1,75 @@
+# Test strategy
+
+| Field | Value |
+|---|---|
+| Status | Normative. Proposed target design; no implementation exists. |
+| Scope | Test levels and where each runs, the rules every test keeps, the models that check state machines, interoperability tests of formats, the simulator, and how results are reported |
+| Owner area | engineering |
+| Depends on | [architecture/workspace.md](../architecture/workspace.md#tests), [implementation/acceptance.md](acceptance.md), [implementation/fault-injection.md](fault-injection.md) |
+
+## Levels
+
+| Level | Runs on | Proves |
+|---|---|---|
+| Unit | Linux and macOS, every change | Functions and state machines in isolation |
+| Vectors | Every change | Every format and contract encodes and decodes as its vector says, from the `fixtures/vectors/` copy checked against its manifest ([vectors/README.md](../vectors/README.md#the-copy-in-the-implementation)) |
+| Contract | Every change | Every route answers what its description says; every enum value has a producer and a consumer |
+| Model | Every change | State machines against a reference model ([Models](#models)) |
+| Simulator | Every change (short), nightly (long) | Deterministic interleavings of the control plane and nodes under faults and scale |
+| Integration | Linux/KVM hosts | Processes together: a node, a cell of nodes, real VMMs |
+| Acceptance | Linux/KVM hosts, per release | The scenarios of [acceptance.md](acceptance.md) |
+| Regression gates | Per change of the sentry or the switcher | [sentry/gates.md](../sentry/gates.md) |
+| Performance and density | A quiet Linux/KVM host, per release and per change that names a hot path | The benches of [benchmarks.md](benchmarks.md); a figure counts with its authority |
+| Deployment failure drills | A cell of real hosts, per release | Process, host, store and network failures of a deployed cell: the acceptance scenarios that need units, a store and real partitions |
+
+A drill allocates its own names (a sandbox ID tag, template and tenant names under a prefix of its run), its own devices (ublk and loop devices it
+records as it makes them), its own network planes (a hub and transit pool of its own) and its own cleanup records, and removes only what its records
+name: it never stops, deletes or reconfigures a process, table, route, mount, device or lock another run made.
+
+## Rules
+
+1. **A test may not assert a defect**: a test that pins wrong behavior is a bug, and a fix starts with a failing test of the right behavior.
+
+2. Concurrency is tested with more than one thread, each operation more than once, several roots and devices, and every fault point and kind the code has.
+
+3. A test that needs Linux says why, and is marked on the smallest item.
+
+4. A shared host runs tests in an acceptance slot of its own; nothing stops processes, tables, routes, mounts or locks a run did not make.
+
+5. A number counts only from a host no other node shared; a shared-host number is an upper bound and says so.
+
+6. A check that cannot run is reported with its cause, never as a pass.
+
+7. **An intermittent failure is a defect until its order is captured.** A test that fails one run in N is run with the order of
+its events printed until a failing run shows which order fails, and the fix starts from that order. A test is never loosened or
+retried to pass: a range broker test that failed 5 runs of 15 on one host was a reader that lost a doubling of its window.
+
+8. A performance regression of a commit runs only after that commit's CI and privileged Linux suites passed.
+
+## Models
+
+| Model | Checks |
+|---|---|
+| Memory layers | Base, layers, runs, holes, joins, folds, remote and filled parts, pieces: every read of the model equals the read of the built mapping after random captures, folds and restores |
+| Disk chains | Deltas, holds, pins, cuts, folds and rebases: the visible disk equals the model's after random operations and crashes between steps |
+| Lifecycle | Each node state machine of [lifecycle/README.md](../lifecycle/README.md#state-machines): every command in every state, with crashes at every commit point |
+| Anchors | The seven anchor transitions under concurrent callers and lost replies |
+| Collection | Condemn, deliver, decide, delete and republish, with delayed collectors |
+| Placement | The fair order against a decision that compares every tenant; the view kept in place against the view built whole |
+
+## Interoperability
+
+Each portable format is checked against an independent implementation where one exists: LSMT and ZFile layers against the upstream reader and writer (run as an unprivileged user in a chroot), EROFS
+images against `mkfs.erofs` and the kernel's reader, OCI layers against `umoci`, the E2B facade against the pinned SDK's own tests, the agent wire against every agent with the wire scenarios.
+
+## Simulator
+
+`agentrun-sim` runs the production state machines (scheduler, placement engine, node actors, the store's logic) in one process with deterministic time and scheduling: deadline, node, quota,
+store, scheduling and warm workloads, each with faults (lost replies, silent nodes, store errors, crashed replicas).
+
+## Reporting
+
+Every acceptance or benchmark run records: the commit, the commit the binaries were built at and the VMM's source digest where it differs, the binary digests, the host (CPU, memory, kernel, shared or not), the configuration, each result, and each failure with its log. A report
+that omits any of these is not evidence. A benchmark report also carries its **authority** (`not_authoritative`, `shared` or `exclusive`)
+and the host's pressure stall at its start and end; how a number is measured, compared and counted is
+[implementation/benchmarks.md](benchmarks.md#the-method).

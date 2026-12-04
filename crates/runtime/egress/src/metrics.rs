@@ -1,0 +1,72 @@
+//! An egress worker's families. The worker registers [`METRICS`] in its registry.
+
+use agentrun_metrics::{Collection, Counter, Gauge, LabelSet};
+
+/// How an audit record ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
+pub enum AuditOutcome {
+    /// Appended to the file.
+    Written,
+    /// Dropped: the queue was full or the write failed.
+    Dropped,
+}
+
+/// What a flow was recognized as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
+pub enum FlowKind {
+    Dns,
+    Http,
+    Tls,
+    Opaque,
+    Udp,
+    Forward,
+}
+
+/// How a flow's decision went.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
+pub enum FlowDecision {
+    Allowed,
+    Denied,
+    /// Refused at a flow bound before a task was spent on it.
+    Capacity,
+}
+
+/// A flow's kind and decision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
+pub struct FlowLabel {
+    pub kind: FlowKind,
+    pub decision: FlowDecision,
+}
+
+/// The worker's families.
+#[derive(Collection)]
+#[metrics(prefix = "agentrun_egress_")]
+pub struct EgressMetrics {
+    /// Audit records, by outcome.
+    pub audit_records_total: Counter<AuditOutcome, { AuditOutcome::CARDINALITY }>,
+    /// Flows judged, by kind and decision.
+    pub flows_total: Counter<FlowLabel, { FlowLabel::CARDINALITY }>,
+    /// Denials held back from the log by its bound; every denial is still counted.
+    pub denial_log_held_total: Counter,
+    /// Admissions served.
+    pub admissions: Gauge,
+    /// Flows open.
+    pub flows_open: Gauge,
+}
+
+impl std::fmt::Debug for EgressMetrics {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EgressMetrics")
+            .field("admissions", &self.admissions.value())
+            .field("flows_open", &self.flows_open.value())
+            .finish_non_exhaustive()
+    }
+}
+
+/// The worker's metrics.
+pub static METRICS: EgressMetrics = EgressMetrics::new();
+
+/// Counts a flow's decision.
+pub(crate) fn count(kind: FlowKind, decision: FlowDecision) {
+    METRICS.flows_total.with(FlowLabel { kind, decision }).inc();
+}

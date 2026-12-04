@@ -1,0 +1,91 @@
+//! The engine's metric families. The binary registers [`METRICS`] with its registry.
+
+use agentrun_metrics::{Collection, Counter, Gauge, Histogram, LabelSet};
+
+/// A lane of the engine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "lane")]
+pub enum LaneLabel {
+    /// Gets, queries and metrics.
+    Reads,
+    /// Kills, deletes, touches, pauses, snapshots and cancels.
+    Mutations,
+    /// Everything that starts a guest.
+    Starts,
+    /// Work after an answer.
+    Background,
+}
+
+/// Why a VMM's death ended its run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "reason")]
+pub enum DeathReason {
+    /// The kernel's OOM killer acted in the VMM's leaf.
+    OomKilled,
+    /// The VMM exited on its own.
+    VmmExited,
+    /// A keeper ended it: the backing it read through ended or stopped answering.
+    BackingLost,
+}
+
+/// What one probe of a guest agent found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "outcome")]
+pub enum CheckOutcome {
+    /// The agent answered.
+    Answered,
+    /// The agent did not answer within the probe's bound.
+    Missed,
+}
+
+/// 14 edges from 10 µs to 10 s.
+pub const LANE_WAIT_EDGES: [f64; 14] = [
+    0.000_01, 0.000_025, 0.000_05, 0.000_1, 0.000_25, 0.000_5, 0.001, 0.002_5, 0.01, 0.05, 0.25,
+    1.0, 2.5, 10.0,
+];
+
+/// The engine's families.
+#[derive(Collection)]
+#[metrics(prefix = "agentrun_")]
+pub struct EngineMetrics {
+    /// Each lane's bound.
+    pub lane_limit: Gauge<LaneLabel, { LaneLabel::CARDINALITY }>,
+    /// The calls each lane runs.
+    pub lane_running: Gauge<LaneLabel, { LaneLabel::CARDINALITY }>,
+    /// The calls waiting for a place of each lane.
+    pub lane_waiting: Gauge<LaneLabel, { LaneLabel::CARDINALITY }>,
+    /// Each call's wait for its lane.
+    #[metric(buckets = LANE_WAIT_EDGES)]
+    pub lane_wait_seconds: Histogram<14, LaneLabel, { LaneLabel::CARDINALITY }>,
+    /// The restore gate's bound.
+    pub restores_limit: Gauge,
+    /// The restores the gate holds, running or waiting for a place of the starts lane.
+    pub restores_held: Gauge,
+    /// The most restores the gate held at once.
+    pub restores_held_peak: Gauge,
+    /// Restores the gate refused.
+    pub restores_refused_total: Counter,
+    /// Runs a VMM's death ended, by reason.
+    pub vmm_deaths_total: Counter<DeathReason, { DeathReason::CARDINALITY }>,
+    /// Probes of guest agents, by outcome.
+    pub agent_checks_total: Counter<CheckOutcome, { CheckOutcome::CARDINALITY }>,
+    /// Running guests whose agent is reported unresponsive.
+    pub agents_unresponsive: Gauge,
+    /// Own pauses that failed and wait for a retry.
+    pub own_pause_failures_total: Counter,
+    /// Own pauses waiting for their retry.
+    pub own_pause_waiting: Gauge,
+    /// Launches waiting for their VMM's exit before they are released.
+    pub launch_release_waiting: Gauge,
+    /// Launches admitted on the launch ledger.
+    pub launch_plans: Gauge,
+}
+
+impl std::fmt::Debug for EngineMetrics {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EngineMetrics").finish_non_exhaustive()
+    }
+}
+
+/// The process's engine families.
+pub static METRICS: EngineMetrics = EngineMetrics::new();

@@ -1,0 +1,1040 @@
+//! The range broker: how a node reads bytes it does not hold.
+//!
+//! A read answers from the first class that holds its bytes:
+//!
+//! 1. A complete local object: one read of the extent; no chunk, flight or cache write.
+//! 2. The sparse cache: one read of the records and one per run of present chunks, each chunk
+//!    checked against its CRC32C; a chunk that fails is cleared and fetched again alone.
+//! 3. A flight already fetching the chunks: the read joins it.
+//! 4. A new flight it claims, which a fetch task fills from the plan's remote sources.
+//!
+//! A read takes the object's count of released flights before it looks in the cache; when the
+//! count changed before it claims a run, it looks again before it fetches, so a chunk in flight or
+//! in the cache is never fetched twice unless a reader withdrew it.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::ops::Range;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
+
+use agentrun_artifact_format::ObjectName;
+use ahash::AHashMap;
+use parking_lot::Mutex;
+use snafu::ResultExt;
+use tokio::runtime::{Handle, RuntimeFlavor};
+use tokio::time::Instant;
+
+use crate::cache::ChunkStore;
+use crate::discovery::Holder;
+use crate::engine::Engine;
+use crate::error::{
+    ConfigSnafu, DeadlineExceededSnafu, LocalSnafu, OnRuntimeThreadSnafu, OutOfRangeSnafu, Result,
+    RuntimeGoneSnafu, UnavailableSnafu,
+};
+use crate::fetch::{self, FetchJob};
+use crate::flight::{Flight, FlightEnd};
+use crate::local::CompleteObjects;
+use crate::object::{BrokerKind, CHUNK, ObjectRef, ReadKind};
+use crate::provider::{ProviderChoice, ProviderRecord};
+use crate::scheduler::RequestClass;
+use crate::source::RemoteSource;
+use crate::stream::{Streams, WindowRules};
+
+/// Reads a withdrawn span is looked at again before the read gives up.
+const MAX_LOOKS: usize = 64;
+
+/// A broker's settings.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BrokerSettings {
+    /// What the broker serves: only a disk's broker widens.
+    pub kind: BrokerKind,
+    /// The first window a foreground miss widens to.
+    pub first_window_bytes: u64,
+    /// The longest stream window (`remote_read.stream.max_window_bytes`).
+    pub max_window_bytes: u64,
+    /// Sequential streams kept per object.
+    pub streams: usize,
+    /// Chunks past a stream's end a miss may land and still continue it.
+    pub stream_slack_chunks: u64,
+    /// Whether a doubled window asks the window after it.
+    pub readahead: bool,
+    /// The share of a doubled window that arrives before the window after it is asked; 0 at once.
+    pub readahead_percent: u8,
+    /// A guest's read deadline.
+    pub guest_deadline: Duration,
+    /// A background read's deadline.
+    pub background_deadline: Duration,
+    /// The longest attempt.
+    pub attempt_timeout: Duration,
+    /// The longest request.
+    pub max_request_bytes: u64,
+    /// Whether a silent guest read with one origin hedges.
+    pub hedge: bool,
+    /// Requests an origin must have answered before it hedges.
+    pub hedge_min_requests: u64,
+    /// Whether background reads of an object a peer holds lead with the peer.
+    pub background_peer_first: bool,
+    /// The backoff between passes: the first and the longest.
+    pub first_backoff: Duration,
+    pub max_backoff: Duration,
+    /// The requester this broker's requests are scheduled as (round robin inside a class).
+    pub requester: u64,
+    /// The class of this broker's background requests.
+    pub background_class: RequestClass,
+    /// How long past its deadline a read waits for a fetch's reason.
+    pub late_grace: Duration,
+    /// The digest every object of the broker's chain is found by among holders (the manifest
+    /// or chain document a restore's seed names); none finds each object by its own digest.
+    pub holder_source: Option<agentrun_identity::ObjectDigest>,
+}
+
+impl Default for BrokerSettings {
+    fn default() -> Self {
+        BrokerSettings {
+            holder_source: None,
+            kind: BrokerKind::Disk,
+            first_window_bytes: 256 << 10,
+            max_window_bytes: 4 << 20,
+            streams: 8,
+            stream_slack_chunks: 4,
+            readahead: true,
+            readahead_percent: 0,
+            guest_deadline: Duration::from_secs(30),
+            background_deadline: Duration::from_secs(120),
+            attempt_timeout: Duration::from_secs(5),
+            max_request_bytes: 4 << 20,
+            hedge: true,
+            hedge_min_requests: 64,
+            background_peer_first: false,
+            first_backoff: Duration::from_millis(10),
+            max_backoff: Duration::from_secs(1),
+            requester: 0,
+            background_class: RequestClass::Startup,
+            late_grace: Duration::from_millis(250),
+        }
+    }
+}
+
+impl BrokerSettings {
+    /// Checks the settings' rules.
+    pub fn validate(&self) -> Result<()> {
+        let chunk_multiple = |v: u64| v > 0 && v.is_multiple_of(CHUNK);
+        if self.kind.widens()
+            && !(chunk_multiple(self.max_window_bytes)
+                && (256 << 10..=4 << 20).contains(&self.max_window_bytes))
+        {
+            return ConfigSnafu {
+                reason: "the longest stream window is a chunk multiple from 256 KiB to 4 MiB",
+            }
+            .fail();
+        }
+        if self.kind.widens() && !chunk_multiple(self.first_window_bytes) {
+            return ConfigSnafu {
+                reason: "the first window is a chunk multiple",
+            }
+            .fail();
+        }
+        if !chunk_multiple(self.max_request_bytes) {
+            return ConfigSnafu {
+                reason: "the longest request is a chunk multiple",
+            }
+            .fail();
+        }
+        if self.guest_deadline.is_zero() {
+            return ConfigSnafu {
+                reason: "a guest's read deadline of 0 is refused",
+            }
+            .fail();
+        }
+        if self.readahead_percent > 100 {
+            return ConfigSnafu {
+                reason: "readahead_percent is above 100",
+            }
+            .fail();
+        }
+        if self.background_class == RequestClass::Demand {
+            return ConfigSnafu {
+                reason: "background requests are not demand",
+            }
+            .fail();
+        }
+        Ok(())
+    }
+
+    fn rules(&self) -> WindowRules {
+        WindowRules {
+            first: self.first_window_bytes / CHUNK,
+            max: self.max_window_bytes / CHUNK,
+            streams: self.streams,
+            slack: self.stream_slack_chunks,
+        }
+    }
+}
+
+/// Turns a holder the discovery data names into a source the broker can ask.
+pub trait PeerSources: Send + Sync + fmt::Debug {
+    /// The source that reads from `holder`, if the node can reach it.
+    fn source(&self, holder: &Holder) -> Option<Arc<dyn RemoteSource>>;
+}
+
+/// What a broker reads from.
+#[derive(Debug)]
+pub struct BrokerConfig {
+    pub settings: BrokerSettings,
+    /// Directories of complete objects, asked first, in order.
+    pub complete: Vec<Arc<dyn CompleteObjects>>,
+    /// The sparse cache, if the node keeps one.
+    pub cache: Option<Arc<dyn ChunkStore>>,
+    /// The admitted remote sources, in their order (an origin first).
+    pub sources: Vec<Arc<dyn RemoteSource>>,
+    /// The peers, if dynamic peers are on.
+    pub peers: Option<Arc<dyn PeerSources>>,
+}
+
+/// A broker's counts.
+#[derive(Debug, Default)]
+pub struct ReadStats {
+    pub faulted_bytes: AtomicU64,
+    pub fetched_bytes: AtomicU64,
+    pub local_reads: AtomicU64,
+    pub cache_hit_chunks: AtomicU64,
+    pub cache_miss_chunks: AtomicU64,
+    pub cache_corrupt_chunks: AtomicU64,
+    pub cache_read_errors: AtomicU64,
+    pub cache_write_failures: AtomicU64,
+    pub cache_writes_skipped: AtomicU64,
+    pub flights: AtomicU64,
+    pub single_flight_waits: AtomicU64,
+    pub source_attempts: AtomicU64,
+    pub source_retries: AtomicU64,
+    pub source_failures: AtomicU64,
+    pub hedges: AtomicU64,
+    pub readaheads: AtomicU64,
+    pub withdrawals: AtomicU64,
+}
+
+/// A copy of a broker's counts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReadStatsSnapshot {
+    pub faulted_bytes: u64,
+    pub fetched_bytes: u64,
+    pub local_reads: u64,
+    pub cache_hit_chunks: u64,
+    pub cache_miss_chunks: u64,
+    pub cache_corrupt_chunks: u64,
+    pub cache_read_errors: u64,
+    pub cache_write_failures: u64,
+    pub cache_writes_skipped: u64,
+    pub flights: u64,
+    pub single_flight_waits: u64,
+    pub source_attempts: u64,
+    pub source_retries: u64,
+    pub source_failures: u64,
+    pub hedges: u64,
+    pub readaheads: u64,
+    pub withdrawals: u64,
+}
+
+impl ReadStats {
+    pub(crate) fn add(counter: &AtomicU64, n: u64) {
+        counter.fetch_add(n, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> ReadStatsSnapshot {
+        let get = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        ReadStatsSnapshot {
+            faulted_bytes: get(&self.faulted_bytes),
+            fetched_bytes: get(&self.fetched_bytes),
+            local_reads: get(&self.local_reads),
+            cache_hit_chunks: get(&self.cache_hit_chunks),
+            cache_miss_chunks: get(&self.cache_miss_chunks),
+            cache_corrupt_chunks: get(&self.cache_corrupt_chunks),
+            cache_read_errors: get(&self.cache_read_errors),
+            cache_write_failures: get(&self.cache_write_failures),
+            cache_writes_skipped: get(&self.cache_writes_skipped),
+            flights: get(&self.flights),
+            single_flight_waits: get(&self.single_flight_waits),
+            source_attempts: get(&self.source_attempts),
+            source_retries: get(&self.source_retries),
+            source_failures: get(&self.source_failures),
+            hedges: get(&self.hedges),
+            readaheads: get(&self.readaheads),
+            withdrawals: get(&self.withdrawals),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Trigger {
+    at: u64,
+    from: u64,
+    window: u64,
+}
+
+/// One object's flights, streams and readahead trigger.
+#[derive(Debug, Default)]
+pub(crate) struct ObjectEntry {
+    flights: Mutex<BTreeMap<u64, Arc<Flight>>>,
+    released: AtomicU64,
+    streams: Mutex<Streams>,
+    trigger_armed: AtomicBool,
+    trigger: Mutex<Option<Trigger>>,
+}
+
+impl ObjectEntry {
+    fn covering(flights: &BTreeMap<u64, Arc<Flight>>, chunk: u64) -> Option<&Arc<Flight>> {
+        flights
+            .range(..=chunk)
+            .next_back()
+            .map(|(_, f)| f)
+            .filter(|f| f.run().contains(&chunk))
+    }
+
+    /// The flights in the table now (tests and diagnostics).
+    pub(crate) fn flights(&self) -> Vec<Arc<Flight>> {
+        self.flights.lock().values().cloned().collect()
+    }
+}
+
+/// A remote source as one fetch sees it, with its provider record for a peer.
+#[derive(Clone, Debug)]
+pub(crate) struct SourceSlot {
+    pub source: Arc<dyn RemoteSource>,
+    pub provider: Option<Arc<ProviderRecord>>,
+}
+
+pub(crate) struct BrokerInner {
+    pub(crate) engine: Arc<Engine>,
+    pub(crate) settings: BrokerSettings,
+    complete: Vec<Arc<dyn CompleteObjects>>,
+    pub(crate) cache: Option<Arc<dyn ChunkStore>>,
+    sources: Vec<Arc<dyn RemoteSource>>,
+    peers: Option<Arc<dyn PeerSources>>,
+    objects: Mutex<AHashMap<ObjectName, Arc<ObjectEntry>>>,
+    pub(crate) stats: ReadStats,
+    pub(crate) runtime: Handle,
+}
+
+/// A broker over one backing's sources. Cheap to clone.
+#[derive(Clone)]
+pub struct RangeBroker {
+    pub(crate) inner: Arc<BrokerInner>,
+}
+
+impl fmt::Debug for RangeBroker {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RangeBroker")
+            .field("settings", &self.inner.settings)
+            .field("sources", &self.inner.sources)
+            .field("stats", &self.stats())
+            .finish_non_exhaustive()
+    }
+}
+
+/// What a read still lacks.
+#[derive(Debug, Default)]
+struct Lacks {
+    /// Chunks not answered yet, in order.
+    missing: Vec<u64>,
+    /// Chunks whose cached copy failed its check: fetched again alone.
+    repair: Vec<u64>,
+    /// The object's count of released flights, taken before the look that found them missing.
+    released: u64,
+}
+
+/// The joins and claims a read made under its object's flight table.
+enum Claimed {
+    Retry,
+    Flights {
+        joins: Vec<Arc<Flight>>,
+        claims: Vec<(Arc<Flight>, u64, Option<u64>)>,
+        ahead: Option<(u64, u64)>,
+    },
+}
+
+impl RangeBroker {
+    /// A broker on `engine` over `config`'s sources; its fetches run on `runtime`.
+    pub fn new(engine: Arc<Engine>, config: BrokerConfig, runtime: Handle) -> Result<Self> {
+        config.settings.validate()?;
+        Ok(RangeBroker {
+            inner: Arc::new(BrokerInner {
+                engine,
+                settings: config.settings,
+                complete: config.complete,
+                cache: config.cache,
+                sources: config.sources,
+                peers: config.peers,
+                objects: Mutex::new(AHashMap::new()),
+                stats: ReadStats::default(),
+                runtime,
+            }),
+        })
+    }
+
+    /// The broker's counts.
+    pub fn stats(&self) -> ReadStatsSnapshot {
+        self.inner.stats.snapshot()
+    }
+
+    /// The engine the broker draws from.
+    pub fn engine(&self) -> &Arc<Engine> {
+        &self.inner.engine
+    }
+
+    /// The flights of `object` in the table now.
+    pub fn flights_of(&self, object: &ObjectRef) -> Vec<Arc<Flight>> {
+        self.inner.entry(&object.name).flights()
+    }
+
+    /// Fills `buf` with the bytes at `offset` of `object`.
+    pub async fn read(
+        &self,
+        object: &ObjectRef,
+        offset: u64,
+        buf: &mut [u8],
+        kind: ReadKind,
+    ) -> Result<()> {
+        let Some(mut lacks) = self.inner.read_local(object, offset, buf, kind)? else {
+            return Ok(());
+        };
+        self.inner
+            .read_rest(object, offset, buf, kind, &mut lacks)
+            .await
+    }
+
+    /// The same read from a thread that may block: local classes answer on this thread; a fetch
+    /// blocks it on the broker's runtime. Refused on a current-thread runtime's own thread.
+    pub fn read_blocking(
+        &self,
+        object: &ObjectRef,
+        offset: u64,
+        buf: &mut [u8],
+        kind: ReadKind,
+    ) -> Result<()> {
+        let Some(mut lacks) = self.inner.read_local(object, offset, buf, kind)? else {
+            return Ok(());
+        };
+        let inner = Arc::clone(&self.inner);
+        match Handle::try_current() {
+            // A thread of no runtime: the fetch runs on it, on the broker's runtime.
+            Err(_) => self.inner.runtime.block_on(async move {
+                inner.read_rest(object, offset, buf, kind, &mut lacks).await
+            }),
+            // A current-thread runtime's own thread runs no task while it waits.
+            Ok(current) if current.runtime_flavor() == RuntimeFlavor::CurrentThread => {
+                OnRuntimeThreadSnafu.fail()
+            }
+            // A thread of a multi-thread runtime (a blocking lane), where a `block_on` would
+            // panic: the fetch is a task of the broker's runtime, and this thread waits for its
+            // bytes.
+            Ok(_) => {
+                let object = *object;
+                let mut owned = buf.to_vec();
+                let (answered, answer) = std::sync::mpsc::sync_channel(1);
+                self.inner.runtime.spawn(async move {
+                    let read = inner
+                        .read_rest(&object, offset, &mut owned, kind, &mut lacks)
+                        .await;
+                    let _ = answered.send(read.map(|()| owned));
+                });
+                match answer.recv() {
+                    Ok(read) => {
+                        buf.copy_from_slice(&read?);
+                        Ok(())
+                    }
+                    Err(_) => RuntimeGoneSnafu.fail(),
+                }
+            }
+        }
+    }
+
+    /// Withdraws chunks whose bytes failed their format's check: a flight whose write has not
+    /// begun leaves the table and its run is never written; one whose write runs is waited for;
+    /// the chunks are cleared from the cache before and after that wait.
+    pub async fn withdraw(&self, object: &ObjectRef, offset: u64, length: u64) -> Result<()> {
+        let span = object.chunk_span(offset, length);
+        ReadStats::add(&self.inner.stats.withdrawals, 1);
+        self.inner.clear_cache(object, span.clone());
+        let entry = self.inner.entry(&object.name);
+        let mut writing = Vec::new();
+        {
+            let mut flights = entry.flights.lock();
+            let overlapping: Vec<u64> = flights
+                .iter()
+                .filter(|(_, f)| f.run().start < span.end && span.start < f.run().end)
+                .map(|(start, _)| *start)
+                .collect();
+            for start in overlapping {
+                if let Some(flight) = flights.remove(&start) {
+                    if flight.withdraw() {
+                        writing.push(flight);
+                    }
+                    entry.released.fetch_add(1, Ordering::AcqRel);
+                }
+            }
+        }
+        for flight in writing {
+            flight.wait_write().await;
+        }
+        self.inner.clear_cache(object, span);
+        Ok(())
+    }
+}
+
+impl BrokerInner {
+    pub(crate) fn entry(&self, name: &ObjectName) -> Arc<ObjectEntry> {
+        let mut objects = self.objects.lock();
+        Arc::clone(objects.entry(*name).or_default())
+    }
+
+    fn clear_cache(&self, object: &ObjectRef, span: Range<u64>) {
+        if let Some(cache) = &self.cache
+            && cache.clear(object, span).is_err()
+        {
+            ReadStats::add(&self.stats.cache_read_errors, 1);
+        }
+    }
+
+    /// Answers from local classes; `None` when every byte was answered.
+    fn read_local(
+        self: &Arc<Self>,
+        object: &ObjectRef,
+        offset: u64,
+        buf: &mut [u8],
+        kind: ReadKind,
+    ) -> Result<Option<Lacks>> {
+        let length = buf.len() as u64;
+        if offset
+            .checked_add(length)
+            .is_none_or(|end| end > object.size)
+        {
+            return OutOfRangeSnafu {
+                object: object.name.to_string(),
+                offset,
+                length,
+                size: object.size,
+            }
+            .fail();
+        }
+        if length == 0 {
+            return Ok(None);
+        }
+        ReadStats::add(&self.stats.faulted_bytes, length);
+        for complete in &self.complete {
+            let found = complete.read(object, offset, buf).context(LocalSnafu {
+                object: object.name.to_string(),
+            })?;
+            if found {
+                ReadStats::add(&self.stats.local_reads, 1);
+                return Ok(None);
+            }
+        }
+        let entry = self.entry(&object.name);
+        let mut lacks = Lacks {
+            missing: object.chunk_span(offset, length).collect(),
+            repair: Vec::new(),
+            released: entry.released.load(Ordering::Acquire),
+        };
+        self.look(object, offset, buf, &mut lacks);
+        if lacks.missing.is_empty() {
+            if kind.is_guest() {
+                self.check_trigger(object, offset);
+            }
+            return Ok(None);
+        }
+        Ok(Some(lacks))
+    }
+
+    /// Answers what the sparse cache holds of `lacks.missing`, checking each chunk.
+    fn look(&self, object: &ObjectRef, offset: u64, buf: &mut [u8], lacks: &mut Lacks) {
+        let Some(cache) = &self.cache else {
+            return;
+        };
+        let (Some(&first), Some(&last)) = (lacks.missing.first(), lacks.missing.last()) else {
+            return;
+        };
+        let records = match cache.records(object, first..last + 1) {
+            Ok(records) => records,
+            Err(_) => {
+                ReadStats::add(&self.stats.cache_read_errors, 1);
+                return;
+            }
+        };
+        let present = |chunk: u64| {
+            records
+                .get((chunk - first) as usize)
+                .is_some_and(|r| r.is_present())
+        };
+        let missing = std::mem::take(&mut lacks.missing);
+        let mut i = 0;
+        while i < missing.len() {
+            let chunk = missing[i];
+            if !present(chunk) {
+                ReadStats::add(&self.stats.cache_miss_chunks, 1);
+                lacks.missing.push(chunk);
+                i += 1;
+                continue;
+            }
+            let mut j = i;
+            while j + 1 < missing.len()
+                && missing[j + 1] == missing[j] + 1
+                && present(missing[j + 1])
+            {
+                j += 1;
+            }
+            let run = missing[i]..missing[j] + 1;
+            let (run_start, run_len) = object.byte_span(&run);
+            let mut scratch = vec![0u8; run_len as usize];
+            if cache.read(object, run_start, &mut scratch).is_err() {
+                ReadStats::add(&self.stats.cache_read_errors, 1);
+                lacks.missing.extend(run);
+                i = j + 1;
+                continue;
+            }
+            for chunk in run {
+                let (chunk_start, chunk_len) = object.byte_span(&(chunk..chunk + 1));
+                let from = (chunk_start - run_start) as usize;
+                let bytes = &scratch[from..from + chunk_len as usize];
+                let record = records[(chunk - first) as usize];
+                if record.check(bytes).is_err() {
+                    // Local disk corruption: the record is cleared and the chunk fetched again.
+                    ReadStats::add(&self.stats.cache_corrupt_chunks, 1);
+                    self.clear_cache(object, chunk..chunk + 1);
+                    lacks.missing.push(chunk);
+                    lacks.repair.push(chunk);
+                    continue;
+                }
+                ReadStats::add(&self.stats.cache_hit_chunks, 1);
+                copy_into(buf, offset, chunk_start, bytes);
+            }
+            i = j + 1;
+        }
+    }
+
+    /// A guest's cache hit at or past an armed trigger asks the window after it.
+    fn check_trigger(self: &Arc<Self>, object: &ObjectRef, offset: u64) {
+        let entry = self.entry(&object.name);
+        if !entry.trigger_armed.load(Ordering::Relaxed) {
+            return;
+        }
+        let chunk = offset / CHUNK;
+        let fired = {
+            let mut trigger = entry.trigger.lock();
+            match *trigger {
+                Some(t) if chunk >= t.at && chunk < t.from => {
+                    *trigger = None;
+                    entry.trigger_armed.store(false, Ordering::Relaxed);
+                    Some(t)
+                }
+                _ => None,
+            }
+        };
+        if let Some(t) = fired {
+            self.ask_ahead(object, &entry, t.from, t.window);
+        }
+    }
+
+    /// Answers the rest of a read from flights, joining or claiming them.
+    async fn read_rest(
+        self: &Arc<Self>,
+        object: &ObjectRef,
+        offset: u64,
+        buf: &mut [u8],
+        kind: ReadKind,
+        lacks: &mut Lacks,
+    ) -> Result<()> {
+        let entry = self.entry(&object.name);
+        let deadline = Instant::now()
+            + if kind.is_guest() {
+                self.settings.guest_deadline
+            } else {
+                self.settings.background_deadline
+            }
+            + self.settings.late_grace;
+        let _blocked = kind
+            .is_guest()
+            .then(|| self.engine.scheduler.guest_blocked());
+        let read_end = offset + buf.len() as u64;
+        let mut first_look = true;
+        for _ in 0..MAX_LOOKS {
+            if !first_look {
+                lacks.released = entry.released.load(Ordering::Acquire);
+                self.look(object, offset, buf, lacks);
+            }
+            first_look = false;
+            if lacks.missing.is_empty() {
+                return Ok(());
+            }
+            let claimed = self.claim(object, &entry, kind, lacks, read_end);
+            let (joins, claims, ahead) = match claimed {
+                Claimed::Retry => {
+                    // A flight was released since the look: look again before fetching.
+                    continue;
+                }
+                Claimed::Flights {
+                    joins,
+                    claims,
+                    ahead,
+                } => (joins, claims, ahead),
+            };
+            for (flight, lacks_end, ahead_window) in &claims {
+                self.spawn_fetch(object, &entry, flight, kind, *lacks_end, *ahead_window);
+            }
+            if let Some((from, window)) = ahead {
+                self.ask_ahead(object, &entry, from, window);
+            }
+            let mut waits: Vec<Arc<Flight>> = joins;
+            waits.extend(claims.into_iter().map(|(f, _, _)| f));
+            for flight in waits {
+                if kind.is_guest()
+                    && flight.join_guest()
+                    && let Some(window) = flight.ahead()
+                {
+                    // A guest reached a window ahead: ask the next one.
+                    self.ask_ahead(object, &entry, flight.run().end, window);
+                }
+                let start = flight.start().max(offset);
+                let end = (flight.start() + flight.len()).min(read_end);
+                let waited = if kind.is_guest() {
+                    tokio::time::timeout_at(deadline, flight.wait_for(end)).await
+                } else {
+                    tokio::time::timeout_at(deadline, async {
+                        match flight.wait_end().await {
+                            FlightEnd::Complete => None,
+                            other => Some(other),
+                        }
+                    })
+                    .await
+                };
+                let Ok(end_state) = waited else {
+                    return DeadlineExceededSnafu {
+                        object: object.name.to_string(),
+                        after: deadline.saturating_duration_since(Instant::now()),
+                    }
+                    .fail();
+                };
+                let target = &mut buf[(start - offset) as usize..(end - offset) as usize];
+                let copied = flight.copy_out(start, target) as u64;
+                match end_state {
+                    Some(FlightEnd::Withdrawn) => continue,
+                    Some(FlightEnd::Failed(reason)) if copied < end - start => {
+                        return UnavailableSnafu {
+                            object: object.name.to_string(),
+                            reason: reason.to_string(),
+                        }
+                        .fail();
+                    }
+                    _ => {}
+                }
+                if copied == end - start {
+                    let done = object.chunk_span(start, end - start);
+                    lacks.missing.retain(|c| !done.contains(c));
+                    lacks.repair.retain(|c| !done.contains(c));
+                }
+            }
+        }
+        if lacks.missing.is_empty() {
+            return Ok(());
+        }
+        UnavailableSnafu {
+            object: object.name.to_string(),
+            reason: "its chunks were withdrawn on every look",
+        }
+        .fail()
+    }
+
+    /// Joins the flights that hold `lacks`, and claims runs for the chunks no flight holds.
+    fn claim(
+        &self,
+        object: &ObjectRef,
+        entry: &Arc<ObjectEntry>,
+        kind: ReadKind,
+        lacks: &Lacks,
+        read_end: u64,
+    ) -> Claimed {
+        let rules = self.settings.rules();
+        let widen = kind.is_guest() && self.settings.kind.widens();
+        let (Some(&miss), Some(&last)) = (lacks.missing.first(), lacks.missing.last()) else {
+            return Claimed::Flights {
+                joins: Vec::new(),
+                claims: Vec::new(),
+                ahead: None,
+            };
+        };
+        let chunks = object.chunks();
+        // The widening's plan and the records of the chunks it would add, read before the lock.
+        let mut widening = None;
+        let mut tail_present = Vec::new();
+        let mut budget = None;
+        if widen && !lacks.repair.contains(&last) {
+            let mut plan = entry.streams.lock().plan(miss, last + 1, rules);
+            plan.end = plan.end.min(chunks);
+            plan.base_end = plan.base_end.min(plan.end);
+            if plan.doubled && plan.end > plan.base_end {
+                budget = self
+                    .engine
+                    .window_budget
+                    .try_take((plan.end - plan.base_end) * CHUNK);
+                if budget.is_none() {
+                    plan.end = plan.base_end;
+                    plan.doubled = false;
+                }
+            }
+            if plan.end > last + 1 {
+                tail_present = match &self.cache {
+                    Some(cache) => match cache.records(object, last + 1..plan.end) {
+                        Ok(records) => records.iter().map(|r| r.is_present()).collect(),
+                        Err(_) => vec![true; (plan.end - last - 1) as usize],
+                    },
+                    None => vec![false; (plan.end - last - 1) as usize],
+                };
+            }
+            widening = Some(plan);
+        }
+        let max_chunks = (self.settings.max_request_bytes / CHUNK).max(1);
+        let mut flights = entry.flights.lock();
+        let mut joins: Vec<Arc<Flight>> = Vec::new();
+        let mut uncovered: Vec<Range<u64>> = Vec::new();
+        for &chunk in &lacks.missing {
+            match ObjectEntry::covering(&flights, chunk) {
+                Some(flight) => {
+                    if !joins.iter().any(|f| f.id() == flight.id()) {
+                        joins.push(Arc::clone(flight));
+                    }
+                }
+                None => match uncovered.last_mut() {
+                    Some(run) if run.end == chunk => run.end += 1,
+                    _ => uncovered.push(chunk..chunk + 1),
+                },
+            }
+        }
+        if !uncovered.is_empty() && entry.released.load(Ordering::Acquire) != lacks.released {
+            return Claimed::Retry;
+        }
+        let mut claims = Vec::new();
+        let mut ahead = None;
+        let count = uncovered.len();
+        for (index, run) in uncovered.into_iter().enumerate() {
+            let mut end = run.end;
+            let mut widened = None;
+            if index + 1 == count
+                && run.end == last + 1
+                && let Some(plan) = &widening
+            {
+                while end < plan.end
+                    && !tail_present
+                        .get((end - last - 1) as usize)
+                        .copied()
+                        .unwrap_or(true)
+                    && ObjectEntry::covering(&flights, end).is_none()
+                {
+                    end += 1;
+                }
+                widened = Some(*plan);
+            }
+            let mut piece_start = run.start;
+            while piece_start < end {
+                let piece_end = (piece_start + max_chunks).min(end);
+                let piece = piece_start..piece_end;
+                let (start, len) = object.byte_span(&piece);
+                let id = self.engine.next_flight.fetch_add(1, Ordering::Relaxed);
+                let flight = Arc::new(Flight::new(id, piece, start, len, kind.is_guest(), None));
+                flights.insert(piece_start, Arc::clone(&flight));
+                ReadStats::add(&self.stats.flights, 1);
+                claims.push((flight, read_end.min(start + len), None));
+                piece_start = piece_end;
+            }
+            if let Some(plan) = widened {
+                entry.streams.lock().record(&plan, miss, end, rules);
+                if plan.doubled && self.settings.readahead {
+                    if self.settings.readahead_percent == 0 {
+                        ahead = Some((end, end - miss));
+                    } else if let Some(last) = claims.last_mut() {
+                        last.2 = Some(end - miss);
+                    }
+                }
+            }
+        }
+        if let Some((flight, _, _)) = claims.last() {
+            flight.hold_budget(budget);
+        }
+        ReadStats::add(&self.stats.single_flight_waits, joins.len() as u64);
+        Claimed::Flights {
+            joins,
+            claims,
+            ahead,
+        }
+    }
+
+    /// Asks the window of `window` chunks from `from` as a background flight, if the budget has
+    /// room; it ends at the object's end and at the first chunk the cache holds or another flight
+    /// fetches.
+    pub(crate) fn ask_ahead(
+        self: &Arc<Self>,
+        object: &ObjectRef,
+        entry: &Arc<ObjectEntry>,
+        from: u64,
+        window: u64,
+    ) {
+        let chunks = object.chunks();
+        if from >= chunks || window == 0 {
+            return;
+        }
+        let released = entry.released.load(Ordering::Acquire);
+        let mut end = (from + window).min(chunks);
+        if let Some(cache) = &self.cache {
+            let Ok(records) = cache.records(object, from..end) else {
+                return;
+            };
+            if let Some(present) = records.iter().position(|r| r.is_present()) {
+                end = from + present as u64;
+            }
+        }
+        if end <= from {
+            return;
+        }
+        let Some(budget) = self.engine.window_budget.try_take((end - from) * CHUNK) else {
+            return;
+        };
+        let flight = {
+            let mut flights = entry.flights.lock();
+            if entry.released.load(Ordering::Acquire) != released {
+                // A flight was released since the records were read: not asked.
+                return;
+            }
+            let mut stop = from;
+            while stop < end && ObjectEntry::covering(&flights, stop).is_none() {
+                stop += 1;
+            }
+            if stop == from {
+                return;
+            }
+            let run = from..stop.min(from + (self.settings.max_request_bytes / CHUNK).max(1));
+            let (start, len) = object.byte_span(&run);
+            let id = self.engine.next_flight.fetch_add(1, Ordering::Relaxed);
+            let flight = Arc::new(Flight::new(id, run, start, len, false, Some(window)));
+            flights.insert(from, Arc::clone(&flight));
+            flight
+        };
+        flight.hold_budget(Some(budget));
+        ReadStats::add(&self.stats.flights, 1);
+        ReadStats::add(&self.stats.readaheads, 1);
+        let kind = ReadKind::Startup { urgent: false };
+        let lacks_end = flight.start() + flight.len();
+        self.spawn_fetch(object, entry, &flight, kind, lacks_end, None);
+    }
+
+    pub(crate) fn spawn_fetch(
+        self: &Arc<Self>,
+        object: &ObjectRef,
+        entry: &Arc<ObjectEntry>,
+        flight: &Arc<Flight>,
+        kind: ReadKind,
+        lacks_end: u64,
+        ahead_window: Option<u64>,
+    ) {
+        let job = FetchJob {
+            broker: Arc::clone(self),
+            entry: Arc::clone(entry),
+            object: *object,
+            flight: Arc::clone(flight),
+            kind,
+            lacks_end,
+            ahead_window,
+        };
+        self.runtime.spawn(fetch::run(job));
+    }
+
+    /// The sources one fetch of `object` may ask: the admitted ones, then the peers that hold it,
+    /// in the order the provider choice asks them.
+    pub(crate) fn sources_for(
+        &self,
+        object: &ObjectRef,
+        background: bool,
+        seed: u64,
+    ) -> Vec<SourceSlot> {
+        let mut slots: Vec<SourceSlot> = self
+            .sources
+            .iter()
+            .map(|source| SourceSlot {
+                source: Arc::clone(source),
+                provider: None,
+            })
+            .collect();
+        let Some(peers) = &self.peers else {
+            return slots;
+        };
+        let digest = match (self.settings.holder_source, object.name) {
+            (Some(source), _) => source,
+            (None, ObjectName::Content(digest)) => digest,
+            (None, ObjectName::Assigned(_)) => return slots,
+        };
+        let now = Instant::now();
+        let holders = {
+            let mut discovery = self.engine.discovery.lock();
+            let holders = discovery.holders(&digest, now);
+            if holders.is_empty() {
+                discovery.note_interest(digest);
+            }
+            holders
+        };
+        let records: Vec<Arc<ProviderRecord>> = holders
+            .iter()
+            .map(|h| {
+                self.engine
+                    .providers
+                    .record(&h.endpoint.provider(), h.weight)
+            })
+            .collect();
+        let order = ProviderChoice::new(seed).order(&records, background, now);
+        for index in order {
+            if let Some(source) = peers.source(&holders[index]) {
+                slots.push(SourceSlot {
+                    source,
+                    provider: Some(Arc::clone(&records[index])),
+                });
+            }
+        }
+        slots
+    }
+
+    /// Takes a flight out of the table and counts its release.
+    pub(crate) fn remove_flight(&self, entry: &ObjectEntry, flight: &Arc<Flight>) {
+        let mut flights = entry.flights.lock();
+        let start = flight.run().start;
+        if flights.get(&start).is_some_and(|f| Arc::ptr_eq(f, flight)) {
+            flights.remove(&start);
+        }
+        entry.released.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Arms the trigger of a window ahead that closed with no guest joined.
+    pub(crate) fn arm_trigger(&self, entry: &ObjectEntry, flight: &Flight) {
+        let Some(window) = flight.ahead() else {
+            return;
+        };
+        *entry.trigger.lock() = Some(Trigger {
+            at: flight.run().start,
+            from: flight.run().end,
+            window,
+        });
+        entry.trigger_armed.store(true, Ordering::Relaxed);
+    }
+}
+
+fn copy_into(buf: &mut [u8], offset: u64, chunk_start: u64, bytes: &[u8]) {
+    let read_end = offset + buf.len() as u64;
+    let start = chunk_start.max(offset);
+    let end = (chunk_start + bytes.len() as u64).min(read_end);
+    if start >= end {
+        return;
+    }
+    buf[(start - offset) as usize..(end - offset) as usize]
+        .copy_from_slice(&bytes[(start - chunk_start) as usize..(end - chunk_start) as usize]);
+}
+
+#[cfg(test)]
+#[path = "broker.test.rs"]
+mod tests;

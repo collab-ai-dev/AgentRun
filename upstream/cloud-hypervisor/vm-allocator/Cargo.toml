@@ -1,0 +1,18 @@
+[package]
+authors = ["The Chromium OS Authors"]
+edition.workspace = true
+name = "vm-allocator"
+rust-version.workspace = true
+version = "0.1.0"
+
+[features]
+default = []
+
+[dependencies]
+libc = { workspace = true }
+log = { workspace = true }
+thiserror = { workspace = true }
+vm-memory = { workspace = true, features = ["backend-bitmap", "backend-mmap"] }
+
+[lints]
+workspace = true

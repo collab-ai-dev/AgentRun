@@ -1,0 +1,440 @@
+//! Delta files on disk: the header, the writer's map rebuilt from its allocation, the sealed
+//! map loaded page by page, the creation of a writer, the seal and the unseal of a writer no
+//! engine holds, and the writer's lock.
+
+use std::fs::File;
+use std::ops::Range;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use agentrun_block_sys::{DataExtents, FileMapping};
+use snafu::{OptionExt, ResultExt, ensure};
+
+use crate::delta::{
+    BLOCK, DeltaHeader, DeltaLayout, HEADER, MAP_PAGE, OwnershipMap, PartKind, ZERO_MAP_PAGE_CRC,
+};
+use crate::engine::error::{
+    BlockSnafu, FileSnafu, FormatSnafu, IoSnafu, LockedSnafu, PathIoSnafu, Result, ShortSnafu,
+};
+use crate::engine::io::{FileIo, PositionalIo};
+use crate::error::{ChecksumSnafu, Format};
+
+const PAGE: usize = MAP_PAGE as usize;
+/// A sealed map is read at most this many pages after each seek for data.
+const MAP_READ_PAGES: u64 = 16;
+/// A seal writes at most this many map pages in one write: 1 MiB.
+const SEAL_RUN_PAGES: u64 = 256;
+
+/// Reads all of `buf` at `offset`, or fails with a short transfer.
+pub(crate) fn read_full(
+    io: &dyn FileIo,
+    buf: &mut [u8],
+    offset: u64,
+    op: &'static str,
+) -> Result<()> {
+    let n = io.read_at(buf, offset).context(IoSnafu { op })?;
+    ensure!(
+        n == buf.len(),
+        ShortSnafu {
+            op,
+            expected: buf.len() as u64,
+            actual: n as u64,
+        }
+    );
+    Ok(())
+}
+
+/// Writes all of `buf` at `offset`, or fails with a short transfer.
+pub(crate) fn write_full(io: &dyn FileIo, buf: &[u8], offset: u64, op: &'static str) -> Result<()> {
+    let n = io.write_at(buf, offset).context(IoSnafu { op })?;
+    ensure!(
+        n == buf.len(),
+        ShortSnafu {
+            op,
+            expected: buf.len() as u64,
+            actual: n as u64,
+        }
+    );
+    Ok(())
+}
+
+/// Reads and decodes the header of the delta `io` reads.
+pub fn read_header(io: &dyn FileIo) -> Result<DeltaHeader> {
+    let mut bytes = vec![0u8; HEADER as usize];
+    read_full(io, &mut bytes, 0, "read the delta header")?;
+    DeltaHeader::decode(&bytes).context(FormatSnafu)
+}
+
+/// Refuses a file whose length is not exactly the one its header makes it.
+pub fn check_length(file: &File, header: &DeltaHeader) -> Result<()> {
+    let length = file
+        .metadata()
+        .context(IoSnafu {
+            op: "stat the delta",
+        })?
+        .len();
+    header.check_file_length(length).context(FormatSnafu)
+}
+
+/// The writer map as it lies on disk: `map_len` bytes, holes read as zero.
+fn read_recorded_map(file: &File, io: &dyn FileIo, layout: &DeltaLayout) -> Result<Vec<u8>> {
+    let len = usize::try_from(layout.map_len).ok().context(FileSnafu {
+        reason: "the map does not fit in memory",
+    })?;
+    let mut recorded = vec![0u8; len];
+    let start = layout.map_offset();
+    for run in DataExtents::new(file, start..start + layout.map_len) {
+        let run = run.context(BlockSnafu)?;
+        let from = (run.start - start) as usize;
+        let to = (run.end - start) as usize;
+        read_full(
+            io,
+            &mut recorded[from..to],
+            run.start,
+            "read the writer's map",
+        )?;
+    }
+    Ok(recorded)
+}
+
+/// The block ranges of a writer's written allocation: each data run of its payload, less the
+/// extents allocated ahead and never written where the writer allocates ahead.
+pub fn written_blocks(file: &File, header: &DeltaHeader) -> Result<Vec<Range<u64>>> {
+    let layout = header.layout();
+    let payload = layout.payload_offset..layout.file_length();
+    let runs = if header.allocate_ahead > 0 {
+        FileMapping::written(file, payload).context(BlockSnafu)?
+    } else {
+        DataExtents::collect(file, payload).context(BlockSnafu)?
+    };
+    Ok(runs
+        .into_iter()
+        .map(|run| {
+            let first = (run.start - layout.payload_offset) / BLOCK;
+            let end = (run.end - layout.payload_offset).div_ceil(BLOCK);
+            first..end.min(layout.blocks)
+        })
+        .filter(|blocks| !blocks.is_empty())
+        .collect())
+}
+
+/// Whether a writer records its data writes in its map as well as by their allocation.
+///
+/// On Linux the payload's allocation records a data write exactly (`SEEK_DATA` at block
+/// granularity, `FS_IOC_FIEMAP` for extents allocated ahead), so a data write writes no metadata.
+/// Elsewhere a filesystem may report a closed file's holes as data (APFS does, in chunks of
+/// several blocks), so the engine also writes the map bytes of a data write after its payload,
+/// and a rebuild takes those bytes as the written allocation.
+pub const RECORDS_DATA: bool = !cfg!(target_os = "linux");
+
+/// Rebuilds a writer's map, whether the writer closed or died: every recorded byte that is not
+/// `inherit` loads as `zero`, then every written block of the payload becomes `data`.
+pub fn rebuild_writer_map(
+    file: &File,
+    io: &dyn FileIo,
+    header: &DeltaHeader,
+) -> Result<OwnershipMap> {
+    let layout = header.layout();
+    let recorded = read_recorded_map(file, io, &layout)?;
+    let written = if RECORDS_DATA {
+        recorded_data(&recorded, layout.blocks)
+    } else {
+        written_blocks(file, header)?
+    };
+    OwnershipMap::rebuild_writer(header.size, &recorded, written).context(FormatSnafu)
+}
+
+/// The runs of blocks whose recorded map byte is `data`.
+fn recorded_data(recorded: &[u8], blocks: u64) -> Vec<Range<u64>> {
+    let mut runs: Vec<Range<u64>> = Vec::new();
+    for (block, byte) in recorded.iter().enumerate().take(blocks as usize) {
+        if *byte != crate::delta::Ownership::Data.as_byte() {
+            continue;
+        }
+        let block = block as u64;
+        match runs.last_mut() {
+            Some(run) if run.end == block => run.end += 1,
+            _ => runs.push(block..block + 1),
+        }
+    }
+    runs
+}
+
+/// Loads a sealed delta's complete map, after its exact length: one seek for data to the next
+/// map page that holds data, one read of that page and up to 15 after it, each page's CRC checked as it loads; a
+/// page passed over is a hole, whose CRC must be the CRC of a page of zeros.
+pub fn load_sealed_map(file: &File, io: &dyn FileIo, header: &DeltaHeader) -> Result<OwnershipMap> {
+    ensure!(
+        header.sealed,
+        FileSnafu {
+            reason: "the file is a writer, not a sealed delta",
+        }
+    );
+    check_length(file, header)?;
+    let layout = header.layout();
+    let mut crcs = vec![0u8; layout.crc_len as usize];
+    read_full(io, &mut crcs, layout.crc_offset(), "read the map CRC table")?;
+    let mut map = OwnershipMap::new(header.size).context(FormatSnafu)?;
+    let pages = layout.map_pages();
+    let mut loaded = vec![false; pages as usize];
+    let start = layout.map_offset();
+    let mut batch = vec![0u8; (MAP_READ_PAGES * MAP_PAGE) as usize];
+    let mut next = 0u64;
+    for run in DataExtents::new(file, start..start + layout.map_len) {
+        let run = run.context(BlockSnafu)?;
+        let mut page = ((run.start - start) / MAP_PAGE).max(next);
+        let last = (run.end - start).div_ceil(MAP_PAGE).min(pages);
+        while page < last {
+            let count = MAP_READ_PAGES.min(pages - page);
+            let bytes = &mut batch[..(count * MAP_PAGE) as usize];
+            read_full(io, bytes, start + page * MAP_PAGE, "read the sealed map")?;
+            for (i, chunk) in bytes.chunks_exact(PAGE).enumerate() {
+                let p = page + i as u64;
+                if chunk.iter().any(|b| *b != 0) {
+                    map.load_sealed_page(p, chunk, &crcs).context(FormatSnafu)?;
+                }
+                // A page of zeros is checked with the pages passed over.
+                loaded[p as usize] = chunk.iter().any(|b| *b != 0);
+            }
+            page += count;
+            next = page;
+        }
+    }
+    for (page, loaded) in loaded.iter().enumerate() {
+        if *loaded {
+            continue;
+        }
+        let at = page * 4;
+        let stored = u32::from_le_bytes([crcs[at], crcs[at + 1], crcs[at + 2], crcs[at + 3]]);
+        if stored != ZERO_MAP_PAGE_CRC {
+            let refused = ChecksumSnafu {
+                format: Format::OwnershipMap,
+                field: "map_crc",
+                stored,
+                computed: ZERO_MAP_PAGE_CRC,
+            }
+            .build();
+            return Err(refused).context(FormatSnafu);
+        }
+    }
+    Ok(map)
+}
+
+/// Creates a new delta at `path` (mode 0600; the call fails if the name exists): its header,
+/// then its exact length, sparse.
+pub fn create_delta(path: &Path, header: &DeltaHeader) -> Result<File> {
+    let bytes = header.encode().context(FormatSnafu)?;
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .context(PathIoSnafu {
+            op: "create the delta",
+            path,
+        })?;
+    let result = (|| {
+        let io = PositionalIo::new(file.try_clone().context(IoSnafu {
+            op: "dup the delta",
+        })?);
+        write_full(&io, &bytes[..], 0, "write the delta header")?;
+        file.set_len(header.file_length()).context(IoSnafu {
+            op: "set the delta's length",
+        })
+    })();
+    if let Err(error) = result {
+        let _ = std::fs::remove_file(path);
+        return Err(error);
+    }
+    Ok(file)
+}
+
+/// Writes map pages `pages` (in order) of a seal, coalesced into runs of at most 256
+/// consecutive pages per write; `fill` writes page `p`'s bytes into its buffer.
+pub fn write_map_pages(
+    io: &dyn FileIo,
+    layout: &DeltaLayout,
+    pages: impl IntoIterator<Item = u64>,
+    mut fill: impl FnMut(u64, &mut [u8]),
+) -> Result<()> {
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut run: Option<Range<u64>> = None;
+    let flush = |run: &Range<u64>, buffer: &mut Vec<u8>| -> Result<()> {
+        write_full(
+            io,
+            buffer,
+            layout.map_offset() + run.start * MAP_PAGE,
+            "write the sealed map",
+        )?;
+        buffer.clear();
+        Ok(())
+    };
+    for page in pages {
+        match &mut run {
+            Some(r) if r.end == page && r.end - r.start < SEAL_RUN_PAGES => r.end += 1,
+            Some(r) => {
+                let done = r.clone();
+                flush(&done, &mut buffer)?;
+                run = Some(page..page + 1);
+            }
+            None => run = Some(page..page + 1),
+        }
+        let at = buffer.len();
+        buffer.resize(at + PAGE, 0);
+        fill(page, &mut buffer[at..]);
+    }
+    if let Some(r) = run {
+        flush(&r, &mut buffer)?;
+    }
+    Ok(())
+}
+
+/// Writes the end of a seal: the map CRC table, then the header with `sealed = 1`. Returns the
+/// sealed header.
+pub fn write_seal_tail(io: &dyn FileIo, header: &DeltaHeader, crcs: &[u8]) -> Result<DeltaHeader> {
+    let layout = header.layout();
+    write_full(io, crcs, layout.crc_offset(), "write the map CRC table")?;
+    let mut sealed = header.clone();
+    sealed.sealed = true;
+    let bytes = sealed.encode().context(FormatSnafu)?;
+    write_full(io, &bytes[..], 0, "write the sealed header")?;
+    Ok(sealed)
+}
+
+/// Seals the writer `io` reads and writes, which no engine holds (the caller holds its lock):
+/// rebuilds its map from its allocation and recorded zeros, writes every map page that holds
+/// an owned block, the CRC table, then the header with `sealed = 1`. A sealed file is left as
+/// it is. Map pages are idempotent: a seal interrupted before its header is sealed again whole.
+pub fn seal_file(file: &File, io: &dyn FileIo) -> Result<DeltaHeader> {
+    let header = read_header(io)?;
+    if header.sealed {
+        return Ok(header);
+    }
+    check_writer(&header)?;
+    check_length(file, &header)?;
+    let map = rebuild_writer_map(file, io, &header)?;
+    let layout = header.layout();
+    let pages = (0..layout.map_pages()).filter(|p| !map.page_is_inherit(*p));
+    write_map_pages(io, &layout, pages, |p, out| {
+        if let Some(bytes) = map.page(p) {
+            out.copy_from_slice(bytes);
+        }
+    })?;
+    write_seal_tail(io, &header, &map.encode_crc_table())
+}
+
+/// Unseals a sealed writer no other chain links (the caller holds its lock): gives back any
+/// allocation under a block that is not `data`, then rewrites the header with `sealed = 0` and
+/// zeroes the map CRC table. The complete map stays: with nothing allocated under its `zero`
+/// and `inherit` blocks it is a valid writer's map, and the writer's rebuild reads as the
+/// sealed file did.
+pub fn unseal_file(file: &File, io: &dyn FileIo) -> Result<DeltaHeader> {
+    let header = read_header(io)?;
+    if !header.sealed {
+        return Ok(header);
+    }
+    check_writer(&header)?;
+    let map = load_sealed_map(file, io, &header)?;
+    clear_stray(file, io, &header.layout(), |block| {
+        map.get(block) == Some(crate::delta::Ownership::Data)
+    })?;
+    write_unseal(io, &header)
+}
+
+/// Punches the payload of each allocated block that `is_data` does not call `data`: a failed
+/// punch or a failed write may have left allocation there, which a writer's rebuild would read
+/// as data. Where the map records data writes too ([`RECORDS_DATA`]), a rebuild does not read
+/// the allocation, and nothing is punched.
+pub(crate) fn clear_stray(
+    file: &File,
+    io: &dyn FileIo,
+    layout: &DeltaLayout,
+    is_data: impl Fn(u64) -> bool,
+) -> Result<()> {
+    if RECORDS_DATA {
+        return Ok(());
+    }
+    let payload = layout.payload_offset..layout.file_length();
+    for run in DataExtents::collect(file, payload).context(BlockSnafu)? {
+        let first = (run.start - layout.payload_offset) / BLOCK;
+        let end = (run.end - layout.payload_offset)
+            .div_ceil(BLOCK)
+            .min(layout.blocks);
+        let mut block = first;
+        while block < end {
+            if is_data(block) {
+                block += 1;
+                continue;
+            }
+            let start = block;
+            while block < end && !is_data(block) {
+                block += 1;
+            }
+            io.punch_hole(layout.block_offset(start), (block - start) * BLOCK)
+                .context(IoSnafu {
+                    op: "punch a stray allocation",
+                })?;
+        }
+    }
+    Ok(())
+}
+
+/// Writes an unseal: the header with `sealed = 0`, then a zero map CRC table.
+pub(crate) fn write_unseal(io: &dyn FileIo, header: &DeltaHeader) -> Result<DeltaHeader> {
+    let mut writer = header.clone();
+    writer.sealed = false;
+    let bytes = writer.encode().context(FormatSnafu)?;
+    write_full(io, &bytes[..], 0, "write the writer's header")?;
+    let layout = header.layout();
+    let zeros = vec![0u8; layout.crc_len as usize];
+    write_full(io, &zeros, layout.crc_offset(), "zero the map CRC table")?;
+    Ok(writer)
+}
+
+/// Refuses a file a disk engine, a fold and an unseal refuse: a remote part's descriptor or a
+/// file that names a remote part.
+pub(crate) fn check_writer(header: &DeltaHeader) -> Result<()> {
+    ensure!(
+        header.part_kind == PartKind::Payload && header.remote.is_none(),
+        FileSnafu {
+            reason: "a remote part's file holds no payload a disk engine writes",
+        }
+    );
+    Ok(())
+}
+
+/// Takes the writer's exclusive lock (`flock`), retrying for at most `wait`, backing off from
+/// 100 µs to 10 ms: a ring drops its file references only after its last completion, and a
+/// child forked between `open` and `exec` holds the descriptor until it executes.
+pub fn lock_exclusive(file: &File, path: &Path, wait: Duration) -> Result<()> {
+    use rustix::fs::{FlockOperation, flock};
+    let deadline = Instant::now() + wait;
+    let mut backoff = Duration::from_micros(100);
+    loop {
+        match flock(file, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => return Ok(()),
+            Err(rustix::io::Errno::WOULDBLOCK) if Instant::now() < deadline => {
+                std::thread::sleep(backoff.min(deadline.saturating_duration_since(Instant::now())));
+                backoff = (backoff * 2).min(Duration::from_millis(10));
+            }
+            Err(rustix::io::Errno::WOULDBLOCK) => return LockedSnafu { path }.fail(),
+            Err(errno) => {
+                return Err(std::io::Error::from(errno)).context(PathIoSnafu { op: "flock", path });
+            }
+        }
+    }
+}
+
+/// Releases the writer's lock.
+pub(crate) fn unlock(file: &File) -> Result<()> {
+    use rustix::fs::{FlockOperation, flock};
+    flock(file, FlockOperation::Unlock)
+        .map_err(std::io::Error::from)
+        .context(IoSnafu { op: "flock" })
+}
+
+#[cfg(test)]
+#[path = "file.test.rs"]
+mod tests;

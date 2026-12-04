@@ -1,0 +1,301 @@
+# The E2B facade
+
+| Field | Value |
+|---|---|
+| Status | Normative. Proposed target design; no implementation exists. |
+| Scope | The E2B-compatible REST facade that an API server mounts, the envd surface the guest serves to the E2B SDK, the data-plane path of an SDK call, the supported method and error matrix, and how a release of the SDK is qualified |
+| Owner area | contracts |
+| Depends on | [contracts/api/README.md](api/README.md), [contracts/api/sandboxes.md](api/sandboxes.md), [contracts/errors.md](errors.md), [contracts/tickets.md](tickets.md), [node/network/ingress.md](../node/network/ingress.md), [guest/linux-agent.md](../guest/linux-agent.md#the-sdk-daemon) |
+
+## Target
+
+The facade is compatible with the public E2B Python SDK release **`e2b==2.26.0`** (PyPI, uploaded
+2026-06-06; wheel `e2b-2.26.0-py3-none-any.whl`, SHA-256
+`55cdb88b30d3026084fff862275815d88ffd37665814f73f09beea9c057de5bc`). It is compatible with the
+public E2B SDK, not with any other product's API. Other SDK releases are candidates until the
+qualification suite below passes against them. The JavaScript SDK is not qualified.
+
+Evidence (sandbox-lab): observed code and a recorded live run of the same suite against 2.26.0,
+33 of 33 cases on a dual-stack cell. The current guest daemon release has no recorded live run;
+see [Qualification](#qualification).
+
+## Shape
+
+- An API server mounts the facade under `e2b.path_prefix` on its public listener. An SDK points
+`E2B_API_URL` at the public endpoint plus that prefix.
+
+- The facade holds no state and adds no network hop: each call runs the native operation in
+process through the API server's service layer.
+
+- The SDK reaches a sandbox's daemon at `https://{port}-{sandbox_id}.{e2b.sdk_domain}`. A
+sandbox ID is 47 characters, so the label fits one DNS label of 63 characters
+([contracts/identity.md](identity.md#sandbox-id)). The public ingress needs a wildcard
+certificate for `*.{sdk_domain}` on port 443.
+
+- Middleware order: a body limit of 64 KiB on every route (it bounds a create's whole body, so a facade create carries less environment than the
+native 128 KiB allows); authentication; a `501` fallback for an unserved path
+or method (after authentication, so an unauthenticated unserved path answers `401`); the
+per-tenant rate limit, on served routes only.
+
+- Request bodies refuse unknown fields. Every extractor rejection answers `400` in the E2B body.
+
+## Authentication
+
+| Item | Rule |
+|---|---|
+| Header | `X-API-Key` (the SDK sends `X-API-KEY`; header names are case insensitive) |
+| Key format | `e2b_` followed by 64 lower-case hexadecimal digits |
+| Key to tenant | One key per tenant, from the tenant's `e2b_key_file`. The facade compares the presented key against every configured key in constant time. A key authorizes exactly what the tenant's bearer token authorizes, under the same credential epoch. |
+| Reload | Keys load at start and on `SIGHUP`. A duplicate key, or a key equal to any other identity's token, refuses the load. |
+| Stale epoch or revoked tenant | `403` |
+
+## Routes
+
+Each served call maps to native operations of [contracts/api/sandboxes.md](api/sandboxes.md).
+The SDK sends no idempotency key, so the facade mints a fresh key `e2b-{uuidv7}` for each native
+mutation it makes.
+
+| Method and path | Request | Response | Native operations | Retry behavior |
+|---|---|---|---|---|
+| `POST /sandboxes` | `NewSandbox` ([fields](#create-fields)) | `201 Sandbox` | Template lookup; `sandboxes.create` (waits for ready); `tickets.issue` for port 49983, TTL 86400 s | A retry creates another sandbox. A refusal names every `sandbox_ids` attempt it may have left. If the ticket issue fails, the facade kills the sandbox and answers the error. |
+| `GET /v2/sandboxes` | Query `metadata`, `state` (repeated or comma-separated: `running`, `paused`), `limit` 1 to 100 (default 100), `nextToken`; any other parameter `400` | `200 [ListedSandbox]`, header `X-Next-Token` | `sandboxes.list` with `consistent=false`, label filter, state filter | Read |
+| `GET /sandboxes/{id}` | — | `200 SandboxDetail` | `sandboxes.get`; `tickets.issue` | Read; a fresh ticket on every call |
+| `DELETE /sandboxes/{id}` | — | `204` | `sandboxes.kill` | A second kill answers `404` |
+| `POST /sandboxes/{id}/pause` | Empty, or `{"memory": bool}` | `204` | `sandboxes.pause` with `memory` false mapped to a filesystem-only pause. An archived pause that answers `202` is polled up to 50 s, then `503`. | Each pause is its own. A second pause of a sandbox its node holds paused answers `204` (the native pause answers the record); of an archived sandbox, the native `explicit_resume_required` answers `409`, which the SDK reads as success. |
+| `POST /sandboxes/{id}/connect` | `{"timeout": u32}`, required | `200` if it was running, `201` if it was resumed; `Sandbox` with a fresh ticket | `sandboxes.get`. If pausing or archiving: poll with a backoff from 50 ms to 1 s for up to 50 s, then `503 owner_unavailable`. If paused: `sandboxes.resume`. If restoring: join it with `sandboxes.resume`. Then [extend](#connect-extend). | Safe to repeat: extend never shortens |
+| `POST /sandboxes/{id}/timeout` | `{"timeout": u32}`, 0 refused | `204` | `sandboxes.get` (a paused sandbox answers `404` "is paused"); `sandboxes.patch` of the lifecycle `ttl_secs` where it differs; `sandboxes.touch` | Moves the deadline to now plus `timeout`, sooner or later |
+| `GET /sandboxes/{id}/metrics` | Query `start`, `end` (must parse as integers; ignored); any other parameter `400` | `200 [SandboxMetric]`, always one element | `sandboxes.usage`, which the owner node reads from the guest daemon's metrics | Read |
+
+Every other route of the 2.26.0 client answers `501` with
+`{"code": 501, "message": "<METHOD> <path> is not served by this deployment"}`. This covers the v1
+list, `GET /sandboxes/metrics`, logs, refreshes, `POST /sandboxes/{id}/resume`, snapshots
+(`create_snapshot`), `PUT /sandboxes/{id}/network` (`update_network`), and every `snapshots/`,
+`tags/`, `templates/` and `volumes/` route. A `501` spends no rate budget.
+
+### Create fields
+
+| E2B field | Translation |
+|---|---|
+| `templateID` | `name`, `owner/name`, or either with `:N`, N ≥ 1, a version (the E2B spelling, which the facade turns into the native `owner/name@N`). A bare name is the caller's own template. Anything else, `base:latest` included, is `400`. |
+| `timeout` | The TTL in seconds. Absent is 15. 0 is `400`. At most 604800. |
+| `autoPause` | `on_expiry: pause`; otherwise `kill` |
+| `autoPauseMemory: false` with `autoPause` | `expiry_pause_kind: filesystem_only` |
+| `autoResume.enabled` | `auto_resume`; absent is false |
+| `metadata` | Labels, at most 128. An empty map is absent. |
+| `envVars` | The sandbox environment under the native rules: at most 128 entries; names `[A-Za-z_][A-Za-z0-9_]*` of at most 256 bytes; values of at most 32 KiB; 128 KiB in total. Reserved names are refused ([guest/linux-agent.md](../guest/linux-agent.md#environment)). An empty map is absent, so the template's defaults apply. |
+| `allow_internet_access`, `network.allowOut`, `network.denyOut` | One inline egress policy ([Egress translation](#egress-translation)) |
+| `network.allowPublicTraffic`, `secure` | Accepted and ignored: the daemon always requires its credential |
+| `network.maskRequestHost`, `network.rules`, `mcp` | `400`, naming the field |
+| `volumeMounts` | At most 16. Each `name` is `<provider>://<volume>[/<subpath>][?secret=&access=read_only\|exclusive\|shared_write&cache=]`, mounted as a live mount `vol<i>` over NFS that remounts on resume ([node/mounts.md](../node/mounts.md)) |
+| any unknown field | `400` |
+
+The template version must run the SDK daemon (`start.envd: true`); otherwise `400` naming envd.
+The start is a restore where any startup checkpoint of the version is ready on at least one node,
+otherwise a boot. A failed restore never falls back to a boot.
+
+`Sandbox` answer: `templateID` (the template version's artifact ID), `sandboxID`, `alias` (the
+`templateID` as sent), `clientID` `""`, `envdVersion` (the daemon release the version pins),
+`envdAccessToken` (a data-plane ticket for port 49983), `domain` (`sdk_domain`).
+`trafficAccessToken` is never set.
+
+### Listed and detail fields
+
+| Field | Value |
+|---|---|
+| `templateID`, `sandboxID`, `clientID` | As above; `clientID` is `""` |
+| `startedAt` | The sandbox's creation time |
+| `endAt` | The running deadline; the last change time when paused; "never" is `9999-12-31T23:59:59Z` |
+| `cpuCount`, `memoryMB`, `diskSizeMB` | The size and the writable disk |
+| `metadata` | Every label |
+| `state` | `running` or `paused` ([State mapping](#state-mapping)) |
+| `envdVersion` | From the tools release the sandbox runs, read from the replica's in-memory tools catalog (refreshed every 5 s). An unknown release answers `503` with `Retry-After: 1`. |
+| Detail only | `envdAccessToken`, `domain`, `lifecycle{autoResume (absent reads true), onTimeout}` |
+
+### State mapping
+
+| Native state | E2B state |
+|---|---|
+| `running`, `snapshotting`, `forking`, `rolling_back`, `resuming` | `running` |
+| `creating`, `restoring` (a read only) | `running` |
+| `pausing`, `paused`, `archiving`, archived, a pending restore | `paused` |
+| `killing`, `quarantined`, ended, deleted | Not listed; a read answers `404` |
+
+### List rules
+
+- `metadata` is decoded twice (the SDK quotes then URL-encodes it): the value is split on `&`, each pair on its first `=` (a pair with no `=` has an
+empty value), then the key and the value are each form-decoded twice (`+` a space, `%XX` a byte, hex in either case; the result must be UTF-8). An
+empty key or a key holding `=` is `400`. Repeated `metadata` parameters add up. At most 16 labels filter; a key given two values is refused; every
+label must match.
+
+- `nextToken` is the native cursor in base64url without padding.
+
+- The list is best effort: a node that does not answer within the list deadline is skipped and
+counted in a metric. A sandbox created within one heartbeat may be missing.
+
+- Archived sandboxes are listed as `paused`.
+
+### Connect extend
+
+If `timeout` is 0 or `now + timeout` is not past the current deadline, nothing changes. Otherwise
+the facade patches `ttl_secs` (this changes the policy for later resumes) and touches. A resume
+first restarts the TTL the sandbox holds.
+
+### Metrics sample
+
+One sample taken at the call, by the owner node's `GET /metrics` on the guest daemon (with its access token, only once the daemon is ready), timed by
+the node's clock: `timestamp` (RFC 3339 in UTC with `Z`, whole seconds), `timestampUnix` (the same second), `cpuCount`, `cpuUsedPct`, `memUsed`,
+`memTotal`; `memCache`, `diskUsed` and `diskTotal` are 0 where the daemon did not report them. Missing any of `cpuCount`, `cpuUsedPct`, `memTotal`
+and `memUsed` is no daemon figures, which answer `503` with `Retry-After: 1` (the native `sandbox_not_ready` as retryable; the source answered
+`500` here, a defect). A paused sandbox answers `409`. There is no history.
+
+### Egress translation
+
+| Request | Policy |
+|---|---|
+| No deny entry at all, and `allow_internet_access` not `false` | No change to the default policy |
+| A deny of `0.0.0.0/0`, or `allow_internet_access: false` (counted as one) | Allow only `allowOut`, or nothing; IPv4 and IPv6 both close. The allowed CIDRs are aggregated and the domains sorted and deduplicated: one rule of any transport over the CIDRs and one domain rule, or `allow.mode none` |
+| A partial CIDR deny | `unrestricted` with one deny rule: the aggregated denied CIDRs less the aggregated allowed ones |
+| An entry of `denyOut` that is a domain | `400`: a deny names an address or a CIDR only |
+| Each entry | `0.0.0.0/0`, an address (a host prefix), a CIDR (its host bits cleared) or a domain pattern; an unspecified address is `400` |
+| A domain in `allowOut` without a deny-all | `400` with E2B's message for domains that need a block-all |
+| More than 256 entries in a list | `400` |
+| A default network with an inline policy of its own | Any restriction is `400`; a packet-only inspection refuses allowed domains |
+
+## Error matrix
+
+The E2B body is always `{"code": <HTTP status>, "message": <text>}`. `Retry-After` is sent on
+`429` and `503` only. A rate-checked answer also carries `RateLimit-Limit`, `RateLimit-Remaining`
+and `RateLimit-Reset`.
+
+| Native error code ([contracts/errors.md](errors.md)) | E2B status |
+|---|---|
+| `invalid_request`, `unsupported_combination` | 400 |
+| `unauthenticated` | 401 |
+| `forbidden` | 403 |
+| `not_found`, `gone` | 404 |
+| `lifecycle_conflict`, `idempotency_conflict`, `operation_superseded`, `explicit_resume_required`, `revision_gap`, `snapshot_not_ready`, `snapshot_not_restorable` | 409 |
+| `not_capturable` | 400: a pause the sandbox's mounts or devices do not allow must raise in the SDK, which reads a `409` on pause as success |
+| `quota_exceeded`, `rate_limited`; `capacity_unavailable` answered as 429 natively (the tenant's own queue is full) | 429 |
+| Any other `capacity_unavailable`, `owner_unavailable`, `artifact_unavailable`, `restoring` | 503 |
+| `create_outcome_ambiguous`, `operation_outcome_ambiguous`, `sandbox_not_ready`, `publication_failed`, `internal` | 500 |
+
+The table is exhaustive: a native code added later fails the build of the facade until it has a row.
+Another tenant's sandbox answers `404`. A sandbox ID that does not parse answers `404`. A failed
+archive operation answers `503` when it is retryable and `500` otherwise.
+
+What the 2.26.0 SDK raises (evidence: the SDK's `handle_api_exception` and its sandbox API module):
+
+| Answer | SDK behavior |
+|---|---|
+| Any `401` | `AuthenticationException` |
+| Any `429` | `RateLimitException` |
+| `get_info`, `set_timeout`, `pause` `404` | `SandboxNotFoundException` |
+| `kill` `404` | Returns `False` |
+| `connect` `404` | `SandboxNotFoundException` ("Paused sandbox ... not found") |
+| `pause` `409` | Treated as success |
+| `create` `404` (unknown template) | `SandboxException("404: ...")` |
+| `create` with `envdVersion` below 0.1.0 | The SDK kills the sandbox and raises `TemplateException` |
+| Any other status ≥ 300 | `SandboxException("<status>: <message>")` |
+
+## The guest daemon (envd)
+
+| Item | Rule |
+|---|---|
+| Daemon | The unmodified upstream E2B envd, version **0.5.28**, built statically from the public E2B infrastructure repository at its tag `2026.21` with Go 1.26.3; its digest is pinned in the tools release ([guest/boot-contract.md](../guest/boot-contract.md#tools-drive)) |
+| When it runs | Only when the template version sets `start.envd: true` |
+| Start | The node asks the guest agent to execute `/run/agentrun-tools/bin/envd -port 49983`, named `e2b-envd`, with a liveness check `GET /health` and no restart |
+| Initialization | The node sends `POST /init {accessToken, defaultUser, defaultWorkdir, envVars}` |
+| Credential | 32 random bytes per sandbox as 64 hexadecimal characters, kept in the node row only. The guest's metadata address `169.254.169.254` is answered by the guest agent with `{instanceID: sandbox ID, envID: template reference, address: "", accessTokenHash: the lowercase hexadecimal SHA-512 of the credential's 64-character text}`. |
+| Protocol | Connect RPC with the JSON codec and no compression; unary calls `application/json`, server streams `application/connect+json` with 5-byte envelopes; `connect-protocol-version: 1` |
+| Port | 49983 |
+
+### The SDK route of the owner node
+
+The owner's network process admits only these calls on the SDK route, as exact paths, `POST` only
+([node/network/ingress.md](../node/network/ingress.md#the-sdk-route)):
+
+| Service | Methods |
+|---|---|
+| `process.Process` | `List`, `Connect`, `Start`, `Update`, `StreamInput`, `SendInput`, `SendSignal`, `CloseStdin` |
+| `filesystem.Filesystem` | `Stat`, `MakeDir`, `Move`, `ListDir`, `Remove`, `WatchDir`, `CreateWatcher`, `GetWatcherEvents`, `RemoveWatcher` |
+| HTTP | `GET /files`, `POST /files` (the query passes through); `GET /health` |
+
+It refuses with `403` every other path, `POST /init`, `GET /envs`, `GET /metrics`, `PUT` and
+`DELETE /files`, `/files/compose`, `GET` on an RPC path, an unknown method, a percent-encoded
+spelling and a trailing slash. It refuses with `400` any protocol upgrade or WebSocket, and any
+`Authorization` other than exactly one `Basic`. While the daemon starts or is replaced, the route
+is closed and answers `503` with `Retry-After: 1`, forwarding nothing.
+
+`GET /health` is admitted so that the SDK's `Sandbox.is_running()` works; this is a deviation
+([decisions/register.md](../decisions/register.md#deviations-from-sandbox-lab)).
+
+### Data-plane path of an SDK call
+
+1. The SDK sends the call to `{port}-{sandbox_id}.{sdk_domain}` with the ticket in exactly one
+`X-Access-Token` header.
+
+2. The public ingress parses the host (case and port ignored; the label splits at its first `-`),
+verifies the ticket offline for this sandbox and this port ([contracts/tickets.md](tickets.md)),
+strips `X-Access-Token` and cookies, and forwards the ticket as `X-AgentRun-Capability` to the
+owner node. A `cap` query is refused on this origin. Port 49983 on the path origin is refused.
+
+3. The owner's network process verifies the ticket again, strips `Authorization` and `Cookie`, adds
+back the Basic user, sets `X-Access-Token` to the daemon credential, and relays to the guest over
+HTTP/1.1 through the guest agent. It removes `X-Access-Token` from the response.
+
+4. Data-plane errors answer the native body `{code, message, retryable, request_id}`
+([contracts/errors.md](errors.md#data-plane-errors)), not the E2B body.
+
+The SDK's `E2b-Sandbox-Id` and `E2b-Sandbox-Port` headers are ignored. `E2B_SANDBOX_URL` header
+routing is not served.
+
+## Rate limits
+
+The facade shares the native rate groups ([control-plane/api-servers.md](../control-plane/api-servers.md#rate-limits)):
+
+| Group | E2B calls |
+|---|---|
+| Create | create |
+| List | list |
+| Read | read, metrics |
+| Delete | kill |
+| Pause (a budget for each sandbox) | pause |
+| Ticket | connect |
+| Mutate | timeout |
+
+## Configuration
+
+| Key | Rule |
+|---|---|
+| `e2b.path_prefix` | `/` plus lower-case segments; not under `v1`, `internal`, `healthz` or `readyz` |
+| `e2b.sdk_domain` | A lower-case DNS name; also set on the public ingress |
+| `[[tenants]] e2b_key_file` | Only where `[e2b]` is configured |
+
+## Limits
+
+| Limit | Statement |
+|---|---|
+| Create wait | The native create waits up to `placement.create_wait_timeout_secs` (60) plus the template's readiness timeout, which can exceed the SDK's own 60 s request timeout. A create the SDK gave up on leaves a sandbox the SDK never learned of; it lives its TTL. |
+| `set_timeout` | Rewrites the sandbox's TTL policy, so a later resume restarts with the new TTL. A paused sandbox answers `404`. |
+| Connect | Always resumes, whatever `autoResume` says |
+| Traffic auto-resume | Only on the owner node, only with `auto_resume` true and a pause that kept memory; otherwise `409`. The public ingress never resumes, so an archived sandbox is resumed only by connect. |
+| Filesystem-only pause | `memory: false` and `autoPauseMemory: false` take a filesystem-only pause; its resume boots, so processes are lost |
+| Daemon credential | The ticket in `envdAccessToken` expires after 24 h; the SDK calls `connect` again for a fresh one |
+| Metadata | Cannot change after create: no route serves it |
+| Browsers | Every port on the SDK origin needs a ticket in `X-Access-Token`; a browser uses the path origin's `?cap=` URL from the native ingress route instead |
+| Resize, MCP, volumes API, snapshots, network update | Not served |
+
+## Qualification
+
+A release of the SDK is qualified when this suite passes against it, in two targets: a simulated
+cell (the facade over an in-process simulated backend with templates `base`, `snap` and `plain`)
+and a live managed cell with a guest running the pinned daemon. The suite refuses an unqualified
+installed release unless it is run as a candidate, and refuses to run with `E2B_SANDBOX_URL` set.
+
+| Group | Cases |
+|---|---|
+| Control plane (both targets) | create; create with no template; create from a snapshot; `set_timeout`; connect extends and resumes; a second pause; kill twice; pause at timeout; metrics; list by metadata, by state and by page; 4 egress cases; 7 refusals |
+| Data plane (live only) | commands; environment variables; files; resume keeps processes; reconnect; the metadata document's ID; port 80; a restored credential; the default template; 4 egress-reach cases |
+| Owed in the live target | a directory watch; a daemon replacement; traffic that triggers auto-resume; ticket expiry; the live refusals of `network.rules` and `mcp`; a live `volumeMounts` mount; a list of archived sandboxes; `is_running()` |
+
+A change of the pinned daemon release or of the SDK release runs the live target before it lands.

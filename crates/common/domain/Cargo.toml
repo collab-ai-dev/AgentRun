@@ -1,0 +1,22 @@
+[package]
+name = "agentrun-domain"
+description = "The validated vocabulary shared by the API server, the control store, the node and the public ingress"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+agentrun-api.workspace = true
+agentrun-error.workspace = true
+agentrun-identity.workspace = true
+agentrun-network-policy.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+snafu.workspace = true
+
+[lints]
+workspace = true

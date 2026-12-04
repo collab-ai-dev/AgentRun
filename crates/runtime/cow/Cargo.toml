@@ -1,0 +1,28 @@
+[package]
+name = "agentrun-cow"
+description = "The local COW engine both VMMs link: the delta format, the engine over a chain of deltas, and the memory run table format"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+agentrun-block-sys.workspace = true
+agentrun-error.workspace = true
+crc32c.workspace = true
+rustix.workspace = true
+snafu.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+io-uring.workspace = true
+
+[dev-dependencies]
+hex.workspace = true
+proptest.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

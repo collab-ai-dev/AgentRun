@@ -1,0 +1,32 @@
+[package]
+name = "agentrun-mount-server"
+description = "The live mount verification provider: one daemon of the node that serves each live mount session as a writable NFSv3 server on a loopback port over an S3-compatible store, its control socket, its manifests and their adoption, and the node's client of it"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# The fake S3 store and the NFS client the tests of the node's provider use.
+test-support = []
+
+[dependencies]
+agentrun-error.workspace = true
+agentrun-origin.workspace = true
+bytes.workspace = true
+parking_lot.workspace = true
+rustix = { workspace = true, features = ["fs", "net", "process"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+snafu.workspace = true
+tokio.workspace = true
+tokio-util = { workspace = true, features = ["rt"] }
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

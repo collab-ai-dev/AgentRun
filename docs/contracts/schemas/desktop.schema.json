@@ -1,0 +1,805 @@
+{
+ "$schema": "https://json-schema.org/draft/2020-12/schema",
+ "$id": "https://agentrun.local/contracts/schemas/desktop.schema.json",
+ "title": "AgentRun desktop protocol: grants, descriptors, the gateway's access, accessibility, and the pointer route's body",
+ "$comment": "Page: guest/desktop-services.md. JSON frames between the desktop gateway, the network process and the desktop helpers; unknown fields are refused. Accessibility coordinates are JSON numbers (screen points), the one place a desktop frame carries a fraction.",
+ "$defs": {
+  "AccessibilityAnswer": {
+   "oneOf": [
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "answer": {
+       "const": "tree"
+      },
+      "application": {
+       "$ref": "#/$defs/Application"
+      },
+      "elements": {
+       "type": "array",
+       "items": {
+        "$ref": "#/$defs/Element"
+       }
+      },
+      "truncated": {
+       "type": "boolean"
+      }
+     },
+     "required": [
+      "answer",
+      "application",
+      "elements",
+      "truncated"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "answer": {
+       "const": "element"
+      },
+      "element": {
+       "$ref": "#/$defs/Element"
+      }
+     },
+     "required": [
+      "answer",
+      "element"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "answer": {
+       "const": "done"
+      }
+     },
+     "required": [
+      "answer"
+     ]
+    }
+   ]
+  },
+  "AccessibilityRequest": {
+   "oneOf": [
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "tree"
+      },
+      "application": {
+       "oneOf": [
+        {
+         "type": "integer",
+         "minimum": -2147483648,
+         "maximum": 2147483647
+        },
+        {
+         "type": "null"
+        }
+       ]
+      },
+      "depth": {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 64
+      },
+      "elements": {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 4096
+      }
+     },
+     "required": [
+      "operation",
+      "application",
+      "depth",
+      "elements"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "element_at"
+      },
+      "x": {
+       "type": "number"
+      },
+      "y": {
+       "type": "number"
+      }
+     },
+     "required": [
+      "operation",
+      "x",
+      "y"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "press"
+      },
+      "element": {
+       "$ref": "#/$defs/ElementPath"
+      }
+     },
+     "required": [
+      "operation",
+      "element"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "set_value"
+      },
+      "element": {
+       "$ref": "#/$defs/ElementPath"
+      },
+      "value": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "operation",
+      "element",
+      "value"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "focus"
+      },
+      "element": {
+       "$ref": "#/$defs/ElementPath"
+      }
+     },
+     "required": [
+      "operation",
+      "element"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "keys"
+      },
+      "text": {
+       "type": "string"
+      },
+      "chords": {
+       "type": "array",
+       "items": {
+        "$ref": "#/$defs/Chord"
+       }
+      }
+     },
+     "required": [
+      "operation",
+      "text",
+      "chords"
+     ]
+    }
+   ]
+  },
+  "Application": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "pid": {
+     "type": "integer",
+     "minimum": -2147483648,
+     "maximum": 2147483647
+    },
+    "name": {
+     "oneOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    }
+   },
+   "required": [
+    "pid",
+    "name"
+   ]
+  },
+  "BrowserDesktop": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "access": {
+     "$ref": "#/$defs/DesktopProxyAccess"
+    },
+    "username": {
+     "type": "string"
+    },
+    "password": {
+     "type": "string"
+    },
+    "ticket_expires_at": {
+     "type": "integer"
+    }
+   },
+   "required": [
+    "access",
+    "username",
+    "password",
+    "ticket_expires_at"
+   ],
+   "description": "What the gateway's page receives to open one desktop; ticket_expires_at in Unix seconds."
+  },
+  "Chord": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "key": {
+     "$ref": "#/$defs/Key"
+    },
+    "modifiers": {
+     "type": "array",
+     "items": {
+      "$ref": "#/$defs/Modifier"
+     }
+    }
+   },
+   "required": [
+    "key",
+    "modifiers"
+   ]
+  },
+  "DesktopDescriptor": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "grant_id": {
+     "type": "string"
+    },
+    "username": {
+     "type": "string"
+    },
+    "state": {
+     "$ref": "#/$defs/DesktopState"
+    },
+    "port": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 65535
+    },
+    "certificate_sha256": {
+     "oneOf": [
+      {
+       "type": "string",
+       "pattern": "^[0-9a-f]{64}$"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    }
+   },
+   "required": [
+    "grant_id",
+    "username",
+    "state",
+    "port",
+    "certificate_sha256"
+   ],
+   "description": "The desktop helper's answer: the RDP login, its port in the guest and the SHA-256 of the guest's TLS certificate, which the gateway pins."
+  },
+  "DesktopGrant": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "sandbox_id": {
+     "type": "string"
+    },
+    "grant_id": {
+     "type": "string",
+     "pattern": "^[0-9a-f]{32}$"
+    },
+    "password": {
+     "type": "string",
+     "pattern": "^Aa1![0-9a-f]{64}$"
+    }
+   },
+   "required": [
+    "sandbox_id",
+    "grant_id",
+    "password"
+   ],
+   "description": "A desktop login for one sandbox; the password is a secret and never logged."
+  },
+  "DesktopProxyAccess": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "sandbox_id": {
+     "type": "string"
+    },
+    "data_plane_endpoint": {
+     "type": "string"
+    },
+    "connect_ticket": {
+     "type": "string"
+    },
+    "certificate_sha256": {
+     "type": "string",
+     "pattern": "^[0-9a-f]{64}$"
+    }
+   },
+   "required": [
+    "sandbox_id",
+    "data_plane_endpoint",
+    "connect_ticket",
+    "certificate_sha256"
+   ]
+  },
+  "DesktopRequest": {
+   "oneOf": [
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "open"
+      },
+      "grant": {
+       "$ref": "#/$defs/DesktopGrant"
+      }
+     },
+     "required": [
+      "operation",
+      "grant"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "inspect"
+      },
+      "grant_id": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "operation",
+      "grant_id"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "close"
+      },
+      "grant_id": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "operation",
+      "grant_id"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "fork"
+      },
+      "sandbox_id": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "operation",
+      "sandbox_id"
+     ]
+    }
+   ]
+  },
+  "DesktopState": {
+   "type": "string",
+   "enum": [
+    "ready",
+    "closed",
+    "unclaimed"
+   ]
+  },
+  "Element": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "path": {
+     "$ref": "#/$defs/ElementPath"
+    },
+    "subrole": {
+     "oneOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "title": {
+     "oneOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "description": {
+     "oneOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "value": {
+     "oneOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "frame": {
+     "oneOf": [
+      {
+       "$ref": "#/$defs/Frame"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "enabled": {
+     "type": "boolean"
+    },
+    "focused": {
+     "type": "boolean"
+    },
+    "actions": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     }
+    },
+    "children": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 4294967295
+    }
+   },
+   "required": [
+    "path",
+    "subrole",
+    "title",
+    "description",
+    "value",
+    "frame",
+    "enabled",
+    "focused",
+    "actions",
+    "children"
+   ]
+  },
+  "ElementPath": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "application": {
+     "type": "integer",
+     "minimum": -2147483648,
+     "maximum": 2147483647
+    },
+    "indexes": {
+     "type": "array",
+     "items": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295
+     }
+    },
+    "role": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "application",
+    "indexes",
+    "role"
+   ]
+  },
+  "Frame": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "x": {
+     "type": "number"
+    },
+    "y": {
+     "type": "number"
+    },
+    "width": {
+     "type": "number"
+    },
+    "height": {
+     "type": "number"
+    }
+   },
+   "required": [
+    "x",
+    "y",
+    "width",
+    "height"
+   ],
+   "description": "Screen points, as the guest's accessibility API reports them."
+  },
+  "Key": {
+   "oneOf": [
+    {
+     "type": "string",
+     "enum": [
+      "return",
+      "tab",
+      "space",
+      "delete",
+      "forward_delete",
+      "escape",
+      "left",
+      "right",
+      "up",
+      "down",
+      "home",
+      "end",
+      "page_up",
+      "page_down"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "character": {
+       "type": "string",
+       "minLength": 1,
+       "maxLength": 1
+      }
+     },
+     "required": [
+      "character"
+     ]
+    }
+   ]
+  },
+  "Modifier": {
+   "type": "string",
+   "enum": [
+    "command",
+    "shift",
+    "option",
+    "control"
+   ]
+  },
+  "PointerAction": {
+   "oneOf": [
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "required": [
+      "kind",
+      "at"
+     ],
+     "properties": {
+      "kind": {
+       "const": "move"
+      },
+      "at": {
+       "$ref": "#/$defs/ScreenPoint"
+      }
+     }
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "required": [
+      "kind",
+      "at"
+     ],
+     "properties": {
+      "kind": {
+       "const": "tap"
+      },
+      "at": {
+       "$ref": "#/$defs/ScreenPoint"
+      },
+      "button": {
+       "type": "string",
+       "enum": [
+        "left",
+        "right",
+        "middle"
+       ]
+      }
+     }
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "required": [
+      "kind",
+      "from",
+      "to"
+     ],
+     "properties": {
+      "kind": {
+       "const": "drag"
+      },
+      "from": {
+       "$ref": "#/$defs/ScreenPoint"
+      },
+      "to": {
+       "$ref": "#/$defs/ScreenPoint"
+      }
+     }
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "required": [
+      "kind",
+      "at",
+      "notches"
+     ],
+     "properties": {
+      "kind": {
+       "const": "wheel"
+      },
+      "at": {
+       "$ref": "#/$defs/ScreenPoint"
+      },
+      "notches": {
+       "type": "integer",
+       "minimum": -20,
+       "maximum": 20,
+       "not": {
+        "const": 0
+       }
+      }
+     }
+    }
+   ]
+  },
+  "PointerRequest": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "actions"
+   ],
+   "properties": {
+    "actions": {
+     "type": "array",
+     "minItems": 1,
+     "maxItems": 32,
+     "items": {
+      "$ref": "#/$defs/PointerAction"
+     }
+    }
+   },
+   "description": "The body of POST /v1/sandboxes/{id}/pointer, answered 204; `tap` defaults to the left button."
+  },
+  "ScreenPoint": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "x",
+    "y"
+   ],
+   "properties": {
+    "x": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 65535
+    },
+    "y": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 65535
+    }
+   },
+   "description": "Display pixels (1920x1080 on a desktop guest)."
+  },
+  "WindowsDiagnosticSection": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "name": {
+     "type": "string"
+    },
+    "output": {
+     "type": "string"
+    },
+    "error": {
+     "oneOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "truncated": {
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "name",
+    "output",
+    "error",
+    "truncated"
+   ]
+  },
+  "WindowsDiagnostics": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "version": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 4294967295
+    },
+    "collected_utc": {
+     "type": "string"
+    },
+    "sections": {
+     "type": "array",
+     "items": {
+      "$ref": "#/$defs/WindowsDiagnosticSection"
+     }
+    }
+   },
+   "required": [
+    "version",
+    "collected_utc",
+    "sections"
+   ]
+  }
+ }
+}

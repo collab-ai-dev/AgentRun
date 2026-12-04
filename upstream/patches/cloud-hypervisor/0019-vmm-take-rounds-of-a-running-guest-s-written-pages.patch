@@ -1,0 +1,325 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Wed, 2 Dec 2026 08:45:05 +0800
+Subject: [PATCH] vmm: take rounds of a running guest's written pages
+
+A handoff copies a running guest's memory to durable storage in rounds
+before its stop, so that the stop moves only the last round's pages;
+upstream's stream between two VMMs cannot write to durable storage.
+
+`PUT /api/v1/vm.memory-round {"verb": "take"}` lends one descriptor,
+the set file, and works on a running or paused guest: the VMM starts
+the dirty log on the first round (before it reads the pagemap, so a
+page written meanwhile is in one or the other), takes and clears the
+log and the devices' bitmaps, adds on the first round the pages the
+restore source's pagemap finds private, fails where logged pages fall
+outside the saved ranges, sorts and merges the runs, and writes the
+set: pairs of a u64 LE offset in the memory file and a u64 LE length.
+It answers 200 with each saved range and the VMM's virtual address of
+it (`[{"gpa", "length", "host"}]`): the VMM copies no page, its manager
+reads them from the VMM. A failure before the set is written gives the
+pages back to the bitmaps; once written, the set is the only record,
+and `{"verb": "give_back"}` with the set file puts its pages back (204).
+Logic in vmm/src/vm/memory_round.rs.
+
+Feature: `memory_rounds`.
+---
+ vmm/src/api/http/carried.rs       |   4 +-
+ vmm/src/carried.rs                |   2 +
+ vmm/src/memory_manager.rs         |   2 +-
+ vmm/src/memory_manager/written.rs |   9 ++
+ vmm/src/vm.rs                     |   1 +
+ vmm/src/vm/memory_round.rs        | 204 ++++++++++++++++++++++++++++++
+ 6 files changed, 220 insertions(+), 2 deletions(-)
+ create mode 100644 vmm/src/vm/memory_round.rs
+
+diff --git a/vmm/src/api/http/carried.rs b/vmm/src/api/http/carried.rs
+index c1336f8..742e711 100644
+--- a/vmm/src/api/http/carried.rs
++++ b/vmm/src/api/http/carried.rs
+@@ -25,7 +25,7 @@
+ use crate::cpu::cgroup;
+ use crate::memory_manager::read_advice;
+ use crate::seccomp_filters::ahead as threads_ahead;
+-use crate::vm::{ahead, written_pages};
++use crate::vm::{ahead, memory_round, written_pages};
+ 
+ /// Work for the VMM thread: it answers a body, or none.
+ pub(crate) type Job = Box<dyn FnOnce(&mut Vmm) -> anyhow::Result<Option<Vec<u8>>> + Send>;
+@@ -64,6 +64,8 @@ pub(crate) fn new(why: impl Into<String>) -> Self {
+     ("vm.memory-read-advice", read_advice::accept),
+     // Later captures take the pages a paused guest writes from the dirty log.
+     ("vm.written-pages", written_pages::accept),
++    // Rounds of a running guest's written pages.
++    ("vm.memory-round", memory_round::accept),
+ ];
+ 
+ /// Parses a body that must be present; unknown fields are the type's to
+diff --git a/vmm/src/carried.rs b/vmm/src/carried.rs
+index 73b23fc..7fb637f 100644
+--- a/vmm/src/carried.rs
++++ b/vmm/src/carried.rs
+@@ -39,6 +39,8 @@
+     "direct_memory_snapshot",
+     // A snapshot saves a virtio-mem region whole; copy-on-write restores take it.
+     "virtio_mem_whole_region",
++    // `vm.memory-round`: take a set of written pages, give one back.
++    "memory_rounds",
+ ];
+ 
+ /// The feature strings of the carried changes.
+diff --git a/vmm/src/memory_manager.rs b/vmm/src/memory_manager.rs
+index 71c1cc6..d7bc551 100644
+--- a/vmm/src/memory_manager.rs
++++ b/vmm/src/memory_manager.rs
+@@ -68,7 +68,7 @@
+ use crate::{GuestMemory, GuestRegion, MEMORY_MANAGER_SNAPSHOT_ID, prefault, userfaultfd};
+ 
+ mod capture;
+-mod file_layout;
++pub(crate) mod file_layout;
+ mod pieces;
+ pub(crate) mod read_advice;
+ mod whole_region;
+diff --git a/vmm/src/memory_manager/written.rs b/vmm/src/memory_manager/written.rs
+index cdbec57..bc28e3b 100644
+--- a/vmm/src/memory_manager/written.rs
++++ b/vmm/src/memory_manager/written.rs
+@@ -221,6 +221,15 @@ pub(crate) fn found(
+         Ok(merged(out))
+     }
+ 
++    /// The pages the restore source's pagemap finds private, as file ranges.
++    pub(crate) fn found_private(&self, layout: &Layout) -> io::Result<Vec<Range<u64>>> {
++        let source = self
++            .cow_source
++            .as_ref()
++            .ok_or_else(|| io::Error::other("the guest has no copy-on-write source"))?;
++        self.found(&source.pagemap, layout, Find::Private)
++    }
++
+     /// Installs a cold guest's zero baseline: the saved ranges it lays out.
+     pub(crate) fn install_zero_baseline(&self, ranges: MemoryRangeTable) -> io::Result<()> {
+         if self.cow_source.is_some() {
+diff --git a/vmm/src/vm.rs b/vmm/src/vm.rs
+index e9fde69..c7bc3e8 100644
+--- a/vmm/src/vm.rs
++++ b/vmm/src/vm.rs
+@@ -116,6 +116,7 @@
+ 
+ pub(crate) mod ahead;
+ mod clock_continues;
++pub(crate) mod memory_round;
+ pub(crate) mod written_pages;
+ mod run_again;
+ 
+diff --git a/vmm/src/vm/memory_round.rs b/vmm/src/vm/memory_round.rs
+new file mode 100644
+index 0000000..b1f2c43
+--- /dev/null
++++ b/vmm/src/vm/memory_round.rs
+@@ -0,0 +1,204 @@
++// Copyright © 2026 AgentRun contributors
++//
++// SPDX-License-Identifier: Apache-2.0
++//
++
++//! Rounds of a running guest's written pages.
++//!
++//! A handoff copies a running guest's memory to durable storage in rounds
++//! before its stop, so that the stop moves only the last round's pages.
++//! `PUT vm.memory-round {"verb": "take"}` lends one descriptor, the set
++//! file: the VMM starts the dirty log on the first round, takes and clears
++//! the log and the devices' bitmaps, adds on the first round the pages its
++//! baseline's pagemap finds, fails where logged pages fall outside the saved
++//! ranges, sorts and merges the runs and writes the set: pairs of a u64 LE
++//! offset in the memory file and a u64 LE length. It answers 200 with each
++//! saved range and the VMM's virtual address of it, `[{"gpa", "length",
++//! "host"}]`; the VMM copies no page, its manager reads them from the VMM's
++//! memory. A failure before the set is written gives the pages back; once
++//! written, the set is the only record, and the manager gives it back with
++//! `{"verb": "give_back"}` and the set file (204). The VM may be running or
++//! paused.
++
++use std::fs::File;
++use std::io::{self, Read, Seek, SeekFrom, Write};
++use std::ops::Range;
++
++use anyhow::anyhow;
++use serde::{Deserialize, Serialize};
++use vm_memory::{GuestAddress, GuestAddressSpace, GuestMemoryBackend};
++
++use crate::api::http::carried::{Accepted, Refused, descriptors, json_body};
++use crate::memory_manager::MemoryManager;
++use crate::memory_manager::file_layout::{Layout, merged};
++use crate::memory_manager::written;
++use crate::{VmOwnership, Vmm};
++
++#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
++#[serde(rename_all = "snake_case")]
++enum Verb {
++    Take,
++    GiveBack,
++}
++
++#[derive(Debug, Deserialize)]
++#[serde(deny_unknown_fields)]
++struct Body {
++    verb: Verb,
++}
++
++/// A saved range and where the VMM maps it.
++#[derive(Debug, Serialize, PartialEq, Eq)]
++struct Saved {
++    gpa: u64,
++    length: u64,
++    host: u64,
++}
++
++fn encode(set: &[Range<u64>]) -> Vec<u8> {
++    let mut bytes = Vec::with_capacity(set.len() * 16);
++    for range in set {
++        bytes.extend_from_slice(&range.start.to_le_bytes());
++        bytes.extend_from_slice(&(range.end - range.start).to_le_bytes());
++    }
++    bytes
++}
++
++fn decode(bytes: &[u8]) -> io::Result<Vec<Range<u64>>> {
++    if !bytes.len().is_multiple_of(16) {
++        return Err(io::Error::other("a set's length is not a multiple of 16"));
++    }
++    Ok(bytes
++        .as_chunks::<16>()
++        .0
++        .iter()
++        .map(|pair| {
++            let (offset, length) = pair.split_at(8);
++            let offset = u64::from_le_bytes(offset.try_into().unwrap_or_default());
++            let length = u64::from_le_bytes(length.try_into().unwrap_or_default());
++            offset..offset.saturating_add(length)
++        })
++        .collect())
++}
++
++fn write_set(file: &mut File, set: &[Range<u64>]) -> io::Result<()> {
++    file.set_len(0)?;
++    file.seek(SeekFrom::Start(0))?;
++    file.write_all(&encode(set))
++}
++
++/// The pages a first round adds: those the baseline's pagemap finds.
++fn first_found(mm: &MemoryManager, layout: &Layout) -> io::Result<Vec<Range<u64>>> {
++    mm.found_private(layout)
++}
++
++fn take(mm: &mut MemoryManager, set_file: &mut File) -> anyhow::Result<Vec<Saved>> {
++    let layout = mm
++        .baseline()
++        .ok_or_else(|| anyhow!("the guest has no copy-on-write or zero baseline"))?;
++    let first = !written::dirty_log_runs();
++    if first {
++        // The log starts before the scan: a page written between them is
++        // in one or the other.
++        mm.start_written_log()?;
++    }
++    let taken = mm.take_written()?;
++    let result = (|| {
++        let mut set = layout.to_file(&taken)?;
++        if first {
++            set.extend(first_found(mm, &layout)?);
++        }
++        let set = merged(set);
++        write_set(set_file, &set).inspect_err(|_| {
++            // The pagemap's pages go back with the log's.
++            if let Ok(guest) = layout.to_guest(&set) {
++                mm.give_back(&guest);
++            }
++        })
++    })();
++    if let Err(e) = result {
++        mm.give_back(&taken);
++        return Err(e.into());
++    }
++    let memory = mm.guest_memory().memory();
++    layout
++        .ranges()
++        .iter()
++        .map(|(gpa, length, _)| {
++            let host = memory
++                .get_host_address(GuestAddress(*gpa))
++                .map_err(|e| anyhow!("no host address of {gpa:#x}: {e}"))?;
++            Ok(Saved {
++                gpa: *gpa,
++                length: *length,
++                host: host as u64,
++            })
++        })
++        .collect()
++}
++
++fn give_back(mm: &MemoryManager, set_file: &mut File) -> anyhow::Result<()> {
++    let layout = mm
++        .baseline()
++        .ok_or_else(|| anyhow!("the guest has no baseline to give pages back to"))?;
++    let mut bytes = Vec::new();
++    set_file.seek(SeekFrom::Start(0))?;
++    set_file.read_to_end(&mut bytes)?;
++    let guest = layout.to_guest(&decode(&bytes)?)?;
++    mm.give_back(&guest);
++    Ok(())
++}
++
++pub(crate) fn accept(body: Option<&[u8]>, files: Vec<File>) -> Result<Accepted, Refused> {
++    let body: Body = json_body(body)?;
++    let mut files = descriptors(files, 1)?;
++    let mut set_file = files.remove(0);
++    Ok(Accepted::OnVmm(Box::new(move |vmm: &mut Vmm| {
++        let VmOwnership::Owned(vm) = &vmm.vm else {
++            return Err(anyhow!("the VMM has no VM"));
++        };
++        let mut mm = vm
++            .memory_manager
++            .lock()
++            .map_err(|_| anyhow!("the memory manager is poisoned"))?;
++        match body.verb {
++            Verb::Take => {
++                let saved = take(&mut mm, &mut set_file)?;
++                Ok(Some(serde_json::to_vec(&saved)?))
++            }
++            Verb::GiveBack => {
++                give_back(&mm, &mut set_file)?;
++                Ok(None)
++            }
++        }
++    })))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_set_is_pairs_of_offset_and_length() {
++        let set = vec![0x1000..0x3000, 0x10000..0x11000];
++        let bytes = encode(&set);
++        assert_eq!(bytes.len(), 32);
++        assert_eq!(
++            &bytes[..16],
++            &[0, 0x10, 0, 0, 0, 0, 0, 0, 0, 0x20, 0, 0, 0, 0, 0, 0]
++        );
++        assert_eq!(decode(&bytes).unwrap(), set);
++        decode(&bytes[..15]).unwrap_err();
++    }
++
++    #[test]
++    fn a_round_names_one_verb() {
++        let body: Body = json_body(Some(br#"{"verb": "give_back"}"#)).unwrap();
++        assert_eq!(body.verb, Verb::GiveBack);
++        json_body::<Body>(Some(br#"{"verb": "keep"}"#)).unwrap_err();
++        json_body::<Body>(Some(br#"{"verb": "take", "x": 1}"#)).unwrap_err();
++        accept(Some(br#"{"verb": "take"}"#), Vec::new())
++            .err()
++            .unwrap();
++    }
++}

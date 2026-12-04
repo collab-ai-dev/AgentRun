@@ -1,0 +1,69 @@
+// Generated from specs/openapi/public.yaml by `npm run codegen`. Never edit by hand.
+
+use crate::models;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TemplateStart {
+    #[serde(rename = "stop", skip_serializing_if = "Option::is_none")]
+    pub stop: Option<models::ApplicationStop>,
+    /// Read-only group for the platform guest environment file; absent restricts it to root.
+    #[serde(
+        rename = "environment_reader_gid",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub environment_reader_gid: Option<u64>,
+    #[serde(rename = "argv")]
+    pub argv: Vec<String>,
+    #[serde(rename = "env")]
+    pub env: std::collections::HashMap<String, String>,
+    #[serde(rename = "cwd", skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(rename = "user", skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    #[serde(rename = "readiness")]
+    pub readiness: models::TemplateReadiness,
+    #[serde(rename = "liveness", skip_serializing_if = "Option::is_none")]
+    pub liveness: Option<models::TemplateLiveness>,
+    #[serde(rename = "restart", skip_serializing_if = "Option::is_none")]
+    pub restart: Option<models::TemplateRestart>,
+    #[serde(rename = "envd", skip_serializing_if = "Option::is_none")]
+    pub envd: Option<bool>,
+    #[serde(rename = "sentry", skip_serializing_if = "Option::is_none")]
+    pub sentry: Option<bool>,
+    #[serde(rename = "sentry_options", skip_serializing_if = "Option::is_none")]
+    pub sentry_options: Option<models::TemplateSentryOptions>,
+    #[serde(rename = "disk_atime", skip_serializing_if = "Option::is_none")]
+    pub disk_atime: Option<models::DiskAtime>,
+    #[serde(rename = "dev_shm_mib", skip_serializing_if = "Option::is_none")]
+    pub dev_shm_mib: Option<u32>,
+    #[serde(rename = "hooks", skip_serializing_if = "Option::is_none")]
+    pub hooks: Option<models::TemplateHooks>,
+}
+
+impl TemplateStart {
+    pub fn new(
+        argv: Vec<String>,
+        env: std::collections::HashMap<String, String>,
+        readiness: models::TemplateReadiness,
+    ) -> TemplateStart {
+        TemplateStart {
+            stop: None,
+            environment_reader_gid: None,
+            argv,
+            env,
+            cwd: None,
+            user: None,
+            readiness,
+            liveness: None,
+            restart: None,
+            envd: None,
+            sentry: None,
+            sentry_options: None,
+            disk_atime: None,
+            dev_shm_mib: None,
+            hooks: None,
+        }
+    }
+}

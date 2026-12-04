@@ -1,0 +1,586 @@
+//! The bodies of the node-to-cell calls, built from what the node holds, and the node's reading
+//! of their answers. The transport and the node's credential are the composing binary's.
+//!
+//! - Registration (`nodes/register`): the node's identity, addresses, tag, catalog, what it
+//!   sells and its capabilities, nothing that changes per beat ([`NodeApi::registration`]). An
+//!   accepted answer is adopted in order: the node marks its tag accepted, clears a tag
+//!   conflict, then records every decided condemnation the answer carries, so an incarnation
+//!   admitted after a decision still honors it ([`NodeApi::adopt_registration`]). A tag bound
+//!   to another node is drawn again before acceptance ([`NodeApi::redraw_tag`]); a node ID
+//!   bound to another tag closes the admission fence ([`NodeApi::tag_conflict`]).
+//! - Archives (`archives:commit`, `archives:abandon`, `archives:fail`): from the paused row, the
+//!   checkpoint's record as its seal wrote it, and its publication's status.
+//!
+//! The node records no compatibility or boot fingerprint of a checkpoint: each is the canonical
+//! digest of what the node does record (the backend, the CPU template and the agent wire; the
+//! boot shape), so two checkpoints the node could restore alike carry the same one.
+
+use std::collections::HashMap;
+
+use agentrun_identity::{NodeTag, Uuid};
+use agentrun_internal_api::models as internal;
+use agentrun_node::policies::PolicyCatalog;
+use agentrun_node::subsystems::ArchiveAttempt;
+use agentrun_node::{CondemnationMode, Engine, FenceReason, LaneKind, PublicationStatus};
+use agentrun_vmm_driver::Driver;
+use snafu::ResultExt;
+
+use crate::error::{LaunchSnafu, NodeApiError, Result};
+use crate::record::{Owner, disk_mib, node_record};
+use crate::server::NodeApi;
+use crate::start::digest_of;
+
+/// The keys of a node record a restore specification carries.
+const SPEC_KEYS: [&str; 18] = [
+    "template_ref",
+    "tools_image",
+    "backend",
+    "cpu_template",
+    "resources",
+    "class",
+    "limits",
+    "labels",
+    "effective_lifecycle",
+    "effective_network",
+    "created_at",
+    "vcpus_max",
+    "mem_resize",
+    "mounts",
+    "live_fs",
+    "toolkit_mounts",
+    "export_path",
+    "diagnostics",
+];
+
+/// The restore specification of a node record: its keys a restore carries.
+pub(crate) fn restore_spec(
+    record: &internal::NodeSandboxRecord,
+) -> Result<internal::SandboxRestoreSpec> {
+    let value = serde_json::to_value(record)
+        .map_err(|error| NodeApiError::invalid(format!("a node record: {error}")))?;
+    let kept: serde_json::Map<String, serde_json::Value> = value
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(key, value)| SPEC_KEYS.contains(&key.as_str()) && !value.is_null())
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    serde_json::from_value(serde_json::Value::Object(kept))
+        .map_err(|error| NodeApiError::invalid(format!("a restore specification: {error}")))
+}
+
+fn backend_name(backend: internal::NodeBackend) -> &'static str {
+    match backend {
+        internal::NodeBackend::Firecracker => "firecracker",
+        internal::NodeBackend::CloudHv => "cloud-hv",
+        internal::NodeBackend::Simulated => "simulated",
+    }
+}
+
+/// The fingerprint of what restores a checkpoint: the backend, its CPU template and its agent's
+/// wire.
+fn compatibility(backend: &str, cpu_template: &str, agent_wire: &str) -> Result<String> {
+    let compatibility = HashMap::from([
+        ("backend", backend.to_owned()),
+        ("cpu_template", cpu_template.to_owned()),
+        ("agent_wire", agent_wire.to_owned()),
+    ]);
+    Ok(digest_of("a compatibility", &compatibility)?.to_string())
+}
+
+/// A checkpoint the node sealed, as an operation's disposition names it: its identity, what
+/// restores it, and the incarnation that sealed it.
+pub(crate) fn sealed_descriptor<D: Driver + 'static>(
+    engine: &Engine<D>,
+    owner: &Owner,
+    artifact: &agentrun_identity::ArtifactId,
+) -> Result<internal::SealedArtifactDescriptor> {
+    let checkpoint = engine.checkpoint_record(artifact)?;
+    let agent_wire = format!("{}.0", checkpoint.agent_wire);
+    Ok(internal::SealedArtifactDescriptor {
+        artifact_id: artifact.to_string(),
+        tenant_id: artifact.tenant().to_string(),
+        compatibility_fingerprint: compatibility(
+            backend_name(owner.backend),
+            &checkpoint.cpu_template,
+            &agent_wire,
+        )?,
+        cpu_template: checkpoint.cpu_template.clone(),
+        restore_format: crate::facts::inventory::restore_format(engine),
+        agent_wire,
+        memory_base: None,
+        boot_fingerprint: digest_of("a boot shape", &checkpoint.boot_shape)?.to_string(),
+        origin: internal::NodeInstanceKey {
+            node_id: owner.node_id.clone(),
+            instance_uid: owner.instance,
+        },
+        operation_id: checkpoint.operation_id.uuid(),
+    })
+}
+
+/// The copies a publication's root binds, as a transition names them for the store to bind: none
+/// where the root binds none or more than one call carries (the store then binds none, and a
+/// later publication stores new copies, which is always correct).
+pub(crate) fn copy_list<T>(
+    copies: &[T],
+    parts: impl Fn(&T) -> (String, String, bool),
+) -> Option<Vec<internal::ObjectCopyRef>> {
+    (!copies.is_empty() && copies.len() <= COPIES_PER_CALL).then(|| {
+        copies
+            .iter()
+            .map(|copy| {
+                let (name, copy, new) = parts(copy);
+                internal::ObjectCopyRef {
+                    name,
+                    copy,
+                    new: Some(new),
+                }
+            })
+            .collect()
+    })
+}
+
+/// The most copies one transition binds.
+const COPIES_PER_CALL: usize = 4096;
+
+/// The archived checkpoint as the commit names it.
+fn archive_artifact<D: Driver + 'static>(
+    engine: &Engine<D>,
+    owner: &Owner,
+    attempt: &ArchiveAttempt,
+    status: Option<&PublicationStatus>,
+) -> Result<internal::ArchiveArtifact> {
+    let checkpoint = engine.checkpoint_record(&attempt.artifact)?;
+    let content = status
+        .and_then(|status| status.content.as_ref())
+        .ok_or_else(|| {
+            NodeApiError::invalid(format!(
+                "the archive of {} has no encoded publication",
+                attempt.artifact
+            ))
+        })?;
+    let manifest: internal::ArtifactManifest = serde_json::from_str(&content.manifest)
+        .map_err(|error| NodeApiError::invalid(format!("the archive's manifest: {error}")))?;
+    let backend = backend_name(owner.backend);
+    let agent_wire = format!("{}.0", checkpoint.agent_wire);
+    let copies = status.map(|status| status.copies.as_slice()).unwrap_or(&[]);
+    Ok(internal::ArchiveArtifact {
+        artifact_id: attempt.artifact.to_string(),
+        pause_operation_id: checkpoint.operation_id.uuid(),
+        manifest,
+        manifest_digest: content.manifest_digest.to_string(),
+        compatibility_fingerprint: compatibility(backend, &checkpoint.cpu_template, &agent_wire)?,
+        cpu_template: checkpoint.cpu_template.clone(),
+        // The format the node's inventory states, so a restore of the archive is placed on a
+        // node that reads it.
+        restore_format: crate::facts::inventory::restore_format(engine),
+        agent_wire,
+        memory_base: None,
+        boot_fingerprint: digest_of("a boot shape", &checkpoint.boot_shape)?.to_string(),
+        vcpus: checkpoint.size.vcpus(),
+        mem_mib: checkpoint.size.mem_mib(),
+        disk_mib: checkpoint.disk_mib,
+        durable_locations: attempt.location.iter().cloned().collect(),
+        memory_chain: content
+            .memory_chain
+            .as_ref()
+            .map(|chain| internal::MemoryChainRef {
+                document_digest: chain.to_string(),
+            }),
+        rootfs_chain: content
+            .rootfs_chain
+            .as_ref()
+            .map(|chain| internal::RootfsChainRef {
+                document_digest: chain.to_string(),
+            }),
+        object_digests: copies.iter().map(|copy| copy.name.to_string()).collect(),
+        copies: copy_list(copies, |c| (c.name.to_string(), c.copy.to_string(), c.new)),
+        object_count: content.objects,
+    })
+}
+
+/// Where the node is reached, as its registration states it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NodeAddresses {
+    /// The control listener, as a URL (`https://host:port`).
+    pub control: String,
+    /// The data-plane listener, as a URL.
+    pub data_plane: String,
+    /// The fact and placement listener, as `host:port`; none where the node serves no facts.
+    pub fact: Option<String>,
+}
+
+/// The longest beat a registration states, in seconds.
+const MAX_BEAT_SECS: u64 = 300;
+
+/// The CPU template a registration names where neither the node file nor the driver names one.
+const HOST_TEMPLATE: &str = "host";
+
+fn condemnation_mode(mode: internal::CondemnationMode) -> CondemnationMode {
+    match mode {
+        internal::CondemnationMode::DryRun => CondemnationMode::DryRun,
+        internal::CondemnationMode::Observe => CondemnationMode::Observe,
+        internal::CondemnationMode::Enforce => CondemnationMode::Enforce,
+    }
+}
+
+impl<D: Driver + 'static> NodeApi<D> {
+    /// The node's registration: its incarnation, tag and `addresses`, its catalog, what it sells
+    /// and its capabilities, its restore format, memory backends and root realizations, its
+    /// network as `network` states it and its CPU as `cpu` names it (the node fills the
+    /// templates), sent at `sent_at_ms`.
+    pub fn registration(
+        &self,
+        addresses: &NodeAddresses,
+        network: internal::NetworkCapability,
+        cpu: internal::NodeCpuLabel,
+        sent_at_ms: i64,
+    ) -> Result<internal::NodeRegistrationRequest> {
+        let shared = self.shared();
+        let engine = &shared.engine;
+        let settings = &shared.settings;
+        let identity = engine.identity();
+        let allocatable = engine
+            .settings()
+            .ceiling
+            .to_resource_vector()
+            .context(LaunchSnafu)?
+            .iter()
+            .map(|(name, quantity)| (name.as_str().to_owned(), quantity))
+            .collect();
+        let wire = shared.catalog.wire();
+        let (current_template, qualified_templates) =
+            crate::facts::inventory::cpu_templates(engine, settings)
+                .unwrap_or_else(|| (HOST_TEMPLATE.to_owned(), Vec::new()));
+        let mut remote_memory = settings.memory_backends.clone();
+        remote_memory.sort();
+        remote_memory.dedup();
+        let mut rootfs = settings.root_realizations.clone();
+        rootfs.sort();
+        rootfs.dedup();
+        Ok(internal::NodeRegistrationRequest {
+            instance: internal::NodeInstanceKey {
+                node_id: identity.node_id().to_string(),
+                instance_uid: identity.instance().uuid(),
+            },
+            node_tag: identity.node_tag().to_string(),
+            control_address: addresses.control.clone(),
+            data_plane_address: addresses.data_plane.clone(),
+            fact_address: addresses.fact.clone(),
+            beat_interval_secs: settings.beat_interval.as_secs().clamp(1, MAX_BEAT_SECS),
+            sent_at: sent_at_ms,
+            catalog: internal::NodeResourceCatalog {
+                revision: wire.revision.max(1),
+                descriptors: wire
+                    .descriptors
+                    .iter()
+                    .map(|descriptor| descriptor.name.clone())
+                    .collect(),
+            },
+            capabilities: crate::facts::inventory::capabilities(engine, settings),
+            allocatable,
+            network,
+            cpu: internal::NodeCpuLabel {
+                current_template: if current_template.is_empty() {
+                    HOST_TEMPLATE.to_owned()
+                } else {
+                    current_template
+                },
+                qualified_templates: qualified_templates.into_iter().take(32).collect(),
+                ..cpu
+            },
+            restore_format: Some(crate::facts::inventory::restore_format(engine)),
+            remote_memory,
+            rootfs,
+            peer: settings.peer_endpoint.get(),
+        })
+    }
+
+    /// Adopts an accepted registration, in order: the tag is accepted (never drawn again), a tag
+    /// conflict clears, then every condemnation the answer carries that is not purged is held,
+    /// a decided one by the copies it dooms. Answers the condemnations held. A failure leaves
+    /// the node unregistered, and the registration is sent again.
+    pub async fn adopt_registration(
+        &self,
+        answer: &internal::NodeRegistrationAccepted,
+    ) -> Result<usize> {
+        let condemnations: Vec<(String, u64, CondemnationMode, Vec<String>)> = answer
+            .condemnations
+            .iter()
+            .filter(|held| {
+                held.state != internal::CondemnationState::Purged && held.purged_at.is_none()
+            })
+            .map(|held| {
+                let candidates = if held.state == internal::CondemnationState::Decided {
+                    held.doomed.clone()
+                } else {
+                    held.candidates.clone()
+                };
+                (
+                    held.origin_id.clone(),
+                    held.condemnation_id,
+                    condemnation_mode(held.mode),
+                    candidates,
+                )
+            })
+            .collect();
+        self.shared()
+            .run(LaneKind::Mutations, move |engine| {
+                engine.identity().accept_tag(engine.store())?;
+                engine.fence().clear(FenceReason::TagConflict);
+                for (origin, id, mode, candidates) in &condemnations {
+                    engine.hold_condemnation(origin, *id, *mode, candidates.clone())?;
+                }
+                Ok(condemnations.len())
+            })
+            .await
+    }
+
+    /// Draws the node's tag again, as a registration that found it bound to another node does
+    /// before the cell accepted it; refused once accepted.
+    pub async fn redraw_tag(&self) -> Result<NodeTag> {
+        self.shared()
+            .run(LaneKind::Mutations, |engine| {
+                Ok(engine.identity().redraw_tag(engine.store())?)
+            })
+            .await
+    }
+
+    /// The cell found the node ID bound to another tag: the admission fence closes until a later
+    /// registration is accepted.
+    pub fn tag_conflict(&self) {
+        self.shared().engine.fence().close(FenceReason::TagConflict);
+    }
+
+    /// The node's network policy catalog, where a source of the cell fills it.
+    pub fn policy_catalog(&self) -> Option<PolicyCatalog> {
+        self.shared().settings.policies.clone()
+    }
+
+    /// `archives:commit` of `attempt`, whose attempt the node names `attempt_id`.
+    pub fn archive_commit(
+        &self,
+        attempt: &ArchiveAttempt,
+        attempt_id: Uuid,
+    ) -> Result<internal::ArchiveCommitRequest> {
+        let shared = self.shared();
+        let engine = &shared.engine;
+        let view = engine.get(attempt.sandbox)?;
+        let record = node_record(&view, &shared.owner, disk_mib(engine, &view))?;
+        let status = engine.publication_status(attempt.artifact)?;
+        Ok(internal::ArchiveCommitRequest {
+            sandbox_id: attempt.sandbox.to_string(),
+            operation_id: attempt.operation.map(|operation| operation.uuid()),
+            tenancy: attempt.tenancy.to_string(),
+            archive_attempt_id: attempt_id,
+            commit_not_after: attempt.commit_not_after_ms,
+            network_policy_content: None,
+            artifact: archive_artifact(engine, &shared.owner, attempt, status.as_ref())?,
+            resume_mode: record
+                .resume_mode
+                .unwrap_or(internal::ResumeMode::MemoryRestore),
+            restore_spec: restore_spec(&record)?,
+            expires_at: record.expires_at,
+        })
+    }
+}
+
+/// The canonical root a handoff's peers read: the one its publication kept for them, else (a
+/// publication an earlier process sent) the one its durable location
+/// `origin://<origin>/roots/sha256:<hex>.<copy>` names.
+pub(crate) fn handoff_root(attempt: &ArchiveAttempt) -> Option<String> {
+    attempt.held_root.clone().or_else(|| {
+        attempt
+            .location
+            .as_deref()
+            .and_then(|location| location.split_once("/roots/"))
+            .and_then(|(_, key)| key.split_once('.'))
+            .map(|(name, _)| name.to_owned())
+    })
+}
+
+impl<D: Driver + 'static> NodeApi<D> {
+    /// `archives:handoff` of a handoff's `attempt`: the archive's commit, the plan carried
+    /// unchanged, the closure held by this node, and the stop as the source measured it.
+    pub fn handoff_commit(
+        &self,
+        attempt: &ArchiveAttempt,
+        attempt_id: Uuid,
+    ) -> Result<internal::HandoffCommitRequest> {
+        let handoff = attempt
+            .handoff
+            .as_ref()
+            .ok_or_else(|| NodeApiError::invalid("the attempt carries no handoff"))?;
+        let plan = crate::mobility::handoff_plan(handoff)?;
+        let mut commit = self.archive_commit(attempt, attempt_id)?;
+        commit.operation_id = None;
+        let identity = self.shared().engine.identity();
+        let source = internal::NodeInstanceKey {
+            node_id: identity.node_id().to_string(),
+            instance_uid: identity.instance().uuid(),
+        };
+        let root = handoff_root(attempt)
+            .ok_or_else(|| NodeApiError::invalid("the handoff's publication names no root"))?;
+        let source_ms = (handoff.running && handoff.stopped_at_ms > 0).then(|| {
+            u64::try_from(
+                self.shared()
+                    .engine
+                    .now_ms()
+                    .saturating_sub(handoff.stopped_at_ms),
+            )
+            .unwrap_or(0)
+        });
+        Ok(internal::HandoffCommitRequest {
+            commit,
+            handoff: plan,
+            peers: internal::PeerHeld {
+                root,
+                holders: vec![source],
+            },
+            source_ms,
+        })
+    }
+
+    /// `replicas:commit` of a replica round.
+    pub fn replica_commit(
+        &self,
+        round: &agentrun_node::subsystems::ReplicaRound,
+    ) -> Result<internal::ReplicaCommitRequest> {
+        let shared = self.shared();
+        let engine = &shared.engine;
+        let view = engine.get(round.sandbox)?;
+        let record = node_record(&view, &shared.owner, disk_mib(engine, &view))?;
+        let status = engine.publication_status(round.artifact)?;
+        let attempt = ArchiveAttempt {
+            sandbox: round.sandbox,
+            artifact: round.artifact,
+            tenancy: round.tenancy,
+            attempt: 1,
+            operation: None,
+            commit_not_after_ms: 0,
+            location: round.location.clone(),
+            copies: round.copies.clone(),
+            held_root: None,
+            manifest_digest: round.manifest_digest,
+            handoff: None,
+        };
+        Ok(internal::ReplicaCommitRequest {
+            sandbox_id: round.sandbox.to_string(),
+            tenancy: round.tenancy.to_string(),
+            round: round.round,
+            network_policy_content: None,
+            artifact: archive_artifact(engine, &shared.owner, &attempt, status.as_ref())?,
+            resume_mode: record
+                .resume_mode
+                .unwrap_or(internal::ResumeMode::MemoryRestore),
+            restore_spec: restore_spec(&record)?,
+            expires_at: record.expires_at,
+        })
+    }
+}
+
+/// `archives:fail` of a handoff that did not move its sandbox: the migration is told why and
+/// where the sandbox is.
+pub fn handoff_fail(
+    attempt: &ArchiveAttempt,
+    failure: agentrun_node::HandoffFailure,
+) -> Option<internal::ArchiveFailRequest> {
+    let handoff = attempt.handoff.as_ref()?;
+    let reason = match failure.reason {
+        "stop_timeout" => internal::ArchiveFailure::Expired,
+        "source_failed" => internal::ArchiveFailure::PublicationFailed,
+        "not_converging" => internal::ArchiveFailure::NotConverging,
+        "aborted" => internal::ArchiveFailure::Resumed,
+        _ => internal::ArchiveFailure::TargetFailed,
+    };
+    Some(internal::ArchiveFailRequest {
+        operation_id: handoff.migration,
+        sandbox_id: attempt.sandbox.to_string(),
+        failure: reason,
+        outcome: Some(match failure.outcome {
+            agentrun_node::HandoffOutcome::RunningOnSource => {
+                internal::HandoffOutcome::RunningOnSource
+            }
+            agentrun_node::HandoffOutcome::PausedOnSource => {
+                internal::HandoffOutcome::PausedOnSource
+            }
+            agentrun_node::HandoffOutcome::Ended => internal::HandoffOutcome::Ended,
+        }),
+        message: format!("the handoff did not commit: {}", failure.reason),
+    })
+}
+
+/// The engine's reading of a `replicas:commit` answer.
+pub fn replica_answer(
+    answer: &internal::ReplicaCommitAnswer,
+) -> agentrun_node::subsystems::ReplicaAnswer {
+    use agentrun_node::subsystems::ReplicaAnswer as A;
+    match answer.outcome {
+        internal::ReplicaCommitOutcome::Committed => A::Committed,
+        internal::ReplicaCommitOutcome::Stale => A::Stale,
+        internal::ReplicaCommitOutcome::Pending => A::Pending,
+        internal::ReplicaCommitOutcome::Superseded => A::Superseded,
+        internal::ReplicaCommitOutcome::Deleted => A::Deleted,
+    }
+}
+
+/// `archives:abandon` of `attempt`, whose attempt the node names `attempt_id`.
+pub fn archive_abandon(
+    attempt: &ArchiveAttempt,
+    attempt_id: Uuid,
+) -> internal::ArchiveAbandonRequest {
+    internal::ArchiveAbandonRequest {
+        sandbox_id: attempt.sandbox.to_string(),
+        artifact_id: attempt.artifact.to_string(),
+        tenancy: attempt.tenancy.to_string(),
+        archive_attempt_id: attempt_id,
+        commit_not_after: attempt.commit_not_after_ms,
+    }
+}
+
+/// `archives:fail` of an archive an operation owns; none for the node's own archive.
+pub fn archive_fail(
+    attempt: &ArchiveAttempt,
+    reason: &str,
+) -> Option<internal::ArchiveFailRequest> {
+    let operation = attempt.operation?;
+    Some(internal::ArchiveFailRequest {
+        operation_id: operation.uuid(),
+        sandbox_id: attempt.sandbox.to_string(),
+        failure: internal::ArchiveFailure::PublicationFailed,
+        outcome: None,
+        message: reason.to_owned(),
+    })
+}
+
+/// The engine's reading of an `archives:commit` answer.
+pub fn commit_answer(
+    answer: &internal::ArchiveCommitAnswer,
+) -> Option<agentrun_node::subsystems::ArchiveAnswer> {
+    use agentrun_node::subsystems::ArchiveAnswer as A;
+    Some(match answer.outcome {
+        internal::ArchiveCommitOutcome::Committed => A::Committed,
+        internal::ArchiveCommitOutcome::Superseded => A::Superseded,
+        internal::ArchiveCommitOutcome::Deleted => A::Deleted,
+        internal::ArchiveCommitOutcome::Abandoned => A::Abandoned,
+        internal::ArchiveCommitOutcome::Expired => A::Expired,
+        // A refusal is no answer an archive moves on (the node asks again); a handoff reads
+        // it as the target's refusal to hold.
+        internal::ArchiveCommitOutcome::Refused => return None,
+    })
+}
+
+/// The engine's reading of an `archives:abandon` answer.
+pub fn abandon_answer(
+    answer: &internal::ArchiveAbandonAnswer,
+) -> agentrun_node::subsystems::ArchiveAnswer {
+    use agentrun_node::subsystems::ArchiveAnswer as A;
+    match answer.outcome {
+        internal::ArchiveAbandonOutcome::Committed => A::Committed,
+        internal::ArchiveAbandonOutcome::Abandoned => A::Abandoned,
+    }
+}
+
+#[cfg(test)]
+#[path = "cell.test.rs"]
+mod tests;

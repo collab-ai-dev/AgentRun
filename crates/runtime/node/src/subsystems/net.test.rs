@@ -1,0 +1,329 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::io::{Read, Write};
+use std::os::unix::net::UnixListener;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use agentrun_node_channel::net::v1 as wire;
+use agentrun_node_channel::{ContractVersion, encode_frame, frame_length};
+use agentrun_node_store::RowObserver;
+use prost::Message;
+
+use super::{KeptLink, NetConnection, NetPlane};
+use crate::subsystems::{NetworkPlane, SessionActivity};
+use crate::testing::{FakeNode, mutation};
+
+fn routes(sent: &[wire::ToNet]) -> Vec<wire::to_net::Message> {
+    sent.iter()
+        .filter_map(|message| message.message.clone())
+        .collect()
+}
+
+fn last_route(sent: &[wire::ToNet]) -> wire::Route {
+    routes(sent)
+        .into_iter()
+        .rev()
+        .find_map(|message| match message {
+            wire::to_net::Message::Route(change) => change.route,
+            _ => None,
+        })
+        .unwrap()
+}
+
+#[test]
+fn routes_follow_each_row_as_it_commits() {
+    let node = FakeNode::new();
+    let link = Arc::new(KeptLink::default());
+    let plane = Arc::new(NetPlane::new(node.dir.path(), Arc::clone(&link) as _));
+    node.engine()
+        .store()
+        .observe(Arc::clone(&plane) as Arc<dyn RowObserver>);
+    let engine = node.engine();
+
+    // A create is routed `creating`, then `running` with its VMM's socket and run.
+    let id = node.create();
+    let sent = link.take();
+    let route = last_route(&sent);
+    assert_eq!(route.sandbox_id, id.to_string());
+    assert_eq!(route.state, wire::Lifecycle::Running as i32);
+    assert!(route.vsock.is_some());
+    assert_eq!(route.execution_id.len(), 16);
+    assert_eq!(route.auto_resume, Some(true));
+    assert_eq!(route.data_plane, wire::DataPlane::Open as i32);
+    assert!(routes(&sent).iter().any(|message| matches!(
+        message,
+        wire::to_net::Message::Route(wire::RouteChange { route: Some(route) })
+            if route.state == wire::Lifecycle::Creating as i32
+    )));
+
+    // A capture holds the data plane; a pause routes `paused` with its resume mode.
+    plane.close_egress(id).unwrap();
+    assert_eq!(
+        last_route(&link.take()).data_plane,
+        wire::DataPlane::Held as i32
+    );
+    plane.open_egress(id).unwrap();
+    link.take();
+    engine
+        .pause(
+            id,
+            crate::PauseRequest {
+                mutation: mutation(),
+                filesystem_only: false,
+                drop_page_cache: false,
+                hook_timeout_ms: None,
+                archived: false,
+            },
+        )
+        .unwrap();
+    let paused = last_route(&link.take());
+    assert_eq!(paused.state, wire::Lifecycle::PausedLocalReady as i32);
+    assert_eq!(
+        paused.resume_mode,
+        Some(wire::ResumeMode::MemoryRestore as i32)
+    );
+    assert!(paused.vsock.is_none());
+
+    // A kill unroutes it; the state names nothing of it.
+    engine.kill(id, mutation()).unwrap();
+    assert!(routes(&link.take()).iter().any(|message| matches!(
+        message,
+        wire::to_net::Message::Unroute(unroute) if unroute.sandbox_id == id.to_string()
+    )));
+    let Some(wire::to_net::Message::State(state)) = plane.state().message else {
+        panic!("a state");
+    };
+    assert!(state.routes.is_empty());
+}
+
+#[test]
+fn warm_stock_is_routed_as_creating() {
+    let node = FakeNode::new();
+    let link = Arc::new(KeptLink::default());
+    let plane = Arc::new(NetPlane::new(node.dir.path(), Arc::clone(&link) as _));
+    node.engine()
+        .store()
+        .observe(Arc::clone(&plane) as Arc<dyn RowObserver>);
+    let id = crate::testing::sandbox();
+    node.engine()
+        .build_warm(crate::entry::warm::warm_request(
+            node.boot_request(id),
+            "boot:x",
+        ))
+        .unwrap();
+    let route = last_route(&link.take());
+    assert_eq!(route.state, wire::Lifecycle::Creating as i32);
+    assert!(route.vsock.is_some());
+}
+
+/// A network process: reads `count` frames, then sends `send`, then reads until the end.
+fn network_process(
+    listener: UnixListener,
+    send: Vec<wire::FromNet>,
+) -> std::thread::JoinHandle<Vec<wire::ToNet>> {
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut got = Vec::new();
+        let read = |stream: &mut std::os::unix::net::UnixStream| -> Option<wire::ToNet> {
+            let mut header = [0u8; 4];
+            stream.read_exact(&mut header).ok()?;
+            let mut body = vec![0u8; frame_length(header).ok()?];
+            stream.read_exact(&mut body).ok()?;
+            wire::ToNet::decode(body.as_slice()).ok()
+        };
+        got.push(read(&mut stream).unwrap());
+        for message in send {
+            stream.write_all(&encode_frame(&message).unwrap()).unwrap();
+        }
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        while let Some(message) = read(&mut stream) {
+            got.push(message);
+        }
+        got
+    })
+}
+
+fn from_net(message: wire::from_net::Message) -> wire::FromNet {
+    wire::FromNet {
+        version: Some(ContractVersion::NET.into()),
+        message: Some(message),
+    }
+}
+
+#[test]
+fn a_connection_states_everything_first_takes_beats_and_answers_resume_asks() {
+    let node = FakeNode::new();
+    let id = node.create();
+    let plane = Arc::new(NetPlane::new(
+        node.dir.path(),
+        Arc::new(KeptLink::default()) as _,
+    ));
+    plane.seed(&node.engine().store().live_rows());
+    let dir = tempfile::Builder::new().prefix("nc").tempdir().unwrap();
+    let socket = dir.path().join("net.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let process = network_process(
+        listener,
+        vec![
+            from_net(wire::from_net::Message::Beat(wire::Beat {
+                status: None,
+                activity: vec![wire::Activity {
+                    sandbox_id: id.to_string(),
+                    idle: Some(wire::activity::Idle::Busy(wire::Busy {})),
+                }],
+            })),
+            from_net(wire::from_net::Message::Resume(wire::Resume {
+                ask: 9,
+                sandbox_id: id.to_string(),
+                paused_tenancy: 0,
+                paused_execution_id: Vec::new(),
+            })),
+        ],
+    );
+    let connection = NetConnection::connect(
+        &socket,
+        &plane,
+        Box::new(|ask: &wire::Resume| {
+            wire::resumed::Outcome::Refused(wire::ResumeRefused {
+                reason: format!("{} runs", ask.sandbox_id),
+                retry_after_ms: None,
+                explicit_resume_required: false,
+            })
+        }),
+    )
+    .unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    while !plane.has_open_session(id) && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(plane.has_open_session(id), "the beat reached the plane");
+    std::thread::sleep(Duration::from_millis(100));
+    drop(connection);
+    plane.relink(Arc::new(KeptLink::default()));
+    let got = process.join().unwrap();
+    let Some(wire::to_net::Message::State(state)) = &got[0].message else {
+        panic!("the state comes first, not {:?}", got[0]);
+    };
+    assert_eq!(state.routes.len(), 1);
+    assert!(got.iter().any(|message| matches!(
+        &message.message,
+        Some(wire::to_net::Message::Resumed(resumed)) if resumed.ask == 9
+    )));
+}
+
+fn admission(
+    sandbox: agentrun_identity::SandboxId,
+    mark: u32,
+) -> crate::subsystems::EgressAdmission {
+    crate::subsystems::EgressAdmission {
+        sandbox,
+        epoch: 3,
+        mark,
+        generation: 1,
+        admission: 1,
+        policy_digest: "sha256:aa".to_owned(),
+        forwards: vec![(2_049, 20_001)],
+        exports: None,
+    }
+}
+
+#[test]
+fn admissions_are_admitted_retired_and_stated_whole_to_a_new_connection() {
+    let link = Arc::new(KeptLink::default());
+    let dir = tempfile::tempdir().unwrap();
+    let plane = NetPlane::new(dir.path(), Arc::clone(&link) as _);
+    let sandbox = crate::testing::sandbox();
+    plane.admit(&admission(sandbox, 0x8000_0001)).unwrap();
+    plane.admit(&admission(sandbox, 0x8000_0002)).unwrap();
+    let sent = routes(&link.take());
+    let admits: Vec<wire::Admit> = sent
+        .into_iter()
+        .filter_map(|message| match message {
+            wire::to_net::Message::Admit(admit) => Some(admit),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(admits.len(), 2);
+    let identity = admits[0].identity.clone().unwrap();
+    assert_eq!(identity.network_epoch, "e3");
+    assert_eq!(identity.sandbox_id, sandbox.to_string());
+    assert_eq!(identity.mark, 0x8000_0001);
+    let forward = &admits[0].forwards[0];
+    assert_eq!(forward.guest.as_ref().unwrap().port, 2_049);
+    assert_eq!(forward.host.as_ref().unwrap().address, vec![127, 0, 0, 1]);
+    assert_eq!(forward.host.as_ref().unwrap().port, 20_001);
+
+    plane.retire(sandbox, 3, 0x8000_0001).unwrap();
+    let retire = routes(&link.take());
+    assert!(matches!(
+        retire.as_slice(),
+        [wire::to_net::Message::Retire(wire::Retire { key: Some(key) })]
+            if key.mark == 0x8000_0001 && key.network_epoch == "e3"
+    ));
+    assert_eq!(plane.retiring(), vec![(3, 0x8000_0001)]);
+
+    // A new connection hears everything whole: the state, then each admission it permits.
+    let fresh = Arc::new(KeptLink::default());
+    plane.relink(Arc::clone(&fresh) as _);
+    let stated = routes(&fresh.take());
+    let wire::to_net::Message::State(state) = &stated[0] else {
+        panic!("{stated:?}");
+    };
+    assert_eq!(state.admissions.len(), 1);
+    assert_eq!(state.admissions[0].mark, 0x8000_0002);
+    assert_eq!(state.retiring.len(), 1);
+    assert!(matches!(&stated[1], wire::to_net::Message::Admit(_)));
+    assert_eq!(stated.len(), 2);
+
+    // The network process says the retired one is gone.
+    plane.retired(&wire::AdmissionKey {
+        network_epoch: "e3".to_owned(),
+        mark: 0x8000_0001,
+    });
+    assert!(plane.retiring().is_empty());
+}
+
+#[test]
+fn a_slots_facts_complete_its_admissions() {
+    let link = Arc::new(KeptLink::default());
+    let dir = tempfile::tempdir().unwrap();
+    let plane = NetPlane::new(dir.path(), Arc::clone(&link) as _);
+    let sandbox = crate::testing::sandbox();
+    plane.admit(&admission(sandbox, 0x8000_0005)).unwrap();
+    let first = routes(&link.take());
+    let wire::to_net::Message::Admit(bare) = &first[0] else {
+        panic!("{first:?}");
+    };
+    assert!(
+        bare.jail.is_none(),
+        "the topology has not told the slot yet"
+    );
+    plane.set_slot(
+        sandbox,
+        super::SlotFacts {
+            jail: wire::NamespaceIdentity {
+                device: 4,
+                inode: 4_026_531_840,
+            },
+            interface: "at42s1".to_owned(),
+            listeners: vec![wire::Listener {
+                address: vec![192, 0, 0, 8],
+                port: 30_001,
+            }],
+            gateway: std::net::IpAddr::from([10, 0, 0, 1]),
+        },
+    );
+    let again = routes(&link.take());
+    let wire::to_net::Message::Admit(full) = &again[0] else {
+        panic!("{again:?}");
+    };
+    assert_eq!(full.interface, "at42s1");
+    assert_eq!(full.jail.unwrap().inode, 4_026_531_840);
+    assert_eq!(
+        full.forwards[0].guest.as_ref().unwrap().address,
+        vec![10, 0, 0, 1]
+    );
+}

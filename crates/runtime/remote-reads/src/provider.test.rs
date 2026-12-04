@@ -1,0 +1,168 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::time::Instant;
+
+use super::*;
+
+fn key(n: u8) -> ProviderKey {
+    ProviderKey {
+        endpoint: format!("{n:064x}"),
+        instance: format!("node{n}/i"),
+    }
+}
+
+#[test]
+fn splitmix64_matches_its_reference_sequence() {
+    let mut rng = SplitMix64::new(0);
+    assert_eq!(rng.next_u64(), 0xe220_a839_7b1d_cdaf);
+    assert_eq!(rng.next_u64(), 0x6e78_9e6a_a1b9_65f4);
+    assert_eq!(rng.next_u64(), 0x06c4_5d18_8009_454f);
+}
+
+#[test]
+fn cost_grows_with_bytes_in_flight_and_latency_and_falls_with_weight() {
+    let now = Instant::now();
+    let a = Arc::new(ProviderRecord::new(key(1), 1));
+    // Unknown latency is neutral: 1 ms.
+    assert_eq!(a.cost(), 1000.0);
+    let read = a.start(64 << 10, now).unwrap();
+    assert_eq!(a.cost(), 2000.0);
+    a.finish(
+        read,
+        ProviderOutcome::Served { granted: 8 },
+        now + Duration::from_millis(4),
+    );
+    assert_eq!(a.latency_us(), Some(4000));
+    assert_eq!(a.cost(), 4000.0);
+    // The average moves an eighth of the way to each new sample.
+    let read = a.start(1, now).unwrap();
+    a.finish(
+        read,
+        ProviderOutcome::Served { granted: 8 },
+        now + Duration::from_millis(12),
+    );
+    assert_eq!(a.latency_us(), Some(4000 - 500 + 1500));
+    a.set_weight(5);
+    assert_eq!(a.cost(), 1000.0);
+    // A latency under 1 ms counts as 1 ms.
+    let fast = Arc::new(ProviderRecord::new(key(2), 1));
+    let read = fast.start(0, now).unwrap();
+    fast.finish(
+        read,
+        ProviderOutcome::Served { granted: 8 },
+        now + Duration::from_micros(10),
+    );
+    assert_eq!(fast.cost(), 1000.0);
+}
+
+#[test]
+fn a_failure_cools_down_doubling_to_thirty_seconds() {
+    let t0 = Instant::now();
+    let record = Arc::new(ProviderRecord::new(key(1), 1));
+    let mut at = t0;
+    for expected in [1u64, 2, 4, 8, 16, 30, 30] {
+        let read = record.start(1, at).unwrap();
+        record.finish(read, ProviderOutcome::Failed, at);
+        assert!(!record.available(
+            false,
+            at + Duration::from_secs(expected) - Duration::from_millis(1)
+        ));
+        assert!(record.available(false, at + Duration::from_secs(expected)));
+        at += Duration::from_secs(expected);
+    }
+    // A success resets the failures.
+    let read = record.start(1, at).unwrap();
+    record.finish(read, ProviderOutcome::Served { granted: 8 }, at);
+    let read = record.start(1, at).unwrap();
+    record.finish(read, ProviderOutcome::Failed, at);
+    assert!(record.available(false, at + Duration::from_secs(1)));
+}
+
+#[test]
+fn busy_passes_over_for_a_hundred_milliseconds_and_background_busy_only_for_background() {
+    let t0 = Instant::now();
+    let record = Arc::new(ProviderRecord::new(key(1), 1));
+    let read = record.start(1, t0).unwrap();
+    record.finish(
+        read,
+        ProviderOutcome::Busy {
+            background: true,
+            granted: 8,
+        },
+        t0,
+    );
+    assert!(record.available(false, t0));
+    assert!(!record.available(true, t0 + Duration::from_millis(99)));
+    assert!(record.available(true, t0 + Duration::from_millis(100)));
+    let read = record.start(1, t0).unwrap();
+    record.finish(
+        read,
+        ProviderOutcome::Busy {
+            background: false,
+            granted: 8,
+        },
+        t0,
+    );
+    assert!(!record.available(false, t0 + Duration::from_millis(50)));
+    assert!(record.available(false, t0 + BUSY_PASS));
+}
+
+#[test]
+fn reads_in_flight_stop_at_the_grant_without_a_round_trip() {
+    let now = Instant::now();
+    let record = Arc::new(ProviderRecord::new(key(1), 1));
+    let mut held: Vec<_> = (0..8).map(|_| record.start(1, now).unwrap()).collect();
+    assert!(record.start(1, now).is_none(), "8 before the first answer");
+    let first = held.pop().unwrap();
+    record.finish(first, ProviderOutcome::Served { granted: 2 }, now);
+    // Seven still in flight, past the grant of 2.
+    assert!(record.start(1, now).is_none());
+    held.truncate(1);
+    assert!(record.start(1, now).is_some());
+    // A dropped read gives its place back.
+    drop(held);
+}
+
+#[test]
+fn the_choice_takes_the_cheaper_of_two_draws() {
+    let now = Instant::now();
+    let providers = Providers::new();
+    let cheap = providers.record(&key(1), 10);
+    let dear = providers.record(&key(2), 1);
+    assert!(Arc::ptr_eq(&cheap, &providers.record(&key(1), 99)));
+    let candidates = vec![Arc::clone(&dear), Arc::clone(&cheap)];
+    let mut choice = ProviderChoice::new(7);
+    for _ in 0..20 {
+        assert_eq!(choice.choose(&candidates, false, now), Some(1));
+    }
+    // With many candidates the dearest is never chosen.
+    let many: Vec<_> = (0..10)
+        .map(|n| providers.record(&key(10 + n), u32::from(n) + 1))
+        .collect();
+    for _ in 0..200 {
+        assert_ne!(choice.choose(&many, false, now), Some(0));
+    }
+    // An unavailable provider is never chosen; none available answers none.
+    let read = cheap.start(1, now).unwrap();
+    cheap.finish(read, ProviderOutcome::Failed, now);
+    assert_eq!(choice.choose(&candidates, false, now), Some(0));
+    let read = dear.start(1, now).unwrap();
+    dear.finish(read, ProviderOutcome::Failed, now);
+    assert_eq!(choice.choose(&candidates, false, now), None);
+    assert!(choice.order(&candidates, false, now).is_empty());
+}
+
+#[test]
+fn bytes_in_flight_spread_two_readers_over_equal_providers() {
+    let now = Instant::now();
+    let providers = Providers::new();
+    let candidates: Vec<_> = (0..2).map(|n| providers.record(&key(n), 1)).collect();
+    let mut first = ProviderChoice::new(1);
+    let pick = first.choose(&candidates, false, now).unwrap();
+    let _read = candidates[pick].start(4 << 20, now).unwrap();
+    let mut second = ProviderChoice::new(2);
+    assert_eq!(second.choose(&candidates, false, now), Some(1 - pick));
+    let order = second.order(&candidates, false, now);
+    assert_eq!(order, vec![1 - pick, pick]);
+}

@@ -1,0 +1,603 @@
+//! The lifecycle sweep: the write probe, unrecorded kills, unaccounted VMMs, unreserved
+//! launches, expiry, idle pause and own pauses waiting for a retry, unclaimed checkpoints,
+//! history retention and lock pruning.
+//!
+//! The sweep never ends a sandbox with a create or restore in flight, never writes a terminal
+//! state for a VM whose kill was ambiguous, and passes over a sandbox whose lock another call
+//! holds: the next sweep comes back to it.
+
+use std::fs;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use agentrun_identity::{OperationId, OwnPauseCause, SandboxId};
+use agentrun_launch::StartKind as PlanStart;
+use agentrun_node_store::{
+    ExpiryAction, HistoryReport, NodeState, ProbeOutcome, SandboxEntry, WriterUse,
+};
+use agentrun_vmm_driver::Driver;
+use agentrun_vmm_driver::discovery::AdoptionExpectation;
+
+use crate::engine::{Engine, FenceReason, OperationRequest, OwnPauseRetry, applied, begin, replay};
+use crate::entry::capture::remove_checkpoint;
+use crate::entry::pause::{prepare_pause, run_pause};
+use crate::entry::{end_run, ended_draft};
+use crate::error::{EngineError, Result};
+use crate::metrics::METRICS;
+
+/// What one pass of the sweep did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SweepReport {
+    /// The write probe's outcome.
+    pub probe: Option<ProbeOutcome>,
+    /// Unrecorded kills recorded.
+    pub unrecorded_recorded: usize,
+    /// VMMs no row accounts for that were ended.
+    pub unaccounted_ended: usize,
+    /// Launches re-planned and admitted.
+    pub reserved: usize,
+    /// Runs ended at their deadline.
+    pub expired: usize,
+    /// Own pauses started (expiry and idle).
+    pub own_pauses: usize,
+    /// Own pauses that failed and wait for their retry.
+    pub own_pause_failures: usize,
+    /// Checkpoint and staging directories removed.
+    pub orphans_removed: usize,
+    /// Kept copies of committed archives removed past their age.
+    pub kept_copies_removed: usize,
+    /// History retention's pass.
+    pub history: Option<HistoryReport>,
+    /// Locks forgotten.
+    pub locks_pruned: usize,
+}
+
+impl<D: Driver + 'static> Engine<D> {
+    /// One pass of the lifecycle sweep.
+    pub fn sweep(&self) -> SweepReport {
+        let core = &self.core;
+        let mut report = SweepReport::default();
+        if core.check_alive().is_err() {
+            return report;
+        }
+        let now = core.now_ms();
+        let inbound = self.sweep_inbound();
+        if inbound > 0 {
+            tracing::info!(inbound, "inbound holds ended at their ceiling or a drain");
+        }
+        let probe = core.store.write_probe(now);
+        match probe {
+            ProbeOutcome::Landed => {
+                core.fence.clear(FenceReason::StoreDegraded);
+            }
+            ProbeOutcome::Failed(_) => {
+                core.fence.close(FenceReason::StoreDegraded);
+            }
+            ProbeOutcome::Skipped | ProbeOutcome::Busy => {}
+        }
+        report.probe = Some(probe);
+        if core.store.degraded().is_none() {
+            report.unrecorded_recorded = self.record_unrecorded_kills();
+        }
+        report.unaccounted_ended = self.end_unaccounted();
+        report.reserved = self.reserve_unreserved();
+        let (expired, own) = self.expire(now);
+        report.expired = expired;
+        report.own_pauses = own;
+        let (idle, failures) = self.idle_pauses(now);
+        report.own_pauses += idle;
+        report.own_pause_failures = failures;
+        report.orphans_removed = self.remove_orphans();
+        report.kept_copies_removed = self.remove_kept_copies();
+        match core.store.history_pass(now) {
+            Ok(history) => report.history = Some(history),
+            Err(error) => tracing::warn!(%error, "history retention failed"),
+        }
+        report.locks_pruned = core.locks.prune();
+        let live: std::collections::HashSet<SandboxId> = core
+            .live
+            .sandboxes()
+            .into_iter()
+            .map(|(sandbox, _, _)| sandbox)
+            .collect();
+        core.probes
+            .lock()
+            .retain(|sandbox, _| live.contains(sandbox));
+        let ceiling_reached = self.ledger_view().any_ceiling_reached();
+        core.pressure.lock().observe_ledger(ceiling_reached);
+        METRICS
+            .own_pause_waiting
+            .set(i64::try_from(core.own_pauses.lock().len()).unwrap_or(i64::MAX));
+        report
+    }
+
+    /// Records each kill the store refused once it takes writes.
+    fn record_unrecorded_kills(&self) -> usize {
+        let core = &self.core;
+        let entries = match core.unrecorded.list() {
+            Ok(entries) => entries,
+            Err(error) => {
+                tracing::warn!(%error, "the unrecorded kills do not read");
+                return 0;
+            }
+        };
+        let mut recorded = 0;
+        for kill in entries {
+            let sandbox = kill.sandbox_id;
+            let Some(_lock) = core.locks.try_acquire(sandbox) else {
+                continue;
+            };
+            let result = (|| -> Result<()> {
+                if let Some(entry) = core.row(&sandbox) {
+                    let operation =
+                        begin(kill.operation_id, sandbox, &OperationRequest::Kill, None)?;
+                    let now = core.now_ms();
+                    let draft = ended_draft(&entry, None, true, now)?;
+                    let done = applied(&operation, None, now);
+                    if core.operation(&sandbox, &kill.operation_id)?.is_none() {
+                        core.commit(
+                            &kill.operation_id,
+                            WriterUse::Step,
+                            sandbox,
+                            Some(draft),
+                            &[done],
+                            None,
+                        )?;
+                    } else {
+                        core.commit(
+                            &kill.operation_id,
+                            WriterUse::Step,
+                            sandbox,
+                            Some(draft),
+                            &[],
+                            None,
+                        )?;
+                    }
+                }
+                core.unrecorded
+                    .forget(&sandbox)
+                    .map_err(|error| EngineError::Io {
+                        what: "forget an unrecorded kill",
+                        path: core.unrecorded.dir().to_path_buf(),
+                        error,
+                        location: snafu::location!(),
+                    })?;
+                core.gate.kill_recorded(&sandbox);
+                Ok(())
+            })();
+            match result {
+                Ok(()) => recorded += 1,
+                Err(error) => {
+                    tracing::warn!(%sandbox, %error, "an unrecorded kill is not recorded yet")
+                }
+            }
+        }
+        recorded
+    }
+
+    /// Ends the VMMs no row accounts for whose claim verifies; keeps the fence closed while any
+    /// lives.
+    fn end_unaccounted(&self) -> usize {
+        let core = &self.core;
+        let backends: Vec<_> = core.unaccounted.lock().iter().copied().collect();
+        if backends.is_empty() {
+            core.fence.clear(FenceReason::Unaccounted);
+            return 0;
+        }
+        let found = match core.driver.discover() {
+            Ok(found) => found,
+            Err(error) => {
+                tracing::warn!(%error, "discovery failed; unaccounted VMMs stay");
+                return 0;
+            }
+        };
+        let mut ended = 0;
+        for backend in backends {
+            let owned = found.owned.iter().find(|vm| vm.backend_id == backend);
+            let unowned = found.unowned.iter().any(|vm| vm.backend_id == backend);
+            match owned {
+                Some(vm) => {
+                    let claim = &vm.manifest.owner_lease;
+                    if core
+                        .row(&claim.sandbox_id)
+                        .is_some_and(|row| row.record.backend_id == Some(backend))
+                    {
+                        core.unaccounted.lock().remove(&backend);
+                        continue;
+                    }
+                    let expect = AdoptionExpectation {
+                        sandbox_id: claim.sandbox_id,
+                        tenant: claim.tenant,
+                        generation: claim.generation,
+                        io_engine: None,
+                        track_dirty_pages: None,
+                        vmm_uid: None,
+                    };
+                    match core.driver.adopt(vm, &expect) {
+                        Ok(adopted) => match core.driver.kill(OperationId::new_create(), adopted) {
+                            Ok(_) => {
+                                core.unaccounted.lock().remove(&backend);
+                                ended += 1;
+                            }
+                            Err(back) => {
+                                tracing::warn!(%backend, error = %back.error, "an unaccounted VMM would not end");
+                            }
+                        },
+                        Err(error) => {
+                            tracing::warn!(%backend, %error, "an unaccounted VMM is not adopted");
+                        }
+                    }
+                }
+                None if unowned => {}
+                None => {
+                    core.unaccounted.lock().remove(&backend);
+                }
+            }
+        }
+        if core.unaccounted.lock().is_empty() {
+            core.fence.clear(FenceReason::Unaccounted);
+        }
+        ended
+    }
+
+    /// Re-plans each surviving launch recovery could not admit.
+    fn reserve_unreserved(&self) -> usize {
+        let core = &self.core;
+        let sandboxes: Vec<_> = core.unreserved.lock().iter().copied().collect();
+        let mut reserved = 0;
+        for sandbox in sandboxes {
+            let Some(entry) = core.row(&sandbox) else {
+                core.unreserved.lock().remove(&sandbox);
+                continue;
+            };
+            let Some((backend, _)) = core.live.filed(&sandbox) else {
+                core.unreserved.lock().remove(&sandbox);
+                continue;
+            };
+            let start = if entry.record.start.kind == agentrun_node_store::StartKind::Restore {
+                PlanStart::Restore
+            } else {
+                PlanStart::Boot
+            };
+            if let Ok(lease) = core.plan_launch(start, entry.record.size.mem_mib()) {
+                core.live
+                    .with_launch(&backend, |launch| launch.lease = Some(lease));
+                core.unreserved.lock().remove(&sandbox);
+                reserved += 1;
+            }
+        }
+        if core.unreserved.lock().is_empty() {
+            core.fence.clear(FenceReason::Unreserved);
+        }
+        reserved
+    }
+
+    /// Expiry: the live rows past their running deadline.
+    fn expire(&self, now: i64) -> (usize, usize) {
+        let core = &self.core;
+        let mut expired = 0;
+        let mut own = 0;
+        for row in core.store.expired(now) {
+            let sandbox = row.sandbox_id;
+            if core.attempts.running(&sandbox) {
+                continue;
+            }
+            let Some(_lock) = core.locks.try_acquire(sandbox) else {
+                continue;
+            };
+            if core.gate.state(&sandbox).is_some() || core.gate.in_inventory() {
+                continue;
+            }
+            let Some(entry) = core.row(&sandbox) else {
+                continue;
+            };
+            if !entry.state.has_deadline() || entry.record.deadline_ms > now {
+                continue;
+            }
+            if entry.state == NodeState::Running
+                && entry.record.lifecycle.on_expiry == ExpiryAction::Pause
+            {
+                match self.own_pause(&entry, OwnPauseCause::ExpiryPause, entry.record.deadline_ms) {
+                    OwnPause::Paused => own += 1,
+                    OwnPause::HookAborted {
+                        disks_alone_at_expiry,
+                    } => {
+                        // The hook's abort at an expiry kills the sandbox, unless the hook asks
+                        // for a pause of the disks alone, which runs no hook; a kill follows
+                        // where that pause fails.
+                        if disks_alone_at_expiry
+                            && let Some(entry) = core.row(&sandbox)
+                            && entry.state == NodeState::Running
+                            && self.own_pause(
+                                &entry,
+                                OwnPauseCause::ExpiryDiskPause,
+                                entry.record.deadline_ms,
+                            ) == OwnPause::Paused
+                        {
+                            own += 1;
+                            continue;
+                        }
+                        let Some(entry) = core.row(&sandbox) else {
+                            continue;
+                        };
+                        if entry.state != NodeState::Running {
+                            continue;
+                        }
+                        // A failed fallback is not tried again: the kill ends it.
+                        core.own_pauses.lock().remove(&sandbox);
+                        if end_run(
+                            &self.core,
+                            &entry,
+                            &OperationId::new_create(),
+                            None,
+                            Some("hook_aborted"),
+                            false,
+                        )
+                        .is_ok()
+                        {
+                            expired += 1;
+                        }
+                    }
+                    OwnPause::Failed => {}
+                }
+                continue;
+            }
+            let reason = match entry.state {
+                NodeState::Creating | NodeState::Restoring => Some("budget_exhausted"),
+                _ => None,
+            };
+            let unfiled = reason.is_some();
+            match end_run(
+                &self.core,
+                &entry,
+                &OperationId::new_create(),
+                None,
+                reason,
+                unfiled,
+            ) {
+                Ok(_) => expired += 1,
+                Err(error) => {
+                    tracing::warn!(%sandbox, %error, "an expired run did not end; the next sweep retries");
+                }
+            }
+        }
+        (expired, own)
+    }
+
+    /// Idle pause, and the own pauses due for their retry.
+    fn idle_pauses(&self, now: i64) -> (usize, usize) {
+        let core = &self.core;
+        let mut paused = 0;
+        let mut failures = 0;
+        for (sandbox, _, _) in core.live.sandboxes() {
+            let Some(entry) = core.row(&sandbox) else {
+                continue;
+            };
+            if entry.state != NodeState::Running || core.attempts.running(&sandbox) {
+                continue;
+            }
+            let retry = core.own_pauses.lock().get(&sandbox).copied();
+            if let Some(retry) = retry {
+                if retry.next_at_ms > now {
+                    continue;
+                }
+                let Some(_lock) = core.locks.try_acquire(sandbox) else {
+                    continue;
+                };
+                match self.own_pause(&entry, retry.cause, retry.anchor) {
+                    OwnPause::Paused => paused += 1,
+                    OwnPause::Failed | OwnPause::HookAborted { .. } => failures += 1,
+                }
+                continue;
+            }
+            let timeout = match entry.record.lifecycle.idle_timeout_secs {
+                Some(0) => continue,
+                Some(secs) => secs,
+                None if core.settings.managed => continue,
+                None => core.settings.default_idle_secs,
+            };
+            if core.sessions.has_open_session(sandbox) {
+                continue;
+            }
+            let quiet_since = entry
+                .updated_at_ms
+                .max(core.sessions.last_session_close_ms(sandbox).unwrap_or(0))
+                .max(core.started_ms);
+            let timeout_ms = i64::try_from(timeout.saturating_mul(1_000)).unwrap_or(i64::MAX);
+            if now.saturating_sub(quiet_since) < timeout_ms {
+                continue;
+            }
+            let Some(_lock) = core.locks.try_acquire(sandbox) else {
+                continue;
+            };
+            match self.own_pause(&entry, OwnPauseCause::AutoPause, quiet_since) {
+                OwnPause::Paused => paused += 1,
+                OwnPause::Failed => failures += 1,
+                OwnPause::HookAborted { .. } => {
+                    // An idle sandbox whose hook aborts waits a whole idle timeout again.
+                    core.own_pauses.lock().insert(
+                        sandbox,
+                        OwnPauseRetry {
+                            cause: OwnPauseCause::AutoPause,
+                            anchor: now,
+                            attempt: 0,
+                            next_at_ms: now.saturating_add(timeout_ms),
+                        },
+                    );
+                    failures += 1;
+                }
+            }
+        }
+        (paused, failures)
+    }
+
+    /// A node's own pause of a running row, under the caller's lock: a local pause under an
+    /// operation derived from its cause, its anchor and its attempt. A failure that leaves the VM
+    /// running is tried again after 10 s, doubling to 300 s, without end.
+    fn own_pause(&self, entry: &Arc<SandboxEntry>, cause: OwnPauseCause, anchor: i64) -> OwnPause {
+        let core = &self.core;
+        let sandbox = entry.sandbox_id;
+        let attempt = core
+            .own_pauses
+            .lock()
+            .get(&sandbox)
+            .filter(|retry| retry.cause == cause && retry.anchor == anchor)
+            .map_or(0, |retry| retry.attempt);
+        let operation = OperationId::own_pause(sandbox, cause, anchor, attempt);
+        let outcome = (|| -> Result<()> {
+            // An expiry whose pause kind keeps the disks alone pauses them alone; it carries
+            // the row's archive as a memory pause does.
+            let disks_alone = cause == OwnPauseCause::ExpiryDiskPause
+                || (cause == OwnPauseCause::ExpiryPause
+                    && entry.record.lifecycle.expiry_pause_kind.as_deref()
+                        == Some(crate::entry::disk_pause::FILESYSTEM_ONLY));
+            let plan = crate::entry::archive::row_plan(core, entry);
+            // The disk-only pause an expiry's abort falls back to runs no hook.
+            let hook_timeout_ms = (cause == OwnPauseCause::ExpiryDiskPause).then_some(0);
+            let mut run = prepare_pause(
+                core,
+                entry,
+                operation,
+                None,
+                false,
+                hook_timeout_ms,
+                true,
+                plan,
+                None,
+            )?;
+            if disks_alone {
+                crate::entry::disk_pause::keep_disks_alone(&mut run)?;
+            }
+            let begun = core.journal(WriterUse::Step, &run.operation, None)?;
+            if begun.is_replay() {
+                replay(begun.entry())?;
+                return Ok(());
+            }
+            run_pause(&self.core, entry, &run)?;
+            Ok(())
+        })();
+        match outcome {
+            Ok(()) => {
+                core.own_pauses.lock().remove(&sandbox);
+                OwnPause::Paused
+            }
+            Err(EngineError::HookAborted {
+                disks_alone_at_expiry,
+                ..
+            }) => {
+                core.own_pauses.lock().remove(&sandbox);
+                OwnPause::HookAborted {
+                    disks_alone_at_expiry,
+                }
+            }
+            Err(error) => {
+                METRICS.own_pause_failures_total.inc();
+                let still_running = core
+                    .row(&sandbox)
+                    .is_some_and(|row| row.state == NodeState::Running);
+                if still_running {
+                    let wait = backoff(
+                        core.settings.own_pause_retry_first,
+                        core.settings.own_pause_retry_max,
+                        attempt,
+                    );
+                    tracing::warn!(%sandbox, %error, ?wait, "an own pause failed; it is tried again");
+                    core.own_pauses.lock().insert(
+                        sandbox,
+                        OwnPauseRetry {
+                            cause,
+                            anchor,
+                            attempt: attempt.saturating_add(1),
+                            next_at_ms: core.now_ms().saturating_add(
+                                i64::try_from(wait.as_millis()).unwrap_or(i64::MAX),
+                            ),
+                        },
+                    );
+                } else {
+                    core.own_pauses.lock().remove(&sandbox);
+                    tracing::error!(%sandbox, %error, "an own pause lost its VM");
+                }
+                OwnPause::Failed
+            }
+        }
+    }
+
+    /// Removes each checkpoint directory no row, sealing step or artifact claims, and each staging
+    /// directory, once older than the orphan guard: a capture places its directory before the
+    /// commit that records it.
+    fn remove_orphans(&self) -> usize {
+        let core = &self.core;
+        let root = core.settings.snapshots_dir();
+        let Ok(listing) = fs::read_dir(&root) else {
+            return 0;
+        };
+        let named = core.store.named_checkpoints();
+        let artifacts: std::collections::HashSet<String> = core
+            .store
+            .node()
+            .read(|view| view.artifacts())
+            .map(|rows| {
+                rows.into_iter()
+                    .filter_map(|row| {
+                        row.body
+                            .decode::<serde_json::Value>("artifacts")
+                            .ok()
+                            .and_then(|body| {
+                                body.get("directory")
+                                    .and_then(serde_json::Value::as_str)
+                                    .map(str::to_owned)
+                            })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let published: std::collections::HashSet<String> =
+            crate::entry::publish::named_directories(core)
+                .into_iter()
+                .collect();
+        let guard = core.settings.orphan_age_guard;
+        let mut removed = 0;
+        for item in listing.flatten() {
+            let path = item.path();
+            let text = path.display().to_string();
+            if named.directories.contains(&text)
+                || artifacts.contains(&text)
+                || published.contains(&text)
+            {
+                continue;
+            }
+            let old_enough = item
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+                .is_some_and(|age| age >= guard);
+            if !old_enough {
+                continue;
+            }
+            match remove_checkpoint(core, OperationId::new_create(), &path) {
+                Ok(()) => removed += 1,
+                Err(error) => tracing::warn!(%error, "an unclaimed checkpoint was not removed"),
+            }
+        }
+        removed
+    }
+}
+
+/// What an own pause did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OwnPause {
+    Paused,
+    /// The `before_checkpoint` hook aborted; at an expiry it may ask for a pause of the disks
+    /// alone in place of the kill.
+    HookAborted {
+        disks_alone_at_expiry: bool,
+    },
+    Failed,
+}
+
+/// `first` doubled `attempt` times, at most `max`.
+pub(crate) fn backoff(first: Duration, max: Duration, attempt: u32) -> Duration {
+    let factor = 1u32.checked_shl(attempt.min(16)).unwrap_or(u32::MAX);
+    first.saturating_mul(factor).min(max)
+}

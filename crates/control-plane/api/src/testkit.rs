@@ -1,0 +1,351 @@
+//! Builders of the models the unit tests exchange.
+
+use std::collections::HashMap;
+
+use agentrun_internal_api::models as internal;
+
+/// The tenant of the unit tests.
+pub(crate) const TENANT: &str = "tenant01";
+
+/// A tenant policy.
+pub(crate) fn policy(tenant: &str, epoch: u64, revoked: bool) -> internal::TenantPolicy {
+    internal::TenantPolicy {
+        tenant_id: tenant.to_owned(),
+        auth_epoch: epoch,
+        network_ceiling: None,
+        revoked,
+        quota_mode: internal::QuotaMode::Off,
+        quota_limit: 0,
+        quota_margin: 0,
+        redis_degrade: internal::RedisDegradeMode::LocalRateLimit,
+        local_bucket_capacity: 10,
+        local_refill_per_second: 1.0,
+        archive_target: internal::ArchiveTarget::ObjectStorage,
+        archive_after_secs: 0,
+        artifact_sharing: internal::ArtifactSharing::Grants,
+        fork_max: 100,
+        sandbox_vcpus_max: 32,
+        sandbox_mem_mib_max: 65_536,
+        default_class: internal::SandboxClass::LatencySensitive,
+        max_class: internal::SandboxClass::LatencySensitive,
+        remote_memory: vec![internal::RemoteMemoryBackend::Device],
+        rootfs: vec![internal::RootfsRealization::Served],
+        virt: internal::TenantVirt::Any,
+        replica_period_secs: None,
+        updated_at: 0,
+    }
+}
+
+/// A policy snapshot.
+pub(crate) fn snapshot(
+    revision: u64,
+    policies: Vec<internal::TenantPolicy>,
+) -> internal::TenantPolicySnapshot {
+    internal::TenantPolicySnapshot {
+        revision,
+        template_generation: 0,
+        policies,
+        warm_profiles: Vec::new(),
+        warm_templates: Vec::new(),
+    }
+}
+
+/// A node's record of a running sandbox owned by `node` at `instance`.
+pub(crate) fn record(
+    sandbox: &str,
+    node: &str,
+    instance: agentrun_identity::Uuid,
+) -> internal::NodeSandboxRecord {
+    internal::NodeSandboxRecord {
+        sandbox_id: sandbox.to_owned(),
+        execution_id: Some(agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(7))),
+        tenant_id: TENANT.to_owned(),
+        template_ref: "base".to_owned(),
+        tools_image: None,
+        backend: internal::NodeBackend::Simulated,
+        cpu_template: "t2".to_owned(),
+        state: internal::NodeSandboxLifecycle::Running,
+        tenancy: "0".to_owned(),
+        owner: internal::NodeInstanceKey {
+            node_id: node.to_owned(),
+            instance_uid: instance,
+        },
+        seq: "1".to_owned(),
+        resources: internal::ResourceRequest {
+            vcpus: 2,
+            mem_mib: 2_048,
+            disk_mib: 4_096,
+        },
+        vcpus_max: None,
+        mem_resize: None,
+        class: internal::SandboxClass::LatencySensitive,
+        limits: internal::SandboxLimits::default(),
+        diagnostics: None,
+        memory_guard: None,
+        labels: HashMap::new(),
+        effective_lifecycle: internal::LifecyclePolicy {
+            ttl_secs: Some(3_600),
+            on_expiry: Some(internal::ExpiryAction::Kill),
+            auto_resume: Some(true),
+            expiry_pause_kind: None,
+            idle_timeout_secs: None,
+        },
+        effective_network: internal::NodeEffectiveNetwork {
+            egress_mode: internal::EgressMode::Native,
+            policy_digest: format!("sha256:{}", "0".repeat(64)),
+            required_capabilities: Vec::new(),
+            adapter_profile_version: 1,
+            inspection: internal::NetworkInspectionProfile::HttpTlsSni,
+            policy: internal::NetworkPolicyBinding {
+                mandatory_epoch: 0,
+                ceiling: None,
+                restrictions: Vec::new(),
+                grants: None,
+                inline_digest: None,
+            },
+            binding_revision: 1,
+            dns: None,
+        },
+        pause_kind: None,
+        resume_mode: None,
+        checkpoint_artifact_id: None,
+        memory_base: None,
+        application_start: None,
+        warm_key: None,
+        end_reason: None,
+        ended_here: None,
+        archive_in_flight: None,
+        mounts: None,
+        live_fs: None,
+        toolkit_mounts: None,
+        export_path: None,
+        exports: None,
+        replica_period_secs: None,
+        created_at: 1_000,
+        updated_at: 2_000,
+        expires_at: 3_000,
+    }
+}
+
+/// A call's origin, method and path.
+type CallKey = (String, String, String);
+
+/// A call made: its origin, method, path and body.
+type Call = (String, String, String, Option<Vec<u8>>);
+
+/// A scripted answer: its status, body and headers.
+type ScriptedAnswer = (http::StatusCode, Vec<u8>, Vec<(String, String)>);
+
+/// A transport that answers from a script, by origin, method and path (the query included), and
+/// counts each call.
+#[derive(Debug, Default)]
+pub(crate) struct Scripted {
+    answers: parking_lot::Mutex<HashMap<CallKey, ScriptedAnswer>>,
+    calls: parking_lot::Mutex<Vec<Call>>,
+    delay: parking_lot::Mutex<Option<std::time::Duration>>,
+}
+
+impl Scripted {
+    /// Answers `method path` at `origin` with `status` and `body`.
+    pub(crate) fn answer(
+        &self,
+        origin: &str,
+        method: &str,
+        path: &str,
+        status: u16,
+        body: serde_json::Value,
+    ) {
+        self.answer_with(origin, method, path, status, body, &[]);
+    }
+
+    /// Answers with headers too.
+    pub(crate) fn answer_with(
+        &self,
+        origin: &str,
+        method: &str,
+        path: &str,
+        status: u16,
+        body: serde_json::Value,
+        headers: &[(&str, &str)],
+    ) {
+        self.answers.lock().insert(
+            (origin.to_owned(), method.to_owned(), path.to_owned()),
+            (
+                http::StatusCode::from_u16(status).unwrap_or(http::StatusCode::OK),
+                serde_json::to_vec(&body).unwrap_or_default(),
+                headers
+                    .iter()
+                    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                    .collect(),
+            ),
+        );
+    }
+
+    /// Answers an internal error body.
+    pub(crate) fn refuse(
+        &self,
+        origin: &str,
+        method: &str,
+        path: &str,
+        status: u16,
+        code: &str,
+        retryable: bool,
+    ) {
+        self.answer(
+            origin,
+            method,
+            path,
+            status,
+            serde_json::json!({
+                "code": code,
+                "message": format!("refused: {code}"),
+                "retryable": retryable,
+                "request_id": agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(1)),
+            }),
+        );
+    }
+
+    /// Makes every call wait this long before it answers.
+    pub(crate) fn delay(&self, wait: std::time::Duration) {
+        *self.delay.lock() = Some(wait);
+    }
+
+    /// The calls of `method path` at `origin` so far.
+    pub(crate) fn count(&self, origin: &str, method: &str, path: &str) -> usize {
+        self.calls
+            .lock()
+            .iter()
+            .filter(|(o, m, p, _)| o == origin && m == method && p == path)
+            .count()
+    }
+
+    /// The body of the last call of `method path` at `origin`.
+    pub(crate) fn last_body(
+        &self,
+        origin: &str,
+        method: &str,
+        path: &str,
+    ) -> Option<serde_json::Value> {
+        self.calls
+            .lock()
+            .iter()
+            .rev()
+            .find(|(o, m, p, _)| o == origin && m == method && p == path)
+            .and_then(|(_, _, _, body)| body.as_ref())
+            .and_then(|b| serde_json::from_slice(b).ok())
+    }
+}
+
+impl crate::transport::PeerTransport for Scripted {
+    fn send<'a>(
+        &'a self,
+        origin: &'a str,
+        request: crate::transport::PeerRequest,
+    ) -> crate::transport::BoxFuture<
+        'a,
+        Result<crate::transport::PeerReply, crate::transport::NoAnswer>,
+    > {
+        Box::pin(async move {
+            let key = (
+                origin.to_owned(),
+                request.method.to_string(),
+                request.path.clone(),
+            );
+            self.calls.lock().push((
+                key.0.clone(),
+                key.1.clone(),
+                key.2.clone(),
+                request.body.clone(),
+            ));
+            let delay = *self.delay.lock();
+            if let Some(wait) = delay {
+                if wait >= request.deadline {
+                    tokio::time::sleep(request.deadline).await;
+                    return Err(crate::transport::NoAnswer("timed out".to_owned()));
+                }
+                tokio::time::sleep(wait).await;
+            }
+            let Some((status, body, headers)) = self.answers.lock().get(&key).cloned() else {
+                return Err(crate::transport::NoAnswer(format!(
+                    "nothing answers {key:?}"
+                )));
+            };
+            let mut map = http::HeaderMap::new();
+            for (k, v) in headers {
+                if let (Ok(k), Ok(v)) = (
+                    http::HeaderName::from_bytes(k.as_bytes()),
+                    http::HeaderValue::from_str(&v),
+                ) {
+                    map.insert(k, v);
+                }
+            }
+            Ok(crate::transport::PeerReply {
+                status,
+                headers: map,
+                body: body.into(),
+            })
+        })
+    }
+}
+
+/// A registry record of an admitted node.
+pub(crate) fn node_record(
+    node: &str,
+    instance: agentrun_identity::Uuid,
+    tag: &str,
+    control: &str,
+) -> internal::NodeRecord {
+    internal::NodeRecord {
+        instance: internal::NodeInstanceKey {
+            node_id: node.to_owned(),
+            instance_uid: instance,
+        },
+        node_tag: tag.to_owned(),
+        control_address: control.to_owned(),
+        data_plane_address: format!("https://{node}.data.test:443"),
+        fact_address: Some(format!("https://{node}.facts.test:7443")),
+        admitted: true,
+        beat_interval_secs: 5,
+        last_contact_at: 0,
+        updated_at: 0,
+        catalog: internal::NodeResourceCatalog {
+            revision: 1,
+            descriptors: Vec::new(),
+        },
+        capabilities: Vec::new(),
+        allocatable: HashMap::new(),
+        network: internal::NetworkCapability {
+            egress_connect_v4: true,
+            egress_connect_v6: false,
+            nat64: false,
+            native_guest_families: Default::default(),
+            dns: true,
+            mtu: 1500,
+            probe_generation: 1,
+            observed_at: 0,
+            valid_until: 0,
+        },
+        cpu: internal::NodeCpuLabel {
+            vendor: "v".to_owned(),
+            family: "f".to_owned(),
+            model: "m".to_owned(),
+            meltdown: None,
+            current_template: "t2".to_owned(),
+            qualified_templates: Vec::new(),
+        },
+        restore_format: None,
+        remote_memory: Vec::new(),
+        rootfs: Vec::new(),
+        peer: None,
+    }
+}
+
+/// The internal error body of `code`.
+pub(crate) fn error_body(code: &str) -> serde_json::Value {
+    serde_json::json!({
+        "code": code,
+        "message": format!("refused: {code}"),
+        "retryable": false,
+        "request_id": agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(1)),
+    })
+}

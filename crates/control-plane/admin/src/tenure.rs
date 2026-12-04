@@ -1,0 +1,179 @@
+//! The cell tenure: a lease in the control store that every replica claims every third of its
+//! lifetime. Only the holder runs the master round and the warm controller, and only while its
+//! lease is in the future by this process's monotonic clock; every write it makes carries its
+//! fence, so an old holder that wakes from a pause is refused where the write lands.
+//!
+//! | Claim answer | Outcome |
+//! |---|---|
+//! | Another holder | Not held |
+//! | This holder, remaining time within 2 s of the asked TTL | Held until the claim's send time plus the smaller of the two |
+//! | This holder, remaining time off by more than 2 s | Refused: the clocks disagree, not held |
+//! | No answer | The held tenure stays until its lease runs out |
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use agentrun_internal_api::models::ReapLeaseClaim;
+use parking_lot::Mutex;
+
+use crate::clock::Clock;
+use crate::store::StoreApi;
+
+/// The most a lease's remaining time may differ from the asked TTL.
+pub const TTL_SKEW_MS: i64 = 2_000;
+
+/// A tenure this process holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Held {
+    /// The monotonic fence; it travels on every write of the tenure.
+    pub fence: u64,
+    /// The lease's end in the store's clock (Unix milliseconds).
+    pub lease_until_ms: i64,
+    /// When the store started this tenure: silence counts only after it.
+    pub observer_resumed_at_ms: i64,
+    /// The lease's end by this process's monotonic clock.
+    pub until: Duration,
+}
+
+/// What a claim did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Claim {
+    /// A new tenure: the fence moved (a takeover when another holder had one before).
+    Acquired {
+        /// The new fence.
+        fence: u64,
+    },
+    /// The held tenure was renewed.
+    Renewed,
+    /// Another replica holds the tenure.
+    Elsewhere,
+    /// The answer's lease disagrees with the asked TTL by more than 2 s.
+    Refused,
+    /// No answer: the held tenure (if any) stays until its lease runs out.
+    Unanswered,
+}
+
+/// The cell tenure as one replica sees it.
+pub struct Tenure {
+    cell_id: String,
+    holder: String,
+    ttl: Duration,
+    clock: Arc<dyn Clock>,
+    held: Mutex<Option<Held>>,
+}
+
+impl std::fmt::Debug for Tenure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Tenure")
+            .field("cell_id", &self.cell_id)
+            .field("holder", &self.holder)
+            .field("held", &*self.held.lock())
+            .finish()
+    }
+}
+
+impl Tenure {
+    /// The tenure of `cell_id` as `holder` claims it, for `ttl`.
+    pub fn new(cell_id: String, holder: String, ttl: Duration, clock: Arc<dyn Clock>) -> Self {
+        Tenure {
+            cell_id,
+            holder,
+            ttl,
+            clock,
+            held: Mutex::new(None),
+        }
+    }
+
+    /// The cell.
+    pub fn cell_id(&self) -> &str {
+        &self.cell_id
+    }
+
+    /// This replica's holder name.
+    pub fn holder(&self) -> &str {
+        &self.holder
+    }
+
+    /// Claims or renews the tenure; its only call is the claim.
+    pub async fn claim<S: StoreApi>(&self, store: &S) -> Claim {
+        let sent = self.clock.monotonic();
+        let ttl_ms = i64::try_from(self.ttl.as_millis()).unwrap_or(i64::MAX);
+        let request = ReapLeaseClaim {
+            holder: self.holder.clone(),
+            lease_ttl_secs: self.ttl.as_secs(),
+        };
+        let lease = match store.claim_tenure(&self.cell_id, &request).await {
+            Ok(lease) => lease,
+            Err(error) => {
+                tracing::debug!(error = %error, "the tenure claim was not answered");
+                return Claim::Unanswered;
+            }
+        };
+        let mut held = self.held.lock();
+        if lease.holder != self.holder {
+            *held = None;
+            return Claim::Elsewhere;
+        }
+        let remaining = lease.lease_until.saturating_sub(self.clock.now_ms());
+        if (remaining - ttl_ms).abs() > TTL_SKEW_MS {
+            tracing::warn!(
+                remaining_ms = remaining,
+                ttl_ms,
+                "the tenure's lease disagrees with its TTL: the clocks differ; not held"
+            );
+            *held = None;
+            return Claim::Refused;
+        }
+        let kept = u64::try_from(remaining.clamp(0, ttl_ms)).unwrap_or(0);
+        let next = Held {
+            fence: lease.fence,
+            lease_until_ms: lease.lease_until,
+            observer_resumed_at_ms: lease.observer_resumed_at,
+            until: sent + Duration::from_millis(kept),
+        };
+        let before = held.replace(next);
+        match before {
+            Some(b) if b.fence == next.fence => Claim::Renewed,
+            _ => Claim::Acquired { fence: next.fence },
+        }
+    }
+
+    /// The tenure, while its lease is in the future.
+    pub fn current(&self) -> Option<Held> {
+        let now = self.clock.monotonic();
+        let mut held = self.held.lock();
+        match *held {
+            Some(h) if h.until > now => Some(h),
+            Some(_) => {
+                *held = None;
+                None
+            }
+            None => None,
+        }
+    }
+
+    /// Whether this replica holds the tenure now.
+    pub fn holds(&self) -> bool {
+        self.current().is_some()
+    }
+
+    /// Whether this replica holds the tenure at `fence` now.
+    pub fn holds_fence(&self, fence: u64) -> bool {
+        self.current().is_some_and(|h| h.fence == fence)
+    }
+
+    /// How long the held lease lasts from now.
+    pub fn remaining(&self) -> Option<Duration> {
+        let now = self.clock.monotonic();
+        self.current().map(|h| h.until.saturating_sub(now))
+    }
+
+    /// Gives the tenure up locally (the process stops).
+    pub fn drop_held(&self) {
+        *self.held.lock() = None;
+    }
+}
+
+#[cfg(test)]
+#[path = "tenure.test.rs"]
+mod tests;

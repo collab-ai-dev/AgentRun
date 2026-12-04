@@ -1,0 +1,204 @@
+//! The byte source a reader reads through; its callers implement it.
+
+use std::any::Any;
+
+use agentrun_error::{BoxError, ErrorExt, InternalCode, StatusCode, stack_trace_debug};
+use snafu::{Location, ResultExt, Snafu};
+
+use crate::error::{Result, SourceSnafu};
+
+/// Bytes a reader reads at offsets: a local file, a sparse cache, an origin, a peer. The reader
+/// chooses no transport, cache or source; each read is one call, statically dispatched, and
+/// allocates nothing.
+pub trait ByteSource {
+    /// The error of a read.
+    type Error: ErrorExt + Send + Sync + 'static;
+
+    /// The number of bytes the source holds.
+    fn len(&self) -> u64;
+
+    /// Whether the source holds no byte.
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Fills `buf` with the bytes at `offset`; a read past the end is an error.
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), Self::Error>;
+}
+
+impl<T: ByteSource + ?Sized> ByteSource for &T {
+    type Error = T::Error;
+
+    fn len(&self) -> u64 {
+        (**self).len()
+    }
+
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), Self::Error> {
+        (**self).read_exact_at(offset, buf)
+    }
+}
+
+impl ByteSource for [u8] {
+    type Error = SliceError;
+
+    fn len(&self) -> u64 {
+        <[u8]>::len(self) as u64
+    }
+
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SliceError> {
+        let start = usize::try_from(offset).ok();
+        let range = start.and_then(|s| Some(s..s.checked_add(buf.len())?));
+        match range.and_then(|r| self.get(r)) {
+            Some(bytes) => {
+                buf.copy_from_slice(bytes);
+                Ok(())
+            }
+            None => OutOfRangeSnafu {
+                offset,
+                length: buf.len() as u64,
+                size: self.len() as u64,
+            }
+            .fail(),
+        }
+    }
+}
+
+impl ByteSource for Vec<u8> {
+    type Error = SliceError;
+
+    fn len(&self) -> u64 {
+        self.as_slice().len() as u64
+    }
+
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SliceError> {
+        self.as_slice().read_exact_at(offset, buf)
+    }
+}
+
+/// The error of a read from bytes in memory.
+#[stack_trace_debug]
+#[derive(Snafu)]
+#[snafu(visibility(pub(crate)))]
+pub enum SliceError {
+    #[snafu(display("a read of {length} bytes at {offset} passes the end of {size} bytes"))]
+    OutOfRange {
+        offset: u64,
+        length: u64,
+        size: u64,
+        #[snafu(implicit)]
+        location: Location,
+    },
+}
+
+impl ErrorExt for SliceError {
+    fn status_code(&self) -> StatusCode {
+        // An object shorter than its readers expect is a damaged artifact.
+        StatusCode::Internal(InternalCode::ArtifactUnavailable)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// A window of a source: the bytes from `base` for `len` bytes (a layer file inside its
+/// object).
+#[derive(Clone, Copy, Debug)]
+pub struct Window<S> {
+    source: S,
+    base: u64,
+    len: u64,
+}
+
+impl<S> Window<S> {
+    /// The window of `source` at `base` for `len` bytes.
+    pub fn new(source: S, base: u64, len: u64) -> Self {
+        Window { source, base, len }
+    }
+
+    /// The source.
+    pub fn source(&self) -> &S {
+        &self.source
+    }
+
+    /// The window's first byte in its source.
+    pub fn base(&self) -> u64 {
+        self.base
+    }
+}
+
+impl<S: ByteSource> ByteSource for Window<S> {
+    type Error = WindowError<S::Error>;
+
+    fn len(&self) -> u64 {
+        self.len
+    }
+
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), Self::Error> {
+        let end = offset.checked_add(buf.len() as u64);
+        let Some(at) = self
+            .base
+            .checked_add(offset)
+            .filter(|_| end.is_some_and(|e| e <= self.len))
+        else {
+            return WindowRangeSnafu {
+                offset,
+                length: buf.len() as u64,
+                size: self.len,
+            }
+            .fail();
+        };
+        self.source
+            .read_exact_at(at, buf)
+            .context(WindowSourceSnafu)
+    }
+}
+
+/// The error of a read through a [`Window`].
+#[stack_trace_debug]
+#[derive(Snafu)]
+#[snafu(visibility(pub(crate)))]
+pub enum WindowError<E: ErrorExt + Send + Sync + 'static> {
+    #[snafu(display("a read of {length} bytes at {offset} passes the window's {size} bytes"))]
+    WindowRange {
+        offset: u64,
+        length: u64,
+        size: u64,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("the window's source failed"))]
+    WindowSource {
+        source: E,
+        #[snafu(implicit)]
+        location: Location,
+    },
+}
+
+impl<E: ErrorExt + Send + Sync + 'static> ErrorExt for WindowError<E> {
+    fn status_code(&self) -> StatusCode {
+        match self {
+            WindowError::WindowRange { .. } => {
+                StatusCode::Internal(InternalCode::ArtifactUnavailable)
+            }
+            WindowError::WindowSource { source, .. } => source.status_code(),
+        }
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// Reads `buf` at `offset` of `source`, boxing its error at this crate's boundary.
+pub(crate) fn read_at<S: ByteSource + ?Sized>(
+    source: &S,
+    offset: u64,
+    buf: &mut [u8],
+) -> Result<()> {
+    source
+        .read_exact_at(offset, buf)
+        .map_err(BoxError::new)
+        .context(SourceSnafu)
+}

@@ -1,0 +1,1075 @@
+//! The tenant resources the control store holds: snapshots, network policy versions, warm profiles,
+//! toolkits and templates. Each route authorizes the tenant, asks the store as the API server role
+//! (the store checks the reader), and answers the public model.
+//!
+//! Content-idempotent writes (a policy version, a template) answer the version that holds the
+//! content; every other mutation takes an idempotency key and is a replay of its state.
+
+use std::sync::Arc;
+
+use agentrun_api::models as public;
+use agentrun_domain::{IdempotencyKey, PageLimit};
+use agentrun_error::PublicCode;
+use agentrun_identity::{DigestRoute, TemplateName, TenantId};
+use agentrun_internal_api::models as internal;
+use base64::Engine as _;
+use http::{Method, StatusCode};
+
+use crate::answer::{Answer, same_shape};
+use crate::error::{ApiError, Result};
+use crate::policy::{PolicyHolder, TenantCaller};
+use crate::store::{StoreClient, encode};
+
+const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+fn not_found(what: &str) -> ApiError {
+    ApiError::refused(PublicCode::NotFound, format!("no such {what}"))
+}
+
+fn millis(at: i64) -> u64 {
+    u64::try_from(at).unwrap_or(0)
+}
+
+fn page_limit(limit: Option<u64>) -> Result<usize> {
+    let limit = limit.map(|l| u32::try_from(l).unwrap_or(u32::MAX));
+    PageLimit::or_default(limit)
+        .map(|l| l.get() as usize)
+        .map_err(|e| ApiError::refused(PublicCode::InvalidRequest, e.to_string()))
+}
+
+/// Checks a key's digest: a mutation of a store resource whose record is its replay still names
+/// a well-formed key and a digestible body.
+fn check_key<T: serde::Serialize>(
+    route: DigestRoute,
+    body: &T,
+    _key: &IdempotencyKey,
+) -> Result<()> {
+    let value = serde_json::to_value(body).map_err(|error| ApiError::Encode {
+        what: "request",
+        error,
+        location: snafu::location!(),
+    })?;
+    agentrun_identity::request_digest(route, &value)
+        .map(|_| ())
+        .map_err(|e| ApiError::refused(PublicCode::InvalidRequest, e.to_string()))
+}
+
+/// The most images a root names besides its upper: 4 layers and an image of metadata.
+const MAX_LOWER_MANIFESTS: usize = 5;
+
+/// Checks an inline manifest against its digest: SHA-256 over an artifact manifest's one
+/// encoding, or, for a value that is no artifact manifest, over its canonical JSON.
+fn check_manifest(manifest: &serde_json::Value, digest: &str) -> Result<()> {
+    if !manifest.is_object() {
+        return Err(ApiError::refused(
+            PublicCode::InvalidRequest,
+            "the manifest is not an object",
+        ));
+    }
+    let computed = match agentrun_artifact_format::Manifest::from_json(manifest) {
+        Ok(frozen) => frozen.digest(),
+        Err(_) => {
+            let bytes = agentrun_identity::canon(manifest).map_err(|e| {
+                ApiError::refused(PublicCode::InvalidRequest, format!("the manifest: {e}"))
+            })?;
+            agentrun_identity::ContentDigest::of_bytes(&bytes)
+        }
+    }
+    .to_string();
+    if computed != digest {
+        return Err(ApiError::refused(
+            PublicCode::InvalidRequest,
+            format!("the manifest's digest is {computed}, not {digest}"),
+        ));
+    }
+    Ok(())
+}
+
+/// A registration's copies as the store binds them: one copy of each object name, each copy a
+/// UUIDv7 the uploader minted, every one new to the binding unless the store holds it present.
+fn registration_copies(
+    request: &public::TemplateRegistration,
+) -> Result<Vec<internal::ObjectCopyRef>> {
+    let invalid = |message: String| ApiError::refused(PublicCode::InvalidRequest, message);
+    if request.copies.is_empty() {
+        return Err(invalid("copies names no object".to_owned()));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut copies = Vec::with_capacity(request.copies.len() + 1);
+    for copy in std::iter::once(&request.root).chain(request.copies.iter()) {
+        if !matches!(
+            agentrun_internal_api::validate::validate(
+                "OriginObjectName",
+                &serde_json::Value::String(copy.name.clone())
+            ),
+            Some(Ok(()))
+        ) {
+            return Err(invalid(format!("{:?} is not an object name", copy.name)));
+        }
+        agentrun_identity::CopyId::parse(&copy.copy)
+            .map_err(|e| invalid(format!("{:?} is not a copy: {e}", copy.copy)))?;
+        if !seen.insert(copy.name.clone()) {
+            if copies
+                .iter()
+                .any(|c: &internal::ObjectCopyRef| c.name == copy.name && c.copy != copy.copy)
+            {
+                return Err(invalid(format!("{} is named with two copies", copy.name)));
+            }
+            continue;
+        }
+        copies.push(internal::ObjectCopyRef {
+            name: copy.name.clone(),
+            copy: copy.copy.clone(),
+            new: Some(true),
+        });
+    }
+    Ok(copies)
+}
+
+/// The public snapshot of an artifact record.
+pub fn snapshot(record: &internal::InternalArtifactRecord) -> Result<public::Snapshot> {
+    Ok(public::Snapshot {
+        artifact_id: record.artifact_id.clone(),
+        tenant_id: record.tenant_id.clone(),
+        state: same_shape("artifact state", &record.state)?,
+        sandbox_id: record
+            .recovery
+            .as_ref()
+            .and_then(|r| serde_json::to_value(r).ok())
+            .and_then(|v| {
+                v.get("sandbox_id")
+                    .and_then(|s| s.as_str())
+                    .map(str::to_owned)
+            }),
+        vcpus: record.vcpus,
+        mem_mib: record.mem_mib,
+        disk_mib: record.disk_mib,
+        created_at_ms: millis(record.created_at),
+        updated_at_ms: millis(record.updated_at),
+    })
+}
+
+/// The public policy version of a record. The store keeps no time of a version: its times read 0
+/// and `null`.
+pub fn policy_version(
+    record: &internal::NetworkPolicyRecord,
+) -> Result<public::NetworkPolicyVersion> {
+    Ok(public::NetworkPolicyVersion {
+        policy_id: record.metadata.reference.policy_id.clone(),
+        version: record.metadata.reference.version.clone(),
+        digest: record.metadata.content_digest.clone(),
+        state: same_shape("policy state", &record.metadata.state)?,
+        document: same_shape("policy document", &record.document)?,
+        created_at_ms: 0,
+        revoked_at_ms: None,
+    })
+}
+
+/// The public warm profile of a stored one, with what the replica last heard of its stock.
+pub fn warm_profile(profile: &internal::StoreWarmProfile) -> Result<public::WarmProfile> {
+    Ok(public::WarmProfile {
+        profile_id: profile.id.clone(),
+        source: same_shape("warm source", &profile.source)?,
+        count: profile.count,
+        frozen_count: profile.frozen_count.unwrap_or(0),
+        network: profile
+            .network
+            .as_ref()
+            .map(|n| same_shape("network", n))
+            .transpose()?,
+        ready: 0,
+        creating: 0,
+        frozen_ready: 0,
+        frozen_creating: 0,
+        last_failure: profile
+            .last_failure
+            .as_ref()
+            .map(|f| same_shape("warm failure", f))
+            .transpose()?,
+        created_at_ms: millis(profile.created_at),
+        updated_at_ms: millis(profile.updated_at),
+    })
+}
+
+/// The public toolkit of a stored one; a deleted toolkit is not one.
+pub fn toolkit(stored: &internal::StoreToolkit) -> Option<public::Toolkit> {
+    let state = match stored.state {
+        internal::StoreToolkitState::Building => public::ToolkitState::Building,
+        internal::StoreToolkitState::Ready => public::ToolkitState::Ready,
+        internal::StoreToolkitState::Failed => public::ToolkitState::Failed,
+        internal::StoreToolkitState::Deleted => return None,
+    };
+    Some(public::Toolkit {
+        toolkit_id: stored.id.clone(),
+        state,
+        digest: stored.digest.clone(),
+        size_bytes: stored.size_bytes,
+        pushed: stored.pushed,
+        description: stored.description.clone(),
+        created_at_ms: millis(stored.created_at),
+    })
+}
+
+/// Every toolkit of the cell that is not deleted, and the hosts a build may fetch from.
+pub async fn toolkit_catalog(store: &StoreClient) -> Result<internal::StoreToolkitCatalog> {
+    let (_, catalog) = store
+        .call(Method::GET, "/internal/v1/toolkits", None)
+        .await?;
+    Ok(catalog)
+}
+
+/// The caller's toolkit `id` as a start or an export takes it: ready, with its image. A
+/// toolkit still building is a retryable conflict (another replica may read it ready); a
+/// failed one is a conflict; another tenant's, or none, is not found.
+pub fn usable_toolkit<'a>(
+    catalog: &'a internal::StoreToolkitCatalog,
+    tenant: TenantId,
+    id: &str,
+) -> Result<(&'a internal::StoreToolkit, &'a str, u64)> {
+    let found = catalog
+        .toolkits
+        .iter()
+        .find(|t| t.id == id && t.tenant_id == tenant.as_str())
+        .ok_or_else(|| not_found("toolkit"))?;
+    match found.state {
+        internal::StoreToolkitState::Ready => {}
+        internal::StoreToolkitState::Building => {
+            return Err(ApiError::refused_when(
+                PublicCode::LifecycleConflict,
+                agentrun_error::Condition::TransientState,
+                format!("the toolkit {id} is still building"),
+            ));
+        }
+        internal::StoreToolkitState::Failed | internal::StoreToolkitState::Deleted => {
+            return Err(ApiError::refused(
+                PublicCode::LifecycleConflict,
+                format!("the toolkit {id} is not ready"),
+            ));
+        }
+    }
+    match (&found.digest, found.size_bytes) {
+        (Some(digest), Some(size)) => Ok((found, digest, size)),
+        _ => Err(ApiError::refused(
+            PublicCode::Internal,
+            format!("the ready toolkit {id} names no image"),
+        )),
+    }
+}
+
+/// The public template version of a stored one.
+pub fn template_version(record: &internal::StoreTemplateRecord) -> Result<public::TemplateVersion> {
+    Ok(public::TemplateVersion {
+        owner: record.owner.clone(),
+        name: record.name.clone(),
+        version: record.version,
+        backend: same_shape("backend", &record.backend)?,
+        manifest_digest: record.manifest_digest.clone(),
+        origin: record.origin.clone(),
+        start: record
+            .start
+            .as_ref()
+            .map(|s| same_shape("start", s))
+            .transpose()?,
+        mount_slots: record
+            .mount_slots
+            .as_ref()
+            .map(|s| same_shape("mount slots", s))
+            .transpose()?
+            .unwrap_or_default(),
+        tools_release: record.tools.as_ref().map(|t| t.release.clone()),
+        published: false,
+        startups: record
+            .startups
+            .iter()
+            .map(|s| public::StartupCheckpoint {
+                artifact_id: s.artifact_id.clone(),
+                vcpus: s.vcpus,
+                mem_mib: s.mem_mib,
+                built_at_ms: millis(s.built_at),
+            })
+            .collect(),
+        created_at_ms: millis(record.created_at),
+    })
+}
+
+fn distribution(record: &internal::StoreTemplateRecord) -> Result<public::TemplateDistribution> {
+    Ok(public::TemplateDistribution {
+        level: record
+            .distribution
+            .map(|l| same_shape("distribution level", &l))
+            .transpose()?,
+        flat_disk: record.flat_disk,
+        flat_memory: record.flat_memory,
+        holders: Vec::new(),
+        flat_disk_nodes: Vec::new(),
+        flat_memory_nodes: Vec::new(),
+    })
+}
+
+/// The store-backed resources of the public API.
+#[derive(Debug)]
+pub struct Resources {
+    store: Arc<StoreClient>,
+    policies: Arc<PolicyHolder>,
+}
+
+impl Resources {
+    /// The resources over the store and the policy snapshot.
+    pub fn new(store: Arc<StoreClient>, policies: Arc<PolicyHolder>) -> Self {
+        Resources { store, policies }
+    }
+
+    // ---- snapshots
+
+    /// `GET /v1/snapshots/{artifact_id}`.
+    pub async fn get_snapshot(&self, caller: &TenantCaller, artifact: &str) -> Result<Answer> {
+        let record: internal::InternalArtifactRecord = self
+            .store
+            .find(&format!(
+                "/internal/v1/artifacts/{artifact}?reader={}",
+                caller.tenant
+            ))
+            .await?
+            .ok_or_else(|| not_found("snapshot"))?;
+        if record.kind != internal::ArtifactKind::Snapshot || record.recovery.is_some() {
+            return Err(not_found("snapshot"));
+        }
+        Answer::ok(&snapshot(&record)?)
+    }
+
+    /// `DELETE /v1/snapshots/{artifact_id}`: its replay is its state.
+    pub async fn delete_snapshot(
+        &self,
+        caller: &TenantCaller,
+        artifact: &str,
+        key: &IdempotencyKey,
+    ) -> Result<Answer> {
+        check_key(DigestRoute::SnapshotsDelete, &serde_json::Map::new(), key)?;
+        let reply = self
+            .store
+            .send(
+                Method::DELETE,
+                &format!(
+                    "/internal/v1/artifacts/{artifact}?tenant_id={}",
+                    caller.tenant
+                ),
+                None,
+            )
+            .await?;
+        if !reply.status.is_success() {
+            return Err(crate::store::refusal_of(crate::Peer::Store, &reply));
+        }
+        let record: internal::InternalArtifactRecord =
+            crate::store::decode_reply(crate::Peer::Store, &reply)?;
+        Answer::ok(&snapshot(&record)?)
+    }
+
+    /// `GET /v1/snapshots`: the ready checkpoints the tenant may read, by artifact ID.
+    pub async fn list_snapshots(
+        &self,
+        caller: &TenantCaller,
+        cursor: Option<&str>,
+        limit: Option<u64>,
+    ) -> Result<Answer> {
+        let limit = page_limit(limit)?;
+        let body = encode(
+            "artifact query",
+            &internal::ArtifactQueryRequest {
+                tenant_id: caller.tenant.to_string(),
+                kind: Some(internal::ArtifactKind::Snapshot),
+            },
+        )?;
+        let (_, list): (_, internal::InternalArtifactListResponse) = self
+            .store
+            .call(Method::POST, "/internal/v1/artifacts/query", Some(body))
+            .await?;
+        let mut ready: Vec<_> = list
+            .artifacts
+            .iter()
+            .filter(|a| {
+                a.state == internal::ArtifactState::Ready
+                    && a.recovery.is_none()
+                    && cursor.is_none_or(|c| a.artifact_id.as_str() > c)
+            })
+            .collect();
+        ready.sort_by(|a, b| a.artifact_id.cmp(&b.artifact_id));
+        let more = ready.len() > limit;
+        ready.truncate(limit);
+        let snapshots = ready
+            .iter()
+            .map(|a| snapshot(a))
+            .collect::<Result<Vec<_>>>()?;
+        let next_cursor = more
+            .then(|| snapshots.last().map(|s| s.artifact_id.clone()))
+            .flatten();
+        Answer::ok(&public::SnapshotList {
+            snapshots,
+            next_cursor,
+        })
+    }
+
+    // ---- network policies
+
+    fn policy_path(tenant: TenantId, policy: &str, version: &str) -> Result<String> {
+        agentrun_network_policy::PolicyId::parse(policy)
+            .map_err(|e| ApiError::refused(PublicCode::InvalidRequest, e.to_string()))?;
+        agentrun_network_policy::PolicyVersion::parse(version)
+            .map_err(|e| ApiError::refused(PublicCode::InvalidRequest, e.to_string()))?;
+        Ok(format!(
+            "/internal/v1/tenants/{tenant}/network-policies/{policy}/versions/{version}"
+        ))
+    }
+
+    /// `PUT /v1/network-policies/{policy_id}/versions/{version}`: `201` with a new version, `200`
+    /// when the version already holds the same content, `409` when it holds other content.
+    pub async fn publish_policy(
+        &self,
+        caller: &TenantCaller,
+        policy: &str,
+        version: &str,
+        document: public::NetworkPolicyDocument,
+    ) -> Result<Answer> {
+        let path = Self::policy_path(caller.tenant, policy, version)?;
+        let held: Option<internal::NetworkPolicyRecord> = self.store.find(&path).await?;
+        let document: internal::NetworkPolicyDocument = same_shape("policy document", &document)?;
+        let (_, record): (_, internal::NetworkPolicyRecord) = self
+            .store
+            .call(
+                Method::PUT,
+                &path,
+                Some(encode("policy document", &document)?),
+            )
+            .await?;
+        let status = if held.is_some() {
+            StatusCode::OK
+        } else {
+            StatusCode::CREATED
+        };
+        Ok(Answer::json(status, &policy_version(&record)?)?
+            .located(format!("/v1/network-policies/{policy}/versions/{version}")))
+    }
+
+    /// `GET /v1/network-policies/{policy_id}/versions/{version}`.
+    pub async fn get_policy(
+        &self,
+        caller: &TenantCaller,
+        policy: &str,
+        version: &str,
+    ) -> Result<Answer> {
+        let path = Self::policy_path(caller.tenant, policy, version)?;
+        let record: internal::NetworkPolicyRecord = self
+            .store
+            .find(&path)
+            .await?
+            .ok_or_else(|| not_found("network policy version"))?;
+        Answer::ok(&policy_version(&record)?)
+    }
+
+    /// `DELETE` (retire) or `POST .../revoke` of a policy version.
+    pub async fn end_policy(
+        &self,
+        caller: &TenantCaller,
+        policy: &str,
+        version: &str,
+        revoke: bool,
+        key: &IdempotencyKey,
+    ) -> Result<Answer> {
+        let route = if revoke {
+            DigestRoute::NetworkPoliciesRevoke
+        } else {
+            DigestRoute::NetworkPoliciesRetire
+        };
+        check_key(route, &serde_json::Map::new(), key)?;
+        let path = Self::policy_path(caller.tenant, policy, version)?;
+        let (method, path) = if revoke {
+            (Method::POST, format!("{path}/revoke"))
+        } else {
+            (Method::DELETE, path)
+        };
+        let (_, record): (_, internal::NetworkPolicyRecord) =
+            self.store.call(method, &path, None).await?;
+        Answer::ok(&policy_version(&record)?)
+    }
+
+    /// `GET /v1/network-policies`: the tenant's versions, through the store's catalog sync.
+    pub async fn list_policies(
+        &self,
+        caller: &TenantCaller,
+        cursor: Option<&str>,
+        limit: Option<u64>,
+        policy_id: Option<&str>,
+    ) -> Result<Answer> {
+        let limit = page_limit(limit)?;
+        let cursor: Option<internal::NetworkPolicyCursor> = match cursor {
+            Some(text) => Some(
+                B64.decode(text)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                    .ok_or_else(|| {
+                        ApiError::refused(
+                            PublicCode::InvalidRequest,
+                            "the cursor is not one this API answered",
+                        )
+                    })?,
+            ),
+            None => None,
+        };
+        let request = internal::NetworkPolicySyncRequest {
+            tenant_id: caller.tenant.to_string(),
+            cursor,
+            limit: limit as u64,
+            required: Vec::new(),
+        };
+        let (_, sync): (_, internal::NetworkPolicySyncResponse) = self
+            .store
+            .call(
+                Method::POST,
+                "/internal/v1/network-policy-catalog:sync",
+                Some(encode("policy sync", &request)?),
+            )
+            .await?;
+        let mut versions = Vec::new();
+        for change in &sync.changes {
+            if policy_id.is_some_and(|p| p != change.reference.policy_id) {
+                continue;
+            }
+            let path = Self::policy_path(
+                caller.tenant,
+                &change.reference.policy_id,
+                &change.reference.version,
+            )?;
+            if let Some(record) = self
+                .store
+                .find::<internal::NetworkPolicyRecord>(&path)
+                .await?
+            {
+                versions.push(policy_version(&record)?);
+            }
+        }
+        let next_cursor = sync
+            .has_more
+            .then(|| serde_json::to_vec(&sync.cursor).ok().map(|b| B64.encode(b)))
+            .flatten();
+        Answer::ok(&public::NetworkPolicyVersionList {
+            versions,
+            next_cursor,
+        })
+    }
+
+    // ---- warm profiles
+
+    /// `GET /v1/warm-profiles` and `GET .../{profile_id}`, with the stock each counts as the
+    /// replica last heard the nodes.
+    pub async fn warm_profiles(
+        &self,
+        caller: &TenantCaller,
+        profile: Option<&str>,
+        creator: &crate::create::CreateBoundary,
+    ) -> Result<Answer> {
+        let view = self.policies.view();
+        let stored: Vec<internal::StoreWarmProfile> = view
+            .iter()
+            .flat_map(|v| v.snapshot().warm_profiles.iter())
+            .filter(|p| p.tenant_id == caller.tenant.as_str())
+            .filter(|p| profile.is_none_or(|id| p.id == id))
+            .cloned()
+            .collect();
+        let mut profiles = Vec::with_capacity(stored.len());
+        for stored in &stored {
+            let mut answered = warm_profile(stored)?;
+            let counts = creator.profile_counts(caller, stored).await;
+            // A profile's count includes its frozen subset; so do its ready and creating stock.
+            answered.ready = counts.ready.saturating_add(counts.frozen_ready);
+            answered.creating = counts.creating.saturating_add(counts.frozen_creating);
+            answered.frozen_ready = counts.frozen_ready;
+            answered.frozen_creating = counts.frozen_creating;
+            profiles.push(answered);
+        }
+        match profile {
+            Some(_) => match profiles.into_iter().next() {
+                Some(found) => Answer::ok(&found),
+                None => Err(not_found("warm profile")),
+            },
+            None => Answer::ok(&public::WarmProfileList {
+                profiles,
+                next_cursor: None,
+            }),
+        }
+    }
+
+    /// `PUT /v1/warm-profiles/{profile_id}`.
+    pub async fn put_warm_profile(
+        &self,
+        caller: &TenantCaller,
+        profile: &str,
+        request: public::WarmProfileRequest,
+        key: &IdempotencyKey,
+    ) -> Result<Answer> {
+        check_key(DigestRoute::WarmProfilesPut, &request, key)?;
+        let body = internal::StoreWarmProfileSet {
+            source: same_shape("warm source", &request.source)?,
+            count: request.count,
+            frozen_count: request.frozen_count,
+            network: request
+                .network
+                .as_ref()
+                .map(|n| same_shape("network", n))
+                .transpose()?,
+            budget: (caller.policy.quota_mode == internal::QuotaMode::Approx)
+                .then_some(caller.policy.quota_limit),
+        };
+        let (_, stored): (_, internal::StoreWarmProfile) = self
+            .store
+            .call(
+                Method::PUT,
+                &format!(
+                    "/internal/v1/tenants/{}/warm-profiles/{profile}",
+                    caller.tenant
+                ),
+                Some(encode("warm profile", &body)?),
+            )
+            .await?;
+        self.read_back().await;
+        Answer::ok(&warm_profile(&stored)?)
+    }
+
+    /// `DELETE /v1/warm-profiles/{profile_id}`.
+    pub async fn delete_warm_profile(
+        &self,
+        caller: &TenantCaller,
+        profile: &str,
+        key: &IdempotencyKey,
+    ) -> Result<Answer> {
+        check_key(
+            DigestRoute::WarmProfilesDelete,
+            &serde_json::Map::new(),
+            key,
+        )?;
+        let (_, stored): (_, internal::StoreWarmProfile) = self
+            .store
+            .call(
+                Method::DELETE,
+                &format!(
+                    "/internal/v1/tenants/{}/warm-profiles/{profile}",
+                    caller.tenant
+                ),
+                None,
+            )
+            .await?;
+        self.read_back().await;
+        Answer::ok(&warm_profile(&stored)?)
+    }
+
+    // ---- toolkits
+
+    async fn catalog(&self) -> Result<internal::StoreToolkitCatalog> {
+        toolkit_catalog(&self.store).await
+    }
+
+    /// `GET /v1/toolkits` and `GET .../{toolkit_id}`.
+    pub async fn toolkits(&self, caller: &TenantCaller, id: Option<&str>) -> Result<Answer> {
+        let catalog = self.catalog().await?;
+        let mine: Vec<public::Toolkit> = catalog
+            .toolkits
+            .iter()
+            .filter(|t| t.tenant_id == caller.tenant.as_str())
+            .filter(|t| id.is_none_or(|id| t.id == id))
+            .filter_map(toolkit)
+            .collect();
+        match id {
+            Some(_) => match mine.into_iter().next() {
+                Some(found) => Answer::ok(&found),
+                None => Err(not_found("toolkit")),
+            },
+            None => Answer::ok(&public::ToolkitList {
+                toolkits: mine,
+                next_cursor: None,
+            }),
+        }
+    }
+
+    /// `DELETE /v1/toolkits/{toolkit_id}`.
+    pub async fn delete_toolkit(
+        &self,
+        caller: &TenantCaller,
+        id: &str,
+        key: &IdempotencyKey,
+    ) -> Result<Answer> {
+        check_key(DigestRoute::ToolkitsDelete, &serde_json::Map::new(), key)?;
+        let (_, stored): (_, internal::StoreToolkit) = self
+            .store
+            .call(
+                Method::DELETE,
+                &format!("/internal/v1/toolkits/{id}?tenant_id={}", caller.tenant),
+                None,
+            )
+            .await?;
+        let mut answer = toolkit(&stored);
+        if answer.is_none() {
+            let mut kept = stored.clone();
+            kept.state = internal::StoreToolkitState::Ready;
+            answer = toolkit(&kept);
+        }
+        Answer::ok(&answer)
+    }
+
+    /// `PUT /v1/toolkits/{toolkit_id}/distribution`.
+    pub async fn distribute_toolkit(
+        &self,
+        caller: &TenantCaller,
+        id: &str,
+        request: public::ToolkitDistributionRequest,
+        key: &IdempotencyKey,
+    ) -> Result<Answer> {
+        check_key(DigestRoute::ToolkitsDistribution, &request, key)?;
+        let body = internal::ToolkitPushRequest {
+            tenant_id: caller.tenant.to_string(),
+            pushed: request.pushed,
+        };
+        let (_, stored): (_, internal::StoreToolkit) = self
+            .store
+            .call(
+                Method::PUT,
+                &format!("/internal/v1/toolkits/{id}/distribution"),
+                Some(encode("toolkit push", &body)?),
+            )
+            .await?;
+        toolkit(&stored)
+            .ok_or_else(|| not_found("toolkit"))
+            .and_then(|t| Answer::ok(&t))
+    }
+
+    // ---- templates
+
+    fn template_name(owner: &str, name: &str) -> Result<TemplateName> {
+        TemplateName::parse(&format!("{owner}/{name}")).map_err(|_| not_found("template"))
+    }
+
+    /// `GET /v1/templates/{owner}/{name}`: one version the caller may read, else the latest.
+    pub async fn get_template(
+        &self,
+        caller: &TenantCaller,
+        owner: &str,
+        name: &str,
+        version: Option<u64>,
+    ) -> Result<Answer> {
+        let record = self.template(caller, owner, name, version).await?;
+        Answer::ok(&template_version(&record)?)
+    }
+
+    async fn template(
+        &self,
+        caller: &TenantCaller,
+        owner: &str,
+        name: &str,
+        version: Option<u64>,
+    ) -> Result<internal::StoreTemplateRecord> {
+        let name = Self::template_name(owner, name)?;
+        let mut path = format!(
+            "/internal/v1/templates/{}/{}?reader={}",
+            name.tenant(),
+            name.name(),
+            caller.tenant
+        );
+        if let Some(version) = version {
+            path.push_str(&format!("&version={version}"));
+        }
+        self.store
+            .find(&path)
+            .await?
+            .ok_or_else(|| not_found("template"))
+    }
+
+    /// `GET /v1/templates/{owner}/{name}/versions`, oldest first.
+    pub async fn template_versions(
+        &self,
+        caller: &TenantCaller,
+        owner: &str,
+        name: &str,
+        cursor: Option<&str>,
+        limit: Option<u64>,
+    ) -> Result<Answer> {
+        let limit = page_limit(limit)?;
+        let template = Self::template_name(owner, name)?;
+        let mut path = format!(
+            "/internal/v1/templates/{}/{}/versions?reader={}&limit={limit}",
+            template.tenant(),
+            template.name(),
+            caller.tenant
+        );
+        if let Some(after) = cursor {
+            let after: u64 = after.parse().map_err(|_| {
+                ApiError::refused(
+                    PublicCode::InvalidRequest,
+                    "the cursor is not one this API answered",
+                )
+            })?;
+            path.push_str(&format!("&after={after}"));
+        }
+        let (_, page): (_, internal::StoreTemplatePage) =
+            self.store.call(Method::GET, &path, None).await?;
+        Answer::ok(&public::TemplateVersionList {
+            versions: page
+                .templates
+                .iter()
+                .map(template_version)
+                .collect::<Result<_>>()?,
+            next_cursor: page.next,
+        })
+    }
+
+    /// `GET /v1/templates`: the caller's own names at their latest versions.
+    pub async fn list_templates(
+        &self,
+        caller: &TenantCaller,
+        cursor: Option<&str>,
+        limit: Option<u64>,
+    ) -> Result<Answer> {
+        let limit = page_limit(limit)?;
+        let mut path = format!(
+            "/internal/v1/templates?owner={}&limit={limit}",
+            caller.tenant
+        );
+        if let Some(after) = cursor {
+            path.push_str(&format!(
+                "&after={}",
+                crate::routes::query::encode_component(after)
+            ));
+        }
+        let (_, page): (_, internal::StoreTemplatePage) =
+            self.store.call(Method::GET, &path, None).await?;
+        let templates = page
+            .templates
+            .iter()
+            .map(|record| {
+                Ok(public::Template {
+                    owner: record.owner.clone(),
+                    name: record.name.clone(),
+                    latest: template_version(record)?,
+                })
+            })
+            .collect::<Result<_>>()?;
+        Answer::ok(&public::TemplateList {
+            templates,
+            next_cursor: page.next,
+        })
+    }
+
+    /// Reads the policy snapshot after a write of this replica, so its next read and create see
+    /// the write. A store that does not answer leaves the write answered and the snapshot to its
+    /// own poll.
+    async fn read_back(&self) {
+        let held = self.policies.revision();
+        match self.store.policy_snapshot(held).await {
+            Ok(Some(snapshot)) => {
+                self.policies.install(snapshot);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::debug!(error = %error, "the policy snapshot was not read back after a write");
+            }
+        }
+    }
+
+    /// `PUT /v1/templates/{owner}/{name}`: registers the next version of a template whose bytes
+    /// an operator's tool already uploaded, or answers the version that holds the same content.
+    /// The store binds the copy of every object the manifests name and records the template's
+    /// durable location, the copy of its root.
+    pub async fn register_template(
+        &self,
+        caller: &TenantCaller,
+        owner: &str,
+        name: &str,
+        request: public::TemplateRegistration,
+    ) -> Result<Answer> {
+        let invalid = |message: String| ApiError::refused(PublicCode::InvalidRequest, message);
+        let template = TemplateName::parse(&format!("{owner}/{name}"))
+            .map_err(|e| invalid(format!("the template name: {e}")))?;
+        if template.tenant() != caller.tenant {
+            return Err(ApiError::refused(
+                PublicCode::Forbidden,
+                "a template is registered by its owner only",
+            ));
+        }
+        let published = request.published.unwrap_or(false);
+        if published && request.grants.as_ref().is_some_and(|g| !g.is_empty()) {
+            return Err(invalid("a published template takes no grants".to_owned()));
+        }
+        check_manifest(&request.manifest, &request.manifest_digest)?;
+        // A root names at most 4 layers and an image of metadata: the node takes each image's
+        // manifest from this list by the digest its root's chain names.
+        let lowers = request.lower_manifests.as_deref().unwrap_or_default();
+        if lowers.len() > MAX_LOWER_MANIFESTS {
+            return Err(invalid(format!(
+                "lower_manifests names {} images, more than a root's {MAX_LOWER_MANIFESTS}",
+                lowers.len()
+            )));
+        }
+        let mut lower_manifests = Vec::with_capacity(lowers.len());
+        for (n, lower) in lowers.iter().enumerate() {
+            let Some(object) = lower.as_object() else {
+                return Err(invalid(format!("lower_manifests[{n}] is not a manifest")));
+            };
+            agentrun_artifact_format::Manifest::from_json(lower)
+                .map_err(|e| invalid(format!("lower_manifests[{n}]: {e}")))?;
+            lower_manifests.push(object.clone().into_iter().collect());
+        }
+        let copies = registration_copies(&request)?;
+        let location = format!(
+            "origin://{}/objects/{}.{}",
+            request.origin, request.root.name, request.root.copy
+        );
+        let runtime = request
+            .manifest
+            .get("runtime")
+            .and_then(serde_json::Value::as_object)
+            .map(|map| map.clone().into_iter().collect())
+            .unwrap_or_default();
+        let mut object_digests: Vec<String> = copies.iter().map(|c| c.name.clone()).collect();
+        object_digests.sort();
+        object_digests.dedup();
+        let body = internal::StoreTemplateRegistration {
+            runtime,
+            artifact_id: agentrun_identity::ArtifactId::new_v7(published, caller.tenant)
+                .to_string(),
+            owner: caller.tenant.to_string(),
+            name: template.name().to_owned(),
+            created_by: caller.tenant.to_string(),
+            backend: same_shape("backend", &request.backend)?,
+            manifest_digest: request.manifest_digest.clone(),
+            origin: request.origin.clone(),
+            durable_location: location,
+            object_digests,
+            copies: Some(copies),
+            lower_manifests: (!lower_manifests.is_empty()).then_some(lower_manifests),
+            virtual_size: request.virtual_size.unwrap_or_else(|| {
+                request
+                    .manifest
+                    .get("virtual_size")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0)
+            }),
+            grants: request.grants.clone(),
+            start: request
+                .start
+                .as_ref()
+                .map(|s| same_shape("start", s))
+                .transpose()?,
+            startup: None,
+            mount_slots: request
+                .mount_slots
+                .as_ref()
+                .map(|s| same_shape("mount slots", s))
+                .transpose()?,
+            tools_release: request.tools_release.clone(),
+        };
+        let (status, record): (_, internal::StoreTemplateRecord) = self
+            .store
+            .call(
+                Method::POST,
+                "/internal/v1/templates",
+                Some(encode("template registration", &body)?),
+            )
+            .await?;
+        self.read_back().await;
+        let status = if record.created {
+            StatusCode::CREATED
+        } else {
+            status
+        };
+        Answer::json(status, &template_version(&record)?)
+    }
+
+    /// `DELETE /v1/templates/{owner}/{name}?version=N`.
+    pub async fn delete_template(
+        &self,
+        caller: &TenantCaller,
+        owner: &str,
+        name: &str,
+        version: Option<u64>,
+        key: &IdempotencyKey,
+    ) -> Result<Answer> {
+        let version = version
+            .ok_or_else(|| ApiError::refused(PublicCode::InvalidRequest, "version is required"))?;
+        check_key(
+            DigestRoute::TemplatesDelete,
+            &serde_json::json!({"version": version}),
+            key,
+        )?;
+        let template = Self::template_name(owner, name)?;
+        if template.tenant() != caller.tenant {
+            return Err(not_found("template"));
+        }
+        let (_, record): (_, internal::StoreTemplateRecord) = self
+            .store
+            .call(
+                Method::DELETE,
+                &format!(
+                    "/internal/v1/templates/{}/{}?version={version}",
+                    template.tenant(),
+                    template.name()
+                ),
+                None,
+            )
+            .await?;
+        self.read_back().await;
+        Answer::ok(&template_version(&record)?)
+    }
+
+    /// `GET /v1/templates/{owner}/{name}/distribution`.
+    pub async fn template_distribution(
+        &self,
+        caller: &TenantCaller,
+        owner: &str,
+        name: &str,
+    ) -> Result<Answer> {
+        let record = self.template(caller, owner, name, None).await?;
+        Answer::ok(&distribution(&record)?)
+    }
+
+    /// `PUT` (a level) or `DELETE` (a withdrawal) of `/v1/templates/{owner}/{name}/distribution`.
+    pub async fn set_template_distribution(
+        &self,
+        caller: &TenantCaller,
+        owner: &str,
+        name: &str,
+        request: Option<public::TemplateDistributionRequest>,
+        key: &IdempotencyKey,
+    ) -> Result<Answer> {
+        check_key(DigestRoute::TemplatesDistribution, &request, key)?;
+        let template = Self::template_name(owner, name)?;
+        if template.tenant() != caller.tenant {
+            return Err(not_found("template"));
+        }
+        let body = internal::StoreTemplateDistribution {
+            reader: caller.tenant.to_string(),
+            distribution: request
+                .as_ref()
+                .map(|r| same_shape("distribution level", &r.level))
+                .transpose()?,
+            flat_disk: request.as_ref().and_then(|r| r.flat_disk).unwrap_or(false),
+            flat_memory: request
+                .as_ref()
+                .and_then(|r| r.flat_memory)
+                .unwrap_or(false),
+        };
+        let (_, record): (_, internal::StoreTemplateRecord) = self
+            .store
+            .call(
+                Method::PUT,
+                &format!(
+                    "/internal/v1/templates/{}/{}/distribution",
+                    template.tenant(),
+                    template.name()
+                ),
+                Some(encode("distribution", &body)?),
+            )
+            .await?;
+        self.read_back().await;
+        Answer::ok(&distribution(&record)?)
+    }
+}
+
+#[cfg(test)]
+#[path = "resources.test.rs"]
+mod tests;

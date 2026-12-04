@@ -1,0 +1,42 @@
+# The unit tests of the carried patches, one selection a line: <package> <test filter> [cargo test option...]
+vmm carried:: --features kvm
+vmm seccomp_filters::tap_mac --features kvm
+vmm vm::ahead --features kvm
+vmm cpu::paused --features kvm
+virtio-devices threads_ahead --features kvm
+vmm seccomp_filters::ahead --features kvm
+vmm cpu::cgroup --features kvm
+vmm restore_options --features kvm
+net_util tap::owned
+vmm memory_manager::pieces --features kvm
+vmm memory_manager::read_advice --features kvm
+vmm memory_manager::file_layout --features kvm
+vmm memory_manager::capture --features kvm
+vmm snapshot_options --features kvm
+vmm pagemap:: --features kvm
+vmm memory_manager::written --features kvm
+vmm vm::written_pages --features kvm
+vmm vm::memory_round --features kvm
+virtio-devices net::limits --features kvm
+rate_limiter retune
+virtio-devices block::limits --features kvm
+vmm device_manager::rate_limit --features kvm
+net_util queue_pair::merged_rx
+virtio-devices block::request_limits --features kvm
+block formats::local_cow --features local-cow,io_uring
+virtio-devices block::read_dirty --features kvm,local-cow
+vmm config::local_cow --features kvm,local-cow
+vmm seccomp_filters::local_cow --features kvm,local-cow
+vmm vm::local_cow --features kvm,local-cow
+vmm device_manager::bar_window --features kvm
+virtio-devices pci_device::restore_window --features kvm
+virtio-devices pci_common_config::queue_order --features kvm
+virtio-devices vsock::device::guest_cid --features kvm
+virtio-devices vsock::packet::rx_chain --features kvm
+vmm config::display --features kvm
+vmm vm_config::display --features kvm
+vmm device_manager::display --features kvm
+virtio-devices input::tests --features kvm
+virtio-devices seccomp_filters::input --features kvm
+vmm config::input --features kvm
+vmm vm_config::input --features kvm

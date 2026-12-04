@@ -1,0 +1,1180 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Wed, 2 Dec 2026 09:27:14 +0800
+Subject: [PATCH] vmm: change the limits of a running VM's devices
+
+Upstream sets a device's limit only when it builds the device, so a VM
+whose size changes keeps the limits of its old size.
+
+`PUT /api/v1/vm.rate-limit {"id": ..., "rate_limiter_config":
+{"bandwidth": {...}?, "ops": {...}?}}` replaces the limit of a running
+disk, or of what a NIC sends. The buckets are replaced whole and start
+full; a bucket left out, or of size or refill time 0, limits nothing,
+so `{}` frees the device. The VM's configuration keeps the limits the
+devices were built with, so a restore names its limits again. An
+unknown field or a descriptor answers 400; an unknown id, a device of
+another kind and a NIC that also limits what its guest receives answer
+500.
+
+A blocked limiter keeps its armed timer: the request that went past
+the old budget waits out the debt it made under the old limit, then the
+new buckets apply. Arming the timer again would reset its expiry count
+under an event loop already told of the expiry, whose handler takes an
+empty read for an error (rate_limiter/src/retune.rs).
+
+A disk's queues share its limiter group under the group's lock, so the
+group's buckets are replaced at once while the queues run on their
+threads. Each NIC queue pair owns its transmit limiter; the VMM thread
+posts the new buckets to a slot the pair reads when it next transmits,
+one atomic load on its path.
+
+A device built with no limiter takes one: nothing on its path until a
+limit first names a bucket. The VMM thread then makes the limiter (for
+a disk the group, its thread and a handle for each running queue),
+since a queue's thread may not make descriptors, and each queue takes
+its own and watches it at its next event. A limit of nothing on such a
+device changes nothing. Logic in virtio-devices/src/block/limits.rs,
+virtio-devices/src/net/limits.rs and the endpoint in
+vmm/src/device_manager/rate_limit.rs.
+
+Feature: `rate_limit_update`. Tests: rate_limiter/src/retune.rs (a
+retune frees, starts a new bucket full, sets a limit where there was
+none; a blocked limiter waits out its timer, then takes the new
+buckets), rate_limiter/src/group/retune.rs (every handle sees the new
+buckets; retunes while four threads consume), the slot and bucket logic
+of virtio-devices/src/{block,net}/limits.rs, and the body checks of
+vmm/src/device_manager/rate_limit.rs. On an aarch64 host with a booted
+guest: retunes of a transmit-only NIC and of a NIC built with no
+limiter answer 204, `{}` and a bucket of size 0 answer 204, an unknown
+id 500, an unknown bucket and a missing limit 400.
+---
+ rate_limiter/src/group.rs            |   2 +
+ rate_limiter/src/group/retune.rs     |  74 ++++++++
+ rate_limiter/src/lib.rs              |   1 +
+ rate_limiter/src/retune.rs           |  88 +++++++++
+ virtio-devices/src/block.rs          |  17 +-
+ virtio-devices/src/block/limits.rs   | 201 ++++++++++++++++++++
+ virtio-devices/src/device.rs         |   9 +
+ virtio-devices/src/net.rs            |   9 +-
+ virtio-devices/src/net/limits.rs     | 266 ++++++++++++++++++++++++++-
+ vmm/src/api/http/carried.rs          |   3 +
+ vmm/src/carried.rs                   |   2 +
+ vmm/src/device_manager.rs            |   2 +
+ vmm/src/device_manager/rate_limit.rs | 187 +++++++++++++++++++
+ 13 files changed, 850 insertions(+), 11 deletions(-)
+ create mode 100644 rate_limiter/src/group/retune.rs
+ create mode 100644 rate_limiter/src/retune.rs
+ create mode 100644 virtio-devices/src/block/limits.rs
+ create mode 100644 vmm/src/device_manager/rate_limit.rs
+
+diff --git a/rate_limiter/src/group.rs b/rate_limiter/src/group.rs
+index 93296e0..068630f 100644
+--- a/rate_limiter/src/group.rs
++++ b/rate_limiter/src/group.rs
+@@ -16,6 +16,8 @@
+ 
+ use crate::{RateLimiter, TokenBucket, TokenType};
+ 
++mod retune;
++
+ /// Errors associated with rate-limiter group.
+ #[derive(Debug, Error)]
+ pub enum Error {
+diff --git a/rate_limiter/src/group/retune.rs b/rate_limiter/src/group/retune.rs
+new file mode 100644
+index 0000000..32456b7
+--- /dev/null
++++ b/rate_limiter/src/group/retune.rs
+@@ -0,0 +1,74 @@
++// Copyright © 2026 AgentRun contributors
++//
++// SPDX-License-Identifier: Apache-2.0
++//
++
++//! A group's buckets replaced while its handles run.
++
++use super::RateLimiterGroup;
++use crate::TokenBucket;
++
++impl RateLimiterGroup {
++    /// Replaces the group's buckets, each starting full, for every handle at
++    /// once; `None` limits nothing of that kind. The group's limiter is
++    /// shared under its lock, so the handles may be consuming meanwhile on
++    /// their own threads.
++    pub fn retune(&self, bandwidth: Option<TokenBucket>, ops: Option<TokenBucket>) {
++        self.inner.rate_limiter.retune(bandwidth, ops);
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use std::sync::Arc;
++    use std::thread;
++
++    use crate::group::RateLimiterGroup;
++    use crate::{TokenBucket, TokenType};
++
++    #[test]
++    fn every_handle_sees_the_new_buckets() {
++        let group = RateLimiterGroup::new("test", TokenBucket::new(10, 0, 1000), None).unwrap();
++        let first = group.new_handle().unwrap();
++        let second = group.new_handle().unwrap();
++        assert!(first.consume(10, TokenType::Bytes));
++
++        group.retune(TokenBucket::new(1000, 0, 1000), None);
++        assert!(second.consume(600, TokenType::Bytes));
++        assert!(first.consume(400, TokenType::Bytes));
++
++        group.retune(None, None);
++        assert!(first.consume(1 << 40, TokenType::Bytes));
++        assert!(second.consume(1 << 40, TokenType::Bytes));
++    }
++
++    #[test]
++    fn a_retune_is_safe_while_handles_consume() {
++        let group = Arc::new(RateLimiterGroup::new("test", None, None).unwrap());
++        let workers: Vec<_> = (0..4)
++            .map(|_| {
++                let handle = group.new_handle().unwrap();
++                thread::spawn(move || {
++                    for _ in 0..10_000 {
++                        // A free limiter admits; a limited one may block, so
++                        // only the call itself is exercised.
++                        handle.consume(1, TokenType::Ops);
++                    }
++                })
++            })
++            .collect();
++        for i in 0..1000 {
++            if i % 2 == 0 {
++                group.retune(None, TokenBucket::new(1 << 30, 0, 1000));
++            } else {
++                group.retune(None, None);
++            }
++        }
++        for worker in workers {
++            worker.join().unwrap();
++        }
++        group.retune(None, None);
++        let handle = group.new_handle().unwrap();
++        assert!(!handle.is_blocked());
++    }
++}
+diff --git a/rate_limiter/src/lib.rs b/rate_limiter/src/lib.rs
+index 173f754..c50b416 100644
+--- a/rate_limiter/src/lib.rs
++++ b/rate_limiter/src/lib.rs
+@@ -59,6 +59,7 @@
+ 
+ /// Module for group rate limiting.
+ pub mod group;
++mod retune;
+ 
+ #[derive(Error, Debug)]
+ /// Describes the errors that may occur while handling rate limiter events.
+diff --git a/rate_limiter/src/retune.rs b/rate_limiter/src/retune.rs
+new file mode 100644
+index 0000000..c3ebc94
+--- /dev/null
++++ b/rate_limiter/src/retune.rs
+@@ -0,0 +1,88 @@
++// Copyright © 2026 AgentRun contributors
++//
++// SPDX-License-Identifier: Apache-2.0
++//
++
++//! A limiter's buckets replaced while it runs.
++//!
++//! A retune replaces both buckets with the ones given, which start full as a
++//! limiter built with them would; a bucket given as `None` limits nothing,
++//! so a retune with neither frees the limiter. A blocked limiter keeps its
++//! armed timer: the request that went past the old budget waits out the debt
++//! it made under the old limit, then the new buckets apply. Arming the timer
++//! again would reset its expiry count, and the event loop that was already
++//! told of an expiry would then read nothing, which its handler takes for an
++//! error.
++
++use std::sync::PoisonError;
++
++use crate::{RateLimiter, TokenBucket};
++
++impl RateLimiter {
++    /// Replaces both buckets, each starting full; `None` limits nothing of
++    /// that kind.
++    pub fn retune(&self, bandwidth: Option<TokenBucket>, ops: Option<TokenBucket>) {
++        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
++        inner.bandwidth = bandwidth;
++        inner.ops = ops;
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use std::thread;
++    use std::time::Duration;
++
++    use crate::{RateLimiter, TokenBucket, TokenType};
++
++    #[test]
++    fn a_retune_with_no_bucket_frees_the_limiter() {
++        let limiter = RateLimiter::new(1000, 0, 1000, 10, 0, 1000).unwrap();
++        assert!(limiter.consume(1000, TokenType::Bytes));
++        limiter.retune(None, None);
++        assert!(limiter.consume(u64::MAX / 2, TokenType::Bytes));
++        assert!(limiter.consume(u64::MAX / 2, TokenType::Ops));
++        assert!(!limiter.is_blocked());
++    }
++
++    #[test]
++    fn a_new_bucket_starts_full() {
++        let limiter = RateLimiter::new(100, 0, 1000, 0, 0, 0).unwrap();
++        // Drain the bucket to nothing without going past it.
++        assert!(limiter.consume(100, TokenType::Bytes));
++        limiter.retune(TokenBucket::new(5000, 0, 1000), None);
++        assert!(limiter.consume(5000, TokenType::Bytes));
++        assert!(!limiter.consume(4000, TokenType::Bytes));
++        assert!(limiter.is_blocked());
++    }
++
++    #[test]
++    fn a_limit_is_set_where_there_was_none() {
++        let limiter = RateLimiter::new(0, 0, 0, 0, 0, 0).unwrap();
++        assert!(limiter.consume(1 << 40, TokenType::Bytes));
++        limiter.retune(None, TokenBucket::new(2, 0, 1000));
++        // Bytes stay free.
++        assert!(limiter.consume(1 << 40, TokenType::Bytes));
++        assert!(limiter.consume(2, TokenType::Ops));
++        assert!(!limiter.consume(1, TokenType::Ops));
++    }
++
++    #[test]
++    fn a_blocked_limiter_waits_out_its_timer_then_takes_the_new_buckets() {
++        let limiter = RateLimiter::new(1000, 0, 1000, 0, 0, 0).unwrap();
++        assert!(limiter.consume(1000, TokenType::Bytes));
++        // Short of budget: the limiter blocks for its refill interval.
++        assert!(!limiter.consume(1000, TokenType::Bytes));
++        assert!(limiter.is_blocked());
++
++        limiter.retune(None, None);
++        // The armed timer still holds the limiter until it fires.
++        assert!(limiter.is_blocked());
++        assert!(!limiter.consume(1, TokenType::Bytes));
++
++        thread::sleep(Duration::from_millis(150));
++        limiter.event_handler().unwrap();
++        assert!(!limiter.is_blocked());
++        assert!(limiter.consume(1 << 40, TokenType::Bytes));
++    }
++}
+diff --git a/virtio-devices/src/block.rs b/virtio-devices/src/block.rs
+index 30d1a8c..26fcc49 100644
+--- a/virtio-devices/src/block.rs
++++ b/virtio-devices/src/block.rs
+@@ -55,6 +55,8 @@
+ use crate::seccomp_filters::Thread;
+ use crate::{GuestMemory, VirtioInterrupt};
+ 
++mod limits;
++
+ const SECTOR_SHIFT: u8 = 9;
+ pub const SECTOR_SIZE: u64 = 0x01 << SECTOR_SHIFT;
+ 
+@@ -186,6 +188,7 @@ struct BlockEpollHandler {
+     access_platform: Option<Arc<dyn AccessPlatform>>,
+     host_cpus: Option<Box<[usize]>>,
+     acked_features: u64,
++    limit_slot: Arc<limits::HandleSlot>,
+ }
+ 
+ fn has_feature(features: u64, feature_flag: u64) -> bool {
+@@ -702,9 +705,10 @@ fn run(
+ impl EpollHelperHandler for BlockEpollHandler {
+     fn handle_event(
+         &mut self,
+-        _helper: &mut EpollHelper,
++        helper: &mut EpollHelper,
+         event: &epoll::Event,
+     ) -> result::Result<(), EpollHelperError> {
++        self.take_limit_handle(helper);
+         let ev_type = event.data as u16;
+         match ev_type {
+             QUEUE_AVAIL_EVENT => {
+@@ -783,6 +787,7 @@ pub struct Block {
+     device_status: Arc<AtomicU8>,
+     active_request_count: Arc<AtomicUsize>,
+     draining_active_requests: Arc<AtomicBool>,
++    limits: limits::Limits,
+ }
+ 
+ #[derive(Serialize, Deserialize)]
+@@ -949,6 +954,7 @@ pub fn new(
+             device_status: Arc::new(AtomicU8::new(0)),
+             active_request_count: Arc::new(AtomicUsize::new(0)),
+             draining_active_requests: Arc::new(AtomicBool::new(false)),
++            limits: limits::Limits::default(),
+         })
+     }
+ 
+@@ -1232,6 +1238,7 @@ fn activate(&mut self, context: ActivationContext) -> ActivateResult {
+                 acked_features: self.common.acked_features,
+                 active_request_count: Arc::clone(&self.active_request_count),
+                 draining_active_requests: Arc::clone(&self.draining_active_requests),
++                limit_slot: self.limit_slot(),
+             };
+ 
+             let paused = Arc::clone(&self.common.paused);
+@@ -1322,6 +1329,13 @@ fn set_access_platform(&mut self, access_platform: Arc<dyn AccessPlatform>) {
+     fn access_platform(&self) -> Option<Arc<dyn AccessPlatform>> {
+         self.common.access_platform()
+     }
++
++    fn retune_rate_limiter(
++        &mut self,
++        config: crate::RateLimiterConfig,
++    ) -> Option<anyhow::Result<()>> {
++        Some(self.retune(config))
++    }
+ }
+ 
+ impl Pausable for Block {
+@@ -1512,6 +1526,7 @@ fn make_handler_with_io(
+             access_platform: None,
+             host_cpus: None,
+             acked_features,
++            limit_slot: Arc::default(),
+         }
+     }
+ 
+diff --git a/virtio-devices/src/block/limits.rs b/virtio-devices/src/block/limits.rs
+new file mode 100644
+index 0000000..24d5b7d
+--- /dev/null
++++ b/virtio-devices/src/block/limits.rs
+@@ -0,0 +1,201 @@
++// Copyright © 2026 AgentRun contributors
++//
++// SPDX-License-Identifier: Apache-2.0
++//
++
++//! A disk's limit changed while it runs.
++//!
++//! A disk with a limiter group has its group's buckets replaced: every queue
++//! holds a handle of that one group, whose limiter is shared under its lock,
++//! so the change is safe while the queues run on their threads and applies
++//! to all of them at once.
++//!
++//! A disk built with no limiter costs nothing on its queues' path until a
++//! limit first names one. Then the VMM thread makes the group and a handle
++//! for each running queue, since a queue's thread may not make descriptors,
++//! and each queue takes its handle and watches it at its next event. A limit
++//! that limits nothing, on a disk with no group, changes nothing.
++
++use std::os::unix::io::AsRawFd;
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::{Arc, Mutex, PoisonError};
++
++use anyhow::Context;
++use log::error;
++use rate_limiter::TokenBucket;
++use rate_limiter::group::{RateLimiterGroup, RateLimiterGroupHandle};
++
++use super::{Block, BlockEpollHandler, RATE_LIMITER_EVENT};
++use crate::{EpollHelper, RateLimiterConfig};
++
++/// The running queues of a disk, as its limit reaches them.
++#[derive(Default)]
++pub(super) struct Limits {
++    /// Each running queue's slot, and whether that queue holds a handle of
++    /// the disk's group.
++    queues: Vec<(Arc<HandleSlot>, bool)>,
++}
++
++impl Limits {
++    /// Forgets the slots of queues whose threads have ended.
++    fn prune(&mut self) {
++        self.queues.retain(|(slot, _)| Arc::strong_count(slot) > 1);
++    }
++}
++
++/// Where a queue built with no handle finds the one made for it.
++#[derive(Default)]
++pub(super) struct HandleSlot {
++    pending: AtomicBool,
++    handle: Mutex<Option<RateLimiterGroupHandle>>,
++}
++
++impl HandleSlot {
++    fn post(&self, handle: RateLimiterGroupHandle) {
++        let mut slot = self.handle.lock().unwrap_or_else(PoisonError::into_inner);
++        *slot = Some(handle);
++        self.pending.store(true, Ordering::Release);
++    }
++
++    /// The handle made for this queue, once. A single load while there is
++    /// none.
++    fn take(&self) -> Option<RateLimiterGroupHandle> {
++        if !self.pending.load(Ordering::Acquire) {
++            return None;
++        }
++        let mut slot = self.handle.lock().unwrap_or_else(PoisonError::into_inner);
++        self.pending.store(false, Ordering::Relaxed);
++        slot.take()
++    }
++}
++
++/// The buckets of a limit; a bucket of size or refill time 0 is none.
++fn buckets(config: &RateLimiterConfig) -> (Option<TokenBucket>, Option<TokenBucket>) {
++    (
++        config.bandwidth.and_then(|b| b.token_bucket()),
++        config.ops.and_then(|o| o.token_bucket()),
++    )
++}
++
++impl Block {
++    /// The slot of a queue being activated; the queue holds a handle when the
++    /// disk has a group.
++    pub(super) fn limit_slot(&mut self) -> Arc<HandleSlot> {
++        self.limits.prune();
++        let slot = Arc::new(HandleSlot::default());
++        self.limits
++            .queues
++            .push((Arc::clone(&slot), self.rate_limiter.is_some()));
++        slot
++    }
++
++    /// Replaces the disk's limit: its group's buckets, each starting full,
++    /// or a new group where it has none.
++    pub(super) fn retune(&mut self, config: RateLimiterConfig) -> anyhow::Result<()> {
++        let (bandwidth, ops) = buckets(&config);
++        self.limits.prune();
++        if let Some(group) = &self.rate_limiter {
++            group.retune(bandwidth, ops);
++            return Ok(());
++        }
++        if bandwidth.is_none() && ops.is_none() {
++            return Ok(());
++        }
++        let mut group = RateLimiterGroup::new(&self.id, bandwidth, ops)
++            .with_context(|| format!("cannot make a limiter for {}", self.id))?;
++        let handles = self
++            .limits
++            .queues
++            .iter()
++            .map(|_| group.new_handle())
++            .collect::<Result<Vec<_>, _>>()
++            .with_context(|| format!("cannot make the queue handles of {}", self.id))?;
++        let exit_evt = self
++            .exit_evt
++            .try_clone()
++            .context("cannot keep the exit event")?;
++        group
++            .start_thread(exit_evt)
++            .with_context(|| format!("cannot start the limiter of {}", self.id))?;
++        for ((slot, held), handle) in self.limits.queues.iter_mut().zip(handles) {
++            slot.post(handle);
++            *held = true;
++        }
++        self.rate_limiter = Some(Arc::new(group));
++        Ok(())
++    }
++}
++
++impl BlockEpollHandler {
++    /// Takes and watches the handle made for this queue when its disk was
++    /// given a limit after the queue started with none.
++    pub(super) fn take_limit_handle(&mut self, helper: &mut EpollHelper) {
++        if self.rate_limiter.is_some() {
++            return;
++        }
++        let Some(handle) = self.limit_slot.take() else {
++            return;
++        };
++        match helper.add_event(handle.as_raw_fd(), RATE_LIMITER_EVENT) {
++            Ok(()) => self.rate_limiter = Some(handle),
++            Err(e) => error!(
++                "Queue {} cannot watch its new limiter and stays unlimited: {e:?}",
++                self.queue_index
++            ),
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use rate_limiter::TokenType;
++
++    use super::*;
++    use crate::TokenBucketConfig;
++
++    fn bucket(size: u64, refill_time: u64) -> Option<TokenBucketConfig> {
++        Some(TokenBucketConfig {
++            size,
++            refill_time,
++            ..Default::default()
++        })
++    }
++
++    #[test]
++    fn a_bucket_of_size_or_refill_time_zero_is_none() {
++        let (bandwidth, ops) = buckets(&RateLimiterConfig {
++            bandwidth: bucket(0, 100),
++            ops: bucket(10, 0),
++        });
++        assert!(bandwidth.is_none());
++        assert!(ops.is_none());
++        let (bandwidth, ops) = buckets(&RateLimiterConfig {
++            bandwidth: bucket(1000, 100),
++            ops: None,
++        });
++        assert_eq!(bandwidth.unwrap().capacity(), 1000);
++        assert!(ops.is_none());
++    }
++
++    #[test]
++    fn a_slot_gives_its_handle_once() {
++        let group = RateLimiterGroup::new("test", TokenBucket::new(10, 0, 1000), None).unwrap();
++        let slot = HandleSlot::default();
++        assert!(slot.take().is_none());
++        slot.post(group.new_handle().unwrap());
++        let handle = slot.take().unwrap();
++        assert!(slot.take().is_none());
++        assert!(handle.consume(10, TokenType::Bytes));
++    }
++
++    #[test]
++    fn ended_queues_are_forgotten() {
++        let mut limits = Limits::default();
++        let kept = Arc::new(HandleSlot::default());
++        limits.queues.push((Arc::clone(&kept), false));
++        limits.queues.push((Arc::new(HandleSlot::default()), false));
++        limits.prune();
++        assert_eq!(limits.queues.len(), 1);
++        assert!(Arc::ptr_eq(&limits.queues[0].0, &kept));
++    }
++}
+diff --git a/virtio-devices/src/device.rs b/virtio-devices/src/device.rs
+index c15568b..7d390a7 100644
+--- a/virtio-devices/src/device.rs
++++ b/virtio-devices/src/device.rs
+@@ -196,6 +196,15 @@ fn set_access_platform(&mut self, _access_platform: Arc<dyn AccessPlatform>) {}
+     fn access_platform(&self) -> Option<Arc<dyn AccessPlatform>> {
+         None
+     }
++
++    /// Replaces the limit of a device whose limit changes while it runs;
++    /// `None` for a device that has none.
++    fn retune_rate_limiter(
++        &mut self,
++        _config: crate::RateLimiterConfig,
++    ) -> Option<anyhow::Result<()>> {
++        None
++    }
+ }
+ 
+ /// Trait to define address translation for devices managed by virtio-iommu
+diff --git a/virtio-devices/src/net.rs b/virtio-devices/src/net.rs
+index 73a2e1e..364f2d0 100644
+--- a/virtio-devices/src/net.rs
++++ b/virtio-devices/src/net.rs
+@@ -239,6 +239,7 @@ struct NetEpollHandler {
+     queue_index_base: u16,
+     queue_pair: (Queue, Queue),
+     queue_evt_pair: (EventFd, EventFd),
++    tx_slot: Arc<limits::TxSlot>,
+ }
+ 
+ impl NetEpollHandler {
+@@ -281,6 +282,7 @@ fn handle_rx_event(&mut self) -> result::Result<(), DeviceError> {
+     }
+ 
+     fn process_tx(&mut self) -> result::Result<(), DeviceError> {
++        self.take_tx_limit();
+         let res = self
+             .net
+             .process_tx(&*self.mem.memory(), &mut self.queue_pair.1)
+@@ -979,7 +981,7 @@ fn activate(&mut self, context: ActivationContext) -> ActivateResult {
+                 .map_err(ActivateError::CreateRateLimiter)?;
+ 
+             let tx_rate_limiter: Option<rate_limiter::RateLimiter> = self
+-                .rate_limiter_config
++                .tx_rate_limiter_config()
+                 .map(RateLimiterConfig::try_into)
+                 .transpose()
+                 .map_err(ActivateError::CreateRateLimiter)?;
+@@ -1016,6 +1018,7 @@ fn activate(&mut self, context: ActivationContext) -> ActivateResult {
+                 interrupt_cb: Arc::clone(&interrupt_cb),
+                 kill_evt,
+                 pause_evt,
++                tx_slot: self.tx_slot(),
+             };
+ 
+             let paused = Arc::clone(&self.common.paused);
+@@ -1075,6 +1078,10 @@ fn set_access_platform(&mut self, access_platform: Arc<dyn AccessPlatform>) {
+     fn access_platform(&self) -> Option<Arc<dyn AccessPlatform>> {
+         self.common.access_platform()
+     }
++
++    fn retune_rate_limiter(&mut self, config: RateLimiterConfig) -> Option<anyhow::Result<()>> {
++        Some(self.retune_tx(config))
++    }
+ }
+ 
+ impl Pausable for Net {
+diff --git a/virtio-devices/src/net/limits.rs b/virtio-devices/src/net/limits.rs
+index 1c4856a..baa750c 100644
+--- a/virtio-devices/src/net/limits.rs
++++ b/virtio-devices/src/net/limits.rs
+@@ -9,14 +9,36 @@
+ //! its `rate_limiter_config` and makes no limiter for what the guest
+ //! receives: what arrives is not the guest's choice, and a receive limit
+ //! would only hold frames in the host's queue.
++//!
++//! What a guest sends can be limited anew while the NIC runs. Each queue
++//! pair's thread owns its transmit limiter, so the VMM thread posts the new
++//! buckets to a slot the pair reads as it next transmits. A pair built with
++//! no limiter costs nothing on its path until a limit first names one: the
++//! VMM thread then makes the limiter, since a queue pair's thread may not
++//! make descriptors, and the pair takes it and watches its timer. A NIC
++//! that also limits what its guest receives keeps its limits: only a
++//! transmit-only NIC, or one built with no limiter, takes a new one.
++
++use std::os::unix::io::AsRawFd;
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::{Arc, Mutex, PoisonError};
+ 
+-use super::{Net, RateLimiterConfig};
++use anyhow::{Context, bail};
++use log::error;
++use rate_limiter::{RateLimiter, TokenBucket};
+ 
+-/// How a NIC's configured limiter applies to its queue pairs.
++use super::{Net, NetEpollHandler, RateLimiterConfig, TX_RATE_LIMITER_EVENT};
++
++/// How the limits reach a NIC's queue pairs.
+ #[derive(Default)]
+ pub(super) struct Limits {
+     /// Whether the configured limiter holds only what the guest sends.
+     tx_only: bool,
++    /// The transmit limit last set while the NIC ran; `None` until then.
++    tx_live: Option<RateLimiterConfig>,
++    /// Each running queue pair's slot, and whether that pair holds a
++    /// transmit limiter.
++    pairs: Vec<(Arc<TxSlot>, bool)>,
+ }
+ 
+ impl Limits {
+@@ -25,6 +47,102 @@ impl Limits {
+     fn rx(&self, configured: Option<RateLimiterConfig>) -> Option<RateLimiterConfig> {
+         if self.tx_only { None } else { configured }
+     }
++
++    /// The limiter a queue pair builds for what its guest sends: the one last
++    /// set while the NIC ran, else the configured one.
++    fn tx(&self, configured: Option<RateLimiterConfig>) -> Option<RateLimiterConfig> {
++        match self.tx_live {
++            Some(live) => {
++                let (bandwidth, ops) = buckets(&live);
++                (bandwidth.is_some() || ops.is_some()).then_some(live)
++            }
++            None => configured,
++        }
++    }
++
++    /// Forgets the slots of queue pairs whose threads have ended.
++    fn prune(&mut self) {
++        self.pairs.retain(|(slot, _)| Arc::strong_count(slot) > 1);
++    }
++
++    /// Sets the transmit limit of every running pair. Pairs built with no
++    /// limiter get one only when the limit names a bucket; all limiters are
++    /// made before any pair is told, so a failure changes nothing.
++    fn retune_tx(&mut self, config: RateLimiterConfig) -> anyhow::Result<()> {
++        let (bandwidth, ops) = buckets(&config);
++        let limits = bandwidth.is_some() || ops.is_some();
++        self.prune();
++        let mut made = Vec::new();
++        if limits {
++            for _ in self.pairs.iter().filter(|(_, held)| !held) {
++                made.push(
++                    RateLimiter::from_buckets(bandwidth.clone(), ops.clone())
++                        .context("cannot make a transmit limiter")?,
++                );
++            }
++        }
++        let mut made = made.into_iter();
++        for (slot, held) in &mut self.pairs {
++            if *held {
++                slot.post(Posted::Retune(bandwidth.clone(), ops.clone()));
++            } else if let Some(limiter) = made.next() {
++                slot.post(Posted::Install(limiter));
++                *held = true;
++            }
++        }
++        self.tx_live = Some(config);
++        Ok(())
++    }
++}
++
++/// The buckets of a limit; a bucket of size or refill time 0 is none.
++fn buckets(config: &RateLimiterConfig) -> (Option<TokenBucket>, Option<TokenBucket>) {
++    (
++        config.bandwidth.and_then(|b| b.token_bucket()),
++        config.ops.and_then(|o| o.token_bucket()),
++    )
++}
++
++/// What the VMM thread hands a queue pair's thread.
++enum Posted {
++    /// New buckets for the pair's limiter.
++    Retune(Option<TokenBucket>, Option<TokenBucket>),
++    /// A limiter for a pair built with none.
++    Install(RateLimiter),
++}
++
++/// Where a queue pair finds its new transmit limit.
++#[derive(Default)]
++pub(super) struct TxSlot {
++    pending: AtomicBool,
++    posted: Mutex<Option<Posted>>,
++}
++
++impl TxSlot {
++    /// Posts a change; a limiter not yet taken takes the new buckets itself.
++    fn post(&self, change: Posted) {
++        let mut posted = self.posted.lock().unwrap_or_else(PoisonError::into_inner);
++        let change = match (posted.take(), change) {
++            (Some(Posted::Install(limiter)), Posted::Retune(bandwidth, ops)) => {
++                limiter.retune(bandwidth, ops);
++                Posted::Install(limiter)
++            }
++            (_, change) => change,
++        };
++        *posted = Some(change);
++        self.pending.store(true, Ordering::Release);
++    }
++
++    /// The change posted since the last take. A single load while there is
++    /// none.
++    fn take(&self) -> Option<Posted> {
++        if !self.pending.load(Ordering::Acquire) {
++            return None;
++        }
++        let mut posted = self.posted.lock().unwrap_or_else(PoisonError::into_inner);
++        self.pending.store(false, Ordering::Relaxed);
++        posted.take()
++    }
+ }
+ 
+ impl Net {
+@@ -38,18 +156,82 @@ pub fn set_tx_rate_limit_only(&mut self, tx_only: bool) {
+     pub(super) fn rx_rate_limiter_config(&self) -> Option<RateLimiterConfig> {
+         self.limits.rx(self.rate_limiter_config)
+     }
++
++    /// The limiter each queue pair builds for what its guest sends.
++    pub(super) fn tx_rate_limiter_config(&self) -> Option<RateLimiterConfig> {
++        self.limits.tx(self.rate_limiter_config)
++    }
++
++    /// The slot of a queue pair being activated, which holds a transmit
++    /// limiter when the NIC has a transmit limit.
++    pub(super) fn tx_slot(&mut self) -> Arc<TxSlot> {
++        self.limits.prune();
++        let held = self.tx_rate_limiter_config().is_some();
++        let slot = Arc::new(TxSlot::default());
++        self.limits.pairs.push((Arc::clone(&slot), held));
++        slot
++    }
++
++    /// Replaces the limit of what the guest sends, each bucket starting full.
++    /// The VM's configuration keeps the limit the NIC was built with.
++    pub(super) fn retune_tx(&mut self, config: RateLimiterConfig) -> anyhow::Result<()> {
++        if self.rate_limiter_config.is_some() && !self.limits.tx_only {
++            bail!(
++                "{} also limits what its guest receives; only a transmit-only NIC's limit changes while it runs",
++                self.id
++            );
++        }
++        self.limits
++            .retune_tx(config)
++            .with_context(|| format!("cannot limit what {} sends", self.id))
++    }
++}
++
++impl NetEpollHandler {
++    /// Takes the transmit limit posted since the pair last transmitted.
++    pub(super) fn take_tx_limit(&mut self) {
++        let Some(posted) = self.tx_slot.take() else {
++            return;
++        };
++        match posted {
++            Posted::Retune(bandwidth, ops) => {
++                if let Some(limiter) = &self.net.tx_rate_limiter {
++                    limiter.retune(bandwidth, ops);
++                }
++            }
++            Posted::Install(limiter) => {
++                let Some(epoll_fd) = self.net.epoll_fd else {
++                    return;
++                };
++                match net_util::register_listener(
++                    epoll_fd,
++                    limiter.as_raw_fd(),
++                    epoll::Events::EPOLLIN,
++                    u64::from(TX_RATE_LIMITER_EVENT),
++                ) {
++                    Ok(()) => self.net.tx_rate_limiter = Some(limiter),
++                    Err(e) => error!(
++                        "Queue pair {} cannot watch its transmit limiter and stays unlimited: {e}",
++                        self.queue_index_base / 2
++                    ),
++                }
++            }
++        }
++    }
+ }
+ 
+ #[cfg(test)]
+ mod tests {
++    use rate_limiter::TokenType;
++
+     use super::*;
+     use crate::TokenBucketConfig;
+ 
+-    fn limit() -> RateLimiterConfig {
++    fn limit(size: u64) -> RateLimiterConfig {
+         RateLimiterConfig {
+             bandwidth: Some(TokenBucketConfig {
+-                size: 1000,
+-                refill_time: 100,
++                size,
++                refill_time: 1000,
+                 ..Default::default()
+             }),
+             ops: None,
+@@ -58,15 +240,81 @@ fn limit() -> RateLimiterConfig {
+ 
+     #[test]
+     fn a_transmit_only_nic_builds_no_receive_limiter() {
+-        let limits = Limits { tx_only: true };
+-        assert_eq!(limits.rx(Some(limit())), None);
+-        assert_eq!(limits.rx(None), None);
++        let limits = Limits {
++            tx_only: true,
++            ..Default::default()
++        };
++        assert_eq!(limits.rx(Some(limit(1000))), None);
++        assert_eq!(limits.tx(Some(limit(1000))), Some(limit(1000)));
+     }
+ 
+     #[test]
+     fn a_nic_limits_both_ways_by_default() {
+         let limits = Limits::default();
+-        assert_eq!(limits.rx(Some(limit())), Some(limit()));
++        assert_eq!(limits.rx(Some(limit(1000))), Some(limit(1000)));
++        assert_eq!(limits.tx(Some(limit(1000))), Some(limit(1000)));
+         assert_eq!(limits.rx(None), None);
+     }
++
++    #[test]
++    fn a_pair_activated_later_builds_the_last_limit_set() {
++        let mut limits = Limits {
++            tx_only: true,
++            ..Default::default()
++        };
++        limits.retune_tx(limit(5000)).unwrap();
++        assert_eq!(limits.tx(Some(limit(1000))), Some(limit(5000)));
++        // A limit of nothing builds no limiter at all.
++        limits.retune_tx(RateLimiterConfig::default()).unwrap();
++        assert_eq!(limits.tx(Some(limit(1000))), None);
++        limits.retune_tx(limit(0)).unwrap();
++        assert_eq!(limits.tx(Some(limit(1000))), None);
++    }
++
++    #[test]
++    fn a_pair_with_a_limiter_takes_new_buckets() {
++        let mut limits = Limits::default();
++        let slot = Arc::new(TxSlot::default());
++        limits.pairs.push((Arc::clone(&slot), true));
++
++        limits.retune_tx(limit(7000)).unwrap();
++        let Some(Posted::Retune(bandwidth, ops)) = slot.take() else {
++            panic!("no retune posted");
++        };
++        assert_eq!(bandwidth.unwrap().capacity(), 7000);
++        assert!(ops.is_none());
++        assert!(slot.take().is_none());
++
++        limits.retune_tx(RateLimiterConfig::default()).unwrap();
++        assert!(matches!(slot.take(), Some(Posted::Retune(None, None))));
++    }
++
++    #[test]
++    fn a_pair_without_a_limiter_gets_one_only_for_a_limit() {
++        let mut limits = Limits::default();
++        let slot = Arc::new(TxSlot::default());
++        limits.pairs.push((Arc::clone(&slot), false));
++
++        limits.retune_tx(RateLimiterConfig::default()).unwrap();
++        assert!(slot.take().is_none());
++
++        limits.retune_tx(limit(3000)).unwrap();
++        // A later change before the pair took its limiter reaches the
++        // limiter itself.
++        limits.retune_tx(limit(9000)).unwrap();
++        let Some(Posted::Install(limiter)) = slot.take() else {
++            panic!("no limiter posted");
++        };
++        assert!(limiter.consume(9000, TokenType::Bytes));
++        assert!(!limiter.consume(9000, TokenType::Bytes));
++        assert!(limits.pairs[0].1);
++    }
++
++    #[test]
++    fn ended_pairs_are_forgotten() {
++        let mut limits = Limits::default();
++        limits.pairs.push((Arc::new(TxSlot::default()), false));
++        limits.retune_tx(limit(3000)).unwrap();
++        assert!(limits.pairs.is_empty());
++    }
+ }
+diff --git a/vmm/src/api/http/carried.rs b/vmm/src/api/http/carried.rs
+index 742e711..be811a9 100644
+--- a/vmm/src/api/http/carried.rs
++++ b/vmm/src/api/http/carried.rs
+@@ -23,6 +23,7 @@
+ use crate::Vmm;
+ use crate::api::ApiRequest;
+ use crate::cpu::cgroup;
++use crate::device_manager::rate_limit;
+ use crate::memory_manager::read_advice;
+ use crate::seccomp_filters::ahead as threads_ahead;
+ use crate::vm::{ahead, memory_round, written_pages};
+@@ -66,6 +67,8 @@ pub(crate) fn new(why: impl Into<String>) -> Self {
+     ("vm.written-pages", written_pages::accept),
+     // Rounds of a running guest's written pages.
+     ("vm.memory-round", memory_round::accept),
++    // A running device's limit set anew.
++    ("vm.rate-limit", rate_limit::accept),
+ ];
+ 
+ /// Parses a body that must be present; unknown fields are the type's to
+diff --git a/vmm/src/carried.rs b/vmm/src/carried.rs
+index 6ad2f8f..d6f90df 100644
+--- a/vmm/src/carried.rs
++++ b/vmm/src/carried.rs
+@@ -45,6 +45,8 @@
+     "cold_memory_rounds",
+     // `NetConfig.tx_rate_limit_only` limits only what a guest sends.
+     "net_tx_rate_limit",
++    // `vm.rate-limit` sets a running disk's or NIC's limit anew.
++    "rate_limit_update",
+ ];
+ 
+ /// The feature strings of the carried changes.
+diff --git a/vmm/src/device_manager.rs b/vmm/src/device_manager.rs
+index 9f5a560..2728481 100644
+--- a/vmm/src/device_manager.rs
++++ b/vmm/src/device_manager.rs
+@@ -166,6 +166,8 @@
+ };
+ use crate::{DEVICE_MANAGER_SNAPSHOT_ID, GuestRegion, PciDeviceInfo, device_node};
+ 
++pub(crate) mod rate_limit;
++
+ #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+ const MMIO_LEN: u64 = 0x1000;
+ 
+diff --git a/vmm/src/device_manager/rate_limit.rs b/vmm/src/device_manager/rate_limit.rs
+new file mode 100644
+index 0000000..7eb9b71
+--- /dev/null
++++ b/vmm/src/device_manager/rate_limit.rs
+@@ -0,0 +1,187 @@
++// Copyright © 2026 AgentRun contributors
++//
++// SPDX-License-Identifier: Apache-2.0
++//
++
++//! A running device's limit, set anew.
++//!
++//! `PUT vm.rate-limit {"id": ..., "rate_limiter_config": {"bandwidth": {...}?,
++//! "ops": {...}?}}` replaces the limit of a disk (its limiter group) or of
++//! what a NIC sends. The buckets are replaced whole and start full; a bucket
++//! left out, or of size or refill time 0, limits nothing, so `{}` frees the
++//! device. A device built with no limiter takes one. The VM's configuration
++//! keeps the limits its devices were built with, so a restore names its
++//! limits again. A NIC that also limits what its guest receives, a device of
++//! another kind and an unknown id answer 500.
++
++use std::fs::File;
++use std::sync::PoisonError;
++
++use anyhow::anyhow;
++use serde::Deserialize;
++use virtio_devices::{RateLimiterConfig, TokenBucketConfig};
++
++use super::DeviceManager;
++use crate::api::http::carried::{Accepted, Refused, descriptors, json_body};
++use crate::{VmOwnership, Vmm};
++
++#[derive(Debug, Deserialize)]
++#[serde(deny_unknown_fields)]
++struct Body {
++    id: String,
++    rate_limiter_config: Limit,
++}
++
++#[derive(Debug, Default, Deserialize, PartialEq, Eq)]
++#[serde(deny_unknown_fields)]
++struct Limit {
++    #[serde(default)]
++    bandwidth: Option<Bucket>,
++    #[serde(default)]
++    ops: Option<Bucket>,
++}
++
++/// A bucket as upstream's limiter configuration names it, with no field
++/// more.
++#[derive(Debug, Deserialize, PartialEq, Eq)]
++#[serde(deny_unknown_fields)]
++struct Bucket {
++    size: u64,
++    refill_time: u64,
++    #[serde(default)]
++    one_time_burst: Option<u64>,
++    #[serde(default)]
++    burst_rate: Option<u64>,
++    #[serde(default)]
++    burst_seconds: Option<u64>,
++    #[serde(default)]
++    burst_recharge_seconds: Option<u64>,
++}
++
++impl From<Bucket> for TokenBucketConfig {
++    fn from(bucket: Bucket) -> Self {
++        TokenBucketConfig {
++            size: bucket.size,
++            one_time_burst: bucket.one_time_burst,
++            refill_time: bucket.refill_time,
++            burst_rate: bucket.burst_rate,
++            burst_seconds: bucket.burst_seconds,
++            burst_recharge_seconds: bucket.burst_recharge_seconds,
++        }
++    }
++}
++
++impl From<Limit> for RateLimiterConfig {
++    fn from(limit: Limit) -> Self {
++        RateLimiterConfig {
++            bandwidth: limit.bandwidth.map(Into::into),
++            ops: limit.ops.map(Into::into),
++        }
++    }
++}
++
++impl DeviceManager {
++    /// Replaces the limit of the device named `id`.
++    fn retune_rate_limiter(&self, id: &str, config: RateLimiterConfig) -> anyhow::Result<()> {
++        let handle = self
++            .virtio_devices
++            .iter()
++            .find(|handle| handle.id() == id)
++            .ok_or_else(|| anyhow!("no device is named {id}"))?;
++        let mut device = handle
++            .virtio_device
++            .lock()
++            .unwrap_or_else(PoisonError::into_inner);
++        device
++            .retune_rate_limiter(config)
++            .unwrap_or_else(|| Err(anyhow!("{id} has no limit that changes while it runs")))
++    }
++}
++
++/// `vm.rate-limit`: the body above, no descriptor.
++pub(crate) fn accept(body: Option<&[u8]>, files: Vec<File>) -> Result<Accepted, Refused> {
++    descriptors(files, 0)?;
++    let Body {
++        id,
++        rate_limiter_config,
++    } = json_body(body)?;
++    let config = RateLimiterConfig::from(rate_limiter_config);
++    Ok(Accepted::OnVmm(Box::new(move |vmm: &mut Vmm| {
++        let vm = match &vmm.vm {
++            VmOwnership::Owned(vm) => vm,
++            VmOwnership::Migration { .. } => return Err(anyhow!("the VM is migrating")),
++            VmOwnership::None => return Err(anyhow!("there is no running VM")),
++        };
++        vm.device_manager()
++            .lock()
++            .unwrap_or_else(PoisonError::into_inner)
++            .retune_rate_limiter(&id, config)?;
++        Ok(None)
++    })))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_limit_names_whole_buckets() {
++        let body: Body = json_body(Some(
++            br#"{"id": "disk0", "rate_limiter_config": {"bandwidth": {"size": 1000, "refill_time": 100}}}"#,
++        ))
++        .unwrap();
++        assert_eq!(body.id, "disk0");
++        let config = RateLimiterConfig::from(body.rate_limiter_config);
++        assert_eq!(
++            config,
++            RateLimiterConfig {
++                bandwidth: Some(TokenBucketConfig {
++                    size: 1000,
++                    refill_time: 100,
++                    ..Default::default()
++                }),
++                ops: None,
++            }
++        );
++    }
++
++    #[test]
++    fn an_empty_limit_frees_the_device() {
++        let body: Body = json_body(Some(br#"{"id": "net0", "rate_limiter_config": {}}"#)).unwrap();
++        assert_eq!(body.rate_limiter_config, Limit::default());
++        assert_eq!(
++            RateLimiterConfig::from(body.rate_limiter_config),
++            RateLimiterConfig::default()
++        );
++    }
++
++    #[test]
++    fn unknown_fields_and_missing_ones_are_refused() {
++        for body in [
++            &br#"{"id": "net0"}"#[..],
++            br#"{"rate_limiter_config": {}}"#,
++            br#"{"id": "net0", "rate_limiter_config": {}, "x": 1}"#,
++            br#"{"id": "net0", "rate_limiter_config": {"iops": {}}}"#,
++            br#"{"id": "net0", "rate_limiter_config": {"ops": {"size": 1, "refill_time": 1, "x": 1}}}"#,
++            br#"{"id": "net0", "rate_limiter_config": {"ops": {"size": 1}}}"#,
++        ] {
++            json_body::<Body>(Some(body)).unwrap_err();
++        }
++        json_body::<Body>(None).unwrap_err();
++    }
++
++    #[test]
++    fn a_descriptor_is_refused() {
++        let file = File::open("/dev/null").unwrap();
++        let body = br#"{"id": "net0", "rate_limiter_config": {}}"#;
++        match accept(Some(body), vec![file]) {
++            Err(Refused(why)) => assert!(why.contains("descriptors"), "{why}"),
++            Ok(_) => panic!("a descriptor was accepted"),
++        }
++        match accept(Some(body), vec![]) {
++            Ok(Accepted::OnVmm(_)) => {}
++            Ok(_) => panic!("answered on the HTTP thread"),
++            Err(Refused(why)) => panic!("refused: {why}"),
++        }
++    }
++}

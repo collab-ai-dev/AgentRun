@@ -1,0 +1,908 @@
+//! A create that restores a checkpoint the node does not hold, and the publication steps of a
+//! checkpoint it holds, both through the remote process.
+//!
+//! A restore of a checkpoint not held locally fetches the checkpoint's closure from the durable
+//! origin into a staging directory within the create's budget, places it under `snapshots/`,
+//! records it in the node database, then runs the create by restore over it: a crash after the
+//! fetch leaves a closure no row stands on, which the restart's reconcile and the sweep remove,
+//! and a redelivery fetches it again. A checkpoint the node holds restores as it is.
+//!
+//! A disk the publication stores as a chain is laid out under the placed closure before the
+//! closure is recorded: the image of its lowest layers (from the decoded store, else fetched
+//! into it, else holes) and one sealed delta of the layers above, read through the chain reader
+//! from the objects the node's publication store holds, else from the origin. Memory the
+//! publication stores as a chain, on a node whose remote process serves no memory device, is
+//! decoded by the remote process into the file the chain stands for before the closure is placed.
+
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use agentrun_artifact_format::{DiskChainDocument, MemoryChainDocument};
+use agentrun_domain::{BootShape, Size};
+use agentrun_identity::{ArtifactId, ObjectDigest, OperationId, SandboxId, TenantId};
+use agentrun_node_channel::records::backing::Grant;
+use agentrun_vmm_driver::Driver;
+
+use crate::engine::{CheckpointRecord, Core, Engine, SNAPSHOT_KIND};
+use crate::entry::capture::{place, prepare_staging, record_checkpoint, remove_checkpoint};
+use crate::entry::condemn::{object_name_of, untrusted};
+use crate::entry::create::load_checkpoint;
+use crate::entry::{CreateOutcome, CreateRequest, StartOptions, StartSource};
+use crate::error::{EngineError, Result};
+use crate::kp;
+use crate::restore::describe;
+use crate::subsystems::{
+    PublishedDisk, RemoteFile, SERVED_CLOSURE, ServedChain, ServedClosure, ServedDisk,
+};
+
+/// A served memory chain a node that serves no memory device decodes into the closure's file.
+struct LaidMemory<'a> {
+    served: &'a ServedClosure,
+    chain: &'a ServedChain,
+    document: MemoryChainDocument,
+    file: &'a str,
+}
+
+/// A checkpoint as its authorized descriptor names it: what the node fetches, and what its
+/// record keeps.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteCheckpoint {
+    /// The checkpoint.
+    pub artifact_id: ArtifactId,
+    /// The sandbox it captured.
+    pub source_sandbox: SandboxId,
+    /// The closure's files: the backend's checkpoint files and each disk's image.
+    pub files: Vec<RemoteFile>,
+    /// The template the captured sandbox started from.
+    pub template: Option<String>,
+    /// The boot shape every checkpoint of the VM keeps.
+    pub boot_shape: BootShape,
+    /// The size at the capture.
+    pub size: Size,
+    /// The writable disk, in MiB.
+    pub disk_mib: u64,
+    /// The guest holds a `before_checkpoint` hook.
+    pub before_checkpoint: bool,
+    /// The guest holds an `after_restore` hook.
+    pub after_restore: bool,
+    /// The agent's wire major.
+    pub agent_wire: u32,
+    /// The CPU template the captured run started as.
+    pub cpu_template: String,
+    /// The closure's files whose bytes the start already holds (what a publication root
+    /// carries): written in place, never fetched.
+    pub carried: Vec<CarriedFile>,
+    /// The closure's VMM checkpoint manifest, whose paths a publication wrote under the
+    /// artifact's placeholder: each is laid out under the placed directory again.
+    pub manifest_file: Option<String>,
+    /// What the remote process serves the closure from, where its publication stores its
+    /// memory or a disk as a chain: each restore of the closure opens backings of them.
+    pub served: Option<ServedClosure>,
+    /// The closure's files a served chain stands for, each laid out as a hole of its size.
+    pub holes: Vec<(String, u64)>,
+    /// The checkpoint's toolkit mounts, export path and exports, as its root carries them.
+    pub toolkits: Option<crate::entry::toolkits::ToolkitStart>,
+}
+
+/// A file of a closure whose bytes the start holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CarriedFile {
+    /// Its name in the checkpoint directory.
+    pub name: String,
+    /// Its bytes.
+    pub bytes: Vec<u8>,
+}
+
+/// The placeholder a published checkpoint manifest names the closure's directory by.
+pub const ARTIFACT_PLACEHOLDER: &str = "$ARTIFACT";
+
+/// Rewrites every string of the JSON `value` that names the placeholder or a path under it to
+/// the same path under `directory`. Answers whether anything changed.
+fn localize(value: &mut serde_json::Value, directory: &str) -> bool {
+    match value {
+        serde_json::Value::String(text) => {
+            let rest = match text.strip_prefix(ARTIFACT_PLACEHOLDER) {
+                Some("") => Some(""),
+                Some(rest) => rest.strip_prefix('/'),
+                None => None,
+            };
+            match rest {
+                Some(rest) => {
+                    *text = if rest.is_empty() {
+                        directory.to_owned()
+                    } else {
+                        format!("{directory}/{rest}")
+                    };
+                    true
+                }
+                None => false,
+            }
+        }
+        // Every item is visited: a change of one does not stop the others'.
+        serde_json::Value::Array(items) => {
+            let mut changed = false;
+            for item in items.iter_mut() {
+                changed |= localize(item, directory);
+            }
+            changed
+        }
+        serde_json::Value::Object(map) => {
+            let mut changed = false;
+            for item in map.values_mut() {
+                changed |= localize(item, directory);
+            }
+            changed
+        }
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {
+            false
+        }
+    }
+}
+
+/// Lays the checkpoint manifest `file` of the staged closure `staging` out for `directory`,
+/// where the closure is placed: a manifest that names the placeholder is written again.
+fn localize_manifest(staging: &Path, file: &str, directory: &Path) -> Result<()> {
+    let path = staging.join(file);
+    let io = |what: &'static str, path: &Path| {
+        let path = path.to_path_buf();
+        move |error| EngineError::Io {
+            what,
+            path,
+            error,
+            location: snafu::location!(),
+        }
+    };
+    let bytes = std::fs::read(&path).map_err(io("read a fetched checkpoint manifest", &path))?;
+    // A manifest that is not JSON names no placeholder: the driver judges it.
+    let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return Ok(());
+    };
+    if !localize(&mut value, &directory.to_string_lossy()) {
+        return Ok(());
+    }
+    let encoded = serde_json::to_vec(&value).map_err(|error| EngineError::Record {
+        what: "a localized checkpoint manifest",
+        error,
+        location: snafu::location!(),
+    })?;
+    std::fs::write(&path, encoded).map_err(io("write a localized checkpoint manifest", &path))
+}
+
+/// Writes the served record of a staged closure and a hole for each file a served chain
+/// stands for.
+fn write_served(
+    staging: &Path,
+    served: Option<&ServedClosure>,
+    holes: &[(String, u64)],
+    disks: &[(String, u64)],
+) -> Result<()> {
+    let Some(served) = served else {
+        return Ok(());
+    };
+    for (name, size) in holes.iter().chain(disks) {
+        let path = staging.join(name);
+        std::fs::File::create(&path)
+            .and_then(|file| file.set_len(*size))
+            .map_err(|error| EngineError::Io {
+                what: "lay out a served file as a hole",
+                path: path.clone(),
+                error,
+                location: snafu::location!(),
+            })?;
+    }
+    let bytes = serde_json::to_vec(served).map_err(|error| EngineError::Record {
+        what: "a closure's served record",
+        error,
+        location: snafu::location!(),
+    })?;
+    let path = staging.join(SERVED_CLOSURE);
+    std::fs::write(&path, bytes).map_err(|error| EngineError::Io {
+        what: "write a closure's served record",
+        path,
+        error,
+        location: snafu::location!(),
+    })
+}
+
+/// Hard-links each object an import verified (`objects`) into the publication store (`store`)
+/// under its name; one the store holds already stays. A link that fails (another filesystem)
+/// costs a read from the origin later, never the restore.
+fn install_imported(objects: &Path, store: &Path) {
+    let Ok(entries) = std::fs::read_dir(objects) else {
+        return;
+    };
+    if let Err(error) = std::fs::create_dir_all(store) {
+        tracing::warn!(store = %store.display(), %error, "the publication store is not there");
+        return;
+    }
+    for entry in entries.flatten() {
+        let to = store.join(entry.file_name());
+        if std::fs::symlink_metadata(&to).is_ok() {
+            continue;
+        }
+        if let Err(error) = std::fs::hard_link(entry.path(), &to) {
+            tracing::debug!(object = %to.display(), %error, "an imported object was not linked");
+        }
+    }
+}
+
+/// Links what an import fetched besides objects into the publication store at `published`:
+/// the root, under `roots/<name>`, and each chain document under `objects/<name>`, where a
+/// restore of a checkpoint only peers hold reads them.
+fn install_imported_documents(attempt: &Path, published: &Path, root: &ObjectDigest) {
+    let link = |from: &Path, to: &Path| {
+        if std::fs::symlink_metadata(to).is_ok() {
+            return;
+        }
+        let made = to
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::hard_link(from, to));
+        if let Err(error) = made {
+            tracing::warn!(file = %to.display(), %error, "an imported document was not linked");
+        }
+    };
+    link(
+        &attempt.join("root"),
+        &published
+            .join(agentrun_publication::store::ROOTS_DIR)
+            .join(root.to_string()),
+    );
+    let Ok(documents) = std::fs::read_dir(attempt.join("documents")) else {
+        return;
+    };
+    for entry in documents.flatten() {
+        let name = entry.file_name();
+        let Some(digest) = name
+            .to_str()
+            .and_then(|hex| ObjectDigest::parse(&format!("sha256:{hex}")).ok())
+        else {
+            continue;
+        };
+        link(
+            &entry.path(),
+            &published
+                .join(agentrun_publication::store::OBJECTS_DIR)
+                .join(agentrun_artifact_format::ObjectName::Content(digest).to_string()),
+        );
+    }
+}
+
+/// A disk of a remote checkpoint the publication stores as a chain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteDisk {
+    /// The drive's index in the device layout.
+    pub drive: u32,
+    /// The chain document's bytes, as the publication root carries them.
+    pub document: Vec<u8>,
+    /// The flat image the chain's lowest layers assemble to: how many layers it stands for, and
+    /// the image's object; none where the chain has no base of the disk's size.
+    pub base: Option<(usize, RemoteFile)>,
+}
+
+/// The origin's key of the object `name`: the copy the root grants it, else its name.
+fn granted_key(grants: &[Grant], name: agentrun_artifact_format::ObjectName) -> String {
+    let blob = name.to_string();
+    match grants.iter().find(|grant| grant.blob == blob) {
+        Some(grant) => agentrun_artifact_format::CopyEntry {
+            name,
+            copy: grant.copy,
+        }
+        .object_key(),
+        None => blob,
+    }
+}
+
+/// Where the node's publication store holds an object: `<data>/published/objects/<name>`.
+fn held_object(data_dir: &Path, name: &str, size: u64) -> Option<PathBuf> {
+    let path = data_dir.join("published").join("objects").join(name);
+    std::fs::symlink_metadata(&path)
+        .is_ok_and(|meta| meta.is_file() && meta.len() == size)
+        .then_some(path)
+}
+
+/// The decoded store's file of an image object.
+pub(crate) fn decoded_image(data_dir: &Path, digest: &str) -> PathBuf {
+    let name: String = digest
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    data_dir.join("decoded").join(format!("{name}.img"))
+}
+
+impl<D: Driver + 'static> Engine<D> {
+    /// Creates a sandbox by a restore of a checkpoint the node may not hold: its closure is
+    /// fetched through the remote process first, within the create's budget.
+    pub fn create_from_remote(
+        &self,
+        request: CreateRequest,
+        remote: RemoteCheckpoint,
+    ) -> Result<CreateOutcome> {
+        self.create_from_published(request, remote, Vec::new())
+    }
+
+    /// Creates a sandbox by a restore of a published checkpoint the node may not hold, whose
+    /// `disks` the publication stores as chains: the closure is fetched and each disk laid out
+    /// under it before the closure is recorded, within the create's budget.
+    pub fn create_from_published(
+        &self,
+        request: CreateRequest,
+        remote: RemoteCheckpoint,
+        disks: Vec<RemoteDisk>,
+    ) -> Result<CreateOutcome> {
+        self.create_from_published_with(request, remote, disks, None, StartOptions::default())
+    }
+
+    /// [`Engine::create_from_published`] that binds `options` beside its request and, where
+    /// `offer` names a ready offer of the placement actor, redeems it.
+    pub fn create_from_published_with(
+        &self,
+        request: CreateRequest,
+        remote: RemoteCheckpoint,
+        disks: Vec<RemoteDisk>,
+        offer: Option<OperationId>,
+        options: StartOptions,
+    ) -> Result<CreateOutcome> {
+        let core = &self.core;
+        core.check_alive()?;
+        let StartSource::Checkpoint { artifact_id } = &request.source else {
+            return Err(EngineError::invalid(
+                "a restore of a remote checkpoint names the checkpoint",
+            ));
+        };
+        if *artifact_id != remote.artifact_id {
+            return Err(EngineError::invalid(
+                "the create names another checkpoint than its descriptor",
+            ));
+        }
+        if self.holds_checkpoint(artifact_id) {
+            return self.create_with(&request, None, offer, &options);
+        }
+        let sealing = self.fetch_closure(&request, &remote, &disks)?;
+        let created = self.create_with(&request, None, offer, &options);
+        drop(sealing);
+        created
+    }
+
+    /// Fetches the closure of a checkpoint the node does not hold, within the create's budget:
+    /// placed under `snapshots/`, each chained disk laid out under it, and recorded. Answers the
+    /// guard of the record, which the create holds while it restores.
+    pub(crate) fn fetch_closure(
+        &self,
+        request: &CreateRequest,
+        remote: &RemoteCheckpoint,
+        disks: &[RemoteDisk],
+    ) -> Result<agentrun_node_store::SealGuard> {
+        let core = &self.core;
+        let artifact_id = &remote.artifact_id;
+        if core.gate.in_inventory() {
+            return Err(EngineError::recovering("its inventory"));
+        }
+        if remote.files.is_empty() && remote.carried.is_empty() {
+            return Err(EngineError::invalid("a remote checkpoint names its files"));
+        }
+        // A served closure stands on the remote process's devices: a node that opens no
+        // backing restores memory from a file, decoded from the chain into the file the chain
+        // stands for, and lays every disk out.
+        let serves = core.assembly.serves_remote();
+        let laid_memory = match (&remote.served, serves) {
+            (Some(served), false) => served.memory.as_ref().map(|chain| (served, chain)),
+            _ => None,
+        };
+        let laid_memory = match (laid_memory, remote.holes.as_slice()) {
+            (None, _) => None,
+            (Some((served, chain)), [(file, _)]) => {
+                let document = MemoryChainDocument::decode(chain.manifest.as_bytes())
+                    .map_err(|error| EngineError::ArtifactUnavailable {
+                        what: format!("the memory chain of {artifact_id} does not decode: {error}"),
+                        location: snafu::location!(),
+                    })?
+                    .into_parts()
+                    .0;
+                Some(LaidMemory {
+                    served,
+                    chain,
+                    document,
+                    file: file.as_str(),
+                })
+            }
+            (Some(_), _) => {
+                return Err(EngineError::Unsupported {
+                    what: "a served closure whose memory chain stands for other than one file, on a node that serves no remote memory".to_owned(),
+                    location: snafu::location!(),
+                });
+            }
+        };
+        // A copy an enforced condemnation took is never read: the start asks again and is
+        // handed the artifact's current copies.
+        let keys = remote
+            .files
+            .iter()
+            .map(|file| file.digest.as_str())
+            .chain(
+                disks
+                    .iter()
+                    .filter_map(|disk| disk.base.as_ref().map(|(_, image)| image.digest.as_str())),
+            )
+            .map(object_name_of);
+        let condemned = untrusted(core, keys)?;
+        if let Some(name) = condemned.first() {
+            return Err(EngineError::RemoteRefused {
+                what: "a fetch".to_owned(),
+                reason: format!(
+                    "the copy of {name} the start names is condemned: ask again for the artifact's current copies"
+                ),
+                retryable: true,
+                location: snafu::location!(),
+            });
+        }
+        let documents = disks
+            .iter()
+            .map(|disk| {
+                DiskChainDocument::decode(&disk.document)
+                    .map(|frozen| frozen.into_parts().0)
+                    .map_err(|error| EngineError::ArtifactUnavailable {
+                        what: format!("a disk chain of {artifact_id} does not decode: {error}"),
+                        location: snafu::location!(),
+                    })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let received = Instant::now();
+        let operation = request
+            .placement_operation_id
+            .unwrap_or_else(OperationId::new_create);
+        let root = core.settings.snapshots_dir();
+        let name = format!("remote-{artifact_id}");
+        let directory = root.join(&name);
+        let staging = root.join(format!(".{name}.tmp"));
+        prepare_staging(&staging)?;
+        let budget_left = request.budget.saturating_sub(received.elapsed());
+        let deadline_ms = core
+            .now_ms()
+            .saturating_add(i64::try_from(budget_left.as_millis()).unwrap_or(i64::MAX));
+        // What the start holds is written in place; the rest is fetched.
+        for file in &remote.carried {
+            let path = staging.join(&file.name);
+            let written = path
+                .parent()
+                .map_or(Ok(()), std::fs::create_dir_all)
+                .and_then(|()| std::fs::write(&path, &file.bytes));
+            if let Err(error) = written {
+                let _ = std::fs::remove_dir_all(&staging);
+                return Err(EngineError::Io {
+                    what: "write a carried file of a closure",
+                    path,
+                    error,
+                    location: snafu::location!(),
+                });
+            }
+        }
+        // An object the publication store holds whole (a hold's import installed it, or this
+        // node published it) is linked in place; the rest is fetched.
+        let data = core.settings.data_dir.as_path();
+        let mut wanted = Vec::with_capacity(remote.files.len());
+        for file in &remote.files {
+            let held = held_object(data, object_name_of(&file.digest), file.size);
+            let linked = held.is_some_and(|object| {
+                let path = staging.join(&file.name);
+                path.parent()
+                    .map_or(Ok(()), std::fs::create_dir_all)
+                    .and_then(|()| {
+                        std::fs::hard_link(&object, &path)
+                            .or_else(|_| std::fs::copy(&object, &path).map(|_| ()))
+                    })
+                    .is_ok()
+            });
+            if !linked {
+                wanted.push(file.clone());
+            }
+        }
+        if !wanted.is_empty() {
+            let fetched = core.remote.fetch(
+                &wanted,
+                &staging,
+                u64::try_from(deadline_ms).unwrap_or(0),
+                Some(request.sandbox_id.tenant()),
+            );
+            if let Err(error) = fetched {
+                let _ = std::fs::remove_dir_all(&staging);
+                return Err(Core::<D>::subsystem(
+                    "remote process",
+                    "fetch a checkpoint's closure",
+                    error,
+                ));
+            }
+        }
+        if let Some(file) = &remote.manifest_file
+            && let Err(error) = localize_manifest(&staging, file, &directory)
+        {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(error);
+        }
+        if let Some(memory) = &laid_memory
+            && let Err(error) = self.lay_out_remote_memory(
+                &staging,
+                memory,
+                u64::try_from(deadline_ms).unwrap_or(0),
+                request.sandbox_id.tenant(),
+            )
+        {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(error);
+        }
+        // What the remote process serves: the record each restore opens backings by, and a
+        // hole for each file a served chain stands for. A served disk is laid out by no fetch.
+        let mut served_disks = Vec::new();
+        let (laid_disks, served) = match (&remote.served, serves) {
+            (Some(served), true) => {
+                let mut served = served.clone();
+                for (disk, document) in disks.iter().zip(&documents) {
+                    let manifest = String::from_utf8(disk.document.clone()).map_err(|_| {
+                        EngineError::ArtifactUnavailable {
+                            what: format!("a disk chain of {artifact_id} is not text"),
+                            location: snafu::location!(),
+                        }
+                    })?;
+                    served.disks.push(ServedDisk {
+                        drive: disk.drive,
+                        chain: ServedChain {
+                            manifest,
+                            document: agentrun_identity::ObjectDigest::of_bytes(&disk.document),
+                        },
+                    });
+                    served_disks.push((
+                        agentrun_chains::names::image_name(disk.drive),
+                        document.virtual_size,
+                    ));
+                }
+                (Vec::new(), Some(served))
+            }
+            _ => (disks.iter().zip(documents).collect::<Vec<_>>(), None),
+        };
+        if let Err(error) = write_served(&staging, served.as_ref(), &remote.holes, &served_disks) {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(error);
+        }
+        if directory.exists() {
+            remove_checkpoint(core, operation, &directory)?;
+        }
+        place(&staging, &directory)?;
+        let grants = remote
+            .served
+            .as_ref()
+            .map_or(&[][..], |served| served.grants.as_slice());
+        for (disk, document) in laid_disks {
+            let laid = self.lay_out_remote_disk(
+                &directory,
+                disk,
+                document,
+                grants,
+                u64::try_from(deadline_ms).unwrap_or(0),
+                request.sandbox_id.tenant(),
+            );
+            if let Err(error) = laid {
+                let _ = remove_checkpoint(core, operation, &directory);
+                return Err(error);
+            }
+        }
+        let Some(described) = describe(core, &directory) else {
+            let _ = remove_checkpoint(core, operation, &directory);
+            return Err(EngineError::ArtifactUnavailable {
+                what: format!("the fetched closure of {artifact_id} does not describe itself"),
+                location: snafu::location!(),
+            });
+        };
+        // The closure's own description is the truth of its shape and size; what the start
+        // named stands only for what the closure does not say.
+        let record = CheckpointRecord {
+            sandbox_id: remote.source_sandbox,
+            operation_id: operation,
+            directory: directory.display().to_string(),
+            template: remote.template.clone(),
+            boot_shape: described.spec().boot,
+            size: described.spec().size,
+            disk_mib: remote.disk_mib,
+            memory_form: "image".to_owned(),
+            before_checkpoint: remote.before_checkpoint,
+            after_restore: remote.after_restore,
+            agent_wire: remote.agent_wire,
+            cpu_template: remote.cpu_template.clone(),
+            tenancy: 0,
+            generation: 0,
+            disk_chain: None,
+            memory_chain: None,
+            toolkits: remote.toolkits.clone(),
+            // A publication carries no scratch disk: a restore of it names its own.
+            scratch: None,
+            layout: crate::entry::capture::sealed_layout(&directory),
+        };
+        let sealing = record_checkpoint(core, *artifact_id, SNAPSHOT_KIND, &record, &operation)?;
+        kp::kp_rr1(&operation);
+        Ok(sealing)
+    }
+
+    /// Lays out one chained disk of a placed closure: its layers from the publication store or
+    /// the origin, its base image from the decoded store or the origin.
+    /// Decodes a served memory chain into `file` of the closure staged in `staging`, on a node
+    /// whose remote process serves no memory device: the chain's objects the publication store
+    /// holds whole are read in place, the rest fetched beside the staging first, and the remote
+    /// process writes the newest owner of each page, leaving holes where a page reads as zero.
+    fn lay_out_remote_memory(
+        &self,
+        staging: &Path,
+        memory: &LaidMemory<'_>,
+        deadline_unix_ms: u64,
+        reader: TenantId,
+    ) -> Result<()> {
+        use agentrun_artifact_format::{ChainObject, GenerationData};
+        use agentrun_node_channel::records::jobs::{FlattenEnd, FlattenJob};
+        let core = &self.core;
+        let LaidMemory {
+            served,
+            chain,
+            document,
+            file,
+        } = memory;
+        let mut objects: Vec<&ChainObject> = Vec::new();
+        for generation in &document.generations {
+            objects.push(&generation.owned);
+            objects.push(&generation.zero);
+            match &generation.data {
+                GenerationData::Empty => {}
+                GenerationData::Raw { object } => objects.push(object),
+                GenerationData::Zfile { object, index, .. } => {
+                    objects.push(object);
+                    objects.push(index);
+                }
+            }
+        }
+        objects.push(&document.state);
+        let store = core.settings.data_dir.join("published").join("objects");
+        let fetched = staging.with_file_name(format!(
+            "{}.memory",
+            staging
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        ));
+        let mut wanted: Vec<RemoteFile> = Vec::new();
+        for object in objects {
+            let name = object.name.to_string();
+            if held_object(&core.settings.data_dir, &name, object.size).is_some()
+                || wanted.iter().any(|file| file.name == name)
+            {
+                continue;
+            }
+            wanted.push(RemoteFile {
+                digest: granted_key(&served.grants, object.name),
+                size: object.size,
+                name,
+            });
+        }
+        prepare_staging(&fetched)?;
+        let laid = (|| -> Result<()> {
+            if !wanted.is_empty() {
+                core.remote
+                    .fetch(&wanted, &fetched, deadline_unix_ms, Some(reader))
+                    .map_err(|error| {
+                        Core::<D>::subsystem(
+                            "remote process",
+                            "fetch a memory chain's objects",
+                            error,
+                        )
+                    })?;
+            }
+            let job = FlattenJob {
+                version: agentrun_node_channel::records::RecordVersion::CURRENT,
+                key: format!("closure-{}", chain.document),
+                manifest: chain.manifest.clone(),
+                source: served.source.clone(),
+                tenant_id: reader,
+                grants: served.grants.clone(),
+                roots: vec![store, fetched.clone()],
+                output: staging.join(file),
+                onto: None,
+                keep_writable: false,
+                into: None,
+            };
+            let outcome = core.remote.flatten(&job).map_err(|error| {
+                Core::<D>::subsystem("remote process", "decode a memory chain", error)
+            })?;
+            match outcome.end {
+                FlattenEnd::Flattened { .. } => Ok(()),
+                FlattenEnd::Failed {
+                    reason, retryable, ..
+                } => Err(EngineError::RemoteRefused {
+                    what: "a memory chain's decode".to_owned(),
+                    reason,
+                    retryable,
+                    location: snafu::location!(),
+                }),
+                FlattenEnd::Cancelled => Err(EngineError::RemoteRefused {
+                    what: "a memory chain's decode".to_owned(),
+                    reason: "cancelled".to_owned(),
+                    retryable: true,
+                    location: snafu::location!(),
+                }),
+            }
+        })();
+        let _ = std::fs::remove_dir_all(&fetched);
+        laid
+    }
+
+    fn lay_out_remote_disk(
+        &self,
+        directory: &Path,
+        disk: &RemoteDisk,
+        document: DiskChainDocument,
+        grants: &[Grant],
+        deadline_unix_ms: u64,
+        reader: TenantId,
+    ) -> Result<()> {
+        let core = &self.core;
+        let data = &core.settings.data_dir;
+        let fetched = directory.with_file_name(format!(
+            ".{}.d{}.layers.tmp",
+            directory
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            disk.drive
+        ));
+        prepare_staging(&fetched)?;
+        let laid = (|| -> Result<()> {
+            let mut layers = Vec::with_capacity(document.lowers.len());
+            let mut wanted = Vec::new();
+            for (index, layer) in document.lowers.iter().enumerate() {
+                let name = layer.name.to_string();
+                match held_object(data, &name, layer.encoded_size) {
+                    Some(path) => layers.push(path),
+                    None => {
+                        let file = format!("layer-{index}");
+                        layers.push(fetched.join(&file));
+                        wanted.push(RemoteFile {
+                            digest: granted_key(grants, layer.name),
+                            size: layer.encoded_size,
+                            name: file,
+                        });
+                    }
+                }
+            }
+            let base = match &disk.base {
+                Some((count, image)) => {
+                    let path = decoded_image(data, &image.digest);
+                    let held = std::fs::metadata(&path).is_ok_and(|meta| meta.len() == image.size);
+                    if !held {
+                        wanted.push(RemoteFile {
+                            digest: image.digest.clone(),
+                            size: image.size,
+                            name: "image".to_owned(),
+                        });
+                    }
+                    Some((*count, path, held))
+                }
+                None => None,
+            };
+            if !wanted.is_empty() {
+                core.remote
+                    .fetch(&wanted, &fetched, deadline_unix_ms, Some(reader))
+                    .map_err(|error| {
+                        Core::<D>::subsystem(
+                            "remote process",
+                            "fetch a disk chain's objects",
+                            error,
+                        )
+                    })?;
+            }
+            let base = match base {
+                Some((count, path, held)) => {
+                    if !held {
+                        let decoded = path.parent().map(Path::to_path_buf).unwrap_or_default();
+                        std::fs::create_dir_all(&decoded).map_err(|error| EngineError::Io {
+                            what: "create the decoded store",
+                            path: decoded.clone(),
+                            error,
+                            location: snafu::location!(),
+                        })?;
+                        std::fs::rename(fetched.join("image"), &path).map_err(|error| {
+                            EngineError::Io {
+                                what: "place a fetched image",
+                                path: path.clone(),
+                                error,
+                                location: snafu::location!(),
+                            }
+                        })?;
+                    }
+                    Some((path, count))
+                }
+                None => None,
+            };
+            core.assembly
+                .lay_out_published(
+                    directory,
+                    &PublishedDisk {
+                        drive: disk.drive,
+                        document,
+                        layers,
+                        base,
+                    },
+                )
+                .map_err(|error| {
+                    Core::<D>::subsystem("start assembly", "lay out a published disk", error)
+                })
+        })();
+        let _ = std::fs::remove_dir_all(&fetched);
+        laid
+    }
+
+    /// Imports the closure of `import`'s checkpoint from the named peer before a restore reads
+    /// it: the remote process fetches the root, the chain documents and every object from that
+    /// peer alone, and the node hard-links the verified objects into its publication store,
+    /// which every read of the node finds before an origin. Answers how the import ended; a
+    /// failure leaves the restore to read the closure from the durable origin.
+    pub fn import_from_peer(
+        &self,
+        import: &agentrun_node_channel::records::peer::PeerImport,
+    ) -> Result<agentrun_node_channel::records::peer::PeerImported> {
+        let core = &self.core;
+        core.check_alive()?;
+        let imported = core.remote.import_peer(import).map_err(|error| {
+            Core::<D>::subsystem("remote process", "import a closure from a peer", error)
+        })?;
+        if let Some(root) = &core.settings.peer_imports {
+            let attempt = root.join("attempts").join(import.attempt.to_string());
+            let published = core.settings.data_dir.join("published");
+            install_imported(&attempt.join("objects"), &published.join("objects"));
+            install_imported_documents(&attempt, &published, &imported.root);
+        }
+        Ok(imported)
+    }
+
+    /// The record of a checkpoint the node holds, as its seal wrote it.
+    pub fn checkpoint_record(&self, artifact_id: &ArtifactId) -> Result<CheckpointRecord> {
+        self.core.check_alive()?;
+        load_checkpoint(&self.core, artifact_id)
+    }
+
+    /// Whether the node holds the checkpoint `artifact_id` (its record and its files), so a
+    /// restore of it needs nothing fetched.
+    pub fn holds_artifact(&self, artifact_id: &ArtifactId) -> bool {
+        self.holds_checkpoint(artifact_id)
+    }
+
+    /// Whether the node holds the checkpoint: its record and its files.
+    pub(crate) fn holds_checkpoint(&self, artifact_id: &ArtifactId) -> bool {
+        load_checkpoint(&self.core, artifact_id).is_ok_and(|record| {
+            describe(&self.core, std::path::Path::new(&record.directory)).is_some()
+        })
+    }
+
+    /// Carries out one publication step of a checkpoint the node holds, under the job's
+    /// `fence`, through the publication plane; answers the step's outcome. The caller records
+    /// the outcome, then acknowledges it ([`Engine::acknowledge_publication`]).
+    pub fn publish_step(
+        &self,
+        artifact_id: ArtifactId,
+        fence: u64,
+        step: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let core = &self.core;
+        core.check_alive()?;
+        let record = load_checkpoint(core, &artifact_id)?;
+        core.publication
+            .publish(record.sandbox_id, artifact_id, fence, step)
+            .map_err(|error| Core::<D>::subsystem("publication", "carry out a step", error))
+    }
+
+    /// The outcome of the job's last step is recorded: the publisher forgets it.
+    pub fn acknowledge_publication(&self, artifact_id: ArtifactId, fence: u64) -> Result<()> {
+        self.core
+            .publication
+            .acknowledge(artifact_id, fence)
+            .map_err(|error| Core::<D>::subsystem("publication", "forget a step", error))
+    }
+}
+
+#[cfg(test)]
+#[path = "remote.test.rs"]
+mod tests;

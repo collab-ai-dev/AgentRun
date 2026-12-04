@@ -1,0 +1,129 @@
+use std::sync::Arc;
+
+use agentrun_node_channel::net::v1 as wire;
+
+use super::*;
+use crate::judge::{Denials, Policy};
+
+pub(crate) fn listener(address: [u8; 4], port: u32) -> wire::Listener {
+    wire::Listener {
+        address: address.to_vec(),
+        port,
+    }
+}
+
+pub(crate) fn admit(mark: u32) -> wire::Admit {
+    wire::Admit {
+        identity: Some(wire::AdmissionIdentity {
+            network_epoch: "e1".into(),
+            sandbox_id: "sbx".into(),
+            generation: 3,
+            admission: 4,
+            mark,
+            policy_digest: String::new(),
+        }),
+        jail: None,
+        interface: "tap0".into(),
+        listeners: vec![listener([10, 240, 0, 1], 15_001)],
+        forwards: vec![wire::Forward {
+            guest: Some(listener([169, 254, 0, 21], 2_049)),
+            host: Some(listener([127, 0, 0, 1], 40_000)),
+        }],
+        exports: None,
+        counters: Some(wire::LinkCounters {
+            rx_bytes: 100,
+            rx_packets: 2,
+            tx_bytes: 50,
+            tx_packets: 1,
+        }),
+    }
+}
+
+fn judge() -> Judge {
+    Judge {
+        denials: Arc::new(Denials::of_lists("", "").unwrap()),
+        policy: Arc::new(Policy::allow_all()),
+    }
+}
+
+#[test]
+fn an_admit_becomes_an_admission() {
+    let admission = Admission::from_admit(&admit(7), judge(), 2, 1_000).unwrap();
+    assert_eq!(
+        admission.key(),
+        AdmissionKey {
+            epoch: "e1".into(),
+            mark: 7
+        }
+    );
+    assert_eq!(admission.execution().generation, 3);
+    assert!(admission.is_listener("10.240.0.1:15001".parse().unwrap()));
+    let forward = admission
+        .forward_of("169.254.0.21:2049".parse().unwrap())
+        .unwrap();
+    assert_eq!(forward.host, "127.0.0.1:40000".parse().unwrap());
+    assert_eq!(admission.baseline.unwrap().since_ms, 1_000);
+}
+
+#[test]
+fn malformed_admits_are_refused() {
+    let mut no_identity = admit(1);
+    no_identity.identity = None;
+    assert_eq!(
+        Admission::from_admit(&no_identity, judge(), 1, 0).unwrap_err(),
+        AdmitRefusal::Identity
+    );
+    let mut bad = admit(1);
+    bad.listeners.push(wire::Listener {
+        address: vec![1, 2, 3],
+        port: 1,
+    });
+    assert_eq!(
+        Admission::from_admit(&bad, judge(), 1, 0).unwrap_err(),
+        AdmitRefusal::Address
+    );
+    let mut many = admit(1);
+    many.forwards = (0..17).map(|_| many.forwards[0].clone()).collect();
+    assert_eq!(
+        Admission::from_admit(&many, judge(), 1, 0).unwrap_err(),
+        AdmitRefusal::Forwards
+    );
+}
+
+#[test]
+fn usage_counts_from_the_baseline_and_a_lower_counter_counts_zero() {
+    let baseline = Baseline {
+        counters: Counters {
+            rx_bytes: 100,
+            rx_packets: 2,
+            tx_bytes: 50,
+            tx_packets: 1,
+        },
+        since_ms: 5,
+    };
+    let traffic = baseline.traffic(&Counters {
+        rx_bytes: 160,
+        rx_packets: 3,
+        tx_bytes: 40,
+        tx_packets: 4,
+    });
+    assert_eq!(
+        traffic.from_guest_bytes, 60,
+        "what the TAP received is what the guest sent"
+    );
+    assert_eq!(traffic.from_guest_packets, 1);
+    assert_eq!(traffic.to_guest_bytes, 0);
+    assert_eq!(traffic.to_guest_packets, 3);
+    assert_eq!(traffic.since_ms, 5);
+}
+
+#[test]
+fn the_flow_budget_refuses_past_its_bound() {
+    let budget = FlowBudget::new(2);
+    let a = budget.take().unwrap();
+    let _b = budget.take().unwrap();
+    assert!(budget.take().is_none());
+    drop(a);
+    assert_eq!(budget.open(), 1);
+    assert!(budget.take().is_some());
+}

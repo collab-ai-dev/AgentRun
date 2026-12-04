@@ -1,0 +1,416 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Wed, 2 Dec 2026 08:00:38 +0800
+Subject: [PATCH] vmm: move each vCPU thread into a cgroup its parent prepared
+
+A resizable VM boots with more vCPUs than its size, and its guest may
+online them; the parent holds the vCPU threads alone to the size with
+`cpu.max` on a threaded child of the VMM's cgroup, so the VMM's other
+threads never wait behind the guest. A move of a thread into a cgroup by
+another process write-locks `cgroup_threadgroup_rwsem`, which every fork
+and exit on the host takes; a thread that writes `0` to
+`cgroup.threads` moves itself without that lock (Linux 6.0 or later).
+
+- `--vcpu-cgroup-fd <N>`: an inherited descriptor of a threaded
+  cgroup's `cgroup.threads`, open for writing. It is checked at start
+  (`fstatfs` must answer `CGROUP2_SUPER_MAGIC`, and `F_GETFL` must not
+  say read-only), else the process exits. It is never closed: the
+  kernel checks each move against the credentials it was opened with.
+- `PUT /vcpu-cgroup {"confine": true}` (unknown fields refused, `false`
+  refused), before a boot or a load; without the descriptor it answers
+  400, and after boot `OperationNotSupportedPostBoot`.
+- Each vCPU thread's first action on its VM, before its seccomp filter
+  and its first `KVM_RUN`, is `write(fd, "0", 1)`. A failed move aborts
+  the process: no guest instruction runs outside the cgroup.
+
+No seccomp rule changes: the vCPU filter allows `write`.
+
+Logic in `src/vmm/src/vstate/vcpu_cgroup.rs`.
+---
+ .../src/api_server/parsed_request.rs          |   2 +
+ src/firecracker/src/api_server/request/mod.rs |   1 +
+ .../src/api_server/request/vcpu_cgroup.rs     |  31 +++
+ src/firecracker/src/main.rs                   |  10 +
+ src/vmm/src/rpc_interface.rs                  |   8 +
+ src/vmm/src/vstate/mod.rs                     |   2 +
+ src/vmm/src/vstate/vcpu.rs                    |   1 +
+ src/vmm/src/vstate/vcpu_cgroup.rs             | 201 ++++++++++++++++++
+ 8 files changed, 256 insertions(+)
+ create mode 100644 src/firecracker/src/api_server/request/vcpu_cgroup.rs
+ create mode 100644 src/vmm/src/vstate/vcpu_cgroup.rs
+
+diff --git a/src/firecracker/src/api_server/parsed_request.rs b/src/firecracker/src/api_server/parsed_request.rs
+index b448f70..bf73717 100644
+--- a/src/firecracker/src/api_server/parsed_request.rs
++++ b/src/firecracker/src/api_server/parsed_request.rs
+@@ -28,6 +28,7 @@ use super::request::mmds::{parse_get_mmds, parse_patch_mmds, parse_put_mmds};
+ use super::request::net::{parse_patch_net, parse_put_net};
+ use super::request::pmem::{parse_patch_pmem, parse_put_pmem};
+ use super::request::snapshot::{parse_patch_vm_state, parse_put_snapshot};
++use super::request::vcpu_cgroup::parse_put_vcpu_cgroup;
+ use super::request::version::parse_get_version;
+ use super::request::vsock::parse_put_vsock;
+ use crate::api_server::request::hotplug::memory::{
+@@ -113,6 +114,7 @@ impl TryFrom<&Request> for ParsedRequest {
+             }
+             (Method::Put, "snapshot", Some(body)) => parse_put_snapshot(body, path_tokens.next()),
+             (Method::Put, "vsock", Some(body)) => parse_put_vsock(body),
++            (Method::Put, "vcpu-cgroup", Some(body)) => parse_put_vcpu_cgroup(body),
+             (Method::Put, "entropy", Some(body)) => parse_put_entropy(body),
+             (Method::Put, "hotplug", Some(body)) if path_tokens.next() == Some("memory") => {
+                 parse_put_memory_hotplug(body)
+diff --git a/src/firecracker/src/api_server/request/mod.rs b/src/firecracker/src/api_server/request/mod.rs
+index 9157210..f6ba4e9 100644
+--- a/src/firecracker/src/api_server/request/mod.rs
++++ b/src/firecracker/src/api_server/request/mod.rs
+@@ -18,6 +18,7 @@ pub mod net;
+ pub mod pmem;
+ pub mod serial;
+ pub mod snapshot;
++pub mod vcpu_cgroup;
+ pub mod version;
+ pub mod vsock;
+ pub use micro_http::{Body, Method, StatusCode};
+diff --git a/src/firecracker/src/api_server/request/vcpu_cgroup.rs b/src/firecracker/src/api_server/request/vcpu_cgroup.rs
+new file mode 100644
+index 0000000..b6c7979
+--- /dev/null
++++ b/src/firecracker/src/api_server/request/vcpu_cgroup.rs
+@@ -0,0 +1,31 @@
++// Copyright 2026 AgentRun authors.
++// SPDX-License-Identifier: Apache-2.0
++
++use vmm::rpc_interface::VmmAction;
++use vmm::vstate::vcpu_cgroup::VcpuCgroupConfig;
++
++use super::super::parsed_request::{ParsedRequest, RequestError};
++use super::Body;
++
++pub(crate) fn parse_put_vcpu_cgroup(body: &Body) -> Result<ParsedRequest, RequestError> {
++    let cfg = serde_json::from_slice::<VcpuCgroupConfig>(body.raw())?;
++    Ok(ParsedRequest::new_sync(VmmAction::ConfineVcpus(cfg)))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::api_server::parsed_request::tests::vmm_action_from_request;
++
++    #[test]
++    fn test_parse_put_vcpu_cgroup() {
++        parse_put_vcpu_cgroup(&Body::new("invalid")).unwrap_err();
++        parse_put_vcpu_cgroup(&Body::new(r#"{"confine": true, "other": 1}"#)).unwrap_err();
++        assert_eq!(
++            vmm_action_from_request(
++                parse_put_vcpu_cgroup(&Body::new(r#"{"confine": true}"#)).unwrap()
++            ),
++            VmmAction::ConfineVcpus(VcpuCgroupConfig { confine: true })
++        );
++    }
++}
+diff --git a/src/firecracker/src/main.rs b/src/firecracker/src/main.rs
+index f9121f7..a1dd4b7 100644
+--- a/src/firecracker/src/main.rs
++++ b/src/firecracker/src/main.rs
+@@ -82,6 +82,8 @@ enum MainError {
+     RunWithoutApiError(RunWithoutApiError),
+     /// Direct I/O: {0}
+     DirectIo(vmm::devices::virtio::block::virtio::direct::DirectError),
++    /// vCPU cgroup: {0}
++    VcpuCgroup(vmm::vstate::vcpu_cgroup::VcpuCgroupError),
+ }
+ 
+ #[derive(Debug, thiserror::Error, displaydoc::Display)]
+@@ -290,6 +292,11 @@ fn main_exec() -> Result<(), MainError> {
+                 Argument::new("direct-io-file")
+                     .takes_value(true)
+                     .help("Opens the drive of this regular file with O_DIRECT (benchmarks)."),
++            )
++            .arg(
++                Argument::new("vcpu-cgroup-fd")
++                    .takes_value(true)
++                    .help("An inherited descriptor of a threaded cgroup's cgroup.threads."),
+             );
+ 
+     arg_parser.parse_from_cmdline()?;
+@@ -351,6 +358,9 @@ fn main_exec() -> Result<(), MainError> {
+         vmm::devices::virtio::block::virtio::direct::set_file(std::path::Path::new(path))
+             .map_err(MainError::DirectIo)?;
+     }
++    if let Some(value) = arguments.single_value("vcpu-cgroup-fd") {
++        vmm::vstate::vcpu_cgroup::set_descriptor(value).map_err(MainError::VcpuCgroup)?;
++    }
+ 
+     #[cfg(feature = "fuzzing")]
+     warn_unrestricted!(
+diff --git a/src/vmm/src/rpc_interface.rs b/src/vmm/src/rpc_interface.rs
+index fb61980..5a1ee6f 100644
+--- a/src/vmm/src/rpc_interface.rs
++++ b/src/vmm/src/rpc_interface.rs
+@@ -161,6 +161,8 @@ pub enum VmmAction {
+     UpdateMachineConfiguration(MachineConfigUpdate),
+     /// Hot-unplug a device.
+     HotUnplugDevice(VirtioDeviceId, bool),
++    /// Move each vCPU thread into the cgroup the process was lent. Pre-boot only.
++    ConfineVcpus(crate::vstate::vcpu_cgroup::VcpuCgroupConfig),
+ }
+ 
+ /// Wrapper for all errors associated with VMM actions.
+@@ -210,6 +212,8 @@ pub enum VmmActionError {
+     NotSupported(String),
+     /// The requested operation is not supported after starting the microVM.
+     OperationNotSupportedPostBoot,
++    /// vCPU cgroup error: {0}
++    VcpuCgroup(#[from] crate::vstate::vcpu_cgroup::VcpuCgroupError),
+     /// The requested operation is not supported before starting the microVM.
+     OperationNotSupportedPreBoot,
+     /// Start microvm error: {0}
+@@ -524,6 +528,9 @@ impl<'a> PrebootApiController<'a> {
+                 )),
+             SetEntropyDevice(config) => self.set_entropy_device(config),
+             SetMemoryHotplugDevice(config) => self.set_memory_hotplug_device(config),
++            ConfineVcpus(config) => crate::vstate::vcpu_cgroup::confine(&config)
++                .map(|()| VmmData::Empty)
++                .map_err(VmmActionError::VcpuCgroup),
+             // Operations not allowed pre-boot.
+             CreateSnapshot(_)
+             | FlushMetrics
+@@ -916,6 +923,7 @@ impl RuntimeApiController {
+             | SetEntropyDevice(_)
+             | SetMemoryHotplugDevice(_)
+             | StartMicroVm
++            | ConfineVcpus(_)
+             | UpdateMachineConfiguration(_) => Err(VmmActionError::OperationNotSupportedPostBoot),
+         }
+     }
+diff --git a/src/vmm/src/vstate/mod.rs b/src/vmm/src/vstate/mod.rs
+index 0c96462..bdb3496 100644
+--- a/src/vmm/src/vstate/mod.rs
++++ b/src/vmm/src/vstate/mod.rs
+@@ -15,5 +15,7 @@ pub mod memory_slice;
+ pub mod resources;
+ /// Module with Vcpu implementation.
+ pub mod vcpu;
++/// vCPU threads in a cgroup the process's parent prepared.
++pub mod vcpu_cgroup;
+ /// Module with Vm implementation.
+ pub mod vm;
+diff --git a/src/vmm/src/vstate/vcpu.rs b/src/vmm/src/vstate/vcpu.rs
+index f8cfdda..a340418 100644
+--- a/src/vmm/src/vstate/vcpu.rs
++++ b/src/vmm/src/vstate/vcpu.rs
+@@ -193,6 +193,7 @@ impl Vcpu {
+         let vcpu_thread = thread::Builder::new()
+             .name(format!("fc_vcpu {}", self.kvm_vcpu.index))
+             .spawn(move || {
++                crate::vstate::vcpu_cgroup::move_current_thread();
+                 let filter = &*seccomp_filter;
+                 self.register_kick_signal_handler();
+                 // Synchronization to make sure thread local data is initialized.
+diff --git a/src/vmm/src/vstate/vcpu_cgroup.rs b/src/vmm/src/vstate/vcpu_cgroup.rs
+new file mode 100644
+index 0000000..d231ed0
+--- /dev/null
++++ b/src/vmm/src/vstate/vcpu_cgroup.rs
+@@ -0,0 +1,201 @@
++// Copyright 2026 AgentRun authors.
++// SPDX-License-Identifier: Apache-2.0
++
++//! vCPU threads in a cgroup the process's parent prepared.
++//!
++//! A move of a thread into a cgroup by another process write-locks the host-wide
++//! `cgroup_threadgroup_rwsem`, which every fork and exit takes; a thread that writes `0` to a
++//! threaded cgroup's `cgroup.threads` moves itself without it (Linux 6.0 or later). The parent
++//! lends the process a descriptor of that file, open for writing (`--vcpu-cgroup-fd <N>`); once
++//! `PUT /vcpu-cgroup {"confine": true}` asked for it before a boot or a load, each vCPU thread's
++//! first action on its VM, before its seccomp filter and its first `KVM_RUN`, is that write. A
++//! failed move aborts the process: no guest instruction runs outside the cgroup. The descriptor is
++//! never closed: the kernel checks each move against the credentials it was opened with.
++
++use std::os::fd::RawFd;
++use std::sync::OnceLock;
++use std::sync::atomic::{AtomicBool, Ordering};
++
++use serde::{Deserialize, Serialize};
++
++use crate::logger::error;
++
++/// `CGROUP2_SUPER_MAGIC`.
++const CGROUP2_SUPER_MAGIC: i64 = 0x6367_7270;
++
++static DESCRIPTOR: OnceLock<RawFd> = OnceLock::new();
++static CONFINED: AtomicBool = AtomicBool::new(false);
++
++/// Errors of the vCPU cgroup.
++#[derive(Debug, thiserror::Error, displaydoc::Display, PartialEq, Eq)]
++pub enum VcpuCgroupError {
++    /// --vcpu-cgroup-fd {0}: not a descriptor number above 2
++    BadNumber(String),
++    /// --vcpu-cgroup-fd {0}: fstatfs: {1}
++    Statfs(RawFd, String),
++    /// --vcpu-cgroup-fd {0}: not a file of a cgroup v2 filesystem
++    NotCgroup2(RawFd),
++    /// --vcpu-cgroup-fd {0}: F_GETFL: {1}
++    Flags(RawFd, String),
++    /// --vcpu-cgroup-fd {0}: opened read-only
++    ReadOnly(RawFd),
++    /// --vcpu-cgroup-fd was given twice
++    Twice,
++    /// The process was started without a vCPU cgroup descriptor (--vcpu-cgroup-fd)
++    NoDescriptor,
++    /// Only {{"confine": true}} confines the vCPU threads
++    NotConfine,
++}
++
++/// The body of `PUT /vcpu-cgroup`.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
++#[serde(deny_unknown_fields)]
++pub struct VcpuCgroupConfig {
++    /// Must be true: the vCPU threads move themselves into the cgroup.
++    pub confine: bool,
++}
++
++/// Takes the descriptor `value` names (`--vcpu-cgroup-fd`): a file of a cgroup v2 filesystem,
++/// not opened read-only.
++pub fn set_descriptor(value: &str) -> Result<(), VcpuCgroupError> {
++    let fd = value
++        .parse::<RawFd>()
++        .ok()
++        .filter(|fd| *fd > 2 && value.bytes().all(|b| b.is_ascii_digit()))
++        .ok_or_else(|| VcpuCgroupError::BadNumber(value.to_string()))?;
++    // SAFETY: fstatfs writes into the zeroed struct it is given.
++    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
++    // SAFETY: as above; the descriptor is checked by the call.
++    if unsafe { libc::fstatfs(fd, &mut stat) } < 0 {
++        return Err(VcpuCgroupError::Statfs(
++            fd,
++            std::io::Error::last_os_error().to_string(),
++        ));
++    }
++    #[allow(clippy::unnecessary_cast)]
++    if stat.f_type as i64 != CGROUP2_SUPER_MAGIC {
++        return Err(VcpuCgroupError::NotCgroup2(fd));
++    }
++    // SAFETY: F_GETFL on a descriptor checked above.
++    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
++    if flags < 0 {
++        return Err(VcpuCgroupError::Flags(
++            fd,
++            std::io::Error::last_os_error().to_string(),
++        ));
++    }
++    if flags & libc::O_ACCMODE == libc::O_RDONLY {
++        return Err(VcpuCgroupError::ReadOnly(fd));
++    }
++    DESCRIPTOR.set(fd).map_err(|_| VcpuCgroupError::Twice)
++}
++
++/// `PUT /vcpu-cgroup`: every vCPU thread of the VM the process builds next moves itself into the
++/// cgroup.
++pub fn confine(config: &VcpuCgroupConfig) -> Result<(), VcpuCgroupError> {
++    if !config.confine {
++        return Err(VcpuCgroupError::NotConfine);
++    }
++    if DESCRIPTOR.get().is_none() {
++        return Err(VcpuCgroupError::NoDescriptor);
++    }
++    CONFINED.store(true, Ordering::Release);
++    Ok(())
++}
++
++/// Whether the vCPU threads move themselves into the cgroup.
++pub fn confined() -> bool {
++    CONFINED.load(Ordering::Acquire)
++}
++
++/// Moves the calling vCPU thread into the cgroup where the vCPUs are confined: its first action
++/// on its VM. A failed move aborts the process.
++pub fn move_current_thread() {
++    if !confined() {
++        return;
++    }
++    let Some(&fd) = DESCRIPTOR.get() else {
++        return;
++    };
++    if let Err(err) = write_zero(fd) {
++        error!("A vCPU thread failed to move itself into its cgroup: {err}; aborting");
++        std::process::abort();
++    }
++}
++
++fn write_zero(fd: RawFd) -> std::io::Result<()> {
++    loop {
++        // SAFETY: writes one byte from a static buffer to a descriptor the process keeps open.
++        let ret = unsafe { libc::write(fd, b"0".as_ptr().cast(), 1) };
++        match ret {
++            1 => return Ok(()),
++            0 => return Err(std::io::Error::from(std::io::ErrorKind::WriteZero)),
++            _ => {
++                let err = std::io::Error::last_os_error();
++                if err.kind() != std::io::ErrorKind::Interrupted {
++                    return Err(err);
++                }
++            }
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use std::os::fd::AsRawFd;
++
++    use super::*;
++
++    #[test]
++    fn test_confine_needs_true() {
++        assert_eq!(
++            confine(&VcpuCgroupConfig { confine: false }),
++            Err(VcpuCgroupError::NotConfine)
++        );
++    }
++
++    #[test]
++    fn test_config_refuses_unknown_fields() {
++        serde_json::from_str::<VcpuCgroupConfig>(r#"{"confine": true, "x": 1}"#).unwrap_err();
++        serde_json::from_str::<VcpuCgroupConfig>(r#"{}"#).unwrap_err();
++        assert_eq!(
++            serde_json::from_str::<VcpuCgroupConfig>(r#"{"confine": true}"#).unwrap(),
++            VcpuCgroupConfig { confine: true }
++        );
++    }
++
++    #[test]
++    fn test_descriptor_checks() {
++        for bad in ["", "1", "2", "-4", "x", "3 "] {
++            assert!(matches!(
++                set_descriptor(bad),
++                Err(VcpuCgroupError::BadNumber(_))
++            ));
++        }
++        assert!(matches!(
++            set_descriptor("60000"),
++            Err(VcpuCgroupError::Statfs(60000, _))
++        ));
++        let file = std::fs::File::open("/proc/self/stat").unwrap();
++        assert_eq!(
++            set_descriptor(&file.as_raw_fd().to_string()),
++            Err(VcpuCgroupError::NotCgroup2(file.as_raw_fd()))
++        );
++        // A cgroup v2 file opened read-only is refused.
++        if let Ok(file) = std::fs::File::open("/sys/fs/cgroup/cgroup.procs") {
++            let fd = file.as_raw_fd();
++            match set_descriptor(&fd.to_string()) {
++                Err(VcpuCgroupError::ReadOnly(refused)) => assert_eq!(refused, fd),
++                // A host on cgroup v1 has no cgroup v2 file there.
++                Err(VcpuCgroupError::NotCgroup2(_)) => {}
++                other => panic!("unexpected: {other:?}"),
++            }
++        }
++    }
++
++    #[test]
++    fn test_move_without_confinement_does_nothing() {
++        assert!(!confined());
++        move_current_thread();
++    }
++}

@@ -1,0 +1,6 @@
+76e62c31fd1ce9a7923e7b0fe9f2ee1cb9e6ceaec377556fd70b380518f121b9  ../../../../../specs/proto/agent.proto
+46dabf9595a58af87200348af6aa094a32c73a23ed00dfd96e6e0bca8dad6df5  ../../../../tools/codegen/src/generate.rs
+f9473e4fa62480c9824dcc94ca759e2197c21a9c2b382951ba08ff8f7127b8c3  ../../../../tools/codegen/src/manifest.rs
+ca98b6fed11671e08b5293de772c364656f2931acb11bd757b514a70a662c99e  ../../../../tools/codegen/templates/build.rs
+ca98b6fed11671e08b5293de772c364656f2931acb11bd757b514a70a662c99e  ../../build.rs
+b16bdd272e537e252c41bb3abc8f66fe289829445a59fe8787119c36305f51f9  agentrun.agent.v1.rs

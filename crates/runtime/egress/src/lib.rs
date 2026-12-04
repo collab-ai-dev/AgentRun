@@ -1,0 +1,68 @@
+//! An egress worker: the process that carries the intercepted TCP and UDP of a bounded group of
+//! VM executions under each admission's policy.
+//!
+//! - Judgment ([`Judge`], [`Denials`], [`Policy`]): node-wide address denials before any
+//!   protocol byte, then the admission's policy by what a flow proves: a DNS query name and its
+//!   answers, an HTTP `Host`, a TLS server name, or the original destination alone.
+//! - Recognition ([`recognize`]), the ClientHello ([`tls`]), HTTP/1 checks ([`http1`]) and DNS
+//!   messages ([`dns`]): pure, bounded parsers.
+//! - The resolver of claimed names and its cache ([`Resolver`], [`ResolverCache`]); a
+//!   network's DNS servers and their order ([`servers`]).
+//! - The audit ([`AuditLog`], [`AuditRecord`]) and the denial log's bound ([`DenialLog`]).
+//! - Admissions, their forwards, flow budgets and usage ([`Admission`]); the worker's side of
+//!   the network channel ([`Worker`], [`channel`]).
+//! - The export server's names and tables ([`export`]), ONC RPC ([`rpc`]), its programs
+//!   ([`nfs`]), the user-space EROFS reader of its images ([`erofs`]) and the reads inside them
+//!   ([`images`]).
+//! - The kernel side ([`sys`]): Linux only, a typed refusal elsewhere.
+
+#![forbid(unsafe_code)]
+
+mod admission;
+mod audit;
+mod cache;
+pub mod channel;
+pub mod dns;
+pub mod erofs;
+mod error;
+pub mod export;
+pub mod exports;
+pub mod flow;
+pub mod http1;
+pub mod images;
+mod judge;
+pub mod live;
+mod metrics;
+pub mod nfs;
+mod recognize;
+pub mod rpc;
+mod serve;
+pub mod servers;
+mod settings;
+pub mod sys;
+pub mod tls;
+mod worker;
+
+pub use admission::{
+    Admission, AdmissionKey, AdmitRefusal, Baseline, Counters, ExecutionKey, FlowBudget,
+    FlowPermit, Forward, MAX_FORWARDS,
+};
+pub use audit::{
+    AuditDecision, AuditEvent, AuditLog, AuditProtocol, AuditRecord, AuditSubject, DENIAL_BURST,
+    DENIAL_REFILL, DENIAL_TOKEN, DenialLog, RECORDS_PER_WRITE, audit_path,
+};
+pub use cache::{
+    CACHE_BYTES, CACHE_ENTRIES, CACHE_SHARDS, CacheKey, DnsTransport, MAX_TTL, ResolveFailure,
+    Resolver, ResolverCache, SHARD_FLIGHTS,
+};
+pub use error::{EgressError, Result};
+pub use judge::{Denial, Denials, Judge, Policy, content_of, socket_of};
+pub use metrics::{EgressMetrics, METRICS};
+pub use recognize::{RECOGNITION_BOUND, Recognition, recognize};
+pub use serve::{HubBinder, MarkedDns, check_jail};
+pub use settings::{WorkerSettings, version_digest};
+pub use worker::{Binder, Bound, Worker, WorkerIdentity};
+
+#[cfg(test)]
+#[path = "support.test.rs"]
+mod support;

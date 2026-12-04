@@ -1,0 +1,69 @@
+//! Remote reads: how a node reads bytes it does not hold.
+//!
+//! - [`RangeBroker`]: a read answers from a complete local object, the sparse cache
+//!   ([`SparseCache`], each chunk checked by its CRC32C and fetched again alone when it fails), a
+//!   flight already fetching its chunks ([`Flight`]), or a new flight a fetch fills from the plan's
+//!   remote sources. A chunk crosses once.
+//! - [`RemoteSource`]: the durable origin ([`OriginSource`]), an object-storage origin
+//!   ([`ObjectStorageSource`]) or a peer, each behind one trait so the fetch logic runs against
+//!   fakes in tests.
+//! - [`SourcePlan`]: the built-in plan; attempts, races, hedges of one silent origin, retries
+//!   within a deadline.
+//! - [`RequestScheduler`]: every broker of a process draws its requests from one, demand outside
+//!   every budget; [`StartupFloor`] follows the origin.
+//! - Miss widening and streams ([`Streams`]), readahead, the window budget and write-behind rooms
+//!   ([`ByteRoom`]).
+//! - Peer discovery data ([`Discovery`], [`Holder`], [`PeerEndpoint`]) and [`ProviderChoice`].
+//! - [`BrokerObject`]: an object as the `ByteSource` layer readers read through.
+
+#![forbid(unsafe_code)]
+
+mod broker;
+mod budget;
+mod byte_source;
+mod cache;
+mod discovery;
+mod engine;
+mod error;
+mod fetch;
+mod flight;
+mod local;
+mod object;
+mod plan;
+mod provider;
+mod scheduler;
+mod source;
+mod stream;
+
+pub use broker::{
+    BrokerConfig, BrokerSettings, PeerSources, RangeBroker, ReadStats, ReadStatsSnapshot,
+};
+pub use budget::{ByteRoom, RoomGuard};
+pub use byte_source::BrokerObject;
+pub use cache::{ABSENT_MEMORY, CacheCounters, ChunkStore, SparseCache, WRITE_PIECE, run_records};
+pub use discovery::{
+    Discovery, Holder, INVENTORY_VALIDITY, InventoryClock, MAX_EXPIRY_AHEAD, MAX_HINTS,
+    MAX_INTERESTS, MAX_INVENTORY_DIGESTS, MAX_MEMBERS, MAX_SEED_DIGESTS, MAX_SEED_PEERS,
+    MAX_SEEDED_DIGESTS, PeerEndpoint, ProviderInventory, SEED_TTL, Seed,
+};
+pub use engine::{
+    BACKGROUND_WRITE_BEHIND, Engine, EngineSettings, GUEST_WRITE_BEHIND, HedgeTokens, WINDOW_BUDGET,
+};
+pub use error::{ReadError, Result};
+pub use flight::{Flight, FlightEnd};
+pub use local::{CompleteDirectory, CompleteObjects, Naming};
+pub use object::{BrokerKind, CHUNK, ObjectRef, ReadKind};
+pub use plan::{LoserDisposal, PlanMode, SourcePlan, built_in};
+pub use provider::{
+    InFlight, ProviderChoice, ProviderOutcome, ProviderRecord, Providers, SplitMix64,
+};
+pub use scheduler::{
+    BACKGROUND_BUDGET, DEMAND_CEILING, DemandCeiling, FLOOR_INTERVAL, FloorChange, GuestWait,
+    Permit, RequestClass, RequestScheduler, STARTUP_FLOOR, STARTUP_FLOOR_MAX, STARTUP_FLOOR_MIN,
+    SchedulerSettings, SchedulerSnapshot, StartupFloor,
+};
+pub use source::{
+    BoxFuture, FetchRequest, ObjectStorageAuth, ObjectStorageSource, OriginSource, Priority,
+    ProviderKey, RemoteSource, SourceBody, SourceFailure, SourceFault, SourceKind,
+};
+pub use stream::{Streams, Widening, WindowRules};

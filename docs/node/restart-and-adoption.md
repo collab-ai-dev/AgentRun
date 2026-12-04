@@ -1,0 +1,169 @@
+# Restart and adoption
+
+| Field | Value |
+|---|---|
+| Status | Normative. Proposed target design; no implementation exists. |
+| Scope | How a restarted control process enumerates and adopts surviving VMMs, devices, network state and holds; the owner lease; the recovery phases and what reopens admission; the restart of the remote and network processes |
+| Owner area | node |
+| Depends on | [node/control-process.md](control-process.md), [node/store.md](store.md), [lifecycle/failure-matrix.md](../lifecycle/failure-matrix.md), [vmm/README.md](../vmm/README.md#discovery-and-adoption) |
+
+## Rule
+
+A restart of a node process never ends a sandbox that a caller was answered about. A running guest
+is adopted. An outcome the node cannot prove is quarantined. A `creating` or `restoring` row that
+no caller was answered about is ended and recorded as cancelled, never recovered.
+
+## Owner lease
+
+Each VMM process has an **owner manifest** in its run directory, `<system_dir>/vms/<backend id>/owner.json`: JSON, written by the
+control process to a temporary file of mode 0600 and renamed into place (no `fsync`). It is written after the process holds its slot,
+its leaf's limits are set, its start ticks are read and its disks and memory are laid out, and **before** the VM is configured or started;
+a restore writes it the same way.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `version` | u32 | The manifest schema of the backend (Firecracker and Cloud Hypervisor each number their own) |
+| `backend_id` | text | The VM's backend ID |
+| `pid`, `process_start_ticks` | u32, u64 | The VMM process and its start time in clock ticks from `/proc/<pid>/stat` |
+| `owner_lease` | object | The owner claim below |
+| `template` | text | The template reference it booted from |
+| `network_adapter_profile_version` | u32 | The guest's network profile |
+| `io_engine` | `sync` or `async` | Firecracker only: the block engine |
+| `track_dirty_pages` | bool | Firecracker only: dirty-page tracking |
+| `written_pages` | `dirty_log` or `pagemap` | How the next capture learns the written pages ([node/memory/capture.md](memory/capture.md)) |
+| `spec` | object | The VM's IR ([vmm/README.md](../vmm/README.md)), with its current size: a resize writes the size reached here |
+| `netns_path` | text | The network namespace it runs in |
+| `tap_queue_fds` | array of int | Firecracker only: the TAP queue descriptors it was lent |
+| `memory` | object | `booted {base, top}`, `layered {base, top, devices}` or `paged`; a capture moves `top` to the sealed layer (or `base` to a full image) |
+| `attached_fs` | array | Cloud Hypervisor only: the file systems attached |
+
+The **owner claim** (`owner_lease`) is signed:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `version` | u8 | 1 |
+| `sandbox_id` | text | The sandbox |
+| `tenant` | text or null | The tenant |
+| `generation` | u64 | The row's execution generation at the start |
+| `nonce` | text | 32 random bytes as hexadecimal, new for each start |
+| `signature` | text | HMAC-SHA256 over the fields below, as hexadecimal |
+
+The MAC input is: the ASCII domain `agentrun-owner-lease-v1`; the version byte; the sandbox ID
+length-prefixed (8-byte big-endian length, then bytes); a byte 1 followed by the tenant
+length-prefixed, or a byte 0; the generation as 8 bytes big-endian; the nonce length-prefixed. The
+key is `<system_dir>/owner.key`: 32 random bytes, mode 0600, created once and linked into place
+atomically. A backend stores only the signed claim, never the key. Vectors:
+[vectors/node/owner-lease.valid.json](../vectors/node/README.md).
+
+A VMM is adopted only when its claim verifies against the node's key **and** names the row's
+sandbox, tenant and execution generation, **and** the process matches the manifest: the start ticks of `/proc/<pid>/stat` equal
+`process_start_ticks`, `/proc/<pid>/ns/net` has the device and inode of `netns_path`, and (Firecracker) `io_engine` and `track_dirty_pages`
+equal the node's (tracking is forced for a layered memory); Cloud Hypervisor also checks that the process runs as the VMM account. A live API
+socket with no manifest that verifies is reported with no owner, and the node quarantines it. A host power loss can lose the node database's last
+transactions; a claim of a generation that the row no longer names is then not adopted, so a lost
+tail never becomes double ownership.
+
+## Phases
+
+| Phase | What runs | What the node answers |
+|---|---|---|
+| Inventory | Rows matched to live VMMs, operations replayed, native network rebuilt, orphans reaped, launch ledger rebuilt, disk cuts finished, mount sessions reconciled | `/livez` and `/readyz` only; every other route `503` with `Retry-After: 1` |
+| Settling | Every adopted `running` guest is asked, 16 at a time, because adoption proves the process, not that the guest is usable. The question is the readiness handshake, bound to the sandbox, tenancy and execution and checked against the template's lower images, with no time bound; a pending environment is delivered after it. Only an answer that proves the guest unusable quarantines; anything else is asked again, 1 s doubling to 300 s | Every sandbox that owes nothing. A gated sandbox refuses mutations `503`; a kill passes. Admission stays closed (`recovering`). |
+| Serving | Every queued guest answered once, or `recovery.settle_deadline_secs` (30) passed | Everything. A sandbox whose guest has not answered stays gated on its own. |
+
+**What reopens admission**: the end of the settling phase clears `recovering`. Admission also
+needs every other fence reason cleared: `unreserved` once each reservation is rebuilt,
+`unaccounted` once no VMM lacks a row, `store_degraded` once a write probe lands, and no operator
+drain.
+
+## Inventory
+
+1. Close admission with the `recovering` fence; read the native network journal.
+
+2. Ask each VMM driver to reap the pool stock a previous process left.
+
+3. Discover live VMMs ([vmm/README.md](../vmm/README.md#discovery-and-adoption)): each driver lists the VMM
+processes in its cgroup tree with their run directories. Retry a driver whose discovery fails
+retryably, 1 s doubling to 30 s. A driver that reports two live VMMs under one ID refuses the
+start. Arm each native network record left `prepared` whose generation has a live VMM: a start
+journals its network `prepared` before the network's side effects and records it `active` only
+with its last write.
+
+4. For each row: adopt its VMM, replay its operation in flight, and decide what it still owes
+([Adoption evidence](#adoption-evidence)). A VMM that runs a `running` or `warm` row is watched
+for its exit from here.
+
+5. Record operations whose sandbox is gone.
+
+6. Reconcile native network resources that no row holds; reclaim orphan jails.
+
+7. Reap unpublished claims; hold VMMs that no row accounts for (`unaccounted`).
+
+8. Seal the native policy table; settle decoded memory images.
+
+9. Rebuild the launch ledger from the surviving executions.
+
+10. Finish the disk cuts that a previous process left in flight.
+
+Inventory that the store cannot record is taken again in place. A sandbox whose inventory was
+inconclusive holds its native addresses, so a new sandbox cannot take them. An interrupted create
+releases its native network after its VMM has ended and before its row is discarded. A VMM that
+does not end leaves the row `quarantined` with its backend ID, holding its resources. A network close
+that fails leaves the row as it was, and the next inventory pass ends it again.
+
+## Adoption evidence
+
+| Evidence | Result |
+|---|---|
+| An unrecorded kill of the sandbox in `<run_dir>/unrecorded-kills/` | Read before any rule below: the kill stands, the row is ended as the kill, and the sweep records it once the store takes writes. A `running` row with no VMM is not quarantined for it |
+| The guest answered and disqualified itself | Quarantined (warm stock is destroyed instead) |
+| A live VMM with no trustworthy owner claim, or a claim that does not verify | Quarantined; the row names the backend ID |
+| Two operations in flight, two VMMs claiming one sandbox, or a request that does not decode | Quarantined as ambiguous |
+| A transitional row (`pausing`, `resuming`, `snapshotting`, `forking`, `rolling_back`, `killing`) with no journal | Quarantined |
+| A live VMM with a verified claim one generation behind an `ended` row, or at a paused row's generation | Ended again; the row stays; the store keeps the charge until the VMM exits |
+| A `running` row with no VMM, or a paused or ended row with another live VMM | Quarantined |
+| A `running` row whose pager or immutable root base failed permanently | The VM is ended. A temporary remote restart waits for takeover; the disk's acknowledged writes remain in its local writer. |
+| A `warm` row with no VMM | Unwound |
+| A `creating` or `restoring` row | Ended, not recovered; a create's attempt is recorded cancelled |
+| A guest that did not answer, a driver call that failed, an origin or helper that failed | Kept unserved and asked again, 1 s doubling to 300 s, with no time limit |
+| A capture in flight of an adopted guest whose memory its launch serves (a memory device, a remote part, a decoded base image) | Refused `recovering` (retry after 1 s) until the node's launch registry holds the sandbox's launch again, which the restart rebuilds after every inventory; then taken again at once. A capture sealed on disk is sealed; otherwise the node runs the guest again and repeats the capture under the same operation, with recovery access. With no VMM adopted, the operation fails |
+
+## What the restart rebuilds
+
+| State | Rebuilt from |
+|---|---|
+| Live VMM handles and exit watches | Driver discovery and the owner claims |
+| Per-sandbox locks, the recovery gate, the warm index | Empty, then the rows |
+| The capacity ledger | The rows, then the surviving launches; the charge of VMMs that are still exiting from discovery |
+| Live placement offers, inbound holds | Empty: an offer or a hold that a restart lost is asked for again by its scheduler or its migration |
+| Network slots and admissions | The native network journal and the kernel objects it names ([node/network/topology.md](network/topology.md#restart)) |
+| Device memberships | The remote process's records ([node/remote-process.md](remote-process.md#health-and-restart)) |
+| Holds and pins of disk deltas | Their chain directories on disk ([node/disks/chains.md](disks/chains.md#holds)) |
+| The flat memory catalog | The files on disk, by an idempotent reconcile ([node/memory/layers.md](memory/layers.md#catalog)) |
+| Peer holdings that the range provider serves | The artifact rows that have a peer record |
+
+## Restart of the remote process
+
+The remote process restarts on its own (`Restart=always`, 100 ms). Its channel socket is kept in
+the systemd descriptor store. Every guest with remote memory or a remote root stalls until the new
+process reopens its backings; no guest ends. The new process adopts its ublk devices with the
+kernel's user-recovery flags and reopens each backing from its records
+([node/ublk-devices.md](remote-process.md#health-and-restart)). Meanwhile the control process withdraws remote
+facts and refuses starts that need a backing, retryably. A start that the node realizes locally is
+admitted.
+
+## Restart of the network process
+
+The network process restarts on its own (`Restart=always`, 100 ms). Its data-plane listener and
+channel socket are kept in the descriptor store, so new connections wait in the backlog. The
+connections it carried end. Owner ingress and user-space egress refuse, retryably, until the
+control process states the node again on the new channel. Kernel-enforced policy and NAT keep
+working, because they live in the kernel, not in the process ([node/network/README.md](network/README.md#restart)).
+
+## Host reboot
+
+After a host reboot the instance changes. The shards are another boot's and are removed unread; the
+node database forgets every sandbox in one transaction; no VMM survives. Recovery finds nothing to
+adopt. The control plane learns that the sandboxes are gone from the new instance's registration,
+or, under a pinned instance, from a roster that lacks them. A request for the old instance is
+refused at the first step of every create, take, restore and cancel.

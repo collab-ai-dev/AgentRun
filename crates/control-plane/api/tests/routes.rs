@@ -1,0 +1,1383 @@
+//! Every route of the API server against a real control store (SQLite, in memory), two fake
+//! nodes and a scripted placement step.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod support;
+
+use agentrun_cp_placement::engine::Reason;
+use agentrun_scheduling::Unplaced;
+use axum::http::{Method, StatusCode};
+use serde_json::json;
+use support::*;
+
+const NO_KEY: &[(&str, &str)] = &[];
+
+fn key(k: &str) -> [(&str, &str); 1] {
+    [("idempotency-key", k)]
+}
+
+#[tokio::test]
+async fn health_and_readiness() {
+    let cell = Cell::new().await;
+    assert_eq!(
+        cell.call(Method::GET, "/healthz", None, None).await.status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        cell.call(Method::GET, "/readyz", None, None).await.status,
+        StatusCode::OK
+    );
+    cell.placer
+        .ready
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        cell.call(Method::GET, "/readyz", None, None).await.status,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let unknown = cell
+        .call(Method::GET, "/v1/nothing", Some(TENANT_TOKEN), None)
+        .await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+    assert_eq!(unknown.body["code"], "not_found");
+}
+
+#[tokio::test]
+async fn authentication_and_authorization() {
+    let cell = Cell::new().await;
+    let none = cell.call(Method::GET, "/v1/sandboxes", None, None).await;
+    assert_eq!(none.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(none.body["code"], "unauthenticated");
+    assert!(none.header("x-agentrun-request-id").is_some());
+    assert_eq!(
+        none.body["request_id"],
+        none.header("x-agentrun-request-id").unwrap()
+    );
+    let wrong = cell
+        .call(
+            Method::GET,
+            "/v1/sandboxes",
+            Some("not-a-token-0123456789"),
+            None,
+        )
+        .await;
+    assert_eq!(wrong.status, StatusCode::UNAUTHORIZED);
+    let service = cell
+        .call(Method::GET, "/v1/sandboxes", Some(DP_TOKEN), None)
+        .await;
+    assert_eq!(service.status, StatusCode::UNAUTHORIZED);
+    let ok = cell
+        .call(Method::GET, "/v1/sandboxes", Some(TENANT_TOKEN), None)
+        .await;
+    assert_eq!(ok.status, StatusCode::OK, "{}", ok.body);
+}
+
+#[tokio::test]
+async fn a_revoked_tenant_is_forbidden() {
+    let cell = Cell::with(store_router(), "revoked = true").await;
+    let reply = cell
+        .call(Method::GET, "/v1/sandboxes", Some(OTHER_TOKEN), None)
+        .await;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN);
+    assert_eq!(reply.body["code"], "forbidden");
+}
+
+#[tokio::test]
+async fn create_answers_the_ready_sandbox_with_its_first_ticket() {
+    let cell = Cell::new().await;
+    let reply = cell
+        .call(
+            Method::POST,
+            "/v1/sandboxes",
+            Some(TENANT_TOKEN),
+            Some(json!({"source": {"kind": "boot", "template": "base", "vcpus": 2}, "labels": {"team": "a"}})),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+    let id = reply.body["sandbox_id"].as_str().unwrap();
+    assert_eq!(
+        reply.header("location"),
+        Some(format!("/v1/sandboxes/{id}").as_str())
+    );
+    assert_eq!(reply.body["served_from"], "template");
+    assert!(
+        reply.body["connect_ticket"]
+            .as_str()
+            .unwrap()
+            .starts_with("atk1.")
+    );
+    assert_eq!(
+        reply.body["data_plane"]["endpoint"],
+        "https://nodea.data.test:443"
+    );
+    let request = cell.placer.requests.lock()[0].clone();
+    assert_eq!(request.tenant, cell.tenant());
+    let workload: serde_json::Value = serde_json::from_slice(&request.workload).unwrap();
+    assert_eq!(workload["start"]["kind"], "boot_configured");
+    assert_eq!(workload["labels"]["team"], "a");
+    assert_eq!(workload["effective_lifecycle"]["ttl_secs"], 3600);
+    assert!(
+        workload["budget_ms"].as_u64().unwrap() <= 29_000,
+        "the return margin is kept back"
+    );
+    assert_eq!(request.request.get("vcpu"), 2_000);
+    // The published hint routes the next read.
+    let get = cell
+        .call(
+            Method::GET,
+            &format!("/v1/sandboxes/{id}"),
+            Some(TENANT_TOKEN),
+            None,
+        )
+        .await;
+    assert_eq!(get.status, StatusCode::OK);
+    assert_eq!(get.body["state"], "running");
+}
+
+#[tokio::test]
+async fn a_create_that_fails_over_to_a_second_node() {
+    let cell = Cell::new().await;
+    cell.placer.push(Script::Ready { on: 1 });
+    let reply = cell
+        .call(
+            Method::POST,
+            "/v1/sandboxes",
+            Some(TENANT_TOKEN),
+            Some(json!({"source": {"kind": "boot", "template": "base"}})),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+    let id = reply.body["sandbox_id"].as_str().unwrap();
+    assert!(
+        id.ends_with("node0002"),
+        "minted for the node that took it: {id}"
+    );
+    assert_eq!(
+        reply.body["data_plane"]["endpoint"],
+        "https://nodeb.data.test:443"
+    );
+    let get = cell
+        .call(
+            Method::GET,
+            &format!("/v1/sandboxes/{id}"),
+            Some(TENANT_TOKEN),
+            None,
+        )
+        .await;
+    assert_eq!(get.status, StatusCode::OK);
+    assert_eq!(get.body["labels"]["node"], "nodeb");
+}
+
+#[tokio::test]
+async fn an_ambiguous_create_names_every_attempt() {
+    let cell = Cell::new().await;
+    cell.placer.push(Script::Fail {
+        attempts: vec![0, 1],
+        why: Reason::Unplaced(Unplaced::OutcomeAmbiguous),
+    });
+    let reply = cell
+        .call(
+            Method::POST,
+            "/v1/sandboxes",
+            Some(TENANT_TOKEN),
+            Some(json!({"source": {"kind": "boot", "template": "base"}})),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(reply.body["code"], "create_outcome_ambiguous");
+    assert_eq!(reply.body["retryable"], false);
+    let operation = cell.placer.requests.lock()[0].operation;
+    let ids: Vec<String> = cell
+        .nodes
+        .iter()
+        .map(|n| n.attempt(cell.tenant(), operation).to_string())
+        .collect();
+    assert_eq!(reply.body["sandbox_ids"], json!(ids));
+}
+
+#[tokio::test]
+async fn an_approximate_quota_refuses_past_its_limit_and_a_failed_create_gives_its_charge_back() {
+    // globex holds an approximate quota of one sandbox; acme has none.
+    let cell = Cell::with(
+        store_router(),
+        "quota_mode = \"approx\"\nquota_limit = 1\n\n[redis]\nurl = \"redis://127.0.0.1:1\"\nkey_prefix = \"cp\"",
+    )
+    .await;
+    let create = || {
+        cell.call(
+            Method::POST,
+            "/v1/sandboxes",
+            Some(OTHER_TOKEN),
+            Some(json!({"source": {"kind": "boot", "template": "base"}})),
+        )
+    };
+    // A create that dispatched nothing leaves nothing: its charge comes back.
+    cell.placer.push(Script::Fail {
+        attempts: vec![],
+        why: Reason::Unplaced(Unplaced::NoCapacity),
+    });
+    let unplaced = create().await;
+    assert_eq!(
+        unplaced.body["code"], "capacity_unavailable",
+        "{}",
+        unplaced.body
+    );
+    let first = create().await;
+    assert_eq!(first.status, StatusCode::CREATED, "{}", first.body);
+    let second = create().await;
+    assert_eq!(
+        second.status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "{}",
+        second.body
+    );
+    assert_eq!(second.body["code"], "quota_exceeded");
+    // Two creates reached the placement step; the refused one did not.
+    assert_eq!(cell.placer.requests.lock().len(), 2);
+    // A tenant with no approximate quota is not counted.
+    for _ in 0..2 {
+        let reply = cell
+            .call(
+                Method::POST,
+                "/v1/sandboxes",
+                Some(TENANT_TOKEN),
+                Some(json!({"source": {"kind": "boot", "template": "base"}})),
+            )
+            .await;
+        assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+    }
+}
+
+#[tokio::test]
+async fn create_refusals() {
+    let cell = Cell::new().await;
+    cell.placer.push(Script::Fail {
+        attempts: vec![],
+        why: Reason::QueueFull,
+    });
+    let full = cell
+        .call(
+            Method::POST,
+            "/v1/sandboxes",
+            Some(TENANT_TOKEN),
+            Some(json!({"source": {"kind": "boot", "template": "base"}})),
+        )
+        .await;
+    assert_eq!(full.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(full.body["code"], "capacity_unavailable");
+    assert!(full.header("retry-after").is_some());
+    cell.placer.push(Script::Fail {
+        attempts: vec![0],
+        why: Reason::Unplaced(Unplaced::NoCapacity),
+    });
+    let none = cell
+        .call(
+            Method::POST,
+            "/v1/sandboxes",
+            Some(TENANT_TOKEN),
+            Some(json!({"source": {"kind": "boot", "template": "base"}})),
+        )
+        .await;
+    assert_eq!(none.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        none.body["sandbox_ids"].as_array().unwrap().len(),
+        1,
+        "a failed create names its attempt"
+    );
+    for body in [
+        json!({"source": {"kind": "boot", "template": "base"}, "timeout_secs": 31}),
+        json!({"source": {"kind": "boot", "template": "base", "vcpus": 64}}),
+        json!({"source": {"kind": "boot", "template": "base"}, "surprise": true}),
+        json!({"source": {"kind": "boot", "template": "base"}, "class": "best_effort", "lifecycle": {"ttl_secs": 0}}),
+    ] {
+        let reply = cell
+            .call(
+                Method::POST,
+                "/v1/sandboxes",
+                Some(TENANT_TOKEN),
+                Some(body.clone()),
+            )
+            .await;
+        assert_eq!(
+            reply.status,
+            StatusCode::BAD_REQUEST,
+            "{body}: {}",
+            reply.body
+        );
+    }
+    let unread = cell
+        .call(
+            Method::POST,
+            "/v1/sandboxes",
+            Some(TENANT_TOKEN),
+            Some(json!({"source": {"kind": "boot", "template": "tenant09/base"}})),
+        )
+        .await;
+    assert_eq!(unread.status, StatusCode::NOT_FOUND, "{}", unread.body);
+    let snapshot = cell
+        .call(
+            Method::POST,
+            "/v1/sandboxes",
+            Some(TENANT_TOKEN),
+            Some(json!({"source": {"kind": "restore", "from": {"kind": "snapshot", "snapshot": "art1-tenant01-0190f0e87c1a70008000000000000001"}, "template": "base"}})),
+        )
+        .await;
+    assert_eq!(
+        snapshot.status,
+        StatusCode::NOT_FOUND,
+        "a snapshot the caller may not read: {}",
+        snapshot.body
+    );
+}
+
+#[tokio::test]
+async fn reads_of_absent_or_foreign_sandboxes() {
+    let cell = Cell::new().await;
+    let id = cell.create().await;
+    let foreign = cell
+        .call(
+            Method::GET,
+            &format!("/v1/sandboxes/{id}"),
+            Some(OTHER_TOKEN),
+            None,
+        )
+        .await;
+    assert_eq!(
+        foreign.status,
+        StatusCode::NOT_FOUND,
+        "another tenant's sandbox is absent"
+    );
+    let malformed = cell
+        .call(Method::GET, "/v1/sandboxes/nope", Some(TENANT_TOKEN), None)
+        .await;
+    assert_eq!(malformed.status, StatusCode::NOT_FOUND);
+    let tenant = cell.tenant();
+    let absent = format!("ar1-{tenant}-0000000000000000000000009-node0001");
+    let reply = cell
+        .call(
+            Method::GET,
+            &format!("/v1/sandboxes/{absent}"),
+            Some(TENANT_TOKEN),
+            None,
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND, "{}", reply.body);
+}
+
+#[tokio::test]
+async fn list_reaches_every_node_and_names_the_unreached() {
+    let cell = Cell::new().await;
+    cell.placer.push(Script::Ready { on: 0 });
+    cell.placer.push(Script::Ready { on: 1 });
+    cell.create().await;
+    cell.create().await;
+    let all = cell
+        .call(Method::GET, "/v1/sandboxes", Some(TENANT_TOKEN), None)
+        .await;
+    assert_eq!(all.status, StatusCode::OK, "{}", all.body);
+    assert_eq!(all.body["sandboxes"].as_array().unwrap().len(), 2);
+    assert_eq!(all.body["unreached_nodes"], json!([]));
+    assert!(
+        all.body["sandboxes"][0].get("data_plane").is_none(),
+        "a list omits the data plane"
+    );
+    let filtered = cell
+        .call(
+            Method::GET,
+            "/v1/sandboxes?label=node%3Dnodeb&state=running",
+            Some(TENANT_TOKEN),
+            None,
+        )
+        .await;
+    assert_eq!(filtered.body["sandboxes"].as_array().unwrap().len(), 1);
+    let first = cell
+        .call(
+            Method::GET,
+            "/v1/sandboxes?limit=1",
+            Some(TENANT_TOKEN),
+            None,
+        )
+        .await;
+    assert_eq!(first.body["sandboxes"].as_array().unwrap().len(), 1);
+    let cursor = first.body["next_cursor"].as_str().unwrap().to_owned();
+    let second = cell
+        .call(
+            Method::GET,
+            &format!("/v1/sandboxes?limit=1&cursor={cursor}"),
+            Some(TENANT_TOKEN),
+            None,
+        )
+        .await;
+    assert_eq!(second.status, StatusCode::OK, "{}", second.body);
+    assert_eq!(second.body["sandboxes"].as_array().unwrap().len(), 1);
+    assert_ne!(
+        second.body["sandboxes"][0]["sandbox_id"],
+        first.body["sandboxes"][0]["sandbox_id"]
+    );
+    assert_eq!(second.body["next_cursor"], json!(null));
+    let others = cell
+        .call(Method::GET, "/v1/sandboxes", Some(OTHER_TOKEN), None)
+        .await;
+    assert_eq!(others.body["sandboxes"], json!([]));
+    cell.transport.remove("http://nodeb");
+    let partial = cell
+        .call(Method::GET, "/v1/sandboxes", Some(TENANT_TOKEN), None)
+        .await;
+    assert_eq!(partial.status, StatusCode::OK);
+    assert_eq!(partial.body["unreached_nodes"], json!(["nodeb"]));
+    let consistent = cell
+        .call(
+            Method::GET,
+            "/v1/sandboxes?consistent=true",
+            Some(TENANT_TOKEN),
+            None,
+        )
+        .await;
+    assert_eq!(consistent.status, StatusCode::SERVICE_UNAVAILABLE);
+    let bad = cell
+        .call(
+            Method::GET,
+            "/v1/sandboxes?limit=0",
+            Some(TENANT_TOKEN),
+            None,
+        )
+        .await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn mutations_are_idempotent_by_key() {
+    let cell = Cell::new().await;
+    let id = cell.create().await;
+    let touch = format!("/v1/sandboxes/{id}:touch");
+    let missing = cell
+        .call_with(Method::POST, &touch, Some(TENANT_TOKEN), None, NO_KEY)
+        .await;
+    assert_eq!(missing.status, StatusCode::BAD_REQUEST);
+    let first = cell
+        .call_with(Method::POST, &touch, Some(TENANT_TOKEN), None, &key("t-1"))
+        .await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+    assert!(first.header("idempotency-replayed").is_none());
+    let again = cell
+        .call_with(Method::POST, &touch, Some(TENANT_TOKEN), None, &key("t-1"))
+        .await;
+    assert_eq!(again.status, StatusCode::OK);
+    assert_eq!(again.header("idempotency-replayed"), Some("true"));
+    assert_eq!(again.body["expires_at_ms"], first.body["expires_at_ms"]);
+    let resize = format!("/v1/sandboxes/{id}:resize");
+    let grown = cell
+        .call_with(
+            Method::POST,
+            &resize,
+            Some(TENANT_TOKEN),
+            Some(json!({"vcpus": 4})),
+            &key("r-1"),
+        )
+        .await;
+    assert_eq!(grown.status, StatusCode::OK, "{}", grown.body);
+    assert_eq!(grown.body["vcpus"], 4);
+    let conflict = cell
+        .call_with(
+            Method::POST,
+            &resize,
+            Some(TENANT_TOKEN),
+            Some(json!({"vcpus": 8})),
+            &key("r-1"),
+        )
+        .await;
+    assert_eq!(conflict.status, StatusCode::CONFLICT);
+    assert_eq!(conflict.body["code"], "idempotency_conflict");
+}
+
+#[tokio::test]
+async fn lifecycle_verbs_reach_the_owner() {
+    let cell = Cell::new().await;
+    let id = cell.create().await;
+    let patch = cell
+        .call_with(
+            Method::PATCH,
+            &format!("/v1/sandboxes/{id}"),
+            Some(TENANT_TOKEN),
+            Some(json!({"labels": {"x": "y"}, "lifecycle": {"ttl_secs": 60}})),
+            &key("p-1"),
+        )
+        .await;
+    assert_eq!(patch.status, StatusCode::OK, "{}", patch.body);
+    assert_eq!(patch.body["labels"]["x"], "y");
+    assert_eq!(patch.body["effective_lifecycle"]["ttl_secs"], 60);
+    let paused = cell
+        .call_with(
+            Method::POST,
+            &format!("/v1/sandboxes/{id}:pause"),
+            Some(TENANT_TOKEN),
+            Some(json!({"kind": "filesystem_only"})),
+            &key("pa-1"),
+        )
+        .await;
+    assert_eq!(paused.status, StatusCode::OK, "{}", paused.body);
+    assert_eq!(paused.body["state"], "paused");
+    assert_eq!(paused.body["expires_at_ms"], json!(null));
+    let resumed = cell
+        .call_with(
+            Method::POST,
+            &format!("/v1/sandboxes/{id}:resume"),
+            Some(TENANT_TOKEN),
+            None,
+            &key("re-1"),
+        )
+        .await;
+    assert_eq!(resumed.status, StatusCode::OK, "{}", resumed.body);
+    assert_eq!(resumed.body["state"], "running");
+    // The node answers its ready answer; the record carries the run it names.
+    assert_eq!(
+        resumed.body["execution_id"],
+        agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(78)).to_string()
+    );
+    assert_eq!(resumed.body["application_start"], "restored");
+    assert_eq!(resumed.body["pause_kind"], json!(null));
+    assert_eq!(
+        resumed.body["labels"]["x"], "y",
+        "the rest of the record stays"
+    );
+    assert!(resumed.body["data_plane"]["endpoint"].is_string());
+    assert!(resumed.body["expires_at_ms"].is_number());
+    let replayed = cell
+        .call_with(
+            Method::POST,
+            &format!("/v1/sandboxes/{id}:resume"),
+            Some(TENANT_TOKEN),
+            None,
+            &key("re-1"),
+        )
+        .await;
+    assert_eq!(replayed.status, StatusCode::OK, "{}", replayed.body);
+    assert_eq!(replayed.body["execution_id"], resumed.body["execution_id"]);
+    let killed = cell
+        .call_with(
+            Method::DELETE,
+            &format!("/v1/sandboxes/{id}"),
+            Some(TENANT_TOKEN),
+            None,
+            &key("k-1"),
+        )
+        .await;
+    assert_eq!(killed.status, StatusCode::OK, "{}", killed.body);
+    assert_eq!(killed.body["state"], "killing");
+    let repeat = cell
+        .call_with(
+            Method::DELETE,
+            &format!("/v1/sandboxes/{id}"),
+            Some(TENANT_TOKEN),
+            None,
+            &key("k-1"),
+        )
+        .await;
+    assert_eq!(
+        repeat.status,
+        StatusCode::OK,
+        "a repeat answers the final record: {}",
+        repeat.body
+    );
+    assert_eq!(repeat.header("idempotency-replayed"), Some("true"));
+    let gone = cell
+        .call(
+            Method::GET,
+            &format!("/v1/sandboxes/{id}"),
+            Some(TENANT_TOKEN),
+            None,
+        )
+        .await;
+    assert_eq!(gone.status, StatusCode::GONE);
+    let late = cell
+        .call_with(
+            Method::POST,
+            &format!("/v1/sandboxes/{id}:touch"),
+            Some(TENANT_TOKEN),
+            None,
+            &key("t-9"),
+        )
+        .await;
+    assert_eq!(late.status, StatusCode::GONE);
+}
+
+#[tokio::test]
+async fn a_fork_is_an_operation_after_its_checks() {
+    let cell = Cell::new().await;
+    let id = cell.create().await;
+    let fork = cell
+        .call_with(
+            Method::POST,
+            &format!("/v1/sandboxes/{id}:fork"),
+            Some(TENANT_TOKEN),
+            Some(json!({"count": 2})),
+            &key("f-1"),
+        )
+        .await;
+    assert_eq!(fork.status, StatusCode::ACCEPTED, "{}", fork.body);
+    assert_eq!(fork.body["kind"], "fork");
+    let again = cell
+        .call_with(
+            Method::POST,
+            &format!("/v1/sandboxes/{id}:fork"),
+            Some(TENANT_TOKEN),
+            Some(json!({"count": 2})),
+            &key("f-1"),
+        )
+        .await;
+    assert_eq!(again.body["operation_id"], fork.body["operation_id"]);
+    assert_eq!(again.header("idempotency-replayed"), Some("true"));
+    let published = cell
+        .call_with(
+            Method::POST,
+            &format!("/v1/sandboxes/{id}:snapshot"),
+            Some(TENANT_TOKEN),
+            Some(json!({"publish": false})),
+            &key("s-1"),
+        )
+        .await;
+    assert_eq!(published.body["code"], "unsupported_combination");
+    let too_many = cell
+        .call_with(
+            Method::POST,
+            &format!("/v1/sandboxes/{id}:fork"),
+            Some(TENANT_TOKEN),
+            Some(json!({"count": 101})),
+            &key("f-2"),
+        )
+        .await;
+    assert_eq!(too_many.body["code"], "invalid_request");
+    let unknown = cell
+        .call_with(
+            Method::POST,
+            &format!("/v1/sandboxes/{id}:explode"),
+            Some(TENANT_TOKEN),
+            None,
+            &key("x"),
+        )
+        .await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn tickets_are_issued_and_rate_limited() {
+    let cell = Cell::new().await;
+    let id = cell.create().await;
+    let connect = cell
+        .call(
+            Method::POST,
+            &format!("/v1/sandboxes/{id}/connect"),
+            Some(TENANT_TOKEN),
+            None,
+        )
+        .await;
+    assert_eq!(connect.status, StatusCode::OK, "{}", connect.body);
+    assert_eq!(connect.body["sandbox_id"], id.to_string());
+    assert_eq!(connect.header("ratelimit-limit"), Some("2"));
+    assert_eq!(connect.header("ratelimit-remaining"), Some("1"));
+    let ingress = cell
+        .call(
+            Method::POST,
+            &format!("/v1/sandboxes/{id}/ingress"),
+            Some(TENANT_TOKEN),
+            Some(json!({"port": 8080})),
+        )
+        .await;
+    assert_eq!(ingress.status, StatusCode::OK, "{}", ingress.body);
+    assert!(ingress.body["url"].as_str().unwrap().starts_with(&format!(
+        "https://ingress.example.test/sandbox/{id}/8080/?cap=atk1."
+    )));
+    let limited = cell
+        .call(
+            Method::POST,
+            &format!("/v1/sandboxes/{id}/connect"),
+            Some(TENANT_TOKEN),
+            None,
+        )
+        .await;
+    assert_eq!(limited.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(limited.body["code"], "rate_limited");
+    assert!(
+        limited
+            .header("retry-after")
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+            >= 1
+    );
+    assert_eq!(limited.header("ratelimit-remaining"), Some("0"));
+    let other_group = cell
+        .call(
+            Method::GET,
+            &format!("/v1/sandboxes/{id}"),
+            Some(TENANT_TOKEN),
+            None,
+        )
+        .await;
+    assert_eq!(
+        other_group.status,
+        StatusCode::OK,
+        "another group is not limited"
+    );
+}
+
+#[tokio::test]
+async fn data_plane_metrics_and_roles() {
+    let cell = Cell::new().await;
+    let id = cell.create().await;
+    let table = cell
+        .call(
+            Method::GET,
+            "/internal/v1/data-plane/nodes",
+            Some(DP_TOKEN),
+            None,
+        )
+        .await;
+    assert_eq!(table.status, StatusCode::OK, "{}", table.body);
+    assert_eq!(table.body["nodes"][0]["node_tag"], "node0001");
+    assert_eq!(table.body["nodes"].as_array().unwrap().len(), 2);
+    let owner = cell
+        .call(
+            Method::GET,
+            &format!("/internal/v1/data-plane/sandboxes/{id}/owner"),
+            Some(DP_TOKEN),
+            None,
+        )
+        .await;
+    assert_eq!(owner.status, StatusCode::OK, "{}", owner.body);
+    assert_eq!(
+        owner.body["data_plane_address"],
+        "https://nodea.data.test:443"
+    );
+    let tenant = cell
+        .call(
+            Method::GET,
+            "/internal/v1/data-plane/nodes",
+            Some(TENANT_TOKEN),
+            None,
+        )
+        .await;
+    assert_eq!(tenant.status, StatusCode::FORBIDDEN);
+    let metrics = cell
+        .call(
+            Method::GET,
+            "/internal/v1/metrics",
+            Some(SCRAPER_TOKEN),
+            None,
+        )
+        .await;
+    assert_eq!(metrics.status, StatusCode::OK);
+    let none = cell
+        .call(Method::GET, "/internal/v1/metrics", None, None)
+        .await;
+    assert_eq!(none.status, StatusCode::UNAUTHORIZED);
+    let migration = cell
+        .call(
+            Method::POST,
+            "/internal/v1/migrations",
+            Some(OPERATOR_TOKEN),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(
+        migration.status,
+        StatusCode::FORBIDDEN,
+        "the operator is not the migrator"
+    );
+}
+
+#[tokio::test]
+async fn node_registration_checks_the_identity() {
+    let cell = Cell::new().await;
+    let a = &cell.nodes[0];
+    let b = &cell.nodes[1];
+    let mismatch = cell
+        .call(
+            Method::POST,
+            "/internal/v1/nodes/register",
+            Some(&b.identity_token),
+            Some(a.registration()),
+        )
+        .await;
+    assert_eq!(mismatch.status, StatusCode::FORBIDDEN);
+    let mut slow = a.registration();
+    slow["beat_interval_secs"] = json!(10);
+    let refused = cell
+        .call(
+            Method::POST,
+            "/internal/v1/nodes/register",
+            Some(&a.identity_token),
+            Some(slow),
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+    let again = cell
+        .call(
+            Method::POST,
+            "/internal/v1/nodes/register",
+            Some(&a.identity_token),
+            Some(a.registration()),
+        )
+        .await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.body);
+    assert_eq!(again.body["condemnations"], json!([]));
+}
+
+#[tokio::test]
+async fn node_commits_are_relayed_to_the_store_with_their_caller() {
+    let cell = Cell::new().await;
+    let a = &cell.nodes[0];
+    let body = json!({"sandbox_id": format!("ar1-{}-0000000000000000000000009-node0001", cell.tenant()), "tenancy": "0"});
+    let reply = cell
+        .call(
+            Method::POST,
+            "/internal/v1/replicas:release",
+            Some(&a.identity_token),
+            Some(body),
+        )
+        .await;
+    assert!(
+        reply.status.is_success() || reply.body["code"].is_string(),
+        "{}",
+        reply.body
+    );
+    let tenant = cell
+        .call(
+            Method::POST,
+            "/internal/v1/replicas:release",
+            Some(TENANT_TOKEN),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(tenant.status, StatusCode::FORBIDDEN);
+    let invalid = cell
+        .call(
+            Method::POST,
+            "/internal/v1/archives:commit",
+            Some(&a.identity_token),
+            Some(json!({"nope": 1})),
+        )
+        .await;
+    assert_eq!(invalid.status, StatusCode::BAD_REQUEST);
+    assert_eq!(invalid.body["code"], "invalid_request");
+}
+
+#[tokio::test]
+async fn operations_snapshots_and_toolkits_read_the_store() {
+    let cell = Cell::new().await;
+    for path in [
+        "/v1/operations/0190f0e87c1a70008000000000000001",
+        // UUID text has one spelling: another names no operation.
+        "/v1/operations/0190f0e8-7c1a-7000-8000-000000000001",
+    ] {
+        let op = cell.call(Method::GET, path, Some(TENANT_TOKEN), None).await;
+        assert_eq!(op.status, StatusCode::NOT_FOUND, "{}", op.body);
+    }
+    let snapshots = cell
+        .call(Method::GET, "/v1/snapshots", Some(TENANT_TOKEN), None)
+        .await;
+    assert_eq!(snapshots.status, StatusCode::OK, "{}", snapshots.body);
+    assert_eq!(snapshots.body["snapshots"], json!([]));
+    let toolkits = cell
+        .call(Method::GET, "/v1/toolkits", Some(TENANT_TOKEN), None)
+        .await;
+    assert_eq!(toolkits.status, StatusCode::OK, "{}", toolkits.body);
+    let profiles = cell
+        .call(Method::GET, "/v1/warm-profiles", Some(TENANT_TOKEN), None)
+        .await;
+    assert_eq!(profiles.status, StatusCode::OK, "{}", profiles.body);
+    let templates = cell
+        .call(Method::GET, "/v1/templates", Some(TENANT_TOKEN), None)
+        .await;
+    assert_eq!(templates.status, StatusCode::OK, "{}", templates.body);
+}
+
+#[tokio::test]
+async fn network_policy_versions_are_content_idempotent() {
+    let cell = Cell::new().await;
+    let path = "/v1/network-policies/web/versions/v1";
+    let document = json!({"allow": {"mode": "none"}, "deny": []});
+    let first = cell
+        .call(
+            Method::PUT,
+            path,
+            Some(TENANT_TOKEN),
+            Some(document.clone()),
+        )
+        .await;
+    assert_eq!(first.status, StatusCode::CREATED, "{}", first.body);
+    assert_eq!(first.body["state"], "active");
+    let same = cell
+        .call(Method::PUT, path, Some(TENANT_TOKEN), Some(document))
+        .await;
+    assert_eq!(same.status, StatusCode::OK, "{}", same.body);
+    let other = cell
+        .call(
+            Method::PUT,
+            path,
+            Some(TENANT_TOKEN),
+            Some(json!({"allow": {"mode": "unrestricted"}, "deny": []})),
+        )
+        .await;
+    assert_eq!(other.status, StatusCode::CONFLICT, "{}", other.body);
+    let read = cell.call(Method::GET, path, Some(TENANT_TOKEN), None).await;
+    assert_eq!(read.status, StatusCode::OK);
+    let foreign = cell.call(Method::GET, path, Some(OTHER_TOKEN), None).await;
+    assert_eq!(foreign.status, StatusCode::NOT_FOUND, "{}", foreign.body);
+    let listed = cell
+        .call(
+            Method::GET,
+            "/v1/network-policies",
+            Some(TENANT_TOKEN),
+            None,
+        )
+        .await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    let retired = cell
+        .call_with(
+            Method::DELETE,
+            path,
+            Some(TENANT_TOKEN),
+            None,
+            &key("ret-1"),
+        )
+        .await;
+    assert_eq!(retired.status, StatusCode::OK, "{}", retired.body);
+    assert_eq!(retired.body["state"], "retired");
+}
+
+#[tokio::test]
+async fn the_e2b_facade_is_mounted_under_its_prefix() {
+    let cell = Cell::new().await;
+    cell.create().await;
+    let listed = cell
+        .call_with(
+            Method::GET,
+            "/e2b/v2/sandboxes",
+            None,
+            None,
+            &[("x-api-key", E2B_KEY)],
+        )
+        .await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    assert_eq!(listed.body.as_array().unwrap().len(), 1);
+    let refused = cell
+        .call(Method::GET, "/e2b/v2/sandboxes", None, None)
+        .await;
+    assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+    let wrong = cell
+        .call_with(
+            Method::GET,
+            "/e2b/v2/sandboxes",
+            None,
+            None,
+            &[(
+                "x-api-key",
+                "e2b_ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+            )],
+        )
+        .await;
+    assert_eq!(wrong.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn a_node_asks_which_names_have_a_present_copy_on_its_origin() {
+    use agentrun_cp_store::backend::{Access, Row, Value};
+    use agentrun_cp_store::logic::copies;
+    use agentrun_cp_store::schema::Table;
+    use agentrun_identity::{CopyId, ObjectDigest, Uuid};
+
+    let (router, store) = store_router_and_store();
+    let cell = Cell::with(router, "").await;
+    let a = &cell.nodes[0];
+    let name = |seed: u8| ObjectDigest::from_bytes([seed; 32]).to_string();
+    let copy = |seed: u8| {
+        let mut bytes = [seed; 16];
+        bytes[6] = 0x70;
+        bytes[8] = 0x80;
+        CopyId::from_uuid(Uuid::from_bytes(bytes))
+    };
+    let (absent, condemned, present) = (name(1), name(2), name(3));
+    let held = copy(4);
+    let (doomed_name, doomed_key) = (condemned.clone(), copies::copy_key(&condemned, &copy(5)));
+    let held_name = present.clone();
+    store
+        .call_blocking(Access::Write, &|tx| {
+            copies::record_present(tx, "o1", &held_name, &held, "art")?;
+            tx.insert(&Row::new(
+                Table::ArtifactCopies,
+                vec![
+                    Value::text("o1"),
+                    Value::text(&doomed_key),
+                    Value::text(&doomed_name),
+                    Value::Null,
+                    Value::text("condemned"),
+                ],
+            )?)
+        })
+        .unwrap();
+    let path = "/internal/v1/origins/o1/copies:present";
+    let body = json!({"names": [absent, condemned, present]});
+    let answer = cell
+        .call(
+            Method::POST,
+            path,
+            Some(&a.identity_token),
+            Some(body.clone()),
+        )
+        .await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+    assert_eq!(
+        answer.body,
+        json!({"copies": [
+            {"name": absent, "copy": null},
+            {"name": condemned, "copy": null},
+            {"name": present, "copy": held.to_string()},
+        ]}),
+        "absent and condemned answer none; a present copy answers its key suffix"
+    );
+
+    let anonymous = cell
+        .call(Method::POST, path, None, Some(body.clone()))
+        .await;
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+    let tenant = cell
+        .call(Method::POST, path, Some(TENANT_TOKEN), Some(body.clone()))
+        .await;
+    assert_eq!(tenant.status, StatusCode::FORBIDDEN);
+
+    let too_many: Vec<String> = (0..4_097u32)
+        .map(|i| {
+            let mut bytes = [0u8; 32];
+            bytes[..4].copy_from_slice(&i.to_be_bytes());
+            ObjectDigest::from_bytes(bytes).to_string()
+        })
+        .collect();
+    for (path, body) in [
+        (path, json!({"names": []})),
+        (path, json!({"names": too_many})),
+        (path, json!({"names": ["sha256:not-hex"]})),
+        (path, json!({"names": ["blobs/x"]})),
+        (path, json!({"names": [absent, absent]})),
+        (
+            "/internal/v1/origins/Not_An_Origin/copies:present",
+            body.clone(),
+        ),
+    ] {
+        let refused = cell
+            .call(Method::POST, path, Some(&a.identity_token), Some(body))
+            .await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
+        assert_eq!(refused.body["code"], "invalid_request");
+    }
+}
+
+#[tokio::test]
+async fn a_template_publication_is_refused_before_anything_is_staged() {
+    let cell = Cell::new().await;
+    let id = cell.create().await;
+    let publish = |body: serde_json::Value, k: &'static str| {
+        let cell = &cell;
+        async move {
+            cell.call_with(
+                Method::POST,
+                &format!("/v1/sandboxes/{id}:template"),
+                Some(TENANT_TOKEN),
+                Some(body),
+                &key(k),
+            )
+            .await
+        }
+    };
+    // A sandbox of a node's own template booted no registered version.
+    let bare = publish(json!({"name": "python", "origin": "o"}), "p-1").await;
+    assert_eq!(
+        bare.body["code"], "unsupported_combination",
+        "{}",
+        bare.body
+    );
+    let memory = publish(
+        json!({"name": "python", "origin": "o", "memory": "source"}),
+        "p-2",
+    )
+    .await;
+    assert_eq!(
+        memory.body["code"], "unsupported_combination",
+        "{}",
+        memory.body
+    );
+    let audience = publish(
+        json!({"name": "python", "origin": "o", "published": true, "grants": ["t0b1c2d3"]}),
+        "p-3",
+    )
+    .await;
+    assert_eq!(
+        audience.body["code"], "invalid_request",
+        "{}",
+        audience.body
+    );
+    let name = publish(json!({"name": "-bad", "origin": "o"}), "p-4").await;
+    assert_eq!(name.body["code"], "invalid_request", "{}", name.body);
+}
+
+#[tokio::test]
+async fn a_live_policy_update_reaches_the_owner_under_the_run_s_own_network() {
+    let cell = Cell::new().await;
+    let id = cell.create().await;
+    let path = format!("/v1/sandboxes/{id}/network-policy");
+    let update = json!({
+        "expected_revision": 1,
+        "policy": {
+            "restrictions": [],
+            "inline": {"allow": {"mode": "rules", "rules": [{"transport": "tcp", "cidrs": ["198.51.100.0/24"], "ports": [{"first": 443, "last": 443}]}]}, "deny": []},
+        },
+    });
+    let missing = cell
+        .call_with(
+            Method::PUT,
+            &path,
+            Some(TENANT_TOKEN),
+            Some(update.clone()),
+            NO_KEY,
+        )
+        .await;
+    assert_eq!(missing.status, StatusCode::BAD_REQUEST);
+    let applied = cell
+        .call_with(
+            Method::PUT,
+            &path,
+            Some(TENANT_TOKEN),
+            Some(update.clone()),
+            &key("np-1"),
+        )
+        .await;
+    assert_eq!(applied.status, StatusCode::OK, "{}", applied.body);
+    assert_eq!(applied.body["phase"], "applied");
+    assert_eq!(applied.body["recorded_revision"], 2);
+    let sent: Vec<_> = cell
+        .nodes
+        .iter()
+        .flat_map(|node| node.policy_updates.lock().clone())
+        .collect();
+    assert_eq!(sent.len(), 1);
+    let sent = &sent[0];
+    assert_eq!(sent.expected_revision, 1);
+    // The selection is resolved as a create's: the inline content and its digest.
+    assert!(sent.network.inline.is_some());
+    assert!(sent.network.policy.inline_digest.is_some());
+    let again = cell
+        .call_with(
+            Method::PUT,
+            &path,
+            Some(TENANT_TOKEN),
+            Some(update),
+            &key("np-1"),
+        )
+        .await;
+    assert_eq!(again.status, StatusCode::OK);
+    assert_eq!(again.header("idempotency-replayed"), Some("true"));
+}
+
+#[tokio::test]
+async fn a_startup_build_is_the_owner_s_and_names_a_version_it_may_read() {
+    let cell = Cell::new().await;
+    let owner = cell.tenant();
+    let build = |path: String, body: serde_json::Value, k: &'static str| {
+        let cell = &cell;
+        async move {
+            cell.call_with(Method::POST, &path, Some(TENANT_TOKEN), Some(body), &key(k))
+                .await
+        }
+    };
+    let missing = cell
+        .call_with(
+            Method::POST,
+            &format!("/v1/templates/{owner}/python/startup"),
+            Some(TENANT_TOKEN),
+            Some(json!({})),
+            NO_KEY,
+        )
+        .await;
+    assert_eq!(missing.status, StatusCode::BAD_REQUEST, "{}", missing.body);
+    // Another tenant's template is not the caller's to build; an unknown one is not found.
+    let foreign = build(
+        "/v1/templates/t0b1c2d3/python/startup".to_owned(),
+        json!({}),
+        "s-1",
+    )
+    .await;
+    assert_eq!(foreign.status, StatusCode::NOT_FOUND, "{}", foreign.body);
+    let unknown = build(
+        format!("/v1/templates/{owner}/python/startup"),
+        json!({"version": 2, "vcpus": 1}),
+        "s-2",
+    )
+    .await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND, "{}", unknown.body);
+    let wrong = build(
+        format!("/v1/templates/{owner}/python/startup"),
+        json!({"vcpus": 0}),
+        "s-3",
+    )
+    .await;
+    assert_eq!(wrong.status, StatusCode::BAD_REQUEST, "{}", wrong.body);
+}
+
+#[tokio::test]
+async fn a_toolkit_build_keeps_no_key_and_its_toolkit_mounts_and_exports() {
+    let cell = Cell::new().await;
+    let source = |secret: &str| {
+        json!({
+            "source": {
+                "url": "https://Tools.Example.com/kit.tar?sig=abc",
+                "access_key_id": "AKID",
+                "secret_access_key": secret
+            },
+            "format": "tar",
+            "description": "linters"
+        })
+    };
+    let build = |body: serde_json::Value, k: &'static str| {
+        let cell = &cell;
+        async move {
+            cell.call_with(
+                Method::POST,
+                "/v1/toolkits",
+                Some(TENANT_TOKEN),
+                Some(body),
+                &key(k),
+            )
+            .await
+        }
+    };
+    // No host is allowed yet.
+    let refused = build(source("s3cr3t"), "tk-0").await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
+    store_admin(
+        &cell.store,
+        Method::PUT,
+        "/internal/v1/toolkits/hosts",
+        json!({"hosts": ["tools.example.com"]}),
+    )
+    .await;
+    let accepted = build(source("s3cr3t"), "tk-1").await;
+    assert_eq!(accepted.status, StatusCode::ACCEPTED, "{}", accepted.body);
+    assert_eq!(accepted.body["toolkit"]["state"], "building");
+    let toolkit = accepted.body["toolkit"]["toolkit_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let operation = accepted.body["operation"]["operation_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        accepted.header("location"),
+        Some(format!("/v1/operations/{operation}").as_str())
+    );
+    let sent: Vec<_> = cell
+        .nodes
+        .iter()
+        .flat_map(|node| node.toolkit_builds.lock().clone())
+        .collect();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].toolkit, toolkit);
+    assert_eq!(sent[0].source.secret_access_key.as_deref(), Some("s3cr3t"));
+    assert_eq!(
+        sent[0].source.url,
+        "https://Tools.Example.com/kit.tar?sig=abc"
+    );
+    assert_eq!(sent[0].allowed_hosts, ["tools.example.com"]);
+    // The key is not part of the request's identity: another key replays the build, sent again.
+    let again = build(source("another"), "tk-1").await;
+    assert_eq!(again.status, StatusCode::ACCEPTED, "{}", again.body);
+    assert_eq!(again.header("idempotency-replayed"), Some("true"));
+    assert_eq!(again.body["toolkit"]["toolkit_id"], toolkit.as_str());
+
+    // A create mounting a toolkit still building is a retryable conflict.
+    let create = |body: serde_json::Value| {
+        let cell = &cell;
+        async move {
+            cell.call(
+                Method::POST,
+                "/v1/sandboxes",
+                Some(TENANT_TOKEN),
+                Some(body),
+            )
+            .await
+        }
+    };
+    let mounted = json!({
+        "source": {"kind": "boot", "template": "base"},
+        "toolkits": [{"toolkit": toolkit, "path": "/opt/linters"}],
+        "exports": "/opt/exports"
+    });
+    let building = create(mounted.clone()).await;
+    assert_eq!(building.status, StatusCode::CONFLICT, "{}", building.body);
+    assert_eq!(building.body["retryable"], true);
+    store_admin(
+        &cell.store,
+        Method::POST,
+        &format!("/internal/v1/toolkits/{toolkit}:ready"),
+        json!({
+            "operation_id": operation,
+            "digest": format!("sha256:{}", "b".repeat(64)),
+            "size_bytes": 4096,
+            "origin": "toolkits/b"
+        }),
+    )
+    .await;
+    let nested = json!({
+        "source": {"kind": "boot", "template": "base"},
+        "toolkits": [{"toolkit": toolkit, "path": "/opt/exports/linters"}],
+        "exports": "/opt/exports"
+    });
+    let refused = create(nested).await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
+    let twice = json!({
+        "source": {"kind": "boot", "template": "base"},
+        "toolkits": [{"toolkit": toolkit, "path": "/opt/a"}, {"toolkit": toolkit, "path": "/opt/b"}]
+    });
+    assert_eq!(create(twice).await.status, StatusCode::BAD_REQUEST);
+    let created = create(mounted).await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let request = cell.placer.requests.lock().last().unwrap().clone();
+    let workload: serde_json::Value = serde_json::from_slice(&request.workload).unwrap();
+    let start = &workload["start"];
+    assert_eq!(start["export_path"], "/opt/exports");
+    assert_eq!(start["toolkit_mounts"][0]["toolkit"], toolkit.as_str());
+    assert_eq!(start["toolkit_mounts"][0]["index"], 0);
+    assert_eq!(start["toolkit_mounts"][0]["mode"], "ro");
+    assert_eq!(start["toolkit_mounts"][0]["size_bytes"], 4096);
+
+    // An export reaches the owner with the toolkit's image.
+    let id = created.body["sandbox_id"].as_str().unwrap().to_owned();
+    let exported = cell
+        .call_with(
+            Method::POST,
+            &format!("/v1/sandboxes/{id}/exports"),
+            Some(TENANT_TOKEN),
+            Some(json!({"toolkit": toolkit, "as": "linters"})),
+            &key("ex-1"),
+        )
+        .await;
+    assert_eq!(exported.status, StatusCode::OK, "{}", exported.body);
+    assert_eq!(exported.body["exports"][0]["name"], "linters");
+    let sent: Vec<_> = cell
+        .nodes
+        .iter()
+        .flat_map(|node| node.exports.lock().clone())
+        .collect();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].size_bytes, 4096);
+    let foreign = cell
+        .call_with(
+            Method::POST,
+            &format!("/v1/sandboxes/{id}/exports"),
+            Some(TENANT_TOKEN),
+            Some(json!({"toolkit": "art1-t0b1c2d3-0190000000008000800000000000000a", "as": "x"})),
+            &key("ex-2"),
+        )
+        .await;
+    assert_eq!(foreign.status, StatusCode::NOT_FOUND, "{}", foreign.body);
+}

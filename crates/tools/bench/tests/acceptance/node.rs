@@ -1,0 +1,897 @@
+//! A node of the harness: the daemon's control process over the simulated backend and its
+//! network process, both in this process, on localhost ports of their own, with the guests'
+//! workload behind every VM's agent port. A crash halts the control process where it stands
+//! and leaves its VMs running in the simulated host, which outlives it as a host outlives a
+//! `SIGKILL`ed control process; a restart starts a new control process over the same files and
+//! host, which takes inventory and adopts them.
+//!
+//! Over a real backend ([`crate::real`]) the node's processes are the daemon's binary run as
+//! child processes, its guests real guests, and a crash a `SIGKILL`.
+
+use std::net::SocketAddr;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use agentrun_daemon::control::{self, ControlProcess};
+use agentrun_daemon::start::RunMode;
+use agentrun_daemon::systemd::Manager;
+use agentrun_node::subsystems::TemplateRecord;
+use agentrun_node_config::NodeConfiguration;
+use agentrun_vmm_simulated::{SimBackend, SimHost};
+use tokio_util::sync::CancellationToken;
+
+use crate::guest::HostWorkload;
+use crate::real::{KillPoint, Notify, Proc, RealHost, SIM_ONLY};
+use crate::runner::Outcome;
+
+/// The tenant every scenario's sandboxes belong to.
+pub const TENANT: &str = "t0a1b2c3";
+/// Another tenant.
+pub const OTHER_TENANT: &str = "t9z8y7x6";
+/// The template every scenario boots: a node-local template, by its local name.
+pub const TEMPLATE: &str = "base";
+/// The tenant's bearer.
+pub const TENANT_TOKEN: &str = "acme-tenant-token-0123456789";
+/// The other tenant's bearer.
+pub const OTHER_TOKEN: &str = "globex-tenant-token-0123456789";
+/// The operator's bearer.
+pub const ADMIN_TOKEN: &str = "operator-admin-token-0123456789";
+/// The cell's bearer on the node control API.
+pub const CONTROL_TOKEN: &str = "cell-control-token-0123456789";
+/// The forwarded metadata key: 32 bytes as unpadded base64url.
+pub const FORWARDING_KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
+
+/// The runtime every guest's agent serves on: guests outlive the control processes.
+pub fn guest_runtime() -> tokio::runtime::Handle {
+    static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RUNTIME
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_name("acceptance-guests")
+                .enable_all()
+                .build()
+                .unwrap_or_else(|error| panic!("the guests' runtime: {error}"))
+        })
+        .handle()
+        .clone()
+}
+
+/// Every directory a node or a cell of this run made: removed when the run ends, even where a
+/// scenario that never answered still holds its node.
+static MADE: parking_lot::Mutex<Vec<PathBuf>> = parking_lot::Mutex::new(Vec::new());
+
+/// A short directory under `/tmp` (the sockets under it fit `sun_path`), removed at the run's
+/// end; over a real backend under the kit's directory, a disk.
+pub fn short_dir(prefix: &str) -> Result<tempfile::TempDir, String> {
+    let base = if crate::real::is_real() {
+        crate::real::kit()?.dir.clone()
+    } else {
+        PathBuf::from("/tmp")
+    };
+    let dir = tempfile::Builder::new()
+        .prefix(prefix)
+        .disable_cleanup(std::env::var_os("AGENTRUN_ACCEPTANCE_KEEP").is_some())
+        .tempdir_in(&base)
+        .map_err(|e| format!("a directory under /tmp: {e}"))?;
+    MADE.lock().push(dir.path().to_path_buf());
+    Ok(dir)
+}
+
+/// Removes every directory of the run that is still there.
+pub fn remove_leftovers() {
+    if std::env::var_os("AGENTRUN_ACCEPTANCE_KEEP").is_some() {
+        return;
+    }
+    for dir in MADE.lock().drain(..) {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// The ports [`free_port`] hands out: below every platform's ephemeral range (Linux's starts at
+/// 32,768, macOS's at 49,152), so no outgoing connection's source port takes one between its
+/// pick and the bind of the process it is written for.
+const PICKED_PORTS: std::ops::Range<u16> = 20_000..32_000;
+
+/// The next port [`free_port`] tries, an offset into [`PICKED_PORTS`]; it only advances, so
+/// two scenarios on two threads are never handed one port.
+static NEXT_PORT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+
+/// A free localhost port: one no other pick of this process was handed, and that binds now.
+pub fn free_port() -> Result<u16, String> {
+    use std::sync::atomic::Ordering;
+    let span = u32::from(PICKED_PORTS.end - PICKED_PORTS.start);
+    // Each harness process starts at a place of its own, so two harnesses on one host rarely
+    // walk the same ports.
+    let start = (std::process::id().wrapping_mul(7_919)) % span;
+    let _ = NEXT_PORT.compare_exchange(u32::MAX, start, Ordering::Relaxed, Ordering::Relaxed);
+    for _ in 0..span {
+        let offset = NEXT_PORT.fetch_add(1, Ordering::Relaxed) % span;
+        let port = PICKED_PORTS.start + u16::try_from(offset).map_err(|e| e.to_string())?;
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return Ok(port);
+        }
+    }
+    Err(format!("no free localhost port in {PICKED_PORTS:?}"))
+}
+
+/// Writes a secret file (mode 0600).
+pub fn secret(path: &Path, text: &str) -> Result<(), String> {
+    std::fs::write(path, text).map_err(|e| format!("write {}: {e}", path.display()))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("restrict {}: {e}", path.display()))
+}
+
+/// A runtime that, dropped, waits for nothing: a thread held at a breakpoint never returns, as
+/// a killed process's never does.
+pub struct Runtime(Option<tokio::runtime::Runtime>);
+
+impl Runtime {
+    /// A runtime of `threads` workers named `name`.
+    pub fn new(name: &str, threads: usize) -> Result<Runtime, String> {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(threads)
+            .thread_name(name)
+            .enable_all()
+            .build()
+            .map(|runtime| Runtime(Some(runtime)))
+            .map_err(|e| format!("the runtime {name}: {e}"))
+    }
+}
+
+impl std::ops::Deref for Runtime {
+    type Target = tokio::runtime::Runtime;
+
+    fn deref(&self) -> &tokio::runtime::Runtime {
+        self.0.as_ref().expect("a runtime is held until its drop")
+    }
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.0.take() {
+            runtime.shutdown_background();
+        }
+    }
+}
+
+/// Polls `check` every 20 ms until it holds or `bound` passes.
+pub fn until(what: &str, bound: Duration, mut check: impl FnMut() -> bool) -> Outcome {
+    let deadline = Instant::now() + bound;
+    while !check() {
+        if Instant::now() > deadline {
+            return Err(format!("{what}: not within {} ms", bound.as_millis()));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
+}
+
+/// How a node is set up.
+#[derive(Clone, Debug)]
+pub struct NodeSetup {
+    /// Its node ID.
+    pub name: String,
+    /// The cell it registers with, where it is managed: the API server's address.
+    pub cell: Option<String>,
+    /// Text appended to the node file.
+    pub extra: String,
+}
+
+/// What a managed node holds of its cell.
+#[derive(Clone, Debug)]
+pub struct Managed {
+    /// Its incarnation, as the cell admits it.
+    pub instance: String,
+    /// The fact listener's port.
+    pub fact_port: u16,
+    /// The cell's ticket key.
+    pub ticket_key: PathBuf,
+    /// The node's bearer to the cell.
+    pub identity_token: String,
+    /// The cell's bearer to the node.
+    pub control_token: String,
+    /// The cell's durable origin: a directory every node of the cell shares.
+    pub origin: PathBuf,
+    /// The control and fact addresses the node states to the cell, where links stand in front
+    /// of its listeners.
+    pub advertise: Option<(SocketAddr, SocketAddr)>,
+}
+
+impl NodeSetup {
+    /// A standalone node.
+    pub fn standalone(name: &str) -> NodeSetup {
+        NodeSetup {
+            name: name.to_owned(),
+            cell: None,
+            extra: String::new(),
+        }
+    }
+}
+
+/// A node's host: the simulated host its VMMs run in, or the real host's VMMs of the node.
+#[derive(Debug)]
+pub enum Host {
+    Sim(SimHost),
+    Real(RealHost),
+}
+
+/// Where an operation is stopped: the simulated host's breakpoint at a driver call, or a kill
+/// point armed in a real control process.
+#[derive(Debug)]
+pub enum Breakpoint {
+    Sim(agentrun_vmm_simulated::Breakpoint),
+    Real(KillPoint),
+    /// A kill point that could not be armed, and why.
+    Missing(&'static str, String),
+}
+
+impl Breakpoint {
+    /// The driver call or kill point it stops at.
+    pub fn call(&self) -> &'static str {
+        match self {
+            Breakpoint::Sim(breakpoint) => breakpoint.call(),
+            Breakpoint::Real(point) => point.name(),
+            Breakpoint::Missing(call, _) => call,
+        }
+    }
+
+    /// Waits until an operation stands there (over a real backend: died there).
+    pub fn wait_held(&self, timeout: Duration) -> bool {
+        match self {
+            Breakpoint::Sim(breakpoint) => breakpoint.wait_held(timeout),
+            Breakpoint::Real(point) => point.wait_held(timeout),
+            Breakpoint::Missing(call, why) => {
+                eprintln!("the kill point at {call} is not armed: {why}");
+                false
+            }
+        }
+    }
+
+    /// Lets a held operation go on.
+    pub fn release(&self) {
+        if let Breakpoint::Sim(breakpoint) = self {
+            breakpoint.release();
+        }
+    }
+}
+
+impl Host {
+    /// The simulated host, which a scenario that injects its faults needs.
+    pub fn sim(&self) -> Result<&SimHost, String> {
+        match self {
+            Host::Sim(host) => Ok(host),
+            Host::Real(_) => Err(format!(
+                "{SIM_ONLY}the scenario injects a fault of the simulated host"
+            )),
+        }
+    }
+
+    /// The VMMs that run.
+    pub fn live(&self) -> Vec<agentrun_identity::BackendId> {
+        match self {
+            Host::Sim(host) => host.live(),
+            Host::Real(host) => host.live(),
+        }
+    }
+
+    /// Stops operations at `call`'s `edge`; over a real backend, at the kill point there.
+    pub fn break_at(
+        &self,
+        call: &'static str,
+        edge: agentrun_vmm_simulated::Edge,
+        vm: Option<agentrun_identity::BackendId>,
+    ) -> Breakpoint {
+        match self {
+            Host::Sim(host) => Breakpoint::Sim(host.break_at(call, edge, vm)),
+            Host::Real(_) => {
+                let entry = edge == agentrun_vmm_simulated::Edge::Entry;
+                match crate::real::kill_point_of(call, entry) {
+                    Some(name) => self.kill_point(name),
+                    None => Breakpoint::Missing(call, format!("no kill point at {call}")),
+                }
+            }
+        }
+    }
+
+    /// Kill point `name` armed in the running control process (over a real backend only).
+    pub fn kill_point(&self, name: &'static str) -> Breakpoint {
+        match self {
+            Host::Sim(_) => {
+                Breakpoint::Missing(name, "the simulated host breaks at driver calls".to_owned())
+            }
+            Host::Real(host) => match host.kill_point(name) {
+                Ok(point) => Breakpoint::Real(point),
+                Err(why) => Breakpoint::Missing(name, why),
+            },
+        }
+    }
+
+    /// Stops a VMM (`SIGSTOP`).
+    pub fn stop_vmm(&self, vmm: agentrun_identity::BackendId) -> bool {
+        match self {
+            Host::Sim(host) => host.stop_vmm(vmm),
+            Host::Real(host) => host.stop_vmm(vmm),
+        }
+    }
+
+    /// Continues a stopped VMM.
+    pub fn continue_vmm(&self, vmm: agentrun_identity::BackendId) -> bool {
+        match self {
+            Host::Sim(host) => host.continue_vmm(vmm),
+            Host::Real(host) => host.continue_vmm(vmm),
+        }
+    }
+
+    /// Kills a VMM as a crash would.
+    pub fn crash(&self, vmm: agentrun_identity::BackendId) -> bool {
+        match self {
+            Host::Sim(host) => host.crash(vmm),
+            Host::Real(host) => host.crash(vmm),
+        }
+    }
+}
+
+/// A node's control process: in this process over the simulated backend, else the daemon's.
+enum Control {
+    Sim(ControlProcess<SimBackend>),
+    Real(Proc),
+}
+
+/// A node's network or remote process: a thread of this process, or the daemon's.
+enum Side {
+    Thread(CancellationToken, std::thread::JoinHandle<()>),
+    Real(Proc),
+}
+
+impl Side {
+    fn stop(self) {
+        match self {
+            Side::Thread(stop, thread) => {
+                stop.cancel();
+                let _ = thread.join();
+            }
+            Side::Real(process) => process.stop(Duration::from_secs(10)),
+        }
+    }
+}
+
+/// One node.
+pub struct Node {
+    pub setup: NodeSetup,
+    _dir: tempfile::TempDir,
+    pub root: PathBuf,
+    pub configuration: NodeConfiguration,
+    pub host: Host,
+    pub workload: Arc<HostWorkload>,
+    pub runtime: Runtime,
+    pub api: SocketAddr,
+    pub data: SocketAddr,
+    control: Option<Control>,
+    net: Option<Side>,
+    remote: Option<Side>,
+}
+
+impl std::fmt::Debug for Node {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Node")
+            .field("name", &self.setup.name)
+            .field("api", &self.api)
+            .finish_non_exhaustive()
+    }
+}
+
+fn node_file(
+    setup: &NodeSetup,
+    managed: Option<&Managed>,
+    root: &Path,
+    api: u16,
+    data: u16,
+) -> Result<String, String> {
+    let ticket_key = managed.map_or_else(
+        || format!("{}/system/ticket.pub", root.display()),
+        |managed| managed.ticket_key.display().to_string(),
+    );
+    let kid = if managed.is_some() { "k1" } else { "dev" };
+    let origin = managed.map_or_else(
+        || format!("{}/origin", root.display()),
+        |managed| managed.origin.display().to_string(),
+    );
+    let root_path = root;
+    let root = root.display();
+    let advertise = managed
+        .and_then(|managed| managed.advertise)
+        .map_or_else(String::new, |(control, _)| {
+            format!("advertise = \"{control}\"\n")
+        });
+    let managed = match (&setup.cell, managed) {
+        (Some(cell), Some(managed)) => {
+            let mut text = format!(
+                "managed = true\ninstance_uid = \"{}\"\ncontrol_plane_url = \"{cell}\"\nnode_token_file = \"{root}/node.token\"\nheartbeat_interval_secs = 1\nfact_listen = \"127.0.0.1:{}\"\nfact_transport = \"tls\"\n",
+                managed.instance, managed.fact_port
+            );
+            if let Some((_, fact)) = managed.advertise {
+                text.push_str(&format!("fact_advertise = \"{fact}\"\n"));
+            }
+            text
+        }
+        _ => String::new(),
+    };
+    let tenants = if setup.cell.is_none() {
+        format!(
+            "\n[[auth.tenants]]\nname = \"{TENANT}\"\ntoken_file = \"{root}/tenant.token\"\n\n[[auth.tenants]]\nname = \"{OTHER_TENANT}\"\ntoken_file = \"{root}/other.token\"\n"
+        )
+    } else {
+        String::new()
+    };
+    let seed = if setup.cell.is_none() {
+        format!("ticket_seed_file = \"{root}/system/ticket.seed\"\nticket_kid = \"dev\"\n")
+    } else {
+        String::new()
+    };
+    let vmm = if crate::real::is_real() {
+        crate::real::node_file_sections(TEMPLATE, root_path, &setup.name)?
+    } else {
+        "[vmm]\nbackend = \"simulated\"\n".to_owned()
+    };
+    let _ = root_path;
+    Ok(format!(
+        r#"[node]
+node_id = "{name}"
+system_dir = "{root}/system"
+run_dir = "{root}/run"
+stop_drain_secs = 1
+{managed}
+[api]
+listen = "127.0.0.1:{api}"
+{advertise}
+{vmm}
+
+[auth]
+{seed}ticket_keys = [{{ kid = "{kid}", public_key_file = "{ticket_key}" }}]
+admin_token_file = "{root}/admin.token"
+control_token_file = "{root}/control.token"
+{tenants}
+[network.ingress]
+listen = "127.0.0.1:{data}"
+forwarded_metadata_key_file = "{root}/forwarding.key"
+
+[artifact_storage.origin]
+kind = "filesystem"
+id = "origin-a"
+root = "{origin}"
+{extra}"#,
+        name = setup.name,
+        extra = setup.extra,
+    ))
+}
+
+/// The template disk's size.
+const TEMPLATE_DISK_MIB: u64 = 1_024;
+
+/// The record of the template every scenario boots, as the template's registration leaves it:
+/// the test VM description of the simulated backend, its disk an ext4 filesystem.
+pub fn template_record(dir: &Path, reference: &str) -> Result<TemplateRecord, String> {
+    let spec = agentrun_vmm_ir::test_support::linux_spec(&dir.display().to_string())
+        .map_err(|e| e.to_string())?;
+    Ok(TemplateRecord {
+        reference: reference.to_owned(),
+        identity: Some(serde_json::json!({ "root": "sha256:acceptance" })),
+        spec,
+        disk_mib: TEMPLATE_DISK_MIB,
+        disk_base: Some(template_disk(dir)?),
+        kernel: None,
+        boot_args: "console=off".to_owned(),
+        before_checkpoint: true,
+        after_restore: true,
+        agent_wire: 1,
+        network_adapter_profile_version: 1,
+    })
+}
+
+/// The template's disk base in `dir`, written once: a sparse file of the disk's size holding
+/// an ext4 superblock (4 KiB blocks) and holes past it, as an empty filesystem a guest formats
+/// reads to the node; a handoff then moves the disk as a chain of what the guest wrote.
+fn template_disk(dir: &Path) -> Result<PathBuf, String> {
+    let path = dir.join("template-disk.ext4");
+    if std::fs::metadata(&path).is_ok_and(|meta| meta.len() == TEMPLATE_DISK_MIB << 20) {
+        return Ok(path);
+    }
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let staged = dir.join(format!(".template-disk.{}.tmp", std::process::id()));
+    let file = std::fs::File::create(&staged).map_err(|e| e.to_string())?;
+    file.set_len(TEMPLATE_DISK_MIB << 20)
+        .map_err(|e| e.to_string())?;
+    let mut superblock = [0u8; 1024];
+    // s_log_block_size 2 (4 KiB blocks), then the magic.
+    superblock[0x18] = 2;
+    superblock[0x38..0x3a].copy_from_slice(&0xEF53u16.to_le_bytes());
+    std::os::unix::fs::FileExt::write_all_at(&file, &superblock, 1024)
+        .map_err(|e| e.to_string())?;
+    drop(file);
+    std::fs::rename(&staged, &path).map_err(|e| e.to_string())?;
+    Ok(path)
+}
+
+/// The file name of a template record.
+fn record_name(reference: &str) -> String {
+    let mut name = String::new();
+    for byte in reference.bytes() {
+        if byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' {
+            name.push(char::from(byte));
+        } else {
+            name.push_str(&format!("%{byte:02x}"));
+        }
+    }
+    name.push_str(".json");
+    name
+}
+
+impl Node {
+    /// A standalone node set up as `setup` says, not yet started.
+    pub fn new(setup: NodeSetup) -> Result<Node, String> {
+        Node::build(setup, None)
+    }
+
+    /// A managed node of a cell, not yet started.
+    pub fn managed(setup: NodeSetup, managed: Managed) -> Result<Node, String> {
+        Node::build(setup, Some(managed))
+    }
+
+    fn build(setup: NodeSetup, managed: Option<Managed>) -> Result<Node, String> {
+        let dir = short_dir("ar")?;
+        let root = dir.path().to_path_buf();
+        let api = free_port()?;
+        let data = free_port()?;
+        let text = node_file(&setup, managed.as_ref(), &root, api, data)?;
+        std::fs::write(root.join("node.toml"), &text).map_err(|e| e.to_string())?;
+        let configuration = NodeConfiguration::parse(&text).map_err(|e| e.to_string())?;
+        configuration
+            .validate()
+            .map_err(|e| format!("the node file: {e}"))?;
+        secret(&root.join("tenant.token"), TENANT_TOKEN)?;
+        secret(&root.join("other.token"), OTHER_TOKEN)?;
+        secret(&root.join("admin.token"), ADMIN_TOKEN)?;
+        match &managed {
+            Some(managed) => {
+                secret(&root.join("control.token"), &managed.control_token)?;
+                secret(&root.join("node.token"), &managed.identity_token)?;
+            }
+            None => {
+                secret(&root.join("control.token"), CONTROL_TOKEN)?;
+                secret(
+                    &root.join("node.token"),
+                    &format!("{}-identity-token-0123456789", setup.name),
+                )?;
+            }
+        }
+        secret(&root.join("forwarding.key"), FORWARDING_KEY)?;
+        std::fs::create_dir_all(root.join("system")).map_err(|e| e.to_string())?;
+        if setup.cell.is_none() {
+            control::mint_dev_ticket_key(&configuration).map_err(|e| e.to_string())?;
+        }
+        let workload = Arc::new(HostWorkload::new(&root.join("guests"), guest_runtime()));
+        let host = if crate::real::is_real() {
+            Host::Real(RealHost::new(
+                &setup.name,
+                &configuration.node.system_dir,
+                &log_path(&root, "debugger"),
+            ))
+        } else {
+            let host = SimHost::shared(&configuration.node.system_dir);
+            host.run_workload(Arc::clone(&workload) as _);
+            Host::Sim(host)
+        };
+        let runtime = Runtime::new(&format!("node-{}", setup.name), 2)?;
+        let node = Node {
+            setup,
+            _dir: dir,
+            root,
+            configuration,
+            host,
+            workload,
+            runtime,
+            api: SocketAddr::from(([127, 0, 0, 1], api)),
+            data: SocketAddr::from(([127, 0, 0, 1], data)),
+            control: None,
+            net: None,
+            remote: None,
+        };
+        if !crate::real::is_real() {
+            node.install_template(TEMPLATE)?;
+        }
+        Ok(node)
+    }
+
+    /// A standalone node, started.
+    pub fn standalone(name: &str) -> Result<Node, String> {
+        let mut node = Node::new(NodeSetup::standalone(name))?;
+        node.start()?;
+        Ok(node)
+    }
+
+    /// Writes the record of template `reference` where the node's assembly reads it.
+    pub fn install_template(&self, reference: &str) -> Result<(), String> {
+        crate::real::needs_sim("the scenario installs a template record of the simulated backend")?;
+        let dir = self.configuration.node.system_dir.join("templates");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let record = template_record(&self.root.join("images"), reference)?;
+        let bytes = serde_json::to_vec_pretty(&record).map_err(|e| e.to_string())?;
+        std::fs::write(dir.join(record_name(reference)), bytes).map_err(|e| e.to_string())
+    }
+
+    /// Starts the network and remote processes (each on a thread of its own) and the control
+    /// process.
+    pub fn start(&mut self) -> Outcome {
+        if self.net.is_none() {
+            self.start_net()?;
+        }
+        if self.remote.is_none() {
+            self.start_remote()?;
+        }
+        self.start_control()
+    }
+
+    /// Starts the remote process.
+    pub fn start_remote(&mut self) -> Outcome {
+        let socket = self.configuration.node.run_dir.join("remote.sock");
+        if crate::real::is_real() {
+            let mut process = Proc::spawn(
+                &["remote", "--config", &self.node_file()],
+                &log_path(&self.root, "remote"),
+                None,
+            )?;
+            let waited = until(
+                "the remote process listens",
+                Duration::from_secs(60),
+                || {
+                    std::os::unix::net::UnixStream::connect(&socket).is_ok()
+                        || process.ended().is_some()
+                },
+            );
+            if let Some(ended) = process.ended() {
+                return Err(ended);
+            }
+            self.remote = Some(Side::Real(process));
+            return waited;
+        }
+        let stop = CancellationToken::new();
+        let configuration = self.configuration.clone();
+        let token = stop.clone();
+        let thread = std::thread::Builder::new()
+            .name(format!("remote-{}", self.setup.name))
+            .spawn(move || {
+                if let Err(error) = agentrun_daemon::remote::run(
+                    &configuration,
+                    Arc::new(Manager::none()),
+                    token,
+                    RunMode::EMBEDDED,
+                ) {
+                    eprintln!("the remote process ended: {error}");
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        self.remote = Some(Side::Thread(stop, thread));
+        until(
+            "the remote process listens",
+            Duration::from_secs(20),
+            || std::os::unix::net::UnixStream::connect(&socket).is_ok(),
+        )
+    }
+
+    /// Stops the remote process.
+    pub fn stop_remote(&mut self) {
+        if let Some(side) = self.remote.take() {
+            side.stop();
+        }
+    }
+
+    /// Starts the network process.
+    pub fn start_net(&mut self) -> Outcome {
+        if crate::real::is_real() {
+            let data = self.data;
+            let mut process = Proc::spawn_net(
+                &["net", "--config", &self.node_file()],
+                &log_path(&self.root, "net"),
+                crate::real::net_uid(&self.setup.name)?,
+            )?;
+            let waited = until(
+                "the network process listens",
+                Duration::from_secs(60),
+                || std::net::TcpStream::connect(data).is_ok() || process.ended().is_some(),
+            );
+            if let Some(ended) = process.ended() {
+                return Err(ended);
+            }
+            self.net = Some(Side::Real(process));
+            return waited;
+        }
+        let stop = CancellationToken::new();
+        let configuration = self.configuration.clone();
+        let token = stop.clone();
+        let thread = std::thread::Builder::new()
+            .name(format!("net-{}", self.setup.name))
+            .spawn(move || {
+                if let Err(error) = agentrun_daemon::net::run(
+                    &configuration,
+                    None,
+                    Arc::new(Manager::none()),
+                    token,
+                    RunMode::EMBEDDED,
+                ) {
+                    eprintln!("the network process ended: {error}");
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        self.net = Some(Side::Thread(stop, thread));
+        let data = self.data;
+        until(
+            "the network process listens",
+            Duration::from_secs(20),
+            || std::net::TcpStream::connect(data).is_ok(),
+        )
+    }
+
+    /// Stops the network process.
+    pub fn stop_net(&mut self) {
+        if let Some(side) = self.net.take() {
+            side.stop();
+        }
+    }
+
+    /// Starts a control process over the node's files and host, and waits until it served its
+    /// inventory.
+    pub fn start_control(&mut self) -> Outcome {
+        if let Host::Real(host) = &self.host {
+            let notify = Notify::bind(&self.root.join("notify.sock"))?;
+            let mut process = Proc::spawn(
+                &["--config", &self.node_file()],
+                &log_path(&self.root, "control"),
+                Some(&notify.path),
+            )?;
+            let served = notify.wait("STATUS=serving", &mut process, Duration::from_secs(180));
+            host.control
+                .store(process.pid(), std::sync::atomic::Ordering::SeqCst);
+            self.control = Some(Control::Real(process));
+            return served.map_err(|e| format!("the control process did not serve: {e}"));
+        }
+        let configuration = self.configuration.clone();
+        let mut process = self
+            .runtime
+            .block_on(async move {
+                ControlProcess::<SimBackend>::start(configuration, Arc::new(Manager::none())).await
+            })
+            .map_err(|e| format!("the control process did not start: {e}"))?;
+        self.runtime
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(60), process.recovered()).await
+            })
+            .map_err(|_| "the control process's recovery did not end within 60 s".to_owned())?;
+        self.control = Some(Control::Sim(process));
+        Ok(())
+    }
+
+    /// Whether a real node's control process logged `what`.
+    pub fn control_log_holds(&self, what: &str) -> bool {
+        std::fs::read_to_string(log_path(&self.root, "control"))
+            .is_ok_and(|text| text.contains(what))
+    }
+
+    /// The node file's path.
+    fn node_file(&self) -> String {
+        self.root.join("node.toml").display().to_string()
+    }
+
+    /// The running control process, in this process.
+    pub fn control(&self) -> Result<&ControlProcess<SimBackend>, String> {
+        match &self.control {
+            Some(Control::Sim(process)) => Ok(process),
+            Some(Control::Real(_)) => Err(format!(
+                "{SIM_ONLY}the scenario reaches into the control process's engine in process"
+            )),
+            None => Err("the control process is not running".to_owned()),
+        }
+    }
+
+    /// The control process dies where it stands: its engine runs and writes nothing again, its
+    /// listeners close, and the VMs run on.
+    pub fn crash(&mut self) {
+        match self.control.take() {
+            Some(Control::Real(process)) => {
+                process.kill();
+                if let Host::Real(host) = &self.host {
+                    host.control.store(0, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            Some(Control::Sim(process)) => {
+                process.engine().halt();
+                // The listeners stop accepting; what holds a thread at a breakpoint stays held.
+                let stopping = self.runtime.spawn(process.stop());
+                let _ = self.runtime.block_on(async {
+                    tokio::time::timeout(Duration::from_secs(10), stopping).await
+                });
+            }
+            None => {}
+        }
+    }
+
+    /// A `SIGKILL` of the control process and its restart.
+    pub fn restart(&mut self) -> Outcome {
+        self.crash();
+        self.start_control()
+    }
+
+    /// A graceful stop of every process of the node; its VMs run on.
+    pub fn stop(&mut self) {
+        match self.control.take() {
+            Some(Control::Sim(process)) => {
+                let _ = self.runtime.block_on(async {
+                    tokio::time::timeout(Duration::from_secs(10), process.stop()).await
+                });
+            }
+            Some(Control::Real(process)) => process.stop(Duration::from_secs(15)),
+            None => {}
+        }
+        self.stop_net();
+        self.stop_remote();
+    }
+
+    /// The tenant's client of the node's public API.
+    pub fn client(&self) -> Result<agentrun_sdk::Client, String> {
+        self.client_with(TENANT_TOKEN)
+    }
+
+    /// A client of the node's public API under `token`.
+    pub fn client_with(&self, token: &str) -> Result<agentrun_sdk::Client, String> {
+        agentrun_sdk::Client::builder(format!("http://{}", self.api))
+            .token(token)
+            // A nested host's guests start slower: a burst waits longer there.
+            .request_timeout(Duration::from_secs(if crate::real::is_real() {
+                180
+            } else {
+                30
+            }))
+            .build()
+            .map_err(|e| e.to_string())
+    }
+
+    /// Runs `future` on the node's runtime.
+    pub fn block_on<F: std::future::Future>(&self, future: F) -> F::Output {
+        self.runtime.block_on(future)
+    }
+
+    /// The VMMs the host runs.
+    pub fn live_vmms(&self) -> usize {
+        self.host.live().len()
+    }
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        self.stop();
+        match &self.host {
+            Host::Sim(host) => {
+                for backend in host.live() {
+                    host.crash(backend);
+                }
+            }
+            Host::Real(host) => {
+                host.remove();
+                crate::real::stop_worker_units(&self.root);
+            }
+        }
+    }
+}
+
+/// Where a real node's process `what` logs: the kit's log directory, under the node directory's
+/// name.
+pub fn log_path(root: &Path, what: &str) -> PathBuf {
+    let name = root.file_name().map_or_else(
+        || "node".to_owned(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    let dir = crate::real::kit().map_or_else(|_| root.to_path_buf(), |kit| kit.logs.clone());
+    dir.join(format!("{name}-{what}.log"))
+}

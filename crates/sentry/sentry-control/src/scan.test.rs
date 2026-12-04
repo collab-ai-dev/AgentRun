@@ -1,0 +1,176 @@
+use super::*;
+use crate::elf::{ElfFile, Segment};
+use crate::testelf::{EH_AT, Func, Spec, build};
+
+#[test]
+fn every_call_form() {
+    let calls: &[&[u8]] = &[
+        &[0xe8, 1, 2, 3, 4],                         // call rel32
+        &[0xff, 0xd0],                               // call rax
+        &[0x41, 0xff, 0xd3],                         // call r11
+        &[0xff, 0x10],                               // call [rax]
+        &[0xff, 0x14, 0x24],                         // call [rsp]
+        &[0xff, 0x14, 0x25, 1, 2, 3, 4],             // call [disp32] (SIB, no base)
+        &[0xff, 0x15, 1, 2, 3, 4],                   // call [rip+disp32]
+        &[0xff, 0x50, 0x08],                         // call [rax+8]
+        &[0xff, 0x54, 0x24, 0x08],                   // call [rsp+8]
+        &[0x41, 0xff, 0x55, 0x00],                   // call [r13+0]
+        &[0xff, 0x90, 1, 2, 3, 4],                   // call [rax+disp32]
+        &[0xff, 0x94, 0x24, 1, 2, 3, 4],             // call [rsp+disp32]
+        &[0x42, 0xff, 0x94, 0xc8, 1, 2, 3, 4],       // call [rax+r9*8+disp32]
+        &[0x3e, 0xff, 0xd0],                         // notrack call rax
+        &[0x3e, 0x41, 0xff, 0x94, 0x24, 1, 2, 3, 4], // notrack call [r12+disp32]
+    ];
+    for c in calls {
+        let mut before = vec![0x90; 4];
+        before.extend_from_slice(c);
+        assert!(follows_call(&before), "{c:02x?}");
+    }
+    let not_calls: &[&[u8]] = &[
+        &[0x90, 0x90, 0x90],
+        &[0xff, 0xe0],       // jmp rax
+        &[0xff, 0x20],       // jmp [rax]
+        &[0xff, 0xd8],       // call far (ff /3)
+        &[0xe8, 1, 2, 3],    // a cut rel32
+        &[0xff, 0x15, 1, 2], // a cut rip-relative call
+    ];
+    for c in not_calls {
+        let mut before = vec![0x90; 4];
+        before.extend_from_slice(c);
+        assert!(!follows_call(&before), "{c:02x?}");
+    }
+    assert!(!follows_call(&[]));
+}
+
+fn code_bytes() -> Vec<u8> {
+    let mut code = vec![0x90; 0x40];
+    // A call at 0x1010 returns to 0x1015; an indirect call at 0x1020 returns to 0x1022.
+    code[0x10..0x15].copy_from_slice(&[0xe8, 0, 0, 0, 0]);
+    code[0x20..0x22].copy_from_slice(&[0xff, 0xd0]);
+    code
+}
+
+#[test]
+fn the_code_tells_a_return_address() {
+    let bytes = code_bytes();
+    let image = Image::new(vec![Segment {
+        vaddr: 0x1000,
+        bytes: &bytes,
+    }]);
+    let bias = 0x4000_0000;
+    let code = Code::new(image, bias, vec![(bias + 0x1000, bias + 0x1040)]);
+    assert!(code.after_call(bias + 0x1015));
+    assert!(code.after_call(bias + 0x1022));
+    assert!(!code.after_call(bias + 0x1016));
+    assert!(!code.after_call(bias + 0x1001));
+    // Outside the code, even where the bytes would read.
+    assert!(!code.after_call(0x1015));
+    assert!(!code.after_call(bias + 0x1040));
+}
+
+#[test]
+fn the_scan_takes_aligned_words_after_a_call() {
+    let bytes = code_bytes();
+    let image = Image::new(vec![Segment {
+        vaddr: 0x1000,
+        bytes: &bytes,
+    }]);
+    let code = Code::new(image, 0, vec![(0x1000, 0x1040)]);
+    let mut stack = Stack {
+        start: 0x7004,
+        bytes: vec![0; 0x44],
+    };
+    // An unaligned copy start: the scan begins at 0x7008.
+    for (at, v) in [
+        (0x7008u64, 0x1015u64),
+        (0x7010, 0x1016),
+        (0x7020, 0x1022),
+        (0x7040, 0x1015),
+    ] {
+        let i = (at - 0x7004) as usize;
+        stack.bytes[i..i + 8].copy_from_slice(&v.to_le_bytes());
+    }
+    assert_eq!(
+        scan(&stack, &code, 64),
+        vec![(0x7008, 0x1015), (0x7020, 0x1022), (0x7040, 0x1015)]
+    );
+    assert_eq!(scan(&stack, &code, 1), vec![(0x7008, 0x1015)]);
+}
+
+#[test]
+fn a_chain_from_registers_or_from_the_first_scanned_word() {
+    let mut code = vec![0x90; 0x200];
+    code[0x10..0x15].copy_from_slice(&[0xe8, 0, 0, 0, 0]); // in a: returns to 0x1015
+    code[0x120..0x125].copy_from_slice(&[0xe8, 0, 0, 0, 0]); // in b: returns to 0x1125
+    let bytes = build(&Spec {
+        code: vec![(0x1000, code)],
+        funcs: vec![
+            Func {
+                name: "a",
+                start: 0x1000,
+                len: 0x40,
+                program: vec![0x44, 0x0e, 0x10],
+            },
+            Func {
+                name: "b",
+                start: 0x1100,
+                len: 0x40,
+                program: vec![0x44, 0x0e, 0x10],
+            },
+            Func {
+                name: "leaf",
+                start: 0x1180,
+                len: 0x10,
+                program: vec![],
+            },
+        ],
+        symtab: true,
+        ..Spec::default()
+    });
+    let elf = ElfFile::parse(&bytes, "t").unwrap();
+    let tables = Tables::new(elf.image(), EH_AT as u64).unwrap();
+    let code = Code::new(elf.image(), 0, vec![(0x1000, 0x2000)]);
+    let sp = 0x8000u64;
+    let mut stack = Stack {
+        start: sp,
+        bytes: vec![0; 0x40],
+    };
+    let mut put = |at: u64, v: u64| {
+        let i = (at - sp) as usize;
+        stack.bytes[i..i + 8].copy_from_slice(&v.to_le_bytes());
+    };
+    // leaf returns into b; b's cfa is sp+8+0x10, its return into a at cfa-8; a's return is 0.
+    put(sp, 0x1125);
+    put(sp + 0x10, 0x1015);
+    let regs = Regs {
+        pc: 0x1182,
+        sp,
+        bp: None,
+    };
+    let c = chain(Some(&tables), &code, &stack, Some(regs), 64, 64);
+    assert_eq!(c.frames, vec![0x1125, 0x1015]);
+    assert_eq!(c.scanned, vec![0x1125, 0x1015]);
+    // A pc the tables do not cover: the walk starts from the first scanned word.
+    let lost = Regs { pc: 0x1500, ..regs };
+    let c = chain(Some(&tables), &code, &stack, Some(lost), 64, 64);
+    assert_eq!(c.frames, vec![0x1125, 0x1015]);
+    // No tables: the first scanned word alone, and the scan is the best report.
+    let c = chain(None, &code, &stack, Some(regs), 64, 64);
+    assert_eq!(c.frames, vec![0x1125]);
+    assert_eq!(c.best(), &[0x1125, 0x1015]);
+    // A bound on the frames.
+    let c = chain(Some(&tables), &code, &stack, Some(lost), 1, 64);
+    assert_eq!(c.frames, vec![0x1125]);
+}
+
+#[test]
+fn the_offsets_field_stays_within_its_bound() {
+    let frames = [0x5000_1234, 0x5000_0010, 0x5003_f2a1];
+    assert_eq!(
+        offsets_field(&frames, 0x5000_0000, 512),
+        "0x1234,0x10,0x3f2a1"
+    );
+    assert_eq!(offsets_field(&frames, 0x5000_0000, 11), "0x1234,0x10");
+    assert_eq!(offsets_field(&frames, 0x5000_0000, 5), "");
+    assert_eq!(offsets_field(&[], 0, 512), "");
+}

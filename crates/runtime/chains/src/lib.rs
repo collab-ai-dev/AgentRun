@@ -1,0 +1,57 @@
+//! Every local disk chain a node keeps, and where.
+//!
+//! - [`root`]: data directories ([`DataDirectory`]), their delta roots ([`DeltaRoot`]) and the
+//!   VMs' chain directories ([`VmDir`]).
+//! - [`chain`]: a chain walked by the names its headers give ([`DiskChain`], [`SealedDelta`]),
+//!   and a reader of its blocks ([`ChainReader`]).
+//! - [`writer`]: a writer's creation, and the node's seal and unseal of a writer no engine holds
+//!   ([`Writer`]).
+//! - [`cut`]: drives ([`Drive`]), the seal of a paused disk, and the cut that seals a disk's
+//!   writer and switches the guest to a new one ([`Cut`]), through a [`DriveUpdater`].
+//! - [`hold`]: holds ([`Hold`]) and pins ([`Pin`]), and the layout of a restore over a hold.
+//! - [`index`]: chain indexes, built from the index below or from every map.
+//! - [`fold`]: the fold tiers ([`FoldPolicy`]) and the fold of a run of deltas ([`Fold`]).
+//! - [`capture`]: a capture's disk steps, and the rebase of a running chain ([`Rebase`]).
+//! - [`copy`]: the copy of a base across disks, counted ([`METRICS`]).
+//! - [`recovery`]: the sweeps of the driver's start and of the lifecycle.
+//!
+//! Nothing here merges in the background or decides when to cut or fold: the caller does.
+
+#![forbid(unsafe_code)]
+
+mod error;
+mod metrics;
+
+pub mod capture;
+pub mod chain;
+pub mod copy;
+pub mod cut;
+pub mod device;
+pub mod fold;
+pub mod hold;
+pub mod index;
+pub mod names;
+pub mod recovery;
+pub mod root;
+pub mod writer;
+
+pub use agentrun_block_sys::ExpectedDevice;
+pub use capture::{Capture, Rebase, capture_paused, capture_running, ensure_parent_index};
+pub use chain::{ChainReader, DiskChain, SealedDelta, WriterEntry, data_blocks};
+pub use copy::{LinkOutcome, link_or_copy};
+pub use cut::{BaseSource, Cut, CutRecovery, Drive, DriveUpdater, PendingCut};
+pub use device::{
+    MEMORY_DEVICE_ALIAS, bind_device, bind_memory_device, device_alias, device_descriptor_name,
+    identify_device,
+};
+pub use error::{ChainError, Result};
+pub use fold::{FOLD_FANIN, Fold, FoldPolicy, FoldWindow, fold_apart, place_kept_fold};
+pub use hold::{HOLD_MOST, Hold, Pin, lay_out};
+pub use index::Owners;
+pub use metrics::{ChainMetrics, METRICS};
+pub use root::{DataDirectory, DeltaRoot, VmDir};
+pub use writer::{Writer, WriterOptions};
+
+#[cfg(test)]
+#[path = "testing.test.rs"]
+mod testing;

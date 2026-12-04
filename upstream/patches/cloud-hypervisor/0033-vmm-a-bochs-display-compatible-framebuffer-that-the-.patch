@@ -1,0 +1,1009 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Wed, 2 Dec 2026 10:37:04 +0800
+Subject: [PATCH] vmm: a bochs-display compatible framebuffer that the host
+ reads from a file
+
+A macOS desktop needs a display its firmware and drivers know, and the
+host must read the screen without any guest service.
+
+`VmConfig.display {id, pci_segment, pci_device_id, path, size}` (`path`
+and `size` required) adds a bochs-display compatible PCI device: vendor
+1234:1111, revision 2, class 0x0380, subsystem 1af4:1100. BAR 0 is the
+framebuffer (32-bit, prefetchable, `size` bytes, size-aligned) and BAR 2
+the registers (32-bit, 4 KiB), both from the segment's 32-bit window.
+The DISPI registers sit at BAR 2 offset 0x500: sixteen 16-bit registers
+read and written with aligned 2-byte accesses; index 0 reads 0xB0C5,
+index 0xA reads `size >> 16`, every other index keeps what is written,
+and every other offset reads 0 (no EDID, no QEMU extended registers).
+
+The framebuffer is `path`, an existing regular file of exactly `size`
+bytes, a power of two from 1 MiB to 256 MiB (checked when the
+configuration is validated and again on the opened file). It is mapped
+shared and given to the hypervisor as a memory slot at BAR 0's address:
+a guest's write to it costs no exit and the host reads the pixels from
+the file. A guest that moves BAR 0 moves the slot (the old slot comes
+back if the new one cannot be made). The snapshot holds the registers and
+the PCI configuration, never the pixels; a restore maps the file that the
+restored configuration names. An IOMMU-attached display is refused; the
+display cannot be removed. Logic in vmm/src/vm_config/display.rs,
+vmm/src/config/display.rs and vmm/src/device_manager/display.rs.
+
+Feature: `display_framebuffer`. Tests: the three files above (the body
+the node sends, the size and file checks, the DISPI register decoding).
+On an aarch64 Linux guest booted through `vm.create` with the display,
+bochs-drm bound ("Found bochs VGA, ID 0xb0c5", "Framebuffer size 8192 kB
+@ 0x10000000, mmio @ 0x10800000", fb0 1024x768x32), the slot followed the
+guest's boot-time move of BAR 0 from 0x2f800000 to 0x10000000, and a
+guest write at BAR 0 + 0x100 was read back from the host file at offset
+0x100. A guest move of BAR 0 from 0x10000000 to 0x20000000 moved the
+slot (a write at 0x20000040 reached the file at 0x40); after a snapshot
+and restore into a new VMM the moved BAR mapped the file again: the guest
+read back the file's pixels and its next write reached the file.
+---
+ cloud-hypervisor/src/main.rs      |   1 +
+ fuzz/fuzz_targets/http_api.rs     |   1 +
+ vmm/src/carried.rs                |   2 +
+ vmm/src/config.rs                 |   9 +
+ vmm/src/config/display.rs         | 152 +++++++++
+ vmm/src/device_manager.rs         |   9 +
+ vmm/src/device_manager/display.rs | 539 ++++++++++++++++++++++++++++++
+ vmm/src/lib.rs                    |   1 +
+ vmm/src/vm_config.rs              |   8 +
+ vmm/src/vm_config/display.rs      |  57 ++++
+ 10 files changed, 779 insertions(+)
+ create mode 100644 vmm/src/config/display.rs
+ create mode 100644 vmm/src/device_manager/display.rs
+ create mode 100644 vmm/src/vm_config/display.rs
+
+diff --git a/cloud-hypervisor/src/main.rs b/cloud-hypervisor/src/main.rs
+index 6f9fa9e..56c0ad2 100644
+--- a/cloud-hypervisor/src/main.rs
++++ b/cloud-hypervisor/src/main.rs
+@@ -1418,6 +1418,7 @@ fn test_valid_vm_config_default() {
+             landlock_rules: None,
+             #[cfg(feature = "ivshmem")]
+             ivshmem: None,
++            display: None,
+         };
+ 
+         assert_eq!(expected_vm_config, result_vm_config);
+diff --git a/fuzz/fuzz_targets/http_api.rs b/fuzz/fuzz_targets/http_api.rs
+index d7f8b5e..20c4b69 100644
+--- a/fuzz/fuzz_targets/http_api.rs
++++ b/fuzz/fuzz_targets/http_api.rs
+@@ -220,6 +220,7 @@ fn vm_info(&self) -> Result<VmInfoResponse, VmError> {
+                 landlock_rules: None,
+                 #[cfg(feature = "ivshmem")]
+                 ivshmem: None,
++                display: None,
+             }),
+             state: VmState::Running,
+             memory_actual_size: 0,
+diff --git a/vmm/src/carried.rs b/vmm/src/carried.rs
+index 2d0e6fa..c35e601 100644
+--- a/vmm/src/carried.rs
++++ b/vmm/src/carried.rs
+@@ -54,6 +54,8 @@
+     "pci_bar_window_move",
+     // A restored BAR the guest moved into the 32-bit window is allocated there.
+     "pci_bar_window_restore",
++    // A bochs-display compatible framebuffer that the host reads from a file.
++    "display_framebuffer",
+ ];
+ 
+ /// The feature strings of the carried changes.
+diff --git a/vmm/src/config.rs b/vmm/src/config.rs
+index 011c617..096f85b 100644
+--- a/vmm/src/config.rs
++++ b/vmm/src/config.rs
+@@ -36,6 +36,7 @@
+ use crate::vm_config::*;
+ 
+ mod local_cow;
++pub mod display;
+ 
+ const MAX_NUM_PCI_SEGMENTS: u16 = 96;
+ const MAX_IOMMU_ADDRESS_WIDTH_BITS: u8 = 64;
+@@ -554,6 +555,9 @@ pub enum ValidationError {
+     /// A memory size of 0 requires memory zones
+     #[error("Memory zones are required when the memory size is 0")]
+     MemoryZonesMissing,
++    /// Invalid framebuffer display
++    #[error("Invalid display: {0}")]
++    InvalidDisplay(display::Invalid),
+ }
+ 
+ type ValidationResult<T> = result::Result<T, ValidationError>;
+@@ -4097,6 +4101,7 @@ pub fn validate(&mut self) -> ValidationResult<BTreeSet<String>> {
+             ivshmem_config.validate(self)?;
+             Self::validate_identifier(&mut id_list, &ivshmem_config.pci_common.id)?;
+         }
++        display::validate(self, &mut id_list)?;
+ 
+         Ok(id_list)
+     }
+@@ -4357,6 +4362,7 @@ pub unsafe fn parse(vm_params: VmParams) -> Result<Self> {
+             landlock_rules,
+             #[cfg(feature = "ivshmem")]
+             ivshmem,
++            display: None,
+         };
+         config.validate().map_err(Error::Validation)?;
+         Ok(config)
+@@ -7026,6 +7032,7 @@ fn test_restore_config_validation() {
+             landlock_rules: None,
+             #[cfg(feature = "ivshmem")]
+             ivshmem: None,
++            display: None,
+         };
+ 
+         let valid_config = RestoreConfig {
+@@ -7234,6 +7241,7 @@ fn test_restore_config_vfio_fds_validation() {
+             landlock_rules: None,
+             #[cfg(feature = "ivshmem")]
+             ivshmem: None,
++            display: None,
+         };
+ 
+         let valid_config = RestoreConfig {
+@@ -7502,6 +7510,7 @@ fn test_config_validation() {
+             landlock_rules: None,
+             #[cfg(feature = "ivshmem")]
+             ivshmem: None,
++            display: None,
+         };
+ 
+         valid_config.validate().unwrap();
+diff --git a/vmm/src/config/display.rs b/vmm/src/config/display.rs
+new file mode 100644
+index 0000000..6567264
+--- /dev/null
++++ b/vmm/src/config/display.rs
+@@ -0,0 +1,152 @@
++// Copyright © 2026 AgentRun contributors
++//
++// SPDX-License-Identifier: Apache-2.0
++//
++
++//! Validation of the framebuffer display's configuration.
++
++use std::collections::BTreeSet;
++use std::fs;
++use std::path::PathBuf;
++
++use thiserror::Error;
++
++use super::{ValidationError, ValidationResult};
++use crate::vm_config::{DisplayConfig, VmConfig};
++
++/// The smallest framebuffer.
++pub(crate) const MIN_SIZE: u64 = 1 << 20;
++/// The largest framebuffer.
++pub(crate) const MAX_SIZE: u64 = 256 << 20;
++
++/// Why a display's configuration is refused.
++#[derive(Debug, PartialEq, Eq, Error)]
++pub enum Invalid {
++    #[error("framebuffer size {0:#x} is not a power of two from 1 MiB to 256 MiB")]
++    Size(u64),
++    #[error("framebuffer {0:?} is not an existing regular file")]
++    NotAFile(PathBuf),
++    #[error("framebuffer {path:?} holds {len} bytes, not {size}")]
++    Length { path: PathBuf, len: u64, size: u64 },
++}
++
++/// Whether `size` is a framebuffer size the device takes.
++pub(crate) fn size_valid(size: u64) -> bool {
++    size.is_power_of_two() && (MIN_SIZE..=MAX_SIZE).contains(&size)
++}
++
++/// Validates the display, if any, and its ID among `id_list`.
++pub(super) fn validate(
++    vm_config: &VmConfig,
++    id_list: &mut BTreeSet<String>,
++) -> ValidationResult<()> {
++    if let Some(display) = &vm_config.display {
++        display.validate(vm_config)?;
++        VmConfig::validate_identifier(id_list, &display.pci_common.id)?;
++    }
++    Ok(())
++}
++
++impl DisplayConfig {
++    pub fn validate(&self, vm_config: &VmConfig) -> ValidationResult<()> {
++        if self.pci_common.iommu.attached() {
++            return Err(ValidationError::IommuNotSupported);
++        }
++        self.pci_common.validate(vm_config, true)?;
++        if !size_valid(self.size) {
++            return Err(ValidationError::InvalidDisplay(Invalid::Size(self.size)));
++        }
++        let metadata = fs::metadata(&self.path)
++            .ok()
++            .filter(fs::Metadata::is_file)
++            .ok_or_else(|| ValidationError::InvalidDisplay(Invalid::NotAFile(self.path.clone())))?;
++        if metadata.len() != self.size {
++            return Err(ValidationError::InvalidDisplay(Invalid::Length {
++                path: self.path.clone(),
++                len: metadata.len(),
++                size: self.size,
++            }));
++        }
++        Ok(())
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use std::fs::File;
++
++    use vmm_sys_util::tempdir::TempDir;
++    use vmm_sys_util::tempfile::TempFile;
++
++    use super::*;
++    use crate::vm_config::PciDeviceCommonConfig;
++
++    fn display(path: PathBuf, size: u64) -> DisplayConfig {
++        DisplayConfig {
++            pci_common: PciDeviceCommonConfig {
++                id: Some("display0".to_string()),
++                ..Default::default()
++            },
++            path,
++            size,
++        }
++    }
++
++    fn vm_config() -> VmConfig {
++        serde_json::from_str(r#"{"payload": {"kernel": "/k"}}"#).unwrap()
++    }
++
++    #[test]
++    fn sizes() {
++        for size in [1 << 20, 8 << 20, 256 << 20] {
++            assert!(size_valid(size), "{size:#x}");
++        }
++        for size in [0, (1 << 20) - 1, 512 << 10, 3 << 20, 512 << 20] {
++            assert!(!size_valid(size), "{size:#x}");
++        }
++    }
++
++    #[test]
++    fn a_file_of_exactly_the_size_is_taken() {
++        let file = TempFile::new().unwrap();
++        file.as_file().set_len(8 << 20).unwrap();
++        let config = vm_config();
++        display(file.as_path().to_path_buf(), 8 << 20)
++            .validate(&config)
++            .unwrap();
++
++        assert_eq!(
++            display(file.as_path().to_path_buf(), 4 << 20).validate(&config),
++            Err(ValidationError::InvalidDisplay(Invalid::Length {
++                path: file.as_path().to_path_buf(),
++                len: 8 << 20,
++                size: 4 << 20,
++            }))
++        );
++        assert_eq!(
++            display(file.as_path().to_path_buf(), 3 << 20).validate(&config),
++            Err(ValidationError::InvalidDisplay(Invalid::Size(3 << 20)))
++        );
++    }
++
++    #[test]
++    fn a_missing_file_or_a_directory_is_refused() {
++        let config = vm_config();
++        let dir = TempDir::new_with_prefix("/tmp/display").unwrap();
++        let missing = dir.as_path().join("fb");
++        assert_eq!(
++            display(missing.clone(), 1 << 20).validate(&config),
++            Err(ValidationError::InvalidDisplay(Invalid::NotAFile(
++                missing.clone()
++            )))
++        );
++        File::create(&missing).unwrap();
++        display(missing, 1 << 20).validate(&config).unwrap_err();
++        assert_eq!(
++            display(dir.as_path().to_path_buf(), 1 << 20).validate(&config),
++            Err(ValidationError::InvalidDisplay(Invalid::NotAFile(
++                dir.as_path().to_path_buf()
++            )))
++        );
++    }
++}
+diff --git a/vmm/src/device_manager.rs b/vmm/src/device_manager.rs
+index 7589bab..ac7c7ed 100644
+--- a/vmm/src/device_manager.rs
++++ b/vmm/src/device_manager.rs
+@@ -170,6 +170,7 @@
+ #[cfg(feature = "local-cow")]
+ mod local_cow;
+ mod bar_window;
++pub mod display;
+ 
+ #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+ const MMIO_LEN: u64 = 0x1000;
+@@ -658,6 +659,10 @@ pub enum DeviceManagerError {
+     #[error("Cannot create a ivshmem device: {0}")]
+     IvshmemCreate(IvshmemError),
+ 
++    /// Cannot create the framebuffer display
++    #[error("Cannot create the display")]
++    Display(#[source] display::Error),
++
+     /// Cannot create a RateLimiterGroup
+     #[error("Cannot create a RateLimiterGroup")]
+     RateLimiterGroupCreate(#[source] group::Error),
+@@ -1570,6 +1575,8 @@ pub fn create_devices(
+             }
+         }
+ 
++        self.add_display(snapshot)?;
++
+         Ok(())
+     }
+ 
+@@ -5273,6 +5280,8 @@ fn reserve_explicit_device_ids(&self) -> DeviceManagerResult<()> {
+                 .reserve_device_id(device_id)?;
+         }
+ 
++        self.reserve_display_device_id(&config)?;
++
+         Ok(())
+     }
+ 
+diff --git a/vmm/src/device_manager/display.rs b/vmm/src/device_manager/display.rs
+new file mode 100644
+index 0000000..90ceed0
+--- /dev/null
++++ b/vmm/src/device_manager/display.rs
+@@ -0,0 +1,539 @@
++// Copyright © 2026 AgentRun contributors
++//
++// SPDX-License-Identifier: Apache-2.0
++//
++
++//! A bochs-display compatible framebuffer device.
++//!
++//! PCI `1234:1111` revision 2, class `0x0380`, subsystem `1af4:1100`. BAR 0
++//! is the framebuffer (32-bit, prefetchable, `size` bytes, size-aligned) and
++//! BAR 2 the registers (32-bit, 4 KiB); both come from the segment's 32-bit
++//! window. The DISPI registers sit at BAR 2 offset 0x500: sixteen registers
++//! of 16 bits, read and written with aligned 2-byte accesses. Index 0 reads
++//! `0xB0C5`, the interface's ID, and index `0xA` the framebuffer's size in
++//! 64 KiB units; every other index keeps what the guest writes. Every other
++//! offset of BAR 2 reads 0, so a driver finds neither an EDID blob nor QEMU's
++//! extended registers there.
++//!
++//! The framebuffer is a file shared with the host: mapped shared and given
++//! to the hypervisor as a memory slot at BAR 0's address, so a guest's write
++//! to it costs no exit and the host reads the pixels from the file. A guest
++//! that moves BAR 0 moves the slot. A snapshot holds the registers and the
++//! PCI configuration, never the pixels: a restore maps the file that the
++//! restored configuration names.
++
++use std::any::Any;
++use std::fs::OpenOptions;
++use std::io;
++use std::path::{Path, PathBuf};
++use std::sync::{Arc, Barrier, Mutex};
++
++use hypervisor::MemoryVisibility;
++use log::{info, warn};
++use pci::{
++    BarReprogrammingParams, PCI_CONFIGURATION_ID, PciBarConfiguration, PciBarPrefetchable,
++    PciBarRegionType, PciBdf, PciClassCode, PciConfiguration, PciDevice, PciDeviceError,
++    PciHeaderType, PciSubclass,
++};
++use serde::{Deserialize, Serialize};
++use thiserror::Error;
++use vm_allocator::{AddressAllocator, SystemAllocator};
++use vm_device::{BusDevice, BusDeviceSync, Resource};
++use vm_memory::GuestAddress;
++use vm_memory::bitmap::AtomicBitmap;
++use vm_migration::{
++    Migratable, MigratableError, Pausable, Snapshot, Snapshottable, Transportable, snapshot_from_id,
++};
++
++use super::{DeviceManager, DeviceManagerError, DeviceManagerResult};
++use crate::config::display::size_valid;
++use crate::device_node;
++use crate::device_tree::DeviceNode;
++use crate::memory_manager::{Error as MemoryManagerError, MemoryManager};
++use crate::vm_config::VmConfig;
++
++type MmapRegion = vm_memory::MmapRegion<AtomicBitmap>;
++
++const VENDOR_ID: u16 = 0x1234;
++const DEVICE_ID: u16 = 0x1111;
++const REVISION: u8 = 2;
++const SUBSYSTEM_VENDOR_ID: u16 = 0x1af4;
++const SUBSYSTEM_ID: u16 = 0x1100;
++
++const FRAMEBUFFER_BAR: usize = 0;
++const REGISTERS_BAR: usize = 2;
++const REGISTERS_SIZE: u64 = 0x1000;
++
++const DISPI_OFFSET: u64 = 0x500;
++const DISPI_REGISTERS: usize = 16;
++const DISPI_INDEX_ID: usize = 0;
++const DISPI_ID: u16 = 0xb0c5;
++const DISPI_INDEX_VIDEO_MEMORY_64K: usize = 0xa;
++
++/// The name of a display whose configuration names no ID.
++const DISPLAY_DEVICE_NAME: &str = "__display";
++
++#[derive(Debug, Error)]
++pub enum Error {
++    #[error("Cannot open the framebuffer {0:?}")]
++    Open(PathBuf, #[source] io::Error),
++    #[error("The framebuffer {0:?} is not a regular file of {1} bytes")]
++    NotAFramebuffer(PathBuf, u64),
++    #[error("Cannot map the framebuffer")]
++    Map(#[source] MemoryManagerError),
++    #[error("Cannot give the framebuffer to the guest")]
++    Slot(#[source] MemoryManagerError),
++    #[error("Cannot take the framebuffer from the guest")]
++    Unslot(#[source] MemoryManagerError),
++    #[error("Cannot restore the display's state")]
++    Restore(#[source] MigratableError),
++    #[error("The display has no framebuffer BAR")]
++    NoFramebufferBar,
++}
++
++/// Subclass "other" of the display controller class.
++struct OtherDisplay;
++
++impl PciSubclass for OtherDisplay {
++    fn get_register_value(&self) -> u8 {
++        0x80
++    }
++}
++
++#[derive(Serialize, Deserialize)]
++struct DisplayState {
++    registers: [u16; DISPI_REGISTERS],
++}
++
++pub(crate) struct Display {
++    id: String,
++    bdf: PciBdf,
++    configuration: PciConfiguration,
++    bars: Vec<PciBarConfiguration>,
++    size: u64,
++    registers: [u16; DISPI_REGISTERS],
++    framebuffer: MmapRegion,
++    memory_manager: Arc<Mutex<MemoryManager>>,
++    /// The hypervisor's memory slot of the framebuffer and the guest
++    /// address it maps, while it is mapped.
++    slot: Option<(u32, u64)>,
++}
++
++/// Maps the framebuffer file at `path`, which must be a regular file of
++/// exactly `size` bytes.
++fn map_framebuffer(path: &Path, size: u64) -> Result<MmapRegion, Error> {
++    let file = OpenOptions::new()
++        .read(true)
++        .write(true)
++        .open(path)
++        .map_err(|e| Error::Open(path.to_path_buf(), e))?;
++    let metadata = file
++        .metadata()
++        .map_err(|e| Error::Open(path.to_path_buf(), e))?;
++    let len = usize::try_from(size).ok();
++    let Some(len) =
++        len.filter(|_| metadata.is_file() && metadata.len() == size && size_valid(size))
++    else {
++        return Err(Error::NotAFramebuffer(path.to_path_buf(), size));
++    };
++    MemoryManager::create_ram_region_raw(
++        &None,
++        0,
++        len,
++        false,
++        true,
++        false,
++        None,
++        None,
++        Some(file),
++        false,
++    )
++    .map_err(Error::Map)
++}
++
++/// The DISPI register that an access of `len` bytes at BAR 2 `offset` names.
++fn dispi_index(offset: u64, len: usize) -> Option<usize> {
++    let offset = offset.checked_sub(DISPI_OFFSET)?;
++    if len != 2 || !offset.is_multiple_of(2) {
++        return None;
++    }
++    usize::try_from(offset / 2)
++        .ok()
++        .filter(|index| *index < DISPI_REGISTERS)
++}
++
++impl Display {
++    fn new(
++        id: String,
++        bdf: PciBdf,
++        size: u64,
++        framebuffer: MmapRegion,
++        memory_manager: Arc<Mutex<MemoryManager>>,
++        snapshot: Option<&Snapshot>,
++    ) -> Result<Self, Error> {
++        let configuration_state =
++            vm_migration::state_from_id(snapshot, PCI_CONFIGURATION_ID).map_err(Error::Restore)?;
++        let state: Option<DisplayState> = snapshot
++            .map(Snapshot::to_state)
++            .transpose()
++            .map_err(Error::Restore)?;
++        let configuration = PciConfiguration::new(
++            VENDOR_ID,
++            DEVICE_ID,
++            REVISION,
++            PciClassCode::DisplayController,
++            &OtherDisplay,
++            None,
++            PciHeaderType::Device,
++            SUBSYSTEM_VENDOR_ID,
++            SUBSYSTEM_ID,
++            None,
++            configuration_state,
++        );
++        Ok(Display {
++            id,
++            bdf,
++            configuration,
++            bars: Vec::new(),
++            size,
++            registers: state.map_or([0; DISPI_REGISTERS], |state| state.registers),
++            framebuffer,
++            memory_manager,
++            slot: None,
++        })
++    }
++
++    /// Gives the framebuffer to the guest at `base`.
++    fn map(&mut self, base: u64) -> Result<(), Error> {
++        let mut memory_manager = self.memory_manager.lock().unwrap();
++        // SAFETY: the framebuffer's mapping is valid and lives as long as the
++        // device, which the guest's memory map holds until the VM is gone.
++        let slot = unsafe {
++            memory_manager.create_userspace_mapping(
++                base,
++                self.framebuffer.size(),
++                self.framebuffer.as_ptr(),
++                false,
++                false,
++                false,
++                MemoryVisibility::Shared,
++            )
++        }
++        .map_err(Error::Slot)?;
++        self.slot = Some((slot, base));
++        Ok(())
++    }
++
++    /// Takes the framebuffer from the guest.
++    fn unmap(&mut self) -> Result<(), Error> {
++        let Some((slot, base)) = self.slot.take() else {
++            return Ok(());
++        };
++        let mut memory_manager = self.memory_manager.lock().unwrap();
++        // SAFETY: the slot was made from this mapping by `map`.
++        unsafe {
++            memory_manager.remove_userspace_mapping(
++                base,
++                self.framebuffer.size(),
++                self.framebuffer.as_ptr(),
++                false,
++                slot,
++            )
++        }
++        .map_err(Error::Unslot)
++    }
++
++    fn register(&self, index: usize) -> u16 {
++        match index {
++            DISPI_INDEX_ID => DISPI_ID,
++            DISPI_INDEX_VIDEO_MEMORY_64K => (self.size >> 16) as u16,
++            index => self.registers[index],
++        }
++    }
++
++    fn is_registers_bar(&self, base: u64) -> bool {
++        self.bars
++            .iter()
++            .any(|bar| bar.idx() == REGISTERS_BAR && bar.addr() == base)
++    }
++}
++
++impl BusDevice for Display {
++    fn read(&mut self, base: u64, offset: u64, data: &mut [u8]) {
++        self.read_bar(base, offset, data);
++    }
++
++    fn write(&mut self, base: u64, offset: u64, data: &[u8]) -> Option<Arc<Barrier>> {
++        self.write_bar(base, offset, data)
++    }
++}
++
++impl PciDevice for Display {
++    fn allocate_bars(
++        &mut self,
++        _allocator: &mut SystemAllocator,
++        mmio32_allocator: &mut AddressAllocator,
++        _mmio64_allocator: &mut AddressAllocator,
++        resources: Option<Vec<Resource>>,
++    ) -> Result<Vec<PciBarConfiguration>, PciDeviceError> {
++        let restoring = resources.is_some();
++        let (mut framebuffer, mut registers) = (None, None);
++        for resource in resources.into_iter().flatten() {
++            match resource {
++                Resource::PciBar {
++                    index: FRAMEBUFFER_BAR,
++                    base,
++                    ..
++                } => framebuffer = Some(GuestAddress(base)),
++                Resource::PciBar {
++                    index: REGISTERS_BAR,
++                    base,
++                    ..
++                } => registers = Some(GuestAddress(base)),
++                resource => return Err(PciDeviceError::InvalidResource(resource)),
++            }
++        }
++        if restoring && (framebuffer.is_none() || registers.is_none()) {
++            return Err(PciDeviceError::MissingResource);
++        }
++
++        let framebuffer = mmio32_allocator
++            .allocate(framebuffer, self.size, Some(self.size))
++            .ok_or(PciDeviceError::IoAllocationFailed(self.size))?;
++        let Some(registers) =
++            mmio32_allocator.allocate(registers, REGISTERS_SIZE, Some(REGISTERS_SIZE))
++        else {
++            mmio32_allocator.free(framebuffer, self.size);
++            return Err(PciDeviceError::IoAllocationFailed(REGISTERS_SIZE));
++        };
++
++        let bars = vec![
++            PciBarConfiguration::default()
++                .set_index(FRAMEBUFFER_BAR)
++                .set_address(framebuffer.0)
++                .set_size(self.size)
++                .set_region_type(PciBarRegionType::Memory32BitRegion)
++                .set_prefetchable(PciBarPrefetchable::Prefetchable),
++            PciBarConfiguration::default()
++                .set_index(REGISTERS_BAR)
++                .set_address(registers.0)
++                .set_size(REGISTERS_SIZE)
++                .set_region_type(PciBarRegionType::Memory32BitRegion)
++                .set_prefetchable(PciBarPrefetchable::NotPrefetchable),
++        ];
++        // A restored configuration space holds its BARs already.
++        if !restoring {
++            for bar in &bars {
++                self.configuration
++                    .add_pci_bar(bar)
++                    .map_err(|e| PciDeviceError::IoRegistrationFailed(bar.addr(), e))?;
++            }
++        }
++        self.bars.clone_from(&bars);
++        Ok(bars)
++    }
++
++    fn free_bars(
++        &mut self,
++        _allocator: &mut SystemAllocator,
++        mmio32_allocator: &mut AddressAllocator,
++        _mmio64_allocator: &mut AddressAllocator,
++    ) -> Result<(), PciDeviceError> {
++        for bar in self.bars.drain(..) {
++            mmio32_allocator.free(GuestAddress(bar.addr()), bar.size());
++        }
++        Ok(())
++    }
++
++    fn write_config_register(
++        &mut self,
++        reg_idx: usize,
++        offset: u64,
++        data: &[u8],
++    ) -> (Vec<BarReprogrammingParams>, Option<Arc<Barrier>>) {
++        (
++            self.configuration
++                .write_config_register(reg_idx, offset, data),
++            None,
++        )
++    }
++
++    fn read_config_register(&mut self, reg_idx: usize) -> u32 {
++        self.configuration.read_reg(reg_idx)
++    }
++
++    fn read_bar(&mut self, base: u64, offset: u64, data: &mut [u8]) {
++        data.fill(0);
++        if self.is_registers_bar(base)
++            && let Some(index) = dispi_index(offset, data.len())
++        {
++            data.copy_from_slice(&self.register(index).to_le_bytes());
++        }
++    }
++
++    fn write_bar(&mut self, base: u64, offset: u64, data: &[u8]) -> Option<Arc<Barrier>> {
++        if self.is_registers_bar(base)
++            && let Some(index) = dispi_index(offset, data.len())
++            && index != DISPI_INDEX_ID
++            && index != DISPI_INDEX_VIDEO_MEMORY_64K
++        {
++            self.registers[index] = u16::from_le_bytes([data[0], data[1]]);
++        }
++        None
++    }
++
++    fn move_bar(&mut self, bar_idx: usize, new_base: u64) -> io::Result<()> {
++        if bar_idx == FRAMEBUFFER_BAR {
++            let old_base = self.slot.map(|(_, base)| base);
++            self.unmap().map_err(io::Error::other)?;
++            if let Err(e) = self.map(new_base) {
++                // Keep the framebuffer where the guest still finds it.
++                if let Some(old_base) = old_base
++                    && let Err(e) = self.map(old_base)
++                {
++                    warn!("Cannot give the framebuffer back at {old_base:#x}: {e}");
++                }
++                return Err(io::Error::other(e));
++            }
++        }
++        for bar in &mut self.bars {
++            if bar.idx() == bar_idx {
++                *bar = bar.set_address(new_base);
++            }
++        }
++        Ok(())
++    }
++
++    fn restore_bar_addr(&mut self, params: &BarReprogrammingParams) {
++        self.configuration.restore_bar_addr(params);
++    }
++
++    fn as_any_mut(&mut self) -> &mut dyn Any {
++        self
++    }
++
++    fn id(&self) -> Option<String> {
++        Some(self.id.clone())
++    }
++
++    fn bdf(&self) -> PciBdf {
++        self.bdf
++    }
++}
++
++impl Pausable for Display {}
++
++impl Snapshottable for Display {
++    fn id(&self) -> String {
++        self.id.clone()
++    }
++
++    fn snapshot(&mut self) -> Result<Snapshot, MigratableError> {
++        let mut snapshot = Snapshot::new_from_state(&DisplayState {
++            registers: self.registers,
++        })?;
++        snapshot.add_snapshot(self.configuration.id(), self.configuration.snapshot()?);
++        Ok(snapshot)
++    }
++}
++
++impl Transportable for Display {}
++
++impl Migratable for Display {}
++
++impl DeviceManager {
++    /// Adds the display that the configuration names, if any.
++    pub(super) fn add_display(&mut self, snapshot: Option<&Snapshot>) -> DeviceManagerResult<()> {
++        let Some(config) = self.config.lock().unwrap().display.clone() else {
++            return Ok(());
++        };
++        let id = config
++            .pci_common
++            .id
++            .clone()
++            .unwrap_or_else(|| DISPLAY_DEVICE_NAME.to_string());
++        info!("Creating display {id}");
++
++        let (segment, bdf, resources) = self.pci_resources(
++            &id,
++            config.pci_common.pci_segment,
++            config.pci_common.pci_device_id,
++        )?;
++        let framebuffer =
++            map_framebuffer(&config.path, config.size).map_err(DeviceManagerError::Display)?;
++        let display = Arc::new(Mutex::new(
++            Display::new(
++                id.clone(),
++                bdf,
++                config.size,
++                framebuffer,
++                Arc::clone(&self.memory_manager),
++                snapshot_from_id(snapshot, &id),
++            )
++            .map_err(DeviceManagerError::Display)?,
++        ));
++        let (bars, resources) = self.allocate_pci_bars(
++            Arc::clone(&display) as Arc<Mutex<dyn PciDevice>>,
++            segment,
++            resources,
++        )?;
++        let base = bars
++            .iter()
++            .find(|bar| bar.idx() == FRAMEBUFFER_BAR)
++            .ok_or(DeviceManagerError::Display(Error::NoFramebufferBar))?
++            .addr();
++        display
++            .lock()
++            .unwrap()
++            .map(base)
++            .map_err(DeviceManagerError::Display)?;
++
++        let mut node = device_node!(id, display);
++        node.resources = resources;
++        node.pci_bdf = Some(bdf);
++        node.pci_device_handle = None;
++        self.device_tree.lock().unwrap().insert(id, node);
++
++        self.commit_pci_device(
++            Arc::clone(&display) as Arc<dyn BusDeviceSync>,
++            Arc::clone(&display) as Arc<Mutex<dyn PciDevice>>,
++            segment,
++            bdf,
++            bars,
++        )
++    }
++
++    /// Reserves the PCI device ID the display's configuration names.
++    pub(super) fn reserve_display_device_id(&self, config: &VmConfig) -> DeviceManagerResult<()> {
++        if let Some(display) = &config.display
++            && let Some(device_id) = display.pci_common.pci_device_id
++        {
++            self.pci_segments[usize::from(display.pci_common.pci_segment)]
++                .reserve_device_id(device_id)?;
++        }
++        Ok(())
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn dispi_registers_are_aligned_16_bit_accesses_at_0x500() {
++        assert_eq!(dispi_index(0x500, 2), Some(0));
++        assert_eq!(dispi_index(0x514, 2), Some(0xa));
++        assert_eq!(dispi_index(0x51e, 2), Some(15));
++        for (offset, len) in [
++            (0x4fe, 2),
++            (0x520, 2),
++            (0x501, 2),
++            (0x500, 1),
++            (0x500, 4),
++            (0x600, 4),
++            (0, 1),
++        ] {
++            assert_eq!(dispi_index(offset, len), None, "{offset:#x} {len}");
++        }
++    }
++}
+diff --git a/vmm/src/lib.rs b/vmm/src/lib.rs
+index 192805d..75d780e 100644
+--- a/vmm/src/lib.rs
++++ b/vmm/src/lib.rs
+@@ -3809,6 +3809,7 @@ fn create_dummy_vm_config() -> Box<VmConfig> {
+             landlock_rules: None,
+             #[cfg(feature = "ivshmem")]
+             ivshmem: None,
++            display: None,
+         })
+     }
+ 
+diff --git a/vmm/src/vm_config.rs b/vmm/src/vm_config.rs
+index 999c42b..0cbddd3 100644
+--- a/vmm/src/vm_config.rs
++++ b/vmm/src/vm_config.rs
+@@ -29,6 +29,9 @@
+ use crate::Landlock;
+ use crate::landlock::LandlockError;
+ 
++mod display;
++pub use display::DisplayConfig;
++
+ pub type LandlockResult<T> = result::Result<T, LandlockError>;
+ 
+ /// Trait to apply Landlock on VmConfig elements
+@@ -1342,6 +1345,7 @@ pub struct VmConfig {
+     pub landlock_rules: Option<Box<[LandlockConfig]>>,
+     #[cfg(feature = "ivshmem")]
+     pub ivshmem: Option<IvshmemConfig>,
++    pub display: Option<DisplayConfig>,
+ }
+ 
+ impl VmConfig {
+@@ -1423,6 +1427,10 @@ pub(crate) fn apply_landlock(&self) -> LandlockResult<()> {
+             vsock_config.apply_landlock(&mut landlock)?;
+         }
+ 
++        if let Some(display) = &self.display {
++            display.apply_landlock(&mut landlock)?;
++        }
++
+         if let Some(payload) = &self.payload {
+             payload.apply_landlock(&mut landlock)?;
+         }
+diff --git a/vmm/src/vm_config/display.rs b/vmm/src/vm_config/display.rs
+new file mode 100644
+index 0000000..26c8112
+--- /dev/null
++++ b/vmm/src/vm_config/display.rs
+@@ -0,0 +1,57 @@
++// Copyright © 2026 AgentRun contributors
++//
++// SPDX-License-Identifier: Apache-2.0
++//
++
++//! The configuration of a bochs-display compatible framebuffer device.
++
++use std::path::PathBuf;
++
++use serde::{Deserialize, Serialize};
++
++use super::{ApplyLandlock, LandlockResult, PciDeviceCommonConfig};
++use crate::Landlock;
++
++/// A framebuffer display: `path` is an existing regular file of exactly
++/// `size` bytes (a power of two from 1 MiB to 256 MiB), mapped shared into
++/// the guest as the device's BAR 0. The host reads the pixels from the file.
++#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
++pub struct DisplayConfig {
++    #[serde(flatten)]
++    pub pci_common: PciDeviceCommonConfig,
++    pub path: PathBuf,
++    pub size: u64,
++}
++
++impl ApplyLandlock for DisplayConfig {
++    fn apply_landlock(&self, landlock: &mut Landlock) -> LandlockResult<()> {
++        landlock.add_rule_with_access(&self.path, "rw")
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn the_body_the_node_sends_is_taken() {
++        let config: DisplayConfig =
++            serde_json::from_str(r#"{"id": "display0", "path": "/run/fb", "size": 8388608}"#)
++                .unwrap();
++        assert_eq!(config.pci_common.id.as_deref(), Some("display0"));
++        assert_eq!(config.pci_common.pci_segment, 0);
++        assert_eq!(config.pci_common.pci_device_id, None);
++        assert_eq!(config.path, PathBuf::from("/run/fb"));
++        assert_eq!(config.size, 8 << 20);
++
++        let config: DisplayConfig = serde_json::from_str(
++            r#"{"id": "d", "pci_segment": 1, "pci_device_id": 5, "path": "/f", "size": 1048576}"#,
++        )
++        .unwrap();
++        assert_eq!(config.pci_common.pci_segment, 1);
++        assert_eq!(config.pci_common.pci_device_id, Some(5));
++
++        serde_json::from_str::<DisplayConfig>(r#"{"id": "d", "size": 1048576}"#).unwrap_err();
++        serde_json::from_str::<DisplayConfig>(r#"{"id": "d", "path": "/f"}"#).unwrap_err();
++    }
++}

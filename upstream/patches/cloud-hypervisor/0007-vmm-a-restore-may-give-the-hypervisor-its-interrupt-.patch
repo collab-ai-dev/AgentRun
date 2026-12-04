@@ -1,0 +1,369 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Wed, 2 Dec 2026 08:35:09 +0800
+Subject: [PATCH] vmm: a restore may give the hypervisor its interrupt routes
+ once
+
+Each change of a VM's MSI routes replaces KVM's whole routing table, and
+the kernel frees the old table after an SRCU grace period it does not
+hurry; a restore that rebuilds its devices changes the routes about
+twenty times, each waiting for a grace period.
+
+`vm.restore` takes `irq_routes_at_once: true`. While that restore runs,
+a route change updates the VM's one MSI route table without telling
+KVM; once the restore built its devices, the VMM gives KVM the unmasked
+routes in one call, before any vCPU runs. KVM refusing the table fails
+the restore, and the VM is deleted before the answer. The option
+requires `resume: false` (400 otherwise): the guest runs only at the
+manager's `vm.resume`. Logic in vmm/src/interrupt/routes_at_once.rs.
+
+This change also adds the frame every restore option of this build
+uses (vmm/src/restore_options.rs): the HTTP thread reads the options
+from the request's body beside upstream's fields and refuses a request
+that names one with `resume: true`; the options are in force only while
+that one restore request runs on the VMM thread, and are cleared when
+it answers, whatever the outcome.
+
+Feature: `restore_irq_routes_at_once`.
+---
+ vmm/src/api/http/http_endpoint.rs   |   5 +
+ vmm/src/carried.rs                  |   2 +
+ vmm/src/interrupt.rs                |   5 +
+ vmm/src/interrupt/routes_at_once.rs |  65 +++++++++++
+ vmm/src/lib.rs                      |   4 +
+ vmm/src/restore_options.rs          | 166 ++++++++++++++++++++++++++++
+ 6 files changed, 247 insertions(+)
+ create mode 100644 vmm/src/interrupt/routes_at_once.rs
+ create mode 100644 vmm/src/restore_options.rs
+
+diff --git a/vmm/src/api/http/http_endpoint.rs b/vmm/src/api/http/http_endpoint.rs
+index 94102a4..b126eae 100644
+--- a/vmm/src/api/http/http_endpoint.rs
++++ b/vmm/src/api/http/http_endpoint.rs
+@@ -55,6 +55,7 @@
+     VmResizeZone, VmRestore, VmResume, VmSendMigration, VmShutdown, VmSnapshot,
+ };
+ use crate::config::RestoreConfig;
++use crate::restore_options;
+ use crate::cpu::Error as CpuError;
+ use crate::vm::Error as VmError;
+ use crate::vm_config::ExternalFd;
+@@ -572,6 +573,10 @@ fn handle_request(
+     ) -> result::Result<Option<Body>, HttpError> {
+         if let Some(body) = body {
+             let mut restore_cfg: RestoreConfig = serde_json::from_slice(body.raw())?;
++            let files = restore_options::accept(body.raw(), &restore_cfg, files).map_err(|why| {
++                error!("VmRestore request refused: {why}");
++                HttpError::BadRequest
++            })?;
+ 
+             let net_total: usize = restore_cfg
+                 .net_fds
+diff --git a/vmm/src/carried.rs b/vmm/src/carried.rs
+index 703c5fd..abab6dc 100644
+--- a/vmm/src/carried.rs
++++ b/vmm/src/carried.rs
+@@ -17,6 +17,8 @@
+     "threads_ahead",
+     // `vm.vcpu-cgroup`: each vCPU thread moves itself into a lent cgroup.
+     "vcpu_cgroup",
++    // A restore may give the hypervisor its interrupt routes once.
++    "restore_irq_routes_at_once",
+ ];
+ 
+ /// The feature strings of the carried changes.
+diff --git a/vmm/src/interrupt.rs b/vmm/src/interrupt.rs
+index 574e801..0b4d031 100644
+--- a/vmm/src/interrupt.rs
++++ b/vmm/src/interrupt.rs
+@@ -18,6 +18,8 @@
+ };
+ use vmm_sys_util::eventfd::EventFd;
+ 
++pub(crate) mod routes_at_once;
++
+ /// Reuse std::io::Result to simplify interoperability among crates.
+ type Result<T> = io::Result<T>;
+ 
+@@ -215,6 +217,9 @@ fn new(
+     }
+ 
+     fn set_gsi_routes(&self, routes: &HashMap<u32, RoutingEntry>) -> Result<()> {
++        if routes_at_once::defer(&self.vm, &self.gsi_msi_routes) {
++            return Ok(());
++        }
+         let mut entry_vec: Vec<IrqRoutingEntry> = Vec::new();
+         for entry in routes.values() {
+             if entry.masked {
+diff --git a/vmm/src/interrupt/routes_at_once.rs b/vmm/src/interrupt/routes_at_once.rs
+new file mode 100644
+index 0000000..7e2ff31
+--- /dev/null
++++ b/vmm/src/interrupt/routes_at_once.rs
+@@ -0,0 +1,65 @@
++// Copyright © 2026 AgentRun contributors
++//
++// SPDX-License-Identifier: Apache-2.0
++//
++
++//! A restore gives the hypervisor its VM's interrupt routes once.
++//!
++//! Each change of a VM's MSI routes replaces KVM's whole routing table, and
++//! the kernel frees the old table after an SRCU grace period it does not
++//! hurry: a restore that rebuilds its devices changes the routes about twenty
++//! times. With `irq_routes_at_once`, a route change during the restore
++//! updates the VM's one route table without telling KVM; once the restore
++//! built its devices, the VMM gives KVM the unmasked routes in one call,
++//! before any vCPU runs. KVM refusing the table fails the restore.
++
++use std::collections::HashMap;
++use std::io;
++use std::sync::{Arc, Mutex, MutexGuard};
++
++use hypervisor::IrqRoutingEntry;
++
++use super::RoutingEntry;
++use crate::restore_options;
++
++type Table = Arc<Mutex<HashMap<u32, RoutingEntry>>>;
++
++/// The VM and its route table, from the first change the restore kept.
++static KEPT: Mutex<Option<(Arc<dyn hypervisor::Vm>, Table)>> = Mutex::new(None);
++
++fn kept() -> MutexGuard<'static, Option<(Arc<dyn hypervisor::Vm>, Table)>> {
++    KEPT.lock().unwrap_or_else(|p| p.into_inner())
++}
++
++/// Called before a route change reaches the hypervisor: during a restore
++/// with the option, the change stays in the table and the call is skipped.
++pub(super) fn defer(vm: &Arc<dyn hypervisor::Vm>, table: &Table) -> bool {
++    if !restore_options::routes_at_once() {
++        return false;
++    }
++    let mut kept = kept();
++    if kept.is_none() {
++        *kept = Some((Arc::clone(vm), Arc::clone(table)));
++    }
++    true
++}
++
++/// The entries KVM takes: every unmasked route.
++pub(super) fn unmasked(routes: &HashMap<u32, RoutingEntry>) -> Vec<IrqRoutingEntry> {
++    routes
++        .values()
++        .filter(|entry| !entry.masked)
++        .map(|entry| entry.route)
++        .collect()
++}
++
++/// Gives the hypervisor the routes the restore kept, in one call.
++pub(crate) fn give_routes() -> anyhow::Result<()> {
++    let Some((vm, table)) = kept().take() else {
++        return Ok(());
++    };
++    let entries = unmasked(&table.lock().unwrap_or_else(|p| p.into_inner()));
++    vm.set_gsi_routing(&entries)
++        .map_err(|e| io::Error::other(format!("Failed setting GSI routing: {e}")))?;
++    Ok(())
++}
+diff --git a/vmm/src/lib.rs b/vmm/src/lib.rs
+index 2103417..1087cc6 100644
+--- a/vmm/src/lib.rs
++++ b/vmm/src/lib.rs
+@@ -101,6 +101,7 @@
+ mod pagemap;
+ mod pci_segment;
+ mod prefault;
++mod restore_options;
+ pub mod seccomp_filters;
+ mod serial_manager;
+ #[cfg(all(feature = "kvm", feature = "sev_snp", feature = "fw_cfg"))]
+@@ -2138,6 +2139,8 @@ fn vm_restore(
+                 // PANIC: won't panic, we just checked that the VM is there.
+                 vm.restore()?;
+                 self.vm = VmOwnership::Owned(vm);
++                restore_options::finish()
++                    .map_err(|e| VmError::Restore(MigratableError::Restore(e)))?;
+                 Ok(())
+             }
+         }
+@@ -2647,6 +2650,7 @@ fn vm_snapshot(&mut self, destination_url: &str) -> result::Result<(), VmError>
+     }
+ 
+     fn vm_restore(&mut self, restore_cfg: RestoreConfig) -> result::Result<(), VmError> {
++        let _in_force = restore_options::InForce::take();
+         match &self.vm {
+             VmOwnership::Owned(_) => Err(VmError::VmAlreadyCreated),
+             VmOwnership::Migration { .. } => Err(VmError::VmMigrating),
+diff --git a/vmm/src/restore_options.rs b/vmm/src/restore_options.rs
+new file mode 100644
+index 0000000..1c943db
+--- /dev/null
++++ b/vmm/src/restore_options.rs
+@@ -0,0 +1,166 @@
++// Copyright © 2026 AgentRun contributors
++//
++// SPDX-License-Identifier: Apache-2.0
++//
++
++//! The options a `vm.restore` request may name beside upstream's fields.
++//!
++//! A VMM serves one VM, so an option is in force only while the one restore
++//! request that names it runs on the VMM thread, and is cleared when that
++//! request answers, whatever the outcome. The HTTP thread reads the options
++//! from the request's body and takes the descriptors they lend from the end
++//! of the request's descriptors (after upstream's: each NIC's queues); it
++//! refuses (400) a request that names an option with `resume: true`, or with
++//! a memory restore mode the option does not take. The VMM thread takes the
++//! options as its restore starts ([`InForce`]); the restore's code asks for
++//! the ones it serves; a check that fails once the devices are built fails
++//! the restore, and upstream then deletes the VM before the answer.
++
++use std::fs::File;
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::{Mutex, MutexGuard};
++
++use log::info;
++use serde::Deserialize;
++
++use crate::config::RestoreConfig;
++use crate::interrupt::routes_at_once;
++
++/// The options, as the body names them. Fields of upstream's restore
++/// configuration are upstream's to parse.
++#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
++#[serde(default)]
++pub(crate) struct Named {
++    /// Give the hypervisor the interrupt routes once the devices are built.
++    pub(crate) irq_routes_at_once: bool,
++}
++
++impl Named {
++    fn any(&self) -> bool {
++        *self != Named::default()
++    }
++}
++
++/// The options of one restore and the descriptors they lend.
++#[derive(Debug, Default)]
++pub(crate) struct RestoreOptions {
++    pub(crate) named: Named,
++}
++
++static PENDING: Mutex<Option<RestoreOptions>> = Mutex::new(None);
++static IN_FORCE: Mutex<Option<RestoreOptions>> = Mutex::new(None);
++/// Interrupt routes wait for the end of the restore's device build.
++static ROUTES_AT_ONCE: AtomicBool = AtomicBool::new(false);
++
++fn lock(
++    slot: &'static Mutex<Option<RestoreOptions>>,
++) -> MutexGuard<'static, Option<RestoreOptions>> {
++    slot.lock().unwrap_or_else(|p| p.into_inner())
++}
++
++/// Reads a restore request's options on the HTTP thread and takes the
++/// descriptors they lend from the end of `files`; answers the descriptors
++/// left for upstream. The HTTP thread serves one request at a time and waits
++/// for its answer, so the options it leaves are the next restore's.
++pub(crate) fn accept(
++    body: &[u8],
++    restore: &RestoreConfig,
++    files: Vec<File>,
++) -> Result<Vec<File>, String> {
++    let named: Named =
++        serde_json::from_slice(body).map_err(|e| format!("malformed restore options: {e}"))?;
++    *lock(&PENDING) = None;
++    if named.any() && restore.resume {
++        return Err("a restore that names an option of this build takes `resume: false`".into());
++    }
++    let options = RestoreOptions { named };
++    if options.named.any() {
++        info!("Restore options: {:?}", options.named);
++        *lock(&PENDING) = Some(options);
++    }
++    Ok(files)
++}
++
++/// The options in force while one restore runs on the VMM thread.
++pub(crate) struct InForce(());
++
++impl InForce {
++    /// Takes the options the HTTP thread left for this restore.
++    pub(crate) fn take() -> Self {
++        let options = lock(&PENDING).take();
++        ROUTES_AT_ONCE.store(
++            options.as_ref().is_some_and(|o| o.named.irq_routes_at_once),
++            Ordering::SeqCst,
++        );
++        *lock(&IN_FORCE) = options;
++        InForce(())
++    }
++}
++
++impl Drop for InForce {
++    fn drop(&mut self) {
++        ROUTES_AT_ONCE.store(false, Ordering::SeqCst);
++        *lock(&IN_FORCE) = None;
++    }
++}
++
++/// Runs `f` over the options in force, if a restore runs with options.
++pub(crate) fn with<T>(f: impl FnOnce(&mut RestoreOptions) -> T) -> Option<T> {
++    lock(&IN_FORCE).as_mut().map(f)
++}
++
++/// Whether interrupt route changes wait for the end of the restore's device
++/// build. Read on every route change, so it is one atomic load.
++pub(crate) fn routes_at_once() -> bool {
++    ROUTES_AT_ONCE.load(Ordering::Relaxed)
++}
++
++/// What a restore with options does once its devices are built, before it
++/// answers: a failure fails the restore.
++pub(crate) fn finish() -> anyhow::Result<()> {
++    if routes_at_once() {
++        ROUTES_AT_ONCE.store(false, Ordering::SeqCst);
++        routes_at_once::give_routes()?;
++    }
++    Ok(())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn restore(resume: bool) -> RestoreConfig {
++        RestoreConfig {
++            resume,
++            ..Default::default()
++        }
++    }
++
++    // The slots are the process's: one test touches them.
++    #[test]
++    fn options_are_in_force_for_one_restore() {
++        let body = br#"{"source_url": "/s", "resume": true, "irq_routes_at_once": true}"#;
++        accept(body, &restore(true), Vec::new()).unwrap_err();
++        accept(
++            br#"{"source_url": "/s", "resume": true}"#,
++            &restore(true),
++            Vec::new(),
++        )
++        .unwrap();
++
++        let body = br#"{"source_url": "/s", "resume": false, "irq_routes_at_once": true}"#;
++        accept(body, &restore(false), Vec::new()).unwrap();
++        {
++            let _in_force = InForce::take();
++            assert!(routes_at_once());
++            assert_eq!(with(|o| o.named.irq_routes_at_once), Some(true));
++        }
++        assert!(!routes_at_once());
++        assert_eq!(with(|o| o.named.irq_routes_at_once), None);
++
++        // The next restore names none.
++        accept(br#"{"source_url": "/s"}"#, &restore(false), Vec::new()).unwrap();
++        let _in_force = InForce::take();
++        assert!(!routes_at_once());
++    }
++}

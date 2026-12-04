@@ -1,0 +1,463 @@
+//! Toolkit images a node holds: one whole copy per digest under the artifact root's
+//! `toolkits/`, each fetched from the durable origin through the remote process and kept only
+//! once the SHA-256 of what was read is its digest. One fetch runs per digest at a time; a
+//! fetch that fails removes its partial file. No peer serves an image.
+
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+
+use agentrun_vmm_driver::Driver;
+use ahash::AHashMap;
+use parking_lot::Mutex;
+use sha2::{Digest, Sha256};
+
+use crate::engine::Engine;
+use crate::entry::reads::{ExportEntry, ExportsView};
+use crate::error::{EngineError, Result};
+use crate::subsystems::{ExportTableEntry, ExportTree, RemoteFile, RemoteStore};
+
+/// The port of the export server on the guest's gateway.
+pub const EXPORT_PORT: u16 = 2048;
+
+/// The most toolkit mounts of a sandbox.
+pub const MAX_TOOLKIT_MOUNTS: usize = 8;
+
+/// The most exports of a sandbox.
+pub const MAX_EXPORTS: usize = 16;
+
+/// How a toolkit is mounted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolkitMode {
+    /// A read-only bind.
+    Ro,
+    /// An overlay whose upper is the guest's.
+    Rw,
+}
+
+/// One toolkit mount of a start: mount `i` takes index `i`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct ToolkitMount {
+    /// The toolkit's artifact ID.
+    pub toolkit: String,
+    /// Its image's digest, `sha256:<hex>`.
+    pub digest: String,
+    /// Its image's size in bytes.
+    pub size_bytes: u64,
+    /// The guest path.
+    pub path: String,
+    /// How it is mounted.
+    pub mode: ToolkitMode,
+    /// Its index in the export table.
+    pub index: u32,
+}
+
+/// The toolkit mounts and the export path a start carries.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct ToolkitStart {
+    /// The toolkit mounts, mount `i` at index `i`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mounts: Vec<ToolkitMount>,
+    /// The guest path exports land under.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub export_path: Option<String>,
+    /// The exports a restored guest already holds under the export path, each at its index:
+    /// a restore elsewhere serves the checkpoint's exports as they were.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exports: Vec<ExportEntry>,
+}
+
+impl ToolkitStart {
+    /// Whether the start carries neither.
+    pub fn is_empty(&self) -> bool {
+        self.mounts.is_empty() && self.export_path.is_none()
+    }
+
+    /// Checks the mounts again as the node takes them: at most 8, mount `i` at index `i`, no
+    /// toolkit twice, each digest an image digest, and the guest paths (with `others`, the
+    /// start's live mount paths and slots) none reserved, equal or nested.
+    pub fn check<'a>(&'a self, others: impl IntoIterator<Item = &'a str>) -> Result<()> {
+        if self.mounts.len() > MAX_TOOLKIT_MOUNTS {
+            return Err(invalid("a start takes at most 8 toolkit mounts"));
+        }
+        let mut paths = Vec::new();
+        for (at, mount) in self.mounts.iter().enumerate() {
+            if mount.index as usize != at {
+                return Err(invalid(format!("toolkit mount {at} takes index {at}")));
+            }
+            if self.mounts[..at]
+                .iter()
+                .any(|earlier| earlier.toolkit == mount.toolkit)
+            {
+                return Err(invalid(format!(
+                    "toolkit {} is mounted twice",
+                    mount.toolkit
+                )));
+            }
+            digest_hex(&mount.digest)?;
+            if mount.toolkit.is_empty() || mount.toolkit.contains('/') {
+                return Err(invalid(format!("a toolkit ID `{}`", mount.toolkit)));
+            }
+            paths.push(mount.path.as_str());
+        }
+        if !self.exports.is_empty() && self.export_path.is_none() {
+            return Err(invalid("exports need an export path"));
+        }
+        if self.exports.len() > MAX_EXPORTS {
+            return Err(invalid("a sandbox holds at most 16 exports"));
+        }
+        for (at, export) in self.exports.iter().enumerate() {
+            // An export takes the count of entries before it.
+            let index = self.mounts.len() + at;
+            if export.index as usize != index {
+                return Err(invalid(format!(
+                    "export `{}` takes index {index}",
+                    export.name
+                )));
+            }
+            digest_hex(&export.digest)?;
+            if export.name.is_empty()
+                || export.name.contains('/')
+                || export.name.starts_with('.')
+                || self.exports[..at].iter().any(|e| e.name == export.name)
+            {
+                return Err(invalid(format!("an export name `{}`", export.name)));
+            }
+        }
+        paths.extend(self.export_path.as_deref());
+        paths.extend(others);
+        let parsed = paths
+            .iter()
+            .map(|path| agentrun_domain::GuestPath::parse(path))
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|error| invalid(error.to_string()))?;
+        agentrun_domain::check_guest_paths(&parsed).map_err(|error| invalid(error.to_string()))
+    }
+
+    /// The images the start holds before its admission.
+    pub fn images(&self) -> Vec<ToolkitImageRef> {
+        let mut images: Vec<ToolkitImageRef> = Vec::new();
+        let held = self
+            .mounts
+            .iter()
+            .map(|mount| (&mount.digest, mount.size_bytes))
+            .chain(
+                self.exports
+                    .iter()
+                    .map(|export| (&export.digest, export.size_bytes)),
+            );
+        for (digest, size_bytes) in held {
+            if !images.iter().any(|image| image.digest == *digest) {
+                images.push(ToolkitImageRef {
+                    digest: digest.clone(),
+                    size_bytes,
+                });
+            }
+        }
+        images
+    }
+
+    /// The export table the start's admission serves: each mount at its index, named by it;
+    /// none where the start has neither a mount nor an export path.
+    pub fn table(&self) -> Option<Vec<ExportTableEntry>> {
+        if self.is_empty() {
+            return None;
+        }
+        let mut table: Vec<ExportTableEntry> = self.mounts.iter().map(mount_entry).collect();
+        table.extend(self.exports.iter().map(export_entry));
+        Some(table)
+    }
+
+    /// The guest's toolkit mounts.
+    pub fn guest_mounts(&self) -> Vec<agentrun_guest_wire::operations::ToolkitGuestMount> {
+        use agentrun_guest_wire::operations::{ToolkitGuestMount, ToolkitGuestMountMode};
+        self.mounts
+            .iter()
+            .map(|mount| ToolkitGuestMount {
+                index: mount.index,
+                path: mount.path.clone(),
+                mode: match mount.mode {
+                    ToolkitMode::Ro => ToolkitGuestMountMode::Ro,
+                    ToolkitMode::Rw => ToolkitGuestMountMode::Rw,
+                },
+                toolkit: mount.toolkit.clone(),
+            })
+            .collect()
+    }
+}
+
+fn mount_entry(mount: &ToolkitMount) -> ExportTableEntry {
+    ExportTableEntry {
+        index: mount.index,
+        tree: ExportTree::Mounts,
+        name: mount.index.to_string(),
+        digest: mount.digest.clone(),
+        size_bytes: mount.size_bytes,
+        toolkit: mount.toolkit.clone(),
+    }
+}
+
+/// The export table entry of an export.
+pub(crate) fn export_entry(export: &ExportEntry) -> ExportTableEntry {
+    ExportTableEntry {
+        index: export.index,
+        tree: ExportTree::Exports,
+        name: export.name.clone(),
+        digest: export.digest.clone(),
+        size_bytes: export.size_bytes,
+        toolkit: export.toolkit.clone(),
+    }
+}
+
+/// The toolkit mounts a row keeps.
+pub(crate) fn toolkits_of(entry: &agentrun_node_store::SandboxEntry) -> Vec<ToolkitMount> {
+    entry
+        .record
+        .toolkits
+        .as_ref()
+        .and_then(|section| section.decode::<Vec<ToolkitMount>>().ok())
+        .unwrap_or_default()
+}
+
+/// The export path and exports a row keeps.
+pub(crate) fn exports_of(entry: &agentrun_node_store::SandboxEntry) -> ExportsView {
+    entry
+        .record
+        .exports
+        .as_ref()
+        .and_then(|section| section.decode::<ExportsView>().ok())
+        .unwrap_or_default()
+}
+
+/// The export table a row's run serves: its toolkit mounts, then its exports, each at its
+/// index; none where the row has neither a toolkit mount nor an export path.
+pub(crate) fn export_table_of(
+    entry: &agentrun_node_store::SandboxEntry,
+) -> Option<Vec<ExportTableEntry>> {
+    let mounts = toolkits_of(entry);
+    let exports = exports_of(entry);
+    if mounts.is_empty() && exports.export_path.is_none() {
+        return None;
+    }
+    let mut table: Vec<ExportTableEntry> = mounts.iter().map(mount_entry).collect();
+    table.extend(exports.exports.iter().map(export_entry));
+    Some(table)
+}
+
+/// The toolkit mounts, export path and exports a capture of `entry` keeps in its checkpoint;
+/// none where the run had neither a toolkit mount nor an export path.
+pub(crate) fn captured_toolkits(entry: &agentrun_node_store::SandboxEntry) -> Option<ToolkitStart> {
+    let exports = exports_of(entry);
+    let start = ToolkitStart {
+        mounts: toolkits_of(entry),
+        export_path: exports.export_path,
+        exports: exports.exports,
+    };
+    (!start.is_empty()).then_some(start)
+}
+
+/// The row's `toolkits` and `exports` sections of a start.
+pub(crate) fn sections_of(
+    start: &ToolkitStart,
+) -> Result<(
+    Option<agentrun_node_store::Section>,
+    Option<agentrun_node_store::Section>,
+)> {
+    let toolkits = if start.mounts.is_empty() {
+        None
+    } else {
+        crate::engine::section(&start.mounts)?
+    };
+    let exports = match &start.export_path {
+        Some(path) => crate::engine::section(&ExportsView {
+            export_path: Some(path.clone()),
+            exports: start.exports.clone(),
+        })?,
+        None => None,
+    };
+    Ok((toolkits, exports))
+}
+
+/// A pushed toolkit image: its digest (`sha256:<hex>`) and size.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolkitImageRef {
+    /// The image's digest.
+    pub digest: String,
+    /// Its size in bytes.
+    pub size_bytes: u64,
+}
+
+/// The one fetch of each image path in flight.
+fn flights() -> &'static Mutex<AHashMap<PathBuf, Arc<Mutex<()>>>> {
+    static FLIGHTS: OnceLock<Mutex<AHashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    FLIGHTS.get_or_init(|| Mutex::new(AHashMap::new()))
+}
+
+fn invalid(what: impl Into<String>) -> EngineError {
+    EngineError::invalid(what)
+}
+
+fn io<'a>(what: &'static str, path: &'a Path) -> impl FnOnce(std::io::Error) -> EngineError + 'a {
+    move |error| EngineError::Io {
+        what,
+        path: path.to_path_buf(),
+        error,
+        location: snafu::location!(),
+    }
+}
+
+/// The hex of a `sha256:<hex>` digest.
+fn digest_hex(digest: &str) -> Result<&str> {
+    match digest.strip_prefix("sha256:") {
+        Some(hex)
+            if hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) =>
+        {
+            Ok(hex)
+        }
+        _ => Err(invalid(format!("a toolkit image digest `{digest}`"))),
+    }
+}
+
+/// The SHA-256 of a file, `sha256:<hex>`.
+fn file_digest(path: &Path) -> Result<String> {
+    let mut file = std::fs::File::open(path).map_err(io("open a toolkit image", path))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 1 << 16];
+    loop {
+        let read = file
+            .read(&mut buf)
+            .map_err(io("read a toolkit image", path))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
+    }
+    Ok(format!("sha256:{:x}", hasher.finalize()))
+}
+
+/// Where `dir` keeps the image `digest`.
+pub fn toolkit_path(dir: &Path, digest: &str) -> Result<PathBuf> {
+    Ok(dir.join(digest_hex(digest)?))
+}
+
+/// Holds the image in `dir`: an image already held (whole, of its size) is answered; another
+/// is fetched through `remote` before `deadline_unix_ms`, checked against its digest and kept.
+pub fn hold_image(
+    remote: &dyn RemoteStore,
+    dir: &Path,
+    image: &ToolkitImageRef,
+    deadline_unix_ms: u64,
+) -> Result<PathBuf> {
+    let path = toolkit_path(dir, &image.digest)?;
+    let flight = Arc::clone(flights().lock().entry(path.clone()).or_default());
+    let _one = flight.lock();
+    if std::fs::metadata(&path).is_ok_and(|meta| meta.len() == image.size_bytes) {
+        return Ok(path);
+    }
+    std::fs::create_dir_all(dir).map_err(io("create the toolkits directory", dir))?;
+    let staging = dir.join(format!(".fetch-{}", digest_hex(&image.digest)?));
+    let _ = std::fs::remove_dir_all(&staging);
+    std::fs::create_dir_all(&staging).map_err(io("create a toolkit fetch", &staging))?;
+    let outcome = (|| {
+        remote
+            .fetch(
+                &[RemoteFile {
+                    digest: image.digest.clone(),
+                    size: image.size_bytes,
+                    name: "image".to_owned(),
+                }],
+                &staging,
+                deadline_unix_ms,
+                None,
+            )
+            .map_err(|error| EngineError::RemoteRefused {
+                what: format!("a fetch of toolkit image {}", image.digest),
+                reason: error.to_string(),
+                retryable: true,
+                location: snafu::location!(),
+            })?;
+        let fetched = staging.join("image");
+        let read = file_digest(&fetched)?;
+        if read != image.digest {
+            return Err(invalid(format!(
+                "a toolkit image read as {read}, not {}",
+                image.digest
+            )));
+        }
+        std::fs::rename(&fetched, &path).map_err(io("keep a toolkit image", &path))?;
+        Ok(path.clone())
+    })();
+    let _ = std::fs::remove_dir_all(&staging);
+    outcome
+}
+
+/// The images `dir` holds whole, by digest.
+pub fn held_images(dir: &Path) -> Vec<ToolkitImageRef> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut held: Vec<ToolkitImageRef> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let digest = format!("sha256:{name}");
+            digest_hex(&digest).ok()?;
+            let size_bytes = entry.metadata().ok()?.len();
+            Some(ToolkitImageRef { digest, size_bytes })
+        })
+        .collect();
+    held.sort_by(|a, b| a.digest.cmp(&b.digest));
+    held
+}
+
+impl<D: Driver + 'static> Engine<D> {
+    /// The directory the node keeps toolkit images in.
+    pub fn toolkits_dir(&self) -> PathBuf {
+        self.core.settings.toolkits_dir()
+    }
+
+    /// Holds a toolkit image before `deadline_unix_ms`: fetched from the durable origin where
+    /// the node does not hold it, and checked against its digest.
+    pub fn hold_toolkit(&self, image: &ToolkitImageRef, deadline_unix_ms: u64) -> Result<PathBuf> {
+        self.core.check_alive()?;
+        hold_image(
+            self.core.remote.as_ref(),
+            &self.toolkits_dir(),
+            image,
+            deadline_unix_ms,
+        )
+    }
+
+    /// The toolkit images the node holds.
+    pub fn held_toolkits(&self) -> Vec<ToolkitImageRef> {
+        held_images(&self.toolkits_dir())
+    }
+
+    /// Holds each image a start's toolkit mounts name before its network admission, one
+    /// flight per digest, within `budget`.
+    pub(crate) fn hold_start_toolkits(
+        &self,
+        start: &ToolkitStart,
+        budget: std::time::Duration,
+    ) -> Result<()> {
+        let deadline =
+            unix_ms().saturating_add(u64::try_from(budget.as_millis()).unwrap_or(u64::MAX));
+        for image in start.images() {
+            self.hold_toolkit(&image, deadline)?;
+        }
+        Ok(())
+    }
+}
+
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
+#[cfg(test)]
+#[path = "toolkits.test.rs"]
+mod tests;

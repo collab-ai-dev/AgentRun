@@ -1,0 +1,522 @@
+# The Linux guest agent
+
+| Field | Value |
+|---|---|
+| Status | Normative. Proposed target design; no implementation exists. |
+| Scope | `agentrun-agent`, PID 1 of every Linux guest: its start, threads and caps, processes and sessions, identity and confinement, the environment file, the application and its replacement, supervision, the memory guard, diagnostics, hooks, files, watches and forwards, workspaces, lifecycle work, resize, readiness as the node sees it, the SDK daemon, Android mode, invariants and failures |
+| Owner area | guest |
+| Depends on | [contracts/guest-wire.md](../contracts/guest-wire.md), [guest/boot-contract.md](boot-contract.md), [node/mounts.md](../node/mounts.md), [contracts/e2b-facade.md](../contracts/e2b-facade.md), [sentry/integration.md](../sentry/integration.md), [sentry/memory-and-processes.md](../sentry/memory-and-processes.md#the-memory-watch) |
+
+## Purpose
+
+Every Linux guest runs one platform process, `agentrun-agent`, as PID 1. It runs commands, keeps shell and PTY
+sessions, moves files, watches directories, forwards TCP from the host to guest loopback, and does the node's lifecycle
+work in the guest: a restore's seed, freeze and thaw, reclaim, mounts. It holds the workload to the guest's memory less a
+reserve, records OOM kills, and supervises named executions. **Language runtimes and interpreters belong in template
+images, not in the agent**: every dependency of the agent runs in every tenant VM and needs a justification. The agent is
+built on one shared agent core (the wire server and its state without I/O); the macOS agent builds on the same core, and
+the Windows agent keeps a server of its own that implements the same wire.
+
+## Vsock ports
+
+The agent listens on vsock port 1024 (the wire) and 1025 (forwards), and serves only peer CID 2
+([contracts/guest-wire.md](../contracts/guest-wire.md#transport)). It accepts only when a poll of the listener shows a
+connection waiting (a non-blocking accept on an empty vsock listener sleeps until the next timer tick). A failed accept is
+retried after a pause from 10 ms to 1 s. A listener task that panics is started again after 1 s.
+
+## Start
+
+The order is fixed, and each step's place has a reason.
+
+1. Read the command line and the mount table once; write the machine ID; inspect the root.
+
+2. Raise its descriptor limit to the sum the caps need when full (9,044 by default) before it binds a listener; refuse to
+start where it cannot. An agent whose kernel has no pidfd refuses to start.
+
+3. Build the runtime and the reaper; open `/dev/kmsg` and read it for OOM kills.
+
+4. Bind the listeners (the ready mark: the gate may connect from here on).
+
+5. Where the command line names `agentrun_reclaim_min_age_ms`, start one DAMON context through
+`/sys/kernel/mm/damon/admin`: page out file pages untouched for that age, anonymous pages left alone, over every
+`System RAM` range of `/proc/iomem` (ranges at most 1 GiB apart taken as one), with the node's quotas and watermarks
+and the reclaim module's own intervals (sample 5 ms, aggregate 100 ms, update 1 s; 50 ms / 1 s and 200 ms / 4 s stored
+4 to 6 % fewer pages and were judged no help). A kernel without DAMON sysfs runs no reclaim, and the agent starts. Then
+start the **reclaim pacer**. It takes whichever reclaim runs: this context where one runs, otherwise the kernel's
+reclaim module where it is enabled. It looks every 30 s on the blocking pool, off every request's path. A running
+reclaim stops once it has run for at least its minimum age plus two looks, and two looks in a row each gave back
+less than 8 MiB (the context's reclaimed bytes, or the scheme's applied bytes after a stats update). A stopped
+reclaim keeps its **floor**, the lowest `Active(file) + Inactive(file)` of `/proc/meminfo` seen since the stop, and
+starts again when file pages reach 16 MiB above the floor, unless a `stop_reclaim` holds it. A stop or start that
+fails changes nothing, and the next look tries again; the agent logs the first failure once. A stopped reclaim keeps
+its configuration: an age or a range given to it meanwhile is written and takes effect at its start. The pacer's
+state lives in guest memory, so a snapshot carries it to every restored guest. Measured (M-55): the third idle pause's memory layer 41.0 to 31.0 MiB and 21.7 to
+11.7 MiB; a stop costs 0.6 to 1.1 ms, a start 51 to 63 us.
+
+6. Turn on the memory controller of the root, make the workload cgroup `user`, write its `memory.max` (`MemTotal` less an
+eighth, at most 128 MiB, rounded down to a page), start the memory guard, run one look of it, and move the agent into
+`user`. **Every child is born in its parent's cgroup**, so every process the agent starts runs in `user` and no exec pays
+a move. A guest that cannot make the cgroup does not start. A sentry guest also writes `memory.high`, the soft limit
+`limit - limit / 16` of the base limit (a rescue's raise does not move it), at this start and at each resize: the
+kernel's OOM killer sees the sentry as one process and would end every tenant process with it, so the soft limit holds an
+allocator back while the sentry's memory watch ends one of its processes
+([sentry/integration.md](../sentry/integration.md#the-memory-soft-limit)). The guard of a sentry guest ends no process
+([Memory guard](#memory-guard)). Between the guard's start and the move into `user`, a sentry guest reads the loaded
+segments of the sentry binary ahead (`posix_fadvise(WILLNEED)`): their page cache pages are then charged to the root, so
+the workload's reclaim at its limit cannot take the code of the sentry's memory watch, which must act there. A read-ahead
+that fails is logged, and the start goes on.
+
+7. In a sentry guest, start the sentry after the move into `user`, so the sentry and every tenant page count to the workload
+and no tenant code runs before it ([sentry/integration.md](../sentry/integration.md#start)). With
+`agentrun_sentry_tenant_root=off` no sentry starts here: it starts with the first execution, as that execution's user
+([sentry/integration.md](../sentry/integration.md#the-tenant-with-no-root)). A start that fails is logged, and the next
+execution starts a sentry.
+
+8. Accept.
+
+An idle agent (512 MiB guest) holds 3,456 KiB of resident memory and 9 threads (M-103).
+
+## Threads and caps
+
+| Thread | Count | Runs |
+|---|---|---|
+| Original thread | 1 | The orphan collector on `SIGCHLD` (as PID 1) |
+| Runtime workers | One per vCPU, 2 to 8, nice -10 | Every connection, stream, watch and forward, as tasks |
+| Blocking pool | Up to 16 | Transfers' file work (one job a transfer at a time), stats, metrics, workspaces |
+| Birth threads | 4, for the agent's life | Every `fork` and `exec` of a child |
+| Dedicated threads | One per lifecycle request | Mounts, reclaim, quiesce, thaw, resize |
+| Sentry threads | 2 while a sentry runs, in a sentry guest only | The drain of the sentry's log (64 KiB stack) and the reader of its control connection (256 KiB stack) ([sentry/integration.md](../sentry/integration.md#start)) |
+
+1. A child belongs to the thread that forked it, so every child is born on a birth thread that never exits.
+
+2. Each child's pidfd is registered with the reactor; only when it is readable is the child looked at, with a wait that
+does not consume the status. **A leader stays a zombie until its output drains**, so its pid (its group ID) names no other
+process.
+
+3. An idle agent runs no timer except the reclaim pacer's look every 30 s (in every Linux guest, even one with no reclaim),
+each connection's keepalive and the checks of supervised executions.
+
+| Cap (design goals, not measured) | Default |
+|---|---|
+| Connections, plus recovery connections | 64, plus 4 that take only lifecycle and control work |
+| Forwarded TCP connections | 256 |
+| Ordinary jobs; requests in flight per connection | 256; 32 |
+| Control, lifecycle, recovery jobs | 16, 2, 2 |
+| Live processes; file watches | 1,024; 64 |
+| Duplicate waiters; uncertain keys | 256; 256 |
+| Bytes queued to one connection; reader control frames | 4 MiB; 64 |
+| Input queued to one process; to all | 1 MiB; 32 MiB |
+| Open transfers; an upload's window; upload bytes credited and unwritten in all | 16; 4 MiB; 32 MiB |
+| Download bytes queued to one connection | 1 MiB |
+| Output over every stream past each stream's 64 KiB floor | 16 MiB |
+
+## Processes
+
+Executions and sessions **belong to the sandbox, not to the connection** that started them.
+
+| Kind | Start | Streams | Process group |
+|---|---|---|---|
+| Execution | `Execute`: argv, env, cwd, `run_as`, `confinement`, optional name | stdin pipe, stdout, stderr | Its own group |
+| Shell session | `CreateSession` kind `shell` | stdin pipe, stdout, stderr | Its own group |
+| PTY session | `CreateSession` kind `pty`, rows and columns | One PTY master | A session of its own with the PTY as its terminal |
+
+1. A connection that ends detaches its processes, which run on; any connection attaches again by kind and ID, naming the
+offset it holds for each stream.
+
+2. Each output stream keeps its last bytes in a ring addressed by offset, at most 256 KiB, under one budget: a ring keeps a
+floor of 64 KiB and grows past it only while there is room; a stream that wants room evicts the output of the process
+that exited first. A stream is read whether or not a client is attached, so a detached process never blocks.
+
+3. An attached client more than its ring's window behind stops the stream's reader: a slow client slows its process as a
+pipe would, and loses no byte.
+
+4. Input carries its offset; the agent skips bytes it already accepted and refuses a gap. Past the input bounds, an
+execution answers `InputRefused` with the offset where room ended; a session a retryable `resource_exhausted` naming it.
+
+5. `KillExecution` and `CloseSession` signal the whole group or session; a kill with `grace_ms` sends SIGTERM first and kills
+once the leader ends or the grace (at most 60 s) passes; after the leader, its streams get 2 s to end.
+
+6. An exited process keeps its record, output and status until 64 later exits push it out, or the output budget needs its
+bytes. A process that has not exited is never evicted.
+
+7. A start under a name while a process of that name runs starts nothing and answers that process with `started: false`.
+Names live in the process registry, which a snapshot carries.
+
+8. A process's environment is the agent's own, the defaults over it, the request's over them, and its user's home as `HOME`
+where none names one.
+
+9. A leader the kernel's OOM killer ended carries `oom_killed` on its exit: the agent reads each kill from `/dev/kmsg` and
+marks the leader of its pid while the leader is unreaped (an exit by SIGKILL reads the log before the reap). In a sentry
+guest a leader whose process the sentry ended for memory carries it too ([Memory guard](#memory-guard)). The metrics
+count every kill and keep the latest 32, which the sandbox's usage carries.
+
+## Identity and confinement
+
+Every execution and session starts through one launcher; a request becomes one launch specification before anything
+starts, and a combination the kernel or bubblewrap would refuse cannot be built.
+
+| `run_as` | Who the process is |
+|---|---|
+| Absent or `root` | uid 0 |
+| A user by name or decimal uid | A user the image's `/etc/passwd` lists: its uid, primary group, the groups `/etc/group` gives it, its home; a user the image does not list is refused |
+
+| `confinement` | What the process holds | Launch |
+|---|---|---|
+| Absent or `none` | What its user holds | Root with pipes: `posix_spawn`, no hook; otherwise `fork` and the hook |
+| `hardened` | No capability in any set, `no_new_privs`, the filter | `fork`; the hook drops the bounding set, clears ambient and inheritable, changes the IDs, sets `no_new_privs`, installs the filter |
+| `sandbox` | bubblewrap's sandbox, as its user; the filter | `fork`; the hook changes the IDs and sets `no_new_privs`, then bubblewrap runs |
+| `kernel` | What its identity gives it inside the sentry | The sentry's control channel ([sentry/README.md](../sentry/README.md)) |
+
+- The hook runs between fork and exec, makes a fixed list of system calls, and allocates nothing.
+
+- The filter allows by default and refuses `AF_VSOCK` sockets, netlink other than routing, `io_uring`, the mount system
+calls, `TIOCSTI` and `TIOCLINUX` with `EPERM`, and `clone3` with `ENOSYS`; it kills a call of another architecture or x32.
+It is built once and shared.
+
+- A `sandbox` runs as a user other than root and names its network (`private` or `shared`) and its deadline (at most
+1 hour). bubblewrap: `--unshare-user --disable-userns --unshare-pid --unshare-ipc --unshare-uts --unshare-cgroup`,
+`--unshare-net` for a private network, `--die-with-parent`, `--new-session` without a PTY, `--cap-drop ALL`, a read-only
+`/` with `/run` and `/tmp` private and its own `/proc` and `/dev`, `--seccomp`, `--json-status-fd`, a cleared environment
+set to the process's, `--chdir`. With a workspace it binds each entry of the guest's root read-only on bubblewrap's own
+root, mounts the view at `/workspace` and remounts `/` read-only. At its deadline it is killed (exit 137). A bubblewrap
+that ended without reporting that the command ran ends with exit -1 and `setup_error`.
+
+No process gets a cgroup of its own; a kill reaches its group or session. **Every confinement but `kernel` shares the guest
+kernel** with the process it confines.
+
+In a sentry guest every execution and session runs in the sentry, with no confinement named or with `kernel`: `hardened`, `sandbox` and a
+workspace are refused, and where the start gives the tenant no root, an execution of root or of another user than the first is refused
+before the sentry is asked ([sentry/integration.md](../sentry/integration.md#requests)).
+
+## Environment
+
+The sandbox's default environment is a versioned map with an epoch and a revision, delivered to the agent and published as
+one guest file; the public API is [contracts/api/sandboxes.md](../contracts/api/sandboxes.md#environment).
+
+| File property | Contract |
+|---|---|
+| Path | `/run/agentrun/environment.env` |
+| Grammar | The line `# agentrun-environment-v1`, then `# epoch=<32 lowercase hex>` and `# revision=<u64>`, then one `NAME="value"` line per entry, sorted by name. A name is 1 to 256 bytes of ASCII letters, digits and `_`, not starting with a digit. A reader refuses a file above 2 × 131,072 + 128 × 4 + 256 bytes before it parses it, and refuses a missing or other header, epoch or revision |
+| Characters | UTF-8, no NUL; backslash, double quote, dollar and backtick escaped; multiline values keep literal newlines |
+| Bounds | 128 entries; names at most 256 bytes; values at most 32,768 bytes; at most 131,072 bytes in all |
+| Publication | Present even when empty; atomic rename in the same directory, no sync |
+| Permissions | Root-owned directory 0700, file 0600; a configured reader group gets 0750 and 0640 |
+| Restore | Memory keeps the map and revision; a reseed republishes under a new epoch; a disk-only boot applies the boot record again |
+
+The file holds user defaults only: per-command overrides and host-only credentials are excluded; `AGENTRUN_INTERNAL_*` names
+and the SDK daemon's reserved names are refused. The agent publishes its file before it acknowledges its in-memory map; a live
+update then initializes a ready SDK daemon with the complete map. **Each consumer sees a complete revision; delivery across
+consumers is not atomic.** Incomplete delivery blocks capture and other lifecycle mutations (a kill stays available) until an
+identical retry repairs it. Existing processes keep their environment, including processes restored from memory. External
+launchers use `agentrun-agent --env-exec [--set NAME=VALUE] -- COMMAND [ARG...]`, which validates the file, clears inherited
+variables, supplies `PATH` (`/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`) and the user's `HOME`, `USER` and `LOGNAME`, applies defaults and overrides, and executes the command
+directly; a trusted file also supports `. /run/agentrun/environment.env` with `set -a`.
+
+## The application and its replacement
+
+The node starts a template's application with `StartApplication`. The agent keeps its fixed command, user, directory,
+readiness, supervision and optional stop declaration, under the reserved name `template-start` (an ordinary execute cannot take
+it); a memory snapshot carries the declaration. No restart accepts a command, user, directory or readiness override.
+
+A replacement (create or resume with `restart_application`, or the explicit restart route) is serialized with automatic launches
+of the name: it invalidates old supervision, runs the optional stop command, terminates the managed group with a grace, waits for
+the exit, then starts the fixed command with the selected defaults. A stop failure leaves the replacement failed and starts no
+other application; a readiness failure stops the new execution and its supervision and attempts the declared stop. The last
+operation is kept: an identical retry within the same environment epoch and revision returns its outcome; an older generation
+cannot ask another replacement. Changing the environment alone never replaces the application.
+
+## Supervision
+
+An execute with a name may carry a supervision (at most 32 names):
+
+| Part | Behavior |
+|---|---|
+| Liveness | Every `period_ms` from `initial_delay_ms` after each start: a TCP connect to 127.0.0.1 or an HTTP `GET` that answers 2xx, within `timeout_ms` |
+| A failed liveness | `failure_threshold` failures in a row end the execution: SIGTERM to its group, SIGKILL after a 10 s grace |
+| Restart | `never`, `on_failure` (an exit other than 0, or a liveness end), `always`; a pause of 10 s, doubled after each start, up to 300 s; a run of at least 600 s resets it |
+| Freeze | No check runs from a quiesce until the thaw |
+| Hook hold | No check runs from the start of a `before_checkpoint` hook until an `after_restore` request, a restore's seed, or the hook's wait plus a hold of 600 s passes |
+| Restore | Each check waits out its initial delay again, with no failure counted |
+
+A supervision needs a name, and a liveness a process on the guest's network: a sandbox with a private network is refused. A client
+stops a supervised name by killing it. The application owns `template-start`, supervised only where it declares liveness or a
+restart; the SDK daemon is always supervised.
+
+## Memory guard
+
+A thread, `agentrun-agent-guard`, runs at nice -20 and waits on `memory.events` of `user`, so it does not run until a charge reaches
+the limit; it then looks at most once per look interval.
+
+| The look finds | The guard |
+|---|---|
+| The kernel ended a process | Waits for its memory to come back |
+| Memory the kernel cannot reclaim, within a margin of the limit | Ends a process |
+| File pages that fault back in fast enough, for several looks in a row | Ends a process |
+| No process worth ending | Raises the limit by half the reserve, up to a rescue cap, never into the kernel's floor |
+| The workload let go during a rescue | Lowers the limit again |
+
+The guard chooses as the kernel does (resident pages plus the adjustment as a share of the limit), leaves PID 1 and a process with a
+negative adjustment alone, takes one at -1000 last, and passes over one that would free less than the margin. A create may turn early
+kills off (`memory_guard.early_kill`; the node's default is `lifecycle.guest_early_kill`), and the node then sends `SetMemoryGuard`
+once the guest is ready; off, the guard ends nothing but still rescues. The guard allocates nothing once it runs, apart from a kill's
+record; it costs 256 KiB and one thread.
+
+**In a sentry guest the guard ends no process.** Every process of the workload but the agent is the sentry or one of its helpers, whose
+end would end every tenant process. The sentry's memory watch ends one tenant process instead, at the soft limit
+([sentry/memory-and-processes.md](../sentry/memory-and-processes.md#the-memory-watch)). The guard still waits, looks and counts: memory the
+kernel cannot reclaim at the limit takes a rescue, as a look that finds no process worth ending does, and churn alone does nothing, because
+the sentry watches churn below, at its soft limit. `SetMemoryGuard` reaches the sentry too, as `MemoryGuard`: the agent posts it to the
+running sentry at once, and to each sentry it starts later before that sentry's first process. A process the sentry ends for memory marks its
+leader `oom_killed` and counts as an OOM kill of the cgroup's scope with its resident bytes
+([sentry/integration.md](../sentry/integration.md#the-memory-soft-limit)).
+
+| Threshold | Value |
+|---|---|
+| Look interval | 1 s |
+| Looks of churn in a row before a kill | 3 |
+| Gap after a kill | 2 s |
+| Margin of the limit | A 64th of the limit, at most 16 MiB |
+| Churn | At least 1,024 file pages a second and at least a quarter of the file pages |
+| Processes walked a look | 4,096 |
+| Rescue | Half the reserve a step, at most 64 MiB and at most the reserve less 48 MiB (sized from an observed panic) |
+
+The thresholds are design goals, not compared with others; the behavior was measured: at about 660,000 file pages a second of churn
+the guard ended `dd` 4 s after the churn began (M-103).
+
+## Diagnostics
+
+A create may ask the node to record its guest; a guest whose create did not ask runs none of this. The node's `GetDiagnostics` starts
+the recording and renews its lease; with no request the guest stops sampling; a restore forgets it. A thread looks every period from a
+random point: a guest below the watermark (`diagnostics.watermark_percent` of the node, or the create's) with no new kill ends the look
+there, taking no sample. Past the watermark it samples memory, online CPUs, use, load, the workload cgroup, what the guard did and the
+largest and busiest processes into a bounded ring; an OOM event samples whatever the watermark says. Each answer holds what no request has
+confirmed and names an offer; the next request confirms it, so a guest that answers late loses nothing. A process's command line is
+sampled only where the create asks. Bounds: the ring covers 90 s in 8 to 64 slots; a sample scans at most 4,096 processes; a command line is at most
+256 bytes; an answer at most 512 KiB. The memory guard's walk of the workload reads at most 4,096 processes within 500 ms and
+then decides on what it saw, so a fork bomb cannot hold the guard; the kernel still ends a process at the limit.
+
+## Hooks
+
+A template's start may declare a `before_checkpoint` and an `after_restore` hook; the agent holds and runs them, and the node decides when
+([lifecycle/snapshot-fork.md](../lifecycle/snapshot-fork.md)).
+
+| Part | Behavior |
+|---|---|
+| Hand-over | `SetHooks` replaces the hooks, with the start's user, directory and environment, on a boot before the start; a snapshot carries them |
+| Run | `RunHook` names the point, the reason and `wait_ms`; the hook runs for the smaller of `wait_ms` and its `timeout_ms`, as the start's user, with `AGENTRUN_HOOK` and `AGENTRUN_HOOK_REASON` |
+| Exec | Passes on exit 0; past its time SIGTERM, then SIGKILL after a 2 s grace, answering `timed_out` with the last 2,048 bytes of its stderr; the agent keeps the last 8 runs of each hook; an `after_restore` waits at most 60 s |
+| HTTP | A `POST` with no body to a path on 127.0.0.1 with `AgentRun-Hook` and `AgentRun-Hook-Reason` headers; passes on 2xx |
+| Sync and async | A sync run answers its outcome; an async run answers `started` and its outcome goes to the report |
+| Keys | A run is kept by its key with the restore it ran in: a request under the key of a run in the same restore takes its answer; a key from before the restore runs the hook again |
+
+The agent refuses a set that breaks the points' rules (an async hook that aborts, an async `before_checkpoint`, an `after_restore` over
+60 s, `on_expiry_abort` on anything but an aborting `before_checkpoint`). A hook takes no lifecycle thread.
+
+## Files, watches and forwards
+
+| Operation | Behavior |
+|---|---|
+| `OpenTransfer` | An upload into a file or a download of it, as raw frames under credit; regular files and devices only |
+| `StatFile` | Metadata of one path |
+| `WatchFiles` | inotify; on queue overflow the tree is compared with its last record; at most 65,536 entries a watch; a watch ends with its connection |
+| Port forward | The line protocol on port 1025 ([contracts/guest-wire.md](../contracts/guest-wire.md#port-forwarding)) |
+
+| Transfer item | Upload | Download |
+|---|---|---|
+| Belongs to | The sandbox, under the open's idempotency key | Its connection |
+| Bytes | `FileInput` never past the agent's credit | `FileOutput` never past the host's credit |
+| Credit | Raised by each byte written, in `FileCredit` | The open's window, then the host's `FileCredit` |
+| End | `TransferEnded` (bytes, SHA-256 if asked) or `TransferFailed` | The same, behind the last bytes |
+| After a lost connection | An open with the same key takes it over from the offset the agent holds; one after its end answers `UploadCompleted` (the last 256 keys) | A new open from the offset the client holds |
+
+The reader applies `FileInput` and `FileCredit` in frame order and never waits for a disk; one blocking job at a time writes an upload's
+queue and grants credit as it writes, so a frozen or slow filesystem stalls that upload alone. `in_place` writes as bytes arrive;
+`atomic` writes `.<name>.agentrun-upload.<id>` beside the target and renames it over the target after the last byte, keeping the
+replaced file's owner and mode. At the cap of open transfers, an open reclaims the upload without a connection longest. **No transfer
+calls `fsync`.**
+
+**A connection's writer.** One writer task owns a connection's write side and serves four bounded lanes in this order:
+
+| Lane | Carries | Bound and rule |
+|---|---|---|
+| Control | What the connection's reader answers itself: the handshake, input acknowledgements, refusals | The reader never waits on a lane, so a full control lane means the peer stopped reading, and the connection is dropped |
+| Credit | Uploads' grants of credit | At most one mark per open upload; the writer turns a mark into a frame of the upload's latest credit when it writes it, so many grants cost one frame |
+| Data | Answers, process output, watch events | 256 slots and a byte budget; a producer reserves both before it builds a frame and waits for them, so a slow peer slows its producers |
+| File | Downloads' bytes | 16 slots and a byte budget of its own, so a download moves only when nothing else waits and never takes the room answers need |
+
+The writer keeps the connection from going silent with a keepalive. Upload frames below 16 KiB are gathered into one
+buffer before a write; a download reads one 256 KiB chunk at a time, and only as far as the host's credit allows. The
+reader's frame buffer is reused and never zeroed. Evidence (sandbox-lab): a file moves 660 MiB/s up and 929 MiB/s down at about 2.1 vCPU seconds a GiB on a shared host
+([provenance.md](../provenance.md#measurements), M-11).
+
+## Workspaces
+
+A workspace is an overlay over a base directory that a sandbox writes into at `/workspace`, whose changes are diffed, committed or
+dropped as a whole. Its upper is on the ext4 disk under the root's overlay (an overlay takes no upper on an overlay), under a directory
+that is root's alone. The agent opens the base once, without following a link, and keeps the descriptor as the overlay's lower. One
+operation at a time holds a workspace; every other answers busy at once, retryable. A commit unmounts the overlay and walks the upper and
+the base by descriptor with `O_NOFOLLOW` (an entry swapped for a link fails the commit), keeps each entry's owner, clears setuid and
+setgid, copies no extended attribute, and honours both whiteout forms; at most 128 directories deep. A diff is an OCI image layer of the
+upper (an uncompressed tar in name order with whiteouts and PAX records), streamed as `ResponseData` of 256 KiB. A starting agent clears
+what an earlier boot left; a restore runs the same agent on.
+
+## Lifecycle work
+
+| Request | What the agent does |
+|---|---|
+| `QuiesceGuest` | Freezes every writable non-virtual filesystem with `FIFREEZE`, outermost first; for an overlay root it freezes the disk at `/run/agentrun-storage/root` |
+| `ThawGuest` | Thaws in reverse order; idempotent; a failed thaw stays tracked. **A freeze outlives the connection that took it** |
+| `ReclaimGuest` | Runs the given steps in order, each bounded: `sync`, `drop_caches`, `compact_memory`, `fstrim` (one range of a writable filesystem at a time, not the scratch disks, stopping at its budget with a cursor), `stop_reclaim` (wire 1.3); one at a time. `stop_reclaim` stops the reclaim (it writes `N` to the reclaim module's `enabled`, or `off` to the context's `kdamonds/0/state`) and answers once its kernel thread has ended (the module's `kdamond_pid` or the context's `kdamonds/0/pid` reads -1); a thread that still runs fails the step. It sets the floor to the file pages at the stop and holds the reclaim stopped until the next reseed, whatever the file pages do; the reseed releases the hold with one relaxed store. It answers `unsupported` where no reclaim runs. A step past its budget answers `timed_out`. Only a startup build sends `stop_reclaim`; the node's configuration refuses it in any step list |
+| Filesystem requests | Wait for virtio-fs tags and mount or unmount them |
+| `MountBlock`, `UnmountBlock` | A scratch disk ([node/mounts.md](../node/mounts.md#scratch-disks)) |
+| `MountNfs`, `UnmountNfs`, `PlaceNfsPlaceholders` | Live mounts and their placeholders ([node/mounts.md](../node/mounts.md#live-mounts)) |
+| `MountToolkits`, `MountExport` | Toolkits and exports ([node/toolkits-and-exports.md](../node/toolkits-and-exports.md)) |
+
+### Resize
+
+| Request | What the agent does |
+|---|---|
+| `SetOnlineVcpus` | Brings online CPUs to `count` (1 to 32): onlines the lowest offline or offlines the highest online, one at a time, never CPU 0, reading the online mask again after each write, at most 10 s a write on a thread of its own |
+| `SetOnlineMemory` | Waits (every 5 ms, at most 10 s) until `plugged_mib` of plugged memory is online (`System RAM (virtio_mem)` ranges); then commits every range to the DAMON context it runs, raises `/dev/shm` to a quarter of the memory now (never lowers it; a size the command line named stays), and writes `memory.max` of `user` again, and in a sentry guest its `memory.high`. `/run` keeps its 64 MiB and `/tmp` is a directory of the disk |
+
+The host's cap on a resizable VM's vCPU threads bounds its CPU, so root in the guest gains nothing by onlining CPUs itself; a guest can
+use only the memory its VMM plugged ([lifecycle/resize.md](../lifecycle/resize.md)).
+
+## Readiness
+
+A VMM process that runs is not a ready sandbox. The node's gate:
+
+1. Connects to the VMM's vsock socket and sends `CONNECT 1024`; between attempts it waits one eighth of the time already waited,
+between 1 ms and 2 ms.
+
+2. Sends `Hello` (with the restore seed on a restore) and reads `HelloAck` and `Ready`; a connection the agent accepted and did not
+answer in time is retried on a fresh connection with the same seed, inside the boot budget.
+
+3. Compares the root evidence in `Ready` with the specification: transport, device, writability, DAX, and for an overlay the EROFS
+read-only and each layer device in order.
+
+4. Requires a bound VM generation device on Firecracker, and on Cloud Hypervisor for a Linux or Windows guest (macOS has no
+driver for one): the directory `/sys/bus/platform/drivers/vmgenid` holds a link to a device, any entry other than `module`.
+
+5. On a restore, requires `Ready` to name the seed's machine ID.
+
+6. On a cold boot of an Android guest, runs the Android readiness check until it passes ([Android mode](#android-mode)).
+
+7. With virtio-fs devices, waits for and mounts them.
+
+| Timeout | Default |
+|---|---|
+| Boot budget for the agent's answer | 30 s |
+| One connect and exchange | 5 s |
+| Longest gap between attempts | 2 ms |
+
+A caller's deadline and cancellation bound the wait. **An answer the guest gave disqualifies it; a guest that never answered is
+inconclusive, never lost.** The node's perf log records the connect and the handshake apart, the connects tried and the agent's own
+marks.
+
+## The SDK daemon
+
+A template whose start sets `envd: true` runs the pinned upstream E2B daemon ([contracts/e2b-facade.md](../contracts/e2b-facade.md)),
+version 0.5.28, at `/run/agentrun-tools/bin/envd`, port 49983. A node starts only a daemon whose upstream version and commit are in
+its qualified list, and refuses an image with any other before any byte is fetched.
+
+1. The node gives the agent the metadata document (`ServeMetadata`) on the connection of each start of the daemon. The agent answers
+`PUT /latest/api/token` and `GET /` for `169.254.169.254:80` (`instanceID`, `envID`, empty `address`, `accessTokenHash`: the SHA-512
+of the credential) from a port of the guest's loopback the kernel picks; a `cgroup/connect4` program on the root of the guest's
+hierarchy rewrites a connect to the address into a connect to that port, so the agent holds no socket on port 80 (which would refuse a
+tenant's wildcard bind) and the guest needs no NIC to reach it.
+
+2. The node starts the daemon by name as `/run/agentrun-tools/bin/sh -c "exec /run/agentrun-tools/bin/envd -port 49983 >/dev/null"` with `PATH` set to the base path (the daemon's fallback for SDK processes), `oom_score_adj` −900, supervised with a liveness (`GET /health` on port 49983, which answers 204 without a credential; every 10 s, timeout 2 s, the first after 10 s, ending it after 3 failures) and no restart;
+the name finds a daemon a restored guest already runs.
+
+3. The node posts `/init` through the agent's forward (waiting for the port inside the guest) for up to 10 s, with the credential (32
+random bytes per sandbox, kept in the node's row across resumes and rollbacks, never in a wire record), the template user and directory,
+and the current defaults; no timestamp.
+
+4. A `204` opens the sandbox's SDK route at its next epoch ([node/network/ingress.md](../node/network/ingress.md#the-sdk-route)).
+
+5. A watch holds an agent connection attached to the daemon's execution in the epoll set that watches every VMM's exit; no thread is held
+per daemon. On an exit (its own or its liveness's), the node closes the route, waits for it to drain, starts exactly one daemon,
+initializes it with the same credential, and opens the route again; a failure, or a daemon that exits within 10 s, is retried after 1 s
+to 30 s, route closed, while the sandbox runs.
+
+A create whose daemon does not come up fails; a restore keeps its sandbox and leaves the route closed until a replacement is ready.
+
+## Android mode
+
+The Android runtime is a Redroid userspace under the agent, on x86_64 Firecracker nodes of their own, from the Android kernel recipe. The qualified
+userspaces are Redroid `15.0.0_64only` and `16.0.0_64only` (Android 15 and 16), which the operator supplies as an OCI layout pinned by digest
+(16.0.0: `sha256:7b1e389bd15f37af3bcd06138f5b2ffa7cfba4332bd5ef54c53e99c2f160a15b`).
+
+**The ashmem change** (`CONFIG_MEMFD_ASHMEM_COMPAT`, depending on `MEMFD_CREATE` and `SHMEM`; 64-bit only, no compat translation): `memfd_create`
+marks its inode (`SHMEM_F_MEMFD`, `0x40000000`), and shmem's `unlocked_ioctl` answers the ashmem ioctls on a marked file only (`-ENOTTY` otherwise):
+`SET_NAME` and `SET_SIZE` answer `-EINVAL`; `GET_NAME` answers the name without its `memfd:` prefix; `GET_SIZE` answers `i_size`; `GET_PROT_MASK` and
+`SET_PROT_MASK` map to seals (removing write adds `F_SEAL_FUTURE_WRITE`); `PIN` answers not purged, `UNPIN` does nothing, `GET_PIN_STATUS` answers
+pinned; `PURGE_ALL_CACHES` needs `CAP_SYS_ADMIN`; `GET_FILE_ID` answers the inode number.
+
+**The recipe's options** (6.18 only, without the address space switcher): `ANDROID_BINDER_IPC`, `ANDROID_BINDERFS`,
+`ANDROID_BINDER_DEVICES="binder,hwbinder,vndbinder"`; `DMABUF_HEAPS`, `DMABUF_HEAPS_SYSTEM`, `SW_SYNC`, `BLK_DEV_WRITE_MOUNTED`; `NET_CLS_ACT`,
+`NET_CLS_BPF`, `NET_ACT_BPF`, `NET_SCH_INGRESS` and the netfilter matches, targets, sockets, TPROXY, conntrack netlink and the diag options netd needs;
+`RTC_CLASS`, `RTC_HCTOSYS`, the RTC interfaces and `RTC_DRV_TEST`; `INPUT_UINPUT`; `QUOTA`, `QUOTACTL`, `QFMT_V2`; `MEMFD_ASHMEM_COMPAT`; and
+`PSI_DEFAULT_DISABLED` off. A node refuses an Android kernel whose configuration lacks `ANDROID_BINDERFS`, `MEMFD_ASHMEM_COMPAT` or
+`BLK_DEV_WRITE_MOUNTED`.
+
+| Part | Behavior |
+|---|---|
+| Boot | The node adds `agentrun_android=1`. After it enters `user`, the agent starts `agentrun-agent --android-init`, which runs Android's `/init` as PID 1 of new mount, UTS, IPC, cgroup and PID namespaces, with the guest's cgroup2 mount out of its view. Android's init starts with the fixed arguments `qemu=1 androidboot.hardware=redroid androidboot.use_memfd=1 androidboot.selinux=permissive androidboot.redroid_gpu_mode=guest androidboot.redroid_width=720 androidboot.redroid_height=1280 androidboot.redroid_dpi=240 androidboot.redroid_fps=30`, then `androidboot.redroid_net_ndns=<n>` and the `androidboot.redroid_net_dns<N>` resolvers; the agent writes the init's PID to `/run/agentrun-agent/android-init.pid` |
+| Network | Android shares the guest's network namespace; the agent's channel is vsock, which Android's routing does not reach. The agent passes the guest's resolvers to Android's init as `androidboot.redroid_net_dns<N>` arguments. Android's network setup clears the link's addresses and cycles IPv6, so the readiness check writes back what it took |
+| Readiness | Once the agent answers, `agentrun-agent --android-ready` passes when Android reports `sys.boot_completed=1` and, with a network, its table for the link holds a default route; without IPv4 the guest then solicits a router, and the node's advertisement names its resolver. `--android-ready [--for-ms N]` polls every 250 ms for a window of 10 s by default and exits 0 ready, 1 not ready yet, 2 when Android's init has not been running for a 5 s grace (a boot that will never complete), 3 when the check failed (the node fails the boot at once) |
+| Commands | `agentrun-agent --android-exec -- PROGRAM` runs in Android's namespaces with the environment Android's init gives its services: the exports of `/init.environ.rc` and `/data/system/environ/classpath`. An IPv4 address write-back runs `/vendor/bin/ipconfigstore` |
+
+The profile admits cold create, restore, startup and memory checkpoints, pause, local resume, automatic pause (which stays on its node
+with no archive delay) and fork, commands, files, forwards and PTYs. It refuses disk snapshots, template publication, warm starts, resize,
+mounts and data disks, a template start, replicas, archive and moves (the sandbox does not survive the loss of its node), rollback, a named
+POSIX user, the public environment APIs, 32-bit images and GPU rendering; a refusal answers `unsupported_combination`, before any
+operation is written, from capabilities the node registers.
+
+## Invariants
+
+1. The agent serves only peer CID 2.
+
+2. A process belongs to the sandbox, not to a connection.
+
+3. The reader never waits on work, and lifecycle work has caps of its own: a thaw runs while ordinary work waits for the filesystems it
+releases. A hello's seed is the one piece the reader does itself.
+
+4. Every child is born on a thread that lives as long as the agent.
+
+5. A leader stays unreaped until its output drains.
+
+6. Lifecycle answers are never remembered.
+
+7. A restored guest takes its seed (a clock and a machine ID) before it is ready, once for each seed.
+
+8. The agent moves itself into the workload cgroup before any child exists.
+
+9. An OOM kill marks a leader only while the leader is unreaped.
+
+## Failures
+
+| Failure | Behavior |
+|---|---|
+| Malformed frame or length | `invalid_request`, then the connection closes |
+| A cap is full | `resource_exhausted`, retryable; nothing started |
+| A peer stops reading its control frames | The connection is dropped |
+| Spawn fails before a child exists | Not remembered: `invalid_request` (program missing or not executable), `resource_exhausted` (short of processes, descriptors or memory), `internal` (any other step) |
+| A child may exist but its outcome is unknown | The key stays `indeterminate` for the sandbox's life |
+| A connection ends | Its processes and uploads run on; its watches and downloads end |
+| Root evidence differs from the specification; no seed taken; no VM generation device | Not ready; the start fails |
+| A workload process passes the limit of `user` | The kernel reclaims in `user`, then ends a process; the agent is never ended |
+| A sentry guest's workload reaches the soft limit | The sentry's memory watch ends one tenant process; where the kernel's OOM killer acts first, it ends the whole sentry, and the agent ends every execution and session in it with exit code 137 ([sentry/integration.md](../sentry/integration.md#templates-snapshots-and-failures)) |
+| The guest cannot make the workload cgroup | The agent exits; the guest does not start |
+| The SDK daemon does not initialize on a create | The create fails |
+
+## Limits
+
+| Limit | Note |
+|---|---|
+| A descendant that calls `setsid` leaves its group and escapes a group kill | Known |
+| A workspace's overlay is in the guest's own mount namespace, so a guest user who knows its ID reaches its view as the base allows; no confined process has a Landlock ruleset | Known |
+| The agent runs in `user`, so it waits in reclaim while the workload is at the limit | Known |
+| A file on the overlay root reaches the disk at writeback, not at its `fsync` (`volatile`) | By design: a host reset ends the guest |
+| An exec's median round trip: 666 µs as root, 910 µs as a user, 891 µs hardened, 2,555 µs sandboxed (bubblewrap's namespaces about 1.1 ms, its mounts 0.28 ms) | Evidence (sandbox-lab), shared host bounds ([provenance.md](../provenance.md#measurements), M-15) |

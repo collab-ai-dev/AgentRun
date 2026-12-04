@@ -1,0 +1,91 @@
+use agentrun_capability::{
+    CapabilityFamily, HostCapabilities, HostCapability, ProbeOutcome, Prober, Process, Setting,
+};
+use agentrun_ublk_sys::abi::{
+    UBLK_F_CMD_IOCTL_ENCODE, UBLK_F_NO_AUTO_PART_SCAN, UBLK_F_UPDATE_SIZE, UBLK_F_USER_COPY,
+    UBLK_F_USER_RECOVERY, UBLK_F_USER_RECOVERY_REISSUE,
+};
+
+use super::*;
+
+struct Present;
+
+impl Prober for Present {
+    fn probe(&self, _: HostCapability) -> ProbeOutcome {
+        ProbeOutcome::present("found")
+    }
+}
+
+fn host(update_size: Setting) -> HostCapabilities {
+    // A family decides each capability once: each host gets its own.
+    let family = CapabilityFamily::new();
+    HostCapabilities::decide(
+        Process::Remote,
+        &[
+            (HostCapability::UblkWorkerRecovery, Some(Setting::Auto)),
+            (HostCapability::UblkUserCopy, Some(Setting::Auto)),
+            (HostCapability::UblkUpdateSize, Some(update_size)),
+            (HostCapability::Cachestat, Some(Setting::Auto)),
+        ],
+        &Present,
+        &family,
+    )
+    .unwrap()
+}
+
+const WORD: u64 = UBLK_F_USER_RECOVERY
+    | UBLK_F_USER_RECOVERY_REISSUE
+    | UBLK_F_USER_COPY
+    | UBLK_F_CMD_IOCTL_ENCODE
+    | UBLK_F_UPDATE_SIZE;
+
+#[test]
+fn decisions_over_the_feature_word() {
+    let caps = DeviceCapabilities::from_host(&host(Setting::Auto), WORD);
+    assert!(caps.worker_recovery);
+    assert!(caps.user_copy);
+    assert!(caps.update_size);
+    assert!(caps.cachestat);
+    assert!(caps.starts_ahead());
+    assert!(caps.keeps_disks());
+    assert!(caps.check_serves().is_ok());
+    assert_eq!(
+        caps.add_flags(),
+        UBLK_F_USER_RECOVERY
+            | UBLK_F_USER_RECOVERY_REISSUE
+            | UBLK_F_USER_COPY
+            | UBLK_F_CMD_IOCTL_ENCODE
+    );
+    assert!(caps.clears_admin_to_arm());
+}
+
+#[test]
+fn a_word_without_reissue_has_no_recovery() {
+    let caps = DeviceCapabilities::from_host(
+        &host(Setting::Auto),
+        UBLK_F_USER_RECOVERY | UBLK_F_USER_COPY,
+    );
+    assert!(!caps.worker_recovery);
+    assert_eq!(caps.add_flags() & UBLK_F_USER_RECOVERY, 0);
+}
+
+#[test]
+fn a_setting_off_wins_over_the_word() {
+    let caps = DeviceCapabilities::from_host(&host(Setting::Off), WORD);
+    assert!(!caps.update_size);
+    assert!(!caps.starts_ahead());
+}
+
+#[test]
+fn no_partition_scan_where_offered() {
+    let caps = DeviceCapabilities::from_host(&host(Setting::Auto), WORD | UBLK_F_NO_AUTO_PART_SCAN);
+    assert!(caps.no_auto_part_scan());
+    assert!(!caps.clears_admin_to_arm());
+    assert_ne!(caps.add_flags() & UBLK_F_NO_AUTO_PART_SCAN, 0);
+}
+
+#[test]
+fn queues_need_user_copy() {
+    let caps = DeviceCapabilities::from_host(&host(Setting::Auto), UBLK_F_USER_RECOVERY);
+    assert!(caps.check_serves().is_err());
+}

@@ -1,0 +1,873 @@
+//! ZFile: a byte stream as fixed-size blocks, each compressed alone, with a jump table.
+
+use std::cell::RefCell;
+use std::io::{self, Write};
+
+use crate::crc::{BLOCK_SALT, crc32c_raw};
+use crate::error::{Refusal, Result, SinkFullSnafu, SinkSnafu, bad_input, refuse};
+use crate::lsmt::{le_u32, le_u64};
+use crate::source::{ByteSource, read_at};
+use snafu::ResultExt;
+
+/// The bytes of a ZFile record.
+pub const ZFILE_RECORD_BYTES: u64 = 512;
+/// The `size` of a ZFile record: its body.
+pub const ZFILE_RECORD_SIZE: u32 = 96;
+/// The most blocks of a ZFile.
+pub const MAX_BLOCKS: u64 = 16_777_216;
+/// The largest block.
+pub const MAX_BLOCK_SIZE: u32 = 65_536;
+/// The smallest block a reader reads.
+pub const MIN_BLOCK_SIZE: u32 = 512;
+/// The codec number of LZ4.
+pub const CODEC_LZ4: u8 = 1;
+/// The codec number of zstd.
+pub const CODEC_ZSTD: u8 = 2;
+
+/// Record flag: a header.
+pub const FLAG_HEADER: u64 = 1;
+/// Record flag: a data file.
+pub const FLAG_DATA: u64 = 2;
+/// Record flag: sealed.
+pub const FLAG_SEALED: u64 = 4;
+/// Record flag: the header holds the final geometry.
+pub const FLAG_HEADER_AUTHORITATIVE: u64 = 8;
+/// Record flag: the record's CRC32C (and the jump table's) is computed.
+pub const FLAG_DIGEST: u64 = 16;
+/// Record flag: the jump table is compressed, which no reader here reads.
+pub const FLAG_INDEX_COMPRESSED: u64 = 32;
+
+const MAGIC0: [u8; 8] = *b"ZFile\0\x01\0";
+const MAGIC1: [u8; 16] = [
+    0x74, 0x75, 0x6a, 0x69, 0x2e, 0x79, 0x79, 0x66, 0x40, 0x41, 0x6c, 0x69, 0x62, 0x61, 0x62, 0x61,
+];
+
+/// The longest frame of a block of `block` bytes: the LZ4 bound, a margin and the checksum.
+pub fn max_frame(block: u32) -> u32 {
+    block + block / 255 + 128 + 4
+}
+
+/// A ZFile record: the header's or the trailer's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ZFileRecord {
+    pub flags: u64,
+    /// The byte offset of the jump table.
+    pub index_offset: u64,
+    /// The number of blocks.
+    pub index_entries: u64,
+    /// The decoded length.
+    pub original_size: u64,
+    /// The CRC32C (raw, seed 0) of the jump table.
+    pub index_crc: u32,
+    pub block_size: u32,
+    pub codec: u8,
+    /// Written, never read.
+    pub level: u8,
+    /// Upstream's dictionary switch; 0.
+    pub use_dictionary: u8,
+    /// Where the first block starts after the header; 0.
+    pub dictionary_bytes: u32,
+    /// Whether each block carries a CRC32C.
+    pub block_checksums: bool,
+}
+
+impl ZFileRecord {
+    /// The record's 512 bytes, with its CRC32C where the digest flag is set.
+    pub fn encode(&self) -> [u8; ZFILE_RECORD_BYTES as usize] {
+        let mut r = [0u8; ZFILE_RECORD_BYTES as usize];
+        r[0..8].copy_from_slice(&MAGIC0);
+        r[8..24].copy_from_slice(&MAGIC1);
+        r[24..28].copy_from_slice(&ZFILE_RECORD_SIZE.to_le_bytes());
+        r[32..40].copy_from_slice(&self.flags.to_le_bytes());
+        r[40..48].copy_from_slice(&self.index_offset.to_le_bytes());
+        r[48..56].copy_from_slice(&self.index_entries.to_le_bytes());
+        r[56..64].copy_from_slice(&self.original_size.to_le_bytes());
+        r[64..68].copy_from_slice(&self.index_crc.to_le_bytes());
+        r[72..76].copy_from_slice(&self.block_size.to_le_bytes());
+        r[76] = self.codec;
+        r[77] = self.level;
+        r[78] = self.use_dictionary;
+        r[84..88].copy_from_slice(&self.dictionary_bytes.to_le_bytes());
+        r[88] = u8::from(self.block_checksums);
+        if self.flags & FLAG_DIGEST != 0 {
+            let crc = crc32c_raw(0, &r);
+            r[28..32].copy_from_slice(&crc.to_le_bytes());
+        }
+        r
+    }
+
+    /// Decodes a record, checking its magic and, where its digest flag is set, its CRC32C
+    /// over all 512 bytes with the CRC field read as zero.
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let Some(r) = bytes.get(..ZFILE_RECORD_BYTES as usize) else {
+            return refuse("a ZFile record", Refusal::Layout, "shorter than 512 bytes");
+        };
+        if r.get(0..8) != Some(&MAGIC0[..]) || r.get(8..24) != Some(&MAGIC1[..]) {
+            return refuse("a ZFile record", Refusal::Magic, "not a ZFile record");
+        }
+        let flags = le_u64(r, 32);
+        if flags & FLAG_DIGEST != 0 {
+            let mut copy = [0u8; ZFILE_RECORD_BYTES as usize];
+            copy.copy_from_slice(r);
+            copy[28..32].fill(0);
+            if crc32c_raw(0, &copy) != le_u32(r, 28) {
+                return refuse(
+                    "a ZFile record",
+                    Refusal::RecordCrc,
+                    "its CRC32C does not match",
+                );
+            }
+        }
+        let size = le_u32(r, 24);
+        if size != ZFILE_RECORD_SIZE {
+            return refuse(
+                "a ZFile record",
+                Refusal::Size,
+                format!("a size of {size}, not 96"),
+            );
+        }
+        Ok(ZFileRecord {
+            flags,
+            index_offset: le_u64(r, 40),
+            index_entries: le_u64(r, 48),
+            original_size: le_u64(r, 56),
+            index_crc: le_u32(r, 64),
+            block_size: le_u32(r, 72),
+            codec: r[76],
+            level: r[77],
+            use_dictionary: r[78],
+            dictionary_bytes: le_u32(r, 84),
+            block_checksums: r[88] != 0,
+        })
+    }
+}
+
+/// The offsets of a ZFile's frames, compact: a base per group of blocks and a small delta per
+/// block. Groups are as long as keep a 16-bit delta whole; where that saves nothing, 32-bit
+/// deltas over groups of 64.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct JumpTable {
+    shift: u32,
+    bases: Vec<u64>,
+    deltas: Deltas,
+    end: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Deltas {
+    U16(Vec<u16>),
+    U32(Vec<u32>),
+}
+
+impl JumpTable {
+    fn build(table: &[u8], data_start: u64, block: u32, min_frame: u32) -> Result<Self> {
+        let frame_max = max_frame(block);
+        // A power-of-two group whose largest delta fits 16 bits.
+        let g16 = prev_power_of_two(u32::from(u16::MAX) / frame_max);
+        let use_u16 = g16 >= 4;
+        let shift = if use_u16 { g16.trailing_zeros() } else { 6 };
+        let n = table.len() / 4;
+        let mut bases = Vec::with_capacity(n.div_ceil(1 << shift));
+        let mut d16 = Vec::new();
+        let mut d32 = Vec::new();
+        if use_u16 {
+            d16.reserve_exact(n);
+        } else {
+            d32.reserve_exact(n);
+        }
+        let mut offset = data_start;
+        let mut base = data_start;
+        for (i, raw) in table.chunks_exact(4).enumerate() {
+            let length = le_u32(raw, 0);
+            if length <= min_frame || length > frame_max {
+                return refuse(
+                    "a ZFile",
+                    Refusal::FrameLength,
+                    format!("frame {i} of {length} bytes"),
+                );
+            }
+            if i & ((1 << shift) - 1) == 0 {
+                base = offset;
+                bases.push(base);
+            }
+            let delta = offset - base;
+            if use_u16 {
+                d16.push(u16::try_from(delta).unwrap_or(u16::MAX));
+            } else {
+                d32.push(u32::try_from(delta).unwrap_or(u32::MAX));
+            }
+            offset += u64::from(length);
+        }
+        Ok(JumpTable {
+            shift,
+            bases,
+            deltas: if use_u16 {
+                Deltas::U16(d16)
+            } else {
+                Deltas::U32(d32)
+            },
+            end: offset,
+        })
+    }
+
+    fn len(&self) -> u64 {
+        match &self.deltas {
+            Deltas::U16(d) => d.len() as u64,
+            Deltas::U32(d) => d.len() as u64,
+        }
+    }
+
+    fn offset(&self, block: u64) -> u64 {
+        if block >= self.len() {
+            return self.end;
+        }
+        let i = block as usize;
+        let base = self.bases.get(i >> self.shift).copied().unwrap_or(self.end);
+        let delta = match &self.deltas {
+            Deltas::U16(d) => d.get(i).copied().map(u64::from),
+            Deltas::U32(d) => d.get(i).copied().map(u64::from),
+        };
+        base + delta.unwrap_or(0)
+    }
+}
+
+fn prev_power_of_two(x: u32) -> u32 {
+    if x == 0 {
+        0
+    } else {
+        1 << (31 - x.leading_zeros())
+    }
+}
+
+/// Buffers a reader reuses across reads, so that a read allocates nothing once they have grown.
+#[derive(Debug, Default)]
+pub struct ReadScratch {
+    frame: Vec<u8>,
+    block: Vec<u8>,
+}
+
+impl ReadScratch {
+    /// Empty buffers.
+    pub fn new() -> Self {
+        ReadScratch::default()
+    }
+}
+
+/// An open ZFile: its geometry and jump table. Blocks are read through a [`ByteSource`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZFile {
+    record: ZFileRecord,
+    data_start: u64,
+    encoded_len: u64,
+    jump: JumpTable,
+}
+
+impl ZFile {
+    /// Opens the ZFile `source` holds: its header, its trailer (unless the header says it holds
+    /// the geometry) and its jump table.
+    pub fn open<S: ByteSource + ?Sized>(source: &S) -> Result<Self> {
+        let len = source.len();
+        if len < 2 * ZFILE_RECORD_BYTES {
+            return refuse("a ZFile", Refusal::Layout, "shorter than its two records");
+        }
+        let mut header = [0u8; ZFILE_RECORD_BYTES as usize];
+        read_at(source, 0, &mut header)?;
+        let mut trailer = [0u8; ZFILE_RECORD_BYTES as usize];
+        read_at(source, len - ZFILE_RECORD_BYTES, &mut trailer)?;
+        let record = ZFile::geometry(&header, &trailer, len)?;
+        let mut table = vec![0u8; (record.index_entries * 4) as usize];
+        read_at(source, record.index_offset, &mut table)?;
+        ZFile::with_table(record, &table, len)
+    }
+
+    /// Opens a ZFile from its header, trailer and jump table, held apart from its blocks (a
+    /// memory generation's frame index: the three back to back), for an encoded file of
+    /// `encoded_len` bytes.
+    pub fn from_frame_index(index: &[u8], encoded_len: u64) -> Result<Self> {
+        let r = ZFILE_RECORD_BYTES as usize;
+        if index.len() < 2 * r {
+            return refuse(
+                "a frame index",
+                Refusal::Layout,
+                "shorter than its two records",
+            );
+        }
+        let (header, rest) = index.split_at(r);
+        let (table, trailer) = rest.split_at(rest.len() - r);
+        let record = ZFile::geometry(header, trailer, encoded_len)?;
+        if table.len() as u64 != record.index_entries * 4 {
+            return refuse(
+                "a frame index",
+                Refusal::Layout,
+                "not 1,024 bytes and 4 per frame",
+            );
+        }
+        ZFile::with_table(record, table, encoded_len)
+    }
+
+    /// Decodes a whole ZFile in memory.
+    pub fn decode_all(file: &[u8]) -> Result<Vec<u8>> {
+        let zfile = ZFile::open(file)?;
+        let mut out = vec![0u8; zfile.original_size() as usize];
+        let mut scratch = ReadScratch::new();
+        zfile.read_at(file, 0, &mut out, &mut scratch)?;
+        Ok(out)
+    }
+
+    fn geometry(header: &[u8], trailer: &[u8], len: u64) -> Result<ZFileRecord> {
+        let h = ZFileRecord::decode(header)?;
+        if h.flags & FLAG_HEADER == 0 || h.flags & FLAG_DATA == 0 {
+            return refuse(
+                "a ZFile",
+                Refusal::Flags,
+                format!("header flags {:#x}", h.flags),
+            );
+        }
+        let record = if h.flags & FLAG_HEADER_AUTHORITATIVE != 0 {
+            h
+        } else {
+            let t = ZFileRecord::decode(trailer)?;
+            if t.flags & FLAG_HEADER != 0
+                || t.flags & (FLAG_DATA | FLAG_SEALED) != FLAG_DATA | FLAG_SEALED
+            {
+                return refuse(
+                    "a ZFile",
+                    Refusal::Flags,
+                    format!("trailer flags {:#x}", t.flags),
+                );
+            }
+            t
+        };
+        if record.flags & FLAG_INDEX_COMPRESSED != 0 {
+            return refuse("a ZFile", Refusal::Flags, "a compressed jump table");
+        }
+        let block = record.block_size;
+        if !block.is_power_of_two()
+            || !(MIN_BLOCK_SIZE..=MAX_BLOCK_SIZE).contains(&block)
+            || !(1..=MAX_BLOCKS).contains(&record.index_entries)
+            || record.use_dictionary != 0
+            || record.dictionary_bytes != 0
+        {
+            return refuse(
+                "a ZFile",
+                Refusal::Geometry,
+                format!(
+                    "{} blocks of {block} bytes, dictionary {}",
+                    record.index_entries, record.dictionary_bytes
+                ),
+            );
+        }
+        if record.codec != CODEC_LZ4 && record.codec != CODEC_ZSTD {
+            return refuse(
+                "a ZFile",
+                Refusal::Codec,
+                format!("codec {} (LZ4 and zstd are decoded here)", record.codec),
+            );
+        }
+        if record.original_size.div_ceil(u64::from(block)) != record.index_entries {
+            return refuse(
+                "a ZFile",
+                Refusal::OriginalSize,
+                format!(
+                    "{} bytes are not {} blocks of {block}",
+                    record.original_size, record.index_entries
+                ),
+            );
+        }
+        let table_end = record.index_offset.checked_add(record.index_entries * 4);
+        if record.index_offset < ZFILE_RECORD_BYTES
+            || table_end.is_none_or(|end| end > len - ZFILE_RECORD_BYTES)
+        {
+            return refuse("a ZFile", Refusal::Layout, "a jump table outside the file");
+        }
+        Ok(record)
+    }
+
+    fn with_table(record: ZFileRecord, table: &[u8], len: u64) -> Result<Self> {
+        if record.flags & FLAG_DIGEST != 0 && crc32c_raw(0, table) != record.index_crc {
+            return refuse(
+                "a ZFile",
+                Refusal::IndexCrc,
+                "the jump table's CRC32C does not match",
+            );
+        }
+        let data_start = ZFILE_RECORD_BYTES + u64::from(record.dictionary_bytes);
+        let min_frame = if record.block_checksums { 4 } else { 0 };
+        let jump = JumpTable::build(table, data_start, record.block_size, min_frame)?;
+        if jump.end != record.index_offset {
+            return refuse(
+                "a ZFile",
+                Refusal::Layout,
+                "frames that do not end where the jump table starts",
+            );
+        }
+        Ok(ZFile {
+            record,
+            data_start,
+            encoded_len: len,
+            jump,
+        })
+    }
+
+    /// The geometry the reader took.
+    pub fn record(&self) -> &ZFileRecord {
+        &self.record
+    }
+
+    /// The block size.
+    pub fn block_size(&self) -> u32 {
+        self.record.block_size
+    }
+
+    /// The number of blocks.
+    pub fn blocks(&self) -> u64 {
+        self.record.index_entries
+    }
+
+    /// The decoded length.
+    pub fn original_size(&self) -> u64 {
+        self.record.original_size
+    }
+
+    /// The encoded length.
+    pub fn encoded_len(&self) -> u64 {
+        self.encoded_len
+    }
+
+    /// The first byte of the first frame.
+    pub fn data_start(&self) -> u64 {
+        self.data_start
+    }
+
+    /// The encoded extent of block `block`'s frame: its offset and length.
+    pub fn frame_extent(&self, block: u64) -> Option<(u64, u32)> {
+        if block >= self.blocks() {
+            return None;
+        }
+        let start = self.jump.offset(block);
+        let end = self.jump.offset(block + 1);
+        Some((start, u32::try_from(end - start).ok()?))
+    }
+
+    /// The decoded length of block `block`.
+    pub fn block_len(&self, block: u64) -> u64 {
+        let size = u64::from(self.block_size());
+        self.original_size().saturating_sub(block * size).min(size)
+    }
+
+    /// Decodes block `block` from its frame into `out`, checking the frame's CRC32C; the block
+    /// must decode to exactly its length.
+    pub fn decode_frame(&self, block: u64, frame: &[u8], out: &mut [u8]) -> Result<usize> {
+        let payload = if self.record.block_checksums {
+            let Some((payload, crc)) = frame.split_last_chunk::<4>() else {
+                return refuse(
+                    "a ZFile",
+                    Refusal::FrameLength,
+                    "a frame without its CRC32C",
+                );
+            };
+            if crc32c_raw(BLOCK_SALT, payload) != u32::from_le_bytes(*crc) {
+                return refuse(
+                    "a ZFile",
+                    Refusal::BlockCrc,
+                    format!("block {block}'s CRC32C does not match"),
+                );
+            }
+            payload
+        } else {
+            frame
+        };
+        let want = self.block_len(block) as usize;
+        let Some(target) = out.get_mut(..want) else {
+            return bad_input("an output shorter than the block");
+        };
+        let decoded = if self.record.codec == CODEC_ZSTD {
+            zstd_into(payload, target).or_else(|error| {
+                refuse("a ZFile", Refusal::Zstd, format!("block {block}: {error}"))
+            })?
+        } else {
+            lz4_flex::block::decompress_into(payload, target).or_else(|error| {
+                refuse("a ZFile", Refusal::Lz4, format!("block {block}: {error}"))
+            })?
+        };
+        if decoded != want {
+            return refuse(
+                "a ZFile",
+                Refusal::OriginalSize,
+                format!("block {block} decodes to {decoded} bytes, not {want}"),
+            );
+        }
+        Ok(decoded)
+    }
+
+    fn read_block<S: ByteSource + ?Sized>(
+        &self,
+        source: &S,
+        block: u64,
+        frame: &mut Vec<u8>,
+        out: &mut [u8],
+    ) -> Result<()> {
+        let Some((offset, length)) = self.frame_extent(block) else {
+            return refuse("a ZFile", Refusal::Range, format!("no block {block}"));
+        };
+        frame.resize(length as usize, 0);
+        read_at(source, offset, frame)?;
+        match self.decode_frame(block, frame, out) {
+            Err(error) if error.refusal() == Some(Refusal::BlockCrc) => {
+                // A block that fails its checksum is fetched again alone, once.
+                read_at(source, offset, frame)?;
+                self.decode_frame(block, frame, out).map(drop)
+            }
+            other => other.map(drop),
+        }
+    }
+
+    /// Reads decoded bytes at `offset` into `buf`, fetching and decoding only the blocks that
+    /// back them.
+    pub fn read_at<S: ByteSource + ?Sized>(
+        &self,
+        source: &S,
+        offset: u64,
+        buf: &mut [u8],
+        scratch: &mut ReadScratch,
+    ) -> Result<()> {
+        if offset
+            .checked_add(buf.len() as u64)
+            .is_none_or(|end| end > self.original_size())
+        {
+            return refuse("a ZFile", Refusal::Range, "a read past the decoded end");
+        }
+        let size = u64::from(self.block_size());
+        let mut pos = offset;
+        let mut done = 0usize;
+        while done < buf.len() {
+            let block = pos / size;
+            let within = (pos - block * size) as usize;
+            let block_len = self.block_len(block) as usize;
+            let n = (block_len - within).min(buf.len() - done);
+            let ReadScratch {
+                frame,
+                block: decoded,
+            } = scratch;
+            if within == 0 && n == block_len {
+                let out = buf.get_mut(done..done + n).unwrap_or_default();
+                self.read_block(source, block, frame, out)?;
+            } else {
+                decoded.resize(size as usize, 0);
+                self.read_block(source, block, frame, decoded)?;
+                if let (Some(out), Some(src)) =
+                    (buf.get_mut(done..done + n), decoded.get(within..within + n))
+                {
+                    out.copy_from_slice(src);
+                }
+            }
+            done += n;
+            pos += n as u64;
+        }
+        Ok(())
+    }
+}
+
+/// A block compressor of a ZFile writer.
+pub trait BlockCompressor {
+    /// The codec number the records carry.
+    fn codec(&self) -> u8;
+
+    /// The level the records carry.
+    fn level(&self) -> u8;
+
+    /// Compresses `input` (at most one block) into `output`, replacing its contents.
+    fn compress(&mut self, input: &[u8], output: &mut Vec<u8>) -> Result<()>;
+}
+
+/// LZ4 block compression.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Lz4Compressor;
+
+impl BlockCompressor for Lz4Compressor {
+    fn codec(&self) -> u8 {
+        CODEC_LZ4
+    }
+
+    fn level(&self) -> u8 {
+        1
+    }
+
+    fn compress(&mut self, input: &[u8], output: &mut Vec<u8>) -> Result<()> {
+        output.resize(lz4_flex::block::get_maximum_output_size(input.len()), 0);
+        let n = match lz4_flex::block::compress_into(input, output) {
+            Ok(n) => n,
+            Err(error) => return bad_input(format!("a block LZ4 cannot compress: {error}")),
+        };
+        output.truncate(n);
+        Ok(())
+    }
+}
+
+thread_local! {
+    /// A zstd decoding context per thread, kept across blocks so a read allocates none.
+    static ZSTD_DECODER: RefCell<Option<zstd::bulk::Decompressor<'static>>> =
+        const { RefCell::new(None) };
+}
+
+/// Decodes one zstd block into `target`; a block that decodes past it is refused.
+fn zstd_into(payload: &[u8], target: &mut [u8]) -> io::Result<usize> {
+    ZSTD_DECODER.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut slot) => {
+            if slot.is_none() {
+                *slot = Some(zstd::bulk::Decompressor::new()?);
+            }
+            match slot.as_mut() {
+                Some(decoder) => decoder.decompress_to_buffer(payload, target),
+                None => zstd::bulk::decompress_to_buffer(payload, target),
+            }
+        }
+        Err(_) => zstd::bulk::decompress_to_buffer(payload, target),
+    })
+}
+
+/// zstd block compression at a level from 1 to 22, each block a frame of its own.
+pub struct ZstdCompressor {
+    level: u8,
+    context: zstd::bulk::Compressor<'static>,
+}
+
+impl ZstdCompressor {
+    /// A compressor at `level` (1 to 22).
+    pub fn new(level: u8) -> Result<Self> {
+        if !(1..=22).contains(&level) {
+            return bad_input(format!("zstd level {level}, not 1 to 22"));
+        }
+        match zstd::bulk::Compressor::new(i32::from(level)) {
+            Ok(context) => Ok(ZstdCompressor { level, context }),
+            Err(error) => bad_input(format!("a zstd context: {error}")),
+        }
+    }
+}
+
+impl std::fmt::Debug for ZstdCompressor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ZstdCompressor")
+            .field("level", &self.level)
+            .finish_non_exhaustive()
+    }
+}
+
+impl BlockCompressor for ZstdCompressor {
+    fn codec(&self) -> u8 {
+        CODEC_ZSTD
+    }
+
+    fn level(&self) -> u8 {
+        self.level
+    }
+
+    fn compress(&mut self, input: &[u8], output: &mut Vec<u8>) -> Result<()> {
+        output.clear();
+        output.reserve(zstd::compress_bound(input.len()));
+        match self.context.compress_to_buffer(input, output) {
+            Ok(_) => Ok(()),
+            Err(error) => bad_input(format!("a block zstd cannot compress: {error}")),
+        }
+    }
+}
+
+/// What a finished ZFile is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ZFileSummary {
+    /// The encoded length.
+    pub encoded_len: u64,
+    /// The decoded length.
+    pub original_size: u64,
+    /// The number of blocks.
+    pub blocks: u64,
+    /// The block size.
+    pub block_size: u32,
+}
+
+/// Writes a ZFile forward into a sink: header, each block compressed alone with its CRC32C,
+/// jump table, trailer. The bytes written to it are the decoded stream; [`ZFileEncoder::finish`]
+/// ends it.
+#[derive(Debug)]
+pub struct ZFileEncoder<W: Write, C: BlockCompressor = Lz4Compressor> {
+    sink: W,
+    compressor: C,
+    block_size: u32,
+    limit: u64,
+    pending: Vec<u8>,
+    frame: Vec<u8>,
+    table: Vec<u8>,
+    written: u64,
+    original: u64,
+}
+
+impl<W: Write> ZFileEncoder<W, Lz4Compressor> {
+    /// Starts an LZ4 ZFile of `block_size` blocks (a power of two from 512 to 65,536).
+    pub fn new(sink: W, block_size: u32) -> Result<Self> {
+        ZFileEncoder::with_compressor(sink, block_size, Lz4Compressor, u64::MAX)
+    }
+}
+
+impl<W: Write, C: BlockCompressor> ZFileEncoder<W, C> {
+    /// Starts a ZFile with `compressor`, bounded to `limit` encoded bytes.
+    pub fn with_compressor(sink: W, block_size: u32, compressor: C, limit: u64) -> Result<Self> {
+        if !block_size.is_power_of_two() || !(MIN_BLOCK_SIZE..=MAX_BLOCK_SIZE).contains(&block_size)
+        {
+            return bad_input("a block size that is not a power of two from 512 to 65,536");
+        }
+        let mut encoder = ZFileEncoder {
+            sink,
+            compressor,
+            block_size,
+            limit,
+            pending: Vec::with_capacity(block_size as usize),
+            frame: Vec::with_capacity(max_frame(block_size) as usize),
+            table: Vec::new(),
+            written: 0,
+            original: 0,
+        };
+        let header = encoder.record(FLAG_HEADER | FLAG_DATA | FLAG_DIGEST, 0, 0, 0, 0);
+        encoder.emit(&header)?;
+        Ok(encoder)
+    }
+
+    fn record(
+        &self,
+        flags: u64,
+        index_offset: u64,
+        entries: u64,
+        original: u64,
+        crc: u32,
+    ) -> [u8; 512] {
+        ZFileRecord {
+            flags,
+            index_offset,
+            index_entries: entries,
+            original_size: original,
+            index_crc: crc,
+            block_size: self.block_size,
+            codec: self.compressor.codec(),
+            level: self.compressor.level(),
+            use_dictionary: 0,
+            dictionary_bytes: 0,
+            block_checksums: true,
+        }
+        .encode()
+    }
+
+    fn emit(&mut self, bytes: &[u8]) -> Result<()> {
+        let written = self.written.saturating_add(bytes.len() as u64);
+        if written > self.limit {
+            return SinkFullSnafu { limit: self.limit }.fail();
+        }
+        self.sink.write_all(bytes).context(SinkSnafu)?;
+        self.written = written;
+        Ok(())
+    }
+
+    fn flush_block(&mut self) -> Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        if self.table.len() as u64 / 4 >= MAX_BLOCKS {
+            return bad_input("a stream of more than 2^24 blocks");
+        }
+        let mut frame = std::mem::take(&mut self.frame);
+        self.compressor.compress(&self.pending, &mut frame)?;
+        if frame.len() as u64 + 4 > u64::from(max_frame(self.block_size)) {
+            if self.compressor.codec() != CODEC_LZ4 {
+                self.frame = frame;
+                return bad_input("a block the codec grew past the reader's frame bound");
+            }
+            // A block the codec grew past the reader's bound is stored as LZ4 literals, which
+            // always fit.
+            lz4_literals(&self.pending, &mut frame);
+        }
+        let crc = crc32c_raw(BLOCK_SALT, &frame);
+        frame.extend_from_slice(&crc.to_le_bytes());
+        let length = frame.len() as u32;
+        let outcome = self.emit(&frame);
+        self.frame = frame;
+        outcome?;
+        self.table.extend_from_slice(&length.to_le_bytes());
+        self.original += self.pending.len() as u64;
+        self.pending.clear();
+        Ok(())
+    }
+
+    /// Appends decoded bytes.
+    pub fn push(&mut self, mut bytes: &[u8]) -> Result<()> {
+        while !bytes.is_empty() {
+            let room = self.block_size as usize - self.pending.len();
+            let (head, tail) = bytes.split_at(room.min(bytes.len()));
+            self.pending.extend_from_slice(head);
+            bytes = tail;
+            if self.pending.len() == self.block_size as usize {
+                self.flush_block()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes the last block, the jump table and the trailer; answers the sink and what the
+    /// file is.
+    pub fn finish(mut self) -> Result<(W, ZFileSummary)> {
+        self.flush_block()?;
+        if self.table.is_empty() {
+            return bad_input("an empty stream: a ZFile holds at least one block");
+        }
+        let index_offset = self.written;
+        let entries = self.table.len() as u64 / 4;
+        let crc = crc32c_raw(0, &self.table);
+        let table = std::mem::take(&mut self.table);
+        self.emit(&table)?;
+        let trailer = self.record(
+            FLAG_DATA | FLAG_SEALED | FLAG_DIGEST,
+            index_offset,
+            entries,
+            self.original,
+            crc,
+        );
+        self.emit(&trailer)?;
+        self.sink.flush().context(SinkSnafu)?;
+        let summary = ZFileSummary {
+            encoded_len: self.written,
+            original_size: self.original,
+            blocks: entries,
+            block_size: self.block_size,
+        };
+        Ok((self.sink, summary))
+    }
+}
+
+impl<W: Write, C: BlockCompressor> Write for ZFileEncoder<W, C> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.push(buf).map_err(io::Error::other)?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        // Blocks are whole only at their size or at the end; nothing partial is flushed.
+        Ok(())
+    }
+}
+
+/// An LZ4 block of one literal-only sequence: valid LZ4 that compresses nothing.
+pub fn lz4_literals(data: &[u8], out: &mut Vec<u8>) {
+    out.clear();
+    let n = data.len();
+    out.push((n.min(15) as u8) << 4);
+    if n >= 15 {
+        let mut rest = n - 15;
+        while rest >= 255 {
+            out.push(255);
+            rest -= 255;
+        }
+        out.push(rest as u8);
+    }
+    out.extend_from_slice(data);
+}
+
+#[cfg(test)]
+#[path = "zfile.test.rs"]
+mod tests;

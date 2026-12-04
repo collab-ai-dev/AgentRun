@@ -1,0 +1,327 @@
+From 0b69bd75a1b154d3eec458e5e2678cd80524efe8 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Wed, 2 Dec 2026 12:00:00 +0000
+Subject: [PATCH] mm: answer Android ashmem ioctls on memfd files
+
+Android's libcutils uses memfd for its shared memory only when the kernel
+answers the ashmem ioctls on a memfd; otherwise it falls back to
+/dev/ashmem, which mainline removed in 5.18. A guest that runs an Android
+userspace on a mainline kernel then has neither.
+
+With CONFIG_MEMFD_ASHMEM_COMPAT (depending on MEMFD_CREATE, SHMEM and
+64BIT; there is no compat translation), memfd_create() marks the inode of
+the shmem file it makes (SHMEM_F_MEMFD, 0x40000000 in shmem's inode flags,
+beside the VM_ flags shmem keeps there), and shmem's unlocked_ioctl answers
+the ashmem ioctls on a marked file only; any other shmem file answers
+-ENOTTY as before:
+
+  ASHMEM_SET_NAME, ASHMEM_SET_SIZE   -EINVAL
+  ASHMEM_GET_NAME                    the name without its "memfd:" prefix
+  ASHMEM_GET_SIZE                    i_size
+  ASHMEM_GET_PROT_MASK               read, write and exec, less write once
+                                     a write seal is set
+  ASHMEM_SET_PROT_MASK               narrows only; removing write adds
+                                     F_SEAL_FUTURE_WRITE
+  ASHMEM_PIN                         ASHMEM_NOT_PURGED
+  ASHMEM_UNPIN                       nothing
+  ASHMEM_GET_PIN_STATUS              ASHMEM_IS_PINNED
+  ASHMEM_PURGE_ALL_CACHES            CAP_SYS_ADMIN, then nothing
+  ASHMEM_GET_FILE_ID                 the inode number
+
+The logic is in mm/memfd_ashmem.c; mm/memfd.c and mm/shmem.c get one hook
+line each, mm/Kconfig the option and mm/Makefile the object.
+include/uapi/linux/ashmem.h carries the ioctl numbers Android's userspace
+uses.
+
+Against Amazon Linux kernel6.18-6.18.48-109.150.amzn2023
+(fb0c2f9564186d5d5facfbaf8ea01286b52d76d5).
+
+Signed-off-by: AgentRun <agentrun@invalid>
+---
+ include/linux/memfd_ashmem.h |  30 ++++++++++
+ include/uapi/linux/ashmem.h  |  43 ++++++++++++++
+ mm/Kconfig                   |  12 ++++
+ mm/Makefile                  |   1 +
+ mm/memfd.c                   |   2 +
+ mm/memfd_ashmem.c            | 106 +++++++++++++++++++++++++++++++++++
+ mm/shmem.c                   |   2 +
+ 7 files changed, 196 insertions(+)
+ create mode 100644 include/linux/memfd_ashmem.h
+ create mode 100644 include/uapi/linux/ashmem.h
+ create mode 100644 mm/memfd_ashmem.c
+
+diff --git a/include/linux/memfd_ashmem.h b/include/linux/memfd_ashmem.h
+new file mode 100644
+index 000000000..e0a2bbb40
+--- /dev/null
++++ b/include/linux/memfd_ashmem.h
+@@ -0,0 +1,30 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * The ashmem-compatible memfd: a file from memfd_create() answers Android's
++ * ashmem ioctls, so an Android userspace takes memfd for its shared memory.
++ */
++#ifndef __LINUX_MEMFD_ASHMEM_H
++#define __LINUX_MEMFD_ASHMEM_H
++
++#include <linux/err.h>
++#include <linux/fs.h>
++#include <linux/shmem_fs.h>
++
++/* A bit of shmem_inode_info::flags beside the VM_ flags shmem keeps there. */
++#define SHMEM_F_MEMFD	0x40000000UL
++
++#ifdef CONFIG_MEMFD_ASHMEM_COMPAT
++long memfd_ashmem_ioctl(struct file *file, unsigned int cmd, unsigned long arg);
++
++/* Mark the inode of a shmem file that memfd_create() made. */
++static inline void memfd_ashmem_mark(struct file *file)
++{
++	if (!IS_ERR(file))
++		SHMEM_I(file_inode(file))->flags |= SHMEM_F_MEMFD;
++}
++#else
++#define memfd_ashmem_ioctl NULL
++static inline void memfd_ashmem_mark(struct file *file) { }
++#endif
++
++#endif /* __LINUX_MEMFD_ASHMEM_H */
+diff --git a/include/uapi/linux/ashmem.h b/include/uapi/linux/ashmem.h
+new file mode 100644
+index 000000000..1f28b0d67
+--- /dev/null
++++ b/include/uapi/linux/ashmem.h
+@@ -0,0 +1,43 @@
++/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
++/*
++ * The ioctls of Android's ashmem, which a file from memfd_create() answers
++ * when the kernel has CONFIG_MEMFD_ASHMEM_COMPAT.
++ */
++#ifndef _UAPI_LINUX_ASHMEM_H
++#define _UAPI_LINUX_ASHMEM_H
++
++#include <linux/ioctl.h>
++#include <linux/types.h>
++
++#define ASHMEM_NAME_LEN		256
++
++#define ASHMEM_NAME_DEF		"dev/ashmem"
++
++/* Return values from ASHMEM_PIN: was the mapping purged while unpinned? */
++#define ASHMEM_NOT_PURGED	0
++#define ASHMEM_WAS_PURGED	1
++
++/* Return values from ASHMEM_GET_PIN_STATUS: is the mapping pinned? */
++#define ASHMEM_IS_UNPINNED	0
++#define ASHMEM_IS_PINNED	1
++
++struct ashmem_pin {
++	__u32 offset;	/* offset into region, in bytes, page-aligned */
++	__u32 len;	/* length forward from offset, in bytes, page-aligned */
++};
++
++#define __ASHMEMIOC		0x77
++
++#define ASHMEM_SET_NAME		_IOW(__ASHMEMIOC, 1, char[ASHMEM_NAME_LEN])
++#define ASHMEM_GET_NAME		_IOR(__ASHMEMIOC, 2, char[ASHMEM_NAME_LEN])
++#define ASHMEM_SET_SIZE		_IOW(__ASHMEMIOC, 3, size_t)
++#define ASHMEM_GET_SIZE		_IO(__ASHMEMIOC, 4)
++#define ASHMEM_SET_PROT_MASK	_IOW(__ASHMEMIOC, 5, unsigned long)
++#define ASHMEM_GET_PROT_MASK	_IO(__ASHMEMIOC, 6)
++#define ASHMEM_PIN		_IOW(__ASHMEMIOC, 7, struct ashmem_pin)
++#define ASHMEM_UNPIN		_IOW(__ASHMEMIOC, 8, struct ashmem_pin)
++#define ASHMEM_GET_PIN_STATUS	_IO(__ASHMEMIOC, 9)
++#define ASHMEM_PURGE_ALL_CACHES	_IO(__ASHMEMIOC, 10)
++#define ASHMEM_GET_FILE_ID	_IOR(__ASHMEMIOC, 11, unsigned long)
++
++#endif /* _UAPI_LINUX_ASHMEM_H */
+diff --git a/mm/Kconfig b/mm/Kconfig
+index 76001e9ba..12a31238f 100644
+--- a/mm/Kconfig
++++ b/mm/Kconfig
+@@ -1247,6 +1247,18 @@ config KMAP_LOCAL_NON_LINEAR_PTE_ARRAY
+ config MEMFD_CREATE
+ 	bool "Enable memfd_create() system call" if EXPERT
+ 
++config MEMFD_ASHMEM_COMPAT
++	bool "Answer Android's ashmem ioctls on memfd files"
++	depends on MEMFD_CREATE && SHMEM && 64BIT
++	help
++	  A file from memfd_create() answers the ioctls of Android's ashmem
++	  (/dev/ashmem, removed from mainline in 5.18), so an Android
++	  userspace uses memfd for its shared memory. Setting a name or a size
++	  answers EINVAL; the protection mask maps to seals; pinning is a no-op.
++	  Other shmem files answer ENOTTY as before.
++
++	  If unsure, say N.
++
+ config SECRETMEM
+ 	default y
+ 	bool "Enable memfd_secret() system call" if EXPERT
+diff --git a/mm/Makefile b/mm/Makefile
+index 21abb3353..8065c0a7e 100644
+--- a/mm/Makefile
++++ b/mm/Makefile
+@@ -137,6 +137,7 @@ obj-$(CONFIG_PERCPU_STATS) += percpu-stats.o
+ obj-$(CONFIG_ZONE_DEVICE) += memremap.o
+ obj-$(CONFIG_HMM_MIRROR) += hmm.o
+ obj-$(CONFIG_MEMFD_CREATE) += memfd.o
++obj-$(CONFIG_MEMFD_ASHMEM_COMPAT) += memfd_ashmem.o
+ obj-$(CONFIG_MAPPING_DIRTY_HELPERS) += mapping_dirty_helpers.o
+ obj-$(CONFIG_PTDUMP) += ptdump.o
+ obj-$(CONFIG_PAGE_REPORTING) += page_reporting.o
+diff --git a/mm/memfd.c b/mm/memfd.c
+index f7ba1e9de..d42f24c54 100644
+--- a/mm/memfd.c
++++ b/mm/memfd.c
+@@ -18,6 +18,7 @@
+ #include <linux/hugetlb.h>
+ #include <linux/shmem_fs.h>
+ #include <linux/memfd.h>
++#include <linux/memfd_ashmem.h>
+ #include <linux/pid_namespace.h>
+ #include <uapi/linux/memfd.h>
+ #include "swap.h"
+@@ -468,6 +469,7 @@ static struct file *alloc_file(const char *name, unsigned int flags)
+ 					MFD_HUGE_MASK);
+ 	} else {
+ 		file = shmem_file_setup(name, 0, VM_NORESERVE);
++		memfd_ashmem_mark(file);
+ 	}
+ 	if (IS_ERR(file))
+ 		return file;
+diff --git a/mm/memfd_ashmem.c b/mm/memfd_ashmem.c
+new file mode 100644
+index 000000000..7873e7876
+--- /dev/null
++++ b/mm/memfd_ashmem.c
+@@ -0,0 +1,106 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * The ashmem-compatible memfd. Android's libcutils takes memfd for shared
++ * memory only when the kernel answers the ashmem ioctls on a memfd; mainline
++ * has no /dev/ashmem since 5.18. A shmem file that memfd_create() made
++ * answers them here; any other shmem file answers -ENOTTY, as before.
++ *
++ * 64-bit only: there is no compat translation.
++ */
++#include <linux/capability.h>
++#include <linux/dcache.h>
++#include <linux/fcntl.h>
++#include <linux/mm.h>
++#include <linux/memfd.h>
++#include <linux/memfd_ashmem.h>
++#include <linux/mman.h>
++#include <linux/uaccess.h>
++#include <uapi/linux/ashmem.h>
++
++#define MEMFD_PREFIX		"memfd:"
++#define MEMFD_PREFIX_LEN	(sizeof(MEMFD_PREFIX) - 1)
++#define ASHMEM_PROT_ALL		(PROT_READ | PROT_WRITE | PROT_EXEC)
++
++static bool memfd_ashmem_file(struct file *file)
++{
++	return SHMEM_I(file_inode(file))->flags & SHMEM_F_MEMFD;
++}
++
++/* The name memfd_create() was given, without its "memfd:" prefix. */
++static long memfd_ashmem_get_name(struct file *file, void __user *arg)
++{
++	char name[ASHMEM_NAME_LEN];
++	struct dentry *dentry = file->f_path.dentry;
++	const char *s;
++	size_t len;
++
++	spin_lock(&dentry->d_lock);
++	s = dentry->d_name.name;
++	if (!strncmp(s, MEMFD_PREFIX, MEMFD_PREFIX_LEN))
++		s += MEMFD_PREFIX_LEN;
++	len = strscpy(name, s, sizeof(name)) < 0 ? sizeof(name) - 1 : strlen(name);
++	spin_unlock(&dentry->d_lock);
++	if (copy_to_user(arg, name, len + 1))
++		return -EFAULT;
++	return 0;
++}
++
++static unsigned long memfd_ashmem_get_prot(struct file *file)
++{
++	long seals = memfd_fcntl(file, F_GET_SEALS, 0);
++
++	if (seals > 0 && (seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE)))
++		return ASHMEM_PROT_ALL & ~PROT_WRITE;
++	return ASHMEM_PROT_ALL;
++}
++
++/* The mask only narrows; removing write seals future writes. */
++static long memfd_ashmem_set_prot(struct file *file, unsigned long prot)
++{
++	unsigned long cur = memfd_ashmem_get_prot(file);
++	long ret;
++
++	if ((prot & cur) != prot)
++		return -EINVAL;
++	if ((cur & PROT_WRITE) && !(prot & PROT_WRITE)) {
++		ret = memfd_fcntl(file, F_ADD_SEALS, F_SEAL_FUTURE_WRITE);
++		if (ret < 0)
++			return ret;
++	}
++	return 0;
++}
++
++long memfd_ashmem_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
++{
++	if (!memfd_ashmem_file(file))
++		return -ENOTTY;
++
++	switch (cmd) {
++	case ASHMEM_SET_NAME:
++	case ASHMEM_SET_SIZE:
++		return -EINVAL;
++	case ASHMEM_GET_NAME:
++		return memfd_ashmem_get_name(file, (void __user *)arg);
++	case ASHMEM_GET_SIZE:
++		return i_size_read(file_inode(file));
++	case ASHMEM_SET_PROT_MASK:
++		return memfd_ashmem_set_prot(file, arg);
++	case ASHMEM_GET_PROT_MASK:
++		return memfd_ashmem_get_prot(file);
++	case ASHMEM_PIN:
++		return ASHMEM_NOT_PURGED;
++	case ASHMEM_UNPIN:
++		return 0;
++	case ASHMEM_GET_PIN_STATUS:
++		return ASHMEM_IS_PINNED;
++	case ASHMEM_PURGE_ALL_CACHES:
++		if (!capable(CAP_SYS_ADMIN))
++			return -EPERM;
++		return 0;
++	case ASHMEM_GET_FILE_ID:
++		if (put_user(file_inode(file)->i_ino, (unsigned long __user *)arg))
++			return -EFAULT;
++		return 0;
++	}
++	return -ENOTTY;
++}
+diff --git a/mm/shmem.c b/mm/shmem.c
+index ff9acd60b..fd5e11c92 100644
+--- a/mm/shmem.c
++++ b/mm/shmem.c
+@@ -83,6 +83,7 @@ static struct vfsmount *shm_mnt __ro_after_init;
+ #include <linux/rcupdate_wait.h>
+ 
+ #include <linux/uaccess.h>
++#include <linux/memfd_ashmem.h>
+ 
+ #include "internal.h"
+ 
+@@ -5264,6 +5265,7 @@ static const struct file_operations shmem_file_operations = {
+ 	.splice_read	= shmem_file_splice_read,
+ 	.splice_write	= iter_file_splice_write,
+ 	.fallocate	= shmem_fallocate,
++	.unlocked_ioctl	= memfd_ashmem_ioctl,
+ #endif
+ };
+ 
+-- 
+2.53.0
+

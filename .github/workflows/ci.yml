@@ -1,0 +1,150 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  design:
+    name: design and vector copy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Documentation standard
+        run: python3 -I docs/tools/check_docs.py
+      - name: Vectors decode with the reference decoders (M0 set complete)
+        run: python3 -I docs/tools/check_vectors.py --m0
+      - name: The fixtures copy equals the design's vectors
+        run: |
+          python3 -I docs/tools/check_vectors.py --manifest > /tmp/design-manifest.sha256
+          diff -u /tmp/design-manifest.sha256 fixtures/vectors/MANIFEST.sha256
+
+  verify:
+    name: verify (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The upstream series check finds each subtree's import in the history.
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Linux tools (musl C compilers for the musl cross-check, erofs-utils for the EROFS checks)
+        if: runner.os == 'Linux'
+        # musl-gcc covers the runner's own architecture; with the other architecture's GNU cross
+        # compiler the musl gate builds a musl compiler for it, where a closure compiles C.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools gcc-aarch64-linux-gnu erofs-utils e2fsprogs
+          sudo modprobe vsock_loopback || true
+      - name: PostgreSQL for the store's second run (the Linux image carries one; its service stays off)
+        if: runner.os == 'macOS'
+        run: brew install postgresql@17
+      - name: Toolchain (pinned by rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cache/agentrun
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'package-lock.json') }}
+      - name: Every gate but the upstream tests (the upstream job) and the third-party policy (the deny job)
+        shell: bash
+        run: |
+          gates=$(python3 scripts/verify.py --list | sed 's/ (skippable)$//' | grep -vxF -e upstream-tests -e cargo-deny | paste -sd, -)
+          python3 scripts/verify.py --only "$gates"
+
+  upstream:
+    name: upstream series and tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The series check finds each subtree's import in the history.
+          fetch-depth: 0
+      - name: KVM for the runner's user, and the tools of Firecracker's tests
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo modprobe tun || true
+          ls -l /dev/kvm /dev/net/tun
+          sudo -n true
+      - name: Toolchain (pinned by rust-toolchain.toml; each subtree's own pin installs on first use)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-upstream-${{ hashFiles('upstream/*/Cargo.lock', 'upstream/patches/**') }}
+          restore-keys: ${{ runner.os }}-upstream-
+      - name: The series and the carried patches' tests
+        run: python3 scripts/verify.py --only upstream-series,upstream-tests
+
+  privileged:
+    name: privileged Linux suites and Redis
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Kernel features and tools the suites use
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y busybox-static erofs-utils e2fsprogs xfsprogs btrfs-progs nftables iproute2 redis-server
+          sudo systemctl stop redis-server || true
+          sudo modprobe ublk_drv || true
+          sudo modprobe vsock_loopback || true
+          sudo modprobe erofs || true
+      - name: Toolchain (pinned by rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-privileged-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: ${{ runner.os }}-privileged-
+      # A runner may lack a feature a qualified node has (ublk, for one): each suite says what it
+      # skipped, and the run does not fail on a skip here.
+      - name: The privileged suites, as root
+        run: scripts/privileged-tests.sh --allow-skips
+      - name: The derived state's tests against a Redis server of their own
+        run: |
+          set -o pipefail
+          redis-server --port 6390 --bind 127.0.0.1 --save "" --appendonly no --daemonize yes
+          AGENTRUN_TEST_REDIS_URL=redis://127.0.0.1:6390 cargo test --locked -p agentrun-cp-derived --all-features -- --nocapture 2>&1 | tee redis.log
+          ! grep -F "not run:" redis.log
+
+  deny:
+    name: third-party policy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: cargo-deny
+        run: |
+          cargo install cargo-deny --locked
+          python3 scripts/verify.py --only cargo-deny

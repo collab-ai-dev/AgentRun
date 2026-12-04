@@ -1,0 +1,55 @@
+[
+  {
+    "name": "warm kill",
+    "type": "NodeWarmKillRequest",
+    "body": {
+      "tenant_id": "t0a1b2c3",
+      "sandbox_id": "ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6"
+    }
+  },
+  {
+    "name": "warm list",
+    "type": "NodeWarmListRequest",
+    "body": {
+      "tenant_id": "t0a1b2c3",
+      "key": "python-3.12"
+    }
+  },
+  {
+    "name": "warm list answer",
+    "type": "NodeWarmListResponse",
+    "body": {
+      "sandboxes": [
+        {
+          "sandbox_id": "ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6",
+          "ready_age_secs": 42,
+          "held_for_offer": false
+        }
+      ],
+      "truncated": false
+    }
+  },
+  {
+    "name": "archive commit answer",
+    "type": "ArchiveCommitAnswer",
+    "body": {
+      "outcome": "superseded"
+    }
+  },
+  {
+    "name": "replica commit answer",
+    "type": "ReplicaCommitAnswer",
+    "body": {
+      "outcome": "stale"
+    }
+  },
+  {
+    "name": "copies present",
+    "type": "OriginCopiesRequest",
+    "body": {
+      "names": [
+        "layers/abababababababababababababababababababababababababababababababab"
+      ]
+    }
+  }
+]

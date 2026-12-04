@@ -1,0 +1,101 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Wed, 2 Dec 2026 07:41:06 +0800
+Subject: [PATCH] vmm: keep the host's TSC rate on a restore where KVM cannot
+ scale it
+
+A restore whose snapshot's TSC frequency differs from the host's beyond
+the tolerance (250 ppm) called `KVM_SET_TSC_KHZ`, which a host without
+`KVM_CAP_TSC_CONTROL` (a PVM host among them) refuses, so the restore
+failed. The restore now scales the TSC only where scaling is required
+and `KVM_CHECK_EXTENSION(KVM_CAP_TSC_CONTROL)` answers yes; elsewhere
+the vCPUs keep the host's rate, and the VMM warns once. The guest keeps
+time through kvm-clock.
+
+Logic in `src/vmm/src/arch/x86_64/tsc_rate.rs`.
+---
+ src/vmm/src/arch/x86_64/mod.rs      |  2 ++
+ src/vmm/src/arch/x86_64/tsc_rate.rs | 45 +++++++++++++++++++++++++++++
+ src/vmm/src/builder.rs              |  4 ++-
+ 3 files changed, 50 insertions(+), 1 deletion(-)
+ create mode 100644 src/vmm/src/arch/x86_64/tsc_rate.rs
+
+diff --git a/src/vmm/src/arch/x86_64/mod.rs b/src/vmm/src/arch/x86_64/mod.rs
+index 1585d82..162f1ba 100644
+--- a/src/vmm/src/arch/x86_64/mod.rs
++++ b/src/vmm/src/arch/x86_64/mod.rs
+@@ -25,6 +25,8 @@ pub mod regs;
+ pub mod vcpu;
+ /// Architecture specific VM state code
+ pub mod vm;
++/// The TSC rate of a restored VM where KVM cannot scale it.
++pub mod tsc_rate;
+ /// The vCPU IDs of a VM, limited to its vCPU count.
+ pub mod vcpu_ids;
+ /// Logic for configuring XSTATE features.
+diff --git a/src/vmm/src/arch/x86_64/tsc_rate.rs b/src/vmm/src/arch/x86_64/tsc_rate.rs
+new file mode 100644
+index 0000000..a422a5a
+--- /dev/null
++++ b/src/vmm/src/arch/x86_64/tsc_rate.rs
+@@ -0,0 +1,45 @@
++// Copyright 2026 AgentRun authors.
++// SPDX-License-Identifier: Apache-2.0
++
++//! The TSC rate of a restored VM where KVM cannot scale it.
++//!
++//! A host without `KVM_CAP_TSC_CONTROL` (a PVM host among them) refuses `KVM_SET_TSC_KHZ`, so a
++//! restore whose snapshot's TSC frequency differs from the host's beyond the tolerance failed.
++//! There the vCPUs keep the host's rate; the guest keeps time through kvm-clock.
++
++use std::sync::Once;
++
++use kvm_ioctls::{Cap, Kvm as KvmFd};
++
++use crate::logger::warn;
++
++static WARNED: Once = Once::new();
++
++/// Whether `KVM_SET_TSC_KHZ` may scale the TSC on this host. Where it may not, warns once that
++/// the restored vCPUs keep the host's rate.
++pub fn may_scale_tsc(kvm: &KvmFd, state_tsc_khz: u32) -> bool {
++    if kvm.check_extension(Cap::TscControl) {
++        return true;
++    }
++    WARNED.call_once(|| {
++        warn!(
++            "KVM cannot scale the TSC (no KVM_CAP_TSC_CONTROL): the restored vCPUs keep the \
++             host's TSC rate instead of the snapshot's {state_tsc_khz} kHz"
++        );
++    });
++    false
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn test_may_scale_tsc_follows_the_capability() {
++        let kvm = KvmFd::new().unwrap();
++        assert_eq!(
++            may_scale_tsc(&kvm, 1_000_000),
++            kvm.check_extension(Cap::TscControl)
++        );
++    }
++}
+diff --git a/src/vmm/src/builder.rs b/src/vmm/src/builder.rs
+index 059539e..335960f 100644
+--- a/src/vmm/src/builder.rs
++++ b/src/vmm/src/builder.rs
+@@ -528,7 +528,9 @@ pub fn build_microvm_from_snapshot(
+         if let Some(state_tsc) = microvm_state.vcpu_states[0].tsc_khz {
+             // Scale the TSC frequency for all VCPUs. If a TSC frequency is not specified in the
+             // snapshot, by default it uses the host frequency.
+-            if vcpus[0].kvm_vcpu.is_tsc_scaling_required(state_tsc)? {
++            if vcpus[0].kvm_vcpu.is_tsc_scaling_required(state_tsc)?
++                && crate::arch::x86_64::tsc_rate::may_scale_tsc(&vm.kvm().fd, state_tsc)
++            {
+                 for vcpu in &vcpus {
+                     vcpu.kvm_vcpu.set_tsc_khz(state_tsc)?;
+                 }

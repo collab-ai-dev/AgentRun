@@ -1,0 +1,166 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Wed, 2 Dec 2026 09:34:02 +0800
+Subject: [PATCH] block: a LocalCow drive's descriptor is its current writer's
+
+A drive answered `fd()` and its physical size from the file it opened
+first and kept that descriptor for its life. After a switch the lock a
+manager takes and the size it reads named the old writer, and the
+drive pinned the first writer's inode. The drive now answers both from
+the writer its engine serves, through the descriptor that holds the
+writer's lock (a new accessor of the engine), and keeps no descriptor
+of its own: after a cut both name the new writer, and the writer the
+drive left is held only by the chain that reads it.
+
+Tests: block/src/formats/local_cow/tests.rs (the descriptor's inode and
+the allocation before and after a switch; the left writer is open only
+for the chain).
+---
+ block/src/formats/local_cow/mod.rs   | 30 ++++++------------
+ block/src/formats/local_cow/tests.rs | 46 ++++++++++++++++++++++++++++
+ 2 files changed, 56 insertions(+), 20 deletions(-)
+
+diff --git a/block/src/formats/local_cow/mod.rs b/block/src/formats/local_cow/mod.rs
+index 1423c4e..4f986f1 100644
+--- a/block/src/formats/local_cow/mod.rs
++++ b/block/src/formats/local_cow/mod.rs
+@@ -17,11 +17,14 @@
+ //! The delta's header chooses direct I/O and the flush policy, so a drive
+ //! that asks for direct I/O, a read-only drive and a drive with `io_uring`
+ //! disabled are refused.
++//!
++//! The drive's descriptor is its current writer's, the one that holds the
++//! writer's lock, and so is its allocation: after a switch both name the new
++//! writer, and the drive keeps no descriptor of the writer it left.
+ 
+ mod queue;
+ mod update;
+ 
+-use std::fs::File;
+ use std::os::linux::fs::MetadataExt;
+ use std::os::unix::io::AsRawFd;
+ use std::sync::atomic::{AtomicBool, Ordering};
+@@ -81,8 +84,6 @@ pub(crate) fn failed(&self) -> bool {
+ /// A drive over a local delta.
+ pub struct LocalCowDisk {
+     shared: Arc<Shared>,
+-    /// The writer as the drive opened it: its descriptor and its allocation.
+-    file: File,
+ }
+ 
+ impl fmt::Debug for LocalCowDisk {
+@@ -124,15 +125,6 @@ pub fn open(options: &DiskOpenOptions<'_>) -> BlockResult<Self> {
+                 .with_op(ErrorOp::Open)
+                 .with_path(options.path)
+         })?;
+-        let file = File::options()
+-            .read(true)
+-            .write(true)
+-            .open(options.path)
+-            .map_err(|e| {
+-                BlockError::new(BlockErrorKind::Io, e)
+-                    .with_op(ErrorOp::Open)
+-                    .with_path(options.path)
+-            })?;
+         Ok(LocalCowDisk {
+             shared: Arc::new(Shared {
+                 size: engine.size(),
+@@ -140,7 +132,6 @@ pub fn open(options: &DiskOpenOptions<'_>) -> BlockResult<Self> {
+                 failed: AtomicBool::new(false),
+                 slot: UpdateSlot::default(),
+             }),
+-            file,
+         })
+     }
+ }
+@@ -187,7 +178,9 @@ fn logical_size(&self) -> BlockResult<u64> {
+ 
+ impl disk_file::PhysicalSize for LocalCowDisk {
+     fn physical_size(&self) -> BlockResult<u64> {
+-        self.file
++        self.shared
++            .anchor()
++            .writer_file()
+             .metadata()
+             .map(|m| m.st_blocks() * SECTOR_SIZE)
+             .map_err(|e| BlockError::new(BlockErrorKind::Io, DiskFileError::Size(e)))
+@@ -195,8 +188,10 @@ fn physical_size(&self) -> BlockResult<u64> {
+ }
+ 
+ impl disk_file::DiskFd for LocalCowDisk {
++    /// The descriptor stays open while the drive serves this writer: a
++    /// caller uses it before the next update.
+     fn fd(&self) -> BorrowedDiskFd<'_> {
+-        BorrowedDiskFd::new(self.file.as_raw_fd())
++        BorrowedDiskFd::new(self.shared.anchor().writer_file().as_raw_fd())
+     }
+ }
+ 
+@@ -249,13 +244,8 @@ fn local_cow(&self) -> Option<&LocalCowDisk> {
+     }
+ 
+     fn try_clone(&self) -> BlockResult<Box<dyn AsyncDiskFile>> {
+-        let file = self
+-            .file
+-            .try_clone()
+-            .map_err(|e| BlockError::new(BlockErrorKind::Io, DiskFileError::Clone(e)))?;
+         Ok(Box::new(LocalCowDisk {
+             shared: Arc::clone(&self.shared),
+-            file,
+         }))
+     }
+ 
+diff --git a/block/src/formats/local_cow/tests.rs b/block/src/formats/local_cow/tests.rs
+index 3dcc905..9e8746d 100644
+--- a/block/src/formats/local_cow/tests.rs
++++ b/block/src/formats/local_cow/tests.rs
+@@ -495,3 +495,49 @@ fn a_child_that_is_not_over_the_writer_is_refused() {
+     let [mut io] = workers.map(Parked::resume);
+     assert_eq!(write(io.as_mut(), 0, vec![1; 4096]), 4096);
+ }
++
++#[test]
++fn the_descriptor_and_the_allocation_follow_the_writer() {
++    use std::os::linux::fs::MetadataExt as _;
++
++    use crate::disk_file::{DiskFd, PhysicalSize};
++
++    let drive = drive();
++    let dir = drive.link.parent().unwrap().to_path_buf();
++    let disk = LocalCowDisk::open(&options(&drive.link)).unwrap();
++    let inode = |disk: &LocalCowDisk| {
++        let fd = disk.fd().as_raw_fd();
++        fs::metadata(format!("/proc/self/fd/{fd}"))
++            .unwrap()
++            .st_ino()
++    };
++    assert_eq!(
++        inode(&disk),
++        fs::metadata(dir.join("drive-0.cow")).unwrap().st_ino()
++    );
++    let mut io = queue(&disk);
++    assert_eq!(write(io.as_mut(), 0, vec![7; 1 << 20]), 1 << 20);
++    assert!(disk.physical_size().unwrap() >= 1 << 20);
++
++    let child = child(&drive);
++    let workers = [Parked::new(io)];
++    disk.update(
++        &DriveChange::Switch(child.clone()),
++        &wake(&workers),
++        JOIN_BOUND,
++    )
++    .unwrap();
++    drop(workers.map(Parked::resume));
++    assert_eq!(inode(&disk), fs::metadata(&child).unwrap().st_ino());
++    // The child holds nothing yet: only its header and map are allocated.
++    assert!(disk.physical_size().unwrap() < 1 << 20);
++    // The drive holds no descriptor of the writer it left but the one the
++    // chain reads it by.
++    let left = fs::metadata(dir.join("drive-0.cow")).unwrap().st_ino();
++    let open: usize = fs::read_dir("/proc/self/fd")
++        .unwrap()
++        .filter_map(|entry| fs::metadata(entry.unwrap().path()).ok())
++        .filter(|meta| meta.st_ino() == left)
++        .count();
++    assert!(open <= 2, "{open} descriptors of the left writer");
++}

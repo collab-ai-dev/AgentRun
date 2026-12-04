@@ -1,0 +1,685 @@
+//! A pause of the disks alone (`filesystem_only`) and the cold boot that resumes it.
+//!
+//! - **The pause** runs as a memory pause does up to the `pausing` commit and the closing of
+//!   egress and mounts; then the guest freezes its filesystems instead of shedding memory, the
+//!   node stages the checkpoint's manifest (the VM's description, its template and the boot's
+//!   fingerprint), the driver ends the VM keeping its disks, the staged checkpoint is placed, and
+//!   the seal takes each writer sealed where it is into the checkpoint's hold. No memory is
+//!   written. The manifest is staged before the VM ends, so a crash after the end finds a
+//!   checkpoint whose manifest decodes, and recovery ends an adopted VM and seals.
+//! - **The resume** is a boot, not a restore: a new writer over each disk's sealed chain, the
+//!   template's kernel and command line, the size the resume names (or the paused one). The
+//!   checkpoint's boot fingerprint must be the node's boot of its template now. Once the guest
+//!   answers, the boot record is applied again: its environment delivered as the new run's first
+//!   revision, then the template's application launched and its readiness waited for.
+//! - **The boot record** (the row's `boot` section) is what a boot over the disks starts again:
+//!   the sandbox environment and the template's application. A create writes it (the
+//!   environment it delivered, where it knows the guest's whole map); a pause of the disks alone
+//!   reads the guest's map again before it commits `pausing`, so the record holds the map the
+//!   guest ran with.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use agentrun_domain::{BootShape, Size};
+use agentrun_guest_wire::operations::StartApplicationRequest;
+use agentrun_identity::{ExecutionId, OperationId};
+use agentrun_node_store::{OperationDraft, SandboxEntry, SandboxRecord};
+use agentrun_vmm_driver::jail::run_dir::RunDir;
+use agentrun_vmm_driver::{
+    Capture, CaptureForm, CreateRequest as DriverCreate, Driver, MemoryForm, NetworkAttachment,
+    StartRequest, Vm,
+};
+use agentrun_vmm_ir::{OwnerManifest, VmDescription};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::engine::{Core, LiveVm, OperationRequest, StartGuard, decode, section};
+use crate::entry::capture::{CaptureFate, Captured, fate, place, prepare_staging};
+use crate::entry::environment::EnvironmentView;
+use crate::entry::pause::{PauseRun, capture_failed, runs_on, seal_failed, seal_pause};
+use crate::error::{EngineError, Result};
+use crate::kp;
+use crate::restore::{RestoreFailure, end_after_failure, guest_failure};
+use crate::subsystems::{
+    CancelFlag, EnvironmentDelivery, EnvironmentMode, GuestTarget, ResolvedTemplate,
+};
+
+/// The memory form of a checkpoint of the disks alone, as the row records it.
+pub(crate) const FILESYSTEM_ONLY: &str = "filesystem_only";
+
+/// The manifest of a checkpoint of the disks alone, which the node writes: a checkpoint is
+/// sealed on disk when this file exists and decodes.
+pub(crate) const DISK_CHECKPOINT_FILE: &str = "disk-checkpoint.json";
+
+/// The manifest's format.
+const DISK_CHECKPOINT_VERSION: u32 = 1;
+
+/// The longest the guest takes to freeze its filesystems: the freeze writes back every dirty
+/// page of each filesystem first.
+const FREEZE_BOUND: Duration = Duration::from_secs(30);
+
+/// The bound of a thaw.
+const THAW_BOUND: Duration = Duration::from_secs(5);
+
+/// The bound of a read of the guest's environment before a pause of its disks.
+const ENVIRONMENT_READ_BOUND: Duration = Duration::from_secs(5);
+
+/// The row's `boot` section: what a boot over the disks starts again. Its environment's values
+/// stay on the node, as the guest's map does.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BootRecord {
+    /// The sandbox environment a boot delivers as its run's first revision; none where the node
+    /// does not know the guest's whole map (a restore that delivered none, a take).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<BTreeMap<String, String>>,
+    /// The template's application, which a boot launches once the environment is delivered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub application: Option<StartApplicationRequest>,
+    /// The template's hooks, which a boot hands over before the application.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hooks: Option<agentrun_guest_wire::operations::SetHooksRequest>,
+}
+
+impl BootRecord {
+    /// The row's boot record, where one was written.
+    pub(crate) fn of(record: &SandboxRecord) -> Result<Option<BootRecord>> {
+        record
+            .boot
+            .as_ref()
+            .map(|section| decode(section, "a boot record"))
+            .transpose()
+    }
+
+    /// Writes the record into `record`.
+    pub(crate) fn write(&self, record: &mut SandboxRecord) -> Result<()> {
+        record.boot = section(self)?;
+        Ok(())
+    }
+}
+
+/// Reads the guest's environment into the boot record of `pausing`, before a pause of its disks
+/// commits `pausing`. A guest that does not answer keeps the record as it was.
+pub(crate) fn refresh_boot_record<D: Driver + 'static>(
+    core: &Core<D>,
+    target: &GuestTarget,
+    operation: OperationId,
+    pausing: &mut SandboxRecord,
+) -> Result<()> {
+    let mut boot = BootRecord::of(pausing)?.unwrap_or_default();
+    match core.guest.set_environment(
+        target,
+        &format!("{operation}:environment:boot"),
+        &EnvironmentDelivery {
+            mode: EnvironmentMode::Read,
+            entries: BTreeMap::new(),
+            epoch: None,
+            revision: None,
+            reader_gid: None,
+        },
+        Instant::now() + ENVIRONMENT_READ_BOUND,
+    ) {
+        Ok(held) => boot.environment = Some(held.entries),
+        Err(error) => {
+            tracing::warn!(sandbox = %target.sandbox_id, %error, "the guest's environment was not read before a pause of its disks");
+        }
+    }
+    boot.write(pausing)
+}
+
+/// A checkpoint of the disks alone, as its manifest records it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DiskCheckpoint {
+    /// The manifest's format.
+    pub version: u32,
+    /// The template the VM booted from.
+    pub template: String,
+    /// The fingerprint of the template's boot the VM ran.
+    pub fingerprint: String,
+    /// The VM at the pause, its size included.
+    pub description: VmDescription,
+    /// What a boot over the disks starts again, which travels with the checkpoint to whichever
+    /// node boots it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot: Option<BootRecord>,
+}
+
+impl DiskCheckpoint {
+    /// The manifest in `dir`, where it exists and decodes.
+    pub(crate) fn read(dir: &Path) -> Option<DiskCheckpoint> {
+        let bytes = fs::read(dir.join(DISK_CHECKPOINT_FILE)).ok()?;
+        let manifest: DiskCheckpoint = serde_json::from_slice(&bytes).ok()?;
+        (manifest.version == DISK_CHECKPOINT_VERSION).then_some(manifest)
+    }
+
+    /// Writes the manifest into `dir` (a staging directory, renamed into place whole), mode
+    /// 0400.
+    fn write(&self, dir: &Path) -> Result<()> {
+        let path = dir.join(DISK_CHECKPOINT_FILE);
+        let io = |error: io::Error| EngineError::Io {
+            what: "write a disk checkpoint's manifest",
+            path: path.clone(),
+            error,
+            location: snafu::location!(),
+        };
+        let bytes = serde_json::to_vec_pretty(self).map_err(|error| EngineError::Record {
+            what: "a disk checkpoint's manifest",
+            error,
+            location: snafu::location!(),
+        })?;
+        fs::write(&path, bytes).map_err(io)?;
+        let mut permissions = fs::metadata(&path).map_err(io)?.permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o400);
+        fs::set_permissions(&path, permissions).map_err(io)
+    }
+
+    /// The capture the seal takes: each writable disk sealed where it is, no memory; the
+    /// scratch disks dropped, since its resume is a boot.
+    pub(crate) fn capture(&self, dir: &Path) -> Capture {
+        Capture {
+            form: CaptureForm::Ends,
+            dir: dir.to_path_buf(),
+            files: Vec::new(),
+            memory: MemoryForm::Image,
+            memory_bytes: 0,
+            disks: Vec::new(),
+            description: self.description.clone(),
+            given_back: Vec::new(),
+            drops_scratch: true,
+        }
+    }
+}
+
+/// The fingerprint of a template's boot: what a cold boot of a checkpoint of the disks alone
+/// must find unchanged (the kernel, its command line, the guest's runtime, the agent's wire and
+/// the network profile), as a SHA-256.
+pub(crate) fn boot_fingerprint(template: &ResolvedTemplate) -> Result<String> {
+    let facts = serde_json::json!({
+        "reference": template.reference,
+        "kernel": template.kernel,
+        "boot_args": template.boot_args,
+        "runtime": template.spec.runtime,
+        "agent_wire": template.agent_wire,
+        "network_adapter_profile_version": template.network_adapter_profile_version,
+    });
+    let bytes = serde_json::to_vec(&facts).map_err(|error| EngineError::Record {
+        what: "a boot fingerprint",
+        error,
+        location: snafu::location!(),
+    })?;
+    let digest = Sha256::digest(&bytes);
+    Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+impl PauseRun {
+    /// Whether the pause's capture drops the scratch disks: one that may leave this node or this
+    /// memory (an archive, a move, the disks alone). A recovery that seals the capture again
+    /// reads it from the journal as the capture chose it.
+    pub(crate) fn drops_scratch(&self) -> bool {
+        self.archive.is_some() || self.handoff.is_some() || self.filesystem_only()
+    }
+
+    /// Whether the pause keeps the disks alone.
+    pub(crate) fn filesystem_only(&self) -> bool {
+        self.operation
+            .record
+            .request
+            .as_ref()
+            .and_then(|section| decode::<OperationRequest>(section, "a pause's request").ok())
+            .is_some_and(|request| {
+                matches!(
+                    request,
+                    OperationRequest::Pause {
+                        filesystem_only: true,
+                        ..
+                    }
+                )
+            })
+    }
+}
+
+/// Makes `run`, not journaled yet, a pause of the disks alone.
+pub(crate) fn keep_disks_alone(run: &mut PauseRun) -> Result<()> {
+    let Some(asked) = run.operation.record.request.as_ref() else {
+        return Err(EngineError::invalid("a pause names no request"));
+    };
+    let mut request: OperationRequest = decode(asked, "a pause's request")?;
+    if let OperationRequest::Pause {
+        filesystem_only, ..
+    } = &mut request
+    {
+        *filesystem_only = true;
+    }
+    run.operation.record.request = section(&request)?;
+    Ok(())
+}
+
+/// Whether the row stands on a checkpoint of the disks alone.
+pub(crate) fn is_cold(entry: &SandboxEntry) -> bool {
+    entry
+        .record
+        .snapshot
+        .as_ref()
+        .is_some_and(|snapshot| snapshot.memory_form == FILESYSTEM_ONLY)
+}
+
+/// Freezes the guest's filesystems before its disks are taken alone. A guest whose agent does
+/// not freeze is synced instead, as a memory pause's shed syncs it, and taken as a power cut
+/// after the sync would leave it. Answers whether the guest froze.
+pub(crate) fn quiesce<D: Driver + 'static>(
+    core: &Core<D>,
+    target: &GuestTarget,
+    operation: OperationId,
+) -> bool {
+    let key = operation.to_string();
+    match core.guest.freeze_filesystems(target, &key, FREEZE_BOUND) {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(sandbox = %target.sandbox_id, %error, "the guest did not freeze its filesystems; it is synced instead");
+            thaw(core, target, operation);
+            if let Err(error) =
+                core.guest
+                    .prepare_capture(target, false, core.settings.reclaim_step_budget)
+            {
+                tracing::warn!(sandbox = %target.sandbox_id, %error, "the guest did not sync before a pause of its disks");
+            }
+            false
+        }
+    }
+}
+
+/// Thaws what a freeze of `operation` froze, where the guest runs on.
+pub(crate) fn thaw<D: Driver + 'static>(
+    core: &Core<D>,
+    target: &GuestTarget,
+    operation: OperationId,
+) {
+    if let Err(error) = core
+        .guest
+        .thaw_filesystems(target, &operation.to_string(), THAW_BOUND)
+    {
+        tracing::debug!(sandbox = %target.sandbox_id, %error, "a thaw had no answer");
+    }
+}
+
+/// The VM's description: the driver's, else its owner manifest's.
+fn vm_description<D: Driver + 'static>(core: &Core<D>, vm: &D::Vm) -> Result<VmDescription> {
+    if let Some(description) = core.driver.vm_description(vm) {
+        return Ok(description);
+    }
+    let path = RunDir::new(&core.settings.system_dir, vm.backend_id()).owner_manifest();
+    let bytes = fs::read(&path).map_err(|error| EngineError::Io {
+        what: "read a VM's owner manifest",
+        path: path.clone(),
+        error,
+        location: snafu::location!(),
+    })?;
+    OwnerManifest::decode(&bytes)
+        .map(|manifest| manifest.spec)
+        .map_err(|error| EngineError::invalid(format!("a VM's owner manifest: {error}")))
+}
+
+/// The manifest of a pause of `pausing`'s disks alone, from its running VM.
+fn manifest_of<D: Driver + 'static>(
+    core: &Core<D>,
+    pausing: &SandboxEntry,
+    vm: &D::Vm,
+) -> Result<DiskCheckpoint> {
+    let reference = pausing
+        .record
+        .start
+        .template_version
+        .clone()
+        .ok_or_else(|| EngineError::Unsupported {
+            what: "a pause of the disks alone of a sandbox that booted from no template".into(),
+            location: snafu::location!(),
+        })?;
+    let template = core
+        .assembly
+        .resolve_template(&reference)
+        .map_err(|error| EngineError::ArtifactUnavailable {
+            what: format!("template {reference}: {error}"),
+            location: snafu::location!(),
+        })?;
+    Ok(DiskCheckpoint {
+        version: DISK_CHECKPOINT_VERSION,
+        template: reference,
+        fingerprint: boot_fingerprint(&template)?,
+        description: vm_description(core, vm)?,
+        boot: BootRecord::of(&pausing.record)?,
+    })
+}
+
+/// Step 11 of a pause of the disks alone and its seal, under the caller's lock: the manifest
+/// staged, the VM ended keeping its disks, the checkpoint placed, the writers sealed into the
+/// hold. A failure before the VM ended gives the guest back, thawed and running.
+pub(crate) fn end_keeping_disks<D: Driver + 'static>(
+    core: &Arc<Core<D>>,
+    pausing: &Arc<SandboxEntry>,
+    checkpointing: &OperationDraft,
+    run: &PauseRun,
+    live: LiveVm<D::Vm>,
+    target: &GuestTarget,
+) -> Result<Arc<SandboxEntry>> {
+    let operation = run.operation.operation_id;
+    let staged = prepare_staging(&run.staging)
+        .and_then(|()| manifest_of(core, pausing, &live.vm))
+        .and_then(|manifest| {
+            manifest.write(&run.staging)?;
+            Ok(manifest)
+        });
+    let manifest = match staged {
+        Ok(manifest) => manifest,
+        Err(error) => {
+            thaw(core, target, operation);
+            return Err(runs_on(core, pausing, checkpointing, live, error)?);
+        }
+    };
+    let backend = live.backend_id;
+    let generation = live.generation;
+    // The VMM exits as the pause ends it; its layout stays until the seal took the disks.
+    let _release = core.hold_release(backend);
+    kp::kp_p2(&operation);
+    if let Err(back) = core.driver.end_keeping_disks(operation, live.vm) {
+        let disposition = back.disposition();
+        let error = EngineError::Driver {
+            operation: "end keeping disks",
+            source: back.error,
+            location: snafu::location!(),
+        };
+        let handle = back.vm.map(|vm| LiveVm {
+            vm,
+            backend_id: backend,
+            generation,
+        });
+        if handle.is_some() && fate(disposition) == CaptureFate::RunsOn {
+            thaw(core, target, operation);
+        }
+        return Err(capture_failed(
+            core,
+            pausing,
+            checkpointing,
+            handle,
+            disposition,
+            error,
+        )?);
+    }
+    kp::kp_p3(&operation);
+    if let Err(error) = place(&run.staging, &run.directory) {
+        return Err(seal_failed(core, pausing, checkpointing, error)?);
+    }
+    let captured = Captured {
+        capture: manifest.capture(&run.directory),
+        directory: run.directory.clone(),
+    };
+    seal_pause(core, pausing, run, &captured, Some(backend))
+}
+
+/// The size and boot shape a cold boot of `entry` runs at, where the resume names a size other
+/// than the paused one: each dimension the named value or the current one. A vCPU change needs a
+/// resizable boot and a count in `1..=vcpus_max`, a memory change a memory resize and at most its
+/// maximum (each `409`); the maximum less the memory must be whole steps of 128 MiB (`400`). Any
+/// size up to the maxima is allowed, smaller included, and a mixed grow and shrink.
+pub(crate) fn cold_size(
+    entry: &SandboxEntry,
+    vcpus: Option<u32>,
+    mem_mib: Option<u64>,
+) -> Result<Option<(Size, BootShape)>> {
+    let current = entry.record.size;
+    let boot = entry.record.boot_shape;
+    let target_vcpus = vcpus.unwrap_or(current.vcpus());
+    let target_mem = mem_mib.unwrap_or(current.mem_mib());
+    if target_vcpus == current.vcpus() && target_mem == current.mem_mib() {
+        return Ok(None);
+    }
+    let conflict = |what: &'static str| EngineError::conflict(entry.sandbox_id, entry.state, what);
+    if target_vcpus != current.vcpus()
+        && (!boot.resizable() || target_vcpus == 0 || target_vcpus > boot.vcpus_max())
+    {
+        return Err(conflict(
+            "a cold boot at a vCPU count its boot does not hold",
+        ));
+    }
+    if target_mem != current.mem_mib() {
+        let Some(resize) = boot.mem_resize() else {
+            return Err(conflict(
+                "a cold boot at a memory its boot does not resize to",
+            ));
+        };
+        if target_mem > resize.max_mib() {
+            return Err(conflict("a cold boot at a memory above its boot's maximum"));
+        }
+    }
+    let size = Size::new(target_vcpus, target_mem)
+        .map_err(|error| EngineError::invalid(error.to_string()))?;
+    let shape = boot
+        .cold_boot(size)
+        .map_err(|error| EngineError::invalid(error.to_string()))?;
+    Ok(Some((size, shape)))
+}
+
+/// Checks that this node boots the checkpoint's template as the checkpoint's VM booted it.
+pub(crate) fn check_boot<D: Driver + 'static>(
+    core: &Core<D>,
+    checkpoint: &DiskCheckpoint,
+) -> Result<ResolvedTemplate> {
+    let template = core
+        .assembly
+        .resolve_template(&checkpoint.template)
+        .map_err(|error| EngineError::ArtifactUnavailable {
+            what: format!("template {}: {error}", checkpoint.template),
+            location: snafu::location!(),
+        })?;
+    if boot_fingerprint(&template)? != checkpoint.fingerprint {
+        return Err(EngineError::ArtifactUnavailable {
+            what: format!(
+                "this node's boot of template {} is not the one the checkpoint's disks ran",
+                checkpoint.template
+            ),
+            location: snafu::location!(),
+        });
+    }
+    Ok(template)
+}
+
+/// What a cold boot starts.
+pub(crate) struct ColdBoot<'a> {
+    pub row: &'a SandboxEntry,
+    pub operation: OperationId,
+    pub checkpoint: &'a DiskCheckpoint,
+    pub directory: &'a Path,
+    pub execution: ExecutionId,
+    pub deadline: Instant,
+}
+
+/// A cold boot's guest, answered and given its boot record again.
+pub(crate) struct ColdBooted<V> {
+    /// The VM.
+    pub live: LiveVm<V>,
+    /// The environment the boot delivered, which the running commit records.
+    pub environment: Option<EnvironmentView>,
+}
+
+/// Boots the row's checkpoint of the disks alone at the row's size, waits for its guest, and
+/// applies the row's boot record again. A failure carries the handle of a VM that may run.
+#[allow(clippy::result_large_err)]
+pub(crate) fn cold_boot_vm<D: Driver + 'static>(
+    core: &Arc<Core<D>>,
+    boot: &ColdBoot<'_>,
+    guard: StartGuard<'_, D>,
+) -> std::result::Result<ColdBooted<D::Vm>, RestoreFailure<D::Vm>> {
+    let not_started = RestoreFailure::NotStarted;
+    let row = boot.row;
+    let sandbox = row.sandbox_id;
+    let generation = row.record.execution_generation;
+    let template = check_boot(core, boot.checkpoint).map_err(not_started)?;
+    // The row's record, else the one the checkpoint carries (a boot of an archive elsewhere).
+    let record = BootRecord::of(&row.record)
+        .map_err(not_started)?
+        .or_else(|| boot.checkpoint.boot.clone())
+        .unwrap_or_default();
+    let mut spec = boot.checkpoint.description.spec().clone();
+    spec.size = row.record.size;
+    spec.boot = row.record.boot_shape;
+    spec.cpu_template = core.cpu_templates.pinned;
+    let saved = VmDescription::new(spec)
+        .map_err(|error| not_started(EngineError::invalid(error.to_string())))?;
+    // A NIC takes its slot's TAP queue and the hub, lent for the start; the start takes its VMM
+    // process with them, then lays its disks out in that process's chain directory.
+    let lent = crate::entry::admit::lend_network(
+        core,
+        &boot.operation,
+        sandbox,
+        generation.0,
+        saved.spec(),
+    )
+    .map_err(not_started)?;
+    let network = match lent
+        .as_ref()
+        .map(|lent| lent.attachment(core.identity.process_epoch()))
+    {
+        None => NetworkAttachment::None,
+        Some(Ok(network)) => network,
+        Some(Err(error)) => {
+            return Err(not_started(EngineError::Driver {
+                operation: "lend the network",
+                source: error,
+                location: snafu::location!(),
+            }));
+        }
+    };
+    let process = crate::entry::admit::TakenProcess::take(
+        &core.driver,
+        boot.operation,
+        saved.spec(),
+        &network,
+        boot.deadline,
+    )
+    .map_err(not_started)?;
+    let laid = core
+        .assembly
+        .lay_out_cold_boot(sandbox, generation, boot.directory, &saved, process.id())
+        .map_err(|error| {
+            not_started(Core::<D>::subsystem(
+                "start assembly",
+                "lay out a cold boot",
+                error,
+            ))
+        })?;
+    let unwind = |error: EngineError| {
+        if let Err(unwound) = core.assembly.unwind(sandbox, generation) {
+            tracing::warn!(%sandbox, %unwound, "an unwound cold boot's layout was not given back");
+        }
+        RestoreFailure::NotStarted(error)
+    };
+    let description = VmDescription::new(laid)
+        .map_err(|error| unwind(EngineError::invalid(error.to_string())))?;
+    let claim = core
+        .identity
+        .sign_claim(sandbox, Some(sandbox.tenant()), generation.0)
+        .map_err(unwind)?;
+    let created = core.driver.create(
+        boot.operation,
+        DriverCreate {
+            start: StartRequest {
+                description: &description,
+                owner: &claim,
+                template: &template.reference,
+                network_adapter_profile_version: template.network_adapter_profile_version,
+                network,
+                devices: Vec::new(),
+                deadline: boot.deadline,
+                process: process.id(),
+            },
+            kernel: template.kernel.as_ref(),
+            boot_args: &template.boot_args,
+        },
+    );
+    let vm = match created {
+        Ok(vm) => vm,
+        Err(error) => {
+            let disposition = error.disposition();
+            let error = EngineError::Driver {
+                operation: "create",
+                source: error,
+                location: snafu::location!(),
+            };
+            return Err(if disposition.may_release() {
+                unwind(error)
+            } else {
+                RestoreFailure::InDoubt { vm: None, error }
+            });
+        }
+    };
+    // A VM may exist from here: the VMM's launch keeps what the start held until it exits.
+    let (lease, reservation) = guard.hand_over();
+    core.launched(sandbox, generation, &vm, lease, reservation);
+    let live = LiveVm {
+        backend_id: vm.backend_id(),
+        generation,
+        vm,
+    };
+    if let Err(error) = core.network.hand_over(sandbox) {
+        let error = Core::<D>::subsystem("network", "hand the network over", error);
+        return Err(end_after_failure(core, boot.operation, live, error));
+    }
+    let target = GuestTarget {
+        sandbox_id: sandbox,
+        tenancy: row.record.tenancy,
+        execution_id: boot.execution,
+        generation,
+        backend_id: live.backend_id,
+        vsock: RunDir::new(&core.settings.system_dir, live.backend_id).vsock_socket(),
+        gateway: core.network.gateway(),
+    };
+    let cancel = CancelFlag::new();
+    if let Err(error) = core.guest.wait_ready(&target, None, boot.deadline, &cancel) {
+        let error = guest_failure(sandbox, error);
+        return Err(end_after_failure(core, boot.operation, live, error));
+    }
+    core.driver.guest_answered(&live.vm);
+    // The boot record again: the environment, then the application.
+    let environment = match record.environment.as_ref() {
+        Some(entries) => {
+            match crate::entry::environment::deliver_start(
+                core,
+                &target,
+                boot.operation,
+                entries,
+                boot.deadline,
+            ) {
+                Ok(delivered) => delivered,
+                Err(error) => return Err(end_after_failure(core, boot.operation, live, error)),
+            }
+        }
+        None => None,
+    };
+    if let Some(hooks) = record.hooks.as_ref()
+        && let Err(error) =
+            crate::entry::create::set_hooks(core, &target, boot.operation, hooks, boot.deadline)
+    {
+        return Err(end_after_failure(core, boot.operation, live, error));
+    }
+    if let Some(application) = record.application.as_ref()
+        && let Err(error) = crate::entry::create::start_application(
+            core,
+            &target,
+            boot.operation,
+            application,
+            boot.deadline,
+        )
+    {
+        return Err(end_after_failure(core, boot.operation, live, error));
+    }
+    Ok(ColdBooted { live, environment })
+}
+
+#[cfg(test)]
+#[path = "disk_pause.test.rs"]
+mod tests;

@@ -1,0 +1,39 @@
+[
+  {
+    "name": "a range read",
+    "message": "agentrun.peer.v1.RangeRead",
+    "value": {
+      "version": {
+        "major": 1
+      },
+      "request_id": "0190f1e2d3c47a5b8c6d7e8f90a1b2c3",
+      "artifact_id": "art1-t0a1b2c3-0190f1e2d3c47a5b8c6d7e8f90a1b2c3",
+      "manifest_digest": "abababababababababababababababababababababababababababababababab",
+      "blob": "memory",
+      "object_digest": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+      "object_size": 1048576,
+      "first_chunk": 2,
+      "chunk_count": 4,
+      "offset": 32768,
+      "length": 65536,
+      "tenant_id": "t0a1b2c3",
+      "max_returned_bytes": 65536,
+      "deadline_ms": 2000,
+      "priority": "RANGE_PRIORITY_FOREGROUND"
+    },
+    "bytes_hex": "0a02080112100190f1e2d3c47a5b8c6d7e8f90a1b2c31a2e617274312d74306131623263332d30313930663165326433633437613562386336643765386639306131623263332220abababababababababababababababababababababababababababababababab2a066d656d6f72793220cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd38808040400248045080800258808004620874306131623263337080800478d00f800101"
+  },
+  {
+    "name": "a busy answer",
+    "message": "agentrun.peer.v1.RangeAnswer",
+    "value": {
+      "version": {
+        "major": 1
+      },
+      "request_id": "0190f1e2d3c47a5b8c6d7e8f90a1b2c3",
+      "status": "READ_STATUS_BUSY",
+      "retryable": true
+    },
+    "bytes_hex": "0a02080112100190f1e2d3c47a5b8c6d7e8f90a1b2c318033801"
+  }
+]

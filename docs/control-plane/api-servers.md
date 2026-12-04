@@ -1,0 +1,176 @@
+# API servers
+
+| Field | Value |
+|---|---|
+| Status | Normative. Proposed target design; no implementation exists. |
+| Scope | One API server replica: its routers and credentials, its tasks, its boot from the store or a boot snapshot, its reload, hot-path concurrency rules, rate limits, health and configuration |
+| Owner area | control-plane |
+| Depends on | [control-plane/README.md](README.md), [contracts/api/README.md](../contracts/api/README.md), [control-plane/scheduling.md](scheduling.md), [control-plane/facts.md](facts.md) |
+
+## One server, every route
+
+The API server has no roles: one binary serves every route on one listener, and every replica is the same as every other.
+
+| Router | Credential | Routes |
+|---|---|---|
+| Public tenant API | Tenant bearer | `/v1/...` but the create |
+| Create | Tenant bearer | `POST /v1/sandboxes` |
+| E2B facade | Tenant E2B key | The facade's calls under its path prefix |
+| Node routes | Node identity | Registration, archive commit, handoff, abandon and fail, archive object index, peer discovery, network-policy content and catalog sync |
+| Metrics | Metrics scraper | `/internal/v1/metrics` |
+| Data plane | Data-plane service | The node table, owner resolution |
+| Warm controller | Warm controller | `/internal/v1/warm-stock:{resolve,create,list,kill}` |
+| Migration | Migrator | `/internal/v1/migrations`, `/internal/v1/evacuations` |
+| Health | None | `/healthz`, `/readyz` |
+
+`/readyz` answers ready when the placement engine can run a round, which needs one live admitted node.
+
+## Tasks
+
+| Task | What it does |
+|---|---|
+| Node registry watch | Reads the admitted node identities from the store; registrations and fencing only |
+| Fact plane | Dials every admitted node's fact stream ([control-plane/facts.md](facts.md)) |
+| Placement supervisor | Dials every admitted node's placement channel once a second and sets readiness |
+| Policy refresh | Polls the tenant policy snapshot every 5 s with the held revision as `If-None-Match` |
+| Directory writer | Sends directory changes to the derived state in batches, from a bounded queue that never blocks a request |
+| Stray reaper | Ends create attempts and takes whose caller went away |
+| Refill worker | Builds one warm sandbox for each successful take |
+| Template catalog sync | Reads the catalog whole once, then by changes |
+| Network catalog | Keeps the network-policy metadata of the tenants this replica serves, every second and when a request hints a change |
+| Generation announcements | Subscribes to template generations other replicas announce through Redis |
+| Redis connector | Connects in the background when the replica started without Redis |
+| Boot snapshot keeper | Brings the boot snapshot up to date every `boot_snapshot_interval_secs` (60) |
+| Reloader | Reloads tenants, credentials and the node table on `SIGHUP` |
+
+## Boot
+
+1. Read the configuration file and every secret it names; install the tokens presented to the store and to each node.
+
+2. Within `boot_store_deadline_ms` (10,000): register each configured tenant with the store, upsert each policy, read the policy snapshot and the node
+registry back, and write these answers to `boot_snapshot_file`.
+
+3. When the store does not answer in time, read the same answers from the boot snapshot file and log it; a configured tenant the file does not name
+waits for the store. **With no file, the replica does not start.**
+
+4. Install each caller's credential table; connect to Redis in the background (degrading by each tenant's policy until it answers); build the placement
+catalog, the fairness policy and the engine; install the admitted nodes; start the tasks; bind the listener.
+
+A replica started from its boot snapshot serves as a running replica serves through a store outage, and takes the store's newer answers when it returns.
+
+## Reload
+
+On `SIGHUP` a replica reads its configuration and secrets again and installs, **all of it or none of it**: added tenants (registered first), a new placement
+policy where a tenant's weight, queue or running limits changed (the engine takes it first), new keyring tables (tenant bearers, E2B keys, epochs; node
+identity and control tokens, a joining node and a node's new incarnation; the store token; service tokens), and each tenant's rate limits. A reload is refused
+whole, and the running tables stay, when it changes another setting, removes a tenant, names a secret it cannot read, adds a tenant the store does not
+register, or carries a policy the engine refuses. A tenant that waits for the store never fails a reload, so a reload during a store outage still rotates
+credentials. **Every secret file has no group or other permission, is at most 16 KiB, is a regular file, and is opened without following a symlink**; a
+replica refuses a start or reload that finds two identities holding one secret.
+
+## Hot-path concurrency
+
+| Rule | Mechanism |
+|---|---|
+| The node view is an immutable snapshot behind an atomic pointer; one writer builds the next | The node table in 256 shards (a change copies one shard and the pointer table); the directory a tree of 256 × 256 pointers to sorted leaves (a change copies the table and one leaf) |
+| A policy snapshot is replaced only by a strictly higher revision and never expires | Last-known-good holder |
+| The template catalog is read without a copy | Shared records under a read lock |
+| Concurrent owner lookups and template reads of one key make one call | Singleflight |
+| **A create makes no store call** when the catalog or a kept read answers and the network catalog holds every policy reference it names | — |
+| A take makes no Redis call | — |
+| Every Redis call has one deadline (`redis.deadline_ms`, 1 ms to 1 s); every store call one (15 s) | — |
+| Placement composition runs on one actor task; node commands use bounded owners | [scheduling.md](scheduling.md) |
+| A restore reads its artifact's manifest from a cache, not the store | Kept 5 s (`RESTORE_READ_TTL`), at most 2,048 manifests in two generations |
+
+**Liveness labels.** At `lost_declare_after_secs` (600) of a node's silence its sandboxes read as `lost` (a `GET` answers `503`
+with a reason); at `evict_after_secs` (3,600) the node is `evicted` and its sandboxes stop counting against quota. A server
+refuses to start unless evict is at least lost and at least 600 (the deadline bucket), and evict must equal the admin worker's.
+Placement uses a node's facts for at most `placement_max_staleness_secs` (15, three 5 s beats). **Measured scale of one
+replica**: one engine kept pace with 20,000 creates a second on 1,000 and 5,000 simulated nodes at 0.38 to 0.49 of a core,
+p99 8 to 10 ms (M-326, measured before resource vectors were interned); ten replicas delivered 100,000 a second on 5,000 nodes with nothing refused (M-67, M-68); the view and each
+channel's reader keep 23.4 KiB a node a replica at 200 tenants and 100 templates (simulation and benches, diagnostic).
+
+**Call deadlines.** Every call to a node or the store takes one of these:
+
+| Class | Deadline | Calls |
+|---|---|---|
+| Fast | 15 s | Every store call; node reads (get, query, environment, application, network binding, usage, diagnostics, restore status, fence restore); patch, seal of a fork source, release of an artifact, toolkit build, export reads, migration hold and release, warm listing |
+| Guest read | 45 s | Sentry dumps |
+| VM work | 180 s | Resize; kill, touch and the other mutations; a peer-held artifact's hold; a handoff's prefetch; toolkit export; rollback; discard of a superseded run; cancel of a create attempt; kill of idle warm stock |
+| Pause | 180 s plus the hook wait | The request's `hook_timeout_ms`, else 600,000 ms, plus 10 s |
+| Resume restarting the application | 180 s plus the longest application restart (1,860,000 ms) | — |
+
+A connect waits at most 1 s, and a node's pre-dial probe 2 s. An answer is at most 8 MiB, a network-policy sync 18 MiB.
+
+**The network policy catalog.** A replica keeps at most 1,024 tenant scopes and 65,536 policy records in all; past either a
+create answers `503 capacity_unavailable`. A loop every second, also woken by hints, syncs at most 4 scopes a pass (hinted
+tenants first), drops the scopes of revoked or unknown tenants, and sends preparation hints to nodes
+(`network-policies:prepare`). A create resolves at most 16 references from the catalog, each validated; a cold miss syncs inside
+the request (pages of 128), at most 8 at once, and past that the create answers `503 capacity_unavailable`. A referenced version
+that is not `active` answers `409 lifecycle_conflict`.
+
+Every internal hop is mutual TLS 1.3 on kept HTTP/2 connections (pinged every 20 s idle, closed after 600 s unused, resumed from a session ticket), so no
+request waits for a handshake ([security/isolation.md](../security/isolation.md#transport-between-processes)). Measured (M-69, shared host): p50 with one request in flight 43 us
+on a kept mutual-TLS connection (about 18 us above cleartext), 325 us with a resumed handshake each request and 660 to 744 us with
+a full one; at 16 in flight one HTTP/2 connection carried 33,000 to 55,000 requests a second against 5,300 to 5,600 with full handshakes.
+
+## Rate limits
+
+[contracts/api/README.md](../contracts/api/README.md#rate-limits) holds the groups and headers. Each replica's limiter is in its own memory and holds the
+tenant's budget divided by `placement.replicas`; `agentrun_api_rate_limit_requests_total{group, mode, decision}` counts each checked request.
+
+## Configuration
+
+| Section | Holds |
+|---|---|
+| `api` | `listen`, `transport` |
+| `tls` | The replica's certificate, key and CA |
+| `classes` | Each class's disk and egress limits |
+| `api_server` | Replica ID, public and ingress endpoints, defaults for shape, lifecycle and network, timing bounds, boot snapshot settings |
+| `placement` | Domain, create wait ceiling, return margin, node channel timeouts, `replicas` |
+| `store` | `url`, `token_file` |
+| `redis` | `url`, `key_prefix`, `deadline_ms`, `directory_ttl_secs` (optional) |
+| `ticket` | Signing key ID and seed file |
+| `data_plane`, `warm_controller`, `migration`, `metrics_scraper` | Service token files, one token per line |
+| `e2b` | `path_prefix`, `sdk_domain` (optional) |
+| `tenants`, `nodes` | Tenants by name with their policies, rate limits and tokens; admitted node incarnations with their tokens |
+
+Keys the sections above hold, with their defaults (design goals, not measured):
+
+- `api_server.replica_id`: required and not empty; `AGENTRUN_API_SERVER_REPLICA_ID` overrides it (the Kubernetes manifest sets
+the pod name). `public_endpoint` and `ingress_endpoint`: HTTP origins.
+
+- Defaults of a create: `default_vcpus` 2, `default_mem_mib` 2,048, `default_disk_mib` 4,096, `default_runtime_profile` `default`.
+
+- Timing and queues: `list_concurrency` 64 (1 to 1,024) and `list_deadline_ms` 2,000 (1 to 60,000), so a list answers in about a
+slow node's time and never waits out a hung one; `warm_refill_max_in_flight` 64 (1 to 65,536); `warm_refill_timeout_secs` 120
+(1 to 3,600); `boot_snapshot_interval_secs` 60 (1 to 86,400); `boot_store_deadline_ms` (1 to 600,000); `publication_deadline_secs`
+6 hours and `pause_operation_ttl_secs` (each 1 to 86,400); `restore_lease_secs` (1 to 3,600) with `restore_fence_after_ms` below
+it; `archived_resume_timeout_secs` (1 to 3,600); `tag_question_timeout_ms` (1 to below the 15 s fast deadline);
+`directory_batch_max` (1 to 65,536) and `directory_pending_max` (1 to 1,048,576); `ticket_ttl_secs` 300; `resizable_vcpus_max`
+(1 to 32).
+
+- `placement`: `round_interval_ms` 100; `offer_budget_ms` 50 (above 0 and below the round interval); node connect and request
+timeouts 5,000 ms each (the request timeout at most the create wait); `node_keep_alive_interval_ms` 10,000 and
+`node_keep_alive_timeout_ms` 5,000 on the placement channels; `create_return_margin_ms` below `create_return_margin_from_ms`.
+
+- `ticket`: `signing_key_id` (not empty) and `signing_seed_file` (32 bytes, unpadded base64url).
+
+- `classes.<class>.limits`: `disk_mib_per_sec`, `disk_iops`, `egress_mbit_per_sec`, `egress_packets_per_sec` (each a vCPU; absent is
+unlimited) and `burst_secs` 30; the tenant's largest sandbox must still fit.
+
+- `nodes`: each `node_id`, `instance_uid`, `identity_token_file`, `control_token_file`; at least one node, one incarnation a node ID.
+
+- `metrics`: `exit_file`, and `periodic.{file, interval_secs}` (at least 10). Without `metrics_scraper` nobody reaches
+`/internal/v1/metrics`; without `migration` the server admits no migration.
+
+- `redis`: `deadline_ms` 1 to 1,000, `directory_ttl_secs` 1 to 86,400, `key_prefix` 1 to 128 of `[A-Za-z0-9:_-]`.
+
+- A tenant's defaults: `quota_mode` `off`, `quota_limit` and `quota_margin` 0, `redis_degrade` `local_rate_limit`, `archive_target`
+`object_storage`, `archive_after_secs` 0, `default_class` and `max_class` `latency_sensitive`, `revoked` false. At least one
+tenant; names unique; `auth_epoch` above 0; an `approx` quota needs a `quota_limit` above 0 and `[redis]`; `e2b_key_file` only
+with `[e2b]`; the accepted memory backends and roots not empty, each named once.
+
+- An https store needs `[tls]`; `api.transport` must suit `api.listen`.
+
+`agentrun-api-server --check` validates a file without starting.

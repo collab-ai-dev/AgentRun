@@ -1,0 +1,42 @@
+{
+  "generator": {
+    "openapitools": "tools/codegen/openapitools.json",
+    "download": "https://repo1.maven.org/maven2/org/openapitools/openapi-generator-cli/{version}/openapi-generator-cli-{version}.jar",
+    "sha256": {
+      "7.24.0": "4b83ccc6fd43056c8c631cd0195e5100bd0550912502527bab09ac76152dab0c"
+    }
+  },
+  "routeVersion": "v1",
+  "inputs": [
+    "package-lock.json",
+    "tools/codegen/openapi.config.json",
+    "tools/codegen/openapitools.json",
+    "tools/codegen/openapi.mjs",
+    "tools/codegen/lib/checks.mjs",
+    "tools/codegen/lib/document.mjs",
+    "tools/codegen/lib/generate.mjs",
+    "tools/codegen/lib/jar.mjs",
+    "tools/codegen/lib/manifest.mjs",
+    "tools/codegen/lib/postpass.mjs",
+    "tools/codegen/lib/project.mjs",
+    "tools/codegen/lib/validator.mjs"
+  ],
+  "documents": [
+    {
+      "name": "api",
+      "role": "public",
+      "spec": "specs/openapi/public.yaml",
+      "crate": "crates/common/api",
+      "errorCodes": "ErrorCode",
+      "uuidType": "String"
+    },
+    {
+      "name": "internal-api",
+      "role": "internal",
+      "spec": "specs/openapi/internal.yaml",
+      "crate": "crates/common/internal-api",
+      "errorCodes": "InternalErrorCode",
+      "uuidType": "agentrun_identity::Uuid"
+    }
+  ]
+}

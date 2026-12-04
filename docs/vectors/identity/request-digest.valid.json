@@ -1,0 +1,40 @@
+[
+  {
+    "route": "sandboxes.pause",
+    "body": {
+      "retention": "archived",
+      "kind": "memory",
+      "archive_after_secs": null
+    },
+    "expect": "sha256:bb8952bd86f4a98e80980d0be8d98c8e80bb7c41ed43ebc6bbb89237ffa943c7"
+  },
+  {
+    "route": "sandboxes.pause",
+    "body": {
+      "kind": "memory",
+      "retention": "archived"
+    },
+    "expect": "sha256:bb8952bd86f4a98e80980d0be8d98c8e80bb7c41ed43ebc6bbb89237ffa943c7"
+  },
+  {
+    "route": "sandboxes.resize",
+    "body": {
+      "vcpus": 4
+    },
+    "expect": "sha256:b430cdbc08323cedd9af7f943432808a34b8c282a99c51f7d3721d8d473784c7"
+  },
+  {
+    "route": "sandboxes.environment.update",
+    "body": {
+      "mode": "patch",
+      "env": {
+        "Z": "1",
+        "A": "ü"
+      },
+      "remove": [],
+      "expected_revision": 3,
+      "expected_epoch": "e1"
+    },
+    "expect": "sha256:7b6a0043c38fb262405e8131a061d0141609a7b485f2ec7e31972435b166c68a"
+  }
+]

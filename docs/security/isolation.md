@@ -1,0 +1,142 @@
+# Isolation
+
+| Field | Value |
+|---|---|
+| Status | Normative. Proposed target design; no implementation exists. |
+| Scope | The layers that confine a guest, the boundary inside a guest, what keeps a guest from its own node, credentials kept out of the guest, the confinement of every node process, safe path resolution, transport between processes, and what the control plane never carries |
+| Owner area | security |
+| Depends on | [vmm/jail.md](../vmm/jail.md), [node/network/enforcement.md](../node/network/enforcement.md), [guest/linux-agent.md](../guest/linux-agent.md#identity-and-confinement), [security/keys-and-credentials.md](keys-and-credentials.md) |
+
+## The boundary
+
+**The VM is the boundary to the host and to every other sandbox.** Each layer below holds without the layers after it. A guest built with the sentry adds a layer in
+front of the guest kernel; until the sentry and its patch have had a security review, the VM stays the boundary this design relies on.
+
+| Layer | What it does |
+|---|---|
+| Hardware virtualization | The guest runs under KVM (or PVM) in a VMM process |
+| Account | A VMM runs under an account of its own, numbered from its process ID, with no capability (its spawn reads the sets back and fails where one is not empty) and `no_new_privs`: code that escapes the guest into it can make, enter or change no namespace, mount, link or nf_tables table |
+| Landlock | Required on every node (ABI 4 or later; [D-18](../decisions/register.md#deviations-from-sandbox-lab)). Each VMM holds a ruleset of its own from before its `exec`: it executes its binary, reads the guest kernel and the immutable inputs every VMM reads, works in its run directory, and reaches no other VM's files |
+| Descriptors and environment | Standard descriptors on `/dev/null` and only what the node gives it (its slot's TAP queue, its vCPU cgroup); an empty environment |
+| Namespace | The node's one empty network namespace, never the host's and never the hub; a copy of its slot's TAP queue is its one way out; its seccomp filter allows only the TUN commands a VMM needs on that descriptor |
+| Gates | The guest's frames pass only while its generation is in the hub's `guest_open`; a socket's reply only while its mark is in `open` |
+| Anti-spoof | In the hub, a frame from a TAP carries the guest MAC and address; in the root namespace, a packet from the uplink carries a transit address the policy table binds |
+| Policy table | Forwarded packets meet the policy digest's chains; an unbound transit address meets a terminal drop |
+| Host gate | A packet with an admission mark leaves the host only while the mark is open; the network account sends nothing upstream without a mark |
+| Userspace policy | Intercepted DNS, HTTP, TLS and TCP are judged before any upstream byte |
+| cgroups | Each VMM in a leaf held to its memory and CPU |
+
+A VMM writes no directory the node trusts: its run directory is root's, and what the VMM makes in the one directory it owns the node moves out before the guest runs. The
+node uses no jailer, chroot, or mount or PID namespace for a VMM ([vmm/jail.md](../vmm/jail.md)). The only path from a client into a guest is owner ingress, over the VMM's
+vsock socket and, for a desktop guest, its framebuffer and pointer sockets.
+
+## Inside the guest
+
+| A process that runs | Holds | Reaches |
+|---|---|---|
+| As root, unconfined (the agent; an exec naming no user) | Every capability of the guest | Everything in the guest |
+| As a user, unconfined | What its IDs and groups give it | What their modes give it |
+| Hardened | No capability, `no_new_privs`, the agent's filter | Its IDs' reach, without vsock, non-routing netlink, `io_uring`, mounts or terminal injection |
+| Sandboxed | bubblewrap's namespaces as its user, no capability, the filter | The image read-only, its workspace, loopback only with a private network |
+| In the sentry | What its identity gives it inside the sentry | The guest kernel only through the sentry ([sentry/README.md](../sentry/README.md)) |
+
+The agent serves only peer CID 2; the node opens no listener for guest-initiated vsock. The guest kernel's features no sandbox needs (CPU mitigations, SELinux, debugfs) are off
+unless the node keeps them: the mitigations guard one tenant's processes from each other inside one guest; the host kernel's and KVM's own guard one VM from another, except
+across the two hardware threads of a core. **In a sentry guest the template decides** (`sentry_options`): there the mitigations also guard the sentry and the guest kernel from
+tenant code, and with them off the switcher's return stack buffer fill does nothing and no IBRS guards the sentry, so the sentry is no boundary against a speculative attack.
+
+## What keeps a guest from its own node
+
+**A guest cannot reach an address of its own node, whatever its policy allows.** Three rules hold it, none depending on the operator's deny file:
+
+1. An intercepted flow is proxied from the host namespace, and before it dials the proxy asks the kernel whether the node holds the destination and refuses if it does.
+
+2. A guest's UDP or ICMP packet to a node address takes the input hook, where the policy table's `from_jail` chain drops it (but established or related state and IPv6
+neighbour discovery).
+
+3. The deny set always holds the unspecified, loopback and link-local ranges (the metadata address among them), and the private ranges unless the operator opens a part by name
+([node/network/enforcement.md](../node/network/enforcement.md#the-deny-set)).
+
+## Credentials kept out of the guest
+
+| Credential | How |
+|---|---|
+| A caller's `Authorization`, cookies, ticket | Owner ingress strips them; the public ingress drops every cookie and replaces the capability header |
+| The SDK daemon's credential | Owner ingress adds it to requests for the daemon's port and strips it from answers |
+| Node tokens, the ticket seed | Never sent to a VMM or a guest; the network unit cannot read them at their paths and sees only the VM directories of the system directory, and no data directory |
+| A toolkit source key | Taken out of the request first, sent to the building node only, held in a type that prints no secret, recorded nowhere |
+| A live mount credential | Passed to the mount server over a socket only the node's account reaches; no command line, environment, copy, log or guest holds it |
+
+## Node processes
+
+| Process | Account | Privilege |
+|---|---|---|
+| Control | root | Builds slots and the policy table; spawns VMMs; `NoNewPrivileges` and a `CapabilityBoundingSet` of what it uses (every VMM inherits that bound); no Landlock (it mounts slot namespaces and reaches VMMs an earlier process started) |
+| Remote | root | `NoNewPrivileges`, a bounding set; a Landlock ruleset where `node.landlock` allows (not where it serves pagers through `userfaultfd` or an origin runs a credential process) |
+| Network | `agentrun-net` | `CAP_NET_BIND_SERVICE`, `CAP_DAC_OVERRIDE`; `NoNewPrivileges`; `@system-service` system-call filter; no namespace creation; a Landlock ruleset |
+| Egress workers | `agentrun-net`, transient units | `CAP_NET_RAW`, `CAP_SYS_ADMIN`, `CAP_NET_BIND_SERVICE`; `NoNewPrivileges`; network namespaces only; a Landlock ruleset |
+| Public ingress | `agentrun-ingress` | No capability; `NoNewPrivileges`; read-only configuration |
+
+A process restricts itself with Landlock while it has one thread, so every later thread is held; a rule names a file's directory where a rotation replaces the file. Each drill
+starts the control and remote processes under exactly their unit's bounding set, so a capability a process uses and its unit drops fails a drill.
+
+## Safe path resolution
+
+Every path that a tenant, an artifact or an image names is resolved so that no link or `..` leaves its root:
+
+| Where | Rule |
+|---|---|
+| A tree a build writes (OCI layers, toolkit sources) | `openat2` with `RESOLVE_IN_ROOT`; a `..`, an absolute path, a hard link to a path not written before, a parent that is no directory refuse the input |
+| A file the sentry opens | `openat2` from a root descriptor with `RESOLVE_BENEATH`, `RESOLVE_NO_XDEV`, `RESOLVE_NO_MAGICLINKS`; a type check after the open refuses a device |
+| A workspace commit | A walk by descriptor with `O_NOFOLLOW`; each file checked by `fstat` of what was opened |
+| A mount endpoint | A directory opened with `O_NOFOLLOW |
+| A secret file | A regular file, at most 16 KiB, no group or other permission, opened without following a symlink |
+
+## Transport between processes
+
+Every listener that carries a bearer token, a ticket or forwarded metadata names a transport:
+
+| Transport | Serves | Refused at start where |
+|---|---|---|
+| `loopback-cleartext` (default) | Cleartext | The listen address is not loopback |
+| `trusted-proxy` | Cleartext that something in front encrypts | Never |
+| `permissive` | Mutual TLS or cleartext, told apart by the first byte | The process names no identity |
+| `tls` | Mutual TLS only | The process names no identity |
+
+| Listener | Peer certificate |
+|---|---|
+| Node control API, node fact and placement listener, the control store | Required |
+| Node data plane (network process, its own identity), API servers | Checked where presented (tenants reach them) |
+
+Every connection is TLS 1.3; a peer's certificate must chain to the CA, and the bearer token, ticket or metadata still names its role. **No request waits for a handshake**:
+clients keep HTTP/2 connections, ping them idle every 20 s, close them after 600 s unused, and resume sessions from tickets.
+When a node attaches, each API server opens its pooled connection to the node's control API at once (a `GET /livez`), so
+the first pause, kill or restore it sends waits for no handshake. Peer reads use raw Ed25519 keys instead of
+certificates ([contracts/peer-transport.md](../contracts/peer-transport.md)).
+
+**Listener and client bounds.** A TLS listener runs each handshake in a task of its own, at most 256 at once, with 10 s to
+finish (the same 10 s bounds the first byte of a `permissive` listener), and queues at most 1,024 handshaken connections; an
+accept error backs off 50 ms. It offers ALPN `h2` then `http/1.1` and issues stateless session tickets, keeping no session
+state. A client keeps at most 32 idle connections to a peer, pings every 20 s with a 10 s timeout (idle connections too), and
+speaks TLS 1.3 only.
+
+**No Nagle on a relay.** Every accepted connection of the owner ingress, the public ingress and every internal TLS listener,
+every internal HTTP client connection, the egress worker's streams and the peer range transport set `TCP_NODELAY`; a failure
+to set it is logged and the connection kept. A relay sends small frames back to back (an answer, then an exit frame), and
+under Nagle the second waits for the first one's acknowledgement, which a Linux peer delays up to 40 ms: before, every exec
+waited about 41 ms; `/bin/true` went from 20.06 ms to 0.52-0.62 ms at p50, with the agent's rewrite (M-341). A toolkit
+export's reply leaves in one write for the same reason (M-352).
+
+## What the control plane never carries
+
+Control-plane processes carry no data-plane byte; the public ingress calls the control plane only on two read-only routes; a control credential is never accepted on a data-plane
+route, and a ticket never on a control route.
+
+## Limits
+
+| Limit | Note |
+|---|---|
+| The two hardware threads of a core are shared between VMs | The host's SMT setting is the operator's |
+| A hardened or sandboxed process has no Landlock ruleset in the guest; a workspace view is reachable to a guest user who knows its ID | Known |
+| The nodes of a cluster trust each other for artifact reads | Known ([contracts/peer-transport.md](../contracts/peer-transport.md#provider-authorization)) |
+| No security review of the sentry or its kernel patch | The VM remains the boundary |

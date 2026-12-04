@@ -1,0 +1,10 @@
+# The whole cell's Kubernetes deployment: the control plane, the public ingress and the operator.
+# Nodes are not Kubernetes workloads; they run as systemd services on their hosts.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: agentrun
+resources:
+  - namespace.yaml
+  - control-plane
+  - data-plane
+  - operator

@@ -1,0 +1,246 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Wed, 2 Dec 2026 08:42:39 +0800
+Subject: [PATCH] vmm: a capture never clones its restore source
+
+A whole capture of a guest restored copy-on-write cloned the restore's
+memory file (FICLONERANGE) and wrote the guest's private pages over the
+clone. On a filesystem with reflinks the clone takes the source's inode
+locks against every guest restored from the same file, and on one
+without them it fell back anyway. A whole capture now writes all guest
+memory, as for any other guest; captures that write only the pages a
+guest wrote go into a layer. `clone_file_range`, `write_private_pages`
+and the VMM thread's FICLONERANGE rule go; the restore source keeps no
+descriptor of the memory file (its mappings keep the file).
+---
+ vmm/src/memory_manager.rs  | 86 +-------------------------------------
+ vmm/src/seccomp_filters.rs |  3 +-
+ vmm/src/sparse.rs          | 43 +------------------
+ 3 files changed, 3 insertions(+), 129 deletions(-)
+
+diff --git a/vmm/src/memory_manager.rs b/vmm/src/memory_manager.rs
+index f2dd474..960a314 100644
+--- a/vmm/src/memory_manager.rs
++++ b/vmm/src/memory_manager.rs
+@@ -59,7 +59,7 @@
+ use crate::migration::transport::SocketStream;
+ use crate::migration::url_to_path;
+ use crate::pagemap::PageMap;
+-use crate::sparse::{clone_file_range, next_data_extent, write_region_sparse};
++use crate::sparse::{next_data_extent, write_region_sparse};
+ use crate::uffd::{
+     self, FileUffdMemorySource, SocketUffdMemorySource, Uffd, UffdMemorySource, UffdRange,
+ };
+@@ -246,7 +246,6 @@ fn size_clear_of_reserved(regions: &[ArchMemRegion], base: u64, size: u64) -> Re
+ 
+ // The snapshot memory file a copy-on-write restore mapped guest RAM from.
+ struct CowSource {
+-    file: File,
+     ranges: MemoryRangeTable,
+     pagemap: PageMap,
+ }
+@@ -1049,7 +1048,6 @@ fn mmap_cow_saved_regions(
+         // Landlock applies after the restore, so the pagemap is opened here.
+         self.cow_source = match written::restore_pagemap()? {
+             Ok(pagemap) => Some(CowSource {
+-                file: memory_file,
+                 ranges: saved_regions.clone(),
+                 pagemap,
+             }),
+@@ -3750,17 +3748,6 @@ fn send(
+ 
+         let guest_memory = self.guest_memory.memory();
+ 
+-        if let Some(source) = &self.cow_source
+-            && source.ranges == self.snapshot_memory_ranges
+-        {
+-            match clone_file_range(&source.file, &memory_file, total_len) {
+-                Ok(()) => return write_private_pages(&guest_memory, source, &mut memory_file),
+-                Err(e) => {
+-                    warn!("Snapshot: restore source not cloned, writing all guest memory: {e}");
+-                }
+-            }
+-        }
+-
+         // Pre-size the file so per-region write_at lands at the dense-layout
+         // offset. On filesystems that support sparse files unwritten bytes
+         // become real holes; on others the kernel zero-fills the allocation,
+@@ -3913,38 +3900,6 @@ fn write_guest_range(
+     Ok(())
+ }
+ 
+-// Writes the guest pages that no longer read from the restore source over
+-// the clone of that source in `file`.
+-fn write_private_pages(
+-    guest_memory: &GuestMemory,
+-    source: &CowSource,
+-    file: &mut File,
+-) -> result::Result<(), MigratableError> {
+-    let mut file_offset: u64 = 0;
+-    for range in source.ranges.ranges() {
+-        let host_addr = guest_memory
+-            .get_host_address(GuestAddress(range.gpa))
+-            .context("Error locating guest memory range")
+-            .map_err(MigratableError::MigrateSend)?;
+-        let private_ranges = source
+-            .pagemap
+-            .private_ranges(host_addr as u64, range.length)
+-            .context("Error reading the pagemap")
+-            .map_err(MigratableError::MigrateSend)?;
+-        for private in private_ranges {
+-            write_guest_range(
+-                guest_memory,
+-                file,
+-                file_offset + private.start,
+-                range.gpa + private.start,
+-                private.end - private.start,
+-            )?;
+-        }
+-        file_offset += range.length;
+-    }
+-    Ok(())
+-}
+-
+ // Reports whether every saved range is page-aligned and lies wholly inside a
+ // single plain private-anonymous guest region — the MAP_FIXED overlay
+ // preconditions. File-backed regions are rejected: their stale mapping
+@@ -4073,7 +4028,6 @@ fn guest_ram_stays_clear_of_reserved() {
+     }
+ 
+     use std::io::{Read, Seek, SeekFrom, Write};
+-    use std::os::unix::fs::FileExt;
+ 
+     use vm_migration::protocol::{MemoryRange, MemoryRangeTable};
+ 
+@@ -4290,44 +4244,6 @@ fn cow_restore_maps_data_and_reads_holes_as_zero() {
+         assert_eq!(back[0], 0xab);
+     }
+ 
+-    #[test]
+-    fn cow_snapshot_writes_private_pages_over_the_source() {
+-        let page = get_page_size();
+-        let gm = GuestMemory::from_ranges(&[(GuestAddress(0), (16 * page) as usize)]).unwrap();
+-        let mut file = tempfile::tempfile().unwrap();
+-        for i in 0..16u8 {
+-            file.write_all(&vec![i + 1; page as usize]).unwrap();
+-        }
+-        let mut ranges = MemoryRangeTable::default();
+-        ranges.push(MemoryRange {
+-            gpa: 0,
+-            length: 16 * page,
+-        });
+-        do_mmap_cow_saved_regions(&gm, &file, &ranges, false).unwrap();
+-        let source = CowSource {
+-            file,
+-            ranges,
+-            pagemap: PageMap::open().unwrap(),
+-        };
+-        gm.write_obj::<u8>(0x55, GuestAddress(page)).unwrap();
+-        gm.write_obj::<u8>(0x77, GuestAddress(12 * page + 9))
+-            .unwrap();
+-
+-        let mut snapshot = tempfile::tempfile().unwrap();
+-        let mut content = vec![0u8; (16 * page) as usize];
+-        source.file.read_exact_at(&mut content, 0).unwrap();
+-        snapshot.write_all(&content).unwrap();
+-        write_private_pages(&gm, &source, &mut snapshot).unwrap();
+-
+-        let mut got = vec![0u8; (16 * page) as usize];
+-        snapshot.read_exact_at(&mut got, 0).unwrap();
+-        let mut want = vec![0u8; (16 * page) as usize];
+-        gm.read_slice(&mut want, GuestAddress(0)).unwrap();
+-        assert!(got == want);
+-        assert_eq!(content[page as usize], 2);
+-        assert_eq!(got[page as usize], 0x55);
+-    }
+-
+     #[test]
+     fn cow_restore_rejects_unaligned_or_out_of_region_ranges() {
+         let page = get_page_size();
+diff --git a/vmm/src/seccomp_filters.rs b/vmm/src/seccomp_filters.rs
+index becf7e9..b1d6f83 100644
+--- a/vmm/src/seccomp_filters.rs
++++ b/vmm/src/seccomp_filters.rs
+@@ -8,7 +8,7 @@
+ 
+ use hypervisor::HypervisorType;
+ use libc::{
+-    BLKIOMIN, BLKIOOPT, BLKPBSZGET, BLKSSZGET, FICLONERANGE, FIOCLEX, FIONBIO, SIOCGIFFLAGS,
++    BLKIOMIN, BLKIOOPT, BLKPBSZGET, BLKSSZGET, FIOCLEX, FIONBIO, SIOCGIFFLAGS,
+     SIOCGIFHWADDR, SIOCGIFINDEX, SIOCGIFMTU, SIOCSIFADDR, SIOCSIFFLAGS, SIOCSIFMTU,
+     SIOCSIFNETMASK, TCGETS, TCGETS2, TCSETS, TCSETS2, TIOCGPGRP, TIOCGPTPEER, TIOCGWINSZ,
+     TIOCSCTTY, TIOCSPGRP, TIOCSPTLCK, TUNGETFEATURES, TUNGETIFF, TUNSETIFF, TUNSETOFFLOAD,
+@@ -355,7 +355,6 @@ fn create_vmm_ioctl_seccomp_rule_common(
+         and![Cond::new(1, ArgLen::Dword, Eq, BLKGETSIZE64 as _)?],
+         and![Cond::new(1, ArgLen::Dword, Eq, BLKDISCARD as _)?],
+         and![Cond::new(1, ArgLen::Dword, Eq, BLKZEROOUT as _)?],
+-        and![Cond::new(1, ArgLen::Dword, Eq, FICLONERANGE as _)?],
+         and![Cond::new(1, ArgLen::Dword, Eq, PAGEMAP_SCAN)?],
+         and![Cond::new(1, ArgLen::Dword, Eq, FIOCLEX as _)?],
+         and![Cond::new(1, ArgLen::Dword, Eq, FIONBIO as _)?],
+diff --git a/vmm/src/sparse.rs b/vmm/src/sparse.rs
+index 06d14b3..dff4f96 100644
+--- a/vmm/src/sparse.rs
++++ b/vmm/src/sparse.rs
+@@ -149,25 +149,6 @@ pub fn copy_region(
+     Ok(())
+ }
+ 
+-/// Make the first `len` bytes of `dst` share the extents of the first `len`
+-/// bytes of `src` (`FICLONERANGE`). Fails unless both files are on one
+-/// filesystem that supports reflink.
+-pub fn clone_file_range(src: &File, dst: &File, len: u64) -> io::Result<()> {
+-    let range = libc::file_clone_range {
+-        src_fd: src.as_raw_fd().into(),
+-        src_offset: 0,
+-        src_length: len,
+-        dest_offset: 0,
+-    };
+-    // SAFETY: both fds are valid for the borrows and `range` outlives the
+-    // call; FICLONERANGE only reads them.
+-    let ret = unsafe { libc::ioctl(dst.as_raw_fd(), libc::FICLONERANGE as _, &range) };
+-    if ret < 0 {
+-        return Err(io::Error::last_os_error());
+-    }
+-    Ok(())
+-}
+-
+ #[cfg(test)]
+ mod tests {
+     use std::io::Write;
+@@ -177,7 +158,7 @@ mod tests {
+ 
+     use vm_allocator::page_size::get_page_size;
+ 
+-    use super::{clone_file_range, next_data_extent, write_region_sparse};
++    use super::{next_data_extent, write_region_sparse};
+ 
+     fn make_memfd(size: u64) -> fs::File {
+         // SAFETY: memfd_create is a self-contained syscall; we own the
+@@ -433,26 +414,4 @@ fn round_trip_sparse_write_then_read() {
+         assert!(restored[4096 * 26..4096 * 30].iter().all(|&b| b == 0xBB));
+         assert!(restored[4096 * 30..].iter().all(|&b| b == 0));
+     }
+-
+-    #[test]
+-    fn clone_file_range_copies_content_where_reflink_exists() {
+-        let mut src = tempfile::tempfile().unwrap();
+-        src.write_all(&[0xab; 8192]).unwrap();
+-        let dst = tempfile::tempfile().unwrap();
+-        match clone_file_range(&src, &dst, 4096) {
+-            Ok(()) => {
+-                assert_eq!(dst.metadata().unwrap().len(), 4096);
+-                let mut got = [0u8; 4096];
+-                dst.read_exact_at(&mut got, 0).unwrap();
+-                assert_eq!(got, [0xab; 4096]);
+-            }
+-            Err(e) => assert!(
+-                matches!(
+-                    e.raw_os_error(),
+-                    Some(libc::EOPNOTSUPP | libc::EXDEV | libc::EINVAL)
+-                ),
+-                "unexpected clone error: {e}"
+-            ),
+-        }
+-    }
+ }

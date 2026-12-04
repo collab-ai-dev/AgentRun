@@ -1,0 +1,1064 @@
+//! The control process's side of the remote channel, and the seams it serves: the fetch of a
+//! checkpoint's closure the node does not hold ([`RemoteStore`]) and publication steps
+//! ([`Publication`]).
+//!
+//! Every exchange is one connection to `<run_dir>/remote.sock`: one request frame, then one
+//! answer frame. Background work answers `accepted` at once and its outcome later on the same
+//! connection. An answer is due within 5 s; a request with a caller's deadline waits 5 s past
+//! it; a cancel 30 s. A remote process that misses its bound is treated as down: the call fails
+//! retryably. The client is synchronous: the engine's calls run on blocking threads.
+
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use agentrun_error::BoxError;
+use agentrun_identity::{ArtifactId, SandboxId, TenantId};
+use agentrun_node_channel::remote::v1 as wire;
+use agentrun_node_channel::{ContractVersion, FRAME_HEADER_BYTES, encode_frame, frame_length};
+use ahash::AHashMap;
+use parking_lot::Mutex;
+use prost::Message;
+
+use crate::error::EngineError;
+use crate::subsystems::Publication;
+
+/// The bound of an answer.
+pub const ANSWER_BOUND: Duration = Duration::from_secs(5);
+/// The bound of a cancel's answer.
+pub const CANCEL_BOUND: Duration = Duration::from_secs(30);
+/// How long past a caller's deadline the client waits for the remote process's reason.
+pub const PAST_DEADLINE: Duration = Duration::from_secs(5);
+/// The longest the client waits for an answer: a deadline is read at most a day ahead.
+pub const LONGEST_WAIT: Duration = Duration::from_secs(24 * 3_600);
+/// The bound of a publication step's outcome where the caller names none.
+pub const STEP_BOUND: Duration = Duration::from_secs(30 * 60);
+
+/// One file of a closure the node fetches: the object's digest and size, and its name in the
+/// checkpoint directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteFile {
+    /// The object's content digest, as the origin names it.
+    pub digest: String,
+    /// The object's size in bytes.
+    pub size: u64,
+    /// The file's name in the checkpoint directory.
+    pub name: String,
+}
+
+/// A read of a publication root through the remote process.
+#[derive(Clone, Copy, Debug)]
+pub struct RootRead<'a> {
+    /// The artifact the root must bind.
+    pub artifact: &'a ArtifactId,
+    /// The manifest's content digest the root must bind (`sha256:<hex>`).
+    pub manifest: &'a str,
+    /// The root: a durable location (`origin://<origin>/<root key>`) or a root copy's key.
+    pub root: &'a str,
+    /// The tenant the read is for.
+    pub tenant: &'a TenantId,
+    /// The disk chain's document the root must name, where the reader knows it.
+    pub rootfs_chain: Option<&'a str>,
+    /// When the read gives up, Unix milliseconds.
+    pub deadline_unix_ms: u64,
+}
+
+/// Where the node reads objects it does not hold: the remote process's fetches from the
+/// durable origin.
+pub trait RemoteStore: Send + Sync {
+    /// Fetches `files` into the directory `into` before `deadline_unix_ms`, reading for
+    /// `reader`; answers the bytes fetched. At the deadline the fetch stops, removes what it
+    /// began and is refused retryably.
+    fn fetch(
+        &self,
+        files: &[RemoteFile],
+        into: &Path,
+        deadline_unix_ms: u64,
+        reader: Option<TenantId>,
+    ) -> Result<u64, BoxError>;
+
+    /// Imports a closure from one named peer, before its deadline; answers how it ended.
+    fn import_peer(
+        &self,
+        _import: &agentrun_node_channel::records::peer::PeerImport,
+    ) -> Result<agentrun_node_channel::records::peer::PeerImported, BoxError> {
+        Err(BoxError::new(EngineError::RemoteRefused {
+            what: "a peer import".to_owned(),
+            reason: "this node dials no peer".to_owned(),
+            retryable: false,
+            location: snafu::location!(),
+        }))
+    }
+
+    /// Fetches one document whole from one named peer, before its deadline.
+    fn fetch_peer_document(
+        &self,
+        _fetch: &agentrun_node_channel::records::peer::PeerDocumentFetch,
+    ) -> Result<Vec<u8>, BoxError> {
+        Err(no_peer("a peer's document"))
+    }
+
+    /// Fetches into the hydration store the objects of one chain that one named peer holds and
+    /// the store lacks, before its deadline; answers what the store holds of them.
+    fn fetch_peer_objects(
+        &self,
+        _fetch: &agentrun_node_channel::records::peer::PeerObjectsFetch,
+    ) -> Result<agentrun_node_channel::records::peer::PeerFetched, BoxError> {
+        Err(no_peer("a peer's objects"))
+    }
+
+    /// Decodes a memory chain whose objects the job's roots hold whole into the job's output
+    /// file, holes where a page reads as zero; answers how it ended.
+    fn flatten(
+        &self,
+        _job: &agentrun_node_channel::records::jobs::FlattenJob,
+    ) -> Result<agentrun_node_channel::records::jobs::FlattenOutcome, BoxError> {
+        Err(BoxError::new(EngineError::RemoteRefused {
+            what: "a flatten".to_owned(),
+            reason: "this node runs no remote process".to_owned(),
+            retryable: false,
+            location: snafu::location!(),
+        }))
+    }
+}
+
+fn no_peer(what: &str) -> BoxError {
+    BoxError::new(EngineError::RemoteRefused {
+        what: what.to_owned(),
+        reason: "this node dials no peer".to_owned(),
+        retryable: false,
+        location: snafu::location!(),
+    })
+}
+
+/// A node with no remote process: it holds every checkpoint it restores.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoRemote;
+
+impl RemoteStore for NoRemote {
+    fn fetch(
+        &self,
+        _files: &[RemoteFile],
+        _into: &Path,
+        _deadline_unix_ms: u64,
+        _reader: Option<TenantId>,
+    ) -> Result<u64, BoxError> {
+        Err(BoxError::new(EngineError::RemoteRefused {
+            what: "a fetch".to_owned(),
+            reason: "this node runs no remote process".to_owned(),
+            retryable: false,
+            location: snafu::location!(),
+        }))
+    }
+}
+
+/// The remote channel's client.
+#[derive(Clone, Debug)]
+pub struct RemoteChannel {
+    socket: PathBuf,
+}
+
+fn refused(what: &str, reason: impl Into<String>, retryable: bool) -> EngineError {
+    EngineError::RemoteRefused {
+        what: what.to_owned(),
+        reason: reason.into(),
+        retryable,
+        location: snafu::location!(),
+    }
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
+impl RemoteChannel {
+    /// The client of the channel at `socket` (`<run_dir>/remote.sock`).
+    pub fn new(socket: impl Into<PathBuf>) -> Self {
+        RemoteChannel {
+            socket: socket.into(),
+        }
+    }
+
+    /// The channel's socket.
+    pub fn socket(&self) -> &Path {
+        &self.socket
+    }
+
+    fn connect(&self, what: &str) -> Result<UnixStream, EngineError> {
+        UnixStream::connect(&self.socket)
+            .map_err(|error| refused(what, format!("the remote process is down: {error}"), true))
+    }
+
+    fn read_answer(
+        stream: &mut UnixStream,
+        what: &str,
+        until: Instant,
+    ) -> Result<wire::Answer, EngineError> {
+        // A deadline is clamped to at most a day ahead, as the remote process reads one.
+        let left = until
+            .saturating_duration_since(Instant::now())
+            .min(LONGEST_WAIT);
+        if left.is_zero() {
+            return Err(refused(what, "the remote process missed its bound", true));
+        }
+        // A peer that closed after its answer makes some systems refuse the option; what it
+        // sent is read all the same, and a closed connection reads as its end.
+        let _ = stream.set_read_timeout(Some(left));
+        let mut header = [0u8; FRAME_HEADER_BYTES];
+        stream.read_exact(&mut header).map_err(|error| {
+            refused(
+                what,
+                format!("the remote process did not answer: {error}"),
+                true,
+            )
+        })?;
+        let length =
+            frame_length(header).map_err(|error| refused(what, error.to_string(), false))?;
+        let mut body = vec![0u8; length];
+        stream
+            .read_exact(&mut body)
+            .map_err(|error| refused(what, format!("the answer was cut short: {error}"), true))?;
+        let answer = wire::Answer::decode(body.as_slice()).map_err(|error| {
+            refused(
+                what,
+                format!("an answer that does not decode: {error}"),
+                false,
+            )
+        })?;
+        ContractVersion::REMOTE
+            .admit(answer.version.map(ContractVersion::from))
+            .map_err(|error| refused(what, error.to_string(), false))?;
+        Ok(answer)
+    }
+
+    /// One exchange: the request, then its answer within `bound`; an `accepted` answer is
+    /// followed by the outcome within `outcome_bound`.
+    pub fn exchange(
+        &self,
+        what: &str,
+        request: wire::request::Request,
+        bound: Duration,
+        outcome_bound: Duration,
+    ) -> Result<wire::answer::Answer, EngineError> {
+        let mut stream = self.connect(what)?;
+        let frame = encode_frame(&wire::Request {
+            version: Some(ContractVersion::REMOTE.into()),
+            request: Some(request),
+        })
+        .map_err(|error| refused(what, error.to_string(), false))?;
+        stream
+            .set_write_timeout(Some(bound))
+            .map_err(|error| refused(what, error.to_string(), true))?;
+        stream
+            .write_all(&frame)
+            .map_err(|error| refused(what, format!("the request was not sent: {error}"), true))?;
+        let mut answer = Self::read_answer(&mut stream, what, Instant::now() + bound)?;
+        if matches!(answer.answer, Some(wire::answer::Answer::Accepted(_))) {
+            let until = Instant::now() + outcome_bound.min(LONGEST_WAIT);
+            answer = Self::read_answer(&mut stream, what, until)?;
+        }
+        match answer.answer {
+            Some(wire::answer::Answer::Refused(refusal)) => {
+                Err(refused(what, refusal.reason, refusal.retryable))
+            }
+            Some(wire::answer::Answer::Unsupported(unsupported)) => {
+                Err(refused(what, unsupported.reason, false))
+            }
+            Some(answer) => Ok(answer),
+            None => Err(refused(what, "an answer with no member", false)),
+        }
+    }
+
+    /// Who answers, and whether it serves yet.
+    pub fn hello(&self) -> Result<wire::Status, EngineError> {
+        match self.exchange(
+            "hello",
+            wire::request::Request::Hello(wire::Hello {}),
+            ANSWER_BOUND,
+            ANSWER_BOUND,
+        )? {
+            wire::answer::Answer::Hello(status) => Ok(status),
+            other => Err(refused("hello", format!("answered {other:?}"), false)),
+        }
+    }
+
+    /// Fetches objects from the durable origin into files, before `deadline_unix_ms`.
+    pub fn fetch_files(
+        &self,
+        files: Vec<wire::FetchInto>,
+        deadline_unix_ms: u64,
+        reader: Option<TenantId>,
+    ) -> Result<u64, EngineError> {
+        let left = Duration::from_millis(deadline_unix_ms.saturating_sub(now_unix_ms()));
+        match self.exchange(
+            "a fetch",
+            wire::request::Request::FetchFiles(wire::FetchFiles {
+                files,
+                deadline_unix_millis: deadline_unix_ms,
+                reader: reader.map(|tenant| tenant.to_string()),
+            }),
+            ANSWER_BOUND,
+            left + PAST_DEADLINE,
+        )? {
+            wire::answer::Answer::Fetched(fetched) => Ok(fetched.bytes),
+            other => Err(refused("a fetch", format!("answered {other:?}"), false)),
+        }
+    }
+
+    /// Stores the file at `path` (`size` bytes whose SHA-256 is `digest`, `sha256:<hex>`) in
+    /// the durable origin under `key`, within `bound`; answers the bytes sent.
+    pub fn store_file(
+        &self,
+        key: &str,
+        path: &Path,
+        size: u64,
+        digest: &str,
+        bound: Duration,
+    ) -> Result<u64, EngineError> {
+        use std::os::unix::ffi::OsStrExt as _;
+        match self.exchange(
+            "a store",
+            wire::request::Request::Store(wire::Store {
+                objects: vec![wire::StoreObject {
+                    key: key.to_owned(),
+                    source: Some(wire::store_object::Source::File(wire::StoreFile {
+                        path: path.as_os_str().as_bytes().to_vec(),
+                        size,
+                        digest: digest.to_owned(),
+                    })),
+                }],
+            }),
+            ANSWER_BOUND,
+            bound,
+        )? {
+            wire::answer::Answer::Stored(stored) => Ok(stored.sent_bytes),
+            other => Err(refused("a store", format!("answered {other:?}"), false)),
+        }
+    }
+
+    /// Fetches and validates the publication root `root` (a durable location or a root copy's
+    /// key) that must bind `artifact` and its manifest `manifest`, read for `tenant`, before
+    /// `deadline_unix_ms`; answers the stored root's bytes.
+    pub fn read_root(&self, read: RootRead<'_>) -> Result<Vec<u8>, EngineError> {
+        let left = Duration::from_millis(read.deadline_unix_ms.saturating_sub(now_unix_ms()));
+        match self.exchange(
+            "a root's read",
+            wire::request::Request::ReadRoot(wire::ReadRoot {
+                artifact: read.artifact.to_string(),
+                manifest: read.manifest.to_owned(),
+                root: read.root.to_owned(),
+                tenant: read.tenant.to_string(),
+                rootfs_chain: read.rootfs_chain.map(str::to_owned),
+                deadline_unix_millis: read.deadline_unix_ms,
+            }),
+            left + PAST_DEADLINE,
+            left + PAST_DEADLINE,
+        )? {
+            wire::answer::Answer::Document(document) => Ok(document.data),
+            other => Err(refused(
+                "a root's read",
+                format!("answered {other:?}"),
+                false,
+            )),
+        }
+    }
+
+    /// Fetches the document at `key` of the durable origin whole, before `deadline_unix_ms`.
+    pub fn fetch_document(&self, key: &str, deadline_unix_ms: u64) -> Result<Vec<u8>, EngineError> {
+        let left = Duration::from_millis(deadline_unix_ms.saturating_sub(now_unix_ms()));
+        match self.exchange(
+            "a document's fetch",
+            wire::request::Request::FetchDocument(wire::FetchDocument {
+                key: key.to_owned(),
+                deadline_unix_millis: deadline_unix_ms,
+            }),
+            left + PAST_DEADLINE,
+            left + PAST_DEADLINE,
+        )? {
+            wire::answer::Answer::Document(document) => Ok(document.data),
+            other => Err(refused(
+                "a document's fetch",
+                format!("answered {other:?}"),
+                false,
+            )),
+        }
+    }
+
+    /// Carries out one publication step under the job's fence; answers its outcome record.
+    pub fn publish(
+        &self,
+        fence: u64,
+        step: &serde_json::Value,
+    ) -> Result<serde_json::Value, EngineError> {
+        let step = serde_json::to_vec(step).map_err(|error| EngineError::Record {
+            what: "a publication step",
+            error,
+            location: snafu::location!(),
+        })?;
+        match self.exchange(
+            "a publication step",
+            wire::request::Request::Publish(wire::Publish { fence, step }),
+            ANSWER_BOUND,
+            STEP_BOUND,
+        )? {
+            wire::answer::Answer::Published(record) => serde_json::from_slice(&record.json)
+                .map_err(|error| EngineError::Record {
+                    what: "a publication outcome",
+                    error,
+                    location: snafu::location!(),
+                }),
+            other => Err(refused(
+                "a publication step",
+                format!("answered {other:?}"),
+                false,
+            )),
+        }
+    }
+
+    /// Stops whatever step of the job runs under `fence` or below.
+    pub fn cancel_publication(&self, artifact: ArtifactId, fence: u64) -> Result<(), EngineError> {
+        self.exchange(
+            "a publication's cancel",
+            wire::request::Request::CancelPublication(wire::PublicationJob {
+                artifact_id: artifact.to_string(),
+                fence,
+            }),
+            CANCEL_BOUND,
+            CANCEL_BOUND,
+        )
+        .map(drop)
+    }
+
+    /// Forgets the outcome of the job's last step, which the node recorded.
+    pub fn acknowledge_publication(
+        &self,
+        artifact: ArtifactId,
+        fence: u64,
+    ) -> Result<(), EngineError> {
+        self.exchange(
+            "a publication's acknowledgement",
+            wire::request::Request::AcknowledgePublication(wire::PublicationJob {
+                artifact_id: artifact.to_string(),
+                fence,
+            }),
+            ANSWER_BOUND,
+            ANSWER_BOUND,
+        )
+        .map(drop)
+    }
+}
+
+/// The bound of an open's or a close's answer: an open may close a backing an earlier control
+/// process opened first, and a device's stop waits for the kernel.
+pub const OPEN_BOUND: Duration = Duration::from_secs(60);
+/// The bound of a stock release's answer: the driver deletes one device at a time.
+pub const RELEASE_BOUND: Duration = Duration::from_secs(10 * 60);
+/// The bound of a memory backing's flush: the remote process's own bound and a second.
+pub const FLUSH_BOUND: Duration = Duration::from_secs(31);
+/// The bound of background work's outcome that carries no deadline of its own (a fill, a
+/// flatten).
+pub const BACKGROUND_BOUND: Duration = Duration::from_secs(30 * 60);
+
+/// Which store a fill fills.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FillTarget {
+    /// The node's hydration store.
+    Hydration,
+    /// The publication store: complete disk inputs a publication keeps.
+    Publication,
+}
+
+impl FillTarget {
+    fn wire(self) -> i32 {
+        match self {
+            FillTarget::Hydration => wire::FillStore::Hydration as i32,
+            FillTarget::Publication => wire::FillStore::Publication as i32,
+        }
+    }
+}
+
+/// What forgetting ranges of the sparse cache came to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Forgotten {
+    /// Chunks whose records were withdrawn.
+    pub withdrawn_chunks: u64,
+    /// Bytes handed back to the filesystem.
+    pub reclaimed_bytes: u64,
+}
+
+/// What a store of objects in the durable origin came to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StoredObjects {
+    /// Objects stored.
+    pub objects: u64,
+    /// Bytes sent.
+    pub sent_bytes: u64,
+    /// Bytes the origin held already.
+    pub present_bytes: u64,
+}
+
+fn decode_record<T: serde::de::DeserializeOwned>(
+    what: &str,
+    record: &wire::Record,
+) -> Result<T, EngineError> {
+    serde_json::from_slice(&record.json).map_err(|error| {
+        refused(
+            what,
+            format!("a record that does not decode: {error}"),
+            false,
+        )
+    })
+}
+
+fn encode_record<T: serde::Serialize>(what: &str, value: &T) -> Result<Vec<u8>, EngineError> {
+    serde_json::to_vec(value).map_err(|error| refused(what, error.to_string(), false))
+}
+
+fn deadline_left(deadline_unix_ms: u64) -> Duration {
+    Duration::from_millis(deadline_unix_ms.saturating_sub(now_unix_ms())) + PAST_DEADLINE
+}
+
+impl RemoteChannel {
+    /// Every backing whose records the remote process holds.
+    pub fn list(&self) -> Result<Vec<wire::BackingSummary>, EngineError> {
+        match self.exchange(
+            "a list of backings",
+            wire::request::Request::List(wire::List {}),
+            ANSWER_BOUND,
+            ANSWER_BOUND,
+        )? {
+            wire::answer::Answer::Listed(listed) => Ok(listed.backings),
+            other => Err(refused(
+                "a list of backings",
+                format!("answered {other:?}"),
+                false,
+            )),
+        }
+    }
+
+    /// Stops one execution's backing of `kind` and removes its records; `backing` names the one
+    /// the caller means, so one that has since replaced it is left alone.
+    pub fn close(
+        &self,
+        kind: wire::BackingKind,
+        sandbox: SandboxId,
+        execution: u64,
+        backing: Option<u64>,
+    ) -> Result<(), EngineError> {
+        self.exchange(
+            "a backing's close",
+            wire::request::Request::Close(wire::Close {
+                kind: kind as i32,
+                sandbox: sandbox.to_string(),
+                execution,
+                backing,
+            }),
+            OPEN_BOUND,
+            OPEN_BOUND,
+        )
+        .map(drop)
+    }
+
+    /// Makes one execution's memory backing publish its read record now.
+    pub fn flush_memory(&self, sandbox: SandboxId, execution: u64) -> Result<(), EngineError> {
+        self.exchange(
+            "a memory backing's flush",
+            wire::request::Request::FlushMemory(wire::FlushMemory {
+                sandbox: sandbox.to_string(),
+                execution,
+            }),
+            FLUSH_BOUND,
+            FLUSH_BOUND,
+        )
+        .map(drop)
+    }
+
+    /// Fills `job`'s objects into `target`; answers what became of them.
+    pub fn fill(
+        &self,
+        job: &agentrun_node_channel::records::jobs::HydrationJob,
+        target: FillTarget,
+    ) -> Result<agentrun_node_channel::records::jobs::HydratorOutcome, EngineError> {
+        let job = encode_record("a fill", job)?;
+        match self.exchange(
+            "a fill",
+            wire::request::Request::Fill(wire::Fill {
+                job,
+                store: target.wire(),
+            }),
+            ANSWER_BOUND,
+            BACKGROUND_BOUND,
+        )? {
+            wire::answer::Answer::Filled(record) => decode_record("a fill's outcome", &record),
+            other => Err(refused("a fill", format!("answered {other:?}"), false)),
+        }
+    }
+
+    /// Stops the fill of the job `key` into `target`, if one runs.
+    pub fn cancel_fill(&self, key: &str, target: FillTarget) -> Result<(), EngineError> {
+        self.exchange(
+            "a fill's cancel",
+            wire::request::Request::CancelFill(wire::CancelFill {
+                key: key.to_owned(),
+                store: target.wire(),
+            }),
+            CANCEL_BOUND,
+            CANCEL_BOUND,
+        )
+        .map(drop)
+    }
+
+    /// Withdraws ranges a hot fill brought into the sparse cache.
+    pub fn forget(
+        &self,
+        ranges: &agentrun_node_channel::records::jobs::ForgetRanges,
+    ) -> Result<Forgotten, EngineError> {
+        let ranges = encode_record("a forget", ranges)?;
+        match self.exchange(
+            "a forget",
+            wire::request::Request::Forget(wire::Forget { ranges }),
+            ANSWER_BOUND,
+            ANSWER_BOUND,
+        )? {
+            wire::answer::Answer::Forgotten(forgotten) => Ok(Forgotten {
+                withdrawn_chunks: forgotten.withdrawn_chunks,
+                reclaimed_bytes: forgotten.reclaimed_bytes,
+            }),
+            other => Err(refused("a forget", format!("answered {other:?}"), false)),
+        }
+    }
+
+    /// Decodes a memory chain the node holds whole into a file; answers how it ended.
+    pub fn flatten(
+        &self,
+        job: &agentrun_node_channel::records::jobs::FlattenJob,
+    ) -> Result<agentrun_node_channel::records::jobs::FlattenOutcome, EngineError> {
+        let job = encode_record("a flatten", job)?;
+        match self.exchange(
+            "a flatten",
+            wire::request::Request::Flatten(wire::Flatten { job }),
+            ANSWER_BOUND,
+            BACKGROUND_BOUND,
+        )? {
+            wire::answer::Answer::Flattened(record) => {
+                decode_record("a flatten's outcome", &record)
+            }
+            other => Err(refused("a flatten", format!("answered {other:?}"), false)),
+        }
+    }
+
+    /// Stops the flatten `key`, or every one, and answers once none of them runs.
+    pub fn cancel_flatten(&self, key: Option<&str>) -> Result<(), EngineError> {
+        self.exchange(
+            "a flatten's cancel",
+            wire::request::Request::CancelFlatten(wire::CancelFlatten {
+                key: key.map(str::to_owned),
+            }),
+            CANCEL_BOUND,
+            CANCEL_BOUND,
+        )
+        .map(drop)
+    }
+
+    /// Stores bytes the control process holds in the durable origin under `key`, within
+    /// `bound`.
+    pub fn store_bytes(
+        &self,
+        key: &str,
+        data: Vec<u8>,
+        digest: &str,
+        bound: Duration,
+    ) -> Result<StoredObjects, EngineError> {
+        match self.exchange(
+            "a store",
+            wire::request::Request::Store(wire::Store {
+                objects: vec![wire::StoreObject {
+                    key: key.to_owned(),
+                    source: Some(wire::store_object::Source::Bytes(wire::StoreBytes {
+                        data,
+                        digest: digest.to_owned(),
+                    })),
+                }],
+            }),
+            ANSWER_BOUND,
+            bound,
+        )? {
+            wire::answer::Answer::Stored(stored) => Ok(StoredObjects {
+                objects: stored.objects,
+                sent_bytes: stored.sent_bytes,
+                present_bytes: stored.present_bytes,
+            }),
+            other => Err(refused("a store", format!("answered {other:?}"), false)),
+        }
+    }
+
+    /// Gives up the uploads a publication job left open: each key and its upload ID.
+    pub fn abort_uploads(
+        &self,
+        uploads: std::collections::BTreeMap<String, String>,
+    ) -> Result<(), EngineError> {
+        self.exchange(
+            "an abort of uploads",
+            wire::request::Request::AbortUploads(wire::AbortUploads {
+                uploads: uploads.into_iter().collect(),
+            }),
+            CANCEL_BOUND,
+            CANCEL_BOUND,
+        )
+        .map(drop)
+    }
+
+    /// States the manifests this node holds, or one step of change to them; answers where the
+    /// index stands.
+    pub fn held_manifests(
+        &self,
+        update: wire::HeldManifests,
+    ) -> Result<wire::HeldPosition, EngineError> {
+        match self.exchange(
+            "the held manifests",
+            wire::request::Request::HeldManifests(update),
+            ANSWER_BOUND,
+            ANSWER_BOUND,
+        )? {
+            wire::answer::Answer::HeldAt(position) => Ok(position),
+            other => Err(refused(
+                "the held manifests",
+                format!("answered {other:?}"),
+                false,
+            )),
+        }
+    }
+
+    /// Imports a closure from one named peer; answers how the import ended.
+    pub fn import_peer(
+        &self,
+        import: &agentrun_node_channel::records::peer::PeerImport,
+    ) -> Result<agentrun_node_channel::records::peer::PeerImported, EngineError> {
+        let left = deadline_left(import.deadline_unix_millis);
+        let json = encode_record("a peer import", import)?;
+        match self.exchange(
+            "a peer import",
+            wire::request::Request::ImportPeer(wire::Record { json }),
+            ANSWER_BOUND,
+            left,
+        )? {
+            wire::answer::Answer::PeerImported(record) => {
+                decode_record("a peer import's outcome", &record)
+            }
+            other => Err(refused(
+                "a peer import",
+                format!("answered {other:?}"),
+                false,
+            )),
+        }
+    }
+
+    /// Fences one peer import: a late outcome of it is never taken.
+    pub fn cancel_peer_import(
+        &self,
+        cancel: &agentrun_node_channel::records::peer::CancelPeerImport,
+    ) -> Result<(), EngineError> {
+        let json = encode_record("a peer import's cancel", cancel)?;
+        self.exchange(
+            "a peer import's cancel",
+            wire::request::Request::CancelPeerImport(wire::Record { json }),
+            CANCEL_BOUND,
+            CANCEL_BOUND,
+        )
+        .map(drop)
+    }
+
+    /// Names the peers that hold what a restore is about to read, until the seed expires.
+    pub fn seed_peers(
+        &self,
+        seed: &agentrun_node_channel::records::peer::PeerSeed,
+    ) -> Result<(), EngineError> {
+        let json = encode_record("a seed of peers", seed)?;
+        self.exchange(
+            "a seed of peers",
+            wire::request::Request::SeedPeers(wire::Record { json }),
+            ANSWER_BOUND,
+            ANSWER_BOUND,
+        )
+        .map(drop)
+    }
+
+    /// Fetches one document whole from one named peer.
+    pub fn fetch_peer_document(
+        &self,
+        fetch: &agentrun_node_channel::records::peer::PeerDocumentFetch,
+    ) -> Result<Vec<u8>, EngineError> {
+        let left = deadline_left(fetch.deadline_unix_millis);
+        let json = encode_record("a peer's document", fetch)?;
+        match self.exchange(
+            "a peer's document",
+            wire::request::Request::FetchPeerDocument(wire::Record { json }),
+            left,
+            left,
+        )? {
+            wire::answer::Answer::Document(document) => Ok(document.data),
+            other => Err(refused(
+                "a peer's document",
+                format!("answered {other:?}"),
+                false,
+            )),
+        }
+    }
+
+    /// Fetches whole objects one named peer holds into the hydration store.
+    pub fn fetch_peer_objects(
+        &self,
+        fetch: &agentrun_node_channel::records::peer::PeerObjectsFetch,
+    ) -> Result<agentrun_node_channel::records::peer::PeerFetched, EngineError> {
+        let left = deadline_left(fetch.deadline_unix_millis);
+        let json = encode_record("a peer's objects", fetch)?;
+        match self.exchange(
+            "a peer's objects",
+            wire::request::Request::FetchPeerObjects(wire::Record { json }),
+            ANSWER_BOUND,
+            left,
+        )? {
+            wire::answer::Answer::PeerFetched(record) => {
+                decode_record("a peer fetch's outcome", &record)
+            }
+            other => Err(refused(
+                "a peer's objects",
+                format!("answered {other:?}"),
+                false,
+            )),
+        }
+    }
+
+    /// Deletes every device kept ahead of demand, with its record, and keeps none until the
+    /// remote process restarts: a teardown. Answers the devices deleted.
+    pub fn release_stock(&self) -> Result<u64, EngineError> {
+        match self.exchange(
+            "a release of the device stock",
+            wire::request::Request::ReleaseStock(wire::ReleaseStock {}),
+            RELEASE_BOUND,
+            RELEASE_BOUND,
+        )? {
+            wire::answer::Answer::StockReleased(released) => Ok(released.devices),
+            other => Err(refused(
+                "a release of the device stock",
+                format!("answered {other:?}"),
+                false,
+            )),
+        }
+    }
+
+    /// A watch of the remote process: a beat every 500 ms until the watch is dropped.
+    pub fn watch(&self) -> Result<RemoteWatch, EngineError> {
+        let mut stream = self.connect("a watch")?;
+        let frame = encode_frame(&wire::Request {
+            version: Some(ContractVersion::REMOTE.into()),
+            request: Some(wire::request::Request::Watch(wire::Watch {})),
+        })
+        .map_err(|error| refused("a watch", error.to_string(), false))?;
+        stream
+            .set_write_timeout(Some(ANSWER_BOUND))
+            .map_err(|error| refused("a watch", error.to_string(), true))?;
+        stream.write_all(&frame).map_err(|error| {
+            refused(
+                "a watch",
+                format!("the request was not sent: {error}"),
+                true,
+            )
+        })?;
+        Ok(RemoteWatch { stream })
+    }
+}
+
+/// A watch of the remote process: its beats, each its status.
+#[derive(Debug)]
+pub struct RemoteWatch {
+    stream: UnixStream,
+}
+
+impl RemoteWatch {
+    /// The next beat, within `bound`: a remote process that misses it is down.
+    pub fn next(&mut self, bound: Duration) -> Result<wire::Status, EngineError> {
+        let answer =
+            RemoteChannel::read_answer(&mut self.stream, "a watch", Instant::now() + bound)?;
+        match answer.answer {
+            Some(wire::answer::Answer::Beat(status)) => Ok(status),
+            Some(wire::answer::Answer::Refused(refusal)) => {
+                Err(refused("a watch", refusal.reason, refusal.retryable))
+            }
+            other => Err(refused("a watch", format!("answered {other:?}"), false)),
+        }
+    }
+}
+
+impl RemoteStore for RemoteChannel {
+    fn fetch(
+        &self,
+        files: &[RemoteFile],
+        into: &Path,
+        deadline_unix_ms: u64,
+        reader: Option<TenantId>,
+    ) -> Result<u64, BoxError> {
+        let files = files
+            .iter()
+            .map(|file| wire::FetchInto {
+                digest: file.digest.clone(),
+                size: file.size,
+                path: into.join(&file.name).into_os_string().into_encoded_bytes(),
+                source: None,
+            })
+            .collect();
+        self.fetch_files(files, deadline_unix_ms, reader)
+            .map_err(BoxError::new)
+    }
+
+    fn import_peer(
+        &self,
+        import: &agentrun_node_channel::records::peer::PeerImport,
+    ) -> Result<agentrun_node_channel::records::peer::PeerImported, BoxError> {
+        RemoteChannel::import_peer(self, import).map_err(BoxError::new)
+    }
+
+    fn fetch_peer_document(
+        &self,
+        fetch: &agentrun_node_channel::records::peer::PeerDocumentFetch,
+    ) -> Result<Vec<u8>, BoxError> {
+        RemoteChannel::fetch_peer_document(self, fetch).map_err(BoxError::new)
+    }
+
+    fn fetch_peer_objects(
+        &self,
+        fetch: &agentrun_node_channel::records::peer::PeerObjectsFetch,
+    ) -> Result<agentrun_node_channel::records::peer::PeerFetched, BoxError> {
+        RemoteChannel::fetch_peer_objects(self, fetch).map_err(BoxError::new)
+    }
+
+    fn flatten(
+        &self,
+        job: &agentrun_node_channel::records::jobs::FlattenJob,
+    ) -> Result<agentrun_node_channel::records::jobs::FlattenOutcome, BoxError> {
+        RemoteChannel::flatten(self, job).map_err(BoxError::new)
+    }
+}
+
+/// Publication through the remote process: each job a sandbox runs is tracked by its artifact
+/// and fence, so a kill or a resume stops it.
+#[derive(Debug)]
+pub struct RemotePublication {
+    channel: RemoteChannel,
+    jobs: Mutex<AHashMap<SandboxId, Vec<(ArtifactId, u64)>>>,
+    rounds: Option<super::RoundEncoder>,
+}
+
+impl RemotePublication {
+    /// Publication over `channel`.
+    pub fn new(channel: RemoteChannel) -> Self {
+        RemotePublication {
+            channel,
+            jobs: Mutex::new(AHashMap::new()),
+            rounds: None,
+        }
+    }
+
+    /// The publication carries a running handoff's rounds, which `rounds` encodes into the
+    /// node's publication store.
+    pub fn with_rounds(mut self, rounds: super::RoundEncoder) -> Self {
+        self.rounds = Some(rounds);
+        self
+    }
+
+    /// The jobs of `sandbox` in flight.
+    pub fn jobs(&self, sandbox: &SandboxId) -> Vec<(ArtifactId, u64)> {
+        self.jobs.lock().get(sandbox).cloned().unwrap_or_default()
+    }
+}
+
+impl Publication for RemotePublication {
+    fn encodes_rounds(&self) -> bool {
+        self.rounds.is_some()
+    }
+
+    fn encode_round(
+        &self,
+        round: &super::RoundEncode<'_>,
+    ) -> Result<super::EncodedRound, BoxError> {
+        match &self.rounds {
+            Some(rounds) => rounds.encode(round),
+            None => Err(BoxError::new(crate::error::EngineError::Unsupported {
+                what: "a round's encode on a node that encodes no round".to_owned(),
+                location: snafu::location!(),
+            })),
+        }
+    }
+
+    fn encode_stop(
+        &self,
+        stop: &super::StopEncode<'_>,
+    ) -> Result<agentrun_identity::ChainIdentity, BoxError> {
+        match &self.rounds {
+            Some(rounds) => rounds.encode_stop(stop),
+            None => Err(BoxError::new(crate::error::EngineError::Unsupported {
+                what: "a stop's encode on a node that encodes no round".to_owned(),
+                location: snafu::location!(),
+            })),
+        }
+    }
+
+    fn stop(&self, sandbox: SandboxId) -> Result<(), BoxError> {
+        let jobs = self.jobs.lock().remove(&sandbox).unwrap_or_default();
+        for (artifact, fence) in jobs {
+            self.channel
+                .cancel_publication(artifact, fence)
+                .map_err(BoxError::new)?;
+        }
+        Ok(())
+    }
+
+    fn publish(
+        &self,
+        sandbox: SandboxId,
+        artifact: ArtifactId,
+        fence: u64,
+        step: &serde_json::Value,
+    ) -> Result<serde_json::Value, BoxError> {
+        self.jobs
+            .lock()
+            .entry(sandbox)
+            .or_default()
+            .push((artifact, fence));
+        let outcome = self.channel.publish(fence, step);
+        if let Some(jobs) = self.jobs.lock().get_mut(&sandbox) {
+            jobs.retain(|job| *job != (artifact, fence));
+        }
+        outcome.map_err(BoxError::new)
+    }
+
+    fn acknowledge(&self, artifact: ArtifactId, fence: u64) -> Result<(), BoxError> {
+        self.channel
+            .acknowledge_publication(artifact, fence)
+            .map_err(BoxError::new)
+    }
+
+    fn cancel(&self, artifact: ArtifactId, fence: u64) -> Result<(), BoxError> {
+        self.channel
+            .cancel_publication(artifact, fence)
+            .map_err(BoxError::new)
+    }
+
+    fn abort_uploads(
+        &self,
+        uploads: &std::collections::BTreeMap<String, String>,
+    ) -> Result<(), BoxError> {
+        self.channel
+            .abort_uploads(uploads.clone())
+            .map_err(BoxError::new)
+    }
+}
+
+#[cfg(test)]
+#[path = "remote.test.rs"]
+mod tests;

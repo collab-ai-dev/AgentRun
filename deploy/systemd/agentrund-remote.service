@@ -1,0 +1,34 @@
+# The node's remote process: every guest's remote memory and remote root, fills, publication
+# steps and origin reads. Every remote-backed guest stalls while it is down, so it restarts at
+# once; its channel socket outlives it in the descriptor store, so a dial waits in the backlog.
+[Unit]
+Description=AgentRun node: the remote process
+After=network-online.target systemd-sysusers.service systemd-tmpfiles-setup.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStart=/usr/bin/agentrund remote --config /etc/agentrun/config.toml
+Restart=always
+RestartSec=100ms
+# A stop's three bounded steps take at most 5 s.
+TimeoutStopSec=6s
+WatchdogSec=20s
+# The channel socket, kept even while the unit is stopped.
+FileDescriptorStoreMax=1
+FileDescriptorStorePreserve=yes
+# Equal to capacity.components.remote.memory_mib. No MemoryHigh and no MemoryMax: its death
+# stalls every guest, and a high mark would throttle the threads that serve reads.
+MemoryMin=4G
+OOMScoreAdjust=-500
+# A core would hold ublk rings open.
+LimitCORE=0
+# It checks its own thread bound at start.
+TasksMax=infinity
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SYS_RESOURCE CAP_SYS_NICE CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER CAP_CHOWN CAP_IPC_LOCK
+
+[Install]
+WantedBy=multi-user.target

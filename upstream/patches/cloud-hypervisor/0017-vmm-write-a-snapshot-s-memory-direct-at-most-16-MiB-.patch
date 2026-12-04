@@ -1,0 +1,186 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Wed, 2 Dec 2026 08:43:39 +0800
+Subject: [PATCH] vmm: write a snapshot's memory direct, at most 16 MiB a write
+
+A guest's pages are resident in the VMM's memory cgroup already, and a
+buffered capture charges a second copy of each to it through the page
+cache; with a filesystem that restricts reclaim during allocation, a
+cold capture could exhaust the cgroup. A direct write pins the pages it
+names, so one write of a large range could pin gigabytes.
+
+A snapshot's memory file is opened O_DIRECT, and a layer lent to a
+capture is switched to direct I/O. Each write of guest memory covers at
+most 16 MiB. Shared memory keeps its sparse layout: the capture walks
+the data extents of the region's backing file and writes those ranges
+straight from guest memory, which is page-aligned. An unsupported or
+unaligned direct write fails the snapshot; nothing falls back to a
+buffered write.
+
+Feature: `direct_memory_snapshot`.
+---
+ vmm/src/carried.rs                |  2 +
+ vmm/src/memory_manager.rs         | 10 +++--
+ vmm/src/memory_manager/capture.rs | 63 ++++++++++++++++++++++++++++++-
+ 3 files changed, 71 insertions(+), 4 deletions(-)
+
+diff --git a/vmm/src/carried.rs b/vmm/src/carried.rs
+index 862adf6..656b3ff 100644
+--- a/vmm/src/carried.rs
++++ b/vmm/src/carried.rs
+@@ -35,6 +35,8 @@
+     "cold_memory_layers",
+     // A restore may map a memory device chained from afar (`memory_chained`).
+     "mapped_memory_chain",
++    // A capture writes guest memory direct, at most 16 MiB a write.
++    "direct_memory_snapshot",
+ ];
+ 
+ /// The feature strings of the carried changes.
+diff --git a/vmm/src/memory_manager.rs b/vmm/src/memory_manager.rs
+index 960a314..6eca4a9 100644
+--- a/vmm/src/memory_manager.rs
++++ b/vmm/src/memory_manager.rs
+@@ -12,6 +12,7 @@
+ use std::num::NonZeroUsize;
+ use std::ops::{BitAnd, Not, Sub};
+ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
++use std::os::unix::fs::OpenOptionsExt;
+ use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
+ use std::path::{Path, PathBuf};
+ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+@@ -59,7 +60,7 @@
+ use crate::migration::transport::SocketStream;
+ use crate::migration::url_to_path;
+ use crate::pagemap::PageMap;
+-use crate::sparse::{next_data_extent, write_region_sparse};
++use crate::sparse::next_data_extent;
+ use crate::uffd::{
+     self, FileUffdMemorySource, SocketUffdMemorySource, Uffd, UffdMemorySource, UffdRange,
+ };
+@@ -3735,6 +3736,7 @@ fn send(
+             .read(true)
+             .write(true)
+             .create_new(true)
++            .custom_flags(libc::O_DIRECT)
+             .open(&memory_file_path)
+             .with_context(|| format!("Error creating memory snapshot file {memory_file_path:?}"))
+             .map_err(MigratableError::MigrateSend)?;
+@@ -3772,7 +3774,9 @@ fn send(
+                         .gpa
+                         .checked_sub(region_base)
+                         .expect("range outside its region");
+-                wrote_sparse = write_region_sparse(
++                wrote_sparse = capture::write_shared_sparse(
++                    &guest_memory,
++                    range.gpa,
+                     file_offset.file(),
+                     in_fd_off,
+                     &memory_file,
+@@ -3892,7 +3896,7 @@ fn write_guest_range(
+     // https://github.com/rust-vmm/vm-memory/issues/174
+     while offset < length {
+         let bytes_written = guest_memory
+-            .write_volatile_to(GuestAddress(gpa + offset), file, (length - offset) as usize)
++            .write_volatile_to(GuestAddress(gpa + offset), file, (length - offset).min(capture::MAX_WRITE) as usize)
+             .context("Error writing memory snapshot region")
+             .map_err(MigratableError::MigrateSend)?;
+         offset += bytes_written as u64;
+diff --git a/vmm/src/memory_manager/capture.rs b/vmm/src/memory_manager/capture.rs
+index 59088d1..c8379e0 100644
+--- a/vmm/src/memory_manager/capture.rs
++++ b/vmm/src/memory_manager/capture.rs
+@@ -18,7 +18,7 @@
+ use std::fs::File;
+ use std::io;
+ use std::ops::Range;
+-use std::os::fd::AsRawFd;
++use std::os::fd::{AsFd, AsRawFd};
+ 
+ use anyhow::anyhow;
+ use vm_allocator::page_size::get_page_size;
+@@ -29,9 +29,11 @@
+ use super::file_layout::{Layout, merged};
+ use super::pieces::file_size;
+ use super::written;
++use crate::GuestMemory;
+ use crate::pagemap::PageMap;
+ use crate::pagemap::scan::Find;
+ use crate::snapshot_options::{self, Layer};
++use crate::sparse::next_data_extent;
+ 
+ /// The most bytes one write of guest memory covers: a direct write pins
+ /// what it names.
+@@ -60,6 +62,7 @@ fn capture(mm: &MemoryManager, layer: &Layer) -> io::Result<()> {
+             "the layer holds {size} bytes, fewer than its offset and the guest's memory ({need})"
+         )));
+     }
++    set_direct(&layer.file)?;
+     let (written, taken) = written_pages(mm, &layout)?;
+     write_pages(mm, layer, &layout, &written).inspect_err(|_| mm.give_back(&taken))
+ }
+@@ -116,6 +119,64 @@ fn written_pages(mm: &MemoryManager, layout: &Layout) -> io::Result<Taken> {
+     Ok((merged(found), Vec::new()))
+ }
+ 
++/// Turns direct I/O on for a lent layer: the pages are resident in the
++/// VMM's memory already, and the page cache would charge a second copy of
++/// each to the VMM. A file that refuses direct I/O fails the capture.
++fn set_direct(file: &File) -> io::Result<()> {
++    // SAFETY: fcntl on a borrowed live descriptor, with no pointer.
++    let ret = unsafe {
++        let flags = libc::fcntl(file.as_raw_fd(), libc::F_GETFL);
++        if flags < 0 || flags & libc::O_DIRECT != 0 {
++            flags
++        } else {
++            libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags | libc::O_DIRECT)
++        }
++    };
++    if ret < 0 {
++        return Err(io::Error::last_os_error());
++    }
++    Ok(())
++}
++
++/// Writes a shared region's range to the memory file from guest memory,
++/// only where its backing file holds data, so the file keeps the region's
++/// sparse layout. Every write is direct from page-aligned guest memory.
++pub(super) fn write_shared_sparse(
++    guest_memory: &GuestMemory,
++    gpa: u64,
++    src: &File,
++    src_offset: u64,
++    dst: &File,
++    dst_offset: u64,
++    len: u64,
++) -> io::Result<bool> {
++    let page = get_page_size();
++    let end = src_offset + len;
++    let mut cursor = src_offset;
++    loop {
++        let next = match next_data_extent(src.as_fd(), cursor, end) {
++            Ok(next) => next,
++            // A filesystem that cannot tell its holes takes the dense write.
++            Err(_) if cursor == src_offset => return Ok(false),
++            Err(e) => return Err(e),
++        };
++        let Some((data, extent)) = next else {
++            break;
++        };
++        let first = (data - src_offset) / page * page;
++        let last = (data + extent - src_offset).next_multiple_of(page).min(len);
++        let host = guest_memory
++            .get_host_address(GuestAddress(gpa + first))
++            .map_err(io::Error::other)?;
++        pwrite_all(dst, host, last - first, dst_offset + first)?;
++        cursor = src_offset + last;
++        if cursor >= end {
++            break;
++        }
++    }
++    Ok(true)
++}
++
+ fn pwrite_all(file: &File, mut host: *const u8, mut len: u64, mut offset: u64) -> io::Result<()> {
+     while len > 0 {
+         let chunk = len.min(MAX_WRITE);

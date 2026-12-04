@@ -1,0 +1,217 @@
+//! Sessions: the connection bounds of the node and of each sandbox, and the binding of a session
+//! to the run it reaches.
+//!
+//! A session belongs to one run. When the route names another run, or goes, the sessions of the
+//! old run end at once: each holds the run's [`CancellationToken`], which the route table
+//! cancels. A pause keeps the run, so a pause ends no session.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
+
+use agentrun_identity::Run;
+use parking_lot::Mutex;
+use tokio_util::sync::CancellationToken;
+
+use crate::metrics::METRICS;
+
+/// The run a sandbox's sessions are bound to, and the token that ends them.
+#[derive(Debug)]
+struct Binding {
+    run: Option<Run>,
+    ended: CancellationToken,
+}
+
+/// The sessions of one sandbox: their count, the run they are bound to, their activity and the
+/// SDK route's requests in flight.
+#[derive(Debug)]
+pub(crate) struct SandboxSessions {
+    open: AtomicU32,
+    binding: Mutex<Binding>,
+    /// Whether a session opened since the process started.
+    had_session: AtomicBool,
+    /// When the last session closed, Unix seconds.
+    last_closed: AtomicI64,
+    /// Requests forwarded on the SDK route and not yet answered whole.
+    pub(crate) sdk_in_flight: AtomicU32,
+    /// The epoch of a closed SDK route whose drained close is not yet acknowledged.
+    pub(crate) sdk_close_pending: Mutex<Option<u64>>,
+}
+
+impl SandboxSessions {
+    /// The sessions of a sandbox whose route names `run`.
+    pub(crate) fn new(run: Option<Run>) -> Self {
+        SandboxSessions {
+            open: AtomicU32::new(0),
+            binding: Mutex::new(Binding {
+                run,
+                ended: CancellationToken::new(),
+            }),
+            had_session: AtomicBool::new(false),
+            last_closed: AtomicI64::new(0),
+            sdk_in_flight: AtomicU32::new(0),
+            sdk_close_pending: Mutex::new(None),
+        }
+    }
+
+    /// Follows the route to `run`: a different run ends the sessions of the old one. Answers
+    /// whether it ended any binding.
+    pub(crate) fn follow(&self, run: Option<Run>) -> bool {
+        let mut binding = self.binding.lock();
+        if binding.run == run {
+            return false;
+        }
+        binding.ended.cancel();
+        *binding = Binding {
+            run,
+            ended: CancellationToken::new(),
+        };
+        true
+    }
+
+    /// Ends every session: the route went.
+    pub(crate) fn end(&self) {
+        let mut binding = self.binding.lock();
+        binding.ended.cancel();
+        binding.ended = CancellationToken::new();
+    }
+
+    /// The token of `run`'s sessions. A binding of another run is drained first: the next
+    /// request after a run change ends the old run's sessions.
+    pub(crate) fn bind(&self, run: Option<Run>) -> CancellationToken {
+        let mut binding = self.binding.lock();
+        if binding.run != run {
+            binding.ended.cancel();
+            *binding = Binding {
+                run,
+                ended: CancellationToken::new(),
+            };
+        }
+        binding.ended.clone()
+    }
+
+    /// The sessions open now.
+    pub(crate) fn open(&self) -> u32 {
+        self.open.load(Ordering::Acquire)
+    }
+
+    /// The sandbox's activity: `None` if no session opened since the process started, else
+    /// busy (`Ok`) or idle since a Unix time (`Err`).
+    pub(crate) fn activity(&self) -> Option<Result<(), i64>> {
+        if !self.had_session.load(Ordering::Acquire) {
+            return None;
+        }
+        if self.open() > 0 {
+            return Some(Ok(()));
+        }
+        Some(Err(self.last_closed.load(Ordering::Acquire)))
+    }
+}
+
+/// The connection bounds: of the node, and of each sandbox.
+#[derive(Debug)]
+pub struct SessionLimits {
+    node_open: AtomicU32,
+    max_node: u32,
+    max_sandbox: u32,
+}
+
+/// Which bound refused a session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LimitHit {
+    /// `max_node_connections`.
+    Node,
+    /// `max_sandbox_connections`.
+    Sandbox,
+}
+
+impl SessionLimits {
+    /// Bounds of `max_node` sessions on the node and `max_sandbox` on each sandbox.
+    pub fn new(max_node: u32, max_sandbox: u32) -> Self {
+        SessionLimits {
+            node_open: AtomicU32::new(0),
+            max_node,
+            max_sandbox,
+        }
+    }
+
+    /// The sessions open on the node.
+    pub fn open(&self) -> u32 {
+        self.node_open.load(Ordering::Acquire)
+    }
+
+    /// Reserves a session of `sandbox` within both bounds, or names the bound that refuses it.
+    pub(crate) fn reserve(
+        self: &Arc<Self>,
+        sandbox: &Arc<SandboxSessions>,
+        now_secs: i64,
+    ) -> Result<SessionPermit, LimitHit> {
+        if !take(&self.node_open, self.max_node) {
+            return Err(LimitHit::Node);
+        }
+        if !take(&sandbox.open, self.max_sandbox) {
+            self.node_open.fetch_sub(1, Ordering::AcqRel);
+            return Err(LimitHit::Sandbox);
+        }
+        sandbox.had_session.store(true, Ordering::Release);
+        METRICS.sessions_open.inc();
+        Ok(SessionPermit {
+            limits: Arc::clone(self),
+            sandbox: Arc::clone(sandbox),
+            ended: None,
+            opened_at: now_secs,
+        })
+    }
+}
+
+/// Takes one of `bound` places of `counter`.
+fn take(counter: &AtomicU32, bound: u32) -> bool {
+    counter
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |open| {
+            (open < bound).then_some(open + 1)
+        })
+        .is_ok()
+}
+
+/// One reserved session: its places in both bounds, released when it drops, and once bound the
+/// token that ends it with its run.
+#[derive(Debug)]
+pub struct SessionPermit {
+    limits: Arc<SessionLimits>,
+    sandbox: Arc<SandboxSessions>,
+    ended: Option<CancellationToken>,
+    opened_at: i64,
+}
+
+impl SessionPermit {
+    /// Binds the session to `run`.
+    pub(crate) fn bind(&mut self, run: Option<Run>) {
+        self.ended = Some(self.sandbox.bind(run));
+    }
+
+    /// The token that ends the session with its run; a session not yet bound has its own,
+    /// which nothing cancels.
+    pub fn ended(&self) -> CancellationToken {
+        self.ended.clone().unwrap_or_default()
+    }
+
+    /// When the session opened, Unix seconds.
+    pub fn opened_at(&self) -> i64 {
+        self.opened_at
+    }
+}
+
+impl Drop for SessionPermit {
+    fn drop(&mut self) {
+        self.sandbox.last_closed.store(
+            crate::clock::unix_secs().max(self.opened_at),
+            Ordering::Release,
+        );
+        self.sandbox.open.fetch_sub(1, Ordering::AcqRel);
+        self.limits.node_open.fetch_sub(1, Ordering::AcqRel);
+        METRICS.sessions_open.dec();
+    }
+}
+
+#[cfg(test)]
+#[path = "session.test.rs"]
+mod tests;

@@ -1,0 +1,819 @@
+//! The planes that arrive at later milestones, each behind the calls the lifecycle makes of it,
+//! with a type that does nothing for a node that runs no such plane.
+
+use agentrun_error::BoxError;
+use agentrun_identity::{ArtifactId, OperationId, SandboxId};
+use agentrun_mounts::live::GuestLiveMount;
+use agentrun_mounts::{Declaration, LiveFsCapture};
+
+/// An admission the network plane serves: one lifetime of one run's permission to use the
+/// network, named by its mark within its epoch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EgressAdmission {
+    /// The sandbox.
+    pub sandbox: SandboxId,
+    /// The network epoch the mark was handed out in.
+    pub epoch: u64,
+    /// The socket mark.
+    pub mark: u32,
+    /// The run of the sandbox's network record.
+    pub generation: u64,
+    /// The count of admissions within that run, from 1.
+    pub admission: u64,
+    /// The effective policy digest, fixed for the admission's life.
+    pub policy_digest: String,
+    /// The live mounts' forwards: the gateway port the guest dials, the server's loopback port.
+    pub forwards: Vec<(u16, u16)>,
+    /// The export table the network process serves on the export port of the guest's gateway:
+    /// the run's toolkit mounts and exports. None where the run has neither a toolkit mount nor
+    /// an export path.
+    pub exports: Option<Vec<ExportTableEntry>>,
+}
+
+/// The tree of the export server an entry is listed in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportTree {
+    /// The toolkit mounts, named by their indexes.
+    Mounts,
+    /// The exports, named as the export calls named them.
+    Exports,
+}
+
+/// One entry of an admission's export table.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct ExportTableEntry {
+    /// The entry's index: mount `i` takes `i`, an export the count of entries before it.
+    pub index: u32,
+    /// Its tree.
+    pub tree: ExportTree,
+    /// Its name in the tree.
+    pub name: String,
+    /// The image's digest, `sha256:<hex>`.
+    pub digest: String,
+    /// The image's size in bytes.
+    pub size_bytes: u64,
+    /// The toolkit's artifact ID.
+    pub toolkit: String,
+}
+
+/// A live policy update of one run as the network plane carries it out: the admission that
+/// stands, the one that replaces it (another mark of the same run, under the new digest), and
+/// the kernel evidence's fields.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PolicyTransfer {
+    /// The update's operation, 16 bytes.
+    pub operation: [u8; 16],
+    /// The run's fence, 32 bytes.
+    pub fence: [u8; 32],
+    /// The binding revision the update moves to.
+    pub revision: u64,
+    /// The binding revision that stands, which an abandoned update states again.
+    pub previous_revision: u64,
+    /// The serial of the update's hold chain.
+    pub serial: u64,
+    /// The admission that stands.
+    pub previous: EgressAdmission,
+    /// The admission that replaces it.
+    pub next: EgressAdmission,
+    /// When every step must have answered.
+    pub deadline: std::time::Instant,
+}
+
+/// A step of a live policy update.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PolicyStep {
+    /// Write the next digest's chains where absent, the hold chain, and the evidence `staged`.
+    Stage,
+    /// Have the worker prepare the transfer, and wait for its acknowledgement.
+    Prepare,
+    /// Transfer the hub gate, then commit the root transaction (evidence `committed`); a lost
+    /// or refused answer reads the evidence back.
+    Commit,
+    /// Have the worker publish the replacement, and wait for its acknowledgement.
+    Publish,
+    /// Release the hold once the update settled.
+    Settle,
+    /// Undo an update the kernel did not commit: the next mark cut, the hold released, the
+    /// worker told to close the transfer, the evidence restating the binding that stands.
+    Abandon,
+    /// Cut both marks (the hub's and the host's gates) and record the evidence `closed`.
+    Close,
+}
+
+/// The kernel evidence of a run's binding as the network plane reads it back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PolicyEvidence {
+    /// The operation that wrote it, 16 bytes.
+    pub operation: [u8; 16],
+    /// The run's fence.
+    pub fence: [u8; 32],
+    /// The binding revision.
+    pub revision: u64,
+    /// The admission mark.
+    pub mark: u32,
+    /// `s` (staged), `a` (committed) or `c` (closed).
+    pub phase: char,
+    /// The effective digest.
+    pub digest: String,
+}
+
+/// The native network as the lifecycle drives it: a slot's egress closes before a capture or a
+/// kill and opens again where the guest runs on; the network is handed to a started VM and
+/// released after its VMM exited.
+pub trait NetworkPlane: Send + Sync {
+    /// Hands the network to a started VM.
+    fn hand_over(&self, sandbox: SandboxId) -> Result<(), BoxError>;
+    /// Closes the sandbox's egress.
+    fn close_egress(&self, sandbox: SandboxId) -> Result<(), BoxError>;
+    /// Opens the sandbox's egress again: a capture failed with the guest running.
+    fn open_egress(&self, sandbox: SandboxId) -> Result<(), BoxError>;
+    /// Releases the sandbox's network after its run ended.
+    fn release(&self, sandbox: SandboxId) -> Result<(), BoxError>;
+
+    /// Queues an admission the node recorded open; nothing waits for it to be served.
+    fn admit(&self, _admission: &EgressAdmission) -> Result<(), BoxError> {
+        Ok(())
+    }
+
+    /// Retires the admission of `sandbox` named by `mark` in `epoch`: its gates close and the
+    /// network process is told to stop serving it.
+    fn retire(&self, _sandbox: SandboxId, _epoch: u64, _mark: u32) -> Result<(), BoxError> {
+        Ok(())
+    }
+
+    /// Places the admission's execution in a prepared egress worker group before anything
+    /// records it open, in memory alone. The refusal says why no prepared place is left: the
+    /// start is refused as retryable, and nothing was opened.
+    fn assign(&self, _admission: &EgressAdmission) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Whether this plane carries a live policy update: a node whose admissions no egress
+    /// worker serves refuses one before any side effect.
+    fn transfers_policy(&self) -> bool {
+        false
+    }
+
+    /// Runs one step of a live policy update of `sandbox`; the refusal says why it did not
+    /// apply.
+    fn policy_step(
+        &self,
+        _sandbox: SandboxId,
+        _transfer: &PolicyTransfer,
+        _step: PolicyStep,
+    ) -> Result<(), BoxError> {
+        Err(BoxError::new(crate::error::EngineError::Unsupported {
+            what: "a live policy update on a node whose egress no worker serves".to_owned(),
+            location: snafu::location!(),
+        }))
+    }
+
+    /// The kernel evidence of the binding of `sandbox`'s slot generation, where any stands.
+    fn policy_evidence(&self, _sandbox: SandboxId) -> Result<Option<PolicyEvidence>, BoxError> {
+        Ok(None)
+    }
+
+    /// The address a guest reaches the node's servers at (live mounts, the export server): its
+    /// gateway. None on a node with no native network.
+    fn gateway(&self) -> Option<std::net::IpAddr> {
+        None
+    }
+
+    /// Adds `entries` to the export table of the served admission `admission`, its images
+    /// handed to the network process first, and waits for the network process to answer until
+    /// `deadline`; the refusal says why they were not added.
+    fn add_exports(
+        &self,
+        _admission: &EgressAdmission,
+        _entries: &[ExportTableEntry],
+        _deadline: std::time::Instant,
+    ) -> Result<(), String> {
+        Err("no egress worker serves an export table on this node".to_owned())
+    }
+
+    /// Lends a VM about to start for run `generation` of `sandbox` the network its NIC takes:
+    /// the slot's TAP queue (a copy for each of its `queues`) and the hub. None on a node
+    /// with no native network.
+    fn lend(
+        &self,
+        _sandbox: SandboxId,
+        _generation: u64,
+        _queues: usize,
+    ) -> Result<Option<LentNetwork>, BoxError> {
+        Ok(None)
+    }
+}
+
+/// What a VM's start is lent of the native network: copies of its slot's TAP queue and the
+/// hub's namespace, held by the control process until the VMM took its own copies.
+#[derive(Debug)]
+pub struct LentNetwork {
+    /// One TAP queue copy for each queue pair of the VM's NIC.
+    pub queues: Vec<agentrun_vmm_driver::EndpointOwner>,
+    /// The hub's namespace.
+    pub namespace: agentrun_vmm_driver::EndpointOwner,
+}
+
+impl LentNetwork {
+    /// The attachment a start request carries, each endpoint observed again under this
+    /// process's `epoch`.
+    pub fn attachment(
+        &self,
+        epoch: agentrun_identity::ProcessEpoch,
+    ) -> agentrun_vmm_driver::Result<agentrun_vmm_driver::NetworkAttachment<'_>> {
+        let queues = self
+            .queues
+            .iter()
+            .map(|queue| queue.lend(epoch))
+            .collect::<agentrun_vmm_driver::Result<Vec<_>>>()?;
+        Ok(agentrun_vmm_driver::NetworkAttachment::JailTaps {
+            queues,
+            namespace: self.namespace.lend(epoch)?,
+        })
+    }
+}
+
+/// A node with no native network.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoNetwork;
+
+impl NetworkPlane for NoNetwork {
+    fn hand_over(&self, _sandbox: SandboxId) -> Result<(), BoxError> {
+        Ok(())
+    }
+
+    fn close_egress(&self, _sandbox: SandboxId) -> Result<(), BoxError> {
+        Ok(())
+    }
+
+    fn open_egress(&self, _sandbox: SandboxId) -> Result<(), BoxError> {
+        Ok(())
+    }
+
+    fn release(&self, _sandbox: SandboxId) -> Result<(), BoxError> {
+        Ok(())
+    }
+}
+
+/// The live mounts a start or a take binds: the request's declarations and the capture policy of
+/// its live filesystems.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LiveMounts {
+    /// The request's live mounts, bound to the version's slots.
+    pub mounts: Vec<Declaration>,
+    /// The `live_fs` capture policy; none takes the plane's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_fs: Option<LiveFsCapture>,
+}
+
+impl LiveMounts {
+    /// Whether the start binds no live mount.
+    pub fn is_empty(&self) -> bool {
+        self.mounts.is_empty()
+    }
+}
+
+/// What a start's live mounts give it once set up: the forwards its network admission opens
+/// (the guest's gateway port to the mount's server on the node's loopback) and what the guest
+/// mounts.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MountedLive {
+    /// Each forward: the gateway port the guest dials, the server's loopback port.
+    pub forwards: Vec<(u16, u16)>,
+    /// What the guest mounts.
+    pub guest: Vec<GuestLiveMount>,
+    /// The scratch disks' drives, in name order, after the template's data disks: each names
+    /// its shape's shared base, over which the start's assembly lays the sandbox's delta.
+    pub data_disks: Vec<agentrun_vmm_ir::DataDisk>,
+    /// The scratch disks as the guest mounts them, each at its drive's position among
+    /// `data_disks`.
+    pub scratch: Vec<agentrun_mounts::GuestScratch>,
+    /// The guest's mount of each scratch disk, once the VM's drives are laid out.
+    pub blocks: Vec<agentrun_guest_wire::operations::MountBlockRequest>,
+    /// The live filesystems' virtio-fs devices, which join a boot's specification.
+    pub filesystems: Vec<agentrun_vmm_ir::FsAttachment>,
+    /// The live filesystems as the readiness barrier mounts them.
+    pub guest_filesystems: Vec<agentrun_mounts::plane::GuestFilesystem>,
+}
+
+/// What a capture has the guest unmount before it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CaptureUnmounts {
+    /// The live mounts the guest unmounts strictly; the capture's release stops their servers.
+    pub live: Vec<String>,
+    /// The scratch disks the guest unmounts strictly, in name order: the capture drops them.
+    pub scratch: Vec<agentrun_mounts::GuestScratch>,
+}
+
+impl CaptureUnmounts {
+    /// Whether the guest unmounts nothing.
+    pub fn is_empty(&self) -> bool {
+        self.live.is_empty() && self.scratch.is_empty()
+    }
+}
+
+/// Why a start's or a take's live mounts were refused.
+#[derive(Debug)]
+pub enum MountRefusal {
+    /// A provider has no room for them now: a take gives its stock back.
+    NoRoom {
+        /// The provider.
+        provider: String,
+        /// Why.
+        reason: String,
+    },
+    /// The node can never serve them: another node may.
+    Infeasible {
+        /// What was refused.
+        reason: String,
+    },
+    /// The plane failed.
+    Failed(BoxError),
+}
+
+impl std::fmt::Display for MountRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            MountRefusal::NoRoom { provider, reason } => {
+                write!(f, "provider {provider} has no room: {reason}")
+            }
+            MountRefusal::Infeasible { reason } => write!(f, "{reason}"),
+            MountRefusal::Failed(error) => write!(f, "the mount plane failed: {error}"),
+        }
+    }
+}
+
+/// The mount plane as the lifecycle drives it: whether a sandbox can be captured, the detach of
+/// its filesystem mounts around a capture, and their release.
+pub trait MountPlane: Send + Sync {
+    /// Refuses a capture of a sandbox whose mounts cannot be captured.
+    fn capturable(&self, sandbox: SandboxId) -> Result<(), String>;
+    /// Detaches the sandbox's filesystem mounts before a capture.
+    fn detach(&self, sandbox: SandboxId) -> Result<(), BoxError>;
+    /// Attaches them again after a capture the guest runs on from.
+    fn reattach(&self, sandbox: SandboxId) -> Result<(), BoxError>;
+    /// Releases the sandbox's mount sessions after its run ended.
+    fn release(&self, sandbox: SandboxId) -> Result<(), BoxError>;
+
+    /// Admits a start's or a take's mounts before anything is written, as what `start` may
+    /// carry: each provider is registered and has room, which the sandbox holds until its
+    /// release.
+    fn admit_live(
+        &self,
+        _sandbox: SandboxId,
+        _start: agentrun_mounts::StartKind,
+        mounts: &LiveMounts,
+    ) -> Result<(), MountRefusal> {
+        if mounts.is_empty() {
+            Ok(())
+        } else {
+            Err(MountRefusal::Infeasible {
+                reason: "this node runs no mount plane".to_owned(),
+            })
+        }
+    }
+
+    /// Sets up the admitted live mounts under `operation`: their rows, their servers, armed for
+    /// the run at `generation` of `tenancy`.
+    fn set_up_live(
+        &self,
+        _sandbox: SandboxId,
+        _operation: OperationId,
+        _tenancy: agentrun_identity::Tenancy,
+        _generation: agentrun_identity::ExecutionGeneration,
+    ) -> Result<MountedLive, BoxError> {
+        Ok(MountedLive::default())
+    }
+
+    /// What a capture has the guest unmount before it, while the network still reaches the
+    /// live mounts' servers: each live mount under `detach_on_pause`, and, where the capture
+    /// drops them, each scratch disk.
+    fn capture_unmounts(&self, _sandbox: SandboxId, _drops_scratch: bool) -> CaptureUnmounts {
+        CaptureUnmounts::default()
+    }
+
+    /// Holds the guest's mounts of the scratch disks a capture's unmount parked, for the guest
+    /// to mount again where it runs on from the capture.
+    fn hold_remounts(
+        &self,
+        _sandbox: SandboxId,
+        _blocks: Vec<agentrun_guest_wire::operations::MountBlockRequest>,
+    ) {
+    }
+
+    /// The live filesystems a checkpoint of `sandbox` detaches around its capture and attaches
+    /// again after it: each device and where the guest mounts it, in name order. None on a
+    /// backend whose guests mount nothing.
+    fn checkpoint_filesystems(
+        &self,
+        _sandbox: SandboxId,
+    ) -> Vec<agentrun_mounts::checkpoint::LiveFilesystem> {
+        Vec::new()
+    }
+
+    /// Holds the live filesystems a capture detached, for the run that goes on from it to
+    /// attach again.
+    fn hold_detached(
+        &self,
+        _sandbox: SandboxId,
+        _filesystems: Vec<agentrun_mounts::checkpoint::LiveFilesystem>,
+    ) {
+    }
+
+    /// Takes what [`MountPlane::hold_detached`] held.
+    fn take_detached(
+        &self,
+        _sandbox: SandboxId,
+    ) -> Vec<agentrun_mounts::checkpoint::LiveFilesystem> {
+        Vec::new()
+    }
+
+    /// Takes what [`MountPlane::hold_remounts`] held.
+    fn take_remounts(
+        &self,
+        _sandbox: SandboxId,
+    ) -> Vec<agentrun_guest_wire::operations::MountBlockRequest> {
+        Vec::new()
+    }
+
+    /// The guest mounted its live mounts: they are active.
+    /// Restores what a restarted process knows of `sandbox`'s mounts from its row: the live
+    /// mounts its start admitted and their capture policy, so a paused sandbox whose servers
+    /// were released resumes with them and a capture follows its policy, and the scratch disks
+    /// a restore's checkpoint carried, so a capture drops them.
+    fn restore(&self, _sandbox: SandboxId, _mounts: &LiveMounts) {}
+
+    /// The sandboxes whose mounts the plane holds (what the ledger read back included).
+    fn holders(&self) -> Vec<SandboxId> {
+        Vec::new()
+    }
+
+    fn activate(&self, _sandbox: SandboxId) -> Result<(), BoxError> {
+        Ok(())
+    }
+}
+
+/// A node with no mount plane: no sandbox declares a mount.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoMounts;
+
+impl MountPlane for NoMounts {
+    fn capturable(&self, _sandbox: SandboxId) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn detach(&self, _sandbox: SandboxId) -> Result<(), BoxError> {
+        Ok(())
+    }
+
+    fn reattach(&self, _sandbox: SandboxId) -> Result<(), BoxError> {
+        Ok(())
+    }
+
+    fn release(&self, _sandbox: SandboxId) -> Result<(), BoxError> {
+        Ok(())
+    }
+}
+
+/// The data-plane sessions of a sandbox, as the network process reports them: idle pause reads
+/// them.
+pub trait SessionActivity: Send + Sync {
+    /// Whether a data-plane session of the sandbox is open.
+    fn has_open_session(&self, sandbox: SandboxId) -> bool;
+    /// When the sandbox's last data-plane session closed, in Unix milliseconds.
+    fn last_session_close_ms(&self, sandbox: SandboxId) -> Option<i64>;
+}
+
+/// A node with no data plane: no session is ever open.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoSessions;
+
+impl SessionActivity for NoSessions {
+    fn has_open_session(&self, _sandbox: SandboxId) -> bool {
+        false
+    }
+
+    fn last_session_close_ms(&self, _sandbox: SandboxId) -> Option<i64> {
+        None
+    }
+}
+
+/// Publication and archives as the lifecycle drives them: a kill and a resume stop a sandbox's
+/// publication in flight; a publication's steps run through the remote process.
+pub trait Publication: Send + Sync {
+    /// Stops the sandbox's publication or archive in flight, if one runs.
+    fn stop(&self, sandbox: SandboxId) -> Result<(), BoxError>;
+
+    /// Carries out one step of the publication of `artifact` (a checkpoint of `sandbox`) under
+    /// the job's `fence`; answers the step's outcome record.
+    fn publish(
+        &self,
+        _sandbox: SandboxId,
+        _artifact: ArtifactId,
+        _fence: u64,
+        _step: &serde_json::Value,
+    ) -> Result<serde_json::Value, BoxError> {
+        Err(BoxError::new(crate::error::EngineError::Unsupported {
+            what: "a publication on a node that publishes nothing".to_owned(),
+            location: snafu::location!(),
+        }))
+    }
+
+    /// The node recorded the outcome of the job's last step: the publisher forgets it.
+    fn acknowledge(&self, _artifact: ArtifactId, _fence: u64) -> Result<(), BoxError> {
+        Ok(())
+    }
+
+    /// Stops whatever step of the job of `artifact` runs under `fence` or below: the job was
+    /// cancelled.
+    fn cancel(&self, _artifact: ArtifactId, _fence: u64) -> Result<(), BoxError> {
+        Ok(())
+    }
+
+    /// Gives up the uploads a job that ended left open: each object key and its upload.
+    fn abort_uploads(
+        &self,
+        _uploads: &std::collections::BTreeMap<String, String>,
+    ) -> Result<(), BoxError> {
+        Ok(())
+    }
+
+    /// Whether the publisher carries a running handoff's rounds: it encodes each round as one
+    /// more generation of the memory chain named for the handoff's checkpoint, and the stop's
+    /// capture over that chain. Where it does not, a handoff takes no round and its stop
+    /// captures every page.
+    fn encodes_rounds(&self) -> bool {
+        false
+    }
+
+    /// Encodes one round of a running handoff: its pages as one more generation over the
+    /// round before, and the root's chain at its cut, laid out for the node's peers.
+    fn encode_round(&self, round: &RoundEncode<'_>) -> Result<EncodedRound, BoxError> {
+        let _ = round;
+        Err(BoxError::new(crate::error::EngineError::Unsupported {
+            what: "a round's encode on a node that encodes no round".to_owned(),
+            location: snafu::location!(),
+        }))
+    }
+
+    /// Encodes the held capture taken after a running handoff's rounds as the last generation
+    /// of their chain; answers the chain.
+    fn encode_stop(
+        &self,
+        stop: &StopEncode<'_>,
+    ) -> Result<agentrun_identity::ChainIdentity, BoxError> {
+        let _ = stop;
+        Err(BoxError::new(crate::error::EngineError::Unsupported {
+            what: "a stop's encode on a node that encodes no round".to_owned(),
+            location: snafu::location!(),
+        }))
+    }
+}
+
+/// The held capture of a running handoff taken after rounds, to encode as the last generation
+/// of the rounds' chain.
+#[derive(Clone, Copy, Debug)]
+pub struct StopEncode<'a> {
+    /// The handoff's checkpoint, which the chain is named for.
+    pub artifact: ArtifactId,
+    /// The capture's directory.
+    pub dir: &'a std::path::Path,
+    /// The layout of its memory: the diff file, the VMM's state and the regions.
+    pub layout: &'a agentrun_vmm_driver::MemoryImageLayout,
+    /// The CPU template the checkpoint names.
+    pub cpu_template: &'a str,
+    /// The chain of the last round.
+    pub parent: agentrun_identity::ChainIdentity,
+}
+
+/// One round of a running handoff to encode.
+#[derive(Clone, Copy, Debug)]
+pub struct RoundEncode<'a> {
+    /// The sandbox moved.
+    pub sandbox: SandboxId,
+    /// The handoff's checkpoint, which the chain is named for.
+    pub artifact: ArtifactId,
+    /// The round's number, from 1.
+    pub round: u32,
+    /// The directory the driver wrote the round into.
+    pub dir: &'a std::path::Path,
+    /// The chain of the round before; none at the first round.
+    pub parent: Option<agentrun_identity::ContentDigest>,
+    /// The root's cut at this round, where it was cut.
+    pub root_cut: Option<&'a agentrun_vmm_driver::RootCut>,
+}
+
+/// An encoded round.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EncodedRound {
+    /// The memory chain's document, the round its newest generation.
+    pub memory_chain: agentrun_identity::ContentDigest,
+    /// The root's chain document at the round's cut, where it was cut and published.
+    pub rootfs_chain: Option<agentrun_identity::ContentDigest>,
+}
+
+/// `archives:handoff-round`: the target of a running handoff is asked to fetch a round.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HandoffRound {
+    /// The migration.
+    pub migration: agentrun_identity::Uuid,
+    /// The sandbox moved.
+    pub sandbox: SandboxId,
+    /// The handoff's checkpoint.
+    pub artifact: ArtifactId,
+    /// The round's number, from 1.
+    pub round: u32,
+    /// The round's memory chain.
+    pub memory_chain: agentrun_identity::ContentDigest,
+    /// The root's chain at the round's cut.
+    pub rootfs_chain: Option<agentrun_identity::ContentDigest>,
+    /// When the target gives the fetch up, Unix milliseconds.
+    pub deadline_ms: i64,
+}
+
+/// What the target's fetch of a round came to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RoundFetched {
+    /// The objects the round names.
+    pub objects: u64,
+    /// Their bytes.
+    pub bytes: u64,
+    /// The bytes the target took from the source.
+    pub fetched_bytes: u64,
+}
+
+/// An archive's attempt as the node commits or abandons it in the control store.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArchiveAttempt {
+    /// The paused sandbox.
+    pub sandbox: SandboxId,
+    /// The checkpoint archived.
+    pub artifact: ArtifactId,
+    /// The run's tenancy.
+    pub tenancy: u64,
+    /// The attempt's number.
+    pub attempt: u32,
+    /// The archived pause's operation, where an operation owns the archive.
+    pub operation: Option<OperationId>,
+    /// The attempt's `commit_not_after`, Unix milliseconds.
+    pub commit_not_after_ms: i64,
+    /// The publication's root, where it is stored.
+    pub location: Option<String>,
+    /// The copies the root binds.
+    pub copies: Vec<agentrun_publication::SentCopy>,
+    /// A handoff's canonical root, kept for the node's peers (its publication went to no
+    /// origin).
+    pub held_root: Option<String>,
+    /// The manifest's digest.
+    pub manifest_digest: Option<agentrun_identity::ContentDigest>,
+    /// The handoff the archive commits, where it commits one: its commit is
+    /// `archives:handoff`.
+    pub handoff: Option<crate::engine::HandoffRecord>,
+}
+
+/// A decoded answer of the control store to an archive's commit or abandon.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ArchiveAnswer {
+    /// The archive committed: the sandbox is archived.
+    Committed,
+    /// Another archive superseded this one: the sandbox stays paused.
+    Superseded,
+    /// The sandbox was deleted: the node kills it.
+    Deleted,
+    /// The attempt was abandoned.
+    Abandoned,
+    /// The attempt passed its `commit_not_after`: settled through an abandon.
+    Expired,
+    /// A handoff's commit the cell refused before asking the store (the target refused to
+    /// hold the closure): settled through an abandon, since an earlier copy of the commit may
+    /// have applied.
+    Refused,
+}
+
+/// A replica round's commit, as the owner node sends it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplicaRound {
+    /// The protected sandbox.
+    pub sandbox: SandboxId,
+    /// The run's tenancy.
+    pub tenancy: u64,
+    /// The round.
+    pub round: u64,
+    /// The round's checkpoint (the recovery checkpoint of the round's operation).
+    pub artifact: ArtifactId,
+    /// The round's operation.
+    pub operation: OperationId,
+    /// The publication's root.
+    pub location: Option<String>,
+    /// The copies the root binds.
+    pub copies: Vec<agentrun_publication::SentCopy>,
+    /// The manifest's digest.
+    pub manifest_digest: Option<agentrun_identity::ContentDigest>,
+}
+
+/// A decoded answer to a replica commit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ReplicaAnswer {
+    /// The anchor holds the round's replica.
+    Committed,
+    /// An earlier round than the anchor holds: the round is dropped.
+    Stale,
+    /// A resume of the sandbox is pending: the round is dropped and the next is tried.
+    Pending,
+    /// The anchor moved on (another owner or tenancy, an archive): the rounds of this tenancy
+    /// stop.
+    Superseded,
+    /// The sandbox is deleted: the rounds stop.
+    Deleted,
+}
+
+/// The node-to-cell calls of an archive. A transport error is never an answer: the node sends
+/// the call again.
+pub trait ArchiveAuthority: Send + Sync {
+    /// Whether the node archives at all: a managed node that reaches its control store.
+    fn available(&self) -> bool;
+    /// `archives:commit`.
+    fn commit(&self, attempt: &ArchiveAttempt) -> Result<ArchiveAnswer, BoxError>;
+    /// `archives:abandon`.
+    fn abandon(&self, attempt: &ArchiveAttempt) -> Result<ArchiveAnswer, BoxError>;
+    /// `archives:fail`, best effort: tells the archive's operation why it ended.
+    fn fail(&self, attempt: &ArchiveAttempt, reason: &str) -> Result<(), BoxError>;
+    /// Whether a handoff's closure reaches its target over the peer transport alone: the node
+    /// states a peer endpoint, which the target's hold imports from. Else the handoff's
+    /// publication goes to the origin, which the target reads.
+    fn handoffs_to_peers(&self) -> bool {
+        false
+    }
+    /// `archives:handoff`: the commit of a handoff's attempt.
+    fn handoff(&self, attempt: &ArchiveAttempt) -> Result<ArchiveAnswer, BoxError> {
+        let _ = attempt;
+        Err(no_archives())
+    }
+    /// `archives:fail` of a handoff, best effort: tells the migration why the sandbox did not
+    /// move and where it is.
+    fn fail_handoff(
+        &self,
+        attempt: &ArchiveAttempt,
+        failure: crate::entry::HandoffFailure,
+    ) -> Result<(), BoxError> {
+        let _ = (attempt, failure);
+        Ok(())
+    }
+    /// `archives:handoff-round`: the cell asks the plan's target to fetch a round of a running
+    /// handoff from this node. An error is a round the target did not take.
+    fn handoff_round(&self, round: &HandoffRound) -> Result<RoundFetched, BoxError> {
+        let _ = round;
+        Err(no_archives())
+    }
+    /// `replicas:commit`: the round's replica on the anchor.
+    fn replica_commit(&self, round: &ReplicaRound) -> Result<ReplicaAnswer, BoxError> {
+        let _ = round;
+        Err(no_archives())
+    }
+    /// `replicas:release`: the owner ended the run on its own; answers whether the anchor let
+    /// the replica go (`false`: superseded).
+    fn replica_release(&self, sandbox: SandboxId, tenancy: u64) -> Result<bool, BoxError> {
+        let _ = (sandbox, tenancy);
+        Err(no_archives())
+    }
+}
+
+/// A node with no control store to archive to: a standalone node.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoArchives;
+
+impl ArchiveAuthority for NoArchives {
+    fn available(&self) -> bool {
+        false
+    }
+
+    fn commit(&self, _attempt: &ArchiveAttempt) -> Result<ArchiveAnswer, BoxError> {
+        Err(no_archives())
+    }
+
+    fn abandon(&self, _attempt: &ArchiveAttempt) -> Result<ArchiveAnswer, BoxError> {
+        Err(no_archives())
+    }
+
+    fn fail(&self, _attempt: &ArchiveAttempt, _reason: &str) -> Result<(), BoxError> {
+        Ok(())
+    }
+}
+
+fn no_archives() -> BoxError {
+    BoxError::new(crate::error::EngineError::Unsupported {
+        what: "an archive on a node with no control store".to_owned(),
+        location: snafu::location!(),
+    })
+}
+
+/// A node that publishes nothing.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoPublication;
+
+impl Publication for NoPublication {
+    fn stop(&self, _sandbox: SandboxId) -> Result<(), BoxError> {
+        Ok(())
+    }
+}

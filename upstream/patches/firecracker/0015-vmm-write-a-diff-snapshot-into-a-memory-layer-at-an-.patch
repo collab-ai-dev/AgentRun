@@ -1,0 +1,427 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Wed, 2 Dec 2026 08:14:34 +0800
+Subject: [PATCH] vmm: write a diff snapshot into a memory layer at an offset
+
+A pause writes a checkpoint's memory as a layer of the node's local COW
+format, whose header and map come before its pages; upstream sizes the
+memory file to the memory and writes each page at its own offset.
+
+`PUT /snapshot/create` takes `mem_file_offset: u64` (optional) and
+`mem_file_direct: bool` (default false). With either:
+
+- Only `snapshot_type: "Diff"` is accepted.
+- The VMM opens the existing memory file write-only, and never creates,
+  truncates or resizes it; its length must be at least the offset plus
+  the memory's size, else the request answers 400.
+- It writes each dirty page at the offset plus the page's own offset in
+  the memory file, skipping clean ranges and unplugged slots by
+  seeking. With `mem_file_direct` the file is opened `O_DIRECT` (the
+  offset must then be a multiple of the page size), so the VMM's cgroup,
+  which already holds the guest's pages, is charged no second copy of
+  each in the page cache.
+- Each write is at most 16 MiB: a direct write pins what it names, and
+  one run of pages could otherwise pin gigabytes.
+- It syncs the file only with `sync_snapshot_files`.
+
+The VM must be paused, as upstream requires. On success the device
+dirty record is reset; on failure KVM's bitmap is stored back into it.
+The memory file is written after the state file, so a failed memory
+write leaves the state file written.
+
+Logic in `src/vmm/src/vstate/snapshot_layer.rs`.
+---
+ src/firecracker/src/api_server/mod.rs         |   4 +
+ .../src/api_server/request/snapshot.rs        |   6 +
+ src/vmm/src/persist.rs                        |   5 +
+ src/vmm/src/rpc_interface.rs                  |   2 +
+ src/vmm/src/vmm_config/snapshot.rs            |   7 +
+ src/vmm/src/vstate/mod.rs                     |   2 +
+ src/vmm/src/vstate/snapshot_layer.rs          | 244 ++++++++++++++++++
+ src/vmm/tests/integration_tests.rs            |   2 +
+ 8 files changed, 272 insertions(+)
+ create mode 100644 src/vmm/src/vstate/snapshot_layer.rs
+
+diff --git a/src/firecracker/src/api_server/mod.rs b/src/firecracker/src/api_server/mod.rs
+index ecc1118..f1db670 100644
+--- a/src/firecracker/src/api_server/mod.rs
++++ b/src/firecracker/src/api_server/mod.rs
+@@ -278,6 +278,8 @@ mod tests {
+                 snapshot_path: PathBuf::new(),
+                 mem_file_path: PathBuf::new(),
+                 sync_snapshot_files: true,
++                mem_file_offset: None,
++                mem_file_direct: false,
+             })),
+             start_time_us,
+         );
+@@ -292,6 +294,8 @@ mod tests {
+                 snapshot_path: PathBuf::new(),
+                 mem_file_path: PathBuf::new(),
+                 sync_snapshot_files: true,
++                mem_file_offset: None,
++                mem_file_direct: false,
+             })),
+             start_time_us,
+         );
+diff --git a/src/firecracker/src/api_server/request/snapshot.rs b/src/firecracker/src/api_server/request/snapshot.rs
+index ae99b53..620c206 100644
+--- a/src/firecracker/src/api_server/request/snapshot.rs
++++ b/src/firecracker/src/api_server/request/snapshot.rs
+@@ -151,6 +151,8 @@ mod tests {
+             snapshot_path: PathBuf::from("foo"),
+             mem_file_path: PathBuf::from("bar"),
+             sync_snapshot_files: true,
++            mem_file_offset: None,
++            mem_file_direct: false,
+         };
+         assert_eq!(
+             vmm_action_from_request(parse_put_snapshot(&Body::new(body), Some("create")).unwrap()),
+@@ -168,6 +170,8 @@ mod tests {
+             snapshot_path: PathBuf::from("foo"),
+             mem_file_path: PathBuf::from("bar"),
+             sync_snapshot_files: false,
++            mem_file_offset: None,
++            mem_file_direct: false,
+         };
+         assert_eq!(
+             vmm_action_from_request(parse_put_snapshot(&Body::new(body), Some("create")).unwrap()),
+@@ -183,6 +187,8 @@ mod tests {
+             snapshot_path: PathBuf::from("foo"),
+             mem_file_path: PathBuf::from("bar"),
+             sync_snapshot_files: true,
++            mem_file_offset: None,
++            mem_file_direct: false,
+         };
+         assert_eq!(
+             vmm_action_from_request(parse_put_snapshot(&Body::new(body), Some("create")).unwrap()),
+diff --git a/src/vmm/src/persist.rs b/src/vmm/src/persist.rs
+index 466cfdc..c922900 100644
+--- a/src/vmm/src/persist.rs
++++ b/src/vmm/src/persist.rs
+@@ -164,6 +164,8 @@ pub enum CreateSnapshotError {
+     SerializeMicrovmState(#[from] crate::snapshot::SnapshotError),
+     /// Cannot perform {0} on the snapshot backing file: {1}
+     SnapshotBackingFile(&'static str, io::Error),
++    /// Cannot write the memory into a layer: {0}
++    Layer(crate::vstate::snapshot_layer::SnapshotLayerError),
+ }
+ 
+ /// Snapshot version
+@@ -194,6 +196,9 @@ pub fn create_snapshot(
+     // when asked, to keep the data path free of contention on the bitmap.
+     vmm.device_manager.commit_dirty();
+ 
++    if crate::vstate::snapshot_layer::into_layer(params) {
++        return crate::vstate::snapshot_layer::snapshot_memory_into_layer(kvm_vm, params);
++    }
+     kvm_vm.snapshot_memory_to_file(
+         &params.mem_file_path,
+         params.snapshot_type,
+diff --git a/src/vmm/src/rpc_interface.rs b/src/vmm/src/rpc_interface.rs
+index 59c4fd3..079c0e8 100644
+--- a/src/vmm/src/rpc_interface.rs
++++ b/src/vmm/src/rpc_interface.rs
+@@ -1373,6 +1373,8 @@ mod tests {
+                 snapshot_path: PathBuf::new(),
+                 mem_file_path: PathBuf::new(),
+                 sync_snapshot_files: true,
++                mem_file_offset: None,
++                mem_file_direct: false,
+             },
+         )));
+         check_unsupported(preboot_request(VmmAction::SendCtrlAltDel));
+diff --git a/src/vmm/src/vmm_config/snapshot.rs b/src/vmm/src/vmm_config/snapshot.rs
+index 146a425..9d4acd7 100644
+--- a/src/vmm/src/vmm_config/snapshot.rs
++++ b/src/vmm/src/vmm_config/snapshot.rs
+@@ -50,6 +50,13 @@ pub struct CreateSnapshotParams {
+     /// Activated virtio-block devices are always fsync'd, independently of this.
+     #[serde(default = "default_sync_snapshot_files")]
+     pub sync_snapshot_files: bool,
++    /// Where the guest memory starts in an existing memory file: a diff snapshot writes into it
++    /// at this offset, and never creates, truncates or resizes it.
++    #[serde(default)]
++    pub mem_file_offset: Option<u64>,
++    /// Whether the memory file is written with direct I/O.
++    #[serde(default)]
++    pub mem_file_direct: bool,
+ }
+ 
+ /// Default value for [CreateSnapshotParams::sync_snapshot_files].
+diff --git a/src/vmm/src/vstate/mod.rs b/src/vmm/src/vstate/mod.rs
+index b784755..2ec73b3 100644
+--- a/src/vmm/src/vstate/mod.rs
++++ b/src/vmm/src/vstate/mod.rs
+@@ -15,6 +15,8 @@ pub mod memory;
+ pub mod memory_slice;
+ /// Resource manager for devices.
+ pub mod resources;
++/// A diff snapshot written into a memory layer at an offset.
++pub mod snapshot_layer;
+ /// Module with Vcpu implementation.
+ pub mod vcpu;
+ /// vCPU threads in a cgroup the process's parent prepared.
+diff --git a/src/vmm/src/vstate/snapshot_layer.rs b/src/vmm/src/vstate/snapshot_layer.rs
+new file mode 100644
+index 0000000..bda134f
+--- /dev/null
++++ b/src/vmm/src/vstate/snapshot_layer.rs
+@@ -0,0 +1,244 @@
++// Copyright 2026 AgentRun authors.
++// SPDX-License-Identifier: Apache-2.0
++
++//! A diff snapshot written into a memory layer at an offset.
++//!
++//! A pause writes a checkpoint's memory as a layer whose header and map come before its pages, so
++//! `PUT /snapshot/create` takes `mem_file_offset`: a diff snapshot then writes each page the guest
++//! wrote at that offset plus the page's own offset in the memory file, into a file that already
++//! holds at least the offset plus the memory. The VMM opens the file write-only and never creates,
++//! truncates or resizes it; it skips clean ranges and unplugged slots by seeking. With
++//! `mem_file_direct` the file is opened with `O_DIRECT`, so the VMM's cgroup holds no page cache of
++//! the capture. Each write is at most 16 MiB: a direct write pins what it names. The file is synced
++//! only with `sync_snapshot_files`.
++
++use std::fs::{File, OpenOptions};
++use std::io::{Seek, SeekFrom};
++use std::os::unix::fs::OpenOptionsExt;
++
++use vm_memory::bitmap::BitmapSlice;
++use vm_memory::{
++    GuestMemoryBackend, GuestMemoryRegion, VolatileMemoryError, VolatileSlice, WriteVolatile,
++};
++
++use crate::arch::host_page_size;
++use crate::persist::CreateSnapshotError;
++use crate::utils::file_size::backing_size;
++use crate::vmm_config::snapshot::{CreateSnapshotParams, SnapshotType};
++use crate::vstate::memory::GuestMemoryExtension;
++use crate::vstate::vm::KvmVm;
++
++/// The largest write of a snapshot's memory.
++pub const MAX_WRITE: usize = 16 << 20;
++
++/// Errors of a snapshot into a layer.
++#[derive(Debug, thiserror::Error, displaydoc::Display)]
++pub enum SnapshotLayerError {
++    /// A memory file at an offset or with direct I/O takes a diff snapshot only
++    NotDiff,
++    /// The memory file holds {len} bytes, fewer than the offset {offset} plus the memory {memory}
++    TooShort {
++        /// The file's length.
++        len: u64,
++        /// The offset asked.
++        offset: u64,
++        /// The memory's size.
++        memory: u64,
++    },
++    /// The offset {0} of a direct write is not a multiple of the page size
++    Unaligned(u64),
++}
++
++/// Whether a snapshot writes its memory into a layer: at an offset, or with direct I/O.
++pub fn into_layer(params: &CreateSnapshotParams) -> bool {
++    params.mem_file_offset.is_some() || params.mem_file_direct
++}
++
++/// A writer that writes at most 16 MiB at a time.
++#[derive(Debug)]
++struct BoundedWriter<'a>(&'a mut File);
++
++impl WriteVolatile for BoundedWriter<'_> {
++    fn write_volatile<B: BitmapSlice>(
++        &mut self,
++        buf: &VolatileSlice<B>,
++    ) -> Result<usize, VolatileMemoryError> {
++        let piece = buf.subslice(0, buf.len().min(MAX_WRITE))?;
++        self.0.write_volatile(&piece)
++    }
++}
++
++impl Seek for BoundedWriter<'_> {
++    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
++        self.0.seek(pos)
++    }
++}
++
++/// Writes the pages the guest wrote into the existing memory file at `mem_file_offset`.
++pub fn snapshot_memory_into_layer(
++    vm: &KvmVm,
++    params: &CreateSnapshotParams,
++) -> Result<(), CreateSnapshotError> {
++    use CreateSnapshotError::{Layer, MemoryBackingFile};
++
++    if params.snapshot_type != SnapshotType::Diff {
++        return Err(Layer(SnapshotLayerError::NotDiff));
++    }
++    let offset = params.mem_file_offset.unwrap_or(0);
++    if params.mem_file_direct && !offset.is_multiple_of(host_page_size() as u64) {
++        return Err(Layer(SnapshotLayerError::Unaligned(offset)));
++    }
++    let flags = libc::O_CLOEXEC
++        | if params.mem_file_direct {
++            libc::O_DIRECT
++        } else {
++            0
++        };
++    let mut file: File = OpenOptions::new()
++        .write(true)
++        .custom_flags(flags)
++        .open(&params.mem_file_path)
++        .map_err(|err| MemoryBackingFile("open", err))?;
++    let len = backing_size(&file).map_err(|err| MemoryBackingFile("size", err))?;
++    let memory = vm
++        .guest_memory()
++        .iter()
++        .map(|region| region.len())
++        .sum::<u64>();
++    if offset.checked_add(memory).is_none_or(|end| len < end) {
++        return Err(Layer(SnapshotLayerError::TooShort {
++            len,
++            offset,
++            memory,
++        }));
++    }
++    file.seek(SeekFrom::Start(offset))
++        .map_err(|err| MemoryBackingFile("seek", err))?;
++    let dirty_bitmap = vm.get_dirty_bitmap()?;
++    // On success the device record is reset; on failure KVM's bitmap is stored back into it.
++    vm.guest_memory()
++        .dump_dirty(&mut BoundedWriter(&mut file), &dirty_bitmap)?;
++    if params.sync_snapshot_files {
++        file.sync_all()
++            .map_err(|err| MemoryBackingFile("sync_all", err))?;
++    }
++    Ok(())
++}
++
++#[cfg(test)]
++mod tests {
++    use std::io::Read;
++
++    use vm_memory::{Bytes, GuestAddress};
++    use vmm_sys_util::tempfile::TempFile;
++
++    use super::*;
++    use crate::vmm_config::machine_config::HugePageConfig;
++    use crate::vstate::vm::tests::setup_vm;
++
++    fn tracked_vm(len: usize) -> KvmVm {
++        let mut vm = setup_vm();
++        let regions =
++            crate::vstate::memory::anonymous(&[(GuestAddress(0), len)], true, HugePageConfig::None)
++                .unwrap();
++        vm.register_dram_memory_regions(regions).unwrap();
++        vm
++    }
++
++    fn params(
++        path: &std::path::Path,
++        offset: Option<u64>,
++        kind: SnapshotType,
++    ) -> CreateSnapshotParams {
++        CreateSnapshotParams {
++            snapshot_type: kind,
++            snapshot_path: path.to_path_buf(),
++            mem_file_path: path.to_path_buf(),
++            sync_snapshot_files: false,
++            mem_file_offset: offset,
++            mem_file_direct: false,
++        }
++    }
++
++    #[test]
++    fn test_diff_into_a_layer_at_an_offset() {
++        let vm = tracked_vm(1 << 20);
++        let page = host_page_size() as u64;
++        vm.guest_memory()
++            .write_slice(&[0xab; 16], GuestAddress(2 * page))
++            .unwrap();
++        let file = TempFile::new().unwrap();
++        let offset = 8192;
++        file.as_file().set_len(offset + (1 << 20) + 4096).unwrap();
++        snapshot_memory_into_layer(
++            &vm,
++            &params(file.as_path(), Some(offset), SnapshotType::Diff),
++        )
++        .unwrap();
++        // Never resized.
++        assert_eq!(
++            file.as_file().metadata().unwrap().len(),
++            offset + (1 << 20) + 4096
++        );
++        let mut bytes = Vec::new();
++        File::open(file.as_path())
++            .unwrap()
++            .read_to_end(&mut bytes)
++            .unwrap();
++        let at = usize::try_from(offset + 2 * page).unwrap();
++        assert_eq!(&bytes[at..at + 16], &[0xab; 16]);
++        // A clean page is a hole: never written.
++        assert!(bytes[..at].iter().all(|&b| b == 0));
++    }
++
++    #[test]
++    fn test_full_into_a_layer_is_refused() {
++        let vm = tracked_vm(1 << 20);
++        let file = TempFile::new().unwrap();
++        file.as_file().set_len(2 << 20).unwrap();
++        assert!(matches!(
++            snapshot_memory_into_layer(&vm, &params(file.as_path(), Some(0), SnapshotType::Full)),
++            Err(CreateSnapshotError::Layer(SnapshotLayerError::NotDiff))
++        ));
++    }
++
++    #[test]
++    fn test_short_file_is_refused() {
++        let vm = tracked_vm(1 << 20);
++        let file = TempFile::new().unwrap();
++        file.as_file().set_len(1 << 20).unwrap();
++        assert!(matches!(
++            snapshot_memory_into_layer(
++                &vm,
++                &params(file.as_path(), Some(4096), SnapshotType::Diff)
++            ),
++            Err(CreateSnapshotError::Layer(
++                SnapshotLayerError::TooShort { .. }
++            ))
++        ));
++    }
++
++    #[test]
++    fn test_missing_file_is_not_created() {
++        let vm = tracked_vm(1 << 20);
++        let dir = vmm_sys_util::tempdir::TempDir::new().unwrap();
++        let path = dir.as_path().join("missing");
++        snapshot_memory_into_layer(&vm, &params(&path, Some(0), SnapshotType::Diff)).unwrap_err();
++        assert!(!path.exists());
++    }
++
++    #[test]
++    fn test_bounded_writer_writes_at_most_16_mib() {
++        let file = TempFile::new().unwrap();
++        let mut handle = file.into_file();
++        let mut data = vec![1u8; MAX_WRITE + 4096];
++        // SAFETY: the buffer outlives the slice.
++        let slice = unsafe { VolatileSlice::new(data.as_mut_ptr(), data.len()) };
++        let written = BoundedWriter(&mut handle).write_volatile(&slice).unwrap();
++        assert!(written <= MAX_WRITE);
++        BoundedWriter(&mut handle)
++            .write_all_volatile(&slice.offset(written).unwrap())
++            .unwrap();
++        assert_eq!(handle.metadata().unwrap().len(), data.len() as u64);
++    }
++}
+diff --git a/src/vmm/tests/integration_tests.rs b/src/vmm/tests/integration_tests.rs
+index d11e407..2d84b87 100644
+--- a/src/vmm/tests/integration_tests.rs
++++ b/src/vmm/tests/integration_tests.rs
+@@ -321,6 +321,8 @@ fn verify_create_snapshot(
+         snapshot_path: snapshot_file.as_path().to_path_buf(),
+         mem_file_path: memory_file.as_path().to_path_buf(),
+         sync_snapshot_files: true,
++        mem_file_offset: None,
++        mem_file_direct: false,
+     };
+ 
+     controller

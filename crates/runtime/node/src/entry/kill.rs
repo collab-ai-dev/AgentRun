@@ -1,0 +1,300 @@
+//! Kill: it ends a sandbox in any state.
+//!
+//! A kill cancels a running create or restore before it takes the lock, journals itself with
+//! the `killing` row, closes egress, ends the VM (the driver answers once the VMM has its kill
+//! signal and exited) and commits `ended`. Where the store refuses the `killing` write, the kill
+//! remembers itself in the run directory first and stops the VM anyway; the sweep records it.
+
+use std::sync::Arc;
+
+use agentrun_error::Disposition;
+use agentrun_identity::{OperationId, SandboxId};
+use agentrun_node_store::{NodeState, OperationDraft, SandboxEntry, WriterUse};
+use agentrun_vmm_driver::Driver;
+use agentrun_vmm_driver::discovery::AdoptionExpectation;
+
+use crate::engine::{
+    Access, Core, Engine, ErrorRecord, LiveVm, OperationRequest, UnrecordedKill, applied, begin,
+    failed, replay,
+};
+use crate::entry::{Mutation, SandboxView, check_run, ended_draft};
+use crate::error::{EngineError, NotFoundSnafu, NotHeldSnafu, Result};
+use crate::kp;
+
+/// What a kill answered.
+#[derive(Clone, Debug)]
+pub enum KillOutcome {
+    /// The run ended: the ended row.
+    Ended(SandboxView),
+    /// The VM was stopped and the kill stands, but the store could not record it yet: the sweep
+    /// records it once the store takes writes.
+    Unrecorded(SandboxId),
+}
+
+impl<D: Driver + 'static> Engine<D> {
+    /// Kills a sandbox.
+    pub fn kill(&self, sandbox: SandboxId, mutation: Mutation) -> Result<KillOutcome> {
+        let core = &self.core;
+        core.check_alive()?;
+        let cancelled = core.attempts.cancel(&sandbox);
+        let _lock = core.lock(sandbox, Access::Kill)?;
+        if let Some(entry) = core.operation(&sandbox, &mutation.operation_id)? {
+            if entry.record.digest != Some(mutation.digest) {
+                return Err(EngineError::IdempotencyConflict {
+                    operation: mutation.operation_id,
+                    location: snafu::location!(),
+                });
+            }
+            replay(&entry)?;
+            let row = core
+                .row_any(&sandbox)?
+                .ok_or_else(|| NotFoundSnafu { sandbox }.build())?;
+            return Ok(KillOutcome::Ended(self.view(row)));
+        }
+        let entry = core
+            .row_any(&sandbox)?
+            .ok_or_else(|| NotFoundSnafu { sandbox }.build())?;
+        if entry.state == NodeState::Ended {
+            return if cancelled {
+                Ok(KillOutcome::Ended(self.view(entry)))
+            } else {
+                NotHeldSnafu { sandbox }.fail()
+            };
+        }
+        check_run(&entry, mutation.run)?;
+        // A VM held at a handoff's stop ends with the run.
+        self.end_held(&sandbox, mutation.operation_id);
+        if let Err(error) = core.publication.stop(sandbox) {
+            tracing::warn!(%sandbox, %error, "a publication of a killed sandbox did not stop");
+        }
+        let operation = begin(
+            mutation.operation_id,
+            sandbox,
+            &OperationRequest::Kill,
+            Some(mutation.digest),
+        )?;
+        let prior = entry.state;
+        let mut killing = entry.to_draft();
+        killing.state = NodeState::Killing;
+        killing.updated_at_ms = core.now_ms();
+        let journaled = core.journal(WriterUse::Step, &operation, Some(killing));
+        let killing = match journaled {
+            Ok(_) => core
+                .row(&sandbox)
+                .ok_or_else(|| NotFoundSnafu { sandbox }.build())?,
+            Err(error) if error.is_store_degraded() => {
+                return self.kill_unrecorded(&entry, mutation, error);
+            }
+            Err(error) => return Err(error),
+        };
+        kp::kp_k1(&mutation.operation_id);
+        let unfiled = matches!(
+            prior,
+            NodeState::Quarantined | NodeState::Creating | NodeState::Restoring
+        );
+        match end_run(
+            core,
+            &killing,
+            &mutation.operation_id,
+            Some(&operation),
+            None,
+            unfiled,
+        ) {
+            Ok(ended) => {
+                // A pause's encode ends with the paused state: a later encode writes nothing.
+                if prior == NodeState::Paused {
+                    crate::entry::encode::end_pause_encode(core, sandbox);
+                }
+                Ok(KillOutcome::Ended(self.view(ended)))
+            }
+            Err(error) => {
+                // The VM would not stop: a healthy run runs on, any other is quarantined.
+                let mut draft = killing.to_draft();
+                draft.state = if prior == NodeState::Running {
+                    NodeState::Running
+                } else {
+                    NodeState::Quarantined
+                };
+                draft.updated_at_ms = core.now_ms();
+                let record = failed(
+                    &operation,
+                    Disposition::StillRunning,
+                    &ErrorRecord::of(&error),
+                    core.now_ms(),
+                )?;
+                core.commit(
+                    &mutation.operation_id,
+                    WriterUse::Step,
+                    sandbox,
+                    Some(draft),
+                    &[record],
+                    None,
+                )?;
+                Err(error)
+            }
+        }
+    }
+
+    /// The store refused the `killing` write: remember the kill, then stop the VM anyway.
+    fn kill_unrecorded(
+        &self,
+        entry: &Arc<SandboxEntry>,
+        mutation: Mutation,
+        refused: EngineError,
+    ) -> Result<KillOutcome> {
+        let core = &self.core;
+        let sandbox = entry.sandbox_id;
+        let kill = UnrecordedKill {
+            sandbox_id: sandbox,
+            operation_id: mutation.operation_id,
+            request: mutation.digest.to_string(),
+        };
+        if let Err(error) = core.unrecorded.remember(&kill) {
+            tracing::error!(%sandbox, %error, "an unrecorded kill cannot be remembered; the VM keeps running");
+            return Err(refused);
+        }
+        core.gate.kill_unrecorded(sandbox);
+        let _ = core.network.close_egress(sandbox);
+        let Some(live) = core.live.take(&sandbox) else {
+            return Ok(KillOutcome::Unrecorded(sandbox));
+        };
+        match core.end_vm(mutation.operation_id, live) {
+            Ok(()) => Ok(KillOutcome::Unrecorded(sandbox)),
+            Err((handle, error)) => {
+                if let Some(live) = handle {
+                    core.live.file(sandbox, live);
+                }
+                if let Err(forget) = core.unrecorded.forget(&sandbox) {
+                    tracing::warn!(%sandbox, %forget, "an unrecorded kill could not be forgotten");
+                }
+                core.gate.kill_recorded(&sandbox);
+                Err(error)
+            }
+        }
+    }
+}
+
+/// Ends the run of a row the caller holds the lock of: closes egress, ends its VM (adopting it
+/// first where the node holds no handle and the row names a VMM, or `unfiled` says a VM of the
+/// row may run unfiled: a quarantined row, an interrupted start), releases its network and
+/// mounts, and commits `ended`, with `operation` applied where given. A VM that would not stop
+/// is filed again and the error answered; nothing is committed then.
+pub(crate) fn end_run<D: Driver + 'static>(
+    core: &Arc<Core<D>>,
+    entry: &Arc<SandboxEntry>,
+    operation_id: &OperationId,
+    operation: Option<&OperationDraft>,
+    reason: Option<&str>,
+    unfiled: bool,
+) -> Result<Arc<SandboxEntry>> {
+    let sandbox = entry.sandbox_id;
+    // An ended run is never stock.
+    core.stock.remove(&sandbox);
+    if let Err(error) = core.network.close_egress(sandbox) {
+        tracing::warn!(%sandbox, %error, "egress did not close");
+    }
+    let handle = match core.live.take(&sandbox) {
+        Some(live) => Some(live),
+        None if unfiled || entry.record.backend_id.is_some() => adopt_for_kill(core, entry)?,
+        None => None,
+    };
+    // A VMM that has its SIGKILL and outlives it ends the run logically: the commit keeps the
+    // run's CPU and memory charged to it until its exit.
+    let mut exiting = None;
+    if let Some(live) = handle {
+        match core.kill_vm(*operation_id, live) {
+            Ok(outliving) => exiting = outliving,
+            Err((handle, error)) => {
+                if let Some(live) = handle {
+                    core.live.file(sandbox, live);
+                }
+                return Err(error);
+            }
+        }
+    }
+    if let Err(error) = crate::entry::admit::close_admission(core, operation_id, sandbox) {
+        tracing::warn!(%sandbox, %error, "the admission of an ended run was not closed");
+    }
+    if let Err(error) = core.network.release(sandbox) {
+        tracing::warn!(%sandbox, %error, "the network of an ended run was not released");
+    }
+    if let Err(error) = core.mounts.release(sandbox) {
+        tracing::warn!(%sandbox, %error, "the mounts of an ended run were not released");
+    }
+    let now = core.now_ms();
+    let draft = ended_draft(entry, reason, true, now)?;
+    let records: Vec<OperationDraft> = operation
+        .map(|operation| applied(operation, None, now))
+        .into_iter()
+        .collect();
+    let ended = core
+        .commit(
+            operation_id,
+            WriterUse::Step,
+            sandbox,
+            Some(draft),
+            &records,
+            exiting.map(|exiting| crate::engine::Intent {
+                admission: None,
+                exiting: Some(exiting),
+            }),
+        )?
+        .ok_or_else(|| EngineError::invalid("an ended commit wrote no row"))?;
+    core.probes.lock().remove(&sandbox);
+    core.own_pauses.lock().remove(&sandbox);
+    Ok(ended)
+}
+
+/// Finds and adopts a VMM that claims the row, so a kill can end it: a quarantined row, or one
+/// whose handle the node lost. A live VMM the row names that no trustworthy claim owns cannot be
+/// ended through its driver: the kill is refused and the row keeps its VMM's name.
+fn adopt_for_kill<D: Driver + 'static>(
+    core: &Core<D>,
+    entry: &SandboxEntry,
+) -> Result<Option<LiveVm<D::Vm>>> {
+    let sandbox = entry.sandbox_id;
+    let found = core
+        .driver
+        .discover()
+        .map_err(|source| EngineError::Driver {
+            operation: "discover",
+            source,
+            location: snafu::location!(),
+        })?;
+    if let Some(owned) = found
+        .owned
+        .iter()
+        .find(|vm| vm.manifest.owner_lease.sandbox_id == sandbox)
+    {
+        let claim = &owned.manifest.owner_lease;
+        let expect = AdoptionExpectation {
+            sandbox_id: sandbox,
+            tenant: claim.tenant,
+            generation: claim.generation,
+            io_engine: None,
+            track_dirty_pages: None,
+            vmm_uid: None,
+        };
+        let vm = core
+            .driver
+            .adopt(owned, &expect)
+            .map_err(|source| EngineError::Driver {
+                operation: "adopt",
+                source,
+                location: snafu::location!(),
+            })?;
+        return Ok(Some(LiveVm {
+            vm,
+            backend_id: owned.backend_id,
+            generation: agentrun_identity::ExecutionGeneration(claim.generation),
+        }));
+    }
+    if let Some(backend) = entry.record.backend_id
+        && found.unowned.iter().any(|vm| vm.backend_id == backend)
+    {
+        return Err(EngineError::ambiguous(format!(
+            "the VMM {backend} of {sandbox} runs with no claim the node can verify; an operator ends it"
+        )));
+    }
+    Ok(None)
+}

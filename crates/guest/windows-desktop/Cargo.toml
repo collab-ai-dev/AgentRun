@@ -1,0 +1,45 @@
+[package]
+name = "agentrun-windows-desktop"
+description = "agentrun-desktop-windows: the Windows guest's one-shot desktop helper, its account, RDP listener and certificate"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "agentrun-desktop-windows"
+path = "src/main.rs"
+
+# Every dependency here runs in every Windows tenant VM that opens a desktop:
+# - desktop-protocol: the helper's request, its answer, the grant and the certificate pin;
+# - error, snafu: the error stack; allocator: the binary's allocator;
+# - serde, serde_json: the ownership record;
+# - sha2: the password's digest the record keeps, and the certificate's pin;
+# - windows-sys (Windows only): accounts, certificates, the registry, services and sessions.
+[dependencies]
+agentrun-allocator.workspace = true
+agentrun-desktop-protocol.workspace = true
+agentrun-error.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+snafu.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_NetManagement",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Registry",
+    "Win32_System_Services",
+] }
+
+[lints]
+workspace = true

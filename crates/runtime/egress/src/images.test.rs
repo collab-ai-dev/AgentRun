@@ -1,0 +1,349 @@
+use super::*;
+use crate::admission::AdmissionKey;
+use crate::export::Tree;
+use crate::nfs::{ExportServer, NFS_PROGRAM, VERSION};
+use crate::rpc::{AUTH_SYS, parse_call};
+use crate::support::sample_toolkit;
+use agentrun_node_channel::net::v1 as wire;
+use sha2::Digest as _;
+
+fn key() -> AdmissionKey {
+    AdmissionKey {
+        epoch: "e1".into(),
+        mark: 9,
+    }
+}
+
+/// Tables serving the sample toolkit as mount 0 and as the export `tools`, index 1.
+fn tables() -> (ExportTables, [u8; 32]) {
+    let image = sample_toolkit();
+    let digest: [u8; 32] = sha2::Sha256::digest(&image).into();
+    let mut tables = ExportTables::default();
+    tables.add_image_bytes(digest, Box::new(image));
+    tables
+        .set_table(
+            &key(),
+            &[
+                wire::ExportEntry {
+                    index: 0,
+                    tree: wire::ExportTree::Mounts as i32,
+                    name: "0".into(),
+                    digest: digest.to_vec(),
+                    toolkit: "tk".into(),
+                },
+                wire::ExportEntry {
+                    index: 1,
+                    tree: wire::ExportTree::Exports as i32,
+                    name: "tools".into(),
+                    digest: digest.to_vec(),
+                    toolkit: "tk".into(),
+                },
+            ],
+        )
+        .unwrap();
+    (tables, digest)
+}
+
+fn record(uid: u32, procedure: u32, arguments: &[u8]) -> Vec<u8> {
+    let mut credential = XdrOut::default();
+    credential.u32(0).opaque(b"guest").u32(uid).u32(uid).u32(0);
+    let credential = credential.into_bytes();
+    let mut out = XdrOut::default();
+    out.u32(5)
+        .u32(0)
+        .u32(2)
+        .u32(NFS_PROGRAM)
+        .u32(VERSION)
+        .u32(procedure)
+        .u32(AUTH_SYS)
+        .opaque(&credential)
+        .u32(0)
+        .u32(0);
+    let mut bytes = out.into_bytes();
+    bytes.extend_from_slice(arguments);
+    bytes
+}
+
+/// Calls `procedure` as `uid` and answers the reply's body after the accept status.
+fn ask(tables: &ExportTables, uid: u32, procedure: u32, arguments: &[u8]) -> Vec<u8> {
+    let key = key();
+    let images = TableImages::new(tables);
+    let server = ExportServer::new(tables, &key, &images);
+    let record = record(uid, procedure, arguments);
+    let reply = server.dispatch(&parse_call(&record).unwrap());
+    assert_eq!(u32::from_be_bytes(reply[24..28].try_into().unwrap()), 0);
+    reply[28..].to_vec()
+}
+
+fn with_handle(handle: &Handle, rest: impl FnOnce(&mut XdrOut)) -> Vec<u8> {
+    let mut out = XdrOut::default();
+    out.opaque(&handle.encode());
+    rest(&mut out);
+    out.into_bytes()
+}
+
+/// Looks `path` up from the root of the mounts tree; answers the handle.
+fn walk(tables: &ExportTables, uid: u32, path: &str) -> Result<Handle, u32> {
+    let mut handle = Handle::Root(Tree::Mounts);
+    for component in path.split('/').filter(|c| !c.is_empty()) {
+        let reply = ask(
+            tables,
+            uid,
+            LOOKUP,
+            &with_handle(&handle, |out| {
+                out.opaque(component.as_bytes());
+            }),
+        );
+        let mut xdr = Xdr::new(&reply);
+        let status = xdr.u32().unwrap();
+        if status != 0 {
+            return Err(status);
+        }
+        handle = Handle::decode(xdr.opaque(64).unwrap()).unwrap();
+    }
+    Ok(handle)
+}
+
+/// Skips a `fattr3`.
+fn skip_attributes(xdr: &mut Xdr<'_>) -> (u32, u32, u64, u64) {
+    let kind = xdr.u32().unwrap();
+    let mode = xdr.u32().unwrap();
+    for _ in 0..3 {
+        xdr.u32().unwrap();
+    }
+    let size = xdr.u64().unwrap();
+    xdr.u64().unwrap();
+    xdr.u32().unwrap();
+    xdr.u32().unwrap();
+    xdr.u64().unwrap();
+    let file_id = xdr.u64().unwrap();
+    for _ in 0..6 {
+        xdr.u32().unwrap();
+    }
+    (kind, mode, size, file_id)
+}
+
+#[test]
+fn a_guest_walks_reads_and_lists_a_toolkit_through_the_server() {
+    let (tables, digest) = tables();
+    let tool = walk(&tables, 1000, "0/bin/tool").unwrap();
+    let Handle::File {
+        index,
+        digest_prefix,
+        ..
+    } = tool
+    else {
+        panic!("a root");
+    };
+    assert_eq!(index, 0);
+    assert_eq!(digest_prefix, digest[..16]);
+
+    let reply = ask(&tables, 1000, GETATTR, &with_handle(&tool, |_| {}));
+    let mut xdr = Xdr::new(&reply);
+    assert_eq!(xdr.u32(), Some(0));
+    let (kind, mode, size, file_id) = skip_attributes(&mut xdr);
+    assert_eq!((kind, mode, size), (1, 0o755, 20));
+    assert_eq!(file_id, tool.file_id());
+    assert_eq!(file_id >> 32, 1, "the entry's index plus one");
+
+    let reply = ask(
+        &tables,
+        1000,
+        READ,
+        &with_handle(&tool, |out| {
+            out.u64(10).u32(100);
+        }),
+    );
+    let mut xdr = Xdr::new(&reply);
+    assert_eq!(xdr.u32(), Some(0));
+    assert_eq!(xdr.u32(), Some(1));
+    skip_attributes(&mut xdr);
+    assert_eq!(xdr.u32(), Some(10));
+    assert_eq!(xdr.u32(), Some(1), "end of file");
+    assert_eq!(xdr.opaque(100).unwrap(), b"echo tool\n");
+
+    let link = walk(&tables, 1000, "0/lib/tool").unwrap();
+    let reply = ask(&tables, 1000, READLINK, &with_handle(&link, |_| {}));
+    let mut xdr = Xdr::new(&reply);
+    assert_eq!(xdr.u32(), Some(0));
+    xdr.u32();
+    skip_attributes(&mut xdr);
+    assert_eq!(xdr.opaque(4096).unwrap(), b"../bin/tool");
+
+    // The same image under the exports tree answers its handles with its own index.
+    let mut handle = Handle::Root(Tree::Exports);
+    for component in ["tools", "bin", "tool"] {
+        let reply = ask(
+            &tables,
+            1000,
+            LOOKUP,
+            &with_handle(&handle, |out| {
+                out.opaque(component.as_bytes());
+            }),
+        );
+        let mut xdr = Xdr::new(&reply);
+        assert_eq!(xdr.u32(), Some(0));
+        handle = Handle::decode(xdr.opaque(64).unwrap()).unwrap();
+    }
+    assert!(matches!(handle, Handle::File { index: 1, .. }));
+}
+
+/// Lists `dir` with `procedure` in pages of `count` bytes; answers each name with its cookie.
+fn list_all(tables: &ExportTables, dir: &Handle, procedure: u32, count: u32) -> Vec<(String, u64)> {
+    let mut cookie = 0;
+    let mut names = Vec::new();
+    let mut pages = 0;
+    loop {
+        pages += 1;
+        assert!(pages < 1_000);
+        let reply = ask(
+            tables,
+            1000,
+            procedure,
+            &with_handle(dir, |out| {
+                out.u64(cookie).u64(0).u32(count);
+                if procedure == READDIRPLUS {
+                    out.u32(count);
+                }
+            }),
+        );
+        let mut xdr = Xdr::new(&reply);
+        assert_eq!(xdr.u32(), Some(0), "the listing's status");
+        assert_eq!(xdr.u32(), Some(1));
+        skip_attributes(&mut xdr);
+        assert_eq!(xdr.u64(), Some(0), "the verifier");
+        while xdr.u32() == Some(1) {
+            let _file_id = xdr.u64().unwrap();
+            let name = String::from_utf8(xdr.opaque(255).unwrap().to_vec()).unwrap();
+            cookie = xdr.u64().unwrap();
+            if procedure == READDIRPLUS {
+                if xdr.u32() == Some(1) {
+                    skip_attributes(&mut xdr);
+                }
+                if xdr.u32() == Some(1) {
+                    Handle::decode(xdr.opaque(64).unwrap()).unwrap();
+                }
+            }
+            names.push((name, cookie));
+        }
+        if xdr.u32() == Some(1) {
+            return names;
+        }
+    }
+}
+
+#[test]
+fn listings_page_by_cookie_and_answer_the_same_on_every_node() {
+    let (served, _) = tables();
+    let tables = served;
+    let many = walk(&tables, 1000, "0/many").unwrap();
+    for (procedure, count) in [(READDIR, 1_024), (READDIRPLUS, 4_096), (READDIR, 65_536)] {
+        let names = list_all(&tables, &many, procedure, count);
+        assert_eq!(
+            names.len(),
+            402,
+            "procedure {procedure} in pages of {count}"
+        );
+        let mut cookies: Vec<u64> = names.iter().map(|(_, cookie)| *cookie).collect();
+        let sorted = {
+            let mut sorted = cookies.clone();
+            sorted.sort_unstable();
+            sorted
+        };
+        assert_eq!(cookies, sorted, "cookies rise");
+        cookies.dedup();
+        assert_eq!(cookies.len(), 402, "cookies are distinct");
+        assert!(names.iter().any(|(name, _)| name == "file-0123"));
+    }
+    // The tree root lists its entries.
+    let root = list_all(&tables, &Handle::Root(Tree::Mounts), READDIRPLUS, 4_096);
+    let names: Vec<&str> = root.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, [".", "..", "0"]);
+
+    // A second server over the same image answers the same handles and cookies.
+    let (other, _) = self::tables();
+    assert_eq!(walk(&other, 1000, "0/many").unwrap(), many);
+    assert_eq!(
+        list_all(&other, &many, READDIR, 2_048),
+        list_all(&tables, &many, READDIR, 2_048)
+    );
+}
+
+#[test]
+fn permissions_follow_the_guest_user() {
+    let (tables, _) = tables();
+    let private = walk(&tables, 1000, "0/data/private").unwrap();
+    let read = |uid| {
+        let reply = ask(
+            &tables,
+            uid,
+            READ,
+            &with_handle(&private, |out| {
+                out.u64(0).u32(16);
+            }),
+        );
+        u32::from_be_bytes(reply[..4].try_into().unwrap())
+    };
+    assert_eq!(read(1000), 0, "the owner");
+    assert_eq!(read(0), 0, "root");
+    assert_eq!(read(2000), NfsStatus::Access as u32, "another user");
+
+    let access = |uid| {
+        let reply = ask(
+            &tables,
+            uid,
+            ACCESS,
+            &with_handle(&private, |out| {
+                out.u32(0x3f);
+            }),
+        );
+        let mut xdr = Xdr::new(&reply);
+        assert_eq!(xdr.u32(), Some(0));
+        xdr.u32();
+        skip_attributes(&mut xdr);
+        xdr.u32().unwrap()
+    };
+    assert_eq!(access(1000), 0x01, "read alone: the image is read-only");
+    assert_eq!(access(2000), 0);
+}
+
+#[test]
+fn stale_and_foreign_handles_are_refused() {
+    let (tables, _) = tables();
+    let tool = walk(&tables, 1000, "0/bin/tool").unwrap();
+    let Handle::File { digest_prefix, .. } = tool else {
+        panic!("a root");
+    };
+    // A node the image does not hold.
+    let foreign = Handle::File {
+        index: 0,
+        digest_prefix,
+        inode: 1 << 40,
+    };
+    let reply = ask(&tables, 1000, GETATTR, &with_handle(&foreign, |_| {}));
+    assert_eq!(
+        u32::from_be_bytes(reply[..4].try_into().unwrap()),
+        NfsStatus::Stale as u32
+    );
+    // An index the table does not hold.
+    let gone = Handle::File {
+        index: 7,
+        digest_prefix,
+        inode: 36,
+    };
+    let reply = ask(&tables, 1000, GETATTR, &with_handle(&gone, |_| {}));
+    assert_eq!(
+        u32::from_be_bytes(reply[..4].try_into().unwrap()),
+        NfsStatus::Stale as u32
+    );
+    // A missing name.
+    assert_eq!(
+        walk(&tables, 1000, "0/bin/nothing"),
+        Err(NfsStatus::NoEnt as u32)
+    );
+    // A file is no directory.
+    assert_eq!(
+        walk(&tables, 1000, "0/bin/tool/x"),
+        Err(NfsStatus::NotDir as u32)
+    );
+}

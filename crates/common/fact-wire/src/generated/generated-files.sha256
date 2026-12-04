@@ -1,0 +1,9 @@
+e7534ec28fb4bd6428fbcef74d1c6bd18f9b2e9b7e3f5f95bd2e7ec50bb2b67e  ../../../../../specs/proto/common.proto
+9daa22c75a5a3e93e6fab67c37d35bf0bd6393da32a2c150a232072a6e90e295  ../../../../../specs/proto/facts.proto
+46dabf9595a58af87200348af6aa094a32c73a23ed00dfd96e6e0bca8dad6df5  ../../../../tools/codegen/src/generate.rs
+f9473e4fa62480c9824dcc94ca759e2197c21a9c2b382951ba08ff8f7127b8c3  ../../../../tools/codegen/src/manifest.rs
+ca98b6fed11671e08b5293de772c364656f2931acb11bd757b514a70a662c99e  ../../../../tools/codegen/templates/build.rs
+ca98b6fed11671e08b5293de772c364656f2931acb11bd757b514a70a662c99e  ../../build.rs
+b8a0ea34fe4538e455e587311b065df40d8f6c063cce9e255253c7252291bb27  agentrun.common.v1.rs
+493a7518797dbff2594f66156862f01809e9a66e5c26420f2a55835c5113879a  agentrun.node.v1.rs
+adc984d7d90a8cf41718a3b3b431a5c1f49bdf35fd619d95a57f4beb29e76f08  file_descriptor_set.bin

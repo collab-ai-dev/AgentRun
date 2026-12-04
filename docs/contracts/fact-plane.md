@@ -1,0 +1,123 @@
+# Fact plane
+
+| Field | Value |
+|---|---|
+| Status | Normative. Proposed target design; no implementation exists. |
+| Scope | The node fact stream as a contract: the service, opening and versions, frame kinds, the inventory, state report sections and their change encoding, the roster entry, its canonical bytes and set digest, deltas and resets, dictionaries, compression and frame bounds |
+| Owner area | contracts |
+| Depends on | [contracts/README.md](README.md#versioning), [control-plane/facts.md](../control-plane/facts.md), [contracts/placement.md](placement.md) |
+
+## Service
+
+`agentrun.node.v1.NodeFacts.Subscribe`: a bidirectional gRPC stream a consumer opens to a node's fact address, with the node control token as
+`authorization: Bearer`. The placement channel ([contracts/placement.md](placement.md)) carries the same fact payloads inside its own frames, with
+no roster. Types and field numbers: [schemas/facts.proto](schemas/facts.proto), with the section digests' definition.
+
+1. The consumer sends `FactSubscribe`: its consumer ID, cursor 0, the fact wire version and the state sections it reads.
+
+2. The node refuses another major with `failed_precondition` (`retry-after: 5`), and a subscription naming no section or an unknown one with `invalid_argument`,
+before it sends any fact; past its stream limit it refuses `resource_exhausted` with `retry-after: 5`.
+
+3. The node sends the inventory, a full state report, and (on a fact stream) a roster reset.
+
+4. The consumer rejects an inventory whose node ID or incarnation is not the one it dialled.
+
+## Frames
+
+| Direction | Message | Meaning |
+|---|---|---|
+| Node → consumer | `inventory` | Catalog, allocatable, capabilities (including `virt.*`), CPU templates, origins, restore formats, the memory backends and root realizations served now and those withdrawn while the remote process is down, the agent wires it restores, live mount providers and their limits, the peer endpoint key |
+| Node → consumer | `state` | A state report: full, or the changes since the last one on the stream |
+| Node → consumer | `roster` | A roster delta or reset |
+| Node → consumer | `compressed` | One of the three above, deflated |
+| Consumer → node | `subscribe` | Opens the stream; accepted once |
+| Consumer → node | `ack` | A cumulative ack; the node answers it at once with a state report and any roster delta (an ack doubles as a probe) |
+| Consumer → node | `resync` | The consumer's state stopped following the node's; the node answers with a full report at once |
+
+`sequence` rises strictly on each stream; a frame that does not advance it is refused. Dictionary additions ride in the report or delta that first
+uses them.
+
+## State report sections
+
+| Section | Content | Travels as |
+|---|---|---|
+| `totals` | Capacity and queue revisions, committed and offered resources, ticket and offer counts | Whole |
+| `tenants` | Committed per tenant | Upserts and removed ordinals, with the digest of the whole map |
+| `host` | Pressure, host memory (in 1/64 steps), traffic degraded, draining, drain progress (`open`, `draining`, `empty`) | Whole |
+| `counts` | Running, paused and in-flight sandboxes | Whole |
+| `holdings` | Template holdings and their revision | Upserts and removals, with a digest |
+| `images` | The memory images the node holds decoded | Whole |
+| `warm` | Idle and creating warm stock per tenant and key, running and frozen | Upserts and removals, with a digest |
+| `disk`, `network` | Free disk; the latest network probe | Whole |
+| `range_provider` | The node's provider inventory | Whole; an empty section withdraws the node's hints |
+| `mounts` | Live mounts held per provider, running or paused | Whole |
+
+Each report carries `state_seq` (the state published), `base_seq` (the state of the last report on the stream; 0 for a full report) and
+`beat_seq`. A section is present where the reader reads it and it differs from the base. A beat with nothing changed carries its sequences alone (18
+bytes framed). A reader applies a report only to the state named by `base_seq`:
+
+| Report | Outcome |
+|---|---|
+| Full | Replaces the state |
+| `base_seq` is not the state held; a digest differs after a section applies; a removal of an entry not held | Gap: the state is dropped and the reader sends `resync` |
+| Malformed, or an unknown ordinal | The stream ends |
+| Otherwise | Applied in place |
+
+## Roster
+
+A **roster entry** has eight fields: the 128-bit sandbox key, the tenant ordinal, the execution UUID, the lifecycle state, the expiry rounded up to
+600 s, the birth node tag (empty when it is the reporting node's own), the tenancy, and the node's roster sequence at the change. Ended entries are not
+sent.
+
+**Canonical bytes**: 73 fixed bytes, the same for every consumer (never the per-connection ordinals):
+
+| Bytes | Field | Encoding |
+|---|---|---|
+| 0..16 | Sandbox key | The sandbox ID's `{id}` value, 16 big-endian bytes |
+| 16..24 | Tenant | The first 8 bytes of SHA-256 over the tenant ID's ASCII text |
+| 24..40 | Execution | UUID bytes; zero where the entry has none (a paused sandbox) |
+| 40..48 | Tenancy | u64 little-endian |
+| 48..56 | Roster sequence | u64 little-endian |
+| 56 | State | u8: `creating` 1, `restoring` 2, `running` 3, `snapshotting` 4, `pausing` 5, `paused` 6, `resuming` 7, `forking` 8, `rolling_back` 9, `killing` 10, `archiving` 11, `quarantined` 13, `warm` 14 |
+| 57..65 | Expiry bucket | i64 little-endian, Unix seconds: `ceil(expires_at / 600) * 600` by Euclidean division; 0 for no expiry, and 0 also for a sandbox its node may pause with no caller (its lifecycle names `on_expiry: pause`, or a nonzero `idle_timeout_secs`) ([D-52](../decisions/register.md#deviations-from-sandbox-lab)) |
+| 65..73 | Birth node tag | 8 ASCII bytes, **always stated** (the wire form elides the reporting node's own tag; the canonical form never does) |
+
+The entry hash is the first 16 bytes of SHA-256 over those bytes, read as a little-endian u128. **The set digest** is the count of entries and the sum of
+their hashes modulo 2^128: an insert, a remove or a replace folds in constant time.
+
+A `RosterDelta` states `from_seq`, `to_seq`, `reset`, upserts, removed keys, and the count and digest of the node's whole roster at `to_seq`.
+
+| Delta | Outcome |
+|---|---|
+| A reset with `to_seq` at or below the cursor of an initialized view | Ignored |
+| A reset whose staged digest matches | The set is replaced; every entry held before is reported removed |
+| Incremental before any reset; `from_seq` above the cursor; `to_seq` not above `from_seq` | Gap: resync |
+| `from_seq` below the cursor | Ignored as a duplicate |
+| Staged digest differs from the declared one | Digest mismatch: resync; the view is unchanged |
+| Otherwise | Applied |
+
+The node's journal coalesces changes by sandbox and holds at most 5,000; a cursor below its low-water mark is served a reset. A consumer that needs a resync
+drops the stream and dials again at cursor 0. **The expiry bucket** (seconds) can delay a reap and never brings one forward; a touch
+inside one bucket sends nothing.
+
+## Dictionaries
+
+| Dictionary | Capacity | Introduced by | Cleared | Exhausted |
+|---|---|---|---|---|
+| Tenant | 1,024 ordinals | The report or delta that first uses a tenant | A roster reset, on both ends | The node reseeds with a full reset; a fresh dictionary that cannot hold every live tenant ends the stream |
+| Warm key | 4,096 ordinals | The report that first uses a key | `warm_keys_reset` on a full report | The node reseeds with a full report; more keys than a fresh dictionary holds ends the stream |
+
+Ordinals are per connection and never rebound within one; a consumer refuses an ordinal it was not told about, an ordinal bound to two tenants, and one at
+or past the capacity.
+
+## Compression and bounds
+
+A frame is at most 4 MiB on both channels. A sender compresses an inventory, report or delta over 512 bytes when the zlib container (RFC 1950) at deflate level 1 makes it smaller; the
+envelope names the inner kind and its uncompressed size; a receiver refuses a promised size over 8 MiB before it allocates, and a payload that inflates to
+another size.
+
+## Vectors
+
+`vectors/fact-plane/` holds roster entries with their canonical bytes and hashes, a set digest over several entries, a reset and an incremental delta with
+expected outcomes (applied, duplicate, gap, digest mismatch), a full and a change report with their applied state, a dictionary overflow, and a compressed
+envelope with a lying size.

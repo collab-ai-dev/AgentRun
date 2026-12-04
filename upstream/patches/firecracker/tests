@@ -1,0 +1,33 @@
+# The unit tests of the carried patches, one selection a line: <package> <test filter> [cargo test option...]
+# Each runs on the host's GNU target, one test at a time, as root in a network namespace with
+# IPv6 off (they need /dev/kvm and /dev/net/tun).
+vmm vstate::vcpu::tests::test_failed_vcpu_creation_is_an_error
+vmm devices::virtio::vsock::restore_reset::
+vmm devices::virtio::net::tap::inherited::
+vmm devices::virtio::block::virtio::io::async_discard_tests::
+vmm devices::virtio::block::virtio::zeroes::
+vmm devices::virtio::block::virtio::io::direct::
+vmm devices::virtio::block::virtio::io::async_io::bounce::
+vmm vstate::vcpu_cgroup::
+vmm utils::file_size::
+vmm vstate::dirty_rounds::
+vmm vstate::written_pages::
+vmm vstate::snapshot_layer::
+vmm vstate::memory::pieces::
+vmm vstate::memory::layers::
+vmm vstate::memory::read_advice::
+vmm vstate::vm_ahead::
+vmm vstate::ioevents::
+vmm vstate::threads_ahead::
+vmm devices::virtio::vsock::event_loop::
+vmm devices::virtio::vsock::unix::loop_interest::
+vmm devices::virtio::block::virtio::io::local_cow::
+vmm devices::virtio::block::virtio::request::segments::
+vmm devices::virtio::queue::indirect::
+vmm devices::virtio::block::virtio::local_cow_drive::
+vmm io_uring::operation::vectored::
+firecracker api_server::request::vcpu_cgroup::
+firecracker api_server::request::dirty_pages::
+firecracker api_server::request::written_pages::
+firecracker api_server::request::memory_layers::
+firecracker api_server::request::memory_read_advice::

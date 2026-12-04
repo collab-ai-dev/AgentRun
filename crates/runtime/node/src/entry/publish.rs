@@ -1,0 +1,1279 @@
+//! Durable publication jobs: a checkpoint the node holds made durable in its origin, one job per
+//! artifact, each a row of the node database (`publication_intents`) that survives a restart.
+//!
+//! A job runs two steps through the remote process, `encode` then `send`, each under the job's
+//! fence. The row records the step owed and its fence before the step is ordered, and the step's
+//! outcome before the remote process is told to forget it: a step ordered again under the same
+//! fence (a lost answer, a restart) is answered the outcome the remote process recorded, and a
+//! step tried again after a failure runs under the next fence, so it runs anew. A retryable
+//! failure waits the retry time, jittered over half to one and a half of it; a blocked one waits
+//! for an operator, asked again every reprobe time and at once after a restart; a terminal one
+//! ends the job `failed`. At most `publication.concurrent_jobs` jobs run at once; a job that waits
+//! out a retry holds no turn, and an ensure is never refused for want of one.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use agentrun_identity::{ArtifactId, OperationId, SandboxId};
+use agentrun_node_store::{BodyCodec, NodeTxn, PublicationIntentRow, WriterUse};
+use agentrun_publication::retry::{Jitter, RetryPolicy};
+use agentrun_publication::{
+    ArtifactRow, EncodeOrder, EncodedContent, FailureClass, LayoutEntry, PublicationOutcome,
+    PublicationStep, SendOrder, SentCopy, StepClass, StepKind,
+};
+use agentrun_vmm_driver::Driver;
+use ahash::AHashSet;
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use snafu::ResultExt;
+
+use crate::engine::{Core, Engine};
+use crate::entry::create::load_checkpoint;
+use crate::error::{EngineError, RecordSnafu, Result, StoreSnafu};
+use crate::kp;
+
+/// The table a job's record is encoded for.
+const TABLE: &str = "publication_intents";
+
+/// What a publication publishes, and so who readies it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PublicationKind {
+    /// A snapshot: the fork coordinator readies it from the job's status.
+    Snapshot,
+    /// A fork with `publish`.
+    Fork,
+    /// A template.
+    Template,
+    /// An archive: the node commits it itself.
+    Archive,
+    /// A replica round.
+    Replica,
+}
+
+/// A job's phase, as its row's phase column names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum JobPhase {
+    /// The `encode` step is owed.
+    Encoding,
+    /// The `send` step is owed.
+    Sending,
+    /// A failure no wait mends: an operator is asked, again from time to time.
+    Blocked,
+    /// Every object and the root are stored: the artifact waits for its readiness.
+    Published,
+    /// The readiness was acknowledged: the job ended.
+    Ready,
+    /// A terminal failure ended the job.
+    Failed,
+    /// The job was cancelled.
+    Cancelled,
+}
+
+impl JobPhase {
+    /// Every phase.
+    pub const ALL: [JobPhase; 7] = [
+        JobPhase::Encoding,
+        JobPhase::Sending,
+        JobPhase::Blocked,
+        JobPhase::Published,
+        JobPhase::Ready,
+        JobPhase::Failed,
+        JobPhase::Cancelled,
+    ];
+
+    /// The phases of a job the node still owes work: the schedule turns them.
+    pub const OWED: [JobPhase; 3] = [JobPhase::Encoding, JobPhase::Sending, JobPhase::Blocked];
+
+    /// The phase's text.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            JobPhase::Encoding => "encoding",
+            JobPhase::Sending => "sending",
+            JobPhase::Blocked => "blocked",
+            JobPhase::Published => "published",
+            JobPhase::Ready => "ready",
+            JobPhase::Failed => "failed",
+            JobPhase::Cancelled => "cancelled",
+        }
+    }
+
+    /// The phase a text names; an unknown text reads as blocked, so an operator looks at it.
+    pub fn read(text: &str) -> JobPhase {
+        JobPhase::ALL
+            .into_iter()
+            .find(|phase| phase.as_str() == text)
+            .unwrap_or(JobPhase::Blocked)
+    }
+
+    /// Whether the job ended.
+    pub const fn is_ended(self) -> bool {
+        matches!(
+            self,
+            JobPhase::Ready | JobPhase::Failed | JobPhase::Cancelled
+        )
+    }
+}
+
+/// An order to publish a checkpoint the node holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublicationOrder {
+    /// The checkpoint.
+    pub artifact_id: ArtifactId,
+    /// The operation that publishes it.
+    pub operation_id: OperationId,
+    /// What the publication is for.
+    pub kind: PublicationKind,
+    /// The `encode` step's order, with its plans settled.
+    pub encode: EncodeOrder,
+}
+
+impl PublicationOrder {
+    /// The order of a checkpoint's closure published as it lies: no plan settled ahead, the
+    /// steps in the background class.
+    pub fn as_it_lies(
+        artifact_id: ArtifactId,
+        operation_id: OperationId,
+        kind: PublicationKind,
+    ) -> Self {
+        PublicationOrder {
+            artifact_id,
+            operation_id,
+            kind,
+            encode: EncodeOrder {
+                artifact_id,
+                operation_id,
+                artifact: None,
+                memory: None,
+                disk: None,
+                tools: None,
+                class: agentrun_publication::StepClass::Background,
+            },
+        }
+    }
+}
+
+/// A job as the node reports it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublicationStatus {
+    /// The checkpoint.
+    pub artifact_id: ArtifactId,
+    /// What the publication is for.
+    pub kind: PublicationKind,
+    /// The operation that publishes it.
+    pub operation_id: OperationId,
+    /// The phase.
+    pub phase: JobPhase,
+    /// The fence the next step runs under.
+    pub fence: u64,
+    /// Failed attempts of the step owed.
+    pub attempt: u32,
+    /// When the step owed is due, Unix milliseconds; 0 at once.
+    pub next_at_ms: i64,
+    /// The last failure.
+    pub reason: Option<String>,
+    /// What `encode` answered.
+    pub content: Option<EncodedContent>,
+    /// The root's durable location, once sent.
+    pub location: Option<String>,
+    /// Every copy the root binds, once sent.
+    pub copies: Vec<SentCopy>,
+    /// A handoff's canonical root, kept for the node's peers: its publication went to no origin.
+    pub held_root: Option<String>,
+    /// When the job ended.
+    pub ended_at_ms: Option<i64>,
+}
+
+/// A job's record: the row's body.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JobRecord {
+    kind: PublicationKind,
+    operation_id: OperationId,
+    sandbox_id: SandboxId,
+    directory: String,
+    fence: u64,
+    #[serde(default)]
+    attempt: u32,
+    #[serde(default)]
+    next_at_ms: i64,
+    /// The step a blocked job owes.
+    step: StepKind,
+    encode: EncodeOrder,
+    #[serde(default)]
+    encoded: Option<EncodedContent>,
+    /// The uploads a failed send left open, which the next send resumes.
+    #[serde(default)]
+    uploads: BTreeMap<String, String>,
+    #[serde(default)]
+    location: Option<String>,
+    #[serde(default)]
+    copies: Vec<SentCopy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    held_root: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+    /// When the job was blocked: a job blocked before this process started is due at once.
+    #[serde(default)]
+    blocked_at_ms: Option<i64>,
+}
+
+/// A job read from its row.
+#[derive(Clone, Debug)]
+struct Job {
+    artifact_id: ArtifactId,
+    phase: JobPhase,
+    ended_at_ms: Option<i64>,
+    record: JobRecord,
+}
+
+impl Job {
+    fn of(row: &PublicationIntentRow) -> Result<Job> {
+        let record: JobRecord = row.body.decode(TABLE).context(StoreSnafu)?;
+        Ok(Job {
+            artifact_id: row.artifact_id,
+            phase: JobPhase::read(&row.phase),
+            ended_at_ms: row.ended_at_ms,
+            record,
+        })
+    }
+
+    fn row(&self, now_ms: i64) -> Result<PublicationIntentRow> {
+        Ok(PublicationIntentRow {
+            artifact_id: self.artifact_id,
+            phase: self.phase.as_str().to_owned(),
+            updated_at_ms: now_ms,
+            ended_at_ms: self.ended_at_ms,
+            body: BodyCodec::json(TABLE, &self.record).context(StoreSnafu)?,
+        })
+    }
+
+    fn status(&self) -> PublicationStatus {
+        let record = &self.record;
+        PublicationStatus {
+            artifact_id: self.artifact_id,
+            kind: record.kind,
+            operation_id: record.operation_id,
+            phase: self.phase,
+            fence: record.fence,
+            attempt: record.attempt,
+            next_at_ms: record.next_at_ms,
+            reason: record.reason.clone(),
+            content: record.encoded.clone(),
+            location: record.location.clone(),
+            copies: record.copies.clone(),
+            held_root: record.held_root.clone(),
+            ended_at_ms: self.ended_at_ms,
+        }
+    }
+
+    /// Whether the schedule turns the job now.
+    fn due(&self, now_ms: i64, started_ms: i64) -> bool {
+        match self.phase {
+            JobPhase::Encoding | JobPhase::Sending => self.record.next_at_ms <= now_ms,
+            JobPhase::Blocked => {
+                self.record.next_at_ms <= now_ms
+                    || self
+                        .record
+                        .blocked_at_ms
+                        .is_none_or(|blocked| blocked < started_ms)
+            }
+            _ => false,
+        }
+    }
+}
+
+/// The turns of the jobs that run, and the jitter of their retries.
+#[derive(Debug)]
+pub(crate) struct JobTurns {
+    turning: Arc<Mutex<AHashSet<ArtifactId>>>,
+    jitter: Mutex<Jitter>,
+}
+
+impl JobTurns {
+    pub(crate) fn new() -> Self {
+        JobTurns {
+            turning: Arc::new(Mutex::new(AHashSet::new())),
+            jitter: Mutex::new(Jitter::new()),
+        }
+    }
+
+    /// Takes a turn of `artifact`'s job: none where it turns already or every turn is taken.
+    fn claim(&self, artifact: ArtifactId, turns: usize) -> Option<Turn> {
+        let mut turning = self.turning.lock();
+        if turning.contains(&artifact) || turning.len() >= turns.max(1) {
+            return None;
+        }
+        turning.insert(artifact);
+        Some(Turn {
+            artifact,
+            turning: Arc::clone(&self.turning),
+        })
+    }
+
+    /// The jobs that hold a turn now.
+    pub(crate) fn running(&self) -> usize {
+        self.turning.lock().len()
+    }
+
+    fn draw(&self) -> f64 {
+        self.jitter.lock().draw()
+    }
+}
+
+/// A turn held: given back when dropped.
+#[derive(Debug)]
+struct Turn {
+    artifact: ArtifactId,
+    turning: Arc<Mutex<AHashSet<ArtifactId>>>,
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        self.turning.lock().remove(&self.artifact);
+    }
+}
+
+/// What a step's answer moves the job to.
+enum Next {
+    /// The step's outcome: the job moves on.
+    Outcome(PublicationOutcome),
+    /// The remote process did not carry the step out.
+    Unanswered { retryable: bool, reason: String },
+}
+
+fn read_job<D: Driver + 'static>(core: &Core<D>, artifact: &ArtifactId) -> Result<Option<Job>> {
+    core.store
+        .node()
+        .read(|view| view.publication_intent(artifact))
+        .context(StoreSnafu)?
+        .map(|row| Job::of(&row))
+        .transpose()
+}
+
+/// One write of the node database for a job, at a commit point of its operation.
+fn write_job<D: Driver + 'static, R>(
+    core: &Core<D>,
+    operation: &OperationId,
+    body: impl FnOnce(&mut NodeTxn<'_>) -> agentrun_node_store::Result<R>,
+) -> Result<R> {
+    core.check_alive()?;
+    kp::before_commit(operation);
+    let written = core
+        .store
+        .node()
+        .write(WriterUse::Publications, body)
+        .context(StoreSnafu)?;
+    kp::after_commit(operation);
+    Ok(written)
+}
+
+/// Moves the job from `from` to what `job` holds now; false where its stored phase moved on.
+fn swap<D: Driver + 'static>(core: &Core<D>, from: JobPhase, job: &Job) -> Result<bool> {
+    let row = job.row(core.now_ms())?;
+    write_job(core, &job.record.operation_id, |txn| {
+        txn.swap_publication_intent(from.as_str(), &row)
+    })
+}
+
+fn outcome_of(value: serde_json::Value) -> Next {
+    match serde_json::from_value::<PublicationOutcome>(value) {
+        Ok(outcome) => Next::Outcome(outcome),
+        Err(error) => Next::Unanswered {
+            retryable: false,
+            reason: format!("an outcome that does not decode: {error}"),
+        },
+    }
+}
+
+/// The media type of the checkpoint manifest a closure carries.
+const MANIFEST_MEDIA_TYPE: &str = "application/json";
+
+/// The media type of every other file of a closure.
+const BLOB_MEDIA_TYPE: &str = "application/octet-stream";
+
+/// The closure of a sealed checkpoint as it lies: every regular file of its directory a blob,
+/// and the backend's checkpoint manifest (else the directory's one JSON file) stored as its
+/// canonical bytes. Memory and disk are published as the closure holds them.
+fn closure_row<D: Driver + 'static>(
+    core: &Core<D>,
+    checkpoint: &crate::engine::CheckpointRecord,
+) -> Result<ArtifactRow> {
+    let directory = std::path::PathBuf::from(&checkpoint.directory);
+    // The seal's layout, which the publication checks the closure against: a file that changed
+    // since then fails the publication for good.
+    let layout = match &checkpoint.layout {
+        Some(layout) => layout.clone(),
+        None => closure_files(&directory)?,
+    };
+    let manifest_file = core
+        .driver
+        .checkpoint_manifest_file()
+        .filter(|file| layout.iter().any(|(name, _)| name == file))
+        .map(str::to_owned)
+        .or_else(|| {
+            let mut json = layout.iter().filter(|(name, _)| name.ends_with(".json"));
+            match (json.next(), json.next()) {
+                (Some((name, _)), None) => Some(name.clone()),
+                _ => None,
+            }
+        })
+        .ok_or_else(|| EngineError::ArtifactUnavailable {
+            what: format!(
+                "checkpoint {} names no checkpoint manifest",
+                checkpoint.directory
+            ),
+            location: snafu::location!(),
+        })?;
+    let layout = layout
+        .into_iter()
+        .map(|(name, size)| LayoutEntry {
+            media_type: if name == manifest_file {
+                MANIFEST_MEDIA_TYPE
+            } else {
+                BLOB_MEDIA_TYPE
+            }
+            .to_owned(),
+            name,
+            size,
+        })
+        .collect();
+    Ok(ArtifactRow {
+        kind: agentrun_artifact_format::ArtifactKind::Snapshot,
+        parent: None,
+        template: checkpoint.template.clone().unwrap_or_default(),
+        agent_version: agentrun_artifact_format::AgentVersion {
+            major: checkpoint.agent_wire,
+            minor: 0,
+        },
+        checkpoint: directory,
+        manifest_file,
+        layout,
+        memory_chain: None,
+        // The root carries the checkpoint's toolkits for a restore on another node.
+        toolkits: checkpoint
+            .toolkits
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|error| EngineError::invalid(format!("a checkpoint's toolkits: {error}")))?,
+    })
+}
+
+/// The files of a closure directory: each `/`-separated relative name and its length, by name.
+pub(crate) fn closure_files(directory: &std::path::Path) -> Result<Vec<(String, u64)>> {
+    let directory = directory.to_path_buf();
+    let mut layout = Vec::new();
+    let mut pending = vec![directory.clone()];
+    while let Some(dir) = pending.pop() {
+        let entries = std::fs::read_dir(&dir).map_err(|error| EngineError::Io {
+            what: "list a checkpoint's files",
+            path: dir.clone(),
+            error,
+            location: snafu::location!(),
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|error| EngineError::Io {
+                what: "list a checkpoint's files",
+                path: dir.clone(),
+                error,
+                location: snafu::location!(),
+            })?;
+            let path = entry.path();
+            let meta = std::fs::metadata(&path).map_err(|error| EngineError::Io {
+                what: "read a checkpoint file's size",
+                path: path.clone(),
+                error,
+                location: snafu::location!(),
+            })?;
+            if meta.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            if !meta.is_file() {
+                continue;
+            }
+            let Ok(relative) = path.strip_prefix(&directory) else {
+                continue;
+            };
+            let name = relative
+                .components()
+                .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            layout.push((name, meta.len()));
+        }
+    }
+    layout.sort();
+    Ok(layout)
+}
+
+/// The memory's encode plan of a checkpoint whose memory the backend holds whole as one image:
+/// the image encoded as a seed under the node's memory compression. None leaves the memory a
+/// blob of the closure.
+fn memory_plan<D: Driver + 'static>(
+    core: &Core<D>,
+    checkpoint: &crate::engine::CheckpointRecord,
+) -> Result<Option<agentrun_publication::MemoryPlan>> {
+    let directory = std::path::Path::new(&checkpoint.directory);
+    let layout = match core.driver.memory_image(directory) {
+        Ok(Some(layout)) => layout,
+        Ok(None) => return Ok(None),
+        Err(error) => {
+            tracing::warn!(checkpoint = %checkpoint.directory, %error, "a checkpoint's memory is published as a blob");
+            return Ok(None);
+        }
+    };
+    Ok(Some(agentrun_publication::MemoryPlan::Encode {
+        file: layout.image.clone(),
+        image: agentrun_publication::MemoryImage {
+            image: layout.image,
+            state: layout.state,
+            page_size: layout.page_size,
+            regions: layout
+                .regions
+                .iter()
+                .map(|(guest_base, len)| agentrun_artifact_format::Region {
+                    guest_base: *guest_base,
+                    len: *len,
+                })
+                .collect(),
+            backend: layout.backend,
+            snapshot_format: layout.snapshot_format,
+            cpu_template: checkpoint.cpu_template.clone(),
+            compression: core.settings.memory_object_compression,
+        },
+    }))
+}
+
+/// The disk's encode plan of a checkpoint whose hold keeps a drive's chain over the base the
+/// checkpoint keeps (`drive-<i>.img`): the chain encoded as the base's layer and one layer per
+/// sealed delta, holding only the ranges written, which the publication takes as the chain
+/// standing for the base file. The first drive whose disk states an ext4 filesystem through
+/// its chain is planned; none leaves every drive file a blob of the closure.
+fn disk_plan<D: Driver + 'static>(
+    core: &Core<D>,
+    checkpoint: &crate::engine::CheckpointRecord,
+    row: &ArtifactRow,
+) -> Option<agentrun_publication::DiskPlan> {
+    let held: crate::subsystems::HeldChains =
+        serde_json::from_value(checkpoint.disk_chain.clone()?).ok()?;
+    let holds = agentrun_chains::DataDirectory::open(&core.settings.data_dir)
+        .and_then(|data| data.delta_root())
+        .ok()?
+        .holds()
+        .join(&held.hold);
+    let directory = std::path::Path::new(&checkpoint.directory);
+    let mut drives = held.drives.clone();
+    drives.sort_by_key(|drive| drive.drive);
+    drives.into_iter().find_map(|drive| {
+        let file = agentrun_chains::names::image_name(drive.drive);
+        let size = row.entry(&file)?.size;
+        let base = directory.join(&file);
+        let chain = agentrun_chains::DiskChain::from_head(&holds, &drive.head).ok()?;
+        let deltas: Vec<std::path::PathBuf> = chain
+            .sealed()
+            .iter()
+            .map(|sealed| holds.join(&sealed.name))
+            .collect();
+        if deltas.is_empty() || chain.size() != size {
+            return None;
+        }
+        if let Err(error) = agentrun_publication::disk::chain_ext4_profile(&base, &deltas) {
+            tracing::debug!(checkpoint = %checkpoint.directory, drive = drive.drive, %error, "a drive is published as a blob");
+            return None;
+        }
+        Some(agentrun_publication::DiskPlan::Local(
+            agentrun_publication::LocalDisk {
+                file,
+                base: agentrun_publication::DiskBase::Image(base),
+                deltas,
+                compression: core.settings.rootfs.compression,
+                // A handoff's target imports the closure from a peer, which serves an object
+                // only by its digest.
+                content_names: true,
+            },
+        ))
+    })
+}
+
+/// The memory's encode plan of a checkpoint whose memory its hold keeps as layers over a base:
+/// the lineage encoded here into the publication store as one generation, which the publication
+/// takes as a sealed chain standing for the base file. None leaves the memory a blob of the
+/// closure.
+fn lineage_plan<D: Driver + 'static>(
+    core: &Core<D>,
+    checkpoint: &crate::engine::CheckpointRecord,
+    artifact: ArtifactId,
+) -> Result<
+    Option<(
+        agentrun_publication::MemoryPlan,
+        agentrun_identity::ChainIdentity,
+    )>,
+> {
+    let directory = std::path::Path::new(&checkpoint.directory);
+    let layout = match core.driver.memory_layers_layout(directory) {
+        Ok(Some(layout)) => layout,
+        Ok(None) => return Ok(None),
+        Err(error) => {
+            tracing::warn!(checkpoint = %checkpoint.directory, %error, "a checkpoint's memory is published as a blob");
+            return Ok(None);
+        }
+    };
+    let Some(held) = core.assembly.held_memory(directory) else {
+        return Ok(None);
+    };
+    let (Some(newest), Some(file)) = (
+        held.layers.first(),
+        held.base
+            .strip_prefix(directory)
+            .ok()
+            .and_then(|name| name.to_str())
+            .map(str::to_owned),
+    ) else {
+        return Ok(None);
+    };
+    // The publication leaves out the closure file the chain stands for: the base, a file of
+    // the checkpoint's.
+    if !std::fs::metadata(&held.base).is_ok_and(|meta| meta.is_file()) {
+        return Ok(None);
+    }
+    let (Some(dir), Some(head)) = (
+        newest.parent(),
+        newest.file_name().and_then(|name| name.to_str()),
+    ) else {
+        return Ok(None);
+    };
+    let regions: Vec<agentrun_artifact_format::Region> = layout
+        .regions
+        .iter()
+        .map(|(guest_base, len)| agentrun_artifact_format::Region {
+            guest_base: *guest_base,
+            len: *len,
+        })
+        .collect();
+    let state = directory.join(&layout.state);
+    let producer = format!("agentrun-node {}", env!("CARGO_PKG_VERSION"));
+    let store = crate::entry::maintenance::publication_store(&core.settings)?;
+    let encoded = agentrun_publication::memory::encode_lineage(
+        &store,
+        &agentrun_publication::memory::LineageInput {
+            seed: agentrun_publication::memory::SeedInput {
+                image: &held.base,
+                state: &state,
+                regions: &regions,
+                vmm: agentrun_artifact_format::VmmIdentity {
+                    backend: layout.backend,
+                    snapshot_format: layout.snapshot_format,
+                    cpu_template: checkpoint.cpu_template.clone(),
+                },
+                compression: core.settings.memory_object_compression,
+                subject: artifact,
+                producer: &producer,
+            },
+            dir,
+            head,
+        },
+        &agentrun_publication::Stop::new(),
+    );
+    let encoded = match encoded {
+        Ok(encoded) => encoded,
+        Err(error) if agentrun_error::ErrorExt::is_retryable(&error) => {
+            return Err(EngineError::ArtifactUnavailable {
+                what: format!("the memory encode of {artifact}: {error}"),
+                location: snafu::location!(),
+            });
+        }
+        Err(error) => {
+            tracing::warn!(checkpoint = %checkpoint.directory, %error, "a checkpoint's memory layers are published as a blob");
+            return Ok(None);
+        }
+    };
+    let chain = encoded.identity();
+    tracing::info!(%artifact, %chain, "a checkpoint's memory layers are encoded as one generation");
+    Ok(Some((
+        agentrun_publication::MemoryPlan::Sealed { file, chain },
+        chain,
+    )))
+}
+
+impl<D: Driver + 'static> Engine<D> {
+    /// The memory's encode plan of a running handoff's held capture taken after rounds: its
+    /// diff encoded by the publisher that encoded the rounds as the last generation of their
+    /// chain, which the pending encode names, and taken by the publication as a sealed chain
+    /// standing for the diff file. None
+    /// where no encode over a chain is owed.
+    fn over_rounds_plan(
+        &self,
+        checkpoint: &crate::engine::CheckpointRecord,
+        artifact: ArtifactId,
+    ) -> Result<
+        Option<(
+            agentrun_publication::MemoryPlan,
+            agentrun_identity::ChainIdentity,
+        )>,
+    > {
+        let core = &self.core;
+        let Some(parent) = self.pending_parent(artifact)? else {
+            return Ok(None);
+        };
+        let directory = std::path::Path::new(&checkpoint.directory);
+        let unavailable = |what: String| EngineError::ArtifactUnavailable {
+            what,
+            location: snafu::location!(),
+        };
+        // The capture holds only the pages written since the last round: without the rounds'
+        // chain its memory is not whole, so a failure refuses the publication.
+        let layout = core
+            .driver
+            .memory_diff_layout(directory)
+            .map_err(|error| unavailable(format!("the diff of {artifact}: {error}")))?
+            .ok_or_else(|| unavailable(format!("{artifact} holds no diff over its rounds")))?;
+        let chain = core
+            .publication
+            .encode_stop(&crate::subsystems::StopEncode {
+                artifact,
+                dir: directory,
+                layout: &layout,
+                cpu_template: &checkpoint.cpu_template,
+                parent,
+            })
+            .map_err(|error| {
+                unavailable(format!(
+                    "the memory of {artifact} over its rounds' chain {parent}: {error}"
+                ))
+            })?;
+        tracing::info!(%artifact, %parent, %chain, "a held capture's diff is encoded over its rounds");
+        Ok(Some((
+            agentrun_publication::MemoryPlan::Sealed {
+                file: layout.image,
+                chain,
+            },
+            chain,
+        )))
+    }
+
+    /// Ensures the publication of a checkpoint the node holds: the first ensure writes the job's
+    /// row, every later one finds it. Never refused for want of a turn: the schedule turns the
+    /// oldest owed jobs as turns free.
+    pub fn ensure_publication(&self, order: PublicationOrder) -> Result<PublicationStatus> {
+        let core = &self.core;
+        core.check_alive()?;
+        if order.encode.artifact_id != order.artifact_id {
+            return Err(EngineError::invalid(
+                "the encode order names another artifact than the publication",
+            ));
+        }
+        if let Some(job) = read_job(core, &order.artifact_id)? {
+            return Ok(job.status());
+        }
+        let checkpoint = load_checkpoint(core, &order.artifact_id)?;
+        let mut order = order;
+        if order.encode.artifact.is_none() {
+            order.encode.artifact = Some(closure_row(core, &checkpoint)?);
+        }
+        if order.encode.disk.is_none()
+            && let Some(row) = order.encode.artifact.as_ref()
+        {
+            order.encode.disk = disk_plan(core, &checkpoint, row);
+        }
+        if order.encode.memory.is_none() {
+            order.encode.memory = memory_plan(core, &checkpoint)?;
+        }
+        if order.encode.memory.is_none()
+            && let Some((plan, chain)) = self.over_rounds_plan(&checkpoint, order.artifact_id)?
+        {
+            if let Some(artifact) = order.encode.artifact.as_mut() {
+                artifact.memory_chain = Some(chain);
+            }
+            order.encode.memory = Some(plan);
+        }
+        if order.encode.memory.is_none() {
+            // A layered checkpoint's memory is encoded here, once per artifact; a second caller
+            // waits and finds the job the first wrote.
+            let flight = core.encodes.enter(order.artifact_id);
+            let running = flight.lock();
+            let found = read_job(core, &order.artifact_id);
+            let lineage = match found {
+                Ok(Some(_)) | Err(_) => Ok(None),
+                Ok(None) => lineage_plan(core, &checkpoint, order.artifact_id),
+            };
+            drop(running);
+            core.encodes.leave(order.artifact_id, &flight);
+            if let Some(job) = found? {
+                return Ok(job.status());
+            }
+            if let Some((plan, chain)) = lineage? {
+                if let Some(artifact) = order.encode.artifact.as_mut() {
+                    artifact.memory_chain = Some(chain);
+                }
+                order.encode.memory = Some(plan);
+            }
+        }
+        let job = Job {
+            artifact_id: order.artifact_id,
+            phase: JobPhase::Encoding,
+            ended_at_ms: None,
+            record: JobRecord {
+                kind: order.kind,
+                operation_id: order.operation_id,
+                sandbox_id: checkpoint.sandbox_id,
+                directory: checkpoint.directory,
+                fence: 1,
+                attempt: 0,
+                next_at_ms: 0,
+                step: StepKind::Encode,
+                encode: order.encode,
+                encoded: None,
+                uploads: BTreeMap::new(),
+                location: None,
+                copies: Vec::new(),
+                held_root: None,
+                reason: None,
+                blocked_at_ms: None,
+            },
+        };
+        let row = job.row(core.now_ms())?;
+        let found = write_job(core, &order.operation_id, |txn| {
+            if let Some(row) = txn.publication_intent(&order.artifact_id)? {
+                return Ok(Some(row));
+            }
+            txn.insert_publication_intent(&row)?;
+            Ok(None)
+        })?;
+        match found {
+            Some(row) => Ok(Job::of(&row)?.status()),
+            None => Ok(job.status()),
+        }
+    }
+
+    /// The job of a checkpoint's publication, ended jobs included while they are kept.
+    pub fn publication_status(&self, artifact: ArtifactId) -> Result<Option<PublicationStatus>> {
+        self.core.check_alive()?;
+        Ok(read_job(&self.core, &artifact)?.map(|job| job.status()))
+    }
+
+    /// Every job the node still owes work, oldest first.
+    pub fn owed_publications(&self) -> Result<Vec<PublicationStatus>> {
+        Ok(owed(&self.core)?
+            .into_iter()
+            .map(|(_, job)| job.status())
+            .collect())
+    }
+
+    /// Turns one job: runs its owed steps until it ends, waits out a retry or blocks. A job that
+    /// turns already, or finds no free turn, is answered as it stands.
+    pub fn turn_publication(&self, artifact: ArtifactId) -> Result<PublicationStatus> {
+        let core = &self.core;
+        core.check_alive()?;
+        let Some(turn) = core.jobs.claim(artifact, core.settings.publication_jobs) else {
+            return read_job(core, &artifact)?
+                .map(|job| job.status())
+                .ok_or_else(|| no_job(artifact));
+        };
+        self.run_turn(&turn)
+    }
+
+    /// The schedule: takes a turn for each due job, oldest owed first, while turns are free, and
+    /// runs each on a thread of its own. Answers the jobs turned.
+    pub fn publish_due(&self) -> usize {
+        let core = &self.core;
+        if core.check_alive().is_err() || core.gate.in_inventory() {
+            return 0;
+        }
+        let jobs = match owed(core) {
+            Ok(jobs) => jobs,
+            Err(error) => {
+                tracing::warn!(%error, "the publication jobs do not read");
+                return 0;
+            }
+        };
+        let now = core.now_ms();
+        let mut turned = 0;
+        for (_, job) in jobs {
+            if !job.due(now, core.started_ms) {
+                continue;
+            }
+            let Some(turn) = core
+                .jobs
+                .claim(job.artifact_id, core.settings.publication_jobs)
+            else {
+                if core.jobs.running() >= core.settings.publication_jobs {
+                    break;
+                }
+                continue;
+            };
+            let engine = self.clone();
+            let spawned = std::thread::Builder::new()
+                .name("engine-publication".to_owned())
+                .spawn(move || {
+                    if let Err(error) = engine.run_turn(&turn) {
+                        tracing::warn!(artifact = %turn.artifact, %error, "a publication turn failed");
+                    }
+                });
+            match spawned {
+                Ok(_) => turned += 1,
+                Err(error) => {
+                    tracing::warn!(%error, "a publication turn did not start");
+                    break;
+                }
+            }
+        }
+        turned
+    }
+
+    /// Cancels a job: it ends `cancelled`, and the step in flight is stopped.
+    pub fn cancel_publication(&self, artifact: ArtifactId) -> Result<Option<PublicationStatus>> {
+        let core = &self.core;
+        core.check_alive()?;
+        loop {
+            let Some(mut job) = read_job(core, &artifact)? else {
+                return Ok(None);
+            };
+            if job.phase.is_ended() {
+                return Ok(Some(job.status()));
+            }
+            let from = job.phase;
+            let fence = job.record.fence;
+            job.phase = JobPhase::Cancelled;
+            job.ended_at_ms = Some(core.now_ms());
+            job.record.fence = fence.saturating_add(1);
+            if swap(core, from, &job)? {
+                if let Err(error) = core.publication.cancel(artifact, fence) {
+                    tracing::warn!(%artifact, %error, "a cancelled publication's step did not stop");
+                }
+                return Ok(Some(job.status()));
+            }
+        }
+    }
+
+    /// Starts an ended job of `artifact` again under `operation`, as a fresh attempt: its steps
+    /// run anew from `encode`, under a fence above every fence the job used, so the remote
+    /// process answers no outcome of the earlier attempt. Answers false where no ended job is
+    /// known.
+    pub(crate) fn restart_publication(
+        &self,
+        artifact: ArtifactId,
+        operation: OperationId,
+    ) -> Result<bool> {
+        let core = &self.core;
+        let Some(mut job) = read_job(core, &artifact)? else {
+            return Ok(false);
+        };
+        if !job.phase.is_ended() {
+            return Ok(false);
+        }
+        let from = job.phase;
+        job.phase = JobPhase::Encoding;
+        job.ended_at_ms = None;
+        let record = &mut job.record;
+        record.operation_id = operation;
+        record.fence = record.fence.saturating_add(1);
+        record.attempt = 0;
+        record.next_at_ms = 0;
+        record.step = StepKind::Encode;
+        record.encoded = None;
+        record.uploads.clear();
+        record.location = None;
+        record.copies.clear();
+        record.reason = None;
+        record.blocked_at_ms = None;
+        swap(core, from, &job)
+    }
+
+    /// The artifact is `ready` and its readiness acknowledged: the job ends, kept for the
+    /// terminal retention. A job not yet published is refused.
+    pub fn publication_readied(&self, artifact: ArtifactId) -> Result<PublicationStatus> {
+        let core = &self.core;
+        core.check_alive()?;
+        let mut job = read_job(core, &artifact)?.ok_or_else(|| no_job(artifact))?;
+        match job.phase {
+            JobPhase::Ready => return Ok(job.status()),
+            JobPhase::Published => {}
+            other => {
+                return Err(EngineError::invalid(format!(
+                    "the publication of {artifact} is {} and has nothing to ready",
+                    other.as_str()
+                )));
+            }
+        }
+        job.phase = JobPhase::Ready;
+        job.ended_at_ms = Some(core.now_ms());
+        if swap(core, JobPhase::Published, &job)? {
+            Ok(job.status())
+        } else {
+            self.publication_status(artifact)?
+                .ok_or_else(|| no_job(artifact))
+        }
+    }
+
+    /// Runs the job a turn holds.
+    fn run_turn(&self, turn: &Turn) -> Result<PublicationStatus> {
+        let core = &self.core;
+        let artifact = turn.artifact;
+        loop {
+            core.check_alive()?;
+            let job = read_job(core, &artifact)?.ok_or_else(|| no_job(artifact))?;
+            let now = core.now_ms();
+            match job.phase {
+                JobPhase::Encoding | JobPhase::Sending => {
+                    if job.record.next_at_ms > now {
+                        return Ok(job.status());
+                    }
+                    if !self.run_step(job)? {
+                        // Another writer moved the job: read it again.
+                        continue;
+                    }
+                }
+                JobPhase::Blocked => {
+                    if !job.due(now, core.started_ms) {
+                        return Ok(job.status());
+                    }
+                    // The operator is asked again: the step owed runs under the next fence.
+                    let mut asked = job.clone();
+                    asked.phase = match job.record.step {
+                        StepKind::Encode => JobPhase::Encoding,
+                        StepKind::Send => JobPhase::Sending,
+                    };
+                    asked.record.next_at_ms = 0;
+                    asked.record.blocked_at_ms = None;
+                    swap(core, JobPhase::Blocked, &asked)?;
+                }
+                _ => return Ok(job.status()),
+            }
+        }
+    }
+
+    /// Orders the job's owed step and records its outcome. Answers false where the row moved
+    /// on before the outcome was recorded.
+    fn run_step(&self, job: Job) -> Result<bool> {
+        let core = &self.core;
+        let artifact = job.artifact_id;
+        let operation = job.record.operation_id;
+        let step = match job.phase {
+            JobPhase::Encoding => PublicationStep::Encode(Box::new(job.record.encode.clone())),
+            _ => {
+                let Some(content) = &job.record.encoded else {
+                    let mut lost = job.clone();
+                    lost.phase = JobPhase::Encoding;
+                    lost.record.step = StepKind::Encode;
+                    lost.record.fence = job.record.fence.saturating_add(1);
+                    return swap(core, job.phase, &lost);
+                };
+                PublicationStep::Send(SendOrder {
+                    artifact_id: artifact,
+                    manifest_digest: content.manifest_digest,
+                    uploads: job.record.uploads.clone(),
+                    // A handoff moves no byte through the origin where its target imports the
+                    // closure from this node.
+                    peers_only: job.record.kind == PublicationKind::Archive
+                        && job.record.encode.class == StepClass::Handoff
+                        && core.archives.handoffs_to_peers(),
+                })
+            }
+        };
+        let value = serde_json::to_value(&step).context(RecordSnafu {
+            what: "a publication step",
+        })?;
+        let fence = job.record.fence;
+        kp::kp_pj1(&operation);
+        let answered = core
+            .publication
+            .publish(job.record.sandbox_id, artifact, fence, &value);
+        kp::kp_pj2(&operation);
+        let next = match answered {
+            Ok(value) => outcome_of(value),
+            Err(error) => {
+                use agentrun_error::ErrorExt;
+                Next::Unanswered {
+                    retryable: error.is_retryable(),
+                    reason: error.to_string(),
+                }
+            }
+        };
+        let from = job.phase;
+        let moved = self.settle_step(job, next);
+        let recorded = swap(core, from, &moved)?;
+        kp::kp_pj3(&operation);
+        if recorded && let Err(error) = core.publication.acknowledge(artifact, fence) {
+            tracing::debug!(%artifact, fence, %error, "a step's outcome was not forgotten");
+        }
+        // A job that failed for good releases what its sends left open: no step will finish
+        // those uploads.
+        if recorded
+            && moved.phase == JobPhase::Failed
+            && !moved.record.uploads.is_empty()
+            && let Err(error) = core.publication.abort_uploads(&moved.record.uploads)
+        {
+            tracing::warn!(%artifact, %error, "a failed job's open uploads were not aborted");
+        }
+        Ok(recorded)
+    }
+
+    /// The job after its step answered `next`.
+    fn settle_step(&self, job: Job, next: Next) -> Job {
+        let core = &self.core;
+        let now = core.now_ms();
+        let mut moved = job;
+        let record = &mut moved.record;
+        record.fence = record.fence.saturating_add(1);
+        let policy = RetryPolicy::new(
+            core.settings.publication_retry_after,
+            core.settings.publication_reprobe_after,
+        );
+        let fail = |moved: &mut Job, class: FailureClass, reason: String| {
+            let record = &mut moved.record;
+            record.reason = Some(reason);
+            match class {
+                FailureClass::Retryable => {
+                    record.attempt = record.attempt.saturating_add(1);
+                    let wait = policy
+                        .after(FailureClass::Retryable, core.jobs.draw())
+                        .unwrap_or(policy.retry_after);
+                    record.next_at_ms = now.saturating_add(millis(wait));
+                }
+                FailureClass::Blocked => {
+                    moved.phase = JobPhase::Blocked;
+                    record.blocked_at_ms = Some(now);
+                    record.next_at_ms = now.saturating_add(millis(policy.reprobe_after));
+                }
+                FailureClass::Terminal => {
+                    moved.phase = JobPhase::Failed;
+                    moved.ended_at_ms = Some(now);
+                }
+            }
+        };
+        match next {
+            Next::Unanswered { retryable, reason } => {
+                let class = if retryable {
+                    FailureClass::Retryable
+                } else {
+                    FailureClass::Blocked
+                };
+                fail(&mut moved, class, reason);
+            }
+            Next::Outcome(PublicationOutcome::Encoded { content })
+                if moved.phase == JobPhase::Encoding =>
+            {
+                moved.phase = JobPhase::Sending;
+                let record = &mut moved.record;
+                record.step = StepKind::Send;
+                record.encoded = Some(content);
+                record.attempt = 0;
+                record.next_at_ms = 0;
+                record.reason = None;
+            }
+            Next::Outcome(PublicationOutcome::Sent {
+                location, objects, ..
+            }) if moved.phase == JobPhase::Sending => {
+                moved.phase = JobPhase::Published;
+                let record = &mut moved.record;
+                record.location = Some(location);
+                record.copies = objects;
+                record.uploads.clear();
+                record.attempt = 0;
+                record.next_at_ms = 0;
+                record.reason = None;
+            }
+            Next::Outcome(PublicationOutcome::Held { root })
+                if moved.phase == JobPhase::Sending =>
+            {
+                moved.phase = JobPhase::Published;
+                let record = &mut moved.record;
+                record.location = None;
+                record.copies.clear();
+                record.held_root = Some(root);
+                record.uploads.clear();
+                record.attempt = 0;
+                record.next_at_ms = 0;
+                record.reason = None;
+            }
+            Next::Outcome(PublicationOutcome::Gone) => fail(
+                &mut moved,
+                FailureClass::Terminal,
+                "the publication's inputs left the node".to_owned(),
+            ),
+            Next::Outcome(PublicationOutcome::Failed {
+                class,
+                reason,
+                open,
+            }) => {
+                if !open.is_empty() {
+                    moved.record.uploads = open;
+                }
+                fail(&mut moved, class, reason);
+            }
+            Next::Outcome(other) => {
+                let reason = format!(
+                    "the {} step answered an outcome of another step: {other:?}",
+                    moved.phase.as_str()
+                );
+                fail(&mut moved, FailureClass::Blocked, reason);
+            }
+        }
+        moved
+    }
+}
+
+/// The jobs the node owes work, oldest change first.
+fn owed<D: Driver + 'static>(core: &Core<D>) -> Result<Vec<(i64, Job)>> {
+    let rows = core
+        .store
+        .node()
+        .read(|view| {
+            let mut rows = Vec::new();
+            for phase in JobPhase::OWED {
+                rows.extend(view.publication_intents_in(phase.as_str())?);
+            }
+            Ok(rows)
+        })
+        .context(StoreSnafu)?;
+    let mut jobs = rows
+        .iter()
+        .map(|row| Ok((row.updated_at_ms, Job::of(row)?)))
+        .collect::<Result<Vec<_>>>()?;
+    jobs.sort_by_key(|(updated, job)| (*updated, job.artifact_id.to_string()));
+    Ok(jobs)
+}
+
+/// The checkpoint directories the jobs that are not ended name: the sweep keeps them.
+pub(crate) fn named_directories<D: Driver + 'static>(core: &Core<D>) -> Vec<String> {
+    let read = core.store.node().read(|view| {
+        let mut rows = Vec::new();
+        for phase in [
+            JobPhase::Encoding,
+            JobPhase::Sending,
+            JobPhase::Blocked,
+            JobPhase::Published,
+        ] {
+            rows.extend(view.publication_intents_in(phase.as_str())?);
+        }
+        Ok(rows)
+    });
+    match read {
+        Ok(rows) => rows
+            .iter()
+            .filter_map(|row| Job::of(row).ok())
+            .map(|job| job.record.directory)
+            .collect(),
+        Err(error) => {
+            tracing::warn!(%error, "the publication jobs do not read");
+            Vec::new()
+        }
+    }
+}
+
+fn no_job(artifact: ArtifactId) -> EngineError {
+    EngineError::ArtifactUnavailable {
+        what: format!("no publication of {artifact} is known here"),
+        location: snafu::location!(),
+    }
+}
+
+fn millis(duration: std::time::Duration) -> i64 {
+    i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
+}
+
+#[cfg(test)]
+#[path = "publish.test.rs"]
+pub(crate) mod tests;
