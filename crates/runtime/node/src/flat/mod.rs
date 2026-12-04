@@ -8,7 +8,9 @@
 //!   its life, deterministically.
 //! - [`FlatCatalog`]: offers, leases, eviction and installs.
 //! - [`guard`]: the disk guard's eviction of idle images under disk pressure.
+//! - [`Builds`]: the chains the build wants, the most recently restored first.
 
+mod build;
 mod catalog;
 mod disk;
 pub mod entry;
@@ -16,6 +18,7 @@ mod reconcile;
 
 use std::path::PathBuf;
 
+pub use build::{BuildEnd, Builds, CORRUPT_RETRY_AFTER, RETRY_AFTER, Wanted};
 pub use catalog::{Evicted, FlatCatalog, FlatLease, ImageView, Installed, Offer, ReconcileReport};
 pub use disk::{DiskGuardReport, DiskMeter, DiskReading, DiskWatermarks, Unmeasured, guard};
 pub use entry::{
@@ -34,6 +37,8 @@ pub struct MappedImage {
     pub id: ImageId,
     /// Its file, in its image directory.
     pub image: PathBuf,
+    /// The runs a restore of it reads first, which the driver reads ahead.
+    pub read_first: Vec<ReadRun>,
 }
 
 impl MappedImage {
@@ -42,6 +47,7 @@ impl MappedImage {
         MappedImage {
             id: offer.id,
             image: offer.image.clone(),
+            read_first: offer.read_first.clone(),
         }
     }
 
@@ -53,6 +59,17 @@ impl MappedImage {
     /// The image a run's link of `name` maps; none for any other name.
     pub fn linked(name: &str) -> Option<ImageId> {
         name.strip_prefix(MAPPED_PREFIX).and_then(ImageId::parse)
+    }
+
+    /// The runs the driver reads ahead, as byte runs of the image.
+    pub fn read_ahead_runs(&self) -> Vec<agentrun_vmm_driver::ByteRun> {
+        self.read_first
+            .iter()
+            .map(|run| agentrun_vmm_driver::ByteRun {
+                offset: run.offset,
+                len: run.len,
+            })
+            .collect()
     }
 }
 

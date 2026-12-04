@@ -927,13 +927,16 @@ impl<D: Driver + 'static> Engine<D> {
         };
         let directory = std::path::PathBuf::from(&checkpoint.directory);
         // The plan of the checkpoint's memory: a flat image of its whole chain where the node
-        // holds one, leased before the admission.
-        let flat = core.plan_flat(
-            checkpoint
-                .memory_chain
-                .as_ref()
-                .and_then(crate::entry::encode::identity_of),
-        );
+        // holds one, leased before the admission. A checkpoint creates restore from is a base:
+        // one restored with no image is wanted by the build.
+        let chain = checkpoint
+            .memory_chain
+            .as_ref()
+            .and_then(crate::entry::encode::identity_of);
+        let flat = core.plan_flat(chain);
+        if let (Some(chain), None) = (chain, &flat) {
+            core.flat_builds.note(chain, request.sandbox_id.tenant());
+        }
         let Some(saved) = crate::restore::describe(core, &directory) else {
             return Err(EngineError::ArtifactUnavailable {
                 what: format!("the files of checkpoint {artifact_id} are gone"),

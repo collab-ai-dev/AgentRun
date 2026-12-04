@@ -706,9 +706,10 @@ nothing names it.
 ### Flat memory images
 
 The catalog of flat memory images ([node/memory/layers.md](../node/memory/layers.md#catalog)) is built: its reconcile, offers, leases,
-installs and the disk guard's eviction of idle images. V04 and V07 run on the simulated backend. Nothing builds an image yet: the
-settling loop's build ([node/memory/layers.md](../node/memory/layers.md#build)) and the driver's read-ahead of `read_first` are not
-built (issue 0026). **Readings taken**, each for the restore's speed and the node's density where the design leaves the choice:
+installs and the disk guard's eviction of idle images. V04 and V07 run on the simulated backend. The build's decode
+([node/memory/layers.md](../node/memory/layers.md#build)) and the driver's read-ahead of `read_first` are built too. The link of a
+startup checkpoint's own image, the build a push asks for, and restores of an image of a prefix are not (issue 0026). **Readings
+taken**, each for the restore's speed and the node's density where the design leaves the choice:
 
 - A generation is named by its objects (`owned`, `zero`, and `data` and its index where it has them). An entry lists its chain's
 generations so, and an image serves a chain whose generations start with its own.
@@ -727,3 +728,21 @@ its last run. A restart takes the lease again for an adopted VMM from that link'
 - The disk guard measures each filesystem that holds a catalog once a sweep and evicts above `evict_above` toward `evict_to`, of
 flat images only. No distribution asks for an image yet, so every image is unasked, and the least recently leased goes first. The
 simulated host's filesystems are a model a scenario fills: a developer's full disk never evicts a test's images.
+- The build decodes the chain of a checkpoint that a create restored with no image, since such a checkpoint is a base that later
+creates restore again. The most recently restored chain goes first. A resume's checkpoint is never decoded whole, because the resume
+consumes it. A node that has no remote process decodes nothing.
+- The build runs on a loop of its own every 5 s, one decode at a time. The node keeps no maintenance ledger yet, so the ledger's room
+rule admits the decode as the only job of its kind. The rule is that used bytes plus the image's data bytes stay under
+`evict_above`, and the available bytes cover them. A running decode is cancelled when its filesystem rises above `evict_above` or
+keeps less than 4 MiB available. A cancelled decode settles as a failed one and is tried again after 5 minutes. A decode that found
+a corrupt object is tried again after 6 hours. The reconcile never touches the staging directory. The build's first pass of a
+catalog's life removes whatever a previous life left staged there.
+- The VMM backend builds no snapshot around the image. A restore lays out the checkpoint's own directory and maps the image as its
+memory, so an image directory holds only the image and its entry. The control process seals the image (no write bit) before it
+writes the entry, whoever decoded it.
+- A restore of a chain the node holds whole maps local files and records no first reads, so the build waits for no recording.
+`read_first` comes from the chain document's recorded first reads (its `prefetch`).
+- The node reads a chain's document and objects from its publication store under the artifact root, where an encode writes them,
+and from the published store that a fetch fills.
+- The driver of each real backend reads `read_first` ahead. Its `burst_restores_at` gates the reads, and a value of 0 turns the
+read-ahead off as it turns the read advice off. The simulated backend reads nothing ahead.

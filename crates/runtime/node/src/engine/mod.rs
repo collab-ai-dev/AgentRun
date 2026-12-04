@@ -247,6 +247,8 @@ pub(crate) struct Core<D: Driver> {
     pub(crate) mobility: crate::entry::handoff::Mobility<D::Vm>,
     /// The flat memory catalog.
     pub(crate) flat: Arc<crate::flat::FlatCatalog>,
+    /// The chains the flat memory build wants.
+    pub(crate) flat_builds: crate::flat::Builds,
     /// The disk guard's measurement.
     pub(crate) disk: Arc<dyn crate::flat::DiskMeter>,
 }
@@ -366,6 +368,7 @@ impl<D: Driver + 'static> Engine<D> {
         let flat = crate::flat::FlatCatalog::open(std::slice::from_ref(&settings.data_dir))?;
         let core = Core {
             flat,
+            flat_builds: crate::flat::Builds::default(),
             disk,
             launch_ledger: Mutex::new(LaunchLedger::new(facts)),
             host_memory,
@@ -1056,23 +1059,47 @@ impl<D: Driver + 'static> Core<D> {
         offer
     }
 
+    /// The directories that hold the objects of the node's memory chains: its publication
+    /// store's, where an encode writes, and the published store a fetch fills.
+    pub(crate) fn chain_object_dirs(&self) -> Vec<std::path::PathBuf> {
+        let artifacts = self
+            .settings
+            .artifact_root
+            .clone()
+            .unwrap_or_else(|| self.settings.data_dir.join("artifacts"));
+        let mut dirs = vec![
+            artifacts.join("published").join("objects"),
+            self.settings.data_dir.join("published").join("objects"),
+        ];
+        dirs.dedup();
+        dirs
+    }
+
+    /// The document of chain `chain` the node holds: its canonical text and what it says.
+    pub(crate) fn chain_document(
+        &self,
+        chain: agentrun_identity::ChainIdentity,
+    ) -> Option<(String, agentrun_artifact_format::MemoryChainDocument)> {
+        let name = agentrun_artifact_format::ObjectName::Content(
+            agentrun_identity::ObjectDigest::from_bytes(*chain.as_bytes()),
+        )
+        .to_string();
+        let bytes = self
+            .chain_object_dirs()
+            .iter()
+            .find_map(|dir| std::fs::read(dir.join(&name)).ok())?;
+        let frozen = agentrun_artifact_format::MemoryChainDocument::decode(&bytes).ok()?;
+        if frozen.identity() != chain {
+            return None;
+        }
+        let (document, _) = frozen.into_parts();
+        Some((String::from_utf8(bytes).ok()?, document))
+    }
+
     /// The offered image of the whole chain `chain`, read from its document in the publication
     /// store.
     fn offer_of(&self, chain: agentrun_identity::ChainIdentity) -> Option<crate::flat::Offer> {
-        let name = agentrun_artifact_format::ObjectName::Content(
-            agentrun_identity::ObjectDigest::from_bytes(*chain.as_bytes()),
-        );
-        let path = self
-            .settings
-            .data_dir
-            .join("published")
-            .join("objects")
-            .join(name.to_string());
-        let bytes = std::fs::read(&path).ok()?;
-        let document = agentrun_artifact_format::MemoryChainDocument::decode(&bytes).ok()?;
-        if document.identity() != chain {
-            return None;
-        }
+        let (_, document) = self.chain_document(chain)?;
         let generations = crate::flat::GenerationNames::of_chain(&document);
         self.flat
             .offer(&generations)

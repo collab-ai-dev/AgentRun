@@ -113,6 +113,8 @@ struct State {
     adopted: AHashMap<ImageId, u32>,
     /// Leases taken since the catalog's start.
     leased: u64,
+    /// The images staged in this catalog's life.
+    staged: ahash::AHashSet<ImageId>,
 }
 
 impl State {
@@ -423,6 +425,7 @@ impl FlatCatalog {
             location: snafu::location!(),
         })?;
         let id = ImageId::new();
+        self.state.lock().staged.insert(id);
         let dir = root.join(STAGING_DIR).join(id.to_string());
         fs::create_dir(&dir).map_err(|error| EngineError::Io {
             what: "create a flat memory image's staging directory",
@@ -431,6 +434,40 @@ impl FlatCatalog {
             location: snafu::location!(),
         })?;
         Ok((id, dir))
+    }
+
+    /// Removes what the staging directories hold that this catalog's life did not stage: builds
+    /// a previous life of the node left unfinished. Answers the names removed.
+    pub fn clear_staging(&self) -> usize {
+        let mut removed = 0;
+        for root in &self.roots {
+            let Ok(names) = fs::read_dir(root.join(STAGING_DIR)) else {
+                continue;
+            };
+            for entry in names.flatten() {
+                let ours = entry
+                    .file_name()
+                    .to_str()
+                    .and_then(ImageId::parse)
+                    .is_some_and(|id| self.state.lock().staged.contains(&id));
+                if ours {
+                    continue;
+                }
+                let path = entry.path();
+                let gone = if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    fs::remove_dir_all(&path)
+                } else {
+                    fs::remove_file(&path)
+                };
+                match gone {
+                    Ok(()) => removed += 1,
+                    Err(error) => {
+                        tracing::warn!(path = %path.display(), %error, "a staged flat memory image was not removed")
+                    }
+                }
+            }
+        }
+        removed
     }
 
     /// Installs the image a build wrote into `staged` (a directory [`FlatCatalog::stage`]

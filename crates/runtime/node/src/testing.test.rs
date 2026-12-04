@@ -149,6 +149,8 @@ struct HostState {
     firecracker_memory: bool,
     /// The memory form of each capture asked, in order.
     forms: Vec<agentrun_vmm_driver::MemoryForm>,
+    /// Each read-ahead asked: the image and its runs.
+    read_aheads: Vec<(PathBuf, Vec<agentrun_vmm_driver::ByteRun>)>,
     calls: Vec<&'static str>,
     /// The CPU time every VMM reads, in microseconds past its 1 ms start.
     cpu_usec: u64,
@@ -197,6 +199,11 @@ impl FakeHost {
     /// The memory form of each capture asked so far.
     pub fn memory_forms(&self) -> Vec<agentrun_vmm_driver::MemoryForm> {
         self.state.lock().forms.clone()
+    }
+
+    /// Each read-ahead asked so far: the image and its runs.
+    pub fn read_aheads(&self) -> Vec<(PathBuf, Vec<agentrun_vmm_driver::ByteRun>)> {
+        self.state.lock().read_aheads.clone()
     }
 
     /// Arms a fault for the next call of its kind.
@@ -666,6 +673,14 @@ impl Driver for FakeDriver {
             return Err(failed("create", disposition));
         }
         Ok(vm)
+    }
+
+    fn read_ahead(&self, image: &Path, runs: &[agentrun_vmm_driver::ByteRun]) {
+        self.host
+            .state
+            .lock()
+            .read_aheads
+            .push((image.to_path_buf(), runs.to_vec()));
     }
 
     fn restore(
@@ -2732,6 +2747,10 @@ pub struct FakeRemote {
     pub hydrated: Mutex<std::collections::BTreeSet<String>>,
     /// Every flatten asked.
     pub flattens: Mutex<Vec<agentrun_node_channel::records::jobs::FlattenJob>>,
+    /// Whether it serves the flat memory build's flattens.
+    pub serves_flattens: std::sync::atomic::AtomicBool,
+    /// Every flatten's cancel asked, by key.
+    pub flatten_cancels: Mutex<Vec<String>>,
 }
 
 impl FakeRemote {
@@ -2866,6 +2885,15 @@ impl crate::subsystems::RemoteStore for FakeRemote {
             key: job.key.clone(),
             end,
         })
+    }
+
+    fn flattens(&self) -> bool {
+        self.serves_flattens.load(Ordering::SeqCst)
+    }
+
+    fn cancel_flatten(&self, key: &str) -> Result<(), BoxError> {
+        self.flatten_cancels.lock().push(key.to_owned());
+        Ok(())
     }
 }
 

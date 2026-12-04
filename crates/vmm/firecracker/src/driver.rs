@@ -87,6 +87,8 @@ pub struct FirecrackerDriver {
     template_bodies: RwLock<HashMap<ObjectDigest, serde_json::Value>>,
     data_runs: DataRunCache,
     unanswered: AtomicU32,
+    /// The read-ahead of the flat memory images restores map.
+    read_ahead: agentrun_vmm_driver::read_ahead::ReadAhead,
     background: Arc<Background>,
     slow: SlowSteps,
     /// The proofs the node gave: the start's capabilities, then what its start-up proofs found.
@@ -204,6 +206,7 @@ impl FirecrackerDriver {
             format_key,
             data_runs: DataRunCache::new(),
             unanswered: AtomicU32::new(0),
+            read_ahead: agentrun_vmm_driver::read_ahead::ReadAhead::new(config.burst_restores_at),
             slow: SlowSteps::new(),
             proofs: RwLock::new(config.features.proofs),
             taken: Mutex::new(HashMap::new()),
@@ -1425,19 +1428,8 @@ impl Driver for FirecrackerDriver {
     }
 
     fn read_ahead(&self, image: &Path, runs: &[agentrun_vmm_driver::ByteRun]) {
-        #[cfg(target_os = "linux")]
-        if let Ok(file) = fs::File::open(image) {
-            for run in runs.iter().take(1024) {
-                let _ = rustix::fs::fadvise(
-                    &file,
-                    run.offset,
-                    std::num::NonZeroU64::new(run.len),
-                    rustix::fs::Advice::WillNeed,
-                );
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        let _ = (image, runs);
+        self.read_ahead
+            .start(image, runs, self.unanswered.load(Ordering::Relaxed));
     }
 
     fn reconnect_io(&self, op: OperationId, vm: &FirecrackerVm) -> Result<()> {

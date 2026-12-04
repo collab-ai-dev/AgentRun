@@ -93,6 +93,8 @@ pub(crate) struct Inner {
     pub(crate) templates: RwLock<CpuTemplateSet>,
     pub(crate) sequence: AtomicU64,
     pub(crate) advice: ReadAdvice,
+    /// The read-ahead of the flat memory images restores map.
+    pub(crate) read_ahead: agentrun_vmm_driver::read_ahead::ReadAhead,
     pub(crate) shares: Mutex<ShareSchedule<BackendId>>,
     pub(crate) leaves: Mutex<Vec<(BackendId, Arc<dyn LeafControl>)>>,
     pub(crate) pool: Mutex<ProcessPool<Taken>>,
@@ -134,6 +136,9 @@ impl CloudHypervisorDriver {
         Ok(CloudHypervisorDriver {
             inner: Arc::new(Inner {
                 advice: ReadAdvice::new(config.burst_restores_at),
+                read_ahead: agentrun_vmm_driver::read_ahead::ReadAhead::new(
+                    config.burst_restores_at,
+                ),
                 config,
                 host,
                 matrix,
@@ -1307,6 +1312,11 @@ impl Driver for CloudHypervisorDriver {
         let result = self.inner.create(request);
         log_outcome("create", op, &result);
         result
+    }
+
+    fn read_ahead(&self, image: &Path, runs: &[agentrun_vmm_driver::ByteRun]) {
+        let unanswered = self.inner.advice.unanswered();
+        self.inner.read_ahead.start(image, runs, unanswered);
     }
 
     fn restore(&self, op: OperationId, request: RestoreRequest<'_>) -> Result<ChVm> {

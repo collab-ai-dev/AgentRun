@@ -121,6 +121,16 @@ pub trait RemoteStore: Send + Sync {
             location: snafu::location!(),
         }))
     }
+
+    /// Whether a remote process serves flattens now: a node that runs none decodes nothing.
+    fn flattens(&self) -> bool {
+        false
+    }
+
+    /// Stops the flatten `key` if one runs, and answers once it ended.
+    fn cancel_flatten(&self, _key: &str) -> Result<(), BoxError> {
+        Ok(())
+    }
 }
 
 fn no_peer(what: &str) -> BoxError {
@@ -942,6 +952,14 @@ impl RemoteStore for RemoteChannel {
         job: &agentrun_node_channel::records::jobs::FlattenJob,
     ) -> Result<agentrun_node_channel::records::jobs::FlattenOutcome, BoxError> {
         RemoteChannel::flatten(self, job).map_err(BoxError::new)
+    }
+
+    fn flattens(&self) -> bool {
+        self.socket.exists()
+    }
+
+    fn cancel_flatten(&self, key: &str) -> Result<(), BoxError> {
+        RemoteChannel::cancel_flatten(self, Some(key)).map_err(BoxError::new)
     }
 }
 

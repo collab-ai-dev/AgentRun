@@ -1,8 +1,8 @@
 //! Background work: the lifecycle sweep, the agent probe, the VMM exit watch's chore threads,
 //! the settling of guests still unanswered since a restart, the host memory sampler, the
-//! maintenance loop of root-disk checkpoints and chain heads, and the node store's
-//! checkpointer. Each loop has a fallback period; each stops at [`Background::stop`] or at the
-//! engine's halt.
+//! maintenance loop of root-disk checkpoints and chain heads, the build of flat memory images,
+//! and the node store's checkpointer. Each loop has a fallback period; each stops at
+//! [`Background::stop`] or at the engine's halt.
 
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -201,6 +201,16 @@ impl<D: Driver + 'static> Engine<D> {
                 }
             })?,
         );
+
+        // The build of flat memory images: one decode at a time, the most wanted first.
+        threads.push(self.spawn("engine-flat", &stopper, |engine, stopper| {
+            while !stopper.wait(crate::entry::FLAT_BUILD_TICK) {
+                let report = engine.build_flat(&|| stopper.stopped());
+                if report != crate::entry::FlatBuildReport::default() {
+                    tracing::debug!(?report, "a flat memory build pass ended");
+                }
+            }
+        })?);
 
         for index in 0..CHORE_THREADS {
             threads.push(self.spawn(

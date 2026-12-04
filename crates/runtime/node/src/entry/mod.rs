@@ -15,6 +15,7 @@ pub(crate) mod disk_pause;
 pub(crate) mod encode;
 pub(crate) mod environment;
 mod exports;
+pub(crate) mod flat_build;
 pub(crate) mod fork;
 pub(crate) mod handoff;
 mod kill;
@@ -69,6 +70,7 @@ pub use environment::{
     EnvironmentView, check_entries as check_environment,
 };
 pub use exports::ExportRequest;
+pub use flat_build::{FLAT_BUILD_TICK, FlatBuildReport};
 pub use fork::{ForkOutcome, ForkRequest};
 pub use handoff::{HandoffFailure, HandoffOutcome};
 pub use kill::KillOutcome;

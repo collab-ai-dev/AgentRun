@@ -92,6 +92,8 @@ pub struct EngineMetrics {
     /// Restores of a checkpoint with a chain that found no flat memory image of it: none
     /// offered at the plan, or the planned one gone at the lease.
     pub flat_memory_misses_total: Counter,
+    /// Builds of flat memory images that failed, a cancelled decode included.
+    pub flat_memory_build_failures_total: Counter,
 }
 
 impl std::fmt::Debug for EngineMetrics {

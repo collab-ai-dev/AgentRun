@@ -11,6 +11,7 @@
 //!   seccomp changes that confine one VMM.
 //! - [`cpu_template`]: template content, containment, digest and qualification.
 //! - [`discovery`]: owner manifests, the classification of run directories, adoption checks.
+//! - [`read_ahead`]: the gated read-ahead of a flat memory image's first reads.
 //! - [`timeouts`], [`vmm_log`], [`spawn`]: request bounds, the VMM log, the spawn wait.
 
 #![forbid(unsafe_code)]
@@ -24,6 +25,7 @@ mod exit;
 pub mod jail;
 pub mod pool;
 pub mod proofs;
+pub mod read_ahead;
 pub mod spawn;
 pub mod timeouts;
 pub mod validate;

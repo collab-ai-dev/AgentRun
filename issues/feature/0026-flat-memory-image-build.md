@@ -1,6 +1,6 @@
 ---
 id: 26
-title: "Nothing builds a flat memory image: no link of a startup image, no decode, no read-ahead"
+title: "Flat memory image build: the link of a startup image, pushes and prefix images remain"
 type: feature
 labels: [type/feature, area/node, area/remote, priority/p2]
 status: open
@@ -10,10 +10,11 @@ milestone: M3
 
 ## Summary
 
-The node's flat memory catalog exists (issue 0025): it reconciles, offers, leases, installs a
-staged image and evicts under disk pressure. Nothing puts an image into it. The settling loop's
-build of the design's "Build" section is not built, and neither is the driver's read-ahead of an
-image's `read_first` runs.
+The node's flat memory catalog exists (issue 0025). It reconciles, offers, leases, installs a
+staged image and evicts under disk pressure. The decode of a restored checkpoint's chain and the
+driver's read-ahead of `read_first` are now built too. The rest of the design's "Build" section
+is not: the link of a startup checkpoint's own image, the build a push asks for, and restores of
+an image of a prefix.
 
 ## Motivation
 
@@ -23,30 +24,35 @@ or its device. The warm-restore speed and density the design counts on depend on
 
 ## Current behavior
 
-- `FlatCatalog::stage` and `FlatCatalog::install` (`crates/runtime/node/src/flat/catalog.rs`)
-  take a staged image directory into the catalog. Only the acceptance harness calls them
-  (`install_flat` in `crates/tools/bench/tests/acceptance/rest.rs`).
-- A startup checkpoint's build encodes no memory chain, so the first build item (link the image
-  the startup build captured) has no chain to index the link by.
-- No flatten job reaches the remote process from the settling loop, though
-  `lay_out_remote_memory` in `crates/runtime/node/src/entry/remote.rs` already sends a
-  `FlattenJob` for a closure.
-- `read_first_of` (`crates/runtime/node/src/flat/entry.rs`) computes the runs. Nothing records
-  a restore's first reads to compute them from, and no driver reads them ahead.
-- A restore plans an image only where it holds the checkpoint's whole chain
-  (`Core::plan_flat`). An image of a prefix would also need a filled copy of the newer
-  generations.
+Built (the commit after b1a9d48):
+
+- The decode. A create from a checkpoint with a memory chain that finds no image notes the chain as wanted
+  (`Builds` in `crates/runtime/node/src/flat/build.rs`). The `engine-flat` loop
+  (`crates/runtime/node/src/entry/flat_build.rs`) runs every 5 s. Each pass picks the most recently restored chain whose objects
+  the node holds whole. It admits that chain by its bytes under `capacity.disk.evict_above`, has the remote process flatten it
+  into the catalog's staging, cancels the flatten under disk pressure, writes the entry with `read_first`, and installs the
+  image. A failed build is tried again after 5 minutes; one that found a corrupt object after 6 hours.
+- The read-ahead. A restore that maps an image asks the driver to read the image's `read_first` runs ahead
+  (`crates/runtime/node/src/restore/mod.rs`). Firecracker and Cloud Hypervisor read them with `POSIX_FADV_WILLNEED` in 128 KiB
+  steps on a thread of their own (`crates/vmm/driver/src/read_ahead.rs`). One reading of an image stands for 2 s, and the reads
+  are gated by `burst_restores_at`.
+
+Not built:
+
+- The link of a startup checkpoint's own image. A startup checkpoint's build encodes no memory chain (issue 0011), so nothing
+  indexes the link.
+- The build a push asks for (`full` distribution, `flat_memory`). No push reaches the node with a distribution level.
+- The maintenance ledger. The decode is admitted by the ledger's room rule as the only job of its kind.
+- Restores of an image of a prefix of their chain (`Core::plan_flat` plans only whole chains). Such a restore would also need a
+  filled copy of the newer generations.
 
 ## Proposed solution
 
-1. Link: the image of a startup checkpoint this node built, once its chain is encoded from that
-   image, linked into the catalog (one inode with the image every create maps).
-2. Decode: a flatten job to the remote process into the catalog's staging directory, admitted by
-   the maintenance ledger, under `capacity.disk.evict_above`, cancelled by disk pressure, then
-   `FlatCatalog::install`. The most wanted images first, a failed build retried after 5 minutes and
-   one that found a corrupt object after 6 hours.
-3. Read-ahead: the restore's first-read record into `read_first`, and the driver's
-   `POSIX_FADV_WILLNEED` of those runs on both real backends, gated as the design says.
+1. Link: once a startup checkpoint this node built has its chain encoded from its own image, link that image into the catalog
+   (one inode with the image every create maps).
+2. Pushes: a startup checkpoint a push names at the `full` level, ahead of the restored chains, and first where the push asks
+   `flat_memory`.
+3. The maintenance ledger's background charge for the decode, once the ledger exists.
 4. A restore of an image of a prefix of its chain, with the filled copy of the newer generations.
 
 ## Alternatives considered
@@ -56,8 +62,9 @@ None. Without a build the catalog serves only images a test installs.
 ## Acceptance criteria
 
 - [ ] A startup checkpoint built on the node is offered by the catalog as a linked image.
-- [ ] A checkpoint restored often enough is decoded into an image, which its next restore maps.
-- [ ] A restore of an image reads its `read_first` runs ahead on a real backend.
+- [x] A checkpoint restored often enough is decoded into an image, which its next restore maps.
+- [ ] A restore of an image reads its `read_first` runs ahead on a real backend. Built for both backends; not yet run on a
+  KVM host.
 
 ## References
 

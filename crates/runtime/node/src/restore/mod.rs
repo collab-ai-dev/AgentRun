@@ -226,6 +226,14 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
             lineage: &laid.memory.lineage,
         },
     };
+    // The image's first reads are read ahead while the VMM loads, by the driver, gated there.
+    if let Some(mapped) = guard
+        .mapped()
+        .filter(|mapped| !mapped.read_first.is_empty())
+    {
+        core.driver
+            .read_ahead(&mapped.image, &mapped.read_ahead_runs());
+    }
     let started = core.driver.restore(
         input.operation,
         RestoreRequest {
