@@ -23,7 +23,7 @@
 use std::collections::BTreeSet;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agentrun_chains::{DataDirectory, DiskChain, Hold, link_or_copy};
 use agentrun_cow::delta::{BLOCK, ParentKind};
@@ -39,6 +39,7 @@ use crate::engine::{Access, Core, Engine};
 use crate::entry::publish_template::{CUTS, frozen_switch, index_cut, thaw};
 use crate::entry::{Command, Mutation, check_accepts, live_row};
 use crate::error::{ChainSnafu, EngineError, Result, StoreSnafu};
+use crate::ledger::Need;
 
 /// The kind of cut a persistent root-disk checkpoint writes.
 pub(crate) const ROOTFS_CHECKPOINT: &str = "rootfs_checkpoint";
@@ -261,6 +262,17 @@ fn root_base<D: Driver + 'static>(core: &Core<D>, sandbox: SandboxId) -> Option<
         .or_else(|_| DiskChain::from_head(dir, &name))
         .ok()
         .map(|chain| chain.base().0)
+}
+
+/// How long a cut that copies its base waits for the maintenance ledger's room.
+pub const CUT_ROOM_WAIT: Duration = Duration::from_secs(30);
+
+/// The bytes a hold of `file` in `hold` writes: its written bytes where the two lie on separate
+/// filesystems and a link cannot hold it; none where a link can.
+fn copied_bytes(file: &Path, hold: &Path) -> Option<u64> {
+    let source = std::fs::metadata(file).ok()?;
+    let target = std::fs::metadata(hold).ok()?;
+    (source.dev() != target.dev()).then(|| source.blocks().saturating_mul(512))
 }
 
 fn capacity(detail: impl Into<String>) -> EngineError {
@@ -626,6 +638,24 @@ impl<D: Driver + 'static> Engine<D> {
                     error,
                     location: snafu::location!(),
                 })?;
+                // A base on another filesystem is copied: a foreground job of the maintenance
+                // ledger by its written bytes. A link writes nothing and takes no charge.
+                let _charge = match copied_bytes(&file, hold.dir()) {
+                    Some(bytes) => Some(
+                        core.ledger
+                            .foreground(
+                                hold.dir(),
+                                &Need {
+                                    staging: 0,
+                                    output: bytes,
+                                    pins: Vec::new(),
+                                },
+                                Instant::now() + CUT_ROOM_WAIT,
+                            )
+                            .map_err(|refused| capacity(format!("the cut's base: {refused}")))?,
+                    ),
+                    None => None,
+                };
                 link_or_copy(&file, &hold.dir().join(&base)).context(ChainSnafu {
                     what: "hold the chain's base",
                 })?;

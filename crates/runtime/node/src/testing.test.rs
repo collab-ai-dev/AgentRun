@@ -2443,6 +2443,25 @@ pub struct FakeNode {
     pub mounts: Option<Arc<dyn crate::subsystems::MountPlane>>,
     /// The fake remote process's backings, where the node's assembly serves closures.
     pub backings: Arc<FakeBackings>,
+    /// The fake measurement of the node's filesystems: none measured until a test sets one.
+    pub disk: Arc<FakeDisk>,
+}
+
+/// One reading every filesystem gives, where a test set it.
+#[derive(Debug, Default)]
+pub struct FakeDisk(pub Mutex<Option<crate::flat::DiskReading>>);
+
+impl FakeDisk {
+    /// Every filesystem reads `size` bytes with `available` of them available.
+    pub fn set(&self, size: u64, available: u64) {
+        *self.0.lock() = Some(crate::flat::DiskReading { size, available });
+    }
+}
+
+impl crate::flat::DiskMeter for FakeDisk {
+    fn measure(&self, _dir: &std::path::Path) -> Option<crate::flat::DiskReading> {
+        *self.0.lock()
+    }
 }
 
 /// One backing a fake serves: whether it ended.
@@ -3024,6 +3043,7 @@ impl FakeNode {
         let mut node = FakeNode {
             local,
             backings,
+            disk: Arc::new(FakeDisk::default()),
             remote: Arc::new(FakeRemote::default()),
             publisher: Arc::new(FakePublisher::default()),
             network: Arc::new(FakeNetwork::default()),
@@ -3091,6 +3111,7 @@ impl FakeNode {
         );
         parts.clock = Arc::new(self.clock.clone());
         parts.remote = Arc::clone(&self.remote) as Arc<dyn crate::subsystems::RemoteStore>;
+        parts.disk = Arc::clone(&self.disk) as Arc<dyn crate::flat::DiskMeter>;
         parts.publication = Arc::clone(&self.publisher) as Arc<dyn crate::subsystems::Publication>;
         parts.network = Arc::clone(&self.network) as Arc<dyn crate::subsystems::NetworkPlane>;
         parts.archives = Arc::clone(&self.archives) as Arc<dyn crate::subsystems::ArchiveAuthority>;

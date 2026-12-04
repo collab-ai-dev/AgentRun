@@ -815,7 +815,9 @@ impl<B: Backend> ControlProcess<B> {
         settings.artifact_root = configuration.artifact_storage.root.clone();
         // The remote process keeps its named-peer imports beside its first hydration directory.
         let remote = crate::remote::settings(&configuration);
-        settings.peer_imports = crate::remote::hydration_dirs(&configuration, &remote)
+        settings.hydration_dirs = crate::remote::hydration_dirs(&configuration, &remote);
+        settings.peer_imports = settings
+            .hydration_dirs
             .first()
             .and_then(|dir| dir.parent())
             .map(|dir| dir.join(agentrun_remote::compose::IMPORTS_DIR));

@@ -1,8 +1,10 @@
 //! The build of flat memory images, on a background loop of its own: the most wanted chain whose
 //! objects the node holds whole is decoded by the remote process into the catalog's staging,
-//! admitted by its bytes under `capacity.disk.evict_above`, watched every second for disk
-//! pressure, described with its `read_first` and installed. One decode runs at a time, and only
-//! where a remote process serves.
+//! admitted by the maintenance ledger as a background job (its image's bytes its output, the
+//! chain's objects pinned), watched every second for disk pressure, described with its
+//! `read_first` and installed. One decode runs at a time, and only
+//! where a remote process serves. The image of a checkpoint whose chain a publication encoded
+//! from it is linked instead, on every node.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -18,6 +20,7 @@ use crate::flat::{
     BuildEnd, DiskReading, DiskWatermarks, FlatEntry, GenerationNames, IMAGE_FILE, Installed,
     Wanted, read_first_of,
 };
+use crate::ledger::Need;
 use crate::metrics::METRICS;
 
 /// The period of the build's loop.
@@ -40,6 +43,19 @@ pub struct FlatBuildReport {
     pub built: usize,
     /// Decodes that failed or were cancelled.
     pub failed: usize,
+    /// Images of checkpoints linked as they lie.
+    pub linked: usize,
+}
+
+/// What a link of a checkpoint's own image did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Linked {
+    /// The image is offered.
+    Offered,
+    /// An image of the chain was offered already.
+    Already,
+    /// Nothing was linked.
+    Skipped,
 }
 
 /// How one chain's build ended.
@@ -66,21 +82,49 @@ impl Step {
 }
 
 impl<D: Driver + 'static> Engine<D> {
+    /// The startup checkpoints the cell's last accepted push names at the `full` distribution
+    /// level, by their memory chains, each with whether the push asks a flat memory image of
+    /// it: each is wanted by the build ahead of every restored chain (the asked first), and the
+    /// disk guard evicts an asked chain's image last. Each push replaces the one before.
+    pub fn distribute_flat(&self, chains: &[(agentrun_identity::ChainIdentity, bool)]) {
+        let core = &self.core;
+        match crate::entry::startup::node_tenant() {
+            Ok(tenant) => core.flat_builds.distributed(chains, tenant),
+            Err(error) => tracing::warn!(%error, "a push's flat memory images are not wanted"),
+        }
+        core.flat.set_asked(
+            chains
+                .iter()
+                .filter(|(_, asked)| *asked)
+                .map(|(chain, _)| *chain),
+        );
+    }
+
     /// One pass of the build: the chains due, the most recently restored first, until one
     /// decode ran. Nothing runs before the catalog's reconcile or where no remote process
     /// serves; `stop` cancels a running decode.
     pub fn build_flat(&self, stop: &dyn Fn() -> bool) -> FlatBuildReport {
         let core = &self.core;
         let mut report = FlatBuildReport::default();
-        if core.check_alive().is_err() || !core.flat.reconciled() || !core.remote.flattens() {
+        if core.check_alive().is_err() || !core.flat.reconciled() {
             return report;
         }
-        // What a build of a previous life left staged is gone before the first build.
+        // What a build of a previous life left staged is gone before the first build, and every
+        // image a publication encoded its chain from is linked, as a crash may have left one
+        // unlinked. A link needs no remote process.
         if core.flat_builds.first_pass() {
             let cleared = core.flat.clear_staging();
             if cleared > 0 {
                 tracing::info!(cleared, "unfinished flat memory builds were removed");
             }
+            for (chain, image) in crate::entry::publish::own_images(core) {
+                if link_image(core, chain, &image) == Linked::Offered {
+                    report.linked += 1;
+                }
+            }
+        }
+        if !core.remote.flattens() {
+            return report;
         }
         let due = core.flat_builds.due(Instant::now());
         report.due = due.len();
@@ -136,9 +180,22 @@ fn build_one<D: Driver + 'static>(
         return Step::Waiting;
     };
     let marks = core.settings.disk_watermarks;
-    if !admits(core.disk.measure(root), bytes, marks) {
-        return Step::Waiting;
-    }
+    let need = Need {
+        staging: 0,
+        output: bytes,
+        pins: chain_objects(&document)
+            .into_iter()
+            .map(|object| (object.name.to_string(), object.size))
+            .collect(),
+    };
+    // Held until the image is installed or its staging removed.
+    let _charge = match core.ledger.background(root, &need) {
+        Ok(charge) => charge,
+        Err(refused) => {
+            tracing::debug!(chain = %wanted.chain, %refused, "a flat memory build waits for room");
+            return Step::Waiting;
+        }
+    };
     let (id, staged) = match core.flat.stage() {
         Ok(staged) => staged,
         Err(error) => {
@@ -164,7 +221,10 @@ fn build_one<D: Driver + 'static>(
         let _ = std::fs::remove_dir_all(&staged);
         step
     };
-    match flatten_watched(core, &job, root, marks, stop) {
+    METRICS.flat_memory_decoding.inc();
+    let flattened = flatten_watched(core, &job, root, marks, stop);
+    METRICS.flat_memory_decoding.dec();
+    match flattened {
         Ok(FlattenEnd::Flattened { .. }) => {}
         Ok(FlattenEnd::Failed {
             reason,
@@ -204,28 +264,106 @@ fn build_one<D: Driver + 'static>(
     }
 }
 
+/// Links `image`, the memory image of a checkpoint whose chain `chain` the node encoded from it
+/// whole, into the catalog: the image directory's file is a second name of the checkpoint's own
+/// inode, so every restore of either maps one page cache and no byte is copied. The image loses
+/// its write bits, as a sealed checkpoint's files never change. Nothing is linked before the
+/// reconcile, where the chain's document is not held, where the image is not of the chain's
+/// length, or where the catalog lies on another filesystem.
+pub(crate) fn link_image<D: Driver + 'static>(
+    core: &Core<D>,
+    chain: agentrun_identity::ChainIdentity,
+    image: &Path,
+) -> Linked {
+    let skipped = |why: &str| {
+        tracing::info!(%chain, image = %image.display(), why, "a checkpoint's image is not linked as a flat memory image");
+        Linked::Skipped
+    };
+    if !core.flat.reconciled() {
+        return skipped("the catalog is not reconciled");
+    }
+    let Some((_, document)) = core.chain_document(chain) else {
+        return skipped("the chain's document is not held");
+    };
+    let generations = GenerationNames::of_chain(&document);
+    if core
+        .flat
+        .offer(&generations)
+        .is_some_and(|offer| offer.generations == generations.len())
+    {
+        return Linked::Already;
+    }
+    let memory = document.total_pages().saturating_mul(PAGE_SIZE);
+    if !std::fs::metadata(image).is_ok_and(|meta| meta.is_file() && meta.len() == memory) {
+        return skipped("the image is not of the chain's length");
+    }
+    let (id, staged) = match core.flat.stage() {
+        Ok(staged) => staged,
+        Err(error) => return skipped(&error.to_string()),
+    };
+    let fail = |why: &str| {
+        let _ = std::fs::remove_dir_all(&staged);
+        skipped(why)
+    };
+    let linked = staged.join(IMAGE_FILE);
+    if let Err(error) = std::fs::hard_link(image, &linked) {
+        return fail(&error.to_string());
+    }
+    if let Err(error) = unwritable(&linked) {
+        return fail(&error.to_string());
+    }
+    let read_first = read_first_of(&document.prefetch, memory);
+    let entry = match FlatEntry::describe(&staged, id, chain, generations, IMAGE_FILE, read_first) {
+        Ok(entry) => entry,
+        Err(error) => return fail(&error.to_string()),
+    };
+    if let Err(error) = entry.write(&staged) {
+        return fail(&error.to_string());
+    }
+    match core.flat.install(&staged) {
+        Ok(Installed::Offered(_)) => {
+            tracing::info!(%chain, image = %id, "a checkpoint's image is linked as a flat memory image");
+            Linked::Offered
+        }
+        Ok(Installed::Duplicate(_)) => Linked::Already,
+        Err(error) => fail(&error.to_string()),
+    }
+}
+
+/// Takes every write bit off the file `path`, keeping its other bits.
+fn unwritable(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(path)?.permissions().mode();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode & !0o222))
+}
+
 /// Whether one of `dirs` holds each object of `document` whole.
 fn held_whole(dirs: &[PathBuf], document: &MemoryChainDocument) -> bool {
-    let held = |object: &agentrun_artifact_format::ChainObject| {
+    chain_objects(document).into_iter().all(|object| {
         let name = object.name.to_string();
         dirs.iter().any(|dir| {
             std::fs::symlink_metadata(dir.join(&name))
                 .is_ok_and(|meta| meta.is_file() && meta.len() == object.size)
         })
-    };
-    held(&document.state)
-        && document.generations.iter().all(|generation| {
-            let mut objects = vec![&generation.owned, &generation.zero];
-            match &generation.data {
-                GenerationData::Empty => {}
-                GenerationData::Raw { object } => objects.push(object),
-                GenerationData::Zfile { object, index, .. } => {
-                    objects.push(object);
-                    objects.push(index);
-                }
+    })
+}
+
+/// Every object a decode of `document` reads: its state and each generation's.
+fn chain_objects(document: &MemoryChainDocument) -> Vec<&agentrun_artifact_format::ChainObject> {
+    let mut objects = vec![&document.state];
+    for generation in &document.generations {
+        objects.push(&generation.owned);
+        objects.push(&generation.zero);
+        match &generation.data {
+            GenerationData::Empty => {}
+            GenerationData::Raw { object } => objects.push(object),
+            GenerationData::Zfile { object, index, .. } => {
+                objects.push(object);
+                objects.push(index);
             }
-            objects.into_iter().all(held)
-        })
+        }
+    }
+    objects
 }
 
 /// The most bytes the image of `document` writes: every page some generation holds data of.
@@ -240,18 +378,6 @@ fn image_bytes(document: &MemoryChainDocument) -> u64 {
 fn seal(image: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(image, std::fs::Permissions::from_mode(0o444))
-}
-
-/// Whether a decode of `bytes` fits the filesystem `reading` measured: used bytes plus the new
-/// ones stay under `evict_above`, and the available bytes cover them. A filesystem not
-/// measured admits it.
-pub(crate) fn admits(reading: Option<DiskReading>, bytes: u64, marks: DiskWatermarks) -> bool {
-    let Some(reading) = reading else {
-        return true;
-    };
-    let ceiling =
-        u128::from(reading.size) * u128::from(marks.evict_above_ppm) / u128::from(1_000_000u64);
-    u128::from(reading.used()) + u128::from(bytes) <= ceiling && reading.available >= bytes
 }
 
 /// Whether a running decode stops for its disk: above `evict_above`, or no room left.

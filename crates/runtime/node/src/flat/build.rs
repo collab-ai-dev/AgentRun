@@ -1,5 +1,7 @@
-//! The chains the build of flat memory images wants: each checkpoint a create restored without
-//! an image, the most recently restored first, and when a build that failed may run again.
+//! The chains the build of flat memory images wants: the startup checkpoints a push names at the
+//! `full` distribution level, those it asks a flat memory image of first, then each checkpoint a
+//! create restored without an image, the most recently restored first; and when a build that
+//! failed may run again.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -14,7 +16,8 @@ pub const RETRY_AFTER: Duration = Duration::from_secs(5 * 60);
 /// A build that found a corrupt object runs again after this long.
 pub const CORRUPT_RETRY_AFTER: Duration = Duration::from_secs(6 * 60 * 60);
 
-/// The most chains wanted at once: past it, the least recently restored is forgotten.
+/// The most chains only a restore wants at once: past it, the least recently restored is
+/// forgotten.
 pub const MOST_WANTED: usize = 4_096;
 
 /// A chain the build wants.
@@ -42,9 +45,23 @@ pub enum BuildEnd {
 #[derive(Debug)]
 struct Want {
     tenant: TenantId,
-    /// The most recent restore of the chain's checkpoint, by the count of notes.
+    /// The most recent restore of the chain's checkpoint, by the count of notes; 0 for none.
     restored: u64,
+    /// The last push names the chain: `Some(true)` where it asks a flat memory image of it.
+    pushed: Option<bool>,
     not_before: Option<Instant>,
+}
+
+impl Want {
+    /// The rank of the want: a chain a push asks an image of, then one a push names, then one
+    /// only a restore wants.
+    fn rank(&self) -> u8 {
+        match self.pushed {
+            Some(true) => 0,
+            Some(false) => 1,
+            None => 2,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -78,10 +95,16 @@ impl Builds {
                 want.restored = restored;
             }
             None => {
-                if state.wants.len() >= MOST_WANTED
+                let restored_only = state
+                    .wants
+                    .values()
+                    .filter(|want| want.pushed.is_none())
+                    .count();
+                if restored_only >= MOST_WANTED
                     && let Some(oldest) = state
                         .wants
                         .iter()
+                        .filter(|(_, want)| want.pushed.is_none())
                         .min_by_key(|(_, want)| want.restored)
                         .map(|(chain, _)| *chain)
                 {
@@ -92,6 +115,7 @@ impl Builds {
                     Want {
                         tenant,
                         restored,
+                        pushed: None,
                         not_before: None,
                     },
                 );
@@ -99,16 +123,41 @@ impl Builds {
         }
     }
 
-    /// The chains a build may run for at `now`, the most recently restored first.
+    /// The last push names `chains` at the `full` level, each with whether it asks a flat memory
+    /// image: they are wanted for `tenant` (the node's own), and a chain the push before named
+    /// and this one does not is wanted only where a restore wants it. A failed build's wait is
+    /// kept.
+    pub fn distributed(&self, chains: &[(ChainIdentity, bool)], tenant: TenantId) {
+        let pushed: AHashMap<ChainIdentity, bool> = chains.iter().copied().collect();
+        let mut state = self.state.lock();
+        for (chain, want) in state.wants.iter_mut() {
+            want.pushed = pushed.get(chain).copied();
+        }
+        state
+            .wants
+            .retain(|_, want| want.restored > 0 || want.pushed.is_some());
+        for (chain, asked) in pushed {
+            state.wants.entry(chain).or_insert(Want {
+                tenant,
+                restored: 0,
+                pushed: Some(asked),
+                not_before: None,
+            });
+        }
+    }
+
+    /// The chains a build may run for at `now`: those a push asks an image of, then those a
+    /// push names, then those only a restore wants; within each, the most recently restored
+    /// first.
     pub fn due(&self, now: Instant) -> Vec<Wanted> {
         let state = self.state.lock();
-        let mut due: Vec<(u64, Wanted)> = state
+        let mut due: Vec<((u8, std::cmp::Reverse<u64>), Wanted)> = state
             .wants
             .iter()
             .filter(|(_, want)| want.not_before.is_none_or(|at| at <= now))
             .map(|(chain, want)| {
                 (
-                    want.restored,
+                    (want.rank(), std::cmp::Reverse(want.restored)),
                     Wanted {
                         chain: *chain,
                         tenant: want.tenant,
@@ -116,7 +165,7 @@ impl Builds {
                 )
             })
             .collect();
-        due.sort_unstable_by_key(|(restored, _)| std::cmp::Reverse(*restored));
+        due.sort_unstable_by_key(|(key, wanted)| (*key, wanted.chain));
         due.into_iter().map(|(_, wanted)| wanted).collect()
     }
 

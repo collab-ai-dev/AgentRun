@@ -18,6 +18,11 @@ const PAGES: u64 = 4;
 /// its objects are written into the node's publication store, the data object only where
 /// `with_data`. Answers its identity.
 fn seed_chain(node: &FakeNode, with_data: bool) -> ChainIdentity {
+    seed_chain_of(node, with_data, 7)
+}
+
+/// [`seed_chain`] with data pages of `fill`: two fills, two chains of distinct objects.
+fn seed_chain_of(node: &FakeNode, with_data: bool, fill: u8) -> ChainIdentity {
     let objects = node.settings.data_dir.join("published").join("objects");
     fs::create_dir_all(&objects).unwrap();
     let written = |bytes: &[u8], write: bool| {
@@ -39,7 +44,7 @@ fn seed_chain(node: &FakeNode, with_data: bool) -> ChainIdentity {
         owned: written(&owned.encode(), true),
         zero: written(&GenerationBitmap::new(PAGES).encode(), true),
         data: GenerationData::Raw {
-            object: written(&vec![7u8; (PAGES * PAGE_SIZE) as usize], with_data),
+            object: written(&vec![fill; (PAGES * PAGE_SIZE) as usize], with_data),
         },
         owned_pages: PAGES,
         zero_pages: 0,
@@ -119,10 +124,7 @@ fn the_first_pass_removes_what_a_previous_life_left_staged() {
     fs::write(left.join(IMAGE_FILE), b"half").unwrap();
     // What this life stages is its own, never a previous life's.
     let (_, ours) = engine.core.flat.stage().unwrap();
-    // A node that decodes nothing stages nothing, and clears nothing.
-    engine.build_flat(&|| false);
-    assert!(left.exists());
-    serving(&node);
+    // A node with no remote process clears it too: its links stage there.
     engine.build_flat(&|| false);
     assert!(!left.exists());
     assert!(ours.exists());
@@ -157,22 +159,22 @@ fn a_node_whose_remote_process_serves_no_flatten_decodes_nothing() {
 }
 
 #[test]
-fn a_decode_is_admitted_by_its_bytes_under_evict_above() {
-    let marks = DiskWatermarks::default();
-    let reading = |size: u64, available: u64| Some(DiskReading { size, available });
-    assert!(admits(None, u64::MAX, marks));
-    // 80 % used, 5 % more fits under 85 %; 6 % does not.
-    assert!(admits(reading(1_000, 200), 50, marks));
-    assert!(!admits(reading(1_000, 200), 60, marks));
-    // The available bytes cover the decode.
-    assert!(!admits(
-        reading(1_000, 10),
-        20,
-        DiskWatermarks {
-            evict_above_ppm: 1_000_000,
-            evict_to_ppm: 750_000,
-        }
-    ));
+fn a_decode_the_maintenance_ledger_has_no_room_for_waits_and_stays_wanted() {
+    let node = FakeNode::new();
+    serving(&node);
+    let chain = seed_chain(&node, true);
+    let engine = node.engine();
+    engine.core.flat_builds.note(chain, tenant());
+    // 85 % used: nothing more fits under `evict_above`.
+    node.disk.set(1 << 30, (1 << 30) * 15 / 100);
+    let report = engine.build_flat(&|| false);
+    assert_eq!((report.waiting, report.built), (1, 0));
+    assert!(node.remote.flattens.lock().is_empty());
+    assert_eq!(engine.core.flat_builds.len(), 1);
+    // With room, the next pass decodes it, and the ledger holds nothing after.
+    node.disk.set(1 << 30, 1 << 29);
+    assert_eq!(engine.build_flat(&|| false).built, 1);
+    assert!(engine.core.ledger.idle());
 }
 
 #[test]
@@ -355,4 +357,200 @@ fn a_restore_of_an_image_has_the_driver_read_its_first_reads_ahead() {
             }]
         )]
     );
+}
+
+/// A node whose checkpoints hold their memory whole, at the guest's length.
+fn whole_memory_node() -> FakeNode {
+    let node = FakeNode::new();
+    node.host.inject(crate::testing::FakeFault::WholeMemory);
+    node.host.firecracker_memory();
+    node
+}
+
+/// A snapshot of a new sandbox; answers the checkpoint and its memory image.
+fn snapshot(node: &FakeNode) -> (ArtifactId, std::path::PathBuf) {
+    let engine = node.engine();
+    let id = node.create();
+    let artifact = engine
+        .snapshot(
+            id,
+            crate::SnapshotRequest {
+                mutation: crate::testing::mutation(),
+                hook_timeout_ms: None,
+            },
+        )
+        .unwrap()
+        .artifact_id;
+    let checkpoint = crate::entry::create::load_checkpoint(&engine.core, &artifact).unwrap();
+    let image = std::path::Path::new(&checkpoint.directory).join(crate::testing::MEMORY_FILE);
+    (artifact, image)
+}
+
+/// Encodes `image` as a seed chain into the node's publication store, as a publication's
+/// encode does; answers the chain.
+fn encode_own(node: &FakeNode, artifact: ArtifactId, image: &std::path::Path) -> ChainIdentity {
+    use agentrun_publication::memory::{SeedInput, encode_seed};
+    let length = fs::metadata(image).unwrap().len();
+    let state = image.with_file_name(crate::testing::CHECKPOINT_FILE);
+    let store = crate::entry::maintenance::publication_store(&node.settings).unwrap();
+    let encoded = encode_seed(
+        &store,
+        &SeedInput {
+            image,
+            state: &state,
+            regions: &[Region {
+                guest_base: 0,
+                len: length,
+            }],
+            vmm: VmmIdentity {
+                backend: "fake".to_owned(),
+                snapshot_format: "fake-v1".to_owned(),
+                cpu_template: "T2".to_owned(),
+            },
+            compression: agentrun_publication::Compression::None,
+            subject: artifact,
+            producer: "agentrun-test 1",
+        },
+        &agentrun_publication::Stop::new(),
+    )
+    .unwrap();
+    encoded.document.identity()
+}
+
+/// Publishes `artifact`, its encode answering `chain`.
+fn publish(node: &FakeNode, artifact: ArtifactId, chain: ChainIdentity) {
+    use agentrun_publication::{EncodedContent, PublicationOutcome};
+    node.publisher
+        .state
+        .lock()
+        .outcomes
+        .push(PublicationOutcome::Encoded {
+            content: EncodedContent {
+                manifest_digest: agentrun_identity::ContentDigest::of_bytes(
+                    artifact.to_string().as_bytes(),
+                ),
+                manifest: "{}".to_owned(),
+                memory_chain: Some(chain),
+                rootfs_chain: None,
+                objects: 1,
+                bytes: 1,
+            },
+        });
+    let engine = node.engine();
+    engine
+        .ensure_publication(crate::PublicationOrder::as_it_lies(
+            artifact,
+            agentrun_identity::OperationId::new_create(),
+            crate::PublicationKind::Snapshot,
+        ))
+        .unwrap();
+    engine.turn_publication(artifact).unwrap();
+}
+
+#[test]
+fn a_checkpoint_whose_chain_its_publication_encoded_from_its_image_is_linked_at_once() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let node = whole_memory_node();
+    let (artifact, image) = snapshot(&node);
+    let chain = encode_own(&node, artifact, &image);
+    publish(&node, artifact, chain);
+
+    let engine = node.engine();
+    let offer = engine
+        .core
+        .plan_flat(Some(chain))
+        .expect("the checkpoint's image is offered");
+    let ours = fs::metadata(&image).unwrap();
+    let linked = fs::metadata(&offer.image).unwrap();
+    assert_eq!((linked.dev(), linked.ino()), (ours.dev(), ours.ino()));
+    assert_eq!(ours.permissions().mode() & 0o222, 0);
+    // No remote process decoded anything: the link needs none.
+    assert!(node.remote.flattens.lock().is_empty());
+    // A later pass links nothing again.
+    assert_eq!(engine.build_flat(&|| false).linked, 0);
+    assert_eq!(engine.core.flat.view().len(), 1);
+    // The disk guard never evicts an image another name links.
+    let evicted = engine.core.flat.evict(linked.dev(), u64::MAX);
+    assert!(evicted.images.is_empty());
+}
+
+#[test]
+fn a_link_a_crash_left_owed_is_made_by_the_first_pass() {
+    let node = whole_memory_node();
+    let (artifact, image) = snapshot(&node);
+    // The publication encodes before the chain's document is held: nothing is linked.
+    let store = crate::entry::maintenance::publication_store(&node.settings).unwrap();
+    let chain = encode_own(&node, artifact, &image);
+    let document = store.object_path(&agentrun_artifact_format::ObjectName::Content(
+        ObjectDigest::from_bytes(*chain.as_bytes()),
+    ));
+    let held = fs::read(&document).unwrap();
+    fs::remove_file(&document).unwrap();
+    publish(&node, artifact, chain);
+    let engine = node.engine();
+    assert!(engine.core.plan_flat(Some(chain)).is_none());
+    fs::write(&document, held).unwrap();
+    assert_eq!(engine.build_flat(&|| false).linked, 1);
+    assert!(engine.core.plan_flat(Some(chain)).is_some());
+}
+
+#[test]
+fn an_image_not_of_its_chain_s_length_is_not_linked() {
+    let node = whole_memory_node();
+    let (artifact, image) = snapshot(&node);
+    let chain = encode_own(&node, artifact, &image);
+    let length = fs::metadata(&image).unwrap().len();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&image)
+        .unwrap()
+        .set_len(length + PAGE_SIZE)
+        .unwrap();
+    publish(&node, artifact, chain);
+    assert!(node.engine().core.plan_flat(Some(chain)).is_none());
+    assert!(node.engine().core.flat.view().is_empty());
+}
+
+#[test]
+fn a_chain_a_push_asks_an_image_of_is_built_before_a_restored_one() {
+    let node = FakeNode::new();
+    serving(&node);
+    let restored = seed_chain(&node, true);
+    let engine = node.engine();
+    engine.core.flat_builds.note(restored, tenant());
+    let pushed = seed_chain_of(&node, true, 8);
+    engine.distribute_flat(&[(pushed, true)]);
+    let report = engine.build_flat(&|| false);
+    assert_eq!(report.built, 1);
+    assert!(engine.core.plan_flat(Some(pushed)).is_some());
+    assert!(engine.core.plan_flat(Some(restored)).is_none());
+    assert_eq!(
+        node.remote.flattens.lock()[0].tenant_id,
+        crate::entry::startup::node_tenant().unwrap()
+    );
+    engine.build_flat(&|| false);
+    assert!(engine.core.plan_flat(Some(restored)).is_some());
+}
+
+#[test]
+fn a_build_reads_a_chain_s_objects_from_the_hydration_stores() {
+    let mut node = FakeNode::new();
+    let hydrated = node.dir.path().join("hydrated");
+    node.settings.hydration_dirs = vec![hydrated.clone()];
+    node.restart();
+    serving(&node);
+    let chain = seed_chain(&node, true);
+    // Move every object but the document into the hydration store.
+    let published = node.settings.data_dir.join("published").join("objects");
+    let document = ObjectName::Content(ObjectDigest::from_bytes(*chain.as_bytes())).to_string();
+    fs::create_dir_all(&hydrated).unwrap();
+    for entry in fs::read_dir(&published).unwrap().flatten() {
+        if entry.file_name().to_str() != Some(document.as_str()) {
+            fs::rename(entry.path(), hydrated.join(entry.file_name())).unwrap();
+        }
+    }
+    let engine = node.engine();
+    engine.core.flat_builds.note(chain, tenant());
+    assert_eq!(engine.build_flat(&|| false).built, 1);
+    assert!(node.remote.flattens.lock()[0].roots.contains(&hydrated));
 }

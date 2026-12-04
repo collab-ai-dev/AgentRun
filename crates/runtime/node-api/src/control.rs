@@ -2369,11 +2369,15 @@ async fn template_targets<D: Driver + 'static>(
 ) -> Response {
     let result = (|| {
         let push: internal::TemplateTargetPush = decode(&body)?;
-        let answer =
-            shared
-                .targets
-                .lock()
-                .accept(push, shared.owner.backend, &shared.settings.origins)?;
+        let (answer, chains) = {
+            let mut targets = shared.targets.lock();
+            let answer = targets.accept(push, shared.owner.backend, &shared.settings.origins)?;
+            (
+                answer,
+                crate::targets::flat_memory_chains(targets.templates()),
+            )
+        };
+        shared.engine.distribute_flat(&chains);
         Ok(json(StatusCode::OK, &answer))
     })();
     answer(result, OperationKind::Other)

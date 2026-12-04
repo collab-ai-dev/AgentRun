@@ -1,6 +1,6 @@
 ---
 id: 26
-title: "Flat memory image build: the link of a startup image, pushes and prefix images remain"
+title: "Flat memory image build: prefix images remain"
 type: feature
 labels: [type/feature, area/node, area/remote, priority/p2]
 status: open
@@ -11,10 +11,10 @@ milestone: M3
 ## Summary
 
 The node's flat memory catalog exists (issue 0025). It reconciles, offers, leases, installs a
-staged image and evicts under disk pressure. The decode of a restored checkpoint's chain and the
-driver's read-ahead of `read_first` are now built too. The rest of the design's "Build" section
-is not: the link of a startup checkpoint's own image, the build a push asks for, and restores of
-an image of a prefix.
+staged image and evicts under disk pressure. The build is now built too: the link of a published
+checkpoint's own image, the decode of a pushed or restored checkpoint's chain, and the driver's
+read-ahead of `read_first`, with the decode charged to the maintenance ledger. The rest of the
+design's "Build" section is not: restores of an image of a prefix.
 
 ## Motivation
 
@@ -24,7 +24,7 @@ or its device. The warm-restore speed and density the design counts on depend on
 
 ## Current behavior
 
-Built (the commit after b1a9d48):
+Built (c458fc1 and the commits after it):
 
 - The decode. A create from a checkpoint with a memory chain that finds no image notes the chain as wanted
   (`Builds` in `crates/runtime/node/src/flat/build.rs`). The `engine-flat` loop
@@ -32,6 +32,18 @@ Built (the commit after b1a9d48):
   the node holds whole. It admits that chain by its bytes under `capacity.disk.evict_above`, has the remote process flatten it
   into the catalog's staging, cancels the flatten under disk pressure, writes the entry with `read_first`, and installs the
   image. A failed build is tried again after 5 minutes; one that found a corrupt object after 6 hours.
+- The link. A publication whose encode makes a chain of a checkpoint's own memory image (a snapshot, a fork or a template) has
+  that image linked into the catalog at once (`link_image` in `crates/runtime/node/src/entry/flat_build.rs`). The link is one
+  inode with the checkpoint's file, and the image loses its write bits. The build's first pass catches up a link a crash left
+  owed. Firecracker's and Cloud Hypervisor's sharing of sealed files with the VMMs' group no longer adds a write bit.
+- Pushes. The startup checkpoints of an accepted push's `full` templates are wanted by their memory chains
+  (`flat_memory_chains` in `crates/runtime/node-api/src/targets.rs`, `Engine::distribute_flat`), those whose template asks
+  `flat_memory` first, ahead of every restored chain. The disk guard evicts an asked chain's image after every other. A decode
+  also reads the remote process's hydration stores.
+- The maintenance ledger (`crates/runtime/node/src/ledger.rs`). The decode is a background job: its image's bytes are its output,
+  its chain's objects are pinned, and it waits for the next pass when the ledger has no room. Root-disk exports and compactions
+  take background charges too. Retirement runs only while the ledger is idle. A root-disk cut that copies its base is a
+  foreground job.
 - The read-ahead. A restore that maps an image asks the driver to read the image's `read_first` runs ahead
   (`crates/runtime/node/src/restore/mod.rs`). Firecracker and Cloud Hypervisor read them with `POSIX_FADV_WILLNEED` in 128 KiB
   steps on a thread of their own (`crates/vmm/driver/src/read_ahead.rs`). One reading of an image stands for 2 s, and the reads
@@ -39,21 +51,19 @@ Built (the commit after b1a9d48):
 
 Not built:
 
-- The link of a startup checkpoint's own image. A startup checkpoint's build encodes no memory chain (issue 0011), so nothing
-  indexes the link.
-- The build a push asks for (`full` distribution, `flat_memory`). No push reaches the node with a distribution level.
-- The maintenance ledger. The decode is admitted by the ledger's room rule as the only job of its kind.
-- Restores of an image of a prefix of their chain (`Core::plan_flat` plans only whole chains). Such a restore would also need a
-  filled copy of the newer generations.
+- The link of a node-configured template's startup checkpoint. It is never published, so no chain is encoded from its image
+  and nothing indexes a link.
+- Restores of an image of a prefix of their chain (`Core::plan_flat` plans only whole chains). Such a restore also needs a
+  filled copy of the newer generations: a sealed memory layer over the image, laid out with a run table as the node's layered
+  restores are (`LayeredMemory`). The remote process refuses a flatten into a layer (`FlattenJob::into`, refused in
+  `crates/runtime/remote/src/flatten.rs`), so it cannot make that layer yet.
 
 ## Proposed solution
 
-1. Link: once a startup checkpoint this node built has its chain encoded from its own image, link that image into the catalog
-   (one inode with the image every create maps).
-2. Pushes: a startup checkpoint a push names at the `full` level, ahead of the restored chains, and first where the push asks
-   `flat_memory`.
-3. The maintenance ledger's background charge for the decode, once the ledger exists.
-4. A restore of an image of a prefix of its chain, with the filled copy of the newer generations.
+1. Link: a node-configured template's startup checkpoint, once something encodes its chain from its image.
+2. A restore of an image of a prefix of its chain. The remote process first serves a flatten into a layer, writing the newer
+   generations as a sealed memory layer. The plan then offers the longest prefix image (the catalog's offer already answers it),
+   and the run lays that layer out over the image with its run table.
 
 ## Alternatives considered
 
@@ -61,8 +71,12 @@ None. Without a build the catalog serves only images a test installs.
 
 ## Acceptance criteria
 
-- [ ] A startup checkpoint built on the node is offered by the catalog as a linked image.
+- [x] A startup checkpoint built on the node is offered by the catalog as a linked image, once its publication encodes its
+  chain (a node-configured template's checkpoint, which is never published, is not).
 - [x] A checkpoint restored often enough is decoded into an image, which its next restore maps.
+- [x] A startup checkpoint a push names at the `full` level is decoded ahead of every restored chain, and first where its
+  template asks `flat_memory`; the disk guard evicts its image last.
+- [x] A decode takes a background charge of the maintenance ledger and waits for the next pass when the ledger has no room.
 - [ ] A restore of an image reads its `read_first` runs ahead on a real backend. Built for both backends; not yet run on a
   KVM host.
 

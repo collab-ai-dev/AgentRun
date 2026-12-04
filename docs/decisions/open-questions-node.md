@@ -635,8 +635,21 @@ referenced. Naming them needs the template's chain document at capture time, whi
   recorded `abandoned` with that reason, rather than retried forever as a capacity miss.
 - `rootfs_heads` revision 1 replaces a head of a lower execution by comparing execution IDs (UUIDv7, so time-ordered).
 - The backing's read record does not become the manifest's prefetch yet: the parent's hint stays (an image base has none).
-- No maintenance ledger exists on the node yet, so exports and compactions take no background charge. They run one at a
-  time on the maintenance thread.
+- Exports and compactions are background jobs of the maintenance ledger, and run one at a time on the maintenance thread. An
+  export holds its deltas' allocated bytes as staging and again as output, since the encoder stages a layer before it commits
+  it. A compaction holds twice its window's decoded size as staging, once as output, and the window's objects as pins. Each
+  gives its staging back once its encode ends and its output once its head is installed. A job the ledger has no room for waits
+  for the next pass: an export counts as `waiting`, a compaction as `deferred`. Retirement skips a pass while any job holds a
+  charge, since a running job may read an object that no row names yet.
+- The maintenance ledger keys what jobs hold by the filesystem of each job's directory, so jobs on another filesystem take
+  none of a job's room. A pin counts on the filesystem of the job that pinned it first. A filesystem that cannot be measured
+  admits every job. Since `used` is `size - available`, the rule that the available bytes cover `held` binds only when
+  `evict_above` is 1.0. A background job is refused at once and its owner's next pass tries again, so no release wakes it.
+- The ledger's one foreground job is a root-disk cut whose base lies on another filesystem than its hold, so the hold copies the
+  base: its allocated bytes are the output. A base that is linked writes nothing and takes no charge, so a full disk never
+  refuses a cut that adds no byte. The cut waits up to 30 s for room. That wait comes after the freeze, and a refused cut is
+  abandoned and answered `capacity_unavailable`, which is retryable. The publication's own cut of a sandbox's disk takes no
+  charge yet.
 - Retirement removes only assigned-name objects that no head names and no unfinished cut still owns. A content-named object
   may be another publication's, so its candidate row is dropped and the object stays.
 - A delta the guest wrote nothing to (a cut with no writes since the last one) encodes to a layer with no mapping, which the
@@ -706,10 +719,10 @@ nothing names it.
 ### Flat memory images
 
 The catalog of flat memory images ([node/memory/layers.md](../node/memory/layers.md#catalog)) is built: its reconcile, offers, leases,
-installs and the disk guard's eviction of idle images. V04 and V07 run on the simulated backend. The build's decode
-([node/memory/layers.md](../node/memory/layers.md#build)) and the driver's read-ahead of `read_first` are built too. The link of a
-startup checkpoint's own image, the build a push asks for, and restores of an image of a prefix are not (issue 0026). **Readings
-taken**, each for the restore's speed and the node's density where the design leaves the choice:
+installs and the disk guard's eviction of idle images. V04 and V07 run on the simulated backend. The build
+([node/memory/layers.md](../node/memory/layers.md#build)) is built too: the link of a checkpoint's own image, the decode (the build a push asks
+for included), and the driver's read-ahead of `read_first`. Restores of an image of a prefix are not (issue 0026).
+**Readings taken**, each for the restore's speed and the node's density where the design leaves the choice:
 
 - A generation is named by its objects (`owned`, `zero`, and `data` and its index where it has them). An entry lists its chain's
 generations so, and an image serves a chain whose generations start with its own.
@@ -726,14 +739,28 @@ admission. A lease that finds its image gone fails the start `artifact_unavailab
 launch keeps the lease until the VMM exits; it gives the lease back after the run's layout, so an image no longer offered goes with
 its last run. A restart takes the lease again for an adopted VMM from that link's name.
 - The disk guard measures each filesystem that holds a catalog once a sweep and evicts above `evict_above` toward `evict_to`, of
-flat images only. No distribution asks for an image yet, so every image is unasked, and the least recently leased goes first. The
-simulated host's filesystems are a model a scenario fills: a developer's full disk never evicts a test's images.
+flat images only. Unasked images go first, then those whose chain the last push asks `flat_memory` of; within each, the least
+recently leased goes first. The simulated host's filesystems are a model a scenario fills: a developer's full disk never evicts a
+test's images.
+- A push's templates at the `full` level name the startup checkpoints the build wants, by the memory chain of each. Those of a
+template that asks `flat_memory` come first, then the push's other startup checkpoints, then the restored chains. "That this node
+laid out" is read as "whose objects the node holds whole": in its publication stores, or in the remote process's hydration
+stores, which name objects the same way. A decode waits until then. A push replaces the set the one before named, and a failed
+build's wait is kept. The set lives in memory, so a restarted node waits for the next push. A pushed chain is decoded as the
+node's own tenant.
+- A checkpoint's own image is linked when its publication's encode makes a chain of it, a seed of one generation. This holds for
+any checkpoint that creates restore from (a snapshot, a fork with `publish`, a template), not only a startup checkpoint, because
+the link copies no byte and frees no byte while the checkpoint lives. An archive or a replica round is never linked, because one
+restore consumes it. The link takes the write bits off the checkpoint's sealed file. The VMM backends now keep a file that has no
+write bit without one when they share it with the VMMs' group: 0440, where 0640 was. Without that, a mapped image would read as
+incomplete at the next reconcile. The build's first pass of a catalog's life links whatever a crash left unlinked. A node that has
+no remote process links too.
 - The build decodes the chain of a checkpoint that a create restored with no image, since such a checkpoint is a base that later
 creates restore again. The most recently restored chain goes first. A resume's checkpoint is never decoded whole, because the resume
 consumes it. A node that has no remote process decodes nothing.
-- The build runs on a loop of its own every 5 s, one decode at a time. The node keeps no maintenance ledger yet, so the ledger's room
-rule admits the decode as the only job of its kind. The rule is that used bytes plus the image's data bytes stay under
-`evict_above`, and the available bytes cover them. A running decode is cancelled when its filesystem rises above `evict_above` or
+- The build runs on a loop of its own every 5 s, one decode at a time. A decode is a background job of the maintenance ledger on
+the filesystem of the catalog's first root. Its output is the image's data bytes, held until the image is installed, and it pins
+its chain's objects. A running decode is cancelled when its filesystem rises above `evict_above` or
 keeps less than 4 MiB available. A cancelled decode settles as a failed one and is tried again after 5 minutes. A decode that found
 a corrupt object is tried again after 6 hours. The reconcile never touches the staging directory. The build's first pass of a
 catalog's life removes whatever a previous life left staged there.
@@ -744,5 +771,7 @@ writes the entry, whoever decoded it.
 `read_first` comes from the chain document's recorded first reads (its `prefetch`).
 - The node reads a chain's document and objects from its publication store under the artifact root, where an encode writes them,
 and from the published store that a fetch fills.
+- Two metrics the design's list lacks are kept: `agentrun_flat_memory_build_failures_total` (builds that failed, a cancelled
+decode included) and `agentrun_maintenance_ledger_refused_total` (jobs the maintenance ledger refused).
 - The driver of each real backend reads `read_first` ahead. Its `burst_restores_at` gates the reads, and a value of 0 turns the
 read-ahead off as it turns the read advice off. The simulated backend reads nothing ahead.

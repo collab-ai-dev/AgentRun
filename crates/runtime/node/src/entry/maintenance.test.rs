@@ -280,3 +280,65 @@ fn a_chain_is_due_near_its_ceiling_and_its_window_stops_at_what_the_store_lacks(
         None
     );
 }
+
+#[test]
+fn an_export_the_maintenance_ledger_has_no_room_for_waits_for_the_next_pass() {
+    let node = FakeNode::new();
+    let id = node.create();
+    ext4_base(&node, id);
+    write_root(&node, id, 300, 1);
+    let first = mutation();
+    node.engine().checkpoint_rootfs(id, first).unwrap();
+    // 85 % used: nothing more fits under `evict_above`.
+    node.disk.set(1 << 30, (1 << 30) * 15 / 100);
+    let report = node.engine().maintain(None);
+    assert_eq!((report.exported, report.waiting), (0, 1), "{report:?}");
+    assert_eq!(cut_phase(&node, first.operation_id), phase::CAPTURED);
+    node.disk.set(1 << 30, 1 << 29);
+    let report = node.engine().maintain(None);
+    assert_eq!(report.exported, 1, "{report:?}");
+    assert!(node.engine().core.ledger.idle());
+}
+
+#[test]
+fn objects_are_retired_only_while_the_maintenance_ledger_is_idle() {
+    let node = FakeNode::with(Default::default(), |settings| {
+        settings.orphan_age_guard = Duration::from_secs(1);
+    });
+    let id = node.create();
+    ext4_base(&node, id);
+    write_root(&node, id, 300, 1);
+    node.engine().checkpoint_rootfs(id, mutation()).unwrap();
+    node.engine().maintain(None);
+    let (_, record) = head(&node, id);
+    let store = node.engine().publication_store().unwrap();
+    let tenant = record
+        .objects
+        .iter()
+        .find_map(|object| match ObjectName::parse(&object.name) {
+            Ok(ObjectName::Assigned(name)) => Some(name.tenant()),
+            _ => None,
+        })
+        .unwrap();
+    let orphan = ObjectName::Assigned(agentrun_identity::AssignedName::new_v7(tenant));
+    store.write_object(&orphan, b"orphan").unwrap();
+    super::record_candidates(
+        &node.engine().core,
+        id,
+        mutation().operation_id,
+        std::iter::once(orphan.to_string()),
+    )
+    .unwrap();
+    node.clock.advance(5_000);
+    let engine = node.engine();
+    let running = engine
+        .core
+        .ledger
+        .background(&store.objects(), &crate::ledger::Need::default())
+        .unwrap();
+    assert_eq!(engine.maintain(None).retired, 0);
+    assert!(store.object_path(&orphan).exists());
+    drop(running);
+    assert_eq!(engine.maintain(None).retired, 1);
+    assert!(!store.object_path(&orphan).exists());
+}

@@ -251,6 +251,8 @@ pub(crate) struct Core<D: Driver> {
     pub(crate) flat_builds: crate::flat::Builds,
     /// The disk guard's measurement.
     pub(crate) disk: Arc<dyn crate::flat::DiskMeter>,
+    /// The bytes the maintenance jobs hold, and the room they are admitted by.
+    pub(crate) ledger: crate::ledger::MaintenanceLedger,
 }
 
 /// The control process's engine. Cloning it shares it.
@@ -369,6 +371,10 @@ impl<D: Driver + 'static> Engine<D> {
         let core = Core {
             flat,
             flat_builds: crate::flat::Builds::default(),
+            ledger: crate::ledger::MaintenanceLedger::new(
+                Arc::clone(&disk),
+                settings.disk_watermarks,
+            ),
             disk,
             launch_ledger: Mutex::new(LaunchLedger::new(facts)),
             host_memory,
@@ -1060,7 +1066,8 @@ impl<D: Driver + 'static> Core<D> {
     }
 
     /// The directories that hold the objects of the node's memory chains: its publication
-    /// store's, where an encode writes, and the published store a fetch fills.
+    /// store's, where an encode writes, the published store a fetch fills, and the remote
+    /// process's hydration stores.
     pub(crate) fn chain_object_dirs(&self) -> Vec<std::path::PathBuf> {
         let artifacts = self
             .settings
@@ -1071,6 +1078,11 @@ impl<D: Driver + 'static> Core<D> {
             artifacts.join("published").join("objects"),
             self.settings.data_dir.join("published").join("objects"),
         ];
+        for dir in &self.settings.hydration_dirs {
+            if !dirs.contains(dir) {
+                dirs.push(dir.clone());
+            }
+        }
         dirs.dedup();
         dirs
     }

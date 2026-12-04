@@ -83,3 +83,48 @@ fn only_the_first_pass_is_the_first() {
     assert!(builds.first_pass());
     assert!(!builds.first_pass());
 }
+
+#[test]
+fn a_push_s_asked_chains_go_first_then_its_others_then_the_restored() {
+    let builds = Builds::default();
+    let now = Instant::now();
+    builds.note(chain_id("restored"), tenant(1));
+    builds.distributed(
+        &[(chain_id("pushed"), false), (chain_id("asked"), true)],
+        tenant(9),
+    );
+    let due = builds.due(now);
+    assert_eq!(
+        chains(&due),
+        vec![chain_id("asked"), chain_id("pushed"), chain_id("restored")]
+    );
+    assert_eq!(due[0].tenant, tenant(9));
+    // A restored chain a push names ranks as pushed, and keeps its restore.
+    builds.distributed(&[(chain_id("restored"), true)], tenant(9));
+    assert_eq!(chains(&builds.due(now)), vec![chain_id("restored")]);
+}
+
+#[test]
+fn a_push_replaces_the_one_before_and_keeps_a_failed_build_s_wait() {
+    let builds = Builds::default();
+    let now = Instant::now();
+    builds.note(chain_id("restored"), tenant(1));
+    builds.distributed(
+        &[(chain_id("a"), true), (chain_id("restored"), false)],
+        tenant(9),
+    );
+    builds.ended(chain_id("a"), BuildEnd::Corrupt, now);
+    builds.distributed(&[(chain_id("a"), false), (chain_id("b"), false)], tenant(9));
+    // "a" still waits out its corrupt build; "restored" is wanted for its restore alone.
+    assert_eq!(
+        chains(&builds.due(now)),
+        vec![chain_id("b"), chain_id("restored")]
+    );
+    assert_eq!(builds.len(), 3);
+    // A chain only a push wanted goes with the push that no longer names it.
+    builds.distributed(&[], tenant(9));
+    assert_eq!(
+        chains(&builds.due(now + CORRUPT_RETRY_AFTER)),
+        vec![chain_id("restored")]
+    );
+}

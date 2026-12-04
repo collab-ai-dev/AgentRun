@@ -1180,9 +1180,15 @@ fn give_chain(account: &AccountConfig, description: &VmDescription, pid: u32) ->
         std::os::unix::fs::chown(writer, Some(id), Some(id))
             .map_err(|error| refused("give", writer, error))?;
     }
+    // The group reads a sealed file; the owner writes it only where it wrote it before, so a
+    // file with no write bit keeps none.
     for file in &sealed {
         std::os::unix::fs::chown(file, None, Some(account.group_gid))
-            .and_then(|()| fs::set_permissions(file, fs::Permissions::from_mode(0o640)))
+            .and_then(|()| fs::metadata(file))
+            .and_then(|meta| {
+                let owner_writes = meta.permissions().mode() & 0o200;
+                fs::set_permissions(file, fs::Permissions::from_mode(0o440 | owner_writes))
+            })
             .map_err(|error| refused("share", file, error))?;
     }
     Ok(())

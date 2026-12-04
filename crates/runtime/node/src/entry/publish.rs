@@ -1095,6 +1095,14 @@ impl<D: Driver + 'static> Engine<D> {
         let moved = self.settle_step(job, next);
         let recorded = swap(core, from, &moved)?;
         kp::kp_pj3(&operation);
+        // A chain encoded from the checkpoint's own image makes that image a flat memory image
+        // at once: linked, no byte copied.
+        if recorded
+            && from == JobPhase::Encoding
+            && let Some((chain, image)) = own_image(&moved)
+        {
+            crate::entry::flat_build::link_image(core, chain, &image);
+        }
         if recorded && let Err(error) = core.publication.acknowledge(artifact, fence) {
             tracing::debug!(%artifact, fence, %error, "a step's outcome was not forgotten");
         }
@@ -1234,6 +1242,52 @@ fn owed<D: Driver + 'static>(core: &Core<D>) -> Result<Vec<(i64, Job)>> {
         .collect::<Result<Vec<_>>>()?;
     jobs.sort_by_key(|(updated, job)| (*updated, job.artifact_id.to_string()));
     Ok(jobs)
+}
+
+/// The chain a job encoded from its checkpoint's own memory image, and that image: a job past
+/// its encode, of a checkpoint creates restore from, whose memory was a full image the encode
+/// made a chain of.
+fn own_image(job: &Job) -> Option<(agentrun_identity::ChainIdentity, std::path::PathBuf)> {
+    if !matches!(
+        job.record.kind,
+        PublicationKind::Snapshot | PublicationKind::Fork | PublicationKind::Template
+    ) || !matches!(job.phase, JobPhase::Sending | JobPhase::Published)
+    {
+        return None;
+    }
+    let Some(agentrun_publication::MemoryPlan::Encode { image, .. }) = &job.record.encode.memory
+    else {
+        return None;
+    };
+    let chain = job.record.encoded.as_ref()?.memory_chain?;
+    Some((
+        chain,
+        std::path::Path::new(&job.record.directory).join(&image.image),
+    ))
+}
+
+/// Every chain a job encoded from its checkpoint's own image, with that image.
+pub(crate) fn own_images<D: Driver + 'static>(
+    core: &Core<D>,
+) -> Vec<(agentrun_identity::ChainIdentity, std::path::PathBuf)> {
+    let read = core.store.node().read(|view| {
+        let mut rows = Vec::new();
+        for phase in [JobPhase::Sending, JobPhase::Published] {
+            rows.extend(view.publication_intents_in(phase.as_str())?);
+        }
+        Ok(rows)
+    });
+    match read {
+        Ok(rows) => rows
+            .iter()
+            .filter_map(|row| Job::of(row).ok())
+            .filter_map(|job| own_image(&job))
+            .collect(),
+        Err(error) => {
+            tracing::warn!(%error, "the publications' own images were not read");
+            Vec::new()
+        }
+    }
 }
 
 /// The checkpoint directories the jobs that are not ended name: the sweep keeps them.

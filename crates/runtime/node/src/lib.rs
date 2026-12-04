@@ -22,6 +22,8 @@
 //! - The flat memory catalog ([`flat`]): the images a restore maps as its memory with no device,
 //!   reconciled once at the restart, leased for each VMM that maps one, and evicted by the disk
 //!   guard on the lifecycle sweep.
+//! - The maintenance ledger: the bytes the node's maintenance jobs hold on each filesystem, and
+//!   the room they are admitted by.
 
 #![forbid(unsafe_code)]
 
@@ -33,6 +35,7 @@ mod entry;
 mod error;
 pub mod flat;
 mod kp;
+mod ledger;
 mod metrics;
 mod placement;
 pub mod policies;

@@ -7,7 +7,8 @@
 //! `duplicate`, `backend_not_linked`, `origin_not_read`; a refused entry never blocks the others.
 //! A template leaving the set is not evicted for it, and a node that hears nothing keeps its last
 //! set. A start of a template the set names pulls it as any registered start does: no wait is
-//! owed to the set.
+//! owed to the set. The startup checkpoints of the set's `full` templates are what the node's
+//! build of flat memory images wants first ([`flat_memory_chains`]).
 
 use agentrun_error::InternalCode;
 use agentrun_internal_api::models as internal;
@@ -92,6 +93,32 @@ impl Targets {
     pub fn templates(&self) -> &[internal::RegisteredTemplateRef] {
         &self.accepted
     }
+}
+
+/// The memory chains of the startup checkpoints `templates` name at the `full` distribution
+/// level, each with whether its template asks a flat memory image: what the node's build of flat
+/// memory images wants. A chain that does not parse is left out.
+pub fn flat_memory_chains(
+    templates: &[internal::RegisteredTemplateRef],
+) -> Vec<(agentrun_identity::ChainIdentity, bool)> {
+    let mut chains: Vec<(agentrun_identity::ChainIdentity, bool)> = Vec::new();
+    for template in templates {
+        if template.level != internal::DistributionLevel::Full {
+            continue;
+        }
+        for startup in &template.startups {
+            let Some(chain) = startup.memory_chain.as_ref().and_then(|chain| {
+                agentrun_identity::ChainIdentity::parse(&chain.document_digest).ok()
+            }) else {
+                continue;
+            };
+            match chains.iter_mut().find(|(known, _)| *known == chain) {
+                Some((_, asked)) => *asked |= template.flat_memory,
+                None => chains.push((chain, template.flat_memory)),
+            }
+        }
+    }
+    chains
 }
 
 #[cfg(test)]

@@ -81,6 +81,8 @@ pub struct EngineMetrics {
     pub launch_plans: Gauge,
     /// Leases of flat memory images held by executions that map them.
     pub flat_memory_leases: Gauge,
+    /// Decodes of flat memory images running.
+    pub flat_memory_decoding: Gauge,
     /// Flat memory images installed into the catalog.
     pub flat_memory_installed_total: Counter,
     /// The bytes on disk of the flat memory images installed.
@@ -94,6 +96,8 @@ pub struct EngineMetrics {
     pub flat_memory_misses_total: Counter,
     /// Builds of flat memory images that failed, a cancelled decode included.
     pub flat_memory_build_failures_total: Counter,
+    /// Maintenance jobs the maintenance ledger refused: no room, or a foreground job waiting.
+    pub maintenance_ledger_refused_total: Counter,
 }
 
 impl std::fmt::Debug for EngineMetrics {

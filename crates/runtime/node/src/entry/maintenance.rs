@@ -19,8 +19,15 @@
 //! - **Retirement** of candidates older than `lifecycle.orphan_age_guard_secs` that no head names
 //!   and no unfinished cut still owns: an object under an assigned name leaves the store; one named
 //!   by its content may be another publication's and stays.
+//!
+//! An export and a compaction are background jobs of the maintenance ledger, refused where the
+//! publication store's filesystem has no room for them now and tried again at the next pass: an
+//! export holds its deltas' written bytes as staging and again as output, a compaction twice its
+//! window's decoded size as staging, once as output, and the window's objects pinned. Each
+//! charge is held until its head is installed. Retirement runs only while the ledger is idle.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 use std::time::Duration;
 
@@ -42,6 +49,7 @@ use crate::entry::rootfs_cut::{
     HeldBase, RootfsRow, abandon, phase, put_row, release_hold, rows_in, rows_of,
 };
 use crate::error::{ChainSnafu, EngineError, Result, StoreSnafu};
+use crate::ledger::{Charge, Need};
 
 /// The table a head's record is encoded for.
 const HEADS: &str = "rootfs_heads";
@@ -205,6 +213,9 @@ pub struct MaintenanceReport {
     pub compacted: usize,
     /// Chains due whose window had fewer than two layers.
     pub unselectable: usize,
+    /// Chains due whose compaction the maintenance ledger had no room for; tried again at the
+    /// next pass.
+    pub deferred: usize,
     /// Compactions refused or failed.
     pub refused: usize,
     /// Heads stored in the origin.
@@ -362,7 +373,9 @@ impl<D: Driver + 'static> Engine<D> {
             abandon(core, &mut row, "the sandbox left the captured execution");
             return Ok(Export::Abandoned);
         }
-        let disk = self.encode_hold(store, &row).map_err(fail)?;
+        let Some((disk, _charge)) = self.encode_hold(store, &row).map_err(fail)? else {
+            return Ok(Export::Waiting);
+        };
         let head = HeadRecord::of(operation, &disk).map_err(fail)?;
         record_candidates(
             core,
@@ -418,7 +431,13 @@ impl<D: Driver + 'static> Engine<D> {
     }
 
     /// Encodes a captured cut's hold into the publication store.
-    fn encode_hold(&self, store: &PublicationStore, row: &RootfsRow) -> Result<EncodedDisk> {
+    /// Answers none where the maintenance ledger has no room for it; the charge it answers is
+    /// held until the head is installed.
+    fn encode_hold(
+        &self,
+        store: &PublicationStore,
+        row: &RootfsRow,
+    ) -> Result<Option<(EncodedDisk, Charge<'_>)>> {
         let core = &self.core;
         let (Some(hold), Some(head), Some(HeldBase::File { name: base })) =
             (&row.capture.hold, &row.capture.head, &row.capture.base)
@@ -434,15 +453,37 @@ impl<D: Driver + 'static> Engine<D> {
         let chain =
             DiskChain::from_head(&dir, head).map_err(chain_error("walk a held cut's chain"))?;
         let deltas: Vec<_> = chain.sealed().iter().map(|s| dir.join(&s.name)).collect();
+        // The deltas' written bytes, staged and then kept as the encoded layer.
+        let written = deltas
+            .iter()
+            .filter_map(|delta| std::fs::metadata(delta).ok())
+            .fold(0u64, |sum, meta| {
+                sum.saturating_add(meta.blocks().saturating_mul(512))
+            });
+        let need = Need {
+            staging: written,
+            output: written,
+            pins: Vec::new(),
+        };
+        let charge = match core.ledger.background(&store.objects(), &need) {
+            Ok(charge) => charge,
+            Err(refused) => {
+                tracing::debug!(operation = %row.operation, %refused, "a root-disk checkpoint's export waits for room");
+                return Ok(None);
+            }
+        };
         let tenant = TenantId::parse(&row.capture.tenant_id)
             .map_err(|_| EngineError::invalid("a cut row names no tenant"))?;
         let compression =
             Compression::parse(&row.capture.compression).map_err(EngineError::invalid)?;
         let producer = producer();
         let stop = Stop::new();
-        Self::encoder(store, compression, tenant, &producer, &stop)
+        let mut charge = charge;
+        let disk = Self::encoder(store, compression, tenant, &producer, &stop)
             .local(LocalBase::Image(&dir.join(base)), &deltas)
-            .map_err(publication("encode a held cut"))
+            .map_err(publication("encode a held cut"))?;
+        charge.staged();
+        Ok(Some((disk, charge)))
     }
 
     /// Releases the hold of each installed cut and records it `sealed`.
@@ -478,6 +519,7 @@ impl<D: Driver + 'static> Engine<D> {
                 Ok(Compaction::NotDue) => {}
                 Ok(Compaction::Compacted) => report.compacted += 1,
                 Ok(Compaction::Unselectable) => report.unselectable += 1,
+                Ok(Compaction::Deferred) => report.deferred += 1,
                 Err(error) => {
                     report.refused += 1;
                     tracing::warn!(sandbox = %head.sandbox_id, %error, "a chain's compaction failed");
@@ -524,6 +566,26 @@ impl<D: Driver + 'static> Engine<D> {
             .iter()
             .map(|lower| lower.name.to_string())
             .collect();
+        // Staging twice the window's decoded size, its output once, the window's objects pinned;
+        // held until the head is installed.
+        let decoded = document.lowers[window.clone()]
+            .iter()
+            .fold(0u64, |sum, lower| sum.saturating_add(lower.layer_size));
+        let need = Need {
+            staging: decoded.saturating_mul(2),
+            output: decoded,
+            pins: document.lowers[window.clone()]
+                .iter()
+                .map(|lower| (lower.name.to_string(), lower.encoded_size))
+                .collect(),
+        };
+        let mut charge = match core.ledger.background(&store.objects(), &need) {
+            Ok(charge) => charge,
+            Err(refused) => {
+                tracing::debug!(%sandbox, %refused, "a chain's compaction waits for room");
+                return Ok(Compaction::Deferred);
+            }
+        };
         let compacted = Self::encoder(
             store,
             core.settings.rootfs.compression,
@@ -533,6 +595,8 @@ impl<D: Driver + 'static> Engine<D> {
         )
         .compact(&document, window)
         .map_err(publication("compact a chain"))?;
+        // The window is rewritten: its staging is gone, its output held until the install.
+        charge.staged();
         let mut next = HeadRecord::of(operation, &compacted)?;
         // The head's own objects: those that remain, then the new layer and document.
         let lowers: BTreeSet<String> = compacted
@@ -695,9 +759,14 @@ impl<D: Driver + 'static> Engine<D> {
         Ok(swapped)
     }
 
-    /// Retires the candidates older than the orphan guard that nothing names.
+    /// Retires the candidates older than the orphan guard that nothing names, only while the
+    /// maintenance ledger is idle: a running job may read an object no row names yet.
     fn retire_objects(&self, store: &PublicationStore, report: &mut MaintenanceReport) {
         let core = &self.core;
+        if !core.ledger.idle() {
+            tracing::debug!("the retirement of objects waits for an idle maintenance ledger");
+            return;
+        }
         let cutoff = core.now_ms().saturating_sub(
             i64::try_from(core.settings.orphan_age_guard.as_millis()).unwrap_or(i64::MAX),
         );
@@ -761,6 +830,8 @@ enum Compaction {
     NotDue,
     Compacted,
     Unselectable,
+    /// The maintenance ledger had no room for it.
+    Deferred,
 }
 
 fn producer() -> String {

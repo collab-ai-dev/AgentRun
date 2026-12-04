@@ -310,3 +310,27 @@ fn a_name_left_by_a_crash_between_a_removal_s_rename_and_its_removal_goes_at_the
     assert_eq!(catalog.reconcile().removed, 1);
     assert_eq!(names(&bed.root), vec![STAGING_DIR.to_owned()]);
 }
+
+#[test]
+fn an_image_a_distribution_asked_for_is_evicted_after_every_other() {
+    let bed = bed();
+    for n in 1..=3 {
+        let dir = write_image(&bed.root, image_id(n), chain(&format!("c{n}"), 1), 1);
+        let EntryFile::Parsed(mut entry) = FlatEntry::read(&dir) else {
+            panic!("the entry parses");
+        };
+        entry.chain = crate::flat::fixture::chain_id(&format!("c{n}"));
+        entry.write(&dir).unwrap();
+    }
+    let catalog = bed.catalog();
+    catalog.reconcile();
+    // Image 1 was leased least recently, but a distribution asks for its chain.
+    drop(catalog.lease(image_id(1)).unwrap());
+    drop(catalog.lease(image_id(2)).unwrap());
+    drop(catalog.lease(image_id(3)).unwrap());
+    catalog.set_asked([crate::flat::fixture::chain_id("c1")]);
+    assert_eq!(
+        catalog.evict(bed.device(), u64::MAX).images,
+        vec![image_id(2), image_id(3), image_id(1)]
+    );
+}

@@ -115,6 +115,8 @@ struct State {
     leased: u64,
     /// The images staged in this catalog's life.
     staged: ahash::AHashSet<ImageId>,
+    /// The chains a distribution asks a flat memory image of: their images go last.
+    asked: ahash::AHashSet<ChainIdentity>,
 }
 
 impl State {
@@ -374,7 +376,7 @@ impl FlatCatalog {
             if state.reconciled.is_none() {
                 return evicted;
             }
-            let mut candidates: Vec<(u64, ImageId, u64)> = state
+            let mut candidates: Vec<((bool, u64), ImageId, u64)> = state
                 .images
                 .iter()
                 .filter(|(_, image)| image.offered && image.leases == 0)
@@ -382,12 +384,14 @@ impl FlatCatalog {
                     let entry = image.entry.as_ref()?;
                     let meta = fs::symlink_metadata(entry.image_path(&image.dir)).ok()?;
                     (meta.dev() == device && meta.nlink() == 1).then_some((
-                        image.used,
+                        (state.asked.contains(&entry.chain), image.used),
                         *id,
                         meta.blocks().saturating_mul(512),
                     ))
                 })
                 .collect();
+            // Unasked images first, then those a distribution asked for; each least recently
+            // leased first.
             candidates.sort_unstable();
             for (_, id, bytes) in candidates {
                 if evicted.bytes >= need {
@@ -415,6 +419,12 @@ impl FlatCatalog {
             );
         }
         evicted
+    }
+
+    /// The chains a distribution asks a flat memory image of, replacing those it asked before:
+    /// the disk guard evicts their images after every other.
+    pub fn set_asked(&self, chains: impl IntoIterator<Item = ChainIdentity>) {
+        self.state.lock().asked = chains.into_iter().collect();
     }
 
     /// A new image directory in the staging directory of the first root, for a build to write
