@@ -145,6 +145,27 @@ pub fn rebuild_writer_map(
     OwnershipMap::rebuild_writer(header.size, &recorded, written).context(FormatSnafu)
 }
 
+/// Loads the map of a writer whose map its only writer wrote whole, page by page as a seal writes
+/// it, and left unsealed: every recorded byte as it lies, `data` included, whatever the payload's
+/// allocation says. A layer filled in steps leaves its map so between them; a writer an engine
+/// wrote is rebuilt instead ([`rebuild_writer_map`]).
+pub fn load_written_map(
+    file: &File,
+    io: &dyn FileIo,
+    header: &DeltaHeader,
+) -> Result<OwnershipMap> {
+    ensure!(
+        !header.sealed,
+        FileSnafu {
+            reason: "a sealed delta's map loads with its CRCs",
+        }
+    );
+    let layout = header.layout();
+    let recorded = read_recorded_map(file, io, &layout)?;
+    let data = recorded_data(&recorded, layout.blocks);
+    OwnershipMap::rebuild_writer(header.size, &recorded, data).context(FormatSnafu)
+}
+
 /// The runs of blocks whose recorded map byte is `data`.
 fn recorded_data(recorded: &[u8], blocks: u64) -> Vec<Range<u64>> {
     let mut runs: Vec<Range<u64>> = Vec::new();

@@ -109,6 +109,7 @@ impl<D: Driver + 'static> Engine<D> {
         if core.check_alive().is_err() || !core.flat.reconciled() {
             return report;
         }
+        crate::entry::round_part::sweep(core);
         // What a build of a previous life left staged is gone before the first build, and every
         // image a publication encoded its chain from is linked, as a crash may have left one
         // unlinked. A link needs no remote process.
@@ -345,6 +346,7 @@ fn build_part<D: Driver + 'static>(
         into: Some(IntoLayer {
             payload: staged.clone(),
             chain: wanted.chain.to_string(),
+            steps: None,
         }),
     };
     METRICS.flat_memory_decoding.inc();
@@ -375,7 +377,7 @@ fn build_part<D: Driver + 'static>(
 
 /// Makes the empty layer a filled part is flattened into: a writer of `size` bytes over the
 /// memory base a restore links beside it.
-fn empty_layer(path: &Path, size: u64) -> Result<(), agentrun_cow::EngineError> {
+pub(crate) fn empty_layer(path: &Path, size: u64) -> Result<(), agentrun_cow::EngineError> {
     use agentrun_cow::delta::{FlushPolicy, ParentKind, PartKind, PayloadCache};
     agentrun_cow::file::create_delta(
         path,
@@ -481,7 +483,9 @@ fn held_whole(dirs: &[PathBuf], document: &MemoryChainDocument) -> bool {
 }
 
 /// Every object a decode of `document` reads: its state and each generation's.
-fn chain_objects(document: &MemoryChainDocument) -> Vec<&agentrun_artifact_format::ChainObject> {
+pub(crate) fn chain_objects(
+    document: &MemoryChainDocument,
+) -> Vec<&agentrun_artifact_format::ChainObject> {
     let mut objects = vec![&document.state];
     for generation in &document.generations {
         objects.push(&generation.owned);
@@ -521,7 +525,7 @@ pub(crate) fn pressed(reading: Option<DiskReading>, marks: DiskWatermarks) -> bo
 
 /// Runs `job` on the remote process while the disk of `root` is looked at every second;
 /// pressure, no room, or `stop` cancels it, which ends it `Cancelled`.
-fn flatten_watched<D: Driver + 'static>(
+pub(crate) fn flatten_watched<D: Driver + 'static>(
     core: &Core<D>,
     job: &FlattenJob,
     root: &Path,

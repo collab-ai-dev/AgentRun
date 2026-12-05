@@ -39,6 +39,7 @@ mod resize;
 pub(crate) mod resume;
 mod rollback;
 pub(crate) mod rootfs_cut;
+pub(crate) mod round_part;
 pub(crate) mod rounds;
 pub(crate) mod slots;
 pub(crate) mod snapshot;

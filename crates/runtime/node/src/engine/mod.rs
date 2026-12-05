@@ -260,6 +260,8 @@ pub(crate) struct Core<D: Driver> {
     pub(crate) flat_builds: crate::flat::Builds,
     /// The filled parts a restore lays over a flat memory image of a prefix of its chain.
     pub(crate) parts: Arc<crate::flat::PartStore>,
+    /// The layers the rounds of inbound running handoffs fill.
+    pub(crate) round_parts: crate::entry::round_part::RoundParts,
     /// The disk guard's measurement.
     pub(crate) disk: Arc<dyn crate::flat::DiskMeter>,
     /// The bytes the maintenance jobs hold, and the room they are admitted by.
@@ -384,6 +386,7 @@ impl<D: Driver + 'static> Engine<D> {
             flat,
             flat_builds: crate::flat::Builds::default(),
             parts,
+            round_parts: crate::entry::round_part::RoundParts::default(),
             ledger: crate::ledger::MaintenanceLedger::new(
                 Arc::clone(&disk),
                 settings.disk_watermarks,

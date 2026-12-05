@@ -116,6 +116,39 @@ fn a_seal_of_a_writer_no_engine_holds_loads_back_as_its_rebuilt_map() {
 }
 
 #[test]
+fn a_map_written_whole_and_left_unsealed_loads_back_exactly() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("w.cow");
+    let size = 2 * MAP_PAGE * BLOCK + 64 * BLOCK;
+    let header = header(size);
+    create_delta(&path, &header).unwrap();
+    let (file, io) = open(&path);
+    // Block 3 was written, then owned as zero: its payload stays allocated, and its map says zero.
+    file.write_all_at(&[9; 4096], header.payload_offset() + 3 * BLOCK)
+        .unwrap();
+    file.write_all_at(&[9; 4096], header.payload_offset() + 7 * BLOCK)
+        .unwrap();
+    let far = 2 * MAP_PAGE + 10;
+    let mut map = OwnershipMap::new(size).unwrap();
+    map.set_range(3..4, Ownership::Zero).unwrap();
+    map.set_range(7..8, Ownership::Data).unwrap();
+    map.set_range(far..far + 2, Ownership::Data).unwrap();
+    let layout = header.layout();
+    let pages = (0..layout.map_pages()).filter(|page| !map.page_is_inherit(*page));
+    write_map_pages(&io, &layout, pages, |page, out| {
+        out.copy_from_slice(map.page(page).unwrap());
+    })
+    .unwrap();
+    let loaded = load_written_map(&file, &io, &header).unwrap();
+    assert_eq!(loaded, map);
+    assert_eq!(loaded.get(3), Some(Ownership::Zero));
+    assert_eq!(loaded.get(far + 1), Some(Ownership::Data));
+    // A sealed delta's map loads with its CRCs, not so.
+    let sealed = seal_file(&file, &io).unwrap();
+    assert!(load_written_map(&file, &io, &sealed).is_err());
+}
+
+#[test]
 fn a_seal_interrupted_before_its_header_is_sealed_again_whole() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("w.cow");

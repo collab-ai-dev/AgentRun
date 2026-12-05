@@ -9,7 +9,7 @@
 //! template's) are not fetched again.
 
 use agentrun_artifact_format::{
-    ChainObject, DiskChainDocument, GenerationData, MemoryChainDocument, ObjectName,
+    ChainObject, DiskChainDocument, Frozen, GenerationData, MemoryChainDocument, ObjectName,
 };
 use agentrun_identity::{ArtifactId, ContentDigest, ObjectDigest};
 use agentrun_node_channel::records::peer::{
@@ -72,7 +72,21 @@ impl<D: Driver + 'static> Engine<D> {
         let mut last = None;
         for source in &prefetch.holders {
             match round_from(core, &holder, source, prefetch) {
-                Ok(fetched) => return Ok(fetched),
+                Ok((fetched, round)) => {
+                    // The round is placed into the handoff's part after the call answers.
+                    let chain = round.identity();
+                    let (document, bytes) = round.into_parts();
+                    if let Ok(manifest) = String::from_utf8(bytes.into_vec()) {
+                        crate::entry::round_part::place_later(
+                            &self.core,
+                            prefetch.artifact,
+                            chain,
+                            manifest,
+                            document,
+                        );
+                    }
+                    return Ok(fetched);
+                }
                 Err(error @ EngineError::InvalidRequest { .. }) => return Err(error),
                 Err(error) => {
                     tracing::info!(
@@ -89,12 +103,13 @@ impl<D: Driver + 'static> Engine<D> {
     }
 }
 
+/// Fetches the round from `source`: answers what the store holds of it, and its memory chain.
 fn round_from<D: Driver + 'static>(
     core: &Core<D>,
     holder: &str,
     source: &NamedPeer,
     prefetch: &RoundPrefetch,
-) -> Result<RoundPrefetched> {
+) -> Result<(RoundPrefetched, Frozen<MemoryChainDocument>)> {
     let mut fetched = RoundPrefetched::default();
     let bytes = document(core, holder, source, prefetch.memory_chain, prefetch)?;
     let memory = MemoryChainDocument::decode(&bytes)
@@ -128,7 +143,7 @@ fn round_from<D: Driver + 'static>(
             &mut fetched,
         )?;
     }
-    Ok(fetched)
+    Ok((fetched, memory))
 }
 
 /// A chain's document, whole from `source`, checked against its name.

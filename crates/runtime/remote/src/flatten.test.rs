@@ -159,6 +159,7 @@ async fn a_missing_object_fails_retryably_and_a_bad_key_is_refused() {
     into.into = Some(crate::records::jobs::IntoLayer {
         payload: layer,
         chain: "c".into(),
+        steps: None,
     });
     let outcome = Flattens::new().flatten(into).await.unwrap();
     assert!(matches!(
@@ -230,6 +231,7 @@ async fn into_fills_a_layer_that_over_an_image_of_the_older_generations_reads_as
     into.into = Some(crate::records::jobs::IntoLayer {
         payload: layer.clone(),
         chain: identity(&chain.text).to_string(),
+        steps: None,
     });
     let outcome = Flattens::new().flatten(into).await.unwrap();
     assert!(
@@ -279,6 +281,87 @@ async fn into_fills_a_layer_that_over_an_image_of_the_older_generations_reads_as
 }
 
 #[tokio::test]
+async fn a_layer_filled_in_steps_reads_as_the_chain_once_its_last_step_seals_it() {
+    use agentrun_cow::BlockSource as _;
+    let dir = tempfile::tempdir().unwrap();
+    let chain = memory_chain(16);
+    let store = dir.path().join("store");
+    chain.write_to(&store);
+    let layer = empty_layer(dir.path(), chain.image.len() as u64);
+    let step = |generation: u32, first: u32, seal: bool| {
+        let mut step = job(&chain.text, &store, &layer);
+        step.onto = Some(Onto {
+            generations: vec![generation],
+        });
+        step.keep_writable = !seal;
+        step.into = Some(crate::records::jobs::IntoLayer {
+            payload: layer.clone(),
+            chain: identity(&chain.text).to_string(),
+            steps: Some(crate::records::jobs::LayerSteps { first, seal }),
+        });
+        step
+    };
+    // The first step places generation 0 and leaves the layer open.
+    let outcome = Flattens::new().flatten(step(0, 0, false)).await.unwrap();
+    assert!(
+        matches!(outcome.end, FlattenEnd::Flattened { .. }),
+        "{outcome:?}"
+    );
+    let header = {
+        let file = std::fs::File::open(&layer).unwrap();
+        agentrun_cow::file::read_header(&agentrun_cow::PositionalIo::new(file)).unwrap()
+    };
+    assert!(!header.sealed, "a step that does not seal leaves a writer");
+    // A step below the part's first is refused, and leaves the layer as it was.
+    let outcome = Flattens::new().flatten(step(0, 1, false)).await.unwrap();
+    assert!(
+        matches!(
+            outcome.end,
+            FlattenEnd::Failed {
+                retryable: false,
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
+    // The last places generation 1 over what the first placed and seals the part 0 to 1: page
+    // 5, data in generation 0, reads as zero, and pages 1 and 2 as generation 1 wrote them.
+    let outcome = Flattens::new().flatten(step(1, 0, true)).await.unwrap();
+    assert!(
+        matches!(
+            outcome.end,
+            FlattenEnd::Flattened {
+                data_pages: 2,
+                zero_pages: 1,
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
+    let bytes = std::fs::read(&layer).unwrap();
+    let sealed = agentrun_cow::SealedDelta::decode(&bytes).unwrap();
+    assert_eq!(
+        sealed.header().remote,
+        Some(agentrun_cow::delta::RemotePart {
+            digest: *identity(&chain.text).as_bytes(),
+            first: 0,
+            last: 1,
+        })
+    );
+    let zeros = vec![0u8; chain.image.len()];
+    let base = agentrun_cow::RawFile::new(&zeros, chain.image.len() as u64).unwrap();
+    let read = agentrun_cow::Chain::new(vec![sealed], &base).unwrap();
+    for page in 0..16u64 {
+        let mut block = [0u8; 4096];
+        read.read_block(page, &mut block).unwrap();
+        let at = (page * PAGE_SIZE) as usize;
+        assert_eq!(&block[..], &chain.image[at..at + 4096], "page {page}");
+    }
+    let mode = std::fs::metadata(&layer).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o444);
+}
+
+#[tokio::test]
 async fn into_refuses_a_part_of_generations_apart_and_a_layer_that_is_not_an_empty_writer() {
     let dir = tempfile::tempdir().unwrap();
     let chain = memory_chain(16);
@@ -299,6 +382,7 @@ async fn into_refuses_a_part_of_generations_apart_and_a_layer_that_is_not_an_emp
         into.into = Some(crate::records::jobs::IntoLayer {
             payload: layer.to_path_buf(),
             chain: identity(&chain.text).to_string(),
+            steps: None,
         });
         into
     };

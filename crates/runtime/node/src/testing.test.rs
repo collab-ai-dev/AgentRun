@@ -2920,13 +2920,22 @@ impl crate::subsystems::RemoteStore for FakeRemote {
                     agentrun_artifact_format::MemoryChainDocument::decode(job.manifest.as_bytes())
                         .unwrap()
                         .identity();
+                // A layer filled in steps is the part from the first step's first generation,
+                // and only its last step seals it.
+                let steps = job.into.as_ref().and_then(|into| into.steps);
                 header.remote = Some(agentrun_cow::delta::RemotePart {
                     digest: *identity.as_bytes(),
-                    first: generations.first().copied().unwrap_or(0),
+                    first: steps.map_or_else(
+                        || generations.first().copied().unwrap_or(0),
+                        |steps| steps.first,
+                    ),
                     last: generations.last().copied().unwrap_or(0),
                 });
-                let map = agentrun_cow::OwnershipMap::new(header.size).unwrap();
-                agentrun_cow::file::write_seal_tail(&io, &header, &map.encode_crc_table()).unwrap();
+                if steps.is_none_or(|steps| steps.seal) {
+                    let map = agentrun_cow::OwnershipMap::new(header.size).unwrap();
+                    agentrun_cow::file::write_seal_tail(&io, &header, &map.encode_crc_table())
+                        .unwrap();
+                }
                 FlattenEnd::Flattened {
                     image_bytes: header.size,
                     data_pages: 0,
@@ -2964,6 +2973,82 @@ impl crate::subsystems::RemoteStore for FakeRemote {
         self.flatten_cancels.lock().push(key.to_owned());
         Ok(())
     }
+}
+
+/// The pages of a chain [`memory_chain`] makes.
+pub const CHAIN_PAGES: u64 = 4;
+
+/// A memory chain of [`CHAIN_PAGES`] pages, one generation for each of `fills`, oldest first,
+/// each owning every page with data pages of its fill (chains of one first fill share their
+/// oldest generation), whose first reads were page 1. Its objects and document are written into
+/// the node's publication store, the data objects only where `with_data`. Answers its identity.
+pub fn memory_chain(
+    node: &FakeNode,
+    with_data: bool,
+    fills: &[u8],
+) -> agentrun_identity::ChainIdentity {
+    use agentrun_artifact_format::{
+        ChainObject, Generation, GenerationBitmap, GenerationData, MemoryChainDocument, ObjectName,
+        PAGE_SIZE, PageRun, Region, VmmIdentity,
+    };
+    use agentrun_identity::ObjectDigest;
+    const PAGES: u64 = CHAIN_PAGES;
+    let objects = node.settings.data_dir.join("published").join("objects");
+    fs::create_dir_all(&objects).unwrap();
+    let written = |bytes: &[u8], write: bool| {
+        let object = ChainObject {
+            media_type: "application/octet-stream".to_owned(),
+            name: ObjectName::Content(ObjectDigest::of_bytes(bytes)),
+            size: bytes.len() as u64,
+        };
+        if write {
+            fs::write(objects.join(object.name.to_string()), bytes).unwrap();
+        }
+        object
+    };
+    let mut owned = GenerationBitmap::new(PAGES);
+    for page in 0..PAGES {
+        owned.set(page);
+    }
+    let generations: Vec<Generation> = fills
+        .iter()
+        .map(|fill| Generation {
+            owned: written(&owned.encode(), true),
+            zero: written(&GenerationBitmap::new(PAGES).encode(), true),
+            data: GenerationData::Raw {
+                object: written(&vec![*fill; (PAGES * PAGE_SIZE) as usize], with_data),
+            },
+            owned_pages: PAGES,
+            zero_pages: 0,
+        })
+        .collect();
+    let frozen = MemoryChainDocument {
+        minimum_reader_major: 2,
+        subject: ArtifactId::new_v7(false, tenant()),
+        regions: vec![Region {
+            guest_base: 0,
+            len: PAGES * PAGE_SIZE,
+        }],
+        vmm: VmmIdentity {
+            backend: "firecracker".into(),
+            snapshot_format: "v1".into(),
+            cpu_template: "none".into(),
+        },
+        generations,
+        state: written(b"vmm state", true),
+        max_generation_depth: 8,
+        producer: "test".into(),
+        prefetch: vec![PageRun {
+            first_page: 1,
+            pages: 1,
+        }],
+    }
+    .freeze()
+    .unwrap();
+    let chain = frozen.identity();
+    let name = ObjectName::Content(ObjectDigest::from_bytes(*chain.as_bytes()));
+    fs::write(objects.join(name.to_string()), frozen.bytes()).unwrap();
+    chain
 }
 
 impl FakeNode {

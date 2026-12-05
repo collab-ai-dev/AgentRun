@@ -385,7 +385,7 @@ fn run(job: &FlattenJob, stop: &AtomicBool) -> FlattenEnd {
         page += n;
     }
     if let Some(layer) = layer
-        && let Err(error) = layer.seal()
+        && let Err(error) = layer.end()
     {
         return error;
     }
@@ -414,6 +414,8 @@ struct Layer {
     header: DeltaHeader,
     map: OwnershipMap,
     part: RemotePart,
+    /// The flatten seals the layer; else it leaves its map written whole for the next step.
+    seals: bool,
 }
 
 impl Layer {
@@ -453,8 +455,20 @@ impl Layer {
                 "the chain has {generations} generations, and the part ends at {last}"
             )));
         }
-        let (Ok(first), Ok(last)) = (u32::try_from(first), u32::try_from(last)) else {
+        let (Ok(placed), Ok(last)) = (u32::try_from(first), u32::try_from(last)) else {
             return Err(refused("a part's generation is past u32".into()));
+        };
+        // A layer filled in steps is the part from the first step's first generation; a later
+        // step places what comes after what the steps before it placed.
+        let first = match into.steps {
+            Some(steps) if steps.first > placed => {
+                return Err(refused(format!(
+                    "a step places generation {placed}, below the part's first, {}",
+                    steps.first
+                )));
+            }
+            Some(steps) => steps.first,
+            None => placed,
         };
         let file = OpenOptions::new()
             .read(true)
@@ -478,8 +492,13 @@ impl Layer {
         }
         agentrun_cow::file::check_length(&file, &header)
             .map_err(|error| refused(format!("the layer: {error}")))?;
-        let map = OwnershipMap::new(header.size)
-            .map_err(|error| refused(format!("the layer: {error}")))?;
+        let map = if placed > first {
+            agentrun_cow::file::load_written_map(&file, &io, &header)
+                .map_err(|error| refused(format!("the layer's map: {error}")))?
+        } else {
+            OwnershipMap::new(header.size)
+                .map_err(|error| refused(format!("the layer: {error}")))?
+        };
         Ok(Layer {
             file,
             header,
@@ -489,6 +508,7 @@ impl Layer {
                 first,
                 last,
             },
+            seals: into.steps.is_none_or(|steps| steps.seal),
         })
     }
 
@@ -507,8 +527,9 @@ impl Layer {
             })
     }
 
-    /// Writes the layer's map, its CRC table, then its header sealed and naming its part.
-    fn seal(self) -> std::result::Result<(), FlattenEnd> {
+    /// Writes the layer's map; then, where the flatten seals it, its CRC table and its header
+    /// sealed and naming its part.
+    fn end(self) -> std::result::Result<(), FlattenEnd> {
         let io = PositionalIo::new(
             self.file
                 .try_clone()
@@ -527,6 +548,9 @@ impl Layer {
             }
         })
         .map_err(sealing)?;
+        if !self.seals {
+            return Ok(());
+        }
         let mut header = self.header;
         header.remote = Some(self.part);
         agentrun_cow::file::write_seal_tail(&io, &header, &self.map.encode_crc_table())

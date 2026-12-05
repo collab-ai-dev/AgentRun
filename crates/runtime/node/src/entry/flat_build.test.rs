@@ -3,9 +3,7 @@
 use std::fs;
 use std::sync::atomic::Ordering;
 
-use agentrun_artifact_format::{
-    ChainObject, Generation, GenerationBitmap, ObjectName, PageRun, Region, VmmIdentity,
-};
+use agentrun_artifact_format::{ObjectName, Region, VmmIdentity};
 use agentrun_identity::{ArtifactId, ChainIdentity, ObjectDigest};
 
 use super::*;
@@ -29,62 +27,7 @@ fn seed_chain_of(node: &FakeNode, with_data: bool, fill: u8) -> ChainIdentity {
 /// [`seed_chain`] of one generation for each of `fills`, oldest first, each owning every page
 /// with data pages of its fill: chains of one first fill share their oldest generation.
 fn seed_generations(node: &FakeNode, with_data: bool, fills: &[u8]) -> ChainIdentity {
-    let objects = node.settings.data_dir.join("published").join("objects");
-    fs::create_dir_all(&objects).unwrap();
-    let written = |bytes: &[u8], write: bool| {
-        let object = ChainObject {
-            media_type: "application/octet-stream".to_owned(),
-            name: ObjectName::Content(ObjectDigest::of_bytes(bytes)),
-            size: bytes.len() as u64,
-        };
-        if write {
-            fs::write(objects.join(object.name.to_string()), bytes).unwrap();
-        }
-        object
-    };
-    let mut owned = GenerationBitmap::new(PAGES);
-    for page in 0..PAGES {
-        owned.set(page);
-    }
-    let generations: Vec<Generation> = fills
-        .iter()
-        .map(|fill| Generation {
-            owned: written(&owned.encode(), true),
-            zero: written(&GenerationBitmap::new(PAGES).encode(), true),
-            data: GenerationData::Raw {
-                object: written(&vec![*fill; (PAGES * PAGE_SIZE) as usize], with_data),
-            },
-            owned_pages: PAGES,
-            zero_pages: 0,
-        })
-        .collect();
-    let frozen = MemoryChainDocument {
-        minimum_reader_major: 2,
-        subject: ArtifactId::new_v7(false, tenant()),
-        regions: vec![Region {
-            guest_base: 0,
-            len: PAGES * PAGE_SIZE,
-        }],
-        vmm: VmmIdentity {
-            backend: "firecracker".into(),
-            snapshot_format: "v1".into(),
-            cpu_template: "none".into(),
-        },
-        generations,
-        state: written(b"vmm state", true),
-        max_generation_depth: 8,
-        producer: "test".into(),
-        prefetch: vec![PageRun {
-            first_page: 1,
-            pages: 1,
-        }],
-    }
-    .freeze()
-    .unwrap();
-    let chain = frozen.identity();
-    let name = ObjectName::Content(ObjectDigest::from_bytes(*chain.as_bytes()));
-    fs::write(objects.join(name.to_string()), frozen.bytes()).unwrap();
-    chain
+    crate::testing::memory_chain(node, with_data, fills)
 }
 
 fn serving(node: &FakeNode) {

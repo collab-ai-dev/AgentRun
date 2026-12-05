@@ -22,6 +22,7 @@ development Mac.
 | VMM | The Firecracker and Cloud Hypervisor series (AgentRun's patches): never run on x86_64 KVM | `docs/vmm/firecracker.md`, `docs/vmm/cloud-hypervisor.md` |
 | Guests | Windows and macOS guests on Cloud Hypervisor (macOS on Apple hardware); `r4.windows-macos-android` | `docs/guest/windows.md`, `docs/guest/macos.md`, R4 |
 | PVM | `r3.cloud-hypervisor-pvm` and PVM qualification | `docs/vmm/pvm.md` |
+| Mobility | `r3.migration.running` with the rounds' part taken: a restored guest whose template image the target holds decoded, its rounds placed into a part the restore maps (issue 0008) | `docs/lifecycle/migration.md` |
 | Devices | PCI with MSI/MSI-X interrupts (disabled with `pci=nomsi` on the nested host; see issue 0001) | `docs/vmm/host-qualification.md` |
 | Scale | `r1.burst.1000` (1,000 creates of 2 vCPU / 4 GiB guests within the start bound) and density figures | `docs/implementation/benchmarks.md`, `docs/architecture/budgets.md` |
 
@@ -64,4 +65,4 @@ Firecracker on the nested aarch64 host, R1: 30 pass, 1 fail, 2 needs-linux, 1 si
 - `docs/implementation/acceptance.md`, `docs/implementation/milestones.md` (M8 to M10),
   `docs/vmm/host-qualification.md`
 - `crates/tools/bench/tests/acceptance/`
-- Issues 0001, 0005, 0015, 0020
+- Issues 0001, 0005, 0008, 0015, 0020

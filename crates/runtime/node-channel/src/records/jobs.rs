@@ -157,6 +157,21 @@ pub struct Onto {
 pub struct IntoLayer {
     pub payload: PathBuf,
     pub chain: String,
+    /// The layer is filled in steps, each placing the generations `onto` names: none fills it
+    /// and seals it at once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steps: Option<LayerSteps>,
+}
+
+/// A layer filled in steps. Each step but the last leaves the layer unsealed, its map written
+/// whole, and the next loads that map; the last seals it as the part from `first` to its own last
+/// generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayerSteps {
+    /// The part's first generation: the first the first step placed.
+    pub first: u32,
+    /// This step is the last, and seals the layer.
+    pub seal: bool,
 }
 
 /// A flatten's job.

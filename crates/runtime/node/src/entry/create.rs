@@ -934,6 +934,10 @@ impl<D: Driver + 'static> Engine<D> {
             .memory_chain
             .as_ref()
             .and_then(crate::entry::encode::identity_of);
+        // The part an inbound running handoff's rounds filled is sealed before the plan.
+        if let Some(chain) = chain {
+            crate::entry::round_part::finish(core, artifact_id, chain);
+        }
         let flat = core.plan_flat(chain);
         if let (Some(chain), None) = (chain, &flat) {
             core.flat_builds.note(chain, request.sandbox_id.tenant());

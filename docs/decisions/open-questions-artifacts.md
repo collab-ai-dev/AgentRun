@@ -244,8 +244,21 @@ part's device serves, is refused, and its memory stays a blob of the closure, as
   objects are fetched; an assigned (writer-named) object is no peer's to serve by digest. At most 2 rounds are fetched at
   once per node process, each on a blocking thread; one that finds no turn before its deadline is refused
   `capacity_unavailable`.
-- **Still open**: the round's part (placing each round's generation into a part under the base) is not built; the
-  restore reads the fetched objects from the hydration store.
+- **The round's part. Reading taken**: after a round's fetch answers, the target places the round on a thread of its own
+  into a layer in the part store's staging over the flat memory image it holds of the chain's oldest generations (the
+  catalog's offer for the round's chain): the first round placed makes the layer and places every generation above the
+  image, each later round the generations it adds, through the remote process's flatten `into` a layer `steps`, each step
+  leaving the layer unsealed with its map written whole ([contracts/node-channels.md](../contracts/node-channels.md)).
+  The target's restore of the handoff's checkpoint, before it plans its memory, waits at most 1 s for a placement still
+  running, places the stop's generation, seals the layer and installs it as the filled part of the checkpoint's chain;
+  the plan then maps the image with the part over it, as it maps any image of a prefix with its part. The hold is not the
+  place: the restore is where the stop's chain is final. A placement that fails, finds no room in the maintenance ledger,
+  or whose image the node no longer offers removes the layer (a later round starts one again), and the restore takes the
+  checkpoint's memory; a layer no round or restore touched for 10 minutes is swept at the flat build's pass, and staging
+  is cleared at the first pass after a start. A target with no image under the chain (a booted guest's seed chain, whose
+  empty base no catalog offers, or a template not decoded) stages nothing: the restore never waits for a whole placement.
+  Not built: the run cap's merges (copying base pages to join runs at most 4 pages apart; each step places the pages
+  exactly as the flat build's part does), and a target that holds the template at `full` asking for its decode first.
 
 ## Found while running the remaining acceptance vectors on the simulated backend
 
