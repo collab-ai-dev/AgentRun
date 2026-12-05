@@ -63,6 +63,20 @@ Not built:
   (`docs/node/memory/layers.md`, "Filled parts"), which no loop chooses yet. The part store and the restore over a part are
   built; only the choice of a remote part to copy is not.
 
+## Dependencies found (2026-12-06)
+
+- **The fill of a remote part has no part to choose on this build.** No restore makes a part
+  device: no `MemoryDeviceSpec` is built with a `part`, and no chain the node lays out holds a
+  `RemoteDescriptor`. A restore over the remote process serves the whole chain as one memory
+  device (`memory.base` over the device, `crates/runtime/node/src/subsystems/local.rs`). So the
+  settling loop's choice waits for remote parts to be built. The part store and the flatten
+  job it would use exist.
+- **The read-ahead criterion waits for a recorded order.** Every encode of a memory chain writes
+  an empty `prefetch` (`crates/runtime/publication/src/memory.rs`), so an image's `read_first`
+  is empty and a restore reads nothing ahead outside tests. The recorded order is issue 0011's
+  recorder. Until it exists, a real-backend run of the read-ahead would need a hand-written
+  `read_first`.
+
 ## Proposed solution
 
 1. Link: a node-configured template's startup checkpoint, once something encodes its chain from its image.
