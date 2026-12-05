@@ -142,7 +142,7 @@ GitHub be the record; do one or the other for all issues, not a mix.
 | [0018](test-infra/0018-cpu-bound-scenarios-on-nested-vm.md) | test-infra | R1 burst.simulated-50 and R2 replica-loss are CPU-bound on the nested development VM | open | p2 | none |
 | [0019](test-infra/0019-e2b-sdk-scenario-needs-real-template-images.md) | test-infra | R2 e2b.sdk on real Firecracker needs real EROFS/ext4 template images | open | p2 | M7 |
 | [0020](test-infra/0020-never-run-on-a-real-kernel.md) | test-infra | Code never run on a real kernel: guest DAMON reclaim, fstrim, /proc diagnostics, sentry dump and file answers | open | p2 | none |
-| [0021](test-infra/0021-verify-gates-musl-and-upstream-tests-on-macos.md) | test-infra | verify.py gates musl and upstream-tests cannot run on a bare Mac | open | p3 | M0 |
+| [0021](test-infra/0021-verify-gates-musl-and-upstream-tests-on-macos.md) | test-infra | verify.py gates musl and upstream-tests cannot run on a bare Mac | closed | p3 | M0 |
 | [0022](test-infra/0022-mac-sleep-jumps-lima-wall-clock.md) | test-infra | The Mac sleeping makes the Lima VM's wall clock jump during long runs | closed | p3 | none |
 | [0023](bug/0023-paused-handoff-target-recapture-over-memory-device.md) | bug | A paused handoff's target cannot pause a guest it restored over a memory device | closed | p1 | M8 |
 | [0024](bug/0024-vmm-hangs-on-ublk-release-after-remote-process-ends.md) | bug | A VMM restored over ublk devices hangs on exit once its remote process is gone; the devices stay | closed | p2 | M8 |

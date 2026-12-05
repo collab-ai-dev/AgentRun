@@ -219,7 +219,9 @@ namespace with IPv6 off, one test at a time (they need Linux, root, `/dev/kvm` a
 15. **Clippy**: `cargo clippy --workspace --all-targets --all-features -- -D warnings`.
 
 16. **musl cross-check**: `cargo check` and `cargo clippy` of the guest agent in its shipped feature sets, and of the pure
-runtime crates, for both musl targets.
+runtime crates, for both musl targets. A host with no musl C compiler for a target whose closure compiles C runs the gate on the Linux host
+`AGENTRUN_LINUX_SHELL` names, in that host's own target directory (`AGENTRUN_LINUX_TARGET_DIR` there, else a cache
+directory).
 
 17. **Tests**: `cargo test --workspace`; the control store's on SQLite.
 
@@ -238,6 +240,12 @@ crates only in the operator; generated types at every JSON input.
 23. **Documented commands**: each command in the operator documentation names a real binary or script and only its options.
 
 24. **Third-party policy**: `cargo deny check`, in the final run only (it fetches the advisory database).
+
+**On a Mac.** Gates 13 and 16 need Linux: with `AGENTRUN_LINUX_SHELL` set to a command prefix that runs a command on
+a Linux host where the repository is at the same path (for the development VM, `limactl shell agentrun --`), both run
+there. That host needs the musl targets of the pinned toolchain, a musl C compiler for each architecture
+(`<arch>-linux-musl-gcc`, or `<arch>-linux-gnu-gcc` to build one from the pinned musl release), and root, `/dev/kvm` and
+`/dev/net/tun` for Firecracker's tests. Without it both fail; neither is skippable.
 
 Privileged Linux suites (KVM, namespaces, ublk) run on a qualified host as the acceptance gates of
 [implementation/test-strategy.md](test-strategy.md) say, not in this script.
