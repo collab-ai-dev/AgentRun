@@ -583,6 +583,7 @@ impl FirecrackerDriver {
                 saved_limits: None,
                 unanswered: false,
                 advised_random: false,
+                mapped_layers: Some(Vec::new()),
             }),
             released: std::sync::atomic::AtomicBool::new(false),
         }))
@@ -1075,6 +1076,12 @@ impl FirecrackerDriver {
             }
         } else {
             None
+        };
+        // What the VMM maps from each lent layer, read before it is lent; a layer that cannot
+        // be read leaves them unknown.
+        inner.state.lock().mapped_layers = match &lent {
+            Some(lent) => lent.sources().ok(),
+            None => Some(Vec::new()),
         };
         let calls = plan::restore_calls(&RestoreInputs {
             description: &description,
@@ -1931,6 +1938,7 @@ impl Driver for FirecrackerDriver {
                 saved_limits: None,
                 unanswered: false,
                 advised_random: false,
+                mapped_layers: None,
             }),
             released: std::sync::atomic::AtomicBool::new(false),
         });

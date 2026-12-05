@@ -97,6 +97,9 @@ pub(crate) struct VmState {
     pub unanswered: bool,
     /// Whether the restore advised reading a page at a time.
     pub advised_random: bool,
+    /// The layers a restore lent the VMM, which it maps guest memory from beside the base:
+    /// empty where it lent none, `None` where the driver does not know them (a VM it adopted).
+    pub mapped_layers: Option<Vec<crate::written::MappedSource>>,
 }
 
 /// The shared part of a handle.

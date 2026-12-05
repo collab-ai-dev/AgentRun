@@ -734,7 +734,9 @@ impl FirecrackerDriver {
     }
 
     /// The image ranges a guest mapped from files gave back, read from the paused VMM's maps;
-    /// only where the VM took its written pages from pagemap. A read that fails gives none.
+    /// only where the VM took its written pages from pagemap. What the VMM maps from the base and
+    /// from every layer its restore lent is mapped; a VM whose lent layers the driver does not
+    /// know gives none, as does a read that fails.
     fn given_back(
         &self,
         inner: &VmInner,
@@ -749,16 +751,16 @@ impl FirecrackerDriver {
             return Vec::new();
         };
         let read = (|| -> std::result::Result<Vec<std::ops::Range<u64>>, FirecrackerError> {
+            let identity = agentrun_vmm_driver::FileIdentity::of_path(base.as_path())
+                .map_err(|error| FirecrackerError::host("stat the base", error))?;
+            let Some(sources) =
+                crate::written::mapped_sources(identity, state.mapped_layers.as_deref())
+            else {
+                return Ok(Vec::new());
+            };
             let maps = fs::read_to_string(format!("/proc/{}/maps", inner.process.pid()))
                 .map_err(|error| FirecrackerError::host("read the VMM's maps", error))?;
             let lines = crate::written::parse_maps(&maps)?;
-            let identity = agentrun_vmm_driver::FileIdentity::of_path(base.as_path())
-                .map_err(|error| FirecrackerError::host("stat the base", error))?;
-            let sources = [crate::written::MappedSource {
-                identity,
-                shift: 0,
-                holds_data: true,
-            }];
             let written = written_ranges(target, image);
             crate::written::given_back(&lines, &sources, image, &written)
         })();

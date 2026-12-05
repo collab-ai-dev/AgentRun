@@ -7,10 +7,12 @@ use std::fs::File;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::path::{Path, PathBuf};
 
-use agentrun_cow::RunTable;
+use agentrun_cow::{RunSource, RunTable};
+use agentrun_vmm_driver::FileIdentity;
 use snafu::ResultExt;
 
 use crate::error::{FirecrackerError, FormatSnafu, Result};
+use crate::written::MappedSource;
 
 /// The layers one restore lends.
 #[derive(Debug)]
@@ -79,6 +81,43 @@ impl MemoryLayer {
     /// The layers' paths, newest first.
     pub fn paths(&self) -> impl Iterator<Item = &Path> {
         self.layers.iter().map(|(path, _)| path.as_path())
+    }
+
+    /// What the VMM maps from each layer, newest first: the file, the offset of its payload
+    /// (every run of a layer maps it at one offset less its image offset), and whether the table
+    /// maps any of it. A layer whose runs map it at more than one such offset is refused.
+    pub fn sources(&self) -> Result<Vec<MappedSource>> {
+        self.layers
+            .iter()
+            .enumerate()
+            .map(|(index, (path, file))| {
+                let source = RunSource::Layer(u32::try_from(index + 1).unwrap_or(u32::MAX));
+                let mut shifts = self
+                    .table
+                    .runs
+                    .iter()
+                    .filter(|run| run.source == source)
+                    .map(|run| run.offset.checked_sub(run.first));
+                let shift = match shifts.next() {
+                    None => 0,
+                    Some(Some(shift)) if shifts.all(|other| other == Some(shift)) => shift,
+                    Some(_) => {
+                        return Err(FirecrackerError::refused(format!(
+                            "the run table maps the layer {} at more than one offset",
+                            path.display()
+                        )));
+                    }
+                };
+                let identity = FileIdentity::of_fd(file.as_fd()).map_err(|error| {
+                    FirecrackerError::host(format!("stat the layer {}", path.display()), error)
+                })?;
+                Ok(MappedSource {
+                    identity,
+                    shift,
+                    holds_data: self.table.runs.iter().any(|run| run.source == source),
+                })
+            })
+            .collect()
     }
 }
 

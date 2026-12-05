@@ -252,7 +252,8 @@ the filesystem of the run directory; keep the artifact store on the data directo
 rounds (`PUT /dirty-pages/restore`) where rounds were taken and the capture is not held; raise `memory.max` by the guest's memory
 for buffered writes; pause; take the last round's set (`PUT /dirty-pages/harvest`) where rounds ran; `PUT /snapshot/create {snapshot_type: Diff, snapshot_path, mem_file_path, sync_snapshot_files: false, mem_file_offset?, mem_file_direct?}` (timeout
 the larger of 120 s and the memory at 64 MiB/s; a full dump is always refused); read the given-back pages from
-`/proc/<pid>/maps`; `PATCH /drives/<id>` sealing each writable drive, then naming its child where the guest runs on;
+`/proc/<pid>/maps` (a page the VMM maps from the base or from a layer its restore lent is not given back, and a VM whose lent
+layers the driver does not know, one it adopted, gives none back); `PATCH /drives/<id>` sealing each writable drive, then naming its child where the guest runs on;
 `PUT /written-pages {source: dirty_log}` where it applies; resume (a held capture stays paused); restore `memory.max`. A resize
 raises `memory.max`, writes `cpu.max` and the weight, `PATCH /hotplug/memory {requested_size_mib}` (the size less the boot
 memory), polls `GET /hotplug/memory` for `plugged_size_mib` every 5 ms, waits out a shrink, patches the limiters and lowers
