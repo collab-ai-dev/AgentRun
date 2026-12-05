@@ -17,8 +17,8 @@ use super::types::{
     MNT_SB_RDONLY, MNT_UNBINDABLE, Stat,
 };
 use super::view::{
-    Guest, LOCKABLE, LOCKED_MOUNT, MadeFs, MadeKind, Mount, Source, View, below, detached_place,
-    is_detached, join, new_mount_id,
+    GUEST_FLAGS, Guest, GuestFlags, LOCKABLE, LOCKED_MOUNT, MadeFs, MadeKind, Mount, Source, View,
+    below, copy_guest, detached_place, guest_shared, is_detached, join, new_mount_id,
 };
 use super::{FsContext, mounts};
 use crate::context::ThreadContext;
@@ -506,27 +506,74 @@ fn remount(
             Err(e) => return Err(e),
         }
     }
+    let mut own_guest = None;
     if has_guest(&m)
         && let Some(root) = m.root()
     {
-        let (old, new) = (
-            m.flags & (MNT_RDONLY | MNT_NOEXEC),
-            want & (MNT_RDONLY | MNT_NOEXEC),
-        );
+        let (old, new) = (m.guest.get(), want & GUEST_FLAGS);
+        // The view counts the files open for writing through the mount: the guest kernel counts
+        // them by guest mount, which other view mounts may share.
+        if new & !old & MNT_RDONLY != 0 && m.live.writers() > 0 {
+            return Err(Errno::EBUSY);
+        }
         if old != new {
-            match host.mount_change(root.raw(), new & !old, old & !new) {
-                Ok(()) => {}
-                Err(e) if e == Errno::ENODEV => {}
-                Err(e) => return Err(e),
-            }
+            own_guest = change_guest(&host, &m, root, old, new)?;
         }
     }
     let mut next = Mount::clone(&m);
     next.flags = want | (m.flags & (MNT_SB_RDONLY | MNT_UNBINDABLE));
+    if let Some((root, own, guest)) = own_guest {
+        next.source = Source::Real { root, file: None };
+        next.own = Some(own);
+        next.guest = guest;
+    }
+    m.live.remounted(next.flags);
     let old = place.state.view.replace(next);
     drop(_held);
     drop(old);
     Ok(())
+}
+
+/// A guest mount of a view mount's own: its root, its hold, its flags.
+type OwnGuest = (HostFd, Arc<Guest>, Arc<GuestFlags>);
+
+/// The guest mount of `m` (whose root `root` it shows) changes from flags `old` to `new`. One no
+/// other view mount reads through changes in place; a shared one stays as it is, and `m` takes a
+/// guest mount of its own, the broker's copy with `old` changed to `new`, which the answer holds.
+/// `ENODEV`: no guest mount of the sentry's own, the view alone changes.
+fn change_guest(
+    host: &Arc<dyn crate::platform::Host>,
+    m: &Mount,
+    root: &HostFd,
+    old: u32,
+    new: u32,
+) -> SysResult<Option<OwnGuest>> {
+    if !guest_shared(&m.guest) {
+        return match host.mount_change(root.raw(), new & !old, old & !new) {
+            Ok(()) => {
+                m.guest.set(new);
+                Ok(None)
+            }
+            Err(e) if e == Errno::ENODEV => Ok(None),
+            Err(e) => Err(e),
+        };
+    }
+    let made = match host.mount_copy(root.raw(), old & MNT_RDONLY != 0, old & MNT_NOEXEC != 0) {
+        Ok(made) => made,
+        Err(e) if e == Errno::ENODEV => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    // The copy is released at its drop when the change fails.
+    let (root, own) = (
+        HostFd::new(made.root, Arc::clone(host)),
+        Guest::new(made.token, Arc::clone(host)),
+    );
+    match host.mount_change(root.raw(), new & !old, old & !new) {
+        Ok(()) => Ok(Some((root, own, GuestFlags::new(new)))),
+        // The copy keeps `old`; the view alone changes.
+        Err(e) if e == Errno::ENODEV => Ok(Some((root, own, GuestFlags::new(old)))),
+        Err(e) => Err(e),
+    }
 }
 
 /// Whether a locked mount lies below `path` on the mount `m`'s tree.
@@ -537,34 +584,32 @@ pub(super) fn locked_below(view: &View, m: &Mount, path: &[u8]) -> bool {
         .any(|c| c.locked & LOCKED_MOUNT != 0 && below(path, &c.path).is_some())
 }
 
-/// A copy of mount `m` at `place` with ID `id`: a real mount of a directory takes a guest mount
-/// of its own (a copy by the broker; `ENODEV` shares the root), a launcher-held one stays the
-/// launcher's, a mount of one file and a tree are the view's records.
+/// A copy of mount `m` at `place` with ID `id`: a real mount of a directory reads through `m`'s
+/// guest mount ([`copy_guest`]), a launcher-held one stays the launcher's, a mount of one file and
+/// a tree are the view's records.
 pub(super) fn copy_mount(
     ctx: &ThreadContext,
     m: &Mount,
     place: &[u8],
     id: u64,
 ) -> SysResult<Mount> {
-    let mut c = Mount::clone(m);
+    let mut c = m.copied();
     c.id = id;
     c.path = place.into();
     c.flags &= !MNT_UNBINDABLE;
     if let Source::Real { root, file: None } = &m.source
         && !m.held
     {
-        let host = ctx.kernel.host();
-        match host.mount_copy(root.raw(), m.read_only(), m.has(MNT_NOEXEC)) {
-            Ok(made) => {
-                c.source = Source::Real {
-                    root: HostFd::new(made.root, Arc::clone(host)),
-                    file: None,
-                };
-                c.own = Some(Guest::new(made.token, Arc::clone(host)));
-            }
-            Err(e) if e == Errno::ENODEV => {}
-            Err(e) => return Err(e),
-        }
+        let (root, own, guest) = copy_guest(
+            ctx.kernel.host(),
+            &ctx.kernel.fs.remount_lock,
+            m,
+            root,
+            c.flags,
+        )?;
+        c.source = Source::Real { root, file: None };
+        c.own = own;
+        c.guest = guest;
     }
     Ok(c)
 }

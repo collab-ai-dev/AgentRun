@@ -679,7 +679,9 @@ pub fn copy_for_new_view(
         live: Arc::clone(live),
     };
     let state = context.state();
-    let (view, ids) = state.view.copy(kernel.host(), owner)?;
+    let (view, ids) = state
+        .view
+        .copy(kernel.host(), &kernel.fs.remount_lock, owner)?;
     view.hold_counted(Box::new(counted));
     let view = Arc::new(view);
     let copy = context.copy();

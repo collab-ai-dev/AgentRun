@@ -322,7 +322,7 @@ fn a_ramfs_is_a_scratch_directory_with_a_copy_of_its_own() {
 }
 
 #[test]
-fn a_bind_of_a_directory_takes_a_copy_released_at_its_unmount() {
+fn a_bind_of_a_directory_reads_through_its_sources_guest_mount() {
     let mut c = world();
     assert_eq!(
         mount(&mut c, b"", b"/mnt", b"", u64::from(MS_BIND), b""),
@@ -337,19 +337,155 @@ fn a_bind_of_a_directory_takes_a_copy_released_at_its_unmount() {
         Ok(0)
     );
     assert!(
+        !c.fs().log().iter().any(|e| matches!(e, FsLog::Copy(..))),
+        "a bind whose flags are its source's makes no copy"
+    );
+    assert_eq!(read_file(&mut c, b"/mnt/f"), Ok(b"data".to_vec()));
+    let (m, source) = (holder(&c, b"/mnt"), holder(&c, b"/"));
+    assert!(Arc::ptr_eq(&m.guest, &source.guest));
+    assert!(m.own.is_none());
+    drop((m, source));
+    assert!(c.fs().live_tokens().is_empty());
+    assert_eq!(umount(&mut c, b"/mnt", 0), Ok(0));
+    assert_eq!(c.stat(b"/mnt/f").map(|_| ()), Err(Errno::ENOENT));
+}
+
+/// A bind remount of the mount at `place` with `flags`.
+fn remount(c: &mut Caller, place: &[u8], flags: u32) -> SysResult<u64> {
+    mount(
+        c,
+        b"",
+        place,
+        b"",
+        u64::from(MS_REMOUNT | MS_BIND | flags),
+        b"",
+    )
+}
+
+#[test]
+fn a_remount_of_a_shared_guest_mount_takes_a_copy_of_its_own_first() {
+    let mut c = world();
+    assert_eq!(
+        mount(&mut c, b"/src", b"/mnt", b"", u64::from(MS_BIND), b""),
+        Ok(0)
+    );
+    let shared = holder(&c, b"/mnt").root().map_or(-1, HostFd::raw);
+    let source = holder(&c, b"/").root().map_or(-1, HostFd::raw);
+    // A refused change releases the copy and changes nothing.
+    c.fs().script_change(Errno::EPERM);
+    assert_eq!(remount(&mut c, b"/mnt", MS_RDONLY), Err(Errno::EPERM));
+    assert!(c.fs().log().contains(&FsLog::Copy(shared, false, false)));
+    assert!(c.fs().live_tokens().is_empty());
+    assert!(!holder(&c, b"/mnt").read_only());
+    // The copy takes the change; the source's guest mount stays as it was.
+    assert_eq!(remount(&mut c, b"/mnt", MS_RDONLY), Ok(0));
+    let m = holder(&c, b"/mnt");
+    let own = m.root().map_or(-1, HostFd::raw);
+    assert_ne!(own, shared);
+    assert!(m.own.is_some());
+    assert!(!Arc::ptr_eq(&m.guest, &holder(&c, b"/").guest));
+    drop(m);
+    assert!(c.fs().log().contains(&FsLog::Change(own, 1, 0)));
+    assert_eq!(c.fs().guest_flags(own), Some((true, false)));
+    assert_eq!(c.fs().guest_flags(source), Some((false, false)));
+    assert_eq!(c.open(b"/mnt/f", O_WRONLY, 0), Err(Errno::EROFS));
+    assert!(c.open(b"/src/f", O_WRONLY, 0).is_ok());
+    // A guest mount no other view mount reads through changes in place.
+    let copies = |c: &Caller| {
         c.fs()
             .log()
             .iter()
-            .any(|e| matches!(e, FsLog::Copy(_, false, false)))
-    );
-    assert_eq!(read_file(&mut c, b"/mnt/f"), Ok(b"data".to_vec()));
-    let m = holder(&c, b"/mnt");
-    assert!(m.own.is_some());
-    let tokens = c.fs().live_tokens();
-    drop(m);
+            .filter(|e| matches!(e, FsLog::Copy(..)))
+            .count()
+    };
+    let before = copies(&c);
+    assert_eq!(remount(&mut c, b"/mnt", 0), Ok(0));
+    assert!(c.fs().log().contains(&FsLog::Change(own, 0, 1)));
+    assert_eq!(copies(&c), before);
+    let writer = c
+        .open(b"/mnt/f", O_WRONLY, 0)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(c.call(nr::CLOSE, &[writer as u64]), Ok(0));
+    // Its copy goes with its unmount.
+    assert_eq!(c.fs().live_tokens().len(), 1);
     assert_eq!(umount(&mut c, b"/mnt", 0), Ok(0));
-    assert_eq!(c.fs().released(), tokens);
-    assert_eq!(c.stat(b"/mnt/f").map(|_| ()), Err(Errno::ENOENT));
+    assert!(c.fs().live_tokens().is_empty());
+}
+
+#[test]
+fn a_mount_a_copy_reads_through_takes_a_copy_of_its_own_at_its_remount() {
+    let mut c = world();
+    assert_eq!(
+        mount(&mut c, b"/src", b"/mnt", b"", u64::from(MS_BIND), b""),
+        Ok(0)
+    );
+    assert_eq!(
+        mount(&mut c, b"/mnt", b"/mnt/sub", b"", u64::from(MS_BIND), b""),
+        Ok(0)
+    );
+    let copy = holder(&c, b"/mnt/sub").root().map_or(-1, HostFd::raw);
+    // The source, not the copy, changes: it takes a guest mount of its own.
+    assert_eq!(remount(&mut c, b"/mnt", MS_RDONLY), Ok(0));
+    assert_eq!(c.fs().guest_flags(copy), Some((false, false)));
+    assert!(c.open(b"/mnt/sub/f", O_WRONLY, 0).is_ok());
+    assert_eq!(c.open(b"/mnt/f", O_WRONLY, 0), Err(Errno::EROFS));
+}
+
+#[test]
+fn a_remount_to_read_only_waits_for_the_writers_through_its_mount_alone() {
+    let mut c = world();
+    assert_eq!(
+        mount(&mut c, b"/src", b"/mnt", b"", u64::from(MS_BIND), b""),
+        Ok(0)
+    );
+    let through_bind = c
+        .open(b"/mnt/f", O_WRONLY, 0)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let through_source = c
+        .open(b"/src/f", O_WRONLY, 0)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(holder(&c, b"/mnt").live.writers(), 1);
+    assert_eq!(remount(&mut c, b"/mnt", MS_RDONLY), Err(Errno::EBUSY));
+    assert!(
+        !c.fs().log().iter().any(|e| matches!(e, FsLog::Copy(..))),
+        "a busy remount makes no copy"
+    );
+    assert_eq!(c.call(nr::CLOSE, &[through_bind as u64]), Ok(0));
+    assert_eq!(holder(&c, b"/mnt").live.writers(), 0);
+    // A writer through another mount of the same guest mount is not this mount's.
+    assert_eq!(remount(&mut c, b"/mnt", MS_RDONLY), Ok(0));
+    assert_eq!(c.call(nr::CLOSE, &[through_source as u64]), Ok(0));
+    // A file opened for reading is no writer.
+    assert_eq!(remount(&mut c, b"/mnt", 0), Ok(0));
+    let reader = c
+        .open(b"/mnt/f", O_RDONLY, 0)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(remount(&mut c, b"/mnt", MS_RDONLY), Ok(0));
+    assert_eq!(c.call(nr::CLOSE, &[reader as u64]), Ok(0));
+}
+
+#[test]
+fn a_remount_to_noexec_reaches_a_file_opened_before_it() {
+    let mut c = world();
+    assert_eq!(
+        mount(&mut c, b"/src", b"/mnt", b"", u64::from(MS_BIND), b""),
+        Ok(0)
+    );
+    let fd = c
+        .open(b"/mnt/f", O_RDONLY, 0)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let noexec = |c: &mut Caller| {
+        crate::mm::calls::map_source(&mut c.ctx, fd)
+            .map(|s| s.noexec)
+            .unwrap_or_else(|e| panic!("{e}"))
+    };
+    assert!(!noexec(&mut c));
+    // The remount gives the bind a guest mount of its own; the file stays on the shared one,
+    // and the view answers for it.
+    assert_eq!(remount(&mut c, b"/mnt", MS_NOEXEC), Ok(0));
+    assert!(noexec(&mut c));
+    assert_eq!(remount(&mut c, b"/mnt", 0), Ok(0));
+    assert!(!noexec(&mut c));
 }
 
 #[test]
@@ -391,7 +527,10 @@ fn a_recursive_bind_copies_the_mounts_below_and_leaves_out_unbindable_ones() {
         Ok(0)
     );
     assert!(c.stat(b"/mnt/b/sub/t").is_ok());
-    assert!(holder(&c, b"/mnt/b/sub").own.is_some());
+    assert!(Arc::ptr_eq(
+        &holder(&c, b"/mnt/b/sub").guest,
+        &holder(&c, b"/src/sub").guest
+    ));
     // An unbindable mount is left out of a recursive bind, and is no source.
     assert_eq!(
         mount(&mut c, b"", b"/src/sub", b"", u64::from(MS_UNBINDABLE), b""),
@@ -413,6 +552,37 @@ fn a_recursive_bind_copies_the_mounts_below_and_leaves_out_unbindable_ones() {
         Ok(0)
     );
     assert_eq!(read_file(&mut c, b"/mnt/sub/g"), Ok(b"deep".to_vec()));
+}
+
+#[test]
+fn a_recursive_bind_that_doubles_a_tree_makes_no_copy() {
+    let mut c = world();
+    assert_eq!(mount(&mut c, b"t", b"/mnt", b"tmpfs", 0, b""), Ok(0));
+    assert_eq!(c.path_call(nr::MKDIR, b"/mnt/a", &[0o755]), Ok(0));
+    let before = view(&c).mounts().len();
+    for _ in 0..10 {
+        assert_eq!(
+            mount(
+                &mut c,
+                b"/mnt",
+                b"/mnt/a",
+                b"",
+                u64::from(MS_BIND | MS_REC),
+                b""
+            ),
+            Ok(0)
+        );
+    }
+    assert_eq!(view(&c).mounts().len(), before + 1023);
+    assert!(!c.fs().log().iter().any(|e| matches!(e, FsLog::Copy(..))));
+    let tmpfs = holder(&c, b"/mnt");
+    assert!(
+        view(&c)
+            .mounts()
+            .iter()
+            .filter(|m| m.path.starts_with(b"/mnt/a"))
+            .all(|m| Arc::ptr_eq(&m.guest, &tmpfs.guest))
+    );
 }
 
 #[test]
@@ -472,9 +642,12 @@ fn a_remount_changes_the_guest_mount_first() {
         ),
         Ok(0)
     );
-    assert!(c.fs().log().contains(&FsLog::Change(root, 1, 0)));
-    assert_eq!(c.fs().guest_flags(root), Some((true, false)));
     assert!(holder(&c, b"/mnt").read_only());
+    // The bind read through its source's guest mount: the change went to a copy of its own.
+    let own = holder(&c, b"/mnt").root().map_or(-1, HostFd::raw);
+    assert_ne!(own, root);
+    assert!(c.fs().log().contains(&FsLog::Change(own, 1, 0)));
+    assert_eq!(c.fs().guest_flags(own), Some((true, false)));
     assert_eq!(c.open(b"/mnt/f", O_WRONLY, 0), Err(Errno::EROFS));
     // The time flags stay when the call names none.
     assert!(holder(&c, b"/mnt").has(MNT_RELATIME));
@@ -732,6 +905,8 @@ fn a_detaching_unmount_moves_its_holders_to_a_detached_place() {
         mount(&mut c, b"/src", b"/mnt", b"", u64::from(MS_BIND), b""),
         Ok(0)
     );
+    // A remount gives the bind a guest mount of its own, which the detached tree holds.
+    assert_eq!(remount(&mut c, b"/mnt", MS_NOEXEC), Ok(0));
     assert_eq!(c.path_call(nr::CHDIR, b"/mnt/sub", &[]), Ok(0));
     let dir = c.open(b"/mnt", O_RDONLY | O_DIRECTORY, 0).unwrap_or(-1);
     assert!(dir >= 0);
@@ -844,7 +1019,7 @@ fn pivot_root_puts_the_old_root_at_put_old() {
 }
 
 #[test]
-fn a_copy_of_the_view_keeps_ids_and_releases_its_copies() {
+fn a_copy_of_the_view_keeps_ids_and_reads_through_the_same_guest_mounts() {
     let mut c = world();
     assert_eq!(
         mount(&mut c, b"/src", b"/mnt", b"", u64::from(MS_BIND), b""),
@@ -853,14 +1028,22 @@ fn a_copy_of_the_view_keeps_ids_and_releases_its_copies() {
     let before = c.fs().live_tokens().len();
     let v = view(&c);
     let host = Arc::clone(c.ctx.kernel.host());
-    let (copy, _) = v.copy(&host, v.owner()).unwrap_or_else(|e| panic!("{e}"));
+    let (copy, _) = v
+        .copy(&host, &crate::lock::Lock::new(()), v.owner())
+        .unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(
         copy.mounts().iter().map(|m| m.id).collect::<Vec<_>>(),
         v.mounts().iter().map(|m| m.id).collect::<Vec<_>>()
     );
-    assert!(c.fs().live_tokens().len() > before);
+    assert_eq!(c.fs().live_tokens().len(), before, "no copy");
+    for (copied, source) in copy.mounts().iter().zip(v.mounts().iter()) {
+        assert!(Arc::ptr_eq(&copied.guest, &source.guest));
+        assert!(!Arc::ptr_eq(&copied.live, &source.live));
+    }
     // A copy owned by another namespace locks every mount.
-    let (locked, _) = v.copy(&host, 7).unwrap_or_else(|e| panic!("{e}"));
+    let (locked, _) = v
+        .copy(&host, &crate::lock::Lock::new(()), 7)
+        .unwrap_or_else(|e| panic!("{e}"));
     assert!(locked.mounts().iter().all(|m| m.locked & LOCKED_MOUNT != 0));
     drop(locked);
     drop(copy);
@@ -925,7 +1108,9 @@ fn a_bind_of_a_namespace_file_holds_the_namespace() {
     // A copy of the view leaves namespace mounts out.
     let v = view(&c);
     let host = Arc::clone(c.ctx.kernel.host());
-    let (copy, _) = v.copy(&host, v.owner()).unwrap_or_else(|e| panic!("{e}"));
+    let (copy, _) = v
+        .copy(&host, &crate::lock::Lock::new(()), v.owner())
+        .unwrap_or_else(|e| panic!("{e}"));
     assert!(
         copy.mounts()
             .iter()

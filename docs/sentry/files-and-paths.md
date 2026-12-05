@@ -121,9 +121,9 @@ Each tenant thread's sentry thread **wears** the tenant's file identity before i
 | Who decides | What |
 |---|---|
 | The guest kernel, with the worn identity | Every right on a real object, ACLs included: search, access mode, create, truncate, a new object's owner and group (a set-group-ID parent applies) |
-| The guest kernel, by the guest mount of the view mount | `ro` and `noexec` of every view mount that has a guest kernel mount of its own, and the mount bounds that a hard link and a rename may not cross ([The guest mount of a view mount](#the-guest-mount-of-a-view-mount)) |
+| The guest kernel, by the guest mount of the view mount | `ro` and `noexec` of every view mount that reads through a guest kernel mount, which carries them ([The guest mount of a view mount](#the-guest-mount-of-a-view-mount)) |
 | Root of a child user namespace | Only its mapped IDs: the worn file capabilities exist in the first user namespace alone (capabilities of a namespace a process made count for no file of the guest kernel), so it cannot pass a file's mode or give a file to another owner, even a file its mapped user owns. Linux allows those through its owner-mapping rule; refusing them is safe, and serving them would need idmapped mounts |
-| The sentry | `nosuid` and `nodev` of every view mount; `ro` and `noexec` of a view mount that has no guest mount of its own (a bind of one file, a launcher-held mount, a sentry tree) and the superblock read-only mark of a `ramfs` mounted with `MS_RDONLY` (the guest kernel has no superblock of its own for a `ramfs`; each bind of the mount copies the mark), and the same checks ahead of the guest kernel's where Linux orders an error before `EROFS`; rights on its own objects by mode bits with the override capabilities; `access()` when the real IDs differ from the filesystem IDs, by mode bits with ACLs ignored; every capability but the six of the file identity; a hard link by descriptor (the opener's credentials or `CAP_DAC_READ_SEARCH`) |
+| The sentry | `nosuid` and `nodev` of every view mount; the mount bounds that a hard link and a rename may not cross; the `noexec` of a file's mapping by the view mount its open went through, as that mount is now; `EBUSY` of a remount to read-only by the files it counts open for writing through the mount; `ro` and `noexec` of a view mount that has no guest mount of its own (a bind of one file, a launcher-held mount, a sentry tree) and the superblock read-only mark of a `ramfs` mounted with `MS_RDONLY` (the guest kernel has no superblock of its own for a `ramfs`; each bind of the mount copies the mark), and the same checks ahead of the guest kernel's where Linux orders an error before `EROFS`; rights on its own objects by mode bits with the override capabilities; `access()` when the real IDs differ from the filesystem IDs, by mode bits with ACLs ignored; every capability but the six of the file identity; a hard link by descriptor (the opener's credentials or `CAP_DAC_READ_SEARCH`) |
 | A tenant of one user | The sentry holds no capability and every thread keeps the one identity that the confinement left. A request for another identity is refused before any call, and the process ends ([platform.md](platform.md#wearing-a-file-identity)) |
 
 The sentry acts in its own identity only to make and remove scratch directories, the mount points of copies and tmpfs mounts, to give
@@ -169,12 +169,28 @@ the path never names another process's namespace.
 
 ### The guest mount of a view mount
 
-**Each view mount of a directory is a mount of the guest kernel of its own.** The guest mount carries the view mount's `ro` and
-`noexec`. The guest kernel then enforces both on every call that reaches a file of the mount, however the call names the file: a path,
-a descriptor, a link of `/proc`, `AT_EMPTY_PATH`. Two view mounts of one real filesystem are two guest mounts, so the guest kernel
-answers `EXDEV` to a hard link or a rename between them. Every guest mount the sentry or its broker makes is `nosuid` and `nodev`; the
-sentry enforces a tenant's own `nosuid` and `nodev`. The reason: while the flags were only the sentry's records over one guest mount,
-each new way to name a file was one more place where a check could be missing.
+**Each view mount of a directory reads through a guest kernel mount that carries its `ro` and `noexec`.** The guest kernel then
+enforces both on every call that reaches a file of the mount, however the call names the file: a path, a descriptor, a link of
+`/proc`, `AT_EMPTY_PATH`. Every guest mount the sentry or its broker makes is `nosuid` and `nodev`; the sentry enforces a tenant's own
+`nosuid` and `nodev`. The reason: while the flags were only the sentry's records over one guest mount, each new way to name a file was
+one more place where a check could be missing.
+
+**A copy shares its source's guest mount until a remount changes its flags.** A bind, each mount a recursive bind copies, an
+`open_tree` clone and each mount of a new view read through the guest mount of the mount they copy, whose `ro` and `noexec` they
+carry: a copy costs no broker call and no guest mount. A remount that changes the `ro` or `noexec` of a view mount whose guest mount
+another view mount reads through first gives it a guest mount of its own (a copy of the shared one, [Making a copy](#the-guest-mount-of-a-view-mount)),
+and the change goes to that copy; a guest mount no other view mount reads through changes in place. So every guest mount carries the
+flags of every view mount that reads through it. The view, not the guest kernel, keeps what a shared guest mount cannot tell apart:
+
+- the bounds of a hard link and a rename: two view mounts answer `EXDEV` by their IDs, whatever guest mount they read through;
+- the files open for writing through each view mount: a remount to read-only answers `EBUSY` while one is open, as Linux does, and
+  a writer through another view mount of the same guest mount does not count;
+- the `noexec` of each view mount as it is now: a file's open holds the view mount it went through, so a mapping of the file with
+  `PROT_EXEC` answers `EPERM` (and a later `mprotect` to execute `EACCES`) once that mount is `noexec`, even where the file stays on
+  the shared guest mount the remount left. An `execve` reads the view mount already.
+
+The reason: `MountTest.MaxRecursiveBind` doubles a tree 16 times (65,536 copies). With a guest mount for each copy it took the sentry
+more than 200 s under TCG, nearly all of it in the copies; Linux takes 0.35 s. A remount of a copy is rare beside a copy.
 
 | View mount | Its guest kernel mount |
 |---|---|
@@ -183,14 +199,16 @@ each new way to name a file was one more place where a check could be missing.
 | A mount the launcher binds while the sentry runs | The launcher's own mount, which the guest kernel propagates below the sentry's copy of the bind point. **No copy**: the mount is launcher-held. Each bind of it and each copy of it in a new view stays the same guest mount, and a remount changes the view alone. The launcher's strict unmount must see every file a tenant holds there, in any view, and a copy would hide them |
 | A tenant `tmpfs` | A real tmpfs that the broker mounts on directory `m<id>` of the scratch tmpfs |
 | A tenant `ramfs` | A directory `m<id>` of the scratch tmpfs, and a copy of that directory on `c<id>` |
-| A tenant bind of a directory | A copy of the source directory on `c<id>`, unless the source mount is launcher-held |
-| Each mount that a recursive bind copies | A copy each, but a launcher-held mount, a mount of one file and a sentry tree |
-| Each real directory mount of a new view (`CLONE_NEWNS`) | A copy each, but a launcher-held mount: a remount in one view then changes no mount of the other, and a file opened in one is bound by its own mount's flags |
+| A tenant bind of a directory | The source mount's, unless the source mount is launcher-held; a copy of the source directory on `c<id>` from its first remount that changes its flags |
+| Each mount that a recursive bind copies | The source mount's each, but a launcher-held mount, a mount of one file and a sentry tree; a copy on `c<id>` from its first remount that changes its flags |
+| Each real directory mount of a new view (`CLONE_NEWNS`) | The source mount's each, but a launcher-held mount: a remount in one view gives that mount a copy of its own first, so it changes no mount of the other |
 | A tenant bind of one file | **None: the view's record alone** (the directory's descriptor and the name). It keeps the source mount's copy alive. The host drops `RESOLVE_NO_XDEV` only for the fixed directories of the start |
 | A sentry tree | None |
 | Any mount of a sentry that does not confine itself (no scratch tmpfs, no mount namespace of its own) | None: the view alone holds every flag. A `tmpfs` or a `ramfs` answers `ENODEV` there (by `mount` and by `fsconfig`'s create), and an inotify watch of a `/proc` or `/sys` node `ENOENT`. Such a sentry serves the bring-up alone: every harness of the gates starts the sentry confined ([gates.md](gates.md)) |
 
-**Making a copy.** `<id>` is a fresh mount ID.
+**Making a copy.** A view mount takes a copy at a remount that changes the flags of a guest mount it shares, and at a copy whose
+flags differ from its source's guest mount (a start's read-only path, or a copy that a remount at once overtook). `<id>` is a fresh
+mount ID.
 
 1. Empty the trash ([Scratch directories](#scratch-directories)), so the copies of ended views never pile up past the live ones.
 
@@ -198,8 +216,8 @@ each new way to name a file was one more place where a check could be missing.
 `O_PATH | O_DIRECTORY | O_NOFOLLOW` under the view scope.
 
 3. Ask the broker for a copy: the source directory's descriptor, the mount point's descriptor, and the attributes to set, which are the
-`ro` and `noexec` of the mount's own view flags. **A copy clears no attribute**: a source that the launcher made stricter than its
-view flags stays as strict.
+`ro` and `noexec` of the guest mount it copies (a remount then changes the copy as it changes any guest mount of a view mount's own).
+**A copy clears no attribute**: a source that the launcher made stricter than its view flags stays as strict.
 
 4. The broker joins the sentry's mount namespace, checks the request against the source's floor (below), and checks that the mount
 point lies on the scratch tmpfs and is not a mount's root (`EPERM`). It clones the source with
@@ -360,8 +378,11 @@ made it is required (`EPERM`).
 (read-only while a file is open for writing) changes nothing. Every view mount of that filesystem then takes or loses the
 superblock read-only mark.
 
-   2. A mount with a guest mount of its own: the broker sets and clears `ro` and `noexec` on it. The guest kernel's answer comes as
-it is: `EBUSY` for read-only while a file of the mount is open for writing, `EPERM` for clearing a floor attribute.
+   2. A mount with a guest mount: a remount to read-only answers `EBUSY` while the view counts a file open for writing through this
+mount. Then, where `ro` or `noexec` changes, a guest mount that another view mount reads through stays as it is and this mount takes
+a copy of it of its own ([Making a copy](#the-guest-mount-of-a-view-mount)); the broker sets and clears `ro` and `noexec` on the copy,
+or on a guest mount no other view mount reads through. The guest kernel's answer comes as it is: `EBUSY` for read-only while a file
+of the guest mount is open for writing, `EPERM` for clearing a floor attribute. A refused change releases the copy.
 
    3. The view mount takes the flags. It keeps a superblock read-only mark and the unbindable mark.
 A mount that is the view's alone changes in the view alone. A remount changes this one view mount only. A `ramfs` has no superblock
@@ -380,15 +401,15 @@ tree that a detaching unmount left answers `EINVAL`; a place in a detached tree 
 3. An unbindable source answers `EINVAL`. Source and target differing in being directories answer `ENOTDIR`. A non-recursive bind
 with a locked mount below the source answers `EINVAL`. A target that no mount holds answers `EINVAL`.
 
-4. The new mount keeps the source mount's flags and inherits its locked flags, unlocked itself. A directory takes a guest copy
-([The guest mount of a view mount](#the-guest-mount-of-a-view-mount)); a file is the view's record. A source in a sentry tree makes a
+4. The new mount keeps the source mount's flags and inherits its locked flags, unlocked itself. A directory reads through the source
+mount's guest mount ([The guest mount of a view mount](#the-guest-mount-of-a-view-mount)); a file is the view's record. A source in a sentry tree makes a
 tree mount at that place. A namespace's file, or a descriptor link of one, makes a namespace mount. A descriptor link of an object
 of no mount (a pipe, a socket) answers `EINVAL`.
 
 5. With `MS_REC` and a directory, every mount of the source mount's tree whose place lies below the source is copied to the same place
 below the target, on the copy of its parent, covered ones too. Each copy takes its new ID before the parents are linked, because a
 moved mount may be older than the mount it is on. The highest unbindable mount of each branch is left out with everything below
-it. Each copy keeps the lock of its source and takes a guest copy of its own.
+it. Each copy keeps the lock of its source and reads through its source's guest mount.
 
 6. The bound applies (`ENOSPC`).
 
@@ -800,7 +821,8 @@ that no other thread shares (`EINVAL`). The thread takes a context of its own in
 | A bind of a launcher's read-only (or `noexec`) bind stays read-only in every copy, where the guest's root may clear the flag natively (`EPERM`) | The floor of a mount: a tenant clears only what a tenant set |
 | Two `ramfs` mounts are two mounts of one tmpfs: a copy or a clone between them is one within one filesystem | Both are directories of the scratch tmpfs |
 | A remount without `MS_BIND` of a tenant `ramfs` changes that one mount, and a `ramfs` mounted with `MS_RDONLY` stays read-only on every mount of it after a remount to `rw`; Linux changes the superblock, which every mount of it reads | A `ramfs` is a directory of the scratch tmpfs with no superblock of its own; only its mount sets the sentry's superblock mark |
-| A remount to read-only of a mount with a guest mount of its own answers `EBUSY` while a file of it is open for writing, as Linux does; one of a mount that is the view's alone (a bind of one file, a launcher-held mount) succeeds then | The guest kernel's own rule holds its own mounts; the view counts no writers |
+| A remount to read-only of a mount with a guest mount answers `EBUSY` while a file opened through it is open for writing, as Linux does; one of a mount that is the view's alone (a bind of one file, a launcher-held mount) succeeds then. | The view counts the writers of each mount with a guest mount, which may share it; it counts none for a mount that is the view's alone |
+| A hard link by descriptor between two mounts of one ID in two views (a file passed from the other view) succeeds where they read through one guest mount; Linux answers `EXDEV` | The view checks the bounds by mount ID, which a copy of a view keeps, and two copies share a guest mount until a remount |
 | The data of `mount` holds at most 4,095 bytes, and longer data answers `ENAMETOOLONG`, where Linux takes one page of it | The data is read as a string of the call |
 | The umask applies under a default ACL | The sentry passes every mode as final (its own umask is 0) |
 | `RENAME_WHITEOUT` answers `EINVAL` once the names resolve and the mount is writable, as a filesystem with no whiteout answers | A whiteout is a device node, which the sentry makes on no disk of the view. The kernel asks no capability for one, so every caller meets the same answer |

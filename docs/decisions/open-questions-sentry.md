@@ -226,10 +226,19 @@ beside a ready `POLLIN` and `POLLOUT`. `CAP_DAC_READ_SEARCH` grants an open of a
 
 ### The cost of a recursive bind's copies
 
-**Open**: a copy of a real directory mount takes a guest mount of its own (one broker copy each), so a recursive bind costs one host
-mount per mount below its source. gVisor's `MountTest.MaxRecursiveBind` doubles a tree 16 times (65,536 copies): Linux takes 0.35 s
-under TCG, the sentry more than 200 s, nearly all of it in the copies. Should a copy of a mount whose flags equal its source's share
-the source's guest mount (as an `ENODEV` copy shares the root), taking its own only when a remount changes its flags?
+**Reading taken**: a copy of a real directory mount (a bind, each mount of a recursive bind, an `open_tree` clone, each mount of a
+new view) shares its source's guest mount while its `ro` and `noexec` equal the guest mount's, so a copy costs no broker call. A
+remount that would change a guest mount another view mount reads through gives the remounted mount a copy of its own first, and
+changes that copy; a guest mount no other view mount reads through changes in place. Every guest mount so carries the flags of every
+view mount on it, and the guest kernel still enforces `ro` and `noexec` however a file is named. What one shared guest mount cannot
+tell apart the view keeps: the bounds of a link and a rename (by mount ID, as before); the files open for writing through each view
+mount, so a remount to read-only still answers `EBUSY` as Linux does; and each view mount's `noexec` now, which a file's mapping reads
+through the view mount its open went through, so a remount to `noexec` reaches a file that the remount left on the shared guest mount.
+The share and the remount's choice are made under the remount lock, after the copy holds the guest mount's record, so a remount either
+sees the copy and takes its own guest mount or changed the guest mount before the copy compares flags (a copy of a stale value then
+takes the broker's copy). One difference remains: a hard link by descriptor between two views' mounts of one ID that still share a
+guest mount succeeds where Linux answers `EXDEV`. Copying at the bind (the old behaviour) cost one host mount per copy: `MountTest.MaxRecursiveBind`
+doubles a tree 16 times (65,536 copies), which Linux does in 0.35 s under TCG and the sentry did in more than 200 s.
 
 ### Delivery of a `SIGKILL` to a stopped process
 

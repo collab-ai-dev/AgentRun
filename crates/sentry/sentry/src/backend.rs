@@ -11,7 +11,7 @@ use agentrun_sentry_control::{
     HealthReport, MetricSample, ProcessEntry, Spawn, ThreadInfo, ThreadsReport,
 };
 use agentrun_sentry_kernel::fs::holders::holders;
-use agentrun_sentry_kernel::fs::view::{Mount, Source, new_mount_id};
+use agentrun_sentry_kernel::fs::view::{GuestFlags, Mount, MountLive, Source, new_mount_id};
 use agentrun_sentry_kernel::fs::{Attached, AttachedKind};
 use agentrun_sentry_kernel::log::{Level, Limit, LogSink, Value};
 use agentrun_sentry_kernel::platform::{Errno, HostFd};
@@ -464,6 +464,8 @@ impl Backend for KernelBackend {
             src: below.as_bytes().into(),
             own: None,
             made: None,
+            guest: GuestFlags::new(flags),
+            live: MountLive::new(flags),
             held: true,
             holds: None,
             devpts: None,

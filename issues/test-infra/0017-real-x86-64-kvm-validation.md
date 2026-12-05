@@ -19,6 +19,7 @@ development Mac.
 | Area | Not validated | Design gate |
 |---|---|---|
 | Sentry | The full gate on real switcher hardware: gVisor's syscall suite, the cost exit, the fast path (S9), confinement (S8), OCI drills (S10) | `docs/sentry/gates.md`, `docs/sentry/README.md` |
+| Sentry | `MountTest.MaxRecursiveBind` within its timeout under TCG and within the cost budget against native on a real switcher host, now that copies share their source's guest mount (issue 0009) | `docs/sentry/files-and-paths.md`, `docs/sentry/costs.md` |
 | VMM | The Firecracker and Cloud Hypervisor series (AgentRun's patches): never run on x86_64 KVM | `docs/vmm/firecracker.md`, `docs/vmm/cloud-hypervisor.md` |
 | Guests | Windows and macOS guests on Cloud Hypervisor (macOS on Apple hardware); `r4.windows-macos-android` | `docs/guest/windows.md`, `docs/guest/macos.md`, R4 |
 | PVM | `r3.cloud-hypervisor-pvm` and PVM qualification | `docs/vmm/pvm.md` |

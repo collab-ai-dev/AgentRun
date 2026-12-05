@@ -237,7 +237,7 @@ fn open_path_as(
                 drop(fd);
                 return Err(Errno::ENOTDIR);
             }
-            OpenFile::new(OpenFileInit {
+            let file = OpenFile::new(OpenFileInit {
                 kind: FileKind::of_type(id.kind),
                 status: open_status(flags),
                 real: Some(fd),
@@ -245,7 +245,12 @@ fn open_path_as(
                 mount: t.mount.id,
                 id,
                 object: None,
-            })
+            });
+            let writes = matches!(flags & O_ACCMODE, 1 | 2) && flags & O_PATH == 0;
+            let _ = file
+                .through
+                .set(super::view::Through::new(&t.mount.live, writes));
+            file
         }
     };
     if classic {

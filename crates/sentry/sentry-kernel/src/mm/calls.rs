@@ -200,7 +200,9 @@ pub fn map_source(ctx: &mut ThreadContext, fd: i32) -> SysResult<MapSource> {
         writable: file.writable(),
         regular,
         zero,
-        noexec: false,
+        // The mount the file's open went through, as it is now: a remount to `noexec` after the
+        // open reaches the file even where the guest mount of its open stays as it was.
+        noexec: file.through.get().is_some_and(|t| t.noexec()),
         o_path: file.is_path(),
     })
 }

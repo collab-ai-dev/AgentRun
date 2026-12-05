@@ -1,10 +1,11 @@
 //! Views: mount namespaces as the sentry keeps them. A view's table holds every mount in mount
 //! order and the **visible** set, longest path first; a lookup takes the first visible mount that
-//! holds a path. Each real view mount of a directory is a guest mount of its own, whose root
-//! descriptor every lookup below it starts from.
+//! holds a path. Each real view mount of a directory reads through a guest mount that carries its
+//! read-only and noexec flags, whose root descriptor every lookup below it starts from; a copy of a
+//! mount shares its source's guest mount until a remount changes its flags.
 
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 
 use super::trees::Tree;
@@ -81,6 +82,151 @@ impl Drop for Guest {
     }
 }
 
+/// The flags a guest mount carries for the view mounts that read through it.
+pub const GUEST_FLAGS: u32 = MNT_RDONLY | MNT_NOEXEC;
+
+/// The read-only and noexec flags of one guest mount, held by every view mount that reads through
+/// it: more than one holder means that a change of the guest mount reaches another view mount.
+#[derive(Debug)]
+pub struct GuestFlags(AtomicU32);
+
+impl GuestFlags {
+    /// The record of a guest mount that carries `flags`.
+    pub fn new(flags: u32) -> Arc<GuestFlags> {
+        Arc::new(GuestFlags(AtomicU32::new(flags & GUEST_FLAGS)))
+    }
+
+    /// The flags the guest mount carries now.
+    pub fn get(&self) -> u32 {
+        self.0.load(Ordering::Acquire)
+    }
+
+    /// The guest mount took `flags`.
+    pub fn set(&self, flags: u32) {
+        self.0.store(flags & GUEST_FLAGS, Ordering::Release);
+    }
+
+    /// Whether a view mount with `flags` may read through the guest mount: it carries the same
+    /// read-only and noexec flags.
+    pub fn fits(&self, flags: u32) -> bool {
+        self.get() == flags & GUEST_FLAGS
+    }
+}
+
+/// Whether a view mount other than the holder of `guest` reads through the same guest mount (or
+/// a value of the holder that a call still holds: a needless own copy, never a missed share).
+pub fn guest_shared(guest: &Arc<GuestFlags>) -> bool {
+    Arc::strong_count(guest) > 1
+}
+
+/// What the view keeps of one view mount across its remounts (a remount's new value holds the
+/// same record, a copy a new one): its `noexec` now, which a file opened through it reads at a
+/// mapping, and the count of files open for writing through it, which a remount to read-only reads.
+#[derive(Debug, Default)]
+pub struct MountLive {
+    noexec: AtomicBool,
+    writers: AtomicU64,
+}
+
+impl MountLive {
+    /// The record of a new view mount with `flags`.
+    pub fn new(flags: u32) -> Arc<MountLive> {
+        Arc::new(MountLive {
+            noexec: AtomicBool::new(flags & MNT_NOEXEC != 0),
+            writers: AtomicU64::new(0),
+        })
+    }
+
+    /// Whether the mount is `noexec` now.
+    pub fn noexec(&self) -> bool {
+        self.noexec.load(Ordering::Acquire)
+    }
+
+    /// A remount gave the mount `flags`.
+    pub fn remounted(&self, flags: u32) {
+        self.noexec
+            .store(flags & MNT_NOEXEC != 0, Ordering::Release);
+    }
+
+    /// The files open for writing through the mount.
+    pub fn writers(&self) -> u64 {
+        self.writers.load(Ordering::Acquire)
+    }
+}
+
+/// A file's hold on the view mount its open went through: the mount's `noexec` now, and, for a
+/// file open for writing, one writer of the mount until the file's last drop.
+#[derive(Debug)]
+pub struct Through {
+    live: Arc<MountLive>,
+    writes: bool,
+}
+
+impl Through {
+    /// The hold of a file opened through the mount of `live`, for writing where `writes`.
+    pub fn new(live: &Arc<MountLive>, writes: bool) -> Through {
+        if writes {
+            live.writers.fetch_add(1, Ordering::AcqRel);
+        }
+        Through {
+            live: Arc::clone(live),
+            writes,
+        }
+    }
+
+    /// Whether the mount the file's open went through is `noexec` now.
+    pub fn noexec(&self) -> bool {
+        self.live.noexec()
+    }
+
+    /// The record of the mount the file's open went through.
+    pub fn live(&self) -> &Arc<MountLive> {
+        &self.live
+    }
+}
+
+impl Drop for Through {
+    fn drop(&mut self) {
+        if self.writes {
+            self.live.writers.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+/// The guest mount of a copy with `flags` of mount `m` whose real directory `root` it shows (`m`'s
+/// root, or a directory below it): `m`'s own while `flags` carry its read-only and noexec, held
+/// alive by the copy as by `m`; else the broker's copy with `flags`, where a call's stale value of
+/// `m` meets a guest mount a remount changed (`ENODEV`: the root, the view alone holding the
+/// flags). Decided under the remount lock, after the copy holds the guest mount's record: a
+/// remount then either sees the copy share the guest mount and takes one of its own, or changed
+/// the guest mount before the copy looks at its flags.
+pub fn copy_guest(
+    host: &Arc<dyn Host>,
+    remount_lock: &crate::lock::Lock<()>,
+    m: &Mount,
+    root: &HostFd,
+    flags: u32,
+) -> SysResult<(HostFd, Option<Arc<Guest>>, Arc<GuestFlags>)> {
+    let guest = Arc::clone(&m.guest);
+    let held = remount_lock.lock();
+    if guest.fits(flags) {
+        drop(held);
+        return Ok((root.clone(), m.own.clone(), guest));
+    }
+    drop(guest);
+    let made = host.mount_copy(root.raw(), flags & MNT_RDONLY != 0, flags & MNT_NOEXEC != 0);
+    drop(held);
+    match made {
+        Ok(made) => Ok((
+            HostFd::new(made.root, Arc::clone(host)),
+            Some(Guest::new(made.token, Arc::clone(host))),
+            GuestFlags::new(flags),
+        )),
+        Err(e) if e == Errno::ENODEV => Ok((root.clone(), m.own.clone(), GuestFlags::new(flags))),
+        Err(e) => Err(e),
+    }
+}
+
 /// The kind of a filesystem a tenant made.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MadeKind {
@@ -125,8 +271,14 @@ pub struct Mount {
     pub fs_type: Arc<[u8]>,
     /// The source `mountinfo` shows.
     pub src: Arc<[u8]>,
-    /// The guest mount of its own this view mount holds alive (a copy, or a tenant `tmpfs`).
+    /// The guest mount the sentry made that this view mount holds alive (a copy, its source's
+    /// that it shares, or a tenant `tmpfs`).
     pub own: Option<Arc<Guest>>,
+    /// The flags of the guest mount it reads through, shared with every view mount that reads
+    /// through the same one.
+    pub guest: Arc<GuestFlags>,
+    /// Its own record across its remounts.
+    pub live: Arc<MountLive>,
     /// The filesystem a tenant made, for a mount of one.
     pub made: Option<Arc<MadeFs>>,
     /// A mount the launcher binds while the sentry runs, or a bind or copy of one: it stays the
@@ -153,10 +305,19 @@ impl Mount {
             src: src.into(),
             own: None,
             made: None,
+            guest: GuestFlags::new(flags),
+            live: MountLive::new(flags),
             held: false,
             holds: None,
             devpts: None,
         }
+    }
+
+    /// A new view mount made from this one's value: the same guest mount, a record of its own.
+    pub fn copied(&self) -> Mount {
+        let mut c = self.clone();
+        c.live = MountLive::new(c.flags);
+        c
     }
 
     /// Whether the mount is read-only: its own flag or its superblock's mark.
@@ -816,10 +977,14 @@ impl View {
     /// A copy for a new mount namespace, with a new ID, owned by `owner`. Each mount keeps its ID;
     /// detached trees and each bind of a mount namespace's file are left out; the unbindable mark
     /// is cleared; where the owner differs from this view's every mount is locked. Each real
-    /// directory mount but a launcher-held one takes a guest mount of its own (the broker's copy,
-    /// with the mount's read-only and noexec flags); where the broker makes none (`ENODEV`) the
-    /// copy shares the root. Answers the copy and the map from each old mount ID to its copy's.
-    pub fn copy(&self, host: &Arc<dyn Host>, owner: u64) -> SysResult<(View, FastMap<u64, u64>)> {
+    /// directory mount reads through its source's guest mount ([`copy_guest`]). Answers the copy
+    /// and the map from each old mount ID to its copy's.
+    pub fn copy(
+        &self,
+        host: &Arc<dyn Host>,
+        remount_lock: &crate::lock::Lock<()>,
+        owner: u64,
+    ) -> SysResult<(View, FastMap<u64, u64>)> {
         let mounts = self.mounts();
         let lock_all = owner != self.owner;
         let mut ids: FastMap<u64, u64> = fast_map();
@@ -829,7 +994,7 @@ impl View {
                 continue;
             }
             ids.insert(m.id, m.id);
-            let mut c = Mount::clone(m);
+            let mut c = m.copied();
             c.flags &= !MNT_UNBINDABLE;
             if lock_all {
                 c.locked |= LOCKED_MOUNT | (c.flags & LOCKABLE);
@@ -837,17 +1002,10 @@ impl View {
             if let Source::Real { root, file: None } = &m.source
                 && !m.held
             {
-                match host.mount_copy(root.raw(), m.read_only(), m.has(MNT_NOEXEC)) {
-                    Ok(made) => {
-                        c.source = Source::Real {
-                            root: HostFd::new(made.root, Arc::clone(host)),
-                            file: None,
-                        };
-                        c.own = Some(Guest::new(made.token, Arc::clone(host)));
-                    }
-                    Err(e) if e == Errno::ENODEV => {}
-                    Err(e) => return Err(e),
-                }
+                let (root, own, guest) = copy_guest(host, remount_lock, m, root, c.flags)?;
+                c.source = Source::Real { root, file: None };
+                c.own = own;
+                c.guest = guest;
             }
             copies.push(c);
         }
