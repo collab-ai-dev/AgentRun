@@ -326,10 +326,19 @@ pub fn start_proof_answers(
         tools: configuration.vmm.tools_drive.as_deref(),
         dir: &dir,
         runtime: &runtime,
+        tap_queue: Some(scratch_tap_queue),
     };
     start_proofs::prove(&inputs, wanted, &|capability| {
         prober.precondition(capability)
     })
+}
+
+/// A TAP queue of `mtu` in a network namespace of its own, for the TAP queue proof: the node's
+/// namespaces are not touched, and the TAP goes with the last copy of the queue.
+fn scratch_tap_queue(mtu: u32) -> std::result::Result<std::os::fd::OwnedFd, String> {
+    agentrun_net::sys::TapQueue::scratch(mtu)
+        .and_then(|queue| queue.lend())
+        .map_err(|error| format!("no TAP queue was made: {error}"))
 }
 
 /// How the VMMs of backend `kind` run: the account base, group and core dumps the node file

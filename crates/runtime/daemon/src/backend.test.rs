@@ -628,12 +628,13 @@ fn each_start_proof_runs_as_its_setting_asks_and_a_failed_one_refuses_what_must_
         let _entered = runtime.enter();
         start_proof_answers(&ProvingHost::new(true), &wanted, &configuration)
     };
-    // `off` asks no proof (discard, and read advice with no burst); the required capability,
+    // `off` asks no proof (discard, and read advice with no burst); the required capabilities,
     // the default `on` (direct I/O), `on` (a lower as DAX) and `auto` ask theirs.
     let proved: Vec<_> = answers.iter().map(|(capability, _)| *capability).collect();
     assert_eq!(
         proved,
         vec![
+            C::FirecrackerTapQueue,
             C::FirecrackerMemoryRuns,
             C::FirecrackerDirectIo,
             C::FirecrackerRounds,
@@ -668,6 +669,16 @@ fn each_start_proof_runs_as_its_setting_asks_and_a_failed_one_refuses_what_must_
         found(C::FirecrackerDirectIo),
         ProbeOutcome::absent("/dev/loop-control: No such file or directory")
     );
+    // The TAP queue proof needs no kernel: it fails on the binary, as the memory runs proof.
+    assert!(
+        found(C::FirecrackerTapQueue)
+            .found
+            .contains("did not listen")
+            || found(C::FirecrackerTapQueue)
+                .found
+                .contains("no TAP queue was made"),
+        "{answers:?}"
+    );
     for capability in [C::FirecrackerRounds, C::FirecrackerPmemDevice, C::LowerDax] {
         assert!(
             found(capability).found.contains("names no kernel"),
@@ -688,8 +699,9 @@ fn each_start_proof_runs_as_its_setting_asks_and_a_failed_one_refuses_what_must_
         HostCapabilities::decide(Process::Control, &wanted, &host, &CapabilityFamily::new())
     });
     let refusal = decided.unwrap_err().to_string();
-    assert!(refusal.contains("firecracker_memory_runs"), "{refusal}");
+    assert!(refusal.contains("firecracker_tap_queue"), "{refusal}");
     for capability in [
+        C::FirecrackerTapQueue,
         C::FirecrackerMemoryRuns,
         C::FirecrackerDirectIo,
         C::LowerDax,

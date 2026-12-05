@@ -99,6 +99,7 @@ fn only_the_proofs_asked_run_and_each_answers_its_capabilities() {
         tools: None,
         dir: &proofs_dir,
         runtime: runtime.handle(),
+        tap_queue: None,
     };
     let off = [
         (C::FirecrackerRounds, Some(Setting::Off)),
@@ -156,6 +157,7 @@ fn an_absent_kernel_precondition_answers_without_the_proof() {
         tools: None,
         dir: &proofs_dir,
         runtime: runtime.handle(),
+        tap_queue: None,
     };
     let precondition = |capability: HostCapability| {
         if capability == C::FirecrackerPagemap {
@@ -191,6 +193,7 @@ fn an_answer_that_held_is_kept_for_the_same_files_and_proved_again_for_others() 
         tools: Some(&tools),
         dir: &proofs_dir,
         runtime: runtime.handle(),
+        tap_queue: None,
     };
     // A proof that boots a guest keys its answer by the kernel and the tools drive too.
     let key = answer_key(&inputs, Some(&kernel)).unwrap();
@@ -248,4 +251,53 @@ fn an_answer_that_held_is_kept_for_the_same_files_and_proved_again_for_others() 
         "{}",
         answers[0].1
     );
+}
+
+#[test]
+fn the_tap_queue_proof_needs_a_queue_and_fails_on_a_queue_that_cannot_be_made() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = runtime();
+    let binary = exiting_binary(dir.path());
+    let kernel = dir.path().join("vmlinux");
+    fs::write(&kernel, b"kernel").unwrap();
+    let proofs_dir = dir.path().join("p");
+    let wanted = [(C::FirecrackerTapQueue, None)];
+    let answer = |kernel: Option<&Path>, tap_queue: Option<TapQueueMaker>| {
+        let inputs = ProofInputs {
+            binary: &binary,
+            kernel,
+            tools: None,
+            dir: &proofs_dir,
+            runtime: runtime.handle(),
+            tap_queue,
+        };
+        let answers = prove(&inputs, &wanted, &present);
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0].0, C::FirecrackerTapQueue);
+        answers[0].1.clone()
+    };
+    let found = answer(None, None);
+    assert!(!found.present);
+    assert!(found.found.contains("makes no TAP queue"), "{found}");
+    let found = answer(Some(&kernel), None);
+    assert!(!found.present);
+    assert!(found.found.contains("makes no TAP queue"), "{found}");
+    let found = answer(
+        Some(&kernel),
+        Some(|_| Err("TAP devices are not supported".to_owned())),
+    );
+    assert!(!found.present);
+    assert!(found.found.contains("not supported"), "{found}");
+    // A queue the binary never takes: its VMM does not listen.
+    let found = answer(
+        Some(&kernel),
+        Some(|_| {
+            fs::File::open("/dev/null")
+                .map(std::os::fd::OwnedFd::from)
+                .map_err(|error| error.to_string())
+        }),
+    );
+    assert!(!found.present);
+    assert!(found.found.contains("did not listen"), "{found}");
+    assert!(!proofs_dir.join("tap-queue.json").exists());
 }

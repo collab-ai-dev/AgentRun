@@ -21,7 +21,8 @@ use crate::rounds_proof;
 
 /// The capabilities a node decides at its start by a proof of this crate run before the driver is
 /// composed.
-pub const START_PROOFS: [HostCapability; 8] = [
+pub const START_PROOFS: [HostCapability; 9] = [
+    HostCapability::FirecrackerTapQueue,
     HostCapability::FirecrackerMemoryRuns,
     HostCapability::FirecrackerDiscard,
     HostCapability::FirecrackerDirectIo,
@@ -48,11 +49,21 @@ pub struct ProofInputs<'a> {
     pub dir: &'a Path,
     /// The runtime the proofs' API exchanges run on.
     pub runtime: &'a Handle,
+    /// Makes a TAP queue of the MTU given, which the TAP queue proof lends its VM; without one
+    /// that proof cannot run.
+    pub tap_queue: Option<TapQueueMaker>,
 }
+
+/// Makes a TAP queue of an MTU, touching no namespace of the node; answers why it cannot.
+pub type TapQueueMaker = fn(u32) -> Result<std::os::fd::OwnedFd, String>;
+
+/// The MTU of the TAP queue proof's TAP.
+const TAP_PROOF_MTU: u32 = 1_500;
 
 /// One proof and the capabilities its answer decides.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Proof {
+    TapQueue,
     MemoryRuns,
     Discard,
     DirectIo,
@@ -63,7 +74,8 @@ enum Proof {
 }
 
 impl Proof {
-    const ALL: [Proof; 7] = [
+    const ALL: [Proof; 8] = [
+        Proof::TapQueue,
         Proof::MemoryRuns,
         Proof::Discard,
         Proof::DirectIo,
@@ -76,6 +88,7 @@ impl Proof {
     /// The proof's name: its directory and its kept answer's file stem.
     const fn name(self) -> &'static str {
         match self {
+            Proof::TapQueue => "tap-queue",
             Proof::MemoryRuns => "memory-runs",
             Proof::Discard => "discard",
             Proof::DirectIo => "direct-io",
@@ -90,6 +103,7 @@ impl Proof {
     /// what a lower layer as DAX needs too.
     const fn capabilities(self) -> &'static [HostCapability] {
         match self {
+            Proof::TapQueue => &[HostCapability::FirecrackerTapQueue],
             Proof::MemoryRuns => &[HostCapability::FirecrackerMemoryRuns],
             Proof::Discard => &[HostCapability::FirecrackerDiscard],
             Proof::DirectIo => &[HostCapability::FirecrackerDirectIo],
@@ -106,6 +120,12 @@ impl Proof {
     /// Whether the proof boots a guest, and so needs the guest kernel.
     const fn boots(self) -> bool {
         matches!(self, Proof::Rounds | Proof::Pagemap | Proof::PmemDevice)
+    }
+
+    /// Whether the proof boots a guest where the node names a kernel, and does less without
+    /// one: a required proof never refuses a node for want of a kernel to prove on.
+    const fn boots_where_it_can(self) -> bool {
+        matches!(self, Proof::TapQueue)
     }
 }
 
@@ -206,6 +226,7 @@ fn kept_or_proved(
         }
     }
     let kernel = match (proof.boots(), inputs.kernel) {
+        (false, kernel) if proof.boots_where_it_can() => kernel,
         (false, _) => None,
         (true, Some(kernel)) => Some(kernel),
         (true, None) => {
@@ -262,6 +283,20 @@ fn run(inputs: &ProofInputs<'_>, proof: Proof, kernel: Option<&Path>, work: &Pat
         None => ProbeOutcome::absent("no proof ran: vmm.firecracker.kernel names no kernel"),
     };
     match proof {
+        Proof::TapQueue => verdict((|| {
+            let make = inputs
+                .tap_queue
+                .ok_or("no proof ran: this node makes no TAP queue")?;
+            let queue = make(TAP_PROOF_MTU)?;
+            proofs::tap_queue(
+                binary,
+                kernel,
+                inputs.tools,
+                work,
+                std::os::fd::AsFd::as_fd(&queue),
+                runtime,
+            )
+        })()),
         Proof::MemoryRuns => match proofs::memory_runs(binary, work, runtime) {
             Ok(MemoryRunsAnswer::RefusedTheFile(fault)) => ProbeOutcome::present(format!(
                 "a load of a missing state file with mem_runs: [] is refused for its file: {fault}"

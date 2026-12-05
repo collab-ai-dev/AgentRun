@@ -343,14 +343,18 @@ The [feature matrix](../vmm/host-qualification.md#feature-matrix) names a proof 
 the kernel or the binary, and step 9 of [node/control-process.md](../node/control-process.md) probes the host, but no page says
 when a proof that boots a VMM runs or whether its answer outlives the start. **Reading taken**: at step 9, once the binary passes
 its own probes (`firecracker`, `firecracker_vm_ahead`, `firecracker_threads_ahead`), the proofs that need no node host run at once,
-each on its own thread in its own directory under `<system_dir>/proofs/`: `firecracker_memory_runs`, `firecracker_discard`,
+each on its own thread in its own directory under `<system_dir>/proofs/`: `firecracker_tap_queue`, `firecracker_memory_runs`, `firecracker_discard`,
 `firecracker_direct_io`, `firecracker_read_advice`, `firecracker_rounds`, `firecracker_pagemap` and `firecracker_pmem_device`. A
 feature set `off` runs no proof, and a required one always runs its proof. A proof whose kernel precondition is absent
 (`PAGEMAP_SCAN` for the pagemap) does not run, and the precondition's finding is its answer. Each answer is that feature's probe
 in the step's one decision: one `capability decided` line each, a required feature or one set `on` whose proof fails refuses the
 start, and `auto` takes the answer. The vCPU cgroup, memory device and memory hotplug proofs need the node's VMM host and stay
-after the driver is composed. **Still open**: `firecracker_tap_queue` has no proof yet (it needs a TAP and an inherited
-descriptor), so it is not decided and a host that would fail it is not refused.
+after the driver is composed. The TAP queue proof needs a TAP that touches no namespace of the node: the control process makes
+one in a network namespace of its own that no path names, which the queue holds, so both go when the last copy closes. The
+proof's VMM inherits a copy at whatever number it has and names it `fd:<N>`; another proof's VMM spawned at that moment may
+inherit it too, and closes it when it ends. With `vmm.firecracker.kernel` a VM starts on the queue; without one, which a node
+whose templates name their kernels may lack, the proof ends once the VMM takes the NIC (a binary without inherited queues refuses
+it, as no interface name holds `:`), so a required proof never refuses a node for want of a kernel to prove on.
 
 ### How long a proof's answer is kept
 

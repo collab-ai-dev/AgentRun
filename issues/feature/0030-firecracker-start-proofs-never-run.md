@@ -3,9 +3,11 @@ id: 30
 title: "Most Firecracker start proofs never run: rounds, pagemap, read advice, discard, direct I/O and others stay off on a real node"
 type: feature
 labels: [type/feature, area/vmm, area/node, priority/p1]
-status: in-progress
+status: closed
 opened: 2026-12-05
 milestone: M1
+closed: 2026-12-06
+resolution: done in the commit after d837d69 (the TAP queue proof)
 ---
 
 ## Summary
@@ -91,13 +93,32 @@ that held is kept per binary, guest kernel, tools drive and host kernel.
 The design readings this took are in `docs/decisions/open-questions-vmm-guest.md` ("Found while
 deciding Firecracker's features by their proofs").
 
-Not yet done:
+The proofs ran on the real VMM of the Lima VM at each node's start of the acceptance runs, and a
+real running migration took rounds (`a handoff's rounds ended … rounds=2 end="converged"` in
+`named.rounds-differential`, after issue 0032).
 
-- `firecracker_tap_queue` has no proof (it needs a TAP and an inherited descriptor). It stays
-  undecided, so a host that would fail it is not refused.
-- The proofs ran on the real VMM of the Lima VM at each node's start of the acceptance runs, and
-  a real running migration took rounds (`a handoff's rounds ended … rounds=2 end="converged"` in
-  `named.rounds-differential`, after issue 0032).
+The TAP queue proof (the last one):
+
+- `crates/runtime/net/src/sys.rs`: `TapQueue::scratch` makes a TAP, as a slot's is made, in a
+  network namespace of its own that no path names; the queue holds the namespace, so both go with
+  the queue's last copy.
+- `crates/vmm/firecracker/src/proofs.rs`: `tap_queue` boots the probe guest with a NIC whose
+  `host_dev_name` is `fd:<N>`, on an inheritable copy of the queue the parent closes after the
+  spawn, and checks that the VM runs. Without `vmm.firecracker.kernel` it ends once the VMM takes
+  the NIC, so the required proof never refuses a node for want of a kernel.
+- `crates/vmm/firecracker/src/start_proofs.rs`: `firecracker_tap_queue` joins `START_PROOFS`;
+  `ProofInputs::tap_queue` is the caller's maker of a queue, so the crate needs no network crate.
+  `crates/runtime/daemon/src/backend.rs` gives `TapQueue::scratch`.
+- Tests: `the_tap_queue_proof_needs_a_queue_and_fails_on_a_queue_that_cannot_be_made`
+  (`start_proofs.test.rs`), `the_tap_queue_proof_starts_a_vm_with_a_nic_on_the_queue_it_inherits`
+  and `without_a_kernel_the_tap_queue_proof_stops_at_the_nic` (`tests/proofs.rs`, over a mock
+  VMM), and the daemon's `each_start_proof_runs_as_its_setting_asks_and_a_failed_one_refuses_what_must_hold`.
+
+On the Lima VM, each node's start:
+
+```
+capability decided process="control" capability="firecracker_tap_queue" choice="required" enabled=true found="/dev/net/tun opens; a VM runs with a NIC on the TAP queue it inherited at descriptor 140"
+```
 
 ## Acceptance criteria
 
@@ -106,7 +127,7 @@ Not yet done:
       more).
 - [x] Each other capability of the table except `firecracker_tap_queue` is decided by its proof
       and logged at start.
-- [ ] `firecracker_tap_queue` is decided by its proof.
+- [x] `firecracker_tap_queue` is decided by its proof.
 - [x] A required capability whose proof fails refuses the start.
 
 ## References

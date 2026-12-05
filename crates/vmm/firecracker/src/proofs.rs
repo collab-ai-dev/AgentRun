@@ -16,9 +16,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::model::{
     BootSource, Drive, DriveEngine, HotplugMemory, HotplugMemoryStatus, HotplugMemoryUpdate,
-    HugePages, InstanceInfo, MachineConfig, MemBackend, MemBackendType, MemoryReadAdvice, Pmem,
-    ReadAdvice, SnapshotCreate, SnapshotLoad, SnapshotType, Topology, VmRunState, Vsock,
-    VsockOverride,
+    HugePages, InstanceInfo, MachineConfig, MemBackend, MemBackendType, MemoryReadAdvice,
+    NetworkInterface, Pmem, ReadAdvice, SnapshotCreate, SnapshotLoad, SnapshotType, Topology,
+    VmRunState, Vsock, VsockOverride,
 };
 use crate::api::{ApiCall, ApiClient};
 use crate::error::{FirecrackerError, Result};
@@ -536,6 +536,63 @@ pub fn pmem_device(
     })();
     let _ = fs::remove_file(&backing);
     answer
+}
+
+/// The MAC of the TAP queue proof's NIC: locally administered.
+const TAP_PROOF_MAC: &str = "02:00:00:00:00:01";
+
+/// The TAP queue proof (required): a VMM takes a NIC on an inherited TAP queue, named as
+/// `fd:<N>`, and, with a guest kernel `kernel` (and the tools drive `tools` where the node names
+/// one), a VM starts with it and runs. A binary without inherited queues refuses the NIC: no
+/// interface name holds `:`. The VMM inherits a copy of `queue` that the parent closes once it
+/// has spawned; a proof spawned at the same moment may inherit that copy too, and closes it when
+/// it ends. Answers what it found, or why it fails; the VMM is gone before it answers.
+pub fn tap_queue(
+    binary: &Path,
+    kernel: Option<&Path>,
+    tools: Option<&Path>,
+    dir: &Path,
+    queue: std::os::fd::BorrowedFd<'_>,
+    runtime: &Handle,
+) -> std::result::Result<String, String> {
+    use std::os::fd::AsRawFd as _;
+    fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+    // `dup` leaves the copy inheritable, so the VMM finds it at the same number.
+    let lent = rustix::io::dup(queue).map_err(|error| format!("copy the TAP queue: {error}"))?;
+    let number = lent.as_raw_fd();
+    let vmm = ProofVmm::start(binary, dir, &["--enable-pci"], runtime);
+    drop(lent);
+    let vmm = vmm.map_err(|error| format!("the proof's VMM did not start: {error}"))?;
+    let nic = ApiCall::NetworkInterface(NetworkInterface {
+        iface_id: "eth0".into(),
+        host_dev_name: format!("fd:{number}"),
+        guest_mac: TAP_PROOF_MAC.into(),
+        tx_rate_limiter: None,
+    });
+    let Some(kernel) = kernel else {
+        vmm.client
+            .call(&nic, &[], REQUEST_BOUND)
+            .map_err(|error| format!("the NIC on the inherited queue: {error}"))?;
+        return Ok(format!(
+            "a VMM takes a NIC on the TAP queue it inherited at descriptor {number} (no guest \
+             kernel is named, so no VM starts)"
+        ));
+    };
+    boot_probe_guest(&vmm, &probe_guest_calls(kernel, tools, false, vec![nic]))?;
+    let info: InstanceInfo = vmm
+        .client
+        .get(&ApiCall::GetInstanceInfo, REQUEST_BOUND)
+        .map_err(|error| format!("read the VM's state: {error}"))?;
+    if info.state != InstanceInfo::RUNNING {
+        return Err(format!(
+            "the VM is {}, not {}",
+            info.state,
+            InstanceInfo::RUNNING
+        ));
+    }
+    Ok(format!(
+        "a VM runs with a NIC on the TAP queue it inherited at descriptor {number}"
+    ))
 }
 
 /// The step the memory hotplug proofs plug and unplug, in MiB.

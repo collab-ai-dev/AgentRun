@@ -553,6 +553,65 @@ fn a_pmem_proof_without_a_loop_device_fails_and_leaves_no_backing() {
 }
 
 #[test]
+fn the_tap_queue_proof_starts_a_vm_with_a_nic_on_the_queue_it_inherits() {
+    let runtime = runtime();
+    let dir = tempfile::tempdir().unwrap();
+    let requests = serve_fake(dir.path(), true);
+    let kernel = dir.path().join("vmlinux");
+    let queue = std::fs::File::create(dir.path().join("queue")).unwrap();
+    let found = agentrun_vmm_firecracker::proofs::tap_queue(
+        mock_binary(true),
+        Some(&kernel),
+        None,
+        dir.path(),
+        std::os::fd::AsFd::as_fd(&queue),
+        runtime.handle(),
+    )
+    .unwrap();
+    assert!(found.contains("TAP queue it inherited"), "{found}");
+    assert_eq!(
+        lines(&requests),
+        [
+            "PUT /machine-config",
+            "PUT /boot-source",
+            "PUT /network-interfaces/eth0",
+            "PUT /actions",
+            "GET /",
+        ]
+    );
+    let requests = requests.lock().clone();
+    let named = requests[2].body["host_dev_name"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let number: i32 = named.strip_prefix("fd:").unwrap().parse().unwrap();
+    assert!(number > 2, "{named}");
+    assert_eq!(
+        found,
+        format!("a VM runs with a NIC on the TAP queue it inherited at descriptor {number}")
+    );
+}
+
+#[test]
+fn without_a_kernel_the_tap_queue_proof_stops_at_the_nic() {
+    let runtime = runtime();
+    let dir = tempfile::tempdir().unwrap();
+    let requests = serve_fake(dir.path(), true);
+    let queue = std::fs::File::create(dir.path().join("queue")).unwrap();
+    let found = agentrun_vmm_firecracker::proofs::tap_queue(
+        mock_binary(true),
+        None,
+        None,
+        dir.path(),
+        std::os::fd::AsFd::as_fd(&queue),
+        runtime.handle(),
+    )
+    .unwrap();
+    assert!(found.contains("no VM starts"), "{found}");
+    assert_eq!(lines(&requests), ["PUT /network-interfaces/eth0"]);
+}
+
+#[test]
 fn the_start_proofs_run_together_and_keep_what_held() {
     use agentrun_capability::{HostCapability as C, ProbeOutcome};
     use agentrun_vmm_firecracker::start_proofs::{ProofInputs, prove};
@@ -572,6 +631,7 @@ fn the_start_proofs_run_together_and_keep_what_held() {
         tools: None,
         dir: &proofs,
         runtime: runtime.handle(),
+        tap_queue: None,
     };
     let wanted = [
         (C::FirecrackerMemoryRuns, None),

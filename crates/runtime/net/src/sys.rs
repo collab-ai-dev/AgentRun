@@ -135,6 +135,14 @@ mod portable {
             }
             .fail()
         }
+
+        /// Makes a TAP in a namespace of its own: this system has no TUN driver.
+        pub fn scratch(_mtu: u32) -> Result<Self> {
+            UnsupportedSnafu {
+                what: "TAP devices",
+            }
+            .fail()
+        }
     }
 
     /// Writes a sysctl: this system has no `/proc/sys`.
@@ -181,6 +189,9 @@ mod linux {
     use crate::plan::{HubPlan, Sysctl, TPROXY_RULE_PRIORITY};
     use crate::sweep::SweepPass;
     use crate::threads::HubThreads;
+
+    /// The name of a scratch TAP, alone in its namespace.
+    const SCRATCH_TAP: &str = "scratch0";
 
     fn system(what: &'static str) -> impl FnOnce(rustix::io::Errno) -> NetError {
         move |errno| snafu::IntoError::into_error(SystemSnafu { what }, std::io::Error::from(errno))
@@ -527,6 +538,25 @@ mod linux {
                 name: name.clone(),
                 index,
             })
+        }
+
+        /// Makes a TAP, as [`TapQueue::create`] does, in a network namespace of its own that no
+        /// path names: a thread unshares it and makes the TAP there. The queue holds the
+        /// namespace, so the TAP and its namespace go when the last copy of the queue closes. For
+        /// a proof that needs a queue and must touch no namespace of the node.
+        pub fn scratch(mtu: u32) -> Result<Self> {
+            let name = IfName::new(SCRATCH_TAP)?;
+            std::thread::spawn(move || -> Result<Self> {
+                unshare_network()?;
+                TapQueue::create(&name, mtu)
+            })
+            .join()
+            .map_err(|_| {
+                ChannelSnafu {
+                    reason: "the scratch TAP's thread panicked",
+                }
+                .build()
+            })?
         }
 
         /// Attaches to an adopted slot's TAP again, on a hub thread: the stopping process's exit
