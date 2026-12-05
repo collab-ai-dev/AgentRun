@@ -13,10 +13,10 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use agentrun_chains::names::{sealed_name, writer_generation_name, writer_name};
+use agentrun_chains::round_owned::OwnedRuns;
 use agentrun_chains::{Cut, Drive, DriveUpdater, VmDir, ensure_parent_index};
 use agentrun_cow::DriveUpdate;
 use agentrun_error::BoxError;
-use agentrun_vmm_driver::round_owned::OwnedRuns;
 use agentrun_vmm_ir::{DriveRole, DriveSlot, VmDescription};
 
 /// The pages a round copied, in the round's directory, at their image offsets.

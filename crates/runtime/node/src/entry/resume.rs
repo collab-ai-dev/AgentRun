@@ -21,6 +21,7 @@ use crate::engine::{
     Access, Core, Engine, ErrorRecord, Intent, LiveVm, OperationRequest, StartGuard, advance,
     applied, begin, failed, next_generation, replay, section,
 };
+use crate::entry::memory_start::MemoryStart;
 use crate::entry::{
     Command, Mutation, NO_DEADLINE, SandboxView, check_accepts, check_run, live_row,
     running_deadline,
@@ -476,6 +477,7 @@ pub(crate) fn restore_own<D: Driver + 'static>(
             restore.execution,
             booted.live,
             booted.environment,
+            Some(MemoryStart::boot()),
         );
     }
     let cancel = CancelFlag::new();
@@ -534,11 +536,17 @@ pub(crate) fn commit_restored<D: Driver + 'static>(
     // Then each scratch disk, from the restored VM's drive: fresh over its base where the
     // capture dropped it.
     crate::entry::capture_mounts::mount_restored_scratch(core, &target, &live.vm);
-    commit_running(core, row, operation, execution, live, None)
+    let memory = row
+        .record
+        .snapshot
+        .as_ref()
+        .map(|snapshot| MemoryStart::restored(snapshot.artifact_id));
+    commit_running(core, row, operation, execution, live, None, memory)
 }
 
 /// The `running` commit of a run restored or booted over the row's checkpoint, with its new
-/// execution and the environment a boot delivered, and the handle filed.
+/// execution, the environment a boot delivered and where its memory came from, and the handle
+/// filed.
 fn commit_running<D: Driver + 'static>(
     core: &Core<D>,
     row: &Arc<SandboxEntry>,
@@ -546,6 +554,7 @@ fn commit_running<D: Driver + 'static>(
     execution: ExecutionId,
     live: LiveVm<D::Vm>,
     environment: Option<crate::entry::environment::EnvironmentView>,
+    memory: Option<MemoryStart>,
 ) -> Result<Arc<SandboxEntry>> {
     let sandbox = row.sandbox_id;
     let now = core.now_ms();
@@ -563,6 +572,10 @@ fn commit_running<D: Driver + 'static>(
         Some(view) => section(&view)?,
         None => None,
     };
+    match memory {
+        Some(memory) => memory.write(&mut running.record)?,
+        None => running.record.memory = None,
+    }
     let backend = live.backend_id;
     let generation = live.generation;
     // The live mounts' servers, released after the capture, are acquired again before the

@@ -8,6 +8,10 @@
 //!   lost.
 //! - A restart loses the step in flight; the job issues it again, and the step resumes from what
 //!   the store and the journal kept.
+//!
+//! A running handoff's `round` and `stop` steps belong to no job: each runs at once, outside any
+//! fence, and keeps no record. What they encode is named by its content, so the same step asked
+//! again answers the same chain.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -115,6 +119,9 @@ impl<O: PublicationOrigin, R: CopyRegistry> Publisher<O, R> {
     pub async fn publish(&self, fence: u64, step: PublicationStep) -> Result<StepRecord> {
         let artifact = step.artifact_id();
         let kind = step.kind();
+        if matches!(kind, StepKind::Round | StepKind::Stop) {
+            return self.generation(fence, step).await;
+        }
         loop {
             match self.next(artifact, fence, kind)? {
                 Next::Attach(done) => return wait(done).await,
@@ -141,6 +148,50 @@ impl<O: PublicationOrigin, R: CopyRegistry> Publisher<O, R> {
                 }
             }
         }
+    }
+
+    /// Runs a running handoff's `round` or `stop` step at once: no fence holds it and no record
+    /// keeps its outcome.
+    async fn generation(&self, fence: u64, step: PublicationStep) -> Result<StepRecord> {
+        let kind = step.kind();
+        let this = self.clone();
+        let joined = tokio::task::spawn_blocking(move || {
+            let store = &this.inner.store;
+            let producer = &this.inner.producer;
+            let stop = Stop::new();
+            match step {
+                PublicationStep::Round(order) => {
+                    crate::rounds::encode_round(store, &order, producer, &stop).map(|round| {
+                        PublicationOutcome::Generation {
+                            memory_chain: round.memory_chain,
+                            rootfs_chain: round.rootfs_chain,
+                        }
+                    })
+                }
+                PublicationStep::Stop(order) => {
+                    crate::rounds::encode_stop(store, &order, producer, &stop).map(|chain| {
+                        PublicationOutcome::Generation {
+                            memory_chain: chain,
+                            rootfs_chain: None,
+                        }
+                    })
+                }
+                PublicationStep::Encode(_) | PublicationStep::Send(_) => {
+                    crate::error::refused("a job's step run as a handoff's generation")
+                }
+            }
+        })
+        .await
+        .context(TaskSnafu);
+        let outcome = match joined.and_then(|r| r) {
+            Ok(outcome) => outcome,
+            Err(error) => failed(&error, BTreeMap::new()),
+        };
+        Ok(StepRecord {
+            kind,
+            fence,
+            outcome,
+        })
     }
 
     fn next(&self, artifact: ArtifactId, fence: u64, kind: StepKind) -> Result<Next> {
@@ -243,6 +294,13 @@ impl<O: PublicationOrigin, R: CopyRegistry> Publisher<O, R> {
                     Err(SendFailed { error, open }) => failed(&error, open),
                 }
             }
+            PublicationStep::Round(_) | PublicationStep::Stop(_) => failed(
+                &crate::error::RefusedSnafu {
+                    reason: "a handoff's generation run as a job's step",
+                }
+                .build(),
+                BTreeMap::new(),
+            ),
         };
         let record = StepRecord {
             kind,

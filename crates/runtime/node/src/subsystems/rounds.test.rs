@@ -76,6 +76,7 @@ fn rounds_are_one_chain_named_for_the_checkpoint_and_the_root_is_encoded_at_each
             dir: &first,
             parent: None,
             root_cut: Some(&cut),
+            lineage: false,
         })
         .unwrap();
     let chain = ChainIdentity::from_bytes(*one.memory_chain.as_bytes());
@@ -99,6 +100,7 @@ fn rounds_are_one_chain_named_for_the_checkpoint_and_the_root_is_encoded_at_each
         dir: &second,
         parent: Some(one.memory_chain),
         root_cut: None,
+        lineage: false,
     });
     if !shows_holes(&second).unwrap() {
         assert!(encoded.is_err());
@@ -134,6 +136,7 @@ fn rounds_of_a_backend_that_copies_no_bytes_encode_as_empty_generations() {
             dir: &dir,
             parent,
             root_cut: None,
+            lineage: false,
         });
         if number > 1 && !shows_holes(&dir).unwrap() {
             assert!(encoded.is_err());
@@ -167,7 +170,7 @@ fn rounds_that_name_their_runs_extend_the_chain_on_any_filesystem() {
         let number = u32::try_from(index + 1).unwrap();
         let dir = root.path().join(format!("rounds/{number:04}"));
         round(&dir, pages);
-        let mut owned = agentrun_vmm_driver::round_owned::OwnedRuns::new();
+        let mut owned = agentrun_chains::round_owned::OwnedRuns::new();
         for (page, _) in pages.iter() {
             owned.push(page * 4096..(page + 1) * 4096);
         }
@@ -180,6 +183,7 @@ fn rounds_that_name_their_runs_extend_the_chain_on_any_filesystem() {
                 dir: &dir,
                 parent,
                 root_cut: None,
+                lineage: false,
             })
             .unwrap();
         let chain = ChainIdentity::from_bytes(*encoded.memory_chain.as_bytes());
@@ -199,4 +203,66 @@ fn rounds_that_name_their_runs_extend_the_chain_on_any_filesystem() {
         }
         parent = Some(encoded.memory_chain);
     }
+}
+
+#[test]
+fn a_first_round_lies_over_a_held_chain_of_another_checkpoint() {
+    // A restored guest's first round names only the pages it copied, over the chain its memory
+    // stood on; the encoder holds that chain whole before it lays a round over it.
+    let root = tempfile::tempdir().unwrap();
+    let encoder = RoundEncoder::new(root.path(), Compression::Lz4, Compression::Lz4);
+    let store = PublicationStore::open(&root.path().join("published")).unwrap();
+    let sandbox = crate::testing::sandbox();
+    // The checkpoint the guest was restored from: a booted guest's chain of its own.
+    let restored = ArtifactId::new_v7(false, tenant());
+    let base_dir = root.path().join("base");
+    round(&base_dir, &[(1, 0x11), (3, 0x13)]);
+    let base = encoder
+        .encode(&RoundEncode {
+            sandbox,
+            artifact: restored,
+            round: 1,
+            dir: &base_dir,
+            parent: None,
+            root_cut: None,
+            lineage: false,
+        })
+        .unwrap();
+    let base = ChainIdentity::from_bytes(*base.memory_chain.as_bytes());
+    assert!(encoder.holds(base));
+    assert!(!encoder.holds(ChainIdentity::from_bytes([3; 32])));
+
+    let artifact = ArtifactId::new_v7(false, tenant());
+    let dir = root.path().join("rounds/0001");
+    round(&dir, &[(3, 0x33)]);
+    let mut owned = agentrun_chains::round_owned::OwnedRuns::new();
+    owned.push(3 * 4096..4 * 4096);
+    owned.write(&dir).unwrap();
+    let first = |lineage| {
+        encoder.encode(&RoundEncode {
+            sandbox,
+            artifact,
+            round: 1,
+            dir: &dir,
+            parent: Some(agentrun_identity::ContentDigest::from_bytes(
+                *base.as_bytes(),
+            )),
+            root_cut: None,
+            lineage,
+        })
+    };
+    assert!(
+        first(false).is_err(),
+        "another checkpoint's chain only as the lineage"
+    );
+    let encoded = first(true).unwrap();
+    let chain = ChainIdentity::from_bytes(*encoded.memory_chain.as_bytes());
+    let document = sealed_chain(&store, chain, artifact).unwrap();
+    let document = document.document.document();
+    assert_eq!(document.generations.len(), 2);
+    let newest = document.generations.last().unwrap();
+    assert_eq!(
+        newest.owned_pages, 1,
+        "the round owns only the page it copied"
+    );
 }

@@ -164,6 +164,9 @@ impl<D: Driver + 'static> Engine<D> {
         let mut snapshotting = entry.to_draft();
         snapshotting.state = NodeState::Snapshotting;
         snapshotting.updated_at_ms = core.now_ms();
+        // The capture starts the record of written pages again: until its seal, no handoff
+        // round knows what the guest's memory lies over.
+        crate::entry::memory_start::capturing(&mut snapshotting.record, artifact_id)?;
         let checkpointing = advance(&operation, OperationPhase::Checkpointing);
         core.journal(WriterUse::Step, &checkpointing, Some(snapshotting))?;
         let snapshotting = live_row(core, sandbox)?;
@@ -322,6 +325,7 @@ pub(crate) fn seal_snapshot<D: Driver + 'static>(
     let mut running = snapshotting.to_draft();
     running.state = NodeState::Running;
     running.updated_at_ms = now;
+    crate::entry::memory_start::captured(&mut running.record, run.artifact_id)?;
     let done = applied(
         &run.operation,
         Some(serde_json::json!({ "artifact_id": run.artifact_id.to_string() })),

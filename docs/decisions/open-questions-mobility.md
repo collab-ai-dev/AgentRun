@@ -75,8 +75,8 @@ and a held capture taken after rounds holds only the pages written since the las
 carries would lose their pages. **Meanwhile**: the publisher states whether it carries rounds (`Publication::encodes_rounds`); a
 handoff takes rounds only where it does and its closure goes to its peers, and every other handoff takes none and its stop
 captures every page. The node's rounds (harvest, root cut, encode seam, `archives:handoff-round`, the stop rules, give back,
-record and recovery) run against a publisher that encodes them; the remote process's encode of a round and of the stop over the
-rounds' chain is still open.
+record and recovery) run against a publisher that encodes them, and the remote process encodes each round and the stop over the
+rounds' chain ([where the rounds are encoded](#where-the-rounds-are-encoded)).
 
 ### Smaller readings of the rounds
 
@@ -103,18 +103,53 @@ rounds' chain is still open.
 
 [node/memory/capture.md](../node/memory/capture.md#rounds) encodes each round as one more generation over the round before. It
 encodes the first round over the chain the guest was paged from, over its lineage's chain, or over the chain of no page
-written for a booted guest. A running node does not name the chain a restored guest was paged from. **Reading taken**: only
-a guest whose memory is a booted guest's takes rounds: a boot of a template, served neither from a warm stock nor from a
-checkpoint, and never paused since. Its first round holds every page it wrote since it booted, so it is encoded as a seed in
-which each page it did not copy reads as zero. That is the extension over the chain of no page written, with that chain
-folded in. Every other running handoff takes no round, and its stop captures every page, as for the guests the design
-already lists.
+written for a booted guest. **Reading taken**: the first round lies over the chain of the memory the guest's written-page
+record starts at, and the node records that memory in the row's `memory` section ("where the guest's memory came from at
+its latest start"):
+
+| The guest | `memory` | Its first round |
+|---|---|---|
+| Booted from a template, or booted cold over a filesystem-only checkpoint | `{"from": "boot"}` | A seed in which each page it did not copy reads as zero: the extension over the chain of no page written, with that chain folded in |
+| Restored from a checkpoint (a create from a snapshot, a handoff's target, a resume, a rollback) | `{"from": "checkpoint", "checkpoint": "<id>"}` | One more generation over that checkpoint's memory chain |
+| Taken from warm stock | `{"from": "warm"}` | None: the stop captures every page |
+| Captured while running (a snapshot, a replica round) since its start | `captured` names the capture's checkpoint | One more generation over that checkpoint's memory chain |
+
+The record a VMM keeps of the written pages starts again at each capture after which the guest runs on, so the capture's
+checkpoint, not the start, is what the first round lies over. The `snapshotting` commit names the capture in flight
+(`capturing`); the seal that records its checkpoint moves it to `captured`. A capture that fails leaves `capturing` set:
+whether its VMM cleared its record is not known, so the guest takes no round until its next start or its next sealed
+capture. A row that records no `memory` (written before this reading) takes no round.
+
+The first round lies over a checkpoint's chain only where all of these hold, else the guest takes no round and its stop
+captures every page:
+
+- the checkpoint is the handoff's tenant's, so a moved checkpoint never names another tenant's objects;
+- an encode installed the checkpoint's memory chain on its artifact row;
+- the node's publication store holds the chain's document and every object it names, so the target can fetch them from
+  this node as its peer, with room for one round and the stop (`max_generation_depth`). A chain with no such room is not
+  folded into the first round ([lifecycle/migration.md](../lifecycle/migration.md), step 7): its guest takes no round.
+
+The round's document keeps the chain's regions, VMM and state, and the stop's generation names its own. A generation over a
+chain of another checkpoint is encoded only with the encode told so (`lineage`), and only where that checkpoint is the
+subject's tenant's. Warm stock stays out: its row does not say which captures its stock went through before the take.
+The backends need no change: Firecracker's first harvest of a VM on pagemap joins the pagemap's private pages, and Cloud
+Hypervisor's first round adds the private ranges of the pagemap its restore lent, so a restored guest's first round holds
+every page it wrote since its restore.
 
 ### Where the rounds are encoded
 
-The publisher that carries rounds is the node's remote publisher. It encodes each round into the node's publication store,
-the one the remote process reads: the memory under `snapshot.memory_object_compression` and the root's chain at the
-round's cut under `snapshot.disk_object_compression`. A root over a base that is not a file, or one that does not encode,
+The publisher that carries rounds is the node's remote publisher. **Reading taken**: the remote process encodes each round,
+and the stop over the rounds, as two more publication steps the control process orders over `Publish`: `round` and
+`stop` ([contracts/node-channels.md](../contracts/node-channels.md#records-carried-as-json)). They belong to no publication
+job: the handoff's checkpoint has no job while its rounds run, and the stop's encode is asked while its job is planned. So
+each runs at once, outside any job's fence, keeps no record, and answers `generation` with the chain. Every generation is
+named by its content, so a step asked again encodes the same objects and answers the same chain: the control process asks
+a step again while the remote process answers a retryable refusal (a restart), backing off from 100 ms to 1 s, for at most
+10 s, and a round still failing then gives every round back as any failed round does. The round's pages go into the node's
+publication store under `snapshot.memory_object_compression` and the root's chain at the round's cut under
+`snapshot.disk_object_compression`. The control process keeps only the checks it makes of that store before a round (the
+chain a restored guest's first round lies over). The format of a round's owned runs moved to `agentrun-chains`, which
+the backends and the publication both depend on. A root over a base that is not a file, or one that does not encode,
 leaves the round's `rootfs_chain` empty, and the target fetches the disk at the stop. The memory generations are named by
 content, not by assigned names. A generation encoded again names the same objects, so a retry needs no selected result.
 A round's document names a placeholder VMM (`rounds`) and an empty VMM state. The stop's generation names the capture's

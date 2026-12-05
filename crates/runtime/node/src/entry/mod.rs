@@ -20,6 +20,7 @@ pub(crate) mod fork;
 pub(crate) mod handoff;
 mod kill;
 pub(crate) mod maintenance;
+pub(crate) mod memory_start;
 mod patch;
 pub(crate) mod pause;
 pub(crate) mod policy_update;

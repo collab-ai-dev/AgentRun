@@ -687,6 +687,10 @@ impl<D: Driver + 'static> Engine<D> {
                 .map_err(TakeFailure::Destroy)?;
         }
         draft.record.served_from = Some(ServedFrom::Warm);
+        // A take's memory is the stock's: no handoff round lies over it until a capture.
+        crate::entry::memory_start::MemoryStart::warm()
+            .write(&mut draft.record)
+            .map_err(TakeFailure::Destroy)?;
         draft.record.network =
             network_section(options.network.as_ref()).map_err(TakeFailure::Destroy)?;
         draft.record.mounts =

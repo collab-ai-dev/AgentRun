@@ -963,6 +963,10 @@ impl RemoteStore for RemoteChannel {
     }
 }
 
+/// How long a handoff's generation step is asked again while the remote process answers a
+/// retryable refusal.
+pub const GENERATION_RETRY_MOST: Duration = Duration::from_secs(10);
+
 /// Publication through the remote process: each job a sandbox runs is tracked by its artifact
 /// and fence, so a kill or a resume stops it.
 #[derive(Debug)]
@@ -982,11 +986,66 @@ impl RemotePublication {
         }
     }
 
-    /// The publication carries a running handoff's rounds, which `rounds` encodes into the
-    /// node's publication store.
+    /// The publication carries a running handoff's rounds, which the remote process encodes
+    /// into the node's publication store as `rounds` orders them.
     pub fn with_rounds(mut self, rounds: super::RoundEncoder) -> Self {
         self.rounds = Some(rounds);
         self
+    }
+
+    /// Has the remote process carry out a running handoff's `round` or `stop` step, asked again
+    /// while the remote process answers a retryable refusal (it restarts), for at most
+    /// [`GENERATION_RETRY_MOST`]: the step encodes by content, so a second ask answers what the
+    /// first would have.
+    fn generation(
+        &self,
+        fence: u64,
+        step: &agentrun_publication::PublicationStep,
+    ) -> Result<
+        (
+            agentrun_identity::ChainIdentity,
+            Option<agentrun_identity::ContentDigest>,
+        ),
+        BoxError,
+    > {
+        use agentrun_error::ErrorExt as _;
+        use agentrun_publication::PublicationOutcome;
+        let value = serde_json::to_value(step).map_err(|error| {
+            BoxError::new(EngineError::Record {
+                what: "a handoff's generation step",
+                error,
+                location: snafu::location!(),
+            })
+        })?;
+        let until = Instant::now() + GENERATION_RETRY_MOST;
+        let mut pause = Duration::from_millis(100);
+        let answer = loop {
+            match self.channel.publish(fence, &value) {
+                Err(error) if error.is_retryable() && Instant::now() + pause < until => {
+                    tracing::debug!(%error, "a handoff's generation step is asked again");
+                    std::thread::sleep(pause);
+                    pause = (pause * 2).min(Duration::from_secs(1));
+                }
+                answer => break answer.map_err(BoxError::new)?,
+            }
+        };
+        let refused = |reason: String| {
+            BoxError::new(EngineError::RemoteRefused {
+                what: "a handoff's generation step".to_owned(),
+                reason,
+                retryable: false,
+                location: snafu::location!(),
+            })
+        };
+        match serde_json::from_value::<PublicationOutcome>(answer) {
+            Ok(PublicationOutcome::Generation {
+                memory_chain,
+                rootfs_chain,
+            }) => Ok((memory_chain, rootfs_chain)),
+            Ok(PublicationOutcome::Failed { reason, .. }) => Err(refused(reason)),
+            Ok(other) => Err(refused(format!("answered {other:?}"))),
+            Err(error) => Err(refused(format!("an outcome that does not decode: {error}"))),
+        }
     }
 
     /// The jobs of `sandbox` in flight.
@@ -1000,30 +1059,42 @@ impl Publication for RemotePublication {
         self.rounds.is_some()
     }
 
+    fn holds_chain(&self, chain: agentrun_identity::ChainIdentity) -> bool {
+        self.rounds
+            .as_ref()
+            .is_some_and(|rounds| rounds.holds(chain))
+    }
+
     fn encode_round(
         &self,
         round: &super::RoundEncode<'_>,
     ) -> Result<super::EncodedRound, BoxError> {
-        match &self.rounds {
-            Some(rounds) => rounds.encode(round),
-            None => Err(BoxError::new(crate::error::EngineError::Unsupported {
+        let Some(rounds) = &self.rounds else {
+            return Err(BoxError::new(crate::error::EngineError::Unsupported {
                 what: "a round's encode on a node that encodes no round".to_owned(),
                 location: snafu::location!(),
-            })),
-        }
+            }));
+        };
+        let step = agentrun_publication::PublicationStep::Round(Box::new(rounds.order(round)));
+        let (memory_chain, rootfs_chain) = self.generation(u64::from(round.round), &step)?;
+        Ok(super::EncodedRound {
+            memory_chain: agentrun_identity::ContentDigest::from_bytes(*memory_chain.as_bytes()),
+            rootfs_chain,
+        })
     }
 
     fn encode_stop(
         &self,
         stop: &super::StopEncode<'_>,
     ) -> Result<agentrun_identity::ChainIdentity, BoxError> {
-        match &self.rounds {
-            Some(rounds) => rounds.encode_stop(stop),
-            None => Err(BoxError::new(crate::error::EngineError::Unsupported {
+        let Some(rounds) = &self.rounds else {
+            return Err(BoxError::new(crate::error::EngineError::Unsupported {
                 what: "a stop's encode on a node that encodes no round".to_owned(),
                 location: snafu::location!(),
-            })),
-        }
+            }));
+        };
+        let step = agentrun_publication::PublicationStep::Stop(Box::new(rounds.stop_order(stop)));
+        self.generation(0, &step).map(|(chain, _)| chain)
     }
 
     fn stop(&self, sandbox: SandboxId) -> Result<(), BoxError> {

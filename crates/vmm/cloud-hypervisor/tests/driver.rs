@@ -1542,7 +1542,7 @@ fn a_round_copies_the_set_from_the_vmm_and_gives_it_back() {
     assert_eq!(memory.len(), 16384);
     // What the copy wrote, by the runs of the set.
     assert_eq!(
-        agentrun_vmm_driver::round_owned::read_owned(&dir).unwrap(),
+        agentrun_chains::round_owned::read_owned(&dir).unwrap(),
         Some(vec![0..8192, 12288..16384])
     );
     // The run at 12288 lies in the second range: host 0x9000_0000 + 4096.

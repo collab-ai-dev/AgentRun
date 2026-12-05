@@ -24,8 +24,8 @@ use snafu::ResultExt;
 
 use crate::disk::hash_file;
 use crate::error::{
-    ChainSnafu, ExtentsSnafu, FormatSnafu, GoneSnafu, IoSnafu, LayerSnafu, Result, TooLargeSnafu,
-    VerifySnafu, refused,
+    ChainSnafu, ExtentsSnafu, FormatSnafu, GoneSnafu, IoSnafu, LayerSnafu, PublicationError,
+    Result, TooLargeSnafu, VerifySnafu, refused,
 };
 use crate::record::{AnyCompressor, Compression};
 use crate::stop::Stop;
@@ -308,8 +308,9 @@ pub struct GenerationOver<'a> {
     /// The pages, at their image offsets: each page the file holds data in is owned, and a
     /// hole is not; what lies past its end is a hole.
     pub file: &'a Path,
-    /// The chain it is one more generation of; none for a guest's first round, whose memory
-    /// holds no page but those the round copied: a seed, every page it does not hold zero.
+    /// The chain it is one more generation of; none for a booted guest's first round, whose
+    /// memory holds no page but those the round copied: a seed, every page it does not hold
+    /// zero.
     pub parent: Option<ChainIdentity>,
     /// The guest's regions; none keeps the parent's, or makes a first round's one region of
     /// the file's length.
@@ -329,6 +330,9 @@ pub struct GenerationOver<'a> {
     /// The byte runs of the pages it owns, where the caller names them; none takes the file's
     /// data runs, on a filesystem that shows holes page by page.
     pub owned: Option<&'a [std::ops::Range<u64>]>,
+    /// The parent is the chain the guest's memory stood on before its first round: another
+    /// checkpoint's of the subject's tenant, whose subject the parent's need not be.
+    pub lineage: bool,
 }
 
 /// Encodes one more generation of a running handoff's chain: a round's or the stop's pages,
@@ -356,6 +360,7 @@ pub fn encode_over(
         .transpose()?;
     if let Some(parent) = &parent
         && parent.subject != input.subject
+        && !(input.lineage && parent.subject.tenant() == input.subject.tenant())
     {
         return refused(format!(
             "a parent chain whose subject is {}",
@@ -471,6 +476,22 @@ pub fn encode_over(
         what: "a memory chain document",
     })?;
     finish(store, document)
+}
+
+/// Whether the store holds `chain` whole (its document and every object it names, each at its
+/// size) with room for `more` generations over it.
+pub fn holds_whole(store: &PublicationStore, chain: ChainIdentity, more: usize) -> Result<bool> {
+    let document = match stored_document(store, chain) {
+        Ok(document) => document,
+        Err(PublicationError::Gone { .. }) => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    if document.generations.len().saturating_add(more) > usize::from(MAX_GENERATION_DEPTH) {
+        return Ok(false);
+    }
+    Ok(document_objects(&document)
+        .iter()
+        .all(|object| store.holds(&object.name, object.size)))
 }
 
 /// Whether the filesystem of `dir` shows a file's holes page by page: a probe of 16 pages whose

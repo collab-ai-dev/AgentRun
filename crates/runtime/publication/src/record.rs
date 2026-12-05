@@ -1,8 +1,8 @@
 //! The records a publication keeps: the step the control process orders, and its outcome.
 //!
 //! Both cross the remote channel as their JSON bytes, so one thing has one encoding. A step is
-//! tagged by `step` (`encode`, `send`), an outcome by `outcome` (`encoded`, `sent`, `gone`,
-//! `failed`). Unknown fields and unknown plans are refused.
+//! tagged by `step` (`encode`, `send`, `round`, `stop`), an outcome by `outcome` (`encoded`,
+//! `sent`, `held`, `generation`, `gone`, `failed`). Unknown fields and unknown plans are refused.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -27,6 +27,10 @@ pub enum StepKind {
     Encode,
     /// Store every object the origin lacks as a new copy, then the root.
     Send,
+    /// Encode one round of a running handoff.
+    Round,
+    /// Encode the held capture taken after a running handoff's rounds over their chain.
+    Stop,
 }
 
 /// One step of a publication, as the control process orders it.
@@ -37,6 +41,10 @@ pub enum PublicationStep {
     Encode(Box<EncodeOrder>),
     /// The `send` step.
     Send(SendOrder),
+    /// The `round` step: one round of a running handoff, outside any job's fence.
+    Round(Box<RoundOrder>),
+    /// The `stop` step: the stop over a running handoff's rounds, outside any job's fence.
+    Stop(Box<StopOrder>),
 }
 
 impl PublicationStep {
@@ -45,6 +53,8 @@ impl PublicationStep {
         match self {
             PublicationStep::Encode(_) => StepKind::Encode,
             PublicationStep::Send(_) => StepKind::Send,
+            PublicationStep::Round(_) => StepKind::Round,
+            PublicationStep::Stop(_) => StepKind::Stop,
         }
     }
 
@@ -53,6 +63,8 @@ impl PublicationStep {
         match self {
             PublicationStep::Encode(order) => order.artifact_id,
             PublicationStep::Send(order) => order.artifact_id,
+            PublicationStep::Round(order) => order.artifact_id,
+            PublicationStep::Stop(order) => order.artifact_id,
         }
     }
 
@@ -64,8 +76,11 @@ impl PublicationStep {
             }
             .build()
         })?;
-        if let PublicationStep::Encode(order) = &step {
-            order.check()?;
+        match &step {
+            PublicationStep::Encode(order) => order.check()?,
+            PublicationStep::Round(order) => order.check()?,
+            PublicationStep::Stop(order) => order.check()?,
+            PublicationStep::Send(_) => {}
         }
         Ok(step)
     }
@@ -136,6 +151,74 @@ fn refused_error(what: &str) -> PublicationError {
         reason: format!("{what} that is not a closure name"),
     }
     .build()
+}
+
+/// The `round` step's order: one round of a running handoff, as one more generation of the
+/// memory chain named for the handoff's checkpoint, and the root's chain at the round's cut.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoundOrder {
+    /// The handoff's checkpoint, which the chain is named for.
+    pub artifact_id: ArtifactId,
+    /// The round's number, from 1.
+    pub round: u32,
+    /// The round's directory: its pages at their image offsets, and the runs it owns.
+    pub dir: PathBuf,
+    /// The chain of the round before; at the first round, the chain the guest's memory stands
+    /// on, or none for a booted guest's (a seed).
+    #[serde(default)]
+    pub parent: Option<ChainIdentity>,
+    /// The parent is another checkpoint's chain, of the subject's tenant: the first round of a
+    /// guest that did not boot.
+    #[serde(default)]
+    pub lineage: bool,
+    /// The newest sealed delta of the root's chain at the round's cut, where it was cut.
+    #[serde(default)]
+    pub root_cut: Option<PathBuf>,
+    /// How the round's pages are stored.
+    pub memory_compression: Compression,
+    /// How the root's layers are stored.
+    pub disk_compression: Compression,
+}
+
+impl RoundOrder {
+    fn check(&self) -> Result<()> {
+        if self.round == 0 {
+            return refused("a round numbered 0");
+        }
+        if !self.dir.is_absolute() || self.root_cut.as_ref().is_some_and(|cut| !cut.is_absolute()) {
+            return refused("a round's path that is not absolute");
+        }
+        if self.lineage && self.parent.is_none() {
+            return refused("a round over a lineage it does not name");
+        }
+        Ok(())
+    }
+}
+
+/// The `stop` step's order: the held capture taken after a running handoff's rounds, its diff
+/// encoded as the last generation of the rounds' chain, naming the capture's regions, VMM and
+/// state.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StopOrder {
+    /// The handoff's checkpoint, which the chain is named for.
+    pub artifact_id: ArtifactId,
+    /// The capture's directory.
+    pub dir: PathBuf,
+    /// The capture's diff and what its chain document says of it.
+    pub image: MemoryImage,
+    /// The chain of the last round.
+    pub parent: ChainIdentity,
+}
+
+impl StopOrder {
+    fn check(&self) -> Result<()> {
+        if !self.dir.is_absolute() {
+            return refused("a capture's path that is not absolute");
+        }
+        self.image.check()
+    }
 }
 
 /// The artifact's row as the node's store holds it: what the seal saw and what the root names.
@@ -500,6 +583,14 @@ pub enum PublicationOutcome {
     Held {
         /// The canonical root's name.
         root: String,
+    },
+    /// A round or a stop is one more generation of the handoff's chain.
+    Generation {
+        /// The memory chain whose newest generation it is.
+        memory_chain: ChainIdentity,
+        /// The root's chain document at the round's cut, where it was cut and encoded.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rootfs_chain: Option<ContentDigest>,
     },
     /// The inputs left the node: a fact, not a retry.
     Gone,

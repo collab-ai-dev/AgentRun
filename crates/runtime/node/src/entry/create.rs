@@ -36,6 +36,7 @@ use crate::engine::{
 use crate::entry::admit::{
     TakenProcess, close_admission, lend_network, network_section, open_admission,
 };
+use crate::entry::memory_start::MemoryStart;
 use crate::entry::warm::WarmSpec;
 use crate::entry::{
     CreateOutcome, CreateRequest, StartOptions, StartSource, ended_draft, running_deadline,
@@ -1501,6 +1502,15 @@ impl<D: Driver + 'static> Engine<D> {
         draft.record.deadline_ms =
             running_deadline(core, admitted.entry.record.lifecycle.ttl_secs, now);
         draft.record.served_from = Some(served_from);
+        // Where the guest's memory came from: what a handoff's first round lies over.
+        let start = &admitted.entry.record.start;
+        match (start.kind, start.checkpoint) {
+            (StartKind::Boot, _) => MemoryStart::boot().write(&mut draft.record)?,
+            (StartKind::Restore, Some(checkpoint)) => {
+                MemoryStart::restored(checkpoint).write(&mut draft.record)?;
+            }
+            (StartKind::Restore, None) => draft.record.memory = None,
+        }
         draft.record.timing = section(&timing)?;
         if let Some(environment) = admitted.environment.lock().take() {
             draft.record.environment = section(&environment)?;

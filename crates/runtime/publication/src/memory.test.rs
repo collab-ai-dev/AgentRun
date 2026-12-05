@@ -296,6 +296,7 @@ fn over<'a>(
         producer: "agentrun-test 1",
         reserve: 1,
         owned: None,
+        lineage: false,
     }
 }
 
@@ -416,4 +417,101 @@ fn a_generation_past_the_deepest_or_of_another_checkpoint_is_refused() {
         encode_over(&store, &other, &Stop::new()),
         Err(crate::PublicationError::Refused { .. })
     ));
+}
+
+#[test]
+fn a_first_round_lies_over_the_chain_of_another_checkpoint_of_its_tenant() {
+    let root = tempfile::tempdir().unwrap();
+    let checkpoint = Checkpoint::new(root.path());
+    let store = PublicationStore::open(&root.path().join("published")).unwrap();
+    // The chain the guest was restored from, named for its own checkpoint.
+    let restored = seed(&checkpoint, &store, Compression::Lz4).unwrap();
+    let parent = restored.identity();
+    let mut expected = read_memory(restored.document.document(), &from_store(&store));
+    // The handoff's checkpoint, of the same tenant.
+    let subject = artifact();
+    let file = root.path().join("1.memory");
+    round_file(&file, PAGES, &[(1, 0x11), (6, 0x66)]);
+    let named: Vec<std::ops::Range<u64>> = vec![
+        std::ops::Range {
+            start: PAGE,
+            end: 2 * PAGE,
+        },
+        std::ops::Range {
+            start: 6 * PAGE,
+            end: 7 * PAGE,
+        },
+    ];
+    let first = GenerationOver {
+        owned: Some(&named[..]),
+        ..over(&file, Some(parent), subject)
+    };
+    assert!(
+        matches!(
+            encode_over(&store, &first, &Stop::new()),
+            Err(crate::PublicationError::Refused { .. })
+        ),
+        "another checkpoint's chain is a parent only as the lineage"
+    );
+    let one = encode_over(
+        &store,
+        &GenerationOver {
+            lineage: true,
+            ..first.clone()
+        },
+        &Stop::new(),
+    )
+    .unwrap();
+    let document = one.document.document();
+    assert_eq!(document.subject, subject);
+    assert_eq!(document.generations.len(), 2);
+    assert_eq!(
+        document.vmm.backend, "firecracker",
+        "the parent's VMM stands"
+    );
+    assert_eq!(document.state.size, 8192);
+    expected[PAGE as usize..(2 * PAGE) as usize].fill(0x11);
+    expected[(6 * PAGE) as usize..(7 * PAGE) as usize].fill(0x66);
+    assert_eq!(read_memory(document, &from_store(&store)), expected);
+
+    // Another tenant's chain is no lineage.
+    let elsewhere = ArtifactId::new_v7(
+        false,
+        agentrun_identity::TenantId::parse("t9z8y7x6").unwrap(),
+    );
+    assert!(matches!(
+        encode_over(
+            &store,
+            &GenerationOver {
+                lineage: true,
+                ..over(&file, Some(parent), elsewhere)
+            },
+            &Stop::new()
+        ),
+        Err(crate::PublicationError::Refused { .. })
+    ));
+}
+
+#[test]
+fn a_chain_is_held_whole_only_with_every_object_and_room_over_it() {
+    let root = tempfile::tempdir().unwrap();
+    let checkpoint = Checkpoint::new(root.path());
+    let store = PublicationStore::open(&root.path().join("published")).unwrap();
+    let encoded = seed(&checkpoint, &store, Compression::Lz4).unwrap();
+    let chain = encoded.identity();
+    assert!(holds_whole(&store, chain, 2).unwrap());
+    assert!(
+        !holds_whole(&store, chain, usize::from(MAX_GENERATION_DEPTH)).unwrap(),
+        "no room for the generations over it"
+    );
+    let unknown = ChainIdentity::from_bytes([7; 32]);
+    assert!(!holds_whole(&store, unknown, 2).unwrap());
+    let document = ObjectName::Content(ObjectDigest::from_bytes(*chain.as_bytes()));
+    let object = encoded
+        .objects
+        .iter()
+        .find(|o| o.size > 0 && o.name != document)
+        .unwrap();
+    fs::remove_file(store.object_path(&object.name)).unwrap();
+    assert!(!holds_whole(&store, chain, 2).unwrap());
 }

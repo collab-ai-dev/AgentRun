@@ -9,7 +9,9 @@
 //!    since the round before into the round's directory (kill point H2 at its entry);
 //! 2. cuts the root's chain while the guest runs, where the root is a local chain;
 //! 3. has the publisher encode the round as one more generation of the memory chain named for
-//!    the handoff's checkpoint (and the root's chain at its cut);
+//!    the handoff's checkpoint (and the root's chain at its cut): the first over the chain of
+//!    the checkpoint the guest's record of written pages starts at (the row's `memory` section),
+//!    or as a seed for a booted guest's;
 //! 4. asks the cell to have the plan's target fetch the round (`archives:handoff-round`);
 //! 5. records where the rounds stand, and decides by the stop rules whether another round runs.
 //!
@@ -31,12 +33,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agentrun_error::Disposition;
-use agentrun_identity::ContentDigest;
+use agentrun_identity::{ChainIdentity, ContentDigest};
 use agentrun_node_store::SandboxEntry;
 use agentrun_vmm_driver::{Driver, RoundRequest};
 use serde::{Deserialize, Serialize};
 
 use crate::engine::{Core, HandoffRecord, LiveVm};
+use crate::entry::memory_start::{MemoryStart, WrittenOver};
 use crate::entry::pause::PauseRun;
 use crate::kp;
 use crate::subsystems::{HandoffRound, RoundEncode};
@@ -271,33 +274,58 @@ pub(crate) enum RoundsOutcome {
     Refused(String),
 }
 
-/// Whether a handoff's guest takes rounds: a running handoff whose plan budgets them, a
-/// publisher that carries them, a guest whose memory holds no page but those it wrote since it
-/// booted (its first round is then the whole of it), a VM that takes them, a guest with no
-/// shared RAM (a virtiofs mount).
-fn takes_rounds<D: Driver + 'static>(
+/// What a handoff's first round lies over: `Some(None)` for a booted guest's (a seed),
+/// `Some(Some(chain))` for the memory chain of the checkpoint the guest's record of written
+/// pages starts at; none where the guest takes no round. A guest takes rounds where the plan
+/// budgets them, the publisher carries them, the closure goes to the node's peers, the VM takes
+/// them and shares no RAM (a virtiofs mount), and the node knows what its memory lies over.
+fn first_parent<D: Driver + 'static>(
     core: &Core<D>,
     entry: &SandboxEntry,
     live: &LiveVm<D::Vm>,
-) -> bool {
-    core.publication.encodes_rounds()
-        && booted(entry)
+    artifact: agentrun_identity::ArtifactId,
+) -> Option<Option<ChainIdentity>> {
+    let takes = core.publication.encodes_rounds()
         && core.archives.handoffs_to_peers()
         && core.driver.takes_rounds(&live.vm)
         && core
             .driver
             .vm_description(&live.vm)
-            .is_none_or(|description| description.spec().filesystems.is_empty())
-}
-
-/// Whether the guest's memory is a booted guest's: a boot of a template, served neither from a
-/// warm stock nor from a checkpoint, never paused since. A restored guest's first round would
-/// lie over the chain it was paged from, which the node does not name.
-fn booted(entry: &SandboxEntry) -> bool {
-    let record = &entry.record;
-    record.start.kind == agentrun_node_store::StartKind::Boot
-        && record.snapshot.is_none()
-        && record.served_from != Some(agentrun_node_store::ServedFrom::Warm)
+            .is_none_or(|description| description.spec().filesystems.is_empty());
+    if !takes {
+        return None;
+    }
+    let sandbox = entry.sandbox_id;
+    let over = MemoryStart::of(&entry.record).and_then(|start| start.written_over());
+    match over {
+        None => {
+            tracing::debug!(%sandbox, "a guest whose memory the node cannot place takes no round");
+            None
+        }
+        Some(WrittenOver::Nothing) => Some(None),
+        Some(WrittenOver::Checkpoint(checkpoint)) => {
+            // A moved checkpoint never names another tenant's objects.
+            if checkpoint.tenant() != artifact.tenant() {
+                tracing::debug!(%sandbox, %checkpoint, "a guest over another tenant's checkpoint takes no round");
+                return None;
+            }
+            let chain = crate::entry::create::load_checkpoint(core, &checkpoint)
+                .ok()
+                .and_then(|record| {
+                    record
+                        .memory_chain
+                        .as_ref()
+                        .and_then(crate::entry::encode::identity_of)
+                });
+            match chain {
+                Some(chain) if core.publication.holds_chain(chain) => Some(Some(chain)),
+                _ => {
+                    tracing::debug!(%sandbox, %checkpoint, "the chain a guest's memory lies over is not held whole; it takes no round");
+                    None
+                }
+            }
+        }
+    }
 }
 
 /// Runs a running handoff's rounds; answers how they ended.
@@ -329,9 +357,10 @@ pub(crate) fn run_rounds<D: Driver + 'static>(
     let Some(budget) = RoundsBudget::of(handoff) else {
         return RoundsOutcome::None;
     };
-    if !takes_rounds(core, entry, live) {
+    let Some(base) = first_parent(core, entry, live, run.artifact_id) else {
         return RoundsOutcome::None;
-    }
+    };
+    let base = base.map(|chain| ContentDigest::from_bytes(*chain.as_bytes()));
     let started = Instant::now();
     let deadline = started + budget.budget;
     let mut record = RoundsRecord {
@@ -397,7 +426,8 @@ pub(crate) fn run_rounds<D: Driver + 'static>(
             artifact: run.artifact_id,
             round: number,
             dir: &round_dir,
-            parent: chain,
+            parent: chain.or(base),
+            lineage: chain.is_none() && base.is_some(),
             root_cut: cut.as_ref(),
         }) {
             Ok(encoded) => encoded,

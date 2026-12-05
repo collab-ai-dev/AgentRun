@@ -2582,8 +2582,12 @@ pub struct PublisherState {
     pub steps: Vec<serde_json::Value>,
     /// The publisher carries a running handoff's rounds.
     pub encodes_rounds: bool,
-    /// Every round encoded: its checkpoint, its number and the chain of the round before.
-    pub round_encodes: Vec<(ArtifactId, u32, Option<ContentDigest>, bool)>,
+    /// Every round encoded: its checkpoint, its number, the chain of the round before (or the
+    /// one the guest's memory stands on), whether it names its cut, and whether its parent is
+    /// another checkpoint's chain.
+    pub round_encodes: Vec<(ArtifactId, u32, Option<ContentDigest>, bool, bool)>,
+    /// The memory chains the publisher's store holds whole.
+    pub held_chains: Vec<agentrun_identity::ChainIdentity>,
     /// The next round encodes fail.
     pub round_encode_fails: u32,
     /// The rounds are encoded for real, into the node's publication store.
@@ -2668,6 +2672,9 @@ impl crate::subsystems::Publication for FakePublisher {
                     sent_bytes: 1,
                     present_bytes: 0,
                 },
+                PublicationStep::Round(_) | PublicationStep::Stop(_) => {
+                    unreachable!("a handoff's generation is no job's step")
+                }
             }
         } else {
             state.outcomes.remove(0)
@@ -2716,6 +2723,14 @@ impl crate::subsystems::Publication for FakePublisher {
         ))
     }
 
+    fn holds_chain(&self, chain: agentrun_identity::ChainIdentity) -> bool {
+        let state = self.state.lock();
+        match &state.round_encoder {
+            Some(encoder) => encoder.holds(chain),
+            None => state.held_chains.contains(&chain),
+        }
+    }
+
     fn encode_round(
         &self,
         round: &crate::subsystems::RoundEncode<'_>,
@@ -2727,6 +2742,7 @@ impl crate::subsystems::Publication for FakePublisher {
             round.round,
             round.parent,
             round.root_cut.is_some(),
+            round.lineage,
         ));
         if state.round_encode_fails > 0 {
             state.round_encode_fails -= 1;

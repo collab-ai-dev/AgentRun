@@ -52,8 +52,8 @@ device restore on failure.
 
 ## Acceptance criteria
 
-- [ ] Rounds are encoded by the remote process; a remote-process restart during rounds retries
-      the step from its record.
+- [x] Rounds are encoded by the remote process; a remote-process restart during rounds retries
+      the step (asked again, not replayed from a record: see Progress).
 - [ ] A target holding the base decoded places each round into a part and restores by mapping it;
       a failed placement falls back to the device restore.
 - [ ] R3 `r3.migration.running` passes on a real backend with the part path taken.
@@ -65,3 +65,21 @@ device restore on failure.
 - `docs/lifecycle/migration.md` (rounds, "The part"), `docs/node/remote-process.md` ("Publication steps")
 - `docs/decisions/open-questions.md`: sections named above
 - Commits `af1d7ed`, `f165975`, `a07e6b0`
+
+## Progress
+
+**Part 1, the encode in the remote process, is built.** Two more publication steps, `round` and
+`stop` (`agentrun_publication::{RoundOrder, StopOrder}`, encoded by
+`agentrun_publication::rounds::{encode_round, encode_stop}`), go over `Publish` and answer a new
+outcome, `generation` {`memory_chain`, `rootfs_chain?`}. They belong to no publication job: the
+handoff's checkpoint has no job while its rounds run, and the stop's encode is asked while its job
+is planned, so they run at once outside any fence and keep no record (a record keyed by the
+artifact would collide with the job's). Each generation and layer is named by its content, so a
+step asked again answers the same chain; the control process asks again while the remote process
+answers a retryable refusal, 100 ms to 1 s apart, for at most 10 s. The node keeps only the order
+building (`RoundEncoder::{order, stop_order}`) and the check that the store holds a chain whole.
+The format of a round's owned runs moved from `agentrun-vmm-driver` to `agentrun-chains`, which the
+backends and the publication both depend on. Reading recorded in
+`docs/decisions/open-questions-mobility.md` ("Where the rounds are encoded"); contract rows in
+`docs/contracts/node-channels.md`.
+

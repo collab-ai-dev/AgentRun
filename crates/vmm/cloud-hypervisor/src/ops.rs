@@ -10,11 +10,11 @@ use agentrun_chains::cut::{Cut, Drive, DriveUpdater};
 use agentrun_chains::ensure_parent_index;
 use agentrun_chains::names::{next_writer_name, sealed_name};
 use agentrun_chains::root::VmDir;
+use agentrun_chains::round_owned::ROUND_MEMORY_FILE;
 use agentrun_chains::writer::Writer;
 use agentrun_cow::{DriveUpdate, RunTable};
 use agentrun_error::{BoxError, Disposition};
 use agentrun_vmm_driver::jail::cgroup::owed_share;
-use agentrun_vmm_driver::round_owned::ROUND_MEMORY_FILE;
 use agentrun_vmm_driver::timeouts::RESIZE_POLL;
 use agentrun_vmm_driver::{
     Capture, CaptureForm, CaptureRequest, CapturedDisk, CapturedFile, Checkpointed, DriverError,
@@ -1050,7 +1050,7 @@ impl Inner {
             .and_then(|memory| memory.set_len(image).map(|()| memory))
             .map_err(|error| DriverError::io("take_round", Disposition::Indeterminate, error))?;
         let mut buf = vec![0u8; ROUND_COPY_CHUNK];
-        let mut owned = agentrun_vmm_driver::round_owned::OwnedRuns::new();
+        let mut owned = agentrun_chains::round_owned::OwnedRuns::new();
         for piece in pieces {
             owned.push(piece.offset..piece.offset + piece.length);
             let mut done = 0u64;

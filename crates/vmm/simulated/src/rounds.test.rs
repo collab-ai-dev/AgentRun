@@ -32,7 +32,7 @@ fn a_journal_keeps_its_sets_in_order_until_they_are_given_back() {
     );
     // The round names the pages it copied, no further than the image.
     assert_eq!(
-        agentrun_vmm_driver::round_owned::read_owned(&round).unwrap(),
+        agentrun_chains::round_owned::read_owned(&round).unwrap(),
         Some(vec![std::ops::Range {
             start: 0,
             end: 3 * 4096

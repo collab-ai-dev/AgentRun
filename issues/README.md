@@ -127,7 +127,7 @@ GitHub be the record; do one or the other for all issues, not a mix.
 | [0003](bug/0003-in-place-resume-restart-application-not-stamped.md) | bug | An in-place resume with restart_application answers application_start: restored | closed | p2 | M3 |
 | [0004](bug/0004-mock-vmm-tests-flake-under-load.md) | bug | Mock-VMM tests flake under heavy machine load: the mock VMM did not listen | closed | p3 | none |
 | [0005](bug/0005-sentry-unit-tests-fail-under-rosetta.md) | bug | Three sentry unit tests fail when the x86_64 tests run under Rosetta | open | p3 | M10 |
-| [0006](feature/0006-rounds-for-restored-guests.md) | feature | Running-handoff rounds for restored guests | open | p2 | M8 |
+| [0006](feature/0006-rounds-for-restored-guests.md) | feature | Running-handoff rounds for restored guests | closed | p2 | M8 |
 | [0007](feature/0007-rounds-need-page-granular-holes.md) | feature | Rounds beyond the first need a filesystem that shows holes page by page | closed | p3 | M8 |
 | [0008](feature/0008-remote-process-round-encode-and-round-parts.md) | feature | Rounds: encode in the remote process, and place each round into the target's part | open | p2 | M8 |
 | [0009](feature/0009-sentry-bind-copies-share-guest-mount.md) | feature | Sentry: let a bind copy with its source's flags share the source's guest mount | open | p3 | S5 |
@@ -149,3 +149,4 @@ GitHub be the record; do one or the other for all issues, not a mix.
 | [0025](feature/0025-flat-memory-image-catalog.md) | feature | The node builds no flat memory image catalog: no reconcile, lease or eviction of flat images | closed | p2 | M2 |
 | [0026](feature/0026-flat-memory-image-build.md) | feature | Flat memory image build: the settling loop's fill of a remote part remains | open | p2 | M3 |
 | [0027](bug/0027-later-handoff-candidate-restores-without-the-closure.md) | bug | A later candidate of a peers-only handoff restores without importing the closure | closed | p1 | M8 |
+| [0028](test-infra/0028-rounds-differential-scenario-not-built.md) | test-infra | The rounds differential scenario has no acceptance implementation | open | p2 | M8 |

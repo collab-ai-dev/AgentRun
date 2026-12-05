@@ -15,8 +15,8 @@ use std::io;
 use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
+use agentrun_chains::round_owned::OwnedRuns;
 use agentrun_cow::{DirtySet, DirtySlot};
-use agentrun_vmm_driver::round_owned::OwnedRuns;
 use snafu::ResultExt;
 
 use crate::error::{FirecrackerError, FormatSnafu, Result};

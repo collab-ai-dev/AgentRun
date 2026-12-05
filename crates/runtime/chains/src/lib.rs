@@ -14,6 +14,7 @@
 //! - [`capture`]: a capture's disk steps, and the rebase of a running chain ([`Rebase`]).
 //! - [`copy`]: the copy of a base across disks, counted ([`METRICS`]).
 //! - [`recovery`]: the sweeps of the driver's start and of the lifecycle.
+//! - [`round_owned`]: the pages a running handoff's round copied, beside the round's file.
 //!
 //! Nothing here merges in the background or decides when to cut or fold: the caller does.
 
@@ -33,6 +34,7 @@ pub mod index;
 pub mod names;
 pub mod recovery;
 pub mod root;
+pub mod round_owned;
 pub mod writer;
 
 pub use agentrun_block_sys::ExpectedDevice;

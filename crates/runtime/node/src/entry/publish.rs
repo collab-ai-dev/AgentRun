@@ -1032,8 +1032,9 @@ impl<D: Driver + 'static> Engine<D> {
                     // The operator is asked again: the step owed runs under the next fence.
                     let mut asked = job.clone();
                     asked.phase = match job.record.step {
-                        StepKind::Encode => JobPhase::Encoding,
                         StepKind::Send => JobPhase::Sending,
+                        // A job owes no handoff's generation: those steps belong to no job.
+                        StepKind::Encode | StepKind::Round | StepKind::Stop => JobPhase::Encoding,
                     };
                     asked.record.next_at_ms = 0;
                     asked.record.blocked_at_ms = None;
