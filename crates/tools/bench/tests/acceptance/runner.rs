@@ -273,6 +273,10 @@ fn run_one(scenario: &Scenario, body: fn() -> Outcome) -> Verdict {
             Ok(Ok(Err(reason))) if reason.starts_with(crate::real::SIM_ONLY) => {
                 ("sim-only", reason[crate::real::SIM_ONLY.len()..].to_owned())
             }
+            Ok(Ok(Err(reason))) if reason.starts_with(crate::real::REAL_ONLY) => (
+                "needs-linux",
+                reason[crate::real::REAL_ONLY.len()..].to_owned(),
+            ),
             Ok(Ok(Err(reason))) => ("fail", reason),
             Ok(Err(panic)) => ("fail", format!("panicked: {}", message(&*panic))),
             Err(_) => (

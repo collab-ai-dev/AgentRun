@@ -3,7 +3,7 @@ id: 28
 title: "The rounds differential scenario has no acceptance implementation"
 type: test-infra
 labels: [type/test-infra, area/node, priority/p2]
-status: open
+status: in-progress
 opened: 2026-12-05
 milestone: M8
 ---
@@ -57,7 +57,36 @@ target's memory after the move; both belong with the real-backend scenarios of i
 - [ ] The rounds differential passes for a booted guest on a real backend.
 - [ ] It passes for a guest restored from a published checkpoint.
 
+## Progress
+
+Built in `crates/tools/bench/tests/acceptance/rest.rs` as `named.rounds-differential` (booted
+guest) and `named.rounds-differential.restored` (a guest restored from a published snapshot), both
+`Scenario::run` and refused on the simulated backend through `real::needs_real` (scored
+`needs-linux`).
+
+- The guest's writer (a shell loop uploaded to `/dev/shm`) writes, per step, one page of a 16 MiB
+  tmpfs file (memory) and one page of a 16 MiB file on the root disk past the page cache
+  (`oflag=direct`), each page holding the step's number, then logs `step memory-page disk-page`.
+  The strides (7,919 and 104,729, prime to 4,096 pages) rewrite every page while rounds harvest.
+- An evacuation moves the sandbox while the writer runs; the scenario checks that at most one VMM
+  runs it at once, lets the writer run on in the target, stops it, reads the disk file past the
+  page cache, and compares both files page by page with the last step the log names for each page
+  (a page no step names is zero). The log itself must hold every step in order.
+- The data is checked before the rounds: the source's control log must hold `a handoff's rounds
+  ended` for the sandbox with `rounds` of 1 or more.
+
+First runs on real Firecracker (Lima VM, aarch64, nested KVM), with the harness at this issue's
+commit:
+
+- `named.rounds-differential`: the move keeps the data (`memory and disk equal the guest's log
+  after 2303 steps`) but takes no rounds: `firecracker_rounds` is never proved, so the driver
+  takes none (issue 0030).
+- `named.rounds-differential.restored`: the restored guest's VMM faults one second after resume
+  on the node that did not take the snapshot (issue 0031).
+
+Remaining: both boxes, after issues 0030 and 0031.
+
 ## References
 
 - `docs/implementation/acceptance.md` ("Rounds differential"), `docs/node/memory/capture.md` ("Rounds")
-- Issues 0006, 0007 and 0017
+- Issues 0006, 0007, 0017, 0030 (the rounds proof) and 0031 (the restored guest's fault)

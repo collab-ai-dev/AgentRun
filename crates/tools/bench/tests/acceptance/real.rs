@@ -44,6 +44,10 @@ use parking_lot::{Condvar, Mutex};
 /// The prefix of the answer of a scenario that runs on the simulated backend only.
 pub const SIM_ONLY: &str = "simulated backend only: ";
 
+/// The prefix of the answer of a scenario that runs on a real backend only: the simulated
+/// backend's guests hold no bytes.
+pub const REAL_ONLY: &str = "a real backend only: ";
+
 /// The backend a run's nodes run over.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
@@ -109,6 +113,15 @@ pub fn needs_sim(why: &str) -> Result<(), String> {
         Err(format!("{SIM_ONLY}{why}"))
     } else {
         Ok(())
+    }
+}
+
+/// Answers a scenario that needs a real backend's guest on the simulated backend, saying why.
+pub fn needs_real(why: &str) -> Result<(), String> {
+    if is_real() {
+        Ok(())
+    } else {
+        Err(format!("{REAL_ONLY}{why}"))
     }
 }
 

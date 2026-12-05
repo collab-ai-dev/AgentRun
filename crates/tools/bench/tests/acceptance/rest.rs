@@ -115,12 +115,20 @@ fn named() -> Vec<Scenario> {
             "A guest writer's acknowledged values survive pauses, forks and handoffs (V22)",
             "the check reads a real guest's disk blocks and memory pages with direct I/O; the simulated backend has no guest memory or disk content",
         ),
-        Scenario::linux(
+        Scenario::run(
             "named.rounds-differential",
             "R1",
             "A multi-queue local COW drive written while rounds harvest equals the guest's own log",
-            "the writes come from a real guest through the VMM's multi-queue virtio-blk device, and rounds harvest the VMM's dirty pages",
-        ),
+            rounds_differential,
+        )
+        .within(Duration::from_secs(900)),
+        Scenario::run(
+            "named.rounds-differential.restored",
+            "R1",
+            "The rounds differential of a guest restored from a published checkpoint",
+            rounds_differential_restored,
+        )
+        .within(Duration::from_secs(900)),
         Scenario::run(
             "named.live-policy-update-refused",
             "R1",
@@ -546,6 +554,338 @@ fn migration_paused() -> Outcome {
             state(&resumed),
             state(&moved)
         );
+        Ok(())
+    })
+}
+
+/// Why the rounds differential needs a real backend.
+const DIFFERENTIAL_REAL: &str = "the writes come from a real guest through the VMM's multi-queue virtio-blk device, and rounds harvest the VMM's dirty pages";
+
+/// The pages of the writer's memory file and of its disk file, each.
+const DIFF_PAGES: usize = 4096;
+/// A page of either file.
+const DIFF_PAGE: usize = 4096;
+
+/// The guest's writer: each step writes one page of a memory file (tmpfs) and one page of a disk
+/// file past the page cache, each page the step's number right-aligned and closed by a newline,
+/// then the step's line in its log (in memory too), until told to stop. Its pages are spread by
+/// two strides prime to the page count, so every page is written again while rounds harvest.
+const DIFF_WRITER: &str = r#"pages=4096
+mem=/dev/shm/rounds.mem
+disk=/var/tmp/rounds.disk
+log=/dev/shm/rounds.log
+page=/dev/shm/rounds.page
+i=0
+while [ ! -e /dev/shm/rounds.stop ]; do
+  m=$(( (i * 7919) % pages ))
+  d=$(( (i * 104729) % pages ))
+  printf '%4095s
+' "$i" > $page
+  dd if=$page of=$mem bs=4096 seek=$m count=1 conv=notrunc 2>/dev/null || exit 3
+  dd if=$page of=$disk bs=4096 seek=$d count=1 conv=notrunc oflag=direct 2>/dev/null || exit 4
+  echo "$i $m $d" >> $log
+  i=$((i + 1))
+done
+echo "$i" > /dev/shm/rounds.done
+"#;
+
+/// Lays the writer's files out (zero pages; the disk file written past the page cache, so its
+/// device holds it) and starts the writer in a session of its own, which outlives the call.
+const DIFF_START: &str = "set -e; \
+dd if=/dev/zero of=/dev/shm/rounds.mem bs=4096 count=4096 2>/dev/null; \
+dd if=/dev/zero of=/var/tmp/rounds.disk bs=4096 count=4096 oflag=direct 2>/dev/null; \
+: > /dev/shm/rounds.log; rm -f /dev/shm/rounds.stop /dev/shm/rounds.done; \
+setsid sh /dev/shm/rounds-writer.sh </dev/null >/dev/null 2>&1 &";
+
+fn rounds_differential() -> Outcome {
+    crate::real::needs_real(DIFFERENTIAL_REAL)?;
+    let cell = cell(2, 1)?;
+    let client = cell.client(0)?;
+    let id = cell.block_on(async { id_of(&create_running(&client).await?) })?;
+    differential(&cell, &client, &id)
+}
+
+fn rounds_differential_restored() -> Outcome {
+    crate::real::needs_real(DIFFERENTIAL_REAL)?;
+    let cell = cell(2, 1)?;
+    let client = cell.client(0)?;
+    let id = cell.block_on(async {
+        let source = id_of(&create_running(&client).await?)?;
+        let artifact = published_snapshot(&client, &source).await?;
+        client
+            .delete_sandbox(&source)
+            .await
+            .ctx("end the snapshot's source")?;
+        let restored = client
+            .create_sandbox(&model(json!({
+                "source": {
+                    "kind": "restore",
+                    "from": {"kind": "snapshot", "snapshot": artifact},
+                    "template": crate::node::TEMPLATE
+                }
+            }))?)
+            .await
+            .ctx("create from the published snapshot")?;
+        ensure!(
+            state(&restored) == "running",
+            "the restored sandbox answers `{}`",
+            state(&restored)
+        );
+        id_of(&restored)
+    })?;
+    crate::node::until("the snapshot's source ends", SETTLE, || {
+        cell.live_vmms() == 1
+    })?;
+    differential(&cell, &client, &id)
+}
+
+/// The lines of the guest's log so far.
+async fn logged(
+    client: &agentrun_sdk::Client,
+    id: &agentrun_sdk::SandboxId,
+) -> Result<u64, String> {
+    let (code, out) = exec(
+        client,
+        id,
+        &["/bin/sh", "-c", "wc -l < /dev/shm/rounds.log"],
+    )
+    .await?;
+    ensure!(code == 0, "the log's count answered {code}");
+    out.trim().parse().ctx("the log's line count")
+}
+
+/// Waits until the guest's log holds `lines` lines; answers how many it holds.
+async fn until_logged(
+    client: &agentrun_sdk::Client,
+    id: &agentrun_sdk::SandboxId,
+    lines: u64,
+    bound: Duration,
+) -> Result<u64, String> {
+    let deadline = std::time::Instant::now() + bound;
+    loop {
+        let now = logged(client, id).await?;
+        if now >= lines {
+            return Ok(now);
+        }
+        ensure!(
+            std::time::Instant::now() < deadline,
+            "the writer logged {now} of {lines} steps within {} s",
+            bound.as_secs()
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// The rounds the source's control process logged for `id` since its log held `from` bytes.
+fn rounds_logged(log: &str, from: usize, id: &agentrun_sdk::SandboxId) -> Option<u64> {
+    let sandbox = id.to_string();
+    log.get(from..)?
+        .lines()
+        .filter(|line| line.contains("a handoff's rounds ended") && line.contains(&sandbox))
+        .filter_map(|line| {
+            let plain: String = strip_colour(line);
+            let at = plain.find("rounds=")? + "rounds=".len();
+            plain[at..]
+                .split(|c: char| !c.is_ascii_digit())
+                .next()?
+                .parse()
+                .ok()
+        })
+        .next_back()
+}
+
+/// A log line without its terminal colour sequences.
+fn strip_colour(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            for end in chars.by_ref() {
+                if end.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The page a step writes: its number right-aligned in 4,095 bytes, then a newline.
+fn diff_page(step: u64) -> Vec<u8> {
+    format!("{step:>4095}\n").into_bytes()
+}
+
+/// Compares a file of `DIFF_PAGES` pages with the last step its log names for each page (a page
+/// no step names is zero); answers the pages that differ.
+fn diff_file(name: &str, bytes: &[u8], last: &[Option<u64>]) -> Result<(), String> {
+    ensure!(
+        bytes.len() == DIFF_PAGES * DIFF_PAGE,
+        "the {name} file holds {} bytes, not {}",
+        bytes.len(),
+        DIFF_PAGES * DIFF_PAGE
+    );
+    let zero = vec![0u8; DIFF_PAGE];
+    let wrong: Vec<String> = bytes
+        .chunks(DIFF_PAGE)
+        .zip(last)
+        .enumerate()
+        .filter_map(|(page, (held, step))| {
+            let wanted = step.map_or_else(|| zero.clone(), diff_page);
+            (held != wanted.as_slice()).then(|| {
+                let shown = String::from_utf8_lossy(held)
+                    .trim()
+                    .chars()
+                    .take(12)
+                    .collect::<String>();
+                format!("page {page}: wanted step {step:?}, holds `{shown}`")
+            })
+        })
+        .collect();
+    ensure!(
+        wrong.is_empty(),
+        "{} pages of the {name} file differ from the guest's log: {}",
+        wrong.len(),
+        wrong.iter().take(5).cloned().collect::<Vec<_>>().join("; ")
+    );
+    Ok(())
+}
+
+/// The rounds differential of a running sandbox `id`: its writer runs while an evacuation moves
+/// it with rounds, then the target's memory and disk files equal what the guest's log says.
+fn differential(
+    cell: &Cell,
+    client: &agentrun_sdk::Client,
+    id: &agentrun_sdk::SandboxId,
+) -> Outcome {
+    cell.block_on(async {
+        let agent = client.agent(id).await.ctx("connect to the guest agent")?;
+        agent
+            .upload_bytes(
+                "/dev/shm/rounds-writer.sh",
+                DIFF_WRITER.as_bytes(),
+                &agentrun_sdk::data_plane::UploadOptions::default(),
+            )
+            .await
+            .ctx("upload the writer")?;
+        let (code, out) = exec(client, id, &["/bin/sh", "-c", DIFF_START]).await?;
+        ensure!(code == 0, "the writer's start answered {code}: {out}");
+        until_logged(client, id, 200, SETTLE).await.map(drop)
+    })?;
+    let source = busy_node(cell).ok_or("no node runs the sandbox")?;
+    let from = cell.nodes[source].control_log().len();
+    let answer = evacuate(cell, &cell.nodes[source].setup.name, 120)?;
+    ensure!(
+        answer.status < 300,
+        "the evacuation is refused: {} {}",
+        answer.status,
+        answer.body
+    );
+    let mut most = 0;
+    crate::node::until(
+        "the source empties and the target runs",
+        Duration::from_secs(180),
+        || {
+            most = most.max(cell.live_vmms());
+            cell.nodes[source].live_vmms() == 0 && cell.live_vmms() == 1
+        },
+    )?;
+    ensure!(most <= 1, "{most} VMMs ran the sandbox at once");
+    let rounds = rounds_logged(&cell.nodes[source].control_log(), from, id);
+    cell.block_on(async {
+        until_state(client, id, &["running"], SETTLE).await?;
+        // The writer runs on in the target before it is stopped.
+        let moved = logged(client, id).await?;
+        until_logged(client, id, moved + 50, SETTLE).await?;
+        let (code, _) = exec(client, id, &["/bin/sh", "-c", "touch /dev/shm/rounds.stop"]).await?;
+        ensure!(code == 0, "the stop answered {code}");
+        let deadline = std::time::Instant::now() + SETTLE;
+        loop {
+            let (code, _) = exec(
+                client,
+                id,
+                &["/bin/sh", "-c", "test -e /dev/shm/rounds.done"],
+            )
+            .await?;
+            if code == 0 {
+                break;
+            }
+            ensure!(
+                std::time::Instant::now() < deadline,
+                "the writer did not stop within {} s",
+                SETTLE.as_secs()
+            );
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        // The disk file read past the page cache, from the target's device.
+        let (code, out) = exec(
+            client,
+            id,
+            &[
+                "/bin/sh",
+                "-c",
+                "dd if=/var/tmp/rounds.disk of=/dev/shm/rounds.disk.read bs=4096 iflag=direct 2>&1",
+            ],
+        )
+        .await?;
+        ensure!(code == 0, "the disk's read answered {code}: {out}");
+        let agent = client.agent(id).await.ctx("connect to the moved guest")?;
+        let log = agent
+            .download_bytes("/dev/shm/rounds.log")
+            .await
+            .ctx("download the log")?;
+        let done = agent
+            .download_bytes("/dev/shm/rounds.done")
+            .await
+            .ctx("download the writer's end")?;
+        let memory = agent
+            .download_bytes("/dev/shm/rounds.mem")
+            .await
+            .ctx("download the memory file")?;
+        let disk = agent
+            .download_bytes("/dev/shm/rounds.disk.read")
+            .await
+            .ctx("download the disk file")?;
+        let steps: u64 = String::from_utf8_lossy(&done)
+            .trim()
+            .parse()
+            .ctx("the writer's step count")?;
+        let mut last_memory = vec![None; DIFF_PAGES];
+        let mut last_disk = vec![None; DIFF_PAGES];
+        let text = String::from_utf8_lossy(&log);
+        let mut count = 0u64;
+        for line in text.lines() {
+            let fields: Vec<u64> = line
+                .split_whitespace()
+                .map(str::parse)
+                .collect::<Result<_, _>>()
+                .ctx("a log line")?;
+            ensure!(
+                fields.len() == 3 && fields[0] == count,
+                "log line {count} is `{line}`: the log lost or reordered a step"
+            );
+            let (m, d) = (fields[1] as usize, fields[2] as usize);
+            ensure!(
+                m < DIFF_PAGES && d < DIFF_PAGES,
+                "log line `{line}` names no page"
+            );
+            last_memory[m] = Some(count);
+            last_disk[d] = Some(count);
+            count += 1;
+        }
+        ensure!(
+            count == steps,
+            "the log holds {count} steps and the writer ended after {steps}"
+        );
+        diff_file("memory", &memory, &last_memory)?;
+        diff_file("disk", &disk, &last_disk)?;
+        // The data is checked first: a move without rounds must keep it too.
+        let rounds = rounds.ok_or(format!(
+            "memory and disk equal the guest's log after {steps} steps, but the source logged no rounds of the sandbox's handoff"
+        ))?;
+        ensure!(rounds >= 1, "the handoff took {rounds} rounds");
+        println!("  {steps} steps, {rounds} rounds; memory and disk equal the guest's log");
         Ok(())
     })
 }

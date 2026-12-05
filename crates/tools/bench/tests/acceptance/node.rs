@@ -773,6 +773,11 @@ impl Node {
         Ok(())
     }
 
+    /// A real node's control process's log so far; empty where it has none.
+    pub fn control_log(&self) -> String {
+        std::fs::read_to_string(log_path(&self.root, "control")).unwrap_or_default()
+    }
+
     /// Whether a real node's control process logged `what`.
     pub fn control_log_holds(&self, what: &str) -> bool {
         std::fs::read_to_string(log_path(&self.root, "control"))
