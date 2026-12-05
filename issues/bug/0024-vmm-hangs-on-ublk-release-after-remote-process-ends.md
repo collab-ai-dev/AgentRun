@@ -3,7 +3,7 @@ id: 24
 title: "A VMM restored over ublk devices hangs on exit once its remote process is gone; the devices stay"
 type: bug
 labels: [type/bug, area/remote, area/vmm, priority/p2]
-status: open
+status: closed
 opened: 2026-12-04
 milestone: M8
 ---
@@ -69,7 +69,7 @@ end or by the next process's take-back.
 
 ## Acceptance criteria
 
-- [ ] After a real R3 run and its cleanup, no Firecracker process and no ublk device of the run
+- [x] After a real R3 run and its cleanup, no Firecracker process and no ublk device of the run
       remain.
 
 ## References
@@ -102,4 +102,18 @@ before it removes the directory (its start deletes recorded devices whose server
 `DEL_DEV` of the recorded IDs; neither is verified yet.
 
 Not yet verified: a real Firecracker R3 run on the Lima VM, then `ps` and `ls /dev/ublkb*`.
+
+## Resolution
+
+Verified on the Lima VM `agentrun` (aarch64, nested KVM), Firecracker v1.18.0-dev with the remote
+process serving ublk devices, at `208e214` plus the harness fix (`df5b339`): `r3.migration.running`,
+`r3.migration.paused`, `r3.migration.interrupted-source` and `r3.evacuation` passed (4 of 4, 17 to
+36 s each), and after the harness's cleanup `ps` showed no Firecracker process and `/dev/ublkb*`
+held no device. The VMMs now end while their remote process still serves their devices, so no
+`bdev_release` waits on a folio no server will unlock.
+
+The product path stays as the design has it: a device whose server dies is kept for recovery by
+the next remote process, never deleted, and a stopping process leaves its kept devices with their
+records for the next one. A cleanup that removes a node's directory with devices still kept would
+leave them until a reboot; the harness no longer does that, since every VMM ends first.
 
