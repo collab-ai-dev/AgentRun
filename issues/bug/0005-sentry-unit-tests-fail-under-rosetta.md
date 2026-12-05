@@ -6,6 +6,8 @@ labels: [type/bug, area/sentry, platform/x86_64, priority/p3, needs/x86-kvm]
 status: closed
 opened: 2026-12-04
 milestone: M10
+closed: 2026-12-05
+resolution: fixed in 9172e0d (the tests skip calls a translator lacks; the static PIE load bias the TCG run found)
 ---
 
 ## Summary

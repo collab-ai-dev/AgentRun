@@ -6,6 +6,8 @@ labels: [type/feature, area/remote, area/node, priority/p2]
 status: closed
 opened: 2026-12-04
 milestone: M8
+closed: 2026-12-05
+resolution: fixed in cc9b1d6 and 3414346 (rounds placed into a part over the image, which the restore maps)
 ---
 
 ## Summary

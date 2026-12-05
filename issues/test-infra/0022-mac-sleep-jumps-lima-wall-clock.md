@@ -6,6 +6,8 @@ labels: [type/test-infra, area/harness, platform/macos, priority/p3]
 status: closed
 opened: 2026-12-04
 milestone: none
+closed: 2026-12-05
+resolution: fixed in e729681 and 933dce7 (a watcher counts the wall clock's steps; the runner holds caffeinate on macOS)
 ---
 
 ## Summary

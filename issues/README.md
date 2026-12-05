@@ -150,3 +150,4 @@ GitHub be the record; do one or the other for all issues, not a mix.
 | [0026](feature/0026-flat-memory-image-build.md) | feature | Flat memory image build: the settling loop's fill of a remote part remains | open | p2 | M3 |
 | [0027](bug/0027-later-handoff-candidate-restores-without-the-closure.md) | bug | A later candidate of a peers-only handoff restores without importing the closure | closed | p1 | M8 |
 | [0028](test-infra/0028-rounds-differential-scenario-not-built.md) | test-infra | The rounds differential scenario has no acceptance implementation | open | p2 | M8 |
+| [0029](feature/0029-boot-line-reclaim-page-reporting-kernel-features.md) | feature | The cold boot's command line has no DAMON reclaim, page reporting or kernel features; a restore's hello no reclaim age | open | p2 | M1 |

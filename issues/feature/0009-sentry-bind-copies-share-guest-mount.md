@@ -6,6 +6,8 @@ labels: [type/feature, area/sentry, priority/p3]
 status: closed
 opened: 2026-12-04
 milestone: S5
+closed: 2026-12-05
+resolution: fixed in 208e214 (a copy shares its source's guest mount until a remount changes its flags)
 ---
 
 ## Summary

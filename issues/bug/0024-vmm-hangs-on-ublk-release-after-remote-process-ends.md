@@ -6,6 +6,8 @@ labels: [type/bug, area/remote, area/vmm, priority/p2]
 status: closed
 opened: 2026-12-04
 milestone: M8
+closed: 2026-12-05
+resolution: fixed in df5b339 (the harness ends a real node's VMMs before its remote process); verified on real Firecracker
 ---
 
 ## Summary
