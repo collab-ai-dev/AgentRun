@@ -86,6 +86,20 @@ impl ProofVmm {
     pub(crate) fn pid(&self) -> u32 {
         self.child.id()
     }
+
+    /// Waits up to `bound` for the VMM to exit; answers its status, or none while it runs.
+    pub(crate) fn wait_exit(&mut self, bound: Duration) -> Option<std::process::ExitStatus> {
+        let deadline = Instant::now() + bound;
+        loop {
+            if let Ok(Some(status)) = self.child.try_wait() {
+                return Some(status);
+            }
+            if Instant::now() > deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
 }
 
 impl Drop for ProofVmm {
@@ -486,13 +500,23 @@ impl Drop for LoopDevice {
     }
 }
 
-/// The size of the pmem device proof's backing.
-const PMEM_PROOF_BYTES: u64 = 2 << 20;
+/// How long the pmem device proof's guest has to boot, run its program and end.
+const PMEM_PROOF_RUN: Duration = Duration::from_secs(30);
 
-/// The pmem device proof (optional): a VM boots on `kernel` (with the tools drive `tools` where
-/// the node names one) with a read-only pmem device over a loop device of 2 MiB, which the VMM
-/// sizes with `BLKGETSIZE64`, and runs. Answers what it found, or why it fails. The VM, the loop
-/// device and its backing are gone before it answers.
+/// The pmem device proof's guest: its root is the read-only pmem device, mounted with DAX; its
+/// init, a shell of the tools drive run from that device, runs one more program from it and
+/// exits, so the kernel panics and reboots after 1 s, which ends the VMM cleanly.
+const PMEM_PROOF_BOOT_ARGS: &str = "console=off panic=1 reboot=k root=/dev/pmem0 ro \
+     rootfstype=erofs rootflags=dax=always init=/agentrun/bin/sh -- -c \
+     \"/agentrun/bin/cat /agentrun/bin/busybox >/dev/null\"";
+
+/// The pmem device proof (optional): a guest boots on `kernel` from the tools drive `tools`,
+/// attached as a read-only pmem device over a loop device (which the VMM sizes with
+/// `BLKGETSIZE64`) and mounted with DAX, runs programs from it and ends, and the VMM exits
+/// cleanly. A host whose KVM cannot serve a read-only pmem device's DAX mapping to the guest (an
+/// access it cannot emulate) ends the VMM with an error instead. Without a tools drive no guest
+/// can run from the device and the proof does not run. Answers what it found, or why it fails.
+/// The VMM and the loop device are gone before it answers.
 pub fn pmem_device(
     binary: &Path,
     kernel: &Path,
@@ -500,42 +524,47 @@ pub fn pmem_device(
     dir: &Path,
     runtime: &Handle,
 ) -> std::result::Result<String, String> {
+    let tools = tools.ok_or(
+        "no proof ran: vmm.tools_drive names no tools drive for a guest to run from a pmem device",
+    )?;
     fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
-    let backing = dir.join("pmem.img");
-    fs::File::create(&backing)
-        .and_then(|file| file.set_len(PMEM_PROOF_BYTES))
-        .map_err(|error| format!("{}: {error}", backing.display()))?;
-    let answer = (|| {
-        let device = LoopDevice::attach(&backing)?;
-        // The VMM ends before the loop device is detached.
-        let vmm = ProofVmm::start(binary, dir, &["--enable-pci"], runtime)
-            .map_err(|error| format!("the proof's VMM did not start: {error}"))?;
-        let pmem = ApiCall::Pmem(Pmem {
+    let device = LoopDevice::attach(tools)?;
+    // The VMM ends before the loop device is detached.
+    let mut vmm = ProofVmm::start(binary, dir, &["--enable-pci"], runtime)
+        .map_err(|error| format!("the proof's VMM did not start: {error}"))?;
+    let calls = [
+        ApiCall::MachineConfig(MachineConfig {
+            vcpu_count: 1,
+            mem_size_mib: DEVICE_PROOF_MEM_MIB,
+            smt: false,
+            track_dirty_pages: false,
+        }),
+        ApiCall::BootSource(BootSource {
+            kernel_image_path: kernel.display().to_string(),
+            boot_args: PMEM_PROOF_BOOT_ARGS.to_owned(),
+        }),
+        ApiCall::Pmem(Pmem {
             id: "proof".into(),
             path_on_host: device.path.display().to_string(),
             root_device: false,
             read_only: true,
-        });
-        boot_probe_guest(&vmm, &probe_guest_calls(kernel, tools, false, vec![pmem]))?;
-        let info: InstanceInfo = vmm
-            .client
-            .get(&ApiCall::GetInstanceInfo, REQUEST_BOUND)
-            .map_err(|error| format!("read the VM's state: {error}"))?;
-        if info.state != InstanceInfo::RUNNING {
-            return Err(format!(
-                "the VM is {}, not {}",
-                info.state,
-                InstanceInfo::RUNNING
-            ));
-        }
-        Ok(format!(
-            "a VM runs with a pmem device over {} of {} MiB",
-            device.path.display(),
-            PMEM_PROOF_BYTES >> 20
-        ))
-    })();
-    let _ = fs::remove_file(&backing);
-    answer
+        }),
+        ApiCall::InstanceStart,
+    ];
+    boot_probe_guest(&vmm, &calls)?;
+    match vmm.wait_exit(PMEM_PROOF_RUN) {
+        Some(status) if status.success() => Ok(format!(
+            "a guest ran programs from a read-only pmem device over {} mounted with DAX and ended",
+            device.path.display()
+        )),
+        Some(status) => Err(format!(
+            "the VMM ended with {status} while its guest ran from a read-only pmem device mounted with DAX"
+        )),
+        None => Err(format!(
+            "the guest did not end within {} s of its boot from a read-only pmem device",
+            PMEM_PROOF_RUN.as_secs()
+        )),
+    }
 }
 
 /// The MAC of the TAP queue proof's NIC: locally administered.

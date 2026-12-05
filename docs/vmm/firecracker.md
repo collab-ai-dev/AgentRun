@@ -131,7 +131,7 @@ The node gives the first NIC's queue at descriptor 3, then one per NIC.
 | Item | Specification |
 |---|---|
 | Behavior | A pmem backing file is sized by [Block device size](#block-device-size): `BLKGETSIZE64` for a block device, `lseek(SEEK_END)` for a regular file; an error fails the device, never panics |
-| Proof | Boot a VM with a pmem device over a loop device of 2 MiB (capability `firecracker_pmem_device`) |
+| Proof | Boot a guest from the tools drive attached as a read-only pmem device over a loop device and mounted with DAX; the guest runs programs from it and ends, and the VMM exits cleanly (capabilities `firecracker_pmem_device` and `lower_dax`). A host whose KVM cannot serve a read-only pmem device's DAX mapping ends the VMM with an error, and the proof fails |
 
 ## vCPU threads in a prepared cgroup
 

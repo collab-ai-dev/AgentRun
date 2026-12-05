@@ -481,3 +481,33 @@ fn a_version_s_start_shapes_its_vm() {
     let root = read_registered(&reads(&node), unready, u64::MAX).unwrap();
     assert!(node.engine().registered_pull(root).is_err());
 }
+
+#[test]
+fn a_registered_template_s_images_take_the_transport_the_node_decided() {
+    for lower_dax in [false, true] {
+        let node = FakeNode::local_with(|settings| {
+            settings.guest_base = Some(base());
+            settings.lower_dax = lower_dax;
+        });
+        let published = publish(&node, 2);
+        let template = RegisteredTemplate::from_reference(&published.reference).unwrap();
+        let root = read_registered(&reads(&node), template, u64::MAX).unwrap();
+        let pulled = node.engine().registered_pull(root);
+        if lower_dax {
+            // The images are pmem, which the simulated VMM does not attach: refused before
+            // anything is pulled.
+            let refused = pulled.unwrap_err();
+            assert!(
+                matches!(refused, crate::error::EngineError::Unsupported { .. })
+                    && refused.to_string().contains("pmem"),
+                "{refused}"
+            );
+        } else {
+            let pull = pulled.unwrap();
+            let overlay = pull.template.spec.overlay.as_ref().unwrap();
+            assert_eq!(overlay.transport, agentrun_vmm_ir::OverlayTransport::Block);
+        }
+        // A startup build maps the images as pmem only where the VMM attaches pmem.
+        assert!(!node.engine().startup_image_facts().pmem);
+    }
+}

@@ -391,8 +391,16 @@ with `PUT /written-pages` `pagemap` and tracking on; a third VMM then loads the 
 
 ### Which proof decides `lower_dax`, and what a proved feature turns on
 
-**Reading taken**: `lower_dax` ("the VMM attaches pmem") takes the answer of the `firecracker_pmem_device` proof: a VM boots with
-a read-only pmem device over a 2 MiB loop device. Read advice is proved by a VMM that keeps `random` advice asked before any load,
+**Reading taken**: `lower_dax` ("the VMM attaches pmem") takes the answer of the `firecracker_pmem_device` proof. **Found since**:
+a proof that only booted a VM with a read-only pmem device over a 2 MiB loop device held on the nested aarch64 host (Lima `vz` on an
+Apple M3, Linux 7.0 as the guest's hypervisor), where a guest that runs a program from a read-only pmem device mounted with DAX ends
+its VMM: `KVM_RUN` fails with `ENOSYS` ("KVM failed to emulate an instruction") at the first exec from the device. The same image runs
+without DAX, and with DAX over a writable pmem device. A lower image is shared by every guest over it, so it is never attached
+writable. **Reading taken**: the proof boots a guest from the tools drive attached as a read-only pmem device over a loop device,
+mounted with DAX; the guest's init, run from the device, runs one more program from it and exits, the kernel reboots, and the VMM
+must exit cleanly within 30 s. Both capabilities take that answer, since a served image as pmem is mapped the same way; a node with
+no tools drive runs no such proof and attaches no pmem. Its answer is kept under a name of its own, so an answer an earlier proof kept
+is not read. Read advice is proved by a VMM that keeps `random` advice asked before any load,
 and direct I/O by a VMM that holds a 1 MiB loop drive `O_DIRECT`. A proved feature only allows its path. Proving rounds or the
 pagemap does not turn dirty-page tracking on: a node whose snapshot mode loads its VMs untracked (`anon`) takes no rounds and lends
 no pagemap, whatever the proofs found.

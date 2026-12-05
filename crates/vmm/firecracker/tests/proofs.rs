@@ -537,19 +537,30 @@ fn the_read_advice_proof_arms_random_advice_before_any_load() {
     assert!(!read_advice(&refused.binary, refused.dir.path(), runtime.handle()).unwrap());
 }
 
-/// The pmem proof needs a loop device: off Linux, or without `losetup`, it fails before any VMM.
+/// The pmem proof boots its guest from the tools drive: without one it does not run, and without
+/// a loop device over the drive (off Linux, or without `losetup`) it fails before any VMM.
 #[test]
-fn a_pmem_proof_without_a_loop_device_fails_and_leaves_no_backing() {
+fn a_pmem_proof_without_a_tools_drive_or_a_loop_device_fails_before_any_vmm() {
     let runtime = runtime();
     let dir = tempfile::tempdir().unwrap();
     let kernel = dir.path().join("vmlinux");
     let missing = dir.path().join("no-such-binary");
     let why = pmem_device(&missing, &kernel, None, dir.path(), runtime.handle()).unwrap_err();
+    assert!(why.starts_with("no proof ran:"), "{why}");
+    let tools = dir.path().join("tools.erofs");
+    std::fs::write(&tools, vec![0; 4096]).unwrap();
+    let why = pmem_device(
+        &missing,
+        &kernel,
+        Some(&tools),
+        dir.path(),
+        runtime.handle(),
+    )
+    .unwrap_err();
     assert!(
         why.contains("loop device") || why.contains("losetup") || why.contains("did not start"),
         "{why}"
     );
-    assert!(!dir.path().join("pmem.img").exists());
 }
 
 #[test]

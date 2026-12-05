@@ -95,12 +95,15 @@ impl Proof {
             Proof::ReadAdvice => "read-advice",
             Proof::Rounds => "rounds",
             Proof::Pagemap => "pagemap",
-            Proof::PmemDevice => "pmem-device",
+            // Named after what it runs: a guest from a read-only pmem device mounted with DAX.
+            // An answer kept under an earlier proof's name is not read.
+            Proof::PmemDevice => "pmem-dax",
         }
     }
 
-    /// The capabilities its answer decides: the pmem device proof's VMM attaches pmem, which is
-    /// what a lower layer as DAX needs too.
+    /// The capabilities its answer decides: the pmem device proof's guest runs from a read-only
+    /// pmem device mounted with DAX, which is what a lower layer as DAX, and a served image as
+    /// pmem, ask of the VMM and its host.
     const fn capabilities(self) -> &'static [HostCapability] {
         match self {
             Proof::TapQueue => &[HostCapability::FirecrackerTapQueue],

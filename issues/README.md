@@ -156,3 +156,4 @@ GitHub be the record; do one or the other for all issues, not a mix.
 | [0032](bug/0032-rounds-handoff-target-misses-guest-pages.md) | bug | A running handoff with rounds on real Firecracker loses guest pages: the target's VMM panics at resume | closed | p0 | M8 |
 | [0033](bug/0033-paused-handoff-of-served-restore-stalls-at-target.md) | bug | A paused handoff of a guest restored over served devices stalls at the target after the closure's import | closed | p1 | M8 |
 | [0034](bug/0034-layered-restore-capture-gives-back-layer-pages.md) | bug | A capture of a guest restored over memory layers gives back the pages its layers map: the next resume panics | closed | p0 | M1 |
+| [0035](bug/0035-lower-dax-decided-but-never-used.md) | bug | Overlay images are never pmem although lower_dax is decided, and the pmem proof holds where DAX pmem ends the guest's VMM | closed | p1 | M7 |

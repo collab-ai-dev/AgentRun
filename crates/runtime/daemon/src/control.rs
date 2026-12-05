@@ -11,7 +11,9 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use agentrun_agent_link::LinkConfig;
-use agentrun_capability::{CapabilityFamily, DoctorReport, HostCapabilities, HostProber, Process};
+use agentrun_capability::{
+    CapabilityFamily, DoctorReport, HostCapabilities, HostCapability, HostProber, Process,
+};
 use agentrun_error::BoxError;
 use agentrun_identity::{InstanceId, NodeId, Uuid};
 use agentrun_launch::{
@@ -898,6 +900,9 @@ impl<B: Backend> ControlProcess<B> {
                 .await
                 .map_err(|error| DaemonError::refused(format!("the probes ended: {error}")))??
         };
+        // A template's overlay images are pmem devices mounted with DAX where the node decided
+        // `lower_dax`: the VMM attaches pmem and the node holds each image decoded.
+        settings.lower_dax = qualified.capabilities.is_enabled(HostCapability::LowerDax);
 
         progress.enter("read the credentials, resolve the instance, load the owner lease key");
         let node_id = NodeId::parse(if node.node_id.is_empty() {

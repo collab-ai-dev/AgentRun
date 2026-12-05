@@ -850,7 +850,7 @@ fn host_path(path: &Path) -> Result<HostPath> {
 }
 
 /// The template's VM: the kit's runtime, tools drive and default size, its writable disk over
-/// `upper` and its lowers as read-only drives.
+/// `upper` and its lowers over `transport`.
 fn template_spec(
     kit: &GuestKit,
     upper: &Decoded,
@@ -858,6 +858,7 @@ fn template_spec(
     direct: Vec<String>,
     size: Size,
     sentry: bool,
+    transport: OverlayTransport,
 ) -> Result<VmSpec> {
     let boot = BootShape::at_create(size, None, None).map_err(|e| invalid(e.to_string()))?;
     let images = lowers
@@ -889,7 +890,7 @@ fn template_spec(
         overlay: Some(OverlayStack {
             images,
             direct,
-            transport: OverlayTransport::Block,
+            transport,
         }),
         data_disks: Vec::new(),
         filesystems: Vec::new(),
@@ -1105,6 +1106,7 @@ impl<D: Driver + 'static> Engine<D> {
             root.direct.clone(),
             device_only,
             sentry.is_some(),
+            crate::entry::registered::image_transport(&core.settings),
         )?;
         let probe = VmDescription::new(probe).map_err(|error| invalid(error.to_string()))?;
         check_description(&probe, core.driver.capabilities(), &HostProofs::ALL)
@@ -1116,6 +1118,7 @@ impl<D: Driver + 'static> Engine<D> {
             root.direct,
             kit.default_size,
             sentry.is_some(),
+            crate::entry::registered::image_transport(&core.settings),
         )?;
         VmDescription::new(spec.clone()).map_err(|error| invalid(error.to_string()))?;
         let identity_value =

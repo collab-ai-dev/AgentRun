@@ -565,14 +565,14 @@ most 4 builds at once (a fifth is refused `capacity_unavailable`, retryable), an
 
 ### The parts of a startup build the node does not run yet
 
-- **Images as pmem.** A registered template's pull builds its VM with the images as read-only drives; the build boots it the same
-  way. Mapping the decoded images (or the devices that serve them) as pmem for the build, the hydration fill before a build over a
-  VMM that maps no served device, and `build_fill_stall_secs` are not written. **Reading taken** on `hydrate: false`: the node
+- **Images as pmem.** Built where the node decided `lower_dax`: a template's VM (node-configured or registered) attaches its
+  decoded images as read-only pmem devices the guest mounts with DAX, else as read-only drives, and a startup build boots them the
+  same way. The hydration fill before a build over a VMM that maps no served device, and `build_fill_stall_secs`, are not written:
+  no build is in that case, as below. **Reading taken** on `hydrate: false`: the node
   decides how a build maps its images from three facts: it lays an overlay root's images out as pmem and its VMM attaches pmem; it
   holds every image decoded; its VMM maps a served device as pmem. A build that would fill its images first (pmem, not every image
-  decoded, no served device as pmem) refuses `hydrate: false` as `unsupported` before it starts. This node lays a registered
-  template's images out as drives, and its pull decodes every image before the VM boots, so no build is in that case today:
-  `hydrate: false` is accepted and fills nothing, as before. The refusal follows the facts once the node maps images as pmem.
+  decoded, no served device as pmem) refuses `hydrate: false` as `unsupported` before it starts. This node's pull decodes every
+  image before the VM boots, so no build is in that case today: `hydrate: false` is accepted and fills nothing.
 - **The backend's shed.** Built: the driver has a shed call. Firecracker runs one free page hinting run (start with
   `acknowledge_on_stop`, the status read every 5 ms until it reads done, a stop past the bound); a guest whose balloon hints
   nothing, or a restored guest, refuses it (`not_applied`). Cloud Hypervisor waits until the leaf's anonymous memory (`memory.stat`

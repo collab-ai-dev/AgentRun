@@ -41,8 +41,16 @@ use crate::subsystems::{PublicationReads, ResolvedTemplate, TemplateHooks};
 /// The most images a root names besides itself: 4 layers and an image of metadata.
 const MAX_IMAGES: usize = 5;
 
-/// How a registered template's VM attaches its overlay root's images: read-only drives.
-pub(crate) const IMAGE_TRANSPORT: OverlayTransport = OverlayTransport::Block;
+/// How a template's VM attaches its overlay root's images: as pmem devices where the node
+/// decided `lower_dax`, otherwise as read-only drives. A node lays a template out only over
+/// images it holds decoded, so the decision alone chooses.
+pub(crate) fn image_transport(settings: &crate::settings::EngineSettings) -> OverlayTransport {
+    if settings.lower_dax {
+        OverlayTransport::Pmem
+    } else {
+        OverlayTransport::Block
+    }
+}
 
 /// A file of the tools pool a version pins: a tools image or a kernel, by digest.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -494,7 +502,7 @@ impl<D: Driver + 'static> Engine<D> {
                 let overlay = OverlayStack {
                     images,
                     direct: direct.clone(),
-                    transport: IMAGE_TRANSPORT,
+                    transport: image_transport(&core.settings),
                 };
                 (runtime, RootLayout::OverlayUpper, Some(overlay), kernel)
             }

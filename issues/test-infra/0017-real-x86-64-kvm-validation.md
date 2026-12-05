@@ -25,6 +25,7 @@ development Mac.
 | PVM | `r3.cloud-hypervisor-pvm` and PVM qualification | `docs/vmm/pvm.md` |
 | Mobility | `r3.migration.running` with the rounds' part taken: a restored guest whose template image the target holds decoded, its rounds placed into a part the restore maps (issue 0008) | `docs/lifecycle/migration.md` |
 | Devices | PCI with MSI/MSI-X interrupts (disabled with `pci=nomsi` on the nested host; see issue 0001) | `docs/vmm/host-qualification.md` |
+| Devices | Overlay images as read-only pmem mounted with DAX: the pmem device proof holding, and R1 passing with the lowers as pmem (the nested host fails the proof; issue 0035) | `docs/vmm/firecracker.md` ("Pmem size"), `docs/node/disks/roots.md` |
 | Scale | `r1.burst.1000` (1,000 creates of 2 vCPU / 4 GiB guests within the start bound) and density figures | `docs/implementation/benchmarks.md`, `docs/architecture/budgets.md` |
 | Publication | A template publication whose root the remote process serves from a device: the frozen cut, the pin of the device and the encode over it, on Firecracker and Cloud Hypervisor (issue 0012) | `docs/node/disks/chains.md` ("Frozen cuts") |
 

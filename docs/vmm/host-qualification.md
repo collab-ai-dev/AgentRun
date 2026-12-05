@@ -62,7 +62,7 @@ unimplemented when a template names it.
 | `firecracker_direct_io` | control | optional (`direct_io_block_devices`, `on`) | A loop drive opens `O_DIRECT` | Host block devices use the page cache |
 | `firecracker_discard` | control | optional (`discard_writable_drives`, `on`) | A writable `Async` drive with discard | No drive offers discard |
 | `firecracker_memory_device` | control | optional (`vmm.firecracker.memory_device`, `auto`) | A snapshot loads with its memory file on a block device: the VMM sizes a memory file that is a block device with `BLKGETSIZE64` and seeks no hole of it ([vmm/firecracker.md](firecracker.md#block-device-size)). The proof boots a small VM, pauses and snapshots it, and loads the snapshot with its memory on a loop device; the answer is kept per binary and kernel | No restore takes remote memory on this node |
-| `firecracker_pmem_device` | control | optional (`pmem_device`, `auto`) | Pmem over a loop device | No served image is a pmem device |
+| `firecracker_pmem_device` | control | optional (`pmem_device`, `auto`) | A guest runs from a read-only pmem device over a loop device, mounted with DAX | No served image is a pmem device |
 | `firecracker_vcpu_resize` | control | optional (`vcpu_resize`, `auto`) | The vCPU cgroup proof | No resizable sandbox starts |
 | `firecracker_memory_hotplug`, `firecracker_memory_unplug` | control | optional (`auto`) | One VM plugs and unplugs one 128 MiB step within 5 s | No sandbox whose memory grows, or shrinks, starts |
 | `firecracker_rounds` | control | optional (`rounds`, `auto`) | Two harvests on a probe VM | A running migration stops its guest once, with no rounds |
@@ -72,7 +72,7 @@ unimplemented when a template names it.
 | `process_landlock` | network, remote, egress workers | optional (`node.landlock`, `off`) | As `landlock` | Those processes hold no ruleset |
 | `cgroup_io`, `cgroup_pids` | control | optional (`auto`) | The root delegates the controller | The controller is not enabled |
 | `userfaultfd` | control | optional (`remote_memory.userfaultfd`, `off`) | `/dev/userfaultfd` and missing-fault support | No pager (no plan takes one) |
-| `lower_dax` | control | optional (`remote_block.lower_dax`, `auto`) | The VMM attaches pmem | Overlay images are block devices |
+| `lower_dax` | control | optional (`remote_block.lower_dax`, `auto`) | The pmem device proof: a guest runs from a read-only pmem device mounted with DAX | Overlay images are block devices |
 | `ublk_worker_recovery` | remote | optional (`auto`) | `UBLK_F_USER_RECOVERY` with re-issue | A device whose worker dies fails its I/O |
 | `ublk_user_copy` | remote | optional (`auto`) | `UBLK_F_USER_COPY` | Each queue holds a buffer per tag |
 | `ublk_update_size` | remote | optional (`auto`) | `UBLK_F_UPDATE_SIZE` | A kept disk device serves only a disk of its own size |

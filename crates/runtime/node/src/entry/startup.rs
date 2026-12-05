@@ -52,7 +52,7 @@ use serde::{Deserialize, Serialize};
 use snafu::ResultExt;
 
 use crate::engine::Engine;
-use crate::entry::registered::IMAGE_TRANSPORT;
+use crate::entry::registered::image_transport;
 use crate::entry::{CreateRequest, StartOptions, StartSource, live_row};
 use crate::error::{EngineError, Result, StoreSnafu};
 use crate::restore::guest_failure;
@@ -265,7 +265,8 @@ impl<D: Driver + 'static> Engine<D> {
     pub fn startup_image_facts(&self) -> ImageFacts {
         let matrix = self.core.driver.capabilities();
         ImageFacts {
-            pmem: IMAGE_TRANSPORT == OverlayTransport::Pmem && matrix.overlay_pmem,
+            pmem: image_transport(&self.core.settings) == OverlayTransport::Pmem
+                && matrix.overlay_pmem,
             every_image_decoded: true,
             // The node checks its descriptions against every host proof.
             pmem_over_served_device: matrix.pmem_over_served_device != Support::No,

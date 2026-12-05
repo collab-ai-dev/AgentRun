@@ -86,6 +86,11 @@ Built and unit-tested on macOS (2026-12-05); the readings are in `docs/decisions
 - **Cell's node choice (met).** The API server ranks the nodes of a class the version may take by
   the placement view's facts: placeable, reading the origin, with the build's memory free; nearest
   the template's bytes, then the most free memory. With no facts, the table rule stays.
+- **Pmem images (2026-12-06, partly met).** A template's VM attaches its decoded images as read-only
+  pmem devices mounted with DAX where the node decided `lower_dax`, and the build boots them that
+  way (issue 0035). The proof that decides it now runs a guest from a read-only DAX pmem device;
+  the nested Lima VM fails it, so pmem is off there. Open: the hydration fill before a build and
+  `build_fill_stall_secs`, which no build of this node reaches (every image is decoded first).
 - **Recorder (not started).** The build's memory is an Image encoded later by the publication, so
   no chain or memory device exists at build time for a recorder to restore from.
 

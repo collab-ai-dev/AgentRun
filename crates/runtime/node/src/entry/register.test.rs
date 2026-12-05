@@ -9,7 +9,10 @@ use agentrun_identity::{ArtifactId, ContentDigest, ObjectDigest};
 use agentrun_image_builder::{EncodeOptions, EncodedImage, RemoteImage};
 use agentrun_node_store::NodeState;
 use agentrun_vmm_driver::Driver as _;
-use agentrun_vmm_ir::{DiskAtime, GuestArch, GuestRuntime, HostPath, ImageFile, ToolsDrive};
+use agentrun_vmm_ir::{
+    DiskAtime, GuestArch, GuestRuntime, HostPath, ImageFile, OverlayTransport, ToolsDrive,
+    VmDescription,
+};
 
 use super::{
     GuestKit, RegisterOutcome, TemplateRegistration, application_of, check_template_name, hooks_of,
@@ -759,4 +762,65 @@ fn a_base_that_names_what_the_node_renders_is_refused_at_start() {
         GuestArch::X86_64,
     )
     .unwrap();
+}
+
+#[test]
+fn a_template_s_images_take_the_transport_the_node_decided() {
+    let dir = tempfile::tempdir().unwrap();
+    let decoded = |name: &str, fill: u8| super::Decoded {
+        path: dir.path().join(name),
+        digest: ObjectDigest::from_bytes([fill; 32]),
+        size: 2 * MIB,
+    };
+    let upper = decoded("upper.img", 1);
+    let lowers = [decoded("lower.erofs", 2), decoded("layer.erofs", 3)];
+    for transport in [OverlayTransport::Block, OverlayTransport::Pmem] {
+        let spec = super::template_spec(
+            &kit(dir.path()),
+            &upper,
+            &lowers,
+            Vec::new(),
+            Size::new(1, 512).unwrap(),
+            false,
+            transport,
+        )
+        .unwrap();
+        assert_eq!(spec.overlay.as_ref().unwrap().transport, transport);
+        let layout = VmDescription::new(spec).unwrap().layout();
+        let dax = layout
+            .lower_args()
+            .iter()
+            .any(|arg| arg == "agentrun_lower_dax=1");
+        assert_eq!(dax, transport == OverlayTransport::Pmem, "{transport:?}");
+        assert_eq!(
+            layout.pmem().len(),
+            if transport == OverlayTransport::Pmem {
+                2
+            } else {
+                0
+            }
+        );
+    }
+}
+
+#[test]
+fn a_node_that_decided_lower_dax_lays_its_templates_out_as_pmem_and_a_vmm_without_pmem_refuses_them()
+ {
+    let node = FakeNode::with(TemplateHooks::default(), |settings| {
+        settings.guest = Some(kit(&settings.system_dir));
+        settings.lower_dax = true;
+    });
+    let work = node.dir.path().join("work");
+    fs::create_dir_all(&work).unwrap();
+    let manifest = overlay_root(&work, &work.join("origin"), 2, 0x41);
+    // The simulated VMM attaches no pmem: the template is refused before it is held.
+    let refused = node
+        .engine()
+        .register_template(&registration(&node, "py", manifest))
+        .unwrap_err();
+    assert!(
+        matches!(refused, crate::error::EngineError::Unsupported { .. }),
+        "{refused}"
+    );
+    assert!(node.assembly.resolve_template("py").is_err());
 }

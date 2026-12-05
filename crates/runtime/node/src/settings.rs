@@ -166,6 +166,10 @@ pub struct EngineSettings {
     /// The guest base a registered template's VM is built from, with the tools its version
     /// pins; none refuses a start of a registered template the node does not hold.
     pub guest_base: Option<crate::entry::GuestBase>,
+    /// Whether a template's overlay images are attached as pmem devices the guest mounts with
+    /// DAX (`remote_block.lower_dax` as the node decided it at start), rather than as read-only
+    /// drives. Every template the node lays out holds each of its images decoded.
+    pub lower_dax: bool,
     /// `[classes]`: each class's reclaim age, which a cold boot's line carries and a restored
     /// best-effort guest's hello.
     pub classes: agentrun_node_config::ClassesSettings,
@@ -287,6 +291,7 @@ impl EngineSettings {
             fork_max: 16,
             guest: None,
             guest_base: None,
+            lower_dax: false,
             classes: agentrun_node_config::ClassesSettings::default(),
             artifact_root: None,
             diagnostics: DiagnosticsSettings::default(),
