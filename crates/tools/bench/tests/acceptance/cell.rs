@@ -287,6 +287,11 @@ fn replica_text(
         }
         _ => String::new(),
     };
+    // The most rounds a running move takes; a run may ask for another count (0: none).
+    let rounds = std::env::var("AGENTRUN_ACCEPTANCE_MIGRATION_ROUNDS")
+        .ok()
+        .and_then(|text| text.parse::<u32>().ok())
+        .unwrap_or(3);
     let mut text = format!(
         r#"[api]
 listen = "127.0.0.1:{port}"
@@ -337,7 +342,7 @@ stop_timeout_secs = 20
 restore_lease_secs = 60
 retry_attempts = 3
 retry_window_secs = 120
-rounds = 3
+rounds = {rounds}
 round_residual_mib = 32
 round_residual_ms = 200
 rounds_secs = 10

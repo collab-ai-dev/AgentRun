@@ -625,6 +625,31 @@ fn a_held_capture_after_rounds_is_published_as_the_last_generation_of_their_chai
 }
 
 #[test]
+fn a_held_capture_after_rounds_is_never_published_as_an_image_of_its_own() {
+    // A driver that names the capture's file as a whole image: the diff holds only the pages
+    // written since the last round, so it is still encoded over the rounds' chain.
+    let node = rounds_node(&[50_000, 20]);
+    node.host.inject(crate::testing::FakeFault::WholeMemory);
+    let id = node.create();
+    node.engine()
+        .handoff_pause(id, mutation(), running_handoff(8))
+        .unwrap();
+    let relayed = node.archives.handoff_rounds.lock().clone();
+    assert_eq!(relayed.len(), 2);
+    settle(&node);
+    let state = node.publisher.state.lock();
+    let last = agentrun_identity::ChainIdentity::from_bytes(*relayed[1].memory_chain.as_bytes());
+    assert_eq!(state.stop_encodes.len(), 1, "{:?}", state.stop_encodes);
+    assert_eq!(state.stop_encodes[0].1, last);
+    let plan = state
+        .steps
+        .iter()
+        .find_map(memory_plan)
+        .expect("a memory plan");
+    assert!(plan.get("sealed").is_some(), "{plan}");
+}
+
+#[test]
 fn rounds_and_their_stop_are_encoded_into_the_node_s_publication_store() {
     let node = rounds_node(&[20]);
     node.publisher.state.lock().round_encoder =

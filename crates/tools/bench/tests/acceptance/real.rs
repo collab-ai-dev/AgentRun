@@ -227,6 +227,11 @@ pub fn node_file_sections(template: &str, root: &Path, node: &str) -> Result<Str
         .boot_args
         .as_ref()
         .map_or_else(String::new, |line| format!("boot_args = {line:?}\n"));
+    // Lines a run adds to the backend's table, such as a feature turned off.
+    let boot_args = match std::env::var("AGENTRUN_ACCEPTANCE_VMM_EXTRA") {
+        Ok(extra) if !extra.is_empty() => format!("{boot_args}{}\n", extra.replace(';', "\n")),
+        _ => boot_args,
+    };
     let pool = kit.pool;
     Ok(format!(
         r#"

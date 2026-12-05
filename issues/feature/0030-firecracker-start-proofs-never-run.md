@@ -95,13 +95,14 @@ Not yet done:
 
 - `firecracker_tap_queue` has no proof (it needs a TAP and an inherited descriptor). It stays
   undecided, so a host that would fail it is not refused.
-- No proof has run on a real VMM. The tests run each proof against a fake VMM, and test the
-  daemon's decision with a fake prober and a binary that exits.
+- The proofs ran on the real VMM of the Lima VM at each node's start of the acceptance runs, and
+  a real running migration took rounds (`a handoff's rounds ended … rounds=2 end="converged"` in
+  `named.rounds-differential`, after issue 0032).
 
 ## Acceptance criteria
 
 - [x] `firecracker_rounds`: two harvests on a probe VM decide it.
-- [ ] A real running migration takes rounds (`a handoff's rounds ended` with `rounds` of 1 or
+- [x] A real running migration takes rounds (`a handoff's rounds ended` with `rounds` of 1 or
       more).
 - [x] Each other capability of the table except `firecracker_tap_queue` is decided by its proof
       and logged at start.

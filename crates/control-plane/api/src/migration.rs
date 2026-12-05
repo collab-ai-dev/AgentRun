@@ -445,6 +445,7 @@ impl ApiService {
             Err(error) => Some((internal::MigrationReason::SourceFailed, error.to_string())),
         };
         if let Some((reason, message)) = refused {
+            tracing::warn!(sandbox = %p.sandbox, source = %p.source.node_id, ?reason, %message, "a migration's source refused its handoff");
             self.release_inbound(&p.target, p.sandbox, p.operation)
                 .await;
             self.fail_migration(p.operation, reason, Some(outcome_here), &message)

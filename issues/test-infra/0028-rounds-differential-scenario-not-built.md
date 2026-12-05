@@ -54,7 +54,7 @@ target's memory after the move; both belong with the real-backend scenarios of i
 
 ## Acceptance criteria
 
-- [ ] The rounds differential passes for a booted guest on a real backend.
+- [x] The rounds differential passes for a booted guest on a real backend.
 - [ ] It passes for a guest restored from a published checkpoint.
 
 ## Progress
@@ -84,7 +84,14 @@ commit:
 - `named.rounds-differential.restored`: the restored guest's VMM faults one second after resume
   on the node that did not take the snapshot (issue 0031).
 
-Remaining: both boxes, after issues 0030 and 0031.
+After issues 0030, 0031 and 0032:
+
+- `named.rounds-differential` passes on real Firecracker with rounds: `1170 steps, 2 rounds;
+  memory and disk equal the guest's log`.
+- `named.rounds-differential.restored` restores and runs the published snapshot on the other
+  node, and its evacuation loses the source's writes (issue 0033).
+
+Remaining: the restored box, after issue 0033.
 
 ## References
 

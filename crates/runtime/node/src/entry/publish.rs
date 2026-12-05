@@ -777,9 +777,8 @@ impl<D: Driver + 'static> Engine<D> {
         {
             order.encode.disk = disk_plan(core, &checkpoint, row);
         }
-        if order.encode.memory.is_none() {
-            order.encode.memory = memory_plan(core, &checkpoint)?;
-        }
+        // A capture owed over a running handoff's rounds holds only the pages written since the
+        // last round: it is encoded over their chain before any plan that takes its file whole.
         if order.encode.memory.is_none()
             && let Some((plan, chain)) = self.over_rounds_plan(&checkpoint, order.artifact_id)?
         {
@@ -787,6 +786,9 @@ impl<D: Driver + 'static> Engine<D> {
                 artifact.memory_chain = Some(chain);
             }
             order.encode.memory = Some(plan);
+        }
+        if order.encode.memory.is_none() {
+            order.encode.memory = memory_plan(core, &checkpoint)?;
         }
         if order.encode.memory.is_none() {
             // A layered checkpoint's memory is encoded here, once per artifact; a second caller

@@ -219,11 +219,12 @@ fn create_empty(path: &Path, size: u64) -> io::Result<File> {
 }
 
 impl FirecrackerDriver {
-    /// Decides where a capture writes the memory, before anything changes.
+    /// Decides where a capture writes the memory of `memory`'s form, before anything changes.
     fn memory_target(
         &self,
         state: &VmState,
         request: &CaptureRequest<'_>,
+        memory: MemoryForm,
         run_capture_dir: &Path,
         image: u64,
         operation: &'static str,
@@ -242,7 +243,7 @@ impl FirecrackerDriver {
             own: true,
             form,
         };
-        match request.memory {
+        match memory {
             MemoryForm::Image => {
                 let fresh_boot = matches!(
                     state.manifest.memory,
@@ -365,7 +366,18 @@ impl FirecrackerDriver {
             .run_dir
             .capture_dir(&name)
             .map_err(|error| DriverError::unsupported(operation, error.to_string()))?;
-        let target = self.memory_target(&state, request, &run_capture_dir, image, operation)?;
+        // A held capture taken after rounds is the rest of them: a diff in its own file of the
+        // pages written since the last round, whatever form the node asked, whole only over the
+        // rounds' chain.
+        let memory = if form == CaptureForm::Held && state.rounds.taken > 0 {
+            MemoryForm::Diff
+        } else {
+            request.memory
+        };
+        let target =
+            self.memory_target(&state, request, memory, &run_capture_dir, image, operation)?;
+        // The rounds the capture stands on: the stop's own harvest is not one of them.
+        let rounds_taken = state.rounds.taken;
         // The files the VMM writes: made empty for its account, linked into a directory of its
         // run directory for the request.
         let state_file = request.dir.join(STATE_FILE);
@@ -650,7 +662,7 @@ impl FirecrackerDriver {
             remote_base: false,
             discarded: discarded.clone(),
             rounds: if form == CaptureForm::Held {
-                state.rounds.taken
+                rounds_taken
             } else {
                 0
             },
@@ -708,7 +720,7 @@ impl FirecrackerDriver {
             form,
             dir: request.dir.to_path_buf(),
             files,
-            memory: request.memory,
+            memory,
             memory_bytes: image,
             disks,
             description,

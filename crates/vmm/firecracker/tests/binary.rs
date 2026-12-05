@@ -26,6 +26,7 @@ mod linux {
 
     use agentrun_cow::DeltaHeader;
     use agentrun_cow::delta::{FlushPolicy, ParentKind, PartKind, PayloadCache};
+    use agentrun_cow::{DirtySet, DirtySlot};
     use agentrun_vmm_firecracker::api::model::{
         BootSource, DirtyBitmap, Drive, DriveEngine, DriveUpdate, HugePages, InstanceInfo,
         MachineConfig, MemBackend, MemBackendType, MemoryReadAdvice, ReadAdvice, SnapshotCreate,
@@ -34,7 +35,10 @@ mod linux {
     };
     use agentrun_vmm_firecracker::api::{ApiCall, ApiClient};
     use agentrun_vmm_firecracker::config::{BinaryFacts, DIRECT_IO_FLAG, STATE_FORMAT};
+    use agentrun_vmm_firecracker::memory_layout::MemoryLayout;
     use agentrun_vmm_firecracker::proofs::{self, MemoryRunsAnswer};
+    use agentrun_vmm_firecracker::rounds::{self, LentSet, ProcessMemory};
+    use agentrun_vmm_ir::GuestArch;
 
     const BOUND: Duration = Duration::from_secs(10);
     /// How long a guest has to boot and report its drives: generous, for nested virtualization.
@@ -389,25 +393,17 @@ mod linux {
     const DATA_SIZE: u64 = 64 << 20;
     const SCRATCH_SIZE: u64 = 16 << 20;
 
-    /// A guest on a root image whose init exercises its drives and ticks on the console (the proof
-    /// image: its init writes `agentrun-guest: ...` lines), captured, cut and restored with the
-    /// changes a node relies on: a VM and threads created ahead, vCPU threads confined, a local COW
-    /// data drive of two queues and a raw `Async` drive, both with discard and zero-out, a vsock
-    /// device, rounds, diff snapshots into a layer
-    /// at an offset with direct I/O, a cut of the drive to a child, and a restore with data runs,
-    /// read advice and the pagemap as its source of written pages.
-    #[test]
-    fn a_guest_boots_is_captured_cut_and_restored() {
-        let binary = need!(binary());
-        let kernel = need!(env_path("AGENTRUN_FIRECRACKER_KERNEL"));
-        let rootfs = need!(env_path("AGENTRUN_FIRECRACKER_ROOTFS"));
-        let dir = tempfile::tempdir().unwrap();
-        let dir = dir.path();
-        let runtime = runtime();
-        let cgroup = VcpuCgroup::make(&format!("agentrun-binary-test-{}", std::process::id()));
-        if cgroup.is_none() {
-            eprintln!("the vCPU cgroup is not exercised: it needs root and cgroup v2");
-        }
+    /// Boots the test's guest in `dir` (its kernel, its root read-only, a data drive on the local
+    /// COW engine over two queues, a scratch drive on the async engine, a vsock) with dirty page
+    /// tracking on; its vCPU threads go into `cgroup` where one is given.
+    fn boot(
+        binary: &Path,
+        kernel: &Path,
+        rootfs: &Path,
+        dir: &Path,
+        cgroup: Option<&VcpuCgroup>,
+        runtime: &tokio::runtime::Runtime,
+    ) -> Vmm {
         let topology = Topology {
             physical_block_exp: 0,
             alignment_offset: 0,
@@ -467,9 +463,9 @@ mod linux {
             .set_len(SCRATCH_SIZE)
             .unwrap();
         let vmm = {
-            let threads = cgroup.as_ref().map(|c| c.threads.join("cgroup.threads"));
-            let vmm = Vmm::start(&binary, dir, "boot", threads.as_deref(), &runtime);
-            if let Some(cgroup) = &cgroup {
+            let threads = cgroup.map(|c| c.threads.join("cgroup.threads"));
+            let vmm = Vmm::start(binary, dir, "boot", threads.as_deref(), runtime);
+            if let Some(cgroup) = cgroup {
                 fs::write(cgroup.domain.join("cgroup.procs"), vmm.pid().to_string()).unwrap();
             }
             vmm
@@ -487,7 +483,7 @@ mod linux {
             kernel_image_path: kernel.display().to_string(),
             boot_args: "console=ttyS0 reboot=k panic=1 quiet init=/init".into(),
         }));
-        for drive in drives(&rootfs) {
+        for drive in drives(rootfs) {
             vmm.call(drive);
         }
         vmm.call(ApiCall::Vsock(Vsock {
@@ -496,6 +492,29 @@ mod linux {
         }));
         vmm.call(ApiCall::InstanceStart);
         assert_eq!(vmm.state(), InstanceInfo::RUNNING);
+        vmm
+    }
+
+    /// A guest on a root image whose init exercises its drives and ticks on the console (the proof
+    /// image: its init writes `agentrun-guest: ...` lines), captured, cut and restored with the
+    /// changes a node relies on: a VM and threads created ahead, vCPU threads confined, a local COW
+    /// data drive of two queues and a raw `Async` drive, both with discard and zero-out, a vsock
+    /// device, rounds, diff snapshots into a layer at an offset with direct I/O, a cut of the drive
+    /// to a child, and a restore with data runs, read advice and the pagemap as its source of
+    /// written pages.
+    #[test]
+    fn a_guest_boots_is_captured_cut_and_restored() {
+        let binary = need!(binary());
+        let kernel = need!(env_path("AGENTRUN_FIRECRACKER_KERNEL"));
+        let rootfs = need!(env_path("AGENTRUN_FIRECRACKER_ROOTFS"));
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let runtime = runtime();
+        let cgroup = VcpuCgroup::make(&format!("agentrun-binary-test-{}", std::process::id()));
+        if cgroup.is_none() {
+            eprintln!("the vCPU cgroup is not exercised: it needs root and cgroup v2");
+        }
+        let vmm = boot(&binary, &kernel, &rootfs, dir, cgroup.as_ref(), &runtime);
         let info = vmm.await_console(0, "vdb size=", BOOT_WAIT);
         assert!(
             info.contains(&format!("size={}", DATA_SIZE / 512)),
@@ -697,5 +716,174 @@ mod linux {
         }));
         assert_eq!(&fs::read(&round).unwrap()[..8], b"ARDIRTY1");
         assert!(!sealed(&dir.join("data.2.cow")));
+    }
+
+    /// The guest's memory layout on this host.
+    fn layout() -> MemoryLayout {
+        let arch = if cfg!(target_arch = "aarch64") {
+            GuestArch::Aarch64
+        } else {
+            GuestArch::X86_64
+        };
+        MemoryLayout::derive(arch, MEM_MIB, 0, 4096).unwrap()
+    }
+
+    /// One harvest on `vmm`, whose working directory is `dir`, through the directory a round
+    /// lends: the set read back.
+    fn harvest(vmm: &Vmm, dir: &Path) -> DirtySet {
+        let lent = LentSet::prepare(dir, None, &[]).unwrap();
+        vmm.call(ApiCall::DirtyPagesHarvest(DirtyBitmap {
+            bitmap_path: rounds::bitmap_path(),
+        }));
+        let set = lent.read().unwrap();
+        lent.remove().unwrap();
+        set
+    }
+
+    /// Copies the pages of `set` from the memory of `vmm` into `out` at their image offsets, as a
+    /// round does; answers the pages copied.
+    fn copy_set(vmm: &Vmm, set: &DirtySet, out: &fs::File) -> u64 {
+        let runs = rounds::page_runs(set, &layout()).unwrap();
+        let report =
+            rounds::copy_runs(&ProcessMemory { pid: vmm.pid() }, &runs, set.page_size, out)
+                .unwrap();
+        assert_eq!(report.unreadable, 0, "pages of a set could not be read");
+        report.pages
+    }
+
+    /// The guest addresses of the pages of the paused guest of `vmm` that `image` does not hold.
+    fn pages_not_held(vmm: &Vmm, set: &DirtySet, image: &Path) -> Vec<u64> {
+        let layout = layout();
+        let file = fs::read(image).unwrap();
+        let mut differ = Vec::new();
+        let mut page = vec![0u8; 4096];
+        for slot in &set.slots {
+            for index in 0..slot.size / 4096 {
+                let guest = slot.guest_address + index * 4096;
+                let read = rounds::RemoteMemory::read(
+                    &ProcessMemory { pid: vmm.pid() },
+                    &[(slot.host_address + index * 4096, 4096)],
+                    &mut page,
+                )
+                .unwrap();
+                assert_eq!(read, 4096);
+                let at = usize::try_from(layout.file_offset(guest).unwrap()).unwrap();
+                if file[at..at + 4096] != page[..] {
+                    differ.push(guest);
+                }
+            }
+        }
+        differ
+    }
+
+    /// A booted guest that ticks and writes its data drive, moved as a running handoff moves it:
+    /// rounds harvested and copied while it runs, then paused, the last set copied and a diff
+    /// snapshot merged into the same file. The file then holds every page of the paused guest,
+    /// and a VMM restored from it runs the guest on: its vsock device resets its transport and the
+    /// guest ticks.
+    #[test]
+    fn a_guest_moved_with_rounds_runs_on_from_its_rounds_and_stop() {
+        let binary = need!(binary());
+        let kernel = need!(env_path("AGENTRUN_FIRECRACKER_KERNEL"));
+        let rootfs = need!(env_path("AGENTRUN_FIRECRACKER_ROOTFS"));
+        if !is_root() {
+            eprintln!("skipped: reading the VMM's memory needs root");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let runtime = runtime();
+        let vmm = boot(&binary, &kernel, &rootfs, dir, None, &runtime);
+        vmm.await_console(0, "tick 2 prev=00000001", BOOT_WAIT);
+
+        // The rounds, while the guest runs; the first holds every page written since the boot.
+        let memory = dir.join("moved.memory");
+        let out = fs::File::create(&memory).unwrap();
+        out.set_len(MEM_MIB << 20).unwrap();
+        let mut copied = Vec::new();
+        for _ in 0..3 {
+            let set = harvest(&vmm, dir);
+            copied.push(copy_set(&vmm, &set, &out));
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        assert!(copied[0] > 0, "the first round copied nothing");
+
+        // The stop: paused, the last set copied, the VMM's own diff merged into the same file.
+        vmm.call(ApiCall::PatchVm(VmRunState::Paused));
+        let last = harvest(&vmm, dir);
+        copy_set(&vmm, &last, &out);
+        drop(out);
+        vmm.call(ApiCall::SnapshotCreate(SnapshotCreate {
+            snapshot_type: SnapshotType::Diff,
+            snapshot_path: dir.join("moved.vmstate").display().to_string(),
+            mem_file_path: memory.display().to_string(),
+            sync_snapshot_files: false,
+            mem_file_offset: None,
+            mem_file_direct: true,
+        }));
+        let missing = pages_not_held(&vmm, &last, &memory);
+        assert!(
+            missing.is_empty(),
+            "the rounds and the stop lost {} pages of the guest (rounds copied {copied:?} pages, the stop {}): {:#x?}",
+            missing.len(),
+            last.slots.iter().map(DirtySlot::written_count).sum::<u64>(),
+            &missing[..missing.len().min(16)]
+        );
+        writer(
+            dir,
+            "data.1.cow",
+            ParentKind::SealedDelta,
+            "data.cow",
+            DATA_SIZE,
+        );
+        vmm.call(ApiCall::PatchDrive(DriveUpdate {
+            drive_id: "data".into(),
+            path_on_host: Some(dir.join("data.1.cow").display().to_string()),
+            rate_limiter: None,
+        }));
+        assert!(sealed(&dir.join("data.cow")));
+        drop(vmm);
+
+        // The restore, over a new writer of the sealed drive.
+        writer(
+            dir,
+            "data.2.cow",
+            ParentKind::SealedDelta,
+            "data.cow",
+            DATA_SIZE,
+        );
+        fs::remove_file(dir.join("data.drive")).unwrap();
+        std::os::unix::fs::symlink("data.2.cow", dir.join("data.drive")).unwrap();
+        let drive = agentrun_chains::Drive::new(
+            agentrun_chains::root::VmDir::at(dir),
+            0,
+            &dir.join("data.drive"),
+        );
+        agentrun_chains::ensure_parent_index(&drive).unwrap();
+        let vmm = Vmm::start(&binary, dir, "moved", None, &runtime);
+        vmm.call(ApiCall::SnapshotLoad(SnapshotLoad {
+            snapshot_path: dir.join("moved.vmstate").display().to_string(),
+            mem_backend: MemBackend {
+                backend_type: MemBackendType::File,
+                backend_path: memory.display().to_string(),
+            },
+            track_dirty_pages: true,
+            resume_vm: true,
+            huge_pages: HugePages::None,
+            vsock_override: VsockOverride {
+                uds_path: "vsock.moved".into(),
+            },
+            network_overrides: Vec::new(),
+            mem_runs: None,
+        }));
+        assert_eq!(vmm.state(), InstanceInfo::RUNNING);
+        let tick = vmm.await_tick(0);
+        let mark = vmm.console_text().len();
+        assert!(vmm.await_tick(mark) > tick);
+        let log = fs::read_to_string(&vmm.log).unwrap();
+        assert!(
+            !log.contains("Failed to send the transport reset"),
+            "the restored vsock device found no event buffer:\n{log}"
+        );
     }
 }

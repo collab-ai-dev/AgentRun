@@ -1241,6 +1241,50 @@ fn rounds_are_harvested_journaled_and_given_back() {
 }
 
 #[test]
+fn a_held_capture_after_rounds_is_a_diff_over_them_whatever_form_was_asked() {
+    let node = node();
+    let vm = node.create(&node.description()).unwrap();
+    let vmm = node.vmm(&vm);
+    for (number, name) in [(1, "round-a"), (2, "round-b")] {
+        let round = node
+            .driver
+            .take_round(
+                op(),
+                &vm,
+                RoundRequest {
+                    dir: &node.checkpoint_dir(name),
+                    deadline: Instant::now() + Duration::from_secs(5),
+                },
+            )
+            .unwrap();
+        assert_eq!(round.number, number);
+    }
+    vmm.clear();
+    // A booted guest's first capture is asked as an image; after rounds it holds only the pages
+    // written since the last one, so it is a diff whatever the node asked.
+    let dir = node.checkpoint_dir("stop");
+    let held = node
+        .driver
+        .checkpoint_held(op(), &vm, capture(&dir, MemoryForm::Image))
+        .unwrap();
+    assert_eq!(held.memory, MemoryForm::Diff);
+    assert_eq!(
+        vmm.lines(),
+        [
+            "PATCH /vm",
+            "PUT /dirty-pages/harvest",
+            "PUT /snapshot/create",
+            "PATCH /drives/d1"
+        ]
+    );
+    let manifest = CheckpointManifest::read(&dir).unwrap().unwrap();
+    assert_eq!(manifest.memory_form, ManifestForm::Diff);
+    assert_eq!(manifest.rounds, 2, "the stop's own harvest is not a round");
+    assert!(node.driver.memory_image(&dir).unwrap().is_none());
+    assert!(node.driver.memory_diff_layout(&dir).unwrap().is_some());
+}
+
+#[test]
 fn a_harvest_with_no_answer_is_indeterminate_and_settled_before_the_next_exchange() {
     let node = node_timed(
         features(),

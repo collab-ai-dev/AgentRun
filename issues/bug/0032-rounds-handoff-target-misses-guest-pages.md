@@ -3,9 +3,11 @@ id: 32
 title: "A running handoff with rounds on real Firecracker loses guest pages: the target's VMM panics at resume"
 type: bug
 labels: [type/bug, area/vmm, area/node, area/publication, platform/aarch64, priority/p0, needs/real-kernel]
-status: open
+status: closed
 opened: 2026-12-05
 milestone: M8
+closed: 2026-12-05
+resolution: fixed in the commit after 43a5749 (a held capture after rounds is a diff, encoded over the rounds)
 ---
 
 ## Summary
@@ -70,16 +72,49 @@ Hypotheses, not confirmed:
   dirty log does not see them, only the VMM's own bitmap does.
 - With pagemap on, the written-pages source changes what the stop's capture reads.
 
+## Resolution
+
+The VMM side was sound: a new test of the real binary,
+`a_guest_moved_with_rounds_runs_on_from_its_rounds_and_stop` in
+`crates/vmm/firecracker/tests/binary.rs`, takes three running harvests, a paused one and a `Diff`
+snapshot, copies each set with `process_vm_readv`, and restores from the result; every page is
+held and the guest runs on.
+
+The pages were lost above it. The source's held capture after rounds was written as the form the
+node asked: for a booted guest's first capture, `Image`. The checkpoint's manifest said `image`
+while its file held only the pages written since the last round (the rounds had taken and cleared
+the dirty log). The publication planned `memory_plan` (a whole image, encoded as a seed) before
+`over_rounds_plan`, so the stop's diff was published as the guest's whole memory, every page not
+written since the last round reading as zero.
+
+- `crates/vmm/firecracker/src/capture.rs`: a held capture taken after rounds writes a `Diff`
+  whatever form the node asked, and the capture and its manifest say so (`memory_form: diff`).
+  The manifest's `rounds` counts the rounds the capture stands on, not the stop's own harvest.
+- `crates/runtime/node/src/entry/publish.rs`: an encode owed over a handoff's rounds is planned
+  before any plan that takes the capture's file whole.
+
+Tests: `a_held_capture_after_rounds_is_a_diff_over_them_whatever_form_was_asked`
+(`crates/vmm/firecracker/tests/driver.rs`) and
+`a_held_capture_after_rounds_is_never_published_as_an_image_of_its_own`
+(`crates/runtime/node/src/entry/publish.test.rs`, with a driver that names the capture's file as
+a whole image).
+
+On the Lima VM, `named.rounds-differential` passes with 2 rounds:
+
+```
+agentrun_node::entry::rounds: a handoff's rounds ended … rounds=2 end="converged"
+agentrun_node::entry::publish: a held capture's diff is encoded over its rounds … parent=sha256:3242cc… chain=sha256:967f3d…
+1170 steps, 2 rounds; memory and disk equal the guest's log
+test named.rounds-differential ... ok
+```
+
 ## Proposed next steps
 
-1. Rerun with `firecracker_pagemap` off (`vmm.firecracker` setting) and then with rounds off, to
-   see which one loses the page.
-2. Compare the target's memory device with the source's memory at the stop for the ring's page.
-3. Fix, and keep `named.rounds-differential` as the regression.
+None: fixed.
 
 ## Acceptance criteria
 
-- [ ] `named.rounds-differential` passes on the Lima VM with rounds of 1 or more.
+- [x] `named.rounds-differential` passes on the Lima VM with rounds of 1 or more.
 
 ## References
 
