@@ -21,7 +21,11 @@ macOS or Linux host without KVM is an integration test of `agentrun-bench` (`tes
 crate may depend on any crate, and only `agentrun-bench` may depend on another tools crate. It composes the daemon's
 processes, the control store, the API servers, the admin worker and the SDK in one process, runs the CLI as its built
 binary, and writes a scoreboard of every scenario. A check that needs a Linux/KVM host is reported with its reason, never
-run against a mock that tests nothing of ours.
+run against a mock that tests nothing of ours. A host that sleeps (a Mac, or the VM a Mac runs) pauses a run and moves its wall clock on at the wake, so every
+wall-clock deadline passes at once: **Reading taken**: the scoreboard records how far the wall clock moved beyond the
+monotonic clock (which a sleep does not move), for the run and for each scenario, and marks a run past 2 s as one whose
+timings and deadlines are void (`clock_jumped`); on macOS the runner holds `caffeinate -dims` for its own life. A run in
+the Mac's VM keeps the Mac awake only from the Mac's side (`caffeinate -dims limactl shell …`).
 
 ### Kill points without a debugger
 

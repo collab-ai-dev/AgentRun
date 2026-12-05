@@ -3,7 +3,7 @@ id: 22
 title: "The Mac sleeping makes the Lima VM's wall clock jump during long runs"
 type: test-infra
 labels: [type/test-infra, area/harness, platform/macos, priority/p3]
-status: open
+status: closed
 opened: 2026-12-04
 milestone: none
 ---
@@ -50,11 +50,32 @@ and marks the run.
 
 ## Acceptance criteria
 
-- [ ] A scoreboard from a run that spanned a host sleep says so.
-- [ ] The Mac wrapper keeps the host awake for the run's duration.
+- [x] A scoreboard from a run that spanned a host sleep says so.
+- [x] The Mac wrapper keeps the host awake for the run's duration.
 
 ## References
 
 - `crates/runtime/daemon/src/cell.rs` (`members_due`), commit `68204f7`
 - `crates/tools/bench/tests/acceptance/runner.rs`
 - `docs/decisions/open-questions.md`: "How often a node reads its range members"
+
+## Resolution
+
+`crates/tools/bench/tests/acceptance/runner.rs`:
+
+- Each scenario and the whole run record `clock_gap`: how far the wall clock (`SystemTime`)
+  moved beyond the monotonic clock (`Instant`, which neither macOS nor Linux moves during a
+  sleep) while it ran. The scoreboard carries `"clock_gap"` per scenario and, at the top,
+  `"clock_gap"` and `"clock_jumped"` (past `CLOCK_GAP`, 2 s); the run's output says so in a line.
+  A clock step (by NTP, or by a VM's resync at a wake) is marked the same way, as it voids the
+  same deadlines.
+- On macOS the runner spawns `caffeinate -dims -w <its pid>` at its start: the host stays awake
+  until the runner ends. Checked: during `cargo test -p agentrun-bench --test acceptance --
+  r1.lifecycle.exec` a `caffeinate -dims -w <pid>` ran, and none was left after.
+
+The reading is recorded in `docs/decisions/open-questions-node.md` beside the harness's own. A run
+in the Lima VM is kept awake from the Mac's side: `caffeinate -dims limactl shell agentrun -- …`.
+A closed lid on battery still sleeps (`-s` holds on AC power only); such a run is the one the
+scoreboard marks. Not yet seen: a run that actually spanned a sleep (the mark is computed, never
+observed in the field).
+
