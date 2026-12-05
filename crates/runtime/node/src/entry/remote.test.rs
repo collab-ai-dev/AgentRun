@@ -410,6 +410,92 @@ fn a_served_closure_restores_over_the_remote_process_devices() {
 }
 
 #[test]
+fn a_serving_node_lays_out_the_disk_of_a_start_that_allows_no_served_root() {
+    let node = FakeNode::served();
+    let (remote, disk, drive) = published_served(&node);
+    let id = sandbox();
+    let options = crate::StartOptions {
+        roots: crate::RootSet {
+            served: false,
+            assembled: true,
+        },
+        ..crate::StartOptions::default()
+    };
+    let created = node
+        .engine()
+        .create_from_published_with(
+            remote_request(&node, id, &remote),
+            remote.clone(),
+            vec![disk],
+            None,
+            options,
+        )
+        .unwrap();
+    assert_eq!(created.sandbox.state(), NodeState::Running);
+    // The memory is still the remote process's; the disk is laid out, not served.
+    assert_eq!(node.backings.memory.lock().len(), 1);
+    assert!(node.backings.roots.lock().is_empty());
+    let record =
+        crate::entry::create::load_checkpoint(&node.engine().core, &remote.artifact_id).unwrap();
+    let closure = PathBuf::from(&record.directory);
+    let served = crate::subsystems::ServedClosure::read(&closure)
+        .unwrap()
+        .unwrap();
+    assert!(served.disks.is_empty());
+    assert!(served.memory.is_some());
+    assert!(closure.join(image_name(drive)).is_file());
+    let head = sealed_name(&format!("remote-{}", remote.artifact_id), drive, None);
+    assert_eq!(
+        hold_of(&node, remote.artifact_id)
+            .chain(&head)
+            .unwrap()
+            .sealed()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn a_served_only_start_is_refused_before_any_fetch_where_its_disk_would_be_laid_out() {
+    let node = FakeNode::local();
+    let (remote, disk, _, _) = published_chain(&node, false);
+    let id = sandbox();
+    let options = crate::StartOptions {
+        roots: crate::RootSet {
+            served: true,
+            assembled: false,
+        },
+        ..crate::StartOptions::default()
+    };
+    let error = node
+        .engine()
+        .create_from_published_with(
+            remote_request(&node, id, &remote),
+            remote.clone(),
+            vec![disk],
+            None,
+            options,
+        )
+        .unwrap_err();
+    let EngineError::Refused { refusal, .. } = &error else {
+        panic!("{error}");
+    };
+    // This node serves no disks now: a fault of the node, not a verdict on the request.
+    assert_eq!(refusal.code(), agentrun_launch::RefusalCode::NodeFault);
+    assert_eq!(
+        refusal.subject(),
+        Some(&agentrun_launch::RefusalSubject::RootRealization(
+            "served".to_owned()
+        ))
+    );
+    assert_eq!(node.remote.fetches.load(Ordering::SeqCst), 0);
+    assert!(matches!(
+        node.engine().get(id),
+        Err(EngineError::NotFound { .. })
+    ));
+}
+
+#[test]
 fn a_backing_that_cannot_open_unwinds_the_start() {
     let node = FakeNode::served();
     let (remote, disk, _) = published_served(&node);

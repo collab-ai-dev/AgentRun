@@ -403,8 +403,12 @@ through the node channel) beside `agentrun-internal-api`.
 
 ### What a node states of its roots, memory and holdings
 
-The fact plane carries the root realizations and memory backends a node serves, while the node's starts take only an assembled root and
-local memory. **Reading taken**: a node states the realizations `remote_block.realizations` lists and the `device` memory backend; while
+The fact plane carries the root realizations and memory backends a node serves. A start carries the realizations its request allows
+(none named allows both) into the engine: a fetched disk stored as a chain is served where `served` is allowed and the remote process
+serves, laid out where `assembled` is allowed, and refused before any fetch otherwise (`node_fault` with the root set where only
+`served` is allowed and the node serves no disks now, else `node_infeasible`); a pull refuses a set without `served`
+([lifecycle/create.md](../lifecycle/create.md#the-pulls-refusals)). A disk the closure holds as a file starts under either.
+**Reading taken**: a node states the realizations `remote_block.realizations` lists and the `device` memory backend; while
 its remote process does not serve (no answer, recovering, no device), `served` and `device` are stated withdrawn and `assembled` stays
 served. The inventory's revision is the process's start plus one for each change of that state, and a stream sends the moved inventory
 at its next beat. Its template holdings are the start assembly's template records whose identity resolves (identity

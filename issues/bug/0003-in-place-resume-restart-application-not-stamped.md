@@ -3,9 +3,11 @@ id: 3
 title: "An in-place resume with restart_application answers application_start: restored"
 type: bug
 labels: [type/bug, area/node, priority/p2]
-status: open
+status: closed
 opened: 2026-12-04
 milestone: M3
+closed: 2026-12-05
+resolution: fixed in the commit after 3530fe3 (the node API stamps a restarted application on resumes and their replays)
 ---
 
 ## Summary
@@ -61,9 +63,25 @@ on its replay; add a node-api test.
 
 ## Acceptance criteria
 
-- [ ] An in-place resume with `restart_application: true` answers `application_start: started`,
+- [x] An in-place resume with `restart_application: true` answers `application_start: started`,
       first time and on replay.
-- [ ] Without the flag it still answers `restored`.
+- [x] Without the flag it still answers `restored`.
+
+## Resolution
+
+`crates/runtime/node-api/src/control.rs`: `ready_verb` takes whether the verb replaced the
+application, and `restarted_ready` stamps `application_start: started` where it did. The in-place
+resume passes its `restart_application`, its archived replay answers the same, and the archived
+restore uses the same helper. The engine replaces the application whenever the flag is set and the
+resume ends running, or cold-boots it, which starts it too, so the flag alone decides the answer.
+
+A replay sends the replacement again under the same key (`<operation>:application`); the guest
+answers a repeated key from its idempotency store (`crates/guest/agent-state/src/idempotency.rs`),
+so nothing restarts twice. The node API's fake guest does not model that store.
+
+Tests: `a_resume_that_restarts_the_application_answers_it_started_and_replays_so` and the
+`restored` assertions added to `pause_then_resume_answers_ready_and_replays`
+(`crates/runtime/node-api/tests/control.rs`).
 
 ## References
 

@@ -20,6 +20,7 @@ use std::time::Instant;
 use agentrun_artifact_format::{DiskChainDocument, MemoryChainDocument};
 use agentrun_domain::{BootShape, Size};
 use agentrun_identity::{ArtifactId, ObjectDigest, OperationId, SandboxId, TenantId};
+use agentrun_launch::{Refusal, RefusalCode, RefusalSubject};
 use agentrun_node_channel::records::backing::Grant;
 use agentrun_vmm_driver::Driver;
 
@@ -27,7 +28,7 @@ use crate::engine::{CheckpointRecord, Core, Engine, SNAPSHOT_KIND};
 use crate::entry::capture::{place, prepare_staging, record_checkpoint, remove_checkpoint};
 use crate::entry::condemn::{object_name_of, untrusted};
 use crate::entry::create::load_checkpoint;
-use crate::entry::{CreateOutcome, CreateRequest, StartOptions, StartSource};
+use crate::entry::{CreateOutcome, CreateRequest, RootSet, StartOptions, StartSource};
 use crate::error::{EngineError, Result};
 use crate::kp;
 use crate::restore::describe;
@@ -358,7 +359,7 @@ impl<D: Driver + 'static> Engine<D> {
         if self.holds_checkpoint(artifact_id) {
             return self.create_with(&request, None, offer, &options);
         }
-        let sealing = self.fetch_closure(&request, &remote, &disks)?;
+        let sealing = self.fetch_closure(&request, &remote, &disks, options.roots)?;
         let created = self.create_with(&request, None, offer, &options);
         drop(sealing);
         created
@@ -372,6 +373,7 @@ impl<D: Driver + 'static> Engine<D> {
         request: &CreateRequest,
         remote: &RemoteCheckpoint,
         disks: &[RemoteDisk],
+        roots: RootSet,
     ) -> Result<agentrun_node_store::SealGuard> {
         let core = &self.core;
         let artifact_id = &remote.artifact_id;
@@ -385,6 +387,23 @@ impl<D: Driver + 'static> Engine<D> {
         // backing restores memory from a file, decoded from the chain into the file the chain
         // stands for, and lays every disk out.
         let serves = core.assembly.serves_remote();
+        // A chained disk is served where the start allows it and the node serves, laid out
+        // where the start allows assembly, and refused before any fetch otherwise.
+        let serve_disks = serves && roots.served && remote.served.is_some();
+        if !disks.is_empty() && !serve_disks && !roots.assembled {
+            let (code, detail) = if roots.served && !serves {
+                (RefusalCode::NodeFault, "the node serves no disks now")
+            } else {
+                (
+                    RefusalCode::NodeInfeasible,
+                    "the allowed root realizations exclude laying the disk out",
+                )
+            };
+            return Err(EngineError::refused(
+                Refusal::new(code, detail)
+                    .with_subject(RefusalSubject::RootRealization(roots.subject())),
+            ));
+        }
         let laid_memory = match (&remote.served, serves) {
             (Some(served), false) => served.memory.as_ref().map(|chain| (served, chain)),
             _ => None,
@@ -536,7 +555,14 @@ impl<D: Driver + 'static> Engine<D> {
         let (laid_disks, served) = match (&remote.served, serves) {
             (Some(served), true) => {
                 let mut served = served.clone();
-                for (disk, document) in disks.iter().zip(&documents) {
+                let mut laid = Vec::new();
+                for (disk, document) in disks.iter().zip(documents) {
+                    if !serve_disks {
+                        // The start allows no served root: the remote process serves the
+                        // memory alone, and the disk is laid out.
+                        laid.push((disk, document));
+                        continue;
+                    }
                     let manifest = String::from_utf8(disk.document.clone()).map_err(|_| {
                         EngineError::ArtifactUnavailable {
                             what: format!("a disk chain of {artifact_id} is not text"),
@@ -555,7 +581,9 @@ impl<D: Driver + 'static> Engine<D> {
                         document.virtual_size,
                     ));
                 }
-                (Vec::new(), Some(served))
+                let served =
+                    (served.memory.is_some() || !served.disks.is_empty()).then_some(served);
+                (laid, served)
             }
             _ => (disks.iter().zip(documents).collect::<Vec<_>>(), None),
         };

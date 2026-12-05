@@ -1,16 +1,22 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 #![forbid(unsafe_code)]
 
-//! The start-up proofs against a mock Firecracker: the "binary" is a script that records its
-//! arguments, marks that it started and sleeps; the test then serves the binary's API socket
-//! itself, answering each request as the case needs, so what each proof asks and how it reads
-//! each answer run on any platform.
+//! The start-up proofs against a mock Firecracker: the test binds a listener beside the API
+//! socket before the proof spawns the binary, and the "binary" is a script that records its
+//! arguments, links that listener onto the API socket the proof names (`--api-sock`), and
+//! sleeps. The test serves the socket itself, answering each request as the case needs, so what
+//! each proof asks and how it reads each answer run on any platform.
+//!
+//! The scripts are written once under the target's temporary directory and run once before any
+//! proof: macOS takes up to a second to run an executable the first time, far more on a loaded
+//! machine, which a proof's listen bound would count against the mock.
 
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -27,6 +33,47 @@ struct Request {
 /// How the mock answers a request: a status and, for an error, its `fault_message`.
 type Answer = fn(&Request) -> (u16, Option<String>);
 
+/// The mock that listens: `$2` is the API socket, whose directory holds the test's listener.
+const LISTENING: &str = "#!/bin/sh\n\
+[ \"$1\" = --warm ] && exit 0\n\
+dir=\"${2%/*}\"\n\
+echo \"$@\" > \"$dir/args\"\n\
+/bin/ln -s \"$dir/mock.sock\" \"$2\"\n\
+exec /bin/sleep 30\n";
+
+/// The mock that exits at once and never listens.
+const SILENT: &str = "#!/bin/sh\nexit 3\n";
+
+/// The mock binary that listens, or the one that never does: written where its content
+/// changed, then run once, so a proof never waits on the system's first run of it.
+fn mock_binary(listens: bool) -> &'static Path {
+    static BINARIES: OnceLock<(PathBuf, PathBuf)> = OnceLock::new();
+    let (listening, silent) = BINARIES.get_or_init(|| {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("firecracker-proof-mocks");
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, script: &str| {
+            let path = dir.join(name);
+            if std::fs::read_to_string(&path).ok().as_deref() != Some(script) {
+                // Another test process may run it: the new script replaces it in one rename.
+                let staged = dir.join(format!(".{name}.{}", std::process::id()));
+                std::fs::write(&staged, script).unwrap();
+                std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755)).unwrap();
+                std::fs::rename(&staged, &path).unwrap();
+            }
+            let _ = Command::new(&path)
+                .arg("--warm")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap();
+            path
+        };
+        (write("listening", LISTENING), write("silent", SILENT))
+    });
+    if listens { listening } else { silent }
+}
+
 /// A mock Firecracker in `dir`: a script as its binary, and the API it would serve.
 struct MockVmm {
     dir: tempfile::TempDir,
@@ -39,25 +86,15 @@ impl MockVmm {
     /// A mock whose API answers each request with `answer`; `listens` false makes a binary
     /// that exits at once and never listens.
     fn start(answer: Answer, listens: bool) -> MockVmm {
+        let binary = mock_binary(listens).to_path_buf();
         let dir = tempfile::tempdir().unwrap();
-        let binary = dir.path().join("firecracker");
-        let started = dir.path().join("started");
-        let script = if listens {
-            format!(
-                "#!/bin/sh\necho \"$@\" > '{}'\n: > '{}'\nexec sleep 30\n",
-                dir.path().join("args").display(),
-                started.display()
-            )
-        } else {
-            "#!/bin/sh\nexit 3\n".to_string()
-        };
-        std::fs::write(&binary, script).unwrap();
-        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // The proof removes a stale socket at its path before it spawns, so the listener is
+        // bound beside it and the binary links it there.
+        let listener = listens.then(|| UnixListener::bind(dir.path().join("mock.sock")).unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
-        let server = listens.then(|| {
-            let socket = dir.path().join("proof.sock");
+        let server = listener.map(|listener| {
             let requests = Arc::clone(&requests);
-            std::thread::spawn(move || serve(&started, &socket, answer, &requests))
+            std::thread::spawn(move || serve(&listener, answer, &requests))
         });
         MockVmm {
             dir,
@@ -82,15 +119,8 @@ impl MockVmm {
     }
 }
 
-/// Binds the API socket once the binary started (the proof removes a stale socket before it
-/// spawns), then answers one request.
-fn serve(started: &Path, socket: &Path, answer: Answer, requests: &Mutex<Vec<Request>>) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !started.exists() {
-        assert!(Instant::now() < deadline, "the binary never started");
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    let listener = UnixListener::bind(socket).unwrap();
+/// Answers one request on the mock's listener.
+fn serve(listener: &UnixListener, answer: Answer, requests: &Mutex<Vec<Request>>) {
     // The proof's listen check connects once and drops it; its request comes on another.
     loop {
         let (stream, _) = listener.accept().unwrap();

@@ -65,9 +65,9 @@ pub use entry::{
     MAX_POLICY_BUDGET, MAX_PREPARATIONS, Mutation, NetworkBinding, PatchRequest, PauseRequest,
     PolicyUpdate, ProbeReport, PublicationKind, PublicationOrder, PublicationStatus,
     RegisterOutcome, RemoteCheckpoint, RemoteDisk, ReplicaReport, ReplicaStage, ResizeOutcome,
-    ResizeRequest, RestoreStatus, RollbackRequest, RoundPrefetch, RoundPrefetched, SandboxView,
-    SnapshotOutcome, SnapshotRequest, StartOptions, StartSource, StockBuild, SweepReport,
-    TakeRequest, TemplateDisk, TemplateIdentity, TemplatePull, TemplateRegistration,
+    ResizeRequest, RestoreStatus, RollbackRequest, RootSet, RoundPrefetch, RoundPrefetched,
+    SandboxView, SnapshotOutcome, SnapshotRequest, StartOptions, StartSource, StockBuild,
+    SweepReport, TakeRequest, TemplateDisk, TemplateIdentity, TemplatePull, TemplateRegistration,
     WarmBuildRequest, WarmFailure, WarmKillOutcome, WarmProbeReport, WarmProfile, accepts,
     check_template_name, configured_registrations, hold_registered_files,
 };

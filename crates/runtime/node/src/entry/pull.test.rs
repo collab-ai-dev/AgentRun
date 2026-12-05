@@ -138,6 +138,36 @@ fn a_template_of_another_origin_is_infeasible_before_any_place() {
 }
 
 #[test]
+fn a_start_that_allows_no_served_root_pulls_nothing() {
+    let node = FakeNode::new();
+    let pull = node.template_pull(PULLED, ORIGIN, TemplateDisk::Holes);
+    let options = crate::StartOptions {
+        roots: crate::RootSet {
+            served: false,
+            assembled: true,
+        },
+        ..crate::StartOptions::default()
+    };
+    let error = node
+        .engine()
+        .create_pulling_with(
+            node.template_request(sandbox(), PULLED),
+            pull,
+            None,
+            options,
+        )
+        .unwrap_err();
+    assert_eq!(
+        refusal(&error),
+        (
+            RefusalCode::NodeInfeasible,
+            Some(RefusalSubject::RootRealization("assembled".to_owned()))
+        )
+    );
+    assert_eq!(node.remote.fetches.load(Ordering::SeqCst), 0);
+}
+
+#[test]
 fn an_object_the_origin_lacks_is_a_node_fault_and_writes_nothing() {
     let node = FakeNode::new();
     let image = RemoteFile {

@@ -201,7 +201,6 @@ fn what_the_engine_does_not_run_is_unsupported_and_a_bad_field_invalid() {
         assert!(matches!(error, NodeApiError::Unsupported { .. }), "{error}");
     };
     unsupported(|w| w["network"]["required_capabilities"] = json!(["dns"]));
-    unsupported(|w| w["rootfs"] = json!(["served"]));
     let invalid = |edit: fn(&mut Value)| {
         let error =
             workload_create(&workload(edit), Some(&resources()), attempt(), MAX).unwrap_err();
@@ -219,6 +218,30 @@ fn what_the_engine_does_not_run_is_unsupported_and_a_bad_field_invalid() {
     invalid(|w| w["restart_application"] = json!(true));
     invalid(|w| w["archive_after_secs"] = json!(60));
     invalid(|w| w["env"] = json!({"1BAD": "x"}));
+}
+
+#[test]
+fn a_start_carries_the_root_realizations_it_allows() {
+    let roots = |rootfs: Value| {
+        workload_start(
+            &workload(|w| w["rootfs"] = rootfs.clone()),
+            Some(&resources()),
+            attempt(),
+            MAX,
+            true,
+        )
+        .unwrap()
+        .options
+        .roots
+    };
+    let both = agentrun_node::RootSet::default();
+    assert_eq!(roots(json!([])), both);
+    assert_eq!(roots(json!(["served", "assembled"])), both);
+    let served = roots(json!(["served"]));
+    assert!(served.served && !served.assembled);
+    assert_eq!(served.subject(), "served");
+    let assembled = roots(json!(["assembled"]));
+    assert!(!assembled.served && assembled.assembled);
 }
 
 #[test]

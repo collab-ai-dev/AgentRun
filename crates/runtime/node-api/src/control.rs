@@ -911,11 +911,13 @@ pub(crate) fn pause_plan(request: &internal::NodePauseRequest) -> Result<Option<
     Ok(plan)
 }
 
-/// Runs a start of `sandbox` and answers its ready answer.
+/// Runs a start of `sandbox` and answers its ready answer. `restarted` says the start replaced
+/// the application, which the ready guest then started anew.
 async fn ready_verb<D, F>(
     shared: &Shared<D>,
     sandbox: SandboxId,
     mutation: Mutation,
+    restarted: bool,
     call: F,
 ) -> Result<Response>
 where
@@ -927,13 +929,23 @@ where
         .run(LaneKind::Starts, move |engine| {
             let replayed = journaled(engine, &sandbox, &mutation.operation_id, &mutation.digest)?;
             let view = call(engine)?;
-            Ok((
-                resume_ready(&view, &owner, disk_mib(engine, &view))?,
-                replayed,
-            ))
+            let ready = resume_ready(&view, &owner, disk_mib(engine, &view))?;
+            Ok((restarted_ready(ready, restarted), replayed))
         })
         .await?;
     Ok(replayable(StatusCode::OK, &ready, replayed))
+}
+
+/// `ready`, answering a started application where the verb replaced it: a ready guest started
+/// it anew, whether the run restored the guest or booted it cold.
+fn restarted_ready(
+    mut ready: internal::NodeResumeReady,
+    restarted: bool,
+) -> internal::NodeResumeReady {
+    if restarted {
+        ready.application_start = internal::ApplicationStart::Started;
+    }
+    ready
 }
 
 async fn resume<D: Driver + 'static>(
@@ -957,11 +969,12 @@ async fn resume<D: Driver + 'static>(
         })?,
         run: None,
     };
+    let restart_application = request.restart_application == Some(true);
     let resume = ResumeRequest {
         mutation,
         vcpus: request.vcpus,
         mem_mib: request.mem_mib,
-        restart_application: request.restart_application == Some(true),
+        restart_application,
     };
     let owner = shared.owner.clone();
     let restored = shared
@@ -977,11 +990,17 @@ async fn resume<D: Driver + 'static>(
         })
         .await?;
     if let Some(ready) = restored {
+        // The replay answers as the restore it replays did.
+        let ready = restarted_ready(ready, restart_application);
         return Ok(replayable(StatusCode::OK, &ready, true));
     }
-    ready_verb(shared, sandbox, mutation, move |engine| {
-        Ok(engine.resume_with(sandbox, resume)?)
-    })
+    ready_verb(
+        shared,
+        sandbox,
+        mutation,
+        restart_application,
+        move |engine| Ok(engine.resume_with(sandbox, resume)?),
+    )
     .await
 }
 
@@ -1021,7 +1040,7 @@ async fn rollback<D: Driver + 'static>(
         &sandbox,
         Some(execution(request.execution_id)),
     )?;
-    ready_verb(shared, sandbox, mutation, move |engine| {
+    ready_verb(shared, sandbox, mutation, false, move |engine| {
         Ok(engine.rollback(
             sandbox,
             RollbackRequest {
@@ -1149,6 +1168,7 @@ async fn restore<D: Driver + 'static>(
         activation_pause,
         restart_application,
         diagnostics,
+        roots: crate::start::root_set(&request.rootfs),
         ..StartOptions::default()
     };
     let resolver = shared.settings.resolver.clone();
@@ -1188,12 +1208,11 @@ async fn restore<D: Driver + 'static>(
             };
             let outcome = engine.restore_archived(create, lease, remote, options)?;
             let view = outcome.sandbox;
-            let mut ready = resume_ready(&view, &owner, disk_mib(engine, &view))?;
-            if restart_application {
-                // The restore replaced the application, which a ready guest started anew.
-                ready.application_start = internal::ApplicationStart::Started;
-            }
-            Ok((ready, outcome.replayed))
+            let ready = resume_ready(&view, &owner, disk_mib(engine, &view))?;
+            Ok((
+                restarted_ready(ready, restart_application),
+                outcome.replayed,
+            ))
         })
         .await?;
     Ok(replayable(StatusCode::OK, &ready, replayed))
@@ -1892,6 +1911,7 @@ async fn materialize_inner<D: Driver + 'static>(
             network,
             archive_target: Some(request.archive_target.to_string()),
             fork_child: true,
+            roots: crate::start::root_set(&request.rootfs),
             ..StartOptions::default()
         },
         registered: Some(Registered::Snapshot(Box::new(request.source.clone()))),

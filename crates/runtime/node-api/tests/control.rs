@@ -122,6 +122,8 @@ async fn a_create_at_another_incarnation_is_refused() {
 async fn a_create_the_engine_cannot_run_is_unsupported_and_a_bad_body_invalid() {
     let node = TestNode::new();
     let router = node.router();
+    // A served-only create boots: a configured template's disk is a file of its closure, which
+    // starts under either realization.
     let mut body = create_body(&node, agentrun_identity::Uuid::now_v7());
     body["workload"]["rootfs"] = json!(["served"]);
     let answer = call(
@@ -133,8 +135,8 @@ async fn a_create_the_engine_cannot_run_is_unsupported_and_a_bad_body_invalid() 
         Some(body),
     )
     .await;
-    assert_eq!(answer.status, StatusCode::BAD_REQUEST);
-    assert_eq!(answer.code(), "unsupported_combination");
+    assert_eq!(answer.status, StatusCode::CREATED, "{:#}", answer.body);
+    assert_eq!(answer.body["outcome"], "ready");
 
     let mut body = create_body(&node, agentrun_identity::Uuid::now_v7());
     body["unknown"] = json!(1);
@@ -489,6 +491,67 @@ async fn pause_then_resume_answers_ready_and_replays() {
     assert_eq!(replay.status, StatusCode::OK, "{:#}", replay.body);
     assert!(replay.replayed());
     assert_eq!(replay.body["execution_id"], ready.body["execution_id"]);
+    assert_eq!(ready.body["application_start"], "restored");
+    assert_eq!(replay.body["application_start"], "restored");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resume_that_restarts_the_application_answers_it_started_and_replays_so() {
+    let node = TestNode::new();
+    let sandbox = node.create();
+    let router = node.router();
+    let id = sandbox.to_string();
+    let pause =
+        json!({"mutation": mutation(tenant()), "kind": "memory", "retention": "node_local"});
+    let paused = call(
+        &router,
+        "POST",
+        &verb(&id, "pause"),
+        Some(CONTROL),
+        &[],
+        Some(pause),
+    )
+    .await;
+    assert_eq!(paused.status, StatusCode::OK, "{:#}", paused.body);
+    let resume = json!({
+        "request_id": agentrun_identity::Uuid::now_v7(),
+        "operation_id": Uuid::now_v7(),
+        "operation_digest": SemanticDigest::of_bytes(b"resume-restart").to_string(),
+        "tenant_id": tenant().as_str(),
+        "remote_memory": ["device"],
+        "rootfs": ["assembled"],
+        "network_authority": {"mandatory_epoch": 0},
+        "restart_application": true,
+    });
+    let ready = call(
+        &router,
+        "POST",
+        &verb(&id, "resume"),
+        Some(CONTROL),
+        &[],
+        Some(resume.clone()),
+    )
+    .await;
+    assert_eq!(ready.status, StatusCode::OK, "{:#}", ready.body);
+    valid::<internal::NodeResumeReady>(&ready.body);
+    assert_eq!(ready.body["resume_mode"], "memory_restore");
+    assert_eq!(ready.body["application_start"], "started");
+    assert_eq!(
+        node.guest.script.lock().applications.get(&sandbox),
+        Some(&2)
+    );
+    let replay = call(
+        &router,
+        "POST",
+        &verb(&id, "resume"),
+        Some(CONTROL),
+        &[],
+        Some(resume),
+    )
+    .await;
+    assert_eq!(replay.status, StatusCode::OK, "{:#}", replay.body);
+    assert!(replay.replayed());
+    assert_eq!(replay.body["application_start"], "started");
 }
 
 #[tokio::test(flavor = "multi_thread")]

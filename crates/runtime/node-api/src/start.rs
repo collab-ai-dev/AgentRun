@@ -604,15 +604,7 @@ pub(crate) fn workload_start(
     let environment = environment_of(workload.env.as_ref())?;
     let tenant = attempt.sandbox.tenant();
     let network = network_binding(&workload.network, &tenant, &native.into())?;
-    if !workload.rootfs.is_empty()
-        && !workload
-            .rootfs
-            .contains(&internal::RootfsRealization::Assembled)
-    {
-        return Err(NodeApiError::unsupported(
-            "a root realization other than an assembled one",
-        ));
-    }
+    let roots = root_set(&workload.rootfs);
     if workload.tenant_id != tenant.as_str() {
         return Err(NodeApiError::invalid(
             "the workload's tenant is not the sandbox's",
@@ -787,11 +779,23 @@ pub(crate) fn workload_start(
             replica_period_secs: workload.replica_period_secs,
             toolkits,
             start: application,
+            roots,
             ..StartOptions::default()
         },
         registered,
         warm,
     })
+}
+
+/// The root realizations a start's list allows: both where it names none.
+pub(crate) fn root_set(rootfs: &[internal::RootfsRealization]) -> agentrun_node::RootSet {
+    if rootfs.is_empty() {
+        return agentrun_node::RootSet::default();
+    }
+    agentrun_node::RootSet {
+        served: rootfs.contains(&internal::RootfsRealization::Served),
+        assembled: rootfs.contains(&internal::RootfsRealization::Assembled),
+    }
 }
 
 /// A registered version's start as the engine takes it: the template start's shape.

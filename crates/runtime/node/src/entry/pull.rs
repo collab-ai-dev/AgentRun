@@ -268,6 +268,17 @@ impl<D: Driver + 'static> Engine<D> {
                 .with_subject(RefusalSubject::Origin(pull.origin.clone())),
             ));
         }
+        // A pulled template's root stands on what the remote process fetched: a start that
+        // allows no served root is no start of a template this node does not hold.
+        if !options.roots.served {
+            return Err(EngineError::refused(
+                Refusal::new(
+                    RefusalCode::NodeInfeasible,
+                    "the allowed root realizations exclude served, which a pull needs",
+                )
+                .with_subject(RefusalSubject::RootRealization(options.roots.subject())),
+            ));
+        }
         if core.gate.in_inventory() {
             return Err(EngineError::recovering("its inventory"));
         }

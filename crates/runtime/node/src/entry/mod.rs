@@ -322,6 +322,42 @@ pub struct StartOptions {
     /// The source policy a take names (`local_only`, or the remote sources it allows): its
     /// row records it. Stock is built from what the node holds, so every policy admits it.
     pub source_policy: Option<serde_json::Value>,
+    /// The root realizations the start allows.
+    pub roots: RootSet,
+}
+
+/// The root realizations a start allows: a disk the publication stores as a chain is served by
+/// the remote process where `served` is allowed and the node serves, else laid out where
+/// `assembled` is allowed, else refused. A disk the closure holds as a file is either.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RootSet {
+    /// The remote process may serve the root from its devices.
+    pub served: bool,
+    /// The node may lay the root out from the layers it holds or fetches.
+    pub assembled: bool,
+}
+
+impl Default for RootSet {
+    /// Both, as a start that names none allows.
+    fn default() -> Self {
+        RootSet {
+            served: true,
+            assembled: true,
+        }
+    }
+}
+
+impl RootSet {
+    /// The set's subject in a refusal: its realizations, sorted and joined by `,`.
+    pub fn subject(self) -> String {
+        match (self.assembled, self.served) {
+            (true, true) => "assembled,served",
+            (true, false) => "assembled",
+            (false, true) => "served",
+            (false, false) => "",
+        }
+        .to_owned()
+    }
 }
 
 /// The tenancy and the lease of an archived resume's restore on its target node.
@@ -350,6 +386,7 @@ impl StartOptions {
             && self.toolkits.is_empty()
             && self.start.is_none()
             && self.source_policy.is_none()
+            && self.roots == RootSet::default()
     }
 }
 
