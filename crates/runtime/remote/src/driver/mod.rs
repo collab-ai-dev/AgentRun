@@ -92,10 +92,13 @@ pub trait DevicePlane: Send + Sync + fmt::Debug {
     fn recovery(&self) -> agentrun_node_channel::remote::v1::DeviceRecovery;
 }
 
-/// A backing that moves its unit's liveness count with every request it answers.
+/// A backing that moves its unit's liveness count with every request it answers, and logs the
+/// reads it fails (the device answers them `EIO`, which a guest mapping meets as a fault).
 struct Counted {
     inner: Box<dyn BlockBacking>,
     liveness: Arc<Liveness>,
+    backing: u64,
+    failed: std::sync::atomic::AtomicU64,
 }
 
 impl BlockBacking for Counted {
@@ -105,8 +108,26 @@ impl BlockBacking for Counted {
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::result::Result<(), BoxError> {
         let read = self.inner.read_at(offset, buf);
-        if read.is_ok() {
-            self.liveness.add(1);
+        match &read {
+            Ok(()) => self.liveness.add(1),
+            Err(error) => {
+                let failed = self
+                    .failed
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    + 1;
+                // The first failure and each one that doubles the count: a failing chain does
+                // not flood the log.
+                if failed.is_power_of_two() {
+                    tracing::warn!(
+                        backing = self.backing,
+                        offset,
+                        length = buf.len(),
+                        failed,
+                        ?error,
+                        "a device read failed"
+                    );
+                }
+            }
         }
         read
     }
@@ -281,6 +302,8 @@ impl<P: DevicePlane> DeviceDriver<P> {
         let counted: Box<dyn BlockBacking> = Box::new(Counted {
             inner: backing,
             liveness: Arc::clone(&ctx.liveness),
+            backing: ctx.backing,
+            failed: std::sync::atomic::AtomicU64::new(0),
         });
         let device = match &ctx.resume {
             Some(record) => {
