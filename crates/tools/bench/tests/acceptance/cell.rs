@@ -337,7 +337,7 @@ stop_timeout_secs = 20
 restore_lease_secs = 60
 retry_attempts = 3
 retry_window_secs = 120
-rounds = 0
+rounds = 3
 round_residual_mib = 32
 round_residual_ms = 200
 rounds_secs = 10
@@ -930,6 +930,54 @@ impl Cell {
     }
 
     /// Starts a migration of `sandbox` to `target` through replica 0, as the migrator does.
+    /// Waits until each node's remote process is told every other node of the cell as a range
+    /// member (the control process asks the cell every 2 s and writes what it answers): a peer
+    /// read between two nodes is then answered rather than refused as busy. A scenario that cuts
+    /// a node off from the cell waits first, so the node's view does not stay short of a peer.
+    pub fn until_peers_known(&self) -> Outcome {
+        for node in &self.nodes {
+            let record = node
+                .configuration
+                .node
+                .run_dir
+                .join("remote.range-members.json");
+            let others: Vec<String> = self
+                .nodes
+                .iter()
+                .filter(|other| other.setup.name != node.setup.name)
+                .map(|other| format!("{}/", other.setup.name))
+                .collect();
+            let names_all = || {
+                let Some(value) = std::fs::read(&record)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                else {
+                    return false;
+                };
+                let instances: Vec<&str> = value["members"]
+                    .as_array()
+                    .map(|members| {
+                        members
+                            .iter()
+                            .filter_map(|member| member["node_instance"].as_str())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                others.iter().all(|prefix| {
+                    instances
+                        .iter()
+                        .any(|instance| instance.starts_with(prefix.as_str()))
+                })
+            };
+            crate::node::until(
+                &format!("{} knows its peers", node.setup.name),
+                Duration::from_secs(30),
+                names_all,
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn migrate(
         &self,
         sandbox: &str,

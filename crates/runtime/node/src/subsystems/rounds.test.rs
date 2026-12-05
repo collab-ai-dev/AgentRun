@@ -151,3 +151,52 @@ fn rounds_of_a_backend_that_copies_no_bytes_encode_as_empty_generations() {
         parent = Some(encoded.memory_chain);
     }
 }
+
+#[test]
+fn rounds_that_name_their_runs_extend_the_chain_on_any_filesystem() {
+    // The backend names what each copy wrote: no round reads the file's holes, so a second and a
+    // third round extend the chain even where the filesystem does not show holes page by page.
+    let root = tempfile::tempdir().unwrap();
+    let encoder = RoundEncoder::new(root.path(), Compression::Lz4, Compression::Lz4);
+    let store = PublicationStore::open(&root.path().join("published")).unwrap();
+    let artifact = ArtifactId::new_v7(false, tenant());
+    let sandbox = crate::testing::sandbox();
+    let written: [&[(u64, u8)]; 3] = [&[(1, 0x11), (2, 0x12)], &[(2, 0x22), (5, 0)], &[(9, 0x33)]];
+    let mut parent = None;
+    for (index, pages) in written.iter().enumerate() {
+        let number = u32::try_from(index + 1).unwrap();
+        let dir = root.path().join(format!("rounds/{number:04}"));
+        round(&dir, pages);
+        let mut owned = agentrun_vmm_driver::round_owned::OwnedRuns::new();
+        for (page, _) in pages.iter() {
+            owned.push(page * 4096..(page + 1) * 4096);
+        }
+        owned.write(&dir).unwrap();
+        let encoded = encoder
+            .encode(&RoundEncode {
+                sandbox,
+                artifact,
+                round: number,
+                dir: &dir,
+                parent,
+                root_cut: None,
+            })
+            .unwrap();
+        let chain = ChainIdentity::from_bytes(*encoded.memory_chain.as_bytes());
+        let document = sealed_chain(&store, chain, artifact).unwrap();
+        let document = document.document.document();
+        assert_eq!(document.generations.len(), index + 1);
+        let newest = document.generations.last().unwrap();
+        if index == 0 {
+            // A seed: every page, each it did not copy as zero.
+            assert_eq!(newest.owned_pages, PAGES);
+            assert_eq!(newest.zero_pages, PAGES - 2);
+        } else {
+            // An extension: only the pages the copy wrote, a zero page as zero.
+            assert_eq!(newest.owned_pages, pages.len() as u64);
+            let zeros = pages.iter().filter(|(_, byte)| *byte == 0).count() as u64;
+            assert_eq!(newest.zero_pages, zeros);
+        }
+        parent = Some(encoded.memory_chain);
+    }
+}

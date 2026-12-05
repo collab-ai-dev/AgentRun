@@ -83,7 +83,12 @@ rounds' chain is still open.
 - The rounds run after the guest's `before_checkpoint` hook and before the `pausing` commit, so the hook's writes are in the
   rounds; rounds that abort run `source_resumed`, as an aborted hook does.
 - A round's target fetch that fails (the cell or the target refused it, or no answer came) is a round that failed: every round is
-  given back and the stop captures every page, rather than failing the move. Rounds that cannot be given back refuse the capture:
+  given back and the stop captures every page, rather than failing the move.
+- A peer answers `busy` to a caller its view of the members does not name yet; the view trails the cell by a refresh (asked
+  every 2 s), so a target whose node joined moments ago meets it. **Reading taken**: a round's fetch has no other holder, so its
+  chain document is asked again while answered busy, the pause doubling from 100 ms to 1 s, for at most 5 s and never past the
+  fetch's deadline (its objects' range reads already ask again until the deadline). A closure's import from a holder does not:
+  the next holder, then the origin, is tried, and a busy holder that held the import to its deadline would starve them. Rounds that cannot be given back refuse the capture:
   the guest runs on and the migration is told `source_failed`, `running_on_source`.
 - A root cut a driver refuses as unsupported (the root is no local chain) ends the cuts and the rounds go on; any other refusal is
   read as no room in the root's chain and ends the rounds `deepest`. Each cut takes an operation of its own, since a driver names
@@ -117,13 +122,17 @@ regions, VMM and state.
 
 ### What a round owns
 
-A round's generation owns the pages its file holds data in: the backend writes each copied page at its image offset into a
-sparse file, and the holes are the pages it did not copy. Only a filesystem that shows holes page by page can say this, so
-an extension over a round is refused on any other. A 16-page probe beside the file checks this, and on macOS (APFS) it
-always fails. There the second round fails and gives every round back, and the stop captures every page. A round does not
-read the backend's set to find its pages, because mapping the set's guest addresses to image offsets needs the backend's
-memory layout. A page the copy could not read (the guest gave it back) is a hole, so it keeps the page beneath. Each round
-leaves one generation free for the stop and is refused where none would stay.
+A round's generation owns the pages its copy wrote. The backend writes each copied page at its image offset into a sparse
+file of the image's length, `round.memory`, and names the byte runs it wrote in `round.owned` beside it: an 8-byte magic,
+then each run's start and end as little-endian `u64`s, sorted and disjoint, written whole under a temporary name and renamed.
+The backend knows these offsets because it wrote them, so the round needs neither the backend's memory layout nor a
+filesystem that shows holes. A page the copy could not read (the guest gave it back) is in no run, so it keeps the page
+beneath. Firecracker, Cloud Hypervisor and the simulated backend name their runs (the simulated guest holds no bytes: its
+round names its first pages, which read as zero). **Reading taken**: a round whose directory holds no `round.owned` owns the
+pages its file holds data in, as before; only a filesystem that shows holes page by page can say this, so such an extension
+is refused on any other. A 16-page probe checks this; the node runs it once at start on the directory of the rounds' files
+and logs a filesystem that fails it. Cloud Hypervisor's round file is `round.memory` like the others, sized to its saved
+ranges end to end. Each round leaves one generation free for the stop and is refused where none would stay.
 
 ### The stop over the rounds
 

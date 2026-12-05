@@ -730,7 +730,8 @@ impl SimBackend {
             }
             _ => {}
         }
-        if let Err(error) = rounds::write_round(request.dir, &journaled, description.memory_bytes())
+        if let Err(error) =
+            rounds::write_round(request.dir, &journaled, description.memory_bytes(), pages)
         {
             // The set stays in the journal; the stop captures every page.
             vm.process.state.lock().rounds.failed = true;

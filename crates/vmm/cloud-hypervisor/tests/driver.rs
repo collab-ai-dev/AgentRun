@@ -1537,8 +1537,14 @@ fn a_round_copies_the_set_from_the_vmm_and_gives_it_back() {
         2,
         "a cold guest's first round lends the set and the pagemap"
     );
-    let memory = fs::read(dir.join("memory-ranges")).unwrap();
+    let memory = fs::read(dir.join("round.memory")).unwrap();
+    // The image's length: the saved ranges end to end.
     assert_eq!(memory.len(), 16384);
+    // What the copy wrote, by the runs of the set.
+    assert_eq!(
+        agentrun_vmm_driver::round_owned::read_owned(&dir).unwrap(),
+        Some(vec![0..8192, 12288..16384])
+    );
     // The run at 12288 lies in the second range: host 0x9000_0000 + 4096.
     let expected = 0xA5u8 ^ (((0x9000_0000u64 + 4096) as usize) as u8 & 0x0f);
     assert_eq!(memory[12288], expected);

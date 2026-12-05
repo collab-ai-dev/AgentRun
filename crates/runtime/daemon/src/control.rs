@@ -1023,6 +1023,7 @@ impl<B: Backend> ControlProcess<B> {
         )?);
         // The node encodes a running handoff's rounds into its own publication store.
         let rounds = RoundEncoder::of(&settings);
+        let rounds_dir = settings.snapshots_dir();
         let published_store = settings.data_dir.join("published");
         let disk = driver.disk_meter();
         let mut parts = EngineParts::new(settings, store, driver, node_identity, guest, assembly);
@@ -1051,6 +1052,7 @@ impl<B: Backend> ControlProcess<B> {
             parts.archives = archives;
         }
         let engine = Engine::new(parts).map_err(boxed("build the engine"))?;
+        RoundEncoder::report_holes(&rounds_dir);
         mounts.bind(&engine)?;
 
         verdict

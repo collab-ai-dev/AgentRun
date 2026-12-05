@@ -1943,12 +1943,14 @@ fn v07_held() -> Outcome {
         client.delete_sandbox(&id).await.ctx("delete")?;
         Ok::<_, String>(())
     })?;
+    // The catalog renames the image's directory aside, then removes it: both names go.
     let until = std::time::Instant::now() + Duration::from_secs(30);
-    while root.join(i1.to_string()).exists() && std::time::Instant::now() < until {
+    let lingers = || root.join(i1.to_string()).exists() || root.join(format!("{i1}.gone")).exists();
+    while lingers() && std::time::Instant::now() < until {
         std::thread::sleep(Duration::from_millis(20));
     }
     ensure!(
-        !root.join(i1.to_string()).exists(),
+        !lingers(),
         "I1 outlived its last lease: {:?}",
         catalog.view()
     );
@@ -3319,6 +3321,9 @@ fn v18() -> Outcome {
     let source = busy_node(&cell).ok_or("no node runs the sandbox")?;
     let target = (source + 1) % 3;
     let next = (source + 2) % 3;
+    // The closure is held by its peers alone while the source's answers are dropped: the
+    // candidates import it from the source, whose view of the members must name them first.
+    cell.until_peers_known()?;
     // The source stops at its held capture; meanwhile its answers from the cell are dropped.
     let held = cell.nodes[source]
         .host

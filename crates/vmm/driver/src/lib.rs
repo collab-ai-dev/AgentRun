@@ -12,6 +12,7 @@
 //! - [`cpu_template`]: template content, containment, digest and qualification.
 //! - [`discovery`]: owner manifests, the classification of run directories, adoption checks.
 //! - [`read_ahead`]: the gated read-ahead of a flat memory image's first reads.
+//! - [`round_owned`]: the pages a running handoff's round copied, beside its file.
 //! - [`timeouts`], [`vmm_log`], [`spawn`]: request bounds, the VMM log, the spawn wait.
 
 #![forbid(unsafe_code)]
@@ -26,6 +27,7 @@ pub mod jail;
 pub mod pool;
 pub mod proofs;
 pub mod read_ahead;
+pub mod round_owned;
 pub mod spawn;
 pub mod timeouts;
 pub mod validate;

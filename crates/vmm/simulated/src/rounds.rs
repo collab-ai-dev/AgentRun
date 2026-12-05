@@ -1,7 +1,8 @@
 //! Rounds and running cuts of a simulated VM, kept to the real backends' contract.
 //!
 //! A round writes the pages it copied into `round.memory` of the round's directory (a sparse file
-//! of the guest's image length: the simulated guest's memory holds no bytes) and its set as
+//! of the guest's image length: the simulated guest's memory holds no bytes, so each copied page
+//! reads as zero), names them in `round.owned` (the round's first pages), and writes its set as
 //! `round.set`; the set also joins the VM's journal (`<run dir>/rounds/NNNNNNNN.set`) before the
 //! copy, so a give back and an adoption find it. A root cut seals the root's writer under a new
 //! name and moves the drive onto a child writer over it, as a VMM that serves a local chain does;
@@ -15,6 +16,7 @@ use agentrun_chains::names::{sealed_name, writer_generation_name, writer_name};
 use agentrun_chains::{Cut, Drive, DriveUpdater, VmDir, ensure_parent_index};
 use agentrun_cow::DriveUpdate;
 use agentrun_error::BoxError;
+use agentrun_vmm_driver::round_owned::OwnedRuns;
 use agentrun_vmm_ir::{DriveRole, DriveSlot, VmDescription};
 
 /// The pages a round copied, in the round's directory, at their image offsets.
@@ -49,11 +51,20 @@ pub(crate) fn journal(run_dir: &Path, number: u32, pages: u64) -> io::Result<Pat
 }
 
 /// Writes the round's files into its directory: the pages at their offsets in a file of the
-/// image's length, and the set.
-pub(crate) fn write_round(dir: &Path, journaled: &Path, image_bytes: u64) -> io::Result<()> {
+/// image's length, the runs it copied (its first `pages` pages), and the set.
+pub(crate) fn write_round(
+    dir: &Path,
+    journaled: &Path,
+    image_bytes: u64,
+    pages: u64,
+) -> io::Result<()> {
     fs::create_dir_all(dir)?;
+    let length = image_bytes.div_ceil(4096).saturating_mul(4096);
     let memory = fs::File::create(dir.join(ROUND_MEMORY_FILE))?;
-    memory.set_len(image_bytes.div_ceil(4096).saturating_mul(4096))?;
+    memory.set_len(length)?;
+    let mut owned = OwnedRuns::new();
+    owned.push(0..pages.saturating_mul(4096).min(length));
+    owned.write(dir)?;
     fs::copy(journaled, dir.join(ROUND_SET_FILE))?;
     Ok(())
 }

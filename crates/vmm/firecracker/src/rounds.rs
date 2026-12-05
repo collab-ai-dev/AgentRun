@@ -16,6 +16,7 @@ use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use agentrun_cow::{DirtySet, DirtySlot};
+use agentrun_vmm_driver::round_owned::OwnedRuns;
 use snafu::ResultExt;
 
 use crate::error::{FirecrackerError, FormatSnafu, Result};
@@ -240,12 +241,14 @@ pub fn set_of_extents(
 }
 
 /// What a copy of a set read.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CopyReport {
     /// Pages copied.
     pub pages: u64,
     /// Pages that faulted (the guest gave them back): left out.
     pub unreadable: u64,
+    /// The byte runs of the image the copy wrote.
+    pub owned: OwnedRuns,
 }
 
 /// Copies each run of a set from the VMM's memory into `out` at its image offset, in batches of
@@ -291,6 +294,9 @@ pub fn copy_runs(
                         .map_err(|error| FirecrackerError::host("write a round's pages", error))?;
                     at += len;
                     report.pages += run.len / page_size;
+                    report
+                        .owned
+                        .push(run.file_offset..run.file_offset + run.len);
                 }
             }
             _ => {
@@ -306,6 +312,8 @@ pub fn copy_runs(
                                         FirecrackerError::host("write a round's pages", error)
                                     })?;
                                 report.pages += 1;
+                                let at = run.file_offset + offset;
+                                report.owned.push(at..at + page_size);
                             }
                             _ => report.unreadable += 1,
                         }

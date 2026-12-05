@@ -901,6 +901,11 @@ impl FirecrackerDriver {
                 fs::copy(journaled, request.dir.join(ROUND_SET_FILE))
                     .map_err(|error| FirecrackerError::host("copy the round's set", error))?;
             }
+            // What the copy wrote, so the encode needs no filesystem that shows holes.
+            report
+                .owned
+                .write(request.dir)
+                .map_err(|error| FirecrackerError::host("write the round's owned runs", error))?;
             Ok(report.pages)
         })();
         match copied {

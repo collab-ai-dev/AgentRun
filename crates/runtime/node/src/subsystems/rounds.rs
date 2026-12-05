@@ -2,7 +2,9 @@
 //!
 //! Each round is one more generation of a memory chain named for the handoff's checkpoint, over
 //! the round before. A guest's first round holds every page it wrote since it booted, so it is a
-//! seed: each page it did not copy reads as zero. The root's chain at the round's cut is encoded
+//! seed: each page it did not copy reads as zero. A round owns the runs its backend names beside
+//! its file; a backend that names none owns the file's data runs, which only a filesystem that
+//! shows holes page by page can say. The root's chain at the round's cut is encoded
 //! beside it, each sealed delta once. The stop's capture is encoded over the last round when its
 //! checkpoint is published.
 
@@ -23,7 +25,7 @@ use super::planes::{EncodedRound, RoundEncode, StopEncode};
 
 /// The file a backend writes a round's pages into, at their image offsets, in the round's
 /// directory.
-pub const ROUND_MEMORY: &str = "round.memory";
+pub use agentrun_vmm_driver::round_owned::ROUND_MEMORY_FILE as ROUND_MEMORY;
 
 /// The directory of the node's publication store under its artifact root.
 const PUBLISHED_DIR: &str = "published";
@@ -49,6 +51,26 @@ impl RoundEncoder {
         }
     }
 
+    /// Says at start whether the filesystem of `dir`, where the rounds' files lie, shows a
+    /// file's holes page by page. A round whose backend names the pages it copied needs no such
+    /// filesystem; one whose backend names none extends the chain only on one.
+    pub fn report_holes(dir: &Path) {
+        match agentrun_publication::memory::shows_holes(dir) {
+            Ok(true) => {
+                tracing::debug!(dir = %dir.display(), "the rounds' filesystem shows holes page by page");
+            }
+            Ok(false) => tracing::info!(
+                dir = %dir.display(),
+                "the rounds' filesystem shows no holes page by page: a round extends its chain only where its backend names the pages it copied"
+            ),
+            Err(error) => tracing::warn!(
+                dir = %dir.display(),
+                %error,
+                "the rounds' filesystem could not be probed for holes: a round extends its chain only where its backend names the pages it copied"
+            ),
+        }
+    }
+
     /// The encoder of the node `settings` describe.
     pub fn of(settings: &crate::settings::EngineSettings) -> Self {
         let root = settings
@@ -67,6 +89,14 @@ impl RoundEncoder {
     pub fn encode(&self, round: &RoundEncode<'_>) -> Result<EncodedRound, BoxError> {
         let store = PublicationStore::open(&self.store).map_err(BoxError::new)?;
         let stop = agentrun_publication::Stop::new();
+        let owned = agentrun_vmm_driver::round_owned::read_owned(round.dir).map_err(|error| {
+            BoxError::new(crate::error::EngineError::Io {
+                what: "read a round's owned runs",
+                path: round.dir.to_path_buf(),
+                error,
+                location: snafu::location!(),
+            })
+        })?;
         let memory = encode_over(
             &store,
             &GenerationOver {
@@ -81,7 +111,7 @@ impl RoundEncoder {
                 subject: round.artifact,
                 producer: &self.producer,
                 reserve: 1,
-                owned: None,
+                owned: owned.as_deref(),
             },
             &stop,
         )
