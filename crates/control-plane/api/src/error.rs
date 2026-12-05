@@ -128,6 +128,14 @@ pub enum ApiError {
         location: Location,
     },
 
+    /// A toolkit build's source that cannot be sealed.
+    #[snafu(display("cannot seal the toolkit source"))]
+    Seal {
+        source: agentrun_internal_api::seal::SealError,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     /// A model that cannot be encoded.
     #[snafu(display("cannot encode the {what}"))]
     Encode {
@@ -302,6 +310,7 @@ impl ErrorExt for ApiError {
             ApiError::Decode { source, .. } => source.status_code(),
             ApiError::Derived { source, .. } => source.status_code(),
             ApiError::Placement { source, .. } => source.status_code(),
+            ApiError::Seal { source, .. } => source.status_code(),
             ApiError::Config { .. }
             | ApiError::Secret { .. }
             | ApiError::File { .. }

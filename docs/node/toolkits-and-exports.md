@@ -34,8 +34,11 @@ Evidence (sandbox-lab): on a shared host a toolkit mount added about 12 ms to a 
 1. The API (`POST /v1/toolkits`, [contracts/api/toolkits.md](../contracts/api/toolkits.md)) takes the source key out
 of the request before anything else reads it, checks the source's host against the operator's allow list, picks
 a live placeable node that writes a durable origin (the roomiest first), records the build operation with the
-toolkit's row in one store transaction (its request digest holds no key and no query), sends the build with the
-key to the node, and answers `202`.
+toolkit's row in one store transaction (its request digest holds no key and no query; its plan keeps the build with
+no key and no query and, where the API servers hold toolkit seal keys, the whole source sealed under the first,
+which the store erases when the operation ends), sends the build with the key to the node, and answers `202`. Where
+the plan keeps the sealed source, a send that gets no answer or a retryable refusal is answered `202` too: the
+settlement worker sends the build again.
 
 2. The node's control process fetches the source into a sealed memory file, at most 64 MiB, resolving the host
 through a resolver that answers no denied address, refusing a denied address literal, following no redirect,
@@ -56,8 +59,10 @@ exits non-zero fails the build whatever the image is.
 5. The control process refuses an image past the bound, stores it in the durable origin under its digest, and
 keeps it; until the result goes, it claims the object at each condemnation.
 
-6. The settlement worker reads the result from the node and settles the toolkit `ready` or `failed`; a node that
-keeps no result 30 s past the start fails the build, and a build past its deadline fails with its operation.
+6. The settlement worker reads the result from the node and settles the toolkit `ready` or `failed`. A node that
+keeps no result of a build whose sealed source the worker opens is sent the build again, as recorded and with the
+source opened, until the build's deadline; otherwise a node that keeps no result 30 s past the start fails the
+build, and a build past its deadline fails with its operation.
 
 ## Distribution
 

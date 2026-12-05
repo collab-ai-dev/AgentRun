@@ -259,6 +259,11 @@ pub fn build(
             None
         }
     };
+    if tokens.toolkit_seal.is_empty() {
+        tracing::info!(
+            "no toolkit seal key: a toolkit build whose send failed waits for its caller's retry"
+        );
+    }
     let pool = identity
         .map(|id| PooledConnector::<tonic::body::Body>::new(id, ConnectorSettings::default()));
     let facts = StreamFacts::new(
@@ -298,6 +303,7 @@ pub fn build(
         clock,
         tenure,
         metrics: &METRICS,
+        toolkit_seal: tokens.toolkit_seal.clone(),
     }))
 }
 

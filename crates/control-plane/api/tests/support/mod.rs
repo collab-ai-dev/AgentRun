@@ -45,6 +45,10 @@ pub const SCRAPER_TOKEN: &str = "scraper-token-0123456789";
 pub const OPERATOR_TOKEN: &str = "operator-token-0123456789";
 pub const E2B_KEY: &str = "e2b_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 pub const SEED: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
+/// A toolkit seal key: 32 bytes, unpadded base64url.
+pub const SEAL_KEY: &str = "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8";
+/// The configuration section that seals each toolkit build's source under [`SEAL_KEY`].
+pub const TOOLKIT_SEAL: &str = "[toolkits]\nseal_key_file = \"/s/toolkit-seal\"\n";
 pub const TOOLS_DIGEST: &str =
     "sha256:7777777777777777777777777777777777777777777777777777777777777777";
 
@@ -64,6 +68,8 @@ pub struct FakeNode {
     pub policy_updates: Mutex<Vec<internal::NodeUpdateNetworkPolicyRequest>>,
     /// Every toolkit build the node was sent.
     pub toolkit_builds: Mutex<Vec<internal::NodeToolkitBuildRequest>>,
+    /// The refusal a toolkit build is answered (its status, code and retryability), if any.
+    pub toolkit_build_refusal: Mutex<Option<(StatusCode, &'static str, bool)>>,
     /// Every export the node was sent.
     pub exports: Mutex<Vec<internal::NodeExportRequest>>,
 }
@@ -81,6 +87,7 @@ impl FakeNode {
             journal: Mutex::new(HashMap::new()),
             policy_updates: Mutex::new(Vec::new()),
             toolkit_builds: Mutex::new(Vec::new()),
+            toolkit_build_refusal: Mutex::new(None),
             exports: Mutex::new(Vec::new()),
         })
     }
@@ -341,6 +348,18 @@ async fn node_toolkit_build(
         return refusal(StatusCode::UNAUTHORIZED, "unauthenticated");
     }
     let request: internal::NodeToolkitBuildRequest = valid("NodeToolkitBuildRequest", &body);
+    if let Some((status, code, retryable)) = *node.toolkit_build_refusal.lock() {
+        return (
+            status,
+            axum::Json(json!({
+                "code": code,
+                "message": format!("the node refuses: {code}"),
+                "retryable": retryable,
+                "request_id": agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(1)),
+            })),
+        )
+            .into_response();
+    }
     let status = internal::NodeToolkitBuild::new(
         request.operation_id,
         internal::NodeToolkitBuildState::Building,
@@ -802,6 +821,7 @@ impl Cell {
             ("/s/acme", TENANT_TOKEN),
             ("/s/acme-e2b", E2B_KEY),
             ("/s/globex", OTHER_TOKEN),
+            ("/s/toolkit-seal", SEAL_KEY),
         ] {
             secrets.put(path, value);
         }

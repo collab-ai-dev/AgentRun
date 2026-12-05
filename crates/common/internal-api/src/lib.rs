@@ -4,6 +4,8 @@
 //! the build checks them against `generated-files.sha256`. [`boundary`] is the one way a body enters:
 //! it checks the JSON against the model's schema, then decodes the model. A UUID field is an
 //! [`agentrun_identity::Uuid`], so a model reads and writes UUID text in its one spelling only.
+//! [`seal`] is the codec of the one field no reader but its key's holders may read: a toolkit
+//! build's sealed source.
 
 #![forbid(unsafe_code)]
 
@@ -11,6 +13,8 @@ pub mod boundary;
 
 #[path = "generated/models/mod.rs"]
 pub mod models;
+
+pub mod seal;
 
 #[path = "generated/validate.rs"]
 pub mod validate;

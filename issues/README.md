@@ -135,7 +135,7 @@ GitHub be the record; do one or the other for all issues, not a mix.
 | [0011](feature/0011-startup-checkpoint-build-remaining-parts.md) | feature | Startup checkpoint build: pmem images, hydration fill, backend shed, recorder, build role, build-node choice | open | p2 | M7 |
 | [0012](feature/0012-root-disk-export-reference-template-layers.md) | feature | Root-disk export: reference a registered template's layers, and capture a root served from a device | open | p2 | M6 |
 | [0013](feature/0013-guest-agent-own-sentry.md) | feature | Guest agent runs no sentry of its own; diagnostics list only OCI sentries | open | p2 | M10 |
-| [0014](feature/0014-toolkit-build-resend-by-worker.md) | feature | A toolkit build cannot be sent again by the worker (the source key is not kept) | open | p3 | M7 |
+| [0014](feature/0014-toolkit-build-resend-by-worker.md) | feature | A toolkit build cannot be sent again by the worker (the source key is not kept) | closed | p3 | M7 |
 | [0015](performance/0015-sentry-thousands-of-threads.md) | performance | Sentry: Processes.ThousandsOfThreads takes ~116 s against 13.8 s native under TCG | open | p3 | S9 |
 | [0016](performance/0016-r3-handoff-moves-sparse-disk-densely.md) | performance | R3 handoffs move a 1 GiB sparse disk densely (~17 s import against a 20 s stop budget) | closed | p1 | M8 |
 | [0017](test-infra/0017-real-x86-64-kvm-validation.md) | test-infra | Validate on real x86_64 KVM hardware: sentry gate, x86 VMM patches, Windows/macOS guests, PVM, MSI-X, burst and density | open | p1 | none |

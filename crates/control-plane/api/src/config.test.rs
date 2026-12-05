@@ -151,6 +151,19 @@ fn a_reload_changes_tenants_nodes_and_secrets_only() {
     rotated.reloadable_from(&running).unwrap();
     let scraper = ServerConfig::parse(&with("[metrics_scraper]\ntoken_file = \"/s\"\n")).unwrap();
     assert!(scraper.reloadable_from(&running).is_err());
+    let sealing =
+        ServerConfig::parse(&with("[toolkits]\nseal_key_file = \"/secrets/seal\"\n")).unwrap();
+    assert!(
+        sealing.reloadable_from(&running).is_err(),
+        "[toolkits] added"
+    );
+    assert!(
+        running.reloadable_from(&sealing).is_err(),
+        "[toolkits] removed"
+    );
+    let resealed =
+        ServerConfig::parse(&with("[toolkits]\nseal_key_file = \"/secrets/seal2\"\n")).unwrap();
+    resealed.reloadable_from(&sealing).unwrap();
 }
 
 #[test]

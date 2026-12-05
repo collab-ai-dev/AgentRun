@@ -21,7 +21,8 @@
 | Capability ticket | A client | The public ingress, owner ingress | One sandbox's data plane ([contracts/tickets.md](../contracts/tickets.md)) |
 | Forwarded metadata key | The public ingress | Owner ingress | That this request, client address and scheme passed a public ingress |
 | SDK daemon credential | Owner ingress | The guest's SDK daemon | The daemon's calls; never seen by a client |
-| Toolkit source key | A tenant, in a build request | The building node | Reading the toolkit's source objects |
+| Toolkit source key | A tenant, in a build request; the admin worker, sending a build again | The building node | Reading the toolkit's source objects |
+| Toolkit seal key | Nobody: the API servers (`[toolkits] seal_key_file`) and the admin worker (`SANDBOX_TOOLKIT_SEAL_KEYS`) hold it | — | Sealing a toolkit build's source into its operation record, and opening it to send the build again ([node/toolkits-and-exports.md](../node/toolkits-and-exports.md#build)) |
 | Peer range identity | A node's remote process | Another node's remote process | Peer reads, by membership ([contracts/peer-transport.md](../contracts/peer-transport.md)) |
 | Owner lease key | The node's control process (`<system_dir>/owner.key`, 32 random bytes, 0600) | Itself, after a restart | The HMAC-SHA256 owner claim each VMM keeps, verified when a restarted control process adopts the VMM ([node/restart-and-adoption.md](../node/restart-and-adoption.md#owner-lease)) |
 | Peer uid | Node processes | Each other | The node channels (`SO_PEERCRED`) |
@@ -29,7 +30,7 @@
 ## Rules
 
 1. **One secret is one identity.** API servers refuse to start, and a reload refuses itself whole, when two identities hold one secret: tenants, node identities, the `nodeControl`
-role, every service role, E2B keys and the store token are each their own. The store refuses to start when two of its roles share a token.
+role, every service role, E2B keys, the store token and the toolkit seal keys are each their own. The store refuses to start when two of its roles share a token.
 
 2. `nodeIdentity` and `nodeControl` never mix: each is its own file on the node and its own entry per node on the API servers. A node identity proves its `node_id`, not its tag;
 the store binds the tag at first registration.
@@ -40,7 +41,10 @@ finds one outside these rules.
 4. A process reads every secret at its start and again on `SIGHUP`, and installs the new tables whole. **Rotation needs no restart**: add the new token, reload, move every holder to
 it, remove the old one, reload.
 
-5. A credential never appears in a log, a metric, a record, a command line or an error; types that hold one print no secret.
+5. A credential never appears in a log, a metric, a record, a command line or an error; types that hold one print no secret. The one record
+that holds a credential holds it sealed: a running toolkit build's operation keeps its source key under the toolkit seal key (AES-256-GCM, bound to the
+operation), and the store erases it when the operation ends, so at rest only a seal key's holders read it, and only while the build
+runs ([decisions/open-questions-node.md](../decisions/open-questions-node.md#the-cells-side-of-toolkits-and-exports)).
 
 ## Ticket keys
 

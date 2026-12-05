@@ -62,6 +62,10 @@ pub struct ServerConfig {
     /// The E2B facade; absent, it is not mounted.
     #[serde(default)]
     pub e2b: Option<E2bSection>,
+    /// The toolkit seal keys; absent, a toolkit build's operation keeps no source and only the
+    /// caller's retry sends a build whose send failed.
+    #[serde(default)]
+    pub toolkits: Option<ToolkitsSection>,
     /// The tenants this cell serves.
     pub tenants: Vec<TenantSection>,
     /// The admitted node incarnations.
@@ -332,6 +336,16 @@ pub struct TicketSection {
     pub signing_key_id: String,
     /// The 32-byte seed as unpadded base64url: a secret file.
     pub signing_seed_file: PathBuf,
+}
+
+/// `[toolkits]`: the cell's toolkit seal keys, which the admin worker holds too.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolkitsSection {
+    /// The seal keys, each 32 bytes as unpadded base64url, separated by whitespace, the sealing
+    /// one first: a secret file. A build's operation keeps its source sealed under the first, so
+    /// the admin worker can send the build again.
+    pub seal_key_file: PathBuf,
 }
 
 /// A service role's tokens: one per line of the file.
@@ -1054,6 +1068,9 @@ impl ServerConfig {
                     "a reload adds or removes [{what}]"
                 )));
             }
+        }
+        if self.toolkits.is_some() != running.toolkits.is_some() {
+            return Err(ApiError::config("a reload adds or removes [toolkits]"));
         }
         Ok(())
     }

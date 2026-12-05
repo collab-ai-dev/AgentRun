@@ -599,10 +599,30 @@ most 4 builds at once (a fifth is refused `capacity_unavailable`, retryable), an
   that cannot build answers `unsupported` and the operation fails at the worker's grace. The plan names the node, so a replay sends
   the build to the node the first request picked, if it is still admitted.
 - **The key and the replay.** The request's identity holds no source key (`access_key_id`, `secret_access_key`,
-  `session_token`) and no query or fragment of the URL or the endpoint; the key goes only into the build sent to the node. The
-  worker cannot send the build again (no record keeps the key), so a send that fails is answered to the caller, whose retry under
-  the same key sends it again; the node answers the build its operation started. The build's deadline is the operation's
-  acceptance plus 300 s, so a replay names the same one.
+  `session_token`) and no query or fragment of the URL or the endpoint. A caller's retry under the same key sends the build again,
+  and the node answers the build its operation started. **Reading taken** (the security review of the stored credential): so that
+  the admin worker drives a build whose send failed, or never left its API server, as it drives every other long operation, the
+  operation keeps the source key sealed for its life. Its plan keeps the build (`toolkit_build`): the request as sent, with no key
+  and no query or fragment, and, where the API servers hold toolkit seal keys (`[toolkits] seal_key_file`; the admin worker's
+  `SANDBOX_TOOLKIT_SEAL_KEYS`), the whole source sealed: AES-256-GCM under the first key, a random 96-bit nonce, the associated
+  data binding it to the operation, the toolkit and the tenant (a sealed source copied into another record does not open), the
+  key named by the first 8 bytes of its SHA-256 so a rotation opens what the older key sealed. The store drops the sealed source
+  in the transaction that ends the operation, whatever ends it. A pass of the worker that finds the plan's node (still admitted)
+  keeping no result of the build opens the source and sends the build as recorded, until the build's deadline, past which the
+  build fails; a send that gets no answer or a retryable refusal is asked again next pass, a final one fails the build. Where the
+  plan keeps the sealed source, the API server answers `202` to a send of its own that gets no answer or a retryable refusal (the
+  worker repeats it) and answers a final refusal. Without seal keys nothing is sealed and the build behaves as before: only the
+  caller's retry sends it, and a node that keeps no result 30 s past the start fails it. The build's deadline is the plan's
+  acceptance (`accepted_at`, by the API server's clock) plus 300 s, written into the recorded build, so a replay and a resend name
+  the same one; an operation recorded without its build keeps its creation plus 300 s. Exposure: only a seal key's holders read
+  the key at rest, the API servers (which read it in the clear from the request anyway) and the admin worker; the store, its other
+  roles, its backups and its feeds hold ciphertext, and the public view of an operation shows no plan. A seal key stolen with a
+  dump of the store reads the keys of the builds running at the dump, each for at most 300 s; ended operations keep none (a
+  database's older row versions, until it is vacuumed, keep ciphertext). A seal key is one identity: no token any process presents may equal it. Rotation: add
+  the new key behind the old one on the worker, put it first on the API servers (a reload), and drop the old one once 300 s have
+  passed. Rejected: deriving the seal key from the build node's control token, which needs no new secret but lets one secret
+  serve two purposes and strands every sealed source at that token's rotation; sealing to the node, which the node does not
+  open.
 - **Defaults.** `extract` is `true` where the request does not name it (an archive is unpacked; a `file` ignores it); `owner` is
   `0:0`; the host check compares the URL's (and the endpoint's) host, without user or port, to the allow list, case aside. A host
   not on the list is `invalid_request`.

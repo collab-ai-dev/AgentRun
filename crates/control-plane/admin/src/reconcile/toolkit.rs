@@ -1,21 +1,29 @@
 //! A toolkit build's pass: read the build's result from the node its plan names and settle the
-//! toolkit `ready` or `failed`. A node that keeps no result 30 s past the operation's start fails
-//! it; a build still running, or a node that does not answer, waits for the next pass.
+//! toolkit `ready` or `failed`. A build still running, or a node that does not answer, waits for
+//! the next pass.
+//!
+//! A node that keeps no result of the build (its first send failed, or never left its API
+//! server) is sent the build again where the plan keeps the build's sealed source and this
+//! worker holds the key that sealed it: the worker opens the source and sends the build as the
+//! operation records it, which the node starts or answers as the build its operation started,
+//! until the build's deadline, past which it fails. Without a sealed source it can open, only the
+//! caller's retry sends the build, and a node that keeps no result 30 s past the operation's
+//! start fails it. A plan's node no longer admitted is never sent the build.
 
 use agentrun_internal_api::models::{
     ArtifactProgress, ArtifactProgressState, InternalErrorCode, InternalOperationView,
-    NodeToolkitBuild, NodeToolkitBuildState, OperationPhase, OperationStatus, ToolkitFailRequest,
-    ToolkitReadyRequest,
+    NodeToolkitBuild, NodeToolkitBuildState, OperationPhase, OperationStatus, ToolkitBuildPlan,
+    ToolkitFailRequest, ToolkitReadyRequest,
 };
 
 use crate::context::{Context, Ports};
 use crate::error::{CallError, MalformedSnafu, Result};
-use crate::nodes::NodeApi;
+use crate::nodes::{NodeApi, NodeTarget};
 use crate::reconcile::{Lease, call, fail_with, internal_error, milestone};
 use crate::registry::Registry;
 use crate::store::StoreApi;
 
-/// How long past the start a node may keep no result of the build.
+/// How long past the start a node may keep no result of a build the worker cannot send.
 pub const NO_RESULT_GRACE_MS: i64 = 30_000;
 
 /// What the node's answer means for the build.
@@ -31,25 +39,34 @@ pub enum Verdict {
     Failed(String),
     /// Ask again next pass.
     Wait,
+    /// The node keeps no result of a build the worker can send: send it again.
+    Send,
 }
 
 /// Judges the node's answer at `now_ms` for an operation created at `created_at_ms`.
+/// `resend_until` is the build's deadline where the worker can send the build again.
 pub fn judge(
     answer: Option<std::result::Result<&NodeToolkitBuild, &CallError>>,
     created_at_ms: i64,
     now_ms: i64,
+    resend_until: Option<i64>,
 ) -> Verdict {
     let past_grace = now_ms.saturating_sub(created_at_ms) > NO_RESULT_GRACE_MS;
-    let no_result = || {
+    let lost = || {
         if past_grace {
             Verdict::Failed("the node keeps no result of the build".to_owned())
         } else {
             Verdict::Wait
         }
     };
+    let no_result = || match resend_until {
+        Some(deadline) if now_ms < deadline => Verdict::Send,
+        Some(_) => Verdict::Failed("the build did not end before its deadline".to_owned()),
+        None => lost(),
+    };
     match answer {
-        // The plan's node is no longer admitted: nothing will answer.
-        None => no_result(),
+        // The plan's node is no longer admitted: nothing will answer, and nothing is sent to it.
+        None => lost(),
         Some(Ok(build)) => match build.state {
             NodeToolkitBuildState::Building => Verdict::Wait,
             NodeToolkitBuildState::Failed => Verdict::Failed(
@@ -76,6 +93,59 @@ pub fn judge(
     }
 }
 
+/// The build a worker holding `ctx`'s keys can send again: the plan keeps it with a sealed
+/// source under a key held.
+fn resendable<'a, P: Ports>(
+    ctx: &Context<P>,
+    view: &'a InternalOperationView,
+) -> Option<&'a ToolkitBuildPlan> {
+    view.coordinator_plan
+        .as_ref()
+        .and_then(|plan| plan.toolkit_build.as_ref())
+        .filter(|build| {
+            build
+                .sealed_source
+                .as_ref()
+                .is_some_and(|sealed| ctx.toolkit_seal.holds(&sealed.key_id))
+        })
+}
+
+/// Opens the build's sealed source and sends the build again to `target`; judges the node's
+/// answer. The opened source lives only in the request sent.
+async fn send<P: Ports>(
+    ctx: &Context<P>,
+    lease: &Lease,
+    target: &NodeTarget,
+    kept: &ToolkitBuildPlan,
+    created_at_ms: i64,
+) -> Result<Verdict> {
+    let Some(sealed) = &kept.sealed_source else {
+        return Ok(Verdict::Wait);
+    };
+    let mut request = kept.request.clone();
+    request.source = match ctx.toolkit_seal.open(&kept.request, sealed) {
+        Ok(source) => source,
+        Err(error) => {
+            return Ok(Verdict::Failed(format!(
+                "the build cannot be sent again: {error}"
+            )));
+        }
+    };
+    lease.check()?;
+    tracing::info!(
+        operation_id = %request.operation_id,
+        node = %target.node_id,
+        "a toolkit build the node keeps no result of is sent again"
+    );
+    Ok(match ctx.nodes.send_toolkit_build(target, &request).await {
+        Ok(build) => judge(Some(Ok(&build)), created_at_ms, ctx.now_ms(), None),
+        Err(error) if error.is_final() || error.is(InternalErrorCode::UnsupportedCombination) => {
+            Verdict::Failed(error.to_string())
+        }
+        Err(_) => Verdict::Wait,
+    })
+}
+
 /// Drives one toolkit build.
 pub async fn pass<P: Ports>(
     ctx: &Context<P>,
@@ -95,18 +165,26 @@ pub async fn pass<P: Ports>(
         .as_ref()
         .and_then(|p| p.target_node.clone());
     let target = node.as_ref().and_then(|n| registry.target(n));
+    let kept = resendable(ctx, &view);
     let answer = match &target {
         Some(target) => Some(ctx.nodes.toolkit_build(target, view.operation_id).await),
         None => None,
     };
-    let verdict = judge(
+    let mut verdict = judge(
         answer.as_ref().map(|a| a.as_ref()),
         view.created_at,
         ctx.now_ms(),
+        kept.map(|k| i64::try_from(k.request.deadline_ms).unwrap_or(i64::MAX)),
     );
+    if verdict == Verdict::Send {
+        verdict = match (kept, &target) {
+            (Some(kept), Some(target)) => send(ctx, lease, target, kept, view.created_at).await?,
+            _ => Verdict::Wait,
+        };
+    }
     lease.check()?;
     match verdict {
-        Verdict::Wait => Ok(()),
+        Verdict::Wait | Verdict::Send => Ok(()),
         Verdict::Ready {
             digest,
             size_bytes,

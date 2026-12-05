@@ -667,6 +667,10 @@ pub struct NodesState {
     pub publication: Option<NodePublicationStatus>,
     pub publications: Vec<(String, NodePublicationRequest)>,
     pub toolkit_build: Option<CallResult<NodeToolkitBuild>>,
+    /// Every toolkit build sent, by node.
+    pub toolkit_sends: Vec<(String, NodeToolkitBuildRequest)>,
+    /// How a sent toolkit build is answered; none answers it `building`.
+    pub toolkit_send: Option<CallResult<NodeToolkitBuild>>,
 }
 
 /// Scripted nodes.
@@ -864,6 +868,27 @@ impl NodeApi for FakeNodes {
             _ => Err(unanswered()),
         }
     }
+
+    async fn send_toolkit_build(
+        &self,
+        node: &NodeTarget,
+        request: &NodeToolkitBuildRequest,
+    ) -> CallResult<NodeToolkitBuild> {
+        let mut s = self.state.lock();
+        s.toolkit_sends
+            .push((node.node_id.clone(), request.clone()));
+        match &s.toolkit_send {
+            None => Ok(NodeToolkitBuild::new(
+                request.operation_id,
+                agentrun_internal_api::models::NodeToolkitBuildState::Building,
+            )),
+            Some(Ok(b)) => Ok(b.clone()),
+            Some(Err(e)) => match (e.code(), e.status()) {
+                (Some(code), Some(status)) => Err(refused(code, status)),
+                _ => Err(unanswered()),
+            },
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -1046,6 +1071,14 @@ impl Rig {
     }
 
     pub fn with(settings: Settings) -> Self {
+        Rig::sealing(settings, agentrun_internal_api::seal::SealKeys::default())
+    }
+
+    /// A rig whose worker opens toolkit sources sealed under `toolkit_seal`.
+    pub fn sealing(
+        settings: Settings,
+        toolkit_seal: agentrun_internal_api::seal::SealKeys,
+    ) -> Self {
         let clock = ManualClock::new();
         let dyn_clock: Arc<dyn Clock> = clock.clone();
         let store = FakeStore::new(clock.clone());
@@ -1075,6 +1108,7 @@ impl Rig {
             clock: dyn_clock,
             tenure,
             metrics: &TEST_METRICS,
+            toolkit_seal,
         });
         Rig {
             clock,

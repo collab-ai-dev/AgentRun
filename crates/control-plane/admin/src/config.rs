@@ -4,6 +4,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use agentrun_internal_api::seal::SealKeys;
 use clap::Parser;
 
 use crate::error::{ConfigSnafu, Result};
@@ -18,6 +19,9 @@ pub const NODE_CONTROL_TOKEN_ENV: &str = "SANDBOX_NODE_CONTROL_TOKEN";
 pub const WARM_CONTROLLER_TOKEN_ENV: &str = "SANDBOX_WARM_CONTROLLER_TOKEN";
 /// The migrator's token's variable.
 pub const MIGRATOR_TOKEN_ENV: &str = "SANDBOX_MIGRATOR_TOKEN";
+/// The toolkit seal keys' variable: the cell's keys, each 32 bytes as unpadded base64url,
+/// separated by whitespace. Absent, the worker sends no toolkit build again.
+pub const TOOLKIT_SEAL_KEYS_ENV: &str = "SANDBOX_TOOLKIT_SEAL_KEYS";
 
 /// The admin worker's flags.
 #[derive(Clone, Debug, Parser)]
@@ -153,6 +157,8 @@ pub struct Tokens {
     pub warm_controller: Option<String>,
     /// The migrator's role on the API servers.
     pub migrator: Option<String>,
+    /// The keys a toolkit build's sealed source opens under; empty without the variable.
+    pub toolkit_seal: SealKeys,
 }
 
 impl std::fmt::Debug for Tokens {
@@ -178,11 +184,22 @@ impl Tokens {
                 .map(|v| v.trim().to_owned())
                 .filter(|v| !v.is_empty())
         };
+        let seal_text = optional(TOOLKIT_SEAL_KEYS_ENV);
+        let toolkit_seal = match &seal_text {
+            Some(text) => SealKeys::parse(text).map_err(|error| {
+                ConfigSnafu {
+                    reason: format!("{TOOLKIT_SEAL_KEYS_ENV}: {error}"),
+                }
+                .build()
+            })?,
+            None => SealKeys::default(),
+        };
         let tokens = Tokens {
             store: required(STORE_TOKEN_ENV)?,
             node_control: NodeTokens::parse(&required(NODE_CONTROL_TOKEN_ENV)?)?,
             warm_controller: optional(WARM_CONTROLLER_TOKEN_ENV),
             migrator: optional(MIGRATOR_TOKEN_ENV),
+            toolkit_seal,
         };
         // One secret is one identity: no node holds a token the worker presents elsewhere.
         let others = [
@@ -197,6 +214,23 @@ impl Tokens {
                 }
                 .fail();
             }
+        }
+        let presented = |key: &str| {
+            tokens.node_control.holds(key)
+                || others
+                    .iter()
+                    .any(|(_, token)| token.is_some_and(|t| t == key))
+        };
+        if seal_text
+            .as_deref()
+            .is_some_and(|text| text.split_ascii_whitespace().any(presented))
+        {
+            return ConfigSnafu {
+                reason: format!(
+                    "a key of {TOOLKIT_SEAL_KEYS_ENV} is also a token the worker presents"
+                ),
+            }
+            .fail();
         }
         Ok(tokens)
     }

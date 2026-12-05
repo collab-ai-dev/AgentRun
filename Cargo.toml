@@ -152,6 +152,8 @@ ed25519-dalek = "2"
 sha2 = "0.10"
 hmac = "0.12"
 subtle = "2"
+# AES-256-GCM and system randomness for the toolkit source an operation record keeps sealed (ring is rustls's provider already).
+ring = "0.17"
 
 # ---- compression and checksums: the portable formats
 lz4_flex = { version = "0.11", default-features = false, features = ["std", "safe-decode", "safe-encode"] }

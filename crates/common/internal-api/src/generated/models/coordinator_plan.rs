@@ -34,6 +34,8 @@ pub struct CoordinatorPlan {
         skip_serializing_if = "Option::is_none"
     )]
     pub migration_on_timeout: Option<models::HandoffOnTimeout>,
+    #[serde(rename = "toolkit_build", skip_serializing_if = "Option::is_none")]
+    pub toolkit_build: Option<models::ToolkitBuildPlan>,
 }
 
 impl CoordinatorPlan {
@@ -52,6 +54,7 @@ impl CoordinatorPlan {
             template_prepare_request: None,
             template_publish: None,
             migration_on_timeout: None,
+            toolkit_build: None,
         }
     }
 }

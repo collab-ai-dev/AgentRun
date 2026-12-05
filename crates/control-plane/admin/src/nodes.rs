@@ -10,8 +10,8 @@ use agentrun_internal_api::models::{
     NodeCancelCreateRequest, NodeForkSourceRequest, NodeMaterializeRequest, NodeMaterializeResult,
     NodeOperationAccepted, NodeOperationDisposition, NodePublicationRequest, NodePublicationStatus,
     NodeRecord, NodeRestoreAttempt, NodeRestoreFence, NodeRestoreFenceAnswer, NodeRestoreStatus,
-    NodeTemplatePrepareRequest, NodeTemplatePublishRequest, NodeToolkitBuild, TemplateTargetAck,
-    TemplateTargetPush,
+    NodeTemplatePrepareRequest, NodeTemplatePublishRequest, NodeToolkitBuild,
+    NodeToolkitBuildRequest, TemplateTargetAck, TemplateTargetPush,
 };
 use http::Method;
 
@@ -150,6 +150,14 @@ pub trait NodeApi: Send + Sync + 'static {
         &self,
         node: &NodeTarget,
         operation_id: agentrun_identity::Uuid,
+    ) -> impl Future<Output = CallResult<NodeToolkitBuild>> + Send;
+
+    /// Sends a toolkit build, with its source's key; the node answers the build its operation
+    /// started, or starts it.
+    fn send_toolkit_build(
+        &self,
+        node: &NodeTarget,
+        request: &NodeToolkitBuildRequest,
     ) -> impl Future<Output = CallResult<NodeToolkitBuild>> + Send;
 }
 
@@ -492,6 +500,23 @@ impl NodeApi for HttpNodes {
             node,
             url,
             NO_BODY,
+            self.call_timeout,
+        )
+        .await
+    }
+
+    async fn send_toolkit_build(
+        &self,
+        node: &NodeTarget,
+        request: &NodeToolkitBuildRequest,
+    ) -> CallResult<NodeToolkitBuild> {
+        let url = self.url(node, "/internal/v1/toolkits:build");
+        self.json(
+            "send a toolkit build",
+            Method::POST,
+            node,
+            url,
+            Some(request),
             self.call_timeout,
         )
         .await

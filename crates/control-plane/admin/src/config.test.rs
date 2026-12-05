@@ -97,3 +97,41 @@ fn a_node_token_the_worker_presents_elsewhere_is_refused() {
         "one token is not every node's"
     );
 }
+
+#[test]
+fn the_toolkit_seal_keys_come_from_the_environment() {
+    const KEY: &str = "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8";
+    let base = |name: &str| match name {
+        STORE_TOKEN_ENV => Some("store-token".to_owned()),
+        NODE_CONTROL_TOKEN_ENV => Some("node-a=node-a-control-token".to_owned()),
+        _ => None,
+    };
+    let t = Tokens::from_lookup(base).unwrap();
+    assert!(t.toolkit_seal.is_empty(), "no variable, no key");
+    let t = Tokens::from_lookup(|name| match name {
+        TOOLKIT_SEAL_KEYS_ENV => Some(format!(" {KEY}\n")),
+        other => base(other),
+    })
+    .unwrap();
+    assert_eq!(t.toolkit_seal.len(), 1);
+    assert_eq!(format!("{t:?}"), "Tokens(..)");
+    // A key that is not one is refused without quoting it.
+    let error = Tokens::from_lookup(|name| match name {
+        TOOLKIT_SEAL_KEYS_ENV => Some("not-a-seal-key-0123456789".to_owned()),
+        other => base(other),
+    })
+    .unwrap_err();
+    assert!(!error.to_string().contains("not-a-seal-key"), "{error}");
+    // One secret is one identity.
+    let shared = Tokens::from_lookup(|name| match name {
+        TOOLKIT_SEAL_KEYS_ENV | STORE_TOKEN_ENV => Some(KEY.to_owned()),
+        other => base(other),
+    });
+    assert!(shared.is_err(), "the store token is a seal key");
+    let shared = Tokens::from_lookup(|name| match name {
+        TOOLKIT_SEAL_KEYS_ENV => Some(KEY.to_owned()),
+        NODE_CONTROL_TOKEN_ENV => Some(format!("node-a={KEY}")),
+        other => base(other),
+    });
+    assert!(shared.is_err(), "a node's control token is a seal key");
+}
