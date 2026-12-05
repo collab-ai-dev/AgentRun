@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use agentrun_capability::{
-    Access, CapabilityKind, HostCapabilities, HostCapability, PathAccess, ProbeContext,
-    ProbeSource, Process, Setting,
+    Access, CapabilityKind, HostCapabilities, HostCapability, HostProber, PathAccess, ProbeContext,
+    ProbeSource, Prober, Process, Setting,
 };
 use agentrun_node::flat::{DiskMeter, DiskReading};
 use agentrun_node_config::{Backend as Configured, Choice, GuestProfile, NodeConfiguration};
@@ -29,6 +29,7 @@ use agentrun_vmm_firecracker::config::{
     BinaryFacts, CaptureWrites, FirecrackerConfig, NodeFeatures,
 };
 use agentrun_vmm_firecracker::host::{NodeHost, NodeHostConfig};
+use agentrun_vmm_firecracker::start_proofs::{self, ProofInputs, START_PROOFS};
 use agentrun_vmm_ir::{HostPath, KvmAbiClass, OwnerKey};
 use agentrun_vmm_simulated::{SimBackend, SimConfig, SimHost};
 
@@ -228,11 +229,12 @@ fn belongs_to(capability: HostCapability, kind: BackendKind) -> bool {
     }
 }
 
-/// What a process decides of its host at its start: every capability it uses that this crate
-/// probes whole (a kernel or a binary probe), of the backend it runs, with the node file's
-/// setting where it has one. A capability whose proof needs a VMM booted is not decided here,
-/// and the path it would open stays closed. Required capabilities that hold only with native
-/// networking are decided only where it is on.
+/// What a process decides of its host at its start: every capability it uses that the
+/// capability crate probes whole (a kernel or a binary probe), and on Firecracker each one the
+/// driver's crate proves before the driver is composed ([`START_PROOFS`]), of the backend it
+/// runs, with the node file's setting where it has one. Any other capability whose proof needs a
+/// VMM booted is not decided here, and the path it would open stays closed. Required
+/// capabilities that hold only with native networking are decided only where it is on.
 pub fn decided_capabilities(
     process: Process,
     kind: Option<BackendKind>,
@@ -242,7 +244,8 @@ pub fn decided_capabilities(
     HostCapability::used_by(process)
         .filter(|capability| {
             let spec = capability.spec();
-            let probed_whole = matches!(spec.source, ProbeSource::Kernel | ProbeSource::Binary);
+            let probed_whole = matches!(spec.source, ProbeSource::Kernel | ProbeSource::Binary)
+                || (kind == Some(BackendKind::Firecracker) && START_PROOFS.contains(capability));
             let applies = match spec.condition {
                 None => true,
                 Some(condition) if condition.contains("native networking") => native,
@@ -265,6 +268,68 @@ pub fn decided_capabilities(
             (capability, setting)
         })
         .collect()
+}
+
+/// The capabilities of a binary that qualifies it before any proof starts a VMM of it: its
+/// version and state format, and the flags every node VMM starts with.
+const QUALIFIES_BEFORE_PROOFS: [HostCapability; 3] = [
+    HostCapability::Firecracker,
+    HostCapability::FirecrackerVmAhead,
+    HostCapability::FirecrackerThreadsAhead,
+];
+
+/// Hands `prober` the answer of each Firecracker proof the decision of `wanted` asks before the
+/// driver is composed ([`start_proof_answers`]).
+pub fn prove_at_start(
+    prober: &mut HostProber,
+    wanted: &[(HostCapability, Option<Setting>)],
+    configuration: &NodeConfiguration,
+) {
+    for (capability, outcome) in start_proof_answers(prober, wanted, configuration) {
+        prober.add_proof(capability, outcome);
+    }
+}
+
+/// Runs the Firecracker proofs that the decision of `wanted` asks before the driver is composed,
+/// each per its setting ([`START_PROOFS`]), after its kernel precondition, and answers what each
+/// found. They run only once the binary qualifies by `prober`'s own probes, which are checked
+/// before any proof starts a VMM: a binary that does not qualify runs none, and the decision
+/// refuses it by its own probe. The answers that held are kept in the system directory's
+/// `proofs/`, so a restart proves again only what failed or changed.
+pub fn start_proof_answers(
+    prober: &(dyn Prober + Sync),
+    wanted: &[(HostCapability, Option<Setting>)],
+    configuration: &NodeConfiguration,
+) -> Vec<(HostCapability, agentrun_capability::ProbeOutcome)> {
+    let settings = &configuration.vmm.firecracker;
+    let Some(binary) = settings.binary.as_deref() else {
+        return Vec::new();
+    };
+    let unqualified = QUALIFIES_BEFORE_PROOFS
+        .into_iter()
+        .find(|capability| !prober.probe(*capability).present);
+    if let Some(capability) = unqualified {
+        tracing::warn!(
+            capability = capability.as_str(),
+            "no start-up proof runs: the binary does not qualify"
+        );
+        return Vec::new();
+    }
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        tracing::warn!("no start-up proof runs: no runtime carries the proofs' requests");
+        return Vec::new();
+    };
+    let dir = configuration.node.system_dir.join("proofs");
+    let inputs = ProofInputs {
+        binary,
+        kernel: settings.kernel.as_deref(),
+        tools: configuration.vmm.tools_drive.as_deref(),
+        dir: &dir,
+        runtime: &runtime,
+    };
+    start_proofs::prove(&inputs, wanted, &|capability| {
+        prober.precondition(capability)
+    })
 }
 
 /// How the VMMs of backend `kind` run: the account base, group and core dumps the node file
@@ -522,8 +587,9 @@ pub trait Backend: Driver + Sized + 'static {
     /// Composes the driver.
     fn compose(inputs: &BackendInputs<'_>) -> Result<Self>;
 
-    /// Runs the start-up proofs that boot a VM, and tells the driver what they found. A proof
-    /// that fails leaves its feature off; the node starts either way.
+    /// Runs the start-up proofs that run once the driver is composed (the ones the decision of
+    /// the host's capabilities took are before it), and tells the driver what they found. A
+    /// proof that fails leaves its feature off; the node starts either way.
     fn run_start_proofs(&self, _configuration: &NodeConfiguration) {}
 
     /// The disk guard's measurement of the host's filesystems: one `statvfs` each.

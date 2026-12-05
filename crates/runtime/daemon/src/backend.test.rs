@@ -1,19 +1,24 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use agentrun_capability::{
     CapabilityFamily, HostCapabilities, HostCapability, ProbeOutcome, ProbeSource, Prober, Process,
     Setting,
 };
 use agentrun_node_config::{Backend as Configured, Choice, GuestProfile, NodeConfiguration};
+use agentrun_vmm_firecracker::start_proofs::START_PROOFS;
 use agentrun_vmm_ir::{KvmAbiClass, OwnerKey};
+use parking_lot::Mutex;
+use tracing_subscriber::fmt::MakeWriter;
 
 use super::{
     BackendInputs, BackendKind, HostFacts, choose, cloud_hypervisor_config, cpu_identity,
     decided_capabilities, firecracker_config, group_id, kvm_abi, landlock_abi, probe_account,
-    probe_context,
+    probe_context, start_proof_answers,
 };
 
 fn configured(backend: Configured) -> NodeConfiguration {
@@ -150,17 +155,31 @@ fn each_process_decides_what_it_uses_of_its_backend_and_its_node_file() {
             matches!(
                 capability.spec().source,
                 ProbeSource::Kernel | ProbeSource::Binary
-            ),
-            "{capability:?} needs a proof"
+            ) || START_PROOFS.contains(capability),
+            "{capability:?} needs a proof taken once the driver is composed"
         );
     }
-    assert_eq!(
+    // Each start proof is decided at once, with the node file's setting where it has one; the
+    // proofs that need the node host (the vCPU cgroup's) are not.
+    for capability in START_PROOFS {
+        assert!(names.contains(&capability), "{capability:?}");
+    }
+    assert!(!names.contains(&HostCapability::FirecrackerVcpuResize));
+    let setting_of = |wanted: HostCapability| {
         control
             .iter()
-            .find(|(capability, _)| *capability == HostCapability::CgroupIo)
-            .map(|(_, setting)| *setting),
+            .find(|(capability, _)| *capability == wanted)
+            .map(|(_, setting)| *setting)
+    };
+    assert_eq!(
+        setting_of(HostCapability::CgroupIo),
         Some(Some(Setting::Off))
     );
+    assert_eq!(
+        setting_of(HostCapability::FirecrackerDiscard),
+        Some(Some(Setting::On))
+    );
+    assert_eq!(setting_of(HostCapability::FirecrackerRounds), Some(None));
     configuration.network.native.enabled = true;
     let native = decided_capabilities(
         Process::Control,
@@ -180,6 +199,7 @@ fn each_process_decides_what_it_uses_of_its_backend_and_its_node_file() {
             .any(|(c, _)| *c == HostCapability::CloudHypervisor)
     );
     assert!(!cloud.iter().any(|(c, _)| *c == HostCapability::Firecracker));
+    assert!(!cloud.iter().any(|(c, _)| START_PROOFS.contains(c)));
 
     let network = decided_capabilities(Process::Network, None, &configuration);
     assert!(
@@ -453,4 +473,261 @@ fn each_backend_runs_its_vmms_under_the_account_its_section_names() {
         super::vmm_account(&configuration, BackendKind::Simulated),
         firecracker
     );
+}
+
+/// The log lines written while `run` runs, as the control process's log writes them.
+fn logged<T>(run: impl FnOnce() -> T) -> (T, String) {
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for Capture {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> MakeWriter<'a> for Capture {
+        type Writer = Capture;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    let capture = Capture::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(capture.clone())
+        .with_ansi(false)
+        .finish();
+    let value = tracing::subscriber::with_default(subscriber, run);
+    let text = String::from_utf8(capture.0.lock().clone()).unwrap();
+    (value, text)
+}
+
+/// The line of `log` that names `capability`.
+fn line_of(log: &str, capability: HostCapability) -> &str {
+    let name = format!("\"{}\"", capability.as_str());
+    log.lines()
+        .find(|line| line.contains(&name))
+        .unwrap_or_else(|| panic!("no line names {name}: {log}"))
+}
+
+/// A host whose binary qualifies where `qualified`, whose other probes find every capability
+/// present, and which lacks the kernel precondition of the pagemap and of the loop drive; a
+/// start proof's answer, once handed, is what its probe finds.
+struct ProvingHost {
+    qualified: bool,
+    proofs: Vec<(HostCapability, ProbeOutcome)>,
+}
+
+impl ProvingHost {
+    fn new(qualified: bool) -> Self {
+        Self {
+            qualified,
+            proofs: Vec::new(),
+        }
+    }
+}
+
+impl Prober for ProvingHost {
+    fn probe(&self, capability: HostCapability) -> ProbeOutcome {
+        if let Some((_, found)) = self.proofs.iter().find(|(named, _)| *named == capability) {
+            return found.clone();
+        }
+        match capability {
+            HostCapability::Firecracker if !self.qualified => {
+                ProbeOutcome::absent("Firecracker v1.10.0 is older than 1.17.0")
+            }
+            HostCapability::Landlock => {
+                ProbeOutcome::present("Landlock ABI 6; each VMM is restricted at ABI 6")
+            }
+            _ => ProbeOutcome::present("present"),
+        }
+    }
+
+    fn precondition(&self, capability: HostCapability) -> ProbeOutcome {
+        match capability {
+            HostCapability::FirecrackerPagemap => {
+                ProbeOutcome::absent("PAGEMAP_SCAN: Inappropriate ioctl for device")
+            }
+            HostCapability::FirecrackerDirectIo => {
+                ProbeOutcome::absent("/dev/loop-control: No such file or directory")
+            }
+            _ => ProbeOutcome::present("no kernel precondition"),
+        }
+    }
+}
+
+fn proving_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+#[test]
+fn the_start_proofs_run_only_for_a_named_binary_that_qualifies() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut configuration = configured(Configured::Firecracker);
+    configuration.node.system_dir = dir.path().join("system");
+    let wanted = decided_capabilities(
+        Process::Control,
+        Some(BackendKind::Firecracker),
+        &configuration,
+    );
+    let runtime = proving_runtime();
+    let entered = runtime.enter();
+    // No binary named: nothing to prove; the decision refuses the start by the binary's probe.
+    assert!(start_proof_answers(&ProvingHost::new(true), &wanted, &configuration).is_empty());
+
+    // A binary that does not qualify starts no VMM, and the log says which probe it failed.
+    configuration.vmm.firecracker.binary = Some(fake_binary(dir.path(), "firecracker", "exit 3"));
+    let (answers, log) =
+        logged(|| start_proof_answers(&ProvingHost::new(false), &wanted, &configuration));
+    assert!(answers.is_empty());
+    assert!(
+        log.contains("no start-up proof runs: the binary does not qualify"),
+        "{log}"
+    );
+    assert!(log.contains("\"firecracker\""), "{log}");
+    assert!(!configuration.node.system_dir.join("proofs").exists());
+
+    // Outside a runtime no proof's request can run.
+    drop(entered);
+    let (answers, log) =
+        logged(|| start_proof_answers(&ProvingHost::new(true), &wanted, &configuration));
+    assert!(answers.is_empty());
+    assert!(log.contains("no start-up proof runs: no runtime"), "{log}");
+}
+
+#[test]
+fn each_start_proof_runs_as_its_setting_asks_and_a_failed_one_refuses_what_must_hold() {
+    use HostCapability as C;
+    let dir = tempfile::tempdir().unwrap();
+    let mut configuration = configured(Configured::Firecracker);
+    configuration.node.system_dir = dir.path().join("system");
+    // A binary that exits at once: every proof that starts it fails. No guest kernel is named,
+    // so the proofs that boot a guest fail too.
+    configuration.vmm.firecracker.binary = Some(fake_binary(dir.path(), "firecracker", "exit 3"));
+    configuration.vmm.firecracker.discard_writable_drives = Choice::Off;
+    configuration.vmm.firecracker.burst_restores_at = 0;
+    configuration.remote_block.lower_dax = Choice::On;
+    let wanted = decided_capabilities(
+        Process::Control,
+        Some(BackendKind::Firecracker),
+        &configuration,
+    );
+    let runtime = proving_runtime();
+    let answers = {
+        let _entered = runtime.enter();
+        start_proof_answers(&ProvingHost::new(true), &wanted, &configuration)
+    };
+    // `off` asks no proof (discard, and read advice with no burst); the required capability,
+    // the default `on` (direct I/O), `on` (a lower as DAX) and `auto` ask theirs.
+    let proved: Vec<_> = answers.iter().map(|(capability, _)| *capability).collect();
+    assert_eq!(
+        proved,
+        vec![
+            C::FirecrackerMemoryRuns,
+            C::FirecrackerDirectIo,
+            C::FirecrackerRounds,
+            C::FirecrackerPagemap,
+            C::FirecrackerPmemDevice,
+            C::LowerDax,
+        ]
+    );
+    let found = |capability: HostCapability| {
+        answers
+            .iter()
+            .find(|(named, _)| *named == capability)
+            .map(|(_, found)| found.clone())
+            .unwrap()
+    };
+    assert!(
+        answers.iter().all(|(_, found)| !found.present),
+        "{answers:?}"
+    );
+    assert!(
+        found(C::FirecrackerMemoryRuns)
+            .found
+            .contains("did not listen"),
+        "{answers:?}"
+    );
+    // An absent kernel precondition answers for its proof, which does not run.
+    assert_eq!(
+        found(C::FirecrackerPagemap),
+        ProbeOutcome::absent("PAGEMAP_SCAN: Inappropriate ioctl for device")
+    );
+    assert_eq!(
+        found(C::FirecrackerDirectIo),
+        ProbeOutcome::absent("/dev/loop-control: No such file or directory")
+    );
+    for capability in [C::FirecrackerRounds, C::FirecrackerPmemDevice, C::LowerDax] {
+        assert!(
+            found(capability).found.contains("names no kernel"),
+            "{answers:?}"
+        );
+    }
+    // A failed proof is not kept: the next start proves it again.
+    let kept = configuration.node.system_dir.join("proofs");
+    assert!(!kept.join("memory-runs.json").exists());
+
+    // The decision takes each answer as its probe's: one line per capability, every refusal
+    // named, the start refused by the first.
+    let host = ProvingHost {
+        qualified: true,
+        proofs: answers,
+    };
+    let (decided, log) = logged(|| {
+        HostCapabilities::decide(Process::Control, &wanted, &host, &CapabilityFamily::new())
+    });
+    let refusal = decided.unwrap_err().to_string();
+    assert!(refusal.contains("firecracker_memory_runs"), "{refusal}");
+    for capability in [
+        C::FirecrackerMemoryRuns,
+        C::FirecrackerDirectIo,
+        C::LowerDax,
+    ] {
+        assert!(
+            line_of(&log, capability).contains("capability refused"),
+            "{log}"
+        );
+    }
+    for capability in [
+        C::FirecrackerRounds,
+        C::FirecrackerPagemap,
+        C::FirecrackerPmemDevice,
+    ] {
+        let line = line_of(&log, capability);
+        assert!(line.contains("capability decided"), "{line}");
+        assert!(line.contains("enabled=false"), "{line}");
+    }
+    for capability in [C::FirecrackerDiscard, C::FirecrackerReadAdvice] {
+        let line = line_of(&log, capability);
+        assert!(line.contains("capability decided"), "{line}");
+        assert!(line.contains("not probed"), "{line}");
+    }
+
+    // Where every proof the node asks held, each feature it asks is on and the node starts.
+    let host = ProvingHost {
+        qualified: true,
+        proofs: START_PROOFS
+            .into_iter()
+            .map(|capability| (capability, ProbeOutcome::present("proved")))
+            .collect(),
+    };
+    let decided =
+        HostCapabilities::decide(Process::Control, &wanted, &host, &CapabilityFamily::new())
+            .unwrap();
+    for capability in proved {
+        assert!(decided.is_enabled(capability), "{capability:?}");
+    }
+    assert!(!decided.is_enabled(C::FirecrackerDiscard));
+    assert!(!decided.is_enabled(C::FirecrackerReadAdvice));
 }

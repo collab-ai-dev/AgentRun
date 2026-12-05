@@ -37,7 +37,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::backend::{
     Backend, BackendInputs, BackendKind, HostFacts, decided_capabilities, probe_context,
-    vmm_namespace,
+    prove_at_start, vmm_namespace,
 };
 use crate::cell::{AttemptNames, CellArchives, CellClient};
 use crate::error::{DaemonError, Result, boxed};
@@ -646,7 +646,11 @@ fn qualify(kind: BackendKind, configuration: &NodeConfiguration) -> Result<Quali
         BackendKind::Simulated => Vec::new(),
         real => decided_capabilities(Process::Control, Some(real), configuration),
     };
-    let prober = HostProber::new(probe_context(Some(configuration)));
+    let mut prober = HostProber::new(probe_context(Some(configuration)));
+    // Firecracker's proofs that need no node host answer before the decision, as its probes.
+    if kind == BackendKind::Firecracker {
+        prove_at_start(&mut prober, &wanted, configuration);
+    }
     let capabilities =
         HostCapabilities::decide(Process::Control, &wanted, &prober, &CapabilityFamily::new())
             .map_err(boxed("qualify the host"))?;
