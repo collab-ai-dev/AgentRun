@@ -306,6 +306,10 @@ pub struct SnapshotCreate {
     pub mem_file_offset: Option<u64>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub mem_file_direct: bool,
+    /// The memory file is new, so its holes read as zero: the VMM leaves each page that reads as
+    /// zero a hole.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub mem_file_skip_zero: bool,
 }
 
 /// `PATCH /drives/{id}`: a seal (the writer's own path), a switch (a child's path), or the

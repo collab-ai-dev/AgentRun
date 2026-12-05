@@ -486,6 +486,9 @@ impl FirecrackerDriver {
             sync_snapshot_files: false,
             mem_file_offset: target.offset,
             mem_file_direct: target.direct,
+            // An image is a new file of holes: a page the guest gave back, or zeroed, stays one.
+            // A diff's or a layer's hole means the page beneath, so they write every page.
+            mem_file_skip_zero: target.form == ManifestForm::Image,
         });
         if let Err(error) = inner
             .api()

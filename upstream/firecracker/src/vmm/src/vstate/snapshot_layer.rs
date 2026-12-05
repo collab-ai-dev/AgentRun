@@ -49,9 +49,10 @@ pub enum SnapshotLayerError {
     Unaligned(u64),
 }
 
-/// Whether a snapshot writes its memory into a layer: at an offset, or with direct I/O.
+/// Whether a snapshot writes its memory into a layer: at an offset, with direct I/O, or into a
+/// new file that leaves zero pages as holes.
 pub fn into_layer(params: &CreateSnapshotParams) -> bool {
-    params.mem_file_offset.is_some() || params.mem_file_direct
+    params.mem_file_offset.is_some() || params.mem_file_direct || params.mem_file_skip_zero
 }
 
 /// A writer that writes at most 16 MiB at a time.
@@ -116,8 +117,16 @@ pub fn snapshot_memory_into_layer(
         .map_err(|err| MemoryBackingFile("seek", err))?;
     let dirty_bitmap = vm.get_dirty_bitmap()?;
     // On success the device record is reset; on failure KVM's bitmap is stored back into it.
-    vm.guest_memory()
-        .dump_dirty(&mut BoundedWriter(&mut file), &dirty_bitmap)?;
+    if params.mem_file_skip_zero {
+        crate::vstate::zero_pages::dump_dirty_skipping_zero(
+            vm.guest_memory(),
+            &mut BoundedWriter(&mut file),
+            &dirty_bitmap,
+        )?;
+    } else {
+        vm.guest_memory()
+            .dump_dirty(&mut BoundedWriter(&mut file), &dirty_bitmap)?;
+    }
     if params.sync_snapshot_files {
         file.sync_all()
             .map_err(|err| MemoryBackingFile("sync_all", err))?;
@@ -157,6 +166,7 @@ mod tests {
             sync_snapshot_files: false,
             mem_file_offset: offset,
             mem_file_direct: false,
+            mem_file_skip_zero: false,
         }
     }
 

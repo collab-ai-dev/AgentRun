@@ -575,6 +575,7 @@ mod linux {
             sync_snapshot_files: false,
             mem_file_offset: None,
             mem_file_direct: true,
+            mem_file_skip_zero: false,
         }));
         assert_eq!(fs::metadata(&memory).unwrap().len(), MEM_MIB << 20);
         writer(
@@ -613,6 +614,7 @@ mod linux {
             sync_snapshot_files: false,
             mem_file_offset: Some(offset),
             mem_file_direct: true,
+            mem_file_skip_zero: false,
         }));
         assert_eq!(
             fs::metadata(&layer).unwrap().len(),
@@ -820,6 +822,7 @@ mod linux {
             sync_snapshot_files: false,
             mem_file_offset: None,
             mem_file_direct: true,
+            mem_file_skip_zero: false,
         }));
         let missing = pages_not_held(&vmm, &last, &memory);
         assert!(

@@ -57,6 +57,10 @@ pub struct CreateSnapshotParams {
     /// Whether the memory file is written with direct I/O.
     #[serde(default)]
     pub mem_file_direct: bool,
+    /// Whether the memory file is new, so that its holes read as zero: a page that reads as zero
+    /// is then left a hole rather than written.
+    #[serde(default)]
+    pub mem_file_skip_zero: bool,
 }
 
 /// Default value for [CreateSnapshotParams::sync_snapshot_files].

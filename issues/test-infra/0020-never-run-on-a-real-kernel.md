@@ -84,6 +84,12 @@ Firecracker in the Lima VM, with a tools drive built from the tree.
 |---|---|---|
 | Guest DAMON reclaim context and pacer | Acceptance scenario `r1.guest.damon-reclaim` (real backends only): a best-effort guest whose memory grows (1,024 to 1,280 MiB), read through exec | Passes in 132 s. The agent's context runs at once (`kdamonds/0/state` `on`) with `paddr` operations, a `pageout` scheme of `nr_accesses` max 0, `age/min` 50 (5 s in 100 ms intervals), quota 20 ms, watermark low 200, and at least one region. The pacer stops it within its third look, which needs the scheme's stats (`update_schemes_stats`, `sz_applied`) to read on the real kernel. 48 MiB of new file pages start it again at the next look. The same scenario's fixed-memory guest runs the kernel's `damon_reclaim` instead, `enabled` `Y` at its class's age (issue 0029) |
 
+The `ReclaimGuest` steps also ran inside a real guest on 2026-12-06: the acceptance scenario
+`r1.startup.shed` names `drop_caches` and `compact_memory` as a startup build's reclaim steps, on
+real Firecracker with the kit's 6.18.48 guest kernel. A build fails unless every step and the stop
+answer `ran`; it passes, and the checkpoint's memory holds 53 MiB of data against 109 MiB without
+the steps (issue 0011).
+
 The first run failed for a stale kit, not the code: the tools drive in `/opt/acceptance-kvm/tools`
 predates the agent's DAMON context. The drive built from the tree is at
 `/opt/acceptance-kvm/tools-current/tools.erofs`. No difference between the fakes and the kernel

@@ -398,6 +398,7 @@ fn snapshot_then_load(
                     sync_snapshot_files: false,
                     mem_file_offset: None,
                     mem_file_direct: false,
+                    mem_file_skip_zero: false,
                 }),
                 &[],
                 REQUEST_BOUND * 4,

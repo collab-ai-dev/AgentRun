@@ -28,7 +28,7 @@ impl Answer {
     }
 }
 
-/// Sends one request and reads its answer to the end.
+/// Sends one request and reads its answer to the end, waiting at most 30 s for it.
 pub fn call(
     address: SocketAddr,
     method: &str,
@@ -37,10 +37,31 @@ pub fn call(
     headers: &[(&str, &str)],
     body: Option<&serde_json::Value>,
 ) -> Result<Answer, String> {
+    call_within(
+        address,
+        method,
+        path,
+        token,
+        headers,
+        body,
+        Duration::from_secs(30),
+    )
+}
+
+/// Sends one request and reads its answer to the end, waiting at most `wait` for it.
+pub fn call_within(
+    address: SocketAddr,
+    method: &str,
+    path: &str,
+    token: &str,
+    headers: &[(&str, &str)],
+    body: Option<&serde_json::Value>,
+    wait: Duration,
+) -> Result<Answer, String> {
     let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(5))
         .map_err(|e| format!("connect {address}: {e}"))?;
     stream
-        .set_read_timeout(Some(Duration::from_secs(30)))
+        .set_read_timeout(Some(wait))
         .map_err(|e| e.to_string())?;
     let payload = body.map(|body| body.to_string()).unwrap_or_default();
     let mut request = format!(

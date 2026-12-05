@@ -582,8 +582,13 @@ most 4 builds at once (a fifth is refused `capacity_unavailable`, retryable), an
   to the build. A shed that ends short (`not_applied`: refused, stopped at its bound, or a wait that did not hold) is logged and
   the build captures anyway, as a failed trim is: the checkpoint is larger, not wrong. A shed whose end the driver did not see
   (`indeterminate`, such as a stop the VMM did not answer) fails the build, as the guest could still hold the pages it hinted.
-  Firecracker's stop acknowledges the run, so the guest takes its hinted pages back before the capture. How much smaller the
-  checkpoint is has not been measured: it needs a KVM host.
+  Firecracker's stop acknowledges the run, so the guest takes its hinted pages back before the capture. **Measured since** on
+  Firecracker (nested aarch64 KVM, a 512 MiB guest that wrote 64 MiB to its disk): with `drop_caches` and `compact_memory` and
+  the shed, the base held 51 MiB of data against 109 MiB with no steps. Both files still allocated about 120 MB: a booted guest's
+  capture takes its pages from KVM's dirty log, which still names each page the shed gave back, and the VMM wrote them as zeros.
+  **Reading taken**: a capture into an image asks the VMM to leave each page that reads as zero a hole (the base is a new file,
+  so its holes read as zero); a diff's or a layer's hole means the page beneath, so those write every page they name. Measured
+  then: the shed build's base allocated 53 MiB, its data.
 - **The recorder.** The build captures its memory as an Image the VMM writes; the node does not encode it into a chain or serve it
   as a memory device at build time (the publication encodes it later), so the condition of the record step does not hold and no
   recorder runs: the chain has no recorded order.

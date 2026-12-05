@@ -31,3 +31,4 @@ firecracker api_server::request::dirty_pages::
 firecracker api_server::request::written_pages::
 firecracker api_server::request::memory_layers::
 firecracker api_server::request::memory_read_advice::
+vmm vstate::zero_pages::

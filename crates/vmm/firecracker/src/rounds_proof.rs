@@ -224,6 +224,7 @@ pub fn pagemap(
                 sync_snapshot_files: false,
                 mem_file_offset: None,
                 mem_file_direct: false,
+                mem_file_skip_zero: false,
             });
             vmm.client
                 .call(&snapshot, &[], REQUEST_BOUND * 4)

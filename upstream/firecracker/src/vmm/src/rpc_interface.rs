@@ -1397,6 +1397,7 @@ mod tests {
                 sync_snapshot_files: true,
                 mem_file_offset: None,
                 mem_file_direct: false,
+                mem_file_skip_zero: false,
             },
         )));
         check_unsupported(preboot_request(VmmAction::SendCtrlAltDel));

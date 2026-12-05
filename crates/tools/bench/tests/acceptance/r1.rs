@@ -105,6 +105,13 @@ pub fn catalog() -> Vec<Scenario> {
         )
         .within(Duration::from_secs(360)),
         Scenario::run(
+            "r1.startup.shed",
+            "R1",
+            "A startup build whose plan names reclaim steps sheds the guest's free pages: its checkpoint holds less memory than one built without",
+            startup_shed,
+        )
+        .within(Duration::from_secs(300)),
+        Scenario::run(
             "r1.restart.cr2-create-at-driver-entry",
             "R1",
             "KP CR2: crash after the `creating` commit; the row ends, no VMM runs",
@@ -720,6 +727,127 @@ fn class_age_ms(sandbox: &agentrun_sdk::models::Sandbox) -> Result<u64, String> 
         serde_json::Value::String(class) if class == "latency_sensitive" => Ok(30_000),
         serde_json::Value::String(class) if class == "best_effort" => Ok(5_000),
         other => Err(format!("the record names the class {other}")),
+    }
+}
+
+/// The MiB a startup build's guest writes to its disk before its capture, so that its page
+/// cache holds them.
+const SHED_FILL_MIB: u64 = 64;
+
+/// Builds the startup checkpoint of the template twice, on two nodes that differ only in the
+/// startup reclaim steps they name, after the guest wrote [`SHED_FILL_MIB`] of random bytes to
+/// its disk. The build that names steps drops the guest's page cache and sheds its free pages,
+/// so its checkpoint's memory holds at least half that much less data: the pages it gave back
+/// read as zero. Each memory file allocates no more than its data and 1 MiB: a page that reads as
+/// zero is a hole, not a block of zeros.
+fn startup_shed() -> Outcome {
+    crate::real::needs_real("a shed runs a real guest's balloon")?;
+    let fill = format!("dd if=/dev/urandom of=/var/tmp/fill bs=1M count={SHED_FILL_MIB} && sync");
+    let mut held = Vec::new();
+    for (name, steps) in [
+        ("node-a", "[]"),
+        ("node-b", r#"["drop_caches", "compact_memory"]"#),
+    ] {
+        let mut setup = crate::node::NodeSetup::standalone(name);
+        setup.extra = format!(
+            "\n[template.startup_settle]\ncommands = [[\"/bin/sh\", \"-c\", {fill:?}]]\n\n[template.startup_reclaim]\nsteps = {steps}\n"
+        );
+        let mut node = Node::new(setup)?;
+        node.start()?;
+        let built = crate::raw::call_within(
+            node.api,
+            "POST",
+            &format!("/v1/templates/{}/startup", crate::node::TEMPLATE),
+            crate::node::ADMIN_TOKEN,
+            &[],
+            Some(&json!({"vcpus": 1, "mem_mib": 512})),
+            Duration::from_secs(180),
+        )?;
+        ensure!(
+            built.status == 200,
+            "the startup build on {name} answered {} {}",
+            built.status,
+            built.body
+        );
+        let mut found = Vec::new();
+        checkpoint_memory(&node.root, &mut found);
+        let [memory] = found.as_slice() else {
+            return Err(format!(
+                "the startup build on {name} left {} memory files: {found:?}",
+                found.len()
+            ));
+        };
+        let pages = data_pages(memory)?;
+        let allocated = std::os::unix::fs::MetadataExt::blocks(
+            &std::fs::metadata(memory).map_err(|e| format!("{}: {e}", memory.display()))?,
+        ) * 512;
+        eprintln!(
+            "a startup build with steps {steps} holds {pages} pages of data ({} MiB) in {} MiB \
+             allocated",
+            (pages * 4096) >> 20,
+            allocated >> 20
+        );
+        ensure!(
+            allocated <= pages * 4096 + (1 << 20),
+            "the startup build on {name} holds {pages} pages of data in {allocated} bytes \
+             allocated: its zero pages take blocks"
+        );
+        held.push(pages);
+    }
+    let [kept, shed] = held[..] else {
+        return Err("two builds".to_owned());
+    };
+    let wanted = (SHED_FILL_MIB << 20) / 4096 / 2;
+    ensure!(
+        shed + wanted <= kept,
+        "the build that names steps holds {shed} pages of data, the one that names none {kept}: \
+         not {wanted} fewer"
+    );
+    Ok(())
+}
+
+/// Every checkpoint memory file under `dir`: a `memory.*` file in a `snapshots` directory.
+fn checkpoint_memory(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => checkpoint_memory(&path, found),
+            Ok(kind)
+                if kind.is_file()
+                    && path.to_string_lossy().contains("/snapshots/")
+                    && entry.file_name().to_string_lossy().starts_with("memory.") =>
+            {
+                found.push(path);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The 4 KiB pages of `file` that hold any byte other than zero.
+fn data_pages(file: &std::path::Path) -> Result<u64, String> {
+    use std::io::Read as _;
+    let mut reader = std::fs::File::open(file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let mut page = vec![0u8; 4096];
+    let mut pages = 0;
+    loop {
+        let mut filled = 0;
+        while filled < page.len() {
+            match reader.read(&mut page[filled..]) {
+                Ok(0) => break,
+                Ok(read) => filled += read,
+                Err(e) => return Err(format!("{}: {e}", file.display())),
+            }
+        }
+        if filled == 0 {
+            return Ok(pages);
+        }
+        if page[..filled].iter().any(|byte| *byte != 0) {
+            pages += 1;
+        }
     }
 }
 

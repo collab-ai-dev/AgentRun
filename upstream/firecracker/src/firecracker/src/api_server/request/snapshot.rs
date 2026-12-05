@@ -154,6 +154,7 @@ mod tests {
             sync_snapshot_files: true,
             mem_file_offset: None,
             mem_file_direct: false,
+            mem_file_skip_zero: false,
         };
         assert_eq!(
             vmm_action_from_request(parse_put_snapshot(&Body::new(body), Some("create")).unwrap()),
@@ -173,6 +174,7 @@ mod tests {
             sync_snapshot_files: false,
             mem_file_offset: None,
             mem_file_direct: false,
+            mem_file_skip_zero: false,
         };
         assert_eq!(
             vmm_action_from_request(parse_put_snapshot(&Body::new(body), Some("create")).unwrap()),
@@ -190,6 +192,7 @@ mod tests {
             sync_snapshot_files: true,
             mem_file_offset: None,
             mem_file_direct: false,
+            mem_file_skip_zero: false,
         };
         assert_eq!(
             vmm_action_from_request(parse_put_snapshot(&Body::new(body), Some("create")).unwrap()),

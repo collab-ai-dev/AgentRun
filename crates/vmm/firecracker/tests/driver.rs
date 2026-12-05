@@ -599,6 +599,8 @@ fn a_snapshot_pauses_writes_a_diff_cuts_each_disk_and_resumes() {
     assert_eq!(create["snapshot_type"], "Diff");
     assert_eq!(create["sync_snapshot_files"], false);
     assert_eq!(create["mem_file_direct"], true);
+    // A diff's hole means the page beneath: every page it names is written.
+    assert!(create.get("mem_file_skip_zero").is_none());
     assert!(
         create["snapshot_path"]
             .as_str()
@@ -708,12 +710,21 @@ fn a_snapshot_that_fails_after_the_pause_resumes_still_running() {
 fn a_full_image_is_refused_after_the_first_capture() {
     let node = node();
     let vm = node.create(&node.description()).unwrap();
+    let vmm = node.vmm(&vm);
+    vmm.clear();
     let first = node.checkpoint_dir("img1");
     let capture_one = node
         .driver
         .snapshot(op(), &vm, capture(&first, MemoryForm::Image))
         .unwrap();
     assert_eq!(capture_one.memory, MemoryForm::Image);
+    // An image is a new file of holes: the VMM leaves each page that reads as zero one.
+    let requests = vmm.requests();
+    let create = requests
+        .iter()
+        .find(|request| request.method == "PUT" && request.path == "/snapshot/create")
+        .unwrap();
+    assert_eq!(create.body["mem_file_skip_zero"], true);
     let manifest = CheckpointManifest::read(&first).unwrap().unwrap();
     assert_eq!(manifest.memory_form, ManifestForm::Image);
     let second = node.checkpoint_dir("img2");
@@ -777,6 +788,8 @@ fn a_booted_guest_that_runs_on_after_its_image_writes_its_next_capture_into_a_la
         create["mem_file_offset"].as_u64().unwrap(),
         agentrun_cow::delta::payload_offset(size)
     );
+    // A layer's hole means the page beneath: every page it names is written.
+    assert!(create.get("mem_file_skip_zero").is_none());
     let manifest = CheckpointManifest::read(&second).unwrap().unwrap();
     assert_eq!(manifest.memory_form, ManifestForm::Layered);
     // The guest runs on: its next capture is a layer again, into the writer the node stands.

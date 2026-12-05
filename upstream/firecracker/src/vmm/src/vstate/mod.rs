@@ -31,3 +31,5 @@ pub mod vm;
 pub mod vm_ahead;
 /// Where a VM finds the pages its guest wrote.
 pub mod written_pages;
+/// A diff snapshot into a new memory file that leaves a hole for each page that reads as zero.
+pub mod zero_pages;
