@@ -973,6 +973,49 @@ fn a_restore_links_its_files_loads_and_runs_after_reconnect() {
 }
 
 #[test]
+fn a_node_whose_vms_load_untracked_takes_no_written_pages_from_pagemap() {
+    let node = node();
+    let dir = checkpointed(&node, "untracked");
+    // A node whose start proved pagemap, in a snapshot mode that tracks no booted VM.
+    let mut settings = config(
+        node.dir.path(),
+        &node.host,
+        &node.key,
+        &node.rt,
+        NodeFeatures {
+            pagemap: true,
+            ..features()
+        },
+    );
+    settings.track_dirty_pages = false;
+    let driver = FirecrackerDriver::new(settings, node.host.clone()).unwrap();
+    let description = node.description();
+    let claim = node.claim();
+    let memory = dir.join(MEMORY_FILE);
+    let vm = driver
+        .restore(
+            op(),
+            RestoreRequest {
+                start: start(&description, &claim),
+                checkpoint: &dir,
+                memory: MemorySource::LocalImage {
+                    path: &memory,
+                    lineage: &[],
+                },
+                mode: RestoreMode::Mmap,
+            },
+        )
+        .unwrap();
+    let vmm = node.vmm(&vm);
+    assert_eq!(vmm.lines(), ["PUT /snapshot/load"]);
+    assert_eq!(vmm.requests()[0].body["track_dirty_pages"], false);
+    assert_eq!(
+        vm.manifest().written_pages,
+        Some(agentrun_vmm_ir::WrittenPages::DirtyLog)
+    );
+}
+
+#[test]
 fn a_restore_writes_the_limiters_before_the_vcpus_run() {
     let node = node();
     let dir = checkpointed(&node, "limits");

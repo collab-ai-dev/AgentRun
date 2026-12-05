@@ -979,7 +979,8 @@ impl FirecrackerDriver {
                 ));
             }
         };
-        let pagemap = self.config.features.pagemap;
+        // Pagemap takes a VM's written pages only where it loads with tracking on.
+        let pagemap = self.config.features.pagemap && self.tracking(layered);
         let written = Some(if pagemap {
             WrittenPages::Pagemap
         } else {
