@@ -114,6 +114,12 @@ impl Log {
         bucket_index(limit).map_or(0, |i| self.buckets[i].held())
     }
 
+    /// Tests only: holds the lock of every limit kind until the answer is dropped.
+    #[cfg(test)]
+    pub(crate) fn hold_limits(&self) -> impl Sized + '_ {
+        self.buckets.each_ref().map(|b| b.state.lock())
+    }
+
     /// Writes one record.
     pub fn write(&self, level: Level, limit: Limit, event: &str, fields: &[(&str, Value<'_>)]) {
         let (secs, micros) = (self.clock)();

@@ -20,6 +20,7 @@ pub mod watchdog;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod linux;
 pub mod pause;
+pub mod spawn;
 
 /// Runs the sentry with its arguments; answers the process's exit status.
 pub fn main_with(args: &[std::ffi::OsString]) -> i32 {

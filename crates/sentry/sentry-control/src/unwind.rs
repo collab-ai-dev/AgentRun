@@ -2,7 +2,8 @@
 //! CIEs and FDEs of the `z` augmentations (`R`, `P`, `L`, `S`), and the CFA operations that set
 //! the CFA from `rsp` or `rbp` and the rules of `rbp` and the return address. Any expression
 //! ends the walk. The tables are read in the file's addresses; registers and the stack are the
-//! process's, `bias` apart.
+//! process's, `bias` apart. A row and a step allocate nothing and take no lock, so a signal
+//! handler walks its own thread's stack with them ([`Tables::frames`] over a [`StackView`]).
 
 use crate::elf::{Image, le};
 
@@ -19,8 +20,9 @@ const DW_EH_PE_INDIRECT: u8 = 0x80;
 const TABLE_ENCODING: u8 = 0x3b;
 /// Operations a row runs at most: a bound on a looping or malformed program.
 const MAX_OPS: usize = 4096;
-/// Remembered states at most.
-const MAX_REMEMBERED: usize = 64;
+/// Remembered states at most: a bound on a malformed program, and on the stack a row takes (a
+/// signal handler on a small alternate stack finds rows).
+const MAX_REMEMBERED: usize = 16;
 
 /// An unsigned LEB128 number at `*pos`, which moves past it.
 pub fn uleb(bytes: &[u8], pos: &mut usize) -> Option<u64> {
@@ -244,12 +246,74 @@ impl Stack {
     pub fn end(&self) -> u64 {
         self.start.saturating_add(self.bytes.len() as u64)
     }
+
+    /// The copy, borrowed.
+    pub fn view(&self) -> StackView<'_> {
+        StackView {
+            start: self.start,
+            bytes: &self.bytes,
+        }
+    }
 }
 
 impl Memory for Stack {
     fn word(&self, addr: u64) -> Option<u64> {
+        self.view().word(addr)
+    }
+}
+
+/// Part of a stack as borrowed bytes: a copy, or a thread's own stack read in place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StackView<'a> {
+    pub start: u64,
+    pub bytes: &'a [u8],
+}
+
+impl Memory for StackView<'_> {
+    fn word(&self, addr: u64) -> Option<u64> {
         let at = usize::try_from(addr.checked_sub(self.start)?).ok()?;
-        le(&self.bytes, at, 8)
+        le(self.bytes, at, 8)
+    }
+}
+
+/// The return addresses of a walk, innermost first, found one step at a time with no
+/// allocation.
+pub struct Frames<'t, 'a, 'm> {
+    tables: &'t Tables<'a>,
+    regs: Regs,
+    bias: u64,
+    exact: bool,
+    mem: &'m dyn Memory,
+    ended: bool,
+}
+
+impl std::fmt::Debug for Frames<'_, '_, '_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Frames")
+            .field("regs", &self.regs)
+            .field("ended", &self.ended)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Iterator for Frames<'_, '_, '_> {
+    type Item = u64;
+
+    fn next(&mut self) -> Option<u64> {
+        if self.ended {
+            return None;
+        }
+        match self.tables.step(self.regs, self.bias, self.exact, self.mem) {
+            Some(next) => {
+                self.regs = next;
+                self.exact = false;
+                Some(next.pc)
+            }
+            None => {
+                self.ended = true;
+                None
+            }
+        }
     }
 }
 
@@ -449,18 +513,25 @@ impl<'a> Tables<'a> {
         mem: &dyn Memory,
         max: usize,
     ) -> Vec<u64> {
-        let mut out = Vec::new();
-        let mut regs = regs;
-        let mut exact = exact;
-        while out.len() < max {
-            let Some(next) = self.step(regs, bias, exact, mem) else {
-                break;
-            };
-            out.push(next.pc);
-            regs = next;
-            exact = false;
+        self.frames(regs, bias, exact, mem).take(max).collect()
+    }
+
+    /// The return addresses [`Tables::walk`] finds, one at a time, with no allocation.
+    pub fn frames<'t, 'm>(
+        &'t self,
+        regs: Regs,
+        bias: u64,
+        exact: bool,
+        mem: &'m dyn Memory,
+    ) -> Frames<'t, 'a, 'm> {
+        Frames {
+            tables: self,
+            regs,
+            bias,
+            exact,
+            mem,
+            ended: false,
         }
-        out
     }
 
     /// The caller's registers of one frame.
@@ -505,7 +576,9 @@ fn run(
 ) -> Result<(), Stop> {
     let bad = Stop::Malformed;
     let mut loc = start;
-    let mut remembered: Vec<Row> = Vec::new();
+    // A fixed stack of remembered rows: a row allocates nothing.
+    let mut remembered = [Row::default(); MAX_REMEMBERED];
+    let mut depth = 0usize;
     let restore = |row: &mut Row, register: u64| {
         let back = initial.copied().unwrap_or_default();
         match register {
@@ -572,13 +645,12 @@ fn run(
                 row.set(r, Rule::Register(from));
             }
             0x0a => {
-                if remembered.len() >= MAX_REMEMBERED {
-                    return Err(bad);
-                }
-                remembered.push(*row);
+                *remembered.get_mut(depth).ok_or(bad)? = *row;
+                depth += 1;
             }
             0x0b => {
-                *row = remembered.pop().ok_or(bad)?;
+                depth = depth.checked_sub(1).ok_or(bad)?;
+                *row = remembered[depth];
             }
             0x0c => {
                 row.cfa.register = c.uleb().ok_or(bad)?;

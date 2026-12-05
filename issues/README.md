@@ -131,7 +131,7 @@ GitHub be the record; do one or the other for all issues, not a mix.
 | [0007](feature/0007-rounds-need-page-granular-holes.md) | feature | Rounds beyond the first need a filesystem that shows holes page by page | closed | p3 | M8 |
 | [0008](feature/0008-remote-process-round-encode-and-round-parts.md) | feature | Rounds: encode in the remote process, and place each round into the target's part | open | p2 | M8 |
 | [0009](feature/0009-sentry-bind-copies-share-guest-mount.md) | feature | Sentry: let a bind copy with its source's flags share the source's guest mount | open | p3 | S5 |
-| [0010](feature/0010-sentry-dump-parking-lot-locks-and-fault-frames.md) | feature | Sentry dump: list parking_lot lock waits, and write the fault handler's frames | open | p3 | S8 |
+| [0010](feature/0010-sentry-dump-parking-lot-locks-and-fault-frames.md) | feature | Sentry dump: list parking_lot lock waits, and write the fault handler's frames | closed | p3 | S8 |
 | [0011](feature/0011-startup-checkpoint-build-remaining-parts.md) | feature | Startup checkpoint build: pmem images, hydration fill, backend shed, recorder, build role, build-node choice | open | p2 | M7 |
 | [0012](feature/0012-root-disk-export-reference-template-layers.md) | feature | Root-disk export: reference a registered template's layers, and capture a root served from a device | open | p2 | M6 |
 | [0013](feature/0013-guest-agent-own-sentry.md) | feature | Guest agent runs no sentry of its own; diagnostics list only OCI sentries | open | p2 | M10 |

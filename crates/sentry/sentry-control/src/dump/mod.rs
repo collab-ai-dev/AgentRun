@@ -2,7 +2,8 @@
 //! `mem`, each task's `stat`, `syscall`, `status` and `stack`), and, with a control socket, the
 //! tenant threads of a `Threads` reply. It prints one header line, a block of lines a thread
 //! (its state, its tenant, its kernel stack, its user frames by an `.eh_frame` walk or a stack
-//! scan) and the locks the threads wait for.
+//! scan) and the locks the threads wait for: the standard library's by the word a waiter waits
+//! on, `parking_lot`'s (whose waiters park on a word of their own) by the place that takes them.
 
 pub mod proc;
 
@@ -132,6 +133,41 @@ fn is_contended_lock(name: &str) -> bool {
         && ["::lock_contended", "::read_contended", "::write_contended"]
             .iter()
             .any(|n| name.contains(n))
+}
+
+/// The takes of a `parking_lot` lock that park their caller: the slow path of a mutex's take (a
+/// fair mutex's too) and of a read-write lock's.
+const PARKED_TAKES: [&str; 5] = [
+    "::lock_slow",
+    "::lock_exclusive_slow",
+    "::lock_shared_slow",
+    "::lock_upgradable_slow",
+    "::upgrade_slow",
+];
+
+/// Whether a function is `parking_lot`'s wait for a contended lock. A condition variable's wait
+/// is none: its thread waits for a notification, not for a lock.
+fn is_parked_lock(name: &str) -> bool {
+    let name = name.trim_start_matches('<');
+    name.starts_with("parking_lot::") && PARKED_TAKES.iter().any(|t| name.ends_with(t))
+}
+
+/// Whether a function is `parking_lot`'s lock code: its own, its parking core's, or the lock
+/// interface its locks implement.
+fn is_parked_lock_code(name: &str) -> bool {
+    let name = name.trim_start_matches('<');
+    ["parking_lot::", "parking_lot_core::", "lock_api::"]
+        .iter()
+        .any(|p| name.starts_with(p))
+}
+
+/// What a waiter waits for: the standard library's lock by its futex word, or a `parking_lot`
+/// lock by the place that takes it (the return address into the function that locks). Words
+/// come before places where counts are equal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum LockKey {
+    Word(u64),
+    Site(u64),
 }
 
 /// Whether a function is the standard library's lock code.
@@ -394,47 +430,35 @@ fn render_thread(out: &mut String, t: &Thread, tenants: &[ThreadInfo], namer: &N
     }
 }
 
-/// The locks waited for (the dump's last step): each thread in `futex` whose chain holds the standard library's
-/// contended lock, under its futex word, the most waited lock first.
+/// The locks waited for (the dump's last step): each thread in `futex` whose chain holds the
+/// standard library's contended lock, under its futex word, and each whose chain holds
+/// `parking_lot`'s, under the place that takes the lock; the most waited lock first.
 fn render_locks(out: &mut String, threads: &[Thread], namer: &Namer<'_>) {
-    let mut locks: Vec<(u64, Vec<(&Thread, String)>)> = Vec::new();
+    let mut locks: Vec<(LockKey, Vec<(&Thread, String)>)> = Vec::new();
     for t in threads {
-        let (Some(HostCall::In { nr, args, .. }), Some(c)) = (&t.call, &t.chain) else {
+        let Some((key, from)) = waits_for(t, namer) else {
             continue;
         };
-        let Some(&word) = args.first().filter(|_| *nr == FUTEX) else {
-            continue;
-        };
-        let names: Vec<Option<String>> = c.frames.iter().map(|&f| namer.function(f)).collect();
-        let Some(at) = names
-            .iter()
-            .position(|n| n.as_deref().is_some_and(is_contended_lock))
-        else {
-            continue;
-        };
-        let from = c
-            .frames
-            .iter()
-            .zip(&names)
-            .skip(at + 1)
-            .find(|(_, n)| !n.as_deref().is_some_and(is_lock_code))
-            .map_or_else(
-                || "?".to_owned(),
-                |(&f, n)| n.clone().unwrap_or_else(|| namer.frame(f)),
-            );
-        match locks.iter_mut().find(|(w, _)| *w == word) {
+        match locks.iter_mut().find(|(k, _)| *k == key) {
             Some((_, list)) => list.push((t, from)),
-            None => locks.push((word, vec![(t, from)])),
+            None => locks.push((key, vec![(t, from)])),
         }
     }
     locks.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then(a.0.cmp(&b.0)));
     out.push_str("\nlocks waited for\n");
-    for (word, waiters) in &locks {
-        let _ = write!(out, "lock {word:#x}");
-        if namer.inside(*word)
-            && let Some((sym, within)) = namer.symbols.lookup(word.wrapping_sub(namer.bias))
-        {
-            let _ = write!(out, " {}+{within:#x}", demangle::display(sym.name));
+    for (key, waiters) in &locks {
+        match *key {
+            LockKey::Word(word) => {
+                let _ = write!(out, "lock {word:#x}");
+                if namer.inside(word)
+                    && let Some((sym, within)) = namer.symbols.lookup(word.wrapping_sub(namer.bias))
+                {
+                    let _ = write!(out, " {}+{within:#x}", demangle::display(sym.name));
+                }
+            }
+            LockKey::Site(site) => {
+                let _ = write!(out, "lock at {}", namer.frame(site));
+            }
         }
         let _ = writeln!(out, ": {} threads", waiters.len());
         for (t, from) in waiters {
@@ -445,6 +469,44 @@ fn render_locks(out: &mut String, threads: &[Thread], namer: &Namer<'_>) {
             let _ = writeln!(out, " from {from}");
         }
     }
+}
+
+/// The lock a thread in `futex` waits for, and the function that takes it: the first frame past
+/// the lock's wait that is not lock code (`?` where there is none). A chain that holds neither
+/// kind of wait waits for no lock.
+fn waits_for(t: &Thread, namer: &Namer<'_>) -> Option<(LockKey, String)> {
+    let (Some(HostCall::In { nr, args, .. }), Some(c)) = (&t.call, &t.chain) else {
+        return None;
+    };
+    let word = *args.first().filter(|_| *nr == FUTEX)?;
+    let names: Vec<Option<String>> = c.frames.iter().map(|&f| namer.function(f)).collect();
+    let held = |wait: fn(&str) -> bool| names.iter().position(|n| n.as_deref().is_some_and(wait));
+    let (at, parked) = match held(is_contended_lock) {
+        Some(at) => (at, false),
+        None => (held(is_parked_lock)?, true),
+    };
+    let code = if parked {
+        is_parked_lock_code
+    } else {
+        is_lock_code
+    };
+    let caller = c
+        .frames
+        .iter()
+        .zip(&names)
+        .skip(at + 1)
+        .find(|(_, n)| !n.as_deref().is_some_and(code));
+    let from = caller.map_or_else(
+        || "?".to_owned(),
+        |(&f, n)| n.clone().unwrap_or_else(|| namer.frame(f)),
+    );
+    let key = if parked {
+        // Where no caller is known, the wait's own frame stands for the place.
+        LockKey::Site(caller.map_or(c.frames[at], |(&f, _)| f))
+    } else {
+        LockKey::Word(word)
+    };
+    Some((key, from))
 }
 
 /// Runs the dump tool on this host's `/proc`: asks the control socket for the tenant threads

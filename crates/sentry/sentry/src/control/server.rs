@@ -111,9 +111,7 @@ impl Server {
             return;
         }
         let me = Arc::clone(self);
-        let started = std::thread::Builder::new()
-            .stack_size(READER_STACK)
-            .spawn(move || me.read_loop(stream));
+        let started = crate::spawn::spawn(READER_STACK, move || me.read_loop(stream));
         if started.is_err() {
             self.log
                 .record(Level::Warn, Limit::Control, "control thread failed", &[]);
@@ -126,10 +124,7 @@ impl Server {
         let writer = match stream.try_clone() {
             Ok(out) => {
                 let q = Arc::clone(&queue);
-                std::thread::Builder::new()
-                    .stack_size(WRITER_STACK)
-                    .spawn(move || write_loop(out, &q))
-                    .ok()
+                crate::spawn::spawn(WRITER_STACK, move || write_loop(out, &q)).ok()
             }
             Err(_) => None,
         };

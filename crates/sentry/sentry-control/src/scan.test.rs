@@ -174,3 +174,110 @@ fn the_offsets_field_stays_within_its_bound() {
     assert_eq!(offsets_field(&frames, 0x5000_0000, 5), "");
     assert_eq!(offsets_field(&[], 0, 512), "");
 }
+
+/// The frames `best_into` writes to a buffer of `max`.
+fn best_of(
+    tables: Option<&Tables<'_>>,
+    code: &Code<'_>,
+    stack: &Stack,
+    regs: Option<Regs>,
+    max: usize,
+) -> Vec<u64> {
+    let mut out = vec![0; max];
+    let n = best_into(tables, code, stack.view(), regs, &mut out);
+    out.truncate(n);
+    out
+}
+
+#[test]
+fn the_best_frames_written_in_place_are_the_chains() {
+    let mut code = vec![0x90; 0x200];
+    code[0x10..0x15].copy_from_slice(&[0xe8, 0, 0, 0, 0]);
+    code[0x120..0x125].copy_from_slice(&[0xe8, 0, 0, 0, 0]);
+    let bytes = build(&Spec {
+        code: vec![(0x1000, code)],
+        funcs: vec![
+            Func {
+                name: "a",
+                start: 0x1000,
+                len: 0x40,
+                program: vec![0x44, 0x0e, 0x10],
+            },
+            Func {
+                name: "b",
+                start: 0x1100,
+                len: 0x40,
+                program: vec![0x44, 0x0e, 0x10],
+            },
+            Func {
+                name: "leaf",
+                start: 0x1180,
+                len: 0x10,
+                program: vec![],
+            },
+        ],
+        symtab: true,
+        ..Spec::default()
+    });
+    let elf = ElfFile::parse(&bytes, "t").unwrap();
+    let tables = Tables::new(elf.image(), EH_AT as u64).unwrap();
+    let code = Code::new(elf.image(), 0, vec![(0x1000, 0x2000)]);
+    let sp = 0x8000u64;
+    let mut stack = Stack {
+        start: sp,
+        bytes: vec![0; 0x60],
+    };
+    let mut put = |at: u64, v: u64| {
+        let i = (at - sp) as usize;
+        stack.bytes[i..i + 8].copy_from_slice(&v.to_le_bytes());
+    };
+    put(sp, 0x1125);
+    put(sp + 0x10, 0x1015);
+    // Words past the walk's end that the scan alone finds.
+    put(sp + 0x30, 0x1015);
+    put(sp + 0x40, 0x1125);
+    let regs = Regs {
+        pc: 0x1182,
+        sp,
+        bp: None,
+    };
+    let lost = Regs { pc: 0x1500, ..regs };
+    let empty = Stack {
+        start: sp,
+        bytes: Vec::new(),
+    };
+    for (t, s, r) in [
+        (Some(&tables), &stack, Some(regs)),
+        (Some(&tables), &stack, Some(lost)),
+        (Some(&tables), &stack, None),
+        (None, &stack, Some(regs)),
+        (Some(&tables), &empty, Some(regs)),
+    ] {
+        for max in [0, 1, 2, 3, 40] {
+            let want = chain(t, &code, s, r, max, max).best().to_vec();
+            assert_eq!(best_of(t, &code, s, r, max), want, "{r:?} {max}");
+        }
+    }
+    // Two walked frames say less than the four scanned words.
+    assert_eq!(
+        best_of(Some(&tables), &code, &stack, Some(regs), 40),
+        vec![0x1125, 0x1015, 0x1015, 0x1125]
+    );
+}
+
+#[test]
+fn the_offsets_field_written_in_place_is_the_same() {
+    let frames = [0x5000_1234, 0x5000_0000, 0x5003_f2a1, u64::MAX];
+    for bound in [0, 5, 6, 11, 12, 30, 512] {
+        let mut buf = vec![0u8; bound];
+        let n = offsets_into(&frames, 0x5000_0000, &mut buf);
+        assert_eq!(
+            std::str::from_utf8(&buf[..n]).unwrap(),
+            offsets_field(&frames, 0x5000_0000, bound),
+            "{bound}"
+        );
+    }
+    let mut buf = [0u8; 64];
+    let n = offsets_into(&frames, 0x5000_0000, &mut buf);
+    assert_eq!(&buf[..n], b"0x1234,0x0,0x3f2a1,0xffffffffafffffff");
+}

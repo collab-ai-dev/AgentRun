@@ -1,9 +1,11 @@
 //! Return addresses on a stack: the words that point into the code right after a `call`
 //! instruction, and the chain of frames a walk by the unwind tables makes from a thread's
-//! registers or, where the tables do not cover them, from the first such word.
+//! registers or, where the tables do not cover them, from the first such word. [`best_into`]
+//! and [`offsets_into`] answer a chain's best frames and their field in caller buffers, with no
+//! allocation and no lock, for a signal handler.
 
 use crate::elf::Image;
-use crate::unwind::{Regs, Stack, Tables};
+use crate::unwind::{Regs, Stack, StackView, Tables};
 
 /// The longest `call` form with its prefixes: a notrack prefix, a REX prefix, `ff`, a ModRM, a
 /// SIB and a 4-byte displacement.
@@ -102,6 +104,15 @@ impl<'a> Code<'a> {
 /// Up to `max` words of `stack` (from its start, 8-byte aligned, up) that point into the code
 /// right after a `call`, each with its address.
 pub fn scan(stack: &Stack, code: &Code<'_>, max: usize) -> Vec<(u64, u64)> {
+    return_words(stack.view(), code).take(max).collect()
+}
+
+/// The words of `stack` (from its start, 8-byte aligned, up) that point into the code right
+/// after a `call`, each with its address, found one at a time with no allocation.
+pub fn return_words<'s>(
+    stack: StackView<'s>,
+    code: &'s Code<'_>,
+) -> impl Iterator<Item = (u64, u64)> + 's {
     let skip = usize::try_from(stack.start.wrapping_neg() & 7).unwrap_or(0);
     stack
         .bytes
@@ -109,13 +120,11 @@ pub fn scan(stack: &Stack, code: &Code<'_>, max: usize) -> Vec<(u64, u64)> {
         .unwrap_or_default()
         .chunks_exact(8)
         .enumerate()
-        .filter_map(|(i, w)| {
+        .filter_map(move |(i, w)| {
             let word = u64::from_le_bytes(w.try_into().ok()?);
             let at = stack.start + (skip + i * 8) as u64;
             code.after_call(word).then_some((at, word))
         })
-        .take(max)
-        .collect()
 }
 
 /// A thread's frames: those of the walk, and the scanned words.
@@ -181,22 +190,89 @@ pub fn chain(
     }
 }
 
+/// The frames [`Chain::best`] answers for the chain [`chain`] makes with `out.len()` as both of
+/// its bounds, written to `out` with no allocation; answers how many.
+pub fn best_into(
+    tables: Option<&Tables<'_>>,
+    code: &Code<'_>,
+    stack: StackView<'_>,
+    regs: Option<Regs>,
+    out: &mut [u64],
+) -> usize {
+    let covered = |pc: u64| tables.is_some_and(|t| t.row(pc.wrapping_sub(code.bias)).is_ok());
+    let n = match (tables, regs) {
+        (Some(t), Some(r)) if covered(r.pc) => fill(out, t.frames(r, code.bias, true, &stack)),
+        _ => match (return_words(stack, code).next(), out.split_first_mut()) {
+            (Some((at, word)), Some((first, rest))) => {
+                *first = word;
+                // The thread's `rbp` belongs to its innermost frame, not to this one.
+                let from = Regs {
+                    pc: word,
+                    sp: at + 8,
+                    bp: None,
+                };
+                1 + tables.map_or(0, |t| fill(rest, t.frames(from, code.bias, false, &stack)))
+            }
+            _ => 0,
+        },
+    };
+    // A chain of fewer than 3 frames says too little where the scan finds more.
+    if n < 3 {
+        let scanned = return_words(stack, code).take(out.len()).count();
+        if n < scanned {
+            return fill(out, return_words(stack, code).map(|(_, w)| w));
+        }
+    }
+    n
+}
+
+/// Writes `frames` to `out` until either ends; answers how many.
+fn fill(out: &mut [u64], frames: impl Iterator<Item = u64>) -> usize {
+    let mut n = 0;
+    for (slot, f) in out.iter_mut().zip(frames) {
+        *slot = f;
+        n += 1;
+    }
+    n
+}
+
 /// Return addresses as offsets of the image from `base`, each `0x` and lower-case hexadecimal,
 /// joined by `,` within `bound` bytes.
 pub fn offsets_field(frames: &[u64], base: u64, bound: usize) -> String {
-    let mut out = String::new();
+    let mut buf = vec![0u8; bound];
+    let n = offsets_into(frames, base, &mut buf);
+    buf.truncate(n);
+    String::from_utf8(buf).unwrap_or_default()
+}
+
+/// The field [`offsets_field`] makes, within `buf.len()` bytes, written to `buf` with no
+/// allocation; answers its length.
+pub fn offsets_into(frames: &[u64], base: u64, buf: &mut [u8]) -> usize {
+    let mut len = 0;
     for f in frames {
-        let item = format!("{:#x}", f.wrapping_sub(base));
-        let extra = item.len() + usize::from(!out.is_empty());
-        if out.len() + extra > bound {
+        let mut item = [0u8; 18];
+        let n = hex_into(f.wrapping_sub(base), &mut item);
+        let comma = usize::from(len > 0);
+        let Some(room) = buf.get_mut(len..len + comma + n) else {
             break;
-        }
-        if !out.is_empty() {
-            out.push(',');
-        }
-        out.push_str(&item);
+        };
+        room[..comma].copy_from_slice(&b","[..comma]);
+        room[comma..].copy_from_slice(&item[..n]);
+        len += comma + n;
     }
-    out
+    len
+}
+
+/// `v` as `0x` and lower-case hexadecimal with no padding (`{:#x}`); answers its length.
+fn hex_into(v: u64, out: &mut [u8; 18]) -> usize {
+    let digits = (64 - v.leading_zeros()).div_ceil(4).max(1) as usize;
+    out[0] = b'0';
+    out[1] = b'x';
+    for i in 0..digits {
+        let nibble = (v >> (4 * (digits - 1 - i))) & 0xf;
+        out[2 + i] = b"0123456789abcdef"[nibble as usize];
+    }
+    2 + digits
 }
 
 #[cfg(test)]

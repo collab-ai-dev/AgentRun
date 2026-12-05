@@ -138,6 +138,51 @@ fn an_expression_ends_the_rows() {
 }
 
 #[test]
+fn remembered_rows_are_bounded() {
+    // `depth` remembers that each set a CFA offset, then as many restores, one address apart.
+    let program = |depth: u8| {
+        let mut p = Vec::new();
+        for i in 0..depth {
+            p.extend_from_slice(&[0x0e, 16 + i, 0x0a]);
+        }
+        p.push(0x41);
+        p.extend(std::iter::repeat_n(0x0b, usize::from(depth)));
+        p
+    };
+    let bytes = build(&spec(vec![
+        Func {
+            name: "deep",
+            start: 0x1000,
+            len: 0x10,
+            program: program(16),
+        },
+        Func {
+            name: "deeper",
+            start: 0x1100,
+            len: 0x10,
+            program: program(17),
+        },
+    ]));
+    let t = tables_of(&bytes);
+    // After the restores, the first remembered row holds again.
+    assert_eq!(
+        t.row(0x1001).unwrap().cfa,
+        Cfa {
+            register: RSP,
+            offset: 16
+        }
+    );
+    assert_eq!(
+        t.row(0x1000).unwrap().cfa,
+        Cfa {
+            register: RSP,
+            offset: 31
+        }
+    );
+    assert_eq!(t.row(0x1100), Err(Stop::Malformed));
+}
+
+#[test]
 fn a_cie_with_a_personality_parses() {
     let mut s = spec(vec![Func {
         name: "f",
@@ -223,6 +268,13 @@ fn a_walk_through_three_frames() {
     assert_eq!(frames, vec![bias + 0x1125, bias + 0x1010]);
     // A bound on the frames.
     assert_eq!(t.walk(regs, bias, true, &stack, 1), vec![bias + 0x1125]);
+    // The same frames one at a time, over the copy borrowed in place; the walk stays ended.
+    let view = stack.view();
+    let mut one_by_one = t.frames(regs, bias, true, &view);
+    assert_eq!(one_by_one.next(), Some(bias + 0x1125));
+    assert_eq!(one_by_one.next(), Some(bias + 0x1010));
+    assert_eq!(one_by_one.next(), None);
+    assert_eq!(one_by_one.next(), None);
     // With no rbp, a's frame cannot be found and the walk stops before it.
     let regs = Regs { bp: None, ..regs };
     let frames = t.walk(regs, bias, true, &stack, 64);
@@ -253,4 +305,7 @@ fn the_stack_reads_words_within_its_copy() {
     assert_eq!(s.word(0x109), None);
     assert_eq!(s.word(0xff), None);
     assert_eq!(s.end(), 0x110);
+    let v = s.view();
+    assert_eq!(v.word(0x108), s.word(0x108));
+    assert_eq!(v.word(0x109), None);
 }

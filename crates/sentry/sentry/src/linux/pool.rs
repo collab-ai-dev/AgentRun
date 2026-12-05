@@ -68,11 +68,11 @@ impl Pool {
         let shared = Arc::clone(&self.shared);
         let list = Arc::clone(&self.idle);
         let reuse = Arc::clone(&self.reuse);
-        std::thread::Builder::new()
-            .stack_size(super::host::THREAD_STACK)
-            .spawn(move || worker(job, &shared, &list, &reuse))
-            .map(drop)
-            .map_err(|_| Errno::EAGAIN)
+        crate::spawn::spawn(super::host::THREAD_STACK, move || {
+            worker(job, &shared, &list, &reuse);
+        })
+        .map(drop)
+        .map_err(|_| Errno::EAGAIN)
     }
 }
 

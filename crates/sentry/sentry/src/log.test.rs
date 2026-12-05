@@ -115,6 +115,33 @@ fn without_a_log_only_errors_go_out_as_text() {
 }
 
 #[test]
+fn a_record_with_no_limit_is_written_while_every_limit_is_held() {
+    let out = Lines::default();
+    let log = Arc::new(Log::new(
+        Some(Box::new(out.clone())),
+        Box::new(Lines::default()),
+        fixed,
+    ));
+    let held = log.hold_limits();
+    let (done, wait) = std::sync::mpsc::channel();
+    let writer = Arc::clone(&log);
+    // A record that took a limit's lock would wait for the held one for ever.
+    std::thread::spawn(move || {
+        writer.write(
+            Level::Error,
+            Limit::None,
+            "fault",
+            &[("tid", Value::Int(7))],
+        );
+        let _ = done.send(());
+    });
+    wait.recv_timeout(std::time::Duration::from_secs(30))
+        .unwrap();
+    drop(held);
+    assert!(out.text().contains("\"event\":\"fault\",\"tid\":7"));
+}
+
+#[test]
 fn a_bucket_holds_twenty_and_the_next_passing_record_carries_the_count() {
     let out = Lines::default();
     let log = Log::new(

@@ -684,9 +684,7 @@ impl HostCore for LinuxHost {
     }
 
     fn spawn(&self, f: Box<dyn FnOnce() + Send>) -> SysResult<()> {
-        std::thread::Builder::new()
-            .stack_size(THREAD_STACK)
-            .spawn(f)
+        crate::spawn::spawn(THREAD_STACK, f)
             .map(drop)
             .map_err(|_| Errno::EAGAIN)
     }

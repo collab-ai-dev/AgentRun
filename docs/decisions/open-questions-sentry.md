@@ -265,10 +265,15 @@ was added. **Readings taken** on the sentry side:
 
 The dump lists a thread under a lock where its chain holds the standard library's contended lock, keyed by the `futex` word the
 thread waits on ([sentry/confinement.md](../sentry/confinement.md#dumps), step 5). The sentry's own locks are `parking_lot`'s (the
-workspace's code rules forbid `std::sync::Mutex`), whose waits park on a word of the waiting thread, not of the lock: such a wait
-shows its frames but joins no lock line. **Reading taken**: the list follows the page (the standard library's lock only); naming a
-`parking_lot` lock would need its address, which the frames do not carry. **Still open**: whether the sentry's hot locks should be
-listed by another key (for example, the first frame past `parking_lot`'s slow path).
+workspace's code rules forbid `std::sync::Mutex`), whose waits park on a word of the waiting thread, not of the lock. **Reading
+taken**: a thread whose chain holds `parking_lot::parking_lot::park` under one of `parking_lot`'s lock slow paths (`lock_slow`,
+`lock_exclusive_slow`, `lock_shared_slow`, `lock_upgradable_slow`, `upgrade_slow`) is listed under the place that takes the lock:
+the return address into the first frame past the code of `parking_lot`, `parking_lot_core` and `lock_api`, printed
+`lock at <frame>: <n> threads`. Two threads waiting at the same call wait on the same lock in all but rare cases (a lock chosen by
+an index), and threads that take one lock at two places show as two lines; at equal counts a futex word comes before a place. A
+wait on a `parking_lot` condition variable (`Condvar::wait_until_internal`) is not a lock wait and is not listed. A slot a thread
+fills with the lock's address before it parks was not taken: it costs a store on every contended take, needs a wrapper at every
+lock of the sentry, and the dump could read it only through each thread's thread pointer, which `/proc` does not give.
 
 ### Smaller readings of the dump and the panic record
 
@@ -277,11 +282,22 @@ listed by another key (for example, the first frame past `parking_lot`'s slow pa
 - CIEs of the augmentations `zR`, `zPLR` and `zPR` (with `S`) are read: the toolchain's unwinding build gives every function with a
   landing pad a personality and an LSDA, so a reader of `zR` alone would miss most of the sentry.
 - The panic record's frames walk by `.eh_frame` from the hook's own registers over a copy of at most 64 KiB of the thread's stack
-  (the C library's bounds of a thread other than the first), at most 40 frames, and fall back to the scanned return addresses
+  (to the end the thread recorded at its start, else the C library's end for a thread other than the first), at most 40 frames, and fall back to the scanned return addresses
   where the walk finds fewer than 3; a frame past the image's code ends the list.
 - The image's base, of the `start` record's `base`, a `fault`'s `offset` and the panic record's frames, is the image's first
   mapping (file offset 0), as the dump's header names it, rather than the start of the text; the `start` record carries the build
   ID read from the sentry's own note segment.
-- The fault handler's `fault frames` record is not written yet: it runs on the alternate stack in a signal handler, where the C
-  library's stack-bounds call (which allocates and may lock) is not safe; the bounds would have to be recorded at each thread's
-  start.
+- **Reading taken** for the fault handler's `fault frames` record ([sentry/confinement.md](../sentry/confinement.md), "Last words",
+  which scans only and gives the first thread none):
+  - Every thread of the sentry records its stack bounds as it starts (one spawn helper for all of them), in a constant thread-local
+    the handler reads with no call; the first thread records its own before the filter, so it gets fault and panic frames too. A
+    thread that recorded none gets no `fault frames` record.
+  - The first frame is the faulting instruction (its offset is the `fault` record's `offset`); then an `.eh_frame` walk from the
+    interrupted `rip`, `rsp` and `rbp`, with the scanned return addresses where the walk finds fewer than 3, 40 frames in all, read
+    in place from at most 64 KiB of the stack from the stack pointer up (from the stack's low end where the pointer is below it).
+    A row's remembered states are bounded at 16 so that a walk allocates nothing.
+  - The first fault writes its records on a static 64 KiB stack of the sentry rather than the thread's alternate stack, which is
+    the C library's minimum (8 KiB, much of it taken by the kernel's signal frame) and too small for the walk in a debug build; the
+    stack is zero until a fault and costs no memory. A fault of another thread while it is taken writes on its own alternate stack.
+  - The handler puts back the default action itself (`rt_sigaction`, which the filter allows) before it returns, as
+    `SA_RESETHAND` does: a translator of x86_64 code was found to leave the handler in place, which ran the fault for ever.
