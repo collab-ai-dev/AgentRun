@@ -839,6 +839,8 @@ impl<D: Driver + 'static> Engine<D> {
             cancel: &cancel,
             // Every restore of stock owes its hook to the take, which runs it below.
             after_restore: false,
+            // Stock is sold as the default class.
+            class: Some(SandboxClass::LatencySensitive),
         };
         let live = match restore_vm(core, &input, guard) {
             Ok(live) => live,

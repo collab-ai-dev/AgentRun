@@ -2,7 +2,7 @@
 id: 29
 title: "The cold boot's command line has no DAMON reclaim, page reporting or kernel features; a restore's hello no reclaim age"
 type: feature
-labels: [type/feature, area/vmm, area/node, area/guest, priority/p2]
+labels: [type/feature, area/vmm, area/node, area/guest, priority/p2, needs/real-kernel]
 status: open
 opened: 2026-12-05
 milestone: M1
@@ -54,7 +54,10 @@ Found while looking for a way to run the agent's DAMON context in a real guest (
   5,000); nothing reads it.
 - `crates/runtime/node/src/subsystems/link.rs` sends a restore's hello as
   `Hello::restore(seed, None)`: no reclaim age.
-- `KernelFeatures` and `vmm.*.kernel_features` (`docs/inventories/settings.md`) do not exist.
+- `agentrun_node_config::KernelFeatures` and `vmm.firecracker.kernel_features` /
+  `vmm.cloud_hv.kernel_features` (`docs/inventories/settings.md`) are read from the node file,
+  but nothing past the configuration uses them, and `selinux` / `debugfs` are plain `bool`s, so an
+  Android guest cannot tell "unset" (keep them) from `false` (turn them off).
 
 The kit's guest kernel (6.18.48) has `damon_reclaim` built in, so a real Firecracker guest would
 run it once the words are there.
@@ -74,15 +77,55 @@ None: the design states the words and their order.
 
 ## Acceptance criteria
 
-- [ ] A cold boot's command line on both drivers carries the DAMON reclaim words with the class's
+- [x] A cold boot's command line on both drivers carries the DAMON reclaim words with the class's
       age and the range for its architecture and memory size, or `agentrun_reclaim_min_age_ms=`
       for a guest whose memory grows; page reporting at order 6; the kernel features; each left out
       where the base names it.
-- [ ] `kernel_features` is read and checked from the node configuration, and the start logs what
+- [x] `kernel_features` is read and checked from the node configuration, and the start logs what
       a cold boot keeps.
-- [ ] A restored best-effort guest's hello carries its class's reclaim age.
+- [x] A restored best-effort guest's hello carries its class's reclaim age.
 - [ ] On real Firecracker, a booted guest's `/sys/module/damon_reclaim/parameters/enabled` reads
       `Y` (and a growing guest's agent runs its DAMON context: issue 0020's DAMON row).
+
+## Progress
+
+The first three criteria are built and tested on macOS against the fake and simulated drivers;
+the fourth needs a real Firecracker guest and is still open.
+
+- **The line.** `agentrun_vmm_driver::boot_line` renders the three rows: `BootLine` (the class's
+  age and the node's `KernelFeatures`) travels in `CreateRequest::boot_line`, and both drivers
+  append `node_words` after their own words. The words are DAMON reclaim with `min_age` in µs and
+  the monitored range by architecture and boot memory (or `agentrun_reclaim_min_age_ms=` for a
+  guest whose memory grows), `page_reporting.page_reporting_order=6`, then the features. A word
+  whose parameter the base names is left out (the range's two ends as a pair), a sentry guest
+  takes no `mitigations=off`, Android keeps SELinux and debugfs unless told, and a UEFI guest gets
+  none. The create and disk-only cold boots pass their class's line.
+- **The configuration.** `kernel_features.selinux` and `.debugfs` become optional, so an Android
+  guest can tell unset from `false`; `classes.*.reclaim_min_age_ms` is checked to 1 ms – 1 day,
+  and a class section that names no age now keeps its own class's default (it took the
+  latency-sensitive 30,000 before). The node's base command line is checked at start: one that
+  names a word the layout fixes (`init=`, `maxcpus=`, `agentrun_root=`, …) is refused, while a
+  reclaim or feature parameter in it is kept and the node leaves its own word out. The daemon logs
+  once at start, on a real backend, what a cold-booted guest keeps of each feature.
+- **The restore.** `RestoreInput::class` carries the create's class, the checkpoint's own on a
+  resume, latency-sensitive for warm stock; a best-effort guest's hello carries
+  `Hello::restore(seed, Some(age))`, a latency-sensitive one none.
+- **Readings taken** where the design is silent (the rows' place on the line, what "unless the
+  base names it" leaves out, which arguments name a feature, Android's SELinux and debugfs, the
+  class a restore names, the age's bounds) are in `docs/decisions/open-questions-vmm-guest.md`.
+
+Tests: `cargo test` passes for `agentrun-vmm-driver` (109, 14 of them new for the line),
+`-vmm-firecracker`, `-vmm-cloud-hypervisor`, `-vmm-simulated`, `-node-config` (86 and 3 examples),
+`-node` (596), `-node-api`, `-daemon` and `-mounts`; `cargo clippy --all-targets -- -D warnings`
+is clean for each.
+
+Still open:
+- The real-Firecracker criterion: boot the kit's kernel and read
+  `/sys/module/damon_reclaim/parameters/enabled`, and for a growing guest the agent's DAMON context
+  (issue 0020's DAMON row).
+- Found on the way, not in this issue: a restore does not apply its sandbox's priority or limits to
+  the restored description, so a disk-only checkpoint booted cold takes the class its description
+  was saved with.
 
 ## References
 

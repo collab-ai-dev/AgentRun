@@ -599,6 +599,7 @@ pub(crate) fn cold_boot_vm<D: Driver + 'static>(
             },
             kernel: template.kernel.as_ref(),
             boot_args: &template.boot_args,
+            boot_line: core.settings.boot_line(description.spec().priority),
         },
     );
     let vm = match created {

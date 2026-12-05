@@ -811,7 +811,15 @@ impl<B: Backend> ControlProcess<B> {
         settings.guest = guest_kit(&configuration, B::KIND)?;
         // A registered template boots the tools and kernel its version pins over the node's
         // own guest base.
-        settings.guest_base = Some(guest_base(&configuration, B::KIND)?);
+        let base = guest_base(&configuration, B::KIND)?;
+        if real {
+            tracing::info!(
+                backend = B::KIND.as_str(),
+                kept = %base.kernel_features_kept(),
+                "what a cold-booted guest keeps of each kernel feature"
+            );
+        }
+        settings.guest_base = Some(base);
         settings.artifact_root = configuration.artifact_storage.root.clone();
         // The remote process keeps its named-peer imports beside its first hydration directory.
         let remote = crate::remote::settings(&configuration);

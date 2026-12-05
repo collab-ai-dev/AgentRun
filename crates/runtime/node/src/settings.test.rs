@@ -43,3 +43,49 @@ fn the_node_file_s_mark_range_is_the_node_s_admission_marks() {
     let settings = EngineSettings::from_control(&configuration.control(), 4, Charge::ZERO).unwrap();
     assert_eq!(settings.native_marks, (0x8001_0000, 0xffff_0000));
 }
+
+#[test]
+fn a_cold_boot_takes_its_class_age_and_the_nodes_kernel_features() {
+    let mut configuration = NodeConfiguration::default();
+    configuration.classes.best_effort.reclaim_min_age_ms = 4_000;
+    configuration
+        .vmm
+        .firecracker
+        .kernel_features
+        .lockup_detector = true;
+    let mut settings =
+        EngineSettings::from_control(&configuration.control(), 4, Charge::ZERO).unwrap();
+    assert_eq!(
+        settings.boot_line(SandboxClass::LatencySensitive),
+        BootLine {
+            reclaim_min_age_ms: 30_000,
+            kernel_features: KernelFeatures::default(),
+        }
+    );
+    settings.guest_base = Some(
+        crate::entry::GuestBase::of_node_file(
+            &configuration.control(),
+            agentrun_node_config::Backend::Firecracker,
+            agentrun_vmm_ir::GuestArch::X86_64,
+        )
+        .unwrap(),
+    );
+    let line = settings.boot_line(SandboxClass::BestEffort);
+    assert_eq!(line.reclaim_min_age_ms, 4_000);
+    assert!(line.kernel_features.lockup_detector);
+    assert!(!line.kernel_features.cpu_mitigations);
+}
+
+#[test]
+fn only_a_restored_best_effort_guest_is_told_its_age() {
+    let configuration = NodeConfiguration::default();
+    let settings = EngineSettings::from_control(&configuration.control(), 4, Charge::ZERO).unwrap();
+    assert_eq!(
+        settings.restored_reclaim_age(SandboxClass::BestEffort),
+        Some(5_000)
+    );
+    assert_eq!(
+        settings.restored_reclaim_age(SandboxClass::LatencySensitive),
+        None
+    );
+}

@@ -46,6 +46,16 @@ impl fmt::Debug for CancelFlag {
     }
 }
 
+/// What a restored guest's hello carries: the restore's seed, and the reclaim age of a
+/// restored best-effort guest (a latency-sensitive guest keeps the age its line booted with).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RestoreHello<'a> {
+    /// The restore's seed.
+    pub seed: &'a RestoreSeed,
+    /// The class's reclaim age, in milliseconds, where the guest takes one.
+    pub reclaim_min_age_ms: Option<u64>,
+}
+
 /// The run of a guest the engine addresses: the agent answers only the run it is bound to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GuestTarget {
@@ -237,11 +247,12 @@ impl fmt::Display for GuestError {
 /// The engine's link to guest agents.
 pub trait GuestAgent: Send + Sync {
     /// Waits until the agent answers the opening exchange bound to `target`, with the restore's
-    /// `seed` where the start restored a checkpoint, before `deadline`, polling `cancel`.
+    /// seed and reclaim age where the start restored a checkpoint, before `deadline`, polling
+    /// `cancel`.
     fn wait_ready(
         &self,
         target: &GuestTarget,
-        seed: Option<&RestoreSeed>,
+        restore: Option<RestoreHello<'_>>,
         deadline: Instant,
         cancel: &CancelFlag,
     ) -> Result<HelloAck, GuestError>;

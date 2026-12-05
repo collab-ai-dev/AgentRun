@@ -118,6 +118,7 @@ fn create(
             start: start(description, &claim),
             kernel: None,
             boot_args: "console=off",
+            boot_line: agentrun_vmm_driver::BootLine::default(),
         },
     )
 }
@@ -1116,6 +1117,7 @@ fn the_shared_host_of_a_system_directory_is_one_host() {
                 start: start(&description, &claim),
                 kernel: None,
                 boot_args: "console=off",
+                boot_line: agentrun_vmm_driver::BootLine::default(),
             },
         )
         .unwrap();

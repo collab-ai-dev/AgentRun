@@ -201,6 +201,10 @@ impl Node {
                 start: start(description, &claim),
                 kernel: Some(&kernel),
                 boot_args: "console=off quiet",
+                boot_line: agentrun_vmm_driver::BootLine {
+                    reclaim_min_age_ms: 5_000,
+                    ..agentrun_vmm_driver::BootLine::default()
+                },
             },
         )
     }
@@ -268,6 +272,14 @@ fn a_create_configures_the_vm_in_order_and_starts_it() {
         line.starts_with("console=off quiet init=/agentrun/init agentrun_root=block:/dev/vdb"),
         "{line}"
     );
+    assert!(line.contains(" damon_reclaim.min_age=5000000 "), "{line}");
+    assert!(
+        line.ends_with(
+            " page_reporting.page_reporting_order=6 mitigations=off nowatchdog selinux=0 \
+             debugfs=off nopvspin"
+        ),
+        "{line}"
+    );
     assert_eq!(requests[3].body["io_engine"], "LocalCow");
     assert_eq!(requests[3].body["path_on_host"], "d1");
     assert_eq!(requests[2].body["io_engine"], "Sync");
@@ -333,6 +345,7 @@ fn a_create_with_a_nic_passes_its_queue() {
                 start: request,
                 kernel: Some(&kernel),
                 boot_args: "",
+                boot_line: agentrun_vmm_driver::BootLine::default(),
             },
         )
         .unwrap();

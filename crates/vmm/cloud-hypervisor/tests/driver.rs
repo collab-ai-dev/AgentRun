@@ -184,6 +184,7 @@ impl Node {
                 start: start(description, &claim, NetworkAttachment::None),
                 kernel: None,
                 boot_args: "console=off reboot=k panic=1 root=/dev/vda rw",
+                boot_line: agentrun_vmm_driver::BootLine::default(),
             },
         )
     }
@@ -273,6 +274,17 @@ fn a_boot_creates_boots_and_moves_its_sockets() {
         cmdline.contains("agentrun_lower=/dev/vdc agentrun_lower_devices=/dev/vdd"),
         "{cmdline}"
     );
+    assert!(
+        cmdline.contains(" damon_reclaim.enabled=Y damon_reclaim.min_age=30000000 "),
+        "{cmdline}"
+    );
+    assert!(
+        cmdline.ends_with(
+            " page_reporting.page_reporting_order=6 mitigations=off nowatchdog selinux=0 \
+             debugfs=off nopvspin"
+        ),
+        "{cmdline}"
+    );
     assert_eq!(
         config["payload"]["kernel"],
         node.path("vmlinux").display().to_string()
@@ -352,6 +364,7 @@ fn a_nic_is_added_with_its_tap_queues_as_descriptors() {
                 ),
                 kernel: None,
                 boot_args: "console=off",
+                boot_line: agentrun_vmm_driver::BootLine::default(),
             },
         )
         .unwrap();

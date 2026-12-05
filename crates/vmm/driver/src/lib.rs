@@ -3,6 +3,8 @@
 //! - [`Driver`] and [`Vm`]: the operations every backend implements, each with an external side
 //!   effect taking its journal entry's operation ID; every failure ([`DriverError`]) carries its
 //!   side-effect disposition.
+//! - [`boot_line`]: the words a cold boot's kernel command line takes from the node after the
+//!   device layout's: reclaim, page reporting and the kernel features the node turns off.
 //! - [`validate`]: a VM checked against the backend's capability matrix and the host's proofs
 //!   ([`proofs`] reads them from the node's decided capabilities).
 //! - [`endpoint`]: borrowed endpoints, the only form in which a backend receives a host resource.
@@ -16,6 +18,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod boot_line;
 pub mod cpu_template;
 pub mod discovery;
 mod driver;
@@ -32,6 +35,7 @@ pub mod validate;
 pub mod vmm_log;
 
 pub use agentrun_error::Disposition;
+pub use boot_line::{BootLine, KernelFeatures};
 pub use driver::{
     BalloonRequest, ByteRun, Capture, CaptureForm, CaptureRequest, CapturedDisk, CapturedFile,
     Checkpointed, CreateRequest, DiskFate, Driver, Ended, HandleBack, JailClaim, MemoryForm,

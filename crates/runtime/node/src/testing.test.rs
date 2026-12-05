@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use agentrun_domain::{MemResize, MemResizeMode, SandboxClass, SandboxLimits, Size, VcpusResize};
 use agentrun_error::{BoxError, Disposition};
-use agentrun_guest_wire::{GuestWireVersion, HelloAck, RestoreSeed};
+use agentrun_guest_wire::{GuestWireVersion, HelloAck};
 use agentrun_identity::{
     ArtifactId, BackendId, BackendKind, ContentDigest, ExecutionGeneration, InstanceId, NodeId,
     NodeTag, OperationId, SandboxId, SemanticDigest, TenantId, Uuid,
@@ -42,7 +42,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::subsystems::{
     CancelFlag, GuestAgent, GuestError, GuestTarget, HookOutcome, HookPoint, LaidOutRestore,
-    ResolvedTemplate, RestoreMemory, StartAssembly, TemplateHooks,
+    ResolvedTemplate, RestoreHello, RestoreMemory, StartAssembly, TemplateHooks,
 };
 use crate::{
     CreateRequest, Engine, EngineParts, EngineSettings, LifecyclePolicy, ManualClock, Mutation,
@@ -160,6 +160,8 @@ struct HostState {
     rounds: Option<Vec<u64>>,
     /// The sets each VM's journal holds.
     journals: BTreeMap<BackendId, u32>,
+    /// The line each create was given after its layout's words.
+    boot_lines: Vec<agentrun_vmm_driver::BootLine>,
 }
 
 /// The fake host: its VMMs outlive every engine built over it.
@@ -283,6 +285,11 @@ impl FakeHost {
     /// The driver calls so far.
     pub fn calls(&self) -> Vec<&'static str> {
         self.state.lock().calls.clone()
+    }
+
+    /// The line each create was given after its layout's words, in order.
+    pub fn boot_lines(&self) -> Vec<agentrun_vmm_driver::BootLine> {
+        self.state.lock().boot_lines.clone()
     }
 
     fn answers(&self, backend: BackendId) -> bool {
@@ -686,6 +693,7 @@ impl Driver for FakeDriver {
         request: DriverCreate<'_>,
     ) -> agentrun_vmm_driver::Result<FakeVm> {
         self.call("create");
+        self.host.state.lock().boot_lines.push(request.boot_line);
         if request.start.description.spec().cpu_template != self.templates.pinned {
             return Err(DriverError::unsupported("create", "another CPU template"));
         }
@@ -1331,6 +1339,8 @@ pub struct Script {
     pub sizes: Vec<(SandboxId, u32, u64)>,
     /// Every seed a restore's guest took.
     pub seeds: Vec<(SandboxId, String)>,
+    /// The reclaim age each restore's hello carried.
+    pub reclaim_ages: Vec<(SandboxId, Option<u64>)>,
     /// Guests that disqualify themselves at their next answer.
     pub disqualify: Vec<SandboxId>,
     /// Every live mount a guest mounted: the sandbox and the mount's gateway port.
@@ -1450,7 +1460,7 @@ impl GuestAgent for FakeGuest {
     fn wait_ready(
         &self,
         target: &GuestTarget,
-        seed: Option<&RestoreSeed>,
+        restore: Option<RestoreHello<'_>>,
         deadline: Instant,
         cancel: &CancelFlag,
     ) -> Result<HelloAck, GuestError> {
@@ -1464,11 +1474,14 @@ impl GuestAgent for FakeGuest {
                 });
             }
             if self.host.answers(target.backend_id) {
-                if let Some(seed) = seed {
-                    self.script
-                        .lock()
+                if let Some(restore) = restore {
+                    let mut script = self.script.lock();
+                    script
                         .seeds
-                        .push((target.sandbox_id, seed.machine_id.clone()));
+                        .push((target.sandbox_id, restore.seed.machine_id.clone()));
+                    script
+                        .reclaim_ages
+                        .push((target.sandbox_id, restore.reclaim_min_age_ms));
                 }
                 return Ok(HelloAck {
                     wire: GuestWireVersion::CURRENT,

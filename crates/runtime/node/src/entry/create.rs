@@ -830,6 +830,7 @@ impl<D: Driver + 'static> Engine<D> {
                 },
                 kernel: template.kernel.as_ref(),
                 boot_args: &template.boot_args,
+                boot_line: core.settings.boot_line(laid.spec().priority),
             },
         );
         let vm = match created {
@@ -1076,6 +1077,7 @@ impl<D: Driver + 'static> Engine<D> {
             deadline: attempt.deadline(),
             cancel: attempt.cancel_flag(),
             after_restore: checkpoint.after_restore && warm.is_none(),
+            class: Some(request.class),
         };
         // A checkpoint of the disks alone is booted, not restored: its boot record comes with it.
         let restored = match crate::entry::disk_pause::DiskCheckpoint::read(&directory) {
@@ -1340,7 +1342,7 @@ impl<D: Driver + 'static> Engine<D> {
         admitted: &Admitted<'_>,
         live: LiveVm<D::Vm>,
         attempt: &AttemptGuard,
-        seed: Option<&agentrun_guest_wire::RestoreSeed>,
+        seed: Option<crate::subsystems::RestoreHello<'_>>,
         warm: Option<&WarmSpec>,
         mounted: &MountedLive,
     ) -> std::result::Result<LiveVm<D::Vm>, StartFailed<D::Vm>> {

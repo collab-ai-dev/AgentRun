@@ -493,6 +493,8 @@ pub(crate) fn restore_own<D: Driver + 'static>(
         deadline: restore.deadline,
         cancel: &cancel,
         after_restore: row.record.after_restore,
+        // A row keeps no class: the sandbox's own checkpoint carries it.
+        class: None,
     };
     let live = match restore_vm(core, &input, guard) {
         Ok(live) => live,

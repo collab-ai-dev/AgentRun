@@ -798,7 +798,7 @@ impl FirecrackerDriver {
         };
         let description = start.description.clone();
         // The line is bounded before the VM takes a process.
-        plan::kernel_command_line(&description, request.boot_args)
+        plan::kernel_command_line(&description, request.boot_args, &request.boot_line)
             .map_err(|error| DriverError::unsupported("create", error.to_string()))?;
         let template = {
             let templates = self.templates.read().map_err(|_| poisoned())?;
@@ -835,6 +835,7 @@ impl FirecrackerDriver {
                 description: &description,
                 kernel: kernel.as_str(),
                 boot_args: request.boot_args,
+                boot_line: request.boot_line,
                 cpu_template: template.as_ref(),
                 track_dirty_pages: self.tracking(false),
                 drives: self.drive_options(),

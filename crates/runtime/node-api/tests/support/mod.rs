@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use agentrun_domain::{MemResize, MemResizeMode, SandboxClass, SandboxLimits, Size, VcpusResize};
 use agentrun_error::{BoxError, Disposition};
-use agentrun_guest_wire::{GuestWireVersion, HelloAck, RestoreSeed};
+use agentrun_guest_wire::{GuestWireVersion, HelloAck};
 use agentrun_identity::{
     BackendId, BackendKind, ExecutionGeneration, InstanceId, NodeId, NodeTag, OperationId,
     SandboxId, SemanticDigest, TenantId, Uuid,
@@ -40,7 +40,7 @@ use serde::{Deserialize, Serialize};
 
 use agentrun_node::subsystems::{
     CancelFlag, GuestAgent, GuestError, GuestTarget, HookOutcome, HookPoint, LaidOutRestore,
-    ResolvedTemplate, RestoreMemory, StartAssembly, TemplateHooks,
+    ResolvedTemplate, RestoreHello, RestoreMemory, StartAssembly, TemplateHooks,
 };
 use agentrun_node::{
     CreateRequest, Engine, EngineParts, EngineSettings, LifecyclePolicy, NodeIdentity, StartSource,
@@ -777,7 +777,7 @@ impl GuestAgent for FakeGuest {
     fn wait_ready(
         &self,
         target: &GuestTarget,
-        seed: Option<&RestoreSeed>,
+        restore: Option<RestoreHello<'_>>,
         deadline: Instant,
         cancel: &CancelFlag,
     ) -> Result<HelloAck, GuestError> {
@@ -791,11 +791,11 @@ impl GuestAgent for FakeGuest {
                 });
             }
             if self.host.answers(target.backend_id) {
-                if let Some(seed) = seed {
+                if let Some(restore) = restore {
                     self.script
                         .lock()
                         .seeds
-                        .push((target.sandbox_id, seed.machine_id.clone()));
+                        .push((target.sandbox_id, restore.seed.machine_id.clone()));
                 }
                 return Ok(HelloAck {
                     wire: GuestWireVersion::CURRENT,

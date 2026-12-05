@@ -11,6 +11,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
+use agentrun_domain::SandboxClass;
 use agentrun_guest_wire::RestoreSeed;
 use agentrun_identity::{
     ExecutionGeneration, ExecutionId, OperationId, SandboxId, Tenancy, TenantId,
@@ -23,7 +24,9 @@ use agentrun_vmm_ir::VmDescription;
 
 use crate::engine::{Core, LiveVm, StartGuard, random_bytes};
 use crate::error::{EngineError, GuestNotReadySnafu};
-use crate::subsystems::{CancelFlag, GuestError, GuestTarget, HookOutcome, HookPoint};
+use crate::subsystems::{
+    CancelFlag, GuestError, GuestTarget, HookOutcome, HookPoint, RestoreHello,
+};
 
 /// What a restore starts.
 #[derive(Debug)]
@@ -40,6 +43,9 @@ pub(crate) struct RestoreInput<'a> {
     pub cancel: &'a CancelFlag,
     /// Run the guest's `after_restore` hook once it answered.
     pub after_restore: bool,
+    /// The class of the sandbox the restore starts, none for the class its checkpoint
+    /// describes: a best-effort guest takes its class's reclaim age in its hello.
+    pub class: Option<SandboxClass>,
 }
 
 /// A restore that failed.
@@ -305,9 +311,14 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
         .vsock_socket(),
         gateway: core.network.gateway(),
     };
+    let class = input.class.unwrap_or(saved.spec().priority);
+    let hello = RestoreHello {
+        seed: &seed,
+        reclaim_min_age_ms: core.settings.restored_reclaim_age(class),
+    };
     if let Err(error) = core
         .guest
-        .wait_ready(&target, Some(&seed), input.deadline, input.cancel)
+        .wait_ready(&target, Some(hello), input.deadline, input.cancel)
     {
         let error = guest_failure(input.sandbox, error);
         return Err(end_after_failure(core, input.operation, live, error));

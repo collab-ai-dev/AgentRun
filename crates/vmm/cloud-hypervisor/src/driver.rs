@@ -37,8 +37,8 @@ use agentrun_vmm_driver::timeouts::CHECKPOINT_SURVIVOR_LOG_EVERY;
 use agentrun_vmm_driver::validate::{check_description, check_restore};
 use agentrun_vmm_driver::vmm_log::{VMM_LOG_FILE, warn_tail};
 use agentrun_vmm_driver::{
-    BalloonRequest, Capture, CaptureForm, CaptureRequest, Checkpointed, CreateRequest, Driver,
-    DriverError, Ended, ExitStatus, ExitWatch, HandleBack, MemoryForm, MemoryImageLayout,
+    BalloonRequest, BootLine, Capture, CaptureForm, CaptureRequest, Checkpointed, CreateRequest,
+    Driver, DriverError, Ended, ExitStatus, ExitWatch, HandleBack, MemoryForm, MemoryImageLayout,
     MetricSample, ProbeLine, ProbeReport, ResizeRequest, Resized, RestoreRequest, Result, Round,
     RoundRequest, ShedRequest, SnapshotDescription, StartRequest, VmShape, VmUsage,
 };
@@ -450,6 +450,7 @@ impl Inner {
         description: &VmDescription,
         kernel: Option<&'a Path>,
         boot_args: &'a str,
+        boot_line: BootLine,
         run_dir: &'a Path,
     ) -> Translation<'a> {
         Translation {
@@ -458,6 +459,7 @@ impl Inner {
             kernel: kernel.or(self.config.kernel.as_deref()),
             firmware: self.config.firmware.as_deref(),
             boot_args,
+            boot_line,
             cpu_profile: self.cpu_profile(description),
             max_phys_bits: self.config.max_phys_bits,
             disk_queues: self.config.disk_queues,
@@ -597,7 +599,7 @@ impl Inner {
         let description = start.description;
         self.preflight(start)?;
         if description.spec().runtime.boots_kernel() {
-            translate::kernel_cmdline(description, request.boot_args)?;
+            translate::kernel_cmdline(description, request.boot_args, &request.boot_line)?;
         }
         let mut taken = self.take(description)?;
         let deadline = start.deadline;
@@ -607,7 +609,14 @@ impl Inner {
                 self.prepare(&taken, start, description, MemoryState::BOOTED, deadline)?;
             let run_dir = taken.run_dir.path().to_path_buf();
             let kernel = request.kernel.map(HostPath::as_path);
-            let with = self.translation(&taken, description, kernel, request.boot_args, &run_dir);
+            let with = self.translation(
+                &taken,
+                description,
+                kernel,
+                request.boot_args,
+                request.boot_line,
+                &run_dir,
+            );
             let config = translate::vm_config(description, &with)?;
             let bound = Instant::now() + control;
             taken

@@ -3,11 +3,13 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use agentrun_domain::SandboxClass;
 use agentrun_launch::{
     BackendProfile, Charge, ChargePolicy, HostMemorySettings, MAX_SANDBOXES_LIMIT, Overcommit,
     Overhead,
 };
 use agentrun_node_config::ControlSection;
+use agentrun_vmm_driver::{BootLine, KernelFeatures};
 use snafu::ResultExt;
 
 use crate::error::{LaunchSnafu, Result};
@@ -164,6 +166,9 @@ pub struct EngineSettings {
     /// The guest base a registered template's VM is built from, with the tools its version
     /// pins; none refuses a start of a registered template the node does not hold.
     pub guest_base: Option<crate::entry::GuestBase>,
+    /// `[classes]`: each class's reclaim age, which a cold boot's line carries and a restored
+    /// best-effort guest's hello.
+    pub classes: agentrun_node_config::ClassesSettings,
     /// The artifact root (`artifact_storage.root`): toolkit images live under it; none keeps
     /// them under the data directory.
     pub artifact_root: Option<PathBuf>,
@@ -282,6 +287,7 @@ impl EngineSettings {
             fork_max: 16,
             guest: None,
             guest_base: None,
+            classes: agentrun_node_config::ClassesSettings::default(),
             artifact_root: None,
             diagnostics: DiagnosticsSettings::default(),
             memory_object_compression: agentrun_publication::Compression::MEMORY_DEFAULT,
@@ -330,6 +336,7 @@ impl EngineSettings {
         settings.publication_deadline = Duration::from_secs(lifecycle.publication_deadline_secs);
         settings.kept_copy_max_age = Duration::from_secs(lifecycle.kept_copy_max_age_secs);
         settings.reclaim_step_budget = Duration::from_millis(control.reclaim.step_budget_ms.max(1));
+        settings.classes = *control.classes;
         settings.disk_watermarks = crate::flat::DiskWatermarks {
             evict_above_ppm: ppm(capacity.disk.evict_above),
             evict_to_ppm: ppm(capacity.disk.evict_to),
@@ -409,6 +416,28 @@ impl EngineSettings {
     /// The directory of the kills the store could not record.
     pub fn unrecorded_kills_dir(&self) -> PathBuf {
         self.run_dir.join("unrecorded-kills")
+    }
+
+    /// What a cold boot of a sandbox of `class` takes on its line after the layout's words: the
+    /// class's reclaim age and the node's kernel features (none kept where the node has no
+    /// guest base).
+    pub fn boot_line(&self, class: SandboxClass) -> BootLine {
+        let kernel_features = match (&self.guest_base, &self.guest) {
+            (Some(base), _) => base.kernel_features,
+            (None, Some(kit)) => kit.kernel_features,
+            (None, None) => KernelFeatures::default(),
+        };
+        BootLine {
+            reclaim_min_age_ms: self.classes.of(class).reclaim_min_age_ms,
+            kernel_features,
+        }
+    }
+
+    /// The reclaim age a restored guest of `class` takes in its hello: a best-effort guest's
+    /// class's age, and none for a latency-sensitive guest, which keeps the age its line booted
+    /// with.
+    pub fn restored_reclaim_age(&self, class: SandboxClass) -> Option<u64> {
+        (class == SandboxClass::BestEffort).then(|| self.classes.of(class).reclaim_min_age_ms)
     }
 }
 

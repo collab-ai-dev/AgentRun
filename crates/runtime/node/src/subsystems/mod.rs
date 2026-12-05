@@ -39,6 +39,7 @@ pub use backings::{
 pub use guest::{
     ApplicationRestart, CancelFlag, CommandEnd, EnvironmentDelivery, EnvironmentMode, GuestAgent,
     GuestApplication, GuestEnvironment, GuestError, GuestTarget, HookOutcome, HookPoint,
+    RestoreHello,
 };
 pub use link::LinkedGuest;
 pub use local::{

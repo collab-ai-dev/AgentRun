@@ -101,8 +101,12 @@ pub struct CreateRequest<'a> {
     pub start: StartRequest<'a>,
     /// The guest kernel a kernel-booted guest boots.
     pub kernel: Option<&'a HostPath>,
-    /// The node's base command line; the driver adds what the device layout fixes.
+    /// The node's base command line; the driver adds what the device layout fixes, then the
+    /// words of [`boot_line`](Self::boot_line).
     pub boot_args: &'a str,
+    /// What the line takes from the node after the layout's words: the sandbox class's reclaim
+    /// age and the node's kernel features.
+    pub boot_line: crate::BootLine,
 }
 
 /// Where a restore takes the guest's memory from.

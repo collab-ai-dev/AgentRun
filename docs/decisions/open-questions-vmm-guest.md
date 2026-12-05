@@ -284,3 +284,53 @@ source's own disks (its version's lowers and its sealed upper), never the new ve
 refused before the guest is touched. The registration records the checkpoint as produced by its source. A `boot` of such a version is
 refused `unsupported_combination`, as its prepare already was. The cell knows no scratch disk of a sandbox, so that refusal comes from
 the node. Warm boot stock is refused only where its build goes through a create's boot.
+
+## Found while rendering a cold boot's reclaim, page reporting and kernel features
+
+### Where the three rows go on the line
+
+[guest/boot-contract.md](../guest/boot-contract.md#kernel-command-line) puts the kernel features "after the base" and gives no place
+for DAMON reclaim and page reporting. **Reading taken**: both drivers render the base, then their own words (the init, the root, the
+access times, `maxcpus=`, the hot-plug state, the lower stack, Android's word), then the three rows in the table's order: DAMON reclaim
+(or `agentrun_reclaim_min_age_ms=` for a guest whose memory grows, where [contracts/guest-wire.md](../contracts/guest-wire.md#boot-arguments)
+orders it after Android's word), `page_reporting.page_reporting_order=6`, then the kernel features in their stated order. The init,
+the agent and the kernel read each word by name, so the place only keeps every base word ahead of the node's.
+
+### What "unless the base names it" leaves out of DAMON reclaim
+
+**Reading taken**: each `damon_reclaim.*` word is left out where the base names its parameter, and the node adds the rest; the
+monitored range's two ends are one choice, left out together where the base names either. A parameter is named as the kernel matches
+it: the part before `=`, with `-` and `_` alike. A base that tunes one quota then still runs the reclaim the node's density counts on,
+where leaving out the whole module would turn it off (`enabled` is `N` unless a word sets it). `min_age` is in microseconds: the
+class's age times 1,000. The range spells out the guest's boot memory, which is its size: a guest whose memory grows takes the agent's
+age instead, whatever the base names of the module.
+
+### Which arguments name a kernel feature
+
+**Reading taken**: a base names a feature where it names one of the parameters that turn it on or off: `mitigations` for
+`cpu_mitigations`; `nowatchdog`, `nosoftlockup`, `nmi_watchdog` and `watchdog_thresh` for `lockup_detector`; `selinux`; `debugfs`;
+`nopvspin` for `pv_spinlocks`. The single mitigation switches (`spectre_v2=`, `pti=` and the like) do not name `cpu_mitigations`: the
+node still adds `mitigations=off`, the faster guest. The start reports a feature the base names as "named by the base" even where the
+node file keeps it, since the base's word is what the guest gets. A sentry guest's line takes no `mitigations=off` from the features,
+whatever its base: its start decides its mitigations.
+
+### SELinux and debugfs of an Android guest
+
+The page has an Android guest keep SELinux and debugfs "unless told otherwise", and every feature off "unless `true`". **Reading
+taken**: `kernel_features.selinux` and `kernel_features.debugfs` left out of the node file follow the guest (off for Linux, kept for
+Android); `false` turns them off on Android too, `true` keeps them on Linux. The other three features read the same on both.
+
+### The class a restored guest's hello names
+
+[vmm/jail.md](../vmm/jail.md#priority) gives a restored best-effort guest its class's age in its hello. **Reading taken**: a create
+from a checkpoint takes the create's class; a resume of a paused sandbox the class its own checkpoint describes (a row keeps no class);
+a restore of warm stock latency-sensitive, the class stock is sold as. A latency-sensitive guest's hello names no age: it keeps the age
+its line booted with, which a template's startup build boots at latency-sensitive. A disk-only checkpoint booted cold takes the age of
+the class its description carries, as its jail takes that class's priority.
+
+### Bounds of a class's reclaim age
+
+[inventories/settings.md](../inventories/settings.md) gives `classes.*.reclaim_min_age_ms` defaults and no range. **Reading taken**:
+the node file is refused at start for an age below 1 ms or above a day (an age of 0 pages out every file page it samples). A class's
+section that names no age keeps its class's own: a `[classes.best_effort]` section that sets only limits keeps 5,000, not the 30,000 a
+section of no class would take.

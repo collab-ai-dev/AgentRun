@@ -47,6 +47,7 @@ fn base() -> GuestBase {
         runtime: GuestRuntime::linux(GuestArch::X86_64),
         kernel: None,
         boot_args: "console=off".to_owned(),
+        kernel_features: agentrun_vmm_driver::KernelFeatures::default(),
         default_size: Size::new(1, 512).unwrap(),
         disk_atime: DiskAtime::Noatime,
         free_page_hinting: true,

@@ -183,6 +183,7 @@ fn scratch_disks_join_the_vm_through_the_driver_and_leave_with_the_sandbox() {
                 },
                 kernel: None,
                 boot_args: "console=off",
+                boot_line: agentrun_vmm_driver::BootLine::default(),
             },
         )
         .unwrap();

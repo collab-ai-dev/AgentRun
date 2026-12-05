@@ -122,7 +122,8 @@ pub struct VmmSettings {
     pub cloud_hv: CloudHvSettings,
 }
 
-/// Kernel features of a guest kernel, each off unless `true`.
+/// Kernel features of a guest kernel, each off unless `true`; an Android guest keeps SELinux
+/// and debugfs unless they are `false`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct KernelFeatures {
@@ -130,11 +131,11 @@ pub struct KernelFeatures {
     pub cpu_mitigations: bool,
     /// The lockup detector.
     pub lockup_detector: bool,
-    /// SELinux.
-    pub selinux: bool,
-    /// debugfs.
-    pub debugfs: bool,
-    /// Paravirtual spinlocks.
+    /// SELinux; unset follows the guest (off for Linux, kept for Android).
+    pub selinux: Option<bool>,
+    /// debugfs; unset follows the guest (off for Linux, kept for Android).
+    pub debugfs: Option<bool>,
+    /// Paravirtual spinlocks, on an x86_64 node.
     pub pv_spinlocks: bool,
 }
 

@@ -34,8 +34,9 @@ pub use config::{
 };
 pub use error::{NodeConfigError, Result, Violation, Violations};
 pub use lifecycle::{
-    ClassLimits, ClassSettings, ClassesSettings, Compression, DAY_SECS, HydrationSettings,
-    LifecycleSettings, LocalCowSettings, PublicationSettings, ReclaimSettings, SnapshotMode,
+    BEST_EFFORT_RECLAIM_MIN_AGE_MS, ClassLimits, ClassSettings, ClassesSettings, Compression,
+    DAY_SECS, HydrationSettings, LATENCY_SENSITIVE_RECLAIM_MIN_AGE_MS, LifecycleSettings,
+    LocalCowSettings, PublicationSettings, RECLAIM_MIN_AGE_MAX_MS, ReclaimSettings, SnapshotMode,
     SnapshotSettings, WarmSettings,
 };
 pub use network::{
