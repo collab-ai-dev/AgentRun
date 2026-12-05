@@ -151,5 +151,5 @@ GitHub be the record; do one or the other for all issues, not a mix.
 | [0027](bug/0027-later-handoff-candidate-restores-without-the-closure.md) | bug | A later candidate of a peers-only handoff restores without importing the closure | closed | p1 | M8 |
 | [0028](test-infra/0028-rounds-differential-scenario-not-built.md) | test-infra | The rounds differential scenario has no acceptance implementation | in-progress | p2 | M8 |
 | [0029](feature/0029-boot-line-reclaim-page-reporting-kernel-features.md) | feature | The cold boot's command line has no DAMON reclaim, page reporting or kernel features; a restore's hello no reclaim age | open | p2 | M1 |
-| [0030](feature/0030-firecracker-start-proofs-never-run.md) | feature | Most Firecracker start proofs never run: rounds, pagemap, read advice, discard, direct I/O and others stay off on a real node | open | p1 | M1 |
+| [0030](feature/0030-firecracker-start-proofs-never-run.md) | feature | Most Firecracker start proofs never run: rounds, pagemap, read advice, discard, direct I/O and others stay off on a real node | in-progress | p1 | M1 |
 | [0031](bug/0031-cross-node-restore-of-published-snapshot-faults.md) | bug | A published snapshot restored on another node faults one second after resume (KVM_RUN EFAULT on the memory device) | open | p1 | M3 |

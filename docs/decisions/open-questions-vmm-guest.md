@@ -334,3 +334,48 @@ the class its description carries, as its jail takes that class's priority.
 the node file is refused at start for an age below 1 ms or above a day (an age of 0 pages out every file page it samples). A class's
 section that names no age keeps its class's own: a `[classes.best_effort]` section that sets only limits keeps 5,000, not the 30,000 a
 section of no class would take.
+
+## Found while deciding Firecracker's features by their proofs
+
+### When the start proofs run
+
+The [feature matrix](../vmm/host-qualification.md#feature-matrix) names a proof for each Firecracker feature it does not probe from
+the kernel or the binary, and step 9 of [node/control-process.md](../node/control-process.md) probes the host, but no page says
+when a proof that boots a VMM runs or whether its answer outlives the start. **Reading taken**: at step 9, once the binary passes
+its own probes (`firecracker`, `firecracker_vm_ahead`, `firecracker_threads_ahead`), the proofs that need no node host run at once,
+each on its own thread in its own directory under `<system_dir>/proofs/`: `firecracker_memory_runs`, `firecracker_discard`,
+`firecracker_direct_io`, `firecracker_read_advice`, `firecracker_rounds`, `firecracker_pagemap` and `firecracker_pmem_device`. A
+feature set `off` runs no proof, and a required one always runs its proof. A proof whose kernel precondition is absent
+(`PAGEMAP_SCAN` for the pagemap) does not run, and the precondition's finding is its answer. Each answer is that feature's probe
+in the step's one decision: one `capability decided` line each, a required feature or one set `on` whose proof fails refuses the
+start, and `auto` takes the answer. The vCPU cgroup, memory device and memory hotplug proofs need the node's VMM host and stay
+after the driver is composed. **Still open**: `firecracker_tap_queue` has no proof yet (it needs a TAP and an inherited
+descriptor), so it is not decided and a host that would fail it is not refused.
+
+### How long a proof's answer is kept
+
+**Reading taken**: an answer that held is kept under `<system_dir>/proofs/`, keyed by the binary and, for a proof that boots a
+guest, the guest kernel and the tools drive (each by path, size and modification time), and by the host kernel's release and
+version. A later start takes the kept answer without running the proof. A failure is not kept: a passing failure (a loaded host,
+a VMM slow to listen) is proved again at the next start instead of keeping a feature off or the node refused. A host that fails
+for good pays its proofs' time at every start.
+
+### The guest of the rounds proof
+
+[vmm/firecracker.md](../vmm/firecracker.md#dirty-page-rounds) proves rounds by harvesting twice "on a probe VM whose guest writes
+known pages", and no page names that guest. **Reading taken**: a VM of 1 vCPU and 128 MiB with dirty-page tracking on, booted on
+`vmm.firecracker.kernel` with the tools drive as its root where the node names one, else on the kernel alone (its vCPU still
+writes the kernel's clock while its boot stops at the missing root). The proof harvests through the same lent set a running
+migration's round uses, once while the guest runs and once after it is paused. It passes when both sets decode, describe the same
+memory slots, cover the guest's memory, and each holds written pages. Which pages were written is not checked, since the bare
+kernel writes no page the proof chose. The pagemap proof runs the same two harvests over a VM restored from that guest's snapshot
+with `PUT /written-pages` `pagemap` and tracking on; a third VMM then loads the snapshot paused and starts the dirty log
+(`PUT /written-pages` `dirty_log`).
+
+### Which proof decides `lower_dax`, and what a proved feature turns on
+
+**Reading taken**: `lower_dax` ("the VMM attaches pmem") takes the answer of the `firecracker_pmem_device` proof: a VM boots with
+a read-only pmem device over a 2 MiB loop device. Read advice is proved by a VMM that keeps `random` advice asked before any load,
+and direct I/O by a VMM that holds a 1 MiB loop drive `O_DIRECT`. A proved feature only allows its path. Proving rounds or the
+pagemap does not turn dirty-page tracking on: a node whose snapshot mode loads its VMs untracked (`anon`) takes no rounds and lends
+no pagemap, whatever the proofs found.

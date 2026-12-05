@@ -3,7 +3,7 @@ id: 30
 title: "Most Firecracker start proofs never run: rounds, pagemap, read advice, discard, direct I/O and others stay off on a real node"
 type: feature
 labels: [type/feature, area/vmm, area/node, priority/p1]
-status: open
+status: in-progress
 opened: 2026-12-05
 milestone: M1
 ---
@@ -63,12 +63,50 @@ The rounds proof first, as the rounds differential needs it.
 Deciding them on at step 9 without a proof: the design names each proof, and a feature that a
 binary or kernel lacks would fail sandboxes instead of being off.
 
+## Progress
+
+In progress (an agent of the issue 0030 worktree; commits 14448c2 to 737a140). The proofs that
+need no node host now run at step 9, before the driver is composed, and their answers are the
+decision's probes, so each one gets its `capability decided` line and the settings' rules
+(`required` and `on` refuse, `auto` takes the answer, `off` runs no proof). Each proof runs only
+after the binary passes its version and flag probes, and the proofs run in parallel. An answer
+that held is kept per binary, guest kernel, tools drive and host kernel.
+
+- `crates/vmm/firecracker/src/start_proofs.rs`: `START_PROOFS` and `prove`. They cover
+  `firecracker_memory_runs`, `firecracker_discard`, `firecracker_direct_io` (over a 1 MiB loop
+  device), `firecracker_read_advice`, `firecracker_rounds`, `firecracker_pagemap` (after its
+  `PAGEMAP_SCAN` precondition), `firecracker_pmem_device`, and `lower_dax`, which takes the pmem
+  proof's answer.
+- `crates/vmm/firecracker/src/rounds_proof.rs`: the rounds proof (two harvests through the lent
+  set of a round, one while the guest runs and one paused) and the pagemap proof.
+- `crates/vmm/firecracker/src/proofs.rs`: the read advice and pmem device proofs.
+- `crates/runtime/daemon/src/backend.rs`: `decided_capabilities` takes `START_PROOFS` on
+  Firecracker. `start_proof_answers` and `prove_at_start` run the proofs from `qualify` in
+  `control.rs`. `NodeFeatures::from_capabilities` reads the answers, so no driver setter was
+  needed.
+- `Prober::precondition` (`crates/common/capability/src/probe/mod.rs`): a capability's kernel
+  part alone.
+- The driver lends the pagemap only to a VM that loads with tracking on.
+
+The design readings this took are in `docs/decisions/open-questions-vmm-guest.md` ("Found while
+deciding Firecracker's features by their proofs").
+
+Not yet done:
+
+- `firecracker_tap_queue` has no proof (it needs a TAP and an inherited descriptor). It stays
+  undecided, so a host that would fail it is not refused.
+- No proof has run on a real VMM. The tests run each proof against a fake VMM, and test the
+  daemon's decision with a fake prober and a binary that exits.
+
 ## Acceptance criteria
 
-- [ ] `firecracker_rounds`: two harvests on a probe VM decide it; a real running migration takes
-      rounds (`a handoff's rounds ended` with `rounds` of 1 or more).
-- [ ] Each other capability of the table is decided by its proof and logged at start.
-- [ ] A required capability whose proof fails refuses the start.
+- [x] `firecracker_rounds`: two harvests on a probe VM decide it.
+- [ ] A real running migration takes rounds (`a handoff's rounds ended` with `rounds` of 1 or
+      more).
+- [x] Each other capability of the table except `firecracker_tap_queue` is decided by its proof
+      and logged at start.
+- [ ] `firecracker_tap_queue` is decided by its proof.
+- [x] A required capability whose proof fails refuses the start.
 
 ## References
 
