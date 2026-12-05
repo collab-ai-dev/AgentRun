@@ -1,7 +1,8 @@
 //! The VMM log: `vms/<id>/vmm.log`, the VMM's standard descriptors being `/dev/null`.
 //!
 //! The node reads the last 8 KiB on two paths, a start or restore it abandons and a kill that
-//! finds the VMM already exited, and logs it in one warning with control characters replaced.
+//! finds the VMM exited other than by the driver's own `SIGKILL`, and logs it in one warning
+//! with control characters replaced.
 //! The log goes with the VM's run directory.
 
 use std::fs::File;

@@ -258,7 +258,8 @@ layers the driver does not know, one it adopted, gives none back); `PATCH /drive
 raises `memory.max`, writes `cpu.max` and the weight, `PATCH /hotplug/memory {requested_size_mib}` (the size less the boot
 memory), polls `GET /hotplug/memory` for `plugged_size_mib` every 5 ms, waits out a shrink, patches the limiters and lowers
 `memory.max`. Firecracker hot-plugs no filesystem (`unsupported`). An end is `SIGKILL` answered at once; a kill waits at most
-2 s on the pidfd, retires the leaf and removes `vms/<id>` in every root; an exited VMM's last 8 KiB of log is reported first.
+2 s on the pidfd, retires the leaf and removes `vms/<id>` in every root; the last 8 KiB of log of a VMM that exited other than
+by the driver's own `SIGKILL` is reported first.
 
 ### Memory layout
 

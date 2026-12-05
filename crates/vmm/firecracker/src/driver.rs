@@ -586,6 +586,7 @@ impl FirecrackerDriver {
                 mapped_layers: Some(Vec::new()),
             }),
             released: std::sync::atomic::AtomicBool::new(false),
+            signalled: std::sync::atomic::AtomicBool::new(false),
         }))
     }
 
@@ -1541,8 +1542,7 @@ impl Driver for FirecrackerDriver {
             return Ok(());
         }
         vm.inner
-            .process
-            .kill()
+            .signal()
             .map_err(|error| host_error("end", Disposition::Indeterminate, "send SIGKILL", error))
     }
 
@@ -1562,18 +1562,22 @@ impl Driver for FirecrackerDriver {
         let _ = op;
         let inner = Arc::clone(&vm.inner);
         if let Some(status) = inner.process.exit().status() {
-            warn_tail(
-                &inner.backend_id.to_string(),
-                "a kill found the VMM exited",
-                &inner.run_dir.vmm_log(),
-            );
+            // A VMM that `end` signalled and that died of it exited as asked; any other exit
+            // says why in its log.
+            if !(inner.signalled() && status == ExitStatus::KILLED) {
+                warn_tail(
+                    &inner.backend_id.to_string(),
+                    "a kill found the VMM exited",
+                    &inner.run_dir.vmm_log(),
+                );
+            }
             self.release(&inner, false);
             return Ok(Ended {
                 status,
                 already_exited: true,
             });
         }
-        if let Err(error) = inner.process.kill()
+        if let Err(error) = inner.signal()
             && inner.process.exit().status().is_none()
         {
             return Err(HandleBack::keep(
@@ -1624,7 +1628,7 @@ impl Driver for FirecrackerDriver {
             }
             Err(error) => return Err(HandleBack::keep(vm, error)),
         };
-        if let Err(error) = inner.process.kill()
+        if let Err(error) = inner.signal()
             && inner.process.exit().status().is_none()
         {
             let disposition = match self.move_off_sealed(&inner) {
@@ -1941,6 +1945,7 @@ impl Driver for FirecrackerDriver {
                 mapped_layers: None,
             }),
             released: std::sync::atomic::AtomicBool::new(false),
+            signalled: std::sync::atomic::AtomicBool::new(false),
         });
         let phase = match self.instance_state(&inner).as_deref() {
             Some(InstanceInfo::RUNNING) => Phase::Running,

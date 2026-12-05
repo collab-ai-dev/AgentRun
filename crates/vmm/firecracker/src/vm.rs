@@ -114,6 +114,9 @@ pub(crate) struct VmInner {
     pub state: Mutex<VmState>,
     /// Whether the run directory went and the leaf was retired.
     pub released: AtomicBool,
+    /// Whether the driver sent the VMM its `SIGKILL`: a VMM that exited without one ended on its
+    /// own, and its log says why.
+    pub signalled: AtomicBool,
 }
 
 impl VmInner {
@@ -130,6 +133,17 @@ impl VmInner {
     /// Marks the VM released; answers whether this call is the first.
     pub fn release_once(&self) -> bool {
         !self.released.swap(true, Ordering::SeqCst)
+    }
+
+    /// Sends the VMM `SIGKILL`, marked first as the driver's own.
+    pub fn signal(&self) -> std::io::Result<()> {
+        self.signalled.store(true, Ordering::SeqCst);
+        self.process.kill()
+    }
+
+    /// Whether the driver sent the VMM its `SIGKILL`.
+    pub fn signalled(&self) -> bool {
+        self.signalled.load(Ordering::SeqCst)
     }
 }
 
