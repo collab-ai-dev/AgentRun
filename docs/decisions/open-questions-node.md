@@ -882,3 +882,14 @@ kernel failed every later request of the device and the vCPU stopped with `EFAUL
 taken**: an execution holds a backing from the layout that opened it until its VMM exits or its start unwinds, whatever its row's
 state; a row that runs at the backing's generation also holds it, which keeps the backings of a run a restart adopted (the process
 that opened them is gone). Every other backing the remote process lists is closed, as before.
+
+## Found while reading a guest's reclaim on real Firecracker
+
+### The class and limits a node's record answers
+
+The public record requires `class` and `limits`, and a create names both, but the sandbox record of
+[node/store.md](../node/store.md#sandboxes-shard) keeps neither: the node's VM description holds the class as its priority, and
+nothing a record read takes. So a standalone node answered every sandbox `latency_sensitive` and unlimited, a best-effort one
+whose guest ran best-effort's reclaim age among them. **Reading taken**: the record keeps the create's `class` and `limits`, which
+the node's record answers; a row that names none (one written before) answers `latency_sensitive` and unlimited, as before. A
+take keeps its stock's.

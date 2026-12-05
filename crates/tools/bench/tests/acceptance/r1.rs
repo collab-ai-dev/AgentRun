@@ -98,6 +98,13 @@ pub fn catalog() -> Vec<Scenario> {
             lifecycle_kill,
         ),
         Scenario::run(
+            "r1.guest.damon-reclaim",
+            "R1",
+            "A cold-booted guest's kernel runs DAMON reclaim with its class's age; a growing one, its agent's context, which its pacer stops and starts",
+            guest_damon_reclaim,
+        )
+        .within(Duration::from_secs(360)),
+        Scenario::run(
             "r1.restart.cr2-create-at-driver-entry",
             "R1",
             "KP CR2: crash after the `creating` commit; the row ends, no VMM runs",
@@ -671,6 +678,215 @@ fn lifecycle_kill() -> Outcome {
                 "a read of the ended sandbox answers {other:?}, not 410 gone"
             )),
         }
+    })
+}
+
+/// The output of `command` run by the guest's shell, trimmed, or why it did not run.
+async fn guest_read(
+    client: &Client,
+    id: &agentrun_sdk::SandboxId,
+    command: &str,
+) -> Result<String, String> {
+    let (code, out) = exec(client, id, &["/bin/sh", "-c", command]).await?;
+    ensure!(code == 0, "`{command}` exits {code}: {out}");
+    Ok(out.trim().to_owned())
+}
+
+/// Waits until `command` run by the guest's shell answers `wanted`, until `deadline`.
+async fn until_guest(
+    client: &Client,
+    id: &agentrun_sdk::SandboxId,
+    command: &str,
+    wanted: &str,
+    deadline: std::time::Instant,
+    what: &str,
+) -> Outcome {
+    loop {
+        let found = guest_read(client, id, command).await?;
+        if found == wanted {
+            return Ok(());
+        }
+        ensure!(
+            std::time::Instant::now() < deadline,
+            "{what}: `{command}` still answers {found:?}, not {wanted:?}"
+        );
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+/// The reclaim age, in milliseconds, of a sandbox's class on a node of the default classes.
+fn class_age_ms(sandbox: &agentrun_sdk::models::Sandbox) -> Result<u64, String> {
+    match serde_json::to_value(sandbox.class).ctx("the record's class")? {
+        serde_json::Value::String(class) if class == "latency_sensitive" => Ok(30_000),
+        serde_json::Value::String(class) if class == "best_effort" => Ok(5_000),
+        other => Err(format!("the record names the class {other}")),
+    }
+}
+
+fn guest_damon_reclaim() -> Outcome {
+    crate::real::needs_real("a simulated guest runs no kernel")?;
+    let node = node()?;
+    let client = node.client()?;
+    node.block_on(async {
+        // A guest of fixed memory: its kernel's reclaim module runs, at its class's age.
+        let fixed = create_running(&client).await?;
+        let id = id_of(&fixed)?;
+        let line = guest_read(&client, &id, "cat /proc/cmdline").await?;
+        for word in ["nowatchdog", "selinux=0", "debugfs=off", "mitigations=off"] {
+            ensure!(
+                line.split_whitespace().any(|taken| taken == word),
+                "the guest's command line has no `{word}`: {line}"
+            );
+        }
+        let module = "/sys/module/damon_reclaim/parameters";
+        let enabled = guest_read(&client, &id, &format!("cat {module}/enabled")).await?;
+        ensure!(enabled == "Y", "the reclaim module is {enabled:?}, not on");
+        let age_us = guest_read(&client, &id, &format!("cat {module}/min_age")).await?;
+        let wanted = class_age_ms(&fixed)? * 1_000;
+        ensure!(
+            age_us == wanted.to_string(),
+            "the reclaim module's age is {age_us} µs, not the class's {wanted}"
+        );
+        let skip_anon = guest_read(&client, &id, &format!("cat {module}/skip_anon")).await?;
+        ensure!(
+            skip_anon == "Y",
+            "the reclaim module pages out anonymous pages"
+        );
+        let order = guest_read(
+            &client,
+            &id,
+            "cat /sys/module/page_reporting/parameters/page_reporting_order",
+        )
+        .await?;
+        ensure!(
+            order == "6",
+            "free page reporting is at order {order}, not 6"
+        );
+        client
+            .delete_sandbox(&id)
+            .await
+            .ctx("kill the fixed guest")?;
+
+        // A guest whose memory grows: the module stays off and the agent runs its own context
+        // over the guest's memory, at the class's age (a best-effort one, whose short age lets
+        // the pacer stop the context within a few looks).
+        let growing = client
+            .create_sandbox(&model(json!({
+                "source": {
+                    "kind": "boot",
+                    "template": crate::node::TEMPLATE,
+                    "vcpus": 1,
+                    "mem_mib": 1024,
+                    "mem_resize": {"mode": "grow", "max_mib": 1280}
+                },
+                "class": "best_effort"
+            }))?)
+            .await
+            .ctx("create a growing guest")?;
+        let id = id_of(&growing)?;
+        ensure!(
+            state(&growing) == "running",
+            "the growing guest answers `{}`",
+            state(&growing)
+        );
+        let age_ms = class_age_ms(&growing)?;
+        let line = guest_read(&client, &id, "cat /proc/cmdline").await?;
+        let named = format!("agentrun_reclaim_min_age_ms={age_ms}");
+        ensure!(
+            line.split_whitespace().any(|word| word == named),
+            "the growing guest's line has no `{named}`: {line}"
+        );
+        let enabled = guest_read(&client, &id, &format!("cat {module}/enabled")).await?;
+        ensure!(
+            enabled == "N",
+            "the reclaim module of a growing guest is {enabled:?}"
+        );
+        let admin = "/sys/kernel/mm/damon/admin/kdamonds/0";
+        let state_of = format!("cat {admin}/state 2>&1 || true");
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let state = guest_read(&client, &id, &state_of).await?;
+            if state == "on" {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                let sysfs = guest_read(
+                    &client,
+                    &id,
+                    "ls /sys/kernel/mm/damon/admin/kdamonds 2>&1; \
+                     cat /sys/kernel/mm/damon/admin/kdamonds/nr_kdamonds 2>&1; true",
+                )
+                .await?;
+                return Err(format!(
+                    "the agent's DAMON context is {state:?}, not on; DAMON's sysfs: {sysfs}"
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        let context = format!("{admin}/contexts/0");
+        let scheme = format!("{context}/schemes/0");
+        for (file, wanted) in [
+            (format!("{context}/operations"), "paddr".to_owned()),
+            (format!("{scheme}/action"), "pageout".to_owned()),
+            (
+                format!("{scheme}/access_pattern/nr_accesses/max"),
+                "0".to_owned(),
+            ),
+            // The age counts aggregation intervals of 100 ms.
+            (
+                format!("{scheme}/access_pattern/age/min"),
+                (age_ms / 100).to_string(),
+            ),
+            (format!("{scheme}/quotas/ms"), "20".to_owned()),
+            (format!("{scheme}/watermarks/low"), "200".to_owned()),
+        ] {
+            let found = guest_read(&client, &id, &format!("cat {file}")).await?;
+            ensure!(found == wanted, "{file} reads {found:?}, not {wanted:?}");
+        }
+        let regions = guest_read(
+            &client,
+            &id,
+            &format!("cat {context}/targets/0/regions/nr_regions"),
+        )
+        .await?;
+        ensure!(
+            regions.parse::<u32>().is_ok_and(|count| count >= 1),
+            "the context watches {regions:?} regions"
+        );
+        // The pacer looks every 30 s: once the context ran its age and two looks, two quiet
+        // looks in a row stop it (the third look, 90 s in), which needs the scheme's stats.
+        let stopped_by = std::time::Instant::now() + Duration::from_secs(150);
+        until_guest(
+            &client,
+            &id,
+            &state_of,
+            "off",
+            stopped_by,
+            "the pacer's stop",
+        )
+        .await?;
+        // File pages 16 MiB above the floor the stop kept start it again at the next look.
+        guest_read(
+            &client,
+            &id,
+            "mkdir -p /var/tmp && head -c 50331648 /dev/zero > /var/tmp/agentrun-fill && sync",
+        )
+        .await?;
+        let started_by = std::time::Instant::now() + Duration::from_secs(60);
+        until_guest(
+            &client,
+            &id,
+            &state_of,
+            "on",
+            started_by,
+            "the pacer's start",
+        )
+        .await?;
+        client
+            .delete_sandbox(&id)
+            .await
+            .ctx("kill the growing guest")?;
+        Ok(())
     })
 }
 

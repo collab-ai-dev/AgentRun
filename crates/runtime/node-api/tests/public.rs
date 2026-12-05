@@ -76,6 +76,52 @@ async fn a_create_answers_the_record_with_its_first_connect_ticket() {
         answer.body["data_plane"]["endpoint"],
         "https://node1.example:7443"
     );
+    assert_eq!(answer.body["class"], "latency_sensitive");
+    assert_eq!(answer.body["limits"], json!({}));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_record_answers_the_class_and_limits_its_create_asked_for() {
+    let node = TestNode::new();
+    let router = node.router();
+    let rate = json!({"bytes_per_sec": 1_048_576});
+    let answer = call(
+        &router,
+        "POST",
+        "/v1/sandboxes",
+        Some(TENANT_TOKEN),
+        &[],
+        Some(json!({
+            "source": {"kind": "boot", "template": TEMPLATE, "vcpus": 1, "mem_mib": 512},
+            "class": "best_effort",
+            "limits": {"disk": rate},
+        })),
+    )
+    .await;
+    assert_eq!(answer.status, StatusCode::CREATED, "{:#}", answer.body);
+    assert_eq!(answer.body["class"], "best_effort");
+    let disk = &answer.body["limits"]["disk"];
+    assert_eq!(disk["bytes_per_sec"], 1_048_576, "{:#}", answer.body);
+    assert!(disk["burst_secs"].as_u64().is_some(), "{:#}", answer.body);
+    assert!(
+        answer.body["limits"].get("egress").is_none(),
+        "{:#}",
+        answer.body
+    );
+    let id = answer.body["sandbox_id"].as_str().unwrap();
+    let read = call(
+        &router,
+        "GET",
+        &format!("/v1/sandboxes/{id}"),
+        Some(TENANT_TOKEN),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(read.status, StatusCode::OK, "{:#}", read.body);
+    valid::<public::Sandbox>(&read.body);
+    assert_eq!(read.body["class"], "best_effort");
+    assert_eq!(read.body["limits"], answer.body["limits"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -76,9 +76,19 @@ but these rows read and write only the kernel's ordinary files and ioctls, which
 The whole `agentrun-linux-agent` lib suite also ran natively on that kernel: 154 passed, the one
 ignored above. `cargo clippy -p agentrun-linux-agent --all-targets -- -D warnings` there is clean.
 
+The guest DAMON row ran on 2026-12-06, at `80b4c7b` plus the scenario. It used the boot contract's
+guest kernel (the kit's 6.18.48, with `CONFIG_DAMON_SYSFS`, `_PADDR` and `_RECLAIM`) on real
+Firecracker in the Lima VM, with a tools drive built from the tree.
+
+| Row | Test | Result |
+|---|---|---|
+| Guest DAMON reclaim context and pacer | Acceptance scenario `r1.guest.damon-reclaim` (real backends only): a best-effort guest whose memory grows (1,024 to 1,280 MiB), read through exec | Passes in 132 s. The agent's context runs at once (`kdamonds/0/state` `on`) with `paddr` operations, a `pageout` scheme of `nr_accesses` max 0, `age/min` 50 (5 s in 100 ms intervals), quota 20 ms, watermark low 200, and at least one region. The pacer stops it within its third look, which needs the scheme's stats (`update_schemes_stats`, `sz_applied`) to read on the real kernel. 48 MiB of new file pages start it again at the next look. The same scenario's fixed-memory guest runs the kernel's `damon_reclaim` instead, `enabled` `Y` at its class's age (issue 0029) |
+
+The first run failed for a stale kit, not the code: the tools drive in `/opt/acceptance-kvm/tools`
+predates the agent's DAMON context. The drive built from the tree is at
+`/opt/acceptance-kvm/tools-current/tools.erofs`. No difference between the fakes and the kernel
+was found.
+
 Still without a real run:
-- Guest DAMON reclaim: the VM's kernel has `# CONFIG_DAMON is not set`, so the context and pacer
-  need the boot contract's guest kernel, booted on Firecracker with `agentrun_reclaim_min_age_ms=`
-  (the agent starts the reclaim itself) and a look at the DAMON sysfs from inside it.
 - Sentry dump and file answers: the switcher host (issue 0017).
 

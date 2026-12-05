@@ -296,6 +296,8 @@ pub(crate) fn record(draw: &mut Draw, tenant: TenantId, state: NodeState) -> San
         tools_image: Some(format!("tools-{}", 1 + draw.below(5))),
         vcpus_max: resizable.then_some(8),
         mem_resize,
+        class: None,
+        limits: None,
         role: None,
     }
 }

@@ -10,7 +10,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use agentrun_domain::BootShape;
+use agentrun_domain::{BootShape, SandboxLimits};
 use agentrun_identity::{
     ArtifactId, BackendId, ExecutionGeneration, ExecutionId, OperationId, Tenancy,
 };
@@ -1798,6 +1798,8 @@ fn new_record<D: Driver + 'static>(
         tools_image: facts.tools_image.clone(),
         vcpus_max: boot.resizable().then_some(boot.vcpus_max()),
         mem_resize: boot.mem_resize(),
+        class: Some(request.class),
+        limits: (request.limits != SandboxLimits::UNLIMITED).then_some(request.limits),
         role: None,
     })
 }

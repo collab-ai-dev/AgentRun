@@ -55,3 +55,23 @@ fn a_build_row_stores_its_role_and_a_tenant_s_row_stores_none() {
     assert_eq!(back.role, Some(SandboxRole::Build));
     assert!(serde_json::from_str::<SandboxRole>("\"recorder\"").is_err());
 }
+
+#[test]
+fn a_row_keeps_its_class_and_limits_and_one_that_names_none_is_latency_sensitive_and_unlimited() {
+    use agentrun_domain::{SandboxClass, SandboxLimits, TokenRate};
+
+    let mut draw = Draw::new(14);
+    let mut record = examples::row(&mut draw).record;
+    let text = serde_json::to_string(&record).unwrap();
+    assert!(!text.contains("\"class\"") && !text.contains("\"limits\""));
+    assert_eq!(record.class(), SandboxClass::LatencySensitive);
+    assert_eq!(record.limits(), SandboxLimits::UNLIMITED);
+    let rate = TokenRate::new(Some(1 << 20), None, 2).unwrap();
+    record.class = Some(SandboxClass::BestEffort);
+    record.limits = Some(SandboxLimits::new(Some(rate), None));
+    let value = serde_json::to_value(&record).unwrap();
+    assert_eq!(value["class"], "best_effort");
+    let back: SandboxRecord = serde_json::from_value(value).unwrap();
+    assert_eq!(back.class(), SandboxClass::BestEffort);
+    assert_eq!(back.limits(), SandboxLimits::new(Some(rate), None));
+}

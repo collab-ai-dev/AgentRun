@@ -74,6 +74,8 @@ fn record() -> SandboxRecord {
         tools_image: None,
         vcpus_max: None,
         mem_resize: None,
+        class: None,
+        limits: None,
         role: None,
     }
 }

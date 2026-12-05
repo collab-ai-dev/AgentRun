@@ -268,11 +268,13 @@ pub(crate) fn node_record(
         },
         vcpus_max: record.vcpus_max,
         mem_resize,
-        class: internal::SandboxClass::LatencySensitive,
-        limits: internal::SandboxLimits {
-            disk: None,
-            egress: None,
+        class: match record.class() {
+            agentrun_domain::SandboxClass::LatencySensitive => {
+                internal::SandboxClass::LatencySensitive
+            }
+            agentrun_domain::SandboxClass::BestEffort => internal::SandboxClass::BestEffort,
         },
+        limits: same_shape("limits", &record.limits())?,
         diagnostics: None,
         memory_guard: None,
         labels: record.labels.clone().into_iter().collect::<HashMap<_, _>>(),

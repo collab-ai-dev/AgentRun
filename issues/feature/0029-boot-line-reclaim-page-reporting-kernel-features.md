@@ -3,8 +3,9 @@ id: 29
 title: "The cold boot's command line has no DAMON reclaim, page reporting or kernel features; a restore's hello no reclaim age"
 type: feature
 labels: [type/feature, area/vmm, area/node, area/guest, priority/p2, needs/real-kernel]
-status: open
+status: closed
 opened: 2026-12-05
+closed: 2026-12-06
 milestone: M1
 ---
 
@@ -84,13 +85,13 @@ None: the design states the words and their order.
 - [x] `kernel_features` is read and checked from the node configuration, and the start logs what
       a cold boot keeps.
 - [x] A restored best-effort guest's hello carries its class's reclaim age.
-- [ ] On real Firecracker, a booted guest's `/sys/module/damon_reclaim/parameters/enabled` reads
+- [x] On real Firecracker, a booted guest's `/sys/module/damon_reclaim/parameters/enabled` reads
       `Y` (and a growing guest's agent runs its DAMON context: issue 0020's DAMON row).
 
 ## Progress
 
 The first three criteria are built and tested on macOS against the fake and simulated drivers;
-the fourth needs a real Firecracker guest and is still open.
+the fourth passes on real Firecracker. Resolution: done in the commit after `80b4c7b`.
 
 - **The line.** `agentrun_vmm_driver::boot_line` renders the three rows: `BootLine` (the class's
   age and the node's `KernelFeatures`) travels in `CreateRequest::boot_line`, and both drivers
@@ -119,11 +120,23 @@ Tests: `cargo test` passes for `agentrun-vmm-driver` (109, 14 of them new for th
 `-node` (596), `-node-api`, `-daemon` and `-mounts`; `cargo clippy --all-targets -- -D warnings`
 is clean for each.
 
-Still open:
-- The real-Firecracker criterion: boot the kit's kernel and read
-  `/sys/module/damon_reclaim/parameters/enabled`, and for a growing guest the agent's DAMON context
-  (issue 0020's DAMON row).
-- Found on the way, not in this issue: a restore does not apply its sandbox's priority or limits to
+- **On real Firecracker** (the Lima VM, the kit's 6.18.48 kernel, a tools drive built from the
+  tree): the acceptance scenario `r1.guest.damon-reclaim` passes (132 s). A cold-booted guest's
+  `/proc/cmdline` carries `nowatchdog`, `selinux=0`, `debugfs=off` and `mitigations=off`. Its
+  `damon_reclaim` reads `enabled` `Y`, `min_age` the class's age in µs and `skip_anon` `Y`, and
+  `page_reporting_order` reads 6. A growing best-effort guest's line carries
+  `agentrun_reclaim_min_age_ms=5000` and its module stays `N`. The rest of that run is issue
+  0020's DAMON row.
+- **Found by that scenario and fixed**: the node's record answered every sandbox
+  `latency_sensitive` and unlimited, because the stored record kept no class. The record now keeps
+  the create's `class` and `limits` (`docs/node/store.md`, and "The class and limits a node's
+  record answers" in `docs/decisions/open-questions-node.md`). Test:
+  `a_record_answers_the_class_and_limits_its_create_asked_for`.
+- **The acceptance kit's tools drive was stale**: `/opt/acceptance-kvm/tools/tools.erofs` predates
+  the agent's DAMON context (built before `1a7bf44`). A drive built from the tree with
+  `scripts/guest/build-tools-drive.sh` is at `/opt/acceptance-kvm/tools-current/tools.erofs`.
+
+Found on the way, not in this issue: a restore does not apply its sandbox's priority or limits to
   the restored description, so a disk-only checkpoint booted cold takes the class its description
   was saved with.
 
