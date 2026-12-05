@@ -869,3 +869,16 @@ decode included), `agentrun_maintenance_ledger_refused_total` (jobs the maintena
 of its chain in all three.
 - The driver of each real backend reads `read_first` ahead. Its `burst_restores_at` gates the reads, and a value of 0 turns the
 read-ahead off as it turns the read advice off. The simulated backend reads nothing ahead.
+
+## Found while restoring a published snapshot on another node
+
+### The backings an execution of the node holds
+
+[node/remote-process.md](../node/remote-process.md) has each keeper pass close "backings that no execution of the node holds",
+the closes a crash or a lost answer left, but does not say when an execution holds a backing. The keeper took a running row at the
+backing's generation. A restore over the remote process's devices resumes its VM before its row runs (its `after_restore` hook and
+its hello come after), so a pass in that window closed the memory and root devices under the running VM: on real Firecracker the
+kernel failed every later request of the device and the vCPU stopped with `EFAULT` about a second after the resume. **Reading
+taken**: an execution holds a backing from the layout that opened it until its VMM exits or its start unwinds, whatever its row's
+state; a row that runs at the backing's generation also holds it, which keeps the backings of a run a restart adopted (the process
+that opened them is gone). Every other backing the remote process lists is closed, as before.

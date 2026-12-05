@@ -1,11 +1,13 @@
 ---
 id: 31
-title: "A published snapshot restored on another node faults one second after resume (KVM_RUN EFAULT on the memory device)"
+title: "A published snapshot restored on another node faults one second after resume: the keeper closed its backings"
 type: bug
 labels: [type/bug, area/remote, area/vmm, area/node, platform/aarch64, priority/p1]
-status: open
+status: closed
 opened: 2026-12-05
 milestone: M3
+closed: 2026-12-05
+resolution: fixed in 61ca2f5
 ---
 
 ## Summary
@@ -64,29 +66,59 @@ restored guest runs, takes the writer's steps, and the scenario goes on to its e
 
 ## Analysis
 
-Hypotheses, not confirmed:
+The first hypotheses (a fetch of the chain failing, the read provider's one-second cool-down) were
+wrong. The remote process logged no failed read once it logged them (`6aaa606`), and the memory
+device was the guest's size (512 MiB). A kernel trace of block requests (`block_rq_issue`,
+`block_rq_complete`, `block_rq_error` on the ublk major) showed the guest's root device answering
+every request until, at once, a 256 KiB readahead and every later 4 KiB read failed `EIO` with no
+`block_rq_issue`: the kernel failed them before the ublk server saw them, as ublk does for a device
+being stopped (`force_abort`).
 
-- `KVM_RUN` answers `EFAULT` when a guest page fault on a file mapping fails: a read of the memory
-  device answered with an error, or a page past the device's end. The node that took the snapshot
-  holds the chain's objects locally; the other node's remote process reads them from a peer or the
-  origin, so a fetch that fails (or a device sized short of the guest's memory where the chain is
-  not local) fits.
-- The one second matches the read provider's first cool-down after a failed read
-  (`FIRST_COOLDOWN` in `crates/runtime/remote-reads/src/provider.rs`); unconfirmed.
+```
+firecracker-mmi-8838 922.786481: block_rq_issue: 259,0 RA 131072 () 177408 + 256 [firecracker-mmi]
+ublk-ring-4-8250     922.786533: block_rq_complete: 259,0 RA () 177408 + 256 [0]
+kworker/0:1H-503     922.791532: block_rq_complete: 259,0 RA () 177664 + 512 [-5]
+firecracker-mmi-8838 922.791598: block_rq_complete: 259,0 R () 177664 + 8 [-5]
+```
+
+The control process's keeper (`crates/runtime/daemon/src/keepers.rs`, `BackingKeepers::pass`, every
+`KEEPER_EVERY` of 1 s) closed every backing whose sandbox was not `running` at the backing's
+generation. A restore over the remote process's devices resumes its VM before its row runs (the
+`after_restore` hook and the hello come after), so the first pass after the resume closed the
+run's memory and root backings under the running VM. The node's own close at the VMM's exit was
+then refused as `already opening or closing`. The same-node restore escaped because it mapped the
+local memory file and ran before a pass met it; an R3 handoff's target is timed the same way and
+was lucky.
+
+## Resolution
+
+Fixed in `61ca2f5`: a backing is held where the node's run opened it and has not given it back
+(`ServedRuns::holds`, through `StartAssembly::holds_backings` and `Engine::holds_backings`), or
+where its row runs at that generation (a run a restart adopted). The reading is recorded in
+`docs/decisions/open-questions-node.md` ("The backings an execution of the node holds").
+
+- Tests: `crates/runtime/daemon/tests/keepers.rs`
+  `a_restore_s_backings_are_held_before_its_row_runs` (a held run's backing is kept, an older
+  run's is closed, and both are closed once given back); `served.test.rs` checks `holds` over a
+  run's life. `agentrun-node` 596 and `agentrun-daemon` 142 unit tests and their integration
+  tests pass; clippy is clean.
+- Real Firecracker (Lima VM): in `named.rounds-differential.restored` the source booted on one
+  node and the published snapshot restored on the other; its `after_restore` answered and its
+  writer ran its steps, and the scenario went on to its evacuation. That evacuation fails for
+  another reason (issue 0033).
 
 ## Proposed next steps
 
-1. Log a memory device read answered with an error in the remote process (offset, chain, cause).
-2. Rerun on the Lima VM and read which object or range failed and why.
-3. Fix, and keep `named.rounds-differential.restored` as the regression.
+None: fixed.
 
 ## Acceptance criteria
 
-- [ ] A published snapshot restored on a node that did not take it runs on real Firecracker.
-- [ ] `named.rounds-differential.restored` passes its restore step on the Lima VM.
+- [x] A published snapshot restored on a node that did not take it runs on real Firecracker.
+- [x] `named.rounds-differential.restored` passes its restore step on the Lima VM.
 
 ## References
 
 - `crates/runtime/remote/` (memory backings, peer reads), `crates/runtime/remote-reads/`
 - `docs/node/memory/` (served memory), `docs/runtime/` remote process pages
-- Issues 0028 (the scenario), 0030 (rounds proof)
+- `crates/runtime/daemon/src/keepers.rs`, `crates/runtime/node/src/subsystems/served.rs`
+- Issues 0028 (the scenario), 0030 (rounds proof), 0033 (the evacuation after it)
