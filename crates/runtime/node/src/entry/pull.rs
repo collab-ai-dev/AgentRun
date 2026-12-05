@@ -33,7 +33,7 @@ use crate::entry::registered::{PoolPin, decoded_path};
 use crate::entry::warm::WarmSpec;
 use crate::entry::{CreateOutcome, CreateRequest, StartOptions, StartSource};
 use crate::error::{EngineError, Result, StaleInstanceSnafu};
-use crate::subsystems::{RemoteFile, ResolvedTemplate};
+use crate::subsystems::{RemoteFile, ResolvedTemplate, chain_documents};
 
 /// The wait a busy pull advises.
 const BUSY_RETRY_MS: u64 = 1_000;
@@ -488,7 +488,9 @@ fn key_of(name: &str, copies: &BTreeMap<String, String>) -> String {
 }
 
 /// Decodes the chain `document` into the decoded store where it does not hold it, fetching its
-/// layers into `staging` (named after `label`) through `fetch`; answers the decoded image.
+/// layers into `staging` (named after `label`) through `fetch`; answers the decoded image. The
+/// node records the chain it was told, whose layers the origin holds: a capture over the image
+/// references them.
 fn decode_fetched(
     document: &[u8],
     copies: &BTreeMap<String, String>,
@@ -497,12 +499,14 @@ fn decode_fetched(
     label: &str,
     fetch: &dyn Fn(&[RemoteFile]) -> Result<u64>,
 ) -> Result<PathBuf> {
+    let bytes = document;
     let document = DiskChainDocument::decode(document)
         .map(|frozen| frozen.into_parts().0)
         .map_err(|error| EngineError::ArtifactUnavailable {
             what: format!("the template's chain does not decode: {error}"),
             location: snafu::location!(),
         })?;
+    chain_documents::record_or_warn(data, bytes);
     let path = decoded_path(data, &document);
     if fs::metadata(&path).is_ok_and(|meta| meta.len() == document.virtual_size) {
         return Ok(path);

@@ -3,8 +3,10 @@
 //! chain heads, and the retirement of objects nothing names. Publication comes last because
 //! what a consumer is owed is the chain the node settled on.
 //!
-//! - **Export** of a `captured` cut: the held chain encoded into the publication store, its
-//!   objects recorded as reclamation candidates, then in one transaction the head installed by
+//! - **Export** of a `captured` cut: the held chain encoded into the publication store (over
+//!   the chain the node was told its base is, whose layers the head references and does not
+//!   own, else over its base image), its objects recorded as reclamation candidates, then in
+//!   one transaction the head installed by
 //!   compare-and-set in reserved-revision order and the cut moved to `releasing`; then the hold
 //!   and its owner removed and the cut `sealed`. Encoding holds no sandbox lock. A miss is tried
 //!   again at the next pass; a cut whose sandbox left its execution can never install and is
@@ -36,7 +38,9 @@ use agentrun_chains::{DataDirectory, DiskChain};
 use agentrun_error::BoxError;
 use agentrun_identity::{CopyId, ExecutionId, OperationId, SandboxId, TenantId};
 use agentrun_node_store::{BodyCodec, NodeState, RootfsHeadRow, RootfsObjectRow, WriterUse};
-use agentrun_publication::disk::{DiskEncoder, EncodedDisk, LocalBase, depth_ceiling};
+use agentrun_publication::disk::{
+    DiskEncoder, EncodedDisk, LocalBase, depth_ceiling, read_document,
+};
 use agentrun_publication::store::{PublicationStore, StoredObject};
 use agentrun_publication::{Compression, Stop};
 use agentrun_vmm_driver::Driver;
@@ -50,6 +54,7 @@ use crate::entry::rootfs_cut::{
 };
 use crate::error::{ChainSnafu, EngineError, Result, StoreSnafu};
 use crate::ledger::{Charge, Need};
+use crate::subsystems::chain_documents;
 
 /// The table a head's record is encoded for.
 const HEADS: &str = "rootfs_heads";
@@ -430,16 +435,17 @@ impl<D: Driver + 'static> Engine<D> {
         Ok(Export::Installed)
     }
 
-    /// Encodes a captured cut's hold into the publication store.
-    /// Answers none where the maintenance ledger has no room for it; the charge it answers is
-    /// held until the head is installed.
+    /// Encodes a captured cut's hold into the publication store: over the chain its base is,
+    /// referencing that chain's layers, where the hold keeps the chain's document; else over
+    /// its base image, encoded as the chain's first layer. Answers none where the maintenance
+    /// ledger has no room for it; the charge it answers is held until the head is installed.
     fn encode_hold(
         &self,
         store: &PublicationStore,
         row: &RootfsRow,
     ) -> Result<Option<(EncodedDisk, Charge<'_>)>> {
         let core = &self.core;
-        let (Some(hold), Some(head), Some(HeldBase::File { name: base })) =
+        let (Some(hold), Some(head), Some(base)) =
             (&row.capture.hold, &row.capture.head, &row.capture.base)
         else {
             return Err(EngineError::invalid("a captured cut names no hold"));
@@ -479,9 +485,26 @@ impl<D: Driver + 'static> Engine<D> {
         let producer = producer();
         let stop = Stop::new();
         let mut charge = charge;
-        let disk = Self::encoder(store, compression, tenant, &producer, &stop)
-            .local(LocalBase::Image(&dir.join(base)), &deltas)
-            .map_err(publication("encode a held cut"))?;
+        let encoder = Self::encoder(store, compression, tenant, &producer, &stop);
+        let disk = match base {
+            HeldBase::File { name } => encoder
+                .local(LocalBase::Image(&dir.join(name)), &deltas)
+                .map_err(publication("encode a held cut"))?,
+            HeldBase::Chain { document, assembly } => {
+                let document = read_document(&dir.join(document))
+                    .map_err(publication("read a held chain document"))?;
+                if chain_documents::assembly_text(document.assembly_digest().as_bytes())
+                    != *assembly
+                {
+                    return Err(EngineError::invalid(
+                        "a held chain document is of another assembly than its cut's",
+                    ));
+                }
+                encoder
+                    .local(LocalBase::Chain(&document), &deltas)
+                    .map_err(publication("encode a held cut over its chain"))?
+            }
+        };
         charge.staged();
         Ok(Some((disk, charge)))
     }

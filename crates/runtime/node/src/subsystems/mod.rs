@@ -11,6 +11,7 @@
 
 mod assembly;
 mod backings;
+pub(crate) mod chain_documents;
 mod guest;
 mod link;
 mod local;

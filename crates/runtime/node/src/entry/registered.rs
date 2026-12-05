@@ -333,9 +333,10 @@ pub fn read_registered(
 
 /// Where the decoded store holds the flat image of `document`.
 pub(crate) fn decoded_path(data_dir: &Path, document: &DiskChainDocument) -> PathBuf {
-    data_dir
-        .join("decoded")
-        .join(format!("{}.img", document.assembly_digest()).replace(':', "-"))
+    crate::subsystems::chain_documents::decoded_image(
+        data_dir,
+        document.assembly_digest().as_bytes(),
+    )
 }
 
 /// Points each overlay image of a restored run at this node's decoded store: a checkpoint names

@@ -1047,6 +1047,12 @@ impl LocalAssembly {
             if let Some((closure, sandbox, generation)) = served
                 && let Some(disk) = closure.disk(slot.index)
             {
+                // The node is told the chain the device serves: a capture over the device
+                // references its layers.
+                super::chain_documents::record_or_warn(
+                    self.data.path(),
+                    disk.chain.manifest.as_bytes(),
+                );
                 let base = self
                     .served_runs()?
                     .open_disk(vm, sandbox, generation, closure, disk)?;

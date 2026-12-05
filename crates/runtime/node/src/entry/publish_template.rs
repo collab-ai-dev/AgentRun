@@ -12,7 +12,10 @@
 //!   running root (Firecracker, Cloud Hypervisor, the simulated one) takes it.
 //! - **The pin**: the cut's chain is linked under `pins/publish-<operation>/` of the node's delta
 //!   root with its base retained, so the encode reads it whole whatever the sandbox does next.
-//!   The publication drops the pin when it ends; the driver's start sweeps every pin.
+//!   A root served from a device is read through the realization the decoded store holds of the
+//!   device's chain, retained as a file base; else through the device itself, which the pin
+//!   keeps by a link of its descriptor while the remote process serves it. The publication
+//!   drops the pin when it ends; the driver's start sweeps every pin.
 //! - **The encode**: the confined child reads the pinned chain and the version's layers and
 //!   writes the layer's tar stream and the direct subtrees' stream.
 //! - **The images**: the next layer (or the top layer folded with the change over a version of
@@ -48,10 +51,11 @@ use snafu::ResultExt;
 
 use crate::engine::{Access, Core, Engine, ErrorRecord, OperationRequest, applied, begin, failed};
 use crate::entry::registered::{RegisteredRoot, decoded_path};
+use crate::entry::rootfs_cut::read_descriptor;
 use crate::entry::{Command, Mutation, check_accepts, check_run, live_row};
 use crate::error::{ChainSnafu, EngineError, Result, StoreSnafu, SubsystemSnafu};
 use crate::kp;
-use crate::subsystems::GuestTarget;
+use crate::subsystems::{GuestTarget, chain_documents};
 use snafu::IntoError;
 
 /// The table a cut's record is encoded for.
@@ -632,11 +636,6 @@ impl<D: Driver + 'static> Engine<D> {
             what: "walk the cut's chain",
         })?;
         let (kind, base) = chain.base();
-        if kind != ParentKind::RawFile {
-            return Err(unsupported(
-                "a publication of a disk whose chain stands on a served device",
-            ));
-        }
         let base = base.to_owned();
         let Some(pin) = pinned.pin.as_ref() else {
             return Err(EngineError::invalid("a pin went"));
@@ -644,11 +643,34 @@ impl<D: Driver + 'static> Engine<D> {
         pin.link_chain(dir, &head).context(ChainSnafu {
             what: "link the cut's chain into its pin",
         })?;
-        pin.retain_base(&data, &dir.join(&base), &base)
-            .context(ChainSnafu {
-                what: "retain the cut's base",
-            })?;
-        pinned.plan.disk.base = pin.dir().join(&base);
+        // The base the encode reads: a file base retained; a served device's chain where the
+        // decoded store holds its realization, retained as a file base; else the device itself,
+        // kept by its descriptor.
+        let retained = match kind {
+            ParentKind::RawFile => Some(dir.join(&base)),
+            ParentKind::DeviceDescriptor => {
+                let descriptor = read_descriptor(&dir.join(&base))?;
+                let image =
+                    chain_documents::decoded_image(&core.settings.data_dir, &descriptor.content);
+                std::fs::metadata(&image)
+                    .is_ok_and(|meta| meta.is_file() && meta.len() == descriptor.size)
+                    .then_some(image)
+            }
+            ParentKind::SealedDelta => {
+                return Err(EngineError::invalid("a chain whose base is a delta"));
+            }
+        };
+        pinned.plan.disk.base = match retained {
+            Some(file) => {
+                pin.retain_base(&data, &file, &base).context(ChainSnafu {
+                    what: "retain the cut's base",
+                })?;
+                pin.dir().join(&base)
+            }
+            None => pin.keep_device(dir, &base).context(ChainSnafu {
+                what: "keep the cut's served device",
+            })?,
+        };
         pinned.size = chain.size();
         Ok(pinned)
     }

@@ -304,6 +304,64 @@ impl FakeHost {
     }
 }
 
+/// Seals a drive's writer at a cut's switch as a VMM's engine seals it.
+struct Seal(PathBuf);
+
+impl agentrun_chains::DriveUpdater for Seal {
+    fn update(
+        &mut self,
+        update: &agentrun_cow::DriveUpdate,
+    ) -> std::result::Result<(), agentrun_error::BoxError> {
+        if matches!(update, agentrun_cow::DriveUpdate::Switch { .. }) {
+            agentrun_chains::writer::seal(&self.0)
+                .map(drop)
+                .map_err(agentrun_error::BoxError::new)?;
+        }
+        Ok(())
+    }
+}
+
+/// The root drive a local assembly laid out for a VM of `description`: its writer in a chain
+/// directory that attaches it by the link `d<index>`. None for a VM whose root is no such drive.
+pub fn laid_out_root(description: &VmDescription) -> Option<agentrun_chains::Drive> {
+    let layout = description.layout();
+    let slot = layout.drive(agentrun_vmm_ir::DriveRole::TemplateDisk)?;
+    let dir = slot.path.as_path().parent()?;
+    let index = u32::try_from(slot.index).ok()?;
+    let link = dir.join(format!("d{index}"));
+    fs::symlink_metadata(&link).ok()?;
+    Some(agentrun_chains::Drive::new(
+        agentrun_chains::VmDir::at(dir),
+        index,
+        &link,
+    ))
+}
+
+/// A cut of `drive`: its writer sealed and the guest moved to a new writer over it, the sealed
+/// delta named after `op`.
+pub fn cut_drive(
+    drive: &agentrun_chains::Drive,
+    op: OperationId,
+) -> std::result::Result<agentrun_vmm_driver::RootCut, String> {
+    let text = |error: agentrun_chains::ChainError| error.to_string();
+    let dir = drive.vm().path().to_path_buf();
+    let writer = dir.join(drive.writer_name().map_err(text)?);
+    let cut = agentrun_chains::Cut::run(
+        drive,
+        &agentrun_chains::names::sealed_name(&format!("cut-{op}"), drive.index(), None),
+        false,
+        &mut Seal(writer),
+    )
+    .map_err(text)?;
+    let path = |name: &str| {
+        agentrun_vmm_ir::HostPath::from_path(&dir.join(name)).map_err(|e| e.to_string())
+    };
+    Ok(agentrun_vmm_driver::RootCut {
+        sealed: path(&cut.sealed)?,
+        writer: path(&cut.child)?,
+    })
+}
+
 /// A cut of a fake VM's root: its chain under `fake-deltas/<backend id>/` of the system
 /// directory, over a sparse base of 1 GiB, made at its first cut; the writer is sealed as a
 /// VMM's engine seals it and the guest moves to a new writer.
@@ -312,20 +370,6 @@ pub fn fake_cut(
     backend: BackendId,
     op: OperationId,
 ) -> std::result::Result<agentrun_vmm_driver::RootCut, String> {
-    struct Seal(PathBuf);
-    impl agentrun_chains::DriveUpdater for Seal {
-        fn update(
-            &mut self,
-            update: &agentrun_cow::DriveUpdate,
-        ) -> std::result::Result<(), agentrun_error::BoxError> {
-            if matches!(update, agentrun_cow::DriveUpdate::Switch { .. }) {
-                agentrun_chains::writer::seal(&self.0)
-                    .map(drop)
-                    .map_err(agentrun_error::BoxError::new)?;
-            }
-            Ok(())
-        }
-    }
     let text = |error: agentrun_chains::ChainError| error.to_string();
     let dir = system_dir.join("fake-deltas").join(backend.to_string());
     fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
@@ -350,21 +394,7 @@ pub fn fake_cut(
             )
             .map_err(text)?;
     }
-    let writer = dir.join(drive.writer_name().map_err(text)?);
-    let cut = agentrun_chains::Cut::run(
-        &drive,
-        &agentrun_chains::names::sealed_name(&format!("cut-{op}"), 0, None),
-        false,
-        &mut Seal(writer),
-    )
-    .map_err(text)?;
-    let path = |name: &str| {
-        agentrun_vmm_ir::HostPath::from_path(&dir.join(name)).map_err(|e| e.to_string())
-    };
-    Ok(agentrun_vmm_driver::RootCut {
-        sealed: path(&cut.sealed)?,
-        writer: path(&cut.child)?,
-    })
+    cut_drive(&drive, op)
 }
 
 /// A fake VM handle.
@@ -832,7 +862,12 @@ impl Driver for FakeDriver {
     ) -> agentrun_vmm_driver::Result<agentrun_vmm_driver::RootCut> {
         self.call("cut_root");
         self.live(vm, "cut_root")?;
-        fake_cut(&self.system_dir, vm.backend_id, op).map_err(|error| {
+        let description = self.vm_description(vm);
+        let cut = match description.as_ref().and_then(laid_out_root) {
+            Some(drive) => cut_drive(&drive, op),
+            None => fake_cut(&self.system_dir, vm.backend_id, op),
+        };
+        cut.map_err(|error| {
             agentrun_vmm_driver::DriverError::failed("cut_root", Disposition::NotApplied, error)
         })
     }
@@ -3510,6 +3545,60 @@ impl FakeNode {
             artifact_id: remote.artifact_id,
         };
         request
+    }
+
+    /// The template disk's drive and size in the test template's VM.
+    pub fn template_drive(&self) -> (u32, u64) {
+        let spec = linux_spec(&self.dir.path().display().to_string()).unwrap();
+        let description = VmDescription::new(spec).unwrap();
+        let slot = description
+            .layout()
+            .drives()
+            .iter()
+            .find(|slot| slot.role == agentrun_vmm_ir::DriveRole::TemplateDisk)
+            .unwrap()
+            .clone();
+        (u32::try_from(slot.index).unwrap(), slot.size_bytes)
+    }
+
+    /// The chain directory the local assembly laid the run of `sandbox` out in.
+    pub fn run_dir_of(&self, sandbox: SandboxId) -> PathBuf {
+        let generation = self.engine().get(sandbox).unwrap().generation();
+        self.local.as_ref().unwrap().run_dir(sandbox, generation)
+    }
+
+    /// Restores a sandbox of a checkpoint published from this node whose template disk the
+    /// remote process serves, from a chain the fake origin holds ([`FakeNode::publish_chain`]),
+    /// on a node built by [`FakeNode::served`]. Answers the sandbox, the drive and the chain's
+    /// document.
+    pub fn restore_served_root(&self) -> (SandboxId, u32, Vec<u8>) {
+        let mut remote = self.publish_remote();
+        let (drive, size) = self.template_drive();
+        let image = agentrun_chains::names::image_name(drive);
+        remote.files.retain(|file| file.name != image);
+        let (disk, _) = self.publish_chain(size, drive, false);
+        remote.served = Some(crate::subsystems::ServedClosure {
+            source: "sha256:0123".to_owned(),
+            grants: Vec::new(),
+            memory: None,
+            disks: Vec::new(),
+        });
+        let id = sandbox();
+        let document = disk.document.clone();
+        self.engine()
+            .create_from_published(self.remote_request(id, &remote), remote, vec![disk])
+            .unwrap();
+        // The run's root stands on the served device.
+        let writer = self
+            .run_dir_of(id)
+            .join(agentrun_chains::names::writer_name(drive));
+        let header = fs::read(writer).unwrap();
+        let header = agentrun_cow::DeltaHeader::decode(&header[..4096]).unwrap();
+        assert_eq!(
+            header.parent_kind,
+            agentrun_cow::delta::ParentKind::DeviceDescriptor
+        );
+        (id, drive, document)
     }
 
     /// Creates a running resizable sandbox.

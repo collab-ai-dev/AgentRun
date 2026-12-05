@@ -149,6 +149,41 @@ fn a_restore_lays_out_a_writer_over_the_hold_and_merges_nothing() {
 }
 
 #[test]
+fn a_pin_keeps_a_served_device_by_its_descriptor() {
+    let node = node(8);
+    let vm = node.root.vm("served").unwrap();
+    // A device node stands in for the served device; the VM names it by its alias.
+    let device = node.run.join("ublkb3");
+    std::fs::write(&device, b"served bytes").unwrap();
+    let descriptor = crate::bind_device(
+        &vm,
+        0,
+        &device,
+        crate::ExpectedDevice {
+            device_number: 0x1_0003,
+            size: 8 * BLOCK,
+            disk_sequence: 3,
+        },
+        [9; 32],
+    )
+    .unwrap();
+    let pin = Pin::create(&node.root, "cut-served").unwrap();
+    let kept = pin.keep_device(vm.path(), &descriptor).unwrap();
+    assert_eq!(kept, pin.dir().join(crate::device_alias(0)));
+    assert_eq!(std::fs::read_link(&kept).unwrap(), device);
+    assert_eq!(std::fs::read(&kept).unwrap(), b"served bytes");
+    // The descriptor is linked, not copied: the pin holds the device's lease.
+    let linked = std::fs::metadata(pin.dir().join(&descriptor)).unwrap();
+    let held = std::fs::metadata(vm.file(&descriptor)).unwrap();
+    assert_eq!(linked.ino(), held.ino());
+    // A descriptor that does not decode keeps nothing.
+    let other = Pin::create(&node.root, "cut-other").unwrap();
+    std::fs::write(vm.file("drive-1.base"), b"not a descriptor").unwrap();
+    assert!(other.keep_device(vm.path(), "drive-1.base").is_err());
+    assert!(!other.dir().join("drive-1.base").exists());
+}
+
+#[test]
 fn a_hold_deeper_than_a_restore_lays_out_is_refused() {
     let node = node(4);
     let drive = node.drive("vm");

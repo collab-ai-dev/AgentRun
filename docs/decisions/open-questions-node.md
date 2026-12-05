@@ -638,16 +638,37 @@ most 4 builds at once (a fifth is refused `capacity_unavailable`, retryable), an
 
 ## Found while building the persistent root-disk checkpoint and the maintenance loop
 
-### A root served from a device has no chain document to encode over
+### The chain a captured root stands on
 
 [node/disks/chains.md](../node/disks/chains.md#the-persistent-root-disk-checkpoint) links a device base's descriptor into
-the capture's hold and encodes the held chain over it. A descriptor names only the assembly digest of the chain the device
-serves. The node keeps no map from that digest to a chain document, so it cannot reference the served chain's layers.
-**Reading taken**: a root served from a device is refused (`unsupported`) before the guest is touched, wherever the VM's
-description names a delta drive the node can walk. Only a root over a file base is captured. Its base is linked into the
-hold, or copied across filesystems, and encoded as the chain's first layer under its content name. The publication store's
-index of encoded files reuses that layer at every later capture. A registered template's layers are therefore sent, not
-referenced. Naming them needs the template's chain document at capture time, which the frozen cut does not carry yet.
+the capture's hold, encodes the held chain over it, and makes the head's objects the lowers outside the capture's referenced
+(template) set. A descriptor names only the assembly digest of the chain the device serves, and the design keeps no map from
+that digest to a chain document. **Reading taken**:
+
+- **The map.** The node keeps `chain-documents/` in its data directory: one file per assembly digest holding the chain
+  document's canonical bytes. An entry is written once (staged, renamed, not synced) and checked on read (it decodes and is of
+  that assembly). It is written where the node is told a chain whose layers the durable origin holds: a pull that decodes a
+  chain into the decoded store, and a restore that stands a disk on a device the remote process serves. A template registered
+  from a local directory is not recorded, since the origin does not hold its layers. A lost entry costs a capture its
+  reference, never its correctness. A served restore's descriptor names the assembly digest of the chain, as the design says;
+  the code named the document's digest before.
+- **The capture.** The root's base is resolved before the guest is touched. A file base is told where its canonical path is a
+  decoded-store realization (`decoded/sha256-<hex>.img`) whose assembly the map holds at the chain's size. A device base is
+  told where the map holds its descriptor's assembly; otherwise, or where the device's size is not the chain's, the capture is
+  refused (`unsupported`) before the guest is touched. The hold of a told base keeps the chain document (`<base>.chain`) and,
+  for a device, its device record, which is no lease; it keeps no link of the base. The export never reads a told base, so the
+  remote process can reclaim the device, and a template's base takes no hard link per capture. Any other file base is linked or
+  copied into the hold as before and encoded as the chain's first layer.
+- **The export.** A told base is encoded over its chain document. The head's document lists the chain's lowers by name, then
+  the sandbox's own layers. The head owns, and the node uploads, only the sandbox's layers and the document. The held document
+  is checked against the assembly the cut's row recorded.
+- **The row.** The held base of a `rootfs_cuts` row gains a `chain` variant (the held document's name and the assembly); rows
+  of the `file` variant decode as before.
+- **A template publication over a served root** is no longer refused. Its pin keeps a device base as the design's pin does: a
+  link of the descriptor, which is the lease, and a symlink to the device node under the descriptor's alias, which the encode
+  reads. Where the decoded store holds the realization of the descriptor's assembly at the device's size, the pin retains that
+  file as a file base instead, and the encode reads local disk rather than the remote process. The frozen cut over a served
+  root on Firecracker and Cloud Hypervisor is not yet run on real hardware (issue 0017).
 
 ### Smaller readings of the root-disk checkpoint
 

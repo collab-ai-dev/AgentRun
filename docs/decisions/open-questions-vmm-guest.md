@@ -270,8 +270,9 @@ Firecracker node does, and the driver chooses what the VMM is lent:
 [node/disks/chains.md](../node/disks/chains.md#frozen-cuts) says Cloud Hypervisor refuses both frozen cuts before the guest is
 touched. The driver now has every step of one: `vm.pause`, the root's cut by `vm.local-cow-update` (switch) while the vCPUs
 stand, `vm.resume`. **Reading taken**: a template publication's frozen cut runs on Cloud Hypervisor as on Firecracker. A
-publication whose root chain stands on a served device stays refused, for the reason "A root served from a device has no chain
-document to encode over" gives. The persistent root-disk checkpoint keeps its own refusal until its owner lifts it.
+publication whose root chain stands on a served device reads the device through its pin, as "The chain a captured root
+stands on" in [open-questions-node.md](open-questions-node.md) says. The persistent root-disk checkpoint keeps its own refusal
+until its owner lifts it.
 
 ### What `memory: source` captures, and when
 

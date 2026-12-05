@@ -6,6 +6,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use agentrun_artifact_format::DiskChainDocument;
 use agentrun_chains::{ExpectedDevice, VmDir, bind_device};
 use agentrun_error::BoxError;
 use agentrun_identity::{BackendId, ExecutionGeneration, SandboxId};
@@ -107,7 +108,9 @@ impl ServedRuns {
     }
 
     /// Opens the root backing of `disk` for the run of `sandbox` at `generation`, binds its
-    /// device into `vm` as the drive's base and answers the base for the drive's writer.
+    /// device into `vm` as the drive's base and answers the base for the drive's writer. The
+    /// descriptor names the assembly of the chain the device serves; a manifest that does not
+    /// decode as a disk chain names its own digest.
     pub(crate) fn open_disk(
         &self,
         vm: &VmDir,
@@ -133,6 +136,9 @@ impl ServedRuns {
             lowers: Vec::new(),
             device_root: None,
         })?;
+        let content = DiskChainDocument::decode(disk.chain.manifest.as_bytes())
+            .map(|document| *document.assembly_digest().as_bytes())
+            .unwrap_or(*disk.chain.document.as_bytes());
         let bound = bind_device(
             vm,
             disk.drive,
@@ -142,7 +148,7 @@ impl ServedRuns {
                 size: served.device.size,
                 disk_sequence: served.device.disk_sequence,
             },
-            *disk.chain.document.as_bytes(),
+            content,
         );
         let backing = served.backing;
         self.runs
