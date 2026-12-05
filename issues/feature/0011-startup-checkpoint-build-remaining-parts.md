@@ -60,10 +60,34 @@ table.
 - [ ] A build on Firecracker runs free page hinting after the agent's steps; on Cloud Hypervisor it
       waits for the anonymous memory to hold; the checkpoint's memory is measurably smaller.
 - [ ] The build's chain carries a recorded order and restores use it.
-- [ ] Build sandboxes carry the role `build` and a node restart ends the ones it finds.
+- [x] Build sandboxes carry the role `build` and a node restart ends the ones it finds.
 - [ ] `hydrate: false` is refused where the design refuses it; pmem images are mapped where the
       VMM supports them.
-- [ ] The cell picks the build's node by holdings, then free memory.
+- [x] The cell picks the build's node by holdings, then free memory.
+
+## Progress
+
+Built and unit-tested on macOS (2026-12-05); the readings are in `docs/decisions/open-questions-node.md`.
+
+- **Backend shed (partly met).** The driver has a `shed` call. Firecracker runs one free page hinting
+  run (start with `acknowledge_on_stop`, status every 5 ms until done, stop past the bound);
+  Cloud Hypervisor waits for the leaf's anonymous memory to hold within 2 MiB for 5 s (the
+  `memory.stat` read is Linux-only); the simulated backend records it. The build sheds after the
+  agent's steps where the plan names steps, within `hinting_bound_ms`; a shed that ends short is
+  logged and the build captures anyway, one in doubt fails the build. Open: the measurement that
+  the checkpoint's memory is smaller needs a KVM host.
+- **Role `build` (met).** Rows carry `role`; both kinds of build set it; the inventory ends every
+  `build` row before the node serves and drops it.
+- **`hydrate: false` (partly met).** The refusal is written over the node's facts (pmem layout,
+  every image decoded, served-device pmem) and checked before a registered build starts. This node
+  lays images out as drives and decodes every image at its pull, so nothing is refused today.
+  Open: pmem images, the hydration fill before a build and `build_fill_stall_secs`, since the node
+  has no pmem layout for an overlay root's images.
+- **Cell's node choice (met).** The API server ranks the nodes of a class the version may take by
+  the placement view's facts: placeable, reading the origin, with the build's memory free; nearest
+  the template's bytes, then the most free memory. With no facts, the table rule stays.
+- **Recorder (not started).** The build's memory is an Image encoded later by the publication, so
+  no chain or memory device exists at build time for a recorder to restore from.
 
 ## References
 

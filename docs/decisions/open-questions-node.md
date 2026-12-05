@@ -567,16 +567,34 @@ most 4 builds at once (a fifth is refused `capacity_unavailable`, retryable), an
 
 - **Images as pmem.** A registered template's pull builds its VM with the images as read-only drives; the build boots it the same
   way. Mapping the decoded images (or the devices that serve them) as pmem for the build, the hydration fill before a build over a
-  VMM that maps no served device, `build_fill_stall_secs`, and the refusal of `hydrate: false` there are not written. `hydrate` is
-  accepted and changes nothing yet.
-- **The backend's shed.** Where `template.startup_reclaim.steps` names steps, the page has the backend shed the guest's free pages
-  after the agent's steps (Firecracker's free page hinting run, Cloud Hypervisor's wait for its anonymous memory to hold). The driver
-  has no such call; the build runs the agent's steps and the stop only.
+  VMM that maps no served device, and `build_fill_stall_secs` are not written. **Reading taken** on `hydrate: false`: the node
+  decides how a build maps its images from three facts: it lays an overlay root's images out as pmem and its VMM attaches pmem; it
+  holds every image decoded; its VMM maps a served device as pmem. A build that would fill its images first (pmem, not every image
+  decoded, no served device as pmem) refuses `hydrate: false` as `unsupported` before it starts. This node lays a registered
+  template's images out as drives, and its pull decodes every image before the VM boots, so no build is in that case today:
+  `hydrate: false` is accepted and fills nothing, as before. The refusal follows the facts once the node maps images as pmem.
+- **The backend's shed.** Built: the driver has a shed call. Firecracker runs one free page hinting run (start with
+  `acknowledge_on_stop`, the status read every 5 ms until it reads done, a stop past the bound); a guest whose balloon hints
+  nothing, or a restored guest, refuses it (`not_applied`). Cloud Hypervisor waits until the leaf's anonymous memory (`memory.stat`
+  `anon`) stays within 2 MiB of a window's first reading for 5 s, read every 50 ms; a VM without free page reporting refuses it.
+  The simulated backend accepts and records it. **Reading taken**: the shed runs only where `template.startup_reclaim.steps` names
+  steps, after the stop answered, within `hinting_bound_ms` for both backends. The page does not say what a shed that fails does
+  to the build. A shed that ends short (`not_applied`: refused, stopped at its bound, or a wait that did not hold) is logged and
+  the build captures anyway, as a failed trim is: the checkpoint is larger, not wrong. A shed whose end the driver did not see
+  (`indeterminate`, such as a stop the VMM did not answer) fails the build, as the guest could still hold the pages it hinted.
+  Firecracker's stop acknowledges the run, so the guest takes its hinted pages back before the capture. How much smaller the
+  checkpoint is has not been measured: it needs a KVM host.
 - **The recorder.** The build captures its memory as an Image the VMM writes; the node does not encode it into a chain or serve it
   as a memory device at build time (the publication encodes it later), so the condition of the record step does not hold and no
   recorder runs: the chain has no recorded order.
-- **The role `build`.** Rows carry no role. A build sandbox's lifecycle is a kill at the build's budget plus 300 s, which bounds a
-  sandbox a restart forgot; the inventory does not end build sandboxes before the node serves.
+- **The role `build`.** Built: a row carries `role` (`build`, or none for a tenant's sandbox), set on the build sandbox of a
+  registered template's build and of a node-configured one. **Reading taken**: the inventory ends each row of role `build` instead
+  of recovering it, whatever its state, before the node serves. Its VMM is adopted and ended with the run, which releases its
+  admission, network and mounts. Each operation in flight on it fails `not_applied`, since a seal the restart interrupted is not
+  recorded. The row is then dropped, as a build drops the row of the sandbox it ended. The end records no reason, as a build's own
+  end of its sandbox records none; the wire's end reasons name none for it. A VMM the node cannot end, more than one VMM, or a
+  VMM the row names that no trustworthy claim owns quarantines the row, as for any row. An ended `build` row left by a build whose
+  row delete failed is dropped. The recorder, when it is built, carries the role too.
 - **The request's class and memory compression.** The node does not check that it is of the class the request names (the API server
   picked it by class); the publication encodes the memory with the node's `snapshot.memory_object_compression`.
 
@@ -584,11 +602,15 @@ most 4 builds at once (a fifth is refused `capacity_unavailable`, retryable), an
 
 - **Which node builds.** The request's `class` is a sandbox class (the build's workload class), not a node class: the build's node
   class is the class of the node the API server picks, and the artifact the build seals states it (the request to the node names
-  no class). **Reading taken**: the API server picks from its node table, which knows each node's restore format, CPU templates and
-  sold memory but not its free memory, its holdings of the template's bytes, its runtime or the origins it reads. It takes the node
-  that sells the most memory among those with room for the build's memory; "nearest the template's bytes, then most free memory"
-  waits for the table to carry the placement view's facts. A version that holds 8 classes builds only on a node of one of them,
-  else `invalid_request`; no node with a class or no room is `capacity_unavailable`.
+  no class). **Reading taken**: the API server takes each node's class (restore format and current CPU template) from its node
+  table, and its liveness, free memory, origins and holdings from the placement worker's view of the node facts. It joins them by
+  node and incarnation. Among the nodes of a class the version may take that the view shows placeable, reading the version's
+  origin, with the build's memory free, it takes the one nearest the template's bytes, then with the most free memory. Nearest is
+  the holding of the registered template under its artifact ID, ranked as placement ranks a create's template: realized, then
+  complete, then registered, then not held. A replica whose placement step reads no facts (no transport identity) keeps the
+  earlier rule: the node that sells the most memory among those that sell the build's memory. The facts carry no runtime, so a
+  node is not checked for the version's runtime; it refuses a build it cannot boot. A version that holds 8 classes builds only on a
+  node of one of them, else `invalid_request`; no node with a class, or none the facts show usable, is `capacity_unavailable`.
 - **The build's start.** The build boots the version under its owner with the cell's default network, lifecycle and the create
   ceiling as its budget; the firmware's one shape a runtime may name is not checked. The operation records no sandbox (the build
   sandbox is not a tenant's sandbox) and completes at `artifact_ready`.

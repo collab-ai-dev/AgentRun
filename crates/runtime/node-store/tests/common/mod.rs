@@ -131,6 +131,7 @@ pub fn record() -> SandboxRecord {
         tools_image: None,
         vcpus_max: None,
         mem_resize: None,
+        role: None,
     }
 }
 

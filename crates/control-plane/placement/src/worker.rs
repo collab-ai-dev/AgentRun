@@ -310,6 +310,12 @@ impl<D: NodeDialer> PlacementWorker<D> {
         held
     }
 
+    /// The facts of each opened node of the view, as a round reads them: its liveness, free
+    /// room, origins and holdings.
+    pub fn node_facts(&self) -> Vec<Arc<agentrun_scheduling::NodeSnapshot>> {
+        self.shared.core.lock().view.nodes()
+    }
+
     /// The nodes the worker holds a channel to.
     pub fn connected(&self) -> Vec<NodeKey> {
         self.shared.connections.lock().keys().cloned().collect()

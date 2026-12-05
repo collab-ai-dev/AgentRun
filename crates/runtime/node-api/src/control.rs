@@ -2421,6 +2421,11 @@ async fn prepare_startup_inner<D: Driver + 'static>(
 ) -> Result<Response> {
     let request: internal::NodeTemplatePrepareRequest = decode(body)?;
     shared.serving()?;
+    // A build that would fill its images before it maps them refuses `hydrate: false`.
+    shared
+        .engine
+        .startup_image_facts()
+        .build_images(request.hydrate.unwrap_or(true))?;
     let identity = shared.engine.identity();
     let order = crate::prepare::order_of(&request, identity.instance(), identity.node_tag())?;
     let tenant = order.sandbox.tenant();
@@ -2447,8 +2452,9 @@ async fn prepare_startup_inner<D: Driver + 'static>(
         shared.settings.native(),
     )?;
     // A build sandbox lives at most its build's budget and a grace, whatever lifecycle the
-    // request names.
+    // request names, and carries the role a restart's inventory ends.
     start.create.lifecycle = agentrun_node::build_lifecycle(start.create.budget);
+    start.options.role = Some(agentrun_node_store::SandboxRole::Build);
     shared.prepares.start(
         shared.engine.clone(),
         shared.settings.resolver.clone(),

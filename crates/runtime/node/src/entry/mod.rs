@@ -103,7 +103,7 @@ pub use remote::{ARTIFACT_PLACEHOLDER, CarriedFile, RemoteCheckpoint, RemoteDisk
 pub use replica::{ReplicaReport, ReplicaStage};
 pub use resume::{ResumeRequest, resume_size};
 pub use rootfs_cut::{RootfsAccepted, RootfsDisposition, RootfsSettings};
-pub use startup::{StartupBuildSettings, StartupCheckpoint, node_tenant};
+pub use startup::{BuildImages, ImageFacts, StartupBuildSettings, StartupCheckpoint, node_tenant};
 pub use sweep::SweepReport;
 pub use toolkits::{ToolkitImageRef, ToolkitMode, ToolkitMount, ToolkitStart};
 pub use unarchive::{DiscardOutcome, FenceOutcome, RestoreStatus};
@@ -326,6 +326,9 @@ pub struct StartOptions {
     pub source_policy: Option<serde_json::Value>,
     /// The root realizations the start allows.
     pub roots: RootSet,
+    /// What the sandbox is to the node, which its row records: a startup build's sandbox is a
+    /// `build`, which a restart of the control process ends. None for a tenant's sandbox.
+    pub role: Option<agentrun_node_store::SandboxRole>,
 }
 
 /// The root realizations a start allows: a disk the publication stores as a chain is served by

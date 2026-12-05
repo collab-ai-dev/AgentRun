@@ -23,7 +23,7 @@ pub use operation::{
     OperationDraft, OperationEntry, OperationKind, OperationPhase, OperationRecord, QuiesceRecord,
 };
 pub use sandbox::{
-    ExpiryAction, LifecycleRecord, RowDraft, SandboxEntry, SandboxRecord, ServedFrom,
+    ExpiryAction, LifecycleRecord, RowDraft, SandboxEntry, SandboxRecord, SandboxRole, ServedFrom,
     SnapshotRecord, StartKind, StartRecord,
 };
 pub use section::Section;

@@ -708,6 +708,7 @@ impl<D: Driver + 'static> Engine<D> {
         record.archive_target = options.archive_target.clone();
         record.archive_after_secs = options.archive_after_secs;
         record.replica_period_secs = options.replica_period_secs;
+        record.role = options.role;
         record.diagnostics = options.diagnostics.as_ref().and_then(|ask| {
             crate::entry::diagnostics::DiagnosticsSection::of(
                 ask,
@@ -1002,6 +1003,7 @@ impl<D: Driver + 'static> Engine<D> {
         record.archive_target = options.archive_target.clone();
         record.archive_after_secs = options.archive_after_secs;
         record.replica_period_secs = options.replica_period_secs;
+        record.role = options.role;
         record.diagnostics = options.diagnostics.as_ref().and_then(|ask| {
             crate::entry::diagnostics::DiagnosticsSection::of(
                 ask,
@@ -1794,6 +1796,7 @@ fn new_record<D: Driver + 'static>(
         tools_image: facts.tools_image.clone(),
         vcpus_max: boot.resizable().then_some(boot.vcpus_max()),
         mem_resize: boot.mem_resize(),
+        role: None,
     })
 }
 

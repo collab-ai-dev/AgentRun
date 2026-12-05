@@ -1,5 +1,5 @@
 use crate::examples::{self, Draw};
-use crate::record::{NodeState, SandboxRecord, StartKind};
+use crate::record::{NodeState, SandboxRecord, SandboxRole, StartKind};
 
 #[test]
 fn a_record_round_trips_through_json() {
@@ -37,4 +37,21 @@ fn enums_store_their_text() {
     assert!(serde_json::from_str::<StartKind>("\"Restore\"").is_err());
     assert_eq!(StartKind::parse("boot"), Some(StartKind::Boot));
     assert_eq!(StartKind::ALL.len(), 2);
+}
+
+#[test]
+fn a_build_row_stores_its_role_and_a_tenant_s_row_stores_none() {
+    let mut draw = Draw::new(13);
+    let mut record = examples::row(&mut draw).record;
+    let text = serde_json::to_string(&record).unwrap();
+    assert!(
+        !text.contains("\"role\""),
+        "a tenant's row leaves the role out"
+    );
+    record.role = Some(SandboxRole::Build);
+    let value = serde_json::to_value(&record).unwrap();
+    assert_eq!(value["role"], "build");
+    let back: SandboxRecord = serde_json::from_value(value).unwrap();
+    assert_eq!(back.role, Some(SandboxRole::Build));
+    assert!(serde_json::from_str::<SandboxRole>("\"recorder\"").is_err());
 }

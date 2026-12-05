@@ -24,6 +24,15 @@ text_enum! {
 }
 
 text_enum! {
+    /// What a sandbox is to its node beside a tenant's sandbox.
+    SandboxRole {
+        /// A startup build's sandbox: a restart of the control process forgets its build, so its
+        /// inventory ends it.
+        Build => "build",
+    }
+}
+
+text_enum! {
     /// What the node does at a running deadline.
     ExpiryAction {
         /// End the run.
@@ -240,6 +249,9 @@ pub struct SandboxRecord {
     /// The memory resize the VM was built for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_resize: Option<MemResize>,
+    /// What the sandbox is to the node; none for a tenant's sandbox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<SandboxRole>,
 }
 
 impl SandboxRecord {

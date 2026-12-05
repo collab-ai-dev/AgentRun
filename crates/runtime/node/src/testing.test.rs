@@ -114,6 +114,8 @@ pub enum FakeFault {
     RoundFails(Disposition),
     /// The next give back of the rounds is refused.
     GiveBackFails,
+    /// The next shed of a guest's free pages fails with this disposition.
+    ShedFails(Disposition),
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -1190,6 +1192,23 @@ impl Driver for FakeDriver {
     fn delete_snapshot(&self, _op: OperationId, dir: &Path) -> agentrun_vmm_driver::Result<()> {
         let _ = fs::remove_file(dir.join(CHECKPOINT_FILE));
         let _ = fs::remove_file(dir.join(MEMORY_FILE));
+        Ok(())
+    }
+
+    fn shed(
+        &self,
+        _op: OperationId,
+        vm: &FakeVm,
+        _request: agentrun_vmm_driver::ShedRequest,
+    ) -> agentrun_vmm_driver::Result<()> {
+        self.call("shed");
+        self.live(vm, "shed")?;
+        if let Some(FakeFault::ShedFails(disposition)) = self
+            .host
+            .take(|fault| matches!(fault, FakeFault::ShedFails(_)))
+        {
+            return Err(failed("shed", disposition));
+        }
         Ok(())
     }
 

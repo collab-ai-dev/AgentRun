@@ -1,9 +1,10 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use agentrun_domain::Size;
-use agentrun_node_store::NodeState;
+use agentrun_node_store::{NodeState, SandboxRole};
 
-use crate::testing::{FakeNode, TEMPLATE, sandbox};
+use crate::entry::StartOptions;
+use crate::testing::{FakeFault, FakeNode, TEMPLATE, sandbox};
 use crate::{EngineError, StartSource};
 
 #[test]
@@ -116,4 +117,118 @@ fn the_trim_and_the_shed_are_requests_the_agent_wire_takes() {
     );
     assert_eq!(shed.step_budget_ms, 60_000, "the wire's ceiling");
     checked(shed);
+}
+
+fn role_of(node: &FakeNode, id: agentrun_identity::SandboxId) -> Option<Option<SandboxRole>> {
+    node.engine()
+        .store()
+        .live_rows()
+        .iter()
+        .find(|row| row.sandbox_id == id)
+        .map(|row| row.record.role)
+}
+
+#[test]
+fn a_restart_ends_every_build_sandbox_before_the_node_serves() {
+    let mut node = FakeNode::new();
+    let build = sandbox();
+    node.engine()
+        .create_with_options(
+            node.boot_request(build),
+            StartOptions {
+                role: Some(SandboxRole::Build),
+                ..StartOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(role_of(&node, build), Some(Some(SandboxRole::Build)));
+    let tenant = sandbox();
+    node.engine().create(node.boot_request(tenant)).unwrap();
+    assert_eq!(role_of(&node, tenant), Some(None));
+
+    node.restart();
+    assert!(node.host.live_of(build).is_empty(), "the build's VMM ended");
+    assert_eq!(role_of(&node, build), None, "the build's row went");
+    // A tenant's sandbox is recovered as it was.
+    assert_eq!(
+        node.engine().get(tenant).unwrap().state(),
+        NodeState::Running
+    );
+    assert_eq!(node.host.live_of(tenant).len(), 1);
+}
+
+#[test]
+fn a_build_sandbox_a_failed_end_left_carries_its_role_to_the_restart() {
+    let mut node = FakeNode::new();
+    // The build's end of its sandbox fails: its row stays, with its role.
+    node.host.inject(FakeFault::KillSurvives);
+    node.engine()
+        .build_startup(TEMPLATE, Size::new(1, 512).unwrap())
+        .unwrap();
+    let left: Vec<_> = node
+        .engine()
+        .store()
+        .live_rows()
+        .iter()
+        .filter(|row| row.record.role == Some(SandboxRole::Build))
+        .map(|row| row.sandbox_id)
+        .collect();
+    assert_eq!(left.len(), 1, "the build sandbox's row stays");
+    assert!(!node.host.live_of(left[0]).is_empty());
+
+    node.restart();
+    assert!(
+        node.host.live_of(left[0]).is_empty(),
+        "the restart ended it"
+    );
+    assert_eq!(role_of(&node, left[0]), None);
+    // The checkpoint the build sealed stays.
+    assert!(node.engine().startup_artifact(TEMPLATE).is_ok());
+}
+
+#[test]
+fn a_build_that_would_fill_its_images_refuses_hydrate_false() {
+    use super::{BuildImages, ImageFacts};
+
+    let facts = |pmem, every_image_decoded, pmem_over_served_device| ImageFacts {
+        pmem,
+        every_image_decoded,
+        pmem_over_served_device,
+    };
+    for hydrate in [true, false] {
+        assert_eq!(
+            facts(false, false, false).build_images(hydrate).unwrap(),
+            BuildImages::Drives
+        );
+        assert_eq!(
+            facts(true, true, false).build_images(hydrate).unwrap(),
+            BuildImages::Decoded
+        );
+        assert_eq!(
+            facts(true, false, true).build_images(hydrate).unwrap(),
+            BuildImages::ServedDevices
+        );
+    }
+    assert_eq!(
+        facts(true, false, false).build_images(true).unwrap(),
+        BuildImages::Filled
+    );
+    let refused = facts(true, false, false).build_images(false).unwrap_err();
+    assert!(
+        matches!(refused, EngineError::Unsupported { .. }),
+        "{refused}"
+    );
+    assert!(!agentrun_error::ErrorExt::is_retryable(&refused));
+}
+
+#[test]
+fn this_node_maps_a_build_s_images_as_drives_and_refuses_no_hydrate() {
+    let node = FakeNode::new();
+    let facts = node.engine().startup_image_facts();
+    assert!(!facts.pmem, "the node lays images out as drives");
+    assert!(facts.every_image_decoded, "its pull decodes every image");
+    assert_eq!(
+        facts.build_images(false).unwrap(),
+        super::BuildImages::Drives
+    );
 }

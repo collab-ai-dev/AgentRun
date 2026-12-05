@@ -222,6 +222,7 @@ The sandbox record in `body`:
 | `placement_phase` | The phase a recovered rejection reports |
 | `before_checkpoint`, `after_restore`, `after_restore_owed` | The hook flags |
 | `cpu_template`, `tools_image`, `vcpus_max`, `mem_resize` | The machine the run was started as |
+| `role` | `build` for a startup build's sandbox and recorder, which a restart's inventory ends ([control-plane/templates.md](../control-plane/templates.md#startup-checkpoints)); absent for a tenant's sandbox |
 
 Retention: an `ended` row stays `lifecycle.terminal_retention_secs` (86,400), then history retention deletes
 it. Survives: a process restart; not a host reboot.

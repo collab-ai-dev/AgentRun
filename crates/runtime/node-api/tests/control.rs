@@ -1578,7 +1578,9 @@ async fn a_startup_build_boots_settles_and_seals_its_staged_checkpoint() {
         "resources": {"vcpus": 1, "mem_mib": 512, "disk_mib": 1024},
         "artifact_id": artifact.to_string(),
         "class": null,
-        "hydrate": true
+        // A node that maps a build's images as drives fills nothing first: it refuses no
+        // `hydrate: false`.
+        "hydrate": false
     });
     let accepted = call(
         &router,
