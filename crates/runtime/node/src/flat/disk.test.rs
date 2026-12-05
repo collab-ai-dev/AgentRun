@@ -19,7 +19,7 @@ impl DiskMeter for Scripted {
     }
 }
 
-fn bed() -> (tempfile::TempDir, PathBuf, Arc<FlatCatalog>) {
+fn bed() -> (tempfile::TempDir, PathBuf, Arc<FlatCatalog>, Arc<PartStore>) {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
     let root = data.join("flat-memory");
@@ -28,7 +28,8 @@ fn bed() -> (tempfile::TempDir, PathBuf, Arc<FlatCatalog>) {
     write_image(&root, image_id(2), chain("y", 1), 4);
     let catalog = FlatCatalog::open(std::slice::from_ref(&data)).unwrap();
     catalog.reconcile();
-    (dir, root, catalog)
+    let parts = PartStore::open(&data).unwrap();
+    (dir, root, catalog, parts)
 }
 
 #[test]
@@ -51,11 +52,11 @@ fn a_reading_s_share_in_use_is_counted_in_millionths() {
 
 #[test]
 fn the_guard_evicts_idle_images_only_above_evict_above() {
-    let (_dir, root, catalog) = bed();
+    let (_dir, root, catalog, parts) = bed();
     let meter = Scripted::default();
     // Not measured: nothing happens.
     assert_eq!(
-        guard(&catalog, &meter, DiskWatermarks::default()),
+        guard(&catalog, &parts, &meter, DiskWatermarks::default()),
         DiskGuardReport::default()
     );
     // At the watermark: judged, kept.
@@ -63,7 +64,7 @@ fn the_guard_evicts_idle_images_only_above_evict_above() {
         size: 1_000_000,
         available: 150_000,
     });
-    let report = guard(&catalog, &meter, DiskWatermarks::default());
+    let report = guard(&catalog, &parts, &meter, DiskWatermarks::default());
     assert_eq!((report.measured, report.over, report.evicted), (1, 0, 0));
     // Above it: the idle images go, a leased one stays.
     let lease = catalog.lease(image_id(1)).unwrap();
@@ -71,14 +72,14 @@ fn the_guard_evicts_idle_images_only_above_evict_above() {
         size: 1_000_000,
         available: 100_000,
     });
-    let report = guard(&catalog, &meter, DiskWatermarks::default());
+    let report = guard(&catalog, &parts, &meter, DiskWatermarks::default());
     assert_eq!((report.over, report.evicted), (1, 1));
     assert!(report.evicted_bytes >= 4 * 4096);
     assert!(root.join(image_id(1).to_string()).exists());
     assert!(!root.join(image_id(2).to_string()).exists());
     drop(lease);
     assert_eq!(
-        guard(&catalog, &meter, DiskWatermarks::default()).evicted,
+        guard(&catalog, &parts, &meter, DiskWatermarks::default()).evicted,
         1
     );
     assert!(!catalog.offers_any());
@@ -86,8 +87,27 @@ fn the_guard_evicts_idle_images_only_above_evict_above() {
 
 #[test]
 fn a_node_whose_disks_are_not_measured_evicts_nothing() {
-    let (_dir, _root, catalog) = bed();
-    let report = guard(&catalog, &Unmeasured, DiskWatermarks::default());
+    let (_dir, _root, catalog, parts) = bed();
+    let report = guard(&catalog, &parts, &Unmeasured, DiskWatermarks::default());
     assert_eq!(report, DiskGuardReport::default());
     assert!(catalog.offers_any());
+}
+
+#[test]
+fn idle_filled_parts_go_once_the_idle_images_were_not_enough() {
+    let (_dir, _root, catalog, parts) = bed();
+    let staged = parts.stage();
+    fs::write(&staged, vec![1u8; 64 << 10]).unwrap();
+    let part = parts
+        .install(&staged, crate::flat::fixture::chain_id("p"), 1, 1)
+        .unwrap();
+    let meter = Scripted::default();
+    // Far above `evict_to`: both images and then the part go.
+    *meter.0.lock() = Some(DiskReading {
+        size: 1_000_000,
+        available: 10_000,
+    });
+    let report = guard(&catalog, &parts, &meter, DiskWatermarks::default());
+    assert_eq!((report.evicted, report.parts_evicted), (2, 1));
+    assert!(!part.path.exists());
 }

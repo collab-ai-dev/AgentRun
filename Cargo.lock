@@ -1292,6 +1292,7 @@ version = "0.1.0"
 dependencies = [
  "agentrun-artifact-format",
  "agentrun-capability",
+ "agentrun-cow",
  "agentrun-error",
  "agentrun-fact-wire",
  "agentrun-identity",

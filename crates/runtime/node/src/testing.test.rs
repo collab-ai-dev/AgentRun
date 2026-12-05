@@ -2885,6 +2885,40 @@ impl crate::subsystems::RemoteStore for FakeRemote {
                 retryable: true,
                 out_of_space: false,
             },
+            None if job.into.is_some() => {
+                // A flatten into a layer seals the node's empty layer as the filled part the
+                // job's generations name; the fake fills no page, so every page reads its base.
+                let file = fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&job.output)
+                    .unwrap();
+                let io = agentrun_cow::PositionalIo::new(file);
+                let mut header = agentrun_cow::file::read_header(&io).unwrap();
+                let generations = job
+                    .onto
+                    .as_ref()
+                    .map(|onto| onto.generations.clone())
+                    .unwrap_or_default();
+                let identity =
+                    agentrun_artifact_format::MemoryChainDocument::decode(job.manifest.as_bytes())
+                        .unwrap()
+                        .identity();
+                header.remote = Some(agentrun_cow::delta::RemotePart {
+                    digest: *identity.as_bytes(),
+                    first: generations.first().copied().unwrap_or(0),
+                    last: generations.last().copied().unwrap_or(0),
+                });
+                let map = agentrun_cow::OwnershipMap::new(header.size).unwrap();
+                agentrun_cow::file::write_seal_tail(&io, &header, &map.encode_crc_table()).unwrap();
+                FlattenEnd::Flattened {
+                    image_bytes: header.size,
+                    data_pages: 0,
+                    zero_pages: 0,
+                    written_bytes: 0,
+                    verified_bytes: 0,
+                }
+            }
             None => {
                 let bytes = document.total_pages() * agentrun_artifact_format::PAGE_SIZE;
                 fs::File::create(&job.output)

@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 agentrun-artifact-format.workspace = true
 agentrun-capability.workspace = true
+agentrun-cow.workspace = true
 agentrun-error.workspace = true
 agentrun-fact-wire.workspace = true
 agentrun-identity.workspace = true

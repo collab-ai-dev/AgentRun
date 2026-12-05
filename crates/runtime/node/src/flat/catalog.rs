@@ -57,6 +57,9 @@ pub struct Offer {
     pub generations: usize,
     /// The runs a restore reads ahead.
     pub read_first: Vec<ReadRun>,
+    /// Where the image holds a prefix of the chain: the filled part of the chain's newer
+    /// generations a restore lays over it. None for an image of the whole chain.
+    pub part: Option<crate::flat::FilledPart>,
 }
 
 /// An installed image.
@@ -143,12 +146,20 @@ pub struct FlatCatalog {
 pub struct FlatLease {
     catalog: Arc<FlatCatalog>,
     id: ImageId,
+    /// The lease of the filled part the restore lays over the image, where it lays one.
+    part: Option<crate::flat::PartLease>,
 }
 
 impl FlatLease {
     /// The image it holds.
     pub fn id(&self) -> ImageId {
         self.id
+    }
+
+    /// Holds `part` with the image, for as long as the image's lease lives.
+    pub fn with_part(mut self, part: crate::flat::PartLease) -> Self {
+        self.part = Some(part);
+        self
     }
 }
 
@@ -278,6 +289,7 @@ impl FlatCatalog {
         FlatLease {
             catalog: Arc::clone(self),
             id,
+            part: None,
         }
     }
 
@@ -309,6 +321,7 @@ impl FlatCatalog {
                 length: entry.length,
                 generations: entry.generations.len(),
                 read_first: entry.read_first.clone(),
+                part: None,
             })
     }
 
@@ -328,6 +341,7 @@ impl FlatCatalog {
         Some(FlatLease {
             catalog: Arc::clone(self),
             id,
+            part: None,
         })
     }
 

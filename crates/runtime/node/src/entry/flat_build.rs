@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use agentrun_artifact_format::{GenerationData, MemoryChainDocument, PAGE_SIZE};
 use agentrun_node_channel::records::RecordVersion;
-use agentrun_node_channel::records::jobs::{FlattenEnd, FlattenJob};
+use agentrun_node_channel::records::jobs::{FlattenEnd, FlattenJob, IntoLayer, Onto};
 use agentrun_vmm_driver::Driver;
 
 use crate::engine::{Core, Engine};
@@ -113,7 +113,7 @@ impl<D: Driver + 'static> Engine<D> {
         // image a publication encoded its chain from is linked, as a crash may have left one
         // unlinked. A link needs no remote process.
         if core.flat_builds.first_pass() {
-            let cleared = core.flat.clear_staging();
+            let cleared = core.flat.clear_staging() + core.parts.clear_staging();
             if cleared > 0 {
                 tracing::info!(cleared, "unfinished flat memory builds were removed");
             }
@@ -163,9 +163,9 @@ fn build_one<D: Driver + 'static>(
         return Step::Waiting;
     };
     let generations = GenerationNames::of_chain(&document);
-    if core
-        .flat
-        .offer(&generations)
+    let offer = core.flat.offer(&generations);
+    if offer
+        .as_ref()
         .is_some_and(|offer| offer.generations == generations.len())
     {
         return Step::Offered;
@@ -173,6 +173,18 @@ fn build_one<D: Driver + 'static>(
     let dirs = core.chain_object_dirs();
     if !held_whole(&dirs, &document) {
         return Step::Waiting;
+    }
+    // An image of a prefix is there: the newer generations are filled into a part laid over it,
+    // which writes only their pages and shares the image's page cache with every chain over it.
+    if let Some((first, last)) = offer
+        .as_ref()
+        .and_then(|offer| crate::engine::part_after(offer.generations, generations.len()))
+        && core.assembly.lays_parts()
+    {
+        if core.parts.find(wanted.chain, first, last).is_some() {
+            return Step::Offered;
+        }
+        return build_part(core, wanted, manifest, &document, (first, last), dirs, stop);
     }
     let memory = document.total_pages().saturating_mul(PAGE_SIZE);
     let bytes = image_bytes(&document).min(memory);
@@ -262,6 +274,126 @@ fn build_one<D: Driver + 'static>(
         Ok(Installed::Duplicate(_)) => Step::Offered,
         Err(error) => failed(Step::Failed, &error.to_string()),
     }
+}
+
+/// Fills the part of `wanted`'s chain from `first` to `last` into an empty layer in the part
+/// store's staging, through the remote process, and installs it: a background job of the
+/// maintenance ledger whose output is the part's data pages, its chain's objects pinned.
+fn build_part<D: Driver + 'static>(
+    core: &Core<D>,
+    wanted: &Wanted,
+    manifest: String,
+    document: &MemoryChainDocument,
+    (first, last): (u32, u32),
+    dirs: Vec<PathBuf>,
+    stop: &dyn Fn() -> bool,
+) -> Step {
+    let root = core.parts.root().to_path_buf();
+    let marks = core.settings.disk_watermarks;
+    let memory = document.total_pages().saturating_mul(PAGE_SIZE);
+    let bytes = document
+        .generations
+        .iter()
+        .skip(first as usize)
+        .map(|generation| generation.data_pages().saturating_mul(PAGE_SIZE))
+        .fold(0u64, u64::saturating_add);
+    let need = Need {
+        staging: 0,
+        output: bytes,
+        pins: chain_objects(document)
+            .into_iter()
+            .map(|object| (object.name.to_string(), object.size))
+            .collect(),
+    };
+    let _charge = match core.ledger.background(&root, &need) {
+        Ok(charge) => charge,
+        Err(refused) => {
+            tracing::debug!(chain = %wanted.chain, %refused, "a filled part waits for room");
+            return Step::Waiting;
+        }
+    };
+    let staged = core.parts.stage();
+    if let Err(error) = empty_layer(&staged, memory) {
+        tracing::warn!(chain = %wanted.chain, %error, "a filled part's layer was not made");
+        return Step::Failed;
+    }
+    let failed = |step: Step, why: &str| {
+        tracing::warn!(chain = %wanted.chain, first, last, why, "a filled part's build failed");
+        let _ = std::fs::remove_file(&staged);
+        step
+    };
+    let key = staged
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .map_or_else(
+            || "memory-part".to_owned(),
+            |stem| format!("memory-part-{stem}"),
+        );
+    let job = FlattenJob {
+        version: RecordVersion::CURRENT,
+        key,
+        manifest,
+        source: "node".to_owned(),
+        tenant_id: wanted.tenant,
+        grants: Vec::new(),
+        roots: dirs,
+        output: staged.clone(),
+        onto: Some(Onto {
+            generations: (first..=last).collect(),
+        }),
+        keep_writable: false,
+        into: Some(IntoLayer {
+            payload: staged.clone(),
+            chain: wanted.chain.to_string(),
+        }),
+    };
+    METRICS.flat_memory_decoding.inc();
+    let flattened = flatten_watched(core, &job, &root, marks, stop);
+    METRICS.flat_memory_decoding.dec();
+    match flattened {
+        Ok(FlattenEnd::Flattened { .. }) => {}
+        Ok(FlattenEnd::Failed {
+            reason,
+            retryable: false,
+            ..
+        }) => return failed(Step::Corrupt, &reason),
+        Ok(FlattenEnd::Failed { reason, .. }) => return failed(Step::Failed, &reason),
+        Ok(FlattenEnd::Cancelled) => return failed(Step::Failed, "cancelled"),
+        Err(error) => return failed(Step::Failed, &error),
+    }
+    if let Err(error) = seal(&staged) {
+        return failed(Step::Failed, &error.to_string());
+    }
+    match core.parts.install(&staged, wanted.chain, first, last) {
+        Ok(_) => {
+            tracing::info!(chain = %wanted.chain, first, last, "a filled memory part is built");
+            Step::Installed
+        }
+        Err(error) => failed(Step::Failed, &error.to_string()),
+    }
+}
+
+/// Makes the empty layer a filled part is flattened into: a writer of `size` bytes over the
+/// memory base a restore links beside it.
+fn empty_layer(path: &Path, size: u64) -> Result<(), agentrun_cow::EngineError> {
+    use agentrun_cow::delta::{FlushPolicy, ParentKind, PartKind, PayloadCache};
+    agentrun_cow::file::create_delta(
+        path,
+        &agentrun_cow::DeltaHeader {
+            size,
+            sealed: false,
+            parent_kind: ParentKind::RawFile,
+            parent_name: crate::subsystems::MEMORY_BASE.to_owned(),
+            flush_policy: FlushPolicy::Order,
+            payload_cache: PayloadCache::PageCache,
+            level: 0,
+            part_kind: PartKind::Payload,
+            allocate_ahead: 0,
+            rebase: false,
+            remote: None,
+        },
+    )
+    .map(drop)
 }
 
 /// Links `image`, the memory image of a checkpoint whose chain `chain` the node encoded from it

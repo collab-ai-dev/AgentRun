@@ -260,6 +260,7 @@ fn a_restore_over_a_flat_memory_image_links_it_by_its_id_and_maps_it() {
         id: crate::flat::ImageId::new(),
         image: image.clone(),
         read_first: Vec::new(),
+        part: None,
     };
 
     let saved = VmDescription::new(spec.clone()).unwrap();

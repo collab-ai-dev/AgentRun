@@ -7,6 +7,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use crate::flat::catalog::FlatCatalog;
+use crate::flat::parts::PartStore;
 
 const PPM: u64 = 1_000_000;
 
@@ -81,12 +82,18 @@ pub struct DiskGuardReport {
     pub evicted: usize,
     /// Their bytes.
     pub evicted_bytes: u64,
+    /// Filled parts evicted, once the images evicted were not enough.
+    pub parts_evicted: usize,
+    /// Their bytes.
+    pub parts_evicted_bytes: u64,
 }
 
 /// One pass of the guard over the filesystems of `catalog`'s images, each judged once by its
-/// own reading. An image a lease holds is never evicted, nor one another name links.
+/// own reading: idle images go first, then idle filled parts of `parts`. An image or part a lease
+/// holds is never evicted, nor one another name links.
 pub fn guard(
     catalog: &FlatCatalog,
+    parts: &PartStore,
     meter: &dyn DiskMeter,
     marks: DiskWatermarks,
 ) -> DiskGuardReport {
@@ -111,9 +118,13 @@ pub fn guard(
         report.over += 1;
         let target = u128::from(reading.size) * u128::from(marks.evict_to_ppm) / u128::from(PPM);
         let need = u128::from(reading.used()).saturating_sub(target);
-        let evicted = catalog.evict(device, u64::try_from(need).unwrap_or(u64::MAX));
+        let need = u64::try_from(need).unwrap_or(u64::MAX);
+        let evicted = catalog.evict(device, need);
         report.evicted += evicted.images.len();
         report.evicted_bytes = report.evicted_bytes.saturating_add(evicted.bytes);
+        let parts = parts.evict(device, need.saturating_sub(evicted.bytes));
+        report.parts_evicted += parts.parts;
+        report.parts_evicted_bytes = report.parts_evicted_bytes.saturating_add(parts.bytes);
     }
     report
 }

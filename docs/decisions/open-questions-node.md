@@ -721,7 +721,9 @@ nothing names it.
 The catalog of flat memory images ([node/memory/layers.md](../node/memory/layers.md#catalog)) is built: its reconcile, offers, leases,
 installs and the disk guard's eviction of idle images. V04 and V07 run on the simulated backend. The build
 ([node/memory/layers.md](../node/memory/layers.md#build)) is built too: the link of a checkpoint's own image, the decode (the build a push asks
-for included), and the driver's read-ahead of `read_first`. Restores of an image of a prefix are not (issue 0026).
+for included), the driver's read-ahead of `read_first`, and restores over an image of a prefix of their chain with the filled
+part of the newer generations ([Filled parts](../node/memory/layers.md#filled-parts) is otherwise not built: nothing fills a
+part of a remote part's descriptor, and no settling loop chooses one).
 **Readings taken**, each for the restore's speed and the node's density where the design leaves the choice:
 
 - A generation is named by its objects (`owned`, `zero`, and `data` and its index where it has them). An entry lists its chain's
@@ -731,8 +733,29 @@ reconcile never touches. A removal renames the directory to `<image id>.gone` un
 lease never meets a half-removed image. The next reconcile removes a name a crash left between the two steps.
 - The reconcile runs in the inventory phase, after the adoption of the executions that survived and before the node serves. An
 adopted execution's lease counts as a holder.
-- A restore plans a flat image only where an offered image holds its checkpoint's whole chain. An image of a prefix needs a filled
-copy of the newer generations, which no restore lays out yet. Such a restore maps the checkpoint's own memory, as before.
+- A restore plans a flat image where an offered image holds its checkpoint's whole chain, or where it holds a prefix and the node
+holds the filled part of the newer generations. The prefix form needs layered memory, so a backend without it plans only whole
+chains and the build decodes whole chains for it. A restore of a prefix links the image as its base and the part beside it,
+derives the run table of the two in the VM's directory, and stands its next capture's writer over the part. Such a restore maps
+one page cache of the image with every other chain over it.
+- A filled part is `<chain>-<first>-<last>.m.cow` in `memory-parts/` of the first data directory, its chain's 64 hex digits
+first; a build makes it in `memory-parts/staging/` and renames it in whole, so a name in the store is a complete, sealed part.
+The run links it as `part.<chain>.<first>-<last>.m.cow`, the name a remote part's descriptor takes, since a chain reads the two
+alike. The store holds one part of each (chain, first, last): a second build of it keeps the first.
+- The build fills a part instead of decoding the whole chain whenever an image of a prefix is offered and the node lays parts: it
+writes only the newer generations' pages, where a whole decode would write every page again. Its charge of the maintenance
+ledger is the newer generations' data bytes. A part a build left unfinished goes at the build's first pass, with the staged
+images.
+- A part's lease is held with its image's, for the VM's life, so neither goes while a VMM maps it. A restore whose image or part
+is gone at the lease fails the start retryable, as before. A restart takes an image's lease again from the run's link name but
+takes no part's lease: the part a VM's directory links has a second name, which the guard never evicts, so an adopted VMM's part
+stays without a lease.
+- The disk guard evicts idle filled parts after the idle images of the same filesystem, the least recently modified first, and
+never one a lease holds or another name links. A part is a serving form, as an image is: its removal invalidates nothing.
+- `into` of a flatten (which no design page details) is read as: the node makes the empty writer and names the chain it expects,
+and the remote process fills the generations `onto` names into the writer's payload, marks the pages they own data or zero in its
+map, and seals it naming the part. It refuses a layer of another chain, of another size, one that is not an empty writer, and a
+part of generations that are not consecutive.
 - A local resume and a create from a checkpoint plan first, then describe the checkpoint, then take the lease just before the launch
 admission. A lease that finds its image gone fails the start `artifact_unavailable` (retryable), with the operation `not_applied`.
 - The run links the image into its VM's chain directory as `flat-memory-<image id>`, and stands on that link as on an image. The
@@ -771,7 +794,9 @@ writes the entry, whoever decoded it.
 `read_first` comes from the chain document's recorded first reads (its `prefetch`).
 - The node reads a chain's document and objects from its publication store under the artifact root, where an encode writes them,
 and from the published store that a fetch fills.
-- Two metrics the design's list lacks are kept: `agentrun_flat_memory_build_failures_total` (builds that failed, a cancelled
-decode included) and `agentrun_maintenance_ledger_refused_total` (jobs the maintenance ledger refused).
+- Three metrics the design's list lacks are kept: `agentrun_flat_memory_build_failures_total` (builds that failed, a cancelled
+decode included), `agentrun_maintenance_ledger_refused_total` (jobs the maintenance ledger refused) and
+`agentrun_flat_memory_decoding` (the decodes running, which the design's list names). A filled part's build counts as a decode
+of its chain in all three.
 - The driver of each real backend reads `read_first` ahead. Its `burst_restores_at` gates the reads, and a value of 0 turns the
 read-ahead off as it turns the read advice off. The simulated backend reads nothing ahead.

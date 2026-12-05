@@ -195,6 +195,15 @@ impl<D: Driver> fmt::Debug for EngineParts<D> {
     }
 }
 
+/// The part of a chain of `total` generations above an image of its first `held`: its first
+/// and last generation, counted from the chain's base; none where the image holds none or all.
+pub(crate) fn part_after(held: usize, total: usize) -> Option<(u32, u32)> {
+    if held == 0 || held >= total {
+        return None;
+    }
+    Some((u32::try_from(held).ok()?, u32::try_from(total - 1).ok()?))
+}
+
 /// The engine's state, shared by every call and thread.
 pub(crate) struct Core<D: Driver> {
     pub(crate) settings: EngineSettings,
@@ -249,6 +258,8 @@ pub(crate) struct Core<D: Driver> {
     pub(crate) flat: Arc<crate::flat::FlatCatalog>,
     /// The chains the flat memory build wants.
     pub(crate) flat_builds: crate::flat::Builds,
+    /// The filled parts a restore lays over a flat memory image of a prefix of its chain.
+    pub(crate) parts: Arc<crate::flat::PartStore>,
     /// The disk guard's measurement.
     pub(crate) disk: Arc<dyn crate::flat::DiskMeter>,
     /// The bytes the maintenance jobs hold, and the room they are admitted by.
@@ -368,9 +379,11 @@ impl<D: Driver + 'static> Engine<D> {
         let started_ms = clock.now_ms();
         let lanes = Lanes::new(settings.lanes);
         let flat = crate::flat::FlatCatalog::open(std::slice::from_ref(&settings.data_dir))?;
+        let parts = crate::flat::PartStore::open(&settings.data_dir)?;
         let core = Core {
             flat,
             flat_builds: crate::flat::Builds::default(),
+            parts,
             ledger: crate::ledger::MaintenanceLedger::new(
                 Arc::clone(&disk),
                 settings.disk_watermarks,
@@ -439,8 +452,8 @@ impl<D: Driver + 'static> Engine<D> {
     }
 
     /// One pass of the disk guard over the flat memory images: each filesystem above
-    /// `capacity.disk.evict_above` gives up idle images toward `capacity.disk.evict_to`. The
-    /// lifecycle sweep runs it.
+    /// `capacity.disk.evict_above` gives up idle images toward `capacity.disk.evict_to`, then
+    /// idle filled parts. The lifecycle sweep runs it.
     pub fn guard_disk(&self) -> crate::flat::DiskGuardReport {
         let core = &self.core;
         if !core.flat.reconciled() {
@@ -448,6 +461,7 @@ impl<D: Driver + 'static> Engine<D> {
         }
         crate::flat::guard(
             &core.flat,
+            &core.parts,
             core.disk.as_ref(),
             core.settings.disk_watermarks,
         )
@@ -1113,9 +1127,21 @@ impl<D: Driver + 'static> Core<D> {
     fn offer_of(&self, chain: agentrun_identity::ChainIdentity) -> Option<crate::flat::Offer> {
         let (_, document) = self.chain_document(chain)?;
         let generations = crate::flat::GenerationNames::of_chain(&document);
-        self.flat
-            .offer(&generations)
-            .filter(|offer| offer.generations == generations.len())
+        let offer = self.flat.offer(&generations)?;
+        if offer.generations == generations.len() {
+            return Some(offer);
+        }
+        // An image of a prefix serves with the filled part of the newer generations laid over
+        // it, where the node lays parts and holds that one.
+        let (first, last) = part_after(offer.generations, generations.len())?;
+        if !self.assembly.lays_parts() {
+            return None;
+        }
+        let part = self.parts.find(chain, first, last)?;
+        Some(crate::flat::Offer {
+            part: Some(part),
+            ..offer
+        })
     }
 
     /// Takes the lease of the image a restore's plan chose, before the start's admission. An
@@ -1124,13 +1150,20 @@ impl<D: Driver + 'static> Core<D> {
         &self,
         offer: &crate::flat::Offer,
     ) -> Result<(crate::flat::FlatLease, crate::flat::MappedImage)> {
-        match self.flat.lease(offer.id) {
+        let leased = self
+            .flat
+            .lease(offer.id)
+            .and_then(|lease| match &offer.part {
+                Some(part) => self.parts.lease(part).map(|part| lease.with_part(part)),
+                None => Some(lease),
+            });
+        match leased {
             Some(lease) => Ok((lease, crate::flat::MappedImage::of(offer))),
             None => {
                 METRICS.flat_memory_misses_total.inc();
                 Err(EngineError::ArtifactUnavailable {
                     what: format!(
-                        "the flat memory image {} the restore chose is gone",
+                        "the flat memory image {} the restore chose, or its filled part, is gone",
                         offer.id
                     ),
                     location: snafu::location!(),

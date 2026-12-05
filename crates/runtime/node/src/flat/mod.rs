@@ -9,11 +9,14 @@
 //! - [`FlatCatalog`]: offers, leases, eviction and installs.
 //! - [`guard`]: the disk guard's eviction of idle images under disk pressure.
 //! - [`Builds`]: the chains the build wants, the most recently restored first.
+//! - [`PartStore`]: the filled parts of chains' newer generations, which a restore lays over an
+//!   image of the generations below them.
 
 mod build;
 mod catalog;
 mod disk;
 pub mod entry;
+mod parts;
 mod reconcile;
 
 use std::path::PathBuf;
@@ -25,6 +28,7 @@ pub use entry::{
     ENTRY_FILE, EntryFile, FlatEntry, GenerationNames, IMAGE_FILE, ImageId, ReadRun, STAGING_DIR,
     read_first_bound, read_first_of,
 };
+pub use parts::{FilledPart, PartLease, PartStore, PartsEvicted};
 
 /// The prefix of the name a run links its mapped image under, in the VM's chain directory: the
 /// image ID follows, so a restart finds what each adopted VMM maps.
@@ -39,6 +43,9 @@ pub struct MappedImage {
     pub image: PathBuf,
     /// The runs a restore of it reads first, which the driver reads ahead.
     pub read_first: Vec<ReadRun>,
+    /// The filled part of the chain's newer generations a restore lays over the image, where
+    /// the image holds a prefix of the chain.
+    pub part: Option<FilledPart>,
 }
 
 impl MappedImage {
@@ -48,6 +55,7 @@ impl MappedImage {
             id: offer.id,
             image: offer.image.clone(),
             read_first: offer.read_first.clone(),
+            part: offer.part.clone(),
         }
     }
 

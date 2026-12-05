@@ -950,6 +950,20 @@ impl LocalAssembly {
         if let Some(mapped) = memory {
             let image = vm.file(&mapped.link_name());
             link_file(&mapped.image, &image)?;
+            // An image of a prefix of the chain: the filled part of the newer generations lies
+            // over it, and the run maps the two as layered memory.
+            if let Some(part) = &mapped.part {
+                let layered = self.stand_on_part(vm, &image, part)?;
+                self.layered.lock().insert((sandbox, generation.0), layered);
+                return Ok(LaidOutRestore {
+                    spec,
+                    memory: RestoreMemory {
+                        image,
+                        lineage: Vec::new(),
+                    },
+                    mode: RestoreMode::Mmap,
+                });
+            }
             let layered = if self.settings.layered_memory {
                 Some(self.stand_on_image(vm.path(), &image)?)
             } else {
@@ -1285,6 +1299,48 @@ impl LocalAssembly {
             }
             _ => Ok(()),
         }
+    }
+
+    /// Lays the filled part `part` over the flat memory image `image` in `vm`: the image linked
+    /// as the base, the part linked under its part name, the run table of the two, and a writer
+    /// over the part for the next capture. Answers the memory a restore maps.
+    fn stand_on_part(
+        &self,
+        vm: &VmDir,
+        image: &Path,
+        part: &crate::flat::FilledPart,
+    ) -> Result<LayeredMemory, BoxError> {
+        if !self.settings.layered_memory {
+            return Err(boxed(EngineError::invalid(
+                "a filled part needs layered memory",
+            )));
+        }
+        let base = vm.file(MEMORY_BASE);
+        link_base(image, &base)?;
+        let head = part.link_name();
+        let layer = vm.file(&head);
+        link_file(&part.path, &layer)?;
+        let (table, _, chain) =
+            runs::of_chain(vm.path(), &head, None).map_err(chain_error("derive a run table"))?;
+        let bytes = table.encode().map_err(|error| invalid(error.to_string()))?;
+        let runs = vm.file(&runs_name(&head));
+        fs::write(&runs, bytes).map_err(io_error("write a run table", &runs))?;
+        if fs::symlink_metadata(vm.file(MEMORY_WRITER)).is_err() {
+            agentrun_chains::Writer::create(
+                vm.path(),
+                MEMORY_WRITER,
+                ParentKind::SealedDelta,
+                &head,
+                chain.size(),
+                self.settings.writer,
+            )
+            .map_err(chain_error("create a memory writer over a filled part"))?;
+        }
+        Ok(LayeredMemory {
+            base,
+            layers: vec![layer],
+            runs: Some(runs),
+        })
     }
 
     /// Stands a memory writer on the memory image `image` in the chain directory `dir`: the
@@ -2101,6 +2157,10 @@ impl StartAssembly for LocalAssembly {
         generation: ExecutionGeneration,
     ) -> Option<LayeredMemory> {
         self.layered.lock().remove(&(sandbox, generation.0))
+    }
+
+    fn lays_parts(&self) -> bool {
+        self.settings.layered_memory
     }
 
     fn held_memory(&self, checkpoint: &Path) -> Option<LayeredMemory> {

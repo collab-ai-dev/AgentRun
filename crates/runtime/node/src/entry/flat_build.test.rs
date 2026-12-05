@@ -23,6 +23,12 @@ fn seed_chain(node: &FakeNode, with_data: bool) -> ChainIdentity {
 
 /// [`seed_chain`] with data pages of `fill`: two fills, two chains of distinct objects.
 fn seed_chain_of(node: &FakeNode, with_data: bool, fill: u8) -> ChainIdentity {
+    seed_generations(node, with_data, &[fill])
+}
+
+/// [`seed_chain`] of one generation for each of `fills`, oldest first, each owning every page
+/// with data pages of its fill: chains of one first fill share their oldest generation.
+fn seed_generations(node: &FakeNode, with_data: bool, fills: &[u8]) -> ChainIdentity {
     let objects = node.settings.data_dir.join("published").join("objects");
     fs::create_dir_all(&objects).unwrap();
     let written = |bytes: &[u8], write: bool| {
@@ -40,15 +46,18 @@ fn seed_chain_of(node: &FakeNode, with_data: bool, fill: u8) -> ChainIdentity {
     for page in 0..PAGES {
         owned.set(page);
     }
-    let generation = Generation {
-        owned: written(&owned.encode(), true),
-        zero: written(&GenerationBitmap::new(PAGES).encode(), true),
-        data: GenerationData::Raw {
-            object: written(&vec![fill; (PAGES * PAGE_SIZE) as usize], with_data),
-        },
-        owned_pages: PAGES,
-        zero_pages: 0,
-    };
+    let generations: Vec<Generation> = fills
+        .iter()
+        .map(|fill| Generation {
+            owned: written(&owned.encode(), true),
+            zero: written(&GenerationBitmap::new(PAGES).encode(), true),
+            data: GenerationData::Raw {
+                object: written(&vec![*fill; (PAGES * PAGE_SIZE) as usize], with_data),
+            },
+            owned_pages: PAGES,
+            zero_pages: 0,
+        })
+        .collect();
     let frozen = MemoryChainDocument {
         minimum_reader_major: 2,
         subject: ArtifactId::new_v7(false, tenant()),
@@ -61,7 +70,7 @@ fn seed_chain_of(node: &FakeNode, with_data: bool, fill: u8) -> ChainIdentity {
             snapshot_format: "v1".into(),
             cpu_template: "none".into(),
         },
-        generations: vec![generation],
+        generations,
         state: written(b"vmm state", true),
         max_generation_depth: 8,
         producer: "test".into(),
@@ -553,4 +562,66 @@ fn a_build_reads_a_chain_s_objects_from_the_hydration_stores() {
     engine.core.flat_builds.note(chain, tenant());
     assert_eq!(engine.build_flat(&|| false).built, 1);
     assert!(node.remote.flattens.lock()[0].roots.contains(&hydrated));
+}
+
+#[test]
+fn a_chain_over_an_image_of_its_older_generations_gets_a_filled_part_and_maps_both() {
+    let node = FakeNode::layered();
+    serving(&node);
+    let engine = node.engine();
+    let core = &engine.core;
+    // The image of the base chain: one generation.
+    let base = seed_chain(&node, true);
+    core.flat_builds.note(base, tenant());
+    assert_eq!(engine.build_flat(&|| false).built, 1);
+    // A chain of two generations over it: the image holds its first.
+    let chain = seed_generations(&node, true, &[7, 9]);
+    assert!(core.plan_flat(Some(chain)).is_none(), "no part is held yet");
+    core.flat_builds.note(chain, tenant());
+    assert_eq!(engine.build_flat(&|| false).built, 1);
+    let job = node.remote.flattens.lock().last().cloned().unwrap();
+    assert_eq!(job.onto.as_ref().unwrap().generations, vec![1]);
+    let into = job.into.as_ref().unwrap();
+    assert_eq!(into.chain, chain.to_string());
+    assert_eq!(
+        catalog_images(&node),
+        1,
+        "no image of the whole chain is decoded"
+    );
+
+    let offer = core.plan_flat(Some(chain)).expect("the image and its part");
+    assert_eq!(offer.generations, 1);
+    let part = offer.part.clone().unwrap();
+    assert_eq!((part.chain, part.first, part.last), (chain, 1, 1));
+    // The lease holds the part as it holds the image.
+    let device = {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(core.parts.root()).unwrap().dev()
+    };
+    let (lease, mapped) = core.lease_flat(&offer).unwrap();
+    assert_eq!(mapped.part, Some(part.clone()));
+    assert_eq!(core.parts.evict(device, u64::MAX).parts, 0);
+    drop(lease);
+    assert_eq!(core.parts.evict(device, u64::MAX).parts, 1);
+    assert!(core.plan_flat(Some(chain)).is_none());
+}
+
+#[test]
+fn a_node_that_lays_no_part_decodes_the_whole_chain() {
+    let node = FakeNode::new();
+    serving(&node);
+    let engine = node.engine();
+    let base = seed_chain(&node, true);
+    engine.core.flat_builds.note(base, tenant());
+    assert_eq!(engine.build_flat(&|| false).built, 1);
+    let chain = seed_generations(&node, true, &[7, 9]);
+    engine.core.flat_builds.note(chain, tenant());
+    assert_eq!(engine.build_flat(&|| false).built, 1);
+    assert!(node.remote.flattens.lock().last().unwrap().into.is_none());
+    let offer = engine.core.plan_flat(Some(chain)).unwrap();
+    assert_eq!((offer.generations, offer.part), (2, None));
+}
+
+fn catalog_images(node: &FakeNode) -> usize {
+    node.engine().core.flat.view().len()
 }

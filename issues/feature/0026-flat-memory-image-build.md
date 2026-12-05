@@ -1,6 +1,6 @@
 ---
 id: 26
-title: "Flat memory image build: prefix images remain"
+title: "Flat memory image build: the settling loop's fill of a remote part remains"
 type: feature
 labels: [type/feature, area/node, area/remote, priority/p2]
 status: open
@@ -13,8 +13,9 @@ milestone: M3
 The node's flat memory catalog exists (issue 0025). It reconciles, offers, leases, installs a
 staged image and evicts under disk pressure. The build is now built too: the link of a published
 checkpoint's own image, the decode of a pushed or restored checkpoint's chain, and the driver's
-read-ahead of `read_first`, with the decode charged to the maintenance ledger. The rest of the
-design's "Build" section is not: restores of an image of a prefix.
+read-ahead of `read_first`, with the decode charged to the maintenance ledger, and restores over an
+image of a prefix with the filled part of the newer generations. Of the design's "Filled parts",
+only the settling loop's choice of a remote part to copy is not built.
 
 ## Motivation
 
@@ -44,6 +45,11 @@ Built (c458fc1 and the commits after it):
   its chain's objects are pinned, and it waits for the next pass when the ledger has no room. Root-disk exports and compactions
   take background charges too. Retirement runs only while the ledger is idle. A root-disk cut that copies its base is a
   foreground job.
+- Prefix images. A chain whose older generations have an image gets the newer ones filled into a part (`build_part` in
+  `crates/runtime/node/src/entry/flat_build.rs`, `FlattenJob::into` in `crates/runtime/remote/src/flatten.rs`), kept in the part
+  store (`crates/runtime/node/src/flat/parts.rs`). A restore lays the part over the image as layered memory
+  (`LocalAssembly::stand_on_part`), leases the two together, and the disk guard evicts idle parts after idle images. A backend
+  with no layered memory decodes whole chains instead.
 - The read-ahead. A restore that maps an image asks the driver to read the image's `read_first` runs ahead
   (`crates/runtime/node/src/restore/mod.rs`). Firecracker and Cloud Hypervisor read them with `POSIX_FADV_WILLNEED` in 128 KiB
   steps on a thread of their own (`crates/vmm/driver/src/read_ahead.rs`). One reading of an image stands for 2 s, and the reads
@@ -53,17 +59,14 @@ Not built:
 
 - The link of a node-configured template's startup checkpoint. It is never published, so no chain is encoded from its image
   and nothing indexes a link.
-- Restores of an image of a prefix of their chain (`Core::plan_flat` plans only whole chains). Such a restore also needs a
-  filled copy of the newer generations: a sealed memory layer over the image, laid out with a run table as the node's layered
-  restores are (`LayeredMemory`). The remote process refuses a flatten into a layer (`FlattenJob::into`, refused in
-  `crates/runtime/remote/src/flatten.rs`), so it cannot make that layer yet.
+- Filled parts of a remote part's descriptor: the settling loop that fills a part worth a copy for a running or paused guest
+  (`docs/node/memory/layers.md`, "Filled parts"), which no loop chooses yet. The part store and the restore over a part are
+  built; only the choice of a remote part to copy is not.
 
 ## Proposed solution
 
 1. Link: a node-configured template's startup checkpoint, once something encodes its chain from its image.
-2. A restore of an image of a prefix of its chain. The remote process first serves a flatten into a layer, writing the newer
-   generations as a sealed memory layer. The plan then offers the longest prefix image (the catalog's offer already answers it),
-   and the run lays that layer out over the image with its run table.
+2. The settling loop's fill of a remote part worth a copy, over the part store this issue added.
 
 ## Alternatives considered
 
@@ -77,6 +80,8 @@ None. Without a build the catalog serves only images a test installs.
 - [x] A startup checkpoint a push names at the `full` level is decoded ahead of every restored chain, and first where its
   template asks `flat_memory`; the disk guard evicts its image last.
 - [x] A decode takes a background charge of the maintenance ledger and waits for the next pass when the ledger has no room.
+- [x] A chain whose older generations have an image is served by that image and a filled part of the newer ones, built without
+  decoding the whole chain again.
 - [ ] A restore of an image reads its `read_first` runs ahead on a real backend. Built for both backends; not yet run on a
   KVM host.
 

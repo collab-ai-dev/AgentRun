@@ -273,6 +273,12 @@ pub trait StartAssembly: Send + Sync {
         MemoryForm::Image
     }
 
+    /// Whether a restore laid out here can lay a filled part of a chain's newer generations
+    /// over a flat memory image of the generations below them, as layered memory.
+    fn lays_parts(&self) -> bool {
+        false
+    }
+
     /// Whether this node serves a published closure's memory and disks from the remote
     /// process's devices ([`ServedClosure`]), so a fetch lays none of them out.
     fn serves_remote(&self) -> bool {
