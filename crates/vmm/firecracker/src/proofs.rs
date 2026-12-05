@@ -1,8 +1,9 @@
-//! The start-up proofs a node asks of its Firecracker binary that need no guest, each against the
-//! binary itself, never its version string: the data runs of a load (required), the discard of an
-//! `Async` drive and the direct I/O of a host block device (optional), and the memory device proof
-//! (optional), which boots a small guest. Each starts a VMM of its own in a directory the caller
-//! owns and ends it before it answers.
+//! The start-up proofs a node asks of its Firecracker binary, each against the binary itself, never
+//! its version string: the data runs of a load (required), the discard of an `Async` drive, the
+//! direct I/O of a host block device and the read advice a load keeps (optional), which need no
+//! guest; and the memory device, memory hotplug and pmem device proofs (optional), which boot a
+//! small guest. Each starts a VMM of its own in a directory the caller owns and ends it before it
+//! answers.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -15,8 +16,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::model::{
     BootSource, Drive, DriveEngine, HotplugMemory, HotplugMemoryStatus, HotplugMemoryUpdate,
-    HugePages, InstanceInfo, MachineConfig, MemBackend, MemBackendType, SnapshotCreate,
-    SnapshotLoad, SnapshotType, Topology, VmRunState, Vsock, VsockOverride,
+    HugePages, InstanceInfo, MachineConfig, MemBackend, MemBackendType, MemoryReadAdvice, Pmem,
+    ReadAdvice, SnapshotCreate, SnapshotLoad, SnapshotType, Topology, VmRunState, Vsock,
+    VsockOverride,
 };
 use crate::api::{ApiCall, ApiClient};
 use crate::error::{FirecrackerError, Result};
@@ -24,7 +26,7 @@ use crate::error::{FirecrackerError, Result};
 /// How long a proof's VMM has to listen.
 const LISTEN_WAIT: Duration = Duration::from_secs(2);
 /// The bound of a proof's request.
-const REQUEST_BOUND: Duration = Duration::from_secs(5);
+pub(crate) const REQUEST_BOUND: Duration = Duration::from_secs(5);
 /// `O_DIRECT` in a `flags:` line of `/proc/<pid>/fdinfo` (octal).
 #[cfg(target_arch = "aarch64")]
 const O_DIRECT_FLAG: u64 = 0o200000;
@@ -33,13 +35,20 @@ const O_DIRECT_FLAG: u64 = 0o40000;
 
 /// A VMM started for a proof, killed when dropped.
 #[derive(Debug)]
-struct ProofVmm {
+pub(crate) struct ProofVmm {
     child: Child,
-    client: ApiClient,
+    pub(crate) client: ApiClient,
 }
 
 impl ProofVmm {
-    fn start(binary: &Path, dir: &Path, flags: &[&str], runtime: &Handle) -> Result<Self> {
+    /// Starts `binary` with `flags` in `dir`, its API socket `dir/proof.sock`, and waits until it
+    /// listens.
+    pub(crate) fn start(
+        binary: &Path,
+        dir: &Path,
+        flags: &[&str],
+        runtime: &Handle,
+    ) -> Result<Self> {
         let socket = dir.join("proof.sock");
         let _ = fs::remove_file(&socket);
         let child = Command::new(binary)
@@ -74,7 +83,7 @@ impl ProofVmm {
         Ok(vmm)
     }
 
-    fn pid(&self) -> u32 {
+    pub(crate) fn pid(&self) -> u32 {
         self.child.id()
     }
 }
@@ -131,7 +140,7 @@ pub fn memory_runs(binary: &Path, dir: &Path, runtime: &Handle) -> Result<Memory
 }
 
 /// The topology of a proof's drive.
-const PROOF_TOPOLOGY: Topology = Topology {
+pub(crate) const PROOF_TOPOLOGY: Topology = Topology {
     physical_block_exp: 0,
     alignment_offset: 0,
     min_io_size: 0,
@@ -217,12 +226,85 @@ pub fn direct_io(binary: &Path, dir: &Path, device: &Path, runtime: &Handle) -> 
         .any(|flags| flags & O_DIRECT_FLAG != 0))
 }
 
+/// The read advice proof (optional): a VMM keeps advice for a load, asked before any load with
+/// `PUT /memory-read-advice` `random`; false where it refuses the request.
+pub fn read_advice(binary: &Path, dir: &Path, runtime: &Handle) -> Result<bool> {
+    let vmm = ProofVmm::start(binary, dir, &["--enable-pci"], runtime)?;
+    let advice = ApiCall::MemoryReadAdvice(MemoryReadAdvice {
+        advice: ReadAdvice::Random,
+    });
+    match vmm.client.call(&advice, &[], REQUEST_BOUND) {
+        Ok(_) => Ok(true),
+        Err(FirecrackerError::Fault { .. }) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// The requests that boot a proof's guest of one vCPU and 128 MiB on `kernel`, with dirty page
+/// tracking as `track_dirty_pages` and `devices` (a vsock a snapshot needs, a pmem device) before
+/// its start. With the tools drive `tools` as its read-only root, its shell spins as its init (the
+/// hotplug proof's command line); without one, the kernel stops at its missing root and spins in
+/// its panic loop. Either guest keeps writing its memory while it runs.
+pub(crate) fn probe_guest_calls(
+    kernel: &Path,
+    tools: Option<&Path>,
+    track_dirty_pages: bool,
+    devices: Vec<ApiCall>,
+) -> Vec<ApiCall> {
+    let mut calls = vec![
+        ApiCall::MachineConfig(MachineConfig {
+            vcpu_count: 1,
+            mem_size_mib: DEVICE_PROOF_MEM_MIB,
+            smt: false,
+            track_dirty_pages,
+        }),
+        ApiCall::BootSource(BootSource {
+            kernel_image_path: kernel.display().to_string(),
+            boot_args: if tools.is_some() {
+                hotplug_boot_args()
+            } else {
+                "console=off panic=0".to_owned()
+            },
+        }),
+    ];
+    if let Some(tools) = tools {
+        calls.push(ApiCall::Drive(Drive {
+            drive_id: "tools".into(),
+            path_on_host: tools.display().to_string(),
+            is_root_device: false,
+            is_read_only: true,
+            io_engine: DriveEngine::Sync,
+            rate_limiter: None,
+            num_queues: None,
+            discard: false,
+            blk_size: 4096,
+            topology: PROOF_TOPOLOGY,
+        }));
+    }
+    calls.extend(devices);
+    calls.push(ApiCall::InstanceStart);
+    calls
+}
+
+/// Sends a proof guest's boot requests in order; answers which one failed.
+pub(crate) fn boot_probe_guest(
+    vmm: &ProofVmm,
+    calls: &[ApiCall],
+) -> std::result::Result<(), String> {
+    for call in calls {
+        vmm.client
+            .call(call, &[], REQUEST_BOUND)
+            .map_err(|error| format!("boot ({}): {error}", call.name()))?;
+    }
+    Ok(())
+}
+
 /// The memory device proof's guest: one vCPU and 128 MiB, which its snapshot's memory file holds.
-const DEVICE_PROOF_MEM_MIB: u64 = 128;
+pub(crate) const DEVICE_PROOF_MEM_MIB: u64 = 128;
 /// How long the proof's guest runs before it is paused, so its memory holds written pages.
-const DEVICE_PROOF_RUN: Duration = Duration::from_millis(300);
+pub(crate) const DEVICE_PROOF_RUN: Duration = Duration::from_millis(300);
 /// The vsock CID of the proof's guest.
-const DEVICE_PROOF_CID: u32 = 3;
+pub(crate) const DEVICE_PROOF_CID: u32 = 3;
 
 /// The memory device proof (optional): a snapshot loads with its memory file on a block device.
 /// A small guest is booted on `kernel` (no drive; its kernel stops at its missing root), paused
@@ -365,12 +447,13 @@ fn snapshot_then_load(
 
 /// A loop device over a file, read-only, detached when dropped.
 #[derive(Debug)]
-struct LoopDevice {
-    path: PathBuf,
+pub(crate) struct LoopDevice {
+    pub(crate) path: PathBuf,
 }
 
 impl LoopDevice {
-    fn attach(file: &Path) -> std::result::Result<LoopDevice, String> {
+    /// Attaches a loop device over `file`, read-only.
+    pub(crate) fn attach(file: &Path) -> std::result::Result<LoopDevice, String> {
         let out = Command::new("losetup")
             .args(["--find", "--show", "--read-only"])
             .arg(file)
@@ -401,6 +484,58 @@ impl Drop for LoopDevice {
             .stderr(Stdio::null())
             .status();
     }
+}
+
+/// The size of the pmem device proof's backing.
+const PMEM_PROOF_BYTES: u64 = 2 << 20;
+
+/// The pmem device proof (optional): a VM boots on `kernel` (with the tools drive `tools` where
+/// the node names one) with a read-only pmem device over a loop device of 2 MiB, which the VMM
+/// sizes with `BLKGETSIZE64`, and runs. Answers what it found, or why it fails. The VM, the loop
+/// device and its backing are gone before it answers.
+pub fn pmem_device(
+    binary: &Path,
+    kernel: &Path,
+    tools: Option<&Path>,
+    dir: &Path,
+    runtime: &Handle,
+) -> std::result::Result<String, String> {
+    fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+    let backing = dir.join("pmem.img");
+    fs::File::create(&backing)
+        .and_then(|file| file.set_len(PMEM_PROOF_BYTES))
+        .map_err(|error| format!("{}: {error}", backing.display()))?;
+    let answer = (|| {
+        let device = LoopDevice::attach(&backing)?;
+        // The VMM ends before the loop device is detached.
+        let vmm = ProofVmm::start(binary, dir, &["--enable-pci"], runtime)
+            .map_err(|error| format!("the proof's VMM did not start: {error}"))?;
+        let pmem = ApiCall::Pmem(Pmem {
+            id: "proof".into(),
+            path_on_host: device.path.display().to_string(),
+            root_device: false,
+            read_only: true,
+        });
+        boot_probe_guest(&vmm, &probe_guest_calls(kernel, tools, false, vec![pmem]))?;
+        let info: InstanceInfo = vmm
+            .client
+            .get(&ApiCall::GetInstanceInfo, REQUEST_BOUND)
+            .map_err(|error| format!("read the VM's state: {error}"))?;
+        if info.state != InstanceInfo::RUNNING {
+            return Err(format!(
+                "the VM is {}, not {}",
+                info.state,
+                InstanceInfo::RUNNING
+            ));
+        }
+        Ok(format!(
+            "a VM runs with a pmem device over {} of {} MiB",
+            device.path.display(),
+            PMEM_PROOF_BYTES >> 20
+        ))
+    })();
+    let _ = fs::remove_file(&backing);
+    answer
 }
 
 /// The step the memory hotplug proofs plug and unplug, in MiB.
@@ -574,8 +709,13 @@ pub struct KeptProof {
 /// The key a proof's answer is kept under: each file's path, size and modification time, so a
 /// replaced binary or kernel is proved again.
 pub fn proof_key(binary: &Path, kernel: &Path) -> std::io::Result<String> {
+    files_key(&[binary, kernel])
+}
+
+/// The key of `files`: each one's path, size and modification time, in order.
+pub fn files_key(files: &[&Path]) -> std::io::Result<String> {
     let mut key = String::new();
-    for path in [binary, kernel] {
+    for path in files {
         let meta = fs::metadata(path)?;
         let modified = meta
             .modified()?

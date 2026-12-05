@@ -17,8 +17,11 @@
 //!   Linux.
 //! - [`slow_steps`]: the watch of slow restore steps.
 //! - [`hinting`]: the free page hinting run that sheds a booted guest's free pages.
-//! - [`proofs`]: the start-up proofs a node asks of its binary that need no guest: the data runs of
-//!   a load, the discard of an `Async` drive and the direct I/O of a host block device.
+//! - [`proofs`], [`rounds_proof`]: the start-up proofs a node asks of its binary: the data runs of
+//!   a load, the discard of an `Async` drive, the direct I/O of a host block device and the read
+//!   advice of a load, which need no guest; the memory device, memory hotplug, pmem device, rounds
+//!   and pagemap proofs, which boot a small guest. [`start_proofs`] runs, as the node decides its
+//!   capabilities, each one that needs no node host, as its setting asks, and keeps what held.
 
 #![deny(unsafe_code)]
 
@@ -39,8 +42,10 @@ pub mod plan;
 pub mod process;
 pub mod proofs;
 pub mod rounds;
+pub mod rounds_proof;
 pub mod slow_steps;
 pub mod spawn;
+pub mod start_proofs;
 pub mod vcpu_proof;
 mod vm;
 pub mod written;
