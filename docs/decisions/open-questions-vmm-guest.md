@@ -45,6 +45,19 @@ series' memory, restore, pause and stock proofs boot their guest with `pci=nomsi
 the rate a guest sees, and the interrupt routes a restore gives at once are proved by unit tests only, until an x86_64
 or bare-metal aarch64 host runs them.
 
+**Found since**, on that host (Lima `vz` on an Apple M3; the Lima VM runs Linux 7.0 as the guest's hypervisor): a
+completion's interrupt is lost, not its request. A guest with one raw disk loses its first read in about half its boots:
+the VMM served the read (`vm.counters` names one 4 KiB read), and the hypervisor's vGIC holds the device's LPI pending
+and enabled on vCPU 0 while the guest waits, through a pause and a resume of the VM. With the VMM's threads on one CPU
+no boot of 8 lost it; on two CPUs 1 of 10, and 2 of 10 beside busy tasks, so it is not the halted vCPU's wake-up.
+`pci=nomsi` is no remedy for a guest that uses its devices: Cloud Hypervisor's PCI host node maps no INTx (its
+`interrupt-map` is empty), so no virtio-pci device has an interrupt (with `console=hvc0 pci=nomsi` a guest prints
+nothing), and the acceptance artifacts' Cloud Hypervisor kernel has no PL011 driver (with `console=ttyAMA0` it prints
+nothing either). Firecracker's virtio-mmio devices take wired SPIs and lose none (its runs on the same host pass).
+**Reading taken**: a limit of the nested host, below the node and the VMM; Cloud Hypervisor on aarch64 stays not
+qualified ([vmm/host-qualification.md](../vmm/host-qualification.md#supported-hosts)), and the node's Cloud Hypervisor
+scenarios wait for an x86_64 or bare-metal aarch64 host.
+
 ## Found while running the acceptance scenarios on real KVM
 
 ### The KVM check on an arm64 host

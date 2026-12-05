@@ -39,7 +39,7 @@ unimplemented when a template names it.
 |---|---|---|
 | x86_64, hardware virtualization (VT-x or AMD-V) | Linux (the sentry included), Android | Linux (the sentry included), Windows (UEFI), macOS (UEFI; Apple's licence is the operator's matter, [guest/README.md](../guest/README.md#profiles-and-dispatch)) |
 | x86_64, PVM (no hardware virtualization) | Linux only ([vmm/pvm.md](pvm.md)) | Not qualified: refused `host.virt` |
-| aarch64 | Linux, without the address space switcher, so no sentry guest | Not qualified |
+| aarch64 | Linux, without the address space switcher, so no sentry guest | Not qualified (on a nested aarch64 host its virtio-pci devices lose MSI completions: [decisions/open-questions-vmm-guest.md](../decisions/open-questions-vmm-guest.md#runtime-proofs-on-a-nested-aarch64-host)) |
 
 ## Feature matrix
 
