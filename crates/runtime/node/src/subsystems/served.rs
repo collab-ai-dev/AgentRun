@@ -214,6 +214,12 @@ impl ServedRuns {
         }
     }
 
+    /// Whether the run of `sandbox` at `generation` holds backings it opened: from its layout
+    /// until its VMM exits or its start unwinds, whatever its row's state.
+    pub(crate) fn holds(&self, sandbox: SandboxId, generation: ExecutionGeneration) -> bool {
+        self.runs.lock().contains_key(&(sandbox, generation.0))
+    }
+
     /// Whether a backing of the run of `sandbox` at `generation` ended.
     pub(crate) fn ended(&self, sandbox: SandboxId, generation: ExecutionGeneration) -> bool {
         self.runs

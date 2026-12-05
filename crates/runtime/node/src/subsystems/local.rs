@@ -2210,6 +2210,12 @@ impl StartAssembly for LocalAssembly {
             .and_then(|served| served.memory_node(sandbox, generation))
     }
 
+    fn holds_backings(&self, sandbox: SandboxId, generation: ExecutionGeneration) -> bool {
+        self.served
+            .as_ref()
+            .is_some_and(|served| served.holds(sandbox, generation))
+    }
+
     fn release_checkpoint(&self, directory: &Path) -> Result<(), BoxError> {
         let name = hold_name(directory)?;
         match Hold::open(&self.root, &name) {

@@ -285,6 +285,13 @@ pub trait StartAssembly: Send + Sync {
         false
     }
 
+    /// Whether the run of `sandbox` at `generation` holds backings of the remote process that
+    /// its layout opened and nothing has given back yet: a start or a restore holds them
+    /// before its row runs.
+    fn holds_backings(&self, _sandbox: SandboxId, _generation: ExecutionGeneration) -> bool {
+        false
+    }
+
     /// The memory device the restore laid out for the run of `sandbox` at `generation` maps,
     /// where its closure's memory is served; none maps the image.
     fn memory_device(

@@ -13,7 +13,6 @@ use agentrun_identity::SandboxId;
 use agentrun_node::Engine;
 use agentrun_node::subsystems::RemoteChannel;
 use agentrun_node_channel::remote::v1 as wire;
-use agentrun_node_store::NodeState;
 use agentrun_remote::keeper::{EndReason, KeeperSettings, Observed, ProcessState};
 use agentrun_remote::{BackingKey, BackingKind, Keeper};
 use agentrun_vmm_driver::Driver;
@@ -91,9 +90,9 @@ impl BackingKeepers {
             else {
                 continue;
             };
-            let held = engine.get(sandbox).is_ok_and(|view| {
-                view.state() == NodeState::Running && view.generation().0 == summary.execution
-            });
+            // A start or a restore holds its backings before its row runs: its VM may run on
+            // them already.
+            let held = engine.holds_backings(sandbox, summary.execution);
             if held {
                 observed.push(Observed {
                     key: BackingKey {

@@ -45,11 +45,15 @@ fn a_run_opens_its_backings_and_closes_them_when_its_vmm_exits() {
     let vm = VmDir::at(&vm_dir);
     let generation = ExecutionGeneration(3);
     let closure = closure();
+    assert!(!runs.holds(sandbox(), generation));
     let node = runs
         .open_memory(sandbox(), generation, &closure)
         .unwrap()
         .unwrap();
     assert_eq!(runs.memory_node(sandbox(), generation), Some(node));
+    // The run holds its backings from its layout, before any VMM runs it.
+    assert!(runs.holds(sandbox(), generation));
+    assert!(!runs.holds(sandbox(), ExecutionGeneration(4)));
     let base = runs
         .open_disk(&vm, sandbox(), generation, &closure, &closure.disks[0])
         .unwrap();
@@ -85,6 +89,7 @@ fn a_run_opens_its_backings_and_closes_them_when_its_vmm_exits() {
         ]
     );
     assert_eq!(runs.memory_node(sandbox(), generation), None);
+    assert!(!runs.holds(sandbox(), generation));
     // A second exit of the same VMM closes nothing.
     runs.release(backend);
     assert_eq!(backings.closed.lock().len(), 2);

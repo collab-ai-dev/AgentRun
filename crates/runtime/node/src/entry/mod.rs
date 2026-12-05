@@ -632,6 +632,28 @@ impl<D: Driver + 'static> Engine<D> {
         Ok(self.view(entry))
     }
 
+    /// Whether an execution of this node holds the remote process's backings of the run of
+    /// `sandbox` at `execution`: the run opened them and has not given them back (a start or a
+    /// restore holds them before its row runs), or its row runs at that generation (a run a
+    /// restart adopted).
+    pub fn holds_backings(&self, sandbox: SandboxId, execution: u64) -> bool {
+        if self
+            .core
+            .assembly
+            .holds_backings(sandbox, ExecutionGeneration(execution))
+        {
+            return true;
+        }
+        self.core
+            .row_any(&sandbox)
+            .ok()
+            .flatten()
+            .is_some_and(|entry| {
+                entry.state == NodeState::Running
+                    && entry.record.execution_generation.0 == execution
+            })
+    }
+
     pub(crate) fn view(&self, entry: Arc<SandboxEntry>) -> SandboxView {
         let since = self
             .core
