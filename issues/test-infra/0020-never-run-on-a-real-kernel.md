@@ -61,3 +61,24 @@ context and pacer with unit tests only.
 - `docs/guest/linux-agent.md`, `docs/guest/boot-contract.md`, `docs/sentry/confinement.md` ("Dumps"),
   `docs/sentry/io-and-pseudo-files.md`, `docs/sentry/switcher-kernel.md`
 - Issues 0010, 0017
+
+## Progress
+
+Two rows have a run against a real kernel: the Lima VM's own, `7.0.0-44-generic` (aarch64),
+at `9172e0d` plus the tests below. That kernel is a host's, not the boot contract's guest kernel,
+but these rows read and write only the kernel's ordinary files and ioctls, which are the same.
+
+| Row | Test | Result |
+|---|---|---|
+| Guest diagnostics recorder | `diagnostics::tests::a_look_over_a_real_kernel_s_files_reads_every_field` (Linux only, no root; runs in every Linux test run): one look over the real `/proc`, `/sys/devices/system/cpu/online`, `/` and the test's own cgroup v2 directory, at a watermark of 0 | Passes. The cgroup was `user.slice/user-501.slice/session-4.scope`, whose `memory.max` reads `max`, so the fall back to `MemTotal` ran too. The test's own `/proc/self/stat` line parses to its `comm`, state `R`, the real parent and an RSS within a factor 2 of `VmRSS` (a wrong page size would be 4 or more) |
+| `ReclaimGuest` steps | `reclaim::tests::the_steps_run_over_a_real_kernel` (Linux only, `#[ignore]`: needs root and drops the host's page cache, compacts its memory, trims its filesystems): `Sync`, `DropCaches`, `CompactMemory`, `Fstrim` through `KernelReclaim` | Passes as root: every step `ran` (370 ms, 1,284 ms, 2,309 ms, 424 ms); file pages 11,607,646,208 to 127,983,616 bytes; the trim took `/`, `/boot` and `/boot/efi` (ext4, ext4, vfat) and discarded 29,423,772,160 bytes |
+
+The whole `agentrun-linux-agent` lib suite also ran natively on that kernel: 154 passed, the one
+ignored above. `cargo clippy -p agentrun-linux-agent --all-targets -- -D warnings` there is clean.
+
+Still without a real run:
+- Guest DAMON reclaim: the VM's kernel has `# CONFIG_DAMON is not set`, so the context and pacer
+  need the boot contract's guest kernel, booted on Firecracker with `agentrun_reclaim_min_age_ms=`
+  (the agent starts the reclaim itself) and a look at the DAMON sysfs from inside it.
+- Sentry dump and file answers: the switcher host (issue 0017).
+

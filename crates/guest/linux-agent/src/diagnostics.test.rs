@@ -425,3 +425,114 @@ fn a_request_for_the_sentries_with_none_answers_an_empty_list() {
     );
     recorder.forget();
 }
+
+/// The test's own cgroup, where cgroup v2 is mounted and its memory controller reaches it.
+#[cfg(target_os = "linux")]
+fn own_cgroup() -> Option<std::path::PathBuf> {
+    let text = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let path = text.lines().find_map(|line| line.strip_prefix("0::"))?;
+    let dir = Path::new("/sys/fs/cgroup").join(path.trim_start_matches('/'));
+    dir.join("memory.current").exists().then_some(dir)
+}
+
+/// Needs Linux: a look over the files a real kernel writes, this host's own, reads every field
+/// where the fakes put it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_look_over_a_real_kernel_s_files_reads_every_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let workload = own_cgroup();
+    let recorder = Recorder::new(
+        DiagnosticsPaths {
+            proc: "/proc".into(),
+            cpu_online: "/sys/devices/system/cpu/online".into(),
+            workload: workload.clone(),
+            root: "/".into(),
+            sentry_index: dir.path().join("index"),
+        },
+        Arc::new(GuardShared::default()),
+        Arc::new(OomRecord::default()),
+    );
+    let mut asked = request(0);
+    asked.top_n = 3;
+    asked.include_cmdline = Some(true);
+    recorder.request(&asked, ANSWER_MOST);
+    let mut sampler = Sampler::default();
+    recorder.look_now(&mut sampler);
+    let answer = recorder.request(&asked, ANSWER_MOST);
+    recorder.forget();
+    assert_eq!(
+        answer.samples.len(),
+        1,
+        "a watermark of 0 samples every look"
+    );
+    let sample = &answer.samples[0];
+    let memory = &sample.memory;
+    assert!(memory.total_bytes > 0, "{memory:?}");
+    for part in [
+        memory.free_bytes,
+        memory.available_bytes,
+        memory.anon_bytes,
+        memory.cached_bytes,
+        memory.slab_bytes,
+    ] {
+        assert!(part > 0 && part <= memory.total_bytes, "{memory:?}");
+    }
+    let parallel = std::thread::available_parallelism().map_or(1, |n| n.get() as u64);
+    assert!(
+        sample.online_cpus >= parallel,
+        "{} online",
+        sample.online_cpus
+    );
+    assert!(sample.uptime_ms > 0);
+    assert!(sample.procs_running >= 1, "the look itself runs");
+    assert!(sample.process_count >= 3 && sample.thread_count >= sample.process_count);
+    assert!(sample.cpu.busy_permille <= 1000, "{:?}", sample.cpu);
+    assert!(sample.top.len() >= 3, "{:?}", sample.top);
+    for process in &sample.top {
+        assert!(process.pid > 0 && !process.comm.is_empty(), "{process:?}");
+        assert_eq!(process.state.len(), 1, "{process:?}");
+        assert!(process.threads >= 1, "{process:?}");
+    }
+    assert!(sample.top[0].rss_bytes > 0, "{:?}", sample.top[0]);
+    assert!(
+        sample.top[0]
+            .cmdline
+            .as_ref()
+            .is_some_and(|c| !c.is_empty()),
+        "{:?}",
+        sample.top[0]
+    );
+    let total = sample.root_total_bytes.unwrap();
+    assert!(total > 0 && sample.root_used_bytes.unwrap() <= total);
+    match (&workload, &sample.workload) {
+        (Some(_), Some(cgroup)) => {
+            assert!(cgroup.current_bytes > 0, "{cgroup:?}");
+            assert!(cgroup.limit_bytes > 0, "{cgroup:?}");
+            assert!(cgroup.anon_bytes + cgroup.file_bytes > 0, "{cgroup:?}");
+        }
+        (None, None) => {}
+        (asked, read) => panic!("the cgroup {asked:?} read as {read:?}"),
+    }
+    // This process's own line, against what the kernel says of it elsewhere.
+    let own = parse_proc_stat(
+        std::process::id(),
+        &std::fs::read_to_string("/proc/self/stat").unwrap(),
+    )
+    .unwrap();
+    let comm = std::fs::read_to_string("/proc/self/comm").unwrap();
+    assert_eq!(own.comm, comm.trim_end_matches('\n'));
+    assert_eq!(own.state, "R");
+    assert_eq!(own.ppid, u64::from(std::os::unix::process::parent_id()));
+    assert!(own.threads >= 1);
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let rss_kib = meminfo_field(&status, "VmRSS") / 1024;
+    // The same counter in pages and in KiB, read moments apart: a page size other than the
+    // kernel's would be a factor of 4 or more.
+    let ratio = own.rss_bytes as f64 / (rss_kib * 1024) as f64;
+    assert!(
+        (0.5..2.0).contains(&ratio),
+        "rss {} against VmRSS {rss_kib} KiB",
+        own.rss_bytes
+    );
+}

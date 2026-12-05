@@ -333,3 +333,69 @@ fn a_guest_with_no_reclaim_answers_unsupported() {
     let response = reclaim.run(&request(&[ReclaimStep::StopReclaim], 1000, None), &[]);
     assert_eq!(response.steps[0].outcome, ReclaimResult::Unsupported);
 }
+
+/// Needs Linux and root, and changes the host it runs on: the steps over the kernel's own files
+/// write back its dirty pages, drop its page cache, compact its memory and trim its writable
+/// filesystems, as a guest's reclaim does.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "needs root; drops the host's page cache, compacts its memory and trims its filesystems"]
+fn the_steps_run_over_a_real_kernel() {
+    let reclaim = Reclaim::new(
+        Arc::new(KernelReclaim),
+        ReclaimPaths::of_guest(),
+        Arc::default(),
+    );
+    let file = || file_pages(&std::fs::read_to_string("/proc/meminfo").unwrap());
+    let before = file();
+    let response = reclaim.run(
+        &ReclaimGuestRequest {
+            generation: 1,
+            steps: vec![
+                ReclaimStep::Sync,
+                ReclaimStep::DropCaches,
+                ReclaimStep::CompactMemory,
+                ReclaimStep::Fstrim,
+            ],
+            step_budget_ms: 60_000,
+            trim_round: None,
+        },
+        &[],
+    );
+    let after = file();
+    let points = trim_points(
+        &parse_mountinfo(&std::fs::read_to_string("/proc/self/mountinfo").unwrap()),
+        &[],
+    );
+    eprintln!("file pages {before} -> {after} bytes; trim points {points:?}");
+    for step in &response.steps {
+        eprintln!(
+            "{:?}: {:?} in {} ms, {:?} bytes",
+            step.step, step.outcome, step.elapsed_ms, step.bytes
+        );
+    }
+    let outcome = |wanted: ReclaimStep| {
+        response
+            .steps
+            .iter()
+            .find(|step| step.step == wanted)
+            .map(|step| step.outcome)
+    };
+    for step in [
+        ReclaimStep::Sync,
+        ReclaimStep::DropCaches,
+        ReclaimStep::CompactMemory,
+    ] {
+        assert_eq!(outcome(step), Some(ReclaimResult::Ran), "{step:?}");
+    }
+    // A filesystem whose device discards nothing refuses the trim as unsupported.
+    assert!(
+        matches!(
+            outcome(ReclaimStep::Fstrim),
+            Some(ReclaimResult::Ran | ReclaimResult::Unsupported)
+        ),
+        "{:?}",
+        response.steps
+    );
+    assert!(after < before, "the drop gave back no file page");
+}
