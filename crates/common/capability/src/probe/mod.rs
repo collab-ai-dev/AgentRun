@@ -31,6 +31,14 @@ pub trait Prober {
     fn warnings(&self) -> Vec<String> {
         Vec::new()
     }
+
+    /// The kernel precondition of `capability`, probed before its proof is taken: a crate that
+    /// proves a capability asks it first, so a host without the precondition runs no proof.
+    /// Present, with nothing to probe, unless the prober knows one.
+    fn precondition(&self, capability: HostCapability) -> ProbeOutcome {
+        let _ = capability;
+        ProbeOutcome::present("no kernel precondition")
+    }
 }
 
 /// A path a VMM account must be able to use, and how.
@@ -161,6 +169,25 @@ impl Prober for HostProber {
         #[cfg(not(target_os = "linux"))]
         {
             Vec::new()
+        }
+    }
+
+    /// The kernel part of a capability's probe alone, whatever proof the prober was handed:
+    /// present with nothing to probe for a capability whose answer is its proof alone.
+    fn precondition(&self, capability: HostCapability) -> ProbeOutcome {
+        #[cfg(target_os = "linux")]
+        {
+            match capability.spec().source {
+                ProbeSource::Proof => ProbeOutcome::present("no kernel precondition"),
+                ProbeSource::Kernel | ProbeSource::Binary | ProbeSource::KernelAndProof => {
+                    linux::probe(self, capability)
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = capability;
+            ProbeOutcome::not_linux()
         }
     }
 }
