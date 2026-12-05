@@ -277,6 +277,10 @@ fn run_one(scenario: &Scenario, body: fn() -> Outcome) -> Verdict {
                 "needs-linux",
                 reason[crate::real::REAL_ONLY.len()..].to_owned(),
             ),
+            Ok(Ok(Err(reason))) if reason.starts_with(crate::real::NEEDS_HOST) => (
+                "needs-host",
+                reason[crate::real::NEEDS_HOST.len()..].to_owned(),
+            ),
             Ok(Ok(Err(reason))) => ("fail", reason),
             Ok(Err(panic)) => ("fail", format!("panicked: {}", message(&*panic))),
             Err(_) => (
@@ -321,10 +325,11 @@ fn write_scoreboard(path: &PathBuf, verdicts: &[Verdict], clock_gap: f64) -> std
         clock_gap > 0.0
     ));
     text.push_str(&format!(
-        "  \"counts\": {{\"pass\": {}, \"fail\": {}, \"needs-linux\": {}, \"sim-only\": {}, \"unbuilt\": {}}},\n",
+        "  \"counts\": {{\"pass\": {}, \"fail\": {}, \"needs-linux\": {}, \"needs-host\": {}, \"sim-only\": {}, \"unbuilt\": {}}},\n",
         count("pass"),
         count("fail"),
         count("needs-linux"),
+        count("needs-host"),
         count("sim-only"),
         count("unbuilt")
     ));
@@ -418,6 +423,9 @@ pub fn main(catalog: Vec<Scenario>) -> ! {
                             format!("ignored, simulated backend only: {}", verdict.reason)
                         }
                         "unbuilt" => format!("ignored, not built yet: {}", verdict.reason),
+                        "needs-host" => {
+                            format!("ignored, needs a larger host: {}", verdict.reason)
+                        }
                         _ => format!("ignored, needs Linux/KVM: {}", verdict.reason),
                     };
                     let mut out = std::io::stdout().lock();
@@ -437,7 +445,12 @@ pub fn main(catalog: Vec<Scenario>) -> ! {
     let passed = verdicts.iter().filter(|v| v.status == "pass").count();
     let linux = verdicts
         .iter()
-        .filter(|v| matches!(v.status, "needs-linux" | "sim-only" | "unbuilt"))
+        .filter(|v| {
+            matches!(
+                v.status,
+                "needs-linux" | "needs-host" | "sim-only" | "unbuilt"
+            )
+        })
         .count();
     if !failed.is_empty() {
         println!("\nfailures:\n");

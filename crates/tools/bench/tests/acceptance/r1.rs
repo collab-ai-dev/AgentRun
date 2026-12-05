@@ -1436,16 +1436,20 @@ async fn futures_join<F: std::future::Future>(futures: impl Iterator<Item = F>) 
 }
 
 fn burst_simulated() -> Outcome {
+    // `AGENTRUN_ACCEPTANCE_BURST` sizes the burst below 50 to find where a host stops serving
+    // it; the scenario as named is 50.
+    let count = std::env::var("AGENTRUN_ACCEPTANCE_BURST")
+        .ok()
+        .and_then(|text| text.parse().ok())
+        .unwrap_or(50u32);
+    // The node starts as many of them at once as its starts lane holds: at least its floor.
+    crate::real::needs_cpus(
+        usize::try_from(count.min(agentrun_node_config::CPU_SIZED_MIN)).unwrap_or(usize::MAX),
+    )?;
     let node = node()?;
     let client = node.client()?;
     node.block_on(async {
         let request = crate::steps::boot_request()?;
-        // `AGENTRUN_ACCEPTANCE_BURST` sizes the burst below 50 to find where a host stops
-        // serving it; the scenario as named is 50.
-        let count = std::env::var("AGENTRUN_ACCEPTANCE_BURST")
-            .ok()
-            .and_then(|text| text.parse().ok())
-            .unwrap_or(50u32);
         let started = std::time::Instant::now();
         let answers = futures_join((0..count).map(|_| client.create_sandbox(&request))).await;
         eprintln!(
@@ -1453,6 +1457,9 @@ fn burst_simulated() -> Outcome {
             started.elapsed().as_millis()
         );
         let mut ids = Vec::new();
+        // The retryable refusals, by their code and message, so an unserved burst says why.
+        let mut refused: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
         for answer in answers {
             match answer {
                 Ok(sandbox) => {
@@ -1463,11 +1470,20 @@ fn burst_simulated() -> Outcome {
                     );
                     ids.push(id_of(&sandbox)?);
                 }
-                Err(error) if error.body().is_some_and(|body| body.retryable) => {}
+                Err(error) if error.body().is_some_and(|body| body.retryable) => {
+                    *refused.entry(error.to_string()).or_default() += 1;
+                }
                 Err(error) => return Err(format!("a create failed: {error}")),
             }
         }
-        ensure!(!ids.is_empty(), "no create of the burst was served");
+        eprintln!(
+            "{} of {count} creates served; refused: {refused:?}",
+            ids.len()
+        );
+        ensure!(
+            !ids.is_empty(),
+            "no create of the burst was served; refused: {refused:?}"
+        );
         ensure!(
             node.live_vmms() == ids.len(),
             "{} VMMs for {} sandboxes",

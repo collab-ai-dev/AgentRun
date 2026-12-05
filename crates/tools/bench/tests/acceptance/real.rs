@@ -48,6 +48,10 @@ pub const SIM_ONLY: &str = "simulated backend only: ";
 /// backend's guests hold no bytes.
 pub const REAL_ONLY: &str = "a real backend only: ";
 
+/// The prefix of the answer of a scenario a real backend runs only on a host of more logical
+/// CPUs than this one has.
+pub const NEEDS_HOST: &str = "a larger host only: ";
+
 /// The backend a run's nodes run over.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
@@ -123,6 +127,20 @@ pub fn needs_real(why: &str) -> Result<(), String> {
     } else {
         Err(format!("{REAL_ONLY}{why}"))
     }
+}
+
+/// Answers a scenario that starts `guests` guests of one vCPU at once, on a real backend, as not
+/// runnable where the host has fewer logical CPUs than that: each start's VMM and guest keep a CPU
+/// busy while they load and wake, so on fewer CPUs the starts slow past their budgets and the
+/// result says nothing about the code. The simulated backend's guests take no CPU.
+pub fn needs_cpus(guests: usize) -> Result<(), String> {
+    let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    if !is_real() || cpus >= guests {
+        return Ok(());
+    }
+    Err(format!(
+        "{NEEDS_HOST}{guests} guests start at once and the host has {cpus} logical CPUs"
+    ))
 }
 
 /// What a real backend's nodes are made of.

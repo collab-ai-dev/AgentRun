@@ -44,17 +44,54 @@ r2.replica-loss         fail  152.0 s  (rerun) 503 capacity_unavailable: the nod
 
 Same run: R1 30 of 34 pass; R2 15 of 21 pass.
 
+## Measurements (2026-12-06)
+
+Firecracker on the Lima VM (6 logical CPUs, 14 GiB), `r1.burst.simulated-50` with its burst sized
+by `AGENTRUN_ACCEPTANCE_BURST`; the scenario now tallies its retryable refusals:
+
+| Burst | Answered in | Served | Refused |
+|---|---|---|---|
+| 6 | 14.2 s | 6 | none |
+| 12 | 100.5 s | 12 | none |
+| 20 | 63.0 s | 0 | 20 `HOST_PRESSURE: the host is at critical pressure` |
+| 50 (four runs) | 63.0 s | 0 or 1 | 19 or 20 `HOST_PRESSURE`, 30 `LEDGER_SHORT: vCPU short` |
+
+At 20 the node admitted every create. Its 20 VMMs stayed runnable for 58 s (21 to 25 runnable
+threads on 6 CPUs, each VMM at 20 to 100 % of a CPU) while host memory available fell by only
+900 MiB. Every attempt's budget then ran out ("the attempt's budget ran out" in the node's log), and
+the cell's retries found the vCPU ledger at its ceiling (critical pressure). The node's starts lane
+holds at least 32 places (one per CPU, from 32 to 256), so on a host with fewer than 32 CPUs it
+starts more guests at once than it has CPUs. Here, under nested KVM, that slows the guests' boots
+far past the create budget instead of only delaying the last answer. Memory was never short.
+
+## Harness check (2026-12-06)
+
+`crate::real::needs_cpus` (`crates/tools/bench/tests/acceptance/real.rs`) answers a scenario as
+`needs-host`, with the reason, on a real backend where the host has fewer logical CPUs
+(`available_parallelism`) than the guests the scenario starts at once: for
+`r1.burst.simulated-50`, its burst capped at the starts lane's floor (32); for `r2.replica-loss`,
+its two bursts of 8 (16). The runner reports `needs-host` like `needs-linux` (ignored, not failed)
+and counts it on the scoreboard. The simulated backend always runs both.
+
+```text
+r1.burst.simulated-50 needs-host 0.0 32 guests start at once and the host has 6 logical CPUs
+r2.replica-loss needs-host 0.0 16 guests start at once and the host has 6 logical CPUs
+r1.burst.simulated-50 pass 20.65            (AGENTRUN_ACCEPTANCE_BURST=6)
+```
+
+On macOS, on the simulated backend, both still pass.
+
 ## Proposed next steps
 
 1. Run both scenarios on a bare-metal host (issue 0017).
-2. If they pass there, have the harness check available cores before these scenarios and mark them
-   `needs-host` with the reason instead of failing.
+2. Done: the harness checks available CPUs before these scenarios and marks them `needs-host`
+   with the reason instead of failing (see "Harness check").
 3. If they fail there, open bugs.
 
 ## Acceptance criteria
 
 - [ ] Both scenarios pass on a release-class host, or bugs are opened for their failures.
-- [ ] On an undersized host the harness reports them as not runnable, with the reason.
+- [x] On an undersized host the harness reports them as not runnable, with the reason.
 
 ## References
 

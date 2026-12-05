@@ -592,6 +592,9 @@ fn redis_loss() -> Outcome {
 }
 
 fn replica_loss() -> Outcome {
+    // Two bursts of eight creates, one on each replica.
+    const BURST: usize = 8;
+    crate::real::needs_cpus(2 * BURST)?;
     let mut cell = cell(3, 2)?;
     let surviving = cell.client(0)?;
     // The dead replica's callers keep what an ambiguous answer lists, so the check can find it.
@@ -611,7 +614,7 @@ fn replica_loss() -> Outcome {
                 .ok()?;
             Some(runtime.block_on(async move {
                 let mut handles = Vec::new();
-                for _ in 0..8 {
+                for _ in 0..BURST {
                     let client = client.clone();
                     let request = request.clone();
                     handles.push(tokio::spawn(async move {
