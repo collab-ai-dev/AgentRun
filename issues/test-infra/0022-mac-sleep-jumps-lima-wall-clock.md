@@ -63,12 +63,15 @@ and marks the run.
 
 `crates/tools/bench/tests/acceptance/runner.rs`:
 
-- Each scenario and the whole run record `clock_gap`: how far the wall clock (`SystemTime`)
-  moved beyond the monotonic clock (`Instant`, which neither macOS nor Linux moves during a
-  sleep) while it ran. The scoreboard carries `"clock_gap"` per scenario and, at the top,
-  `"clock_gap"` and `"clock_jumped"` (past `CLOCK_GAP`, 2 s); the run's output says so in a line.
-  A clock step (by NTP, or by a VM's resync at a wake) is marked the same way, as it voids the
-  same deadlines.
+- A watcher thread compares the wall clock (`SystemTime`) with the monotonic clock (`Instant`,
+  which neither macOS nor Linux moves during a sleep) every `CLOCK_TICK` (0.5 s) and counts each
+  step of the wall clock past `CLOCK_JUMP` (2 s) within one tick. Each scenario and the run record
+  `clock_gap`, the seconds the wall clock stepped while they ran; the scoreboard's top carries
+  `"clock_gap"` and `"clock_jumped"`, and the run's output says so in a line. A step that a clock
+  set makes (by NTP, or by a VM's resync at a wake) is marked the same way, as it voids the same
+  deadlines. A drift is not: on the Lima VM the wall clock ran 2.2 % ahead of the monotonic clock
+  through a real R3 run (0.6 s over 27 s, 2.3 s over the run), which a comparison of a run's two
+  ends would have marked on every run there; the watcher marks none of it.
 - On macOS the runner spawns `caffeinate -dims -w <its pid>` at its start: the host stays awake
   until the runner ends. Checked: during `cargo test -p agentrun-bench --test acceptance --
   r1.lifecycle.exec` a `caffeinate -dims -w <pid>` ran, and none was left after.
@@ -76,6 +79,8 @@ and marks the run.
 The reading is recorded in `docs/decisions/open-questions-node.md` beside the harness's own. A run
 in the Lima VM is kept awake from the Mac's side: `caffeinate -dims limactl shell agentrun -- …`.
 A closed lid on battery still sleeps (`-s` holds on AC power only); such a run is the one the
-scoreboard marks. Not yet seen: a run that actually spanned a sleep (the mark is computed, never
-observed in the field).
+scoreboard marks. Checked in the Lima VM: a simulated `r1.lifecycle` run whose wall clock was set 10 s ahead and
+back (`date -s`) recorded `clock_gap` 20.19 and `clock_jumped: true`, the two steps on the two
+scenarios they fell in (10.2 s and 9.99 s), and said so in its output. A run across a real sleep
+is not yet seen.
 

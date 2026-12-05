@@ -7,15 +7,17 @@
 //! bounds how many run at once; other flags of the standard harness are accepted and ignored.
 //!
 //! A host that sleeps during a run (a Mac, or the VM a Mac runs) pauses the run and moves its wall
-//! clock on at the wake, so every wall-clock deadline passes at once and every timing is void. The
-//! scoreboard records, for the run and for each scenario, how far the wall clock moved beyond the
-//! monotonic clock (which a sleep does not move), and says when that passed [`CLOCK_GAP`]. On
-//! macOS the runner holds `caffeinate` for its own life, so the host stays awake while it runs (a
-//! closed lid on battery still sleeps).
+//! clock on at the wake, so every wall-clock deadline passes at once and every timing is void. A
+//! watcher compares the wall clock with the monotonic clock (which a sleep does not move) every
+//! [`CLOCK_TICK`] and counts each step of the wall clock past [`CLOCK_JUMP`] (a drift, which a VM's
+//! clock shows by a few percent, is no step); the scoreboard records the steps, for the run and
+//! for each scenario. On macOS the runner holds `caffeinate` for its own life, so the host stays
+//! awake while it runs (a closed lid on battery still sleeps).
 
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -116,39 +118,46 @@ pub struct Verdict {
     pub status: &'static str,
     pub reason: String,
     pub seconds: f64,
-    /// How far the wall clock moved beyond the monotonic clock while it ran, in seconds.
+    /// The seconds the wall clock stepped away from the monotonic clock while it ran.
     pub clock_gap: f64,
 }
 
-/// A gap between the wall clock and the monotonic clock past which a run is marked: the host
-/// slept, or the wall clock was stepped.
-pub const CLOCK_GAP: Duration = Duration::from_secs(2);
+/// How often the watcher compares the two clocks.
+pub const CLOCK_TICK: Duration = Duration::from_millis(500);
 
-/// The two clocks at a start.
-#[derive(Clone, Copy)]
-struct Clocks {
-    wall: SystemTime,
-    monotonic: Instant,
+/// A step of the wall clock away from the monotonic clock within one tick past which it counts:
+/// the host slept, or the wall clock was set.
+pub const CLOCK_JUMP: Duration = Duration::from_secs(2);
+
+/// The milliseconds of every step the watcher counted since the run began.
+static STEPPED_MS: AtomicU64 = AtomicU64::new(0);
+
+/// The seconds the wall clock stepped since the run began.
+fn stepped() -> f64 {
+    STEPPED_MS.load(Ordering::Acquire) as f64 / 1000.0
 }
 
-impl Clocks {
-    fn now() -> Clocks {
-        Clocks {
-            wall: SystemTime::now(),
-            monotonic: Instant::now(),
-        }
-    }
-
-    /// How far the wall clock moved beyond the monotonic clock since the start, in seconds (a
-    /// wall clock stepped back counts too).
-    fn gap(&self) -> f64 {
-        let monotonic = self.monotonic.elapsed().as_secs_f64();
-        let wall = match SystemTime::now().duration_since(self.wall) {
-            Ok(moved) => moved.as_secs_f64(),
-            Err(back) => -back.duration().as_secs_f64(),
-        };
-        (wall - monotonic).abs()
-    }
+/// Starts the watcher: every tick, the wall clock's move beyond the monotonic clock's (either
+/// way) counts where it passes [`CLOCK_JUMP`].
+fn watch_clocks() {
+    let _ = std::thread::Builder::new()
+        .name("clock-watcher".to_owned())
+        .spawn(|| {
+            let (mut wall, mut monotonic) = (SystemTime::now(), Instant::now());
+            loop {
+                std::thread::sleep(CLOCK_TICK);
+                let (now_wall, now_monotonic) = (SystemTime::now(), Instant::now());
+                let moved = match now_wall.duration_since(wall) {
+                    Ok(moved) => moved.as_secs_f64(),
+                    Err(back) => -back.duration().as_secs_f64(),
+                };
+                let step = (moved - now_monotonic.duration_since(monotonic).as_secs_f64()).abs();
+                if step > CLOCK_JUMP.as_secs_f64() {
+                    STEPPED_MS.fetch_add((step * 1000.0) as u64, Ordering::AcqRel);
+                }
+                (wall, monotonic) = (now_wall, now_monotonic);
+            }
+        });
 }
 
 /// On macOS, keeps the host awake while this process lives: `caffeinate` waits for its end.
@@ -246,7 +255,7 @@ fn message(panic: &(dyn std::any::Any + Send)) -> String {
 /// failure; its thread is left behind, as a hung run's would be.
 fn run_one(scenario: &Scenario, body: fn() -> Outcome) -> Verdict {
     let started = Instant::now();
-    let clocks = Clocks::now();
+    let stepped_before = stepped();
     let (sender, receiver) = mpsc::channel();
     let spawned = std::thread::Builder::new()
         .name(scenario.id.to_owned())
@@ -282,7 +291,7 @@ fn run_one(scenario: &Scenario, body: fn() -> Outcome) -> Verdict {
         status,
         reason,
         seconds: started.elapsed().as_secs_f64(),
-        clock_gap: clocks.gap(),
+        clock_gap: stepped() - stepped_before,
     }
 }
 
@@ -305,7 +314,7 @@ fn write_scoreboard(path: &PathBuf, verdicts: &[Verdict], clock_gap: f64) -> std
     text.push_str(&format!("  \"host\": {},\n", json_text(&host)));
     text.push_str(&format!(
         "  \"clock_gap\": {clock_gap:.2},\n  \"clock_jumped\": {},\n",
-        clock_gap > CLOCK_GAP.as_secs_f64()
+        clock_gap > 0.0
     ));
     text.push_str(&format!(
         "  \"counts\": {{\"pass\": {}, \"fail\": {}, \"needs-linux\": {}, \"sim-only\": {}, \"unbuilt\": {}}},\n",
@@ -363,7 +372,7 @@ pub fn main(catalog: Vec<Scenario>) -> ! {
         .unwrap_or(2)
         .max(1);
     keep_awake();
-    let clocks = Clocks::now();
+    watch_clocks();
     println!("\nrunning {} tests", chosen.len());
     let verdicts: Arc<Mutex<Vec<Verdict>>> = Arc::default();
     let queue: Arc<Mutex<std::collections::VecDeque<Scenario>>> =
@@ -436,10 +445,10 @@ pub fn main(catalog: Vec<Scenario>) -> ! {
             println!("    {}", verdict.id);
         }
     }
-    let clock_gap = clocks.gap();
-    if clock_gap > CLOCK_GAP.as_secs_f64() {
+    let clock_gap = stepped();
+    if clock_gap > 0.0 {
         println!(
-            "\nthe wall clock moved {clock_gap:.0} s beyond the monotonic clock: the host slept or its clock was stepped during the run, so its timings and wall-clock deadlines are void; the scoreboard marks the scenarios it reached"
+            "\nthe wall clock stepped {clock_gap:.0} s away from the monotonic clock: the host slept or its clock was set during the run, so its timings and wall-clock deadlines are void; the scoreboard marks the scenarios it reached"
         );
     }
     let path = scoreboard_path();
