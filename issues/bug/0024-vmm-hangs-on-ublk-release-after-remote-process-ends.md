@@ -83,3 +83,23 @@ end or by the next process's take-back.
   and 26 `/dev/ublkb*` devices before the restart, none after). This clears the environment only;
   the product defect (a VMM over ublk devices hangs on exit once the remote process is gone, and the
   devices are not deleted) stays open.
+
+## Progress
+
+**The harness's cleanup now ends a real node's VMMs first.** `Node::drop`
+(`crates/tools/bench/tests/acceptance/node.rs`) `SIGKILL`s every VMM of the node's cgroup tree and
+waits at most 10 s for their leaves to empty (`RealHost::end_vmms` in `real.rs`) before it stops
+the control, network and remote processes. A VMM therefore exits while the remote process still
+serves its memory and disk devices, so its last `bdev_release` flushes against a live server
+instead of waiting on a folio no server will ever unlock, which is what left the zombies.
+
+The product path is unchanged, as the design intends: a device whose server dies is kept, never
+deleted, so a new remote process can recover it (`UBLK_F_USER_RECOVERY`), and a stopping process
+leaves its kept devices with their records for the next one to delete. The cleanup that removes a
+node's directory removes those records too, so devices a run leaves can still stay on the host
+until reboot. Deleting them needs either the harness to run the node's remote process once more
+before it removes the directory (its start deletes recorded devices whose server is gone) or a
+`DEL_DEV` of the recorded IDs; neither is verified yet.
+
+Not yet verified: a real Firecracker R3 run on the Lima VM, then `ps` and `ls /dev/ublkb*`.
+

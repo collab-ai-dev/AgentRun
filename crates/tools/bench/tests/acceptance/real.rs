@@ -732,6 +732,17 @@ impl RealHost {
         !pids.is_empty()
     }
 
+    /// `SIGKILL`s every VMM and waits at most `bound` for their leaves to empty.
+    pub fn end_vmms(&self, bound: Duration) {
+        for vmm in self.live() {
+            self.crash(vmm);
+        }
+        let deadline = Instant::now() + bound;
+        while Instant::now() < deadline && !self.live().is_empty() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     /// Arms kill point `name` in the running control process.
     pub fn kill_point(&self, name: &'static str) -> Result<KillPoint, String> {
         match self.control.load(Ordering::SeqCst) {

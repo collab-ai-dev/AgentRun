@@ -870,6 +870,11 @@ impl Node {
 
 impl Drop for Node {
     fn drop(&mut self) {
+        // A real node's VMMs end first, while its remote process still serves their devices: a
+        // VMM whose memory or disk device lost its server cannot finish its exit.
+        if let Host::Real(host) = &self.host {
+            host.end_vmms(Duration::from_secs(10));
+        }
         self.stop();
         match &self.host {
             Host::Sim(host) => {
