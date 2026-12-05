@@ -223,5 +223,14 @@ device is bound. A `memory.device` alias links the node, a `memory.base` device 
 incarnation, and the writer stands on the descriptor. The device ends with the VMM, so the seal keeps the layer as the VMM wrote
 it, with no plan copying gap pages from the base. The checkpoint keeps no base. Instead it carries the closure's served record,
 which the run directory keeps from its layout, so a restore opens the closure's devices again: disks lay their held chain over
-the device, and memory lays its held layers over it. Publishing such a checkpoint as an extension of the served chain is not
-built; its memory takes the blob path.
+the device, and memory lays its held layers over it.
+
+Such a checkpoint is published as extensions of the closure's chains. **Reading taken**: before it sends or rounds anything
+over a closure, the node holds the closure's chains whole in its publication store. It writes each chain's document from the
+served record and fetches each object the store lacks from the durable origin, by the copy the closure's grants name. The seal
+stands a hole of the chain's size for `memory.base` and for the image of each drive whose held chain lies over a served disk,
+so the artifact's layout names the file each chain stands for. The memory's held layers are encoded as one generation over the
+chain the device served, published as a sealed chain; a drive's sealed deltas become content-named layers over the served
+disk's chain. Memory over a served chain that no plan extends refuses the publication: it is never sent as its hole. A target
+drops a served record the closure carries, which names the source's devices, and writes its own from the root it imported. A
+guest running over the devices takes its rounds over the served chain.

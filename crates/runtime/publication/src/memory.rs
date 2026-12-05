@@ -84,8 +84,8 @@ fn stored(object: &ChainObject) -> StoredObject {
     }
 }
 
-/// Every object `document` names, each once.
-fn document_objects(document: &MemoryChainDocument) -> Vec<StoredObject> {
+/// Every object `document` names, each once: what a store must hold to hold the chain whole.
+pub fn document_objects(document: &MemoryChainDocument) -> Vec<StoredObject> {
     let mut out: Vec<StoredObject> = Vec::new();
     let mut push = |object: &ChainObject| {
         if !out.iter().any(|o| o.name == object.name) {
@@ -467,6 +467,127 @@ pub fn encode_over(
         vmm,
         generations,
         state,
+        max_generation_depth: MAX_GENERATION_DEPTH,
+        producer: input.producer.to_owned(),
+        prefetch: Vec::new(),
+    }
+    .freeze()
+    .context(FormatSnafu {
+        what: "a memory chain document",
+    })?;
+    finish(store, document)
+}
+
+/// A layered checkpoint's memory over a served chain: the layers its hold keeps over the
+/// memory device, encoded as one generation over the chain the device served.
+#[derive(Clone, Debug)]
+pub struct LayersOver<'a> {
+    /// The chain the device served; the store holds its document.
+    pub parent: ChainIdentity,
+    /// The directory of the layers.
+    pub dir: &'a Path,
+    /// The newest layer's name.
+    pub head: &'a str,
+    /// A file of the chain's size in place of the device the layers stood on: only the pages a
+    /// layer owns are read, never this.
+    pub base: &'a Path,
+    /// The guest's regions, whose pages the parent's must number.
+    pub regions: &'a [Region],
+    /// The VMM.
+    pub vmm: VmmIdentity,
+    /// The VMM state file.
+    pub state: &'a Path,
+    /// How the data is stored.
+    pub compression: Compression,
+    /// The artifact the chain realizes, of the parent's tenant.
+    pub subject: ArtifactId,
+    /// The producer build the document names.
+    pub producer: &'a str,
+}
+
+/// Encodes the layers `input` names as one more generation of the chain the guest's memory
+/// device served: the generation owns each page a layer owns, read from the newest layer that
+/// holds it, a page a layer owns as zero stored as zero. Nothing of the parent is read.
+pub fn encode_layers_over(
+    store: &PublicationStore,
+    input: &LayersOver<'_>,
+    stop: &Stop,
+) -> Result<EncodedMemory> {
+    let parent = stored_document(store, input.parent)?;
+    if parent.subject.tenant() != input.subject.tenant() {
+        return refused(format!(
+            "a parent chain whose subject is {}",
+            parent.subject
+        ));
+    }
+    let pages = input
+        .regions
+        .iter()
+        .map(|r| r.len / PAGE_SIZE)
+        .fold(0u64, u64::saturating_add);
+    let chain = DiskChain::from_head(input.dir, input.head).context(ChainSnafu)?;
+    if pages == 0 || parent.total_pages() != pages || chain.size() != pages * PAGE_SIZE {
+        return refused(format!(
+            "layers of {} bytes over a chain of {} pages for regions of {pages} pages",
+            chain.size(),
+            parent.total_pages()
+        ));
+    }
+    if parent.generations.len() + 1 > usize::from(MAX_GENERATION_DEPTH) {
+        return TooLargeSnafu {
+            reason: "a memory chain at its deepest",
+        }
+        .fail();
+    }
+    if input.compression != Compression::None
+        && (pages * PAGE_SIZE).div_ceil(FRAME_BYTES) > MAX_FRAMES
+    {
+        return TooLargeSnafu {
+            reason: "compressed memory above 1 TiB",
+        }
+        .fail();
+    }
+    let reader = ChainReader::open(&chain, input.base).context(ChainSnafu)?;
+    let mut owned = vec![0u64; pages.div_ceil(64) as usize];
+    let mut position = 0;
+    while let Some(map) = reader.map(position) {
+        stop.check()?;
+        for (block, _) in map.owned() {
+            if let Some(word) = owned.get_mut((block / 64) as usize) {
+                *word |= 1 << (block % 64);
+            }
+        }
+        position += 1;
+    }
+    let runs = page_runs(&owned, pages);
+    let (staged, out) = store.create_staged("generation")?;
+    let generation = encode_generation(
+        store,
+        &GenerationInput {
+            source: &Pages::Chain {
+                reader: &reader,
+                runs,
+            },
+            path: input.dir,
+            pages,
+            compression: input.compression,
+            owned_only: true,
+        },
+        &staged,
+        out,
+        stop,
+    );
+    let _ = std::fs::remove_file(&staged);
+    let generation = generation?;
+    let mut generations = parent.generations.clone();
+    generations.push(generation);
+    let document = MemoryChainDocument {
+        minimum_reader_major: CHAIN_MAJOR,
+        subject: input.subject,
+        regions: input.regions.to_vec(),
+        vmm: input.vmm.clone(),
+        generations,
+        state: link_state(store, input.state)?,
         max_generation_depth: MAX_GENERATION_DEPTH,
         producer: input.producer.to_owned(),
         prefetch: Vec::new(),

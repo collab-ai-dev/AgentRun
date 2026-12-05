@@ -309,21 +309,66 @@ fn first_parent<D: Driver + 'static>(
                 tracing::debug!(%sandbox, %checkpoint, "a guest over another tenant's checkpoint takes no round");
                 return None;
             }
-            let chain = crate::entry::create::load_checkpoint(core, &checkpoint)
-                .ok()
+            let record = crate::entry::create::load_checkpoint(core, &checkpoint).ok();
+            // A closure restored over the remote process's devices names its chain in its
+            // served record, and the node holds it whole before its rounds lie over it.
+            let served = record.as_ref().and_then(|record| {
+                crate::subsystems::ServedClosure::read(std::path::Path::new(&record.directory))
+                    .ok()
+                    .flatten()
+            });
+            let chain = record
+                .as_ref()
                 .and_then(|record| {
                     record
                         .memory_chain
                         .as_ref()
                         .and_then(crate::entry::encode::identity_of)
+                })
+                // A checkpoint the node published itself: the chain its encode made.
+                .or_else(|| crate::entry::publish::published_memory_chain(core, &checkpoint))
+                .or_else(|| {
+                    served
+                        .as_ref()
+                        .and_then(|closure| closure.memory.as_ref())
+                        .map(|chain| ChainIdentity::from_bytes(*chain.document.as_bytes()))
                 });
+            let held = |chain: ChainIdentity| {
+                core.publication.holds_chain(chain)
+                    || served.as_ref().is_some_and(|closure| {
+                        hold_served(core, closure, artifact.tenant(), sandbox)
+                            && core.publication.holds_chain(chain)
+                    })
+            };
             match chain {
-                Some(chain) if core.publication.holds_chain(chain) => Some(Some(chain)),
+                Some(chain) if held(chain) => Some(Some(chain)),
                 _ => {
                     tracing::debug!(%sandbox, %checkpoint, "the chain a guest's memory lies over is not held whole; it takes no round");
                     None
                 }
             }
+        }
+    }
+}
+
+/// How long a handoff waits for the chains its guest's served closure stands on before its
+/// rounds, which it takes only over a chain the node holds whole.
+const SERVED_HOLD_BOUND_MS: i64 = 20_000;
+
+/// Holds the chains of the served closure a guest stands on whole, so its rounds lie over them;
+/// answers whether that held.
+fn hold_served<D: Driver + 'static>(
+    core: &Core<D>,
+    closure: &crate::subsystems::ServedClosure,
+    tenant: agentrun_identity::TenantId,
+    sandbox: agentrun_identity::SandboxId,
+) -> bool {
+    let deadline = u64::try_from(core.now_ms().saturating_add(SERVED_HOLD_BOUND_MS)).unwrap_or(0);
+    match crate::entry::served_hold::hold_served(core, closure, tenant, deadline) {
+        Ok(_) => true,
+        Err(error) => {
+            tracing::info!(%sandbox, %error, "the chains a guest's served closure stands on are not held");
+            false
         }
     }
 }

@@ -672,3 +672,157 @@ fn an_object_the_root_grants_a_copy_is_fetched_by_that_copy() {
     // An object no copy is granted for is keyed by its name.
     assert_eq!(super::granted_key(&[], name), name.to_string());
 }
+
+#[test]
+fn a_served_record_a_closure_carries_is_dropped_for_the_one_its_root_serves() {
+    let node = FakeNode::new();
+    let mut remote = published(&node);
+    // The source's checkpoint stood on devices of its own: its record travels as a file.
+    let carried = node.dir.path().join("carried");
+    std::fs::create_dir_all(&carried).unwrap();
+    let source = crate::subsystems::ServedClosure {
+        source: "sha256:source".to_owned(),
+        grants: Vec::new(),
+        memory: None,
+        disks: Vec::new(),
+    };
+    std::fs::write(
+        carried.join(crate::subsystems::SERVED_CLOSURE),
+        serde_json::to_vec(&source).unwrap(),
+    )
+    .unwrap();
+    remote
+        .files
+        .extend(node.remote.publish_dir(&carried, "carried"));
+    let engine = node.engine();
+    let id = sandbox();
+    engine
+        .create_from_remote(remote_request(&node, id, &remote), remote.clone())
+        .unwrap();
+    // The root serves nothing: the closure keeps no served record.
+    let record = crate::entry::create::load_checkpoint(&engine.core, &remote.artifact_id).unwrap();
+    let directory = PathBuf::from(&record.directory);
+    assert!(
+        crate::subsystems::ServedClosure::read(&directory)
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// A sandbox restored with its template disk served by the remote process and its memory a
+/// file of the closure: the node, the sandbox, the drive and the disk's chain.
+fn over_a_served_disk() -> (FakeNode, agentrun_identity::SandboxId, u32, RemoteDisk) {
+    let node = FakeNode::served();
+    let (mut remote, disk, _, drive) = published_chain(&node, false);
+    remote.served = Some(ServedClosure {
+        source: "sha256:0123".to_owned(),
+        grants: Vec::new(),
+        memory: None,
+        disks: Vec::new(),
+    });
+    let id = sandbox();
+    node.engine()
+        .create_from_published(
+            remote_request(&node, id, &remote),
+            remote,
+            vec![disk.clone()],
+        )
+        .unwrap();
+    (node, id, drive, disk)
+}
+
+/// The disk plan an encode step names, wherever the step's JSON holds it.
+fn disk_plan(value: &serde_json::Value) -> Option<serde_json::Value> {
+    match value {
+        serde_json::Value::Object(map) => map
+            .get("disk")
+            .filter(|plan| !plan.is_null())
+            .cloned()
+            .or_else(|| map.values().find_map(disk_plan)),
+        serde_json::Value::Array(items) => items.iter().find_map(disk_plan),
+        _ => None,
+    }
+}
+
+#[test]
+fn a_checkpoint_over_a_served_disk_is_published_as_layers_over_the_served_chain() {
+    let (node, id, drive, disk) = over_a_served_disk();
+    let engine = node.engine();
+    let artifact = engine
+        .snapshot(
+            id,
+            crate::SnapshotRequest {
+                mutation: crate::testing::mutation(),
+                hook_timeout_ms: None,
+            },
+        )
+        .unwrap()
+        .artifact_id;
+    // The seal stood a hole of the chain's size for the drive's image, beside the closure's
+    // served record.
+    let record = crate::entry::create::load_checkpoint(&engine.core, &artifact).unwrap();
+    let directory = PathBuf::from(&record.directory);
+    let image = std::fs::metadata(directory.join(image_name(drive))).unwrap();
+    let document = agentrun_artifact_format::DiskChainDocument::decode(&disk.document).unwrap();
+    assert_eq!(image.len(), document.virtual_size);
+    let served = crate::subsystems::ServedClosure::read(&directory)
+        .unwrap()
+        .unwrap();
+    assert_eq!(served.disks[0].drive, drive);
+    let fetches = node.remote.fetches.load(Ordering::SeqCst);
+
+    engine
+        .ensure_publication(crate::entry::publish::tests::order(
+            artifact,
+            agentrun_identity::OperationId::new_create(),
+        ))
+        .unwrap();
+    engine.turn_publication(artifact).unwrap();
+    // The served chain's layers were fetched into the store once, and the disk's plan lays the
+    // checkpoint's deltas over that chain, standing for the drive's image.
+    assert_eq!(node.remote.fetches.load(Ordering::SeqCst), fetches + 1);
+    let store = crate::entry::maintenance::publication_store(&node.settings).unwrap();
+    for layer in &document.document().lowers {
+        assert!(store.holds(&layer.name, layer.encoded_size));
+    }
+    let steps = node.publisher.state.lock().steps.clone();
+    let plan = steps.iter().find_map(disk_plan).expect("a disk plan");
+    let local = &plan["local"];
+    assert_eq!(local["file"], image_name(drive), "{plan}");
+    assert!(local["base"]["chain"].is_string(), "{plan}");
+    assert_eq!(local["content_names"], true, "{plan}");
+    assert!(!local["deltas"].as_array().unwrap().is_empty(), "{plan}");
+}
+
+#[test]
+fn a_start_that_opens_no_served_device_refuses_a_disk_the_checkpoint_stands_a_hole_for() {
+    let (node, id, drive, _) = over_a_served_disk();
+    let engine = node.engine();
+    let artifact = engine
+        .snapshot(
+            id,
+            crate::SnapshotRequest {
+                mutation: crate::testing::mutation(),
+                hook_timeout_ms: None,
+            },
+        )
+        .unwrap()
+        .artifact_id;
+    let record = crate::entry::create::load_checkpoint(&engine.core, &artifact).unwrap();
+    let directory = PathBuf::from(&record.directory);
+    let saved = crate::testing::FakeDriver::saved_vm(&directory).unwrap();
+    let local = node.local.as_ref().unwrap();
+    let error = crate::subsystems::StartAssembly::lay_out_cold_boot(
+        local.as_ref(),
+        sandbox(),
+        agentrun_identity::ExecutionGeneration(1),
+        &directory,
+        &saved,
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains(&format!("drive {drive}")),
+        "{error}"
+    );
+}

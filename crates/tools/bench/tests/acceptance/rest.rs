@@ -130,6 +130,13 @@ fn named() -> Vec<Scenario> {
         )
         .within(Duration::from_secs(900)),
         Scenario::run(
+            "named.rounds-differential.restored-here",
+            "R1",
+            "The rounds differential of a guest restored on the node that published its checkpoint",
+            rounds_differential_restored_here,
+        )
+        .within(Duration::from_secs(900)),
+        Scenario::run(
             "named.live-policy-update-refused",
             "R1",
             "A live network policy update on a node with no native network is refused before any side effect; the binding stands",
@@ -636,6 +643,78 @@ fn rounds_differential_restored() -> Outcome {
     crate::node::until("the snapshot's source ends", SETTLE, || {
         cell.live_vmms() == 1
     })?;
+    differential(&cell, &client, &id)
+}
+
+/// The rounds differential of a guest restored on the node that took and published its
+/// snapshot: the other node is drained while the restore is placed, so the guest runs over the
+/// node's own checkpoint and its rounds lie over the chain that publication encoded.
+fn rounds_differential_restored_here() -> Outcome {
+    crate::real::needs_real(DIFFERENTIAL_REAL)?;
+    let cell = cell(2, 1)?;
+    let client = cell.client(0)?;
+    let (source, artifact) = cell.block_on(async {
+        let source = id_of(&create_running(&client).await?)?;
+        let artifact = published_snapshot(&client, &source).await?;
+        Ok::<_, String>((source, artifact))
+    })?;
+    let here = busy_node(&cell).ok_or("no node runs the snapshot's source")?;
+    let other = &cell.nodes[1 - here];
+    cell.block_on(async {
+        client
+            .delete_sandbox(&source)
+            .await
+            .ctx("end the snapshot's source")
+    })?;
+    crate::node::until("the snapshot's source ends", SETTLE, || {
+        cell.live_vmms() == 0
+    })?;
+    let drain = |method: &str| {
+        let answer = crate::raw::call(
+            other.api,
+            method,
+            "/v1/drain",
+            crate::node::ADMIN_TOKEN,
+            &[],
+            None,
+        )?;
+        ensure!(
+            answer.status < 300,
+            "{method} /v1/drain of {} answered {} {}",
+            other.setup.name,
+            answer.status,
+            answer.body
+        );
+        Ok::<_, String>(())
+    };
+    drain("POST")?;
+    let restored = cell.block_on(async {
+        let restored = client
+            .create_sandbox(&model(json!({
+                "source": {
+                    "kind": "restore",
+                    "from": {"kind": "snapshot", "snapshot": artifact},
+                    "template": crate::node::TEMPLATE
+                }
+            }))?)
+            .await
+            .ctx("create from the published snapshot");
+        restored.and_then(|restored| {
+            ensure!(
+                state(&restored) == "running",
+                "the restored sandbox answers `{}`",
+                state(&restored)
+            );
+            id_of(&restored)
+        })
+    });
+    drain("DELETE")?;
+    let id = restored?;
+    ensure!(
+        busy_node(&cell) == Some(here),
+        "the restore was placed on {}, not on the node that published the snapshot",
+        other.setup.name
+    );
     differential(&cell, &client, &id)
 }
 

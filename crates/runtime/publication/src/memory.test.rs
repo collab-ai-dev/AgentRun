@@ -269,6 +269,121 @@ fn a_lineage_whose_regions_disagree_with_its_size_is_refused() {
     );
 }
 
+/// Two layers a guest wrote over its memory device, newest `m1.cow`: pages 3 and 7 and one
+/// given back (9) in the older, 7 again and 100 in the newer.
+fn lay_served_layers(hold: &std::path::Path) {
+    use agentrun_cow::delta::ParentKind;
+    crate::testkit::sealed_delta(
+        hold,
+        "m0.cow",
+        ParentKind::DeviceDescriptor,
+        "memory.base",
+        crate::testkit::DISK,
+        &[(3, Some(0xC3)), (7, Some(0xC7)), (9, None)],
+    );
+    crate::testkit::sealed_delta(
+        hold,
+        "m1.cow",
+        ParentKind::SealedDelta,
+        "m0.cow",
+        crate::testkit::DISK,
+        &[(7, Some(0xD7)), (100, Some(0xE4))],
+    );
+}
+
+/// The layers of [`lay_served_layers`], laid once under `root`, encoded over `parent`.
+fn layers_over(
+    root: &std::path::Path,
+    store: &PublicationStore,
+    parent: ChainIdentity,
+    len: u64,
+    subject: ArtifactId,
+) -> Result<EncodedMemory> {
+    let hold = root.join("served-hold");
+    if !hold.exists() {
+        fs::create_dir_all(&hold).unwrap();
+        lay_served_layers(&hold);
+    }
+    let base = root.join("memory.base");
+    fs::File::create(&base)
+        .unwrap()
+        .set_len(crate::testkit::DISK)
+        .unwrap();
+    let state = root.join("served.vmstate");
+    fs::write(&state, vec![0x77; 4096]).unwrap();
+    let regions = [Region { guest_base: 0, len }];
+    encode_layers_over(
+        store,
+        &LayersOver {
+            parent,
+            dir: &hold,
+            head: "m1.cow",
+            base: &base,
+            regions: &regions,
+            vmm: VmmIdentity {
+                backend: "firecracker".to_owned(),
+                snapshot_format: "firecracker-14".to_owned(),
+                cpu_template: "T2S".to_owned(),
+            },
+            state: &state,
+            compression: Compression::MEMORY_DEFAULT,
+            subject,
+            producer: "agentrun-test 1",
+        },
+        &Stop::new(),
+    )
+}
+
+#[test]
+fn layers_over_a_served_chain_are_one_generation_over_it() {
+    let root = tempfile::tempdir().unwrap();
+    let checkpoint = Checkpoint::new(root.path());
+    let store = PublicationStore::open(&root.path().join("published")).unwrap();
+    let disk = crate::testkit::DISK;
+    let parent = lineage(&checkpoint, &store, disk, Compression::Lz4).unwrap();
+    let before = read_memory(parent.document.document(), &from_store(&store));
+    let subject = artifact();
+    let memory = layers_over(root.path(), &store, parent.identity(), disk, subject).unwrap();
+    let document = memory.document.document();
+    // The parent's generation, then one owning the four pages the layers own.
+    assert_eq!(document.generations.len(), 2);
+    assert_eq!(document.generations[1].owned_pages, 4);
+    assert_eq!(document.generations[1].zero_pages, 1);
+    assert_eq!(document.subject, subject);
+    assert_eq!(document.vmm.backend, "firecracker");
+    let mut expected = before;
+    for (page, byte) in [(3u64, 0xC3u8), (7, 0xD7), (100, 0xE4)] {
+        let at = (page * PAGE) as usize;
+        expected[at..at + PAGE as usize].fill(byte);
+    }
+    let at = (9 * PAGE) as usize;
+    expected[at..at + PAGE as usize].fill(0);
+    assert_eq!(read_memory(document, &from_store(&store)), expected);
+    assert!(memory.objects.iter().all(|o| store.holds(&o.name, o.size)));
+    assert!(holds_whole(&store, memory.identity(), 0).unwrap());
+}
+
+#[test]
+fn layers_over_a_chain_the_store_lacks_or_of_another_size_are_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let checkpoint = Checkpoint::new(root.path());
+    let store = PublicationStore::open(&root.path().join("published")).unwrap();
+    let disk = crate::testkit::DISK;
+    let parent = lineage(&checkpoint, &store, disk, Compression::Lz4).unwrap();
+    let missing = ChainIdentity::of_bytes(b"a chain no store holds");
+    let error = layers_over(root.path(), &store, missing, disk, artifact()).unwrap_err();
+    assert!(
+        matches!(error, crate::PublicationError::Gone { .. }),
+        "{error:?}"
+    );
+    let error =
+        layers_over(root.path(), &store, parent.identity(), disk / 2, artifact()).unwrap_err();
+    assert!(
+        matches!(error, crate::PublicationError::Refused { .. }),
+        "{error:?}"
+    );
+}
+
 /// A file of `pages` pages at their offsets: each `(page, byte)` written whole, the rest holes.
 fn round_file(path: &std::path::Path, pages: u64, written: &[(u64, u8)]) {
     use std::os::unix::fs::FileExt;

@@ -3,9 +3,11 @@ id: 28
 title: "The rounds differential scenario has no acceptance implementation"
 type: test-infra
 labels: [type/test-infra, area/node, priority/p2]
-status: in-progress
+status: closed
 opened: 2026-12-05
 milestone: M8
+closed: 2026-12-06
+resolution: done in the commit after 134d448 (the restored guest moves with rounds after issue 0033)
 ---
 
 ## Summary
@@ -55,7 +57,7 @@ target's memory after the move; both belong with the real-backend scenarios of i
 ## Acceptance criteria
 
 - [x] The rounds differential passes for a booted guest on a real backend.
-- [ ] It passes for a guest restored from a published checkpoint.
+- [x] It passes for a guest restored from a published checkpoint.
 
 ## Progress
 
@@ -91,7 +93,14 @@ After issues 0030, 0031 and 0032:
 - `named.rounds-differential.restored` restores and runs the published snapshot on the other
   node, and its evacuation loses the source's writes (issue 0033).
 
-Remaining: the restored box, after issue 0033.
+After issue 0033, on real Firecracker:
+
+- `named.rounds-differential.restored` (restored over the other node's served devices) passes
+  with rounds: `1972 steps, 2 rounds; memory and disk equal the guest's log`, then seven passes in
+  a row.
+- `named.rounds-differential.restored-here` (new: the other node drained while the restore is
+  placed, so the guest runs over the publishing node's own checkpoint) passes with rounds over the
+  chain that node's publication encoded: `292 steps, 2 rounds`.
 
 ## References
 

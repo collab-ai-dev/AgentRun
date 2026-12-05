@@ -282,7 +282,7 @@ pub struct RemoteDisk {
 }
 
 /// The origin's key of the object `name`: the copy the root grants it, else its name.
-fn granted_key(grants: &[Grant], name: agentrun_artifact_format::ObjectName) -> String {
+pub(crate) fn granted_key(grants: &[Grant], name: agentrun_artifact_format::ObjectName) -> String {
     let blob = name.to_string();
     match grants.iter().find(|grant| grant.blob == blob) {
         Some(grant) => agentrun_artifact_format::CopyEntry {
@@ -587,6 +587,23 @@ impl<D: Driver + 'static> Engine<D> {
             }
             _ => (disks.iter().zip(documents).collect::<Vec<_>>(), None),
         };
+        // A closure's served record is this node's, written from the root: one the closure
+        // carries as a file names the devices its source stood on, not what the root serves.
+        match std::fs::remove_file(staging.join(SERVED_CLOSURE)) {
+            Ok(()) => {
+                tracing::debug!(artifact = %artifact_id, "a carried served record is dropped");
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                let _ = std::fs::remove_dir_all(&staging);
+                return Err(EngineError::Io {
+                    what: "drop a carried served record",
+                    path: staging.join(SERVED_CLOSURE),
+                    error,
+                    location: snafu::location!(),
+                });
+            }
+        }
         if let Err(error) = write_served(&staging, served.as_ref(), &remote.holes, &served_disks) {
             let _ = std::fs::remove_dir_all(&staging);
             return Err(error);

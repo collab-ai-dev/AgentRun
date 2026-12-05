@@ -1036,6 +1036,12 @@ impl LocalAssembly {
         let slots = saved_slots(saved);
         let hold = Hold::open(&self.root, &name).ok();
         let mut spec = saved.spec().clone();
+        // A layout that opens no served device never reads a disk the checkpoint's served record
+        // names: the checkpoint stands only a hole for it.
+        let unopened = match served {
+            Some(_) => None,
+            None => ServedClosure::read(checkpoint)?,
+        };
         for slot in &slots {
             let size = saved
                 .layout()
@@ -1076,6 +1082,19 @@ impl LocalAssembly {
                 };
                 name_writer(&mut spec, slot, &writer.path)?;
                 continue;
+            }
+            if unopened
+                .as_ref()
+                .is_some_and(|closure| closure.disk(slot.index).is_some())
+            {
+                return Err(boxed(EngineError::ArtifactUnavailable {
+                    what: format!(
+                        "drive {} of checkpoint {name} lies over a served disk this start opens no \
+                         device of",
+                        slot.index
+                    ),
+                    location: snafu::location!(),
+                }));
             }
             let image = checkpoint.join(image_name(slot.index));
             let held = hold.as_ref().filter(|hold| {
@@ -1444,6 +1463,45 @@ impl LocalAssembly {
             drives,
             memory,
         })
+    }
+
+    /// Stands, in the checkpoint of a run over a served closure, a hole of its size for each
+    /// file a chain stands for once the checkpoint is published as extensions of the closure's
+    /// chains: `memory.base` where the hold keeps memory layers over the memory device, and the
+    /// image of each drive whose held chain lies over a served disk. A file there stays.
+    fn stand_served_holes(&self, capture: &Capture, held: &HeldChains) -> Result<(), BoxError> {
+        let Some(closure) = ServedClosure::read(&capture.dir)? else {
+            return Ok(());
+        };
+        let hold = Hold::open(&self.root, &held.hold).map_err(chain_error("open a hold"))?;
+        let mut holes = Vec::new();
+        if closure.memory.is_some()
+            && let Some(head) = &held.memory
+        {
+            let chain = hold
+                .chain(head)
+                .map_err(chain_error("read a held memory chain"))?;
+            holes.push((MEMORY_BASE.to_owned(), chain.size()));
+        }
+        for drive in &held.drives {
+            if closure.disk(drive.drive).is_none() {
+                continue;
+            }
+            let chain = hold
+                .chain(&drive.head)
+                .map_err(chain_error("read a held chain"))?;
+            holes.push((image_name(drive.drive), chain.size()));
+        }
+        for (name, size) in holes {
+            let path = capture.dir.join(&name);
+            if fs::symlink_metadata(&path).is_ok() {
+                continue;
+            }
+            fs::File::create_new(&path)
+                .and_then(|file| file.set_len(size))
+                .map_err(io_error("stand a served chain's file as a hole", &path))?;
+        }
+        Ok(())
     }
 
     fn seal_drive(
@@ -2098,6 +2156,7 @@ impl StartAssembly for LocalAssembly {
         let Some(held) = self.seal_in(capture)? else {
             return Ok(None);
         };
+        self.stand_served_holes(capture, &held)?;
         serde_json::to_value(&held).map(Some).map_err(|error| {
             boxed(EngineError::Record {
                 what: "a hold's chains",

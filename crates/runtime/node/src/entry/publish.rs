@@ -412,7 +412,10 @@ fn closure_row<D: Driver + 'static>(
         .filter(|file| layout.iter().any(|(name, _)| name == file))
         .map(str::to_owned)
         .or_else(|| {
-            let mut json = layout.iter().filter(|(name, _)| name.ends_with(".json"));
+            // A closure's served record is never its manifest.
+            let mut json = layout.iter().filter(|(name, _)| {
+                name.ends_with(".json") && name != crate::subsystems::SERVED_CLOSURE
+            });
             match (json.next(), json.next()) {
                 (Some((name, _)), None) => Some(name.clone()),
                 _ => None,
@@ -597,6 +600,183 @@ fn disk_plan<D: Driver + 'static>(
     })
 }
 
+/// How long a publication waits for the objects a served closure stands on.
+const SERVED_HOLD_BOUND_MS: i64 = 60_000;
+
+/// The served closure a checkpoint's layers lie over, held whole in the publication store: none
+/// for a checkpoint over no served device.
+fn served_closure<D: Driver + 'static>(
+    core: &Core<D>,
+    checkpoint: &crate::engine::CheckpointRecord,
+    artifact: ArtifactId,
+) -> Result<Option<crate::entry::served_hold::HeldServed>> {
+    let directory = std::path::Path::new(&checkpoint.directory);
+    let closure = crate::subsystems::ServedClosure::read(directory).map_err(|error| {
+        Core::<D>::subsystem("assembly", "read a checkpoint's served record", error)
+    })?;
+    let Some(closure) = closure else {
+        return Ok(None);
+    };
+    let deadline = u64::try_from(core.now_ms().saturating_add(SERVED_HOLD_BOUND_MS)).unwrap_or(0);
+    crate::entry::served_hold::hold_served(core, &closure, artifact.tenant(), deadline).map(Some)
+}
+
+/// The disk's encode plan of a checkpoint whose drive's held chain lies over a served disk: the
+/// sealed deltas over the chain the disk served, its layers referenced and the deltas encoded as
+/// new layers, standing for the drive's file, which the seal stood as a hole. None where no held
+/// chain lies over a served disk; a checkpoint over more than one, or one the seal stood no file
+/// for, is refused: its disk would be sent as that hole.
+fn served_disk_plan<D: Driver + 'static>(
+    core: &Core<D>,
+    checkpoint: &crate::engine::CheckpointRecord,
+    row: &ArtifactRow,
+    held: &crate::entry::served_hold::HeldServed,
+) -> Result<Option<agentrun_publication::DiskPlan>> {
+    let unavailable = |what: String| EngineError::ArtifactUnavailable {
+        what,
+        location: snafu::location!(),
+    };
+    let Some(chains) = checkpoint
+        .disk_chain
+        .clone()
+        .and_then(|value| serde_json::from_value::<crate::subsystems::HeldChains>(value).ok())
+    else {
+        return Ok(None);
+    };
+    let mut served: Vec<_> = chains
+        .drives
+        .iter()
+        .filter_map(|drive| held.disk(drive.drive).map(|document| (drive, document)))
+        .collect();
+    let Some((drive, document)) = served.pop() else {
+        return Ok(None);
+    };
+    if !served.is_empty() {
+        return Err(unavailable(format!(
+            "checkpoint {} lies over more than one served disk",
+            checkpoint.directory
+        )));
+    }
+    let file = agentrun_chains::names::image_name(drive.drive);
+    if row.entry(&file).is_none() {
+        return Err(unavailable(format!(
+            "checkpoint {} stands no file for its served disk {}",
+            checkpoint.directory, drive.drive
+        )));
+    }
+    let holds = agentrun_chains::DataDirectory::open(&core.settings.data_dir)
+        .and_then(|data| data.delta_root())
+        .map_err(|error| unavailable(format!("the delta root: {error}")))?
+        .holds()
+        .join(&chains.hold);
+    let chain = agentrun_chains::DiskChain::from_head(&holds, &drive.head).map_err(|error| {
+        unavailable(format!("the held chain of drive {}: {error}", drive.drive))
+    })?;
+    let deltas: Vec<std::path::PathBuf> = chain
+        .sealed()
+        .iter()
+        .map(|sealed| holds.join(&sealed.name))
+        .collect();
+    Ok(Some(agentrun_publication::DiskPlan::Local(
+        agentrun_publication::LocalDisk {
+            file,
+            base: agentrun_publication::DiskBase::Chain(document.clone()),
+            deltas,
+            compression: core.settings.rootfs.compression,
+            // A handoff's target imports the closure from a peer, which serves an object
+            // only by its digest.
+            content_names: true,
+        },
+    )))
+}
+
+/// The memory's encode plan of a checkpoint whose hold keeps memory layers over a served memory
+/// device: the layers encoded here as one generation over the chain the device served, which the
+/// publication takes as a sealed chain standing for `memory.base`, the hole the seal stood. None
+/// where the hold keeps no memory layers.
+fn served_memory_plan<D: Driver + 'static>(
+    core: &Core<D>,
+    checkpoint: &crate::engine::CheckpointRecord,
+    artifact: ArtifactId,
+    parent: agentrun_identity::ChainIdentity,
+) -> Result<
+    Option<(
+        agentrun_publication::MemoryPlan,
+        agentrun_identity::ChainIdentity,
+    )>,
+> {
+    let unavailable = |what: String| EngineError::ArtifactUnavailable {
+        what,
+        location: snafu::location!(),
+    };
+    let Some(chains) = checkpoint
+        .disk_chain
+        .clone()
+        .and_then(|value| serde_json::from_value::<crate::subsystems::HeldChains>(value).ok())
+    else {
+        return Ok(None);
+    };
+    let Some(head) = &chains.memory else {
+        return Ok(None);
+    };
+    let directory = std::path::Path::new(&checkpoint.directory);
+    let layout = core
+        .driver
+        .memory_layers_layout(directory)
+        .map_err(|error| unavailable(format!("the memory layout of {artifact}: {error}")))?
+        .ok_or_else(|| unavailable(format!("{artifact} states no layout of its memory layers")))?;
+    let base = directory.join(crate::subsystems::MEMORY_BASE);
+    let holds = agentrun_chains::DataDirectory::open(&core.settings.data_dir)
+        .and_then(|data| data.delta_root())
+        .map_err(|error| unavailable(format!("the delta root: {error}")))?
+        .holds()
+        .join(&chains.hold);
+    let regions: Vec<agentrun_artifact_format::Region> = layout
+        .regions
+        .iter()
+        .map(|(guest_base, len)| agentrun_artifact_format::Region {
+            guest_base: *guest_base,
+            len: *len,
+        })
+        .collect();
+    let producer = format!("agentrun-node {}", env!("CARGO_PKG_VERSION"));
+    let store = crate::entry::maintenance::publication_store(&core.settings)?;
+    let encoded = agentrun_publication::memory::encode_layers_over(
+        &store,
+        &agentrun_publication::memory::LayersOver {
+            parent,
+            dir: &holds,
+            head,
+            base: &base,
+            regions: &regions,
+            vmm: agentrun_artifact_format::VmmIdentity {
+                backend: layout.backend,
+                snapshot_format: layout.snapshot_format,
+                cpu_template: checkpoint.cpu_template.clone(),
+            },
+            state: &directory.join(&layout.state),
+            compression: core.settings.memory_object_compression,
+            subject: artifact,
+            producer: &producer,
+        },
+        &agentrun_publication::Stop::new(),
+    )
+    .map_err(|error| {
+        unavailable(format!(
+            "the memory layers of {artifact} over the served chain {parent}: {error}"
+        ))
+    })?;
+    let chain = encoded.identity();
+    tracing::info!(%artifact, %parent, %chain, "a checkpoint's memory layers are encoded over the chain its device served");
+    Ok(Some((
+        agentrun_publication::MemoryPlan::Sealed {
+            file: crate::subsystems::MEMORY_BASE.to_owned(),
+            chain,
+        },
+        chain,
+    )))
+}
+
 /// The memory's encode plan of a checkpoint whose memory its hold keeps as layers over a base:
 /// the lineage encoded here into the publication store as one generation, which the publication
 /// takes as a sealed chain standing for the base file. None leaves the memory a blob of the
@@ -772,6 +952,16 @@ impl<D: Driver + 'static> Engine<D> {
         if order.encode.artifact.is_none() {
             order.encode.artifact = Some(closure_row(core, &checkpoint)?);
         }
+        // A checkpoint whose layers lie over a served closure is sent as extensions of the
+        // closure's chains, which the node holds whole first: never as the holes the seal stood
+        // in their place, which no plan over a local base may take.
+        let served = served_closure(core, &checkpoint, order.artifact_id)?;
+        if let Some(held) = &served
+            && order.encode.disk.is_none()
+            && let Some(row) = order.encode.artifact.as_ref()
+        {
+            order.encode.disk = served_disk_plan(core, &checkpoint, row, held)?;
+        }
         if order.encode.disk.is_none()
             && let Some(row) = order.encode.artifact.as_ref()
         {
@@ -787,7 +977,7 @@ impl<D: Driver + 'static> Engine<D> {
             }
             order.encode.memory = Some(plan);
         }
-        if order.encode.memory.is_none() {
+        if order.encode.memory.is_none() && served.is_none() {
             order.encode.memory = memory_plan(core, &checkpoint)?;
         }
         if order.encode.memory.is_none() {
@@ -796,9 +986,13 @@ impl<D: Driver + 'static> Engine<D> {
             let flight = core.encodes.enter(order.artifact_id);
             let running = flight.lock();
             let found = read_job(core, &order.artifact_id);
-            let lineage = match found {
-                Ok(Some(_)) | Err(_) => Ok(None),
-                Ok(None) => lineage_plan(core, &checkpoint, order.artifact_id),
+            let lineage = match (&found, served.as_ref().and_then(|held| held.memory)) {
+                (Ok(Some(_)) | Err(_), _) => Ok(None),
+                (Ok(None), Some(parent)) => {
+                    served_memory_plan(core, &checkpoint, order.artifact_id, parent)
+                }
+                (Ok(None), None) if served.is_some() => Ok(None),
+                (Ok(None), None) => lineage_plan(core, &checkpoint, order.artifact_id),
             };
             drop(running);
             core.encodes.leave(order.artifact_id, &flight);
@@ -811,6 +1005,19 @@ impl<D: Driver + 'static> Engine<D> {
                 }
                 order.encode.memory = Some(plan);
             }
+        }
+        // Memory over a served chain that no plan extends would be sent without the pages the
+        // guest wrote over it.
+        if served.as_ref().is_some_and(|held| held.memory.is_some())
+            && order.encode.memory.is_none()
+        {
+            return Err(EngineError::ArtifactUnavailable {
+                what: format!(
+                    "the memory of {} lies over a served chain and no plan extends it",
+                    order.artifact_id
+                ),
+                location: snafu::location!(),
+            });
         }
         let job = Job {
             artifact_id: order.artifact_id,
@@ -1245,6 +1452,19 @@ fn owed<D: Driver + 'static>(core: &Core<D>) -> Result<Vec<(i64, Job)>> {
         .collect::<Result<Vec<_>>>()?;
     jobs.sort_by_key(|(updated, job)| (*updated, job.artifact_id.to_string()));
     Ok(jobs)
+}
+
+/// The memory chain the node's publication of `artifact` encoded and its root names: none where
+/// no job of it is past its encode.
+pub(crate) fn published_memory_chain<D: Driver + 'static>(
+    core: &Core<D>,
+    artifact: &ArtifactId,
+) -> Option<agentrun_identity::ChainIdentity> {
+    let job = read_job(core, artifact).ok()??;
+    if !matches!(job.phase, JobPhase::Sending | JobPhase::Published) {
+        return None;
+    }
+    job.record.encoded.as_ref()?.memory_chain
 }
 
 /// The chain a job encoded from its checkpoint's own memory image, and that image: a job past

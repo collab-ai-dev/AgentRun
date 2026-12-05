@@ -613,6 +613,11 @@ impl FakeDriver {
         serde_json::from_slice(&fs::read(dir.join(CHECKPOINT_FILE)).ok()?).ok()
     }
 
+    /// The VM a checkpoint the fake driver wrote in `dir` saved.
+    pub fn saved_vm(dir: &Path) -> Option<VmDescription> {
+        FakeDriver::read_checkpoint(dir).map(|checkpoint| checkpoint.description)
+    }
+
     fn live(&self, vm: &FakeVm, operation: &'static str) -> Result<(), DriverError> {
         let running = self
             .host

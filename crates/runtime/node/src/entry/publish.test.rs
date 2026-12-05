@@ -802,3 +802,150 @@ fn a_disk_over_holes_with_no_filesystem_stays_a_blob() {
     assert!(!steps.is_empty());
     assert!(steps.iter().all(|step| disk_plan(step).is_none()));
 }
+
+/// A layered checkpoint of a node's sandbox standing for one restored over a served memory
+/// device: its served record names `chain` (the chain a seed of its `memory.base` encodes,
+/// unless another is given) as the chain the device served. Answers the checkpoint and the
+/// seed's document.
+fn served_layers(
+    node: &FakeNode,
+    chain: Option<String>,
+) -> (
+    ArtifactId,
+    agentrun_artifact_format::Frozen<agentrun_artifact_format::MemoryChainDocument>,
+) {
+    let engine = node.engine();
+    let id = crate::testing::sandbox();
+    engine.create(node.boot_request(id)).unwrap();
+    let request = || SnapshotRequest {
+        mutation: mutation(),
+        hook_timeout_ms: None,
+    };
+    engine.snapshot(id, request()).unwrap();
+    let artifact = engine.snapshot(id, request()).unwrap().artifact_id;
+    let record = crate::entry::create::load_checkpoint(&engine.core, &artifact).unwrap();
+    let directory = std::path::Path::new(&record.directory);
+    let state = directory.join("state-for-the-seed");
+    std::fs::write(&state, b"served vm state").unwrap();
+    let store = crate::entry::maintenance::publication_store(&node.settings).unwrap();
+    let image = directory.join(crate::subsystems::MEMORY_BASE);
+    let len = std::fs::metadata(&image).unwrap().len();
+    let seed = agentrun_publication::memory::encode_seed(
+        &store,
+        &agentrun_publication::memory::SeedInput {
+            image: &image,
+            state: &state,
+            regions: &[agentrun_artifact_format::Region { guest_base: 0, len }],
+            vmm: agentrun_artifact_format::VmmIdentity {
+                backend: "fake".to_owned(),
+                snapshot_format: "fake-v1".to_owned(),
+                cpu_template: "T0".to_owned(),
+            },
+            compression: Default::default(),
+            subject: ArtifactId::new_v7(false, crate::testing::tenant()),
+            producer: "test",
+        },
+        &agentrun_publication::Stop::new(),
+    )
+    .unwrap();
+    std::fs::remove_file(&state).unwrap();
+    let manifest =
+        chain.unwrap_or_else(|| String::from_utf8(seed.document.bytes().to_vec()).unwrap());
+    let document = agentrun_identity::ObjectDigest::of_bytes(manifest.as_bytes());
+    let closure = crate::subsystems::ServedClosure {
+        source: "sha256:0123".to_owned(),
+        grants: Vec::new(),
+        memory: Some(crate::subsystems::ServedChain { document, manifest }),
+        disks: Vec::new(),
+    };
+    std::fs::write(
+        directory.join(crate::subsystems::SERVED_CLOSURE),
+        serde_json::to_vec(&closure).unwrap(),
+    )
+    .unwrap();
+    (artifact, seed.document)
+}
+
+#[test]
+fn memory_layers_over_a_served_chain_are_published_as_one_generation_over_it() {
+    let node = FakeNode::layered();
+    let engine = node.engine();
+    let (artifact, served) = served_layers(&node, None);
+    let parent = served.identity();
+    engine
+        .ensure_publication(order(artifact, OperationId::new_create()))
+        .unwrap();
+    engine.turn_publication(artifact).unwrap();
+    let steps = node.publisher.state.lock().steps.clone();
+    let plan = steps.iter().find_map(memory_plan).expect("a memory plan");
+    let sealed = &plan["sealed"];
+    assert_eq!(sealed["file"], crate::subsystems::MEMORY_BASE, "{plan}");
+    // The chain extends the one the device served by one generation, and the row names it.
+    let chain = agentrun_identity::ChainIdentity::parse(sealed["chain"].as_str().unwrap()).unwrap();
+    assert_ne!(chain, parent);
+    let store = crate::entry::maintenance::publication_store(&node.settings).unwrap();
+    let encoded = agentrun_publication::memory::sealed_chain(&store, chain, artifact).unwrap();
+    let generations = &encoded.document.document().generations;
+    assert_eq!(generations.len(), 2);
+    assert_eq!(generations[0], served.document().generations[0]);
+    assert!(agentrun_publication::memory::holds_whole(&store, chain, 0).unwrap());
+    let named = steps
+        .iter()
+        .find_map(memory_chain)
+        .expect("the row names a chain");
+    assert_eq!(named.as_str(), Some(chain.to_string().as_str()));
+    // The store held the served chain already: nothing was fetched for it.
+    assert_eq!(
+        node.remote
+            .fetches
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+}
+
+#[test]
+fn memory_over_a_served_chain_no_plan_extends_is_refused_never_sent_as_its_hole() {
+    let node = FakeNode::layered();
+    let engine = node.engine();
+    // The record names a chain of another guest's size.
+    let work = tempfile::tempdir().unwrap();
+    let image = work.path().join("memory");
+    std::fs::File::create(&image)
+        .unwrap()
+        .set_len(4096)
+        .unwrap();
+    let state = work.path().join("state");
+    std::fs::write(&state, b"vm state").unwrap();
+    let store = crate::entry::maintenance::publication_store(&node.settings).unwrap();
+    let other = agentrun_publication::memory::encode_seed(
+        &store,
+        &agentrun_publication::memory::SeedInput {
+            image: &image,
+            state: &state,
+            regions: &[agentrun_artifact_format::Region {
+                guest_base: 0,
+                len: 4096,
+            }],
+            vmm: agentrun_artifact_format::VmmIdentity {
+                backend: "fake".to_owned(),
+                snapshot_format: "fake-v1".to_owned(),
+                cpu_template: "T0".to_owned(),
+            },
+            compression: Default::default(),
+            subject: ArtifactId::new_v7(false, crate::testing::tenant()),
+            producer: "test",
+        },
+        &agentrun_publication::Stop::new(),
+    )
+    .unwrap();
+    let manifest = String::from_utf8(other.document.bytes().to_vec()).unwrap();
+    let (artifact, _) = served_layers(&node, Some(manifest));
+    let error = engine
+        .ensure_publication(order(artifact, OperationId::new_create()))
+        .unwrap_err();
+    assert!(
+        matches!(error, crate::EngineError::ArtifactUnavailable { .. }),
+        "{error:?}"
+    );
+    assert!(node.publisher.state.lock().steps.is_empty());
+}
