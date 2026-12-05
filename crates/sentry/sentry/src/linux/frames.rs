@@ -81,11 +81,13 @@ fn read_image() -> Option<OwnImage> {
     let table: &'static [u8] =
         unsafe { std::slice::from_raw_parts(phdr as *const u8, count * PHDR_SIZE) };
     let headers = elf::parse_program_headers(table, count);
-    // A position-independent program's load bias; a fixed one has none.
-    let bias = headers
-        .iter()
-        .find(|h| h.kind == PT_PHDR)
-        .map_or(0, |h| phdr.wrapping_sub(h.vaddr));
+    // A position-independent program's load bias, from its `PT_PHDR`; a static one has none (its
+    // linker writes one only beside an interpreter), and the C library, which relocated it, gives
+    // its bias. A fixed program's is 0.
+    let bias = match headers.iter().find(|h| h.kind == PT_PHDR) {
+        Some(h) => phdr.wrapping_sub(h.vaddr),
+        None => main_bias(phdr).unwrap_or(0),
+    };
     let segments = headers
         .iter()
         .filter(|h| h.kind == PT_LOAD && h.flags & PF_W == 0)
@@ -128,6 +130,31 @@ fn read_image() -> Option<OwnImage> {
         code: Code::new(image, bias, ranges),
         tables,
     })
+}
+
+/// The load bias the C library gives the program whose program headers are at `phdr`: a call
+/// that may lock, never made in a signal handler.
+#[allow(unsafe_code)]
+fn main_bias(phdr: u64) -> Option<u64> {
+    unsafe extern "C" fn visit(
+        info: *mut libc::dl_phdr_info,
+        _size: usize,
+        data: *mut libc::c_void,
+    ) -> libc::c_int {
+        // SAFETY: the C library passes an entry live for the call, and `data` is the caller's
+        // `(u64, Option<u64>)`, borrowed mutably for the whole walk.
+        let (info, found) = unsafe { (&*info, &mut *data.cast::<(u64, Option<u64>)>()) };
+        if info.dlpi_phdr as u64 == found.0 {
+            found.1 = Some(info.dlpi_addr);
+            return 1;
+        }
+        0
+    }
+    let mut found: (u64, Option<u64>) = (phdr, None);
+    // SAFETY: the callback reads each entry for its call alone and writes only `found`, which
+    // outlives the walk.
+    unsafe { libc::dl_iterate_phdr(Some(visit), (&raw mut found).cast::<libc::c_void>()) };
+    found.1
 }
 
 /// The calling thread's stack as `(low, high)`, from the C library: a call that allocates and

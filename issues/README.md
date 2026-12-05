@@ -126,7 +126,7 @@ GitHub be the record; do one or the other for all issues, not a mix.
 | [0002](bug/0002-node-api-refuses-served-only-root.md) | bug | node-api start refuses a workload whose root realizations are served only | closed | p2 | M6 |
 | [0003](bug/0003-in-place-resume-restart-application-not-stamped.md) | bug | An in-place resume with restart_application answers application_start: restored | closed | p2 | M3 |
 | [0004](bug/0004-mock-vmm-tests-flake-under-load.md) | bug | Mock-VMM tests flake under heavy machine load: the mock VMM did not listen | closed | p3 | none |
-| [0005](bug/0005-sentry-unit-tests-fail-under-rosetta.md) | bug | Three sentry unit tests fail when the x86_64 tests run under Rosetta | open | p3 | M10 |
+| [0005](bug/0005-sentry-unit-tests-fail-under-rosetta.md) | bug | Three sentry unit tests fail when the x86_64 tests run under Rosetta | closed | p3 | M10 |
 | [0006](feature/0006-rounds-for-restored-guests.md) | feature | Running-handoff rounds for restored guests | closed | p2 | M8 |
 | [0007](feature/0007-rounds-need-page-granular-holes.md) | feature | Rounds beyond the first need a filesystem that shows holes page by page | closed | p3 | M8 |
 | [0008](feature/0008-remote-process-round-encode-and-round-parts.md) | feature | Rounds: encode in the remote process, and place each round into the target's part | closed | p2 | M8 |

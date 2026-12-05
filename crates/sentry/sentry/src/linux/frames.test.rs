@@ -97,6 +97,13 @@ fn the_image_reads_its_own_headers() {
     let image = image().unwrap();
     let here = panic_frames as fn() -> String as usize as u64;
     assert!(image.base <= here);
+    // The base is the first mapping, file offset 0: the ELF header, however the program was
+    // linked (a static position-independent one has no `PT_PHDR` to find its bias by).
+    #[allow(unsafe_code)]
+    // SAFETY: the first mapping of the program's own image stays mapped and unchanged while it
+    // runs, and holds at least its 64-byte ELF header.
+    let header = unsafe { std::slice::from_raw_parts(image.base as *const u8, 4) };
+    assert_eq!(header, b"\x7fELF");
     assert!(image.code.holds(here));
     assert!(image.tables.is_some());
     assert!(image.build_id.len().is_multiple_of(2));
@@ -139,10 +146,10 @@ fn the_frames_name_the_callers_by_the_binary_s_own_symbols() {
             .any(|n| n.contains("__rust_begin_short_backtrace")),
         "{names:?}"
     );
-    assert!(
-        names.last().is_some_and(|n| n.ends_with("thread_start")),
-        "{names:?}"
-    );
+    // The walk reaches the standard library's thread start; with musl it goes one frame on, into
+    // the C library's own thread entry (`start`).
+    let start = names.iter().rposition(|n| n.ends_with("thread_start"));
+    assert!(start.is_some_and(|i| names.len() - i <= 2), "{names:?}");
 }
 
 #[test]

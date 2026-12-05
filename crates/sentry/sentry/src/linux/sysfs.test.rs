@@ -12,6 +12,12 @@ fn names_of_a_tree_are_plain() {
 
 #[test]
 fn the_guests_cpu_tree_lists_and_reads() {
+    if let Some(call) = sys::unserved_call() {
+        eprintln!(
+            "skipped: this host answers ENOSYS to `{call}`, a call of every kernel the sentry runs on; a translator of x86-64 code (Rosetta) answers so"
+        );
+        return;
+    }
     let fd = sys::openat2(
         -100,
         b"/sys/devices/system/cpu",
