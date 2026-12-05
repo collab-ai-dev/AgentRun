@@ -141,6 +141,26 @@ pub struct BalloonUpdate {
     pub amount_mib: u64,
 }
 
+/// `PATCH /balloon/hinting/start`: one free page hinting run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HintingStart {
+    /// The VMM acknowledges the guest's stop itself, so the guest takes its hinted pages back
+    /// without a second request.
+    pub acknowledge_on_stop: bool,
+}
+
+/// `GET /balloon/hinting/status`'s answer; other fields are ignored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HintingStatus {
+    /// The command the VMM last gave the guest: the run's own while it runs, `1` (done) once
+    /// the VMM acknowledged the guest's stop.
+    pub host_cmd: u32,
+    /// The command the guest last answered, where it answered one.
+    #[serde(default)]
+    pub guest_cmd: Option<u32>,
+}
+
 /// `PUT /hotplug/memory`: the region of unplugged memory a resize plugs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

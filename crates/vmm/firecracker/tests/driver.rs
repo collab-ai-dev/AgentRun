@@ -1354,6 +1354,71 @@ fn a_balloon_target_is_patched() {
     assert_eq!(last.body, serde_json::json!({"amount_mib": 256}));
 }
 
+fn shed(within: Duration) -> agentrun_vmm_driver::ShedRequest {
+    agentrun_vmm_driver::ShedRequest {
+        deadline: Instant::now() + within,
+    }
+}
+
+#[test]
+fn a_shed_runs_one_hinting_run_until_the_vmm_reads_it_done() {
+    let node = node();
+    let vm = node.create(&node.description()).unwrap();
+    let vmm = node.vmm(&vm);
+    vmm.clear();
+    node.driver
+        .shed(op(), &vm, shed(Duration::from_secs(5)))
+        .unwrap();
+    let requests = vmm.requests();
+    let lines: Vec<String> = requests.iter().map(support::Request::line).collect();
+    assert_eq!(
+        lines,
+        [
+            "PATCH /balloon/hinting/start",
+            "GET /balloon/hinting/status",
+            "GET /balloon/hinting/status",
+            "GET /balloon/hinting/status",
+        ]
+    );
+    assert_eq!(
+        requests[0].body,
+        serde_json::json!({"acknowledge_on_stop": true})
+    );
+}
+
+#[test]
+fn a_shed_past_its_bound_stops_the_run_not_applied() {
+    let node = node();
+    let vm = node.create(&node.description()).unwrap();
+    let vmm = node.vmm(&vm);
+    vmm.stall_hinting();
+    vmm.clear();
+    let error = node
+        .driver
+        .shed(op(), &vm, shed(Duration::from_millis(40)))
+        .unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied);
+    let lines = vmm.lines();
+    assert_eq!(lines.first().unwrap(), "PATCH /balloon/hinting/start");
+    assert_eq!(lines.last().unwrap(), "PATCH /balloon/hinting/stop");
+}
+
+#[test]
+fn a_shed_of_a_vm_whose_balloon_hints_nothing_is_refused_before_any_request() {
+    let node = node();
+    let mut spec = linux_spec(node.images().to_str().unwrap()).unwrap();
+    spec.free_page_hinting = false;
+    let vm = node.create(&node.spec(spec)).unwrap();
+    let vmm = node.vmm(&vm);
+    vmm.clear();
+    let error = node
+        .driver
+        .shed(op(), &vm, shed(Duration::from_secs(5)))
+        .unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied);
+    assert!(vmm.lines().is_empty());
+}
+
 // ---- inventory
 
 #[test]

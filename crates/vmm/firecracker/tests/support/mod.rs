@@ -71,6 +71,12 @@ struct State {
     mem_mib: u64,
     stall_plug: bool,
     restored_sets: Vec<DirtySet>,
+    /// The status reads a hinting run answers in progress before the guest's stop.
+    hint_reads: u32,
+    /// The reads the current run still answers in progress.
+    hint_left: u32,
+    /// The hinting run's `host_cmd`.
+    hint_cmd: u32,
 }
 
 /// A fake Firecracker: one API thread answering one request at a time.
@@ -99,6 +105,9 @@ impl FakeVmm {
             mem_mib: 2048,
             stall_plug: false,
             restored_sets: Vec::new(),
+            hint_reads: 2,
+            hint_left: 0,
+            hint_cmd: 0,
         }));
         let stop = Arc::new(AtomicBool::new(false));
         let thread = {
@@ -158,6 +167,11 @@ impl FakeVmm {
     /// Plugs nothing a resize asks.
     pub fn stall_plug(&self) {
         self.state.lock().stall_plug = true;
+    }
+
+    /// A hinting run's guest never stops.
+    pub fn stall_hinting(&self) {
+        self.state.lock().hint_reads = u32::MAX;
     }
 
     /// The sets given back so far.
@@ -471,6 +485,36 @@ fn handle(
                 state.plugged = state.requested;
             }
             drop(state);
+            answer(&stream, 204, None);
+        }
+        ("PATCH", "/balloon/hinting/start") => {
+            if body["acknowledge_on_stop"] != serde_json::json!(true) {
+                fail(&stream, "the run is acknowledged by hand");
+                return;
+            }
+            let mut state = state.lock();
+            state.hint_cmd = 2;
+            state.hint_left = state.hint_reads;
+            drop(state);
+            answer(&stream, 204, None);
+        }
+        ("GET", "/balloon/hinting/status") => {
+            let mut state = state.lock();
+            if state.hint_left == 0 {
+                state.hint_cmd = 1;
+            } else {
+                state.hint_left -= 1;
+            }
+            let host_cmd = state.hint_cmd;
+            drop(state);
+            answer(
+                &stream,
+                200,
+                Some(serde_json::json!({ "host_cmd": host_cmd, "guest_cmd": 2 })),
+            );
+        }
+        ("PATCH", "/balloon/hinting/stop") => {
+            state.lock().hint_cmd = 1;
             answer(&stream, 204, None);
         }
         ("GET", "/hotplug/memory") => {

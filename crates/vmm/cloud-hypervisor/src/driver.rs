@@ -40,7 +40,7 @@ use agentrun_vmm_driver::{
     BalloonRequest, Capture, CaptureForm, CaptureRequest, Checkpointed, CreateRequest, Driver,
     DriverError, Ended, ExitStatus, ExitWatch, HandleBack, MemoryForm, MemoryImageLayout,
     MetricSample, ProbeLine, ProbeReport, ResizeRequest, Resized, RestoreRequest, Result, Round,
-    RoundRequest, SnapshotDescription, StartRequest, VmShape, VmUsage,
+    RoundRequest, ShedRequest, SnapshotDescription, StartRequest, VmShape, VmUsage,
 };
 use agentrun_vmm_ir::{
     CapabilityMatrix, FsAttachment, GuestOs, HostPath, JailNetwork, JailShape, MemoryState,
@@ -851,6 +851,36 @@ impl Inner {
         })
     }
 
+    /// Waits until the VMM's anonymous memory holds, where the guest's balloon reports its free
+    /// pages: there is no hinting to ask.
+    fn shed(&self, vm: &ChVm, request: ShedRequest) -> Result<()> {
+        let description = vm.description();
+        let spec = description.spec();
+        if !(spec.runtime.os == GuestOs::Linux
+            && spec.free_page_hinting
+            && self.config.balloon_free_page_reporting)
+        {
+            return Err(DriverError::unsupported(
+                "shed",
+                "the VM's balloon reports no free pages",
+            ));
+        }
+        if vm.phase() != VmPhase::Running {
+            return Err(DriverError::failed(
+                "shed",
+                Disposition::NotApplied,
+                "the guest's vCPUs do not run",
+            ));
+        }
+        let held = crate::shed::wait_until_held(
+            || vm.leaf.anon_bytes(),
+            crate::shed::HoldRule::SHED,
+            request.deadline,
+        )?;
+        tracing::debug!(backend_id = %vm.backend_id, held, "the VMM's anonymous memory holds");
+        Ok(())
+    }
+
     fn balloon(&self, vm: &ChVm, request: BalloonRequest) -> Result<()> {
         let description = vm.description();
         let spec = description.spec();
@@ -1581,6 +1611,11 @@ impl Driver for CloudHypervisorDriver {
     fn balloon(&self, op: OperationId, vm: &ChVm, request: BalloonRequest) -> Result<()> {
         let _ = op;
         self.inner.balloon(vm, request)
+    }
+
+    fn shed(&self, op: OperationId, vm: &ChVm, request: ShedRequest) -> Result<()> {
+        let _ = op;
+        self.inner.shed(vm, request)
     }
 
     fn resize(&self, op: OperationId, vm: &ChVm, request: ResizeRequest) -> Result<Resized> {

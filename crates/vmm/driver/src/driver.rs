@@ -308,6 +308,14 @@ pub struct BalloonRequest {
     pub target_mib: u64,
 }
 
+/// A shed of a booted guest's free pages, once its own reclaim ran: what a startup build asks
+/// before its capture, so the checkpoint holds fewer pages.
+#[derive(Clone, Copy, Debug)]
+pub struct ShedRequest {
+    /// When the shed gives up: past it, the shed ends what it started and answers `not_applied`.
+    pub deadline: Instant,
+}
+
 /// A checkpoint as its backend describes it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SnapshotDescription {
@@ -648,6 +656,15 @@ pub trait Driver: Send + Sync {
     fn balloon(&self, op: OperationId, vm: &Self::Vm, request: BalloonRequest) -> Result<()> {
         let _ = (op, vm, request);
         unsupported("balloon")
+    }
+
+    /// Sheds a running booted guest's free pages, within the request's deadline. A shed that
+    /// ends short of its goal (its deadline passed, and what it started was ended) answers
+    /// `not_applied`: the guest holds what it held, only more pages; one whose end the driver
+    /// cannot see answers `indeterminate`.
+    fn shed(&self, op: OperationId, vm: &Self::Vm, request: ShedRequest) -> Result<()> {
+        let _ = (op, vm, request);
+        unsupported("shed")
     }
 
     // ---- size

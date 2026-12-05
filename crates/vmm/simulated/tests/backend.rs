@@ -766,6 +766,54 @@ fn a_resize_is_accepted_within_the_shape_and_recorded() {
 }
 
 #[test]
+fn a_shed_of_a_running_guest_is_recorded_and_a_fault_fails_it() {
+    let node = node();
+    let vm = create(
+        &node,
+        &node.backend,
+        &node.description(linux_spec("/srv/x").unwrap()),
+    )
+    .unwrap();
+    let shed = |within: Duration| agentrun_vmm_driver::ShedRequest {
+        deadline: Instant::now() + within,
+    };
+    node.backend
+        .shed(op(), &vm, shed(Duration::from_secs(10)))
+        .unwrap();
+    let recorded = node
+        .host
+        .events()
+        .into_iter()
+        .filter(|event| event.call == "shed")
+        .map(|event| event.failed)
+        .collect::<Vec<_>>();
+    assert_eq!(recorded, [None]);
+
+    let error = node
+        .backend
+        .shed(op(), &vm, shed(Duration::ZERO))
+        .unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied);
+    node.host.inject_for(
+        vm.backend_id(),
+        Fault::ShedFails(Disposition::Indeterminate),
+    );
+    let error = node
+        .backend
+        .shed(op(), &vm, shed(Duration::from_secs(10)))
+        .unwrap_err();
+    assert_eq!(error.disposition(), Disposition::Indeterminate);
+
+    node.backend.suspend(op(), &vm).unwrap();
+    let error = node
+        .backend
+        .shed(op(), &vm, shed(Duration::from_secs(10)))
+        .unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied);
+    node.backend.kill(op(), vm).unwrap();
+}
+
+#[test]
 fn a_fixed_vm_refuses_a_resize() {
     let node = node();
     let vm = create(

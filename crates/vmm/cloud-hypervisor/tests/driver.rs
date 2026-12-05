@@ -1502,6 +1502,46 @@ fn the_balloon_is_a_resize_of_its_size() {
     );
 }
 
+fn shed(within: Duration) -> agentrun_vmm_driver::ShedRequest {
+    agentrun_vmm_driver::ShedRequest {
+        deadline: Instant::now() + within,
+    }
+}
+
+#[test]
+fn a_shed_waits_on_the_anonymous_memory_and_sends_the_vmm_nothing() {
+    let node = node();
+    let vm = node.create(&node.linux()).unwrap();
+    let before = api(&node, &vm).endpoints().len();
+    let started = Instant::now();
+    // The fake leaf's anonymous memory never moves, but it holds only after 5 s: a shorter
+    // deadline ends the wait.
+    let error = node
+        .driver
+        .shed(op(), &vm, shed(Duration::from_millis(120)))
+        .unwrap_err();
+    assert!(started.elapsed() >= Duration::from_millis(120));
+    assert_eq!(error.disposition(), Disposition::NotApplied);
+    assert_eq!(api(&node, &vm).endpoints().len(), before);
+}
+
+#[test]
+fn a_shed_of_a_vm_whose_balloon_reports_nothing_is_refused() {
+    let node = node();
+    node.make_writer();
+    let mut spec = linux_spec(&node.chain_dir()).unwrap();
+    spec.free_page_hinting = false;
+    let vm = node.create(&node.description(spec)).unwrap();
+    let started = Instant::now();
+    let error = node
+        .driver
+        .shed(op(), &vm, shed(Duration::from_secs(5)))
+        .unwrap_err();
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert_eq!(error.disposition(), Disposition::NotApplied);
+    assert!(matches!(error, DriverError::Unsupported { .. }), "{error}");
+}
+
 // ---- rounds
 
 #[test]

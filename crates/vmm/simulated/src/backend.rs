@@ -6,7 +6,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agentrun_error::Disposition;
 use agentrun_identity::{BackendId, BackendKind, ObjectDigest, OperationId, ProcessEpoch};
@@ -23,8 +23,8 @@ use agentrun_vmm_driver::{
     Capture, CaptureForm, CaptureRequest, CapturedDisk, Checkpointed, CreateRequest, Driver,
     DriverError, Ended, ExitStatus, ExitWatch, FileIdentity, HandleBack, MemoryForm,
     MemoryImageLayout, MemorySource, ProbeLine, ProbeReport, ResizeRequest, Resized,
-    RestoreRequest, Result, RootCut, Round, RoundRequest, SnapshotDescription, StartRequest, Vm,
-    VmShape, VmUsage,
+    RestoreRequest, Result, RootCut, Round, RoundRequest, ShedRequest, SnapshotDescription,
+    StartRequest, Vm, VmShape, VmUsage,
 };
 use agentrun_vmm_ir::{
     Adoption, CapabilityMatrix, HostPath, HostProofs, MemoryState, OwnerKey, OwnerManifest,
@@ -1273,6 +1273,30 @@ impl Driver for SimBackend {
             })
         })();
         self.outcome("resize", op, Some(vm.backend_id), result)
+    }
+
+    fn shed(&self, op: OperationId, vm: &SimVm, request: ShedRequest) -> Result<()> {
+        self.host.reach("shed", Edge::Entry, Some(vm.backend_id));
+        let result = self
+            .expect_state(vm, "shed", &[VmState::Running])
+            .and_then(|_| {
+                match self.host.take_fault(Call::Shed, Some(vm.backend_id)) {
+                    Some(Fault::ShedFails(disposition)) => Err(DriverError::failed(
+                        "shed",
+                        disposition,
+                        "the shed of the guest's free pages failed",
+                    )),
+                    // A guest with no workload frees nothing: the shed ends at once, unless its
+                    // deadline already passed.
+                    _ if Instant::now() >= request.deadline => Err(DriverError::failed(
+                        "shed",
+                        Disposition::NotApplied,
+                        "the shed's deadline passed",
+                    )),
+                    _ => Ok(()),
+                }
+            });
+        self.outcome("shed", op, Some(vm.backend_id), result)
     }
 
     fn takes_rounds(&self, vm: &SimVm) -> bool {

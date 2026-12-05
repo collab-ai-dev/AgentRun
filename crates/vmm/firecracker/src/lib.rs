@@ -16,6 +16,7 @@
 //!   (`clone3` into the cgroup leaf, Landlock, `close_range`, the VMM account), which runs only on
 //!   Linux.
 //! - [`slow_steps`]: the watch of slow restore steps.
+//! - [`hinting`]: the free page hinting run that sheds a booted guest's free pages.
 //! - [`proofs`]: the start-up proofs a node asks of its binary that need no guest: the data runs of
 //!   a load, the discard of an `Async` drive and the direct I/O of a host block device.
 
@@ -28,6 +29,7 @@ pub mod data_runs;
 mod device_nodes;
 mod driver;
 mod error;
+pub mod hinting;
 pub mod host;
 pub mod layers;
 pub mod limits;

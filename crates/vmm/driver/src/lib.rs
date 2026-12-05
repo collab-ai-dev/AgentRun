@@ -36,8 +36,8 @@ pub use driver::{
     BalloonRequest, ByteRun, Capture, CaptureForm, CaptureRequest, CapturedDisk, CapturedFile,
     Checkpointed, CreateRequest, DiskFate, Driver, Ended, HandleBack, JailClaim, MemoryForm,
     MemoryImageLayout, MemorySource, MetricSample, ProbeLine, ProbeReport, ResizeRequest, Resized,
-    RestoreRequest, RootCut, Round, RoundRequest, SnapshotDescription, StartRequest, Vm, VmShape,
-    VmUsage,
+    RestoreRequest, RootCut, Round, RoundRequest, ShedRequest, SnapshotDescription, StartRequest,
+    Vm, VmShape, VmUsage,
 };
 pub use endpoint::{
     BorrowedEndpoint, EndpointKind, EndpointOwner, FileIdentity, NetworkAttachment,

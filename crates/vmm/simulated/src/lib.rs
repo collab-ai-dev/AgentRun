@@ -6,8 +6,9 @@
 //! paths against it. A capture writes small placeholder files; a restore rebuilds state rather
 //! than mapping an image. Its capabilities: no memory backends, rounds of written pages (a
 //! scripted count of pages, files of the guest's length and no bytes) and root cuts of a local
-//! chain as the real backends take them, vCPU and memory resize accepted and recorded, a jail's
-//! TAP queues accepted structurally, in process.
+//! chain as the real backends take them, vCPU and memory resize accepted and recorded, a shed of
+//! a running guest's free pages accepted and recorded, a jail's TAP queues accepted
+//! structurally, in process.
 //! Its performance is never authoritative.
 //!
 //! Every call follows the dispositions and state rules of the real backends, and [`Fault`]s make

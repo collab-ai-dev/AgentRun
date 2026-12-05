@@ -10,6 +10,8 @@
 //! - [`capture`]: where a capture writes the guest's memory: upstream's file, an image over a
 //!   zero baseline, or the writer of the next memory layer.
 //! - [`rounds`]: memory rounds ([`MemoryRounds`]): the set file, the saved ranges, the copy.
+//! - [`shed`]: the shed of a booted guest's free pages: a wait until the VMM's anonymous memory
+//!   holds.
 //! - [`manifest`]: the checkpoint's `sandbox-manifest.json`.
 //! - [`features`]: a binary qualified by its feature list.
 //! - [`CloudHypervisorDriver`]: the driver interface, over a [`host::ChHost`] (the Linux host,
@@ -33,6 +35,7 @@ pub mod manifest;
 mod ops;
 pub mod restore;
 pub mod rounds;
+pub mod shed;
 pub mod spawn;
 pub mod translate;
 mod vm;

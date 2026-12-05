@@ -42,6 +42,8 @@ pub enum Fault {
     GiveBackFails,
     /// A root cut is refused before the guest's disk is touched (`not_applied`).
     CutFails,
+    /// A shed of the guest's free pages fails with this disposition.
+    ShedFails(Disposition),
 }
 
 impl Fault {
@@ -61,6 +63,7 @@ impl Fault {
             Fault::RoundFails(_) => call == Call::Round,
             Fault::GiveBackFails => call == Call::GiveBack,
             Fault::CutFails => call == Call::Cut,
+            Fault::ShedFails(_) => call == Call::Shed,
         }
     }
 }
@@ -78,6 +81,7 @@ pub(crate) enum Call {
     Round,
     GiveBack,
     Cut,
+    Shed,
 }
 
 /// A fault and the VM it waits for (none: the next VM to make the call).

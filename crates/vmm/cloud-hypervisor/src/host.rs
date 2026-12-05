@@ -63,6 +63,9 @@ pub trait LeafControl: Send + Sync + fmt::Debug {
     /// What the leaf uses now.
     fn usage(&self) -> io::Result<VmUsage>;
 
+    /// The leaf's anonymous memory, in bytes (`anon` of its `memory.stat`).
+    fn anon_bytes(&self) -> io::Result<u64>;
+
     /// The OOM kills in the leaf.
     fn oom_kills(&self) -> io::Result<u64>;
 

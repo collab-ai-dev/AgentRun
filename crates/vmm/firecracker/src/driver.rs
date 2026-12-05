@@ -41,7 +41,7 @@ use agentrun_vmm_driver::{
     BalloonRequest, Capture, CaptureForm, CaptureRequest, Checkpointed, CreateRequest, Driver,
     DriverError, Ended, ExitStatus, ExitWatch, HandleBack, MemorySource, MetricSample, ProbeLine,
     ProbeReport, ResizeRequest, Resized, RestoreRequest, Result, RootCut, Round, RoundRequest,
-    SnapshotDescription, StartRequest, VmShape, VmUsage,
+    ShedRequest, SnapshotDescription, StartRequest, VmShape, VmUsage,
 };
 use agentrun_vmm_ir::{
     CapabilityMatrix, HostPath, HostProofs, MemoryState, OwnerManifest, RestoreFormatKey,
@@ -1811,6 +1811,38 @@ impl Driver for FirecrackerDriver {
                 };
                 backend("balloon", disposition, error)
             })
+    }
+
+    fn shed(&self, op: OperationId, vm: &FirecrackerVm, request: ShedRequest) -> Result<()> {
+        let _ = op;
+        {
+            let state = vm.inner.state.lock();
+            if !state.manifest.spec.spec().free_page_hinting {
+                return Err(DriverError::unsupported(
+                    "shed",
+                    "the VM's balloon hints no free pages",
+                ));
+            }
+            // A restored guest's pages are its checkpoint's: no hinting reaches it.
+            if !matches!(state.manifest.memory, MemoryState::Booted { .. }) {
+                return Err(DriverError::unsupported(
+                    "shed",
+                    "a restored guest takes no hinting run",
+                ));
+            }
+            if state.phase != Phase::Running {
+                return Err(DriverError::failed(
+                    "shed",
+                    Disposition::NotApplied,
+                    "the guest's vCPUs do not run",
+                ));
+            }
+        }
+        let calls = crate::hinting::ApiHinting {
+            api: vm.inner.api(),
+            bound: self.config.timeouts.control,
+        };
+        crate::hinting::run(&calls, request.deadline, crate::hinting::HINTING_POLL)
     }
 
     fn resize(

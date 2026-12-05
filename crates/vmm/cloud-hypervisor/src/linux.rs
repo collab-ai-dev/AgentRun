@@ -242,6 +242,11 @@ impl LeafControl for LinuxLeaf {
         })
     }
 
+    fn anon_bytes(&self) -> io::Result<u64> {
+        field(&self.read("memory.stat")?, "anon")
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))
+    }
+
     fn oom_kills(&self) -> io::Result<u64> {
         Ok(field(&self.read("memory.events")?, "oom_kill").unwrap_or(0))
     }
