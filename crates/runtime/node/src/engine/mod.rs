@@ -260,6 +260,8 @@ pub(crate) struct Core<D: Driver> {
     pub(crate) flat_builds: crate::flat::Builds,
     /// The pushed startup checkpoints laid out here, and the fills of their jobs.
     pub(crate) hydration: crate::entry::hydration::Hydration,
+    /// The settling of served disks: the closures' locks and what was laid out.
+    pub(crate) disk_settling: crate::entry::disk_settle::DiskSettling,
     /// The manifests the node holds, and where telling the remote process them stands.
     pub(crate) held: crate::entry::held::HeldLedger,
     /// The filled parts a restore lays over a flat memory image of a prefix of its chain.
@@ -390,6 +392,7 @@ impl<D: Driver + 'static> Engine<D> {
             flat,
             flat_builds: crate::flat::Builds::default(),
             hydration: crate::entry::hydration::Hydration::default(),
+            disk_settling: crate::entry::disk_settle::DiskSettling::default(),
             held: crate::entry::held::HeldLedger::new(u64::try_from(started_ms).unwrap_or(1)),
             parts,
             round_parts: crate::entry::round_part::RoundParts::default(),
@@ -462,7 +465,8 @@ impl<D: Driver + 'static> Engine<D> {
 
     /// One pass of the disk guard: each filesystem above `capacity.disk.evict_above` gives up,
     /// toward `capacity.disk.evict_to`, the hydration store's redundant objects, then idle flat
-    /// memory images, then idle filled parts, then the store's other objects that nothing keeps.
+    /// memory images, then idle filled parts, then the store's other objects that nothing keeps,
+    /// then the disks settles laid out of served closures, those a distribution asked last.
     /// The lifecycle sweep runs it.
     pub fn guard_disk(&self) -> crate::flat::DiskGuardReport {
         let core = &self.core;
@@ -481,6 +485,9 @@ impl<D: Driver + 'static> Engine<D> {
         let ordinary = self.guard_hydration(crate::hydrated::Standing::Ordinary);
         report.hydrated_evicted = redundant.objects + ordinary.objects;
         report.hydrated_evicted_bytes = redundant.bytes.saturating_add(ordinary.bytes);
+        let laid = self.guard_laid_disks();
+        report.laid_evicted = laid.closures;
+        report.laid_evicted_bytes = laid.bytes;
         report
     }
 

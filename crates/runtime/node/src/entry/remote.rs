@@ -15,7 +15,7 @@
 //! decoded by the remote process into the file the chain stands for before the closure is placed.
 
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use agentrun_artifact_format::{DiskChainDocument, MemoryChainDocument};
 use agentrun_domain::{BootShape, Size};
@@ -334,6 +334,16 @@ fn held_object(data_dir: &Path, name: &str, size: u64) -> Option<PathBuf> {
         .then_some(path)
 }
 
+/// The name a fetched closure's directory starts with, the artifact after it.
+pub(crate) const FETCHED_CLOSURE: &str = "remote-";
+
+/// Whether the checkpoint directory `directory` is a closure a restore or a settle fetched.
+pub(crate) fn is_fetched_closure(directory: &Path) -> bool {
+    directory
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().starts_with(FETCHED_CLOSURE))
+}
+
 /// The decoded store's file of an image object.
 pub(crate) fn decoded_image(data_dir: &Path, digest: &str) -> PathBuf {
     let name: String = digest
@@ -389,12 +399,41 @@ impl<D: Driver + 'static> Engine<D> {
             ));
         }
         if self.holds_checkpoint(artifact_id) {
+            self.core.disk_settling.recall(&remote, &disks);
             return self.create_with(&request, None, offer, &options);
         }
-        let sealing = self.fetch_closure(&request, &remote, &disks, options.roots)?;
+        let sealing = self.fetch_unheld(&request, &remote, &disks, options.roots)?;
         let created = self.create_with(&request, None, offer, &options);
         drop(sealing);
         created
+    }
+
+    /// Fetches the closure of `remote`'s checkpoint where the node does not hold it, under the
+    /// closure's lock, which a create waits for within its budget: a settle that fetches the
+    /// closure meanwhile leaves it held, and nothing is fetched again.
+    pub(crate) fn fetch_unheld(
+        &self,
+        request: &CreateRequest,
+        remote: &RemoteCheckpoint,
+        disks: &[RemoteDisk],
+        roots: RootSet,
+    ) -> Result<Option<agentrun_node_store::SealGuard>> {
+        let core = &self.core;
+        let Some(_closure) = core
+            .disk_settling
+            .lock(remote.artifact_id, Instant::now() + request.budget)
+        else {
+            return Err(EngineError::RemoteRefused {
+                what: format!("the closure of {}", remote.artifact_id),
+                reason: "another fetch or lay-out of it ran past the create's budget".to_owned(),
+                retryable: true,
+                location: snafu::location!(),
+            });
+        };
+        if self.holds_checkpoint(&remote.artifact_id) {
+            return Ok(None);
+        }
+        self.fetch_closure(request, remote, disks, roots).map(Some)
     }
 
     /// Fetches the closure of a checkpoint the node does not hold, within the create's budget:
@@ -403,6 +442,29 @@ impl<D: Driver + 'static> Engine<D> {
     pub(crate) fn fetch_closure(
         &self,
         request: &CreateRequest,
+        remote: &RemoteCheckpoint,
+        disks: &[RemoteDisk],
+        roots: RootSet,
+    ) -> Result<agentrun_node_store::SealGuard> {
+        self.fetch_closure_as(
+            request
+                .placement_operation_id
+                .unwrap_or_else(OperationId::new_create),
+            request.budget,
+            request.sandbox_id.tenant(),
+            remote,
+            disks,
+            roots,
+        )
+    }
+
+    /// [`Engine::fetch_closure`] under the operation `operation`, within `budget`, its objects
+    /// read for `reader`.
+    pub(crate) fn fetch_closure_as(
+        &self,
+        operation: OperationId,
+        budget: Duration,
+        reader: TenantId,
         remote: &RemoteCheckpoint,
         disks: &[RemoteDisk],
         roots: RootSet,
@@ -499,15 +561,12 @@ impl<D: Driver + 'static> Engine<D> {
             })
             .collect::<Result<Vec<_>>>()?;
         let received = Instant::now();
-        let operation = request
-            .placement_operation_id
-            .unwrap_or_else(OperationId::new_create);
         let root = core.settings.snapshots_dir();
-        let name = format!("remote-{artifact_id}");
+        let name = format!("{FETCHED_CLOSURE}{artifact_id}");
         let directory = root.join(&name);
         let staging = root.join(format!(".{name}.tmp"));
         prepare_staging(&staging)?;
-        let budget_left = request.budget.saturating_sub(received.elapsed());
+        let budget_left = budget.saturating_sub(received.elapsed());
         let deadline_ms = core
             .now_ms()
             .saturating_add(i64::try_from(budget_left.as_millis()).unwrap_or(i64::MAX));
@@ -553,7 +612,7 @@ impl<D: Driver + 'static> Engine<D> {
                 &wanted,
                 &staging,
                 u64::try_from(deadline_ms).unwrap_or(0),
-                Some(request.sandbox_id.tenant()),
+                Some(reader),
             );
             if let Err(error) = fetched {
                 let _ = std::fs::remove_dir_all(&staging);
@@ -575,7 +634,7 @@ impl<D: Driver + 'static> Engine<D> {
                 &staging,
                 memory,
                 u64::try_from(deadline_ms).unwrap_or(0),
-                request.sandbox_id.tenant(),
+                reader,
             )
         {
             let _ = std::fs::remove_dir_all(&staging);
@@ -643,7 +702,7 @@ impl<D: Driver + 'static> Engine<D> {
                 document,
                 grants,
                 u64::try_from(deadline_ms).unwrap_or(0),
-                request.sandbox_id.tenant(),
+                reader,
             );
             if let Err(error) = laid {
                 let _ = remove_checkpoint(core, operation, &directory);
@@ -685,6 +744,11 @@ impl<D: Driver + 'static> Engine<D> {
         kp::kp_rr1(&operation);
         if let Some((manifest, objects)) = &remote.holds {
             core.held.learn(*manifest, objects.iter().copied(), None);
+        }
+        // A served disk is laid out by a settle once its layers are held here: the settle reads
+        // only what the node holds, so no grant is asked again.
+        if !served_disks.is_empty() {
+            core.disk_settling.note(remote, disks);
         }
         Ok(sealing)
     }
@@ -942,6 +1006,15 @@ impl<D: Driver + 'static> Engine<D> {
     /// restore of it needs nothing fetched.
     pub fn holds_artifact(&self, artifact_id: &ArtifactId) -> bool {
         self.holds_checkpoint(artifact_id)
+    }
+
+    /// Whether the node holds the checkpoint `artifact_id` as one it captured, not as a closure
+    /// it fetched.
+    pub fn built_artifact(&self, artifact_id: &ArtifactId) -> bool {
+        load_checkpoint(&self.core, artifact_id).is_ok_and(|record| {
+            let directory = std::path::Path::new(&record.directory);
+            !is_fetched_closure(directory) && describe(&self.core, directory).is_some()
+        })
     }
 
     /// Whether the node holds the checkpoint: its record and its files.

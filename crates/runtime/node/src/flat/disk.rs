@@ -90,6 +90,21 @@ pub struct DiskGuardReport {
     pub hydrated_evicted: usize,
     /// Their bytes.
     pub hydrated_evicted_bytes: u64,
+    /// Closures whose laid-out disks were taken back, after every object of the store.
+    pub laid_evicted: usize,
+    /// The bytes that freed.
+    pub laid_evicted_bytes: u64,
+}
+
+/// What a filesystem read as `reading` gives up, by `marks`: none at or below `evict_above`,
+/// else the bytes above `evict_to`.
+pub(crate) fn eviction_need(reading: DiskReading, marks: DiskWatermarks) -> Option<u64> {
+    if reading.used_ppm() <= marks.evict_above_ppm {
+        return None;
+    }
+    let target = u128::from(reading.size) * u128::from(marks.evict_to_ppm) / u128::from(PPM);
+    let need = u128::from(reading.used()).saturating_sub(target);
+    Some(u64::try_from(need).unwrap_or(u64::MAX))
 }
 
 /// One pass of the guard over the filesystems of `catalog`'s images, each judged once by its
@@ -116,13 +131,10 @@ pub fn guard(
             continue;
         };
         report.measured += 1;
-        if reading.used_ppm() <= marks.evict_above_ppm {
+        let Some(need) = eviction_need(reading, marks) else {
             continue;
-        }
+        };
         report.over += 1;
-        let target = u128::from(reading.size) * u128::from(marks.evict_to_ppm) / u128::from(PPM);
-        let need = u128::from(reading.used()).saturating_sub(target);
-        let need = u64::try_from(need).unwrap_or(u64::MAX);
         let evicted = catalog.evict(device, need);
         report.evicted += evicted.images.len();
         report.evicted_bytes = report.evicted_bytes.saturating_add(evicted.bytes);

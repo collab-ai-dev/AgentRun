@@ -28,7 +28,7 @@ pub fn catalog() -> Vec<Scenario> {
         Scenario::run("r2.e2b.sdk", "R2", "The pinned E2B SDK creates, lists, runs and kills through the facade of a cell", e2b_sdk),
         Scenario::run("r2.startup.recorded", "R2", "A startup checkpoint prepared through the cell publishes the order its recorder read its memory in, and a startup restore runs", startup_recorded).within(Duration::from_secs(420)),
         Scenario::run("r2.startup.read-ahead", "R2", "A startup checkpoint's image, linked once its publication encodes its chain, is mapped by its node's restores, which read its recorded first reads ahead", startup_read_ahead).within(Duration::from_secs(420)),
-        Scenario::run("r2.startup.distributed", "R2", "A template distributed full with a flat memory image: the node that did not build its startup checkpoint lays it out, fills its memory chain whole, decodes it, reports it ready, and its restore maps the image", startup_distributed).within(Duration::from_secs(600)),
+        Scenario::run("r2.startup.distributed", "R2", "A template distributed full with a flat memory image and, by default, a flat disk: the node that did not build its startup checkpoint lays it out, fills its memory chain whole, decodes it, fills its disk chain and lays the disk out, reports it ready, and its restore maps the image over the laid-out disk", startup_distributed).within(Duration::from_secs(600)),
         Scenario::run("r2.startup.hot", "R2", "A template distributed hot: the node that did not build its startup checkpoint warms its memory playback plan into the sparse cache, holds it in its ledger of hot entries, and a startup restore runs there", startup_hot).within(Duration::from_secs(600)),
         Scenario::run("r2.discovery.peer", "R2", "Peer discovery with no seed: the node that built a startup checkpoint states it in its provider inventory, the other node's first reads of it post an interest the cell answers with that node, and its later fills read that node", discovery_peer).within(Duration::from_secs(600)),
         Scenario::run("r2.hydration.running", "R2", "A startup restore on the node that did not build the checkpoint runs over the remote process's devices, and that node fills the running memory and disk chains whole into its hydration store", hydration_running).within(Duration::from_secs(600)),
@@ -173,12 +173,38 @@ fn startup_read_ahead() -> Outcome {
     .map_err(|error| format!("{error}; the node's read-aheads: {:?}", asked()))
 }
 
-/// A template distributed `full` with `flat_memory` on a cell of two nodes: on real hardware the
-/// node that did not build its startup checkpoint lays it out, fills its memory chain whole into
-/// its hydration store and decodes it, reports it ready, fills its disk chain whole, and pulls
-/// the template ahead;
-/// with the builder drained, a startup restore lands there and reads the decoded image's first
-/// reads ahead.
+/// Every closure under `root` a restore or a settle fetched: its directory and its served
+/// record's text, where it serves anything.
+fn fetched_closures(root: &std::path::Path) -> Vec<(std::path::PathBuf, Option<String>)> {
+    let mut found = Vec::new();
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                continue;
+            }
+            let path = entry.path();
+            if entry.file_name().to_string_lossy().starts_with("remote-") {
+                let served = std::fs::read_to_string(path.join("served.json")).ok();
+                found.push((path, served));
+            } else {
+                dirs.push(path);
+            }
+        }
+    }
+    found
+}
+
+/// A template distributed `full` with `flat_memory` on a cell of two nodes, which asks a flat
+/// disk by default: on real hardware the node that did not build its startup checkpoint lays it
+/// out, fills its memory chain whole into its hydration store and decodes it, fills its disk
+/// chain whole, fetches the closure and lays the disk out of it, then reports the checkpoint
+/// ready, and pulls the template ahead;
+/// with the builder drained, a startup restore lands there over the laid-out disk, no root
+/// served, and reads the decoded image's first reads ahead.
 fn startup_distributed() -> Outcome {
     let cell = cell(2, 1)?;
     let (client, template) = prepare_startup(&cell)?;
@@ -213,12 +239,6 @@ fn startup_distributed() -> Outcome {
                 "a flat memory image is built",
                 180,
             ),
-            // Its one asked flat form, the memory image, is settled: the checkpoint is ready.
-            (
-                "reports the checkpoint ready",
-                "a pushed startup checkpoint is ready",
-                60,
-            ),
         ] {
             crate::node::until(
                 &format!("the node that did not build the checkpoint {what}"),
@@ -247,6 +267,27 @@ fn startup_distributed() -> Outcome {
         )
         .map_err(|error| format!("{error}; its fills: {:?}", lines("a hydration fill")))?;
         eprintln!("the fills: {:?}", lines("a hydration fill ended"));
+        // With its layers held whole, a settle fetches the closure the node does not hold yet
+        // and lays the disk out of them; both asked flat forms are then settled: it is ready.
+        let laid = || lines("a served disk is laid out");
+        crate::node::until(
+            "the node that did not build the checkpoint lays its disk out",
+            Duration::from_secs(90),
+            || laid().iter().any(|line| line.contains("fetched=true")),
+        )
+        .map_err(|error| {
+            format!(
+                "{error}; its settles: {:?} {:?}",
+                laid(),
+                lines("a served disk was not laid out")
+            )
+        })?;
+        crate::node::until(
+            "the node that did not build the checkpoint reports it ready",
+            Duration::from_secs(60),
+            || !lines("a pushed startup checkpoint is ready").is_empty(),
+        )?;
+        eprintln!("its lay-outs of a served disk: {:?}", laid());
         // Its metrics count the fills and the held checkpoint.
         let token = std::fs::read_to_string(other.root.join("control.token"))
             .map_err(|error| format!("the node's control token: {error}"))?;
@@ -315,6 +356,18 @@ fn startup_distributed() -> Outcome {
         return Ok(());
     };
     let node = &cell.nodes[restorer];
+    // The restore took the closure the settle laid out: it serves no disk.
+    let closures = fetched_closures(&node.root);
+    ensure!(
+        !closures.is_empty(),
+        "the restorer holds no fetched closure"
+    );
+    ensure!(
+        closures.iter().all(|(_, served)| served
+            .as_ref()
+            .is_none_or(|text| !text.contains("\"disks\""))),
+        "a fetched closure still serves its disk: {closures:?}"
+    );
     let asked = || node.log_lines("control", "an image's first reads are asked ahead");
     crate::node::until(
         "the restore maps the decoded image and reads its first reads ahead",

@@ -107,6 +107,8 @@ pub struct HeldStartup {
     hot: Vec<HotChain>,
     /// The references whose starts use its hot data: its own, and its template's where known.
     starts: Vec<String>,
+    /// What fetches its closure for a settle of its disks, where it has disk chains.
+    closure: Option<Arc<crate::entry::disk_settle::KnownClosure>>,
 }
 
 /// A chain a held checkpoint's hot job warms.
@@ -150,7 +152,29 @@ impl HeldStartup {
             memory: None,
             disks: Vec::new(),
             hot: Vec::new(),
+            closure: None,
         }
+    }
+
+    /// Keeps `remote` and its chained `disks`, from which a settle fetches the checkpoint's
+    /// closure to lay its disks out; a checkpoint with no disk chain keeps nothing.
+    pub fn with_closure(
+        mut self,
+        remote: crate::RemoteCheckpoint,
+        disks: Vec<crate::RemoteDisk>,
+    ) -> Self {
+        if !self.disks.is_empty() {
+            self.closure = Some(Arc::new(crate::entry::disk_settle::KnownClosure {
+                remote,
+                disks,
+            }));
+        }
+        self
+    }
+
+    /// What fetches its closure for a settle of its disks.
+    pub(crate) fn closure(&self) -> Option<Arc<crate::entry::disk_settle::KnownClosure>> {
+        self.closure.clone()
     }
 
     /// The same checkpoint, a startup checkpoint of the template `reference`: a start of that
@@ -169,13 +193,14 @@ impl HeldStartup {
 
     /// Whether each flat form its ask names is settled; `decoded` answers whether its memory
     /// chain is decoded here.
-    fn ready(&self, decoded: impl Fn(&HeldChain) -> bool) -> bool {
+    fn ready(&self, decoded: impl Fn(&HeldChain) -> bool, laid: bool) -> bool {
         let disk = !self.flat.disk
             || !matches!(
                 self.level,
                 DistributionLevel::Disk | DistributionLevel::Full
             )
-            || self.disks.is_empty();
+            || self.disks.is_empty()
+            || laid;
         let memory = !self.flat.memory
             || self.level != DistributionLevel::Full
             || self.memory.as_ref().is_none_or(decoded);
@@ -429,6 +454,7 @@ impl<D: Driver + 'static> Engine<D> {
             memory,
             disks,
             hot,
+            closure: None,
         })
     }
 
@@ -439,6 +465,18 @@ impl<D: Driver + 'static> Engine<D> {
         hydration.state.lock().held = held;
         self.settle_ready();
         hydration.wake();
+    }
+
+    /// The startup checkpoints laid out here.
+    pub(crate) fn held_startups(&self) -> Vec<HeldStartup> {
+        self.core.hydration.state.lock().held.clone()
+    }
+
+    /// A settle laid disks out: the ready checkpoints are found again and the hydration pass
+    /// derives its jobs again.
+    pub(crate) fn disks_settled(&self) {
+        self.settle_ready();
+        self.core.hydration.wake();
     }
 
     /// The held checkpoints whose asked flat forms are settled.
@@ -490,7 +528,8 @@ impl<D: Driver + 'static> Engine<D> {
                     startup.artifact,
                     crate::entry::holding::StartupHolding {
                         warmed,
-                        flat_disk: startup.disks.is_empty(),
+                        flat_disk: startup.disks.is_empty()
+                            || core.disk_settling.laid(startup.artifact),
                         flat_memory: startup.memory.is_none() || decoded,
                     },
                 )
@@ -515,7 +554,12 @@ impl<D: Driver + 'static> Engine<D> {
         let held = core.hydration.state.lock().held.clone();
         let ready: Vec<ArtifactId> = held
             .iter()
-            .filter(|startup| startup.ready(|memory| decoded_here(core, memory)))
+            .filter(|startup| {
+                startup.ready(
+                    |memory| decoded_here(core, memory),
+                    core.disk_settling.laid(startup.artifact),
+                )
+            })
             .map(|startup| startup.artifact)
             .collect();
         let mut state = core.hydration.state.lock();
@@ -1173,8 +1217,12 @@ fn derive<D: Driver + 'static>(
             );
         }
     }
-    // Every held checkpoint's memory jobs first, then their disk jobs.
-    for startup in held {
+    // Every held checkpoint's memory jobs first, then their disk jobs; disks laid out here make
+    // none.
+    for startup in held
+        .iter()
+        .filter(|startup| !core.disk_settling.laid(startup.artifact))
+    {
         for disk in &startup.disks {
             if !disk.head.is_empty() {
                 push(

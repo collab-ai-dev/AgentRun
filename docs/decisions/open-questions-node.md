@@ -620,6 +620,40 @@ most 4 builds at once (a fifth is refused `capacity_unavailable`, retryable), an
   chain names it, and the encode writes it as the manifest's prefetch, widened to whole logical blocks, clipped to the disk, at
   most 4,096 ranges, in place of the parent's hint. A run over no served drive or more than one, a flush that fails, or a record
   of no block keeps the parent's hint.
+- **The settling loop.** Built. A background pass, after each pass of the loop that builds flat memory images (every 5 s),
+  lays out the served disks of fetched closures once every layer of the disk is whole in a store of the node (the
+  publication stores and the hydration store's directories). It puts the layers above the base image into one sealed delta
+  in the closure's hold and links `drive-<i>.img` last. It then keeps the disks' served entries in the closure's settled
+  record (`served.settled`), and rewrites `served.json` without them, removing the file where it serves nothing more. The
+  next restore opens the laid-out disk with no device. Each lay-out is charged to the maintenance ledger as background work,
+  its decoded layers above the base as output. A refused charge is tried at the next pass; a failed lay-out waits 30 s. A
+  pushed startup checkpoint whose closure the node does not hold yet has it fetched first, once its layers are whole:
+  served roots alone allowed, as its restore would, with a 60 s budget. Pushed checkpoints go first, those whose
+  distribution asks a flat disk before the others, then the closures restores noted, in the order they were noted. A
+  restore of a held closure notes it again where nothing knows it, so a restarted node relearns its closures as restores
+  take them. **Reading taken** on what is noted: the design notes a served restore of a closure whose origin the node
+  reads with its own credentials; every restore that fetches a closure with served disks is noted here, a grant's closure
+  included. A settle reads only what the node already holds whole and asks the origin nothing, so no grant is presented
+  again, and a laid-out disk serves the node's next restores locally. Only a fetched closure is laid out: one the node
+  built keeps its disks as its capture laid them out, a served one with its hold above the device. **Reading taken** on
+  the lock: the design names the disk output's own lock; the settle takes the closure's lock instead. A restore's fetch of
+  the same closure takes that lock too, so a fetch and a lay-out of one closure never overlap. A restore that waits for
+  the lock past its budget is refused as retryable; a settle that finds it taken tries again at the next pass. A start that
+  read `served.json` before a settle rewrote it opens the device bare: a held chain is laid out over a device only where it
+  stands on a device descriptor, which a settle's chain, over the image, never does. A held checkpoint whose disk is laid
+  out is ready once its memory form is, reports `flat_disk`, and makes no disk hydration job. The API asks `flat_disk` by
+  default at `disk` and `full`. **Reading taken** on eviction: the design places laid-out disks a distribution asked
+  after everything else. The disk guard's last step, after every object of the hydration store, takes laid-out disks
+  back toward `capacity.disk.evict_to` where the filesystem of the holds is above `capacity.disk.evict_above`. It finds
+  them by their settled records, which a restart keeps. It takes first the closures no pushed checkpoint names, then the
+  pushed checkpoints', those whose distribution asks a flat disk last, each rank the earliest laid out first. A closure
+  taken back names its disks in `served.json` again first; then its hold lets the delta go; then its `drive-<i>.img`
+  becomes a hole of the disk's size, as a fetch leaves it; and the settled record goes last. A start that read the record
+  before the eviction finds no chain where it finds the hole, and fails rather than read zeros. A run keeps its own links to
+  the image and the delta. A held checkpoint taken back is no longer ready. The ledger admits a lay-out only while the
+  filesystem stays at or under `evict_above` with it. The guard takes back only above that mark, and only toward
+  `evict_to`. So an eviction and the settle that lays the disk out again once there is room never undo each other in
+  turn.
 - **Playback.** Built for memory devices: a device a restore founds plays back the plan its spec names over the chain (the
   recorded order, the newest generation's data, or the first where it holds runs, cut at the spec's budget); a recorder's device
   and one a replacement takes back play nothing back. **Reading taken**: the prefault reads the plan through the block device

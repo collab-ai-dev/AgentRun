@@ -1119,12 +1119,17 @@ impl LocalAssembly {
                     .open_disk(vm, sandbox, generation, closure, disk)?;
                 // A checkpoint of a run over the device holds the layers the run wrote above it.
                 let head = sealed_name(&name, slot.index, None);
-                // A device that serves the whole held chain stands for the hold too.
+                // A device that serves the whole held chain stands for the hold too. Only a
+                // chain a capture held over the device is laid out over it: one a settle laid
+                // out of the disk's layers stands on its image, and a start that read the served
+                // record before the settle rewrote it opens the device bare.
                 let writer = match hold
                     .as_ref()
                     .filter(|_| !whole.contains(&slot.index))
-                    .filter(|hold| fs::symlink_metadata(hold.dir().join(&head)).is_ok())
-                {
+                    .filter(|hold| {
+                        hold.chain(&head)
+                            .is_ok_and(|chain| chain.base().0 == ParentKind::DeviceDescriptor)
+                    }) {
                     Some(hold) => lay_out(
                         hold,
                         &head,
@@ -2427,6 +2432,42 @@ impl StartAssembly for LocalAssembly {
 
     fn lay_out_published(&self, checkpoint: &Path, disk: &PublishedDisk) -> Result<(), BoxError> {
         self.lay_out_published_in(checkpoint, disk)
+    }
+
+    fn unlay_published(&self, checkpoint: &Path, drive: u32) -> Result<u64, BoxError> {
+        use std::os::unix::fs::MetadataExt as _;
+        let name = hold_name(checkpoint)?;
+        let head = sealed_name(&name, drive, None);
+        let Ok(hold) = Hold::open(&self.root, &name) else {
+            return Ok(0);
+        };
+        let Ok(chain) = hold.chain(&head) else {
+            return Ok(0);
+        };
+        let mut files: Vec<PathBuf> = chain
+            .sealed()
+            .iter()
+            .map(|sealed| hold.dir().join(&sealed.name))
+            .collect();
+        files.push(hold.dir().join(agentrun_chains::names::index_name(&head)));
+        let mut freed = 0u64;
+        for file in files {
+            let Ok(meta) = fs::symlink_metadata(&file) else {
+                continue;
+            };
+            match fs::remove_file(&file) {
+                Ok(()) => {
+                    if meta.nlink() == 1 {
+                        freed = freed.saturating_add(meta.blocks().saturating_mul(512));
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(io_error("take back a laid-out disk", &file)(error));
+                }
+            }
+        }
+        Ok(freed)
     }
 
     fn install_pulled(

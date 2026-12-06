@@ -12,12 +12,13 @@
 //! over, and one that leaves the push is forgotten.
 //!
 //! The lay-out runs on a thread of its own, the earliest due first and in push order among
-//! equals. A checkpoint this node built (it holds the artifact) is held at once with nothing to
-//! fill. Otherwise its root is read as a restore's would be, with no grant, and the engine writes
-//! its memory chain's document and names the objects its jobs fill; the disk is left served. A
-//! failure or a panic returns the checkpoint to *wanted*, due 30 s later. Each change of the held
-//! set is handed to the engine, with the flat forms each template asks, which wakes its hydration
-//! pass; the engine finds which held checkpoints are *ready*.
+//! equals. A checkpoint this node built (it holds the artifact as its own capture, not as a
+//! closure it fetched) is held at once with nothing to fill. Otherwise its root is read as a
+//! restore's would be, with no grant, and the engine writes its memory chain's document and names
+//! the objects its jobs fill; the disk is left served, and the engine's settle lays it out once
+//! its layers are held. A failure or a panic returns the checkpoint to *wanted*, due 30 s later.
+//! Each change of the held set is handed to the engine, with the flat forms each template asks,
+//! which wakes its hydration pass; the engine finds which held checkpoints are *ready*.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -471,7 +472,7 @@ fn lay_out<D: Driver + 'static>(
 ) -> Result<HeldStartup> {
     let artifact = ArtifactId::parse(&entry.startup.artifact_id)
         .map_err(|error| NodeApiError::invalid(format!("artifact: {error}")))?;
-    if engine.holds_artifact(&artifact) {
+    if engine.built_artifact(&artifact) {
         return Ok(HeldStartup::built_here(artifact, entry.level).of_template(&entry.template));
     }
     let tenant = agentrun_node::node_tenant()?;
@@ -492,7 +493,8 @@ fn lay_out<D: Driver + 'static>(
         })?;
     Ok(engine
         .lay_out_startup(artifact, entry.level, checkpoint.served.as_ref(), &disks)?
-        .of_template(&entry.template))
+        .of_template(&entry.template)
+        .with_closure(checkpoint, disks))
 }
 
 #[cfg(test)]

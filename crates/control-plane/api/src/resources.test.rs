@@ -179,3 +179,23 @@ fn a_distribution_counts_each_node_holding_each_level_and_form_once() {
     let held = Held::of(artifact, Some(public::DistributionLevel::Full), nodes);
     assert_eq!(held.full, names(&["node-c"]));
 }
+
+#[test]
+fn a_flat_disk_is_asked_by_default_at_the_levels_that_hold_the_disk_whole() {
+    use agentrun_internal_api::models::DistributionLevel as Level;
+    for (level, asked) in [
+        (Some(Level::Head), false),
+        (Some(Level::Hot), false),
+        (Some(Level::Disk), true),
+        (Some(Level::Full), true),
+        (None, false),
+    ] {
+        assert_eq!(
+            super::asked_flat_disk(level.as_ref(), None),
+            asked,
+            "{level:?}"
+        );
+    }
+    assert!(!super::asked_flat_disk(Some(&Level::Full), Some(false)));
+    assert!(super::asked_flat_disk(Some(&Level::Hot), Some(true)));
+}

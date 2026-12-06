@@ -233,12 +233,17 @@ impl<D: Driver + 'static> Engine<D> {
             }
         })?);
 
-        // The build of flat memory images: one decode at a time, the most wanted first.
+        // The build of flat memory images, one decode at a time, the most wanted first; then the
+        // settling of served disks, one lay-out at a time.
         threads.push(self.spawn("engine-flat", &stopper, |engine, stopper| {
             while !stopper.wait(crate::entry::FLAT_BUILD_TICK) {
                 let report = engine.build_flat(&|| stopper.stopped());
                 if report != crate::entry::FlatBuildReport::default() {
                     tracing::debug!(?report, "a flat memory build pass ended");
+                }
+                let settled = engine.settle_disks(&|| stopper.stopped());
+                if settled.laid > 0 || settled.failed > 0 {
+                    tracing::debug!(?settled, "a served disk settle pass ended");
                 }
             }
         })?);

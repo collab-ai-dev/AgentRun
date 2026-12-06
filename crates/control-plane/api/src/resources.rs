@@ -1129,13 +1129,15 @@ impl Resources {
         if template.tenant() != caller.tenant {
             return Err(not_found("template"));
         }
+        let level: Option<internal::DistributionLevel> = request
+            .as_ref()
+            .map(|r| same_shape("distribution level", &r.level))
+            .transpose()?;
+        let flat_disk = asked_flat_disk(level.as_ref(), request.as_ref().and_then(|r| r.flat_disk));
         let body = internal::StoreTemplateDistribution {
             reader: caller.tenant.to_string(),
-            distribution: request
-                .as_ref()
-                .map(|r| same_shape("distribution level", &r.level))
-                .transpose()?,
-            flat_disk: request.as_ref().and_then(|r| r.flat_disk).unwrap_or(false),
+            distribution: level,
+            flat_disk,
             flat_memory: request
                 .as_ref()
                 .and_then(|r| r.flat_memory)
@@ -1156,6 +1158,15 @@ impl Resources {
         self.read_back().await;
         Answer::ok(&distribution(&record, nodes)?)
     }
+}
+
+/// Whether a distribution at `level` asks a flat disk: as `asked` says where it says, else at
+/// the levels that hold the disk whole (`disk` and `full`).
+fn asked_flat_disk(level: Option<&internal::DistributionLevel>, asked: Option<bool>) -> bool {
+    asked.unwrap_or(matches!(
+        level,
+        Some(internal::DistributionLevel::Disk | internal::DistributionLevel::Full)
+    ))
 }
 
 #[cfg(test)]

@@ -12,6 +12,7 @@ mod death;
 mod delete;
 pub(crate) mod diagnostics;
 pub(crate) mod disk_pause;
+pub(crate) mod disk_settle;
 pub(crate) mod encode;
 pub(crate) mod environment;
 mod exports;
@@ -72,6 +73,7 @@ pub use archive::{ArchiveOwner, ArchivePlan, ArchiveReport, ArchiveStage};
 pub use cancel::CancelOutcome;
 pub use condemn::{CondemnationMode, HeldCondemnation};
 pub use diagnostics::{DiagnosticsAsk, DrainReport};
+pub use disk_settle::DiskSettleReport;
 pub use environment::{
     ApplicationRestartRequest, ApplicationView, EnvironmentChange, EnvironmentUpdate,
     EnvironmentView, check_entries as check_environment,

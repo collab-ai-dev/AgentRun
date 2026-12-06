@@ -374,4 +374,12 @@ pub trait StartAssembly: Send + Sync {
             location: snafu::location!(),
         }))
     }
+
+    /// Takes back what [`StartAssembly::lay_out_published`] laid out of drive `drive` of the
+    /// closure in `checkpoint`: the delta and its index leave the closure's hold. A run that
+    /// laid the chain out keeps its own links to them. Answers the bytes freed now: those of
+    /// files no run links.
+    fn unlay_published(&self, _checkpoint: &Path, _drive: u32) -> Result<u64, BoxError> {
+        Ok(0)
+    }
 }
