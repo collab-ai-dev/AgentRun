@@ -3550,6 +3550,10 @@ impl FakeNode {
             served: None,
             holes: Vec::new(),
             toolkits: record.toolkits,
+            holds: Some((
+                agentrun_identity::ObjectDigest::of_bytes(b"remote manifest"),
+                vec![agentrun_identity::ObjectDigest::of_bytes(b"remote object")],
+            )),
         }
     }
 

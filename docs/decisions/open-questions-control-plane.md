@@ -187,3 +187,22 @@ may.
 The store stages a startup checkpoint under the build's operation and refuses a seal that names another. The node journaled the
 capture under an operation of its own and named that one in the checkpoint's descriptor, so no prepare through the cell ever
 sealed. **Reading taken**: the build's descriptor names the build's operation, as the request names it.
+
+### The replica's index of provider inventories, and the hints it answers
+
+[control-plane/facts.md](../control-plane/facts.md#peer-discovery) has each replica keep a bounded index of the provider
+inventories it sees, and answer each posted interest with hints. **Readings taken**:
+
+- **Where the index lives.** The consumer table gives the section to the API server's own `NodeFacts.Subscribe` stream,
+  which no replica runs yet: a replica sees a node's facts only through its placement worker's channel. Until it does, the
+  scheduler's subscription also reads the `range_provider` section. This avoids a second stream per node, and a node states the
+  section only when its inventory changes. The index is the inventories of the view's opened nodes, at most 2,048. A node
+  whose stream closes leaves the index with it.
+- **What a hint needs.** A provider is hinted where its statement is still valid, it does not drain, its read permits and
+  buffer bytes are above zero, it is not the caller, and it is an admitted node that registered a peer endpoint. A plain
+  interest is matched in the manifests, a publication root's in the roots, and a blob document's in the documents.
+- **Rotation.** Up to 8 providers are answered per interest. A turn kept per replica, advanced once per request, rotates
+  where the list of qualifying providers starts.
+- **Expiry.** A hint expires when its statement does, at most 125 s ahead, in whole seconds.
+- **The caller.** A caller that is not an admitted node is refused as forbidden, as one whose consumer endpoint differs is.
+- **Bindings.** No inventory states artifact bindings yet, so no hint is excluded for a binding that differs.

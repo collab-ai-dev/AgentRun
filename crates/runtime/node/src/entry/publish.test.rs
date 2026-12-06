@@ -68,9 +68,18 @@ fn a_job_encodes_then_sends_and_waits_for_its_readiness() {
         .unwrap();
     assert_eq!(again, ensured);
 
+    assert!(engine.held_manifests().is_empty());
     let turned = engine.turn_publication(artifact).unwrap();
     assert_eq!(turned.phase, JobPhase::Published);
     assert!(turned.content.is_some(), "encode's content is kept");
+    // The publication is learned as held, under its manifest.
+    let manifest = turned.content.as_ref().unwrap().manifest_digest;
+    assert_eq!(
+        engine.held_manifests(),
+        vec![agentrun_identity::ObjectDigest::from_bytes(
+            *manifest.as_bytes()
+        )]
+    );
     assert!(turned.location.is_some(), "the root's location is kept");
     assert_eq!(node.publisher.ran(artifact, StepKind::Encode), 1);
     assert_eq!(node.publisher.ran(artifact, StepKind::Send), 1);
@@ -89,6 +98,21 @@ fn a_job_encodes_then_sends_and_waits_for_its_readiness() {
     let ready = engine.publication_readied(artifact).unwrap();
     assert_eq!(ready.phase, JobPhase::Ready);
     assert!(ready.ended_at_ms.is_some());
+    // A readied row is learned again at start, before the first telling.
+    let mut node = node;
+    node.restart();
+    let restarted = node.engine();
+    assert!(restarted.held_manifests().is_empty());
+    let told = restarted.held_update((1, 1)).unwrap();
+    assert!(told.replace);
+    assert_eq!(told.learned.len(), 1);
+    assert_eq!(
+        restarted.held_manifests(),
+        vec![agentrun_identity::ObjectDigest::from_bytes(
+            *manifest.as_bytes()
+        )]
+    );
+    let engine = node.engine();
     assert_eq!(
         engine
             .ensure_publication(order(artifact, operation))

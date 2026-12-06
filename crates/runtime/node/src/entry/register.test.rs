@@ -167,6 +167,16 @@ fn a_registered_template_boots_and_a_second_registration_is_idempotent() {
         .register_template(&registration(&node, "py", manifest.clone()))
         .unwrap();
     assert!(matches!(first, RegisterOutcome::Registered(_)));
+    // The template's root manifest is learned as held.
+    let RegisterOutcome::Registered(identity) = &first else {
+        unreachable!()
+    };
+    assert_eq!(
+        engine.held_manifests(),
+        vec![agentrun_identity::ObjectDigest::from_bytes(
+            *identity.root.as_bytes()
+        )]
+    );
     let template = node.assembly.resolve_template("py").unwrap();
     let overlay = template.spec.overlay.as_ref().unwrap();
     assert_eq!(

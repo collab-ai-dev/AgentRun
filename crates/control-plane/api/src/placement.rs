@@ -42,6 +42,12 @@ pub trait Placer: Send + Sync + std::fmt::Debug + 'static {
     fn node_facts(&self) -> Vec<Arc<NodeSnapshot>> {
         Vec::new()
     }
+
+    /// The provider inventory each node the step's view holds last stated; none where the step
+    /// reads no facts.
+    fn range_inventories(&self) -> Vec<agentrun_cp_placement::view::RangeInventory> {
+        Vec::new()
+    }
 }
 
 /// The placement worker as the placement step.
@@ -80,6 +86,10 @@ impl<D: NodeDialer> Placer for WorkerPlacer<D> {
 
     fn node_facts(&self) -> Vec<Arc<NodeSnapshot>> {
         self.worker.node_facts()
+    }
+
+    fn range_inventories(&self) -> Vec<agentrun_cp_placement::view::RangeInventory> {
+        self.worker.range_inventories()
     }
 
     fn set_terms(&self, tenant: TenantId, terms: TenantTerms) -> Result<()> {

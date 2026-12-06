@@ -142,7 +142,7 @@ fn wire_occupancy(entries: &[(u32, u64)]) -> facts::OccupancyVector {
 }
 
 /// The node's state at one instant.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct StateSnapshot {
     /// What the live rows commit, by catalog ordinal.
     pub committed: Vec<(u32, u64)>,
@@ -177,6 +177,8 @@ pub struct StateSnapshot {
     pub warm: BTreeMap<(TenantId, String), WarmCount>,
     /// The live mounts each provider holds, in the inventory's provider order.
     pub mounts: Vec<u32>,
+    /// The remote process's provider inventory, while it is valid.
+    pub range_provider: Option<facts::RangeProviderInventory>,
 }
 
 /// The warm stock of one tenant and key.
@@ -195,6 +197,11 @@ pub(crate) struct ReportSources<D: Driver + 'static> {
     pub(crate) actor: Option<Arc<agentrun_node::PlacementActor<D>>>,
     pub(crate) mount_plane: Option<Arc<agentrun_mounts::MountPlane>>,
     pub(crate) holdings: Option<Arc<TemplateHoldings>>,
+    /// The remote process's provider inventory and the node's peer endpoint.
+    pub(crate) range_provider: Option<(
+        Arc<crate::facts::ProviderInventorySource>,
+        crate::settings::PeerEndpointSource,
+    )>,
 }
 
 impl<D: Driver + 'static> ReportSources<D> {
@@ -204,6 +211,7 @@ impl<D: Driver + 'static> ReportSources<D> {
             actor: None,
             mount_plane: None,
             holdings: None,
+            range_provider: None,
         }
     }
 }
@@ -336,6 +344,18 @@ impl StateSnapshot {
             .into_iter()
             .map(|(_, _, held)| held)
             .collect();
+        let range_provider = sources
+            .range_provider
+            .as_ref()
+            .and_then(|(source, endpoint)| {
+                let identity = engine.identity();
+                crate::facts::provider::stated(
+                    &source.read()?,
+                    &endpoint.get()?,
+                    format!("{}/{}", identity.node_id(), identity.instance()),
+                    now_ms(),
+                )
+            });
         let fence = engine.fence();
         let progress = match engine.drain_progress() {
             DrainProgress::Open => facts::DrainProgress::Open,
@@ -359,6 +379,7 @@ impl StateSnapshot {
             images: held_images(engine)?,
             warm: warm_counts(engine),
             mounts,
+            range_provider,
         })
     }
 }
@@ -626,8 +647,14 @@ impl StateEncoder {
             report.warm = self.warm(base.as_ref(), snapshot, ordinals)?;
             report.warm_keys = std::mem::take(&mut self.warm_keys.additions);
         }
-        if base.is_none() && self.reads(facts::StateSection::RangeProvider) {
-            report.range_provider = Some(facts::RangeProviderSection::default());
+        // The inventory is stated whole at the first report and whenever it changes; a node with
+        // none states the section empty, which withdraws its hints.
+        if self.reads(facts::StateSection::RangeProvider)
+            && (base.is_none() || !unchanged(&|old| old.range_provider == snapshot.range_provider))
+        {
+            report.range_provider = Some(facts::RangeProviderSection {
+                inventory: snapshot.range_provider.clone(),
+            });
         }
         if self.reads(facts::StateSection::Mounts)
             && !unchanged(&|old| old.mounts == snapshot.mounts)

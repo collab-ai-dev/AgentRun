@@ -537,6 +537,16 @@ impl PublishedReader {
                 }),
                 holes,
                 toolkits,
+                holds: Some((
+                    ObjectDigest::from_bytes(*asked.manifest.as_bytes()),
+                    root.referenced()
+                        .into_iter()
+                        .filter_map(|name| match name {
+                            ObjectName::Content(digest) => Some(digest),
+                            ObjectName::Assigned(_) => None,
+                        })
+                        .collect(),
+                )),
             },
             disks,
         ))

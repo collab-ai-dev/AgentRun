@@ -95,6 +95,19 @@ impl ProviderAdmission {
         self.limits
     }
 
+    /// The room to serve now: the reads it admits, the buffer bytes they may take, and whether
+    /// it drains.
+    pub fn room(&self) -> (u32, u64, bool) {
+        let state = self.state.lock();
+        (
+            self.limits.max_requests.saturating_sub(state.total),
+            self.limits
+                .max_buffered_bytes
+                .saturating_sub(state.buffered),
+            state.draining,
+        )
+    }
+
     /// Starts or stops draining: a draining provider admits nothing and grants 0.
     pub fn set_draining(&self, draining: bool) {
         self.state.lock().draining = draining;

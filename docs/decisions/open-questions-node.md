@@ -1087,3 +1087,51 @@ queue's places and spaces passes "while starts are hot (a start of the jail stoc
 - **Hot starts.** "A start of the jail stock" is read as any create on the node, from its lock to its answer. Starts stay hot
   until 100 ms after the last create ends. While starts are hot, a pass begins no sooner than 250 ms after the previous one
   began, and takes every sandbox that started meanwhile.
+
+### Peer discovery's inventory, interests and held manifests
+
+[artifacts/remote-reads.md](../artifacts/remote-reads.md#peer-discovery) has the remote process state a provider inventory and
+its interests as node-local records, and the control process carry the one in its facts and post the other.
+[node/remote-process.md](../node/remote-process.md#held-manifests) has the control process learn, keep and tell the manifests
+the node holds. **Readings taken**:
+
+- **The inventory.** The remote process names a held manifest where any object of its entry is a file in the hydration
+  store, the publication store or the directory peer imports install into. It names at most 1,024, in digest order, and
+  marks the list truncated past that. The room it states is the provider's admission: the reads it admits less those it
+  holds, the buffer bytes less those held, and whether it drains. The record's generation is the process's start in Unix
+  milliseconds, and its sequence counts the records written. It names no chain document, publication root or artifact
+  binding: a read finds holders by the manifest it reads under, and a fill or a restore reads every object under its
+  closure's manifest.
+- **Sampling.** The remote process samples its inventory every second and writes it on the stated cadence: 200 ms after a
+  change, at most every 2 s, and every 30 s with no change.
+- **Fills read peers.** A hydration fill and a hot fill read through a broker per manifest their objects are read under,
+  for the job's tenant, as a backing's broker does. A fill therefore reads the holders discovery names, and its first read
+  of a manifest with no holder known is an interest. A fill is a background read: it leads with the origin, and with a
+  known holder only under `remote_read.background_peer_first`. That key reached no broker before; it now reaches every
+  fill's broker and every backing's broker.
+- **Interests.** An interest is a manifest a read found no holder for, with the blob and the tenant of that first read, at
+  most 64. A tenant is required for any interest that is not a blob document's, so an interest read for no tenant is kept
+  but not posted. An interest the hints answer with a holder is no longer posted.
+- **Posting.** The control process posts the interests with the first page of its members request, every 2 s, so a change
+  waits at most one tick. It writes the hints of the interests answered with a holder, and rewrites them only when they
+  change. The remote process reloads them on its records' tick.
+- **The facts.** The control process states the inventory while its record is valid, under the node's peer endpoint. It
+  states the whole section at the first report and at each change. A record that is missing, stale or unreadable, or a node
+  with no peer endpoint, states the section empty, which withdraws the node's hints.
+- **Learning.** The control process learns an entry when:
+  - a publication step answers `sent` or `held`: the manifest, every content-named copy the root binds, and the manifest's
+    canonical bytes;
+  - a published checkpoint is laid out here: the manifest and every content-named object its root references;
+  - a template is registered: the root manifest's canonical bytes;
+  - a handoff import installs its objects: the manifest and the objects installed.
+
+  At the first telling after a start it learns every published row again, readied or not. Laid-out closures and handoff
+  imports are not learned again at start: their objects stay in the publication store, but no row names their manifest.
+- **Forgetting.** No step forgets an entry yet. The inventory reads completeness where the objects are, so an entry whose
+  objects were deleted states nothing, and the index only keeps a digest it no longer needs.
+- **Telling.** The keepers' pass, once a second, tells the remote process it finds serving. A process it has not told gets
+  the index whole; a told one gets one step of the entries learned or grown since. A telling that fails, or whose answer is
+  not the position sent, states the index whole again, so an answer lost after the step applied cannot lose a later step. A
+  failed telling waits 100 ms, doubling to 30 s, and is asked again at the first pass after the wait.
+- **Logs.** A provider logs, at its first served range, each consumer it serves, for at most 4,096 consumers. A remote
+  process logs each reload that applies hints.

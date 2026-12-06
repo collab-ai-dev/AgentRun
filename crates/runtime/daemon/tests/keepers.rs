@@ -2,7 +2,7 @@
 //! process that answers what the test says: a backing that ended ends its run with
 //! `backing_lost`; a backing no execution of the node holds is closed, and one a start or a
 //! restore holds before its row runs is kept; a remote process that does not serve has nothing
-//! judged.
+//! judged; a serving one is told the held manifests whole once.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -56,6 +56,9 @@ fn serve(
                 wire::request::Request::Close(close) => {
                     closes.lock().push(close);
                     wire::answer::Answer::Closed(wire::Closed {})
+                }
+                wire::request::Request::HeldManifests(update) => {
+                    wire::answer::Answer::HeldAt(update.at.unwrap_or_default())
                 }
                 other => panic!("an unexpected request {other:?}"),
             };
@@ -186,4 +189,24 @@ fn a_remote_process_that_does_not_serve_has_nothing_judged() {
             .pass(node.engine(), tokio::time::Instant::now())
             .serving
     );
+}
+
+#[test]
+fn a_serving_remote_process_is_told_the_held_manifests_whole_once() {
+    let node = Node::new();
+    let dir = tempfile::Builder::new().prefix("kp").tempdir().unwrap();
+    let socket = dir.path().join("r.sock");
+    let closes = Arc::new(Mutex::new(Vec::new()));
+    let _server = serve(
+        socket.clone(),
+        wire::Phase::Serving,
+        Vec::new(),
+        Arc::clone(&closes),
+    );
+    let mut keepers = BackingKeepers::new(RemoteChannel::new(&socket), KeeperSettings::default());
+    let first = keepers.pass(node.engine(), tokio::time::Instant::now());
+    assert_eq!(first.told_held, Some(0));
+    // Told, with nothing learned since: the next pass tells nothing.
+    let second = keepers.pass(node.engine(), tokio::time::Instant::now());
+    assert_eq!(second.told_held, None);
 }

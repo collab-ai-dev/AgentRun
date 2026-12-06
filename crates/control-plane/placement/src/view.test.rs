@@ -489,3 +489,43 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn a_node_s_stated_provider_inventory_is_indexed_until_it_withdraws_it() {
+    let mut view = view();
+    let a = key("node-a", 1);
+    view.set_membership(members(std::slice::from_ref(&a)));
+    let mut report = full_report(1, 1, &[], &[]);
+    assert!(view.range_inventories().is_empty());
+    report.range_provider = Some(facts::RangeProviderSection {
+        inventory: Some(facts::RangeProviderInventory {
+            endpoint_id: "e".repeat(64),
+            node_instance: "node-a/1".to_owned(),
+            generation: 3,
+            sequence: 4,
+            manifest_digests: vec![vec![7; 32], vec![1; 5]],
+            available_read_permits: 2,
+            available_buffer_bytes: 1 << 20,
+            sampled_at_ms: 1_000,
+            valid_for_secs: 600,
+            ..Default::default()
+        }),
+    });
+    open(&mut view, &a, report, UnixMs(10));
+    let index = view.range_inventories();
+    assert_eq!(index.len(), 1);
+    assert_eq!(index[0].key, a);
+    // A digest of another length is not indexed; validity is at most 120 s.
+    assert_eq!(
+        index[0].manifests.iter().collect::<Vec<_>>(),
+        vec![&[7u8; 32]]
+    );
+    assert_eq!(index[0].valid_until_ms, 121_000);
+    assert_eq!((index[0].generation, index[0].sequence), (3, 4));
+    // An empty section withdraws it.
+    let mut withdrawn = full_report(1, 2, &[], &[]);
+    withdrawn.range_provider = Some(facts::RangeProviderSection { inventory: None });
+    view.apply(&a, &FactPayload::state(withdrawn), UnixMs(20))
+        .unwrap();
+    assert!(view.range_inventories().is_empty());
+}

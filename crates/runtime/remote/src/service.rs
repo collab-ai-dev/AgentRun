@@ -689,6 +689,17 @@ impl RemoteService {
     pub fn held_manifests(&self) -> Vec<ObjectDigest> {
         self.held.lock().manifests().copied().collect()
     }
+
+    /// Each held manifest with the objects held for it, for the range provider's inventory.
+    pub fn held_entries(&self) -> Vec<(ObjectDigest, Vec<ObjectDigest>)> {
+        let held = self.held.lock();
+        held.manifests()
+            .filter_map(|manifest| {
+                let entry = held.entry(manifest)?;
+                Some((*manifest, entry.objects.iter().copied().collect()))
+            })
+            .collect()
+    }
 }
 
 fn path_of(bytes: Vec<u8>) -> std::path::PathBuf {

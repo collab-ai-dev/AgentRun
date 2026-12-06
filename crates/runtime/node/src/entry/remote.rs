@@ -83,6 +83,9 @@ pub struct RemoteCheckpoint {
     pub holes: Vec<(String, u64)>,
     /// The checkpoint's toolkit mounts, export path and exports, as its root carries them.
     pub toolkits: Option<crate::entry::toolkits::ToolkitStart>,
+    /// The manifest a peer reads the closure by and every object its root references, which
+    /// the node holds once the closure is laid out; none where the root is not read.
+    pub holds: Option<(ObjectDigest, Vec<ObjectDigest>)>,
 }
 
 /// A file of a closure whose bytes the start holds.
@@ -207,24 +210,37 @@ fn write_served(
 
 /// Hard-links each object an import verified (`objects`) into the publication store (`store`)
 /// under its name; one the store holds already stays. A link that fails (another filesystem)
-/// costs a read from the origin later, never the restore.
-fn install_imported(objects: &Path, store: &Path) {
+/// costs a read from the origin later, never the restore. Answers the content-named objects
+/// the store holds of the import.
+fn install_imported(objects: &Path, store: &Path) -> Vec<ObjectDigest> {
     let Ok(entries) = std::fs::read_dir(objects) else {
-        return;
+        return Vec::new();
     };
     if let Err(error) = std::fs::create_dir_all(store) {
         tracing::warn!(store = %store.display(), %error, "the publication store is not there");
-        return;
+        return Vec::new();
     }
+    let mut held = Vec::new();
     for entry in entries.flatten() {
         let to = store.join(entry.file_name());
-        if std::fs::symlink_metadata(&to).is_ok() {
-            continue;
-        }
-        if let Err(error) = std::fs::hard_link(entry.path(), &to) {
-            tracing::debug!(object = %to.display(), %error, "an imported object was not linked");
+        let linked = std::fs::symlink_metadata(&to).is_ok()
+            || match std::fs::hard_link(entry.path(), &to) {
+                Ok(()) => true,
+                Err(error) => {
+                    tracing::debug!(object = %to.display(), %error, "an imported object was not linked");
+                    false
+                }
+            };
+        if linked
+            && let Some(agentrun_artifact_format::ObjectName::Content(digest)) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| agentrun_artifact_format::ObjectName::parse(name).ok())
+        {
+            held.push(digest);
         }
     }
+    held
 }
 
 /// Links what an import fetched besides objects into the publication store at `published`:
@@ -667,6 +683,9 @@ impl<D: Driver + 'static> Engine<D> {
         };
         let sealing = record_checkpoint(core, *artifact_id, SNAPSHOT_KIND, &record, &operation)?;
         kp::kp_rr1(&operation);
+        if let Some((manifest, objects)) = &remote.holds {
+            core.held.learn(*manifest, objects.iter().copied(), None);
+        }
         Ok(sealing)
     }
 
@@ -901,8 +920,14 @@ impl<D: Driver + 'static> Engine<D> {
         if let Some(root) = &core.settings.peer_imports {
             let attempt = root.join("attempts").join(import.attempt.to_string());
             let published = core.settings.data_dir.join("published");
-            install_imported(&attempt.join("objects"), &published.join("objects"));
+            let objects = install_imported(&attempt.join("objects"), &published.join("objects"));
             install_imported_documents(&attempt, &published, &imported.root);
+            // The import holds its closure for the node's peers as a publication would.
+            core.held.learn(
+                ObjectDigest::from_bytes(*imported.manifest.as_bytes()),
+                objects,
+                None,
+            );
         }
         Ok(imported)
     }

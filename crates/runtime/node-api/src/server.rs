@@ -88,6 +88,11 @@ impl<D: Driver + 'static> Shared<D> {
             actor: Some(Arc::clone(&self.actor)),
             mount_plane: self.settings.mount_plane.clone(),
             holdings: self.settings.templates.clone(),
+            range_provider: self
+                .settings
+                .range_inventory
+                .clone()
+                .map(|source| (source, self.settings.peer_endpoint.clone())),
         };
         let snapshot = self
             .run(LaneKind::Reads, move |engine| {

@@ -1443,6 +1443,7 @@ impl<D: Driver + 'static> Engine<D> {
                 record.attempt = 0;
                 record.next_at_ms = 0;
                 record.reason = None;
+                learn_held(core, record);
             }
             Next::Outcome(PublicationOutcome::Held { root })
                 if moved.phase == JobPhase::Sending =>
@@ -1456,6 +1457,7 @@ impl<D: Driver + 'static> Engine<D> {
                 record.attempt = 0;
                 record.next_at_ms = 0;
                 record.reason = None;
+                learn_held(core, record);
             }
             Next::Outcome(PublicationOutcome::Gone) => fail(
                 &mut moved,
@@ -1482,6 +1484,60 @@ impl<D: Driver + 'static> Engine<D> {
         }
         moved
     }
+}
+
+/// What a published job holds on the node: its manifest, the objects its root binds and the
+/// manifest's canonical bytes. None before its encode.
+fn held_of(
+    record: &JobRecord,
+) -> Option<(
+    agentrun_identity::ObjectDigest,
+    Vec<agentrun_identity::ObjectDigest>,
+    &str,
+)> {
+    let encoded = record.encoded.as_ref()?;
+    let manifest = agentrun_identity::ObjectDigest::from_bytes(*encoded.manifest_digest.as_bytes());
+    let objects = record
+        .copies
+        .iter()
+        .filter_map(|copy| match copy.name {
+            agentrun_artifact_format::ObjectName::Content(digest) => Some(digest),
+            agentrun_artifact_format::ObjectName::Assigned(_) => None,
+        })
+        .collect();
+    Some((manifest, objects, encoded.manifest.as_str()))
+}
+
+/// Learns a published job's manifest as held.
+fn learn_held<D: Driver + 'static>(core: &Core<D>, record: &JobRecord) {
+    if let Some((manifest, objects, canonical)) = held_of(record) {
+        core.held
+            .learn(manifest, objects, Some(canonical.as_bytes()));
+    }
+}
+
+/// Learns the manifest of every row published, readied or not, as held; answers how many rows
+/// it read.
+pub(crate) fn learn_published<D: Driver + 'static>(core: &Core<D>) -> usize {
+    let rows = match core.store.node().read(|view| {
+        let mut rows = view.publication_intents_in(JobPhase::Published.as_str())?;
+        rows.extend(view.publication_intents_in(JobPhase::Ready.as_str())?);
+        Ok(rows)
+    }) {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::warn!(%error, "the published rows were not read for the held manifests");
+            return 0;
+        }
+    };
+    let mut learned = 0;
+    for row in &rows {
+        if let Ok(job) = Job::of(row) {
+            learn_held(core, &job.record);
+            learned += 1;
+        }
+    }
+    learned
 }
 
 /// The jobs the node owes work, oldest change first.

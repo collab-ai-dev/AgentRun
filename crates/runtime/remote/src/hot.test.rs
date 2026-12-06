@@ -88,6 +88,7 @@ fn fills(root: &std::path::Path, source: Arc<MemorySource>) -> Arc<Fills> {
         },
         FillSettings {
             verify_digest: false,
+            background_peer_first: false,
         },
         Handle::current(),
     )

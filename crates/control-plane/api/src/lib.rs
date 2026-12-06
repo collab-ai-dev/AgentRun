@@ -26,6 +26,7 @@ pub mod config;
 pub mod convert;
 pub mod create;
 pub mod derived;
+pub mod discovery;
 mod error;
 pub mod events;
 pub mod facade;

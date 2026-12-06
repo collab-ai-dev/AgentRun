@@ -26,6 +26,7 @@ fn durable(root: &std::path::Path) -> DurableOrigin {
         },
         FillSettings {
             verify_digest: false,
+            background_peer_first: false,
         },
         Handle::current(),
     );

@@ -24,6 +24,11 @@ mod rounds;
 mod runs;
 mod served;
 
+/// The discovery records the remote process states: its provider inventory and its interests.
+pub use agentrun_node_channel::records::discovery::{
+    INTERESTS_RECORD, INVENTORY_RECORD, Interest as RangeInterest, InterestsRecord,
+    MAX_INVENTORY_VALID_SECS, ProviderInventoryRecord,
+};
 /// The records of reads from named peers the node sends.
 pub use agentrun_node_channel::records::peer::{
     ImportLimits, NamedPeer, PeerImport, PeerImported, PeerSeed, SeedPeer,

@@ -25,6 +25,7 @@ agentrun-publication.workspace = true
 agentrun-remote-reads.workspace = true
 agentrun-tls.workspace = true
 agentrun-ublk.workspace = true
+ahash.workspace = true
 bytes.workspace = true
 ed25519-dalek.workspace = true
 hex.workspace = true

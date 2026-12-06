@@ -236,6 +236,7 @@ pub async fn start(
             members: None,
             admission: None,
             discovery: None,
+            inventory_dirs: Vec::new(),
             measured: Vec::new(),
             measure_every: Duration::from_secs(5),
         },

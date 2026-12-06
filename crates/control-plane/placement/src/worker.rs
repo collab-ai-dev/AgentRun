@@ -316,6 +316,11 @@ impl<D: NodeDialer> PlacementWorker<D> {
         self.shared.core.lock().view.nodes()
     }
 
+    /// The provider inventory each opened node of the view last stated.
+    pub fn range_inventories(&self) -> Vec<crate::view::RangeInventory> {
+        self.shared.core.lock().view.range_inventories()
+    }
+
     /// The nodes the worker holds a channel to.
     pub fn connected(&self) -> Vec<NodeKey> {
         self.shared.connections.lock().keys().cloned().collect()

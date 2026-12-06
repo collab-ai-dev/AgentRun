@@ -579,3 +579,85 @@ fn a_handoff_round_reaches_the_cell_and_answers_the_target_s_fetch() {
     assert_eq!(seen[0]["deadline_at"], 5_000);
     assert_eq!(seen[0]["sandbox_id"], attempt().sandbox.to_string());
 }
+
+#[test]
+fn the_recorded_interests_are_posted_as_manifest_interests_and_the_answer_written_as_hints() {
+    use agentrun_identity::ObjectDigest;
+    use agentrun_node_channel::records::discovery::{INTERESTS_RECORD, Interest, InterestsRecord};
+
+    let dir = tempfile::tempdir().unwrap();
+    assert!(crate::cell::posted_interests(dir.path()).is_empty());
+    let digest = ObjectDigest::of_bytes(b"manifest");
+    let tenant = TenantId::parse("t0a1b2c3").unwrap();
+    let record = InterestsRecord {
+        interests: vec![
+            Interest {
+                digest,
+                blob: "sha256:blob".to_owned(),
+                tenant: Some(tenant),
+            },
+            Interest {
+                digest,
+                blob: String::new(),
+                tenant: Some(tenant),
+            },
+            Interest {
+                digest,
+                blob: "sha256:other".to_owned(),
+                tenant: None,
+            },
+        ],
+    };
+    std::fs::write(
+        dir.path().join(INTERESTS_RECORD),
+        serde_json::to_vec(&record).unwrap(),
+    )
+    .unwrap();
+    let posted = crate::cell::posted_interests(dir.path());
+    let hex: String = digest
+        .as_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    // An interest with no blob, or no tenant, is not posted.
+    assert_eq!(posted.len(), 1);
+    assert_eq!(posted[0].manifest_digest, hex);
+    assert_eq!(posted[0].tenant_id, Some(tenant.to_string()));
+    assert!(!posted[0].publication_root && !posted[0].blob_document);
+
+    let hint = internal::RangeProviderHint {
+        identity: internal::ArtifactProviderIdentity {
+            node_instance_key: "node/instance".to_owned(),
+            endpoint_id: "e".repeat(64),
+        },
+        direct_addresses: vec!["10.0.0.2:7000".to_owned()],
+        generation: "1".to_owned(),
+        sequence: "2".to_owned(),
+        available_read_permits: 3,
+        available_buffer_bytes: 4,
+        expires_at_unix_seconds: 99,
+    };
+    let covered = vec![
+        internal::RangeDiscoveryCoverage {
+            publication_root: false,
+            blob_document: false,
+            manifest_digest: hex.clone(),
+            providers: vec![hint],
+            partial: true,
+        },
+        internal::RangeDiscoveryCoverage {
+            publication_root: false,
+            blob_document: false,
+            manifest_digest: "0".repeat(64),
+            providers: Vec::new(),
+            partial: true,
+        },
+    ];
+    let written = crate::cell::hints_record(&covered);
+    assert_eq!(
+        written["manifests"][hex.as_str()][0]["endpoint"],
+        "e".repeat(64)
+    );
+    assert_eq!(written["manifests"][hex.as_str()][0]["expires_at"], 99);
+    assert!(written["manifests"].get("0".repeat(64)).is_none());
+}

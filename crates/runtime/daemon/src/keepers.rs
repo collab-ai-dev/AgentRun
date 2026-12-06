@@ -6,6 +6,9 @@
 //!
 //! A remote process that does not serve (down, hung, recovering, another major) has its guests
 //! stalled, not lost: nothing is judged and nothing is closed.
+//!
+//! While it serves, the pass also tells it the manifests the node holds: the whole index to a
+//! process not yet told, then the step of what was learned since.
 
 use std::time::Duration;
 
@@ -30,6 +33,8 @@ pub struct KeeperPass {
     pub ended: Vec<(SandboxId, u64, EndReason)>,
     /// The backings closed that no running execution holds.
     pub closed: Vec<(BackingKind, SandboxId, u64)>,
+    /// The held manifests told, where the pass told any.
+    pub told_held: Option<usize>,
 }
 
 /// The keepers: their memory across passes and the channel they ask.
@@ -82,6 +87,29 @@ impl BackingKeepers {
             ProcessState::NotServing => Vec::new(),
         };
         report.serving = matches!(process, ProcessState::Serving { .. });
+        if let ProcessState::Serving { pid, start_time } = process
+            && let Some(update) = engine.held_update((pid, start_time))
+        {
+            let entries = update.learned.len();
+            let replace = update.replace;
+            match self.channel.held_manifests(update) {
+                Ok(position) => {
+                    tracing::debug!(
+                        entries,
+                        replace,
+                        epoch = position.epoch,
+                        seq = position.seq,
+                        "the held manifests are told"
+                    );
+                    engine.held_answered(Some((position.epoch, position.seq)));
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "the held manifests were not told");
+                    engine.held_answered(None);
+                }
+            }
+            report.told_held = Some(entries);
+        }
         // Each backing of a running execution of the node is judged; every other is closed.
         let mut observed = Vec::new();
         for summary in &listed {

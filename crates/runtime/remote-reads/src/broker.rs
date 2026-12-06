@@ -88,12 +88,15 @@ pub struct BrokerSettings {
     /// The digest every object of the broker's chain is found by among holders (the manifest
     /// or chain document a restore's seed names); none finds each object by its own digest.
     pub holder_source: Option<agentrun_identity::ObjectDigest>,
+    /// The tenant the broker's reads are for, where known: an interest it notes names it.
+    pub tenant: Option<agentrun_identity::TenantId>,
 }
 
 impl Default for BrokerSettings {
     fn default() -> Self {
         BrokerSettings {
             holder_source: None,
+            tenant: None,
             kind: BrokerKind::Disk,
             first_window_bytes: 256 << 10,
             max_window_bytes: 4 << 20,
@@ -976,7 +979,11 @@ impl BrokerInner {
             let mut discovery = self.engine.discovery.lock();
             let holders = discovery.holders(&digest, now);
             if holders.is_empty() {
-                discovery.note_interest(digest);
+                discovery.note_interest(crate::discovery::Interest {
+                    digest,
+                    blob: object.name.to_string(),
+                    tenant: self.settings.tenant,
+                });
             }
             holders
         };

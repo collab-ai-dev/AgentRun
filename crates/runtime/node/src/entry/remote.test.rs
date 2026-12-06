@@ -36,6 +36,13 @@ fn a_checkpoint_not_held_is_fetched_then_restored() {
     assert_eq!(node.remote.fetches.load(Ordering::SeqCst), 1);
     let record = crate::entry::create::load_checkpoint(&engine.core, &remote.artifact_id).unwrap();
     assert!(PathBuf::from(&record.directory).exists());
+    // The laid-out closure is learned as held, under the manifest its root binds.
+    assert_eq!(
+        engine.held_manifests(),
+        vec![agentrun_identity::ObjectDigest::of_bytes(
+            b"remote manifest"
+        )]
+    );
 
     // The node holds it now: a second restore fetches nothing.
     let again = sandbox();

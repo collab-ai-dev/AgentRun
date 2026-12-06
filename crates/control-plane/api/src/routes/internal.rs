@@ -602,10 +602,14 @@ pub const MEMBER_VALID_SECS: u64 = 120;
 /// The most nodes one page of members names.
 pub const MEMBERS_PER_PAGE: usize = 128;
 
+/// The turn that rotates equal providers across discovery answers.
+static HINT_TURN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// `artifacts/ranges:discover`: one page of the cluster's range members, each an admitted node
 /// incarnation that registered its peer endpoint, valid 120 s. The caller must be a member: its
-/// consumer endpoint is the one its incarnation registered. Hints for the caller's interests
-/// are not answered: a read finds holders by the seeds a restore is told and by the origin.
+/// consumer endpoint is the one its incarnation registered. Each interest the caller posts is
+/// answered with the peers whose provider inventory, as this replica's facts last saw it, holds
+/// its digest.
 async fn ranges_discover(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes) -> Response {
     internal_respond((|| {
         let node = s.auth.node(&headers)?;
@@ -637,6 +641,28 @@ async fn ranges_discover(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes) 
             .then(|| page.last().map(|(key, _)| key.clone()))
             .flatten();
         let expires = s.service.clock().unix_ms() / 1000 + MEMBER_VALID_SECS;
+        // Each interest is answered from this replica's index of the inventories its facts
+        // last saw; equal providers take turns.
+        let interests = if request.interests.is_empty() {
+            Vec::new()
+        } else {
+            let nodes: Vec<crate::nodes::NodeEntry> =
+                view.nodes().map(|entry| entry.as_ref().clone()).collect();
+            let caller = view
+                .get(&node)
+                .map(|entry| crate::discovery::key_of(entry.as_ref()))
+                .ok_or_else(|| {
+                    ApiError::refused(PublicCode::Forbidden, "the caller is not an admitted node")
+                })?;
+            crate::discovery::hints(
+                &request.interests,
+                &s.service.creator().placer().range_inventories(),
+                &nodes,
+                &caller,
+                i64::try_from(s.service.clock().unix_ms()).unwrap_or(i64::MAX),
+                HINT_TURN.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            )
+        };
         Answer::ok(&internal::RangeDiscoveryResponse {
             members: page
                 .into_iter()
@@ -649,7 +675,7 @@ async fn ranges_discover(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes) 
                 })
                 .collect(),
             next_member_cursor: next,
-            interests: Vec::new(),
+            interests,
         })
     })())
 }

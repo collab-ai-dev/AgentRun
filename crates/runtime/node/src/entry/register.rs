@@ -745,8 +745,9 @@ fn read_chain(dir: &Path, manifest: &Manifest) -> Result<DiskChainDocument> {
 }
 
 /// The root the manifest at `path` names: an overlay upper, its layers and, over two or more,
-/// its image of metadata, each read from the file its digest names in the same directory.
-fn read_root(path: &Path) -> Result<(ContentDigest, ConfiguredRoot)> {
+/// its image of metadata, each read from the file its digest names in the same directory; and
+/// the manifest's bytes.
+fn read_root(path: &Path) -> Result<(ContentDigest, ConfiguredRoot, Vec<u8>)> {
     let dir = path
         .parent()
         .ok_or_else(|| invalid("a manifest path names its directory"))?;
@@ -806,6 +807,7 @@ fn read_root(path: &Path) -> Result<(ContentDigest, ConfiguredRoot)> {
             direct,
             runtime,
         },
+        bytes,
     ))
 }
 
@@ -1043,7 +1045,7 @@ impl<D: Driver + 'static> Engine<D> {
                 sentry_boot_line(&kit.boot_args, arguments)?
             }
         };
-        let (root_digest, root) = read_root(&registration.manifest)?;
+        let (root_digest, root, manifest_bytes) = read_root(&registration.manifest)?;
         let identity = TemplateIdentity {
             backend: backend.to_owned(),
             root: root_digest,
@@ -1174,6 +1176,13 @@ impl<D: Driver + 'static> Engine<D> {
         core.assembly
             .install_pulled(&template, Some(&upper.path))
             .map_err(|error| Core::<D>::subsystem("start assembly", "hold a template", error))?;
+        // A peer reads the template's objects by its root manifest, whose blobs the remote
+        // process binds from these bytes.
+        core.held.learn(
+            ObjectDigest::from_bytes(*root_digest.as_bytes()),
+            std::iter::empty(),
+            Some(&manifest_bytes),
+        );
         Ok(match held {
             Some(_) => RegisterOutcome::Held(identity),
             None => RegisterOutcome::Registered(identity),

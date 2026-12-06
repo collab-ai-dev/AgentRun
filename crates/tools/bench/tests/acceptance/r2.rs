@@ -30,6 +30,7 @@ pub fn catalog() -> Vec<Scenario> {
         Scenario::run("r2.startup.read-ahead", "R2", "A startup checkpoint's image, linked once its publication encodes its chain, is mapped by its node's restores, which read its recorded first reads ahead", startup_read_ahead).within(Duration::from_secs(420)),
         Scenario::run("r2.startup.distributed", "R2", "A template distributed full with a flat memory image: the node that did not build its startup checkpoint lays it out, fills its memory chain whole, decodes it, reports it ready, and its restore maps the image", startup_distributed).within(Duration::from_secs(600)),
         Scenario::run("r2.startup.hot", "R2", "A template distributed hot: the node that did not build its startup checkpoint warms its memory playback plan into the sparse cache, holds it in its ledger of hot entries, and a startup restore runs there", startup_hot).within(Duration::from_secs(600)),
+        Scenario::run("r2.discovery.peer", "R2", "Peer discovery with no seed: the node that built a startup checkpoint states it in its provider inventory, the other node's first reads of it post an interest the cell answers with that node, and its later fills read that node", discovery_peer).within(Duration::from_secs(600)),
         Scenario::run("r2.hydration.running", "R2", "A startup restore on the node that did not build the checkpoint runs over the remote process's devices, and that node fills the running memory and disk chains whole into its hydration store", hydration_running).within(Duration::from_secs(600)),
         Scenario::run("r2.warm-stock.frozen-takes", "R2", "Takes of frozen stock under a burst", warm_frozen),
         Scenario::linux("r2.warm-stock.live-mounts", "R2", "A take with live mounts", "live mounts are an NFSv3 gateway and rclone mounted inside a real guest; the simulated guest mounts nothing"),
@@ -519,6 +520,92 @@ fn hydration_running() -> Outcome {
         || !swept().is_empty(),
     )?;
     eprintln!("the sweep: {:?}", swept());
+    Ok(())
+}
+
+fn discovery_peer() -> Outcome {
+    // A fill is a background read: it leads with a known holder only where the node says so.
+    let cell = Cell::new(&CellSetup {
+        nodes: 2,
+        replicas: 1,
+        node: "\n[remote_read]\nbackground_peer_first = true\n".to_owned(),
+        ..CellSetup::default()
+    })?;
+    let (client, template) = prepare_startup(&cell)?;
+    let distribute = |level: &str| {
+        cell.block_on(async {
+            let request: agentrun_sdk::models::TemplateDistributionRequest =
+                model(json!({ "level": level }))?;
+            client
+                .set_template_distribution(&template, &request)
+                .await
+                .ctx("distribute the template")?;
+            Ok::<_, String>(())
+        })
+    };
+    // The simulated backend's nodes run no remote process: nothing reads a peer.
+    if !crate::real::is_real() {
+        return distribute("hot");
+    }
+    let built = cell
+        .nodes
+        .iter()
+        .position(|node| node.control_log_holds("a startup checkpoint's first reads are recorded"))
+        .ok_or("no node logged the build's recorded reads")?;
+    let (builder, reader) = (&cell.nodes[built], &cell.nodes[1 - built]);
+    // Hot first: the reader's first reads of the checkpoint find no holder, read the origin and
+    // post an interest, which the cell answers with the builder.
+    distribute("hot")?;
+    let hinted = || reader.log_lines("remote", "the range hints are applied");
+    crate::node::until(
+        "the reader is hinted the builder for the checkpoint it reads",
+        Duration::from_secs(240),
+        || !hinted().is_empty(),
+    )
+    .map_err(|error| {
+        format!(
+            "{error}; its hot fills: {:?}; its interests: {:?}; the builder's inventory: {:?}",
+            reader.log_lines("control", "a hot fill ended"),
+            std::fs::read_to_string(reader.root.join("run/remote.range-interests.json")).ok(),
+            std::fs::read_to_string(builder.root.join("run/remote.provider-inventory.json")).ok(),
+        )
+    })?;
+    eprintln!("the reader's hints: {:?}", hinted());
+    // Full: the reader fills the memory chain whole, reading the builder before the origin.
+    distribute("full")?;
+    let fills = || reader.log_lines("control", "a hydration fill ended");
+    crate::node::until(
+        "the reader fills the checkpoint's memory chain whole",
+        Duration::from_secs(240),
+        || {
+            fills().iter().any(|line| {
+                line.contains("key=memory-sha256:")
+                    && line.contains("unfinished=0")
+                    && !line.contains("filled_bytes=0 ")
+            })
+        },
+    )
+    .map_err(|error| format!("{error}; its fills: {:?}", fills()))?;
+    let served = || builder.log_lines("remote", "a peer is served its first range");
+    crate::node::until(
+        "the builder serves the reader a range",
+        Duration::from_secs(10),
+        || !served().is_empty(),
+    )
+    .map_err(|error| format!("{error}; the reader's fills: {:?}", fills()))?;
+    eprintln!("the builder served: {:?}", served());
+    // The holder the reader was hinted is the builder's endpoint.
+    let endpoint = std::fs::read_to_string(builder.root.join("run/remote.peer-endpoint.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|record| record["endpoint"].as_str().map(str::to_owned))
+        .ok_or("the builder states no peer endpoint")?;
+    let hints = std::fs::read_to_string(reader.root.join("run/remote.range-hints.json"))
+        .map_err(|error| format!("the reader's hints: {error}"))?;
+    ensure!(
+        hints.contains(&endpoint),
+        "the reader's hints name another holder than the builder {endpoint}: {hints}"
+    );
     Ok(())
 }
 

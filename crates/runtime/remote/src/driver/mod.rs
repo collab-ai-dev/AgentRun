@@ -160,12 +160,16 @@ impl BlockBacking for Recorded {
 pub struct DriverSettings {
     /// A root backing's device (`remote_block.device`).
     pub disk: DeviceShape,
+    /// A background read of an object a peer is known to hold leads with the peer
+    /// (`remote_read.background_peer_first`).
+    pub background_peer_first: bool,
 }
 
 impl Default for DriverSettings {
     fn default() -> Self {
         DriverSettings {
             disk: DeviceShape::DEFAULT,
+            background_peer_first: false,
         }
     }
 }
@@ -289,6 +293,8 @@ impl<P: DevicePlane> DeviceDriver<P> {
                     kind,
                     background_class: RequestClass::Startup,
                     holder_source,
+                    tenant: tenant.copied(),
+                    background_peer_first: self.settings.background_peer_first,
                     ..BrokerSettings::default()
                 },
                 complete,

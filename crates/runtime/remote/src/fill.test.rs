@@ -45,7 +45,10 @@ fn fills(root: &std::path::Path, source: Arc<MemorySource>, verify_digest: bool)
             sources: vec![source as Arc<dyn RemoteSource>],
             peers: None,
         },
-        FillSettings { verify_digest },
+        FillSettings {
+            verify_digest,
+            background_peer_first: false,
+        },
         Handle::current(),
     )
 }
@@ -254,4 +257,49 @@ fn an_object_goes_where_it_is_held_or_where_there_is_room() {
     std::fs::write(b.join(name.to_string()), b"held").unwrap();
     assert_eq!(store.holder(&name, 4), Some(b.clone()));
     assert_eq!(store.holder(&name, 5), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fill_s_first_read_of_a_manifest_no_peer_holds_is_an_interest() {
+    use crate::peer::{ClientSettings, PeerClient, RangeIdentity};
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = payload(1 << 20, 3);
+    let source = MemorySource::with([(content(&bytes), bytes.clone())]);
+    let engine = Engine::new(EngineSettings::default());
+    let fills = Fills::new(
+        Arc::new(StoreDirs::new(vec![dir.path().join("hydrated")], 95)),
+        None,
+        FillSources {
+            engine: Arc::clone(&engine),
+            cache: None,
+            sources: vec![source as Arc<dyn RemoteSource>],
+            peers: None,
+        },
+        FillSettings {
+            verify_digest: true,
+            background_peer_first: false,
+        },
+        Handle::current(),
+    );
+    fills.set_peers(PeerClient::new(
+        RangeIdentity::from_secret(&[5; 32]).unwrap(),
+        "node1/1".into(),
+        ClientSettings::default(),
+    ));
+    let manifest = agentrun_identity::ObjectDigest::of_bytes(b"the manifest");
+    let mut object = object_of(&bytes, Vec::new());
+    object.source = manifest.to_string();
+    let outcome = fills
+        .fill(
+            job("memory-a", JobKind::Memory, vec![object]),
+            FillTarget::Hydration,
+        )
+        .await
+        .unwrap();
+    // No peer holds it: the origin is read, and the manifest is an interest of the job's tenant.
+    assert_eq!(outcome.objects[0].fate, Fate::Filled);
+    let interests = engine.discovery().lock().interests();
+    assert_eq!(interests.len(), 1);
+    assert_eq!(interests[0].digest, manifest);
+    assert_eq!(interests[0].tenant, Some(tenant()));
 }

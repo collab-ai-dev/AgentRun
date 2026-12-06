@@ -206,6 +206,7 @@ pub async fn compose<P: DevicePlane + 'static>(
         fill_sources.clone(),
         FillSettings {
             verify_digest: true,
+            background_peer_first: settings.driver.background_peer_first,
         },
         runtime.clone(),
     );
@@ -257,10 +258,13 @@ pub async fn compose<P: DevicePlane + 'static>(
             |dir| dir.join(IMPORTS_DIR),
         );
     let peer_client = Arc::clone(&client);
+    // A fill reads the holders discovery names, as a backing does.
+    fills.set_peers(Arc::clone(&client));
     let object_dirs =
         import_object_dirs(&composition.hydration_dirs, &store.objects(), &imports_root);
     // A backing reads whole the objects a peer import installed for the node, as an import does.
     let complete = object_dirs.clone();
+    let complete_dirs = object_dirs.clone();
     let imports = PeerImports::new(
         client,
         imports_root,
@@ -350,6 +354,7 @@ pub async fn compose<P: DevicePlane + 'static>(
         members,
         admission,
         discovery: Some(DiscoveryRecords::under(&settings.unit.run_dir)),
+        inventory_dirs: complete_dirs,
         measured: vec![hydration],
         measure_every: settings.measure_every.max(Duration::from_millis(100)),
     };
