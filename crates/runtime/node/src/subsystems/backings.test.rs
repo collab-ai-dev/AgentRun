@@ -10,14 +10,14 @@ use agentrun_identity::{SandboxId, TenantId};
 use agentrun_net::channel::frames::{FrameReader, send_frame};
 use agentrun_node_channel::records::RecordVersion;
 use agentrun_node_channel::records::backing::{
-    MEMORY_DEVICE, MemoryBackingOwner, MemoryBackingSpec, MemoryDeviceSpec, Playback,
-    PresentedMemoryDevice, RootfsBackingOwner, RootfsBackingSpec,
+    MEMORY_DEVICE, MEMORY_READS, MemoryBackingOwner, MemoryBackingSpec, MemoryDeviceSpec,
+    MemoryReadRecord, Playback, PresentedMemoryDevice, RootfsBackingOwner, RootfsBackingSpec,
 };
 use agentrun_node_channel::remote::v1 as wire;
 use agentrun_node_channel::{ContractVersion, frame_length};
 use prost::Message;
 
-use super::{BackingKind, ExpectedVmm, RemoteChannel, records_dir};
+use super::{BackingKind, ExpectedVmm, RemoteBackings, RemoteChannel, ServedBackings, records_dir};
 
 fn sandbox() -> SandboxId {
     SandboxId::parse("ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6").unwrap()
@@ -260,4 +260,54 @@ fn a_refused_open_carries_whether_it_is_retryable() {
         ),
         "{error:?}"
     );
+}
+
+#[test]
+fn a_memory_read_record_is_flushed_then_read_from_the_backing_s_records() {
+    let dir = tempfile::Builder::new().prefix("bk").tempdir().unwrap();
+    let socket = dir.path().join("r.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let system = dir.path().join("system");
+    let records = records_dir(&system, BackingKind::Memory, sandbox(), 4);
+    let written = MemoryReadRecord {
+        version: RecordVersion::CURRENT,
+        reads: 3,
+        full: false,
+        runs: vec![[5, 2], [2, 1]],
+    };
+    let server = {
+        let records = records.clone();
+        let written = written.clone();
+        std::thread::spawn(move || {
+            let mut flushed = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let wire::request::Request::FlushMemory(flush) = read_request(&mut stream) else {
+                    panic!("a flush of memory");
+                };
+                flushed.push((flush.sandbox, flush.execution));
+                // The first flush finds a device that keeps no record; the second publishes one.
+                if flushed.len() == 2 {
+                    std::fs::create_dir_all(&records).unwrap();
+                    std::fs::write(
+                        records.join(MEMORY_READS),
+                        serde_json::to_vec(&written).unwrap(),
+                    )
+                    .unwrap();
+                }
+                send_frame(
+                    &mut stream,
+                    &envelope(wire::answer::Answer::Flushed(wire::Flushed {})),
+                    None,
+                )
+                .unwrap();
+            }
+            flushed
+        })
+    };
+    let backings = RemoteBackings::new(RemoteChannel::new(&socket), &system, "i");
+    assert_eq!(backings.memory_reads(sandbox(), 4).unwrap(), None);
+    assert_eq!(backings.memory_reads(sandbox(), 4).unwrap(), Some(written));
+    let flushed = server.join().unwrap();
+    assert_eq!(flushed, vec![(sandbox().to_string(), 4); 2]);
 }

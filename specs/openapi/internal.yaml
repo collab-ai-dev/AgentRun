@@ -6366,7 +6366,12 @@ components:
         limits: {$ref: "#/components/schemas/SandboxLimits"}
         diagnostics: {$ref: "#/components/schemas/SandboxDiagnosticsRequest"}
         memory_guard: {$ref: "#/components/schemas/SandboxMemoryGuardRequest"}
-        remote_memory: {$ref: "#/components/schemas/RemoteMemoryBackends"}
+        remote_memory:
+          description: The memory backends the start accepts; none where the create's source policy keeps it local.
+          type: array
+          maxItems: 1
+          uniqueItems: true
+          items: {$ref: "#/components/schemas/RemoteMemoryBackend"}
         rootfs: {$ref: "#/components/schemas/RootfsRealizations"}
         archive_target: {$ref: "#/components/schemas/ArchiveTarget"}
         archive_after_secs: {type: integer, format: int64, minimum: 1}

@@ -11,6 +11,7 @@ use super::ServedRuns;
 use crate::subsystems::assembly::{ServedChain, ServedClosure, ServedDisk};
 use crate::subsystems::backings::{BackingKind, ServedBackings};
 use crate::testing::FakeBackings;
+use agentrun_node_channel::records::backing::Playback;
 
 fn sandbox() -> SandboxId {
     SandboxId::parse("ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6").unwrap()
@@ -47,7 +48,7 @@ fn a_run_opens_its_backings_and_closes_them_when_its_vmm_exits() {
     let closure = closure();
     assert!(!runs.holds(sandbox(), generation));
     let node = runs
-        .open_memory(sandbox(), generation, &closure)
+        .open_memory(sandbox(), generation, &closure, Playback::default())
         .unwrap()
         .unwrap();
     assert_eq!(runs.memory_node(sandbox(), generation), Some(node));
@@ -106,9 +107,14 @@ fn a_closure_with_no_memory_chain_opens_no_memory_backing() {
     let mut closure = closure();
     closure.memory = None;
     assert!(
-        runs.open_memory(sandbox(), ExecutionGeneration(1), &closure)
-            .unwrap()
-            .is_none()
+        runs.open_memory(
+            sandbox(),
+            ExecutionGeneration(1),
+            &closure,
+            Playback::default(),
+        )
+        .unwrap()
+        .is_none()
     );
     assert!(backings.memory.lock().is_empty());
     runs.close_run(sandbox(), 1);

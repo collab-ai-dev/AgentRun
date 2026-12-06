@@ -31,6 +31,7 @@ pub(crate) mod publish;
 pub(crate) mod publish_template;
 pub(crate) mod pull;
 mod reads;
+pub(crate) mod recorder;
 mod register;
 pub(crate) mod registered;
 pub(crate) mod remote;

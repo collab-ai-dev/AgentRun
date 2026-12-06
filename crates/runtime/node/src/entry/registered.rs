@@ -373,6 +373,26 @@ pub(crate) fn localize_overlay(overlay: Option<&mut OverlayStack>, data_dir: &Pa
     }
 }
 
+/// Points a restored run's tools drive at this node's tools pool: a checkpoint names the image
+/// where the node that captured it pooled it, and every node pools a tools image under its own
+/// data directory by its digest. An image this node does not pool is left as named.
+pub(crate) fn localize_tools(tools: &mut ToolsDrive, data_dir: &Path) {
+    let pin = PoolPin {
+        digest: tools.image.digest,
+        size: tools.image.size_bytes,
+        copy: None,
+    };
+    let local = pin.path(data_dir);
+    let pooled = std::fs::metadata(&local)
+        .is_ok_and(|meta| meta.is_file() && meta.len() == tools.image.size_bytes);
+    if local.as_path() == tools.image.path.as_path() || !pooled {
+        return;
+    }
+    if let Ok(path) = HostPath::from_path(&local) {
+        tools.image.path = path;
+    }
+}
+
 fn host_path(path: &Path) -> Result<HostPath> {
     HostPath::from_path(path).map_err(|error| invalid(error.to_string()))
 }

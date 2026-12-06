@@ -21,6 +21,8 @@ pub const MEMORY_DEVICE: &str = "pager.device.json";
 pub const MEMORY_PROGRESS: &str = "pager.progress.json";
 /// A memory backing's failure.
 pub const MEMORY_ERROR: &str = "pager.error";
+/// A memory backing's read record.
+pub const MEMORY_READS: &str = "pager.reads";
 /// A root backing's specification.
 pub const ROOT_SPEC: &str = "worker.spec.json";
 /// A root backing's record, written before its device exists.
@@ -163,6 +165,21 @@ pub struct PresentedMemoryDevice {
     pub part: Option<DevicePart>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base: Option<PathBuf>,
+}
+
+/// `pager.reads`: the read record of a memory backing's device, as a flush published it: the
+/// image's pages its guests read first, in first-read order, each page once, adjacent runs joined.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryReadRecord {
+    #[serde(default)]
+    pub version: RecordVersion,
+    /// The reads the device recorded, every slot of a full record included; it grows as the
+    /// guests read, and a reader measures the record's growth by it.
+    pub reads: u64,
+    /// Whether the record had no slot left: a later first read was not recorded.
+    pub full: bool,
+    /// `[first_page, pages]` runs.
+    pub runs: Vec<[u64; 2]>,
 }
 
 /// A held flat base a root's lowest layers are realized by.

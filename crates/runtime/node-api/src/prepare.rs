@@ -252,12 +252,16 @@ fn build<D: Driver + 'static>(
     };
     let artifact =
         engine.capture_startup(order.sandbox, order.operation, Some(order.artifact), false)?;
+    let mut sealed = crate::cell::sealed_descriptor(engine, owner, &artifact)?;
+    // The store staged the artifact under the build's operation; the capture journaled one of
+    // its own, which no seal of the artifact names.
+    sealed.operation_id = order.operation.uuid();
     Ok(internal::NodeForkSourceSealed {
         network_policy_content: None,
         sandbox_id: order.sandbox.to_string(),
         execution_id: execution.uuid(),
         continuation: internal::ParentContinuation::Continued,
-        artifact: crate::cell::sealed_descriptor(engine, owner, &artifact)?,
+        artifact: sealed,
     })
 }
 

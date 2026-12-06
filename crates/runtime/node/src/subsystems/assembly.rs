@@ -302,6 +302,22 @@ pub trait StartAssembly: Send + Sync {
         None
     }
 
+    /// Has each restore of the recorder `sandbox` stand on `closure` in place of its checkpoint's
+    /// own record, playing nothing back; none forgets it. A startup build's recorder restores the
+    /// build's checkpoint over the chain the build encoded, so the device records its reads.
+    fn record_over(&self, _sandbox: SandboxId, _closure: Option<ServedClosure>) {}
+
+    /// The read record of the memory device the run of `sandbox` at `generation` stands on, as
+    /// its backing publishes it now: the image's pages the guests read first, in order. None
+    /// where the run stands on no memory device or the device keeps no record.
+    fn memory_reads(
+        &self,
+        _sandbox: SandboxId,
+        _generation: ExecutionGeneration,
+    ) -> Result<Option<agentrun_node_channel::records::backing::MemoryReadRecord>, BoxError> {
+        Ok(None)
+    }
+
     /// Releases what a seal retained for the checkpoint in `directory`, whose files go.
     fn release_checkpoint(&self, _directory: &Path) -> Result<(), BoxError> {
         Ok(())

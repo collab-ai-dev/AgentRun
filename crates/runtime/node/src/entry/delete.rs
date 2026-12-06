@@ -101,7 +101,10 @@ impl<D: Driver + 'static> Engine<D> {
         }
         core.store
             .node()
-            .write(WriterUse::StepRecords, |txn| txn.delete_artifact(&artifact))
+            .write(WriterUse::StepRecords, |txn| {
+                txn.delete_metadata(&crate::entry::recorder::recorded_key(artifact))?;
+                txn.delete_artifact(&artifact)
+            })
             .context(StoreSnafu)
     }
 }

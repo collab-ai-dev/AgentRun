@@ -60,6 +60,25 @@ impl ServedRuns {
         self.backings.serves()
     }
 
+    /// The read record of the memory device the run of `sandbox` at `generation` stands on, as
+    /// its backing publishes it now; none where the run stands on no memory device or the
+    /// device keeps no record.
+    pub(crate) fn memory_reads(
+        &self,
+        sandbox: SandboxId,
+        generation: ExecutionGeneration,
+    ) -> Result<Option<agentrun_node_channel::records::backing::MemoryReadRecord>, BoxError> {
+        let stands = self
+            .runs
+            .lock()
+            .get(&(sandbox, generation.0))
+            .is_some_and(|run| run.memory.is_some());
+        if !stands {
+            return Ok(None);
+        }
+        self.backings.memory_reads(sandbox, generation.0)
+    }
+
     /// Opens the memory backing of `closure` for the run of `sandbox` at `generation`; answers
     /// the memory device's node.
     pub(crate) fn open_memory(
@@ -67,6 +86,7 @@ impl ServedRuns {
         sandbox: SandboxId,
         generation: ExecutionGeneration,
         closure: &ServedClosure,
+        playback: Playback,
     ) -> Result<Option<PathBuf>, BoxError> {
         let Some(chain) = &closure.memory else {
             return Ok(None);
@@ -94,7 +114,7 @@ impl ServedRuns {
                 part: None,
                 base: None,
             }),
-            playback: Playback::default(),
+            playback,
             playback_install: None,
             playback_budget_pages: PLAYBACK_BUDGET_PAGES,
         })?;

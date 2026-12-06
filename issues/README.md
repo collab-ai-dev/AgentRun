@@ -132,7 +132,7 @@ GitHub be the record; do one or the other for all issues, not a mix.
 | [0008](feature/0008-remote-process-round-encode-and-round-parts.md) | feature | Rounds: encode in the remote process, and place each round into the target's part | closed | p2 | M8 |
 | [0009](feature/0009-sentry-bind-copies-share-guest-mount.md) | feature | Sentry: let a bind copy with its source's flags share the source's guest mount | closed | p3 | S5 |
 | [0010](feature/0010-sentry-dump-parking-lot-locks-and-fault-frames.md) | feature | Sentry dump: list parking_lot lock waits, and write the fault handler's frames | closed | p3 | S8 |
-| [0011](feature/0011-startup-checkpoint-build-remaining-parts.md) | feature | Startup checkpoint build: pmem images, hydration fill, backend shed, recorder, build role, build-node choice | open | p2 | M7 |
+| [0011](feature/0011-startup-checkpoint-build-remaining-parts.md) | feature | Startup checkpoint build: pmem images, hydration fill, backend shed, recorder, build role, build-node choice | closed | p2 | M7 |
 | [0012](feature/0012-root-disk-export-reference-template-layers.md) | feature | Root-disk export: reference a registered template's layers, and capture a root served from a device | closed | p2 | M6 |
 | [0013](feature/0013-guest-agent-own-sentry.md) | feature | Guest agent runs no sentry of its own; diagnostics list only OCI sentries | open | p2 | M10 |
 | [0014](feature/0014-toolkit-build-resend-by-worker.md) | feature | A toolkit build cannot be sent again by the worker (the source key is not kept) | closed | p3 | M7 |
@@ -158,4 +158,5 @@ GitHub be the record; do one or the other for all issues, not a mix.
 | [0034](bug/0034-layered-restore-capture-gives-back-layer-pages.md) | bug | A capture of a guest restored over memory layers gives back the pages its layers map: the next resume panics | closed | p0 | M1 |
 | [0035](bug/0035-lower-dax-decided-but-never-used.md) | bug | Overlay images are never pmem although lower_dax is decided, and the pmem proof holds where DAX pmem ends the guest's VMM | closed | p1 | M7 |
 | [0036](performance/0036-startup-base-writes-shed-pages-as-zeros.md) | performance | A startup build's base writes the pages its shed gave back as zeros: the shed shrinks its data, not its file | closed | p2 | M7 |
+| [0037](bug/0037-registered-checkpoint-restore-elsewhere-opens-builders-files.md) | bug | A registered template's checkpoint restored on a node that lacks the template opens the capturing node's tools image | closed | p1 | M7 |
 | [0038](bug/0038-simulated-migration-with-rounds-never-publishes-without-holes.md) | bug | A simulated migration with rounds never publishes its held capture on a filesystem that shows no holes | closed | p1 | M3 |

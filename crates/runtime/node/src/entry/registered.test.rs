@@ -13,7 +13,7 @@ use agentrun_node_store::NodeState;
 use agentrun_vmm_ir::{DiskAtime, GuestArch, GuestRuntime, Root, RootBacking};
 use sha2::Digest as _;
 
-use super::{RegisteredTemplate, decoded_path, localize_overlay, read_registered};
+use super::{RegisteredTemplate, decoded_path, localize_overlay, localize_tools, read_registered};
 use crate::entry::GuestBase;
 use crate::entry::register::tests::overlay_root;
 use crate::subsystems::PublicationReads;
@@ -435,6 +435,36 @@ fn a_restore_reads_each_overlay_image_from_this_node_s_decoded_store() {
     assert_eq!(
         images[1].path.as_str(),
         "/var/lib/source/system/decoded/sha256-00.img"
+    );
+}
+
+#[test]
+fn a_restore_boots_the_tools_image_this_node_pools() {
+    let own = tempfile::tempdir().unwrap();
+    let pool = own.path().join("tools");
+    fs::create_dir_all(&pool).unwrap();
+    let digest = agentrun_identity::ObjectDigest::from_bytes([7; 32]);
+    let text = digest.to_string();
+    let hex = text.strip_prefix("sha256:").unwrap_or(&text);
+    fs::write(pool.join(format!("{hex}.img")), vec![0u8; 4096]).unwrap();
+    let drive = |path: &str, size_bytes: u64| agentrun_vmm_ir::ToolsDrive {
+        image: agentrun_vmm_ir::ImageFile {
+            path: agentrun_vmm_ir::HostPath::new(path).unwrap(),
+            digest,
+            size_bytes,
+        },
+        agent_wire: agentrun_artifact_format::AgentVersion { major: 1, minor: 0 },
+    };
+    // The node the checkpoint was captured on pooled it under its own data directory.
+    let mut tools = drive(&format!("/var/lib/source/system/tools/{hex}.img"), 4096);
+    localize_tools(&mut tools, own.path());
+    assert_eq!(tools.image.path.as_path(), pool.join(format!("{hex}.img")));
+    // A pooled file of another size is not the image: the drive is left as named.
+    let mut other = drive("/var/lib/source/system/tools/x.img", 8192);
+    localize_tools(&mut other, own.path());
+    assert_eq!(
+        other.image.path.as_str(),
+        "/var/lib/source/system/tools/x.img"
     );
 }
 

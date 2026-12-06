@@ -784,6 +784,17 @@ impl Node {
             .is_ok_and(|text| text.contains(what))
     }
 
+    /// The lines of a real node's `process` log (`control`, `remote` or `net`) that hold `what`,
+    /// with their colour codes taken out.
+    pub fn log_lines(&self, process: &str, what: &str) -> Vec<String> {
+        std::fs::read_to_string(log_path(&self.root, process))
+            .unwrap_or_default()
+            .lines()
+            .map(plain)
+            .filter(|line| line.contains(what))
+            .collect()
+    }
+
     /// The node file's path.
     fn node_file(&self) -> String {
         self.root.join("node.toml").display().to_string()
@@ -893,6 +904,26 @@ impl Drop for Node {
             }
         }
     }
+}
+
+/// `line` with its terminal escape sequences (an escape, `[`, then bytes up to a final one from
+/// `@` to `~`) taken out.
+fn plain(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' && chars.peek() == Some(&'[') {
+            chars.next();
+            for c in chars.by_ref() {
+                if ('@'..='~').contains(&c) {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// Where a real node's process `what` logs: the kit's log directory, under the node directory's

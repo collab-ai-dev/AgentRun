@@ -104,7 +104,15 @@ fn a_start_binds_its_network_and_names_its_registered_snapshot() {
         });
     });
     let start = workload_start(&restore, Some(&resources()), attempt(), MAX, true).unwrap();
-    assert!(matches!(start.registered, Some(Registered::Snapshot(_))));
+    // The start names the template the snapshot was captured from: a node that lacks the
+    // snapshot pulls it first.
+    let Some(Registered::Snapshot(_, Some(template))) = &start.registered else {
+        panic!("a registered snapshot restore names its template");
+    };
+    assert_eq!(
+        template.artifact_id,
+        "art1-t0a1b2c3-fedcba9876543210fedcba9876543210"
+    );
     assert!(matches!(
         start.create.source,
         StartSource::Checkpoint { .. }
@@ -137,7 +145,10 @@ fn a_start_binds_its_network_and_names_its_registered_snapshot() {
     let startup = serde_json::to_value(&startup).unwrap();
     let startup: internal::NodeWorkload = serde_json::from_value(startup).unwrap();
     let start = workload_start(&startup, Some(&resources()), attempt(), MAX, true).unwrap();
-    assert!(matches!(start.registered, Some(Registered::Snapshot(_))));
+    assert!(matches!(
+        start.registered,
+        Some(Registered::Snapshot(_, Some(_)))
+    ));
     assert!(matches!(
         start.create.source,
         StartSource::Checkpoint { .. }

@@ -448,7 +448,7 @@ pub(crate) fn start_workload<D: Driver + 'static>(
                     options.start.as_ref(),
                 )?
             }
-            Some(Registered::Snapshot(_)) => {
+            Some(Registered::Snapshot(..)) => {
                 return Err(NodeApiError::invalid("warm stock is built by a boot"));
             }
         };
@@ -473,17 +473,40 @@ pub(crate) fn start_workload<D: Driver + 'static>(
                 None => Ok(engine.create_placed(create, offer, options)?),
             }
         }
-        Some(Registered::Snapshot(source)) => {
+        Some(Registered::Snapshot(source, template)) => {
             if let StartSource::Checkpoint { artifact_id } = &create.source
                 && engine.holds_artifact(artifact_id)
             {
                 return Ok(engine.create_placed(create, offer, options)?);
             }
+            let started = std::time::Instant::now();
             let (remote, disks) = resolver_of(resolver)?
                 .checkpoint(&source, create.sandbox_id, deadline_of(create.budget))
                 .context(crate::error::ResolveSnafu {
                     what: "a published snapshot",
                 })?;
+            // The checkpoint lies over its template's images and tools image: a node that does
+            // not hold the template pulls it next, within the start's budget.
+            let mut create = create;
+            if let Some(template) = template {
+                let reference = template.artifact_id.clone();
+                let left = create.budget.saturating_sub(started.elapsed());
+                if let Some(pull) =
+                    registered_pull(engine, resolver, &template, &reference, left, None)?
+                {
+                    engine
+                        .pull_for_restore(&pull, create.budget.saturating_sub(started.elapsed()))?;
+                    create.budget = create.budget.saturating_sub(started.elapsed());
+                    if create.budget.is_zero() {
+                        return Err(NodeApiError::from(
+                            agentrun_node::EngineError::BudgetExhausted {
+                                what: "the template's pull spent the attempt's budget".to_owned(),
+                                location: snafu::location!(),
+                            },
+                        ));
+                    }
+                }
+            }
             Ok(engine.create_from_published_with(create, remote, disks, offer, options)?)
         }
     }
@@ -1914,7 +1937,7 @@ async fn materialize_inner<D: Driver + 'static>(
             roots: crate::start::root_set(&request.rootfs),
             ..StartOptions::default()
         },
-        registered: Some(Registered::Snapshot(Box::new(request.source.clone()))),
+        registered: Some(Registered::Snapshot(Box::new(request.source.clone()), None)),
         warm: None,
     };
     let resolver = shared.settings.resolver.clone();

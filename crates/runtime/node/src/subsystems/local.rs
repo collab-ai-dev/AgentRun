@@ -202,6 +202,8 @@ pub struct LocalAssembly {
     folds: MemoryFolds,
     served: Option<ServedRuns>,
     base_data: BaseDataCache,
+    /// The closures recorders restore over, by recorder.
+    recording: Mutex<AHashMap<SandboxId, ServedClosure>>,
 }
 
 /// A base file's identity and the memory's size: device, inode, length, change time (seconds
@@ -662,6 +664,7 @@ impl LocalAssembly {
             folds: MemoryFolds::default(),
             served: None,
             base_data: BaseDataCache::default(),
+            recording: Mutex::new(AHashMap::new()),
         })
     }
 
@@ -925,7 +928,17 @@ impl LocalAssembly {
         saved: &VmDescription,
         memory: Option<&crate::flat::MappedImage>,
     ) -> Result<LaidOutRestore, BoxError> {
-        let served = ServedClosure::read(checkpoint)?;
+        // A recorder restores over the closure it was given, with no playback: it would record
+        // its own playback.
+        let recording = self.recording.lock().get(&sandbox).cloned();
+        let playback = match recording {
+            Some(_) => agentrun_node_channel::records::backing::Playback::Off,
+            None => agentrun_node_channel::records::backing::Playback::default(),
+        };
+        let served = match recording {
+            Some(closure) => Some(closure),
+            None => ServedClosure::read(checkpoint)?,
+        };
         let spec = self.lay_out_disks(
             vm,
             checkpoint,
@@ -940,7 +953,7 @@ impl LocalAssembly {
         let device = match &served {
             Some(closure) => self
                 .served_runs()?
-                .open_memory(sandbox, generation, closure)?
+                .open_memory(sandbox, generation, closure, playback)?
                 .zip(closure.memory.as_ref()),
             None => None,
         };
@@ -2267,6 +2280,29 @@ impl StartAssembly for LocalAssembly {
         self.served
             .as_ref()
             .and_then(|served| served.memory_node(sandbox, generation))
+    }
+
+    fn record_over(&self, sandbox: SandboxId, closure: Option<ServedClosure>) {
+        let mut recording = self.recording.lock();
+        match closure {
+            Some(closure) => {
+                recording.insert(sandbox, closure);
+            }
+            None => {
+                recording.remove(&sandbox);
+            }
+        }
+    }
+
+    fn memory_reads(
+        &self,
+        sandbox: SandboxId,
+        generation: ExecutionGeneration,
+    ) -> Result<Option<agentrun_node_channel::records::backing::MemoryReadRecord>, BoxError> {
+        match &self.served {
+            Some(served) => served.memory_reads(sandbox, generation),
+            None => Ok(None),
+        }
     }
 
     fn holds_backings(&self, sandbox: SandboxId, generation: ExecutionGeneration) -> bool {

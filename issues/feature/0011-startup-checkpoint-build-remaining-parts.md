@@ -3,8 +3,9 @@ id: 11
 title: "Startup checkpoint build: pmem images, hydration fill, backend shed, recorder, build role, build-node choice"
 type: feature
 labels: [type/feature, area/node, area/control-plane, priority/p2]
-status: open
+status: closed
 opened: 2026-12-04
+closed: 2026-12-06
 milestone: M7
 ---
 
@@ -60,7 +61,7 @@ table.
 - [x] A build on Firecracker runs free page hinting after the agent's steps; on Cloud Hypervisor it
       waits for the anonymous memory to hold; the checkpoint's memory is measurably smaller
       (measured on Firecracker; Cloud Hypervisor's run waits for issue 0017).
-- [ ] The build's chain carries a recorded order and restores use it.
+- [x] The build's chain carries a recorded order and restores use it.
 - [x] Build sandboxes carry the role `build` and a node restart ends the ones it finds.
 - [x] `hydrate: false` is refused where the design refuses it; pmem images are mapped where the
       VMM supports them (issue 0035; the refusing case, a VMM that maps no served device over
@@ -101,21 +102,34 @@ Built and unit-tested on macOS (2026-12-05); the readings are in `docs/decisions
   way (issue 0035). The proof that decides it now runs a guest from a read-only DAX pmem device;
   the nested Lima VM fails it, so pmem is off there. Open: the hydration fill before a build and
   `build_fill_stall_secs`, which no build of this node reaches (every image is decoded first).
-- **Recorder (not started).** The build's memory is an Image encoded later by the publication, so
-  no chain or memory device exists at build time for a recorder to restore from. What exists and
-  what is missing (2026-12-06):
-  - Exists: the channel's `FlushMemory` and the node's `flush_memory`
-    (`crates/runtime/node/src/subsystems/remote.rs`), the remote process's `flush_memory` on its
-    backing table, the record file the contract names (`pager.reads`), the chain document's
-    `prefetch` (validated, at most 16,384 runs), and the flat image's read-ahead of `read_first`.
-  - Missing, bottom up: (1) the memory device's read record: `flush_reads` of a device backing
-    (`crates/runtime/remote/src/driver/mod.rs`) records nothing; (2) the device's playback of a
-    plan (the spec's `playback` fields are carried, never acted on); (3) an encode of the build's
-    image into a seed chain at its seal, served from the node's own objects; (4) the recorder
-    sandbox (a restore of that chain over its device, admitted as a create, role `build`, ended
-    once the record settles: growth of at most 1/64 over 2 s read every 250 ms, 30 s at most);
-    (5) the publication's encode writing the recorded order into the chain's `prefetch`, where
-    every encode writes it empty today (`crates/runtime/publication/src/memory.rs`).
+- **Recorder (2026-12-06, built).** The pieces, bottom up:
+  - The memory device's read record (`crates/runtime/pager/src/reads.rs`): lock-free slots of
+    `(first page, count)`, normalized to first-read order, each page once, at most 16,384 runs. The
+    founder of a whole device records its reads; `FlushMemory` publishes `pager.reads` for the
+    founder only (`crates/runtime/remote/src/driver/shared.rs`).
+  - Playback (`crates/runtime/remote/src/driver/playback.rs`): the spec's plan over the chain (the
+    recorded order, the newest generation's data, or the first where it holds runs, cut at the
+    budget); a recorder's and a replacement's devices play nothing back. The prefault reads the
+    plan through the block device, buffered 1 MiB reads, at most 8 per device under half its tags
+    and 32 per node, logging which order it played back.
+  - The recorder (`crates/runtime/node/src/entry/recorder.rs`): after the capture, the node encodes
+    the image into a seed chain in its publication store, restores the checkpoint over that chain's
+    device as a role-`build` sandbox under the build's network with no playback, reads the record
+    every 250 ms until it settles (growth of at most 1/64 over 2 s, or 30 s), and writes the runs as
+    the prefetch list of a chain document of their own (`with_prefetch`). The publication takes that
+    chain as the checkpoint's sealed chain, named on the publication row.
+  - Three defects kept every prepare through the cell from finishing, none of them the recorder's:
+    the API server sent the build's workload with no memory backend, which the store's schema
+    refused (`400 invalid_request`); the node's sealed descriptor named the capture's own operation,
+    so the store refused the seal (`409 lifecycle_conflict`) and the operation waited forever; and a
+    `local_only` create named no memory backend, which the node's schema refused. The schema now
+    lets a workload name none (`specs/openapi/internal.yaml`).
+  - `r2.startup.recorded` prepares the template's startup checkpoint through the cell and creates
+    from it. On real Firecracker (Lima VM) the recorder settled at 249 to 273 runs of about 5,700
+    to 6,100 pages (22 to 24 MiB) in 4.6 to 18 s, and the published chain names that order. The
+    build's node is then drained, so the create restores the published checkpoint on the other
+    node, which pulls the template first (issue 0037), over a memory device whose prefault played
+    the recorded order back: 269 reads, 24.8 MB in 244 ms. The scenario passes in 37 s.
 
 ## References
 

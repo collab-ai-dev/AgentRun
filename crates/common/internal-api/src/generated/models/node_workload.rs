@@ -31,6 +31,7 @@ pub struct NodeWorkload {
     pub diagnostics: Option<models::SandboxDiagnosticsRequest>,
     #[serde(rename = "memory_guard", skip_serializing_if = "Option::is_none")]
     pub memory_guard: Option<models::SandboxMemoryGuardRequest>,
+    /// The memory backends the start accepts; none where the create's source policy keeps it local.
     #[serde(rename = "remote_memory")]
     pub remote_memory: Vec<models::RemoteMemoryBackend>,
     #[serde(rename = "rootfs")]

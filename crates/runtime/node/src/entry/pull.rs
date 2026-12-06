@@ -294,6 +294,38 @@ impl<D: Driver + 'static> Engine<D> {
         self.create_with(&request, warm, offer, &options)
     }
 
+    /// Pulls the registered template a restore of one of its checkpoints lays out over (its
+    /// images and the tools image it pins), or joins its pull in flight, within `budget`: a
+    /// checkpoint names the template's files where the node that captured it held them, and a
+    /// restore runs only over files this node holds. A held template starts no pull.
+    pub fn pull_for_restore(&self, pull: &TemplatePull, budget: std::time::Duration) -> Result<()> {
+        let core = &self.core;
+        core.check_alive()?;
+        let deadline = Instant::now() + budget;
+        if core
+            .assembly
+            .resolve_template(&pull.template.reference)
+            .is_ok()
+        {
+            return Ok(());
+        }
+        if let Some(origin) = &core.settings.durable_origin
+            && *origin != pull.origin
+        {
+            return Err(EngineError::refused(
+                Refusal::new(
+                    RefusalCode::NodeInfeasible,
+                    "the template is published to another origin than the node's",
+                )
+                .with_subject(RefusalSubject::Origin(pull.origin.clone())),
+            ));
+        }
+        if core.gate.in_inventory() {
+            return Err(EngineError::recovering("its inventory"));
+        }
+        self.pull_template(pull, deadline)
+    }
+
     /// Pulls the template, or joins its pull in flight, until `deadline`.
     fn pull_template(&self, pull: &TemplatePull, deadline: Instant) -> Result<()> {
         let core = &self.core;

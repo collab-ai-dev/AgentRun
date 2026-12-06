@@ -6,8 +6,10 @@
 //!
 //! The bytes a device serves are read through a range broker over the process's sources: the
 //! hydration store, the sparse cache, the durable origin and the peers. Every request the
-//! device answers moves its backing's liveness count.
+//! device answers moves its backing's liveness count. A memory device of a whole chain keeps a
+//! read record of its guests' first reads, which a member's flush publishes as `pager.reads`.
 
+pub mod playback;
 pub mod shared;
 #[cfg(target_os = "linux")]
 pub mod ublk;
@@ -21,7 +23,7 @@ use agentrun_artifact_format::ObjectName;
 use agentrun_error::BoxError;
 use agentrun_identity::CopyId;
 use agentrun_layer_codec::ByteSource;
-use agentrun_pager::{DeviceKind, DeviceSource};
+use agentrun_pager::{DeviceKind, DeviceSource, ReadRecord};
 use agentrun_remote_reads::{
     BrokerConfig, BrokerKind, BrokerObject, BrokerSettings, CompleteDirectory, CompleteObjects,
     Naming, ObjectRef, RangeBroker, ReadKind, RequestClass,
@@ -133,6 +135,26 @@ impl BlockBacking for Counted {
     }
 }
 
+/// A memory device's backing that records the image pages each read names before it reads them.
+struct Recorded {
+    inner: Box<dyn BlockBacking>,
+    reads: Arc<ReadRecord>,
+}
+
+impl BlockBacking for Recorded {
+    fn size(&self) -> u64 {
+        self.inner.size()
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::result::Result<(), BoxError> {
+        let page = agentrun_artifact_format::PAGE_SIZE;
+        let end = offset.saturating_add(buf.len() as u64);
+        self.reads
+            .record(offset / page, end.div_ceil(page) - offset / page);
+        self.inner.read_at(offset, buf)
+    }
+}
+
 /// How the driver shapes its devices.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DriverSettings {
@@ -157,6 +179,8 @@ pub struct DeviceDriver<P> {
     runtime: Handle,
     shared: Arc<shared::SharedDevices>,
     peers: Option<Arc<crate::peer::PeerClient>>,
+    /// The node's prefault reads in flight (`remote.prefault_threads_node`).
+    prefault: Arc<agentrun_pager::FairPermits>,
 }
 
 impl<P: fmt::Debug> fmt::Debug for DeviceDriver<P> {
@@ -206,6 +230,7 @@ impl<P: DevicePlane> DeviceDriver<P> {
             runtime,
             shared: Arc::new(shared::SharedDevices::default()),
             peers: None,
+            prefault: agentrun_pager::FairPermits::new(agentrun_pager::NODE_PREFAULT_READS),
         }
     }
 
@@ -371,10 +396,14 @@ impl<P: DevicePlane> BackingDriver for DeviceDriver<P> {
                 })?;
         let key = shared::device_key(&document, device.part.as_ref(), shape);
         let resumed = ctx.resume.as_ref().map(|record| record.device_id);
-        let member = ctx.backing;
-        let (events, liveness) = (ctx.events.clone(), Arc::clone(&ctx.liveness));
+        let member = shared::Member {
+            backing: ctx.backing,
+            records: ctx.records.clone(),
+            events: ctx.events.clone(),
+            liveness: Arc::clone(&ctx.liveness),
+        };
         let shared = Arc::clone(&self.shared);
-        shared.found_or_join(&key, member, events, liveness, resumed, || {
+        shared.found_or_join(&key, member, resumed, || {
             self.found_memory(spec, device, shape, &ctx)
         })
     }
@@ -410,14 +439,15 @@ impl<P: DevicePlane> BackingDriver for DeviceDriver<P> {
 
 impl<P: DevicePlane> DeviceDriver<P> {
     /// Founds the memory device `spec` names: its chain opened under the founder's grants and
-    /// tenant, its device brought up (or taken back).
+    /// tenant, its device brought up (or taken back). A device of the whole chain records its
+    /// reads; a part's device pages are not the image's, and it records none.
     fn found_memory(
         &self,
         spec: &MemoryBackingSpec,
         device: &crate::records::backing::MemoryDeviceSpec,
         shape: DeviceShape,
         ctx: &OpenContext,
-    ) -> Result<(Box<dyn PlaneDevice>, DeviceRecord)> {
+    ) -> Result<shared::Founded> {
         let broker = self.broker_for(
             BrokerKind::Memory,
             Some(&spec.source),
@@ -427,6 +457,8 @@ impl<P: DevicePlane> DeviceDriver<P> {
         let opened = open_memory(&spec.manifest, |object| {
             broker.byte_source(granted(object, &copies), ReadKind::Guest)
         })?;
+        // A replacement that takes the device back, and a pager's take-over, play nothing back.
+        let plays_back = ctx.resume.is_none() && spec.take_over.is_none();
         let (kind, chain) = match &device.part {
             Some(part) => {
                 let window = opened
@@ -440,6 +472,8 @@ impl<P: DevicePlane> DeviceDriver<P> {
             }
             None => (DeviceKind::Whole, opened.chain),
         };
+        let plan = playback::plan(spec, &opened.document, &chain, plays_back);
+        let order = playback::order(spec, &opened.document);
         let source: DeviceSource<BrokerObject> = DeviceSource::new(kind, chain, opened.readers)
             .map_err(|source| RemoteError::Pager {
                 source,
@@ -448,7 +482,46 @@ impl<P: DevicePlane> DeviceDriver<P> {
         if source.is_empty() {
             return Err(RemoteError::refused("a memory device of no page", false));
         }
-        self.bring(Box::new(SourceBacking::new(source)), shape, ctx)
+        let prefault = playback::reads(&plan, source.packed());
+        let reads = (kind == DeviceKind::Whole).then(|| {
+            Arc::new(ReadRecord::new(
+                source.len() / agentrun_artifact_format::PAGE_SIZE,
+            ))
+        });
+        let backing: Box<dyn BlockBacking> = match &reads {
+            Some(reads) => Box::new(Recorded {
+                inner: Box::new(SourceBacking::new(source)),
+                reads: Arc::clone(reads),
+            }),
+            None => Box::new(SourceBacking::new(source)),
+        };
+        let (device, record) = self.bring(backing, shape, ctx)?;
+        if !prefault.is_empty() {
+            match device.open_block() {
+                Ok(block) => playback::start(
+                    ctx.backing,
+                    order,
+                    std::fs::File::from(block),
+                    prefault,
+                    agentrun_pager::PrefaultLimit::new(
+                        playback::PREFAULT_THREADS,
+                        u32::from(shape.queues),
+                        u32::from(shape.queue_depth),
+                        shape.max_io_bytes,
+                        agentrun_pager::NODE_PREFAULT_READS,
+                    ),
+                    Arc::clone(&self.prefault),
+                ),
+                Err(error) => {
+                    tracing::warn!(backing = ctx.backing, %error, "a memory device is not prefaulted");
+                }
+            }
+        }
+        Ok(shared::Founded {
+            device,
+            record,
+            reads,
+        })
     }
 }
 

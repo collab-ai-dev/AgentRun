@@ -512,11 +512,13 @@ pub(crate) fn closure_files(directory: &std::path::Path) -> Result<Vec<(String, 
 }
 
 /// The memory's encode plan of a checkpoint whose memory the backend holds whole as one image:
-/// the image encoded as a seed under the node's memory compression. None leaves the memory a
-/// blob of the closure.
+/// the chain its startup build recorded its first reads over, where the store still holds it
+/// whole, else the image encoded as a seed under the node's memory compression. None leaves the
+/// memory a blob of the closure.
 fn memory_plan<D: Driver + 'static>(
     core: &Core<D>,
     checkpoint: &crate::engine::CheckpointRecord,
+    artifact: ArtifactId,
 ) -> Result<Option<agentrun_publication::MemoryPlan>> {
     let directory = std::path::Path::new(&checkpoint.directory);
     let layout = match core.driver.memory_image(directory) {
@@ -527,6 +529,12 @@ fn memory_plan<D: Driver + 'static>(
             return Ok(None);
         }
     };
+    if let Some(chain) = recorded_chain(core, artifact) {
+        return Ok(Some(agentrun_publication::MemoryPlan::Sealed {
+            file: layout.image,
+            chain,
+        }));
+    }
     Ok(Some(agentrun_publication::MemoryPlan::Encode {
         file: layout.image.clone(),
         image: agentrun_publication::MemoryImage {
@@ -547,6 +555,29 @@ fn memory_plan<D: Driver + 'static>(
             compression: core.settings.memory_object_compression,
         },
     }))
+}
+
+/// The chain whose prefetch list is the recorded order of `artifact`, where its startup build
+/// recorded one and the publication store holds it whole; a chain gone is encoded again, with no
+/// order.
+fn recorded_chain<D: Driver + 'static>(
+    core: &Core<D>,
+    artifact: ArtifactId,
+) -> Option<agentrun_identity::ChainIdentity> {
+    let text = core
+        .store
+        .node()
+        .read(|view| view.metadata(&crate::entry::recorder::recorded_key(artifact)))
+        .ok()??;
+    let chain = agentrun_identity::ChainIdentity::parse(&text).ok()?;
+    let store = crate::entry::maintenance::publication_store(&core.settings).ok()?;
+    match agentrun_publication::memory::sealed_chain(&store, chain, artifact) {
+        Ok(_) => Some(chain),
+        Err(error) => {
+            tracing::warn!(%artifact, %chain, %error, "a recorded chain is not held whole: the image is encoded again");
+            None
+        }
+    }
 }
 
 /// The disk's encode plan of a checkpoint whose hold keeps a drive's chain over the base the
@@ -978,7 +1009,14 @@ impl<D: Driver + 'static> Engine<D> {
             order.encode.memory = Some(plan);
         }
         if order.encode.memory.is_none() && served.is_none() {
-            order.encode.memory = memory_plan(core, &checkpoint)?;
+            let plan = memory_plan(core, &checkpoint, order.artifact_id)?;
+            // A recorded chain stands for the image: the row names it, as the encode checks.
+            if let Some(agentrun_publication::MemoryPlan::Sealed { chain, .. }) = &plan
+                && let Some(artifact) = order.encode.artifact.as_mut()
+            {
+                artifact.memory_chain = Some(*chain);
+            }
+            order.encode.memory = plan;
         }
         if order.encode.memory.is_none() {
             // A layered checkpoint's memory is encoded here, once per artifact; a second caller
@@ -1340,6 +1378,10 @@ impl<D: Driver + 'static> Engine<D> {
             core.settings.publication_reprobe_after,
         );
         let fail = |moved: &mut Job, class: FailureClass, reason: String| {
+            if class != FailureClass::Retryable {
+                // A job that waits for an operator, or ends, says why where the operator reads.
+                tracing::warn!(artifact = %moved.artifact_id, step = ?moved.record.step, %class, %reason, "a publication step failed");
+            }
             let record = &mut moved.record;
             record.reason = Some(reason);
             match class {

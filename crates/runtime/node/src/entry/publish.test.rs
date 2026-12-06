@@ -480,6 +480,73 @@ fn a_checkpoint_holding_its_memory_whole_is_encoded_as_a_seed_under_the_node_s_c
 }
 
 #[test]
+fn a_recorded_order_s_chain_stands_for_the_image_and_the_row_names_it() {
+    use agentrun_publication::memory::{SeedInput, encode_seed, with_prefetch};
+
+    let node = FakeNode::new();
+    node.host.inject(crate::testing::FakeFault::WholeMemory);
+    let engine = node.engine();
+    let artifact = snapshot(&node);
+    // The build's recorder left a chain of the checkpoint's subject in the node's store, its
+    // order as the chain's prefetch list.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("image"), vec![7u8; 8 * 4096]).unwrap();
+    std::fs::write(dir.path().join("state"), b"state").unwrap();
+    let store = crate::entry::maintenance::publication_store(&node.settings).unwrap();
+    let seed = encode_seed(
+        &store,
+        &SeedInput {
+            image: &dir.path().join("image"),
+            state: &dir.path().join("state"),
+            regions: &[agentrun_artifact_format::Region {
+                guest_base: 0,
+                len: 8 * 4096,
+            }],
+            vmm: agentrun_artifact_format::VmmIdentity {
+                backend: "fake".to_owned(),
+                snapshot_format: "fake-v1".to_owned(),
+                cpu_template: "T2S".to_owned(),
+            },
+            compression: agentrun_publication::Compression::None,
+            subject: artifact,
+            producer: "agentrun-test 1",
+        },
+        &agentrun_publication::Stop::new(),
+    )
+    .unwrap();
+    let order_of_reads = vec![agentrun_artifact_format::PageRun {
+        first_page: 2,
+        pages: 3,
+    }];
+    let chain = with_prefetch(&store, seed.identity(), order_of_reads)
+        .unwrap()
+        .identity();
+    engine
+        .store()
+        .node()
+        .write(agentrun_node_store::WriterUse::Metadata, |txn| {
+            txn.put_metadata(
+                &crate::entry::recorder::recorded_key(artifact),
+                &chain.to_string(),
+            )
+        })
+        .unwrap();
+    engine
+        .ensure_publication(order(artifact, OperationId::new_create()))
+        .unwrap();
+    engine.turn_publication(artifact).unwrap();
+    let steps = node.publisher.state.lock().steps.clone();
+    let plan = steps.iter().find_map(memory_plan).expect("a memory plan");
+    assert_eq!(plan["sealed"]["chain"], chain.to_string(), "{plan}");
+    assert_eq!(plan["sealed"]["file"], crate::testing::MEMORY_FILE);
+    let named = steps
+        .iter()
+        .find_map(memory_chain)
+        .expect("the row names a chain");
+    assert_eq!(named.as_str(), Some(chain.to_string().as_str()));
+}
+
+#[test]
 fn a_checkpoint_the_backend_says_nothing_of_keeps_its_memory_a_blob() {
     let node = FakeNode::new();
     let engine = node.engine();

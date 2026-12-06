@@ -169,3 +169,21 @@ would add one (`artifact_unavailable`), which is a wire change.
 V19 expects `agentrun_condemned_object_touches_total` to stay 0 on every node. The node exports no such counter, so the harness checks
 the copies and the records instead: K.c1 is gone, the late delete answers absent, and K.c2 backs the ready record. **Meanwhile**: no
 counter. It belongs to the node's handling of held condemnations.
+
+## Found while running a startup build through the cell on Firecracker
+
+### The memory backends of a build and of a local-only create
+
+[contracts/node-control.md](../contracts/node-control.md) gives a workload `remote_memory`, the memory backends its start accepts,
+and the internal schema required exactly one. [contracts/api/sandboxes.md](../contracts/api/sandboxes.md) has a create's
+`source_policy: local_only` narrow the tenant's memory backends, whose only member is `device`: a local-only create named none,
+which the schema refused, so every node refused the create as invalid. **Reading taken**: a workload's `remote_memory` holds at
+most one backend and may hold none; the other requests that name memory backends still name one. The startup build's workload
+names the tenant's backends, as a create's does: its recorder restores over a memory device, as a later start of the checkpoint
+may.
+
+### The operation a startup build's seal names
+
+The store stages a startup checkpoint under the build's operation and refuses a seal that names another. The node journaled the
+capture under an operation of its own and named that one in the checkpoint's descriptor, so no prepare through the cell ever
+sealed. **Reading taken**: the build's descriptor names the build's operation, as the request names it.

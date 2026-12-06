@@ -432,7 +432,11 @@ fn cell(nodes: usize, replicas: usize) -> Result<Cell, String> {
 
 /// Starts an evacuation of `node` through replica 0's operator route, after the operator's
 /// drain closed the node's admission.
-fn evacuate(cell: &Cell, node: &str, deadline_secs: u64) -> Result<crate::raw::Answer, String> {
+pub(crate) fn evacuate(
+    cell: &Cell,
+    node: &str,
+    deadline_secs: u64,
+) -> Result<crate::raw::Answer, String> {
     let held = cell
         .nodes
         .iter()

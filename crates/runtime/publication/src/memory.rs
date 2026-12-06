@@ -13,7 +13,8 @@ use std::path::Path;
 
 use agentrun_artifact_format::{
     CHAIN_MAJOR, ChainObject, FRAME_BYTES, FrameCodec, Frozen, Generation, GenerationBitmap,
-    GenerationData, MAX_FRAMES, MemoryChainDocument, ObjectName, PAGE_SIZE, Region, VmmIdentity,
+    GenerationData, MAX_FRAMES, MemoryChainDocument, ObjectName, PAGE_SIZE, PageRun, Region,
+    VmmIdentity,
 };
 use agentrun_block_sys::DataExtents;
 use agentrun_chains::{ChainReader, DiskChain};
@@ -1062,6 +1063,22 @@ fn stored_document(
         .fail();
     }
     Ok(document)
+}
+
+/// The chain of `chain`'s objects whose document names `prefetch` as its recorded order: a
+/// document of its own, stored beside `chain`'s, over the same objects. The runs are checked as
+/// every document's are: inside the image, none overlapping, at most 16,384.
+pub fn with_prefetch(
+    store: &PublicationStore,
+    chain: ChainIdentity,
+    prefetch: Vec<PageRun>,
+) -> Result<EncodedMemory> {
+    let mut document = stored_document(store, chain)?.document().clone();
+    document.prefetch = prefetch;
+    let document = document.freeze().context(FormatSnafu {
+        what: "a memory chain document with its recorded order",
+    })?;
+    finish(store, document)
 }
 
 /// The chain the control process encoded into the store: its document checked against its

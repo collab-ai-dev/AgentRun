@@ -21,8 +21,8 @@ use agentrun_error::BoxError;
 use agentrun_identity::SandboxId;
 use agentrun_net::channel::frames::{FrameReader, send_frame};
 use agentrun_node_channel::records::backing::{
-    MEMORY_DEVICE, MemoryBackingOwner, MemoryBackingSpec, PresentedMemoryDevice, ROOT_OWNER,
-    RootfsBackingOwner, RootfsBackingSpec,
+    MEMORY_DEVICE, MEMORY_READS, MemoryBackingOwner, MemoryBackingSpec, MemoryReadRecord,
+    PresentedMemoryDevice, ROOT_OWNER, RootfsBackingOwner, RootfsBackingSpec,
 };
 use agentrun_node_channel::remote::v1 as wire;
 use agentrun_node_channel::{ContractVersion, encode_frame};
@@ -390,6 +390,17 @@ pub trait ServedBackings: Send + Sync + std::fmt::Debug {
         execution: u64,
         backing: Option<u64>,
     ) -> Result<(), BoxError>;
+
+    /// Has one execution's memory backing publish its read record now, and reads it; none where
+    /// its device keeps none.
+    fn memory_reads(
+        &self,
+        sandbox: SandboxId,
+        execution: u64,
+    ) -> Result<Option<MemoryReadRecord>, BoxError> {
+        let _ = (sandbox, execution);
+        Ok(None)
+    }
 }
 
 /// How long the answer to whether the remote process presents devices is kept.
@@ -551,6 +562,24 @@ impl ServedBackings for RemoteBackings {
         self.channel
             .close(kind.wire(), sandbox, execution, backing)
             .map_err(BoxError::new)
+    }
+
+    fn memory_reads(
+        &self,
+        sandbox: SandboxId,
+        execution: u64,
+    ) -> Result<Option<MemoryReadRecord>, BoxError> {
+        self.channel
+            .flush_memory(sandbox, execution)
+            .map_err(BoxError::new)?;
+        let path = records_dir(&self.system_dir, BackingKind::Memory, sandbox, execution)
+            .join(MEMORY_READS);
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => read_record(&path, "a memory backing's read record")
+                .map(Some)
+                .map_err(BoxError::new),
+            Err(_) => Ok(None),
+        }
     }
 }
 

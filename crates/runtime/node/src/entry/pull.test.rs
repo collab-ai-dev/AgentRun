@@ -324,3 +324,40 @@ fn files_held_ahead_of_a_start_are_not_fetched_again_by_its_pull() {
     assert_eq!(node.remote.fetches.load(Ordering::SeqCst), 1);
     assert!(node.engine().holds_template(PULLED));
 }
+
+#[test]
+fn a_restore_pulls_the_template_its_checkpoint_lies_over_once() {
+    let node = FakeNode::local();
+    let pull = node.template_pull(PULLED, ORIGIN, TemplateDisk::Holes);
+    let engine = node.engine();
+    engine
+        .pull_for_restore(&pull, Duration::from_secs(5))
+        .unwrap();
+    // The node holds the template now: a second restore pulls nothing.
+    let local = node.local.as_ref().unwrap();
+    assert_eq!(local.resolve_template(PULLED).unwrap(), pull.template);
+    let fetched = node.remote.fetches.load(Ordering::SeqCst);
+    engine
+        .pull_for_restore(&pull, Duration::from_secs(5))
+        .unwrap();
+    assert_eq!(node.remote.fetches.load(Ordering::SeqCst), fetched);
+}
+
+#[test]
+fn a_restore_s_template_of_another_origin_is_infeasible() {
+    let node = FakeNode::with(Default::default(), |settings| {
+        settings.durable_origin = Some(ORIGIN.to_owned());
+    });
+    let pull = node.template_pull(PULLED, "origin-2", TemplateDisk::Holes);
+    let error = node
+        .engine()
+        .pull_for_restore(&pull, Duration::from_secs(5))
+        .unwrap_err();
+    assert_eq!(
+        refusal(&error),
+        (
+            RefusalCode::NodeInfeasible,
+            Some(RefusalSubject::Origin("origin-2".to_owned()))
+        )
+    );
+}

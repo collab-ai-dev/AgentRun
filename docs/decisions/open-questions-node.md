@@ -589,9 +589,26 @@ most 4 builds at once (a fifth is refused `capacity_unavailable`, retryable), an
   **Reading taken**: a capture into an image asks the VMM to leave each page that reads as zero a hole (the base is a new file,
   so its holes read as zero); a diff's or a layer's hole means the page beneath, so those write every page they name. Measured
   then: the shed build's base allocated 53 MiB, its data.
-- **The recorder.** The build captures its memory as an Image the VMM writes; the node does not encode it into a chain or serve it
-  as a memory device at build time (the publication encodes it later), so the condition of the record step does not hold and no
-  recorder runs: the chain has no recorded order.
+- **The recorder.** Built. **Reading taken** on the condition of the record step: the build's memory is an Image the VMM writes,
+  so where the node's remote process serves memory devices and the checkpoint's memory is one image, the node encodes the image
+  into a seed chain in its own publication store right after the capture, whose objects the remote process reads whole: that is
+  the chain the record step names. The recorder (role `build`, its ID derived from the build's operation) restores the
+  checkpoint over the device of that chain with no playback, under the build's network binding. Its admission is the node's
+  (a slot, a place of the starts lane, the node's memory) and no cell ledger charge, since the build's own sandbox has ended and
+  the cell charged the build. The device's founder records the page runs of every read, in first-read order, each page once,
+  at most 16,384 runs; the node reads the record every 250 ms from the restore's readiness until it settles (growth of at most
+  1/64 over 2 s, or 30 s). The runs become the prefetch list of a chain document of their own over the seed's objects, which the
+  node keeps by the artifact; the publication takes that chain as the checkpoint's sealed chain where the store still holds it
+  whole, else encodes the image again with no order. A recording that fails is logged and costs only the order. Only a build the
+  cell asked records: a node-configured template's startup checkpoint is never published. Measured on Firecracker (nested
+  aarch64 KVM, a 512 MiB envd guest): the record settled at 249 to 256 runs of about 5,700 pages (22 MiB) in 9 to 18 s.
+- **Playback.** Built for memory devices: a device a restore founds plays back the plan its spec names over the chain (the
+  recorded order, the newest generation's data, or the first where it holds runs, cut at the spec's budget); a recorder's device
+  and one a replacement takes back play nothing back. **Reading taken**: the prefault reads the plan through the block device
+  once the device is up, buffered 1 MiB reads at most `remote.prefault_threads` (8) of one device at once and under the
+  device's half of its tags, and 32 of the node, each waited on in arrival order, so the guest's faults find the pages in the
+  device's page cache. The restore does not wait for it: a restore settles when its guest is ready, not when its prefault ends,
+  and a prefault that fails ends with a warning, the guest faulting in what it did not read.
 - **The role `build`.** Built: a row carries `role` (`build`, or none for a tenant's sandbox), set on the build sandbox of a
   registered template's build and of a node-configured one. **Reading taken**: the inventory ends each row of role `build` instead
   of recovering it, whatever its state, before the node serves. Its VMM is adopted and ended with the run, which releases its
@@ -599,7 +616,7 @@ most 4 builds at once (a fifth is refused `capacity_unavailable`, retryable), an
   recorded. The row is then dropped, as a build drops the row of the sandbox it ended. The end records no reason, as a build's own
   end of its sandbox records none; the wire's end reasons name none for it. A VMM the node cannot end, more than one VMM, or a
   VMM the row names that no trustworthy claim owns quarantines the row, as for any row. An ended `build` row left by a build whose
-  row delete failed is dropped. The recorder, when it is built, carries the role too.
+  row delete failed is dropped. The recorder carries the role too.
 - **The request's class and memory compression.** The node does not check that it is of the class the request names (the API server
   picked it by class); the publication encodes the memory with the node's `snapshot.memory_object_compression`.
 
@@ -887,6 +904,19 @@ kernel failed every later request of the device and the vCPU stopped with `EFAUL
 taken**: an execution holds a backing from the layout that opened it until its VMM exits or its start unwinds, whatever its row's
 state; a row that runs at the backing's generation also holds it, which keeps the backings of a run a restart adopted (the process
 that opened them is gone). Every other backing the remote process lists is closed, as before.
+
+### The template files a registered checkpoint lies over
+
+[artifacts/remote-reads.md](../artifacts/remote-reads.md#a-restores-files) has a restore lay out "a tools image it lacks", and a
+publication root's `rootfs_chain` leaves out the registered template's layers, but neither page says how a node that never held
+the template comes to hold them. A checkpoint names the tools image and the decoded images where the node that captured it held
+them, so a restore elsewhere opened the capturing node's tools pool, and Firecracker refused the load (`Permission denied` on
+the tools drive; a missing file on another host). **Reading taken**: a registered restore (of a snapshot or a startup
+checkpoint) on a node that lacks the checkpoint resolves the publication, then pulls the template by the `registered`
+reference the start carries, as a boot does (its images decoded, the tools image it pins pooled), within the start's budget.
+The restore points each overlay image at this node's decoded store by name and the tools drive at this node's pool by digest,
+where the node holds a file of that size; a file it does not hold is left as named. The root's `tools` stays unfilled: the
+version pins the tools image the guest booted from.
 
 ## Found while reading a guest's reclaim on real Firecracker
 

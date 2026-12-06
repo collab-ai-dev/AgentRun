@@ -26,6 +26,7 @@ const SETTLE: Duration = Duration::from_secs(40);
 pub fn catalog() -> Vec<Scenario> {
     vec![
         Scenario::run("r2.e2b.sdk", "R2", "The pinned E2B SDK creates, lists, runs and kills through the facade of a cell", e2b_sdk),
+        Scenario::run("r2.startup.recorded", "R2", "A startup checkpoint prepared through the cell publishes the order its recorder read its memory in, and a startup restore runs", startup_recorded).within(Duration::from_secs(420)),
         Scenario::run("r2.warm-stock.frozen-takes", "R2", "Takes of frozen stock under a burst", warm_frozen),
         Scenario::linux("r2.warm-stock.live-mounts", "R2", "A take with live mounts", "live mounts are an NFSv3 gateway and rclone mounted inside a real guest; the simulated guest mounts nothing"),
         Scenario::run("r2.cell-lifecycle.boot", "R2", "A create placed on one of three nodes through either of two replicas", cell_boot),
@@ -105,6 +106,154 @@ fn e2b_sdk() -> Outcome {
             .join(" | ")
     );
     Ok(())
+}
+
+/// A startup checkpoint of a registered template prepared through the cell: built, sealed,
+/// published and readied; a create restores the checkpoint and runs a command. Over a real
+/// backend the build's recorder restores it over a memory device and its publication's memory
+/// chain names the pages that restore read first, in order; the build's node is then drained, so
+/// the create restores the published checkpoint on the other node, which does not hold the
+/// template: it pulls the template's images and tools first, and restores over a memory device
+/// that plays that order back.
+fn startup_recorded() -> Outcome {
+    let cell = cell(2, 1)?;
+    cell.register_envd_template("base", "0.2.0")?;
+    let tenant = cell.tenant.ok_or("the cell names no tenant `acme`")?;
+    let template = agentrun_sdk::TemplateName::new(tenant, "base").ctx("template name")?;
+    let client = cell.client(0)?;
+    cell.block_on(async {
+        let request: agentrun_sdk::models::TemplateStartupRequest =
+            model(json!({"vcpus": 1, "mem_mib": 512}))?;
+        let prepared = client
+            .prepare_template_startup(&template, &request)
+            .await
+            .ctx("prepare the startup checkpoint")?;
+        let ended = match client
+            .wait_operation(
+                &prepared.operation_id,
+                Duration::from_secs(1),
+                Duration::from_secs(300),
+            )
+            .await
+        {
+            Ok(ended) => ended,
+            Err(error) => {
+                let last = client.get_operation(&prepared.operation_id).await;
+                return Err(format!(
+                    "the prepare did not end: {error}; it reads {last:?}"
+                ));
+            }
+        };
+        ensure!(
+            serde_json::to_value(ended.state).ctx("state")? == json!("succeeded"),
+            "the prepare ended {:?}: {:?}",
+            ended.state,
+            ended.error
+        );
+        Ok(())
+    })?;
+    let mut recorded = Vec::new();
+    for document in memory_chains(&cell.root.join("origin").join("objects"))? {
+        let runs = document.prefetch.len();
+        let pages: u64 = document.prefetch.iter().map(|run| run.pages).sum();
+        eprintln!(
+            "a published memory chain of {} pages names {runs} prefetch runs of {pages} pages",
+            document.total_pages()
+        );
+        recorded.push((runs, pages));
+    }
+    ensure!(
+        !recorded.is_empty(),
+        "the publication holds no memory chain"
+    );
+    // The simulated backend serves no memory device: no recorder runs there.
+    ensure!(
+        !crate::real::is_real() || recorded.iter().any(|(runs, _)| *runs > 0),
+        "no published memory chain names a recorded order: {recorded:?}"
+    );
+    let restorer = if crate::real::is_real() {
+        let built = cell
+            .nodes
+            .iter()
+            .position(|node| {
+                node.control_log_holds("a startup checkpoint's first reads are recorded")
+            })
+            .ok_or("no node logged the build's recorded reads")?;
+        let name = &cell.nodes[built].setup.name;
+        let answer = crate::rest::evacuate(&cell, name, 30)?;
+        ensure!(
+            answer.status < 300,
+            "the evacuation of {name} is refused: {} {}",
+            answer.status,
+            answer.body
+        );
+        Some(1 - built)
+    } else {
+        None
+    };
+    cell.block_on(async {
+        let request: CreateSandboxRequest = model(json!({"source": {
+            "kind": "restore", "from": {"kind": "startup"}, "template": template.to_string()
+        }}))?;
+        let created = client
+            .create_sandbox(&request)
+            .await
+            .ctx("a startup restore")?;
+        let id = id_of(&created)?;
+        let (code, out) = exec(&client, &id, &["/bin/echo", "restored"]).await?;
+        ensure!(
+            code == 0 && out == "restored\n",
+            "echo answered {code} {out:?}"
+        );
+        Ok::<_, String>(())
+    })?;
+    let Some(restorer) = restorer else {
+        return Ok(());
+    };
+    let played = |node: &crate::node::Node| {
+        node.log_lines("remote", "a memory device's prefault ended")
+            .into_iter()
+            .chain(node.log_lines("remote", "a memory device's prefault stopped"))
+            .collect::<Vec<_>>()
+    };
+    crate::node::until(
+        "the restore's memory device plays the recorded order back",
+        Duration::from_secs(60),
+        || {
+            played(&cell.nodes[restorer])
+                .iter()
+                .any(|line| line.contains("order=\"recorded\""))
+        },
+    )
+    .map_err(|error| {
+        format!(
+            "{error}; the restoring node's prefaults: {:?}",
+            played(&cell.nodes[restorer])
+        )
+    })
+}
+
+/// The memory chain documents among the objects under `dir`.
+fn memory_chains(
+    dir: &std::path::Path,
+) -> Result<Vec<agentrun_artifact_format::MemoryChainDocument>, String> {
+    let mut found = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).ctx("list the origin's objects")? {
+            let path = entry.ctx("an origin entry")?.path();
+            let meta = std::fs::metadata(&path).ctx("an origin object")?;
+            if meta.is_dir() {
+                pending.push(path);
+            } else if meta.len() <= 1 << 20
+                && let Ok(bytes) = std::fs::read(&path)
+                && let Ok(document) = agentrun_artifact_format::MemoryChainDocument::decode(&bytes)
+            {
+                found.push(document.document().clone());
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// The E2B SDK's own client against the facade: create with metadata, list by it, pause, kill

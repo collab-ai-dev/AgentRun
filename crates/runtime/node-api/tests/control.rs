@@ -100,6 +100,42 @@ async fn a_node_local_create_boots_and_its_repeat_replays() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_create_whose_source_policy_keeps_it_local_accepts_no_memory_backend() {
+    let node = TestNode::new();
+    let router = node.router();
+    let mut body = create_body(&node, agentrun_identity::Uuid::now_v7());
+    body["workload"]["remote_memory"] = json!([]);
+    let created = call(
+        &router,
+        "POST",
+        "/internal/v1/sandboxes",
+        Some(CONTROL),
+        &[],
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:#}", created.body);
+    // One backend at most, named once.
+    body["request_id"] = json!(agentrun_identity::Uuid::now_v7());
+    body["workload"]["remote_memory"] = json!(["device", "device"]);
+    let refused = call(
+        &router,
+        "POST",
+        "/internal/v1/sandboxes",
+        Some(CONTROL),
+        &[],
+        Some(body),
+    )
+    .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::BAD_REQUEST,
+        "{:#}",
+        refused.body
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_create_at_another_incarnation_is_refused() {
     let node = TestNode::new();
     let mut body = create_body(&node, agentrun_identity::Uuid::now_v7());
@@ -1616,6 +1652,8 @@ async fn a_startup_build_boots_settles_and_seals_its_staged_checkpoint() {
         sealed["artifact"]["artifact_id"],
         json!(artifact.to_string())
     );
+    // The store staged the artifact under the build's operation: its seal names that one.
+    assert_eq!(sealed["artifact"]["operation_id"], json!(operation));
     assert!(node.engine().holds_artifact(&artifact));
     // The build sandbox ended.
     let ended = node

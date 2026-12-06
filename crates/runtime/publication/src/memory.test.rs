@@ -179,6 +179,49 @@ fn a_sealed_chain_is_checked_against_its_identity_subject_and_objects() {
 }
 
 #[test]
+fn a_recorded_order_is_a_document_of_its_own_over_the_same_objects() {
+    let root = tempfile::tempdir().unwrap();
+    let checkpoint = Checkpoint::new(root.path());
+    let store = PublicationStore::open(&root.path().join("published")).unwrap();
+    let memory = seed(&checkpoint, &store, Compression::Lz4).unwrap();
+    assert!(memory.document.prefetch.is_empty());
+    let order = vec![
+        PageRun {
+            first_page: 3,
+            pages: 2,
+        },
+        PageRun {
+            first_page: 0,
+            pages: 1,
+        },
+    ];
+    let recorded = with_prefetch(&store, memory.identity(), order.clone()).unwrap();
+    assert_ne!(recorded.identity(), memory.identity());
+    assert_eq!(recorded.document.prefetch, order);
+    assert_eq!(recorded.objects, memory.objects);
+    // The store holds it as a sealed chain of the same subject.
+    let sealed = sealed_chain(&store, recorded.identity(), checkpoint.artifact).unwrap();
+    assert_eq!(sealed.document.prefetch, order);
+    // Runs past the image, or that overlap, are refused.
+    let past = vec![PageRun {
+        first_page: PAGES,
+        pages: 1,
+    }];
+    assert!(with_prefetch(&store, memory.identity(), past).is_err());
+    let overlapping = vec![
+        PageRun {
+            first_page: 0,
+            pages: 2,
+        },
+        PageRun {
+            first_page: 1,
+            pages: 1,
+        },
+    ];
+    assert!(with_prefetch(&store, memory.identity(), overlapping).is_err());
+}
+
+#[test]
 fn a_memory_image_names_zstd_level_1_unless_it_names_another() {
     assert_eq!(Compression::MEMORY_DEFAULT, Compression::Zstd(1));
     for (text, compression) in [

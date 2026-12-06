@@ -290,6 +290,117 @@ async fn a_memory_device_serves_its_chain_and_counts_its_reads() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_memory_device_records_its_first_reads_and_a_flush_publishes_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = memory_chain(32);
+    chain.write_to(&dir.path().join("store"));
+    let (driver, served) = driver(dir.path(), Arc::new(Kernel::default()));
+    let mut spec = memory_spec(dir.path(), 1, "i");
+    spec.manifest = chain.text.clone();
+    let records = dir.path().join("member");
+    std::fs::create_dir_all(&records).unwrap();
+    let ctx = context(&records, None);
+    let backing = off_runtime(move || driver.open_memory(&spec, ctx)).unwrap();
+    let device = backing.device().unwrap();
+    let served = served
+        .lock()
+        .get(&device.record.device_id)
+        .cloned()
+        .unwrap();
+    // Pages 5 and 6, then 2 (half a page), then 5 again and 7 to 9.
+    let mut buf = vec![0u8; 2 * 4096];
+    served.read_at(5 * 4096, &mut buf).unwrap();
+    let mut half = vec![0u8; 2048];
+    served.read_at(2 * 4096 + 1024, &mut half).unwrap();
+    let mut buf = vec![0u8; 5 * 4096];
+    served.read_at(5 * 4096, &mut buf).unwrap();
+    backing.flush_reads().unwrap();
+    let path = records.join(crate::records::backing::MEMORY_READS);
+    let record: crate::records::backing::MemoryReadRecord =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(record.reads, 3);
+    assert!(!record.full);
+    assert_eq!(record.runs, vec![[5, 2], [2, 1], [7, 3]]);
+    // A later flush publishes the record as it grew.
+    let mut buf = vec![0u8; 4096];
+    served.read_at(0, &mut buf).unwrap();
+    backing.flush_reads().unwrap();
+    let record: crate::records::backing::MemoryReadRecord =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(record.reads, 4);
+    assert_eq!(record.runs, vec![[5, 2], [2, 1], [7, 3], [0, 1]]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_founder_of_a_shared_device_publishes_its_read_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = memory_chain(32);
+    chain.write_to(&dir.path().join("store"));
+    let (driver, served) = driver(dir.path(), Arc::new(Kernel::default()));
+    let driver = Arc::new(driver);
+    let mut spec = memory_spec(dir.path(), 1, "i");
+    spec.manifest = chain.text.clone();
+    let open = |backing: u64| {
+        let records = dir.path().join(format!("member-{backing}"));
+        std::fs::create_dir_all(&records).unwrap();
+        let driver = Arc::clone(&driver);
+        let mut spec = spec.clone();
+        spec.execution = backing;
+        let ctx = member(&records, None, backing);
+        (off_runtime(move || driver.open_memory(&spec, ctx)), records)
+    };
+    let (founder, founder_records) = open(1);
+    let (joined, joined_records) = open(2);
+    let (founder, joined) = (founder.unwrap(), joined.unwrap());
+    let device = joined.device().unwrap().record.device_id;
+    let served = served.lock().get(&device).cloned().unwrap();
+    let mut buf = vec![0u8; 4096];
+    served.read_at(3 * 4096, &mut buf).unwrap();
+    founder.flush_reads().unwrap();
+    joined.flush_reads().unwrap();
+    let path = founder_records.join(crate::records::backing::MEMORY_READS);
+    let record: crate::records::backing::MemoryReadRecord =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(record.runs, vec![[3, 1]]);
+    assert!(
+        !joined_records
+            .join(crate::records::backing::MEMORY_READS)
+            .exists(),
+        "a member that joined publishes no record"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_part_device_publishes_no_read_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = memory_chain(32);
+    chain.write_to(&dir.path().join("store"));
+    let (driver, _) = driver(dir.path(), Arc::new(Kernel::default()));
+    let mut spec = memory_spec(dir.path(), 1, "i");
+    spec.manifest = chain.text.clone();
+    spec.device = Some(MemoryDeviceSpec {
+        queues: 1,
+        queue_depth: 64,
+        max_io_bytes: 256 << 10,
+        resume: None,
+        part: Some(DevicePart {
+            chain: "c".into(),
+            first: 1,
+            last: 1,
+        }),
+        base: None,
+    });
+    let ctx = context(dir.path(), None);
+    let backing = off_runtime(move || driver.open_memory(&spec, ctx)).unwrap();
+    backing.flush_reads().unwrap();
+    assert!(
+        !dir.path()
+            .join(crate::records::backing::MEMORY_READS)
+            .exists()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_part_device_presents_its_packed_pages() {
     let dir = tempfile::tempdir().unwrap();
     let chain = memory_chain(32);

@@ -173,6 +173,7 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
     let mut spec = laid.spec;
     spec.cpu_template = core.cpu_templates.pinned;
     crate::entry::registered::localize_overlay(spec.overlay.as_mut(), &core.settings.data_dir);
+    crate::entry::registered::localize_tools(&mut spec.tools, &core.settings.data_dir);
     let description = VmDescription::new(spec)
         .map_err(|error| not_started(EngineError::invalid(error.to_string())))?;
     let claim = core

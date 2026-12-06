@@ -8,6 +8,10 @@
 //! and the next open founds another device. The device's stop runs on a thread of its own: the
 //! delete waits for every open of the block device, which each member's VMM keeps until it is
 //! ended. An end is never turned back.
+//!
+//! A device of a whole chain keeps one read record. The kernel's page cache answers a member's
+//! read of a page another member read before, so the record is the founder's: its flush
+//! publishes it as `pager.reads`, and another member's publishes nothing.
 
 use std::collections::HashMap;
 use std::os::fd::OwnedFd;
@@ -15,6 +19,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use agentrun_artifact_format::{ChainObject, GenerationData, MemoryChainDocument};
+use agentrun_pager::ReadRecord;
 use agentrun_ublk::{DeviceShape, DeviceState, Leave, MemoryDevice};
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
@@ -22,7 +27,9 @@ use sha2::{Digest, Sha256};
 use super::PlaneDevice;
 use crate::backing::{BackingEvents, ExpectedVmm, Liveness, PresentedDevice, ServedBacking};
 use crate::error::{RemoteError, Result};
-use crate::records::backing::{DevicePart, DeviceRecord};
+use crate::records::RecordDir;
+use crate::records::RecordVersion;
+use crate::records::backing::{DevicePart, DeviceRecord, MEMORY_READS, MemoryReadRecord};
 
 /// The reason a member's backing ends when its shared device fails.
 pub const DEVICE_FAILED: &str = "the shared device failed";
@@ -94,12 +101,37 @@ pub fn device_key(
         .collect()
 }
 
+/// A device a founder brought up: the device, its record, and its read record where it keeps one.
+#[derive(Debug)]
+pub struct Founded {
+    /// The device.
+    pub device: Box<dyn PlaneDevice>,
+    /// Its record.
+    pub record: DeviceRecord,
+    /// The record of its guests' first reads.
+    pub reads: Option<Arc<ReadRecord>>,
+}
+
+/// A backing that founds or joins a shared device.
+#[derive(Debug)]
+pub struct Member {
+    /// The backing's ID.
+    pub backing: u64,
+    /// Its records' directory.
+    pub records: RecordDir,
+    /// Its end.
+    pub events: BackingEvents,
+    /// Its liveness.
+    pub liveness: Arc<Liveness>,
+}
+
 /// One shared device: its state and members, and the device while it stands.
 #[derive(Debug)]
 pub struct SharedDevice {
     key: String,
     record: DeviceRecord,
     block: PathBuf,
+    reads: Option<Arc<ReadRecord>>,
     state: Mutex<MemoryDevice<u64>>,
     members: Mutex<HashMap<u64, BackingEvents>>,
     device: Mutex<Option<Box<dyn PlaneDevice>>>,
@@ -162,23 +194,25 @@ impl SharedDevices {
     pub fn join(
         self: &Arc<Self>,
         shared: &Arc<SharedDevice>,
-        member: u64,
-        events: BackingEvents,
-        liveness: Arc<Liveness>,
+        member: &Member,
     ) -> Option<Box<dyn ServedBacking>> {
         // The state's lock is held while the member is recorded, so an end that follows
         // tells it.
         let mut state = shared.state.lock();
-        if state.join(member).is_err() {
+        if state.join(member.backing).is_err() {
             return None;
         }
-        shared.members.lock().insert(member, events.clone());
+        shared
+            .members
+            .lock()
+            .insert(member.backing, member.events.clone());
         drop(state);
         Some(Box::new(Membership {
             devices: Arc::clone(self),
             shared: Arc::clone(shared),
-            member,
-            liveness,
+            member: member.backing,
+            records: member.records.clone(),
+            liveness: Arc::clone(&member.liveness),
         }))
     }
 
@@ -188,11 +222,9 @@ impl SharedDevices {
     pub fn found_or_join(
         self: &Arc<Self>,
         key: &str,
-        member: u64,
-        events: BackingEvents,
-        liveness: Arc<Liveness>,
+        member: Member,
         resumed: Option<u32>,
-        found: impl FnOnce() -> Result<(Box<dyn PlaneDevice>, DeviceRecord)>,
+        found: impl FnOnce() -> Result<Founded>,
     ) -> Result<Box<dyn ServedBacking>> {
         let lock = Arc::clone(
             self.founding
@@ -206,22 +238,27 @@ impl SharedDevices {
             None => self.presented(key),
         };
         if let Some(shared) = standing
-            && let Some(joined) = self.join(&shared, member, events.clone(), Arc::clone(&liveness))
+            && let Some(joined) = self.join(&shared, &member)
         {
             return Ok(joined);
         }
-        let (device, record) = found()?;
+        let Founded {
+            device,
+            record,
+            reads,
+        } = found()?;
         let block = device.block_path();
         let mut members = HashMap::new();
-        members.insert(member, events.clone());
+        members.insert(member.backing, member.events.clone());
         let shared = Arc::new(SharedDevice {
             key: key.to_owned(),
             record,
             block,
+            reads,
             state: Mutex::new(MemoryDevice::found(
                 key.to_owned(),
                 device.dev_id(),
-                member,
+                member.backing,
                 resumed.is_none(),
             )),
             members: Mutex::new(members),
@@ -233,8 +270,9 @@ impl SharedDevices {
         Ok(Box::new(Membership {
             devices: Arc::clone(self),
             shared,
-            member,
-            liveness,
+            member: member.backing,
+            records: member.records,
+            liveness: member.liveness,
         }))
     }
 
@@ -320,6 +358,7 @@ struct Membership {
     devices: Arc<SharedDevices>,
     shared: Arc<SharedDevice>,
     member: u64,
+    records: RecordDir,
     liveness: Arc<Liveness>,
 }
 
@@ -354,8 +393,26 @@ impl ServedBacking for Membership {
         Ok(())
     }
 
+    /// Publishes the device's read record as the founder's `pager.reads`; a member that did not
+    /// found the device, or a device that keeps none, publishes nothing.
     fn flush_reads(&self) -> Result<()> {
-        Ok(())
+        let Some(reads) = &self.shared.reads else {
+            return Ok(());
+        };
+        if *self.shared.state.lock().founder() != self.member {
+            return Ok(());
+        }
+        let record = MemoryReadRecord {
+            version: RecordVersion::CURRENT,
+            reads: u64::try_from(reads.reads()).unwrap_or(u64::MAX),
+            full: reads.full(),
+            runs: reads
+                .runs()
+                .iter()
+                .map(|run| [run.first_page, run.pages])
+                .collect(),
+        };
+        self.records.publish(MEMORY_READS, &record)
     }
 
     fn in_flight(&self) -> u64 {

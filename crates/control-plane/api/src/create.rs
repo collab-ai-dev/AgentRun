@@ -990,7 +990,9 @@ impl CreateBoundary {
             limits,
             diagnostics: None,
             memory_guard: None,
-            remote_memory: Vec::new(),
+            // The build's recorder restores over a memory device, as every start of the
+            // checkpoint may: the tenant's backends, as a create carries them.
+            remote_memory: policy.remote_memory.clone(),
             rootfs: policy.rootfs.clone(),
             archive_target: internal::ArchiveTarget::None,
             archive_after_secs: None,
