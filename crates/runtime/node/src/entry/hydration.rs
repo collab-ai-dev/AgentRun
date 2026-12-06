@@ -39,6 +39,7 @@ use crate::engine::{Core, Engine};
 use crate::entry::maintenance::{publication, publication_store};
 use crate::error::{EngineError, Result};
 use crate::flat::GenerationNames;
+use crate::hydrated::Standings;
 use crate::metrics::METRICS;
 use crate::subsystems::{ServedClosure, ServedDisk};
 
@@ -130,6 +131,8 @@ pub struct HydrationReport {
     pub waiting: usize,
     /// Fills cancelled because their job is no longer derived.
     pub cancelled: usize,
+    /// Of the waiting, the jobs whose missing bytes the store's budget has no room for.
+    pub over_budget: usize,
     /// The bytes the derived jobs miss.
     pub missing_bytes: u64,
 }
@@ -156,6 +159,10 @@ struct HydrationState {
     disks: ahash::AHashMap<(ObjectDigest, String), Arc<HeldDisk>>,
     /// What this engine last added to the process's waiting jobs and missing bytes.
     reported: (i64, i64),
+    /// The bytes each running fill of the store misses, by key: what it commits of the budget.
+    committed: ahash::AHashMap<String, u64>,
+    /// What an eviction may take of the store's objects, as the last pass found.
+    standings: Arc<Standings>,
     woken: bool,
 }
 
@@ -274,6 +281,8 @@ impl<D: Driver + 'static> Engine<D> {
         let held = core.hydration.state.lock().held.clone();
         let jobs = derive(core, &running, &disks, &held, tenant);
         report.derived = jobs.len();
+        let standings = Arc::new(standings(core, &running, &disks, &held, &jobs));
+        core.hydration.state.lock().standings = Arc::clone(&standings);
         let running = core.hydration.state.lock().running.clone();
         for (key, _) in running
             .iter()
@@ -294,6 +303,12 @@ impl<D: Driver + 'static> Engine<D> {
             .lock()
             .ranged
             .retain(|_, until| *until > now);
+        let budget = crate::hydrated::budget(
+            &core.settings.hydration_dirs,
+            core.settings.hydration_max_bytes,
+            core.disk.as_ref(),
+        );
+        let mut committed = committed(core, &jobs, &standings);
         for (chain, mut job) in jobs {
             job.objects.retain(|object| !held_whole(&dirs, object));
             let ranged = job.objects.iter().any(|object| !object.extents.is_empty());
@@ -309,7 +324,8 @@ impl<D: Driver + 'static> Engine<D> {
                 report.complete += 1;
                 continue;
             }
-            report.missing_bytes += job.objects.iter().map(|object| object.size).sum::<u64>();
+            let missing = job.objects.iter().map(missing_bytes).sum::<u64>();
+            report.missing_bytes += missing;
             {
                 let mut state = core.hydration.state.lock();
                 if state.running.iter().any(|(key, _)| *key == job.key) {
@@ -326,6 +342,20 @@ impl<D: Driver + 'static> Engine<D> {
                     report.waiting += 1;
                     continue;
                 }
+                // A job of extents warms the sparse cache and writes nothing into the store; the
+                // objects running guests read are beyond the budget.
+                let stored = job
+                    .objects
+                    .iter()
+                    .filter(|object| object.extents.is_empty() && !standings.read(&object.digest))
+                    .fold(0u64, |sum, object| sum.saturating_add(object.size));
+                if budget.is_some_and(|budget| committed.saturating_add(stored) > budget) {
+                    report.waiting += 1;
+                    report.over_budget += 1;
+                    continue;
+                }
+                committed = committed.saturating_add(stored);
+                state.committed.insert(job.key.clone(), stored);
                 state.running.push((job.key.clone(), chain));
             }
             report.started += 1;
@@ -354,12 +384,6 @@ impl<D: Driver + 'static> Engine<D> {
     /// grants no copy of, makes no job.
     fn running_jobs(&self) -> (Running<HeldChain>, Running<HeldDisk>) {
         let core = &self.core;
-        if !core.settings.hydration_automatic {
-            let mut state = core.hydration.state.lock();
-            state.chains.clear();
-            state.disks.clear();
-            return (Vec::new(), Vec::new());
-        }
         let runs = core.assembly.running_closures();
         let (mut known_chains, mut known_disks) = {
             let mut state = core.hydration.state.lock();
@@ -414,6 +438,53 @@ impl<D: Driver + 'static> Engine<D> {
             state.disks = kept_disks;
         }
         (chains, disks)
+    }
+
+    /// Sweeps the hydration store to its budget, keeping what the last pass found kept and what
+    /// a maintenance job pins.
+    pub fn sweep_hydration(&self) -> crate::hydrated::Evicted {
+        let core = &self.core;
+        let Some(budget) = crate::hydrated::budget(
+            &core.settings.hydration_dirs,
+            core.settings.hydration_max_bytes,
+            core.disk.as_ref(),
+        ) else {
+            return crate::hydrated::Evicted::default();
+        };
+        let standings = Arc::clone(&core.hydration.state.lock().standings);
+        let ledger = &core.ledger;
+        let evicted =
+            crate::hydrated::sweep(&core.settings.hydration_dirs, &standings, budget, &|name| {
+                ledger.pinned(name)
+            });
+        if evicted.objects > 0 {
+            tracing::info!(
+                objects = evicted.objects,
+                bytes = evicted.bytes,
+                budget,
+                "the hydration store is swept to its budget"
+            );
+        }
+        evicted
+    }
+
+    /// The disk guard's step over the hydration store: objects of `standing` on a pressed
+    /// filesystem.
+    pub(crate) fn guard_hydration(
+        &self,
+        standing: crate::hydrated::Standing,
+    ) -> crate::hydrated::Evicted {
+        let core = &self.core;
+        let standings = Arc::clone(&core.hydration.state.lock().standings);
+        let ledger = &core.ledger;
+        crate::hydrated::guard(
+            &core.settings.hydration_dirs,
+            &standings,
+            standing,
+            core.disk.as_ref(),
+            core.settings.disk_watermarks,
+            &|name| ledger.pinned(name),
+        )
     }
 
     /// Runs the fill of `job` on a thread of its own.
@@ -507,6 +578,7 @@ impl<D: Driver + 'static> Engine<D> {
         {
             let mut state = hydration.state.lock();
             state.running.retain(|(running, _)| running != key);
+            state.committed.remove(key);
             if finished {
                 state.retry.remove(key);
                 if ranged {
@@ -561,6 +633,12 @@ fn derive<D: Driver + 'static>(
         }
     };
     let document = |chain: ChainIdentity| ObjectDigest::from_bytes(*chain.as_bytes());
+    // A running guest's chains are left to their origins where hydration is not automatic.
+    let (running, disks) = if core.settings.hydration_automatic {
+        (running.as_slice(), disks.as_slice())
+    } else {
+        (&[][..], &[][..])
+    };
     for (tenant, memory) in running {
         if decoded_here(core, memory) {
             continue;
@@ -637,6 +715,82 @@ fn derive<D: Driver + 'static>(
 
 /// The chains running guests read, each with its run's tenant.
 type Running<T> = Vec<(TenantId, Arc<T>)>;
+
+/// The bytes `object` brings: its extents, or the whole object.
+fn missing_bytes(object: &JobObject) -> u64 {
+    if object.extents.is_empty() {
+        object.size
+    } else {
+        object
+            .extents
+            .iter()
+            .fold(0u64, |sum, extent| sum.saturating_add(extent.length))
+    }
+}
+
+/// What the store's budget already holds for the pass: the bytes the hydration store holds
+/// whole of every whole-object job's objects that no running guest reads, each once, and what
+/// the fills that run commit.
+fn committed<D: Driver + 'static>(
+    core: &Core<D>,
+    jobs: &[(ObjectDigest, HydrationJob)],
+    standings: &Standings,
+) -> u64 {
+    let dirs = &core.settings.hydration_dirs;
+    let mut counted: ahash::AHashSet<ObjectDigest> = ahash::AHashSet::new();
+    let mut held = 0u64;
+    for (_, job) in jobs {
+        if job.objects.iter().any(|object| !object.extents.is_empty()) {
+            continue;
+        }
+        for object in &job.objects {
+            if !standings.read(&object.digest)
+                && counted.insert(object.digest)
+                && held_whole(dirs, object)
+            {
+                held = held.saturating_add(object.size);
+            }
+        }
+    }
+    let running = core
+        .hydration
+        .state
+        .lock()
+        .committed
+        .values()
+        .fold(0u64, |sum, bytes| sum.saturating_add(*bytes));
+    held.saturating_add(running)
+}
+
+/// The standings of the store's objects this pass finds: kept where a derived job names them or
+/// a running guest reads them, read where a running guest does, redundant where they belong to
+/// a held checkpoint's memory chain decoded here.
+fn standings<D: Driver + 'static>(
+    core: &Core<D>,
+    running: &Running<HeldChain>,
+    disks: &Running<HeldDisk>,
+    held: &[HeldStartup],
+    jobs: &[(ObjectDigest, HydrationJob)],
+) -> Standings {
+    let mut read: ahash::AHashSet<ObjectDigest> = ahash::AHashSet::new();
+    for (_, memory) in running {
+        read.extend(memory.whole().iter().map(|object| object.digest));
+    }
+    for (_, disk) in disks {
+        read.extend(disk.objects.iter().map(|object| object.digest));
+    }
+    let kept: ahash::AHashSet<ObjectDigest> = jobs
+        .iter()
+        .flat_map(|(_, job)| job.objects.iter().map(|object| object.digest))
+        .collect();
+    let mut redundant: ahash::AHashSet<ObjectDigest> = ahash::AHashSet::new();
+    for memory in held.iter().filter_map(|startup| startup.memory.as_ref()) {
+        if decoded_here(core, memory) {
+            redundant.extend(memory.whole().iter().map(|object| object.digest));
+        }
+    }
+    Standings::new(kept, read, redundant)
+}
 
 /// A disk chain a running guest's root device serves, and the objects its job fills.
 #[derive(Clone, Debug, PartialEq, Eq)]

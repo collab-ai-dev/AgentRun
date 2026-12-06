@@ -54,10 +54,13 @@ pub struct EngineSettings {
     /// The remote process's hydration stores: where it holds objects of chains whole, each
     /// named as the publication store names it. A build reads a chain's objects there too.
     pub hydration_dirs: Vec<PathBuf>,
-    /// `hydration.automatic`: whether each running guest's memory chain is filled.
+    /// `hydration.automatic`: whether each running guest's chains are filled.
     pub hydration_automatic: bool,
     /// `hydration.max_fills`: the fills that run at once.
     pub hydration_max_fills: usize,
+    /// `hydration.max_bytes`: what the hydration store may hold beyond the objects running
+    /// guests read; 0 is a quarter of its filesystems, at most 1 TiB.
+    pub hydration_max_bytes: u64,
     /// `node.managed`.
     pub managed: bool,
     /// `node.max_sandboxes`.
@@ -241,6 +244,7 @@ impl EngineSettings {
             hydration_dirs: Vec::new(),
             hydration_automatic: true,
             hydration_max_fills: 8,
+            hydration_max_bytes: 0,
             managed: false,
             max_sandboxes: 4_096,
             max_concurrent_restores: 1_024,

@@ -236,6 +236,8 @@ pub struct CellSetup {
     pub admin_flags: Vec<String>,
     /// Lines appended to the tenant `acme`'s section.
     pub tenant: String,
+    /// Lines appended to each node's configuration.
+    pub node: String,
 }
 
 impl Default for CellSetup {
@@ -249,6 +251,7 @@ impl Default for CellSetup {
             api_server: String::new(),
             admin_flags: Vec::new(),
             tenant: String::new(),
+            node: String::new(),
         }
     }
 }
@@ -455,7 +458,7 @@ impl Cell {
             .and_then(|replica| replica.server.as_ref())
             .and_then(|server| server.tenants().get(ACME).copied());
         for at in 0..setup.nodes {
-            cell.add_node(at, setup.links)?;
+            cell.add_node(at, setup.links, &setup.node)?;
         }
         for node in &cell.nodes {
             let what = format!("{} registers with the cell", node.setup.name);
@@ -888,7 +891,7 @@ impl Cell {
     }
 
     /// Adds managed node `at`, registered with replica 0.
-    fn add_node(&mut self, at: usize, links: bool) -> Outcome {
+    fn add_node(&mut self, at: usize, links: bool, lines: &str) -> Outcome {
         let name = node_name(at);
         let files = self.pki.identity(&self.root.join("pki"), &name)?;
         let fact = free_port()?;
@@ -912,7 +915,7 @@ impl Cell {
             None => format!("http://{}", self.replicas[0].address),
         };
         let extra = format!(
-            "\n[tls]\ncert_file = \"{}\"\nkey_file = \"{}\"\nca_file = \"{}\"\n",
+            "\n[tls]\ncert_file = \"{}\"\nkey_file = \"{}\"\nca_file = \"{}\"\n{lines}",
             files.certificate.display(),
             files.key.display(),
             files.ca.display()

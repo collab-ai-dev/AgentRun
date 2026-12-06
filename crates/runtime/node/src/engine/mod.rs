@@ -457,20 +457,28 @@ impl<D: Driver + 'static> Engine<D> {
         &self.core.flat
     }
 
-    /// One pass of the disk guard over the flat memory images: each filesystem above
-    /// `capacity.disk.evict_above` gives up idle images toward `capacity.disk.evict_to`, then
-    /// idle filled parts. The lifecycle sweep runs it.
+    /// One pass of the disk guard: each filesystem above `capacity.disk.evict_above` gives up,
+    /// toward `capacity.disk.evict_to`, the hydration store's redundant objects, then idle flat
+    /// memory images, then idle filled parts, then the store's other objects that nothing keeps.
+    /// The lifecycle sweep runs it.
     pub fn guard_disk(&self) -> crate::flat::DiskGuardReport {
         let core = &self.core;
-        if !core.flat.reconciled() {
-            return crate::flat::DiskGuardReport::default();
-        }
-        crate::flat::guard(
-            &core.flat,
-            &core.parts,
-            core.disk.as_ref(),
-            core.settings.disk_watermarks,
-        )
+        // Redundant hydrated objects go first, other hydrated objects after the flat images.
+        let redundant = self.guard_hydration(crate::hydrated::Standing::Redundant);
+        let mut report = if core.flat.reconciled() {
+            crate::flat::guard(
+                &core.flat,
+                &core.parts,
+                core.disk.as_ref(),
+                core.settings.disk_watermarks,
+            )
+        } else {
+            crate::flat::DiskGuardReport::default()
+        };
+        let ordinary = self.guard_hydration(crate::hydrated::Standing::Ordinary);
+        report.hydrated_evicted = redundant.objects + ordinary.objects;
+        report.hydrated_evicted_bytes = redundant.bytes.saturating_add(ordinary.bytes);
+        report
     }
 
     /// The node store.

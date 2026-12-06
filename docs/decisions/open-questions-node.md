@@ -1010,3 +1010,20 @@ already held whole. A *failed fill* is one the pass retries in 30 s: an object f
 fill's thread did not start. *Fills running*, *jobs waiting* and *bytes missing* are the node's own, summed over its engines
 where a process runs several (each engine adds what changed since its last report). A held checkpoint is never counted *ready*
 until a node reports its flat forms settled.
+
+### The hydration store's budget, standings and sweep
+
+[operations/configuration.md](../operations/configuration.md) bounds the store by `hydration.max_bytes`, "beyond objects a
+running guest reads", while [node/remote-process.md](../node/remote-process.md#the-hydration-pass) admits a job where
+"committed plus its missing bytes fit the store's budget". **Reading taken**: a running guest's objects count against
+neither. The committed bytes and a job's missing bytes leave out every object a running guest reads, so a guest's own
+chains fill however full the budget is, and the sweep counts only the objects no running guest reads. A job of extents warms
+the sparse cache and commits nothing to the store.
+
+A pass replaces the standings it found. An object is *kept* where a derived job names it or a running guest reads it (also
+where hydration is not automatic). It is *redundant* where it belongs to a held checkpoint's memory chain decoded here, and
+*ordinary* otherwise. Before the first pass every object is kept. The sweep runs on the hydration thread each minute. It gives
+up redundant, then ordinary objects, least recently used first by the later of the file's access and modification times,
+and never one a maintenance job pins. The disk guard gives up redundant hydrated objects before flat memory images, and
+ordinary ones after filled parts. The sparse cache's chunks, which the design orders between the two, are the remote
+process's.

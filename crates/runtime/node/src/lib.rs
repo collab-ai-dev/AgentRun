@@ -34,6 +34,7 @@ mod engine;
 mod entry;
 mod error;
 pub mod flat;
+mod hydrated;
 mod kp;
 mod ledger;
 mod metrics;

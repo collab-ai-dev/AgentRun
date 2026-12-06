@@ -23,9 +23,13 @@ and the control process does more around them, none of which is built.
   does not carry, warmed and held for 15 minutes) and, at `disk` and `full`, the whole chain
   (`crates/runtime/node/src/entry/hydration.rs`). It derives no job of a startup build that waits, or of a held template target.
 - No hot job: the remote process answers hot fills as unserved.
-- The pass pins nothing, keeps no *kept*, *redundant* or *ordinary* standing for an eviction, and measures no store budget.
-  It reports the fill metrics of `docs/operations/metrics.md` (`agentrun_hydration_*`, `agentrun_startup_fill_checkpoints`)
-  since 2026-12-06; the `ready` state stays at 0 until a held checkpoint can be ready.
+- Since 2026-12-06 the pass sets each stored object's standing (kept, redundant or ordinary) and admits jobs within the
+  store's budget (`hydration.max_bytes`). The store is swept to that budget each minute, and the disk guard evicts its
+  redundant objects first and its ordinary ones last (`crates/runtime/node/src/hydrated.rs`). The pass reports the fill
+  metrics of `docs/operations/metrics.md` (`agentrun_hydration_*`, `agentrun_startup_fill_checkpoints`); the `ready`
+  state stays at 0 until a held checkpoint can be ready.
+- The queue keeps no places between passes: jobs are walked in derivation order every pass, with no stable sort for
+  build jobs (no build waits on a fill yet).
 - The distribution owner of pushed templates (pulls of `wanted` targets, at most 8, the 5 s to 5 minute back-off) is not built:
   only the warm-up run pulls a pushed template.
 - A laid-out checkpoint is not learned as a held manifest. That belongs to peer discovery, which states no inventory at all;
@@ -49,7 +53,9 @@ build the distribution owner of pushed templates and the jobs of held template t
       `hydration::tests`; real backend: `r2.startup.distributed`, where the node that did not build the checkpoint filled
       its disk chain whole, 2 layers of 16.9 KB in 2 ms. That chain's document carries every bootstrap extent inline, so the
       head job's warm is proved by the unit tests only.)
-- [ ] The pass admits a job only within the store's budget, and pins what running guests read.
+- [x] The pass admits a job only within the store's budget, and pins what running guests read (`hydration::tests`,
+      `hydrated::tests`; real backend: `r2.hydration.running`, 2026-12-06, at `hydration.max_bytes = 1`: the running
+      guest's chains filled whole beyond the budget, and once it ended the sweep gave up all 6 objects, 14,177,210 bytes).
 - [x] The control process reports the hydration totals and the pushed checkpoints by state (`hydration::tests`,
       `startups::tests`; real backend: `r2.startup.distributed`, 2026-12-06, where the node that did not build the checkpoint
       served `agentrun_hydration_filled_bytes_total` 14,174,550 and `agentrun_startup_fill_checkpoints{state="held"}` 1).

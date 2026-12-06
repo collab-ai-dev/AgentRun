@@ -301,6 +301,11 @@ impl MaintenanceLedger {
         }
     }
 
+    /// Whether a running job pins the object `name`.
+    pub fn pinned(&self, name: &str) -> bool {
+        self.state.lock().pins.contains_key(name)
+    }
+
     /// Whether no job holds anything: the reclamation of objects runs only then.
     pub fn idle(&self) -> bool {
         self.state.lock().running == 0

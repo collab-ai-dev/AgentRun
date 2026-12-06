@@ -833,6 +833,7 @@ impl<B: Backend> ControlProcess<B> {
         settings.hydration_automatic = configuration.hydration.automatic;
         settings.hydration_max_fills =
             usize::try_from(configuration.hydration.max_fills).unwrap_or(usize::MAX);
+        settings.hydration_max_bytes = configuration.hydration.max_bytes;
         settings.peer_imports = settings
             .hydration_dirs
             .first()

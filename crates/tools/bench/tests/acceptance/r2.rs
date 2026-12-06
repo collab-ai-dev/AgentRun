@@ -304,7 +304,13 @@ fn startup_distributed() -> Outcome {
 }
 
 fn hydration_running() -> Outcome {
-    let cell = cell(2, 1)?;
+    // A store budget of one byte: a running guest's chains fill beyond it, and once the guest
+    // ends the sweep gives them up.
+    let cell = Cell::new(&CellSetup {
+        nodes: 2,
+        node: "\n[hydration]\nmax_bytes = 1\n".to_owned(),
+        ..CellSetup::default()
+    })?;
     let (client, template) = prepare_startup(&cell)?;
     // On real hardware the node that built the checkpoint is drained, so the restore runs on
     // the other node, over the memory device of the published chain.
@@ -328,7 +334,7 @@ fn hydration_running() -> Outcome {
     } else {
         None
     };
-    cell.block_on(async {
+    let id = cell.block_on(async {
         let request: CreateSandboxRequest = model(json!({"source": {
             "kind": "restore", "from": {"kind": "startup"}, "template": template.to_string()
         }}))?;
@@ -342,7 +348,7 @@ fn hydration_running() -> Outcome {
             code == 0 && out == "served\n",
             "echo answered {code} {out:?}"
         );
-        Ok::<_, String>(())
+        Ok::<_, String>(id)
     })?;
     let Some(restorer) = restorer else {
         return Ok(());
@@ -367,6 +373,15 @@ fn hydration_running() -> Outcome {
         .map_err(|error| format!("{error}; its fills: {:?}", fills()))?;
         eprintln!("the running {what}'s fills: {:?}", of(prefix));
     }
+    // The guest ends: nothing keeps its objects, and a sweep gives them up to the budget.
+    cell.block_on(async { client.delete_sandbox(&id).await.ctx("kill") })?;
+    let swept = || node.log_lines("control", "the hydration store is swept to its budget");
+    crate::node::until(
+        "the node sweeps the ended guest's chains out of its hydration store",
+        Duration::from_secs(150),
+        || !swept().is_empty(),
+    )?;
+    eprintln!("the sweep: {:?}", swept());
     Ok(())
 }
 

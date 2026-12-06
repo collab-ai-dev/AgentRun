@@ -59,8 +59,17 @@ fn pushed() -> Pushed {
 
 /// A node with a hydration store whose remote process fills from `origin` and decodes.
 fn hydrating(origin: &BTreeMap<String, Vec<u8>>) -> (FakeNode, PathBuf) {
+    hydrating_with(origin, |_| {})
+}
+
+/// [`hydrating`], its settings tuned by `tune`.
+fn hydrating_with(
+    origin: &BTreeMap<String, Vec<u8>>,
+    tune: impl FnOnce(&mut crate::EngineSettings),
+) -> (FakeNode, PathBuf) {
     let node = FakeNode::with(TemplateHooks::default(), |settings| {
         settings.hydration_dirs = vec![settings.data_dir.join("hydrated")];
+        tune(settings);
     });
     let store = node.settings.hydration_dirs[0].clone();
     node.remote.serves_fills.store(true, Ordering::SeqCst);
@@ -73,9 +82,15 @@ fn hydrating(origin: &BTreeMap<String, Vec<u8>>) -> (FakeNode, PathBuf) {
 /// A node that restores published closures over the remote process's devices, with a
 /// hydration store its remote process fills from `origin`; `automatic` as the node file says.
 fn serving(origin: &BTreeMap<String, Vec<u8>>, automatic: bool) -> FakeNode {
+    serving_with(origin, automatic, 0)
+}
+
+/// [`serving`], with a store budget of `max_bytes`.
+fn serving_with(origin: &BTreeMap<String, Vec<u8>>, automatic: bool, max_bytes: u64) -> FakeNode {
     let node = FakeNode::served_with(|settings| {
         settings.hydration_dirs = vec![settings.data_dir.join("hydrated")];
         settings.hydration_automatic = automatic;
+        settings.hydration_max_bytes = max_bytes;
     });
     let store = node.settings.hydration_dirs[0].clone();
     node.remote.serves_fills.store(true, Ordering::SeqCst);
@@ -200,8 +215,22 @@ fn a_full_startup_s_chain_is_filled_whole_then_decoded_and_makes_no_job_after() 
     engine.distribute_flat(&[(pushed.chain, true)]);
     assert_eq!(engine.build_flat(&|| false).built, 1);
     assert!(engine.core.plan_flat(Some(pushed.chain)).is_some());
-    // Decoded here, the chain's objects are redundant: no job.
+    // Decoded here, the chain's objects are redundant: no job...
     assert_eq!(engine.hydrate().derived, 0);
+    let digest = |name: &str| match ObjectName::parse(name).unwrap() {
+        ObjectName::Content(digest) => digest,
+        other => panic!("a content name, not {other}"),
+    };
+    let standings = Arc::clone(&engine.core.hydration.state.lock().standings);
+    assert_eq!(
+        standings.of(&digest(&data(0))),
+        crate::hydrated::Standing::Redundant
+    );
+    // ...and a pressed filesystem gives them up first: a full one, all of them.
+    node.disk.set(1 << 30, 0);
+    let report = engine.guard_disk();
+    assert!(report.hydrated_evicted >= 1, "{report:?}");
+    assert!(!store.join(data(0)).exists());
 }
 
 #[test]
@@ -662,4 +691,117 @@ fn a_full_checkpoint_s_disk_chain_is_filled_whole_and_then_its_head_job_holds_no
     let report = engine.hydrate();
     assert_eq!((report.started, report.waiting), (0, 0));
     assert_eq!(report.complete, report.derived);
+}
+
+#[test]
+fn a_job_the_store_s_budget_has_no_room_for_waits_its_turn() {
+    let pushed = pushed();
+    // A budget that holds the chain's head but not its data.
+    let head: u64 = FakeNode::new()
+        .engine()
+        .lay_out_startup(
+            artifact(),
+            DistributionLevel::Full,
+            Some(&pushed.served),
+            &[],
+        )
+        .unwrap()
+        .memory
+        .unwrap()
+        .head
+        .iter()
+        .map(|object| object.size)
+        .sum();
+    let (node, store) = hydrating_with(&pushed.objects, |settings| {
+        settings.hydration_max_bytes = head;
+    });
+    let engine = node.engine();
+    let held = engine
+        .lay_out_startup(
+            artifact(),
+            DistributionLevel::Full,
+            Some(&pushed.served),
+            &[],
+        )
+        .unwrap();
+    engine.hold_startups(vec![held]);
+    *node.remote.fill_paused.lock() = true;
+    let report = engine.hydrate();
+    assert_eq!((report.started, report.over_budget), (1, 0));
+    node.remote.release_fills();
+    settled(engine);
+    // The head is whole in the store and fills the budget: the whole job waits, and keeps
+    // waiting while nothing gives room back.
+    for _ in 0..2 {
+        let report = engine.hydrate();
+        assert_eq!(
+            (report.complete, report.started, report.over_budget),
+            (1, 0, 1)
+        );
+    }
+    assert_eq!(node.remote.fills.lock().len(), 1);
+    assert!(fs::read_dir(&store).unwrap().count() >= 1);
+}
+
+#[test]
+fn the_sweep_keeps_what_running_guests_read_and_gives_up_the_rest_to_the_budget() {
+    let pushed = pushed();
+    // A budget of one byte: only what a running guest reads may stay.
+    let node = serving_with(&pushed.objects, false, 1);
+    let store = node.settings.hydration_dirs[0].clone();
+    fs::create_dir_all(&store).unwrap();
+    // The store holds the chain whole, from an earlier fill, and one object nothing reads.
+    for (name, bytes) in &pushed.objects {
+        fs::write(store.join(name), bytes).unwrap();
+    }
+    let stray = ObjectName::Content(ObjectDigest::of_bytes(b"stray")).to_string();
+    fs::write(store.join(&stray), b"stray").unwrap();
+    let engine = node.engine();
+
+    // Before the first pass, everything is kept.
+    assert_eq!(engine.sweep_hydration().objects, 0);
+    let id = run_over(&node, &pushed.served);
+    // Left to its origins, the running chain makes no job, and its objects are kept as read;
+    // the stray object goes, and so does the VMM state, which a running guest no longer reads.
+    assert_eq!(engine.hydrate().derived, 0);
+    let read: Vec<String> = engine
+        .core
+        .hydration
+        .state
+        .lock()
+        .chains
+        .values()
+        .next()
+        .unwrap()
+        .whole()
+        .iter()
+        .map(|object| object.blob.clone())
+        .collect();
+    assert!(read.len() < pushed.objects.len());
+    let evicted = engine.sweep_hydration();
+    assert_eq!(evicted.objects, 1 + pushed.objects.len() - read.len());
+    assert!(!store.join(&stray).exists());
+    for name in pushed.objects.keys() {
+        assert_eq!(store.join(name).exists(), read.contains(name), "{name}");
+    }
+
+    // The run ends: its objects go at the next sweep.
+    engine.kill(id, crate::testing::mutation()).unwrap();
+    engine.run_chores();
+    let _ = engine.hydrate();
+    assert_eq!(engine.sweep_hydration().objects, read.len());
+}
+
+#[test]
+fn a_running_guest_s_chain_fills_beyond_the_budget_its_reads_are_not_counted_in() {
+    let pushed = pushed();
+    // A budget of one byte: no pushed checkpoint's job fits it, but a running guest's does.
+    let node = serving_with(&pushed.objects, true, 1);
+    let engine = node.engine();
+    let id = run_over(&node, &pushed.served);
+    let report = engine.hydrate();
+    assert_eq!((report.started, report.over_budget), (1, 0));
+    settled(engine);
+    assert_eq!(engine.hydrate().complete, 1);
+    engine.kill(id, crate::testing::mutation()).unwrap();
 }

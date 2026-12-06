@@ -206,12 +206,18 @@ impl<D: Driver + 'static> Engine<D> {
         );
 
         // The hydration of the pushed startup checkpoints laid out here: a pass at each wake, or
-        // at the tick; the wait is cut in slices so a stop ends it.
+        // at the tick, and the store's sweep to its budget each minute; the wait is cut in
+        // slices so a stop ends it.
         threads.push(self.spawn("engine-hydration", &stopper, |engine, stopper| {
+            let mut swept = Instant::now();
             while !stopper.stopped() {
                 let report = engine.hydrate();
                 if report.started > 0 || report.cancelled > 0 {
                     tracing::debug!(?report, "a hydration pass ended");
+                }
+                if swept.elapsed() >= crate::hydrated::SWEEP_EVERY {
+                    swept = Instant::now();
+                    let _ = engine.sweep_hydration();
                 }
                 let until = Instant::now() + crate::entry::HYDRATION_TICK;
                 while Instant::now() < until

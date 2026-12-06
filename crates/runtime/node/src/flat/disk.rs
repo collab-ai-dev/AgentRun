@@ -86,6 +86,10 @@ pub struct DiskGuardReport {
     pub parts_evicted: usize,
     /// Their bytes.
     pub parts_evicted_bytes: u64,
+    /// Objects of the hydration store evicted: redundant ones before the images, others after.
+    pub hydrated_evicted: usize,
+    /// Their bytes.
+    pub hydrated_evicted_bytes: u64,
 }
 
 /// One pass of the guard over the filesystems of `catalog`'s images, each judged once by its
