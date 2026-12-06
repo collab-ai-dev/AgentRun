@@ -291,7 +291,7 @@ pub async fn compose<P: DevicePlane + 'static>(
             composition.node_instance.clone(),
             authorization,
             admission.clone(),
-            Arc::new(LocalHeld::new(objects, documents, roots)),
+            Arc::new(LocalHeld::new(objects, documents.clone(), roots.clone())),
             settings.provider,
         )?;
         let listener = TcpListener::bind(settings.provider_bind)
@@ -355,6 +355,8 @@ pub async fn compose<P: DevicePlane + 'static>(
         admission,
         discovery: Some(DiscoveryRecords::under(&settings.unit.run_dir)),
         inventory_dirs: complete_dirs,
+        inventory_documents: documents,
+        inventory_roots: roots,
         measured: vec![hydration],
         measure_every: settings.measure_every.max(Duration::from_millis(100)),
     };

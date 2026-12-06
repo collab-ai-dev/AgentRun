@@ -1,10 +1,13 @@
 //! The discovery records the remote process states for the control process, as node-local files
 //! under its run directory, each written whole and renamed: its provider inventory (the manifests
-//! it holds any object of complete, with its room to serve) and its interests (the digests it reads
-//! without a hint). The control process carries the inventory in its facts and posts the
+//! it holds any object of complete, the publication roots and chain documents it holds, the
+//! manifest each held root binds its artifact to, and its room to serve) and its interests (the
+//! digests it reads without a hint). The control process carries the inventory in its facts and posts the
 //! interests to its cell.
 
-use agentrun_identity::{ObjectDigest, TenantId};
+use std::collections::BTreeMap;
+
+use agentrun_identity::{ArtifactId, ObjectDigest, TenantId};
 use serde::{Deserialize, Serialize};
 
 /// The file of the provider inventory.
@@ -31,8 +34,17 @@ pub struct ProviderInventoryRecord {
     pub sequence: u64,
     /// The manifests it holds any object of complete, in order; at most 1,024.
     pub manifests: Vec<ObjectDigest>,
-    /// More manifests are held than the list names.
+    /// More manifests, roots or documents are held than the lists name.
     pub truncated: bool,
+    /// The publication roots it holds, in order; at most 1,024.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roots: Vec<ObjectDigest>,
+    /// The chain documents it holds, in order; at most 1,024.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub documents: Vec<ObjectDigest>,
+    /// The manifest each held root binds its artifact to, by artifact; at most 1,024.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bindings: BTreeMap<ArtifactId, ObjectDigest>,
     /// The peer reads it admits now.
     pub read_permits: u32,
     /// The buffer bytes its peer reads may take now.

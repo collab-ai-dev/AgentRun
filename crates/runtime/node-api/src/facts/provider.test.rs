@@ -15,7 +15,14 @@ fn record() -> ProviderInventoryRecord {
         draining: false,
         sampled_at_ms: 10_000,
         valid_for_secs: 120,
+        roots: vec![ObjectDigest::of_bytes(b"r")],
+        documents: vec![ObjectDigest::of_bytes(b"d")],
+        bindings: [(artifact(), ObjectDigest::of_bytes(b"m"))].into(),
     }
+}
+
+fn artifact() -> agentrun_identity::ArtifactId {
+    agentrun_identity::ArtifactId::parse("art1-tenant01-01a24c54c214721caed0b9ffaba4d93b").unwrap()
 }
 
 fn endpoint() -> NodePeerEndpoint {
@@ -38,6 +45,24 @@ fn a_valid_record_is_stated_with_the_node_s_endpoint_until_it_expires() {
     assert_eq!(
         (first.generation, first.sequence, first.valid_for_secs),
         (7, 3, 120)
+    );
+    // The roots and documents it holds, and the manifest each root binds its artifact to.
+    assert_eq!(
+        first.root_manifests,
+        vec![ObjectDigest::of_bytes(b"r").as_bytes().to_vec()]
+    );
+    assert_eq!(
+        first.document_digests,
+        vec![ObjectDigest::of_bytes(b"d").as_bytes().to_vec()]
+    );
+    let bound: String = ObjectDigest::of_bytes(b"m")
+        .as_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    assert_eq!(
+        first.artifact_bindings,
+        [(artifact().to_string(), bound)].into()
     );
     assert!(stated(&record(), &endpoint(), String::new(), 129_999).is_some());
     assert!(stated(&record(), &endpoint(), String::new(), 130_000).is_none());

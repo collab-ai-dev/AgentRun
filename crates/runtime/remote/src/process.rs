@@ -401,6 +401,9 @@ pub struct ProcessParts {
     pub discovery: Option<DiscoveryRecords>,
     /// The directories whose objects the provider inventory finds complete.
     pub inventory_dirs: Vec<PathBuf>,
+    /// The directories the provider serves chain documents and publication roots from.
+    pub inventory_documents: Vec<PathBuf>,
+    pub inventory_roots: Vec<PathBuf>,
     /// The stores whose filesystems are measured, and how often.
     pub measured: Vec<Arc<StoreDirs>>,
     pub measure_every: Duration,
@@ -470,6 +473,8 @@ impl RemoteProcess {
                     engine: engine.clone(),
                     admission: parts.admission.clone(),
                     dirs: parts.inventory_dirs,
+                    documents: parts.inventory_documents,
+                    roots: parts.inventory_roots,
                     run_dir: records.run_dir.clone(),
                     generation,
                 },

@@ -170,3 +170,4 @@ GitHub be the record; do one or the other for all issues, not a mix.
 | [0046](feature/0046-no-settling-loop-lays-out-a-pushed-disk.md) | feature | No settling loop lays out a served disk: a pushed checkpoint's flat disk is never settled | closed | p3 | M7 |
 | [0047](feature/0047-the-held-index-forgets-nothing-and-states-no-documents.md) | feature | The held index forgets nothing, and the provider inventory states no chain documents, roots or bindings | open | p3 | M6 |
 | [0048](feature/0048-the-agents-sentry-sees-no-mount-but-the-root.md) | feature | The agent's sentry sees no mount but the tenant's root: the view is never synchronized | open | p2 | M10 |
+| [0049](feature/0049-held-index-forgetting-and-peer-reads-of-roots-and-documents.md) | feature | The held index forgets nothing on deletion, and no read finds a root or a chain document through a peer | open | p3 | M6 |

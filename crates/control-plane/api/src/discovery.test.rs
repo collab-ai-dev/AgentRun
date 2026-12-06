@@ -29,6 +29,7 @@ fn inventory(n: u8, manifests: &[[u8; 32]]) -> RangeInventory {
         manifests: manifests.iter().copied().collect(),
         roots: Default::default(),
         documents: Default::default(),
+        bindings: Default::default(),
         read_permits: 4,
         buffer_bytes: 1 << 20,
         draining: false,
@@ -121,4 +122,46 @@ fn at_most_eight_are_hinted_and_equal_providers_take_turns() {
     let second = hints(&[interest(wanted)], &inventories, &nodes, &caller, 0, 1);
     assert_eq!(first[0].providers.len(), MAX_HINTS);
     assert_ne!(hinted(&first[0])[0], hinted(&second[0])[0]);
+}
+
+#[test]
+fn a_root_and_a_document_are_hinted_from_the_lists_that_hold_them_and_a_provider_bound_elsewhere_is_not()
+ {
+    let (manifest, root, document, elsewhere) = ([1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32]);
+    let artifact = "art1-tenant01-01a24c54c214721caed0b9ffaba4d93b".to_owned();
+    let nodes = vec![entry(1), entry(2), entry(3), entry(4)];
+    let mut holder = inventory(2, &[manifest]);
+    holder.roots.insert(root);
+    holder.documents.insert(document);
+    holder.bindings.insert(artifact.clone(), manifest);
+    let mut rebound = inventory(3, &[manifest]);
+    rebound.bindings.insert(artifact.clone(), elsewhere);
+    let unbound = inventory(4, &[manifest]);
+    let inventories = vec![holder, rebound, unbound];
+    let caller = key_of(&entry(1));
+    let mut of_root = interest(root);
+    of_root.publication_root = true;
+    let mut of_document = interest(document);
+    of_document.blob_document = true;
+    let mut of_artifact = interest(manifest);
+    of_artifact.artifact_id = Some(artifact);
+    let answer = hints(
+        &[of_root, of_document, of_artifact, interest(manifest)],
+        &inventories,
+        &nodes,
+        &caller,
+        10_000,
+        0,
+    );
+    assert_eq!(hinted(&answer[0]), vec![format!("{:064x}", 2)]);
+    assert!(answer[0].publication_root);
+    assert_eq!(hinted(&answer[1]), vec![format!("{:064x}", 2)]);
+    assert!(answer[1].blob_document);
+    // The provider whose root binds the artifact to another manifest is not hinted for it; one
+    // with no binding of the artifact is.
+    let mut bound = hinted(&answer[2]);
+    bound.sort();
+    assert_eq!(bound, vec![format!("{:064x}", 2), format!("{:064x}", 4)]);
+    // An interest that names no artifact is hinted every holder.
+    assert_eq!(hinted(&answer[3]).len(), 3);
 }

@@ -77,9 +77,28 @@ pub fn stated(
         draining: record.draining,
         sampled_at_ms: record.sampled_at_ms,
         valid_for_secs: valid_for,
-        artifact_bindings: Default::default(),
-        root_manifests: Vec::new(),
-        document_digests: Vec::new(),
+        artifact_bindings: record
+            .bindings
+            .iter()
+            .map(|(artifact, manifest)| {
+                let hex: String = manifest
+                    .as_bytes()
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect();
+                (artifact.to_string(), hex)
+            })
+            .collect(),
+        root_manifests: record
+            .roots
+            .iter()
+            .map(|digest| digest.as_bytes().to_vec())
+            .collect(),
+        document_digests: record
+            .documents
+            .iter()
+            .map(|digest| digest.as_bytes().to_vec())
+            .collect(),
     })
 }
 

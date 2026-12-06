@@ -475,6 +475,13 @@ impl NodeView {
                     manifests: digests(&inventory.manifest_digests),
                     roots: digests(&inventory.root_manifests),
                     documents: digests(&inventory.document_digests),
+                    bindings: inventory
+                        .artifact_bindings
+                        .iter()
+                        .filter_map(|(artifact, manifest)| {
+                            Some((artifact.clone(), hex32(manifest)?))
+                        })
+                        .collect(),
                     read_permits: inventory.available_read_permits,
                     buffer_bytes: inventory.available_buffer_bytes,
                     draining: inventory.draining,
@@ -576,6 +583,8 @@ pub struct RangeInventory {
     pub roots: std::collections::BTreeSet<[u8; 32]>,
     /// The canonical blob documents it holds.
     pub documents: std::collections::BTreeSet<[u8; 32]>,
+    /// The manifest each root it holds binds its artifact to, by artifact.
+    pub bindings: std::collections::BTreeMap<String, [u8; 32]>,
     /// The peer reads it admitted when sampled.
     pub read_permits: u32,
     /// The buffer bytes those reads might take.
@@ -588,6 +597,18 @@ pub struct RangeInventory {
     pub sequence: u64,
     /// When the statement stops being valid, in Unix milliseconds.
     pub valid_until_ms: i64,
+}
+
+/// The 32 bytes of a 64-digit hex digest.
+fn hex32(text: &str) -> Option<[u8; 32]> {
+    if text.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (index, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(text.get(index * 2..index * 2 + 2)?, 16).ok()?;
+    }
+    Some(out)
 }
 
 fn free_of(inventory: &Inventory, state: &NodeState) -> ResourceVector {

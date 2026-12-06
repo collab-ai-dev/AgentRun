@@ -237,6 +237,8 @@ pub async fn start(
             admission: None,
             discovery: None,
             inventory_dirs: Vec::new(),
+            inventory_documents: Vec::new(),
+            inventory_roots: Vec::new(),
             measured: Vec::new(),
             measure_every: Duration::from_secs(5),
         },

@@ -71,7 +71,17 @@ pub fn hints(
                         } else {
                             &inventory.manifests
                         };
-                        list.contains(&digest)
+                        // A provider whose root binds the interest's artifact to another
+                        // manifest holds another publication of it.
+                        let bound_elsewhere = !interest.blob_document
+                            && !interest.publication_root
+                            && interest.artifact_id.as_ref().is_some_and(|artifact| {
+                                inventory
+                                    .bindings
+                                    .get(artifact)
+                                    .is_some_and(|bound| *bound != digest)
+                            });
+                        list.contains(&digest) && !bound_elsewhere
                     })
                 })
                 .collect();

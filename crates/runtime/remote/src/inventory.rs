@@ -3,23 +3,31 @@
 //!
 //! - **The inventory** names each held manifest any of whose objects is complete in one of the
 //!   node's object directories, in digest order, at most 1,024 (the rest stated as truncated),
-//!   with the provider's room to serve and whether it drains. It is stated 200 ms after a change,
+//!   with the provider's room to serve and whether it drains. It names the publication roots and
+//!   the chain documents the provider serves too, each list at most 1,024 in digest order, and
+//!   the manifest each root binds its artifact to. The roots are looked for with the manifests;
+//!   the documents every 10 s, since their directories hold every object as well. A file named
+//!   by its content is read once, to tell a document or a root from the rest. It is stated 200 ms after a change,
 //!   at most every 2 s, and every 30 s with no change; each statement is valid for 120 s. A node
 //!   that serves no peer states none.
 //! - **The interests** are the digests the broker read without a hint, oldest first, at most 64,
 //!   written whenever they change. A digest that is hinted leaves them.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use agentrun_artifact_format::ObjectName;
-use agentrun_identity::ObjectDigest;
+use agentrun_artifact_format::{
+    DiskChainDocument, MemoryChainDocument, ObjectName, PublicationRoot, root_name,
+};
+use agentrun_identity::{ArtifactId, ObjectDigest};
 use agentrun_node_channel::records::discovery::{
     INTERESTS_RECORD, INVENTORY_RECORD, Interest, InterestsRecord, MAX_INTERESTS,
     MAX_INVENTORY_MANIFESTS, MAX_INVENTORY_VALID_SECS, ProviderInventoryRecord,
 };
 use agentrun_remote_reads::{Engine, InventoryClock};
+use sha2::{Digest as _, Sha256};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -31,6 +39,126 @@ pub const TICK: Duration = Duration::from_millis(200);
 
 /// How often the held manifests' objects are looked for.
 pub const SAMPLE_EVERY: Duration = Duration::from_secs(1);
+
+/// How often the held chain documents are looked for.
+pub const DOCUMENTS_EVERY: Duration = Duration::from_secs(10);
+
+/// The roots and chain documents a look found, in digest order, with each root's binding.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Named {
+    pub roots: Vec<ObjectDigest>,
+    pub documents: Vec<ObjectDigest>,
+    pub bindings: BTreeMap<ArtifactId, ObjectDigest>,
+    /// More are held than the lists name.
+    pub truncated: bool,
+}
+
+/// What the looks at the directories of roots and documents read, kept between looks: a file
+/// named by its content never changes, so each is read once while it stays.
+#[derive(Debug, Default)]
+pub struct NamedHeld {
+    /// Each file of a document directory read: whether it is a chain document.
+    documents: BTreeMap<ObjectDigest, bool>,
+    /// Each file of a root directory read: the artifact and the manifest it binds, none where it
+    /// is no root.
+    roots: BTreeMap<ObjectDigest, Option<(ArtifactId, ObjectDigest)>>,
+}
+
+impl NamedHeld {
+    /// Looks in `documents`, where given (else the last look's stand), for chain documents and
+    /// in `roots` for publication roots, each a file named by its digest that hashes to its
+    /// name: at most 1,024 of each, in digest order, and the manifest each root binds its
+    /// artifact to (the first root in digest order where two of one artifact differ). What a
+    /// look no longer finds is forgotten.
+    pub fn look(&mut self, documents: Option<&[PathBuf]>, roots: &[PathBuf]) -> Named {
+        if let Some(documents) = documents {
+            let mut seen = std::collections::BTreeSet::new();
+            for (digest, path) in named_files(documents) {
+                seen.insert(digest);
+                self.documents.entry(digest).or_insert_with(|| {
+                    read_named(&path, &digest).is_some_and(|bytes| is_document(&bytes))
+                });
+            }
+            self.documents.retain(|digest, _| seen.contains(digest));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for (digest, path) in named_files(roots) {
+            seen.insert(digest);
+            self.roots.entry(digest).or_insert_with(|| {
+                let bytes = std::fs::read(&path).ok()?;
+                if root_name(&bytes) != digest {
+                    return None;
+                }
+                let decoded = PublicationRoot::decode(&bytes).ok()?;
+                let root = decoded.root();
+                Some((
+                    root.artifact_id,
+                    ObjectDigest::of_bytes(root.manifest.bytes()),
+                ))
+            });
+        }
+        self.roots.retain(|digest, _| seen.contains(digest));
+        let mut named = Named::default();
+        for (digest, document) in &self.documents {
+            if *document {
+                named.documents.push(*digest);
+            }
+        }
+        for (digest, root) in &self.roots {
+            if let Some((artifact, manifest)) = root {
+                named.roots.push(*digest);
+                if named.bindings.len() < MAX_INVENTORY_MANIFESTS {
+                    named.bindings.entry(*artifact).or_insert(*manifest);
+                }
+            }
+        }
+        named.truncated = named.documents.len() > MAX_INVENTORY_MANIFESTS
+            || named.roots.len() > MAX_INVENTORY_MANIFESTS;
+        named.documents.truncate(MAX_INVENTORY_MANIFESTS);
+        named.roots.truncate(MAX_INVENTORY_MANIFESTS);
+        named
+    }
+}
+
+/// Every file of `dirs` named by a digest, with its path; the first directory's where two name
+/// the same digest.
+fn named_files(dirs: &[PathBuf]) -> BTreeMap<ObjectDigest, PathBuf> {
+    let mut found = BTreeMap::new();
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(digest) = name
+                .to_str()
+                .and_then(|name| ObjectDigest::parse(name).ok())
+            else {
+                continue;
+            };
+            if entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                found.entry(digest).or_insert_with(|| entry.path());
+            }
+        }
+    }
+    found
+}
+
+/// The bytes of the file at `path`, where it is at most a document's size and hashes to `digest`.
+fn read_named(path: &Path, digest: &ObjectDigest) -> Option<Vec<u8>> {
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() > crate::peer::provider::MAX_DOCUMENT_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let hashed: [u8; 32] = Sha256::digest(&bytes).into();
+    (hashed == *digest.as_bytes()).then_some(bytes)
+}
+
+/// Whether `bytes` are a chain document, of a disk or of a memory.
+fn is_document(bytes: &[u8]) -> bool {
+    DiskChainDocument::decode(bytes).is_ok() || MemoryChainDocument::decode(bytes).is_ok()
+}
 
 /// The manifests of `entries` any of whose objects is complete in one of `dirs`, in digest
 /// order, at most 1,024; and whether more are held.
@@ -59,6 +187,7 @@ pub fn held_complete(
 struct Stated {
     manifests: Vec<ObjectDigest>,
     truncated: bool,
+    named: Named,
     draining: bool,
 }
 
@@ -71,6 +200,10 @@ pub struct InventoryParts {
     pub admission: Option<ProviderAdmission>,
     /// The directories whose objects are complete.
     pub dirs: Vec<PathBuf>,
+    /// The directories the provider serves chain documents from.
+    pub documents: Vec<PathBuf>,
+    /// The directories the provider serves publication roots from.
+    pub roots: Vec<PathBuf>,
     pub run_dir: PathBuf,
     /// This incarnation: its start, in Unix milliseconds.
     pub generation: u64,
@@ -84,6 +217,9 @@ pub async fn state(parts: InventoryParts, stop: CancellationToken) {
     let mut clock = InventoryClock::new();
     let mut stated: Option<Stated> = None;
     let mut sampled: Option<(Instant, Stated)> = None;
+    let mut documents_at: Option<Instant> = None;
+    let mut named = Named::default();
+    let mut named_held = Some(NamedHeld::default());
     let mut sequence = 0u64;
     loop {
         tokio::select! {
@@ -128,10 +264,34 @@ pub async fn state(parts: InventoryParts, stop: CancellationToken) {
             else {
                 continue;
             };
+            if let Some(mut held) = named_held.take() {
+                let documents = documents_at
+                    .is_none_or(|at| now.saturating_duration_since(at) >= DOCUMENTS_EVERY)
+                    .then(|| parts.documents.clone());
+                let looks_documents = documents.is_some();
+                let roots = parts.roots.clone();
+                match tokio::task::spawn_blocking(move || {
+                    let found = held.look(documents.as_deref(), &roots);
+                    (held, found)
+                })
+                .await
+                {
+                    Ok((held, found)) => {
+                        named_held = Some(held);
+                        named = found;
+                        if looks_documents {
+                            documents_at = Some(now);
+                        }
+                    }
+                    // A look that panicked starts again from nothing at the next one.
+                    Err(_) => named_held = Some(NamedHeld::default()),
+                }
+            }
             let (_, _, draining) = admission.room();
             let sample = Stated {
                 manifests,
                 truncated,
+                named: named.clone(),
                 draining,
             };
             if stated.as_ref() != Some(&sample) {
@@ -151,7 +311,10 @@ pub async fn state(parts: InventoryParts, stop: CancellationToken) {
             generation: parts.generation,
             sequence,
             manifests: sample.manifests.clone(),
-            truncated: sample.truncated,
+            truncated: sample.truncated || sample.named.truncated,
+            roots: sample.named.roots.clone(),
+            documents: sample.named.documents.clone(),
+            bindings: sample.named.bindings.clone(),
             read_permits,
             buffer_bytes,
             draining: sample.draining,
