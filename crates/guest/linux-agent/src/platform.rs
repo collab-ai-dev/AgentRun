@@ -21,7 +21,7 @@ use crate::metadata::MetadataServer;
 use crate::metrics::collect;
 use crate::oom::OomRecord;
 use crate::seed::SeedTaker;
-use crate::spawn::{Births, Launcher, drive, start_blocking};
+use crate::spawn::{Births, Launcher};
 
 /// Runs `work`, which blocks on files and sockets, on a thread of its own.
 fn off_thread(
@@ -85,6 +85,8 @@ pub struct LinuxGuest {
     pub reclaim: crate::reclaim::Reclaim,
     /// The diagnostics recorder.
     pub diagnostics: crate::diagnostics::Recorder,
+    /// The agent's own sentry, in a sentry guest: every execution and session runs in it.
+    pub sentry: Option<crate::sentry::AgentSentry>,
 }
 
 impl std::fmt::Debug for LinuxGuest {
@@ -212,18 +214,7 @@ impl GuestPlatform for LinuxGuest {
     }
 
     fn spawn(&self, spec: LaunchSpec) -> BoxFuture<Result<SpawnedProcess, SpawnError>> {
-        let launcher = self.launcher.clone();
-        let on_birth = launcher.clone();
-        let started = self.births.run(move || start_blocking(&on_birth, spec));
-        Box::pin(async move {
-            match started.await {
-                Some(Ok(started)) => drive(&launcher, started),
-                Some(Err(error)) => Err(error),
-                None => Err(SpawnError::refused(agentrun_agent_core::internal(
-                    "the birth threads stopped",
-                ))),
-            }
-        })
+        crate::spawn::start(&self.births, &self.launcher, self.sentry.as_ref(), spec)
     }
 
     fn open_upload(&self, open: &UploadOpen) -> Result<Box<dyn UploadSink>, AgentError> {
@@ -247,6 +238,9 @@ impl GuestPlatform for LinuxGuest {
                 self.guard
                     .early_kill
                     .store(request.early_kill, Ordering::Release);
+                if let Some(sentry) = &self.sentry {
+                    sentry.set_memory_guard(request.early_kill);
+                }
                 Ok(AgentResponse::MemoryGuardSet)
             }
             AgentRequest::GetMetrics => {

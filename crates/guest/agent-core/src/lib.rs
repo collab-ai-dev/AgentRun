@@ -8,7 +8,8 @@
 //!   calls, the readiness evidence and the operations that are its own.
 //! - [`Forwarder`]: the port-forward line protocol.
 //! - [`files`]: the file operations a Unix platform shares.
-//! - [`sentries`]: the guest's sentries read from outside: their index, logs past a cursor,
+//! - [`sentries`]: the guest's sentries as diagnostics read them: the agent's own sentry through
+//!   its connection and log ring, the OCI runtime's through their index; logs past a cursor,
 //!   metrics, checks and dumps.
 //!
 //! The core is platform-independent and runs over any byte transport, so every exchange is

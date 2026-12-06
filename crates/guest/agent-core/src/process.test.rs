@@ -126,6 +126,55 @@ fn an_attached_client_behind_its_window_stops_the_stream() {
     assert!(!process.held_back(budgets.rings));
 }
 
+/// A leader that ended at once, which the platform saw ended for memory.
+struct EndedForMemory;
+
+impl ProcessControl for EndedForMemory {
+    fn signal(&self, _signal: Signal) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn resize(&self, _rows: u16, _columns: u16) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+
+    fn exited(&self) -> BoxFuture<ExitInfo> {
+        Box::pin(async {
+            ExitInfo {
+                code: 137,
+                setup_error: None,
+            }
+        })
+    }
+
+    fn reap(&self) {}
+
+    fn oom_killed(&self) -> bool {
+        true
+    }
+}
+
+#[tokio::test]
+async fn a_leader_the_platform_saw_ended_for_memory_ends_oom_killed() {
+    let process = Arc::new(Process::new(
+        ProcessRef {
+            kind: ProcessKind::Execution,
+            id: 1,
+        },
+        None,
+        0,
+        &[],
+        Box::new(EndedForMemory),
+    ));
+    let info = wait_exit(Arc::clone(&process), Arc::new(budgets(8, 8))).await;
+    assert_eq!(info.code, 137);
+    let GuestFrame::Exit(frame) = process.exit_frame(&info) else {
+        panic!("not an execution's exit");
+    };
+    assert_eq!(frame.result.oom_killed, Some(true));
+    assert!(!Inert.oom_killed());
+}
+
 #[test]
 fn an_oom_mark_holds_only_until_the_end_is_published() {
     let process = process(&[]);

@@ -121,11 +121,18 @@ pub trait ProcessControl: Send + Sync + 'static {
 
     /// Releases the leader once its output drained.
     fn reap(&self);
+
+    /// Whether the platform saw its own OOM end of the leader, which the kernel's log does not
+    /// name: a process the sentry ended for memory. Asked once the leader ended.
+    fn oom_killed(&self) -> bool {
+        false
+    }
 }
 
 /// A started process: its leader's PID, its streams and its handle.
 pub struct SpawnedProcess {
-    /// The leader's PID.
+    /// The leader's PID; 0 for a leader with no guest PID (a process inside the sentry), which
+    /// no OOM kill of the kernel's log names.
     pub pid: u32,
     /// Its input: the stdin pipe or the PTY master.
     pub input: Option<ProcessInput>,

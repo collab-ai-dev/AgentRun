@@ -103,7 +103,7 @@ fn a_sentry_that_does_not_answer_is_reported_with_its_log_and_why() {
     process(&proc, 7, "agentrun-sentry");
     std::fs::write(dir.path().join("7.log"), "{\"msg\":\"up\"}\n").unwrap();
     let mut cursors = Cursors::default();
-    let reports = drain(&index, &proc, &mut cursors, 1);
+    let reports = drain(&index, &proc, None, &mut cursors, 1);
     assert_eq!(reports.len(), 1);
     let report = &reports[0];
     assert_eq!(report.launcher, SentryLauncher::Oci);
@@ -112,9 +112,9 @@ fn a_sentry_that_does_not_answer_is_reported_with_its_log_and_why() {
     assert!(report.error.as_deref().unwrap().contains("did not answer"));
     assert_eq!(report.dump, None);
 
-    let dumps = dumps(&index, &proc, Some(&["other".to_string()]));
+    let dumps = dumps(&index, &proc, None, Some(&["other".to_string()]));
     assert!(dumps.is_empty());
-    let dumps = super::dumps(&index, &proc, None);
+    let dumps = super::dumps(&index, &proc, None, None);
     assert_eq!(dumps.len(), 1);
     assert_eq!(dumps[0].log, "{\"msg\":\"up\"}\n");
     assert!(dumps[0].error.is_some());
@@ -159,4 +159,145 @@ fn a_watchdog_check_converts_to_the_wire() {
     );
     assert!(fit_metrics(vec![metric], 8, &mut errors).is_empty());
     assert_eq!(errors.len(), 1);
+}
+
+/// An agent's sentry as a drain reads it: its ring, its answers, and the requests it heard.
+struct FakeOwn {
+    log: parking_lot::Mutex<Option<OwnLog>>,
+    asked: parking_lot::Mutex<Vec<u8>>,
+}
+
+impl FakeOwn {
+    fn new(log: Option<OwnLog>) -> FakeOwn {
+        FakeOwn {
+            log: parking_lot::Mutex::new(log),
+            asked: parking_lot::Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl OwnSentry for FakeOwn {
+    fn log(&self) -> Option<OwnLog> {
+        self.log.lock().clone()
+    }
+
+    fn ask(&self, request: &Request, _wait: Duration) -> Result<Reply, String> {
+        self.asked.lock().push(request.kind());
+        match request {
+            Request::Health => Ok(Reply::Health(HealthReport {
+                bound_ms: 180_000,
+                ..HealthReport::default()
+            })),
+            Request::Metrics => Ok(Reply::Metrics(vec![MetricSample {
+                name: "processes".to_string(),
+                kind: MetricKind::Gauge,
+                labels: Vec::new(),
+                value: 1,
+            }])),
+            _ => Err("not asked of a fake".to_string()),
+        }
+    }
+
+    fn dump_target(&self) -> Option<(i32, PathBuf)> {
+        None
+    }
+}
+
+fn ring(serial: u64, first: u64, text: &str, running: bool) -> OwnLog {
+    OwnLog {
+        serial,
+        first,
+        bytes: text.as_bytes().to_vec(),
+        running,
+    }
+}
+
+#[test]
+fn the_agents_sentry_comes_first_with_its_check_its_metrics_and_its_ring() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = dir.path().join("index");
+    let proc = dir.path().join("proc");
+    std::fs::create_dir_all(&index).unwrap();
+    std::fs::write(index.join("7"), entry_text(7, dir.path())).unwrap();
+    process(&proc, 7, "agentrun-sentry");
+    std::fs::write(dir.path().join("7.log"), "oci\n").unwrap();
+    let own = FakeOwn::new(Some(ring(1, 0, "{\"event\":\"start\"}\npart", true)));
+    let mut cursors = Cursors::default();
+    let reports = drain(&index, &proc, Some(&own), &mut cursors, 1);
+    assert_eq!(reports.len(), 2);
+    let first = &reports[0];
+    assert_eq!(first.launcher, SentryLauncher::Agent);
+    assert_eq!(first.container, None);
+    assert_eq!(first.log, "{\"event\":\"start\"}\n");
+    assert_eq!(first.health.timeout_ms, 180_000);
+    assert_eq!(first.metrics.len(), 1);
+    assert_eq!(first.error, None);
+    assert_eq!(*own.asked.lock(), [Request::HEALTH, Request::METRICS]);
+    assert_eq!(reports[1].launcher, SentryLauncher::Oci);
+    // Confirmed, the ring answers only what came since.
+    cursors.confirm(1);
+    *own.log.lock() = Some(ring(1, 0, "{\"event\":\"start\"}\npart two\n", true));
+    let reports = drain(&index, &proc, Some(&own), &mut cursors, 2);
+    assert_eq!(reports[0].log, "part two\n");
+}
+
+#[test]
+fn an_ended_agents_sentry_is_reported_with_its_last_lines_and_a_new_one_is_a_new_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let own = FakeOwn::new(Some(ring(3, 0, "last\n", false)));
+    let mut cursors = Cursors::default();
+    let reports = drain(dir.path(), dir.path(), Some(&own), &mut cursors, 1);
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].log, "last\n");
+    assert_eq!(reports[0].error.as_deref(), Some(ENDED));
+    // An ended sentry is asked nothing.
+    assert!(own.asked.lock().is_empty());
+    cursors.confirm(1);
+    // The next sentry's ring is read from its start under its own key.
+    *own.log.lock() = Some(ring(4, 0, "new\n", true));
+    let reports = drain(dir.path(), dir.path(), Some(&own), &mut cursors, 2);
+    assert_eq!(reports[0].log, "new\n");
+    assert_eq!(reports[0].log_dropped_bytes, 0);
+    // No sentry started: no report.
+    let none = FakeOwn::new(None);
+    assert!(drain(dir.path(), dir.path(), Some(&none), &mut cursors, 3).is_empty());
+}
+
+#[test]
+fn bytes_that_left_the_ring_before_a_read_count_as_dropped() {
+    let mut cursors = Cursors::default();
+    let (text, dropped) = cursors.read_ring("agent:1", &ring(1, 0, "a\nb\n", true), 1024, 1);
+    assert_eq!((text.as_str(), dropped), ("a\nb\n", 0));
+    cursors.confirm(1);
+    // The ring now begins at 10: bytes 4 to 10 were lost unread.
+    let (text, dropped) = cursors.read_ring("agent:1", &ring(1, 10, "c\nd\n", true), 1024, 2);
+    assert_eq!((text.as_str(), dropped), ("c\nd\n", 6));
+    // Past the room, the newest whole lines.
+    let (text, dropped) = cursors.read_ring("agent:1", &ring(1, 10, "c\nd\n", true), 3, 3);
+    assert_eq!((text.as_str(), dropped), ("d\n", 8));
+}
+
+#[test]
+fn the_agents_sentry_is_dumped_only_where_no_container_is_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let own = FakeOwn::new(Some(ring(1, 0, "one\ntwo\n", true)));
+    let all = dumps(dir.path(), dir.path(), Some(&own), None);
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].launcher, SentryLauncher::Agent);
+    assert_eq!(all[0].log, "one\ntwo\n");
+    let named = dumps(
+        dir.path(),
+        dir.path(),
+        Some(&own),
+        Some(&["web".to_string()]),
+    );
+    assert!(named.is_empty());
+    assert_eq!(newest_of(b"aaaa\nbbbb\n", 6, true), "bbbb\n");
+}
+
+#[test]
+fn pacing_asks_the_check() {
+    let own = FakeOwn::new(Some(ring(1, 0, "", true)));
+    own.pace();
+    assert_eq!(*own.asked.lock(), [Request::HEALTH]);
 }

@@ -29,6 +29,7 @@ fn guest(dir: &std::path::Path) -> LinuxGuest {
         crate::application::LinuxAppHost {
             births: births.clone(),
             launcher: launcher.clone(),
+            sentry: None,
         },
     )));
     LinuxGuest {
@@ -85,6 +86,7 @@ fn guest(dir: &std::path::Path) -> LinuxGuest {
             damon: dir.join("damon"),
             sentry: false,
         },
+        sentry: None,
     }
 }
 

@@ -1,7 +1,7 @@
 //! The Linux platform under the agent core, and `agentrun-agent`'s parts: its start, the vsock
 //! listeners, processes and PTYs on birth threads, the network init, the workload cgroup and
 //! its memory guard, the OOM record, the restore seed's system calls, the freeze of the
-//! filesystems and the SDK daemon's metadata address.
+//! filesystems, the SDK daemon's metadata address and, in a sentry guest, the agent's own sentry.
 
 #![deny(unsafe_code)]
 
@@ -28,6 +28,7 @@ pub mod platform;
 pub mod reaper;
 pub mod reclaim;
 pub mod seed;
+pub mod sentry;
 pub mod spawn;
 pub mod start;
 pub mod storage;

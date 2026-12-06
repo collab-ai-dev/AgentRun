@@ -597,6 +597,9 @@ pub(crate) async fn feed(process: Arc<Process>, mut input: ProcessInput, budgets
 /// releases the leader. Answers the end.
 pub(crate) async fn wait_exit(process: Arc<Process>, budgets: Arc<Budgets>) -> ExitInfo {
     let info = process.control.exited().await;
+    if process.control.oom_killed() {
+        process.mark_oom_killed();
+    }
     {
         let mut state = process.state.lock();
         state.leader = Some(info.clone());

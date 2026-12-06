@@ -96,6 +96,8 @@ fn with_a_range_the_overlay_stands_on_mapped_copies_and_the_tmpfs_are_the_tenant
 #[test]
 fn the_layers_map_the_range_and_the_guest_s_root() {
     assert_eq!(layer_map(), "0 100000 65536\n65536 0 1\n");
+    // A sentry's namespace maps the tenant's range only.
+    assert_eq!(tenant_map(), "0 100000 65536\n");
 }
 
 #[test]

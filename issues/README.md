@@ -169,3 +169,4 @@ GitHub be the record; do one or the other for all issues, not a mix.
 | [0045](feature/0045-a-served-disk-records-no-reads.md) | feature | A served disk records no reads: a startup checkpoint's disk chain carries no read record | open | p3 | M7 |
 | [0046](feature/0046-no-settling-loop-lays-out-a-pushed-disk.md) | feature | No settling loop lays out a served disk: a pushed checkpoint's flat disk is never settled | open | p3 | M7 |
 | [0047](feature/0047-the-held-index-forgets-nothing-and-states-no-documents.md) | feature | The held index forgets nothing, and the provider inventory states no chain documents, roots or bindings | open | p3 | M6 |
+| [0048](feature/0048-the-agents-sentry-sees-no-mount-but-the-root.md) | feature | The agent's sentry sees no mount but the tenant's root: the view is never synchronized | open | p2 | M10 |

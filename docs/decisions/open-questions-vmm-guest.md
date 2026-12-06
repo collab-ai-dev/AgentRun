@@ -255,8 +255,22 @@ and the initial delay again after a restore's seed; a liveness end counts as a f
   samples and offers but keeps the log cursors.
 - The OCI runtime's index is parsed and listed by `SentryIndex` of `agentrun-sentry-control`, which the agent's diagnostics and
   the OCI runtime's lister both use; the writer stays in `agentrun-sentry-oci`, the only process that writes entries.
-- **Still open**: the agent starts no sentry of its own, so `sentries` lists only the OCI runtime's sentries, and a request of the
-  lease paces no watchdog.
+- The agent's own sentry is read in process. A drain asks it through the agent's connection and reads its log from the
+  agent's ring, so the agent writes no entry of the OCI runtime's index and each record keeps one writer. It comes first in a
+  drain, its cursor is `agent:<ring serial>`, and it is dumped where no container is named. Each look of a lease asks its
+  `Health`, which paces its watchdog; with no lease no check runs.
+
+### The agent's own sentry
+
+- **Starts.** Starts run one at a time, under a lock that also holds the one user of a tenant with no root. That user is
+  checked again under the lock, so two first executions as different users cannot both start a sentry. A boot start that
+  fails is logged, and the next execution that finds no live sentry starts one. The boot start runs on the blocking pool, after
+  the move into the workload's cgroup and before the listeners accept.
+- **The binary.** The sentry beside the agent: the tools drive's where the agent runs from the drive, else the image's.
+- **Leaders.** A process in the sentry has no guest PID: its leader is held under PID 0 and is never matched to an OOM kill of
+  the kernel's log. An end for memory marks it through the platform instead, once the leader ended.
+- **Still open**: the sentry's view of the mounts. The agent makes the bind point and the stage, but binds no mount there, so
+  the sentry sees only the tenant tree's root (issue 0048).
 
 ## Found while building Cloud Hypervisor's layered captures
 

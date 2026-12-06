@@ -514,13 +514,15 @@ fn a_look_over_a_real_kernel_s_files_reads_every_field() {
         (None, None) => {}
         (asked, read) => panic!("the cgroup {asked:?} read as {read:?}"),
     }
-    // This process's own line, against what the kernel says of it elsewhere.
+    // This thread's own line, against what the kernel says of it elsewhere. The process's line
+    // states its main thread, which waits while the harness runs tests on threads of their own;
+    // the thread reading its own line runs.
     let own = parse_proc_stat(
         std::process::id(),
-        &std::fs::read_to_string("/proc/self/stat").unwrap(),
+        &std::fs::read_to_string("/proc/thread-self/stat").unwrap(),
     )
     .unwrap();
-    let comm = std::fs::read_to_string("/proc/self/comm").unwrap();
+    let comm = std::fs::read_to_string("/proc/thread-self/comm").unwrap();
     assert_eq!(own.comm, comm.trim_end_matches('\n'));
     assert_eq!(own.state, "R");
     assert_eq!(own.ppid, u64::from(std::os::unix::process::parent_id()));
@@ -535,4 +537,106 @@ fn a_look_over_a_real_kernel_s_files_reads_every_field() {
         "rss {} against VmRSS {rss_kib} KiB",
         own.rss_bytes
     );
+}
+
+/// The agent's sentry, as diagnostics read it: what it was asked.
+#[derive(Default)]
+struct FakeOwn {
+    asked: Mutex<Vec<u8>>,
+}
+
+impl OwnSentry for FakeOwn {
+    fn log(&self) -> Option<agentrun_agent_core::sentries::OwnLog> {
+        Some(agentrun_agent_core::sentries::OwnLog {
+            serial: 1,
+            first: 0,
+            bytes: b"{\"event\":\"start\"}\n".to_vec(),
+            running: true,
+        })
+    }
+
+    fn ask(
+        &self,
+        request: &agentrun_sentry_control::Request,
+        _wait: Duration,
+    ) -> Result<agentrun_sentry_control::Reply, String> {
+        use agentrun_sentry_control::{HealthReport, Reply, Request};
+        self.asked.lock().push(request.kind());
+        Ok(match request {
+            Request::Health => Reply::Health(HealthReport {
+                bound_ms: 180_000,
+                ..HealthReport::default()
+            }),
+            Request::Metrics => Reply::Metrics(Vec::new()),
+            _ => Reply::Done,
+        })
+    }
+
+    fn dump_target(&self) -> Option<(i32, PathBuf)> {
+        None
+    }
+}
+
+fn health_asks(own: &FakeOwn) -> usize {
+    let health = agentrun_sentry_control::Request::Health.kind();
+    own.asked
+        .lock()
+        .iter()
+        .filter(|kind| **kind == health)
+        .count()
+}
+
+#[test]
+fn each_look_of_a_lease_asks_the_agents_sentry_its_check_and_none_runs_without_one() {
+    let dir = tempfile::tempdir().unwrap();
+    fake_proc(dir.path(), 0);
+    let (recorder, _) = recorder(dir.path());
+    let own = Arc::new(FakeOwn::default());
+    recorder.attach_sentry(Arc::clone(&own) as Arc<dyn OwnSentry>);
+    let mut sampler = Sampler::default();
+    // No lease: no look, no check.
+    recorder.look_now(&mut sampler);
+    assert_eq!(health_asks(&own), 0);
+    recorder.request(&request(100), ANSWER_MOST);
+    // Below the watermark a look takes no sample, and still asks (the lease's own thread may
+    // have looked too).
+    recorder.look_now(&mut sampler);
+    recorder.look_now(&mut sampler);
+    assert!(health_asks(&own) >= 2);
+    recorder.forget();
+    let asked = health_asks(&own);
+    recorder.look_now(&mut sampler);
+    assert_eq!(health_asks(&own), asked);
+}
+
+#[test]
+fn the_agents_sentry_comes_first_in_a_drain_and_a_dump() {
+    use agentrun_guest_wire::operations::SentryLauncher;
+    let dir = tempfile::tempdir().unwrap();
+    fake_proc(dir.path(), 0);
+    let (recorder, _) = recorder(dir.path());
+    recorder.attach_sentry(Arc::new(FakeOwn::default()));
+    let asked = GetDiagnosticsRequest {
+        sentry: Some(true),
+        ..request(100)
+    };
+    let sentries = recorder.answer(&asked).sentries.unwrap();
+    assert_eq!(sentries.len(), 1);
+    assert_eq!(sentries[0].launcher, SentryLauncher::Agent);
+    assert_eq!(sentries[0].container, None);
+    assert_eq!(sentries[0].health.timeout_ms, 180_000);
+    assert_eq!(sentries[0].log, "{\"event\":\"start\"}\n");
+    let dumps = recorder.dumps(&GetSentryDumpsRequest { containers: None });
+    assert_eq!(dumps.sentries.len(), 1);
+    assert_eq!(dumps.sentries[0].launcher, SentryLauncher::Agent);
+    let named = recorder.dumps(&GetSentryDumpsRequest {
+        containers: Some(vec!["c1".to_string()]),
+    });
+    assert!(
+        named
+            .sentries
+            .iter()
+            .all(|sentry| sentry.launcher != SentryLauncher::Agent)
+    );
+    recorder.forget();
 }

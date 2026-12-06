@@ -18,6 +18,7 @@ path = "src/main.rs"
 # - agent-core, agent-state, guest-wire: the protocol engine, its state and the wire;
 # - rtnl: the network init's rtnetlink requests, with no `ip` process;
 # - sentry-memory: the memory guard's rules, shared with the sentry;
+# - sentry-control: the control channel's client of the agent's own sentry, in a sentry guest;
 # - error, snafu: the error stack;
 # - tokio: the one runtime (no `fs`, no `process`);
 # - bytes, serde, parking_lot: frames, the guard's report and the lock rule;
@@ -31,6 +32,7 @@ agentrun-agent-state.workspace = true
 agentrun-error.workspace = true
 agentrun-guest-wire.workspace = true
 agentrun-rtnl.workspace = true
+agentrun-sentry-control.workspace = true
 agentrun-sentry-memory.workspace = true
 bytes.workspace = true
 libc.workspace = true

@@ -8,7 +8,8 @@
 //! - [`Request`], [`Reply`] and [`Event`], each with its kinds and payloads; [`Incoming`] tells
 //!   a reply from an event;
 //! - Unix only: [`ControlClient`], which says hello, sends requests with their descriptors and
-//!   waits for each reply;
+//!   waits for each reply, and splits into a [`ControlSender`] and a [`ControlReader`] for a
+//!   launcher that reads its connection on a thread of its own;
 //! - [`SentryIndex`]: the index of running sentries the OCI runtime keeps, as a reader lists it;
 //! - the dump tool ([`dump`]) and what it reads with: an ELF reader ([`elf`]), an `.eh_frame`
 //!   unwinder ([`unwind`]), the stack scan for return addresses ([`scan`]) and a demangler of
@@ -37,7 +38,7 @@ pub mod unwind;
 pub mod wire;
 
 #[cfg(unix)]
-pub use client::{ControlClient, MAX_DESCRIPTORS};
+pub use client::{ControlClient, ControlReader, ControlSender, MAX_DESCRIPTORS, Received};
 pub use error::Error;
 pub use event::{Event, ExitStatus, MemoryCause};
 pub use frame::{FRAME_BOUND, Frame, FrameBuffer, VERSION, encode_frame};
