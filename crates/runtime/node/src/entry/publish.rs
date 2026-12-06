@@ -564,12 +564,7 @@ fn recorded_chain<D: Driver + 'static>(
     core: &Core<D>,
     artifact: ArtifactId,
 ) -> Option<agentrun_identity::ChainIdentity> {
-    let text = core
-        .store
-        .node()
-        .read(|view| view.metadata(&crate::entry::recorder::recorded_key(artifact)))
-        .ok()??;
-    let chain = agentrun_identity::ChainIdentity::parse(&text).ok()?;
+    let chain = recorded_of(core, artifact)?;
     let store = crate::entry::maintenance::publication_store(&core.settings).ok()?;
     match agentrun_publication::memory::sealed_chain(&store, chain, artifact) {
         Ok(_) => Some(chain),
@@ -578,6 +573,20 @@ fn recorded_chain<D: Driver + 'static>(
             None
         }
     }
+}
+
+/// The chain the startup build of `artifact` recorded its first reads over, as the node's store
+/// names it: a seed the node encoded from the checkpoint's own image, its order the prefetch list.
+fn recorded_of<D: Driver + 'static>(
+    core: &Core<D>,
+    artifact: ArtifactId,
+) -> Option<agentrun_identity::ChainIdentity> {
+    let text = core
+        .store
+        .node()
+        .read(|view| view.metadata(&crate::entry::recorder::recorded_key(artifact)))
+        .ok()??;
+    agentrun_identity::ChainIdentity::parse(&text).ok()
 }
 
 /// The disk's encode plan of a checkpoint whose hold keeps a drive's chain over the base the
@@ -1347,7 +1356,7 @@ impl<D: Driver + 'static> Engine<D> {
         // at once: linked, no byte copied.
         if recorded
             && from == JobPhase::Encoding
-            && let Some((chain, image)) = own_image(&moved)
+            && let Some((chain, image)) = own_image(core, &moved)
         {
             crate::entry::flat_build::link_image(core, chain, &image);
         }
@@ -1509,10 +1518,24 @@ pub(crate) fn published_memory_chain<D: Driver + 'static>(
     job.record.encoded.as_ref()?.memory_chain
 }
 
+/// The chain the node's publication of `artifact` made of its checkpoint's own memory image, as
+/// [`own_image`] reads it: none for any other publication, and before its encode.
+pub(crate) fn own_chain<D: Driver + 'static>(
+    core: &Core<D>,
+    artifact: &ArtifactId,
+) -> Option<agentrun_identity::ChainIdentity> {
+    let job = read_job(core, artifact).ok()??;
+    own_image(core, &job).map(|(chain, _)| chain)
+}
+
 /// The chain a job encoded from its checkpoint's own memory image, and that image: a job past
 /// its encode, of a checkpoint creates restore from, whose memory was a full image the encode
-/// made a chain of.
-fn own_image(job: &Job) -> Option<(agentrun_identity::ChainIdentity, std::path::PathBuf)> {
+/// made a chain of, or the chain its startup build recorded over that image. No other sealed
+/// chain: a diff over rounds or a layer over a served chain is not the image whole.
+fn own_image<D: Driver + 'static>(
+    core: &Core<D>,
+    job: &Job,
+) -> Option<(agentrun_identity::ChainIdentity, std::path::PathBuf)> {
     if !matches!(
         job.record.kind,
         PublicationKind::Snapshot | PublicationKind::Fork | PublicationKind::Template
@@ -1520,15 +1543,19 @@ fn own_image(job: &Job) -> Option<(agentrun_identity::ChainIdentity, std::path::
     {
         return None;
     }
-    let Some(agentrun_publication::MemoryPlan::Encode { image, .. }) = &job.record.encode.memory
-    else {
-        return None;
-    };
-    let chain = job.record.encoded.as_ref()?.memory_chain?;
-    Some((
-        chain,
-        std::path::Path::new(&job.record.directory).join(&image.image),
-    ))
+    let directory = std::path::Path::new(&job.record.directory);
+    match &job.record.encode.memory {
+        Some(agentrun_publication::MemoryPlan::Encode { image, .. }) => {
+            let chain = job.record.encoded.as_ref()?.memory_chain?;
+            Some((chain, directory.join(&image.image)))
+        }
+        Some(agentrun_publication::MemoryPlan::Sealed { file, chain })
+            if recorded_of(core, job.artifact_id) == Some(*chain) =>
+        {
+            Some((*chain, directory.join(file)))
+        }
+        _ => None,
+    }
 }
 
 /// Every chain a job encoded from its checkpoint's own image, with that image.
@@ -1546,7 +1573,7 @@ pub(crate) fn own_images<D: Driver + 'static>(
         Ok(rows) => rows
             .iter()
             .filter_map(|row| Job::of(row).ok())
-            .filter_map(|job| own_image(&job))
+            .filter_map(|job| own_image(core, &job))
             .collect(),
         Err(error) => {
             tracing::warn!(%error, "the publications' own images were not read");

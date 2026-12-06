@@ -935,7 +935,10 @@ impl<D: Driver + 'static> Engine<D> {
         let chain = checkpoint
             .memory_chain
             .as_ref()
-            .and_then(crate::entry::encode::identity_of);
+            .and_then(crate::entry::encode::identity_of)
+            // A checkpoint whose publication made a chain of its own image is that chain: its
+            // restores map the image the publication linked, and read its first reads ahead.
+            .or_else(|| crate::entry::publish::own_chain(core, &artifact_id));
         // The part an inbound running handoff's rounds filled is sealed before the plan.
         if let Some(chain) = chain {
             crate::entry::round_part::finish(core, artifact_id, chain);

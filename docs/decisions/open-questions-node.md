@@ -891,6 +891,14 @@ decode included), `agentrun_maintenance_ledger_refused_total` (jobs the maintena
 of its chain in all three.
 - The driver of each real backend reads `read_first` ahead. Its `burst_restores_at` gates the reads, and a value of 0 turns the
 read-ahead off as it turns the read advice off. The simulated backend reads nothing ahead.
+- A startup checkpoint whose build recorded its first reads is published over the recorded chain, a seed the node encoded from
+the checkpoint's own image with the order as its `prefetch`. That chain is the image's as much as an encode's is, so its image is
+linked the same way, with the recorded order as its `read_first`; no other sealed chain is (a diff over rounds or a layer over a
+served chain is not the image whole). A restore looks a checkpoint's image up by the chain its record names, which a checkpoint
+the node built and published never names, so the link served no restore of the checkpoint itself. **Reading taken**: a
+checkpoint whose publication made a chain of its own image is that chain to its restores, so the node that built a startup
+checkpoint maps its linked image and reads its recorded first reads ahead. An archive or a replica round is never such a
+checkpoint. The driver logs each read-ahead it asks.
 
 ## Found while restoring a published snapshot on another node
 

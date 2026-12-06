@@ -71,11 +71,19 @@ Not built:
   device (`memory.base` over the device, `crates/runtime/node/src/subsystems/local.rs`). So the
   settling loop's choice waits for remote parts to be built. The part store and the flatten
   job it would use exist.
-- **The read-ahead criterion waits for a recorded order.** Every encode of a memory chain writes
-  an empty `prefetch` (`crates/runtime/publication/src/memory.rs`), so an image's `read_first`
-  is empty and a restore reads nothing ahead outside tests. The recorded order is issue 0011's
-  recorder. Until it exists, a real-backend run of the read-ahead would need a hand-written
-  `read_first`.
+- **The read-ahead criterion waited for a recorded order (met 2026-12-06).** Issue 0011's recorder
+  gives a startup checkpoint's chain its recorded first reads. Running it on real Firecracker found
+  two gaps, now closed: the publication takes the recorded chain as a sealed plan, which the link
+  of a checkpoint's own image did not take, so nothing was linked; and a restore of a checkpoint on
+  the node that built it looked its image up by the chain its own record names, which a published
+  checkpoint's record never names, so no restore mapped the linked image. A recorded chain's image
+  is now linked, and a checkpoint whose publication made a chain of its own image is that chain to
+  its restores. `r2.startup.read-ahead` (one node, real Firecracker): the recorder settled at 277
+  runs (6,192 pages), the image was linked with them as `read_first`, and the restore mapped it and
+  asked 66 runs of 25.8 MB ahead (219 steps).
+- **Elsewhere the build waits for objects nothing fetches.** A node that did not build the
+  checkpoint decodes a chain only once it holds its objects whole, and no loop fills them: the
+  lay-out and hydration of pushed startup checkpoints are not built (issue 0039).
 
 ## Proposed solution
 
@@ -96,8 +104,8 @@ None. Without a build the catalog serves only images a test installs.
 - [x] A decode takes a background charge of the maintenance ledger and waits for the next pass when the ledger has no room.
 - [x] A chain whose older generations have an image is served by that image and a filled part of the newer ones, built without
   decoding the whole chain again.
-- [ ] A restore of an image reads its `read_first` runs ahead on a real backend. Built for both backends; not yet run on a
-  KVM host.
+- [x] A restore of an image reads its `read_first` runs ahead on a real backend (`r2.startup.read-ahead` on Firecracker,
+  2026-12-06).
 
 ## References
 

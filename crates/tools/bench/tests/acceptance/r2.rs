@@ -27,6 +27,7 @@ pub fn catalog() -> Vec<Scenario> {
     vec![
         Scenario::run("r2.e2b.sdk", "R2", "The pinned E2B SDK creates, lists, runs and kills through the facade of a cell", e2b_sdk),
         Scenario::run("r2.startup.recorded", "R2", "A startup checkpoint prepared through the cell publishes the order its recorder read its memory in, and a startup restore runs", startup_recorded).within(Duration::from_secs(420)),
+        Scenario::run("r2.startup.read-ahead", "R2", "A startup checkpoint's image, linked once its publication encodes its chain, is mapped by its node's restores, which read its recorded first reads ahead", startup_read_ahead).within(Duration::from_secs(420)),
         Scenario::run("r2.warm-stock.frozen-takes", "R2", "Takes of frozen stock under a burst", warm_frozen),
         Scenario::linux("r2.warm-stock.live-mounts", "R2", "A take with live mounts", "live mounts are an NFSv3 gateway and rclone mounted inside a real guest; the simulated guest mounts nothing"),
         Scenario::run("r2.cell-lifecycle.boot", "R2", "A create placed on one of three nodes through either of two replicas", cell_boot),
@@ -117,6 +118,62 @@ fn e2b_sdk() -> Outcome {
 /// that plays that order back.
 fn startup_recorded() -> Outcome {
     let cell = cell(2, 1)?;
+    let (client, template) = prepare_startup(&cell)?;
+    startup_recorded_over(&cell, &client, &template)
+}
+
+/// A startup checkpoint prepared through a cell of one node, then restored there. Over a real
+/// backend the build's publication made a chain of the checkpoint's own image, its recorded first
+/// reads as its order, and linked that image as a flat memory image: the restore maps it, and the
+/// driver asks the recorded first reads of the page cache ahead.
+fn startup_read_ahead() -> Outcome {
+    let cell = cell(1, 1)?;
+    let (client, template) = prepare_startup(&cell)?;
+    let node = &cell.nodes[0];
+    if crate::real::is_real() {
+        crate::node::until(
+            "the build's node links the checkpoint's image as a flat memory image",
+            Duration::from_secs(30),
+            || node.control_log_holds("a checkpoint's image is linked as a flat memory image"),
+        )?;
+    }
+    cell.block_on(async {
+        let request: CreateSandboxRequest = model(json!({"source": {
+            "kind": "restore", "from": {"kind": "startup"}, "template": template.to_string()
+        }}))?;
+        let created = client
+            .create_sandbox(&request)
+            .await
+            .ctx("a startup restore over the linked image")?;
+        let id = id_of(&created)?;
+        let (code, out) = exec(&client, &id, &["/bin/echo", "mapped"]).await?;
+        ensure!(
+            code == 0 && out == "mapped\n",
+            "echo answered {code} {out:?}"
+        );
+        Ok::<_, String>(())
+    })?;
+    if !crate::real::is_real() {
+        return Ok(());
+    }
+    let asked = || node.log_lines("control", "an image's first reads are asked ahead");
+    crate::node::until(
+        "the restore reads the image's recorded first reads ahead",
+        Duration::from_secs(30),
+        || {
+            asked()
+                .iter()
+                .any(|line| !line.contains("steps=0") && !line.contains("bytes=0"))
+        },
+    )
+    .map_err(|error| format!("{error}; the node's read-aheads: {:?}", asked()))
+}
+
+/// Registers the template `base` and prepares its startup checkpoint through the cell; answers a
+/// client of the cell and the template's name.
+fn prepare_startup(
+    cell: &Cell,
+) -> Result<(agentrun_sdk::Client, agentrun_sdk::TemplateName), String> {
     cell.register_envd_template("base", "0.2.0")?;
     let tenant = cell.tenant.ok_or("the cell names no tenant `acme`")?;
     let template = agentrun_sdk::TemplateName::new(tenant, "base").ctx("template name")?;
@@ -152,6 +209,15 @@ fn startup_recorded() -> Outcome {
         );
         Ok(())
     })?;
+    Ok((client, template))
+}
+
+/// The rest of [`startup_recorded`] over the prepared checkpoint of `template`.
+fn startup_recorded_over(
+    cell: &Cell,
+    client: &agentrun_sdk::Client,
+    template: &agentrun_sdk::TemplateName,
+) -> Outcome {
     let mut recorded = Vec::new();
     for document in memory_chains(&cell.root.join("origin").join("objects"))? {
         let runs = document.prefetch.len();
@@ -180,7 +246,7 @@ fn startup_recorded() -> Outcome {
             })
             .ok_or("no node logged the build's recorded reads")?;
         let name = &cell.nodes[built].setup.name;
-        let answer = crate::rest::evacuate(&cell, name, 30)?;
+        let answer = crate::rest::evacuate(cell, name, 30)?;
         ensure!(
             answer.status < 300,
             "the evacuation of {name} is refused: {} {}",
@@ -200,7 +266,7 @@ fn startup_recorded() -> Outcome {
             .await
             .ctx("a startup restore")?;
         let id = id_of(&created)?;
-        let (code, out) = exec(&client, &id, &["/bin/echo", "restored"]).await?;
+        let (code, out) = exec(client, &id, &["/bin/echo", "restored"]).await?;
         ensure!(
             code == 0 && out == "restored\n",
             "echo answered {code} {out:?}"

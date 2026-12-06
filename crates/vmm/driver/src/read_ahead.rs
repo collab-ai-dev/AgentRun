@@ -119,6 +119,8 @@ fn advise(image: &Path, runs: &[ByteRun]) {
     let Ok(file) = std::fs::File::open(image) else {
         return;
     };
+    let started = std::time::Instant::now();
+    let (mut steps_asked, mut bytes) = (0u64, 0u64);
     for step in steps(runs) {
         let _ = rustix::fs::fadvise(
             &file,
@@ -126,7 +128,18 @@ fn advise(image: &Path, runs: &[ByteRun]) {
             std::num::NonZeroU64::new(step.len),
             rustix::fs::Advice::WillNeed,
         );
+        steps_asked += 1;
+        bytes = bytes.saturating_add(step.len);
     }
+    // The advice only asks the page cache: the reads run on after it answers.
+    tracing::info!(
+        image = %image.display(),
+        runs = runs.len(),
+        steps = steps_asked,
+        bytes,
+        took_ms = started.elapsed().as_millis(),
+        "an image's first reads are asked ahead"
+    );
 }
 
 #[cfg(not(target_os = "linux"))]

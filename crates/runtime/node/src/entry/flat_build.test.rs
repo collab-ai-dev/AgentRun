@@ -427,6 +427,69 @@ fn a_checkpoint_whose_chain_its_publication_encoded_from_its_image_is_linked_at_
 }
 
 #[test]
+fn a_recorded_checkpoint_s_image_is_linked_and_reads_its_order_first() {
+    let node = whole_memory_node();
+    let (artifact, image) = snapshot(&node);
+    // The startup build's recorder encoded the image as a seed and named its first reads in a
+    // chain of their own, which the publication takes as the checkpoint's sealed chain.
+    let seed = encode_own(&node, artifact, &image);
+    let store = crate::entry::maintenance::publication_store(&node.settings).unwrap();
+    let chain = agentrun_publication::memory::with_prefetch(
+        &store,
+        seed,
+        vec![agentrun_artifact_format::PageRun {
+            first_page: 1,
+            pages: 2,
+        }],
+    )
+    .unwrap()
+    .identity();
+    node.engine()
+        .store()
+        .node()
+        .write(agentrun_node_store::WriterUse::Metadata, |txn| {
+            txn.put_metadata(
+                &crate::entry::recorder::recorded_key(artifact),
+                &chain.to_string(),
+            )
+        })
+        .unwrap();
+    publish(&node, artifact, chain);
+
+    let offer = node
+        .engine()
+        .core
+        .plan_flat(Some(chain))
+        .expect("the recorded checkpoint's image is offered");
+    assert_eq!(
+        offer.read_first,
+        vec![ReadRun {
+            offset: PAGE_SIZE,
+            len: 2 * PAGE_SIZE,
+        }]
+    );
+    // One image of the same generations serves the seed beneath it too.
+    assert_eq!(
+        node.engine().core.plan_flat(Some(seed)).map(|seed| seed.id),
+        Some(offer.id)
+    );
+    // A restore of the checkpoint maps the image and has the driver read the order ahead.
+    create_from(&node, artifact);
+    assert_eq!(
+        node.host.read_aheads(),
+        vec![(
+            offer.image.clone(),
+            vec![agentrun_vmm_driver::ByteRun {
+                offset: PAGE_SIZE,
+                len: 2 * PAGE_SIZE,
+            }]
+        )]
+    );
+    let view = node.engine().core.flat.view();
+    assert_eq!((view[0].chain, view[0].leases), (Some(chain), 1));
+}
+
+#[test]
 fn a_link_a_crash_left_owed_is_made_by_the_first_pass() {
     let node = whole_memory_node();
     let (artifact, image) = snapshot(&node);
