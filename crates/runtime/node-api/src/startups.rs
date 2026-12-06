@@ -23,7 +23,8 @@ use std::time::{Duration, Instant};
 
 use agentrun_identity::{ArtifactId, SandboxId, Uuid};
 use agentrun_internal_api::models as internal;
-use agentrun_node::{DistributionLevel, Engine, HeldStartup};
+use agentrun_metrics::LabelSet;
+use agentrun_node::{DistributionLevel, Engine, HeldStartup, METRICS, StartupFillState};
 use agentrun_vmm_driver::Driver;
 use parking_lot::{Condvar, Mutex};
 
@@ -151,9 +152,39 @@ impl Entry {
 struct State {
     entries: Vec<Entry>,
     worker: bool,
+    /// What this set last added to the process's checkpoints of each state.
+    reported: [i64; StartupFillState::CARDINALITY],
 }
 
 impl State {
+    /// Moves the process's checkpoints of each state by what changed of this set's.
+    fn report(&mut self) {
+        let mut counts = [0i64; StartupFillState::CARDINALITY];
+        for entry in &self.entries {
+            let state = match entry.phase {
+                StartupPhase::Wanted { .. } => StartupFillState::Wanted,
+                StartupPhase::Laying => StartupFillState::Laying,
+                StartupPhase::Held(_) => StartupFillState::Held,
+                StartupPhase::Declined(_) => StartupFillState::Declined,
+            };
+            counts[state.index()] += 1;
+        }
+        for state in [
+            StartupFillState::Wanted,
+            StartupFillState::Laying,
+            StartupFillState::Held,
+            StartupFillState::Ready,
+            StartupFillState::Declined,
+        ] {
+            let index = state.index();
+            METRICS
+                .startup_fill_checkpoints
+                .with(state)
+                .add(counts[index] - self.reported[index]);
+        }
+        self.reported = counts;
+    }
+
     fn held(&self) -> Vec<HeldStartup> {
         self.entries
             .iter()
@@ -270,6 +301,7 @@ impl PushedStartups {
             }
         }
         state.entries = entries;
+        state.report();
         let start = !state.worker
             && state
                 .entries
@@ -298,6 +330,7 @@ impl PushedStartups {
                 other => other,
             };
         }
+        state.report();
         state.held()
     }
 
@@ -368,7 +401,9 @@ impl PushedStartups {
             Some((due, index)) if due <= now => {
                 let entry = &mut state.entries[index];
                 entry.phase = StartupPhase::Laying;
-                Some(entry.clone())
+                let entry = entry.clone();
+                state.report();
+                Some(entry)
             }
             Some((due, _)) => {
                 let _ = self.wake.wait_for(&mut state, (due - now).min(IDLE));

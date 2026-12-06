@@ -39,6 +39,7 @@ use crate::engine::{Core, Engine};
 use crate::entry::maintenance::{publication, publication_store};
 use crate::error::{EngineError, Result};
 use crate::flat::GenerationNames;
+use crate::metrics::METRICS;
 use crate::subsystems::{ServedClosure, ServedDisk};
 
 /// The period of the hydration loop when nothing wakes it.
@@ -153,6 +154,8 @@ struct HydrationState {
     chains: ahash::AHashMap<(ObjectDigest, String), Arc<HeldChain>>,
     /// Their disk chains, likewise.
     disks: ahash::AHashMap<(ObjectDigest, String), Arc<HeldDisk>>,
+    /// What this engine last added to the process's waiting jobs and missing bytes.
+    reported: (i64, i64),
     woken: bool,
 }
 
@@ -326,9 +329,23 @@ impl<D: Driver + 'static> Engine<D> {
                 state.running.push((job.key.clone(), chain));
             }
             report.started += 1;
+            METRICS.hydration_fills.inc();
             self.spawn_fill(job);
         }
+        self.report(&report);
         report
+    }
+
+    /// Moves the process's waiting jobs and missing bytes by what this pass changed of this
+    /// engine's.
+    fn report(&self, report: &HydrationReport) {
+        let waiting = i64::try_from(report.waiting).unwrap_or(i64::MAX);
+        let missing = i64::try_from(report.missing_bytes).unwrap_or(i64::MAX);
+        let mut state = self.core.hydration.state.lock();
+        let (was_waiting, was_missing) = state.reported;
+        METRICS.hydration_waiting.add(waiting - was_waiting);
+        METRICS.hydration_missing_bytes.add(missing - was_missing);
+        state.reported = (waiting, missing);
     }
 
     /// The chains the runs on backings read, each with its run's tenant: the memory chain of
@@ -423,17 +440,36 @@ impl<D: Driver + 'static> Engine<D> {
                         .filter(|object| wanted(&object.fate))
                         .count()
                 };
+                let size = |digest: ObjectDigest| {
+                    job.objects
+                        .iter()
+                        .find(|asked| asked.digest == digest)
+                        .map_or(0, |asked| asked.size)
+                };
                 let filled_bytes: u64 = outcome
                     .objects
                     .iter()
                     .filter(|object| matches!(object.fate, Fate::Filled))
-                    .filter_map(|object| {
-                        job.objects
-                            .iter()
-                            .find(|asked| asked.digest == object.digest)
-                            .map(|asked| asked.size)
+                    .map(|object| size(object.digest))
+                    .sum();
+                let warmed_bytes: u64 = outcome
+                    .objects
+                    .iter()
+                    .map(|object| match object.fate {
+                        Fate::Warmed { fetched_bytes } => fetched_bytes,
+                        _ => 0,
                     })
                     .sum();
+                let cached_bytes: u64 = outcome
+                    .objects
+                    .iter()
+                    .filter(|object| matches!(object.fate, Fate::Held))
+                    .map(|object| size(object.digest))
+                    .sum();
+                METRICS
+                    .hydration_filled_bytes_total
+                    .add(filled_bytes + warmed_bytes);
+                METRICS.hydration_cached_bytes_total.add(cached_bytes);
                 let filled = count(|fate| matches!(fate, Fate::Filled));
                 let held = count(|fate| matches!(fate, Fate::Held));
                 let warmed = count(|fate| matches!(fate, Fate::Warmed { .. }));
@@ -446,6 +482,8 @@ impl<D: Driver + 'static> Engine<D> {
                     warmed,
                     unfinished,
                     filled_bytes,
+                    warmed_bytes,
+                    cached_bytes,
                     took_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
                     "a hydration fill ended"
                 );
@@ -462,6 +500,10 @@ impl<D: Driver + 'static> Engine<D> {
 
     fn fill_ended(&self, key: &str, finished: bool, ranged: bool) {
         let hydration = &self.core.hydration;
+        METRICS.hydration_fills.dec();
+        if !finished {
+            METRICS.hydration_failed_total.inc();
+        }
         {
             let mut state = hydration.state.lock();
             state.running.retain(|(running, _)| running != key);

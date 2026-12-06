@@ -1000,3 +1000,13 @@ closure's `served.json`, and the job (`rootfs-<document>`, read for the run's te
 served root's device stands on the chain alone, with no held flat base and no underlying image, so the job skips no layer and
 adds no image's layers; those parts of the design wait for template targets' jobs.
 
+
+### What the hydration metrics count
+
+[operations/metrics.md](../operations/metrics.md) names the hydration totals by a few words each ("bytes filled, bytes found
+cached, fills failed") and the pushed checkpoints by state. **Reading taken**: *bytes filled* counts what a fill brought in,
+the objects filled whole and the bytes it fetched to warm extents. *Bytes found cached* counts the objects a fill found its store
+already held whole. A *failed fill* is one the pass retries in 30 s: an object failed or was busy, no outcome came, or the
+fill's thread did not start. *Fills running*, *jobs waiting* and *bytes missing* are the node's own, summed over its engines
+where a process runs several (each engine adds what changed since its last report). A held checkpoint is never counted *ready*
+until a node reports its flat forms settled.

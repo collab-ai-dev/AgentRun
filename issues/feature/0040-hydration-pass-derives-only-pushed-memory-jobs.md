@@ -23,8 +23,9 @@ and the control process does more around them, none of which is built.
   does not carry, warmed and held for 15 minutes) and, at `disk` and `full`, the whole chain
   (`crates/runtime/node/src/entry/hydration.rs`). It derives no job of a startup build that waits, or of a held template target.
 - No hot job: the remote process answers hot fills as unserved.
-- The pass pins nothing, keeps no *kept*, *redundant* or *ordinary* standing for an eviction, measures no store budget, and
-  reports none of the fill metrics of `docs/operations/metrics.md`.
+- The pass pins nothing, keeps no *kept*, *redundant* or *ordinary* standing for an eviction, and measures no store budget.
+  It reports the fill metrics of `docs/operations/metrics.md` (`agentrun_hydration_*`, `agentrun_startup_fill_checkpoints`)
+  since 2026-12-06; the `ready` state stays at 0 until a held checkpoint can be ready.
 - The distribution owner of pushed templates (pulls of `wanted` targets, at most 8, the 5 s to 5 minute back-off) is not built:
   only the warm-up run pulls a pushed template.
 - A laid-out checkpoint is not learned as a held manifest, and the node never states `HeldManifests` to its remote process
@@ -50,6 +51,9 @@ disk jobs, then the held manifests and the distribution owner of pushed template
       head job's warm is proved by the unit tests only.)
 - [ ] The pass admits a job only within the store's budget, and pins what running guests read.
 - [ ] A laid-out or published checkpoint is learned as a held manifest that the remote process's inventory names.
+- [x] The control process reports the hydration totals and the pushed checkpoints by state (`hydration::tests`,
+      `startups::tests`; real backend: `r2.startup.distributed`, 2026-12-06, where the node that did not build the checkpoint
+      served `agentrun_hydration_filled_bytes_total` 14,174,550 and `agentrun_startup_fill_checkpoints{state="held"}` 1).
 
 ## References
 

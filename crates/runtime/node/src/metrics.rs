@@ -38,6 +38,22 @@ pub enum CheckOutcome {
     Missed,
 }
 
+/// Where a pushed startup checkpoint of the node's class stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "state")]
+pub enum StartupFillState {
+    /// Its lay-out is due.
+    Wanted,
+    /// Its lay-out runs.
+    Laying,
+    /// Laid out: its jobs are filled.
+    Held,
+    /// Held, and every flat form its ask names is settled.
+    Ready,
+    /// Not laid out, for a reason.
+    Declined,
+}
+
 /// 14 edges from 10 µs to 10 s.
 pub const LANE_WAIT_EDGES: [f64; 14] = [
     0.000_01, 0.000_025, 0.000_05, 0.000_1, 0.000_25, 0.000_5, 0.001, 0.002_5, 0.01, 0.05, 0.25,
@@ -98,6 +114,21 @@ pub struct EngineMetrics {
     pub flat_memory_build_failures_total: Counter,
     /// Maintenance jobs the maintenance ledger refused: no room, or a foreground job waiting.
     pub maintenance_ledger_refused_total: Counter,
+    /// Hydration fills running.
+    pub hydration_fills: Gauge,
+    /// Hydration jobs the last pass left waiting.
+    pub hydration_waiting: Gauge,
+    /// The bytes the last pass's jobs lacked.
+    pub hydration_missing_bytes: Gauge,
+    /// The bytes hydration fills brought in: objects filled whole and extents warmed.
+    pub hydration_filled_bytes_total: Counter,
+    /// The bytes of the objects a hydration fill found its store held whole already.
+    pub hydration_cached_bytes_total: Counter,
+    /// Hydration fills that did not finish: an object failed or was busy, no outcome came, or
+    /// the fill's thread did not start.
+    pub hydration_failed_total: Counter,
+    /// Pushed startup checkpoints of the node's class, by state.
+    pub startup_fill_checkpoints: Gauge<StartupFillState, { StartupFillState::CARDINALITY }>,
 }
 
 impl std::fmt::Debug for EngineMetrics {

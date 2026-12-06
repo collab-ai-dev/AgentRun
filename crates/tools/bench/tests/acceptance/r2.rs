@@ -237,6 +237,27 @@ fn startup_distributed() -> Outcome {
         )
         .map_err(|error| format!("{error}; its fills: {:?}", lines("a hydration fill")))?;
         eprintln!("the fills: {:?}", lines("a hydration fill ended"));
+        // Its metrics count the fills and the held checkpoint.
+        let token = std::fs::read_to_string(other.root.join("control.token"))
+            .map_err(|error| format!("the node's control token: {error}"))?;
+        let scraped = crate::raw::call(other.api, "GET", "/metrics", token.trim(), &[], None)?;
+        let text = scraped.body.as_str().unwrap_or_default();
+        let value = |series: &str| {
+            text.lines()
+                .find_map(|line| line.strip_prefix(series)?.trim().parse::<f64>().ok())
+        };
+        let (filled, held) = (
+            value("agentrun_hydration_filled_bytes_total"),
+            value("agentrun_startup_fill_checkpoints{state=\"held\"}"),
+        );
+        ensure!(
+            scraped.status == 200
+                && filled.is_some_and(|bytes| bytes > 0.0)
+                && held.is_some_and(|count| count >= 1.0),
+            "the node's metrics count no fill or no held checkpoint: {} filled {filled:?} held {held:?}",
+            scraped.status
+        );
+        eprintln!("its metrics: filled bytes {filled:?}, held checkpoints {held:?}");
         let name = &cell.nodes[built].setup.name;
         let answer = crate::rest::evacuate(&cell, name, 30)?;
         ensure!(

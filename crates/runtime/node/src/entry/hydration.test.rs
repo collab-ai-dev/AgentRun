@@ -232,6 +232,10 @@ fn a_startup_below_full_fills_only_its_head_and_one_built_here_nothing() {
 
 #[test]
 fn a_job_whose_fill_did_not_finish_waits_before_it_runs_again() {
+    let (filled, failed_before) = (
+        METRICS.hydration_filled_bytes_total.value(),
+        METRICS.hydration_failed_total.value(),
+    );
     let pushed = pushed();
     let mut origin = pushed.objects.clone();
     let document = {
@@ -265,6 +269,7 @@ fn a_job_whose_fill_did_not_finish_waits_before_it_runs_again() {
     let report = engine.hydrate();
     assert_eq!((report.complete, report.waiting, report.started), (1, 1, 0));
     assert_eq!(node.remote.fills.lock().len(), 2);
+    assert_eq!(engine.core.hydration.state.lock().reported.0, 1);
     // Its retry due, it runs again.
     engine
         .core
@@ -276,6 +281,10 @@ fn a_job_whose_fill_did_not_finish_waits_before_it_runs_again() {
         .for_each(|due| *due = Instant::now());
     assert_eq!(engine.hydrate().started, 1);
     settled(engine);
+    // The head's bytes are counted filled, and each unfinished fill failed; other tests fill
+    // beside this one, so the totals only grew.
+    assert!(METRICS.hydration_filled_bytes_total.value() > filled);
+    assert!(METRICS.hydration_failed_total.value() > failed_before);
 }
 
 #[test]

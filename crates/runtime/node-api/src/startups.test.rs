@@ -218,3 +218,43 @@ fn a_declined_checkpoint_is_kept_with_its_reason_and_one_of_another_class_is_not
     assert_eq!(phases.len(), 1);
     assert!(matches!(&phases[0].1, StartupPhase::Declined(reason) if reason.contains("memory")));
 }
+
+#[test]
+fn the_set_reports_its_checkpoints_by_state_as_they_move() {
+    let startups = PushedStartups::new();
+    let (one, two) = (artifact_text(1), artifact_text(2));
+    let now = Instant::now();
+    let mut class = class();
+    let _ = startups.apply(
+        &[template("full", vec![startup(&one, 1), startup(&two, 1)])],
+        &class,
+        now,
+    );
+    let reported = |startups: &PushedStartups| startups.state.lock().reported;
+    let at = |state: StartupFillState| state.index();
+    assert_eq!(reported(&startups)[at(StartupFillState::Wanted)], 2);
+    let entry = startups.next_due_at(now).unwrap();
+    assert_eq!(reported(&startups)[at(StartupFillState::Wanted)], 1);
+    assert_eq!(reported(&startups)[at(StartupFillState::Laying)], 1);
+    let _ = startups.laid(
+        &entry,
+        StartupPhase::Held(HeldStartup::built_here(
+            agentrun_identity::ArtifactId::parse(&entry.startup.artifact_id).unwrap(),
+            DistributionLevel::Full,
+        )),
+    );
+    assert_eq!(reported(&startups)[at(StartupFillState::Held)], 1);
+    assert_eq!(reported(&startups)[at(StartupFillState::Laying)], 0);
+    // The node loses its memory plane: both are declined; none is ready.
+    class.memory_plane = false;
+    let _ = startups.apply(
+        &[template("full", vec![startup(&one, 1), startup(&two, 1)])],
+        &class,
+        now,
+    );
+    assert_eq!(reported(&startups), {
+        let mut counts = [0; StartupFillState::CARDINALITY];
+        counts[at(StartupFillState::Declined)] = 2;
+        counts
+    });
+}
