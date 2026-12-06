@@ -84,6 +84,9 @@ Keys whose owning page gives the behavior but not the key, with their defaults:
 | `hydration.max_bytes` | 0 = min(fs/4, 1 TiB) | Bytes the hydration store may hold, beyond objects a running guest reads | same |
 | `hydration.automatic` | true | Fill each running guest's chains; off, they are left to their origins | same |
 | `hydration.max_fills` | 8 | Fills at once | same |
+| `hydration.hot_cap_bytes` | 32 MiB | The most bytes one hot fill warms of a chain's plan | same |
+| `hydration.hot_budget_bytes` | 10 GiB | The bytes the hot entries may hold in the sparse cache | same |
+| `hydration.hot_idle_days` | 10 | Days a hot entry stays while its template does not start | same |
 
 ### Storage
 

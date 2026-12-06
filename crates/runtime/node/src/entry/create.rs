@@ -165,6 +165,8 @@ impl<D: Driver + 'static> Engine<D> {
             }
         };
         let _lock = core.lock(sandbox, Access::Mutate)?;
+        // While a create runs, hydration passes gather the sandboxes that start.
+        let _running = core.hydration.create_running();
         if let Some(outcome) = self.dedup(request, options)? {
             return Ok(outcome);
         }
@@ -196,6 +198,14 @@ impl<D: Driver + 'static> Engine<D> {
                 })
             }
         };
+        if created.is_ok() {
+            // A start of a template, or of a checkpoint, keeps its hot data from going idle.
+            core.hydration.started(match &request.source {
+                StartSource::Template { reference } => reference.clone(),
+                StartSource::Checkpoint { artifact_id } => artifact_id.to_string(),
+                StartSource::Startup { template } => template.clone(),
+            });
+        }
         if created.is_err() && !options.is_empty() {
             // A start that left no run gives back what it bound; a quarantined one keeps it
             // until its kill.

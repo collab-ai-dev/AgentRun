@@ -61,6 +61,13 @@ pub struct EngineSettings {
     /// `hydration.max_bytes`: what the hydration store may hold beyond the objects running
     /// guests read; 0 is a quarter of its filesystems, at most 1 TiB.
     pub hydration_max_bytes: u64,
+    /// The most bytes one hot fill warms of its chain's plan (`hydration.hot_cap_bytes`).
+    pub hydration_hot_cap_bytes: u64,
+    /// The bytes the hot entries may hold in the sparse cache (`hydration.hot_budget_bytes`).
+    pub hydration_hot_budget_bytes: u64,
+    /// How long a hot entry stays while nothing of its template starts
+    /// (`hydration.hot_idle_days`).
+    pub hydration_hot_idle: Duration,
     /// `node.managed`.
     pub managed: bool,
     /// `node.max_sandboxes`.
@@ -245,6 +252,9 @@ impl EngineSettings {
             hydration_automatic: true,
             hydration_max_fills: 8,
             hydration_max_bytes: 0,
+            hydration_hot_cap_bytes: 32 << 20,
+            hydration_hot_budget_bytes: 10 << 30,
+            hydration_hot_idle: Duration::from_secs(10 * 24 * 60 * 60),
             managed: false,
             max_sandboxes: 4_096,
             max_concurrent_restores: 1_024,

@@ -28,7 +28,8 @@ pub fn catalog() -> Vec<Scenario> {
         Scenario::run("r2.e2b.sdk", "R2", "The pinned E2B SDK creates, lists, runs and kills through the facade of a cell", e2b_sdk),
         Scenario::run("r2.startup.recorded", "R2", "A startup checkpoint prepared through the cell publishes the order its recorder read its memory in, and a startup restore runs", startup_recorded).within(Duration::from_secs(420)),
         Scenario::run("r2.startup.read-ahead", "R2", "A startup checkpoint's image, linked once its publication encodes its chain, is mapped by its node's restores, which read its recorded first reads ahead", startup_read_ahead).within(Duration::from_secs(420)),
-        Scenario::run("r2.startup.distributed", "R2", "A template distributed full with a flat memory image: the node that did not build its startup checkpoint lays it out, fills its memory chain whole, decodes it, and its restore maps the image", startup_distributed).within(Duration::from_secs(600)),
+        Scenario::run("r2.startup.distributed", "R2", "A template distributed full with a flat memory image: the node that did not build its startup checkpoint lays it out, fills its memory chain whole, decodes it, reports it ready, and its restore maps the image", startup_distributed).within(Duration::from_secs(600)),
+        Scenario::run("r2.startup.hot", "R2", "A template distributed hot: the node that did not build its startup checkpoint warms its memory playback plan into the sparse cache, holds it in its ledger of hot entries, and a startup restore runs there", startup_hot).within(Duration::from_secs(600)),
         Scenario::run("r2.hydration.running", "R2", "A startup restore on the node that did not build the checkpoint runs over the remote process's devices, and that node fills the running memory and disk chains whole into its hydration store", hydration_running).within(Duration::from_secs(600)),
         Scenario::run("r2.warm-stock.frozen-takes", "R2", "Takes of frozen stock under a burst", warm_frozen),
         Scenario::linux("r2.warm-stock.live-mounts", "R2", "A take with live mounts", "live mounts are an NFSv3 gateway and rclone mounted inside a real guest; the simulated guest mounts nothing"),
@@ -173,7 +174,8 @@ fn startup_read_ahead() -> Outcome {
 
 /// A template distributed `full` with `flat_memory` on a cell of two nodes: on real hardware the
 /// node that did not build its startup checkpoint lays it out, fills its memory chain whole into
-/// its hydration store and decodes it, fills its disk chain whole, and pulls the template ahead;
+/// its hydration store and decodes it, reports it ready, fills its disk chain whole, and pulls
+/// the template ahead;
 /// with the builder drained, a startup restore lands there and reads the decoded image's first
 /// reads ahead.
 fn startup_distributed() -> Outcome {
@@ -209,6 +211,12 @@ fn startup_distributed() -> Outcome {
                 "decodes its memory chain into a flat image",
                 "a flat memory image is built",
                 180,
+            ),
+            // Its one asked flat form, the memory image, is settled: the checkpoint is ready.
+            (
+                "reports the checkpoint ready",
+                "a pushed startup checkpoint is ready",
+                60,
             ),
         ] {
             crate::node::until(
@@ -247,18 +255,18 @@ fn startup_distributed() -> Outcome {
             text.lines()
                 .find_map(|line| line.strip_prefix(series)?.trim().parse::<f64>().ok())
         };
-        let (filled, held) = (
+        let (filled, ready) = (
             value("agentrun_hydration_filled_bytes_total"),
-            value("agentrun_startup_fill_checkpoints{state=\"held\"}"),
+            value("agentrun_startup_fill_checkpoints{state=\"ready\"}"),
         );
         ensure!(
             scraped.status == 200
                 && filled.is_some_and(|bytes| bytes > 0.0)
-                && held.is_some_and(|count| count >= 1.0),
-            "the node's metrics count no fill or no held checkpoint: {} filled {filled:?} held {held:?}",
+                && ready.is_some_and(|count| count >= 1.0),
+            "the node's metrics count no fill or no ready checkpoint: {} filled {filled:?} ready {ready:?}",
             scraped.status
         );
-        eprintln!("its metrics: filled bytes {filled:?}, held checkpoints {held:?}");
+        eprintln!("its metrics: filled bytes {filled:?}, ready checkpoints {ready:?}");
         // The distribution owner pulled the pushed template ahead of any create of it.
         let pulled = || lines("a pushed template's pull ended");
         crate::node::until(
@@ -317,6 +325,119 @@ fn startup_distributed() -> Outcome {
         },
     )
     .map_err(|error| format!("{error}; the node's read-aheads: {:?}", asked()))
+}
+
+/// A template distributed `hot` on a cell of two nodes: on real hardware the node that did not
+/// build its startup checkpoint lays it out and warms its memory chain's playback plan into the
+/// sparse cache, cut at `hydration.hot_cap_bytes`, and runs its disk chain's hot fill; its
+/// metrics count the hot entries; with the builder drained, a startup restore lands there.
+fn startup_hot() -> Outcome {
+    let cell = cell(2, 1)?;
+    let (client, template) = prepare_startup(&cell)?;
+    cell.block_on(async {
+        let request: agentrun_sdk::models::TemplateDistributionRequest =
+            model(json!({"level": "hot"}))?;
+        client
+            .set_template_distribution(&template, &request)
+            .await
+            .ctx("distribute the template hot")?;
+        Ok::<_, String>(())
+    })?;
+    let restorer = if crate::real::is_real() {
+        let built = cell
+            .nodes
+            .iter()
+            .position(|node| {
+                node.control_log_holds("a startup checkpoint's first reads are recorded")
+            })
+            .ok_or("no node logged the build's recorded reads")?;
+        let other = &cell.nodes[1 - built];
+        let lines = |what: &str| other.log_lines("control", what);
+        let warmed = |prefix: &str| {
+            lines("a hot fill ended").into_iter().any(|line| {
+                line.contains(&format!("key=\"{prefix}-sha256:"))
+                    && !line.contains("ranges=0")
+                    && !line.contains("fetched_bytes=0 ")
+            })
+        };
+        // No served disk records its reads yet, so the disk chain's record is empty and its hot
+        // fill ends with nothing to warm.
+        let ended = |prefix: &str| {
+            lines("a hot fill ended")
+                .iter()
+                .any(|line| line.contains(&format!("key=\"{prefix}-sha256:")))
+        };
+        crate::node::until(
+            "the node that did not build the checkpoint warms its memory chain hot",
+            Duration::from_secs(240),
+            || warmed("hot-memory") && ended("hot-rootfs"),
+        )
+        .map_err(|error| {
+            format!(
+                "{error}; its lay-outs: {:?}; its hot fills: {:?}; its fills: {:?}",
+                lines("a pushed startup checkpoint"),
+                lines("a hot fill"),
+                lines("a hydration fill"),
+            )
+        })?;
+        eprintln!("its hot fills: {:?}", lines("a hot fill ended"));
+        let token = std::fs::read_to_string(other.root.join("control.token"))
+            .map_err(|error| format!("the node's control token: {error}"))?;
+        let scraped = crate::raw::call(other.api, "GET", "/metrics", token.trim(), &[], None)?;
+        let text = scraped.body.as_str().unwrap_or_default();
+        let value = |series: &str| {
+            text.lines()
+                .find_map(|line| line.strip_prefix(series)?.trim().parse::<f64>().ok())
+        };
+        let (entries, held, budget) = (
+            value("agentrun_hot_entries"),
+            value("agentrun_hot_held_bytes"),
+            value("agentrun_hot_budget_bytes"),
+        );
+        ensure!(
+            scraped.status == 200
+                && entries.is_some_and(|count| count >= 1.0)
+                && held.is_some_and(|bytes| bytes > 0.0)
+                && budget.is_some_and(|bytes| bytes > 0.0),
+            "the node's metrics count no hot entry: {} entries {entries:?} held {held:?} budget {budget:?}",
+            scraped.status
+        );
+        eprintln!("its hot metrics: entries {entries:?}, held bytes {held:?}, budget {budget:?}");
+        // No flat form is heeded at `hot`: the held checkpoint is ready at once.
+        ensure!(
+            !lines("a pushed startup checkpoint is ready").is_empty(),
+            "the held checkpoint is not reported ready"
+        );
+        let name = &cell.nodes[built].setup.name;
+        let answer = crate::rest::evacuate(&cell, name, 30)?;
+        ensure!(
+            answer.status < 300,
+            "the evacuation of {name} is refused: {} {}",
+            answer.status,
+            answer.body
+        );
+        Some(1 - built)
+    } else {
+        None
+    };
+    cell.block_on(async {
+        let request: CreateSandboxRequest = model(json!({"source": {
+            "kind": "restore", "from": {"kind": "startup"}, "template": template.to_string()
+        }}))?;
+        let created = client
+            .create_sandbox(&request)
+            .await
+            .ctx("a startup restore on the node that did not build the checkpoint")?;
+        let id = id_of(&created)?;
+        let (code, out) = exec(&client, &id, &["/bin/echo", "hot"]).await?;
+        ensure!(code == 0 && out == "hot\n", "echo answered {code} {out:?}");
+        Ok::<_, String>(())
+    })?;
+    if let Some(restorer) = restorer {
+        let prefaults = cell.nodes[restorer].log_lines("remote", "a memory device's prefault");
+        eprintln!("the restore's prefaults: {prefaults:?}");
+    }
+    Ok(())
 }
 
 fn hydration_running() -> Outcome {

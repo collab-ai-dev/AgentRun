@@ -147,15 +147,29 @@ fn a_push_keeps_where_each_checkpoint_stood_and_starts_over_at_a_new_revision() 
         StartupPhase::Held(HeldStartup::built_here(artifact, DistributionLevel::Full)),
     );
     assert_eq!(held.len(), 1);
-
-    // The same set at a lower level: held stays held, at the new level.
-    let (held, start) = startups.apply(
-        &[template("head", vec![startup(&one, 1), startup(&two, 1)])],
-        &class(),
-        now,
+    // It carries the flat forms its template asks.
+    assert_eq!(
+        held[0].flat,
+        FlatAsk {
+            disk: false,
+            memory: true
+        }
     );
+
+    // The same set at a lower level, asking a flat disk and no flat memory: held stays held, at
+    // the new level and ask.
+    let mut lower = template("head", vec![startup(&one, 1), startup(&two, 1)]);
+    (lower.flat_disk, lower.flat_memory) = (true, false);
+    let (held, start) = startups.apply(&[lower], &class(), now);
     assert!(!start, "the lay-out runs already");
     assert_eq!(held[0].level, DistributionLevel::Head);
+    assert_eq!(
+        held[0].flat,
+        FlatAsk {
+            disk: true,
+            memory: false
+        }
+    );
     assert!(matches!(
         startups.phases()[1].1,
         StartupPhase::Wanted { .. }

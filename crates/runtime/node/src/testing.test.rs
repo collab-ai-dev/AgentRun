@@ -2871,6 +2871,10 @@ pub struct FakeRemote {
     /// Whether a fill waits, before it writes anything, until [`FakeRemote::release_fills`].
     pub fill_paused: Mutex<bool>,
     fill_released: parking_lot::Condvar,
+    /// The bytes the cache already holds of each hot fill's range, by key; none holds nothing.
+    pub hot_held: Mutex<BTreeMap<String, u64>>,
+    /// Every set of ranges withdrawn.
+    pub forgets: Mutex<Vec<agentrun_node_channel::records::jobs::ForgetRanges>>,
 }
 
 impl FakeRemote {
@@ -3112,11 +3116,45 @@ impl crate::subsystems::RemoteStore for FakeRemote {
                 }
             })
             .collect();
+        // A hot fill warms one range of 64 KiB, named by its key.
+        let hot = job.hot.as_ref().map(|_| {
+            let digest = agentrun_identity::ObjectDigest::of_bytes(job.key.as_bytes());
+            let held = self.hot_held.lock().get(&job.key).copied().unwrap_or(0);
+            agentrun_node_channel::records::jobs::HotOutcome {
+                ranges: vec![agentrun_node_channel::records::jobs::HotRange {
+                    kind: job.kind,
+                    source: "manifest".to_owned(),
+                    blob: agentrun_artifact_format::ObjectName::Content(digest).to_string(),
+                    digest,
+                    size: 1 << 20,
+                    extents: vec![agentrun_node_channel::records::backing::LogicalExtent {
+                        offset: 0,
+                        length: 64 << 10,
+                    }],
+                }],
+                held_bytes: held,
+                fetched_bytes: (64 << 10) - held.min(64 << 10),
+                failure: None,
+            }
+        });
         Ok(HydratorOutcome {
             version: RecordVersion::CURRENT,
             objects,
-            hot: None,
+            hot,
         })
+    }
+
+    fn forget(
+        &self,
+        ranges: &agentrun_node_channel::records::jobs::ForgetRanges,
+    ) -> Result<u64, BoxError> {
+        self.forgets.lock().push(ranges.clone());
+        Ok(ranges
+            .ranges
+            .iter()
+            .flat_map(|range| &range.extents)
+            .map(|extent| extent.length)
+            .sum())
     }
 
     fn fills(&self) -> bool {

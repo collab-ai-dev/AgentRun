@@ -163,6 +163,76 @@ pub(crate) fn memory_chain(pages: u64) -> BuiltChain {
     }
 }
 
+/// A disk chain of two layers over a disk of `size` bytes, as its canonical text and its layer
+/// objects: the base holds 64 KiB of `0x11` at 0 and 64 KiB of `0x22` at 1 MiB; the top writes
+/// 4 KiB of `0x33` at 8 KiB and zeroes 4 KiB at 32 KiB. Its prefetch list names `prefetch`.
+pub(crate) fn disk_chain(
+    size: u64,
+    prefetch: &[(u64, u64)],
+) -> (String, Vec<(ObjectName, Vec<u8>)>) {
+    use agentrun_artifact_format::{
+        BootstrapExtent, DiskChainDocument, DiskLayer, Extent, FilesystemProfile, RootRole,
+    };
+    use agentrun_layer_codec::{LayerEncoder, OpenLayer};
+
+    let mut lower = LayerEncoder::new(Vec::new(), size).unwrap();
+    lower.data(0, &vec![0x11u8; 64 << 10]).unwrap();
+    lower.data(1 << 20, &vec![0x22u8; 64 << 10]).unwrap();
+    let lower = lower.finish().unwrap().0;
+    let mut upper = LayerEncoder::new(Vec::new(), size).unwrap();
+    upper.data(8 << 10, &vec![0x33u8; 4 << 10]).unwrap();
+    upper.zero(32 << 10, 4 << 10).unwrap();
+    let upper = upper.finish().unwrap().0;
+    let mut lowers = Vec::new();
+    let mut objects = Vec::new();
+    for bytes in [lower, upper] {
+        let open = OpenLayer::open(bytes.as_slice()).unwrap();
+        lowers.push(DiskLayer {
+            media_type: "application/vnd.oci.image.layer.v1.tar".to_owned(),
+            name: content(&bytes),
+            encoded_size: bytes.len() as u64,
+            payload: Extent {
+                offset: 0,
+                length: bytes.len() as u64,
+            },
+            layer_size: bytes.len() as u64,
+            index: open.lsmt().index(),
+            index_entries: open.lsmt().index_entries(),
+        });
+        objects.push((content(&bytes), bytes));
+    }
+    let document = DiskChainDocument {
+        minimum_reader_major: 2,
+        subject: ObjectDigest::of_bytes(b"image"),
+        logical_block_size: 4_096,
+        virtual_size: size,
+        filesystem: FilesystemProfile::Ext4 {
+            block_size: 4_096,
+            incompat_features: 0x2c2,
+            ro_compat_features: 0x46b,
+        },
+        root: RootRole::Disk,
+        bootstrap: vec![BootstrapExtent {
+            object: lowers[0].name,
+            extent: Extent {
+                offset: 0,
+                length: 4,
+            },
+            bytes: None,
+        }],
+        lowers,
+        writable_upper_alignment: 4_096,
+        max_layer_depth: 16,
+        producer: "agentrun test".to_owned(),
+        prefetch: prefetch
+            .iter()
+            .map(|&(offset, length)| Extent { offset, length })
+            .collect(),
+    };
+    let frozen = document.freeze().unwrap();
+    (String::from_utf8(frozen.bytes().to_vec()).unwrap(), objects)
+}
+
 /// Bytes in memory as a remote source.
 #[derive(Debug, Default)]
 pub(crate) struct MemorySource {

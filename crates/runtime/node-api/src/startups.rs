@@ -16,7 +16,8 @@
 //! fill. Otherwise its root is read as a restore's would be, with no grant, and the engine writes
 //! its memory chain's document and names the objects its jobs fill; the disk is left served. A
 //! failure or a panic returns the checkpoint to *wanted*, due 30 s later. Each change of the held
-//! set is handed to the engine, which wakes its hydration pass.
+//! set is handed to the engine, with the flat forms each template asks, which wakes its hydration
+//! pass; the engine finds which held checkpoints are *ready*.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -24,7 +25,7 @@ use std::time::{Duration, Instant};
 use agentrun_identity::{ArtifactId, SandboxId, Uuid};
 use agentrun_internal_api::models as internal;
 use agentrun_metrics::LabelSet;
-use agentrun_node::{DistributionLevel, Engine, HeldStartup, METRICS, StartupFillState};
+use agentrun_node::{DistributionLevel, Engine, FlatAsk, HeldStartup, METRICS, StartupFillState};
 use agentrun_vmm_driver::Driver;
 use parking_lot::{Condvar, Mutex};
 
@@ -137,7 +138,11 @@ fn level_of(level: internal::DistributionLevel) -> DistributionLevel {
 #[derive(Clone, Debug)]
 struct Entry {
     startup: internal::RegisteredStartupRef,
+    /// The reference of the template the checkpoint starts.
+    template: String,
     level: DistributionLevel,
+    /// The settled forms its template asks.
+    flat: FlatAsk,
     phase: StartupPhase,
 }
 
@@ -262,6 +267,10 @@ impl PushedStartups {
         let mut entries: Vec<Entry> = Vec::new();
         for template in templates {
             let level = level_of(template.level);
+            let flat = FlatAsk {
+                disk: template.flat_disk,
+                memory: template.flat_memory,
+            };
             for startup in &template.startups {
                 if entries
                     .iter()
@@ -287,6 +296,7 @@ impl PushedStartups {
                     Verdict::Own => match before.map(|before| before.phase.clone()) {
                         Some(StartupPhase::Held(mut held)) => {
                             held.level = level;
+                            held.flat = flat;
                             StartupPhase::Held(held)
                         }
                         Some(phase @ (StartupPhase::Wanted { .. } | StartupPhase::Laying)) => phase,
@@ -295,7 +305,9 @@ impl PushedStartups {
                 };
                 entries.push(Entry {
                     startup: startup.clone(),
+                    template: template.artifact_id.clone(),
                     level,
+                    flat,
                     phase,
                 });
             }
@@ -325,6 +337,7 @@ impl PushedStartups {
             current.phase = match phase {
                 StartupPhase::Held(mut held) => {
                     held.level = current.level;
+                    held.flat = current.flat;
                     StartupPhase::Held(held)
                 }
                 other => other,
@@ -427,7 +440,7 @@ fn lay_out<D: Driver + 'static>(
     let artifact = ArtifactId::parse(&entry.startup.artifact_id)
         .map_err(|error| NodeApiError::invalid(format!("artifact: {error}")))?;
     if engine.holds_artifact(&artifact) {
-        return Ok(HeldStartup::built_here(artifact, entry.level));
+        return Ok(HeldStartup::built_here(artifact, entry.level).of_template(&entry.template));
     }
     let tenant = agentrun_node::node_tenant()?;
     let sandbox = SandboxId::from_uuid(tenant, Uuid::now_v7(), engine.identity().node_tag());
@@ -445,7 +458,9 @@ fn lay_out<D: Driver + 'static>(
                 format!("the checkpoint was not read: {error}"),
             )
         })?;
-    Ok(engine.lay_out_startup(artifact, entry.level, checkpoint.served.as_ref(), &disks)?)
+    Ok(engine
+        .lay_out_startup(artifact, entry.level, checkpoint.served.as_ref(), &disks)?
+        .of_template(&entry.template))
 }
 
 #[cfg(test)]

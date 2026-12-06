@@ -193,7 +193,7 @@ impl<P: fmt::Debug> fmt::Debug for DeviceDriver<P> {
 }
 
 /// The copy each granted blob is stored under, by the object its grant names.
-fn copies(grants: &[Grant]) -> Vec<(ObjectName, CopyId)> {
+pub(crate) fn copies(grants: &[Grant]) -> Vec<(ObjectName, CopyId)> {
     grants
         .iter()
         .filter_map(|g| {
@@ -205,7 +205,7 @@ fn copies(grants: &[Grant]) -> Vec<(ObjectName, CopyId)> {
         .collect()
 }
 
-fn granted(object: ObjectRef, copies: &[(ObjectName, CopyId)]) -> ObjectRef {
+pub(crate) fn granted(object: ObjectRef, copies: &[(ObjectName, CopyId)]) -> ObjectRef {
     match copies.iter().find(|(name, _)| *name == object.name) {
         Some((_, copy)) => object.with_copy(*copy),
         None => object,

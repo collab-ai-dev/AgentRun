@@ -97,6 +97,26 @@ impl<S: ByteSource> OpenLayer<S> {
         &self.source
     }
 
+    /// The bytes of the object that hold `length` decoded layer-file bytes at `offset`: those
+    /// bytes themselves, or the whole frames of a ZFile layer that hold them. `None` past the
+    /// layer file.
+    pub fn object_range(&self, offset: u64, length: u64) -> Option<std::ops::Range<u64>> {
+        let end = offset.checked_add(length)?;
+        if length == 0 || end > self.layer_size() {
+            return None;
+        }
+        let (from, to) = match &self.zfile {
+            None => (offset, end),
+            Some(zfile) => {
+                let block = u64::from(zfile.block_size());
+                let (from, _) = zfile.frame_extent(offset / block)?;
+                let (at, len) = zfile.frame_extent((end - 1) / block)?;
+                (from, at.checked_add(u64::from(len))?)
+            }
+        };
+        Some(self.payload.offset.checked_add(from)?..self.payload.offset.checked_add(to)?)
+    }
+
     /// Reads decoded layer-file bytes at `offset`.
     pub fn read_layer(&self, offset: u64, buf: &mut [u8], scratch: &mut ReadScratch) -> Result<()> {
         read_decoded(
@@ -221,6 +241,58 @@ impl<S: ByteSource> ChainReader<S> {
     /// The open layers, base first.
     pub fn layers(&self) -> &[OpenLayer<S>] {
         &self.layers
+    }
+
+    /// Where the bytes behind `length` bytes of the disk at `offset` lie, in disk order: for
+    /// each piece a layer maps as data, the layer's position and the range of its object that
+    /// holds it (whole frames of a ZFile layer). A piece no layer maps, or that reads as zero,
+    /// lies nowhere. Consecutive pieces of one object that touch are one range.
+    pub fn object_extents(
+        &self,
+        offset: u64,
+        length: u64,
+    ) -> Result<Vec<(usize, std::ops::Range<u64>)>> {
+        let end = offset
+            .checked_add(length)
+            .filter(|&end| end <= self.virtual_size);
+        let Some(end) = end else {
+            return refuse("a disk chain", Refusal::Range, "a range past the disk");
+        };
+        let mut out: Vec<(usize, std::ops::Range<u64>)> = Vec::new();
+        let mut pos = offset;
+        let mut i = self.view.partition_point(|m| m.end() * SECTOR <= pos);
+        while pos < end {
+            let Some(m) = self.view.get(i).filter(|m| m.offset() * SECTOR < end) else {
+                break;
+            };
+            let lo = pos.max(m.offset() * SECTOR);
+            let hi = end.min(m.end() * SECTOR);
+            if !m.zeroed() {
+                let position = usize::from(m.tag());
+                let media = m.media_offset() * SECTOR + (lo - m.offset() * SECTOR);
+                let range = self
+                    .layers
+                    .get(position)
+                    .and_then(|layer| layer.object_range(media, hi - lo));
+                let Some(range) = range else {
+                    return refuse("a disk chain", Refusal::Layout, "a mapping past its layer");
+                };
+                match out.last_mut() {
+                    Some((last, prior))
+                        if *last == position
+                            && range.start <= prior.end
+                            && prior.start <= range.end =>
+                    {
+                        prior.start = prior.start.min(range.start);
+                        prior.end = prior.end.max(range.end);
+                    }
+                    _ => out.push((position, range)),
+                }
+            }
+            pos = hi;
+            i += 1;
+        }
+        Ok(out)
     }
 
     /// Reads the disk's bytes at `offset` into `buf`.

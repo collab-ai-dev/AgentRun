@@ -1,0 +1,201 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use agentrun_node_channel::records::jobs::JobKind;
+
+use super::*;
+
+const MIB: u64 = 1 << 20;
+
+fn range(seed: u8, size: u64, extents: &[(u64, u64)]) -> HotRange {
+    let digest = ObjectDigest::of_bytes(&[seed]);
+    HotRange {
+        kind: JobKind::Rootfs,
+        source: "manifest".to_owned(),
+        blob: agentrun_artifact_format::ObjectName::Content(digest).to_string(),
+        digest,
+        size,
+        extents: extents
+            .iter()
+            .map(|&(offset, length)| LogicalExtent { offset, length })
+            .collect(),
+    }
+}
+
+fn outcome(ranges: Vec<HotRange>, held_bytes: u64) -> HotOutcome {
+    HotOutcome {
+        ranges,
+        held_bytes,
+        fetched_bytes: 0,
+        failure: None,
+    }
+}
+
+fn never(_: Instant) -> bool {
+    false
+}
+
+#[test]
+fn a_chunk_two_entries_name_is_held_once() {
+    let now = Instant::now();
+    let mut ledger = HotLedger::default();
+    let shared = range(1, 10 * MIB, &[(0, MIB)]);
+    ledger.filled("a", Vec::new(), &outcome(vec![shared.clone()], 0), now);
+    ledger.filled(
+        "b",
+        Vec::new(),
+        &outcome(
+            vec![
+                range(1, 10 * MIB, &[(MIB / 2, MIB)]),
+                range(2, 100, &[(0, 100)]),
+            ],
+            0,
+        ),
+        now,
+    );
+    // 0..1.5 MiB of the first object once, and the short second object.
+    assert_eq!(ledger.held_bytes(), MIB + MIB / 2 + 100);
+    assert_eq!(ledger.entries()[0].bytes, MIB);
+}
+
+#[test]
+fn a_job_is_allowed_unless_lost_idle_or_beyond_the_budget() {
+    let now = Instant::now();
+    let mut ledger = HotLedger::default();
+    assert_eq!(ledger.admit("a", MIB, 2 * MIB, now, never), Ok(()));
+    ledger.filled(
+        "a",
+        Vec::new(),
+        &outcome(vec![range(1, 10 * MIB, &[(0, MIB)])], 0),
+        now,
+    );
+    // A new key with no room for its cap is refused; a held one is allowed whatever its cap.
+    assert_eq!(
+        ledger.admit("b", 2 * MIB, 2 * MIB, now, never),
+        Err(Refused::Budget)
+    );
+    assert_eq!(ledger.admit("a", 64 * MIB, 2 * MIB, now, never), Ok(()));
+    // A fill that finds less than half of what the entry brought in loses it for an hour.
+    let filled = ledger.filled(
+        "a",
+        Vec::new(),
+        &outcome(vec![range(1, 10 * MIB, &[(0, MIB)])], MIB / 2 - 1),
+        now,
+    );
+    assert_eq!(filled, Filled::Lost);
+    assert!(ledger.entries().is_empty());
+    assert_eq!(
+        ledger.admit("a", MIB, 2 * MIB, now, never),
+        Err(Refused::Lost)
+    );
+    assert_eq!(
+        ledger.admit(
+            "a",
+            MIB,
+            2 * MIB,
+            now + LOST_FOR + Duration::from_secs(1),
+            never
+        ),
+        Ok(())
+    );
+}
+
+#[test]
+fn a_fill_that_finds_half_of_what_it_brought_in_keeps_its_entry() {
+    let now = Instant::now();
+    let mut ledger = HotLedger::default();
+    let ranges = vec![range(1, 10 * MIB, &[(0, MIB)])];
+    ledger.filled("a", Vec::new(), &outcome(ranges.clone(), 0), now);
+    assert_eq!(
+        ledger.filled("a", Vec::new(), &outcome(ranges, MIB / 2), now),
+        Filled::Held
+    );
+    assert_eq!(ledger.entries().len(), 1);
+}
+
+#[test]
+fn a_sweep_lets_go_the_underived_the_idle_then_the_longest_unused_beyond_the_budget() {
+    let epoch = Instant::now();
+    let idle = Duration::from_secs(10 * 24 * 60 * 60);
+    let mut ledger = HotLedger::default();
+    let starts = |key: &str| vec![format!("template-{key}")];
+    for (key, seed) in [("a", 1u8), ("b", 2), ("c", 3), ("d", 4)] {
+        ledger.filled(
+            key,
+            starts(key),
+            &outcome(vec![range(seed, 10 * MIB, &[(0, MIB)])], 0),
+            epoch,
+        );
+    }
+    let later = epoch + Duration::from_secs(5 * 60);
+    ledger.derived(["b", "c", "d"], later);
+    let now = epoch + UNDERIVED_FOR;
+    // "a" was not derived for ten minutes; "c" started last, "d" before it, "b" never.
+    let last_start = |starts: &[String]| match starts[0].as_str() {
+        "template-c" => Some(later),
+        "template-d" => Some(epoch + Duration::from_secs(60)),
+        _ => None,
+    };
+    let gone = ledger.sweep(now, 2 * MIB, idle, epoch, last_start);
+    let why: Vec<_> = gone.iter().map(|g| (g.key.as_str(), g.why)).collect();
+    assert_eq!(why, vec![("a", Gone::Underived), ("b", Gone::Budget)]);
+    assert!(gone.iter().all(|g| g.bytes == MIB && g.withdraw.len() == 1));
+    assert_eq!(ledger.held_bytes(), 2 * MIB);
+
+    // Ten days with no start of "d" lets it go as idle; its key is refused until it starts.
+    let much_later = epoch + Duration::from_secs(60) + idle;
+    ledger.derived(["c", "d"], much_later);
+    let gone = ledger.sweep(
+        much_later,
+        8 * MIB,
+        idle,
+        epoch,
+        |starts: &[String]| match starts[0].as_str() {
+            "template-c" => Some(much_later),
+            "template-d" => Some(epoch + Duration::from_secs(60)),
+            _ => None,
+        },
+    );
+    let why: Vec<_> = gone.iter().map(|g| (g.key.as_str(), g.why)).collect();
+    assert_eq!(why, vec![("d", Gone::Idle)]);
+    assert_eq!(
+        ledger.admit("d", MIB, 8 * MIB, much_later, never),
+        Err(Refused::Idle)
+    );
+    assert_eq!(
+        ledger.admit("d", MIB, 8 * MIB, much_later, |at| at <= much_later),
+        Ok(())
+    );
+}
+
+#[test]
+fn what_goes_is_withdrawn_less_what_a_kept_entry_names() {
+    let now = Instant::now();
+    let mut ledger = HotLedger::default();
+    ledger.filled(
+        "a",
+        Vec::new(),
+        &outcome(vec![range(1, 10 * MIB, &[(0, 4 * CHUNK)])], 0),
+        now,
+    );
+    ledger.filled(
+        "b",
+        Vec::new(),
+        &outcome(vec![range(1, 10 * MIB, &[(CHUNK, CHUNK)])], 0),
+        now + Duration::from_secs(1),
+    );
+    ledger.derived(["b"], now + UNDERIVED_FOR);
+    let gone = ledger.sweep(
+        now + UNDERIVED_FOR,
+        u64::MAX,
+        Duration::MAX,
+        now,
+        |_: &[String]| None,
+    );
+    assert_eq!(gone.len(), 1);
+    let extents: Vec<_> = gone[0].withdraw[0]
+        .extents
+        .iter()
+        .map(|e| (e.offset, e.length))
+        .collect();
+    assert_eq!(extents, vec![(0, CHUNK), (2 * CHUNK, 2 * CHUNK)]);
+}

@@ -78,7 +78,7 @@ pub use exports::ExportRequest;
 pub use flat_build::{FLAT_BUILD_TICK, FlatBuildReport};
 pub use fork::{ForkOutcome, ForkRequest};
 pub use handoff::{HandoffFailure, HandoffOutcome};
-pub use hydration::{DistributionLevel, HYDRATION_TICK, HeldStartup, HydrationReport};
+pub use hydration::{DistributionLevel, FlatAsk, HYDRATION_TICK, HeldStartup, HydrationReport};
 pub use kill::KillOutcome;
 pub use maintenance::{HeadStore, MaintenanceReport};
 pub use patch::PatchRequest;

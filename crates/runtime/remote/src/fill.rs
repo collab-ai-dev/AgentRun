@@ -12,7 +12,8 @@
 //!   file and withdraws its chunks. A publish is tried 4 times.
 //! - Each 16 KiB chunk read back from the sparse cache is checked against its CRC32C by the
 //!   broker; the whole object against its digest only where `hydration.verify_digest` is set.
-//! - Each object is reported filled, held, warmed, busy or failed.
+//! - Each object is reported filled, held, warmed, busy or failed; a hot job's plan is warmed
+//!   after them (`hot`).
 //! - A fill into the publication store refuses memory jobs, hot ranges and partial objects, and
 //!   cancels when its last caller leaves.
 
@@ -392,10 +393,18 @@ impl Fills {
                 fate,
             });
         }
-        let hot = job.hot.as_ref().map(|_| HotOutcome {
-            failure: Some("hot fills are not served by this remote process".into()),
-            ..HotOutcome::default()
-        });
+        let hot = match (&job.hot, &broker) {
+            (None, _) => None,
+            (Some(hot), Ok(broker)) => {
+                let outcome = crate::hot::warm(broker, hot, job.kind, stop).await;
+                METRICS.fill_bytes_total.add(outcome.fetched_bytes);
+                Some(outcome)
+            }
+            (Some(_), Err(error)) => Some(HotOutcome {
+                failure: Some(error.to_string()),
+                ..HotOutcome::default()
+            }),
+        };
         HydratorOutcome {
             version: RecordVersion::CURRENT,
             objects: fates,

@@ -154,6 +154,15 @@ pub trait RemoteStore: Send + Sync {
     fn cancel_fill(&self, _key: &str) -> Result<(), BoxError> {
         Ok(())
     }
+
+    /// Withdraws ranges a hot fill brought into the sparse cache; answers the bytes handed
+    /// back. A node that runs no remote process holds none.
+    fn forget(
+        &self,
+        _ranges: &agentrun_node_channel::records::jobs::ForgetRanges,
+    ) -> Result<u64, BoxError> {
+        Ok(0)
+    }
 }
 
 fn no_peer(what: &str) -> BoxError {
@@ -998,6 +1007,15 @@ impl RemoteStore for RemoteChannel {
 
     fn cancel_fill(&self, key: &str) -> Result<(), BoxError> {
         RemoteChannel::cancel_fill(self, key, FillTarget::Hydration).map_err(BoxError::new)
+    }
+
+    fn forget(
+        &self,
+        ranges: &agentrun_node_channel::records::jobs::ForgetRanges,
+    ) -> Result<u64, BoxError> {
+        RemoteChannel::forget(self, ranges)
+            .map(|forgotten| forgotten.reclaimed_bytes)
+            .map_err(BoxError::new)
     }
 }
 

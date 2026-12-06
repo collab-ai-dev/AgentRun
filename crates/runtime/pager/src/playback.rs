@@ -5,6 +5,7 @@ use std::ops::Range;
 use agentrun_artifact_format::{PAGE_SIZE, PageRun};
 
 use crate::chain::{GenerationChain, PageSource};
+use crate::fetch::PageFetch;
 
 /// The budget's default: 1 GiB (`remote_memory.playback_budget_mib`; 0 means 1 GiB).
 pub const DEFAULT_PLAYBACK_MIB: u64 = 1024;
@@ -77,6 +78,45 @@ pub fn playback_plan(
         }
     }
     plan
+}
+
+/// Where the data of `plan`'s pages lies, in plan order: for each run of pages one generation
+/// holds as data, the generation and the range of its data object that holds them (whole frames
+/// of a ZFile), from `fetch_of`, each generation's reader. Pages that read as zero, that no
+/// generation owns, or whose generation has no reader lie nowhere.
+pub fn plan_extents<'a>(
+    chain: &GenerationChain,
+    fetch_of: impl Fn(usize) -> Option<&'a PageFetch>,
+    plan: &[Range<u64>],
+) -> Vec<(usize, Range<u64>)> {
+    let mut out: Vec<(usize, Range<u64>)> = Vec::new();
+    for run in plan {
+        let mut page = run.start;
+        while page < run.end.min(chain.pages()) {
+            let (source, n) = chain.run_from(page, run.end - page);
+            if let PageSource::Data {
+                generation,
+                data_page,
+            } = source
+                && let Some(range) =
+                    fetch_of(generation).and_then(|fetch| fetch.object_range(data_page, n))
+            {
+                match out.last_mut() {
+                    Some((last, prior))
+                        if *last == generation
+                            && range.start <= prior.end
+                            && prior.start <= range.end =>
+                    {
+                        prior.start = prior.start.min(range.start);
+                        prior.end = prior.end.max(range.end);
+                    }
+                    _ => out.push((generation, range)),
+                }
+            }
+            page += n;
+        }
+    }
+    out
 }
 
 /// The pages of `run` the chain's generations own.

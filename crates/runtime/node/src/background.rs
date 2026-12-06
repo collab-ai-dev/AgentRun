@@ -211,6 +211,7 @@ impl<D: Driver + 'static> Engine<D> {
         threads.push(self.spawn("engine-hydration", &stopper, |engine, stopper| {
             let mut swept = Instant::now();
             while !stopper.stopped() {
+                let began = Instant::now();
                 let report = engine.hydrate();
                 if report.started > 0 || report.cancelled > 0 {
                     tracing::debug!(?report, "a hydration pass ended");
@@ -224,6 +225,11 @@ impl<D: Driver + 'static> Engine<D> {
                     && !stopper.stopped()
                     && !engine.wait_hydration(HYDRATION_SLICE)
                 {}
+                // While starts are hot, the sandboxes that start meanwhile gather for one pass.
+                let spacing = engine.hydration_spacing(began, Instant::now());
+                if !spacing.is_zero() && stopper.wait(spacing) {
+                    break;
+                }
             }
         })?);
 

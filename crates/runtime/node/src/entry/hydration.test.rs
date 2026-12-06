@@ -22,8 +22,13 @@ struct Pushed {
 }
 
 fn pushed() -> Pushed {
+    pushed_with(&[7, 9])
+}
+
+/// [`pushed`], each generation's pages filled with the byte `fills` names.
+fn pushed_with(fills: &[u8]) -> Pushed {
     let builder = FakeNode::new();
-    let chain = memory_chain(&builder, true, &[7, 9]);
+    let chain = memory_chain(&builder, true, fills);
     let dir = builder.settings.data_dir.join("published").join("objects");
     let document_name =
         ObjectName::Content(ObjectDigest::from_bytes(*chain.as_bytes())).to_string();
@@ -550,7 +555,10 @@ fn with_disk(
 fn a_held_checkpoint_s_disk_jobs_follow_its_memory_jobs_as_its_level_says() {
     for (level, expected) in [
         (DistributionLevel::Head, vec!["memory-head", "rootfs-head"]),
-        (DistributionLevel::Hot, vec!["memory-head", "rootfs-head"]),
+        (
+            DistributionLevel::Hot,
+            vec!["memory-head", "rootfs-head", "hot-memory", "hot-rootfs"],
+        ),
         (
             DistributionLevel::Disk,
             vec!["memory-head", "rootfs-head", "rootfs"],
@@ -578,7 +586,7 @@ fn a_held_checkpoint_s_disk_jobs_follow_its_memory_jobs_as_its_level_says() {
         let want: Vec<String> = expected
             .iter()
             .map(|prefix| match *prefix {
-                "memory-head" | "memory" => format!("{prefix}-{}", pushed.chain),
+                "memory-head" | "memory" | "hot-memory" => format!("{prefix}-{}", pushed.chain),
                 _ => format!("{prefix}-{document}"),
             })
             .collect();
@@ -804,4 +812,334 @@ fn a_running_guest_s_chain_fills_beyond_the_budget_its_reads_are_not_counted_in(
     settled(engine);
     assert_eq!(engine.hydrate().complete, 1);
     engine.kill(id, crate::testing::mutation()).unwrap();
+}
+
+#[test]
+fn a_hot_checkpoint_s_chains_are_warmed_held_for_an_hour_and_kept_in_the_ledger() {
+    let mut pushed = pushed();
+    let (node, _) = hydrating_with(&pushed.objects, |settings| {
+        settings.hydration_hot_cap_bytes = 1 << 20;
+        settings.hydration_hot_budget_bytes = 1 << 30;
+    });
+    let engine = node.engine();
+    let (disk, document, _) = with_disk(&node, &mut pushed);
+    let held = engine
+        .lay_out_startup(
+            artifact(),
+            DistributionLevel::Hot,
+            Some(&pushed.served),
+            &[disk],
+        )
+        .unwrap()
+        .of_template("base");
+    engine.hold_startups(vec![held]);
+    let (memory_key, disk_key) = (
+        format!("hot-memory-{}", pushed.chain),
+        format!("hot-rootfs-{document}"),
+    );
+    // A chain's jobs fill one at a time: passes run until every job has had its fill.
+    let until = Instant::now() + Duration::from_secs(10);
+    while engine.core.hydration.state.lock().hot.entries().len() < 2 {
+        assert!(Instant::now() < until, "the hot jobs did not fill");
+        engine.hydrate();
+        settled(engine);
+    }
+    let fills = node.remote.fills.lock().clone();
+    for key in [&memory_key, &disk_key] {
+        let fill = fills.iter().find(|fill| &fill.key == key).unwrap();
+        assert!(fill.objects.is_empty());
+        let cap = match fill.hot.as_ref().unwrap() {
+            HotJob::Disk {
+                cap_bytes, hint, ..
+            } => {
+                assert!(hint.is_empty(), "the chain's own record");
+                *cap_bytes
+            }
+            HotJob::Memory { cap_bytes, .. } => *cap_bytes,
+        };
+        assert_eq!(cap, 1 << 20);
+    }
+    {
+        let state = engine.core.hydration.state.lock();
+        assert_eq!(state.hot.held_bytes(), 2 * (64 << 10));
+        let entry = &state.hot.entries()[0];
+        assert!(entry.starts.contains(&"base".to_owned()));
+    }
+    // Held for an hour: the next pass starts no hot fill.
+    let filled = node.remote.fills.lock().len();
+    let report = engine.hydrate();
+    assert_eq!(report.started, 0);
+    assert_eq!(node.remote.fills.lock().len(), filled);
+    // Its hold ended, a fill that finds less than half of the entry still held loses it, and its
+    // key waits an hour.
+    engine.core.hydration.state.lock().ranged.clear();
+    node.remote
+        .hot_held
+        .lock()
+        .insert(disk_key.clone(), 1 << 10);
+    let until = Instant::now() + Duration::from_secs(10);
+    while engine
+        .core
+        .hydration
+        .state
+        .lock()
+        .hot
+        .entries()
+        .iter()
+        .any(|entry| entry.key == disk_key)
+    {
+        assert!(Instant::now() < until, "the entry was not lost");
+        engine.hydrate();
+        settled(engine);
+    }
+    engine.core.hydration.state.lock().ranged.clear();
+    let before = node.remote.fills.lock().len();
+    engine.hydrate();
+    settled(engine);
+    let fills = node.remote.fills.lock().clone();
+    assert!(
+        !fills[before..].iter().any(|fill| fill.key == disk_key),
+        "lost for an hour"
+    );
+}
+
+#[test]
+fn a_hot_job_waits_while_the_ledger_has_no_room_and_a_decoded_memory_makes_none() {
+    let mut pushed = pushed();
+    let (node, _) = hydrating_with(&pushed.objects, |settings| {
+        settings.hydration_hot_cap_bytes = 1 << 20;
+        settings.hydration_hot_budget_bytes = 1 << 19;
+    });
+    let engine = node.engine();
+    let (disk, document, _) = with_disk(&node, &mut pushed);
+    let held = engine
+        .lay_out_startup(
+            artifact(),
+            DistributionLevel::Hot,
+            Some(&pushed.served),
+            &[disk],
+        )
+        .unwrap();
+    engine.hold_startups(vec![held.clone()]);
+    let skipped = METRICS.hot_skipped_for_budget_total.get(());
+    for _ in 0..4 {
+        engine.hydrate();
+        settled(engine);
+    }
+    assert!(METRICS.hot_skipped_for_budget_total.get(()) > skipped);
+    let fills = node.remote.fills.lock().clone();
+    assert!(
+        !fills.iter().any(|fill| fill.hot.is_some()),
+        "no room for a cap"
+    );
+    assert!(engine.core.hydration.state.lock().hot.entries().is_empty());
+    // A memory chain decoded here plays back from its flat image: no hot memory job.
+    engine.run_chores();
+    let jobs = derive(&engine.core, &Vec::new(), &Vec::new(), &[held], tenant());
+    let keys: Vec<&str> = jobs.iter().map(|(_, job)| job.key.as_str()).collect();
+    if decoded_here(
+        &engine.core,
+        engine.core.hydration.state.lock().held[0]
+            .memory
+            .as_ref()
+            .unwrap(),
+    ) {
+        assert!(
+            !keys.iter().any(|key| key.starts_with("hot-memory-")),
+            "{keys:?}"
+        );
+    }
+    assert!(keys.contains(&format!("hot-rootfs-{document}").as_str()));
+}
+
+fn queued(key: &str) -> ((), HydrationJob) {
+    (
+        (),
+        HydrationJob {
+            version: RecordVersion::CURRENT,
+            key: key.to_owned(),
+            kind: JobKind::Memory,
+            tenant_id: tenant(),
+            objects: Vec::new(),
+            hot: None,
+        },
+    )
+}
+
+#[test]
+fn the_queue_puts_the_waited_first_then_the_just_started_then_the_rest_in_derivation_order() {
+    let jobs = ["a", "b", "c", "d", "e"].map(queued).to_vec();
+    let waited = ["d", "gone", "b"].map(String::from);
+    let started = ["e", "b"].map(String::from);
+    let keys: Vec<String> = queue(jobs, &waited, &started)
+        .into_iter()
+        .map(|(_, job)| job.key)
+        .collect();
+    assert_eq!(keys, ["d", "b", "e", "a", "c"]);
+}
+
+#[test]
+fn a_job_that_waited_keeps_its_place_ahead_of_one_derived_before_it() {
+    let (first, second, third) = (pushed(), pushed_with(&[3, 5]), pushed_with(&[4, 6]));
+    let mut origin = first.objects.clone();
+    origin.extend(second.objects.clone());
+    origin.extend(third.objects.clone());
+    let (node, _) = hydrating_with(&origin, |settings| settings.hydration_max_fills = 1);
+    let engine = node.engine();
+    let lay = |pushed: &Pushed| {
+        engine
+            .lay_out_startup(
+                artifact(),
+                DistributionLevel::Full,
+                Some(&pushed.served),
+                &[],
+            )
+            .unwrap()
+    };
+    let whole = |pushed: &Pushed| format!("memory-{}", pushed.chain);
+    // One fill at a time: the first chain's head fills, and the rest wait in derivation order.
+    // The chains' heads are the same objects, so that fill holds every head.
+    engine.hold_startups(vec![lay(&first), lay(&second)]);
+    *node.remote.fill_paused.lock() = true;
+    let report = engine.hydrate();
+    assert_eq!((report.started, report.waiting), (1, 3));
+    node.remote.release_fills();
+    settled(engine);
+    // A third checkpoint now derives ahead of the others; the first's whole job waited, so it
+    // goes first, and the third's waits behind the second's.
+    engine.hold_startups(vec![lay(&third), lay(&first), lay(&second)]);
+    let report = engine.hydrate();
+    assert_eq!((report.complete, report.started, report.waiting), (3, 1, 2));
+    settled(engine);
+    let keys: Vec<String> = node
+        .remote
+        .fills
+        .lock()
+        .iter()
+        .map(|job| job.key.clone())
+        .collect();
+    assert_eq!(
+        keys,
+        vec![format!("memory-head-{}", first.chain), whole(&first)]
+    );
+    assert_eq!(
+        engine.core.hydration.state.lock().queue,
+        vec![whole(&second), whole(&third)]
+    );
+}
+
+#[test]
+fn a_sandbox_that_starts_running_is_taken_by_the_next_pass_with_its_chain_s_job() {
+    let pushed = pushed();
+    let node = serving(&pushed.objects, true);
+    let id = run_over(&node, &pushed.served);
+    let engine = node.engine();
+    assert_eq!(engine.core.hydration.state.lock().started, vec![id]);
+    let (running, disks) = engine.running_jobs();
+    assert_eq!(
+        started_keys(&[id], &running, &disks),
+        vec![format!("memory-{}", pushed.chain)]
+    );
+    assert!(started_keys(&[crate::testing::sandbox()], &running, &disks).is_empty());
+    engine.hydrate();
+    assert!(engine.core.hydration.state.lock().started.is_empty());
+}
+
+#[test]
+fn passes_are_spaced_while_a_create_runs_and_for_100_ms_after_the_last_ends() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let began = Instant::now();
+    assert_eq!(engine.hydration_spacing(began, began), Duration::ZERO);
+    let running = engine.core.hydration.create_running();
+    assert_eq!(engine.hydration_spacing(began, began), HOT_PASS_SPACING);
+    assert_eq!(
+        engine.hydration_spacing(began, began + Duration::from_millis(100)),
+        Duration::from_millis(150)
+    );
+    assert_eq!(
+        engine.hydration_spacing(began, began + Duration::from_secs(1)),
+        Duration::ZERO
+    );
+    drop(running);
+    let ended = Instant::now();
+    assert!(!engine.hydration_spacing(ended, ended).is_zero());
+    assert_eq!(
+        engine.hydration_spacing(ended, ended + Duration::from_millis(100)),
+        Duration::ZERO
+    );
+}
+
+#[test]
+fn a_held_checkpoint_is_ready_once_each_flat_form_its_ask_names_is_settled() {
+    let pushed = pushed();
+    let (node, _) = hydrating(&pushed.objects);
+    let engine = node.engine();
+    let both = FlatAsk {
+        disk: true,
+        memory: true,
+    };
+    let mut full = engine
+        .lay_out_startup(
+            artifact(),
+            DistributionLevel::Full,
+            Some(&pushed.served),
+            &[],
+        )
+        .unwrap();
+    full.flat = both;
+    // A flat memory asked below `full` is not heeded; a checkpoint with nothing asked is ready.
+    let mut hot = engine
+        .lay_out_startup(
+            artifact(),
+            DistributionLevel::Hot,
+            Some(&pushed.served),
+            &[],
+        )
+        .unwrap();
+    hot.flat = both;
+    let mut built = HeldStartup::built_here(artifact(), DistributionLevel::Disk);
+    built.flat = both;
+    engine.hold_startups(vec![full.clone(), hot.clone(), built.clone()]);
+    let mut ready = engine.ready_startups();
+    ready.sort();
+    let mut want = vec![hot.artifact, built.artifact];
+    want.sort();
+    assert_eq!(ready, want);
+
+    // The full checkpoint's memory chain filled whole and decoded here: ready.
+    *node.remote.fill_paused.lock() = false;
+    for _ in 0..2 {
+        engine.hydrate();
+        settled(engine);
+    }
+    engine.distribute_flat(&[(pushed.chain, true)]);
+    assert_eq!(engine.build_flat(&|| false).built, 1);
+    engine.hydrate();
+    assert!(engine.ready_startups().contains(&full.artifact));
+}
+
+#[test]
+fn a_flat_disk_asked_of_a_checkpoint_with_a_disk_chain_is_not_settled() {
+    let mut pushed = pushed();
+    let (node, _) = hydrating(&pushed.objects);
+    let (disk, _, _) = with_disk(&node, &mut pushed);
+    let engine = node.engine();
+    let mut held = engine
+        .lay_out_startup(
+            artifact(),
+            DistributionLevel::Disk,
+            Some(&pushed.served),
+            &[disk],
+        )
+        .unwrap();
+    held.flat = FlatAsk {
+        disk: true,
+        memory: false,
+    };
+    engine.hold_startups(vec![held.clone()]);
+    assert!(engine.ready_startups().is_empty());
+    held.flat.disk = false;
+    engine.hold_startups(vec![held.clone()]);
+    assert_eq!(engine.ready_startups(), vec![held.artifact]);
 }

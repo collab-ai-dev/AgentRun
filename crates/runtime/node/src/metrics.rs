@@ -145,6 +145,18 @@ pub struct EngineMetrics {
     pub startup_fill_checkpoints: Gauge<StartupFillState, { StartupFillState::CARDINALITY }>,
     /// Pushed template targets, by state.
     pub template_targets: Gauge<TemplateTargetState, { TemplateTargetState::CARDINALITY }>,
+    /// The bytes the hot entries may hold in the sparse cache.
+    pub hot_budget_bytes: Gauge,
+    /// Hot entries held.
+    pub hot_entries: Gauge,
+    /// The bytes the hot entries hold, each chunk once.
+    pub hot_held_bytes: Gauge,
+    /// The bytes of the hot entries let go: not derived, idle, or beyond the budget.
+    pub hot_let_go_bytes_total: Counter,
+    /// The bytes withdrawing let-go hot entries handed back to the sparse cache.
+    pub hot_reclaimed_bytes_total: Counter,
+    /// Hot jobs not started because the ledger had no room for them.
+    pub hot_skipped_for_budget_total: Counter,
 }
 
 impl std::fmt::Debug for EngineMetrics {

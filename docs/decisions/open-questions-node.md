@@ -1041,3 +1041,49 @@ The pass derives "each held template target" a head job or its whole images, but
 makes no job". **Reading taken**: a pull on this node decodes the template's disk chain and every image it names into the
 decoded store, so every held target's images are decoded here and no held target makes a job. The owner's pulls are what
 hold a pushed template ahead of its creates.
+
+### What a hot fill warms, and how the ledger measures its entries
+
+[node/remote-process.md](../node/remote-process.md#hot-data) has a hot fill warm "the blocks of its disk chain that its read
+record names, and the pages a restore of its memory chain plays back", cut at `hydration.hot_cap_bytes`, and the ledger lose an
+entry "that holds less than half of what it brought in". **Readings taken**:
+
+- **The plan.** A memory job's plan is a restore's `recorded_or_newest` plan: the manifest's prefetch list, else the newest
+  generation's data runs. A disk job's plan is the job's hint, else the chain's own prefetch list. The cap counts the plan's
+  own bytes (pages or blocks), not the object bytes that hold them, and truncates the last piece.
+- **The outcome.** `held_bytes` counts the bytes of the warmed ranges the cache held before the warm, and `fetched_bytes`
+  counts the bytes the warm fetched. A warm ends only once each run it fetched is written to the cache, waiting at most 30 s
+  for each, so the outcome never names a range that is still in flight.
+- **Loss.** What an entry "brought in" is the bytes of its ranges after its last fill. A finished hot job counts as held for an
+  hour, so the next fill measures what the cache still holds: when that fill finds less than half held, the entry is lost. A
+  lost entry leaves the ledger without a withdrawal: the cache's own eviction already took most of it.
+- **Idleness.** "Its template has not started" counts a start on this node of the template (a boot or a startup restore) or
+  of the checkpoint itself. Where neither has started since the control process's first pass, the span counts from that pass,
+  so a restart keeps the node's hot data for `hydration.hot_idle_days`.
+- **Room.** A key the ledger does not hold is allowed only when the ledger's bytes plus the job's cap fit
+  `hydration.hot_budget_bytes`. Each pass that leaves a hot job waiting for room counts one in
+  `agentrun_hot_skipped_for_budget_total`.
+- **Withdrawal.** An entry let go withdraws only the chunks no kept entry names.
+
+The template holdings' `hot` flag is not built here: the holdings state no readiness flag at all yet (issue 0044).
+
+### A held checkpoint's readiness, the queue's places and hot starts
+
+[node/remote-process.md](../node/remote-process.md#pushed-startup-checkpoints) has a held checkpoint *ready* "when each flat form
+its ask names is settled: a flat disk where it has no disk chain or its lay-out is not due, a flat memory where it has no
+memory chain or the chain is decoded here". [The hydration pass](../node/remote-process.md#the-hydration-pass) keeps the
+queue's places and spaces passes "while starts are hot (a start of the jail stock is running...)". **Readings taken**:
+
+- **The ask.** A flat disk counts only at `disk` and `full`, and a flat memory image only at `full`, as the distribution
+  defines them. A checkpoint whose ask names no form it heeds is ready as soon as it is held.
+- **The flat disk.** No settling loop lays a pushed disk out yet (issue 0046), so no lay-out ever stops being due. The disk
+  form is settled only where the checkpoint has no disk chain to lay out, as for one this node built.
+- **The count.** The lay-out's set counts its laid-out checkpoints as held. Hydration then moves each ready one from held to
+  ready, again whenever the held set changes and at each pass. The two states always add up to the laid-out set.
+- **The queue.** A job that was waiting at the end of a pass (for a fill place, its chain's other fill, its retry, the
+  disk, the hot ledger or the store's budget) keeps its place at the next pass. A job that started, completed or is no longer
+  derived leaves the queue. The jobs of a sandbox that started are its running memory chain's job and its served disks'
+  jobs, in the order the sandboxes started. No build waits on a fill yet, so nothing is sorted ahead for a build.
+- **Hot starts.** "A start of the jail stock" is read as any create on the node, from its lock to its answer. Starts stay hot
+  until 100 ms after the last create ends. While starts are hot, a pass begins no sooner than 250 ms after the previous one
+  began, and takes every sandbox that started meanwhile.
