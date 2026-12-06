@@ -28,14 +28,14 @@ and the control process does more around them, none of which is built.
   since 2026-12-06; the `ready` state stays at 0 until a held checkpoint can be ready.
 - The distribution owner of pushed templates (pulls of `wanted` targets, at most 8, the 5 s to 5 minute back-off) is not built:
   only the warm-up run pulls a pushed template.
-- A laid-out checkpoint is not learned as a held manifest, and the node never states `HeldManifests` to its remote process
-  (`RemoteChannel::held_manifests` has no caller), so peers do not find what the node holds.
+- A laid-out checkpoint is not learned as a held manifest. That belongs to peer discovery, which states no inventory at all;
+  it moved to issue 0042.
 - A held checkpoint is never *ready*: nothing reports its flat forms settled.
 
 ## Proposed solution
 
-Grow the pass to the design's derivation order and admission (the store budget, the pins and an eviction's standing), add the
-disk jobs, then the held manifests and the distribution owner of pushed templates.
+Grow the pass to the design's derivation order and admission (the store budget, the pins and an eviction's standing), then
+build the distribution owner of pushed templates and the jobs of held template targets. Held manifests are issue 0042's.
 
 ## Acceptance criteria
 
@@ -50,7 +50,6 @@ disk jobs, then the held manifests and the distribution owner of pushed template
       its disk chain whole, 2 layers of 16.9 KB in 2 ms. That chain's document carries every bootstrap extent inline, so the
       head job's warm is proved by the unit tests only.)
 - [ ] The pass admits a job only within the store's budget, and pins what running guests read.
-- [ ] A laid-out or published checkpoint is learned as a held manifest that the remote process's inventory names.
 - [x] The control process reports the hydration totals and the pushed checkpoints by state (`hydration::tests`,
       `startups::tests`; real backend: `r2.startup.distributed`, 2026-12-06, where the node that did not build the checkpoint
       served `agentrun_hydration_filled_bytes_total` 14,174,550 and `agentrun_startup_fill_checkpoints{state="held"}` 1).
