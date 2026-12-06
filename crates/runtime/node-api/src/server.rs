@@ -151,6 +151,35 @@ impl<D: Driver + 'static> Clone for NodeApi<D> {
     }
 }
 
+/// The interfaces of a node, held without keeping them alive: what a part of the engine keeps,
+/// since the interfaces keep the engine.
+pub struct WeakNodeApi<D: Driver + 'static> {
+    shared: std::sync::Weak<Shared<D>>,
+}
+
+impl<D: Driver + 'static> Clone for WeakNodeApi<D> {
+    fn clone(&self) -> Self {
+        WeakNodeApi {
+            shared: std::sync::Weak::clone(&self.shared),
+        }
+    }
+}
+
+impl<D: Driver + 'static> std::fmt::Debug for WeakNodeApi<D> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WeakNodeApi")
+            .field("alive", &(self.shared.strong_count() > 0))
+            .finish()
+    }
+}
+
+impl<D: Driver + 'static> WeakNodeApi<D> {
+    /// The interfaces, while the process still holds them.
+    pub fn upgrade(&self) -> Option<NodeApi<D>> {
+        self.shared.upgrade().map(|shared| NodeApi { shared })
+    }
+}
+
 impl<D: Driver + 'static> std::fmt::Debug for NodeApi<D> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("NodeApi")
@@ -224,6 +253,13 @@ impl<D: Driver + 'static> NodeApi<D> {
     /// The engine.
     pub fn engine(&self) -> &Engine<D> {
         &self.shared.engine
+    }
+
+    /// A handle on these interfaces that does not keep them alive.
+    pub fn downgrade(&self) -> WeakNodeApi<D> {
+        WeakNodeApi {
+            shared: Arc::downgrade(&self.shared),
+        }
     }
 
     /// Whether the node states a peer endpoint to its cell: the endpoint its handoffs' targets

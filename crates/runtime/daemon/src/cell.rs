@@ -30,7 +30,7 @@ use agentrun_node_api::cell::{
     NodeAddresses, abandon_answer, archive_abandon, archive_fail, commit_answer, handoff_fail,
     replica_answer,
 };
-use agentrun_node_api::{NodeApi, NodeApiSettings, PeerKey, TemplateHoldings};
+use agentrun_node_api::{NodeApi, NodeApiSettings, PeerKey, TemplateHoldings, WeakNodeApi};
 use agentrun_node_config::{GuestProfile, NodeConfiguration, Origin, Transport as Listened};
 use agentrun_tls::{ConnectorSettings, HopIdentity, IdentityFiles, PooledConnector};
 use bytes::Bytes;
@@ -262,11 +262,12 @@ impl AttemptNames {
 }
 
 /// The engine's archive calls to the cell, over `client`, with bodies the node's interfaces
-/// build once they exist.
+/// build once they exist. The engine holds the archives and the interfaces hold the engine, so
+/// the archives hold the interfaces weakly: a stopped node's engine and interfaces are freed.
 pub struct CellArchives<B: agentrun_vmm_driver::Driver + 'static> {
     client: CellClient,
     names: AttemptNames,
-    api: Arc<OnceLock<NodeApi<B>>>,
+    api: Arc<OnceLock<WeakNodeApi<B>>>,
     runtime: Handle,
 }
 
@@ -285,7 +286,7 @@ impl<B: agentrun_vmm_driver::Driver + 'static> CellArchives<B> {
     pub fn new(
         client: CellClient,
         names: AttemptNames,
-        api: Arc<OnceLock<NodeApi<B>>>,
+        api: Arc<OnceLock<WeakNodeApi<B>>>,
         runtime: Handle,
     ) -> Self {
         CellArchives {
@@ -294,6 +295,16 @@ impl<B: agentrun_vmm_driver::Driver + 'static> CellArchives<B> {
             api,
             runtime,
         }
+    }
+
+    /// The node's interfaces: none before they are built or after the process let them go.
+    fn interfaces(&self) -> std::result::Result<NodeApi<B>, BoxError> {
+        let api = self
+            .api
+            .get()
+            .ok_or_else(|| unanswered("the node's interfaces are not built yet"))?;
+        api.upgrade()
+            .ok_or_else(|| unanswered("the node's interfaces are gone"))
     }
 
     fn call<T: serde::Serialize, A: serde::de::DeserializeOwned>(
@@ -322,7 +333,12 @@ impl<B: agentrun_vmm_driver::Driver + 'static> ArchiveAuthority for CellArchives
     /// endpoint the node states now: a target the cell names no endpoint to could import
     /// nothing, and the closure would reach no origin either.
     fn handoffs_to_peers(&self) -> bool {
-        let Some(peer) = self.api.get().and_then(NodeApi::peer_endpoint) else {
+        let Some(peer) = self
+            .api
+            .get()
+            .and_then(WeakNodeApi::upgrade)
+            .and_then(|api| api.peer_endpoint())
+        else {
             return false;
         };
         self.client
@@ -331,10 +347,7 @@ impl<B: agentrun_vmm_driver::Driver + 'static> ArchiveAuthority for CellArchives
     }
 
     fn commit(&self, attempt: &ArchiveAttempt) -> std::result::Result<ArchiveAnswer, BoxError> {
-        let api = self
-            .api
-            .get()
-            .ok_or_else(|| unanswered("the node's interfaces are not built yet"))?;
+        let api = self.interfaces()?;
         let id = self.names.name(attempt)?;
         let request = api.archive_commit(attempt, id).map_err(BoxError::new)?;
         let answer: internal::ArchiveCommitAnswer =
@@ -358,10 +371,7 @@ impl<B: agentrun_vmm_driver::Driver + 'static> ArchiveAuthority for CellArchives
     }
 
     fn handoff(&self, attempt: &ArchiveAttempt) -> std::result::Result<ArchiveAnswer, BoxError> {
-        let api = self
-            .api
-            .get()
-            .ok_or_else(|| unanswered("the node's interfaces are not built yet"))?;
+        let api = self.interfaces()?;
         let id = self.names.name(attempt)?;
         let request = api.handoff_commit(attempt, id).map_err(BoxError::new)?;
         let answer: internal::ArchiveCommitAnswer =
@@ -420,10 +430,7 @@ impl<B: agentrun_vmm_driver::Driver + 'static> ArchiveAuthority for CellArchives
     }
 
     fn replica_commit(&self, round: &ReplicaRound) -> std::result::Result<ReplicaAnswer, BoxError> {
-        let api = self
-            .api
-            .get()
-            .ok_or_else(|| unanswered("the node's interfaces are not built yet"))?;
+        let api = self.interfaces()?;
         let request = api.replica_commit(round).map_err(BoxError::new)?;
         let answer: internal::ReplicaCommitAnswer =
             self.call("/internal/v1/replicas:commit", &request)?;

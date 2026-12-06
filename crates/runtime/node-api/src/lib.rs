@@ -61,6 +61,6 @@ pub use facts::{
 pub use placement::PlacementServer;
 pub use public::PublicRoutes;
 pub use resolve::{ArtifactResolver, PublishedResolver};
-pub use server::NodeApi;
+pub use server::{NodeApi, WeakNodeApi};
 pub use settings::{HostFacts, NodeApiSettings, PeerEndpointSource, PeerKey, PlacementBounds};
 pub use start::PolicySync;

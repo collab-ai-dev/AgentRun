@@ -541,7 +541,7 @@ async fn prepare_workers(supervisor: Arc<EgressSupervisor>, stop: CancellationTo
 pub fn cell_archives<B: Backend>(
     client: Option<CellClient>,
     system_dir: &Path,
-    interfaces: Arc<OnceLock<NodeApi<B>>>,
+    interfaces: Arc<OnceLock<agentrun_node_api::WeakNodeApi<B>>>,
 ) -> Option<Arc<dyn ArchiveAuthority>> {
     let client = client?;
     Some(Arc::new(CellArchives::new(
@@ -1019,7 +1019,8 @@ impl<B: Backend> ControlProcess<B> {
         }
         // The archive calls build their bodies through the node's interfaces, which exist once
         // the engine does.
-        let interfaces: Arc<OnceLock<NodeApi<B>>> = Arc::new(OnceLock::new());
+        let interfaces: Arc<OnceLock<agentrun_node_api::WeakNodeApi<B>>> =
+            Arc::new(OnceLock::new());
         // One client of the cell, which the archive calls and the control-plane link share.
         let cell = crate::cell::cell_client(&configuration)?.map(|client| {
             // One registration the archive calls, a start's policy sync and the control-plane
@@ -1144,7 +1145,7 @@ impl<B: Backend> ControlProcess<B> {
         ));
         let api = NodeApi::new(engine.clone(), api_settings, credentials, tickets)
             .map_err(boxed("build the node's interfaces"))?;
-        let _ = interfaces.set(api.clone());
+        let _ = interfaces.set(api.downgrade());
         let Some(Listen::Tcp(listen)) = configuration.api.listen.clone() else {
             return Err(DaemonError::refused(
                 "this build listens on a TCP control address",

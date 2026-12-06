@@ -165,7 +165,7 @@ fn a_managed_node_registers_through_a_tag_conflict_and_a_taken_tag_and_adopts_th
         .enable_all()
         .build()
         .unwrap();
-    runtime.block_on(async {
+    let interfaces = runtime.block_on(async {
         let seen: Seen = Arc::default();
         let cell = fake_cell(Arc::clone(&seen)).await;
         let configuration = configuration(dir.path(), cell);
@@ -231,6 +231,20 @@ fn a_managed_node_registers_through_a_tag_conflict_and_a_taken_tag_and_adopts_th
             condemnations[0].candidates, 1,
             "held by the copies it dooms"
         );
+        let interfaces = process.api().downgrade();
         process.stop().await;
+        interfaces
     });
+    // The engine holds the node's archive calls, and they hold the interfaces only weakly: once
+    // the process and its runtime are gone, nothing keeps the interfaces, nor the engine and the
+    // store they hold.
+    drop(runtime);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while interfaces.upgrade().is_some() {
+        assert!(
+            Instant::now() < deadline,
+            "a stopped node's interfaces are freed within 10 s"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
