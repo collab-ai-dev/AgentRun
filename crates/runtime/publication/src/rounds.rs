@@ -7,7 +7,9 @@
 //! chain its memory stood on when its record of written pages started. A round owns the runs its
 //! backend names beside its file; a backend that names none owns the file's data runs, which only
 //! a filesystem that shows holes page by page can say. The root's chain at the round's cut is
-//! encoded beside it, each sealed delta once. The stop's capture is encoded over the last round.
+//! encoded beside it, each sealed delta once. The stop's capture is encoded over the last round:
+//! its diff owns the runs its backend names beside it in the round's format, else its file's data
+//! runs, as a round's does.
 //!
 //! Every generation and layer is named by its content, so a step asked again (its remote process
 //! restarted meanwhile) encodes the same objects and answers the same chain: the steps keep no
@@ -82,7 +84,8 @@ pub fn encode_round(
 }
 
 /// Encodes the held capture `order` names: its diff as the last generation of the rounds'
-/// chain, naming the capture's regions, VMM and state; answers the chain.
+/// chain, naming the capture's regions, VMM and state; answers the chain. The diff owns the runs
+/// its backend names beside it, as a round's does.
 pub fn encode_stop(
     store: &PublicationStore,
     order: &StopOrder,
@@ -90,6 +93,10 @@ pub fn encode_stop(
     stop: &Stop,
 ) -> Result<ChainIdentity> {
     let image = &order.image;
+    let owned = read_owned(&order.dir).context(IoSnafu {
+        op: "read the owned runs of",
+        path: &order.dir,
+    })?;
     let encoded = encode_over(
         store,
         &GenerationOver {
@@ -106,7 +113,7 @@ pub fn encode_stop(
             subject: order.artifact_id,
             producer,
             reserve: 0,
-            owned: None,
+            owned: owned.as_deref(),
             lineage: false,
         },
         stop,

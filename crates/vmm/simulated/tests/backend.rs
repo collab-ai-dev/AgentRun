@@ -1248,17 +1248,33 @@ fn a_held_capture_is_the_rest_of_the_rounds_and_its_resume_gives_them_back() {
     node.backend
         .take_round(op(), &vm, round_in(&node.capture_dir("r1")))
         .unwrap();
+    // The node asks an image, a booted guest's first capture; after rounds the capture is a
+    // diff whatever form was asked, as on Firecracker, and names the runs it wrote.
+    let dir = node.capture_dir("h");
     let held = node
         .backend
         .checkpoint_held(
             op(),
             &vm,
             CaptureRequest {
-                memory: MemoryForm::Diff,
-                ..capture(&node.capture_dir("h"))
+                memory: MemoryForm::Image,
+                ..capture(&dir)
             },
         )
         .unwrap();
+    assert_eq!(held.memory, MemoryForm::Diff);
+    assert!(node.backend.memory_diff_layout(&dir).unwrap().is_some());
+    assert!(node.backend.memory_image(&dir).unwrap().is_none());
+    let owned = agentrun_chains::round_owned::read_owned(&dir)
+        .unwrap()
+        .expect("the diff names its runs");
+    assert_eq!(owned.len(), 1);
+    assert_eq!(owned[0], 0..4096);
+    assert!(
+        held.files
+            .iter()
+            .any(|file| file.name == agentrun_chains::round_owned::ROUND_OWNED_FILE)
+    );
     assert_eq!(journal(&vm), 1, "a held capture keeps the journal");
     assert!(
         node.backend

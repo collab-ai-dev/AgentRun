@@ -7,7 +7,7 @@ use std::path::Path;
 use agentrun_chains::round_owned::OwnedRuns;
 
 use super::*;
-use crate::record::PublicationStep;
+use crate::record::{MemoryImage, PublicationStep};
 use crate::testkit::{PAGE, PAGES, artifact, from_store, read_memory};
 
 /// A round's directory: each `(page, byte)` written whole at its offset and named as owned.
@@ -98,4 +98,56 @@ fn a_round_step_decodes_and_refuses_what_does_not_hold() {
         let bytes = PublicationStep::Round(Box::new(bad)).encode().unwrap();
         assert!(PublicationStep::decode(&bytes).is_err());
     }
+}
+
+#[test]
+fn a_stop_owns_the_runs_its_backend_names_beside_its_diff() {
+    let root = tempfile::tempdir().unwrap();
+    let store = PublicationStore::open(&root.path().join("published")).unwrap();
+    let round_dir = root.path().join("0001");
+    round(&round_dir, &[(1, 0x11), (2, 0x12)]);
+    let first = order(&round_dir, 1, None);
+    let rounds = encode_round(&store, &first, "agentrun-test 1", &Stop::new()).unwrap();
+    // The held capture writes page 2 again and names it; page 3 holds bytes it does not name,
+    // as a filesystem that shows no holes shows every page: the named runs alone are owned.
+    let dir = root.path().join("capture");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = File::create(dir.join("memory")).unwrap();
+    file.set_len(PAGES * PAGE).unwrap();
+    file.write_all_at(&vec![0x22; PAGE as usize], 2 * PAGE)
+        .unwrap();
+    file.write_all_at(&vec![0x33; PAGE as usize], 3 * PAGE)
+        .unwrap();
+    let mut owned = OwnedRuns::new();
+    owned.push(2 * PAGE..3 * PAGE);
+    owned.write(&dir).unwrap();
+    std::fs::write(dir.join("state"), b"state").unwrap();
+    let order = StopOrder {
+        artifact_id: first.artifact_id,
+        dir,
+        image: MemoryImage {
+            image: "memory".to_owned(),
+            state: "state".to_owned(),
+            page_size: PAGE,
+            regions: vec![agentrun_artifact_format::Region {
+                guest_base: 0,
+                len: PAGES * PAGE,
+            }],
+            backend: "simulated".to_owned(),
+            snapshot_format: "sim".to_owned(),
+            cpu_template: "t2".to_owned(),
+            compression: crate::Compression::Lz4,
+        },
+        parent: rounds.memory_chain,
+    };
+    let chain = encode_stop(&store, &order, "agentrun-test 1", &Stop::new()).unwrap();
+    let document = crate::memory::sealed_chain(&store, chain, first.artifact_id)
+        .unwrap()
+        .document;
+    let document = document.document();
+    assert_eq!(document.generations.len(), 2, "the round's and the stop's");
+    let mut expected = vec![0u8; (PAGES * PAGE) as usize];
+    expected[PAGE as usize..(2 * PAGE) as usize].fill(0x11);
+    expected[(2 * PAGE) as usize..(3 * PAGE) as usize].fill(0x22);
+    assert_eq!(read_memory(document, &from_store(&store)), expected);
 }

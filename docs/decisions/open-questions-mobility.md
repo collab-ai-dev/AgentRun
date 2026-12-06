@@ -234,3 +234,19 @@ chain the device served, published as a sealed chain; a drive's sealed deltas be
 disk's chain. Memory over a served chain that no plan extends refuses the publication: it is never sent as its hole. A target
 drops a served record the closure carries, which names the source's devices, and writes its own from the root it imported. A
 guest running over the devices takes its rounds over the served chain.
+
+## Found while running the simulated migrations on a filesystem that shows no holes
+
+### What the stop over the rounds owns
+
+[What a round owns](#what-a-round-owns) has a round own the runs its backend names in `round.owned`, so a round needs no
+filesystem that shows holes, but [the stop over the rounds](#the-stop-over-the-rounds) said nothing of what the stop's
+generation owns: the encode took the diff file's data runs, which it refuses on a filesystem that shows no holes page by page
+(macOS's). Since a held capture after rounds is a diff encoded over the rounds' chain before any plan that takes its file
+whole, every simulated migration with rounds on such a filesystem held its publication forever: the source never emptied and
+the target never ran. The simulated backend also wrote the form the node asked (an image, for a booted guest's first
+capture) where Firecracker writes a diff. **Reading taken**: the stop's generation owns the runs its backend names beside
+its diff in the round's format (`round.owned` in the capture's directory), else its file's data runs, as a round's does. The
+simulated backend writes a held capture taken after rounds as a diff whatever form was asked, as Firecracker does, and names
+the runs it wrote (its first page, where the placeholder lies). Firecracker names none: its diff is sparse, and the
+filesystems a node runs on show holes.

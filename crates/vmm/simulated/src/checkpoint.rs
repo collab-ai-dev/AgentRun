@@ -1,10 +1,12 @@
 //! A simulated checkpoint: placeholder files (the memory a sparse file of the guest's size) and
-//! a manifest. A restore rebuilds the VM from the manifest rather than mapping an image.
+//! a manifest. A restore rebuilds the VM from the manifest rather than mapping an image. A diff
+//! names the runs it wrote in the round's format.
 
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
 
+use agentrun_chains::round_owned::{OwnedRuns, ROUND_OWNED_FILE};
 use agentrun_vmm_driver::CapturedFile;
 use agentrun_vmm_ir::{RestoreFormatKey, VmDescription};
 use serde::{Deserialize, Serialize};
@@ -107,16 +109,33 @@ pub fn write(dir: &Path, checkpoint: &SimCheckpoint) -> io::Result<Vec<CapturedF
         .open(dir.join(MEMORY_FILE))?
         .set_len(memory_len)?;
     fs::write(dir.join(STATE_FILE), STATE_PLACEHOLDER)?;
+    // A diff names the runs it wrote, as a round does: its first page, where the placeholder
+    // lies. The rest of the file reads as the chain beneath, on any filesystem.
+    let owned = if checkpoint.memory_form == Some(SimMemoryForm::Diff) {
+        let mut runs = OwnedRuns::new();
+        runs.push(0..(MEMORY_PLACEHOLDER.len() as u64).div_ceil(4096) * 4096);
+        runs.write(dir)?;
+        Some(fs::metadata(dir.join(ROUND_OWNED_FILE))?.len())
+    } else {
+        None
+    };
     let json = serde_json::to_vec(checkpoint).map_err(io::Error::other)?;
     let temporary = dir.join(format!("{CHECKPOINT_FILE}.tmp"));
     fs::File::create(&temporary)?.write_all(&json)?;
     fs::rename(&temporary, dir.join(CHECKPOINT_FILE))?;
-    Ok(vec![
+    let mut files = vec![
         // The bytes the capture holds: the holes past the placeholder hold none.
         file(MEMORY_FILE, MEMORY_PLACEHOLDER.len()),
         file(STATE_FILE, STATE_PLACEHOLDER.len()),
         file(CHECKPOINT_FILE, json.len()),
-    ])
+    ];
+    if let Some(len) = owned {
+        files.push(CapturedFile {
+            name: ROUND_OWNED_FILE.to_owned(),
+            size_bytes: len,
+        });
+    }
+    Ok(files)
 }
 
 /// Writes only what a capture that failed midway leaves: the memory placeholder.

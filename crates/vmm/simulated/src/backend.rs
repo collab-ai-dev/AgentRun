@@ -414,6 +414,17 @@ impl SimBackend {
     ) -> Result<Capture> {
         let operation = form.operation();
         let before = self.expect_state(vm, operation, &[VmState::Running, VmState::Suspended])?;
+        // A held capture taken after rounds is the rest of them, as on Firecracker: a diff of the
+        // pages written since the last round, whatever form the node asked, whole only over the
+        // rounds' chain.
+        let request = &CaptureRequest {
+            memory: if form == CaptureForm::Held && vm.process.state.lock().rounds.taken > 0 {
+                MemoryForm::Diff
+            } else {
+                request.memory
+            },
+            ..*request
+        };
         self.check_memory_form(vm, request, operation)?;
         // Every capture but a handoff's held one gives the journal back first; a held one is
         // the rest of the rounds.
