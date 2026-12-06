@@ -3,8 +3,10 @@ id: 43
 title: "Hydration's hot data, a held checkpoint's readiness and the queue's kept places are not built"
 type: feature
 labels: [type/feature, area/node, area/remote, priority/p3]
-status: open
+status: closed
 opened: 2026-12-06
+closed: 2026-12-06
+resolution: fixed in 4b5e247
 milestone: M7
 ---
 
@@ -41,6 +43,22 @@ more around the pass, and none of it is built.
 Build the remote process's hot fill (the prefix of a disk chain's read record and a memory chain's playback plan, cut at
 `hydration.hot_cap_bytes`, warmed into the sparse cache) and the control process's hot ledger first. Then report a held
 checkpoint's readiness and keep the queue's places.
+
+## Resolution
+
+- `4b5e247`:
+  - the remote process's hot fill, and the control process's ledger of hot entries;
+  - a held checkpoint's readiness over the flat forms its template asks;
+  - the queue's kept places, the started sandboxes' jobs next, and passes spaced while starts are hot.
+- Real backend (Firecracker on the Lima VM, 2026-12-06): `r2.startup.hot`, `r2.startup.distributed` and
+  `r2.hydration.running` pass. At `full`, the node that did not build the checkpoint reported it ready once its memory image
+  was decoded (`agentrun_startup_fill_checkpoints{state="ready"}` 1).
+- What stays open moved out:
+  - a disk chain's read record is issue 0045;
+  - the settling loop that lays a pushed disk out, and the API's default flat disk, are issue 0046;
+  - the holdings' readiness flags are issue 0044.
+- The jobs a startup build waits on stay unbuilt: no build on this node asks for a fill, since every image is decoded by
+  its pull first (issue 0011).
 
 ## Acceptance criteria
 
