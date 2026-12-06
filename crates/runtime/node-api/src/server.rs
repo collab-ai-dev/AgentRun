@@ -88,6 +88,7 @@ impl<D: Driver + 'static> Shared<D> {
             actor: Some(Arc::clone(&self.actor)),
             mount_plane: self.settings.mount_plane.clone(),
             holdings: self.settings.templates.clone(),
+            startups: Some(Arc::clone(&self.startups)),
             range_provider: self
                 .settings
                 .range_inventory

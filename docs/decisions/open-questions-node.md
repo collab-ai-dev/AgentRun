@@ -1135,3 +1135,35 @@ the node holds. **Readings taken**:
   failed telling waits 100 ms, doubling to 30 s, and is asked again at the first pass after the wait.
 - **Logs.** A provider logs, at its first served range, each consumer it serves, for at most 4,096 consumers. A remote
   process logs each reload that applies hints.
+
+### A template's holdings flags
+
+[control-plane/facts.md](../control-plane/facts.md) names each flag of a template holding. The node computes them from what
+it holds, and reads them so:
+
+- **The root's images.** A registered template's root and each image of its overlay stand on files of the decoded store,
+  named by their assembly. The root names its own chain document and each image's by that assembly, from the chain
+  documents the node was told. A root standing on any file outside the decoded store has no remote root.
+- **`encoded`.** Every layer of every image's chain is whole in a store of the remote plane: the publication stores and the
+  hydration store. A pull decodes a chain from layers it fetches into staging and keeps no layer, so a pulled template is
+  realized, not encoded.
+- **`head`.** A start reads the root's first bytes without the origin: every image is encoded, every image carries its
+  bootstrap inline, or every image is realized. The design names the root's head job, and no head job of a template root
+  exists. A realized root is counted, since a start of it reads its flat files whole; without it, a node that holds a pulled
+  template decoded would report no level at all.
+- **`hot`.** The root's head is held, and the push names the template at `hot` or `full` with startup checkpoints of the
+  node's class, each of them laid out here and warmed:
+  - at `hot`, every hot entry the checkpoint wants (a memory chain decoded here wants none) is in the ledger;
+  - at `full`, which warms no hot entry, each of its chains was found whole by the last hydration pass, or its memory is
+    decoded here.
+
+  A template pushed at `head` or `disk`, or with no checkpoint of the node's class, is not hot. Every wanted entry is held
+  of an empty set, so the vacuous reading would make every template whose head is held hot. That would rank a node holding
+  only the head with one holding the hot data.
+- **`flat_disk` and `flat_memory`.** Every startup checkpoint of the node's class that the push names for the template is
+  laid out here with that form settled: no disk chain left to lay out, or no memory chain or a memory chain decoded here.
+  The flag is false where the push names no such checkpoint, or one of them is wanted, laying or declined.
+- **Cost.** A read lists the records again when their directory changes, or after 30 s. It computes the flags again at
+  most every 5 s, under the fact report's lock. What never changes of a root (each image's assembly, its layers and its
+  bootstrap) is kept once every image's chain document is known. The revision rises only when a computation changes the
+  set.

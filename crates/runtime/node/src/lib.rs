@@ -87,6 +87,7 @@ pub use entry::{BUILD_GRACE, build_lifecycle};
 pub use entry::{DistributionLevel, FlatAsk, HYDRATION_TICK, HeldStartup, HydrationReport};
 pub use entry::{HELD_FIRST_RETRY, HELD_MOST_RETRY};
 pub use entry::{HeadStore, MaintenanceReport, RootfsAccepted, RootfsDisposition, RootfsSettings};
+pub use entry::{RootHolding, RootImage, RootShape, StartupHolding};
 pub use error::{EngineError, RECOVERING_RETRY_AFTER, Result, refusal_code};
 pub use kp::{Crash, Point};
 pub use metrics::{EngineMetrics, METRICS, StartupFillState, TemplateTargetState};

@@ -155,6 +155,16 @@ fn a_push_keeps_where_each_checkpoint_stood_and_starts_over_at_a_new_revision() 
             memory: true
         }
     );
+    // The template's holdings read one held and one not.
+    let by_template = startups.by_template();
+    assert_eq!(
+        by_template.into_values().collect::<Vec<_>>(),
+        vec![TemplateStartups {
+            level: DistributionLevel::Full,
+            held: vec![artifact],
+            unheld: 1,
+        }]
+    );
 
     // The same set at a lower level, asking a flat disk and no flat memory: held stays held, at
     // the new level and ask.

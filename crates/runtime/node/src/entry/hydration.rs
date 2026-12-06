@@ -264,6 +264,8 @@ struct HydrationState {
     ready: Vec<ArtifactId>,
     /// The keys of the jobs that waited at the last pass, in their places.
     queue: Vec<String>,
+    /// The keys of the jobs the last pass found held whole.
+    complete: ahash::AHashSet<String>,
     /// The sandboxes that started running since the last pass, in start order.
     started: Vec<SandboxId>,
     woken: bool,
@@ -444,6 +446,58 @@ impl<D: Driver + 'static> Engine<D> {
         self.core.hydration.state.lock().ready.clone()
     }
 
+    /// What the node holds of each startup checkpoint laid out here, by artifact.
+    pub fn startup_holdings(&self) -> Vec<(ArtifactId, crate::entry::holding::StartupHolding)> {
+        let core = &self.core;
+        let held = core.hydration.state.lock().held.clone();
+        let decoded: Vec<bool> = held
+            .iter()
+            .map(|startup| {
+                startup
+                    .memory
+                    .as_ref()
+                    .is_some_and(|memory| decoded_here(core, memory))
+            })
+            .collect();
+        let state = core.hydration.state.lock();
+        held.iter()
+            .zip(decoded)
+            .map(|(startup, decoded)| {
+                let warmed = match startup.level {
+                    DistributionLevel::Head | DistributionLevel::Disk => false,
+                    DistributionLevel::Hot => startup
+                        .hot
+                        .iter()
+                        .filter(|chain| !(decoded && chain.kind == JobKind::Memory))
+                        .all(|chain| {
+                            state
+                                .hot
+                                .entries()
+                                .iter()
+                                .any(|entry| entry.key == chain.key)
+                        }),
+                    DistributionLevel::Full => {
+                        startup.memory.as_ref().is_none_or(|memory| {
+                            decoded || state.complete.contains(&format!("memory-{}", memory.chain))
+                        }) && startup.disks.iter().all(|disk| {
+                            state
+                                .complete
+                                .contains(&format!("rootfs-{}", disk.whole.document))
+                        })
+                    }
+                };
+                (
+                    startup.artifact,
+                    crate::entry::holding::StartupHolding {
+                        warmed,
+                        flat_disk: startup.disks.is_empty(),
+                        flat_memory: startup.memory.is_none() || decoded,
+                    },
+                )
+            })
+            .collect()
+    }
+
     /// How long the hydration thread waits before a pass that began at `began`, at `now`: while
     /// starts are hot, until 250 ms from that beginning; otherwise not at all.
     pub fn hydration_spacing(&self, began: Instant, now: Instant) -> Duration {
@@ -570,6 +624,7 @@ impl<D: Driver + 'static> Engine<D> {
             core.disk.as_ref(),
         );
         let mut committed = committed(core, &jobs, &standings);
+        let mut complete = ahash::AHashSet::new();
         for (chain, mut job) in jobs {
             job.objects.retain(|object| !held_whole(&dirs, object));
             let hot = job.hot.is_some();
@@ -584,6 +639,7 @@ impl<D: Driver + 'static> Engine<D> {
                     .is_some_and(|until| *until > now);
             if (job.objects.is_empty() && !hot) || held {
                 report.complete += 1;
+                complete.insert(job.key);
                 continue;
             }
             let missing = job.objects.iter().map(missing_bytes).sum::<u64>();
@@ -652,7 +708,11 @@ impl<D: Driver + 'static> Engine<D> {
             METRICS.hydration_fills.inc();
             self.spawn_fill(job);
         }
-        core.hydration.state.lock().queue = waiting;
+        {
+            let mut state = core.hydration.state.lock();
+            state.queue = waiting;
+            state.complete = complete;
+        }
         self.report(&report);
         report
     }

@@ -409,6 +409,43 @@ fn startup_hot() -> Outcome {
             !lines("a pushed startup checkpoint is ready").is_empty(),
             "the held checkpoint is not reported ready"
         );
+        // The cell counts both nodes among the template's hot holders, from the holdings they
+        // report: the one that built the checkpoint holds it whole.
+        let names = [
+            cell.nodes[built].setup.name.clone(),
+            other.setup.name.clone(),
+        ];
+        let last = std::cell::RefCell::new(serde_json::Value::Null);
+        crate::node::until(
+            "the cell counts both nodes as holding the template hot",
+            Duration::from_secs(60),
+            || {
+                let answer = cell.block_on(async {
+                    let answer = client
+                        .get_template_distribution(&template)
+                        .await
+                        .ctx("read the template's distribution")?;
+                    serde_json::to_value(&answer).map_err(|error| error.to_string())
+                });
+                let Ok(answer) = answer else {
+                    return false;
+                };
+                let holds = answer["holders"].as_array().is_some_and(|holders| {
+                    holders.iter().any(|holders| {
+                        holders["level"] == "hot"
+                            && holders["nodes"].as_array().is_some_and(|nodes| {
+                                names
+                                    .iter()
+                                    .all(|name| nodes.iter().any(|node| node == name))
+                            })
+                    })
+                });
+                *last.borrow_mut() = answer;
+                holds
+            },
+        )
+        .map_err(|error| format!("{error}; the last distribution: {}", last.borrow()))?;
+        eprintln!("the distribution: {}", last.borrow());
         let name = &cell.nodes[built].setup.name;
         let answer = crate::rest::evacuate(&cell, name, 30)?;
         ensure!(

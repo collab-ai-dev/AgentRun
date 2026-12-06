@@ -933,7 +933,14 @@ async fn set_distribution(
             let key = idempotency_key(&headers)?;
             let request: public::TemplateDistributionRequest = decode_public(&body)?;
             s.resources
-                .set_template_distribution(&caller, &owner, &name, Some(request), &key)
+                .set_template_distribution(
+                    &caller,
+                    &owner,
+                    &name,
+                    Some(request),
+                    &key,
+                    &s.service.creator().placer().node_facts(),
+                )
                 .await
         },
     )
@@ -952,7 +959,12 @@ async fn get_distribution(
         OTHER,
         async |caller| {
             s.resources
-                .template_distribution(&caller, &owner, &name)
+                .template_distribution(
+                    &caller,
+                    &owner,
+                    &name,
+                    &s.service.creator().placer().node_facts(),
+                )
                 .await
         },
     )
@@ -972,7 +984,14 @@ async fn withdraw_distribution(
         async |caller| {
             let key = idempotency_key(&headers)?;
             s.resources
-                .set_template_distribution(&caller, &owner, &name, None, &key)
+                .set_template_distribution(
+                    &caller,
+                    &owner,
+                    &name,
+                    None,
+                    &key,
+                    &s.service.creator().placer().node_facts(),
+                )
                 .await
         },
     )

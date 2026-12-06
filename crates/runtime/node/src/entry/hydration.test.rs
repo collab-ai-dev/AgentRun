@@ -9,6 +9,7 @@ use agentrun_artifact_format::ObjectName;
 use agentrun_identity::{ArtifactId, CopyId, SandboxId};
 
 use super::*;
+use crate::entry::holding::StartupHolding;
 use crate::subsystems::{ServedChain, TemplateHooks};
 use crate::testing::{FakeNode, memory_chain, tenant};
 
@@ -131,6 +132,20 @@ fn settled(engine: &Engine<crate::testing::FakeDriver>) {
     }
 }
 
+/// What the engine holds of its first held checkpoint.
+fn holding_of(engine: &Engine<crate::testing::FakeDriver>) -> StartupHolding {
+    engine.startup_holdings()[0].1
+}
+
+/// A holding of the flat forms named, warmed or not.
+fn holding(warmed: bool, flat_disk: bool, flat_memory: bool) -> StartupHolding {
+    StartupHolding {
+        warmed,
+        flat_disk,
+        flat_memory,
+    }
+}
+
 fn artifact() -> ArtifactId {
     ArtifactId::new_v7(true, tenant())
 }
@@ -152,6 +167,8 @@ fn a_full_startup_s_chain_is_filled_whole_then_decoded_and_makes_no_job_after() 
     // The document is where the flat memory build reads it.
     assert!(engine.core.chain_document(pushed.chain).is_some());
     engine.hold_startups(vec![held]);
+    // No pass found its chain whole yet, and its memory is not decoded.
+    assert_eq!(holding_of(engine), holding(false, true, false));
 
     // The chain's head job first; its whole job waits for it, as they share the bitmaps.
     *node.remote.fill_paused.lock() = true;
@@ -210,18 +227,20 @@ fn a_full_startup_s_chain_is_filled_whole_then_decoded_and_makes_no_job_after() 
     }
     assert!(store.join(data(0)).is_file());
 
-    // Held whole: the next pass starts nothing.
+    // Held whole: the next pass starts nothing, and the checkpoint is warmed.
     let report = engine.hydrate();
     assert_eq!(
         (report.complete, report.started, report.missing_bytes),
         (2, 0, 0)
     );
+    assert_eq!(holding_of(engine), holding(true, true, false));
     // The flat memory build decodes it from the hydration store, with no VMM state.
     engine.distribute_flat(&[(pushed.chain, true)]);
     assert_eq!(engine.build_flat(&|| false).built, 1);
     assert!(engine.core.plan_flat(Some(pushed.chain)).is_some());
     // Decoded here, the chain's objects are redundant: no job...
     assert_eq!(engine.hydrate().derived, 0);
+    assert_eq!(holding_of(engine), holding(true, true, true));
     let digest = |name: &str| match ObjectName::parse(name).unwrap() {
         ObjectName::Content(digest) => digest,
         other => panic!("a content name, not {other}"),
@@ -257,6 +276,10 @@ fn a_startup_below_full_fills_only_its_head_and_one_built_here_nothing() {
     ]);
     assert_eq!(engine.hydrate().derived, 1);
     settled(engine);
+    // At `disk` nothing warms a start; one built here holds all it needs.
+    let holdings = engine.startup_holdings();
+    assert_eq!(holdings[0].1, holding(false, true, false));
+    assert_eq!(holdings[1].1, holding(true, true, true));
     let fills = node.remote.fills.lock().clone();
     assert_eq!(fills.len(), 1);
     assert_eq!(fills[0].key, format!("memory-head-{}", pushed.chain));
@@ -833,6 +856,8 @@ fn a_hot_checkpoint_s_chains_are_warmed_held_for_an_hour_and_kept_in_the_ledger(
         .unwrap()
         .of_template("base");
     engine.hold_startups(vec![held]);
+    // A disk chain to lay out, a memory chain not decoded, and no hot entry held yet.
+    assert_eq!(holding_of(engine), holding(false, false, false));
     let (memory_key, disk_key) = (
         format!("hot-memory-{}", pushed.chain),
         format!("hot-rootfs-{document}"),
@@ -859,6 +884,7 @@ fn a_hot_checkpoint_s_chains_are_warmed_held_for_an_hour_and_kept_in_the_ledger(
         };
         assert_eq!(cap, 1 << 20);
     }
+    assert_eq!(holding_of(engine), holding(true, false, false));
     {
         let state = engine.core.hydration.state.lock();
         assert_eq!(state.hot.held_bytes(), 2 * (64 << 10));
@@ -892,6 +918,7 @@ fn a_hot_checkpoint_s_chains_are_warmed_held_for_an_hour_and_kept_in_the_ledger(
         engine.hydrate();
         settled(engine);
     }
+    assert!(!holding_of(engine).warmed, "a lost entry is not held");
     engine.core.hydration.state.lock().ranged.clear();
     let before = node.remote.fills.lock().len();
     engine.hydrate();

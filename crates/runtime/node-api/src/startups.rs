@@ -54,6 +54,17 @@ pub enum StartupPhase {
     Declined(String),
 }
 
+/// A pushed template's startup checkpoints of the node's class, as its holdings read them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TemplateStartups {
+    /// The template's level.
+    pub level: DistributionLevel,
+    /// Those laid out here.
+    pub held: Vec<ArtifactId>,
+    /// How many are not: wanted, laying or declined.
+    pub unheld: usize,
+}
+
 /// What makes a checkpoint the node's own, and what the node can lay out.
 #[derive(Clone, Debug, Default)]
 pub struct NodeClass {
@@ -222,6 +233,27 @@ impl PushedStartups {
             .iter()
             .map(|entry| (entry.startup.artifact_id.clone(), entry.phase.clone()))
             .collect()
+    }
+
+    /// Each pushed template's startup checkpoints of the node's class, by the template's
+    /// reference.
+    pub fn by_template(&self) -> std::collections::BTreeMap<String, TemplateStartups> {
+        let mut templates = std::collections::BTreeMap::<String, TemplateStartups>::new();
+        for entry in &self.state.lock().entries {
+            let template =
+                templates
+                    .entry(entry.template.clone())
+                    .or_insert_with(|| TemplateStartups {
+                        level: entry.level,
+                        held: Vec::new(),
+                        unheld: 0,
+                    });
+            match &entry.phase {
+                StartupPhase::Held(held) => template.held.push(held.artifact),
+                _ => template.unheld += 1,
+            }
+        }
+        templates
     }
 
     /// Applies the accepted set `templates` for a node of `class`: the startup checkpoints of

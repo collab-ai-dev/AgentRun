@@ -206,3 +206,21 @@ inventories it sees, and answer each posted interest with hints. **Readings take
 - **Expiry.** A hint expires when its statement does, at most 125 s ahead, in whole seconds.
 - **The caller.** A caller that is not an admitted node is refused as forbidden, as one whose consumer endpoint differs is.
 - **Bindings.** No inventory states artifact bindings yet, so no hint is excluded for a binding that differs.
+
+### The holders a distribution answers
+
+[control-plane/templates.md](../control-plane/templates.md) has `GET .../distribution` count the nodes holding each level
+and form. It counts them from the holdings that the replica's scheduler view last read, keyed by the latest version's
+artifact. The `PUT` and `DELETE` answers count them the same way. Each level maps to the flags as follows:
+
+| Holder | Flags |
+|---|---|
+| `head` | `head` |
+| `hot` | `hot` |
+| `disk` | `encoded` or `realized`: the root whole |
+| `full` | the root whole, and `hot` where the ask is `full` |
+| `flat_disk_nodes`, `flat_memory_nodes` | `flat_disk`, `flat_memory` |
+
+A node states `hot` by what the pushed level asks of its startup checkpoints. Only at a `full` ask does `hot` mean their
+chains are whole, so only then does it count toward `full`. The answer always lists the four levels, each with its nodes
+named once and in order. A node at two incarnations counts once.

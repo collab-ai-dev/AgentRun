@@ -197,6 +197,8 @@ pub(crate) struct ReportSources<D: Driver + 'static> {
     pub(crate) actor: Option<Arc<agentrun_node::PlacementActor<D>>>,
     pub(crate) mount_plane: Option<Arc<agentrun_mounts::MountPlane>>,
     pub(crate) holdings: Option<Arc<TemplateHoldings>>,
+    /// The pushed templates' startup checkpoints, which the holdings read.
+    pub(crate) startups: Option<Arc<crate::startups::PushedStartups>>,
     /// The remote process's provider inventory and the node's peer endpoint.
     pub(crate) range_provider: Option<(
         Arc<crate::facts::ProviderInventorySource>,
@@ -211,6 +213,7 @@ impl<D: Driver + 'static> ReportSources<D> {
             actor: None,
             mount_plane: None,
             holdings: None,
+            startups: None,
             range_provider: None,
         }
     }
@@ -375,7 +378,15 @@ impl StateSnapshot {
             queued_tickets: u32::try_from(queued_tickets).unwrap_or(u32::MAX),
             live_offers: u32::try_from(ledger.offers).unwrap_or(u32::MAX),
             queue_revision,
-            holdings: sources.holdings.as_ref().map(|holdings| holdings.read()),
+            holdings: sources.holdings.as_ref().map(|holdings| {
+                holdings.read(engine, &|| {
+                    sources
+                        .startups
+                        .as_ref()
+                        .map(|startups| startups.by_template())
+                        .unwrap_or_default()
+                })
+            }),
             images: held_images(engine)?,
             warm: warm_counts(engine),
             mounts,

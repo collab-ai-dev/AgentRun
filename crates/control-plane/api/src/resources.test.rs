@@ -124,3 +124,58 @@ fn an_artifact_manifest_is_checked_against_the_digest_of_its_own_encoding() {
     let other = agentrun_identity::ContentDigest::of_bytes(&canon).to_string();
     assert!(check_manifest(&value, &other).is_err());
 }
+
+#[test]
+fn a_distribution_counts_each_node_holding_each_level_and_form_once() {
+    use std::collections::BTreeMap;
+    let artifact = "art1-tenant01-0190f0e87c1a70008000000000000001";
+    let of = |flags: HoldingFlags| BTreeMap::from([(artifact.to_owned(), flags)]);
+    let head = of(HoldingFlags {
+        head: true,
+        ..HoldingFlags::default()
+    });
+    let warmed = of(HoldingFlags {
+        head: true,
+        realized: true,
+        hot: true,
+        flat_memory: true,
+        ..HoldingFlags::default()
+    });
+    let whole = of(HoldingFlags {
+        encoded: true,
+        flat_disk: true,
+        ..HoldingFlags::default()
+    });
+    let other = BTreeMap::from([("art1-other".to_owned(), HoldingFlags::default())]);
+    let nodes = [
+        ("node-c", Some(&warmed)),
+        ("node-a", Some(&head)),
+        ("node-b", Some(&whole)),
+        // Two incarnations of one node count once; a node with no holdings, or with another
+        // template's, holds nothing.
+        ("node-c", Some(&warmed)),
+        ("node-d", None),
+        ("node-e", Some(&other)),
+    ];
+    let names = |names: &[&str]| {
+        names
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect::<Vec<_>>()
+    };
+    let held = Held::of(artifact, Some(public::DistributionLevel::Hot), nodes);
+    assert_eq!(
+        held,
+        Held {
+            head: names(&["node-a", "node-c"]),
+            hot: names(&["node-c"]),
+            disk: names(&["node-b", "node-c"]),
+            full: Vec::new(),
+            flat_disk: names(&["node-b"]),
+            flat_memory: names(&["node-c"]),
+        }
+    );
+    // Asked at `full`, a warmed node holding its root whole holds `full`.
+    let held = Held::of(artifact, Some(public::DistributionLevel::Full), nodes);
+    assert_eq!(held.full, names(&["node-c"]));
+}
