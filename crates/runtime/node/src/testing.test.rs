@@ -3201,6 +3201,11 @@ impl FakeNode {
         FakeNode::build_with(TemplateHooks::default(), |_| {}, true, None, true, false)
     }
 
+    /// [`FakeNode::served`] with its settings changed by `tune`.
+    pub fn served_with(tune: impl FnOnce(&mut EngineSettings)) -> FakeNode {
+        FakeNode::build_with(TemplateHooks::default(), tune, true, None, true, false)
+    }
+
     /// [`FakeNode::local`] over a backend that captures memory as Firecracker does: an image
     /// only at a booted guest's first capture, layers after; the assembly stands each guest's
     /// memory writer.

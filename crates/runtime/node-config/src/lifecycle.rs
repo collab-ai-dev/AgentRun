@@ -307,7 +307,7 @@ impl WarmSettings {
 }
 
 /// The `[hydration]` section.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct HydrationSettings {
     /// Store directories, one per filesystem; empty is `hydrated/` in each data directory.
@@ -315,6 +315,21 @@ pub struct HydrationSettings {
     /// Bytes the store may hold beyond objects a running guest reads; 0 is
     /// min(filesystem / 4, 1 TiB).
     pub max_bytes: u64,
+    /// Whether each running guest's chains are filled; off, they are left to their origins.
+    pub automatic: bool,
+    /// Fills at once.
+    pub max_fills: u32,
+}
+
+impl Default for HydrationSettings {
+    fn default() -> Self {
+        HydrationSettings {
+            dirs: Vec::new(),
+            max_bytes: 0,
+            automatic: true,
+            max_fills: 8,
+        }
+    }
 }
 
 impl HydrationSettings {
@@ -322,6 +337,7 @@ impl HydrationSettings {
         for dir in &self.dirs {
             check.absolute("hydration.dirs", dir);
         }
+        check.at_least("hydration.max_fills", self.max_fills, 1);
     }
 }
 

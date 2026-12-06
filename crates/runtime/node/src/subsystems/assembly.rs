@@ -292,6 +292,11 @@ pub trait StartAssembly: Send + Sync {
         false
     }
 
+    /// Each run that maps a memory device of the remote process, with the closure it serves.
+    fn running_memory(&self) -> Vec<(SandboxId, std::sync::Arc<ServedClosure>)> {
+        Vec::new()
+    }
+
     /// The memory device the restore laid out for the run of `sandbox` at `generation` maps,
     /// where its closure's memory is served; none maps the image.
     fn memory_device(

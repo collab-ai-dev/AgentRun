@@ -277,6 +277,10 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
     };
     // A VM may exist from here: the VMM's launch keeps what the start held until it exits.
     core.launched(input.sandbox, input.generation, &vm, guard.hand_over());
+    // A run on a memory device has a chain to fill.
+    if device.is_some() {
+        core.hydration.wake();
+    }
     let live = LiveVm {
         backend_id: vm.backend_id(),
         generation: input.generation,

@@ -953,8 +953,8 @@ grant.
 ### What a pushed checkpoint's hydration fills
 
 The level table names memory, disk and hot jobs. **Reading taken**: this node builds the memory jobs (the head job and, at
-`full`, the whole chain from generation 0), and a pass derives only the pushed checkpoints' jobs; the disk jobs, the hot jobs and
-the jobs of running chains, startup builds and template targets are not built yet. A chain's two jobs share its bitmaps and frame
+`full`, the whole chain from generation 0), and a pass derives the pushed checkpoints' jobs and the running chains' (below); the
+disk jobs, the hot jobs and the jobs of startup builds and template targets are not built yet. A chain's two jobs share its bitmaps and frame
 indexes, and the remote process answers an object another job fills as *busy*, which sends the job to its 30 s retry: a pass
 starts a chain's whole job only once its head job has ended. A job names only the objects neither the publication store nor
 the hydration store holds whole, so the whole job after a head job fills only the data.
@@ -972,3 +972,15 @@ A restore looks its flat image up by the chain its checkpoint's record names, an
 a restore names none: its `served.json` names the memory chain. So a node that decoded the chain still restored over the memory
 device. **Reading taken**: a served closure's memory chain is the checkpoint's chain where its record names none; a restore
 that maps a flat image of it opens no memory device, as the image is its memory whole. Its disks are still served.
+
+### A running chain's job, and the settings that govern it
+
+[node/remote-process.md](../node/remote-process.md#fills-and-hydration) derives a job per running chain "unless
+`hydration.automatic = false`" and admits fills while "fewer than `hydration.max_fills` (8) run", while
+[operations/configuration.md](../operations/configuration.md) listed neither key. **Reading taken**: both are keys of
+`[hydration]`, `automatic` true and `max_fills` 8 by default, now in the configuration table. A running chain is the chain a
+run's memory device serves, as its closure's `served.json` names it, and its job is read for the run's tenant, as the device
+reads it; a pushed checkpoint's whole job of the same chain, read for the node's own tenant, shares the key and the fill, and the
+running guest's comes first. A run that maps a flat image of its chain has no device and makes no job. A pass keeps each
+running chain's decoded document between passes, by document and source, so a guest's run decodes it once.
+

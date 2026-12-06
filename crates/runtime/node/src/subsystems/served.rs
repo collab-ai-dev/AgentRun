@@ -36,6 +36,8 @@ pub const PLAYBACK_BUDGET_PAGES: u64 = (1 << 30) / 4096;
 struct ServedRun {
     memory: Option<(u64, PathBuf, Box<dyn BackingHold>)>,
     roots: Vec<(u32, u64, Box<dyn BackingHold>)>,
+    /// The closure its backings serve.
+    closure: Option<Arc<ServedClosure>>,
 }
 
 /// The runs that stand on backings, by sandbox and generation, and the VMM each one runs in.
@@ -119,12 +121,25 @@ impl ServedRuns {
             playback_budget_pages: PLAYBACK_BUDGET_PAGES,
         })?;
         let node = served.node.clone();
+        let mut runs = self.runs.lock();
+        let run = runs.entry((sandbox, generation.0)).or_default();
+        run.memory = Some((served.backing, served.node, served.hold));
+        run.closure = Some(Arc::new(closure.clone()));
+        Ok(Some(node))
+    }
+
+    /// Each run that maps a memory device, with the closure the device serves.
+    pub(crate) fn running_memory(&self) -> Vec<(SandboxId, Arc<ServedClosure>)> {
         self.runs
             .lock()
-            .entry((sandbox, generation.0))
-            .or_default()
-            .memory = Some((served.backing, served.node, served.hold));
-        Ok(Some(node))
+            .iter()
+            .filter(|(_, run)| run.memory.is_some())
+            .filter_map(|((sandbox, _), run)| {
+                run.closure
+                    .as_ref()
+                    .map(|closure| (*sandbox, Arc::clone(closure)))
+            })
+            .collect()
     }
 
     /// Opens the root backing of `disk` for the run of `sandbox` at `generation`, binds its

@@ -29,6 +29,7 @@ pub fn catalog() -> Vec<Scenario> {
         Scenario::run("r2.startup.recorded", "R2", "A startup checkpoint prepared through the cell publishes the order its recorder read its memory in, and a startup restore runs", startup_recorded).within(Duration::from_secs(420)),
         Scenario::run("r2.startup.read-ahead", "R2", "A startup checkpoint's image, linked once its publication encodes its chain, is mapped by its node's restores, which read its recorded first reads ahead", startup_read_ahead).within(Duration::from_secs(420)),
         Scenario::run("r2.startup.distributed", "R2", "A template distributed full with a flat memory image: the node that did not build its startup checkpoint lays it out, fills its memory chain whole, decodes it, and its restore maps the image", startup_distributed).within(Duration::from_secs(600)),
+        Scenario::run("r2.hydration.running", "R2", "A startup restore on the node that did not build the checkpoint runs over its memory device, and that node fills the running chain whole into its hydration store", hydration_running).within(Duration::from_secs(600)),
         Scenario::run("r2.warm-stock.frozen-takes", "R2", "Takes of frozen stock under a burst", warm_frozen),
         Scenario::linux("r2.warm-stock.live-mounts", "R2", "A take with live mounts", "live mounts are an NFSv3 gateway and rclone mounted inside a real guest; the simulated guest mounts nothing"),
         Scenario::run("r2.cell-lifecycle.boot", "R2", "A create placed on one of three nodes through either of two replicas", cell_boot),
@@ -267,6 +268,68 @@ fn startup_distributed() -> Outcome {
         },
     )
     .map_err(|error| format!("{error}; the node's read-aheads: {:?}", asked()))
+}
+
+fn hydration_running() -> Outcome {
+    let cell = cell(2, 1)?;
+    let (client, template) = prepare_startup(&cell)?;
+    // On real hardware the node that built the checkpoint is drained, so the restore runs on
+    // the other node, over the memory device of the published chain.
+    let restorer = if crate::real::is_real() {
+        let built = cell
+            .nodes
+            .iter()
+            .position(|node| {
+                node.control_log_holds("a startup checkpoint's first reads are recorded")
+            })
+            .ok_or("no node logged the build's recorded reads")?;
+        let name = &cell.nodes[built].setup.name;
+        let answer = crate::rest::evacuate(&cell, name, 30)?;
+        ensure!(
+            answer.status < 300,
+            "the evacuation of {name} is refused: {} {}",
+            answer.status,
+            answer.body
+        );
+        Some(1 - built)
+    } else {
+        None
+    };
+    cell.block_on(async {
+        let request: CreateSandboxRequest = model(json!({"source": {
+            "kind": "restore", "from": {"kind": "startup"}, "template": template.to_string()
+        }}))?;
+        let created = client
+            .create_sandbox(&request)
+            .await
+            .ctx("a startup restore on the node that did not build the checkpoint")?;
+        let id = id_of(&created)?;
+        let (code, out) = exec(&client, &id, &["/bin/echo", "served"]).await?;
+        ensure!(
+            code == 0 && out == "served\n",
+            "echo answered {code} {out:?}"
+        );
+        Ok::<_, String>(())
+    })?;
+    let Some(restorer) = restorer else {
+        return Ok(());
+    };
+    let node = &cell.nodes[restorer];
+    let fills = || node.log_lines("control", "a hydration fill ended");
+    let whole = || {
+        fills()
+            .into_iter()
+            .filter(|line| line.contains("key=memory-") && !line.contains("key=memory-head-"))
+            .collect::<Vec<_>>()
+    };
+    crate::node::until(
+        "the node fills the running guest's memory chain whole",
+        Duration::from_secs(180),
+        || whole().iter().any(|line| line.contains("unfinished=0")),
+    )
+    .map_err(|error| format!("{error}; its fills: {:?}", fills()))?;
+    eprintln!("the running chain's fills: {:?}", whole());
+    Ok(())
 }
 
 /// Registers the template `base` and prepares its startup checkpoint through the cell; answers a

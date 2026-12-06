@@ -2283,6 +2283,13 @@ impl StartAssembly for LocalAssembly {
             .and_then(|served| served.memory_node(sandbox, generation))
     }
 
+    fn running_memory(&self) -> Vec<(SandboxId, Arc<ServedClosure>)> {
+        self.served
+            .as_ref()
+            .map(|served| served.running_memory())
+            .unwrap_or_default()
+    }
+
     fn record_over(&self, sandbox: SandboxId, closure: Option<ServedClosure>) {
         let mut recording = self.recording.lock();
         match closure {

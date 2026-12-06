@@ -830,6 +830,9 @@ impl<B: Backend> ControlProcess<B> {
         // The remote process keeps its named-peer imports beside its first hydration directory.
         let remote = crate::remote::settings(&configuration);
         settings.hydration_dirs = crate::remote::hydration_dirs(&configuration, &remote);
+        settings.hydration_automatic = configuration.hydration.automatic;
+        settings.hydration_max_fills =
+            usize::try_from(configuration.hydration.max_fills).unwrap_or(usize::MAX);
         settings.peer_imports = settings
             .hydration_dirs
             .first()

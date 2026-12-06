@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
 use agentrun_artifact_format::ObjectName;
-use agentrun_identity::{ArtifactId, CopyId};
+use agentrun_identity::{ArtifactId, CopyId, SandboxId};
 
 use super::*;
 use crate::subsystems::{ServedChain, TemplateHooks};
@@ -68,6 +68,38 @@ fn hydrating(origin: &BTreeMap<String, Vec<u8>>) -> (FakeNode, PathBuf) {
     *node.remote.fill_into.lock() = Some(store.clone());
     *node.remote.fill_objects.lock() = origin.clone();
     (node, store)
+}
+
+/// A node that restores published closures over the remote process's devices, with a
+/// hydration store its remote process fills from `origin`; `automatic` as the node file says.
+fn serving(origin: &BTreeMap<String, Vec<u8>>, automatic: bool) -> FakeNode {
+    let node = FakeNode::served_with(|settings| {
+        settings.hydration_dirs = vec![settings.data_dir.join("hydrated")];
+        settings.hydration_automatic = automatic;
+    });
+    let store = node.settings.hydration_dirs[0].clone();
+    node.remote.serves_fills.store(true, Ordering::SeqCst);
+    node.remote.serves_flattens.store(true, Ordering::SeqCst);
+    *node.remote.fill_into.lock() = Some(store);
+    *node.remote.fill_objects.lock() = origin.clone();
+    node
+}
+
+/// Restores on `node` a checkpoint whose memory the remote process serves from `served`: the
+/// run maps the chain's memory device.
+fn run_over(node: &FakeNode, served: &ServedClosure) -> SandboxId {
+    let mut remote = node.publish_remote();
+    remote
+        .files
+        .retain(|file| file.name != crate::testing::MEMORY_FILE);
+    remote.holes = vec![(crate::testing::MEMORY_FILE.to_owned(), 1 << 20)];
+    remote.served = Some(served.clone());
+    let id = crate::testing::sandbox();
+    node.engine()
+        .create_from_published(node.remote_request(id, &remote), remote, Vec::new())
+        .unwrap();
+    assert!(node.host.calls().contains(&"restore over a memory device"));
+    id
 }
 
 /// Waits until no fill runs.
@@ -284,4 +316,68 @@ fn a_checkpoint_with_no_memory_chain_holds_nothing_to_fill() {
         .lay_out_startup(artifact(), DistributionLevel::Full, None)
         .unwrap();
     assert_eq!(held.memory_chain(), None);
+}
+
+#[test]
+fn a_running_guest_s_chain_is_filled_whole_for_its_tenant_and_its_end_ends_the_job() {
+    let pushed = pushed();
+    let node = serving(&pushed.objects, true);
+    let engine = node.engine();
+    let id = run_over(&node, &pushed.served);
+    // The restore woke the pass: the chain's whole job, for the run's tenant.
+    assert!(engine.wait_hydration(Duration::ZERO));
+    let report = engine.hydrate();
+    assert_eq!((report.derived, report.started), (1, 1));
+    settled(engine);
+    let fills = node.remote.fills.lock().clone();
+    assert_eq!(fills.len(), 1);
+    assert_eq!(fills[0].key, format!("memory-{}", pushed.chain));
+    assert_eq!(fills[0].tenant_id, id.tenant());
+    // Every object of the chain but its VMM state, the bitmaps first.
+    assert_eq!(fills[0].objects.len(), pushed.objects.len() - 1);
+    assert_eq!(engine.hydrate().complete, 1);
+
+    // A second guest on the chain shares the job.
+    let second = run_over(&node, &pushed.served);
+    assert_eq!(engine.hydrate().derived, 1);
+
+    // The runs end: no job.
+    for sandbox in [id, second] {
+        engine.kill(sandbox, crate::testing::mutation()).unwrap();
+    }
+    engine.run_chores();
+    assert_eq!(engine.hydrate().derived, 0);
+}
+
+#[test]
+fn a_running_guest_s_chain_is_left_to_its_origins_when_hydration_is_not_automatic() {
+    let pushed = pushed();
+    let node = serving(&pushed.objects, false);
+    let engine = node.engine();
+    run_over(&node, &pushed.served);
+    assert_eq!(engine.hydrate(), HydrationReport::default());
+    assert!(node.remote.fills.lock().is_empty());
+}
+
+#[test]
+fn a_running_chain_and_a_full_push_of_it_share_the_whole_job() {
+    let pushed = pushed();
+    let node = serving(&pushed.objects, true);
+    let engine = node.engine();
+    let id = run_over(&node, &pushed.served);
+    let held = engine
+        .lay_out_startup(artifact(), DistributionLevel::Full, Some(&pushed.served))
+        .unwrap();
+    engine.hold_startups(vec![held]);
+    // The whole job once, the running guest's; the push adds only its head job, which waits
+    // while the whole job fills the chain's bitmaps.
+    let report = engine.hydrate();
+    assert_eq!((report.derived, report.started, report.waiting), (2, 1, 1));
+    settled(engine);
+    let fills = node.remote.fills.lock().clone();
+    assert_eq!(fills[0].key, format!("memory-{}", pushed.chain));
+    assert_eq!(fills[0].tenant_id, id.tenant());
+    // The whole job brought the head objects too: nothing is left to fill.
+    let report = engine.hydrate();
+    assert_eq!((report.complete, report.started), (2, 0));
 }

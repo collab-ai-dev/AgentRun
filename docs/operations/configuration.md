@@ -82,6 +82,8 @@ Keys whose owning page gives the behavior but not the key, with their defaults:
 | `remote.startup_floor_follows`, `floor_window_ms`, `floor_hold_ms`, `floor_raise_percent`, `floor_queue_percent`, `floor_cut_percent` | true, 5,000, 2,000, 125, 300, 50 | The floors' adaptation (raise, hold and cut) | same |
 | `hydration.dirs` | `hydrated/` in each data directory | Store directories, one per filesystem | [node/remote-process.md](../node/remote-process.md) |
 | `hydration.max_bytes` | 0 = min(fs/4, 1 TiB) | Bytes the hydration store may hold, beyond objects a running guest reads | same |
+| `hydration.automatic` | true | Fill each running guest's chains; off, they are left to their origins | same |
+| `hydration.max_fills` | 8 | Fills at once | same |
 
 ### Storage
 

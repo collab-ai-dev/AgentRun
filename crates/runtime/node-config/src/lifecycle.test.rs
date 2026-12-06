@@ -280,9 +280,17 @@ fn allocate_ahead_is_a_power_of_two_from_8_to_1024_or_0() {
 fn hydration_dirs_are_absolute_and_publication_runs_jobs() {
     let hydration = HydrationSettings {
         dirs: vec!["/data/hydrated".into(), "relative".into()],
-        max_bytes: 0,
+        max_fills: 0,
+        ..HydrationSettings::default()
     };
-    assert_eq!(keys(|c| hydration.check(c)), ["hydration.dirs"]);
+    assert_eq!(
+        keys(|c| hydration.check(c)),
+        ["hydration.dirs", "hydration.max_fills"]
+    );
+    // Each running guest's chains are filled, eight fills at once, unless the node file says.
+    let default = HydrationSettings::default();
+    assert!(default.automatic);
+    assert_eq!(default.max_fills, 8);
     let publication = PublicationSettings {
         concurrent_jobs: 0,
         retry_after_secs: 0,

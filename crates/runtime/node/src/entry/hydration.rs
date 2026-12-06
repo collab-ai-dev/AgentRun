@@ -1,22 +1,27 @@
-//! The hydration of the startup checkpoints the cell pushed and the node laid out.
+//! The hydration of the memory chains running guests read and of the startup checkpoints the
+//! cell pushed and the node laid out.
 //!
-//! A held checkpoint's memory jobs follow its template's level: at every level the chain's head
-//! job (`memory-head-<chain>`: each generation's owned bitmap, zero bitmap and frame index,
-//! newest generation first); at `full` also the whole chain from generation 0 (`memory-<chain>`,
-//! keyed as a running chain's job is): the head objects, then the data objects newest first.
+//! Each run that maps a memory device of the remote process makes its chain's whole job
+//! (`memory-<chain>`, read for the run's tenant) unless `hydration.automatic` is off: its head
+//! objects, then its data objects newest first, from generation 0. A held checkpoint's memory
+//! jobs follow its template's level: at every level the chain's head job (`memory-head-<chain>`:
+//! each generation's owned bitmap, zero bitmap and frame index, newest generation first); at
+//! `full` also the whole chain, keyed as a running chain's job is, so the two share one fill.
 //! A chain decoded here as a flat image makes no job, nor does a checkpoint the node built.
 //!
-//! A pass derives the jobs again, cancels the fills of jobs no longer derived, and starts each
-//! job that misses objects from the node's stores while fewer than eight fill: none while the
-//! hydration store's disk is pressed, none while another job of its chain fills (they share the
-//! chain's bitmaps), and none within 30 s of the job's last unfinished fill. A job names only the
-//! objects the stores lack. Each fill runs on a thread of its own, blocked on
-//! the remote process, and its end wakes the next pass.
+//! A pass derives the jobs again, running chains first, cancels the fills of jobs no longer
+//! derived, and starts each job that misses objects from the node's stores while fewer than
+//! `hydration.max_fills` fill: none while the hydration store's disk is pressed, none while
+//! another job of its chain fills (they share the chain's bitmaps), and none within 30 s of the
+//! job's last unfinished fill. A job names only the objects the stores lack. Each fill runs on a
+//! thread of its own, blocked on the remote process, and its end wakes the next pass, as does a
+//! restore over a memory device.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agentrun_artifact_format::{ChainObject, GenerationData, MemoryChainDocument, ObjectName};
-use agentrun_identity::{ArtifactId, ChainIdentity, ObjectDigest, TenantId};
+use agentrun_identity::{ArtifactId, ChainIdentity, ObjectDigest, SandboxId, TenantId};
 use agentrun_node_channel::records::RecordVersion;
 use agentrun_node_channel::records::backing::Grant;
 use agentrun_node_channel::records::jobs::{Fate, HydrationJob, JobKind, JobObject};
@@ -31,9 +36,6 @@ use crate::subsystems::ServedClosure;
 
 /// The period of the hydration loop when nothing wakes it.
 pub const HYDRATION_TICK: Duration = Duration::from_secs(5);
-
-/// The most fills that run at once.
-pub const MAX_FILLS: usize = 8;
 
 /// How long a job whose fill did not finish waits before it runs again.
 pub const FILL_RETRY: Duration = Duration::from_secs(30);
@@ -63,7 +65,7 @@ pub struct HeldStartup {
     memory: Option<HeldChain>,
 }
 
-/// A memory chain a held checkpoint's jobs fill.
+/// A memory chain a job fills.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct HeldChain {
     chain: ChainIdentity,
@@ -122,11 +124,15 @@ struct HydrationState {
     /// The key of each running fill, with the chain it fills.
     running: Vec<(String, ChainIdentity)>,
     retry: ahash::AHashMap<String, Instant>,
+    /// The chains of the running guests' closures, by document and source, as the last pass
+    /// read them.
+    chains: ahash::AHashMap<(ObjectDigest, String), Arc<HeldChain>>,
     woken: bool,
 }
 
 impl Hydration {
-    fn wake(&self) {
+    /// Wakes the next pass.
+    pub(crate) fn wake(&self) {
         self.state.lock().woken = true;
         self.wake.notify_all();
     }
@@ -214,8 +220,9 @@ impl<D: Driver + 'static> Engine<D> {
                 return report;
             }
         };
+        let running = self.running_chains();
         let held = core.hydration.state.lock().held.clone();
-        let jobs = derive(core, &held, tenant);
+        let jobs = derive(core, &running, &held, tenant);
         report.derived = jobs.len();
         let running = core.hydration.state.lock().running.clone();
         for (key, _) in running
@@ -248,7 +255,7 @@ impl<D: Driver + 'static> Engine<D> {
                 // A chain's jobs share its bitmaps: one fills at a time, so neither finds the
                 // other's objects busy.
                 if pressed
-                    || state.running.len() >= MAX_FILLS
+                    || state.running.len() >= core.settings.hydration_max_fills.max(1)
                     || state.running.iter().any(|(_, running)| *running == chain)
                     || state.retry.get(&job.key).is_some_and(|due| *due > now)
                 {
@@ -261,6 +268,41 @@ impl<D: Driver + 'static> Engine<D> {
             self.spawn_fill(job);
         }
         report
+    }
+
+    /// The chain each run on a memory device reads, with the run's tenant; none where
+    /// `hydration.automatic` is off. A closure whose chain does not decode, or names an object
+    /// the root grants no copy of, makes no job.
+    fn running_chains(&self) -> Vec<(TenantId, Arc<HeldChain>)> {
+        let core = &self.core;
+        if !core.settings.hydration_automatic {
+            core.hydration.state.lock().chains.clear();
+            return Vec::new();
+        }
+        let runs = core.assembly.running_memory();
+        let mut known = std::mem::take(&mut core.hydration.state.lock().chains);
+        let mut kept = ahash::AHashMap::new();
+        let mut chains = Vec::new();
+        for (sandbox, closure) in runs {
+            let Some(served) = &closure.memory else {
+                continue;
+            };
+            let key = (served.document, closure.source.clone());
+            let held = match known.remove(&key).or_else(|| kept.get(&key).cloned()) {
+                Some(held) => held,
+                None => match running_chain(sandbox, &closure) {
+                    Ok(held) => Arc::new(held),
+                    Err(error) => {
+                        tracing::debug!(%sandbox, %error, "a running chain makes no hydration job");
+                        continue;
+                    }
+                },
+            };
+            kept.insert(key, Arc::clone(&held));
+            chains.push((sandbox.tenant(), held));
+        }
+        core.hydration.state.lock().chains = kept;
+        chains
     }
 
     /// Runs the fill of `job` on a thread of its own.
@@ -344,29 +386,43 @@ impl<D: Driver + 'static> Engine<D> {
     }
 }
 
-/// The jobs of `held`, each once by key with the chain it fills: every memory head job and
-/// whole-chain job in the set's order.
+/// The jobs, each once by key with the chain it fills: each running chain's whole job, read
+/// for its run's tenant, then the held checkpoints' head and whole-chain jobs in the set's
+/// order, read for the node's own `tenant`.
 fn derive<D: Driver + 'static>(
     core: &Core<D>,
+    running: &[(TenantId, Arc<HeldChain>)],
     held: &[HeldStartup],
     tenant: TenantId,
 ) -> Vec<(ChainIdentity, HydrationJob)> {
     let mut jobs: Vec<(ChainIdentity, HydrationJob)> = Vec::new();
-    let mut push = |chain: ChainIdentity, key: String, objects: Vec<JobObject>| {
-        if !jobs.iter().any(|(_, job)| job.key == key) {
-            jobs.push((
-                chain,
-                HydrationJob {
-                    version: RecordVersion::CURRENT,
-                    key,
-                    kind: JobKind::Memory,
-                    tenant_id: tenant,
-                    objects,
-                    hot: None,
-                },
-            ));
+    let mut push =
+        |chain: ChainIdentity, key: String, tenant: TenantId, objects: Vec<JobObject>| {
+            if !jobs.iter().any(|(_, job)| job.key == key) {
+                jobs.push((
+                    chain,
+                    HydrationJob {
+                        version: RecordVersion::CURRENT,
+                        key,
+                        kind: JobKind::Memory,
+                        tenant_id: tenant,
+                        objects,
+                        hot: None,
+                    },
+                ));
+            }
+        };
+    for (tenant, memory) in running {
+        if decoded_here(core, memory) {
+            continue;
         }
-    };
+        push(
+            memory.chain,
+            format!("memory-{}", memory.chain),
+            *tenant,
+            memory.whole(),
+        );
+    }
     for startup in held {
         let Some(memory) = &startup.memory else {
             continue;
@@ -377,19 +433,59 @@ fn derive<D: Driver + 'static>(
         push(
             memory.chain,
             format!("memory-head-{}", memory.chain),
+            tenant,
             memory.head.clone(),
         );
         if startup.level == DistributionLevel::Full {
-            let mut objects = memory.head.clone();
-            for object in &memory.data {
-                if !objects.iter().any(|known| known.digest == object.digest) {
-                    objects.push(object.clone());
-                }
-            }
-            push(memory.chain, format!("memory-{}", memory.chain), objects);
+            push(
+                memory.chain,
+                format!("memory-{}", memory.chain),
+                tenant,
+                memory.whole(),
+            );
         }
     }
     jobs
+}
+
+impl HeldChain {
+    /// The whole chain's objects: the head objects, then the data newest first.
+    fn whole(&self) -> Vec<JobObject> {
+        let mut objects = self.head.clone();
+        for object in &self.data {
+            if !objects.iter().any(|known| known.digest == object.digest) {
+                objects.push(object.clone());
+            }
+        }
+        objects
+    }
+}
+
+/// The chain the memory device of `sandbox`'s run serves from `closure`.
+fn running_chain(sandbox: SandboxId, closure: &ServedClosure) -> Result<HeldChain> {
+    let Some(served) = &closure.memory else {
+        return Err(EngineError::invalid(format!(
+            "the closure {sandbox} runs on serves no memory"
+        )));
+    };
+    let frozen = MemoryChainDocument::decode(served.manifest.as_bytes()).map_err(|error| {
+        EngineError::invalid(format!(
+            "the memory chain {sandbox} runs on does not decode: {error}"
+        ))
+    })?;
+    let identity = frozen.identity();
+    if *identity.as_bytes() != *served.document.as_bytes() {
+        return Err(EngineError::invalid(format!(
+            "the memory chain {sandbox} runs on names {} and holds another document",
+            served.document
+        )));
+    }
+    held_chain(
+        identity,
+        frozen.document(),
+        &closure.source,
+        &closure.grants,
+    )
 }
 
 /// Whether a flat image of the whole chain is offered here: its objects are redundant.
