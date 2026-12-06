@@ -934,3 +934,27 @@ fn a_start_that_opens_no_served_device_refuses_a_disk_the_checkpoint_stands_a_ho
         "{error}"
     );
 }
+
+#[test]
+fn a_fetched_closure_s_held_entry_is_learned_again_after_a_restart() {
+    let mut node = FakeNode::new();
+    let remote = published(&node);
+    let id = sandbox();
+    node.engine()
+        .create_from_remote(remote_request(&node, id, &remote), remote.clone())
+        .unwrap();
+    node.restart();
+    let restarted = node.engine();
+    assert!(restarted.held_manifests().is_empty());
+    let told = restarted.held_update((1, 1)).unwrap();
+    assert!(told.replace);
+    let (manifest, objects) = remote.holds.clone().unwrap();
+    assert_eq!(restarted.held_manifests(), vec![manifest]);
+    assert_eq!(
+        told.learned[0].objects,
+        objects
+            .iter()
+            .map(|object| object.as_bytes().to_vec())
+            .collect::<Vec<_>>()
+    );
+}

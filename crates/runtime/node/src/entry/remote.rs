@@ -744,6 +744,11 @@ impl<D: Driver + 'static> Engine<D> {
         kp::kp_rr1(&operation);
         if let Some((manifest, objects)) = &remote.holds {
             core.held.learn(*manifest, objects.iter().copied(), None);
+            crate::entry::held::keep_entry(
+                &directory.join(crate::entry::held::HELD_ENTRY),
+                *manifest,
+                objects,
+            );
         }
         // A served disk is laid out by a settle once its layers are held here: the settle reads
         // only what the node holds, so no grant is asked again.
@@ -986,12 +991,17 @@ impl<D: Driver + 'static> Engine<D> {
             let published = core.settings.data_dir.join("published");
             let objects = install_imported(&attempt.join("objects"), &published.join("objects"));
             install_imported_documents(&attempt, &published, &imported.root);
-            // The import holds its closure for the node's peers as a publication would.
-            core.held.learn(
-                ObjectDigest::from_bytes(*imported.manifest.as_bytes()),
-                objects,
-                None,
+            // The import holds its closure for the node's peers as a publication would, and
+            // keeps its entry for a restart to learn again.
+            let manifest = ObjectDigest::from_bytes(*imported.manifest.as_bytes());
+            let objects: Vec<ObjectDigest> = objects.into_iter().collect();
+            crate::entry::held::keep_entry(
+                &crate::entry::held::imports_dir(&core.settings.data_dir)
+                    .join(format!("{manifest}.entry")),
+                manifest,
+                &objects,
             );
+            core.held.learn(manifest, objects, None);
         }
         Ok(imported)
     }

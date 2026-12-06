@@ -103,3 +103,30 @@ fn the_published_rows_are_learned_again_once() {
     assert!(ledger.take_relearn());
     assert!(!ledger.take_relearn());
 }
+
+#[test]
+fn a_kept_entry_gathers_what_each_keeping_named_and_only_fetched_closures_and_imports_are_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let snapshots = dir.path().join("snapshots");
+    let imports = dir.path().join("imports");
+    let fetched = snapshots.join(format!("{}a", crate::entry::remote::FETCHED_CLOSURE));
+    let built = snapshots.join("built");
+    std::fs::create_dir_all(&fetched).unwrap();
+    std::fs::create_dir_all(&built).unwrap();
+    keep_entry(&fetched.join(HELD_ENTRY), digest(1), &[digest(10)]);
+    keep_entry(
+        &fetched.join(HELD_ENTRY),
+        digest(1),
+        &[digest(11), digest(10)],
+    );
+    keep_entry(&built.join(HELD_ENTRY), digest(2), &[digest(20)]);
+    let imported = imports.join(format!("{}.entry", digest(3)));
+    keep_entry(&imported, digest(3), &[digest(30)]);
+    std::fs::write(imports.join("stray.tmp"), b"{}").unwrap();
+
+    let (fetched, imported) = kept_entries(&snapshots, &imports);
+    let mut gathered = vec![digest(10), digest(11)];
+    gathered.sort();
+    assert_eq!(fetched, vec![(digest(1), gathered)]);
+    assert_eq!(imported, vec![(digest(3), vec![digest(30)])]);
+}

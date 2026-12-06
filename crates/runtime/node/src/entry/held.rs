@@ -3,8 +3,10 @@
 //! An entry is a digest a peer reads by, the objects held for it and, where a canonical
 //! manifest has the digest, its exact bytes, from which the remote process binds blob names to
 //! objects. The control process learns an entry when a checkpoint is published or laid out, a
-//! template is registered and a handoff is exported or imported, and learns each published
-//! row again at start. The remote process's provider inventory names an entry only while it
+//! template is registered and a handoff is exported or imported. It learns each published row,
+//! each fetched closure and each import again at start: a fetch keeps the entry it learned in
+//! the closure's directory ([`HELD_ENTRY`]), so it goes with the closure, and an import keeps
+//! its own under the published directory's `held/`, beside the objects it installed there. The remote process's provider inventory names an entry only while it
 //! holds one of its objects complete, so an entry whose objects a cache evicted states
 //! nothing, and nothing is forgotten for it here.
 //!
@@ -15,6 +17,7 @@
 //! to 30 s; nothing waits on any of it.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -30,6 +33,83 @@ pub const HELD_FIRST_RETRY: Duration = Duration::from_millis(100);
 
 /// The longest wait between tellings that fail.
 pub const HELD_MOST_RETRY: Duration = Duration::from_secs(30);
+
+/// The file of a fetched closure that keeps the entry its fetch learned.
+pub(crate) const HELD_ENTRY: &str = "held.entry";
+
+/// An entry: the manifest a peer reads by and the objects held for it.
+pub(crate) type Entry = (ObjectDigest, Vec<ObjectDigest>);
+
+/// An entry kept on disk, learned again at start.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct KeptEntry {
+    manifest: ObjectDigest,
+    objects: Vec<ObjectDigest>,
+}
+
+/// The directory an import keeps its entries in, under the data directory `data_dir`.
+pub(crate) fn imports_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("published").join("held")
+}
+
+/// Keeps the entry of `manifest` with `objects` at `path`, with those an earlier one kept
+/// there, staged and renamed. A failure is logged: the entry is then learned again only when
+/// it is learned anew.
+pub(crate) fn keep_entry(path: &Path, manifest: ObjectDigest, objects: &[ObjectDigest]) {
+    let mut kept: BTreeSet<ObjectDigest> = kept_entry(path)
+        .filter(|(known, _)| *known == manifest)
+        .map(|(_, objects)| objects.into_iter().collect())
+        .unwrap_or_default();
+    kept.extend(objects.iter().copied());
+    let entry = KeptEntry {
+        manifest,
+        objects: kept.into_iter().collect(),
+    };
+    let staged = path.with_extension("entry.tmp");
+    let written = serde_json::to_vec(&entry)
+        .map_err(std::io::Error::other)
+        .and_then(|bytes| {
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            std::fs::write(&staged, bytes)?;
+            std::fs::rename(&staged, path)
+        });
+    if let Err(error) = written {
+        tracing::warn!(path = %path.display(), %error, "a held entry was not kept: a restart learns it no more");
+    }
+}
+
+/// The entry kept at `path`, where one is and reads.
+fn kept_entry(path: &Path) -> Option<Entry> {
+    let bytes = std::fs::read(path).ok()?;
+    let entry: KeptEntry = serde_json::from_slice(&bytes).ok()?;
+    Some((entry.manifest, entry.objects))
+}
+
+/// The entries kept under `snapshots` by fetched closures and under `imports` by imports.
+pub(crate) fn kept_entries(snapshots: &Path, imports: &Path) -> (Vec<Entry>, Vec<Entry>) {
+    let fetched = std::fs::read_dir(snapshots)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(crate::entry::remote::FETCHED_CLOSURE)
+        })
+        .filter_map(|entry| kept_entry(&entry.path().join(HELD_ENTRY)))
+        .collect();
+    let imported = std::fs::read_dir(imports)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "entry"))
+        .filter_map(|entry| kept_entry(&entry.path()))
+        .collect();
+    (fetched, imported)
+}
 
 /// The serving remote process an index is told to: its pid and start time.
 pub type Serving = (i32, u64);
@@ -193,12 +273,25 @@ impl HeldLedger {
 
 impl<D: Driver + 'static> Engine<D> {
     /// The update of the held manifests the remote process `serving` is owed now, where one is:
-    /// the first asks learn every published row again.
+    /// the first asks learn every published row, fetched closure and import again.
     pub fn held_update(&self, serving: Serving) -> Option<wire::HeldManifests> {
         let core = &self.core;
         if core.held.take_relearn() {
             let learned = crate::entry::publish::learn_published(core);
-            tracing::info!(learned, "the published manifests are learned as held");
+            let (fetched, imported) = kept_entries(
+                &core.settings.snapshots_dir(),
+                &imports_dir(&core.settings.data_dir),
+            );
+            let (fetched_count, imported_count) = (fetched.len(), imported.len());
+            for (manifest, objects) in fetched.into_iter().chain(imported) {
+                core.held.learn(manifest, objects, None);
+            }
+            tracing::info!(
+                learned,
+                fetched = fetched_count,
+                imported = imported_count,
+                "the published, fetched and imported manifests are learned as held"
+            );
         }
         core.held.update(serving, Instant::now())
     }
