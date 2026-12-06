@@ -160,5 +160,6 @@ GitHub be the record; do one or the other for all issues, not a mix.
 | [0036](performance/0036-startup-base-writes-shed-pages-as-zeros.md) | performance | A startup build's base writes the pages its shed gave back as zeros: the shed shrinks its data, not its file | closed | p2 | M7 |
 | [0037](bug/0037-registered-checkpoint-restore-elsewhere-opens-builders-files.md) | bug | A registered template's checkpoint restored on a node that lacks the template opens the capturing node's tools image | closed | p1 | M7 |
 | [0038](bug/0038-simulated-migration-with-rounds-never-publishes-without-holes.md) | bug | A simulated migration with rounds never publishes its held capture on a filesystem that shows no holes | closed | p1 | M3 |
-| [0039](feature/0039-pushed-startup-checkpoints-lay-out-and-hydration.md) | feature | Pushed startup checkpoints are neither laid out nor hydrated: no node but the builder holds a pushed chain whole | open | p2 | M7 |
+| [0039](feature/0039-pushed-startup-checkpoints-lay-out-and-hydration.md) | feature | Pushed startup checkpoints are neither laid out nor hydrated: no node but the builder holds a pushed chain whole | closed | p2 | M7 |
+| [0040](feature/0040-hydration-pass-derives-only-pushed-memory-jobs.md) | feature | The hydration pass derives only the pushed startup checkpoints' memory jobs | open | p3 | M7 |
 | [0041](bug/0041-stopped-managed-node-engine-never-freed.md) | bug | A stopped managed node's engine and store are never freed: its archive calls hold the interfaces that hold the engine | closed | p1 | M3 |

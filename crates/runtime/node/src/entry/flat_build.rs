@@ -482,11 +482,12 @@ fn held_whole(dirs: &[PathBuf], document: &MemoryChainDocument) -> bool {
     })
 }
 
-/// Every object a decode of `document` reads: its state and each generation's.
+/// Every object a decode of `document` reads: each generation's. The VMM state is not one, and
+/// no fill brings it.
 pub(crate) fn chain_objects(
     document: &MemoryChainDocument,
 ) -> Vec<&agentrun_artifact_format::ChainObject> {
-    let mut objects = vec![&document.state];
+    let mut objects = Vec::with_capacity(document.generations.len() * 4);
     for generation in &document.generations {
         objects.push(&generation.owned);
         objects.push(&generation.zero);

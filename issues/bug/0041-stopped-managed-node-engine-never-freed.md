@@ -6,7 +6,7 @@ labels: [type/bug, area/node, area/harness, platform/macos, priority/p1]
 status: closed
 opened: 2026-12-06
 closed: 2026-12-06
-resolution: fixed
+resolution: fixed in b6232bc
 milestone: M3
 ---
 

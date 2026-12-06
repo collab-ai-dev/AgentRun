@@ -1,0 +1,47 @@
+---
+id: 40
+title: "The hydration pass derives only the pushed startup checkpoints' memory jobs"
+type: feature
+labels: [type/feature, area/node, area/remote, priority/p3]
+status: open
+opened: 2026-12-06
+milestone: M7
+---
+
+## Summary
+
+Issue 0039 built the lay-out of pushed startup checkpoints and a hydration pass that fills their memory chains. The pass of
+`docs/node/remote-process.md` ("Fills and hydration", "The hydration pass", "Pushed templates", "Hot data") derives more jobs,
+and the control process does more around them, none of which is built.
+
+## Current behavior
+
+- The pass derives only the held pushed checkpoints' memory jobs (`crates/runtime/node/src/entry/hydration.rs`). It derives no
+  job of a running chain (`memory-<chain>` of an attached memory device, `rootfs-<digest>` of a running guest's disk), of a
+  startup build that waits, or of a held template target.
+- No disk job: neither a `head` job (the bootstrap extents of each image's layers, an `overlay_metadata` image whole) nor the
+  whole disk chain at `disk` and `full`. No hot job: the remote process answers hot fills as unserved.
+- The pass pins nothing, keeps no *kept*, *redundant* or *ordinary* standing for an eviction, measures no store budget, and
+  reports none of the fill metrics of `docs/operations/metrics.md`.
+- The distribution owner of pushed templates (pulls of `wanted` targets, at most 8, the 5 s to 5 minute back-off) is not built:
+  only the warm-up run pulls a pushed template.
+- A laid-out checkpoint is not learned as a held manifest, and the node never states `HeldManifests` to its remote process
+  (`RemoteChannel::held_manifests` has no caller), so peers do not find what the node holds.
+- A held checkpoint is never *ready*: nothing reports its flat forms settled.
+
+## Proposed solution
+
+Grow the pass to the design's derivation order and admission (the store budget, the pins and an eviction's standing), add the
+disk jobs, then the held manifests and the distribution owner of pushed templates.
+
+## Acceptance criteria
+
+- [ ] A running guest's memory chain and disk chain are filled into the hydration store, unless `hydration.automatic = false`.
+- [ ] A held template target and a held startup checkpoint fill their disk jobs at their levels.
+- [ ] The pass admits a job only within the store's budget, and pins what running guests read.
+- [ ] A laid-out or published checkpoint is learned as a held manifest that the remote process's inventory names.
+
+## References
+
+- `docs/node/remote-process.md` ("Fills and hydration", "Pushed templates", "Pushed startup checkpoints", "Held manifests")
+- Issue 0039 (the lay-out of pushed startup checkpoints and their memory jobs)

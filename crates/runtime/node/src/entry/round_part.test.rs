@@ -123,14 +123,14 @@ fn a_failed_placement_removes_the_layer_and_a_later_round_starts_again() {
     let core = &node.engine().core;
     let artifact = ArtifactId::new_v7(false, tenant());
     let first = memory_chain(&node, true, &[7, 9]);
-    // The chain's state object is gone: the flatten fails.
+    // A bitmap the decode reads is gone: the flatten fails.
     let (_, document) = core.chain_document(first).unwrap();
     let state = node
         .settings
         .data_dir
         .join("published")
         .join("objects")
-        .join(document.state.name.to_string());
+        .join(document.generations[1].zero.name.to_string());
     let held = std::fs::read(&state).unwrap();
     std::fs::remove_file(&state).unwrap();
     round(&node, artifact, first);

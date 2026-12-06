@@ -258,6 +258,8 @@ pub(crate) struct Core<D: Driver> {
     pub(crate) flat: Arc<crate::flat::FlatCatalog>,
     /// The chains the flat memory build wants.
     pub(crate) flat_builds: crate::flat::Builds,
+    /// The pushed startup checkpoints laid out here, and the fills of their jobs.
+    pub(crate) hydration: crate::entry::hydration::Hydration,
     /// The filled parts a restore lays over a flat memory image of a prefix of its chain.
     pub(crate) parts: Arc<crate::flat::PartStore>,
     /// The layers the rounds of inbound running handoffs fill.
@@ -385,6 +387,7 @@ impl<D: Driver + 'static> Engine<D> {
         let core = Core {
             flat,
             flat_builds: crate::flat::Builds::default(),
+            hydration: crate::entry::hydration::Hydration::default(),
             parts,
             round_parts: crate::entry::round_part::RoundParts::default(),
             ledger: crate::ledger::MaintenanceLedger::new(

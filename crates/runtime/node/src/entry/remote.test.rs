@@ -315,6 +315,58 @@ fn published_served(node: &FakeNode) -> (RemoteCheckpoint, RemoteDisk, u32) {
 }
 
 #[test]
+fn a_served_closure_whose_chain_is_decoded_here_maps_the_image_and_opens_no_memory_device() {
+    let node = FakeNode::served();
+    node.remote.serves_flattens.store(true, Ordering::SeqCst);
+    let chain = crate::testing::memory_chain(&node, true, &[7]);
+    let engine = node.engine();
+    engine
+        .core
+        .flat_builds
+        .note(chain, crate::testing::tenant());
+    assert_eq!(engine.build_flat(&|| false).built, 1);
+    let offer = engine.core.plan_flat(Some(chain)).unwrap();
+    let (mut remote, disk, _) = published_served(&node);
+    let manifest = engine.core.chain_document(chain).unwrap().0;
+    if let Some(served) = remote.served.as_mut() {
+        served.memory = Some(ServedChain {
+            document: agentrun_identity::ObjectDigest::from_bytes(*chain.as_bytes()),
+            manifest,
+        });
+    }
+    let id = sandbox();
+    let created = engine
+        .create_from_published(
+            remote_request(&node, id, &remote),
+            remote.clone(),
+            vec![disk],
+        )
+        .unwrap();
+    assert_eq!(created.sandbox.state(), NodeState::Running);
+    // The image is the run's memory: no memory device opens, and the disk is still served.
+    assert!(
+        !node.host.calls().contains(&"restore over a memory device"),
+        "{:?}",
+        node.host.calls()
+    );
+    assert!(node.backings.memory.lock().is_empty());
+    assert_eq!(node.backings.roots.lock().len(), 1);
+    // Its first reads are read ahead.
+    assert_eq!(
+        node.host.read_aheads(),
+        vec![(
+            offer.image.clone(),
+            vec![agentrun_vmm_driver::ByteRun {
+                offset: agentrun_artifact_format::PAGE_SIZE,
+                len: agentrun_artifact_format::PAGE_SIZE,
+            }]
+        )]
+    );
+    let view = engine.core.flat.view();
+    assert_eq!((view[0].chain, view[0].leases), (Some(chain), 1));
+}
+
+#[test]
 fn a_served_closure_restores_over_the_remote_process_devices() {
     let node = FakeNode::served();
     let (remote, disk, drive) = published_served(&node);

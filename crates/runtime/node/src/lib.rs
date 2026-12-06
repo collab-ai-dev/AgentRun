@@ -82,6 +82,7 @@ pub use entry::{
     read_tools_drive, resume_size, sentry_boot_line, sentry_of, toolkits,
 };
 pub use entry::{BUILD_GRACE, build_lifecycle};
+pub use entry::{DistributionLevel, HYDRATION_TICK, HeldStartup, HydrationReport};
 pub use entry::{HeadStore, MaintenanceReport, RootfsAccepted, RootfsDisposition, RootfsSettings};
 pub use error::{EngineError, RECOVERING_RETRY_AFTER, Result, refusal_code};
 pub use kp::{Crash, Point};

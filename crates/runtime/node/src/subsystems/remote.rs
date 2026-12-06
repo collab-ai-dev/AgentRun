@@ -131,6 +131,29 @@ pub trait RemoteStore: Send + Sync {
     fn cancel_flatten(&self, _key: &str) -> Result<(), BoxError> {
         Ok(())
     }
+
+    /// Fills the objects of `job` into the node's hydration store; answers what became of each.
+    fn fill(
+        &self,
+        _job: &agentrun_node_channel::records::jobs::HydrationJob,
+    ) -> Result<agentrun_node_channel::records::jobs::HydratorOutcome, BoxError> {
+        Err(BoxError::new(EngineError::RemoteRefused {
+            what: "a fill".to_owned(),
+            reason: "this node runs no remote process".to_owned(),
+            retryable: false,
+            location: snafu::location!(),
+        }))
+    }
+
+    /// Whether a remote process serves fills now: a node that runs none hydrates nothing.
+    fn fills(&self) -> bool {
+        false
+    }
+
+    /// Stops the fill of the job `key` if one runs.
+    fn cancel_fill(&self, _key: &str) -> Result<(), BoxError> {
+        Ok(())
+    }
 }
 
 fn no_peer(what: &str) -> BoxError {
@@ -960,6 +983,21 @@ impl RemoteStore for RemoteChannel {
 
     fn cancel_flatten(&self, key: &str) -> Result<(), BoxError> {
         RemoteChannel::cancel_flatten(self, Some(key)).map_err(BoxError::new)
+    }
+
+    fn fill(
+        &self,
+        job: &agentrun_node_channel::records::jobs::HydrationJob,
+    ) -> Result<agentrun_node_channel::records::jobs::HydratorOutcome, BoxError> {
+        RemoteChannel::fill(self, job, FillTarget::Hydration).map_err(BoxError::new)
+    }
+
+    fn fills(&self) -> bool {
+        self.socket.exists()
+    }
+
+    fn cancel_fill(&self, key: &str) -> Result<(), BoxError> {
+        RemoteChannel::cancel_fill(self, key, FillTarget::Hydration).map_err(BoxError::new)
     }
 }
 

@@ -936,3 +936,39 @@ nothing a record read takes. So a standalone node answered every sandbox `latenc
 whose guest ran best-effort's reclaim age among them. **Reading taken**: the record keeps the create's `class` and `limits`, which
 the node's record answers; a row that names none (one written before) answers `latency_sensitive` and unlimited, as before. A
 take keeps its stock's.
+
+## Found while laying out pushed startup checkpoints on real Firecracker
+
+### The class of a pushed checkpoint, and the planes that lay it out
+
+[node/remote-process.md](../node/remote-process.md#pushed-startup-checkpoints) takes a checkpoint as the node's own where "the
+checkpoint's CPU template equals the node's and the node's restore format reads the checkpoint's", while the cell places a
+restore on any node that presents the checkpoint's CPU template among its qualified ones and reads its family at the same or a
+newer revision ([control-plane/templates.md](../control-plane/templates.md#startup-checkpoints)). **Reading taken**: the node
+uses the cell's rule, so it lays out exactly the checkpoints the cell would place restores of on it. The remote memory plane is a
+node whose starts serve a remote memory backend, and the remote disk plane one that offers the `served` root realization. The
+lay-out reads the root and the chain documents for the node's own tenant, as a restore of a `ready` descriptor would, with no
+grant.
+
+### What a pushed checkpoint's hydration fills
+
+The level table names memory, disk and hot jobs. **Reading taken**: this node builds the memory jobs (the head job and, at
+`full`, the whole chain from generation 0), and a pass derives only the pushed checkpoints' jobs; the disk jobs, the hot jobs and
+the jobs of running chains, startup builds and template targets are not built yet. A chain's two jobs share its bitmaps and frame
+indexes, and the remote process answers an object another job fills as *busy*, which sends the job to its 30 s retry: a pass
+starts a chain's whole job only once its head job has ended. A job names only the objects neither the publication store nor
+the hydration store holds whole, so the whole job after a head job fills only the data.
+
+### The objects a decode needs
+
+[node/memory/layers.md](../node/memory/layers.md) decodes "a chain whose objects the node holds whole", and a memory job lists
+"never the VMM state". The build counted the state among the objects it waited for, so a chain filled by hydration was never
+decoded. **Reading taken**: the build waits for the objects a decode reads (each generation's bitmaps, frame index and data),
+and pins those; the VMM state is not one.
+
+### The image a restore of a served closure maps
+
+A restore looks its flat image up by the chain its checkpoint's record names, and the record of a published closure fetched for
+a restore names none: its `served.json` names the memory chain. So a node that decoded the chain still restored over the memory
+device. **Reading taken**: a served closure's memory chain is the checkpoint's chain where its record names none; a restore
+that maps a flat image of it opens no memory device, as the image is its memory whole. Its disks are still served.

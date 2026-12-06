@@ -81,9 +81,12 @@ Not built:
   its restores. `r2.startup.read-ahead` (one node, real Firecracker): the recorder settled at 277
   runs (6,192 pages), the image was linked with them as `read_first`, and the restore mapped it and
   asked 66 runs of 25.8 MB ahead (219 steps).
-- **Elsewhere the build waits for objects nothing fetches.** A node that did not build the
-  checkpoint decodes a chain only once it holds its objects whole, and no loop fills them: the
-  lay-out and hydration of pushed startup checkpoints are not built (issue 0039).
+- **Elsewhere the build waited for objects nothing fetched (built 2026-12-06, issue 0039).** A node
+  that did not build the checkpoint decodes a chain only once it holds its objects whole. The
+  lay-out and hydration of pushed startup checkpoints now fill a `full` push's memory chain, and the
+  build no longer waits for the VMM state, which a decode does not read. `r2.startup.distributed`
+  (two nodes, real Firecracker): the node that did not build the checkpoint decoded its chain about
+  a second after the lay-out, and its restore mapped the image.
 
 ## Proposed solution
 

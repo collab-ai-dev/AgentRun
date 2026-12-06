@@ -1,8 +1,8 @@
 //! Background work: the lifecycle sweep, the agent probe, the VMM exit watch's chore threads,
 //! the settling of guests still unanswered since a restart, the host memory sampler, the
-//! maintenance loop of root-disk checkpoints and chain heads, the build of flat memory images,
-//! and the node store's checkpointer. Each loop has a fallback period; each stops at
-//! [`Background::stop`] or at the engine's halt.
+//! maintenance loop of root-disk checkpoints and chain heads, the hydration of pushed startup
+//! checkpoints, the build of flat memory images, and the node store's checkpointer. Each loop has
+//! a fallback period; each stops at [`Background::stop`] or at the engine's halt.
 
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -25,6 +25,9 @@ pub const MEMORY_SAMPLE_PERIOD: Duration = Duration::from_secs(1);
 
 /// The tick of the stock probe and refill.
 pub const WARM_TICK: Duration = Duration::from_secs(1);
+
+/// The longest the hydration loop waits before it looks at the stop again.
+const HYDRATION_SLICE: Duration = Duration::from_millis(250);
 
 /// The asks of the diagnostics drain that wait for a thread.
 pub const DRAIN_QUEUE: usize = 512;
@@ -201,6 +204,22 @@ impl<D: Driver + 'static> Engine<D> {
                 }
             })?,
         );
+
+        // The hydration of the pushed startup checkpoints laid out here: a pass at each wake, or
+        // at the tick; the wait is cut in slices so a stop ends it.
+        threads.push(self.spawn("engine-hydration", &stopper, |engine, stopper| {
+            while !stopper.stopped() {
+                let report = engine.hydrate();
+                if report.started > 0 || report.cancelled > 0 {
+                    tracing::debug!(?report, "a hydration pass ended");
+                }
+                let until = Instant::now() + crate::entry::HYDRATION_TICK;
+                while Instant::now() < until
+                    && !stopper.stopped()
+                    && !engine.wait_hydration(HYDRATION_SLICE)
+                {}
+            }
+        })?);
 
         // The build of flat memory images: one decode at a time, the most wanted first.
         threads.push(self.spawn("engine-flat", &stopper, |engine, stopper| {

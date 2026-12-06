@@ -938,7 +938,10 @@ impl<D: Driver + 'static> Engine<D> {
             .and_then(crate::entry::encode::identity_of)
             // A checkpoint whose publication made a chain of its own image is that chain: its
             // restores map the image the publication linked, and read its first reads ahead.
-            .or_else(|| crate::entry::publish::own_chain(core, &artifact_id));
+            .or_else(|| crate::entry::publish::own_chain(core, &artifact_id))
+            // A published closure the remote process serves is the chain its record names: its
+            // restores map an image decoded here, where one is.
+            .or_else(|| served_chain(&directory));
         // The part an inbound running handoff's rounds filled is sealed before the plan.
         if let Some(chain) = chain {
             crate::entry::round_part::finish(core, artifact_id, chain);
@@ -1946,6 +1949,15 @@ pub(crate) fn start_application<D: Driver + 'static>(
         }
         std::thread::sleep(period.min(until.saturating_duration_since(Instant::now())));
     }
+}
+
+/// The memory chain the served closure in `directory` names, where it names one.
+fn served_chain(directory: &std::path::Path) -> Option<agentrun_identity::ChainIdentity> {
+    let closure = crate::subsystems::ServedClosure::read(directory).ok()??;
+    let chain = closure.memory?;
+    Some(agentrun_identity::ChainIdentity::from_bytes(
+        *chain.document.as_bytes(),
+    ))
 }
 
 #[cfg(test)]

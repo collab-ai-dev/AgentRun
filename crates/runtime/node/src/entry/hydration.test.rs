@@ -1,0 +1,287 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+
+use agentrun_artifact_format::ObjectName;
+use agentrun_identity::{ArtifactId, CopyId};
+
+use super::*;
+use crate::subsystems::{ServedChain, TemplateHooks};
+use crate::testing::{FakeNode, memory_chain, tenant};
+
+/// A pushed chain: built on a node of its own, whose publication store's objects are what the
+/// origin holds.
+struct Pushed {
+    chain: ChainIdentity,
+    served: ServedClosure,
+    /// Each object the origin holds, by name, the document left out.
+    objects: BTreeMap<String, Vec<u8>>,
+}
+
+fn pushed() -> Pushed {
+    let builder = FakeNode::new();
+    let chain = memory_chain(&builder, true, &[7, 9]);
+    let dir = builder.settings.data_dir.join("published").join("objects");
+    let document_name =
+        ObjectName::Content(ObjectDigest::from_bytes(*chain.as_bytes())).to_string();
+    let manifest = fs::read_to_string(dir.join(&document_name)).unwrap();
+    let mut objects = BTreeMap::new();
+    for entry in fs::read_dir(&dir).unwrap().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name != document_name {
+            objects.insert(name, fs::read(entry.path()).unwrap());
+        }
+    }
+    let grants = objects
+        .keys()
+        .map(|blob| Grant {
+            blob: blob.clone(),
+            copy: CopyId::new_v7(),
+        })
+        .collect();
+    Pushed {
+        chain,
+        served: ServedClosure {
+            source: format!("sha256:{}", "ab".repeat(32)),
+            grants,
+            memory: Some(ServedChain {
+                manifest,
+                document: ObjectDigest::from_bytes(*chain.as_bytes()),
+            }),
+            disks: Vec::new(),
+        },
+        objects,
+    }
+}
+
+/// A node with a hydration store whose remote process fills from `origin` and decodes.
+fn hydrating(origin: &BTreeMap<String, Vec<u8>>) -> (FakeNode, PathBuf) {
+    let node = FakeNode::with(TemplateHooks::default(), |settings| {
+        settings.hydration_dirs = vec![settings.data_dir.join("hydrated")];
+    });
+    let store = node.settings.hydration_dirs[0].clone();
+    node.remote.serves_fills.store(true, Ordering::SeqCst);
+    node.remote.serves_flattens.store(true, Ordering::SeqCst);
+    *node.remote.fill_into.lock() = Some(store.clone());
+    *node.remote.fill_objects.lock() = origin.clone();
+    (node, store)
+}
+
+/// Waits until no fill runs.
+fn settled(engine: &Engine<crate::testing::FakeDriver>) {
+    let until = Instant::now() + Duration::from_secs(10);
+    while !engine.core.hydration.state.lock().running.is_empty() {
+        assert!(Instant::now() < until, "the fills did not end");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn artifact() -> ArtifactId {
+    ArtifactId::new_v7(true, tenant())
+}
+
+#[test]
+fn a_full_startup_s_chain_is_filled_whole_then_decoded_and_makes_no_job_after() {
+    let pushed = pushed();
+    let (node, store) = hydrating(&pushed.objects);
+    let engine = node.engine();
+    let held = engine
+        .lay_out_startup(artifact(), DistributionLevel::Full, Some(&pushed.served))
+        .unwrap();
+    assert_eq!(held.memory_chain(), Some(pushed.chain));
+    // The document is where the flat memory build reads it.
+    assert!(engine.core.chain_document(pushed.chain).is_some());
+    engine.hold_startups(vec![held]);
+
+    // The chain's head job first; its whole job waits for it, as they share the bitmaps.
+    let report = engine.hydrate();
+    assert_eq!((report.derived, report.started, report.waiting), (2, 1, 1));
+    settled(engine);
+    let report = engine.hydrate();
+    assert_eq!((report.complete, report.started), (1, 1));
+    settled(engine);
+    let fills = node.remote.fills.lock().clone();
+    let keys: Vec<&str> = fills.iter().map(|job| job.key.as_str()).collect();
+    assert_eq!(
+        keys,
+        vec![
+            format!("memory-head-{}", pushed.chain).as_str(),
+            format!("memory-{}", pushed.chain).as_str(),
+        ]
+    );
+    assert!(fills.iter().all(|job| job.kind == JobKind::Memory
+        && job.tenant_id == crate::entry::startup::node_tenant().unwrap()));
+    // The head job names each generation's bitmaps, the newest first; the whole job then its
+    // data, the newest first, and never the VMM state.
+    let document = engine.core.chain_document(pushed.chain).unwrap().1;
+    let name = |object: &agentrun_artifact_format::ChainObject| object.name.to_string();
+    let data = |index: usize| match &document.generations[index].data {
+        GenerationData::Raw { object } => name(object),
+        other => panic!("raw data, not {other:?}"),
+    };
+    let head: Vec<String> = fills[0]
+        .objects
+        .iter()
+        .map(|object| object.blob.clone())
+        .collect();
+    let newest = &document.generations[1];
+    let oldest = &document.generations[0];
+    assert_eq!(head[..2], [name(&newest.owned), name(&newest.zero)]);
+    assert!(head.contains(&name(&oldest.owned)));
+    let whole: Vec<String> = fills[1]
+        .objects
+        .iter()
+        .map(|object| object.blob.clone())
+        .collect();
+    assert_eq!(whole[whole.len() - 2..], [data(1), data(0)]);
+    assert!(!whole.contains(&name(&document.state)));
+    // Each object is read under the copy the root grants it.
+    for object in &fills[1].objects {
+        let grant = pushed
+            .served
+            .grants
+            .iter()
+            .find(|grant| grant.blob == object.blob)
+            .unwrap();
+        assert_eq!(object.copy, grant.copy);
+        assert_eq!(object.source, pushed.served.source);
+    }
+    assert!(store.join(data(0)).is_file());
+
+    // Held whole: the next pass starts nothing.
+    let report = engine.hydrate();
+    assert_eq!(
+        (report.complete, report.started, report.missing_bytes),
+        (2, 0, 0)
+    );
+    // The flat memory build decodes it from the hydration store, with no VMM state.
+    engine.distribute_flat(&[(pushed.chain, true)]);
+    assert_eq!(engine.build_flat(&|| false).built, 1);
+    assert!(engine.core.plan_flat(Some(pushed.chain)).is_some());
+    // Decoded here, the chain's objects are redundant: no job.
+    assert_eq!(engine.hydrate().derived, 0);
+}
+
+#[test]
+fn a_startup_below_full_fills_only_its_head_and_one_built_here_nothing() {
+    let pushed = pushed();
+    let (node, _) = hydrating(&pushed.objects);
+    let engine = node.engine();
+    let head = engine
+        .lay_out_startup(artifact(), DistributionLevel::Disk, Some(&pushed.served))
+        .unwrap();
+    engine.hold_startups(vec![
+        head,
+        HeldStartup::built_here(artifact(), DistributionLevel::Full),
+    ]);
+    assert_eq!(engine.hydrate().derived, 1);
+    settled(engine);
+    let fills = node.remote.fills.lock().clone();
+    assert_eq!(fills.len(), 1);
+    assert_eq!(fills[0].key, format!("memory-head-{}", pushed.chain));
+    // The two generations share their bitmaps: two objects, and no data.
+    assert_eq!(fills[0].objects.len(), 2);
+}
+
+#[test]
+fn a_job_whose_fill_did_not_finish_waits_before_it_runs_again() {
+    let pushed = pushed();
+    let mut origin = pushed.objects.clone();
+    let document = {
+        let frozen =
+            MemoryChainDocument::decode(pushed.served.memory.as_ref().unwrap().manifest.as_bytes())
+                .unwrap();
+        frozen.document().clone()
+    };
+    let GenerationData::Raw { object } = &document.generations[0].data else {
+        panic!("raw data");
+    };
+    origin.remove(&object.name.to_string());
+    let (node, _) = hydrating(&origin);
+    let engine = node.engine();
+    let held = engine
+        .lay_out_startup(artifact(), DistributionLevel::Full, Some(&pushed.served))
+        .unwrap();
+    engine.hold_startups(vec![held]);
+    assert_eq!(engine.hydrate().started, 1);
+    settled(engine);
+    assert_eq!(engine.hydrate().started, 1);
+    settled(engine);
+    // The head job finished; the whole job lacks an object and waits for its retry.
+    let report = engine.hydrate();
+    assert_eq!((report.complete, report.waiting, report.started), (1, 1, 0));
+    assert_eq!(node.remote.fills.lock().len(), 2);
+    // Its retry due, it runs again.
+    engine
+        .core
+        .hydration
+        .state
+        .lock()
+        .retry
+        .values_mut()
+        .for_each(|due| *due = Instant::now());
+    assert_eq!(engine.hydrate().started, 1);
+    settled(engine);
+}
+
+#[test]
+fn a_fill_whose_job_is_no_longer_derived_is_cancelled() {
+    let node = FakeNode::new();
+    node.remote.serves_fills.store(true, Ordering::SeqCst);
+    let chain = memory_chain(&node, false, &[1]);
+    let engine = node.engine();
+    engine
+        .core
+        .hydration
+        .state
+        .lock()
+        .running
+        .push(("memory-gone".to_owned(), chain));
+    let report = engine.hydrate();
+    assert_eq!((report.derived, report.cancelled), (0, 1));
+    assert_eq!(
+        *node.remote.fill_cancels.lock(),
+        vec!["memory-gone".to_owned()]
+    );
+}
+
+#[test]
+fn a_node_whose_remote_process_fills_nothing_hydrates_nothing() {
+    let pushed = pushed();
+    let (node, _) = hydrating(&pushed.objects);
+    node.remote.serves_fills.store(false, Ordering::SeqCst);
+    let engine = node.engine();
+    let held = engine
+        .lay_out_startup(artifact(), DistributionLevel::Full, Some(&pushed.served))
+        .unwrap();
+    engine.hold_startups(vec![held]);
+    assert_eq!(engine.hydrate(), HydrationReport::default());
+    assert!(node.remote.fills.lock().is_empty());
+}
+
+#[test]
+fn a_memory_object_the_root_grants_no_copy_of_refuses_the_lay_out() {
+    let mut pushed = pushed();
+    pushed.served.grants.pop();
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let refused = engine
+        .lay_out_startup(artifact(), DistributionLevel::Full, Some(&pushed.served))
+        .unwrap_err();
+    assert!(refused.to_string().contains("grants no copy"), "{refused}");
+    // Nothing was written.
+    assert!(engine.core.chain_document(pushed.chain).is_none());
+}
+
+#[test]
+fn a_checkpoint_with_no_memory_chain_holds_nothing_to_fill() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let held = engine
+        .lay_out_startup(artifact(), DistributionLevel::Full, None)
+        .unwrap();
+    assert_eq!(held.memory_chain(), None);
+}

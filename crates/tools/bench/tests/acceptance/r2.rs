@@ -28,6 +28,7 @@ pub fn catalog() -> Vec<Scenario> {
         Scenario::run("r2.e2b.sdk", "R2", "The pinned E2B SDK creates, lists, runs and kills through the facade of a cell", e2b_sdk),
         Scenario::run("r2.startup.recorded", "R2", "A startup checkpoint prepared through the cell publishes the order its recorder read its memory in, and a startup restore runs", startup_recorded).within(Duration::from_secs(420)),
         Scenario::run("r2.startup.read-ahead", "R2", "A startup checkpoint's image, linked once its publication encodes its chain, is mapped by its node's restores, which read its recorded first reads ahead", startup_read_ahead).within(Duration::from_secs(420)),
+        Scenario::run("r2.startup.distributed", "R2", "A template distributed full with a flat memory image: the node that did not build its startup checkpoint lays it out, fills its memory chain whole, decodes it, and its restore maps the image", startup_distributed).within(Duration::from_secs(600)),
         Scenario::run("r2.warm-stock.frozen-takes", "R2", "Takes of frozen stock under a burst", warm_frozen),
         Scenario::linux("r2.warm-stock.live-mounts", "R2", "A take with live mounts", "live mounts are an NFSv3 gateway and rclone mounted inside a real guest; the simulated guest mounts nothing"),
         Scenario::run("r2.cell-lifecycle.boot", "R2", "A create placed on one of three nodes through either of two replicas", cell_boot),
@@ -159,6 +160,105 @@ fn startup_read_ahead() -> Outcome {
     let asked = || node.log_lines("control", "an image's first reads are asked ahead");
     crate::node::until(
         "the restore reads the image's recorded first reads ahead",
+        Duration::from_secs(30),
+        || {
+            asked()
+                .iter()
+                .any(|line| !line.contains("steps=0") && !line.contains("bytes=0"))
+        },
+    )
+    .map_err(|error| format!("{error}; the node's read-aheads: {:?}", asked()))
+}
+
+/// A template distributed `full` with `flat_memory` on a cell of two nodes: on real hardware the
+/// node that did not build its startup checkpoint lays it out, fills its memory chain whole into
+/// its hydration store and decodes it; with the builder drained, a startup restore lands there
+/// and reads the decoded image's first reads ahead.
+fn startup_distributed() -> Outcome {
+    let cell = cell(2, 1)?;
+    let (client, template) = prepare_startup(&cell)?;
+    cell.block_on(async {
+        let request: agentrun_sdk::models::TemplateDistributionRequest =
+            model(json!({"level": "full", "flat_memory": true}))?;
+        client
+            .set_template_distribution(&template, &request)
+            .await
+            .ctx("distribute the template full")?;
+        Ok::<_, String>(())
+    })?;
+    let restorer = if crate::real::is_real() {
+        let built = cell
+            .nodes
+            .iter()
+            .position(|node| {
+                node.control_log_holds("a startup checkpoint's first reads are recorded")
+            })
+            .ok_or("no node logged the build's recorded reads")?;
+        let other = &cell.nodes[1 - built];
+        let lines = |what: &str| other.log_lines("control", what);
+        for (what, wanted, within) in [
+            (
+                "lays the pushed startup checkpoint out",
+                "a pushed startup checkpoint is laid out",
+                120,
+            ),
+            ("fills its memory chain", "a hydration fill ended", 180),
+            (
+                "decodes its memory chain into a flat image",
+                "a flat memory image is built",
+                180,
+            ),
+        ] {
+            crate::node::until(
+                &format!("the node that did not build the checkpoint {what}"),
+                Duration::from_secs(within),
+                || !lines(wanted).is_empty(),
+            )
+            .map_err(|error| {
+                format!(
+                    "{error}; its lay-outs: {:?}; its declines: {:?}; its fills: {:?}",
+                    lines("a pushed startup checkpoint"),
+                    lines("is declined"),
+                    lines("a hydration fill"),
+                )
+            })?;
+        }
+        eprintln!("the fills: {:?}", lines("a hydration fill ended"));
+        let name = &cell.nodes[built].setup.name;
+        let answer = crate::rest::evacuate(&cell, name, 30)?;
+        ensure!(
+            answer.status < 300,
+            "the evacuation of {name} is refused: {} {}",
+            answer.status,
+            answer.body
+        );
+        Some(1 - built)
+    } else {
+        None
+    };
+    cell.block_on(async {
+        let request: CreateSandboxRequest = model(json!({"source": {
+            "kind": "restore", "from": {"kind": "startup"}, "template": template.to_string()
+        }}))?;
+        let created = client
+            .create_sandbox(&request)
+            .await
+            .ctx("a startup restore on the node that did not build the checkpoint")?;
+        let id = id_of(&created)?;
+        let (code, out) = exec(&client, &id, &["/bin/echo", "decoded"]).await?;
+        ensure!(
+            code == 0 && out == "decoded\n",
+            "echo answered {code} {out:?}"
+        );
+        Ok::<_, String>(())
+    })?;
+    let Some(restorer) = restorer else {
+        return Ok(());
+    };
+    let node = &cell.nodes[restorer];
+    let asked = || node.log_lines("control", "an image's first reads are asked ahead");
+    crate::node::until(
+        "the restore maps the decoded image and reads its first reads ahead",
         Duration::from_secs(30),
         || {
             asked()

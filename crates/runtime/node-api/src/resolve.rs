@@ -42,6 +42,20 @@ pub trait ArtifactResolver: Send + Sync + std::fmt::Debug {
         reference: &str,
         deadline_unix_ms: u64,
     ) -> Result<RegisteredRoot, BoxError>;
+
+    /// A startup checkpoint a push of template targets names, as a restore of it would fetch it
+    /// for `sandbox`, read before `deadline_unix_ms` with no grant: what its lay-out writes and
+    /// fills.
+    fn startup(
+        &self,
+        _startup: &internal::RegisteredStartupRef,
+        _sandbox: SandboxId,
+        _deadline_unix_ms: u64,
+    ) -> Result<(RemoteCheckpoint, Vec<RemoteDisk>), BoxError> {
+        Err(boxed(NodeApiError::unsupported(
+            "a pushed startup checkpoint: this node resolves none",
+        )))
+    }
 }
 
 /// The node's resolver: a published checkpoint through the root its durable location names.
@@ -275,6 +289,46 @@ impl ArtifactResolver for PublishedResolver {
             }
         }
         self.reader.registered(registered, deadline_unix_ms)
+    }
+
+    fn startup(
+        &self,
+        startup: &internal::RegisteredStartupRef,
+        sandbox: SandboxId,
+        deadline_unix_ms: u64,
+    ) -> Result<(RemoteCheckpoint, Vec<RemoteDisk>), BoxError> {
+        self.check_local(&startup.agent_wire, &startup.cpu_template)
+            .map_err(boxed)?;
+        let artifact = agentrun_identity::ArtifactId::parse(&startup.artifact_id)
+            .map_err(|error| boxed(NodeApiError::invalid(format!("artifact: {error}"))))?;
+        let manifest = ContentDigest::parse(&startup.manifest_digest)
+            .map_err(|error| boxed(NodeApiError::invalid(format!("manifest digest: {error}"))))?;
+        let chain = |chain: Option<&String>| -> Result<Option<ObjectDigest>, BoxError> {
+            chain
+                .map(|text| {
+                    ObjectDigest::parse(text).map_err(|error| {
+                        boxed(NodeApiError::invalid(format!("chain document: {error}")))
+                    })
+                })
+                .transpose()
+        };
+        self.reader
+            .checkpoint(&PublishedCheckpoint {
+                artifact,
+                manifest,
+                location: &startup.object_url,
+                reader: sandbox.tenant(),
+                sandbox,
+                rootfs_chain: chain(startup.rootfs_chain.as_ref().map(|c| &c.document_digest))?,
+                memory_chain: chain(startup.memory_chain.as_ref().map(|c| &c.document_digest))?,
+                cpu_template: &startup.cpu_template,
+                size: Size::new(startup.vcpus, startup.mem_mib).ok(),
+                disk_mib: Some(startup.disk_mib),
+                deadline_unix_ms,
+                holders: &[],
+                held_root: None,
+            })
+            .map_err(BoxError::new)
     }
 }
 

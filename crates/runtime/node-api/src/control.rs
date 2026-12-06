@@ -2412,18 +2412,45 @@ async fn template_targets<D: Driver + 'static>(
 ) -> Response {
     let result = (|| {
         let push: internal::TemplateTargetPush = decode(&body)?;
-        let (answer, chains) = {
+        let (answer, chains, templates) = {
             let mut targets = shared.targets.lock();
             let answer = targets.accept(push, shared.owner.backend, &shared.settings.origins)?;
             (
                 answer,
                 crate::targets::flat_memory_chains(targets.templates()),
+                targets.templates().to_vec(),
             )
         };
         shared.engine.distribute_flat(&chains);
+        shared.startups.push(
+            &shared.engine,
+            shared.settings.resolver.as_ref(),
+            &templates,
+            &node_class(&shared),
+        );
         Ok(json(StatusCode::OK, &answer))
     })();
     answer(result, OperationKind::Other)
+}
+
+/// The class the node lays out pushed startup checkpoints of, and the planes it serves them by.
+fn node_class<D: Driver + 'static>(shared: &Shared<D>) -> crate::startups::NodeClass {
+    let settings = &shared.settings;
+    crate::startups::NodeClass {
+        cpu_templates: crate::facts::inventory::cpu_templates(&shared.engine, settings).map(
+            |(current, mut qualified)| {
+                qualified.push(current);
+                qualified
+            },
+        ),
+        restore_format: crate::facts::inventory::restore_format(&shared.engine),
+        agent_wires: settings.agent_wires.clone(),
+        origins: settings.origins.clone(),
+        memory_plane: !settings.memory_backends.is_empty(),
+        disk_plane: settings
+            .root_realizations
+            .contains(&internal::RootfsRealization::Served),
+    }
 }
 
 async fn prepare_startup<D: Driver + 'static>(

@@ -55,6 +55,8 @@ pub(crate) struct Shared<D: Driver + 'static> {
     pub(crate) holds: crate::mobility::HoldFlights,
     /// The startup builds this process started.
     pub(crate) prepares: Arc<crate::prepare::StartupBuilds>,
+    /// The startup checkpoints of the accepted template targets, and their lay-out.
+    pub(crate) startups: Arc<crate::startups::PushedStartups>,
 }
 
 impl<D: Driver + 'static> Shared<D> {
@@ -246,6 +248,7 @@ impl<D: Driver + 'static> NodeApi<D> {
                 targets: parking_lot::Mutex::new(crate::targets::Targets::default()),
                 holds: crate::mobility::HoldFlights::default(),
                 prepares: crate::prepare::StartupBuilds::new(),
+                startups: crate::startups::PushedStartups::new(),
             }),
         })
     }

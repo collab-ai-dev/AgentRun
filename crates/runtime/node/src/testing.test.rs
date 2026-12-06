@@ -2858,6 +2858,16 @@ pub struct FakeRemote {
     pub serves_flattens: std::sync::atomic::AtomicBool,
     /// Every flatten's cancel asked, by key.
     pub flatten_cancels: Mutex<Vec<String>>,
+    /// Whether it serves the hydration's fills.
+    pub serves_fills: std::sync::atomic::AtomicBool,
+    /// Every fill asked.
+    pub fills: Mutex<Vec<agentrun_node_channel::records::jobs::HydrationJob>>,
+    /// Every fill's cancel asked, by key.
+    pub fill_cancels: Mutex<Vec<String>>,
+    /// The bytes a fill brings, by object name; an object it lacks fails.
+    pub fill_objects: Mutex<BTreeMap<String, Vec<u8>>>,
+    /// Where a fill writes what it brings: the hydration store's directory.
+    pub fill_into: Mutex<Option<PathBuf>>,
 }
 
 impl FakeRemote {
@@ -2947,8 +2957,9 @@ impl crate::subsystems::RemoteStore for FakeRemote {
         })
     }
 
-    /// Writes the output as holes of the chain's size where every object the chain names is in
-    /// one of the job's roots, as the remote process's decode of a chain of zero pages would.
+    /// Writes the output as holes of the chain's size where each generation's bitmaps are in one
+    /// of the job's roots, as the remote process's decode of a chain of zero pages would: like
+    /// it, the fake reads no VMM state.
     fn flatten(
         &self,
         job: &agentrun_node_channel::records::jobs::FlattenJob,
@@ -2959,7 +2970,7 @@ impl crate::subsystems::RemoteStore for FakeRemote {
             agentrun_artifact_format::MemoryChainDocument::decode(job.manifest.as_bytes())
                 .map_err(BoxError::new)?;
         let document = document.document();
-        let mut names = vec![document.state.name.to_string()];
+        let mut names = Vec::new();
         for generation in &document.generations {
             names.push(generation.owned.name.to_string());
             names.push(generation.zero.name.to_string());
@@ -3043,6 +3054,55 @@ impl crate::subsystems::RemoteStore for FakeRemote {
 
     fn cancel_flatten(&self, key: &str) -> Result<(), BoxError> {
         self.flatten_cancels.lock().push(key.to_owned());
+        Ok(())
+    }
+
+    /// Writes each object the fill's sources hold into the hydration store's directory, as
+    /// `<name>`; an object already there is held, one the sources lack fails.
+    fn fill(
+        &self,
+        job: &agentrun_node_channel::records::jobs::HydrationJob,
+    ) -> Result<agentrun_node_channel::records::jobs::HydratorOutcome, BoxError> {
+        use agentrun_node_channel::records::RecordVersion;
+        use agentrun_node_channel::records::jobs::{Fate, HydratorOutcome, ObjectFate};
+        self.fills.lock().push(job.clone());
+        let into = self.fill_into.lock().clone().unwrap();
+        fs::create_dir_all(&into).unwrap();
+        let objects = job
+            .objects
+            .iter()
+            .map(|object| {
+                let name = agentrun_artifact_format::ObjectName::Content(object.digest).to_string();
+                let path = into.join(&name);
+                let fate = if path.exists() {
+                    Fate::Held
+                } else if let Some(bytes) = self.fill_objects.lock().get(&name) {
+                    fs::write(&path, bytes).unwrap();
+                    Fate::Filled
+                } else {
+                    Fate::Failed {
+                        reason: "the origin holds no such object".to_owned(),
+                    }
+                };
+                ObjectFate {
+                    digest: object.digest,
+                    fate,
+                }
+            })
+            .collect();
+        Ok(HydratorOutcome {
+            version: RecordVersion::CURRENT,
+            objects,
+            hot: None,
+        })
+    }
+
+    fn fills(&self) -> bool {
+        self.serves_fills.load(Ordering::SeqCst)
+    }
+
+    fn cancel_fill(&self, key: &str) -> Result<(), BoxError> {
+        self.fill_cancels.lock().push(key.to_owned());
         Ok(())
     }
 }

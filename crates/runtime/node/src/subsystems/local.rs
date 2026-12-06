@@ -950,12 +950,13 @@ impl LocalAssembly {
         if let Some(closure) = &served {
             write_served(closure, vm.path())?;
         }
-        let device = match &served {
-            Some(closure) => self
+        // A flat image of the chain is the run's memory: no memory device serves it.
+        let device = match (&served, memory) {
+            (Some(closure), None) => self
                 .served_runs()?
                 .open_memory(sandbox, generation, closure, playback)?
                 .zip(closure.memory.as_ref()),
-            None => None,
+            _ => None,
         };
         let name = hold_name(checkpoint)?;
         // A flat memory image of the checkpoint's whole chain is its memory: the run links it,
