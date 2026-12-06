@@ -16,13 +16,13 @@ and the control process does more around them, none of which is built.
 
 ## Current behavior
 
-- The pass derives the held pushed checkpoints' memory jobs and, since 2026-12-06, each running guest's chains, read for the
-  run's tenant unless `hydration.automatic = false`: the memory chain of each attached memory device (`memory-<chain>`) and the
-  disk chain of each root device (`rootfs-<document>`, its layers in chain order) (`crates/runtime/node/src/entry/hydration.rs`).
-  It derives no job of a startup build that waits, or of a held template target.
-- No disk job of a template target or a pushed checkpoint: neither a `head` job (the bootstrap extents of each image's layers,
-  an `overlay_metadata` image whole) nor the whole disk chain at `disk` and `full`. No hot job: the remote process answers hot
-  fills as unserved.
+- The pass derives, since 2026-12-06, each running guest's chains, read for the run's tenant unless
+  `hydration.automatic = false`: the memory chain of each attached memory device (`memory-<chain>`) and the disk chain of each
+  root device (`rootfs-<document>`, its layers in chain order). It also derives the held pushed checkpoints' jobs at their
+  levels, memory first, then disk: each disk chain's head job (`rootfs-head-<document>`, the bootstrap extents the document
+  does not carry, warmed and held for 15 minutes) and, at `disk` and `full`, the whole chain
+  (`crates/runtime/node/src/entry/hydration.rs`). It derives no job of a startup build that waits, or of a held template target.
+- No hot job: the remote process answers hot fills as unserved.
 - The pass pins nothing, keeps no *kept*, *redundant* or *ordinary* standing for an eviction, measures no store budget, and
   reports none of the fill metrics of `docs/operations/metrics.md`.
 - The distribution owner of pushed templates (pulls of `wanted` targets, at most 8, the 5 s to 5 minute back-off) is not built:
@@ -44,7 +44,10 @@ disk jobs, then the held manifests and the distribution owner of pushed template
 - [x] A running guest's disk chain is filled into the hydration store, unless `hydration.automatic = false`
       (`hydration::tests`; real backend: `r2.hydration.running`, 2026-12-06: the served root's chain, 2 layers of 16.9 KB, in
       1 ms).
-- [ ] A held template target and a held startup checkpoint fill their disk jobs at their levels.
+- [ ] A held template target fills its disk jobs at its level. (A held startup checkpoint does, since 2026-12-06:
+      `hydration::tests`; real backend: `r2.startup.distributed`, where the node that did not build the checkpoint filled
+      its disk chain whole, 2 layers of 16.9 KB in 2 ms. That chain's document carries every bootstrap extent inline, so the
+      head job's warm is proved by the unit tests only.)
 - [ ] The pass admits a job only within the store's budget, and pins what running guests read.
 - [ ] A laid-out or published checkpoint is learned as a held manifest that the remote process's inventory names.
 

@@ -173,8 +173,8 @@ fn startup_read_ahead() -> Outcome {
 
 /// A template distributed `full` with `flat_memory` on a cell of two nodes: on real hardware the
 /// node that did not build its startup checkpoint lays it out, fills its memory chain whole into
-/// its hydration store and decodes it; with the builder drained, a startup restore lands there
-/// and reads the decoded image's first reads ahead.
+/// its hydration store and decodes it, and fills its disk chain whole; with the builder drained,
+/// a startup restore lands there and reads the decoded image's first reads ahead.
 fn startup_distributed() -> Outcome {
     let cell = cell(2, 1)?;
     let (client, template) = prepare_startup(&cell)?;
@@ -224,6 +224,18 @@ fn startup_distributed() -> Outcome {
                 )
             })?;
         }
+        // Its disk job follows. The chain is small enough that its document carries every
+        // bootstrap extent inline, so it has no head job to warm.
+        crate::node::until(
+            "the node that did not build the checkpoint fills its disk chain whole",
+            Duration::from_secs(180),
+            || {
+                lines("a hydration fill ended").iter().any(|line| {
+                    line.contains("key=rootfs-sha256:") && line.contains("unfinished=0")
+                })
+            },
+        )
+        .map_err(|error| format!("{error}; its fills: {:?}", lines("a hydration fill")))?;
         eprintln!("the fills: {:?}", lines("a hydration fill ended"));
         let name = &cell.nodes[built].setup.name;
         let answer = crate::rest::evacuate(&cell, name, 30)?;
@@ -319,7 +331,7 @@ fn hydration_running() -> Outcome {
     let of = |prefix: &str| {
         fills()
             .into_iter()
-            .filter(|line| line.contains(prefix) && !line.contains("key=memory-head-"))
+            .filter(|line| line.contains(prefix) && !line.contains("-head-"))
             .collect::<Vec<_>>()
     };
     for (what, prefix) in [

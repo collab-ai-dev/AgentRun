@@ -3067,7 +3067,8 @@ impl crate::subsystems::RemoteStore for FakeRemote {
     }
 
     /// Writes each object the fill's sources hold into the hydration store's directory, as
-    /// `<name>`; an object already there is held, one the sources lack fails.
+    /// `<name>`; an object already there is held, one asked by extents is warmed and written
+    /// nowhere, one the sources lack fails.
     fn fill(
         &self,
         job: &agentrun_node_channel::records::jobs::HydrationJob,
@@ -3091,6 +3092,12 @@ impl crate::subsystems::RemoteStore for FakeRemote {
                 let path = into.join(&name);
                 let fate = if path.exists() {
                     Fate::Held
+                } else if !object.extents.is_empty() && self.fill_objects.lock().contains_key(&name)
+                {
+                    // Extents warm the sparse cache; nothing lands in the store.
+                    Fate::Warmed {
+                        fetched_bytes: object.extents.iter().map(|extent| extent.length).sum(),
+                    }
                 } else if let Some(bytes) = self.fill_objects.lock().get(&name) {
                     fs::write(&path, bytes).unwrap();
                     Fate::Filled

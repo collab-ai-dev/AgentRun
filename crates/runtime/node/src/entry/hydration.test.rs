@@ -121,7 +121,12 @@ fn a_full_startup_s_chain_is_filled_whole_then_decoded_and_makes_no_job_after() 
     let (node, store) = hydrating(&pushed.objects);
     let engine = node.engine();
     let held = engine
-        .lay_out_startup(artifact(), DistributionLevel::Full, Some(&pushed.served))
+        .lay_out_startup(
+            artifact(),
+            DistributionLevel::Full,
+            Some(&pushed.served),
+            &[],
+        )
         .unwrap();
     assert_eq!(held.memory_chain(), Some(pushed.chain));
     // The document is where the flat memory build reads it.
@@ -205,7 +210,12 @@ fn a_startup_below_full_fills_only_its_head_and_one_built_here_nothing() {
     let (node, _) = hydrating(&pushed.objects);
     let engine = node.engine();
     let head = engine
-        .lay_out_startup(artifact(), DistributionLevel::Disk, Some(&pushed.served))
+        .lay_out_startup(
+            artifact(),
+            DistributionLevel::Disk,
+            Some(&pushed.served),
+            &[],
+        )
         .unwrap();
     engine.hold_startups(vec![
         head,
@@ -237,7 +247,12 @@ fn a_job_whose_fill_did_not_finish_waits_before_it_runs_again() {
     let (node, _) = hydrating(&origin);
     let engine = node.engine();
     let held = engine
-        .lay_out_startup(artifact(), DistributionLevel::Full, Some(&pushed.served))
+        .lay_out_startup(
+            artifact(),
+            DistributionLevel::Full,
+            Some(&pushed.served),
+            &[],
+        )
         .unwrap();
     engine.hold_startups(vec![held]);
     *node.remote.fill_paused.lock() = true;
@@ -288,7 +303,12 @@ fn a_node_whose_remote_process_fills_nothing_hydrates_nothing() {
     node.remote.serves_fills.store(false, Ordering::SeqCst);
     let engine = node.engine();
     let held = engine
-        .lay_out_startup(artifact(), DistributionLevel::Full, Some(&pushed.served))
+        .lay_out_startup(
+            artifact(),
+            DistributionLevel::Full,
+            Some(&pushed.served),
+            &[],
+        )
         .unwrap();
     engine.hold_startups(vec![held]);
     assert_eq!(engine.hydrate(), HydrationReport::default());
@@ -302,7 +322,12 @@ fn a_memory_object_the_root_grants_no_copy_of_refuses_the_lay_out() {
     let node = FakeNode::new();
     let engine = node.engine();
     let refused = engine
-        .lay_out_startup(artifact(), DistributionLevel::Full, Some(&pushed.served))
+        .lay_out_startup(
+            artifact(),
+            DistributionLevel::Full,
+            Some(&pushed.served),
+            &[],
+        )
         .unwrap_err();
     assert!(refused.to_string().contains("grants no copy"), "{refused}");
     // Nothing was written.
@@ -314,7 +339,7 @@ fn a_checkpoint_with_no_memory_chain_holds_nothing_to_fill() {
     let node = FakeNode::new();
     let engine = node.engine();
     let held = engine
-        .lay_out_startup(artifact(), DistributionLevel::Full, None)
+        .lay_out_startup(artifact(), DistributionLevel::Full, None, &[])
         .unwrap();
     assert_eq!(held.memory_chain(), None);
 }
@@ -367,7 +392,12 @@ fn a_running_chain_and_a_full_push_of_it_share_the_whole_job() {
     let engine = node.engine();
     let id = run_over(&node, &pushed.served);
     let held = engine
-        .lay_out_startup(artifact(), DistributionLevel::Full, Some(&pushed.served))
+        .lay_out_startup(
+            artifact(),
+            DistributionLevel::Full,
+            Some(&pushed.served),
+            &[],
+        )
         .unwrap();
     engine.hold_startups(vec![held]);
     // The whole job once, the running guest's; the push adds only its head job, which waits
@@ -446,4 +476,181 @@ fn a_running_guest_s_served_disk_chain_is_filled_in_chain_order_for_its_tenant()
     engine.kill(id, crate::testing::mutation()).unwrap();
     engine.run_chores();
     assert_eq!(engine.hydrate().derived, 0);
+}
+
+/// Publishes on `node` a disk chain a restore of `pushed` would serve, whose layers the origin
+/// holds and the root grants: the disk, its chain's document and its layers, base first.
+fn with_disk(
+    node: &FakeNode,
+    pushed: &mut Pushed,
+) -> (crate::RemoteDisk, ObjectDigest, Vec<String>) {
+    let (drive, size) = node.template_drive();
+    let (disk, _) = node.publish_chain(size, drive, false);
+    let frozen = agentrun_artifact_format::DiskChainDocument::decode(&disk.document).unwrap();
+    let layers: Vec<String> = frozen
+        .document()
+        .lowers
+        .iter()
+        .map(|layer| layer.name.to_string())
+        .collect();
+    for layer in &layers {
+        let path = node.remote.objects.lock()[layer].clone();
+        pushed
+            .objects
+            .insert(layer.clone(), fs::read(path).unwrap());
+        pushed.served.grants.push(Grant {
+            blob: layer.clone(),
+            copy: CopyId::new_v7(),
+        });
+    }
+    let document = ObjectDigest::of_bytes(&disk.document);
+    *node.remote.fill_objects.lock() = pushed.objects.clone();
+    (disk, document, layers)
+}
+
+#[test]
+fn a_held_checkpoint_s_disk_jobs_follow_its_memory_jobs_as_its_level_says() {
+    for (level, expected) in [
+        (DistributionLevel::Head, vec!["memory-head", "rootfs-head"]),
+        (DistributionLevel::Hot, vec!["memory-head", "rootfs-head"]),
+        (
+            DistributionLevel::Disk,
+            vec!["memory-head", "rootfs-head", "rootfs"],
+        ),
+        (
+            DistributionLevel::Full,
+            vec!["memory-head", "memory", "rootfs-head", "rootfs"],
+        ),
+    ] {
+        let mut pushed = pushed();
+        let (node, _) = hydrating(&pushed.objects);
+        let (disk, document, layers) = with_disk(&node, &mut pushed);
+        let held = node
+            .engine()
+            .lay_out_startup(artifact(), level, Some(&pushed.served), &[disk])
+            .unwrap();
+        let jobs = derive(
+            &node.engine().core,
+            &Vec::new(),
+            &Vec::new(),
+            &[held],
+            tenant(),
+        );
+        let keys: Vec<String> = jobs.iter().map(|(_, job)| job.key.clone()).collect();
+        let want: Vec<String> = expected
+            .iter()
+            .map(|prefix| match *prefix {
+                "memory-head" | "memory" => format!("{prefix}-{}", pushed.chain),
+                _ => format!("{prefix}-{document}"),
+            })
+            .collect();
+        assert_eq!(keys, want, "{level:?}");
+        for (_, job) in &jobs {
+            assert_eq!(job.tenant_id, tenant());
+            if job.key.starts_with("rootfs-head-") {
+                // The base layer's one bootstrap extent the document does not carry.
+                assert_eq!(job.kind, JobKind::Rootfs);
+                assert_eq!(job.objects.len(), 1);
+                assert_eq!(job.objects[0].blob, layers[0]);
+                assert_eq!(
+                    job.objects[0].extents,
+                    vec![LogicalExtent {
+                        offset: 0,
+                        length: 4
+                    }]
+                );
+            } else if job.key.starts_with("rootfs-") {
+                let blobs: Vec<&str> = job
+                    .objects
+                    .iter()
+                    .map(|object| object.blob.as_str())
+                    .collect();
+                assert_eq!(blobs, layers.iter().map(String::as_str).collect::<Vec<_>>());
+            }
+        }
+    }
+}
+
+#[test]
+fn a_disk_head_job_warms_its_extents_and_counts_as_held_until_its_hold_ends() {
+    let mut pushed = pushed();
+    let (node, store) = hydrating(&pushed.objects);
+    let engine = node.engine();
+    let (disk, document, layers) = with_disk(&node, &mut pushed);
+    let held = engine
+        .lay_out_startup(
+            artifact(),
+            DistributionLevel::Head,
+            Some(&pushed.served),
+            &[disk],
+        )
+        .unwrap();
+    engine.hold_startups(vec![held]);
+
+    // The memory head and the disk head fill side by side: they are different chains.
+    let report = engine.hydrate();
+    assert_eq!((report.derived, report.started), (2, 2));
+    settled(engine);
+    let fills = node.remote.fills.lock().clone();
+    let head = format!("rootfs-head-{document}");
+    assert!(fills.iter().any(|fill| fill.key == head));
+    // Warmed into the sparse cache: nothing whole in the store.
+    assert!(!store.join(&layers[0]).exists());
+    let report = engine.hydrate();
+    assert_eq!((report.complete, report.started), (2, 0));
+
+    // Its hold ends: the head job runs again.
+    engine
+        .core
+        .hydration
+        .state
+        .lock()
+        .ranged
+        .insert(head.clone(), Instant::now());
+    assert_eq!(engine.hydrate().started, 1);
+    settled(engine);
+    assert_eq!(
+        node.remote
+            .fills
+            .lock()
+            .iter()
+            .filter(|fill| fill.key == head)
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn a_full_checkpoint_s_disk_chain_is_filled_whole_and_then_its_head_job_holds_nothing() {
+    let mut pushed = pushed();
+    let (node, store) = hydrating(&pushed.objects);
+    let engine = node.engine();
+    let (disk, document, layers) = with_disk(&node, &mut pushed);
+    let held = engine
+        .lay_out_startup(
+            artifact(),
+            DistributionLevel::Full,
+            Some(&pushed.served),
+            &[disk],
+        )
+        .unwrap();
+    engine.hold_startups(vec![held]);
+    for _ in 0..8 {
+        let report = engine.hydrate();
+        settled(engine);
+        if report.started == 0 && report.waiting == 0 {
+            break;
+        }
+    }
+    for layer in &layers {
+        assert!(store.join(layer).exists(), "{layer} is in the store whole");
+    }
+    let whole = format!("rootfs-{document}");
+    let fills = node.remote.fills.lock().clone();
+    assert_eq!(fills.iter().filter(|fill| fill.key == whole).count(), 1);
+    // Every job is complete: the head job's object is held whole, so its hold is not needed.
+    engine.core.hydration.state.lock().ranged.clear();
+    let report = engine.hydrate();
+    assert_eq!((report.started, report.waiting), (0, 0));
+    assert_eq!(report.complete, report.derived);
 }

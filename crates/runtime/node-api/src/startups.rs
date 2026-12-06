@@ -402,7 +402,7 @@ fn lay_out<D: Driver + 'static>(
         .map_or(u64::MAX, |since| {
             u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
         });
-    let (checkpoint, _disks) = resolver
+    let (checkpoint, disks) = resolver
         .startup(&entry.startup, sandbox, deadline)
         .map_err(|error| {
             NodeApiError::refused(
@@ -410,7 +410,7 @@ fn lay_out<D: Driver + 'static>(
                 format!("the checkpoint was not read: {error}"),
             )
         })?;
-    Ok(engine.lay_out_startup(artifact, entry.level, checkpoint.served.as_ref())?)
+    Ok(engine.lay_out_startup(artifact, entry.level, checkpoint.served.as_ref(), &disks)?)
 }
 
 #[cfg(test)]

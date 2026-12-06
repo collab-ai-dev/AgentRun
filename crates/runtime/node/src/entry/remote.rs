@@ -269,6 +269,22 @@ fn install_imported_documents(attempt: &Path, published: &Path, root: &ObjectDig
     }
 }
 
+/// The chain the remote process serves for `disk` of `artifact`.
+pub(crate) fn served_disk(artifact: &ArtifactId, disk: &RemoteDisk) -> Result<ServedDisk> {
+    let manifest =
+        String::from_utf8(disk.document.clone()).map_err(|_| EngineError::ArtifactUnavailable {
+            what: format!("a disk chain of {artifact} is not text"),
+            location: snafu::location!(),
+        })?;
+    Ok(ServedDisk {
+        drive: disk.drive,
+        chain: ServedChain {
+            manifest,
+            document: ObjectDigest::of_bytes(&disk.document),
+        },
+    })
+}
+
 /// A disk of a remote checkpoint the publication stores as a chain.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemoteDisk {
@@ -563,19 +579,7 @@ impl<D: Driver + 'static> Engine<D> {
                         laid.push((disk, document));
                         continue;
                     }
-                    let manifest = String::from_utf8(disk.document.clone()).map_err(|_| {
-                        EngineError::ArtifactUnavailable {
-                            what: format!("a disk chain of {artifact_id} is not text"),
-                            location: snafu::location!(),
-                        }
-                    })?;
-                    served.disks.push(ServedDisk {
-                        drive: disk.drive,
-                        chain: ServedChain {
-                            manifest,
-                            document: agentrun_identity::ObjectDigest::of_bytes(&disk.document),
-                        },
-                    });
+                    served.disks.push(served_disk(artifact_id, disk)?);
                     served_disks.push((
                         agentrun_chains::names::image_name(disk.drive),
                         document.virtual_size,

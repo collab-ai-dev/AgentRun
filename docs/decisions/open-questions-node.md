@@ -953,11 +953,22 @@ grant.
 ### What a pushed checkpoint's hydration fills
 
 The level table names memory, disk and hot jobs. **Reading taken**: this node builds the memory jobs (the head job and, at
-`full`, the whole chain from generation 0), and a pass derives the pushed checkpoints' jobs and the running chains' (below); the
-disk jobs, the hot jobs and the jobs of startup builds and template targets are not built yet. A chain's two jobs share its bitmaps and frame
+`full`, the whole chain from generation 0) and the disk jobs (the head job at every level, the whole chain at `disk` and
+`full`), and a pass derives the pushed checkpoints' jobs and the running chains' (below); the hot jobs and the jobs of startup
+builds and template targets are not built yet. A chain's two jobs share its bitmaps and frame
 indexes, and the remote process answers an object another job fills as *busy*, which sends the job to its 30 s retry: a pass
 starts a chain's whole job only once its head job has ended. A job names only the objects neither the publication store nor
 the hydration store holds whole, so the whole job after a head job fills only the data.
+
+The design keys a memory head job (`memory-head-<chain>`) but not a disk one. **Reading taken**: a disk head job is keyed
+`rootfs-head-<document>`, beside the whole chain's `rootfs-<document>`; one pass runs at most one job of a chain, so the head
+job's extents are warmed before the whole chain is filled. The head job lists each layer whose bootstrap extents the document
+does not carry inline, with those extents. Its fill warms them into the sparse cache and leaves nothing whole in the store, so
+the store cannot tell the pass it is done. The pass therefore keeps a finished head job's key as held for 15 minutes, the
+time the design gives a head. Once the whole chain is in the store, the head job's objects are held whole and it lists
+nothing. A served root stands on one chain, so the head job names no underlying image, and no `overlay_metadata` image is
+held whole. A lay-out takes its disk chains from the same descriptors a restore of the checkpoint serves, since the root's
+served record names only the memory chain.
 
 ### The objects a decode needs
 

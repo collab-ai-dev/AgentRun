@@ -8,7 +8,11 @@
 //! jobs follow its template's level: at every level the chain's head job (`memory-head-<chain>`:
 //! each generation's owned bitmap, zero bitmap and frame index, newest generation first); at
 //! `full` also the whole chain, keyed as a running chain's job is, so the two share one fill.
-//! A chain decoded here as a flat image makes no job, nor does a checkpoint the node built.
+//! Its disk jobs follow its memory jobs: at every level each disk chain's head job
+//! (`rootfs-head-<document>`: the bootstrap extents its document does not carry, warmed into the
+//! sparse cache), at `disk` and `full` also the whole chain, keyed as a running disk's job is. A
+//! finished head job counts as held for 15 minutes. A memory chain decoded here as a flat image
+//! makes no job, nor does a checkpoint the node built.
 //!
 //! A pass derives the jobs again, running chains first, cancels the fills of jobs no longer
 //! derived, and starts each job that misses objects from the node's stores while fewer than
@@ -26,7 +30,7 @@ use agentrun_artifact_format::{
 };
 use agentrun_identity::{ArtifactId, ChainIdentity, ObjectDigest, SandboxId, TenantId};
 use agentrun_node_channel::records::RecordVersion;
-use agentrun_node_channel::records::backing::Grant;
+use agentrun_node_channel::records::backing::{Grant, LogicalExtent};
 use agentrun_node_channel::records::jobs::{Fate, HydrationJob, JobKind, JobObject};
 use agentrun_vmm_driver::Driver;
 use parking_lot::{Condvar, Mutex};
@@ -42,6 +46,9 @@ pub const HYDRATION_TICK: Duration = Duration::from_secs(5);
 
 /// How long a job whose fill did not finish waits before it runs again.
 pub const FILL_RETRY: Duration = Duration::from_secs(30);
+
+/// How long a finished head job of extents counts as held.
+pub const HEAD_HELD: Duration = Duration::from_secs(15 * 60);
 
 /// A template's distribution level, which a held checkpoint's jobs follow.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,6 +73,17 @@ pub struct HeldStartup {
     /// Its memory chain, where the node fills it: none where the node built the checkpoint or
     /// its publication stores no memory chain.
     memory: Option<HeldChain>,
+    /// Its disk chains, where the node fills them.
+    disks: Vec<HeldStartupDisk>,
+}
+
+/// A disk chain a held checkpoint's jobs fill.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HeldStartupDisk {
+    /// The chain's layers, whole.
+    whole: HeldDisk,
+    /// The bootstrap extents its document does not carry, by object.
+    head: Vec<JobObject>,
 }
 
 /// A memory chain a job fills.
@@ -86,6 +104,7 @@ impl HeldStartup {
             artifact,
             level,
             memory: None,
+            disks: Vec::new(),
         }
     }
 
@@ -127,6 +146,8 @@ struct HydrationState {
     /// The key of each running fill, with the document of the chain it fills.
     running: Vec<(String, ObjectDigest)>,
     retry: ahash::AHashMap<String, Instant>,
+    /// Each finished head job of extents, until it counts as held no more.
+    ranged: ahash::AHashMap<String, Instant>,
     /// The memory chains of the running guests' closures, by document and source, as the last
     /// pass read them.
     chains: ahash::AHashMap<(ObjectDigest, String), Arc<HeldChain>>,
@@ -155,15 +176,17 @@ impl Hydration {
 
 impl<D: Driver + 'static> Engine<D> {
     /// Lays out the pushed startup checkpoint `artifact`, which the remote process serves from
-    /// `served`, for `level`: the memory chain's document is written into the publication store,
-    /// where the flat memory build reads it, and each object its jobs fill is named with the copy
-    /// the root grants it. A memory object that is not named by its content, or that the root
-    /// grants no copy of, refuses.
+    /// `served`, for `level`; `disks` are the disk chains a restore of it would serve, beside
+    /// those `served` names. The memory chain's document is written into the publication store,
+    /// where the flat memory build reads it, and each object its jobs fill, of the memory chain
+    /// and of each disk chain, is named with the copy the root grants it. An object that is not
+    /// named by its content, or that the root grants no copy of, refuses.
     pub fn lay_out_startup(
         &self,
         artifact: ArtifactId,
         level: DistributionLevel,
         served: Option<&ServedClosure>,
+        disks: &[crate::RemoteDisk],
     ) -> Result<HeldStartup> {
         let core = &self.core;
         core.check_alive()?;
@@ -196,10 +219,29 @@ impl<D: Driver + 'static> Engine<D> {
                 Some(chain_held)
             }
         };
+        let disks = match served {
+            None => Vec::new(),
+            Some(served) => {
+                let mut chains = served.disks.clone();
+                for disk in disks {
+                    if !chains.iter().any(|known| known.drive == disk.drive) {
+                        chains.push(crate::entry::remote::served_disk(&artifact, disk)?);
+                    }
+                }
+                chains
+                    .iter()
+                    .map(|disk| {
+                        let (whole, head) = disk_objects(served, disk)?;
+                        Ok(HeldStartupDisk { whole, head })
+                    })
+                    .collect::<Result<Vec<_>>>()?
+            }
+        };
         Ok(HeldStartup {
             artifact,
             level,
             memory,
+            disks,
         })
     }
 
@@ -244,9 +286,23 @@ impl<D: Driver + 'static> Engine<D> {
             crate::entry::flat_build::pressed(core.disk.measure(dir), core.settings.disk_watermarks)
         });
         let now = Instant::now();
+        core.hydration
+            .state
+            .lock()
+            .ranged
+            .retain(|_, until| *until > now);
         for (chain, mut job) in jobs {
             job.objects.retain(|object| !held_whole(&dirs, object));
-            if job.objects.is_empty() {
+            let ranged = job.objects.iter().any(|object| !object.extents.is_empty());
+            let held = ranged
+                && core
+                    .hydration
+                    .state
+                    .lock()
+                    .ranged
+                    .get(&job.key)
+                    .is_some_and(|until| *until > now);
+            if job.objects.is_empty() || held {
                 report.complete += 1;
                 continue;
             }
@@ -352,7 +408,7 @@ impl<D: Driver + 'static> Engine<D> {
             .spawn(move || engine.run_fill(&job));
         if let Err(error) = spawned {
             tracing::warn!(%error, key, "a fill's thread did not start");
-            self.fill_ended(&key, false);
+            self.fill_ended(&key, false, false);
         }
     }
 
@@ -380,12 +436,14 @@ impl<D: Driver + 'static> Engine<D> {
                     .sum();
                 let filled = count(|fate| matches!(fate, Fate::Filled));
                 let held = count(|fate| matches!(fate, Fate::Held));
-                let unfinished = job.objects.len().saturating_sub(filled + held);
+                let warmed = count(|fate| matches!(fate, Fate::Warmed { .. }));
+                let unfinished = job.objects.len().saturating_sub(filled + held + warmed);
                 tracing::info!(
                     key = %job.key,
                     objects = job.objects.len(),
                     filled,
                     held,
+                    warmed,
                     unfinished,
                     filled_bytes,
                     took_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -398,16 +456,22 @@ impl<D: Driver + 'static> Engine<D> {
                 false
             }
         };
-        self.fill_ended(&job.key, finished);
+        let ranged = job.objects.iter().any(|object| !object.extents.is_empty());
+        self.fill_ended(&job.key, finished, ranged);
     }
 
-    fn fill_ended(&self, key: &str, finished: bool) {
+    fn fill_ended(&self, key: &str, finished: bool, ranged: bool) {
         let hydration = &self.core.hydration;
         {
             let mut state = hydration.state.lock();
             state.running.retain(|(running, _)| running != key);
             if finished {
                 state.retry.remove(key);
+                if ranged {
+                    state
+                        .ranged
+                        .insert(key.to_owned(), Instant::now() + HEAD_HELD);
+                }
             } else {
                 state
                     .retry
@@ -500,6 +564,32 @@ fn derive<D: Driver + 'static>(
             );
         }
     }
+    // Every held checkpoint's memory jobs first, then their disk jobs.
+    for startup in held {
+        for disk in &startup.disks {
+            if !disk.head.is_empty() {
+                push(
+                    disk.whole.document,
+                    format!("rootfs-head-{}", disk.whole.document),
+                    JobKind::Rootfs,
+                    tenant,
+                    disk.head.clone(),
+                );
+            }
+            if matches!(
+                startup.level,
+                DistributionLevel::Disk | DistributionLevel::Full
+            ) {
+                push(
+                    disk.whole.document,
+                    format!("rootfs-{}", disk.whole.document),
+                    JobKind::Rootfs,
+                    tenant,
+                    disk.whole.objects.clone(),
+                );
+            }
+        }
+    }
     jobs
 }
 
@@ -531,14 +621,22 @@ fn cached<T>(
 /// The disk chain `disk` of `closure`: its layers in chain order, read by the closure's source
 /// under the copies its root grants.
 fn held_disk(closure: &ServedClosure, disk: &ServedDisk) -> Result<HeldDisk> {
+    disk_objects(closure, disk).map(|(whole, _)| whole)
+}
+
+/// The disk chain `disk` of `closure`, read by the closure's source under the copies its root
+/// grants: its layers in chain order, and the bootstrap extents its document does not carry,
+/// by object in the order the document first names them.
+fn disk_objects(closure: &ServedClosure, disk: &ServedDisk) -> Result<(HeldDisk, Vec<JobObject>)> {
     let frozen = DiskChainDocument::decode(disk.chain.manifest.as_bytes()).map_err(|error| {
         EngineError::invalid(format!(
             "the disk chain of drive {} does not decode: {error}",
             disk.drive
         ))
     })?;
+    let document = frozen.document();
     let mut objects: Vec<JobObject> = Vec::new();
-    for layer in &frozen.document().lowers {
+    for layer in &document.lowers {
         let object = job_object(
             &layer.name,
             layer.encoded_size,
@@ -549,10 +647,42 @@ fn held_disk(closure: &ServedClosure, disk: &ServedDisk) -> Result<HeldDisk> {
             objects.push(object);
         }
     }
-    Ok(HeldDisk {
-        document: disk.chain.document,
-        objects,
-    })
+    let mut head: Vec<JobObject> = Vec::new();
+    for bootstrap in document
+        .bootstrap
+        .iter()
+        .filter(|bootstrap| bootstrap.bytes.is_none())
+    {
+        let extent = LogicalExtent {
+            offset: bootstrap.extent.offset,
+            length: bootstrap.extent.length,
+        };
+        let name = bootstrap.object.to_string();
+        if let Some(known) = head.iter_mut().find(|known| known.blob == name) {
+            known.extents.push(extent);
+            continue;
+        }
+        let whole = objects
+            .iter()
+            .find(|object| object.blob == name)
+            .ok_or_else(|| {
+                EngineError::invalid(format!(
+                    "the disk chain of drive {} bootstraps from {name}, which is none of its layers",
+                    disk.drive
+                ))
+            })?;
+        head.push(JobObject {
+            extents: vec![extent],
+            ..whole.clone()
+        });
+    }
+    Ok((
+        HeldDisk {
+            document: disk.chain.document,
+            objects,
+        },
+        head,
+    ))
 }
 
 impl HeldChain {
