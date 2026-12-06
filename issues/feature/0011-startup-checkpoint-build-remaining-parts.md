@@ -6,6 +6,7 @@ labels: [type/feature, area/node, area/control-plane, priority/p2]
 status: closed
 opened: 2026-12-04
 closed: 2026-12-06
+resolution: fixed in 1d66706
 milestone: M7
 ---
 

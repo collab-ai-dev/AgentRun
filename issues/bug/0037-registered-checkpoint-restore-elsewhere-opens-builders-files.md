@@ -6,6 +6,7 @@ labels: [type/bug, area/node, priority/p1, needs/real-kernel]
 status: closed
 opened: 2026-12-06
 closed: 2026-12-06
+resolution: fixed in 1d66706
 milestone: M7
 ---
 
