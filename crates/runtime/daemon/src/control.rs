@@ -827,6 +827,7 @@ impl<B: Backend> ControlProcess<B> {
         }
         settings.guest_base = Some(base);
         settings.artifact_root = configuration.artifact_storage.root.clone();
+        settings.durable_origin = crate::cell::origins_of(&configuration).into_iter().next();
         // The remote process keeps its named-peer imports beside its first hydration directory.
         let remote = crate::remote::settings(&configuration);
         settings.hydration_dirs = crate::remote::hydration_dirs(&configuration, &remote);

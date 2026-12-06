@@ -1027,3 +1027,17 @@ up redundant, then ordinary objects, least recently used first by the later of t
 and never one a maintenance job pins. The disk guard gives up redundant hydrated objects before flat memory images, and
 ordinary ones after filled parts. The sparse cache's chunks, which the design orders between the two, are the remote
 process's.
+
+### The distribution owner of pushed templates, and a held target's jobs
+
+[node/remote-process.md](../node/remote-process.md#pushed-templates) keeps a target's state where it is named again "with the
+same content". **Reading taken**: the content is the template's artifact, manifest digest and origin, so a level change or a
+new startup checkpoint keeps it. A pull may run for at most 10 minutes. The design wakes the owner at a lay-out's end and when
+the remote process serves again, and has a busy pull's place holder wake it. The owner has no hook into a create's pull or the
+remote process's return. Instead, it looks at a wanted target again each second, the wait a busy refusal advises, and at a
+failed one at its retry, at most 5 minutes after the failure.
+
+The pass derives "each held template target" a head job or its whole images, but "a template whose images are all decoded here
+makes no job". **Reading taken**: a pull on this node decodes the template's disk chain and every image it names into the
+decoded store, so every held target's images are decoded here and no held target makes a job. The owner's pulls are what
+hold a pushed template ahead of its creates.

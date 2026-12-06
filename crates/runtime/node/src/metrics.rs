@@ -54,6 +54,20 @@ pub enum StartupFillState {
     Declined,
 }
 
+/// Where a pushed template target stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "state")]
+pub enum TemplateTargetState {
+    /// Its pull is due.
+    Wanted,
+    /// Its pull runs.
+    Pulling,
+    /// The node holds it.
+    Held,
+    /// Its last pull failed; it waits for its retry.
+    Failed,
+}
+
 /// 14 edges from 10 µs to 10 s.
 pub const LANE_WAIT_EDGES: [f64; 14] = [
     0.000_01, 0.000_025, 0.000_05, 0.000_1, 0.000_25, 0.000_5, 0.001, 0.002_5, 0.01, 0.05, 0.25,
@@ -129,6 +143,8 @@ pub struct EngineMetrics {
     pub hydration_failed_total: Counter,
     /// Pushed startup checkpoints of the node's class, by state.
     pub startup_fill_checkpoints: Gauge<StartupFillState, { StartupFillState::CARDINALITY }>,
+    /// Pushed template targets, by state.
+    pub template_targets: Gauge<TemplateTargetState, { TemplateTargetState::CARDINALITY }>,
 }
 
 impl std::fmt::Debug for EngineMetrics {

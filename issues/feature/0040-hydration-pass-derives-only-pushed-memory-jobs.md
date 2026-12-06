@@ -30,8 +30,9 @@ and the control process does more around them, none of which is built.
   state stays at 0 until a held checkpoint can be ready.
 - The queue keeps no places between passes: jobs are walked in derivation order every pass, with no stable sort for
   build jobs (no build waits on a fill yet).
-- The distribution owner of pushed templates (pulls of `wanted` targets, at most 8, the 5 s to 5 minute back-off) is not built:
-  only the warm-up run pulls a pushed template.
+- Since 2026-12-06 the distribution owner of pushed templates pulls each wanted target ahead of its creates, at most 8 at
+  once, retrying a failed pull from 5 s doubling to 5 minutes (`crates/runtime/node-api/src/distribution.rs`). A held
+  target makes no hydration job, since a pull here decodes all of its images.
 - A laid-out checkpoint is not learned as a held manifest. That belongs to peer discovery, which states no inventory at all;
   it moved to issue 0042.
 - A held checkpoint is never *ready*: nothing reports its flat forms settled.
@@ -49,10 +50,12 @@ build the distribution owner of pushed templates and the jobs of held template t
 - [x] A running guest's disk chain is filled into the hydration store, unless `hydration.automatic = false`
       (`hydration::tests`; real backend: `r2.hydration.running`, 2026-12-06: the served root's chain, 2 layers of 16.9 KB, in
       1 ms).
-- [ ] A held template target fills its disk jobs at its level. (A held startup checkpoint does, since 2026-12-06:
-      `hydration::tests`; real backend: `r2.startup.distributed`, where the node that did not build the checkpoint filled
-      its disk chain whole, 2 layers of 16.9 KB in 2 ms. That chain's document carries every bootstrap extent inline, so the
-      head job's warm is proved by the unit tests only.)
+- [x] A held template target is pulled and holds its images, and a held startup checkpoint fills its disk jobs at its level.
+      A pull here decodes every image of the template, so a held target makes no hydration job, as the design has a template
+      whose images are all decoded here (`distribution::tests`, `hydration::tests`; real backend: `r2.startup.distributed`,
+      2026-12-06: the node that did not build the checkpoint pulled the pushed template, held in 116 ms, and filled the
+      checkpoint's disk chain whole, 2 layers of 16.9 KB in 2 ms. That chain's document carries every bootstrap extent
+      inline, so a head job's warm is proved by the unit tests only.)
 - [x] The pass admits a job only within the store's budget, and pins what running guests read (`hydration::tests`,
       `hydrated::tests`; real backend: `r2.hydration.running`, 2026-12-06, at `hydration.max_bytes = 1`: the running
       guest's chains filled whole beyond the budget, and once it ended the sweep gave up all 6 objects, 14,177,210 bytes).

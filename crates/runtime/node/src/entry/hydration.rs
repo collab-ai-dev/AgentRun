@@ -595,6 +595,11 @@ impl<D: Driver + 'static> Engine<D> {
         hydration.wake();
     }
 
+    /// Wakes the next hydration pass.
+    pub fn wake_hydration(&self) {
+        self.core.hydration.wake();
+    }
+
     /// Waits until a held set, a fill's end or `period` wakes the next pass; answers whether
     /// something woke it.
     pub fn wait_hydration(&self, period: Duration) -> bool {

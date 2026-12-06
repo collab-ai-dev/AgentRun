@@ -57,6 +57,8 @@ pub(crate) struct Shared<D: Driver + 'static> {
     pub(crate) prepares: Arc<crate::prepare::StartupBuilds>,
     /// The startup checkpoints of the accepted template targets, and their lay-out.
     pub(crate) startups: Arc<crate::startups::PushedStartups>,
+    /// The distribution owner of pushed templates.
+    pub(crate) templates: Arc<crate::distribution::PushedTemplates>,
 }
 
 impl<D: Driver + 'static> Shared<D> {
@@ -249,6 +251,7 @@ impl<D: Driver + 'static> NodeApi<D> {
                 holds: crate::mobility::HoldFlights::default(),
                 prepares: crate::prepare::StartupBuilds::new(),
                 startups: crate::startups::PushedStartups::new(),
+                templates: crate::distribution::PushedTemplates::new(),
             }),
         })
     }

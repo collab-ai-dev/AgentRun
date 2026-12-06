@@ -380,7 +380,7 @@ fn resolver_of(resolver: Option<&dyn ArtifactResolver>) -> Result<&dyn ArtifactR
 
 /// The pull of the registered template `template` names, or none where the node holds it: its
 /// documents read through the resolver, its VM built by the engine.
-fn registered_pull<D: Driver + 'static>(
+pub(crate) fn registered_pull<D: Driver + 'static>(
     engine: &Engine<D>,
     resolver: Option<&dyn ArtifactResolver>,
     template: &internal::RegisteredTemplateRef,
@@ -2428,6 +2428,18 @@ async fn template_targets<D: Driver + 'static>(
             &templates,
             &node_class(&shared),
         );
+        // A node with a durable origin and a remote disk plane pulls its targets ahead.
+        if let Some(resolver) = &shared.settings.resolver
+            && !shared.settings.origins.is_empty()
+            && shared
+                .settings
+                .root_realizations
+                .contains(&internal::RootfsRealization::Served)
+        {
+            let puller =
+                crate::distribution::EnginePuller::new(shared.engine.clone(), Arc::clone(resolver));
+            shared.templates.push(Arc::new(puller), &templates);
+        }
         Ok(json(StatusCode::OK, &answer))
     })();
     answer(result, OperationKind::Other)

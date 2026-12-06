@@ -33,6 +33,7 @@ mod auth;
 mod boundary;
 pub mod cell;
 mod control;
+mod distribution;
 mod error;
 mod facts;
 pub mod mobility;

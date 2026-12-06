@@ -173,8 +173,9 @@ fn startup_read_ahead() -> Outcome {
 
 /// A template distributed `full` with `flat_memory` on a cell of two nodes: on real hardware the
 /// node that did not build its startup checkpoint lays it out, fills its memory chain whole into
-/// its hydration store and decodes it, and fills its disk chain whole; with the builder drained,
-/// a startup restore lands there and reads the decoded image's first reads ahead.
+/// its hydration store and decodes it, fills its disk chain whole, and pulls the template ahead;
+/// with the builder drained, a startup restore lands there and reads the decoded image's first
+/// reads ahead.
 fn startup_distributed() -> Outcome {
     let cell = cell(2, 1)?;
     let (client, template) = prepare_startup(&cell)?;
@@ -258,6 +259,21 @@ fn startup_distributed() -> Outcome {
             scraped.status
         );
         eprintln!("its metrics: filled bytes {filled:?}, held checkpoints {held:?}");
+        // The distribution owner pulled the pushed template ahead of any create of it.
+        let pulled = || lines("a pushed template's pull ended");
+        crate::node::until(
+            "the node that did not build the checkpoint pulls the pushed template",
+            Duration::from_secs(120),
+            || pulled().iter().any(|line| line.contains("end=Held")),
+        )
+        .map_err(|error| {
+            format!(
+                "{error}; its pulls: {:?} {:?}",
+                pulled(),
+                lines("a pushed template's pull failed")
+            )
+        })?;
+        eprintln!("its template pulls: {:?}", pulled());
         let name = &cell.nodes[built].setup.name;
         let answer = crate::rest::evacuate(&cell, name, 30)?;
         ensure!(

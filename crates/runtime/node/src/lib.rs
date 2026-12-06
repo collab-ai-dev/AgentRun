@@ -87,7 +87,7 @@ pub use entry::{DistributionLevel, HYDRATION_TICK, HeldStartup, HydrationReport}
 pub use entry::{HeadStore, MaintenanceReport, RootfsAccepted, RootfsDisposition, RootfsSettings};
 pub use error::{EngineError, RECOVERING_RETRY_AFTER, Result, refusal_code};
 pub use kp::{Crash, Point};
-pub use metrics::{EngineMetrics, METRICS, StartupFillState};
+pub use metrics::{EngineMetrics, METRICS, StartupFillState, TemplateTargetState};
 pub use placement::{
     ActorEvent, ActorSettings, OfferClaim, OfferView, PlacementActor, Redeemed, TicketEnd,
     TicketRequest,
