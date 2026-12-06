@@ -330,8 +330,9 @@ fn startup_distributed() -> Outcome {
 
 /// A template distributed `hot` on a cell of two nodes: on real hardware the node that did not
 /// build its startup checkpoint lays it out and warms its memory chain's playback plan into the
-/// sparse cache, cut at `hydration.hot_cap_bytes`, and runs its disk chain's hot fill; its
-/// metrics count the hot entries; with the builder drained, a startup restore lands there.
+/// sparse cache, cut at `hydration.hot_cap_bytes`, and warms its disk chain's recorded first
+/// reads; its metrics count the hot entries; with the builder drained, a startup restore lands
+/// there.
 fn startup_hot() -> Outcome {
     let cell = cell(2, 1)?;
     let (client, template) = prepare_startup(&cell)?;
@@ -361,17 +362,12 @@ fn startup_hot() -> Outcome {
                     && !line.contains("fetched_bytes=0 ")
             })
         };
-        // No served disk records its reads yet, so the disk chain's record is empty and its hot
-        // fill ends with nothing to warm.
-        let ended = |prefix: &str| {
-            lines("a hot fill ended")
-                .iter()
-                .any(|line| line.contains(&format!("key=\"{prefix}-sha256:")))
-        };
+        // The disk chain's prefetch list is the blocks the build's recorder read first: its hot
+        // fill warms them, as the memory chain's warms its recorded order.
         crate::node::until(
-            "the node that did not build the checkpoint warms its memory chain hot",
+            "the node that did not build the checkpoint warms its memory and disk chains hot",
             Duration::from_secs(240),
-            || warmed("hot-memory") && ended("hot-rootfs"),
+            || warmed("hot-memory") && warmed("hot-rootfs"),
         )
         .map_err(|error| {
             format!(
@@ -714,6 +710,16 @@ fn startup_recorded_over(
         !crate::real::is_real() || recorded.iter().any(|(runs, _)| *runs > 0),
         "no published memory chain names a recorded order: {recorded:?}"
     );
+    let disks = disk_chains(&cell.root.join("origin").join("objects"))?;
+    for (identity, document) in &disks {
+        let bytes: u64 = document.prefetch.iter().map(|extent| extent.length).sum();
+        eprintln!(
+            "a published disk chain {identity} of {} bytes over {} layers names {} prefetch ranges of {bytes} bytes",
+            document.virtual_size,
+            document.lowers.len(),
+            document.prefetch.len()
+        );
+    }
     let restorer = if crate::real::is_real() {
         let built = cell
             .nodes
@@ -722,6 +728,27 @@ fn startup_recorded_over(
                 node.control_log_holds("a startup checkpoint's first reads are recorded")
             })
             .ok_or("no node logged the build's recorded reads")?;
+        // The recorder's root device recorded the blocks its restore read first: the disk chain
+        // it named is published, its prefetch list those blocks.
+        let lines = cell.nodes[built]
+            .log_lines("control", "a startup checkpoint's first reads are recorded");
+        let named = lines
+            .iter()
+            .find_map(|line| {
+                let (_, rest) = line.split_once("disk_chain=\"")?;
+                rest.split_once('"').map(|(chain, _)| chain.to_owned())
+            })
+            .ok_or_else(|| format!("the recorder named no disk chain: {lines:?}"))?;
+        let (_, published) = disks
+            .iter()
+            .find(|(identity, _)| *identity == named)
+            .ok_or_else(|| format!("the recorder's disk chain {named} is not published"))?;
+        ensure!(
+            !published.prefetch.is_empty() && published.lowers.len() > 1,
+            "the recorder's disk chain {named} names {} prefetch ranges over {} layers",
+            published.prefetch.len(),
+            published.lowers.len()
+        );
         let name = &cell.nodes[built].setup.name;
         let answer = crate::rest::evacuate(cell, name, 30)?;
         ensure!(
@@ -780,6 +807,29 @@ fn startup_recorded_over(
 fn memory_chains(
     dir: &std::path::Path,
 ) -> Result<Vec<agentrun_artifact_format::MemoryChainDocument>, String> {
+    chain_documents(dir, |bytes| {
+        agentrun_artifact_format::MemoryChainDocument::decode(bytes)
+            .ok()
+            .map(|document| document.document().clone())
+    })
+}
+
+/// The disk chain documents among the objects under `dir`, each with its identity.
+fn disk_chains(
+    dir: &std::path::Path,
+) -> Result<Vec<(String, agentrun_artifact_format::DiskChainDocument)>, String> {
+    chain_documents(dir, |bytes| {
+        agentrun_artifact_format::DiskChainDocument::decode(bytes)
+            .ok()
+            .map(|document| (document.identity().to_string(), document.document().clone()))
+    })
+}
+
+/// The objects under `dir` of at most 1 MiB that `decode` reads as a document.
+fn chain_documents<T>(
+    dir: &std::path::Path,
+    decode: impl Fn(&[u8]) -> Option<T>,
+) -> Result<Vec<T>, String> {
     let mut found = Vec::new();
     let mut pending = vec![dir.to_path_buf()];
     while let Some(dir) = pending.pop() {
@@ -790,9 +840,9 @@ fn memory_chains(
                 pending.push(path);
             } else if meta.len() <= 1 << 20
                 && let Ok(bytes) = std::fs::read(&path)
-                && let Ok(document) = agentrun_artifact_format::MemoryChainDocument::decode(&bytes)
+                && let Some(document) = decode(&bytes)
             {
-                found.push(document.document().clone());
+                found.push(document);
             }
         }
     }

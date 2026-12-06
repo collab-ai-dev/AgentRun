@@ -48,7 +48,8 @@ pub use guest::{
 };
 pub use link::LinkedGuest;
 pub use local::{
-    HeldChains, HeldDrive, LocalAssembly, LocalSettings, MEMORY_BASE, MEMORY_WRITER, TemplateRecord,
+    HeldChains, HeldDrive, LocalAssembly, LocalSettings, MEMORY_BASE, MEMORY_WRITER,
+    TemplateRecord, drive_reads_name,
 };
 pub use mounts::{PlaneMounts, StoreLedger};
 pub use net::{

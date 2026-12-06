@@ -144,12 +144,17 @@ pub struct Close {
     #[prost(uint64, optional, tag = "4")]
     pub backing: ::core::option::Option<u64>,
 }
+/// Has one execution's backing of `kind` publish its read record now: a memory
+/// device's pages or a root device's blocks, in first-read order. An unspecified
+/// kind is the memory backing.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct FlushMemory {
     #[prost(string, tag = "1")]
     pub sandbox: ::prost::alloc::string::String,
     #[prost(uint64, tag = "2")]
     pub execution: u64,
+    #[prost(enumeration = "BackingKind", tag = "3")]
+    pub kind: i32,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Fill {

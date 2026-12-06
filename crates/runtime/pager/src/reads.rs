@@ -92,6 +92,12 @@ impl ReadRecord {
     /// The record normalized: first-read order, each page once, clipped to the image, a run joined
     /// to the one before it where they touch, at most [`MAX_MEMORY_PREFETCH`] runs.
     pub fn runs(&self) -> Vec<PageRun> {
+        self.runs_at_most(MAX_MEMORY_PREFETCH)
+    }
+
+    /// The record normalized as [`ReadRecord::runs`] normalizes it, at most `most` runs: a
+    /// record of a disk's blocks is bound by its chain's prefetch list.
+    pub fn runs_at_most(&self, most: usize) -> Vec<PageRun> {
         let mut seen = PageBits::new(self.pages);
         let mut runs: Vec<PageRun> = Vec::new();
         for (first, count) in self.slots() {
@@ -115,7 +121,7 @@ impl ReadRecord {
                         last.pages += page - start;
                     }
                     _ => {
-                        if runs.len() == MAX_MEMORY_PREFETCH {
+                        if runs.len() == most {
                             return runs;
                         }
                         runs.push(PageRun {

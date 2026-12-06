@@ -619,14 +619,16 @@ impl Backings {
         }
     }
 
-    /// Publishes the read record of the memory backing serving `sandbox`'s `execution`.
-    pub async fn flush_memory(
+    /// Publishes the read record of the backing of `kind` serving `sandbox`'s `execution`;
+    /// whether one serves it.
+    pub async fn flush_reads(
         &self,
+        kind: BackingKind,
         sandbox: agentrun_identity::SandboxId,
         execution: u64,
     ) -> Result<bool> {
         let key = BackingKey {
-            kind: BackingKind::Memory,
+            kind,
             sandbox,
             execution,
         };

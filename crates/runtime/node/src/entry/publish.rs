@@ -590,15 +590,35 @@ fn recorded_of<D: Driver + 'static>(
 }
 
 /// The disk's encode plan of a checkpoint whose hold keeps a drive's chain over the base the
-/// checkpoint keeps (`drive-<i>.img`): the chain encoded as the base's layer and one layer per
-/// sealed delta, holding only the ranges written, which the publication takes as the chain
-/// standing for the base file. The first drive whose disk states an ext4 filesystem through
-/// its chain is planned; none leaves every drive file a blob of the closure.
+/// checkpoint keeps (`drive-<i>.img`): the chain its startup build recorded the drive's first
+/// reads over, where the store holds it whole; else the chain encoded as the base's layer and one
+/// layer per sealed delta, holding only the ranges written, which the publication takes as the
+/// chain standing for the base file. The first drive whose disk states an ext4 filesystem
+/// through its chain is planned; none leaves every drive file a blob of the closure.
 fn disk_plan<D: Driver + 'static>(
     core: &Core<D>,
     checkpoint: &crate::engine::CheckpointRecord,
     row: &ArtifactRow,
+    artifact: ArtifactId,
 ) -> Option<agentrun_publication::DiskPlan> {
+    let (drive, local) = local_drive(core, checkpoint, |file| row.entry(file).map(|e| e.size))?;
+    if let Some(chain) = recorded_disk_chain(core, artifact, drive) {
+        return Some(agentrun_publication::DiskPlan::Sealed {
+            file: local.file,
+            chain,
+        });
+    }
+    Some(agentrun_publication::DiskPlan::Local(local))
+}
+
+/// The first drive of `checkpoint` whose hold keeps its chain over the base the checkpoint keeps
+/// and whose disk states an ext4 filesystem through its chain, `size_of` naming each closure
+/// file's size: the drive and the plan that encodes its chain.
+pub(crate) fn local_drive<D: Driver + 'static>(
+    core: &Core<D>,
+    checkpoint: &crate::engine::CheckpointRecord,
+    size_of: impl Fn(&str) -> Option<u64>,
+) -> Option<(u32, agentrun_publication::LocalDisk)> {
     let held: crate::subsystems::HeldChains =
         serde_json::from_value(checkpoint.disk_chain.clone()?).ok()?;
     let holds = agentrun_chains::DataDirectory::open(&core.settings.data_dir)
@@ -611,7 +631,7 @@ fn disk_plan<D: Driver + 'static>(
     drives.sort_by_key(|drive| drive.drive);
     drives.into_iter().find_map(|drive| {
         let file = agentrun_chains::names::image_name(drive.drive);
-        let size = row.entry(&file)?.size;
+        let size = size_of(&file)?;
         let base = directory.join(&file);
         let chain = agentrun_chains::DiskChain::from_head(&holds, &drive.head).ok()?;
         let deltas: Vec<std::path::PathBuf> = chain
@@ -626,7 +646,8 @@ fn disk_plan<D: Driver + 'static>(
             tracing::debug!(checkpoint = %checkpoint.directory, drive = drive.drive, %error, "a drive is published as a blob");
             return None;
         }
-        Some(agentrun_publication::DiskPlan::Local(
+        Some((
+            drive.drive,
             agentrun_publication::LocalDisk {
                 file,
                 base: agentrun_publication::DiskBase::Image(base),
@@ -635,9 +656,37 @@ fn disk_plan<D: Driver + 'static>(
                 // A handoff's target imports the closure from a peer, which serves an object
                 // only by its digest.
                 content_names: true,
+                recorded: None,
             },
         ))
     })
+}
+
+/// The chain whose prefetch list is the first reads the startup build of `artifact` recorded of
+/// its drive `drive`, where the store holds it whole; a chain gone is encoded again, with no
+/// record.
+fn recorded_disk_chain<D: Driver + 'static>(
+    core: &Core<D>,
+    artifact: ArtifactId,
+    drive: u32,
+) -> Option<agentrun_identity::ChainIdentity> {
+    let text = core
+        .store
+        .node()
+        .read(|view| view.metadata(&crate::entry::recorder::recorded_disk_key(artifact)))
+        .ok()??;
+    let (recorded_drive, chain) = crate::entry::recorder::parse_recorded_disk(&text)?;
+    if recorded_drive != drive {
+        return None;
+    }
+    let store = crate::entry::maintenance::publication_store(&core.settings).ok()?;
+    match agentrun_publication::disk::sealed_chain(&store, chain) {
+        Ok(_) => Some(chain),
+        Err(error) => {
+            tracing::warn!(%artifact, %chain, %error, "a recorded disk chain is not held whole: the drive is encoded again");
+            None
+        }
+    }
 }
 
 /// How long a publication waits for the objects a served closure stands on.
@@ -717,6 +766,9 @@ fn served_disk_plan<D: Driver + 'static>(
         .iter()
         .map(|sealed| holds.join(&sealed.name))
         .collect();
+    // The first reads the run recorded of the served disk, which the seal kept in the hold: the
+    // chain's prefetch list in place of its parent's hint.
+    let recorded = kept_disk_reads(&holds.join(crate::subsystems::drive_reads_name(drive.drive)));
     Ok(Some(agentrun_publication::DiskPlan::Local(
         agentrun_publication::LocalDisk {
             file,
@@ -726,8 +778,29 @@ fn served_disk_plan<D: Driver + 'static>(
             // A handoff's target imports the closure from a peer, which serves an object
             // only by its digest.
             content_names: true,
+            recorded,
         },
     )))
+}
+
+/// The first reads a seal kept at `path`, as `[offset, length]` byte extents of the disk; none
+/// where the seal kept none, or its record does not read.
+fn kept_disk_reads(path: &std::path::Path) -> Option<Vec<[u64; 2]>> {
+    let bytes = std::fs::read(path).ok()?;
+    let record: agentrun_node_channel::records::backing::DiskReadRecord =
+        match serde_json::from_slice(&bytes) {
+            Ok(record) => record,
+            Err(error) => {
+                tracing::warn!(path = %path.display(), %error, "a kept read record does not read: the parent's hint stays");
+                return None;
+            }
+        };
+    let extents: Vec<[u64; 2]> = record
+        .extents()
+        .into_iter()
+        .map(|(offset, length)| [offset, length])
+        .collect();
+    (!extents.is_empty()).then_some(extents)
 }
 
 /// The memory's encode plan of a checkpoint whose hold keeps memory layers over a served memory
@@ -1005,7 +1078,7 @@ impl<D: Driver + 'static> Engine<D> {
         if order.encode.disk.is_none()
             && let Some(row) = order.encode.artifact.as_ref()
         {
-            order.encode.disk = disk_plan(core, &checkpoint, row);
+            order.encode.disk = disk_plan(core, &checkpoint, row, order.artifact_id);
         }
         // A capture owed over a running handoff's rounds holds only the pages written since the
         // last round: it is encoded over their chain before any plan that takes its file whole.

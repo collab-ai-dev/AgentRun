@@ -336,6 +336,17 @@ pub trait StartAssembly: Send + Sync {
         Ok(None)
     }
 
+    /// The read record of the root device the run of `sandbox` at `generation` stands on, as
+    /// its backing publishes it now: the disk's blocks the guest read first, in order. None
+    /// where the run stands on no root device or the device keeps no record.
+    fn disk_reads(
+        &self,
+        _sandbox: SandboxId,
+        _generation: ExecutionGeneration,
+    ) -> Result<Option<agentrun_node_channel::records::backing::DiskReadRecord>, BoxError> {
+        Ok(None)
+    }
+
     /// Releases what a seal retained for the checkpoint in `directory`, whose files go.
     fn release_checkpoint(&self, _directory: &Path) -> Result<(), BoxError> {
         Ok(())

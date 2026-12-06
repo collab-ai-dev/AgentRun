@@ -21,8 +21,9 @@ use agentrun_error::BoxError;
 use agentrun_identity::SandboxId;
 use agentrun_net::channel::frames::{FrameReader, send_frame};
 use agentrun_node_channel::records::backing::{
-    MEMORY_DEVICE, MEMORY_READS, MemoryBackingOwner, MemoryBackingSpec, MemoryReadRecord,
-    PresentedMemoryDevice, ROOT_OWNER, RootfsBackingOwner, RootfsBackingSpec,
+    DiskReadRecord, MEMORY_DEVICE, MEMORY_READS, MemoryBackingOwner, MemoryBackingSpec,
+    MemoryReadRecord, PresentedMemoryDevice, ROOT_OWNER, ROOT_READS, RootfsBackingOwner,
+    RootfsBackingSpec,
 };
 use agentrun_node_channel::remote::v1 as wire;
 use agentrun_node_channel::{ContractVersion, encode_frame};
@@ -401,6 +402,17 @@ pub trait ServedBackings: Send + Sync + std::fmt::Debug {
         let _ = (sandbox, execution);
         Ok(None)
     }
+
+    /// Has one execution's root backing publish its read record now, and reads it; none where
+    /// its device keeps none.
+    fn disk_reads(
+        &self,
+        sandbox: SandboxId,
+        execution: u64,
+    ) -> Result<Option<DiskReadRecord>, BoxError> {
+        let _ = (sandbox, execution);
+        Ok(None)
+    }
 }
 
 /// How long the answer to whether the remote process presents devices is kept.
@@ -447,6 +459,27 @@ impl RemoteBackings {
     /// The channel.
     pub fn channel(&self) -> &RemoteChannel {
         &self.channel
+    }
+
+    /// Has one execution's backing of `kind` publish its read record `name` now, and reads it;
+    /// none where it published none.
+    fn flushed<T: serde::de::DeserializeOwned>(
+        &self,
+        kind: BackingKind,
+        sandbox: SandboxId,
+        execution: u64,
+        name: &str,
+    ) -> Result<Option<T>, BoxError> {
+        self.channel
+            .flush_reads(kind.wire(), sandbox, execution)
+            .map_err(BoxError::new)?;
+        let path = records_dir(&self.system_dir, kind, sandbox, execution).join(name);
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => read_record(&path, "a backing's read record")
+                .map(Some)
+                .map_err(BoxError::new),
+            Err(_) => Ok(None),
+        }
     }
 }
 
@@ -569,17 +602,15 @@ impl ServedBackings for RemoteBackings {
         sandbox: SandboxId,
         execution: u64,
     ) -> Result<Option<MemoryReadRecord>, BoxError> {
-        self.channel
-            .flush_memory(sandbox, execution)
-            .map_err(BoxError::new)?;
-        let path = records_dir(&self.system_dir, BackingKind::Memory, sandbox, execution)
-            .join(MEMORY_READS);
-        match std::fs::symlink_metadata(&path) {
-            Ok(_) => read_record(&path, "a memory backing's read record")
-                .map(Some)
-                .map_err(BoxError::new),
-            Err(_) => Ok(None),
-        }
+        self.flushed(BackingKind::Memory, sandbox, execution, MEMORY_READS)
+    }
+
+    fn disk_reads(
+        &self,
+        sandbox: SandboxId,
+        execution: u64,
+    ) -> Result<Option<DiskReadRecord>, BoxError> {
+        self.flushed(BackingKind::Rootfs, sandbox, execution, ROOT_READS)
     }
 }
 

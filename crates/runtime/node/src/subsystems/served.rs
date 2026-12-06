@@ -81,6 +81,36 @@ impl ServedRuns {
         self.backings.memory_reads(sandbox, generation.0)
     }
 
+    /// The read record of the root device the run of `sandbox` at `generation` stands on, as
+    /// its backing publishes it now; none where the run stands on no root device or the device
+    /// keeps no record.
+    pub(crate) fn disk_reads(
+        &self,
+        sandbox: SandboxId,
+        generation: ExecutionGeneration,
+    ) -> Result<Option<agentrun_node_channel::records::backing::DiskReadRecord>, BoxError> {
+        let stands = self
+            .runs
+            .lock()
+            .get(&(sandbox, generation.0))
+            .is_some_and(|run| !run.roots.is_empty());
+        if !stands {
+            return Ok(None);
+        }
+        self.backings.disk_reads(sandbox, generation.0)
+    }
+
+    /// The generation of the one run of `sandbox` that stands on a root device, where one does.
+    pub(crate) fn root_run(&self, sandbox: SandboxId) -> Option<ExecutionGeneration> {
+        let runs = self.runs.lock();
+        let mut standing = runs
+            .iter()
+            .filter(|((of, _), run)| *of == sandbox && !run.roots.is_empty())
+            .map(|((_, generation), _)| ExecutionGeneration(*generation));
+        let one = standing.next()?;
+        standing.next().is_none().then_some(one)
+    }
+
     /// Opens the memory backing of `closure` for the run of `sandbox` at `generation`; answers
     /// the memory device's node.
     pub(crate) fn open_memory(

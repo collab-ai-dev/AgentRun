@@ -1,5 +1,5 @@
 //! A startup build's recorder: the order a first restore of the build's checkpoint reads its
-//! memory in, which the checkpoint's memory chain carries as its prefetch list.
+//! memory and its disk in, which the checkpoint's chains carry as their prefetch lists.
 //!
 //! - **Where.** Only a node whose remote process serves memory devices records, and only a
 //!   checkpoint whose memory is one image. The build encodes the image into a seed chain in the
@@ -14,6 +14,14 @@
 //! - **The order.** The record's runs become the prefetch list of a chain document of their own
 //!   over the seed's objects, which the publication takes as the checkpoint's sealed chain. A
 //!   recording that fails costs the checkpoint its order and nothing else.
+//! - **The disk.** The checkpoint's first drive whose hold keeps its chain over the base the
+//!   checkpoint keeps is encoded as the publication would encode it (the base and each sealed
+//!   delta a layer, named by content) and served to the recorder by a root device, with no hold
+//!   above it, so the device sees every block the guest reads. Once the memory's record settles,
+//!   the device's record is read: its blocks, in first-read order, at most 4,096 ranges, become
+//!   the prefetch list of a document over the same layers, which the publication takes as the
+//!   drive's sealed chain. A drive that does not encode, or a record of no block, leaves the
+//!   drive to the publication's own encode, with no list.
 
 use std::collections::VecDeque;
 use std::path::Path;
@@ -36,7 +44,8 @@ use crate::entry::admit::NetworkBinding;
 use crate::entry::create::load_checkpoint;
 use crate::entry::{CreateRequest, StartOptions, StartSource};
 use crate::error::{EngineError, Result, StoreSnafu};
-use crate::subsystems::{ServedChain, ServedClosure};
+use crate::subsystems::{ServedChain, ServedClosure, ServedDisk};
+use agentrun_node_channel::records::backing::DiskReadRecord;
 
 /// How often the node reads a recorder's record.
 pub const SAMPLE: Duration = Duration::from_millis(250);
@@ -50,6 +59,18 @@ pub const BOUND: Duration = Duration::from_secs(30);
 /// The metadata key of the chain whose prefetch list is the recorded order of `artifact`.
 pub(crate) fn recorded_key(artifact: ArtifactId) -> String {
     format!("recorded-chain:{artifact}")
+}
+
+/// The metadata key of the disk chain whose prefetch list is the first reads the recorder of
+/// `artifact` made of its drive; its value is `<drive> <chain>`.
+pub(crate) fn recorded_disk_key(artifact: ArtifactId) -> String {
+    format!("recorded-disk:{artifact}")
+}
+
+/// The drive and the chain a [`recorded_disk_key`] value names.
+pub(crate) fn parse_recorded_disk(text: &str) -> Option<(u32, ChainIdentity)> {
+    let (drive, chain) = text.split_once(' ')?;
+    Some((drive.parse().ok()?, ChainIdentity::parse(chain).ok()?))
 }
 
 /// A record's growth, read by read: whether it settled.
@@ -89,6 +110,16 @@ struct Recorded {
     chain: ChainIdentity,
     runs: usize,
     pages: u64,
+    /// The disk chain and its ranges, where the drive's reads were recorded.
+    disk: Option<(ChainIdentity, usize)>,
+}
+
+/// What a recorder's restore read: its memory's runs, and the first reads its root device
+/// recorded, where it stood on one.
+#[derive(Debug)]
+struct Reads {
+    memory: Vec<PageRun>,
+    disk: Option<DiskReadRecord>,
 }
 
 impl<D: Driver + 'static> Engine<D> {
@@ -108,6 +139,8 @@ impl<D: Driver + 'static> Engine<D> {
                 chain = %recorded.chain,
                 runs = recorded.runs,
                 pages = recorded.pages,
+                disk_chain = recorded.disk.map(|(chain, _)| chain.to_string()),
+                disk_ranges = recorded.disk.map_or(0, |(_, ranges)| ranges),
                 took_ms = started.elapsed().as_millis() as u64,
                 "a startup checkpoint's first reads are recorded"
             ),
@@ -173,14 +206,30 @@ impl<D: Driver + 'static> Engine<D> {
         .map_err(|error| unavailable(format!("the seed of {artifact}: {error}")))?;
         let manifest = String::from_utf8(seed.document.bytes().to_vec())
             .map_err(|error| unavailable(format!("the seed's document: {error}")))?;
+        // A checkpoint whose disks a closure serves keeps them served, with their holds above:
+        // the seal of its capture kept their first reads. One that stands on local chains has
+        // its drive encoded and served whole, to record its first reads here.
+        let own = ServedClosure::read(directory)
+            .map_err(|error| unavailable(format!("the checkpoint's served closure: {error}")))?;
+        let drive = match &own {
+            Some(own) if !own.disks.is_empty() => None,
+            _ => self.served_drive(&store, &checkpoint, artifact, &producer),
+        };
+        let (source, grants, mut disks) = own
+            .map(|own| (own.source, own.grants, own.disks))
+            .unwrap_or_default();
+        disks.extend(drive.iter().map(|(drive, served)| ServedDisk {
+            drive: *drive,
+            chain: served.clone(),
+        }));
         let closure = ServedClosure {
-            source: String::new(),
-            grants: Vec::new(),
+            source,
+            grants,
             memory: Some(ServedChain {
                 manifest,
                 document: ObjectDigest::from_bytes(*seed.identity().as_bytes()),
             }),
-            disks: Vec::new(),
+            disks,
         };
         let recorder = SandboxId::build_recorder(
             artifact.tenant(),
@@ -191,10 +240,16 @@ impl<D: Driver + 'static> Engine<D> {
         core.assembly.record_over(recorder, Some(closure));
         let recorded = self.run_recorder(recorder, artifact, operation, &checkpoint, network);
         core.assembly.record_over(recorder, None);
-        let runs = recorded?;
+        let Reads { memory: runs, disk } = recorded?;
         if runs.is_empty() {
             return Err(unavailable("the recorder read no page".to_owned()));
         }
+        let disk = match (drive, disk) {
+            (Some((drive, served)), Some(record)) if !record.runs.is_empty() => {
+                self.keep_disk_order(&store, artifact, drive, &served, &record)
+            }
+            _ => None,
+        };
         let pages = runs.iter().map(|run| run.pages).sum();
         let count = runs.len();
         let chain = with_prefetch(&store, seed.identity(), runs)
@@ -210,7 +265,96 @@ impl<D: Driver + 'static> Engine<D> {
             chain,
             runs: count,
             pages,
+            disk,
         }))
+    }
+
+    /// The checkpoint's first drive whose hold keeps its chain over the base it keeps, encoded
+    /// into `store` as the publication would encode it, for a root device to serve; none where
+    /// no drive is planned or its encode fails, which is logged.
+    fn served_drive(
+        &self,
+        store: &agentrun_publication::store::PublicationStore,
+        checkpoint: &crate::engine::CheckpointRecord,
+        artifact: ArtifactId,
+        producer: &str,
+    ) -> Option<(u32, ServedChain)> {
+        let directory = Path::new(&checkpoint.directory);
+        let (drive, local) = crate::entry::publish::local_drive(&self.core, checkpoint, |file| {
+            std::fs::metadata(directory.join(file))
+                .ok()
+                .map(|meta| meta.len())
+        })?;
+        let agentrun_publication::DiskBase::Image(base) = &local.base else {
+            return None;
+        };
+        let stop = Stop::new();
+        let encoder = agentrun_publication::disk::DiskEncoder {
+            store,
+            compression: local.compression,
+            tenant: artifact.tenant(),
+            producer,
+            stop: &stop,
+        };
+        let encoded = match encoder.local_named(
+            agentrun_publication::disk::LocalBase::Image(base),
+            &local.deltas,
+            local.content_names,
+        ) {
+            Ok(encoded) => encoded,
+            Err(error) => {
+                tracing::warn!(%artifact, drive, %error, "a startup checkpoint's drive is not recorded");
+                return None;
+            }
+        };
+        let manifest = String::from_utf8(encoded.document.bytes().to_vec()).ok()?;
+        Some((
+            drive,
+            ServedChain {
+                manifest,
+                document: ObjectDigest::from_bytes(*encoded.document.identity().as_bytes()),
+            },
+        ))
+    }
+
+    /// Writes the chain of `served`'s layers whose prefetch list is `record`, and names it as
+    /// the recorded chain of `artifact`'s drive `drive`: its identity and ranges. A failure is
+    /// logged and costs the drive its list.
+    fn keep_disk_order(
+        &self,
+        store: &agentrun_publication::store::PublicationStore,
+        artifact: ArtifactId,
+        drive: u32,
+        served: &ServedChain,
+        record: &DiskReadRecord,
+    ) -> Option<(ChainIdentity, usize)> {
+        let recorded: Vec<agentrun_artifact_format::Extent> = record
+            .extents()
+            .into_iter()
+            .map(|(offset, length)| agentrun_artifact_format::Extent { offset, length })
+            .collect();
+        let chain = ChainIdentity::from_bytes(*served.document.as_bytes());
+        let kept = agentrun_publication::disk::with_prefetch(store, chain, &recorded)
+            .map_err(|error| error.to_string())
+            .and_then(|encoded| {
+                let chain = encoded.document.identity();
+                let ranges = encoded.document.prefetch.len();
+                self.core
+                    .store
+                    .node()
+                    .write(WriterUse::Metadata, |txn| {
+                        txn.put_metadata(&recorded_disk_key(artifact), &format!("{drive} {chain}"))
+                    })
+                    .map(|_| (chain, ranges))
+                    .map_err(|error| error.to_string())
+            });
+        match kept {
+            Ok(kept) => Some(kept),
+            Err(error) => {
+                tracing::warn!(%artifact, drive, %error, "a startup checkpoint's disk order is not kept");
+                None
+            }
+        }
     }
 
     /// Runs the recorder `recorder` over `checkpoint` under `network` until its record settles,
@@ -222,7 +366,7 @@ impl<D: Driver + 'static> Engine<D> {
         operation: OperationId,
         checkpoint: &crate::engine::CheckpointRecord,
         network: Option<NetworkBinding>,
-    ) -> Result<Vec<PageRun>> {
+    ) -> Result<Reads> {
         let core = &self.core;
         let request = CreateRequest {
             sandbox_id: recorder,
@@ -260,12 +404,10 @@ impl<D: Driver + 'static> Engine<D> {
         settled
     }
 
-    /// Reads the record of the recorder `recorder`'s device until it settles: its runs.
-    fn settle_record(
-        &self,
-        recorder: SandboxId,
-        generation: ExecutionGeneration,
-    ) -> Result<Vec<PageRun>> {
+    /// Reads the record of the recorder `recorder`'s memory device until it settles: its runs,
+    /// and the record its root device kept by then, where it stands on one. A disk record that
+    /// does not read is logged and left out.
+    fn settle_record(&self, recorder: SandboxId, generation: ExecutionGeneration) -> Result<Reads> {
         let core = &self.core;
         let restored = Instant::now();
         let mut settling = Settling::default();
@@ -277,14 +419,24 @@ impl<D: Driver + 'static> Engine<D> {
                 .ok_or_else(|| unavailable("the recorder's device keeps no record".to_owned()))?;
             let pages = record.runs.iter().map(|[_, pages]| *pages).sum();
             if settling.sample(restored.elapsed(), pages) {
-                return Ok(record
-                    .runs
-                    .iter()
-                    .map(|[first_page, pages]| PageRun {
-                        first_page: *first_page,
-                        pages: *pages,
-                    })
-                    .collect());
+                let disk = match core.assembly.disk_reads(recorder, generation) {
+                    Ok(disk) => disk,
+                    Err(error) => {
+                        tracing::warn!(%recorder, %error, "the recorder's disk record does not read");
+                        None
+                    }
+                };
+                return Ok(Reads {
+                    memory: record
+                        .runs
+                        .iter()
+                        .map(|[first_page, pages]| PageRun {
+                            first_page: *first_page,
+                            pages: *pages,
+                        })
+                        .collect(),
+                    disk,
+                });
             }
             core.check_alive()?;
             std::thread::sleep(SAMPLE);

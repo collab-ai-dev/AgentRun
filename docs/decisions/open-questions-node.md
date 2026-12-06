@@ -602,6 +602,24 @@ most 4 builds at once (a fifth is refused `capacity_unavailable`, retryable), an
   whole, else encodes the image again with no order. A recording that fails is logged and costs only the order. Only a build the
   cell asked records: a node-configured template's startup checkpoint is never published. Measured on Firecracker (nested
   aarch64 KVM, a 512 MiB envd guest): the record settled at 249 to 256 runs of about 5,700 pages (22 MiB) in 9 to 18 s.
+- **The disk's record of first reads.** Built. A served root's device records the blocks its guest reads, in first-read order,
+  each block once, in the disk's logical blocks (never below 4 KiB), at most 4,096 ranges; a flush of the root kind publishes it
+  beside the memory device's record. **Reading taken** on where the record comes from: the design names the served disk of the
+  build's boot, which a build over a DAX-mapped lower serves only with `remote_block.serve_overlay_startup_builds`, off by
+  default. The record is taken instead from the recorder's restore, which every recorded build runs: the checkpoint's first
+  drive whose hold keeps its chain over the base the checkpoint keeps is encoded as the publication would encode it (the base
+  and each sealed delta a layer, named by content) and served to the recorder whole, with no hold above the device, so the
+  device sees every block the restored guest reads. A restore's reads are what a later start of the checkpoint reads; a boot's
+  include its kernel's and its startup commands', which the captured page cache then holds. When the memory's record settles,
+  the root's record is read: its blocks become the prefetch list of a document of their own over the same layers, which the node
+  keeps by the artifact (`recorded-disk:<artifact>`, the drive and the chain) and the publication takes as the drive's sealed
+  chain where the store holds it whole, else it encodes the drive again with no list. A drive the build served already (a
+  build over a served root, or with the setting on) stays served with its hold above it, and the build's capture carries the
+  boot's record. **Reading taken** on a cut: the seal of a capture of a run over exactly one served drive flushes the root's
+  record and keeps it in the checkpoint's hold beside the deltas (`drive-<i>.reads.json`); the publication's plan over the served
+  chain names it, and the encode writes it as the manifest's prefetch, widened to whole logical blocks, clipped to the disk, at
+  most 4,096 ranges, in place of the parent's hint. A run over no served drive or more than one, a flush that fails, or a record
+  of no block keeps the parent's hint.
 - **Playback.** Built for memory devices: a device a restore founds plays back the plan its spec names over the chain (the
   recorded order, the newest generation's data, or the first where it holds runs, cut at the spec's budget); a recorder's device
   and one a replacement takes back play nothing back. **Reading taken**: the prefault reads the plan through the block device

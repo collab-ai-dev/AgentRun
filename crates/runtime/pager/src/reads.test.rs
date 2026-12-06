@@ -105,3 +105,21 @@ fn readers_on_many_threads_record_every_read() {
     let pages: u64 = record.runs().iter().map(|r| r.pages).sum();
     assert_eq!(pages, 8_000);
 }
+
+#[test]
+fn a_record_bound_below_its_runs_keeps_its_first_runs_in_order() {
+    let record = ReadRecord::new(1 << 20);
+    for first in [40, 10, 20, 41, 30] {
+        record.record(first, 1);
+    }
+    assert_eq!(
+        record.runs_at_most(3),
+        vec![run(40, 1), run(10, 1), run(20, 1)]
+    );
+    // A run that joins the one before it takes no slot of its own.
+    let joined = ReadRecord::new(64);
+    joined.record(0, 1);
+    joined.record(1, 1);
+    joined.record(5, 1);
+    assert_eq!(joined.runs_at_most(1), vec![run(0, 2)]);
+}

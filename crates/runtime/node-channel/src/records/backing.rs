@@ -33,6 +33,8 @@ pub const ROOT_OWNER: &str = "owner.json";
 pub const ROOT_PROGRESS: &str = "worker.progress.json";
 /// A root backing's failure.
 pub const ROOT_ERROR: &str = "worker.error";
+/// A root backing's read record.
+pub const ROOT_READS: &str = "worker.reads";
 
 /// What one object of a backing may be read as: the blob it is, and its physical copy on the
 /// durable origin.
@@ -180,6 +182,38 @@ pub struct MemoryReadRecord {
     pub full: bool,
     /// `[first_page, pages]` runs.
     pub runs: Vec<[u64; 2]>,
+}
+
+/// `worker.reads`: the read record of a root backing's device, as a flush published it: the
+/// disk's blocks its guest read first, in first-read order, each block once, adjacent runs
+/// joined, at most a disk chain's prefetch bound of runs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskReadRecord {
+    #[serde(default)]
+    pub version: RecordVersion,
+    /// The reads the device recorded, every slot of a full record included.
+    pub reads: u64,
+    /// Whether the record had no slot left: a later first read was not recorded.
+    pub full: bool,
+    /// The bytes of one block of the runs: the disk's logical block, at least 4 KiB.
+    pub block_bytes: u64,
+    /// `[first_block, blocks]` runs.
+    pub runs: Vec<[u64; 2]>,
+}
+
+impl DiskReadRecord {
+    /// The runs as byte extents of the disk: `(offset, length)`.
+    pub fn extents(&self) -> Vec<(u64, u64)> {
+        self.runs
+            .iter()
+            .map(|[first, blocks]| {
+                (
+                    first.saturating_mul(self.block_bytes),
+                    blocks.saturating_mul(self.block_bytes),
+                )
+            })
+            .collect()
+    }
 }
 
 /// A held flat base a root's lowest layers are realized by.

@@ -193,8 +193,18 @@ async fn a_flush_and_the_expected_vmm_reach_the_backing() {
     let backings = table(dir.path(), Arc::clone(&driver), 1);
     let spec = serde_json::to_vec(&memory_spec(dir.path(), 5, "inc-1")).unwrap();
     let mut opened = backings.open_memory(&spec).await.unwrap();
-    assert!(backings.flush_memory(sandbox(), 5).await.unwrap());
-    assert!(!backings.flush_memory(sandbox(), 6).await.unwrap());
+    assert!(
+        backings
+            .flush_reads(BackingKind::Memory, sandbox(), 5)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !backings
+            .flush_reads(BackingKind::Memory, sandbox(), 6)
+            .await
+            .unwrap()
+    );
     let vmm = ExpectedVmm {
         pid: 77,
         start_time: 8,

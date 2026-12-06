@@ -606,13 +606,19 @@ impl RemoteChannel {
         .map(drop)
     }
 
-    /// Makes one execution's memory backing publish its read record now.
-    pub fn flush_memory(&self, sandbox: SandboxId, execution: u64) -> Result<(), EngineError> {
+    /// Makes one execution's backing of `kind` publish its read record now.
+    pub fn flush_reads(
+        &self,
+        kind: wire::BackingKind,
+        sandbox: SandboxId,
+        execution: u64,
+    ) -> Result<(), EngineError> {
         self.exchange(
-            "a memory backing's flush",
+            "a backing's flush",
             wire::request::Request::FlushMemory(wire::FlushMemory {
                 sandbox: sandbox.to_string(),
                 execution,
+                kind: kind as i32,
             }),
             FLUSH_BOUND,
             FLUSH_BOUND,

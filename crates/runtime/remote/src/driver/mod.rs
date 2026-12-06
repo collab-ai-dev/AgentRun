@@ -7,7 +7,10 @@
 //! The bytes a device serves are read through a range broker over the process's sources: the
 //! hydration store, the sparse cache, the durable origin and the peers. Every request the
 //! device answers moves its backing's liveness count. A memory device of a whole chain keeps a
-//! read record of its guests' first reads, which a member's flush publishes as `pager.reads`.
+//! read record of its guests' first reads, which a member's flush publishes as `pager.reads`; a
+//! root device keeps one of its disk's blocks, in units of the disk's logical block and at least
+//! 4 KiB, which its flush publishes as `worker.reads`, at most a disk chain's prefetch bound of
+//! runs.
 
 pub mod playback;
 pub mod shared;
@@ -39,10 +42,11 @@ use crate::backing::{
 use crate::chains::{ChainBacking, open_disk, open_memory};
 use crate::error::{ReadSnafu, RemoteError, Result};
 use crate::fill::FillSources;
-use crate::records::RecordVersion;
 use crate::records::backing::{
-    DeviceRecord, DeviceShapeRecord, Grant, MemoryBackingSpec, RootfsBackingSpec,
+    DeviceRecord, DeviceShapeRecord, DiskReadRecord, Grant, MemoryBackingSpec, ROOT_READS,
+    RootfsBackingSpec,
 };
+use crate::records::{RecordDir, RecordVersion};
 
 /// A device a plane brought up or took back.
 pub trait PlaneDevice: Send + Sync + fmt::Debug {
@@ -153,6 +157,40 @@ impl BlockBacking for Recorded {
             .record(offset / page, end.div_ceil(page) - offset / page);
         self.inner.read_at(offset, buf)
     }
+}
+
+/// A root device's backing that records the disk blocks each read names before it reads them.
+struct RecordedDisk {
+    inner: Box<dyn BlockBacking>,
+    reads: Arc<ReadRecord>,
+    block_bytes: u64,
+}
+
+impl BlockBacking for RecordedDisk {
+    fn size(&self) -> u64 {
+        self.inner.size()
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::result::Result<(), BoxError> {
+        let end = offset.saturating_add(buf.len() as u64);
+        let first = offset / self.block_bytes;
+        self.reads
+            .record(first, end.div_ceil(self.block_bytes) - first);
+        self.inner.read_at(offset, buf)
+    }
+}
+
+/// The unit a root device records its reads in: the disk's logical block, at least 4 KiB.
+pub fn read_block_bytes(logical_block_size: u32) -> u64 {
+    u64::from(logical_block_size).max(4096)
+}
+
+/// What a root device records of its reads, and where its flush publishes them.
+#[derive(Debug)]
+struct DiskReads {
+    record: Arc<ReadRecord>,
+    block_bytes: u64,
+    records: RecordDir,
 }
 
 /// How the driver shapes its devices.
@@ -307,18 +345,32 @@ impl<P: DevicePlane> DeviceDriver<P> {
         .context(ReadSnafu)
     }
 
+    /// Serves `backing` as a root device of `shape`, recording its reads in units of
+    /// `block_bytes`.
     fn serve(
         &self,
         backing: Box<dyn BlockBacking>,
         shape: DeviceShape,
+        block_bytes: u64,
         ctx: OpenContext,
     ) -> Result<Box<dyn ServedBacking>> {
-        let (device, record) = self.bring(backing, shape, &ctx)?;
+        let record = Arc::new(ReadRecord::new(backing.size().div_ceil(block_bytes)));
+        let recorded: Box<dyn BlockBacking> = Box::new(RecordedDisk {
+            inner: backing,
+            reads: Arc::clone(&record),
+            block_bytes,
+        });
+        let (device, device_record) = self.bring(recorded, shape, &ctx)?;
         Ok(Box::new(DeviceBacking {
             device: Some(device),
-            record,
+            record: device_record,
             events: ctx.events,
             liveness: ctx.liveness,
+            reads: Some(DiskReads {
+                record,
+                block_bytes,
+                records: ctx.records,
+            }),
         }))
     }
 
@@ -428,10 +480,15 @@ impl<P: DevicePlane> BackingDriver for DeviceDriver<P> {
         let broker =
             self.broker_for(BrokerKind::Disk, Some(&spec.source), Some(&spec.tenant_id))?;
         let copies = copies(&spec.grants);
-        let (_, reader) = open_disk(&spec.manifest, |object| {
+        let (document, reader) = open_disk(&spec.manifest, |object| {
             broker.byte_source(granted(object, &copies), ReadKind::Guest)
         })?;
-        self.serve(Box::new(ChainBacking::new(reader)), self.settings.disk, ctx)
+        self.serve(
+            Box::new(ChainBacking::new(reader)),
+            self.settings.disk,
+            read_block_bytes(document.logical_block_size),
+            ctx,
+        )
     }
 
     fn device_recovery(&self) -> Option<agentrun_node_channel::remote::v1::DeviceRecovery> {
@@ -538,6 +595,8 @@ pub struct DeviceBacking {
     record: DeviceRecord,
     events: BackingEvents,
     liveness: Arc<Liveness>,
+    /// The record of its reads, where it keeps one.
+    reads: Option<DiskReads>,
 }
 
 impl ServedBacking for DeviceBacking {
@@ -563,8 +622,24 @@ impl ServedBacking for DeviceBacking {
         Ok(())
     }
 
+    /// Publishes the device's read record as `worker.reads`.
     fn flush_reads(&self) -> Result<()> {
-        Ok(())
+        let Some(reads) = &self.reads else {
+            return Ok(());
+        };
+        let record = DiskReadRecord {
+            version: RecordVersion::CURRENT,
+            reads: u64::try_from(reads.record.reads()).unwrap_or(u64::MAX),
+            full: reads.record.full(),
+            block_bytes: reads.block_bytes,
+            runs: reads
+                .record
+                .runs_at_most(agentrun_artifact_format::MAX_DISK_PREFETCH)
+                .iter()
+                .map(|run| [run.first_page, run.pages])
+                .collect(),
+        };
+        reads.records.publish(ROOT_READS, &record)
     }
 
     fn in_flight(&self) -> u64 {

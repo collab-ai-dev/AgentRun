@@ -834,6 +834,75 @@ fn a_checkpoint_over_a_served_disk_is_published_as_layers_over_the_served_chain(
 }
 
 #[test]
+fn a_cut_over_a_served_disk_carries_the_first_reads_its_device_recorded_as_its_prefetch() {
+    let (node, id, drive, _) = over_a_served_disk();
+    *node.backings.root_reads.lock() =
+        Some(agentrun_node_channel::records::backing::DiskReadRecord {
+            version: agentrun_node_channel::records::RecordVersion::CURRENT,
+            reads: 4,
+            full: false,
+            block_bytes: 4096,
+            runs: vec![[9, 2], [0, 1]],
+        });
+    let engine = node.engine();
+    let artifact = engine
+        .snapshot(
+            id,
+            crate::SnapshotRequest {
+                mutation: crate::testing::mutation(),
+                hook_timeout_ms: None,
+            },
+        )
+        .unwrap()
+        .artifact_id;
+    // The seal flushed the run's root device and kept its record in the checkpoint's hold.
+    assert_eq!(node.backings.root_flushes.lock().len(), 1);
+    assert_eq!(node.backings.root_flushes.lock()[0].0, id);
+    engine
+        .ensure_publication(crate::entry::publish::tests::order(
+            artifact,
+            agentrun_identity::OperationId::new_create(),
+        ))
+        .unwrap();
+    engine.turn_publication(artifact).unwrap();
+    let steps = node.publisher.state.lock().steps.clone();
+    let plan = steps.iter().find_map(disk_plan).expect("a disk plan");
+    let local = &plan["local"];
+    assert_eq!(local["file"], image_name(drive), "{plan}");
+    assert_eq!(
+        local["recorded"],
+        serde_json::json!([[36864, 8192], [0, 4096]]),
+        "{plan}"
+    );
+}
+
+#[test]
+fn a_cut_over_a_served_disk_whose_device_recorded_nothing_keeps_its_parents_hint() {
+    let (node, id, _, _) = over_a_served_disk();
+    let engine = node.engine();
+    let artifact = engine
+        .snapshot(
+            id,
+            crate::SnapshotRequest {
+                mutation: crate::testing::mutation(),
+                hook_timeout_ms: None,
+            },
+        )
+        .unwrap()
+        .artifact_id;
+    engine
+        .ensure_publication(crate::entry::publish::tests::order(
+            artifact,
+            agentrun_identity::OperationId::new_create(),
+        ))
+        .unwrap();
+    engine.turn_publication(artifact).unwrap();
+    let steps = node.publisher.state.lock().steps.clone();
+    let plan = steps.iter().find_map(disk_plan).expect("a disk plan");
+    assert!(plan["local"].get("recorded").is_none(), "{plan}");
+}
+
+#[test]
 fn a_start_that_opens_no_served_device_refuses_a_disk_the_checkpoint_stands_a_hole_for() {
     let (node, id, drive, _) = over_a_served_disk();
     let engine = node.engine();

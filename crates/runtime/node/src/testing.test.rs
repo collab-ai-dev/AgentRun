@@ -2567,6 +2567,10 @@ pub struct FakeBackings {
     /// The next opens are refused.
     pub refuse: std::sync::atomic::AtomicBool,
     pub next: AtomicU64,
+    /// The read record every root device publishes, where a test set one.
+    pub root_reads: Mutex<Option<agentrun_node_channel::records::backing::DiskReadRecord>>,
+    /// Every flush of a root device's record: the sandbox and the execution.
+    pub root_flushes: Mutex<Vec<(SandboxId, u64)>>,
 }
 
 impl FakeBackings {
@@ -2630,6 +2634,15 @@ impl crate::subsystems::ServedBackings for FakeBackings {
     ) -> Result<(), BoxError> {
         self.closed.lock().push((kind, execution, backing));
         Ok(())
+    }
+
+    fn disk_reads(
+        &self,
+        sandbox: SandboxId,
+        execution: u64,
+    ) -> Result<Option<agentrun_node_channel::records::backing::DiskReadRecord>, BoxError> {
+        self.root_flushes.lock().push((sandbox, execution));
+        Ok(self.root_reads.lock().clone())
     }
 }
 

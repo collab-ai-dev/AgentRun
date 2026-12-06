@@ -15,14 +15,14 @@ use std::path::{Path, PathBuf};
 
 use agentrun_artifact_format::{
     BootstrapExtent, CHAIN_MAJOR, DiskChainDocument, DiskLayer, Extent, FilesystemProfile, Frozen,
-    MAX_INLINE_BOOTSTRAP_BYTES, MAX_LAYERS, ObjectName, RootRole,
+    MAX_DISK_PREFETCH, MAX_INLINE_BOOTSTRAP_BYTES, MAX_LAYERS, ObjectName, RootRole,
 };
 use agentrun_block_sys::DataExtents;
 use agentrun_chains::DiskChain;
 use agentrun_cow::PositionalIo;
 use agentrun_cow::delta::{BLOCK, DeltaHeader, Ownership, OwnershipMap, ParentKind};
 use agentrun_cow::file::{check_length, load_sealed_map, read_header};
-use agentrun_identity::{AssignedName, ObjectDigest, TenantId};
+use agentrun_identity::{AssignedName, ChainIdentity, ObjectDigest, TenantId};
 use agentrun_layer_codec::{
     ChainReader, LSMT_SLOT, LayerEncoder, LayerSummary, OpenLayer, ReadScratch, SECTOR, TAR_BLOCK,
     Window, ZFile, ZFileEncoder, tar_headers, tar_trailer,
@@ -32,8 +32,8 @@ use sha2::{Digest, Sha256};
 use snafu::ResultExt;
 
 use crate::error::{
-    ChainSnafu, DeltaSnafu, ExtentsSnafu, FormatSnafu, IoSnafu, LayerSnafu, Result, TooLargeSnafu,
-    VerifySnafu, refused,
+    ChainSnafu, DeltaSnafu, ExtentsSnafu, FormatSnafu, GoneSnafu, IoSnafu, LayerSnafu, Result,
+    TooLargeSnafu, VerifySnafu, refused,
 };
 use crate::metrics::METRICS;
 use crate::record::Compression;
@@ -875,6 +875,125 @@ pub enum LocalBase<'a> {
     Image(&'a Path),
 }
 
+/// A backing's recorded first reads of a disk as `document`'s prefetch list: each extent widened
+/// to whole logical blocks and clipped to the disk, empty ones left out, in their order, at most
+/// [`MAX_DISK_PREFETCH`].
+pub fn recorded_prefetch(document: &DiskChainDocument, recorded: &[Extent]) -> Vec<Extent> {
+    let block = u64::from(document.logical_block_size.max(1));
+    recorded
+        .iter()
+        .filter_map(|extent| {
+            let start = extent.offset / block * block;
+            let end = extent
+                .offset
+                .saturating_add(extent.length)
+                .div_ceil(block)
+                .saturating_mul(block)
+                .min(document.virtual_size);
+            (extent.length > 0 && start < end).then(|| Extent {
+                offset: start,
+                length: end - start,
+            })
+        })
+        .take(MAX_DISK_PREFETCH)
+        .collect()
+}
+
+/// The stored document of the disk chain `chain`, checked against its identity.
+fn stored_document(
+    store: &PublicationStore,
+    chain: ChainIdentity,
+) -> Result<Frozen<DiskChainDocument>> {
+    let name = ObjectName::Content(ObjectDigest::from_bytes(*chain.as_bytes()));
+    let path = store.object_path(&name);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return GoneSnafu {
+                what: format!("the disk chain {chain}"),
+            }
+            .fail();
+        }
+        Err(error) => {
+            return Err(error).context(IoSnafu {
+                op: "read",
+                path: &path,
+            });
+        }
+    };
+    let document = DiskChainDocument::decode(&bytes).context(FormatSnafu {
+        what: "a stored disk chain document",
+    })?;
+    if document.identity() != chain {
+        return VerifySnafu {
+            what: format!("the stored document of {chain}"),
+        }
+        .fail();
+    }
+    Ok(document)
+}
+
+/// The chain the node encoded into the store as `chain`, every layer of it held at its size: a
+/// publication takes it as the disk's chain, encoding nothing again.
+pub fn sealed_chain(store: &PublicationStore, chain: ChainIdentity) -> Result<EncodedDisk> {
+    let document = stored_document(store, chain)?;
+    held_whole(store, document)
+}
+
+/// The chain of `chain`'s layers whose document names `recorded` as its prefetch list, as
+/// [`recorded_prefetch`] normalizes it: a document of its own, stored beside `chain`'s, over
+/// the same layers.
+pub fn with_prefetch(
+    store: &PublicationStore,
+    chain: ChainIdentity,
+    recorded: &[Extent],
+) -> Result<EncodedDisk> {
+    let stored = stored_document(store, chain)?;
+    let document = DiskChainDocument {
+        prefetch: recorded_prefetch(stored.document(), recorded),
+        ..stored.document().clone()
+    }
+    .freeze()
+    .context(FormatSnafu {
+        what: "a disk chain document with its recorded first reads",
+    })?;
+    let name = ObjectName::Content(ObjectDigest::from_bytes(*document.identity().as_bytes()));
+    store.write_object(&name, document.bytes())?;
+    held_whole(store, document)
+}
+
+/// `document` as an encoded chain whose every layer the store holds at its size.
+fn held_whole(
+    store: &PublicationStore,
+    document: Frozen<DiskChainDocument>,
+) -> Result<EncodedDisk> {
+    let layers: Vec<StoredObject> = document
+        .lowers
+        .iter()
+        .map(|layer| StoredObject {
+            name: layer.name,
+            size: layer.encoded_size,
+            media_type: layer.media_type.clone(),
+        })
+        .collect();
+    if let Some(missing) = layers.iter().find(|o| !store.holds(&o.name, o.size)) {
+        return GoneSnafu {
+            what: format!("{} of the sealed disk chain", missing.name),
+        }
+        .fail();
+    }
+    let document_object = StoredObject {
+        name: ObjectName::Content(ObjectDigest::from_bytes(*document.identity().as_bytes())),
+        size: document.bytes().len() as u64,
+        media_type: DISK_CHAIN_MEDIA_TYPE.to_owned(),
+    };
+    Ok(EncodedDisk {
+        document,
+        document_object,
+        layers,
+    })
+}
+
 /// Reads and checks the chain document at `path`.
 pub fn read_document(path: &Path) -> Result<Frozen<DiskChainDocument>> {
     let bytes = std::fs::read(path).context(IoSnafu { op: "read", path })?;
@@ -965,7 +1084,7 @@ impl DiskEncoder<'_> {
             ),
             None => (ext4_profile(image)?, RootRole::Disk, content_of(&layer)?),
         };
-        self.standalone(vec![layer], filesystem, root, subject)
+        self.standalone(vec![layer], filesystem, root, subject, None)
     }
 
     /// The chain of the sealed `deltas` (newest first, each in the directory of the first) over
@@ -981,6 +1100,19 @@ impl DiskEncoder<'_> {
         base: LocalBase<'_>,
         deltas: &[PathBuf],
         content_names: bool,
+    ) -> Result<EncodedDisk> {
+        self.local_recorded(base, deltas, content_names, None)
+    }
+
+    /// [`DiskEncoder::local_named`] whose document names `recorded` as its prefetch list, where
+    /// given: the first reads a backing recorded of the disk, normalized as
+    /// [`recorded_prefetch`] normalizes them. None keeps the base's hint.
+    pub fn local_recorded(
+        &self,
+        base: LocalBase<'_>,
+        deltas: &[PathBuf],
+        content_names: bool,
+        recorded: Option<&[Extent]>,
     ) -> Result<EncodedDisk> {
         let naming = if content_names {
             Naming::Content
@@ -1005,14 +1137,14 @@ impl DiskEncoder<'_> {
             }
         }
         match base {
-            LocalBase::Chain(document) => self.over(document, layers),
+            LocalBase::Chain(document) => self.over(document, layers, recorded),
             LocalBase::Image(image) => {
                 let subject = match layers.first() {
                     Some(layer) => content_of(layer)?,
                     None => return refused("a chain with no layer"),
                 };
                 let profile = chain_ext4_profile(image, deltas)?;
-                self.standalone(layers, profile, RootRole::Disk, subject)
+                self.standalone(layers, profile, RootRole::Disk, subject, recorded)
             }
         }
     }
@@ -1023,6 +1155,7 @@ impl DiskEncoder<'_> {
         filesystem: FilesystemProfile,
         root: RootRole,
         subject: ObjectDigest,
+        recorded: Option<&[Extent]>,
     ) -> Result<EncodedDisk> {
         let Some(virtual_size) = layers.first().map(|l| l.virtual_size) else {
             return refused("a chain with no layer");
@@ -1047,6 +1180,13 @@ impl DiskEncoder<'_> {
             bootstrap,
             prefetch: Vec::new(),
         };
+        let document = match recorded {
+            Some(recorded) => DiskChainDocument {
+                prefetch: recorded_prefetch(&document, recorded),
+                ..document
+            },
+            None => document,
+        };
         self.finish(document, &layers)
     }
 
@@ -1054,6 +1194,7 @@ impl DiskEncoder<'_> {
         &self,
         base: &Frozen<DiskChainDocument>,
         layers: Vec<EncodedLayer>,
+        recorded: Option<&[Extent]>,
     ) -> Result<EncodedDisk> {
         if layers.iter().any(|l| l.virtual_size != base.virtual_size) {
             return refused("a delta of another size than its base's disk");
@@ -1082,6 +1223,14 @@ impl DiskEncoder<'_> {
             producer: self.producer.to_owned(),
             bootstrap,
             prefetch: base.prefetch.clone(),
+        };
+        // A recorded first read replaces the parent's hint; with none, the hint stays.
+        let document = match recorded {
+            Some(recorded) => DiskChainDocument {
+                prefetch: recorded_prefetch(&document, recorded),
+                ..document
+            },
+            None => document,
         };
         self.finish(document, &layers)
     }

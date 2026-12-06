@@ -191,6 +191,12 @@ pub struct HeldChains {
     pub memory: Option<String>,
 }
 
+/// The name, in a checkpoint's hold, of the first reads the root device of the run it was
+/// captured from recorded of its served drive `drive`: the cut's prefetch list.
+pub fn drive_reads_name(drive: u32) -> String {
+    format!("drive-{drive}.reads.json")
+}
+
 /// The node's realization of starts over local disk chains.
 #[derive(Debug)]
 pub struct LocalAssembly {
@@ -365,6 +371,28 @@ fn carry_served(capture: &Capture) -> Result<(), BoxError> {
         Some(closure) => write_served(&closure, &capture.dir),
         None => Ok(()),
     }
+}
+
+/// Writes `record` as JSON at `path`: staged beside it, then renamed over it.
+fn write_record<T: serde::Serialize>(
+    path: &Path,
+    record: &T,
+    what: &'static str,
+) -> Result<(), BoxError> {
+    let bytes = serde_json::to_vec(record).map_err(|error| {
+        boxed(EngineError::Record {
+            what,
+            error,
+            location: snafu::location!(),
+        })
+    })?;
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let staged = path.with_file_name(format!(".{name}.tmp"));
+    fs::write(&staged, bytes).map_err(io_error("write a record", &staged))?;
+    fs::rename(&staged, path).map_err(io_error("place a record", path))
 }
 
 /// Whether the memory chain in the VM directory `dir` stands on a served memory device.
@@ -935,17 +963,28 @@ impl LocalAssembly {
             Some(_) => agentrun_node_channel::records::backing::Playback::Off,
             None => agentrun_node_channel::records::backing::Playback::default(),
         };
-        let served = match recording {
-            Some(closure) => Some(closure),
-            None => ServedClosure::read(checkpoint)?,
-        };
+        let own = ServedClosure::read(checkpoint)?;
+        // A disk a recorder's closure serves that the checkpoint's own does not is the
+        // checkpoint's whole held chain: no hold lies over its device.
+        let whole: Vec<u32> = recording
+            .as_ref()
+            .map(|closure| {
+                closure
+                    .disks
+                    .iter()
+                    .map(|disk| disk.drive)
+                    .filter(|drive| own.as_ref().is_none_or(|own| own.disk(*drive).is_none()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let served = recording.or(own);
         let spec = self.lay_out_disks(
             vm,
             checkpoint,
             saved,
             served
                 .as_ref()
-                .map(|closure| (closure, sandbox, generation)),
+                .map(|closure| (closure, sandbox, generation, whole.as_slice())),
         )?;
         if let Some(closure) = &served {
             write_served(closure, vm.path())?;
@@ -1037,14 +1076,16 @@ impl LocalAssembly {
     }
 
     /// Lays out each writable disk of a checkpoint's VM `saved` in `vm`: a new writer over the
-    /// disk's sealed chain in the checkpoint's hold, or over a flat closure's image. Answers the
-    /// VM naming the new writers.
+    /// disk's sealed chain in the checkpoint's hold, or over a flat closure's image. A disk the
+    /// `served` closure names stands on a device of its chain, with the hold above the device;
+    /// a drive `served` lists as whole (a recorder's, whose device serves the whole held chain)
+    /// has no hold above it. Answers the VM naming the new writers.
     fn lay_out_disks(
         &self,
         vm: &VmDir,
         checkpoint: &Path,
         saved: &VmDescription,
-        served: Option<(&ServedClosure, SandboxId, ExecutionGeneration)>,
+        served: Option<(&ServedClosure, SandboxId, ExecutionGeneration, &[u32])>,
     ) -> Result<VmSpec, BoxError> {
         let name = hold_name(checkpoint)?;
         let slots = saved_slots(saved);
@@ -1064,7 +1105,7 @@ impl LocalAssembly {
                 .find(|drive| u32::try_from(drive.index).ok() == Some(slot.index))
                 .map_or(0, |drive| drive.size_bytes);
             // A disk a backing serves: a writer of its own over the served device.
-            if let Some((closure, sandbox, generation)) = served
+            if let Some((closure, sandbox, generation, whole)) = served
                 && let Some(disk) = closure.disk(slot.index)
             {
                 // The node is told the chain the device serves: a capture over the device
@@ -1078,8 +1119,10 @@ impl LocalAssembly {
                     .open_disk(vm, sandbox, generation, closure, disk)?;
                 // A checkpoint of a run over the device holds the layers the run wrote above it.
                 let head = sealed_name(&name, slot.index, None);
+                // A device that serves the whole held chain stands for the hold too.
                 let writer = match hold
                     .as_ref()
+                    .filter(|_| !whole.contains(&slot.index))
                     .filter(|hold| fs::symlink_metadata(hold.dir().join(&head)).is_ok())
                 {
                     Some(hold) => lay_out(
@@ -1283,6 +1326,49 @@ impl LocalAssembly {
             tracing::warn!(dir = %dir.display(), %error, "no memory writer stands for the next capture");
         }
         Ok(Some(held))
+    }
+
+    /// Keeps, in the hold of `held`, the first reads the root device of `sandbox`'s served run
+    /// recorded of the one served drive the capture holds a chain of: its cut's prefetch list. A
+    /// run over no served drive, or over more than one, keeps none. A flush that fails is
+    /// logged, and the capture seals without a record: its cut keeps its parent's hint.
+    fn keep_disk_reads(&self, sandbox: SandboxId, capture: &Capture, held: &HeldChains) {
+        let Some(served) = &self.served else {
+            return;
+        };
+        let Some(generation) = served.root_run(sandbox) else {
+            return;
+        };
+        let Ok(Some(closure)) = ServedClosure::read(&capture.dir) else {
+            return;
+        };
+        let mut drives = held
+            .drives
+            .iter()
+            .filter(|drive| closure.disk(drive.drive).is_some());
+        let (Some(drive), None) = (drives.next(), drives.next()) else {
+            return;
+        };
+        let record = match served.disk_reads(sandbox, generation) {
+            Ok(Some(record)) if !record.runs.is_empty() => record,
+            Ok(_) => return,
+            Err(error) => {
+                tracing::warn!(%sandbox, %error, "a capture over a served disk keeps no read record");
+                return;
+            }
+        };
+        let kept = Hold::open(&self.root, &held.hold)
+            .map_err(chain_error("open a checkpoint's hold"))
+            .and_then(|hold| {
+                write_record(
+                    &hold.dir().join(drive_reads_name(drive.drive)),
+                    &record,
+                    "a served disk's read record",
+                )
+            });
+        if let Err(error) = kept {
+            tracing::warn!(%sandbox, %error, "a capture over a served disk keeps no read record");
+        }
     }
 
     /// Stands the memory writer of the next capture of a guest that runs on after `capture`, in
@@ -2163,7 +2249,7 @@ impl StartAssembly for LocalAssembly {
 
     fn seal(
         &self,
-        _sandbox: SandboxId,
+        sandbox: SandboxId,
         capture: &Capture,
     ) -> Result<Option<serde_json::Value>, BoxError> {
         carry_served(capture)?;
@@ -2171,6 +2257,7 @@ impl StartAssembly for LocalAssembly {
             return Ok(None);
         };
         self.stand_served_holes(capture, &held)?;
+        self.keep_disk_reads(sandbox, capture, &held);
         serde_json::to_value(&held).map(Some).map_err(|error| {
             boxed(EngineError::Record {
                 what: "a hold's chains",
@@ -2309,6 +2396,17 @@ impl StartAssembly for LocalAssembly {
     ) -> Result<Option<agentrun_node_channel::records::backing::MemoryReadRecord>, BoxError> {
         match &self.served {
             Some(served) => served.memory_reads(sandbox, generation),
+            None => Ok(None),
+        }
+    }
+
+    fn disk_reads(
+        &self,
+        sandbox: SandboxId,
+        generation: ExecutionGeneration,
+    ) -> Result<Option<agentrun_node_channel::records::backing::DiskReadRecord>, BoxError> {
+        match &self.served {
+            Some(served) => served.disk_reads(sandbox, generation),
             None => Ok(None),
         }
     }

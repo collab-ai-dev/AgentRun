@@ -10,8 +10,9 @@ use agentrun_identity::{SandboxId, TenantId};
 use agentrun_net::channel::frames::{FrameReader, send_frame};
 use agentrun_node_channel::records::RecordVersion;
 use agentrun_node_channel::records::backing::{
-    MEMORY_DEVICE, MEMORY_READS, MemoryBackingOwner, MemoryBackingSpec, MemoryDeviceSpec,
-    MemoryReadRecord, Playback, PresentedMemoryDevice, RootfsBackingOwner, RootfsBackingSpec,
+    DiskReadRecord, MEMORY_DEVICE, MEMORY_READS, MemoryBackingOwner, MemoryBackingSpec,
+    MemoryDeviceSpec, MemoryReadRecord, Playback, PresentedMemoryDevice, ROOT_READS,
+    RootfsBackingOwner, RootfsBackingSpec,
 };
 use agentrun_node_channel::remote::v1 as wire;
 use agentrun_node_channel::{ContractVersion, frame_length};
@@ -285,6 +286,7 @@ fn a_memory_read_record_is_flushed_then_read_from_the_backing_s_records() {
                 let wire::request::Request::FlushMemory(flush) = read_request(&mut stream) else {
                     panic!("a flush of memory");
                 };
+                assert_eq!(flush.kind, wire::BackingKind::Memory as i32);
                 flushed.push((flush.sandbox, flush.execution));
                 // The first flush finds a device that keeps no record; the second publishes one.
                 if flushed.len() == 2 {
@@ -310,4 +312,49 @@ fn a_memory_read_record_is_flushed_then_read_from_the_backing_s_records() {
     assert_eq!(backings.memory_reads(sandbox(), 4).unwrap(), Some(written));
     let flushed = server.join().unwrap();
     assert_eq!(flushed, vec![(sandbox().to_string(), 4); 2]);
+}
+
+#[test]
+fn a_root_read_record_is_flushed_by_its_kind_then_read_from_the_root_backing_s_records() {
+    let dir = tempfile::Builder::new().prefix("bk").tempdir().unwrap();
+    let socket = dir.path().join("r.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let system = dir.path().join("system");
+    let records = records_dir(&system, BackingKind::Rootfs, sandbox(), 4);
+    let written = DiskReadRecord {
+        version: RecordVersion::CURRENT,
+        reads: 2,
+        full: false,
+        block_bytes: 4096,
+        runs: vec![[7, 1], [0, 3]],
+    };
+    let server = {
+        let records = records.clone();
+        let written = written.clone();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let wire::request::Request::FlushMemory(flush) = read_request(&mut stream) else {
+                panic!("a flush");
+            };
+            std::fs::create_dir_all(&records).unwrap();
+            std::fs::write(
+                records.join(ROOT_READS),
+                serde_json::to_vec(&written).unwrap(),
+            )
+            .unwrap();
+            send_frame(
+                &mut stream,
+                &envelope(wire::answer::Answer::Flushed(wire::Flushed {})),
+                None,
+            )
+            .unwrap();
+            (flush.sandbox, flush.execution, flush.kind)
+        })
+    };
+    let backings = RemoteBackings::new(RemoteChannel::new(&socket), &system, "i");
+    assert_eq!(backings.disk_reads(sandbox(), 4).unwrap(), Some(written));
+    assert_eq!(
+        server.join().unwrap(),
+        (sandbox().to_string(), 4, wire::BackingKind::Rootfs as i32)
+    );
 }

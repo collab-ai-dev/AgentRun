@@ -332,6 +332,61 @@ async fn a_memory_device_records_its_first_reads_and_a_flush_publishes_them() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_root_device_records_its_first_reads_in_blocks_and_a_flush_publishes_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let (text, objects) = crate::testkit::disk_chain(4 << 20, &[]);
+    let store = dir.path().join("store");
+    std::fs::create_dir_all(&store).unwrap();
+    for (name, bytes) in &objects {
+        std::fs::write(store.join(name.to_string()), bytes).unwrap();
+    }
+    let (driver, served) = driver(dir.path(), Arc::new(Kernel::default()));
+    let mut spec = crate::testkit::root_spec(dir.path(), 1, "i");
+    spec.manifest = text;
+    let records = dir.path().join("root");
+    std::fs::create_dir_all(&records).unwrap();
+    let ctx = context(&records, None);
+    let backing = off_runtime(move || driver.open_rootfs(&spec, ctx)).unwrap();
+    let device = backing.device().unwrap();
+    let served = served
+        .lock()
+        .get(&device.record.device_id)
+        .cloned()
+        .unwrap();
+    // Part of block 2, then blocks 256 and 257, then blocks 2 and 3.
+    let mut part = vec![0u8; 512];
+    served.read_at(8192 + 100, &mut part).unwrap();
+    assert!(
+        part.iter().all(|byte| *byte == 0x33),
+        "the top layer's block"
+    );
+    let mut buf = vec![0u8; 8192];
+    served.read_at(1 << 20, &mut buf).unwrap();
+    assert!(buf.iter().all(|byte| *byte == 0x22), "the base's block");
+    served.read_at(8192, &mut buf).unwrap();
+    backing.flush_reads().unwrap();
+    let path = records.join(crate::records::backing::ROOT_READS);
+    let record: crate::records::backing::DiskReadRecord =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(record.reads, 3);
+    assert!(!record.full);
+    assert_eq!(record.block_bytes, 4096);
+    assert_eq!(record.runs, vec![[2, 1], [256, 2], [3, 1]]);
+    assert_eq!(
+        record.extents(),
+        vec![(8192, 4096), (1 << 20, 8192), (12_288, 4096)]
+    );
+    backing.close().unwrap();
+}
+
+#[test]
+fn a_root_device_records_in_its_logical_blocks_and_never_below_a_page() {
+    assert_eq!(super::read_block_bytes(512), 4096);
+    assert_eq!(super::read_block_bytes(4096), 4096);
+    assert_eq!(super::read_block_bytes(16_384), 16_384);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn only_the_founder_of_a_shared_device_publishes_its_read_record() {
     let dir = tempfile::tempdir().unwrap();
     let chain = memory_chain(32);
