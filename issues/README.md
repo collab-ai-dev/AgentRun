@@ -165,7 +165,7 @@ GitHub be the record; do one or the other for all issues, not a mix.
 | [0041](bug/0041-stopped-managed-node-engine-never-freed.md) | bug | A stopped managed node's engine and store are never freed: its archive calls hold the interfaces that hold the engine | closed | p1 | M3 |
 | [0042](feature/0042-peer-discovery-states-no-inventory-and-answers-no-hints.md) | feature | Peer discovery states no provider inventory and answers no hints: a read finds peers only by seeds | closed | p3 | M6 |
 | [0043](feature/0043-hydration-hot-data-readiness-and-queue.md) | feature | Hydration's hot data, a held checkpoint's readiness and the queue's kept places are not built | closed | p3 | M7 |
-| [0044](feature/0044-template-holdings-state-no-readiness.md) | feature | Template holdings state no readiness: every flag a node reports is false | open | p3 | M7 |
+| [0044](feature/0044-template-holdings-state-no-readiness.md) | feature | Template holdings state no readiness: every flag a node reports is false | closed | p3 | M7 |
 | [0045](feature/0045-a-served-disk-records-no-reads.md) | feature | A served disk records no reads: a startup checkpoint's disk chain carries no read record | open | p3 | M7 |
 | [0046](feature/0046-no-settling-loop-lays-out-a-pushed-disk.md) | feature | No settling loop lays out a served disk: a pushed checkpoint's flat disk is never settled | open | p3 | M7 |
 | [0047](feature/0047-the-held-index-forgets-nothing-and-states-no-documents.md) | feature | The held index forgets nothing, and the provider inventory states no chain documents, roots or bindings | open | p3 | M6 |
