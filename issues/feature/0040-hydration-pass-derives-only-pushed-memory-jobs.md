@@ -3,8 +3,10 @@ id: 40
 title: "The hydration pass derives only the pushed startup checkpoints' memory jobs"
 type: feature
 labels: [type/feature, area/node, area/remote, priority/p3]
-status: open
+status: closed
 opened: 2026-12-06
+closed: 2026-12-06
+resolution: fixed in c4e055e, 49ec699, 80d9247, 2dfd8ed, a11ebb2, 5f925a2
 milestone: M7
 ---
 
@@ -41,6 +43,18 @@ and the control process does more around them, none of which is built.
 
 Grow the pass to the design's derivation order and admission (the store budget, the pins and an eviction's standing), then
 build the distribution owner of pushed templates and the jobs of held template targets. Held manifests are issue 0042's.
+
+## Resolution
+
+- `c4e055e`, `49ec699`: each running guest's memory and disk chains are filled for its tenant; `hydration.automatic` and
+  `hydration.max_fills` govern the pass.
+- `80d9247`: a held pushed checkpoint's disk jobs follow its memory jobs: a head job of the bootstrap extents its document
+  does not carry inline, and at `disk` and `full` the whole chain.
+- `2dfd8ed`: the hydration totals and the pushed checkpoints by state are metrics.
+- `a11ebb2`: the store's budget, the standings a pass sets, the minute's sweep and the disk guard's steps.
+- `5f925a2`: the distribution owner of pushed templates.
+- What the record still lists moved out: hot data, a held checkpoint's readiness, the queue's kept places and the jobs
+  startup builds wait on are issue 0043; held manifests are issue 0042.
 
 ## Acceptance criteria
 
