@@ -129,8 +129,10 @@ fn a_full_startup_s_chain_is_filled_whole_then_decoded_and_makes_no_job_after() 
     engine.hold_startups(vec![held]);
 
     // The chain's head job first; its whole job waits for it, as they share the bitmaps.
+    *node.remote.fill_paused.lock() = true;
     let report = engine.hydrate();
     assert_eq!((report.derived, report.started, report.waiting), (2, 1, 1));
+    node.remote.release_fills();
     settled(engine);
     let report = engine.hydrate();
     assert_eq!((report.complete, report.started), (1, 1));
@@ -238,7 +240,9 @@ fn a_job_whose_fill_did_not_finish_waits_before_it_runs_again() {
         .lay_out_startup(artifact(), DistributionLevel::Full, Some(&pushed.served))
         .unwrap();
     engine.hold_startups(vec![held]);
+    *node.remote.fill_paused.lock() = true;
     assert_eq!(engine.hydrate().started, 1);
+    node.remote.release_fills();
     settled(engine);
     assert_eq!(engine.hydrate().started, 1);
     settled(engine);
@@ -265,13 +269,10 @@ fn a_fill_whose_job_is_no_longer_derived_is_cancelled() {
     node.remote.serves_fills.store(true, Ordering::SeqCst);
     let chain = memory_chain(&node, false, &[1]);
     let engine = node.engine();
-    engine
-        .core
-        .hydration
-        .state
-        .lock()
-        .running
-        .push(("memory-gone".to_owned(), chain));
+    engine.core.hydration.state.lock().running.push((
+        "memory-gone".to_owned(),
+        ObjectDigest::from_bytes(*chain.as_bytes()),
+    ));
     let report = engine.hydrate();
     assert_eq!((report.derived, report.cancelled), (0, 1));
     assert_eq!(
@@ -371,8 +372,10 @@ fn a_running_chain_and_a_full_push_of_it_share_the_whole_job() {
     engine.hold_startups(vec![held]);
     // The whole job once, the running guest's; the push adds only its head job, which waits
     // while the whole job fills the chain's bitmaps.
+    *node.remote.fill_paused.lock() = true;
     let report = engine.hydrate();
     assert_eq!((report.derived, report.started, report.waiting), (2, 1, 1));
+    node.remote.release_fills();
     settled(engine);
     let fills = node.remote.fills.lock().clone();
     assert_eq!(fills[0].key, format!("memory-{}", pushed.chain));
@@ -380,4 +383,67 @@ fn a_running_chain_and_a_full_push_of_it_share_the_whole_job() {
     // The whole job brought the head objects too: nothing is left to fill.
     let report = engine.hydrate();
     assert_eq!((report.complete, report.started), (2, 0));
+}
+
+#[test]
+fn a_running_guest_s_served_disk_chain_is_filled_in_chain_order_for_its_tenant() {
+    let node = serving(&BTreeMap::new(), true);
+    let engine = node.engine();
+    let (mut remote, disk, _, _) = node.publish_remote_chain(false);
+    // The origin holds the chain's layers, and the root grants each a copy.
+    let document = agentrun_artifact_format::DiskChainDocument::decode(&disk.document).unwrap();
+    let layers: Vec<String> = document
+        .document()
+        .lowers
+        .iter()
+        .map(|layer| layer.name.to_string())
+        .collect();
+    let origin: BTreeMap<String, Vec<u8>> = layers
+        .iter()
+        .map(|layer| {
+            let path = node.remote.objects.lock()[layer].clone();
+            (layer.clone(), fs::read(path).unwrap())
+        })
+        .collect();
+    *node.remote.fill_objects.lock() = origin;
+    remote.served = Some(ServedClosure {
+        source: format!("sha256:{}", "cd".repeat(32)),
+        grants: layers
+            .iter()
+            .map(|blob| Grant {
+                blob: blob.clone(),
+                copy: CopyId::new_v7(),
+            })
+            .collect(),
+        memory: None,
+        disks: Vec::new(),
+    });
+    let id = crate::testing::sandbox();
+    engine
+        .create_from_published(node.remote_request(id, &remote), remote, vec![disk.clone()])
+        .unwrap();
+    assert_eq!(node.backings.roots.lock().len(), 1);
+
+    let report = engine.hydrate();
+    assert_eq!((report.derived, report.started), (1, 1));
+    settled(engine);
+    let fills = node.remote.fills.lock().clone();
+    assert_eq!(
+        fills[0].key,
+        format!("rootfs-{}", ObjectDigest::of_bytes(&disk.document))
+    );
+    assert_eq!(fills[0].kind, JobKind::Rootfs);
+    assert_eq!(fills[0].tenant_id, id.tenant());
+    let filled: Vec<String> = fills[0]
+        .objects
+        .iter()
+        .map(|object| object.blob.clone())
+        .collect();
+    assert_eq!(filled, layers, "the layers in chain order, base first");
+    assert_eq!(engine.hydrate().complete, 1);
+
+    // The run ends: no job.
+    engine.kill(id, crate::testing::mutation()).unwrap();
+    engine.run_chores();
+    assert_eq!(engine.hydrate().derived, 0);
 }

@@ -2868,9 +2868,18 @@ pub struct FakeRemote {
     pub fill_objects: Mutex<BTreeMap<String, Vec<u8>>>,
     /// Where a fill writes what it brings: the hydration store's directory.
     pub fill_into: Mutex<Option<PathBuf>>,
+    /// Whether a fill waits, before it writes anything, until [`FakeRemote::release_fills`].
+    pub fill_paused: Mutex<bool>,
+    fill_released: parking_lot::Condvar,
 }
 
 impl FakeRemote {
+    /// Lets the fills a pause holds go on, and the fills after them run at once.
+    pub fn release_fills(&self) {
+        *self.fill_paused.lock() = false;
+        self.fill_released.notify_all();
+    }
+
     /// Publishes every file of `dir` as an object named `<prefix>/<file name>`; answers the
     /// closure's files.
     pub fn publish_dir(&self, dir: &Path, prefix: &str) -> Vec<crate::subsystems::RemoteFile> {
@@ -3066,6 +3075,12 @@ impl crate::subsystems::RemoteStore for FakeRemote {
         use agentrun_node_channel::records::RecordVersion;
         use agentrun_node_channel::records::jobs::{Fate, HydratorOutcome, ObjectFate};
         self.fills.lock().push(job.clone());
+        {
+            let mut paused = self.fill_paused.lock();
+            while *paused {
+                self.fill_released.wait(&mut paused);
+            }
+        }
         let into = self.fill_into.lock().clone().unwrap();
         fs::create_dir_all(&into).unwrap();
         let objects = job
@@ -3491,6 +3506,21 @@ impl FakeNode {
             holes: Vec::new(),
             toolkits: record.toolkits,
         }
+    }
+
+    /// A checkpoint published with its template disk stored as a chain, not as a file of the
+    /// closure: the checkpoint, the disk, the bytes the disk shows, and its drive.
+    pub fn publish_remote_chain(
+        &self,
+        base: bool,
+    ) -> (crate::RemoteCheckpoint, crate::RemoteDisk, Vec<u8>, u32) {
+        let mut remote = self.publish_remote();
+        let (drive, size) = self.template_drive();
+        remote
+            .files
+            .retain(|file| file.name != agentrun_chains::names::image_name(drive));
+        let (disk, shown) = self.publish_chain(size, drive, base);
+        (remote, disk, shown, drive)
     }
 
     /// A disk chain of `size` bytes of two layers the layer codec wrote, its objects published to

@@ -17,7 +17,7 @@ use agentrun_node_channel::records::backing::{
 use ahash::AHashMap;
 use parking_lot::Mutex;
 
-use crate::subsystems::assembly::{ServedClosure, ServedDisk};
+use crate::subsystems::assembly::{RunningClosure, ServedClosure, ServedDisk};
 use crate::subsystems::backings::{BackingHold, BackingKind, ServedBackings};
 
 /// The queues of a memory device a restore asks for.
@@ -124,20 +124,23 @@ impl ServedRuns {
         let mut runs = self.runs.lock();
         let run = runs.entry((sandbox, generation.0)).or_default();
         run.memory = Some((served.backing, served.node, served.hold));
-        run.closure = Some(Arc::new(closure.clone()));
+        run.closure.get_or_insert_with(|| Arc::new(closure.clone()));
         Ok(Some(node))
     }
 
-    /// Each run that maps a memory device, with the closure the device serves.
-    pub(crate) fn running_memory(&self) -> Vec<(SandboxId, Arc<ServedClosure>)> {
+    /// Each run that stands on backings, with the closure they serve, whether it maps the
+    /// memory device, and the drives of its root devices.
+    pub(crate) fn running_closures(&self) -> Vec<RunningClosure> {
         self.runs
             .lock()
             .iter()
-            .filter(|(_, run)| run.memory.is_some())
             .filter_map(|((sandbox, _), run)| {
-                run.closure
-                    .as_ref()
-                    .map(|closure| (*sandbox, Arc::clone(closure)))
+                run.closure.as_ref().map(|closure| RunningClosure {
+                    sandbox: *sandbox,
+                    closure: Arc::clone(closure),
+                    memory: run.memory.is_some(),
+                    drives: run.roots.iter().map(|(drive, _, _)| *drive).collect(),
+                })
             })
             .collect()
     }
@@ -186,12 +189,12 @@ impl ServedRuns {
             content,
         );
         let backing = served.backing;
-        self.runs
-            .lock()
-            .entry((sandbox, generation.0))
-            .or_default()
-            .roots
-            .push((disk.drive, backing, served.hold));
+        {
+            let mut runs = self.runs.lock();
+            let run = runs.entry((sandbox, generation.0)).or_default();
+            run.roots.push((disk.drive, backing, served.hold));
+            run.closure.get_or_insert_with(|| Arc::new(closure.clone()));
+        }
         bound.map_err(BoxError::new)
     }
 

@@ -29,7 +29,7 @@ pub fn catalog() -> Vec<Scenario> {
         Scenario::run("r2.startup.recorded", "R2", "A startup checkpoint prepared through the cell publishes the order its recorder read its memory in, and a startup restore runs", startup_recorded).within(Duration::from_secs(420)),
         Scenario::run("r2.startup.read-ahead", "R2", "A startup checkpoint's image, linked once its publication encodes its chain, is mapped by its node's restores, which read its recorded first reads ahead", startup_read_ahead).within(Duration::from_secs(420)),
         Scenario::run("r2.startup.distributed", "R2", "A template distributed full with a flat memory image: the node that did not build its startup checkpoint lays it out, fills its memory chain whole, decodes it, and its restore maps the image", startup_distributed).within(Duration::from_secs(600)),
-        Scenario::run("r2.hydration.running", "R2", "A startup restore on the node that did not build the checkpoint runs over its memory device, and that node fills the running chain whole into its hydration store", hydration_running).within(Duration::from_secs(600)),
+        Scenario::run("r2.hydration.running", "R2", "A startup restore on the node that did not build the checkpoint runs over the remote process's devices, and that node fills the running memory and disk chains whole into its hydration store", hydration_running).within(Duration::from_secs(600)),
         Scenario::run("r2.warm-stock.frozen-takes", "R2", "Takes of frozen stock under a burst", warm_frozen),
         Scenario::linux("r2.warm-stock.live-mounts", "R2", "A take with live mounts", "live mounts are an NFSv3 gateway and rclone mounted inside a real guest; the simulated guest mounts nothing"),
         Scenario::run("r2.cell-lifecycle.boot", "R2", "A create placed on one of three nodes through either of two replicas", cell_boot),
@@ -316,19 +316,24 @@ fn hydration_running() -> Outcome {
     };
     let node = &cell.nodes[restorer];
     let fills = || node.log_lines("control", "a hydration fill ended");
-    let whole = || {
+    let of = |prefix: &str| {
         fills()
             .into_iter()
-            .filter(|line| line.contains("key=memory-") && !line.contains("key=memory-head-"))
+            .filter(|line| line.contains(prefix) && !line.contains("key=memory-head-"))
             .collect::<Vec<_>>()
     };
-    crate::node::until(
-        "the node fills the running guest's memory chain whole",
-        Duration::from_secs(180),
-        || whole().iter().any(|line| line.contains("unfinished=0")),
-    )
-    .map_err(|error| format!("{error}; its fills: {:?}", fills()))?;
-    eprintln!("the running chain's fills: {:?}", whole());
+    for (what, prefix) in [
+        ("memory chain", "key=memory-"),
+        ("disk chain", "key=rootfs-"),
+    ] {
+        crate::node::until(
+            &format!("the node fills the running guest's {what} whole"),
+            Duration::from_secs(180),
+            || of(prefix).iter().any(|line| line.contains("unfinished=0")),
+        )
+        .map_err(|error| format!("{error}; its fills: {:?}", fills()))?;
+        eprintln!("the running {what}'s fills: {:?}", of(prefix));
+    }
     Ok(())
 }
 

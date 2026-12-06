@@ -86,33 +86,13 @@ fn a_create_that_names_another_checkpoint_than_its_descriptor_is_refused() {
 use agentrun_chains::Hold;
 use agentrun_chains::names::{image_name, sealed_name, writer_name};
 use agentrun_cow::engine::{CowEngine, EngineOptions};
-use agentrun_vmm_ir::test_support::linux_spec;
-use agentrun_vmm_ir::{DriveRole, VmDescription};
 
 use super::RemoteDisk;
-
-/// The template disk's drive and size.
-fn template_drive(node: &FakeNode) -> (u32, u64) {
-    let spec = linux_spec(&node.dir.path().display().to_string()).unwrap();
-    let description = VmDescription::new(spec).unwrap();
-    let slot = description
-        .layout()
-        .drives()
-        .iter()
-        .find(|slot| slot.role == DriveRole::TemplateDisk)
-        .unwrap()
-        .clone();
-    (u32::try_from(slot.index).unwrap(), slot.size_bytes)
-}
 
 /// A checkpoint published with its template disk stored as a chain, not as a file of the
 /// closure.
 fn published_chain(node: &FakeNode, base: bool) -> (RemoteCheckpoint, RemoteDisk, Vec<u8>, u32) {
-    let mut remote = node.publish_remote();
-    let (drive, size) = template_drive(node);
-    remote.files.retain(|file| file.name != image_name(drive));
-    let (disk, shown) = node.publish_chain(size, drive, base);
-    (remote, disk, shown, drive)
+    node.publish_remote_chain(base)
 }
 
 /// The first `len` bytes of the disk a restored sandbox's writer serves.

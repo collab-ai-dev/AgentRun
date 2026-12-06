@@ -124,6 +124,19 @@ pub struct ServedChain {
     pub document: ObjectDigest,
 }
 
+/// A run that stands on backings of the remote process, and the closure they serve.
+#[derive(Clone, Debug)]
+pub struct RunningClosure {
+    /// The run's sandbox.
+    pub sandbox: SandboxId,
+    /// The closure its backings serve.
+    pub closure: std::sync::Arc<ServedClosure>,
+    /// Whether the run maps the closure's memory device.
+    pub memory: bool,
+    /// The drives whose root devices the run stands on.
+    pub drives: Vec<u32>,
+}
+
 /// A disk of a published closure a root backing serves.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ServedDisk {
@@ -292,8 +305,8 @@ pub trait StartAssembly: Send + Sync {
         false
     }
 
-    /// Each run that maps a memory device of the remote process, with the closure it serves.
-    fn running_memory(&self) -> Vec<(SandboxId, std::sync::Arc<ServedClosure>)> {
+    /// Each run that stands on backings of the remote process, with the closure they serve.
+    fn running_closures(&self) -> Vec<RunningClosure> {
         Vec::new()
     }
 

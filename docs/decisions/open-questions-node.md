@@ -984,3 +984,8 @@ reads it; a pushed checkpoint's whole job of the same chain, read for the node's
 running guest's comes first. A run that maps a flat image of its chain has no device and makes no job. A pass keeps each
 running chain's decoded document between passes, by document and source, so a guest's run decodes it once.
 
+A running guest's disk chain makes its job the same way: each root device a run stands on names its disk's chain in the
+closure's `served.json`, and the job (`rootfs-<document>`, read for the run's tenant) lists the chain's layers in chain order. A
+served root's device stands on the chain alone, with no held flat base and no underlying image, so the job skips no layer and
+adds no image's layers; those parts of the design wait for template targets' jobs.
+

@@ -3,7 +3,8 @@
 //!
 //! Each run that maps a memory device of the remote process makes its chain's whole job
 //! (`memory-<chain>`, read for the run's tenant) unless `hydration.automatic` is off: its head
-//! objects, then its data objects newest first, from generation 0. A held checkpoint's memory
+//! objects, then its data objects newest first, from generation 0. Each root device a run stands
+//! on makes its disk chain's job (`rootfs-<document>`): the chain's layers in chain order. A held checkpoint's memory
 //! jobs follow its template's level: at every level the chain's head job (`memory-head-<chain>`:
 //! each generation's owned bitmap, zero bitmap and frame index, newest generation first); at
 //! `full` also the whole chain, keyed as a running chain's job is, so the two share one fill.
@@ -20,7 +21,9 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use agentrun_artifact_format::{ChainObject, GenerationData, MemoryChainDocument, ObjectName};
+use agentrun_artifact_format::{
+    ChainObject, DiskChainDocument, GenerationData, MemoryChainDocument, ObjectName,
+};
 use agentrun_identity::{ArtifactId, ChainIdentity, ObjectDigest, SandboxId, TenantId};
 use agentrun_node_channel::records::RecordVersion;
 use agentrun_node_channel::records::backing::Grant;
@@ -32,7 +35,7 @@ use crate::engine::{Core, Engine};
 use crate::entry::maintenance::{publication, publication_store};
 use crate::error::{EngineError, Result};
 use crate::flat::GenerationNames;
-use crate::subsystems::ServedClosure;
+use crate::subsystems::{ServedClosure, ServedDisk};
 
 /// The period of the hydration loop when nothing wakes it.
 pub const HYDRATION_TICK: Duration = Duration::from_secs(5);
@@ -121,12 +124,14 @@ pub(crate) struct Hydration {
 #[derive(Debug, Default)]
 struct HydrationState {
     held: Vec<HeldStartup>,
-    /// The key of each running fill, with the chain it fills.
-    running: Vec<(String, ChainIdentity)>,
+    /// The key of each running fill, with the document of the chain it fills.
+    running: Vec<(String, ObjectDigest)>,
     retry: ahash::AHashMap<String, Instant>,
-    /// The chains of the running guests' closures, by document and source, as the last pass
-    /// read them.
+    /// The memory chains of the running guests' closures, by document and source, as the last
+    /// pass read them.
     chains: ahash::AHashMap<(ObjectDigest, String), Arc<HeldChain>>,
+    /// Their disk chains, likewise.
+    disks: ahash::AHashMap<(ObjectDigest, String), Arc<HeldDisk>>,
     woken: bool,
 }
 
@@ -220,9 +225,9 @@ impl<D: Driver + 'static> Engine<D> {
                 return report;
             }
         };
-        let running = self.running_chains();
+        let (running, disks) = self.running_jobs();
         let held = core.hydration.state.lock().held.clone();
-        let jobs = derive(core, &running, &held, tenant);
+        let jobs = derive(core, &running, &disks, &held, tenant);
         report.derived = jobs.len();
         let running = core.hydration.state.lock().running.clone();
         for (key, _) in running
@@ -270,39 +275,72 @@ impl<D: Driver + 'static> Engine<D> {
         report
     }
 
-    /// The chain each run on a memory device reads, with the run's tenant; none where
-    /// `hydration.automatic` is off. A closure whose chain does not decode, or names an object
-    /// the root grants no copy of, makes no job.
-    fn running_chains(&self) -> Vec<(TenantId, Arc<HeldChain>)> {
+    /// The chains the runs on backings read, each with its run's tenant: the memory chain of
+    /// each run on a memory device and the disk chain of each root device; none where
+    /// `hydration.automatic` is off. A chain that does not decode, or names an object the root
+    /// grants no copy of, makes no job.
+    fn running_jobs(&self) -> (Running<HeldChain>, Running<HeldDisk>) {
         let core = &self.core;
         if !core.settings.hydration_automatic {
-            core.hydration.state.lock().chains.clear();
-            return Vec::new();
+            let mut state = core.hydration.state.lock();
+            state.chains.clear();
+            state.disks.clear();
+            return (Vec::new(), Vec::new());
         }
-        let runs = core.assembly.running_memory();
-        let mut known = std::mem::take(&mut core.hydration.state.lock().chains);
-        let mut kept = ahash::AHashMap::new();
-        let mut chains = Vec::new();
-        for (sandbox, closure) in runs {
-            let Some(served) = &closure.memory else {
-                continue;
-            };
-            let key = (served.document, closure.source.clone());
-            let held = match known.remove(&key).or_else(|| kept.get(&key).cloned()) {
-                Some(held) => held,
-                None => match running_chain(sandbox, &closure) {
-                    Ok(held) => Arc::new(held),
+        let runs = core.assembly.running_closures();
+        let (mut known_chains, mut known_disks) = {
+            let mut state = core.hydration.state.lock();
+            (
+                std::mem::take(&mut state.chains),
+                std::mem::take(&mut state.disks),
+            )
+        };
+        let (mut kept_chains, mut kept_disks) = (ahash::AHashMap::new(), ahash::AHashMap::new());
+        let (mut chains, mut disks) = (Vec::new(), Vec::new());
+        for run in runs {
+            let sandbox = run.sandbox;
+            let closure = &run.closure;
+            if let Some(served) = closure.memory.as_ref().filter(|_| run.memory) {
+                let key = (served.document, closure.source.clone());
+                let held = cached(&mut known_chains, &kept_chains, &key, || {
+                    running_chain(sandbox, closure)
+                });
+                match held {
+                    Ok(held) => {
+                        kept_chains.insert(key, Arc::clone(&held));
+                        chains.push((sandbox.tenant(), held));
+                    }
                     Err(error) => {
                         tracing::debug!(%sandbox, %error, "a running chain makes no hydration job");
-                        continue;
                     }
-                },
-            };
-            kept.insert(key, Arc::clone(&held));
-            chains.push((sandbox.tenant(), held));
+                }
+            }
+            for disk in closure
+                .disks
+                .iter()
+                .filter(|disk| run.drives.contains(&disk.drive))
+            {
+                let key = (disk.chain.document, closure.source.clone());
+                let held = cached(&mut known_disks, &kept_disks, &key, || {
+                    held_disk(closure, disk)
+                });
+                match held {
+                    Ok(held) => {
+                        kept_disks.insert(key, Arc::clone(&held));
+                        disks.push((sandbox.tenant(), held));
+                    }
+                    Err(error) => {
+                        tracing::debug!(%sandbox, drive = disk.drive, %error, "a running disk chain makes no hydration job");
+                    }
+                }
+            }
         }
-        core.hydration.state.lock().chains = kept;
-        chains
+        {
+            let mut state = core.hydration.state.lock();
+            state.chains = kept_chains;
+            state.disks = kept_disks;
+        }
+        (chains, disks)
     }
 
     /// Runs the fill of `job` on a thread of its own.
@@ -386,41 +424,56 @@ impl<D: Driver + 'static> Engine<D> {
     }
 }
 
-/// The jobs, each once by key with the chain it fills: each running chain's whole job, read
-/// for its run's tenant, then the held checkpoints' head and whole-chain jobs in the set's
-/// order, read for the node's own `tenant`.
+/// The jobs, each once by key with the document of the chain it fills: each running memory
+/// chain's whole job and each running disk chain's job, read for its run's tenant, then the held
+/// checkpoints' head and whole-chain jobs in the set's order, read for the node's own `tenant`.
 fn derive<D: Driver + 'static>(
     core: &Core<D>,
-    running: &[(TenantId, Arc<HeldChain>)],
+    running: &Running<HeldChain>,
+    disks: &Running<HeldDisk>,
     held: &[HeldStartup],
     tenant: TenantId,
-) -> Vec<(ChainIdentity, HydrationJob)> {
-    let mut jobs: Vec<(ChainIdentity, HydrationJob)> = Vec::new();
-    let mut push =
-        |chain: ChainIdentity, key: String, tenant: TenantId, objects: Vec<JobObject>| {
-            if !jobs.iter().any(|(_, job)| job.key == key) {
-                jobs.push((
-                    chain,
-                    HydrationJob {
-                        version: RecordVersion::CURRENT,
-                        key,
-                        kind: JobKind::Memory,
-                        tenant_id: tenant,
-                        objects,
-                        hot: None,
-                    },
-                ));
-            }
-        };
+) -> Vec<(ObjectDigest, HydrationJob)> {
+    let mut jobs: Vec<(ObjectDigest, HydrationJob)> = Vec::new();
+    let mut push = |document: ObjectDigest,
+                    key: String,
+                    kind: JobKind,
+                    tenant: TenantId,
+                    objects: Vec<JobObject>| {
+        if !jobs.iter().any(|(_, job)| job.key == key) {
+            jobs.push((
+                document,
+                HydrationJob {
+                    version: RecordVersion::CURRENT,
+                    key,
+                    kind,
+                    tenant_id: tenant,
+                    objects,
+                    hot: None,
+                },
+            ));
+        }
+    };
+    let document = |chain: ChainIdentity| ObjectDigest::from_bytes(*chain.as_bytes());
     for (tenant, memory) in running {
         if decoded_here(core, memory) {
             continue;
         }
         push(
-            memory.chain,
+            document(memory.chain),
             format!("memory-{}", memory.chain),
+            JobKind::Memory,
             *tenant,
             memory.whole(),
+        );
+    }
+    for (tenant, disk) in disks {
+        push(
+            disk.document,
+            format!("rootfs-{}", disk.document),
+            JobKind::Rootfs,
+            *tenant,
+            disk.objects.clone(),
         );
     }
     for startup in held {
@@ -431,21 +484,75 @@ fn derive<D: Driver + 'static>(
             continue;
         }
         push(
-            memory.chain,
+            document(memory.chain),
             format!("memory-head-{}", memory.chain),
+            JobKind::Memory,
             tenant,
             memory.head.clone(),
         );
         if startup.level == DistributionLevel::Full {
             push(
-                memory.chain,
+                document(memory.chain),
                 format!("memory-{}", memory.chain),
+                JobKind::Memory,
                 tenant,
                 memory.whole(),
             );
         }
     }
     jobs
+}
+
+/// The chains running guests read, each with its run's tenant.
+type Running<T> = Vec<(TenantId, Arc<T>)>;
+
+/// A disk chain a running guest's root device serves, and the objects its job fills.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HeldDisk {
+    /// The chain's document.
+    document: ObjectDigest,
+    /// Its layers, in chain order.
+    objects: Vec<JobObject>,
+}
+
+/// What `known` held of `key` last pass, or `kept` holds of it this pass, else `read`.
+fn cached<T>(
+    known: &mut ahash::AHashMap<(ObjectDigest, String), Arc<T>>,
+    kept: &ahash::AHashMap<(ObjectDigest, String), Arc<T>>,
+    key: &(ObjectDigest, String),
+    read: impl FnOnce() -> Result<T>,
+) -> Result<Arc<T>> {
+    match known.remove(key).or_else(|| kept.get(key).cloned()) {
+        Some(held) => Ok(held),
+        None => read().map(Arc::new),
+    }
+}
+
+/// The disk chain `disk` of `closure`: its layers in chain order, read by the closure's source
+/// under the copies its root grants.
+fn held_disk(closure: &ServedClosure, disk: &ServedDisk) -> Result<HeldDisk> {
+    let frozen = DiskChainDocument::decode(disk.chain.manifest.as_bytes()).map_err(|error| {
+        EngineError::invalid(format!(
+            "the disk chain of drive {} does not decode: {error}",
+            disk.drive
+        ))
+    })?;
+    let mut objects: Vec<JobObject> = Vec::new();
+    for layer in &frozen.document().lowers {
+        let object = job_object(
+            &layer.name,
+            layer.encoded_size,
+            &closure.source,
+            &closure.grants,
+        )?;
+        if !objects.iter().any(|known| known.digest == object.digest) {
+            objects.push(object);
+        }
+    }
+    Ok(HeldDisk {
+        document: disk.chain.document,
+        objects,
+    })
 }
 
 impl HeldChain {
@@ -515,7 +622,7 @@ fn held_chain(
     let mut head: Vec<JobObject> = Vec::new();
     let mut data: Vec<JobObject> = Vec::new();
     let add = |into: &mut Vec<JobObject>, object: &ChainObject| -> Result<()> {
-        let object = job_object(object, source, grants)?;
+        let object = job_object(&object.name, object.size, source, grants)?;
         if !into.iter().any(|known| known.digest == object.digest) {
             into.push(object);
         }
@@ -542,14 +649,13 @@ fn held_chain(
 }
 
 /// One object of a fill: named by its content, read under the copy the root grants it.
-fn job_object(object: &ChainObject, source: &str, grants: &[Grant]) -> Result<JobObject> {
-    let ObjectName::Content(digest) = object.name else {
+fn job_object(name: &ObjectName, size: u64, source: &str, grants: &[Grant]) -> Result<JobObject> {
+    let ObjectName::Content(digest) = *name else {
         return Err(EngineError::invalid(format!(
-            "the chain object {} is not named by its content",
-            object.name
+            "the chain object {name} is not named by its content"
         )));
     };
-    let blob = object.name.to_string();
+    let blob = name.to_string();
     let grant = grants
         .iter()
         .find(|grant| grant.blob == blob)
@@ -559,7 +665,7 @@ fn job_object(object: &ChainObject, source: &str, grants: &[Grant]) -> Result<Jo
         blob,
         copy: grant.copy,
         digest,
-        size: object.size,
+        size,
         extents: Vec::new(),
     })
 }

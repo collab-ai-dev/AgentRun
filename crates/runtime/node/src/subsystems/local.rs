@@ -2283,10 +2283,10 @@ impl StartAssembly for LocalAssembly {
             .and_then(|served| served.memory_node(sandbox, generation))
     }
 
-    fn running_memory(&self) -> Vec<(SandboxId, Arc<ServedClosure>)> {
+    fn running_closures(&self) -> Vec<crate::subsystems::RunningClosure> {
         self.served
             .as_ref()
-            .map(|served| served.running_memory())
+            .map(|served| served.running_closures())
             .unwrap_or_default()
     }
 
