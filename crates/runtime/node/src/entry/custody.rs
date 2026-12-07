@@ -20,7 +20,7 @@
 //! still one inode with the attempt's file, unless a publication's copies or a rootfs head name
 //! it. Where another import in custody holds the same inode under the name, the name passes to
 //! that import's custody instead, which takes it at its own release. The objects that go for
-//! good (no hydration directory holds them) leave the import's kept entry and are forgotten by
+//! good (no other served store holds them) leave the import's kept entry and are forgotten by
 //! the held index. A release that would take a name waits while a publication owes work or a
 //! maintenance job runs: neither has yet named what it holds.
 
@@ -39,10 +39,11 @@ use serde::{Deserialize, Serialize};
 use snafu::ResultExt;
 
 use crate::engine::{Core, Engine};
+use crate::entry::owners::{Except, Gathered, Owners};
 use crate::error::{EngineError, Result, StoreSnafu};
 
 /// The table a custody's record is encoded for.
-const TABLE: &str = "custody";
+pub(crate) const TABLE: &str = "custody";
 
 /// The rows one sweep reads at a time.
 pub const CUSTODY_PAGE: usize = 256;
@@ -229,27 +230,27 @@ pub(crate) struct OtherImport {
 pub(crate) struct Taken {
     /// The paths removed, relative to the store.
     pub removed: Vec<String>,
-    /// The objects among them no hydration directory holds: gone for good.
+    /// The objects among them no other served store holds: gone for good.
     pub gone: Vec<ObjectDigest>,
     /// The paths passed to another import's custody, by its attempt.
     pub passed: Vec<(String, String)>,
 }
 
 /// Takes from `published` each of `linked` that is still one inode with the attempt's file at
-/// `attempt` and that `kept` does not name. A name another import of `others` holds as the same
-/// inode passes to it instead. An object a directory of `hydration` holds is removed but not
-/// gone.
+/// `attempt` and that no owner of `kept` names. A name another import of `others` holds as the same
+/// inode passes to it instead. An object another served store (`served`: directories of
+/// objects) holds is removed but not gone.
 pub(crate) fn take_linked(
     published: &Path,
     attempt: &Path,
     linked: &[String],
-    kept: &BTreeSet<String>,
+    kept: &Owners,
     others: &[OtherImport],
-    hydration: &[PathBuf],
+    served: &[PathBuf],
 ) -> Taken {
     let mut taken = Taken::default();
     for name in linked {
-        if kept.contains(name) {
+        if kept.names(name) {
             continue;
         }
         let path = published.join(name);
@@ -278,7 +279,7 @@ pub(crate) fn take_linked(
             .strip_prefix(OBJECTS_DIR)
             .and_then(|rest| rest.strip_prefix('/'))
             && let Ok(ObjectName::Content(digest)) = ObjectName::parse(object)
-            && !hydration.iter().any(|dir| dir.join(object).is_file())
+            && !served.iter().any(|dir| dir.join(object).is_file())
         {
             taken.gone.push(digest);
         }
@@ -426,26 +427,20 @@ impl<D: Driver + 'static> Core<D> {
         attempt: OperationId,
         record: &CustodyRecord,
     ) -> Result<()> {
-        let (mut kept, owed) = crate::entry::publish::published_names(self)?;
-        if owed || !self.ledger.idle() {
-            return Err(EngineError::Unsupported {
-                what: format!(
-                    "the release of import {attempt} now: a publication or a maintenance job may hold its objects"
-                ),
-                location: snafu::location!(),
-            });
-        }
-        let heads = self
-            .store
-            .node()
-            .read(|view| view.rootfs_heads())
-            .context(StoreSnafu)?;
-        kept.extend(
-            crate::entry::maintenance::head_names(&heads)
-                .into_iter()
-                .map(|name| format!("{OBJECTS_DIR}/{name}")),
-        );
         let ours = attempt.to_string();
+        let manifest = ObjectDigest::from_bytes(*record.manifest.as_bytes());
+        let kept = match self.gather_owners(Except::Import {
+            attempt: &ours,
+            manifest,
+        })? {
+            Gathered::Owners(owners) => owners,
+            Gathered::Waits(why) => {
+                return Err(EngineError::Unsupported {
+                    what: format!("the release of import {attempt} now: {why}"),
+                    location: snafu::location!(),
+                });
+            }
+        };
         let rows = self.custody_rows()?;
         let others: Vec<OtherImport> = match dir.parent() {
             Some(attempts) => rows
@@ -464,15 +459,11 @@ impl<D: Driver + 'static> Core<D> {
                 .collect(),
             None => Vec::new(),
         };
-        let published = self.settings.data_dir.join("published");
-        let taken = take_linked(
-            &published,
-            dir,
-            &record.linked,
-            &kept,
-            &others,
-            &self.settings.hydration_dirs,
-        );
+        let published = self.installed_dir();
+        let served: Vec<PathBuf> = std::iter::once(self.publication_dir().join(OBJECTS_DIR))
+            .chain(self.settings.hydration_dirs.iter().cloned())
+            .collect();
+        let taken = take_linked(&published, dir, &record.linked, &kept, &others, &served);
         self.pass_linked(&rows, &taken.passed)?;
         if !taken.removed.is_empty() {
             tracing::info!(
@@ -484,7 +475,6 @@ impl<D: Driver + 'static> Core<D> {
             );
         }
         if !taken.gone.is_empty() {
-            let manifest = ObjectDigest::from_bytes(*record.manifest.as_bytes());
             crate::entry::held::drop_kept(
                 &crate::entry::held::imports_dir(&self.settings.data_dir)
                     .join(format!("{manifest}.entry")),
@@ -496,7 +486,7 @@ impl<D: Driver + 'static> Core<D> {
     }
 
     /// Every custody row not released.
-    fn custody_rows(&self) -> Result<Vec<CustodyRow>> {
+    pub(crate) fn custody_rows(&self) -> Result<Vec<CustodyRow>> {
         let mut rows = Vec::new();
         let mut after = String::new();
         loop {

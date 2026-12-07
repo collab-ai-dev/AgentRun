@@ -94,6 +94,10 @@ pub struct DiskGuardReport {
     pub laid_evicted: usize,
     /// The bytes that freed.
     pub laid_evicted_bytes: u64,
+    /// Landed publications evicted from the publication store, after the laid-out closures.
+    pub landed_evicted: usize,
+    /// The bytes that freed.
+    pub landed_evicted_bytes: u64,
 }
 
 /// What a filesystem read as `reading` gives up, by `marks`: none at or below `evict_above`,

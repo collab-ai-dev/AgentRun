@@ -217,6 +217,31 @@ fn a_learn_that_meets_a_forgetting_not_yet_told_states_the_index_whole() {
 }
 
 #[test]
+fn an_entry_dropped_whole_is_forgotten_and_one_learned_again_before_the_step_restates() {
+    let ledger = HeldLedger::new(2);
+    let now = Instant::now();
+    ledger.learn(digest(1), [digest(10)], None);
+    ledger.learn(digest(2), [digest(10), digest(20)], None);
+    told(&ledger, now);
+
+    assert!(ledger.drop_entry(digest(2)));
+    assert!(!ledger.drop_entry(digest(2)), "it is gone already");
+    assert_eq!(ledger.manifests(), vec![digest(1)]);
+    let step = ledger.update((1, 1), now).unwrap();
+    assert!(!step.replace);
+    assert!(step.learned.is_empty() && step.deleted.is_empty());
+    assert_eq!(step.forgotten, bytes(&[digest(2)]));
+    ledger.answered(Some(position(&step)), now);
+
+    // Learned again before its drop is told: a step would learn it, then forget it.
+    ledger.drop_entry(digest(1));
+    ledger.learn(digest(1), [digest(11)], None);
+    let whole = ledger.update((1, 1), now).unwrap();
+    assert!(whole.replace && whole.forgotten.is_empty());
+    assert_eq!(manifests(&whole), vec![digest(1).as_bytes().to_vec()]);
+}
+
+#[test]
 fn a_restatement_asked_while_a_step_is_in_flight_survives_its_answer() {
     let ledger = HeldLedger::new(2);
     let now = Instant::now();

@@ -700,6 +700,71 @@ fn indexed(store: &PublicationStore, path: &Path) -> Option<EncodedLayer> {
     }
 }
 
+/// One entry of the store's encode cache: where it is, the object it names (none where it does
+/// not read: a lost entry costs one encode again) and when it was written.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CacheEntry {
+    /// The entry's file.
+    pub path: PathBuf,
+    /// The layer object it names.
+    pub name: Option<ObjectName>,
+    /// When it was written.
+    pub written: std::time::SystemTime,
+}
+
+/// Every entry of the store's encode cache, of every compression and encoder build. A store
+/// with no cache has none.
+pub fn cache_entries(store: &PublicationStore) -> Result<Vec<CacheEntry>> {
+    let root = store.objects().join(DELTA_LAYERS);
+    let mut entries = Vec::new();
+    let builds = match std::fs::read_dir(&root) {
+        Ok(builds) => builds,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(entries),
+        Err(error) => {
+            return Err(error).context(IoSnafu {
+                op: "list",
+                path: &root,
+            });
+        }
+    };
+    for build in builds {
+        let build = build.context(IoSnafu {
+            op: "list",
+            path: &root,
+        })?;
+        let dir = build.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        for entry in std::fs::read_dir(&dir).context(IoSnafu {
+            op: "list",
+            path: &dir,
+        })? {
+            let entry = entry.context(IoSnafu {
+                op: "list",
+                path: &dir,
+            })?;
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let name = PublicationStore::read_record::<EncodedLayer>(&path)
+                .ok()
+                .flatten()
+                .map(|layer| layer.name);
+            entries.push(CacheEntry {
+                path,
+                name,
+                written: meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
+            });
+        }
+    }
+    Ok(entries)
+}
+
 fn remember(path: &Path, layer: &EncodedLayer) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).context(IoSnafu {

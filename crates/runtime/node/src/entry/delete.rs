@@ -43,9 +43,10 @@ impl<D: Driver + 'static> Engine<D> {
 
 impl<D: Driver + 'static> Engine<D> {
     /// Drops this node's row of `artifact` of `tenant`, which nothing will consume here again,
-    /// and its checkpoint's files: idempotent, answers whether a row went. A checkpoint a row
-    /// stands on, an archive owes, or a publication runs on is refused: the caller's notice
-    /// raced a consumer.
+    /// its checkpoint's files and the export a handoff laid out for it: idempotent, answers
+    /// whether a row went. A checkpoint a row stands on, an archive owes, or a publication still
+    /// works on is refused: the caller's notice raced a consumer. An export that cannot be
+    /// reclaimed now is left to the sweep, which reclaims each export with no row.
     pub fn release_artifact(
         &self,
         tenant: agentrun_identity::TenantId,
@@ -82,7 +83,10 @@ impl<D: Driver + 'static> Engine<D> {
             .node()
             .read(|view| view.publication_intent(&artifact))
             .context(StoreSnafu)?
-            .is_some();
+            .is_some_and(|row| {
+                crate::entry::publish::JobPhase::OWED
+                    .contains(&crate::entry::publish::JobPhase::read(&row.phase))
+            });
         if stands || archived || published {
             return Err(EngineError::Unsupported {
                 what: format!(
@@ -92,6 +96,10 @@ impl<D: Driver + 'static> Engine<D> {
             });
         }
         drop(row);
+        // An export that cannot be reclaimed now is the sweep's once the row is gone.
+        if let Err(error) = crate::entry::publish::reclaim_export(core, artifact) {
+            tracing::info!(%artifact, %error, "a released artifact's export waits for the sweep");
+        }
         if let Ok(record) = crate::entry::create::load_checkpoint(core, &artifact) {
             crate::entry::capture::remove_checkpoint(
                 core,

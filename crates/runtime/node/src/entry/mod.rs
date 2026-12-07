@@ -26,6 +26,7 @@ pub(crate) mod hydration;
 mod kill;
 pub(crate) mod maintenance;
 pub(crate) mod memory_start;
+pub(crate) mod owners;
 mod patch;
 pub(crate) mod pause;
 pub(crate) mod policy_update;

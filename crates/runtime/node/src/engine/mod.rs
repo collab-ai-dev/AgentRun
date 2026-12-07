@@ -488,6 +488,7 @@ impl<D: Driver + 'static> Engine<D> {
         let laid = self.guard_laid_disks();
         report.laid_evicted = laid.closures;
         report.laid_evicted_bytes = laid.bytes;
+        (report.landed_evicted, report.landed_evicted_bytes) = self.guard_landed();
         report
     }
 

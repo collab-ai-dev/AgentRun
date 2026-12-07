@@ -122,8 +122,8 @@ pub fn encode_stop(
 }
 
 /// The root's chain at a round's cut, whose newest sealed delta is `sealed`: each delta encoded
-/// once over the base file the chain stands on. A chain over any other base is not encoded: the
-/// target fetches its disk at the stop.
+/// once over the base file the chain stands on. A chain over any other base, or one met while a
+/// reclaim holds the store, is not encoded: the target fetches its disk at the stop.
 fn encode_root(
     store: &PublicationStore,
     order: &RoundOrder,
@@ -144,6 +144,12 @@ fn encode_root(
         }
     };
     let deltas: Vec<PathBuf> = chain.sealed().iter().map(|s| dir.join(&s.name)).collect();
+    // A round meeting a reclaim of the store is not encoded either: the next round or the stop
+    // encodes the chain, else the target fetches its disk at the stop.
+    let Some(_activity) = store.encoding()? else {
+        tracing::debug!(artifact = %order.artifact_id, "a round's root chain waits for a reclaim of the store; it is not encoded");
+        return Ok(None);
+    };
     let disk = DiskEncoder {
         store,
         compression: order.disk_compression,

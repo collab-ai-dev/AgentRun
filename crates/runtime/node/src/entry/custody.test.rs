@@ -362,7 +362,8 @@ fn a_release_takes_only_its_own_inodes_and_passes_one_another_import_holds() {
     let two = store.published.join("objects").join(content(2));
     std::fs::remove_file(&two).unwrap();
     std::fs::write(&two, b"another").unwrap();
-    let kept = BTreeSet::from([format!("objects/{}", content(3))]);
+    let mut kept = Owners::default();
+    kept.extend([format!("objects/{}", content(3))]);
     let theirs = store.attempts.join("b");
     std::fs::create_dir_all(theirs.join("objects")).unwrap();
     std::fs::hard_link(
@@ -410,7 +411,7 @@ fn a_release_takes_only_its_own_inodes_and_passes_one_another_import_holds() {
         &store.published,
         &other,
         &linked,
-        &BTreeSet::new(),
+        &Owners::default(),
         &[],
         &[],
     );

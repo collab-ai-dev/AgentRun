@@ -139,14 +139,18 @@ pub(crate) fn kept_entries(snapshots: &Path, imports: &Path) -> (Vec<Entry>, Vec
         })
         .filter_map(|entry| kept_entry(&entry.path().join(HELD_ENTRY)))
         .collect();
-    let imported = std::fs::read_dir(imports)
+    (fetched, imported_entries(imports))
+}
+
+/// The entries imports keep under `imports`.
+pub(crate) fn imported_entries(imports: &Path) -> Vec<Entry> {
+    std::fs::read_dir(imports)
         .into_iter()
         .flatten()
         .flatten()
         .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "entry"))
         .filter_map(|entry| kept_entry(&entry.path()))
-        .collect();
-    (fetched, imported)
+        .collect()
 }
 
 /// The serving remote process an index is told to: its pid and start time.
@@ -171,6 +175,8 @@ struct Ledger {
     pending: BTreeSet<ObjectDigest>,
     /// The objects deleted since the last step told.
     deleted: BTreeSet<ObjectDigest>,
+    /// The entries dropped whole since the last step told.
+    forgotten: BTreeSet<ObjectDigest>,
     /// The next telling states the index whole, whatever the last one's answer.
     restating: bool,
     telling: Option<Telling>,
@@ -182,9 +188,9 @@ struct Ledger {
 }
 
 impl Ledger {
-    /// Whether a step is owed: an entry learned or an object deleted since the last.
+    /// Whether a step is owed: an entry learned or dropped, or an object deleted, since the last.
     fn owes_step(&self) -> bool {
-        !(self.pending.is_empty() && self.deleted.is_empty())
+        !(self.pending.is_empty() && self.deleted.is_empty() && self.forgotten.is_empty())
     }
 
     /// States the index whole at the next telling, in place of the step it owes, even where a
@@ -193,6 +199,7 @@ impl Ledger {
         self.restating = true;
         self.pending.clear();
         self.deleted.clear();
+        self.forgotten.clear();
     }
 }
 
@@ -232,12 +239,13 @@ impl HeldLedger {
         }
         let changed = *entry != before;
         if changed {
-            // A step applies its learned entries before its deletions: one that would learn
-            // what it also forgets is stated whole instead.
-            let undoes = entry
-                .objects
-                .difference(&before.objects)
-                .any(|object| ledger.deleted.contains(object));
+            // A step applies its learned entries before its drops and deletions: one that would
+            // learn what it also forgets is stated whole instead.
+            let undoes = ledger.forgotten.contains(&manifest)
+                || entry
+                    .objects
+                    .difference(&before.objects)
+                    .any(|object| ledger.deleted.contains(object));
             if undoes {
                 ledger.restate();
             } else {
@@ -277,6 +285,19 @@ impl HeldLedger {
         changed
     }
 
+    /// Drops the entry of `manifest` whole, whatever objects it names: the node no longer holds
+    /// the publication. Answers whether the index changed.
+    pub(crate) fn drop_entry(&self, manifest: ObjectDigest) -> bool {
+        let mut guard = self.inner.lock();
+        let ledger = &mut *guard;
+        if ledger.entries.remove(&manifest).is_none() {
+            return false;
+        }
+        ledger.pending.remove(&manifest);
+        ledger.forgotten.insert(manifest);
+        true
+    }
+
     /// The manifests the index holds.
     pub(crate) fn manifests(&self) -> Vec<ObjectDigest> {
         self.inner.lock().entries.keys().copied().collect()
@@ -300,15 +321,21 @@ impl HeldLedger {
         if !replace && !ledger.owes_step() {
             return None;
         }
-        let (sent, deleted): (Vec<ObjectDigest>, _) = if replace {
+        let (sent, deleted, forgotten): (Vec<ObjectDigest>, _, _) = if replace {
             ledger.restating = false;
             ledger.pending.clear();
             ledger.deleted.clear();
-            (ledger.entries.keys().copied().collect(), BTreeSet::new())
+            ledger.forgotten.clear();
+            (
+                ledger.entries.keys().copied().collect(),
+                BTreeSet::new(),
+                BTreeSet::new(),
+            )
         } else {
             (
                 std::mem::take(&mut ledger.pending).into_iter().collect(),
                 std::mem::take(&mut ledger.deleted),
+                std::mem::take(&mut ledger.forgotten),
             )
         };
         let at = (self.epoch, ledger.seq.saturating_add(1));
@@ -336,7 +363,10 @@ impl HeldLedger {
             replace,
             learned,
             // An entry a deletion empties goes on the remote process's side with the deletion.
-            forgotten: Vec::new(),
+            forgotten: forgotten
+                .iter()
+                .map(|manifest| manifest.as_bytes().to_vec())
+                .collect(),
             deleted: deleted
                 .iter()
                 .map(|object| object.as_bytes().to_vec())

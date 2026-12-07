@@ -1202,10 +1202,11 @@ the node holds. **Readings taken**:
   beside the objects it installed. The first telling after a start learns those again too.
 - **Forgetting.** **Reading taken** (issue 0051): an object deleted for good leaves every entry that names it, and an
   entry left with none goes. A step carries the objects as `deleted`; the remote process drops the entries they empty on
-  the same deletion, so a step's `forgotten` stays empty. A learn of an object whose deletion is not yet told states the
-  index whole, since a step's learned entries apply before its deletions. The release of a peer import's custody (below)
-  is the first deletion that forgets. Until the others exist (issue 0051), the inventory reads completeness where the
-  objects are, so an entry whose objects were deleted states nothing.
+  the same deletion, so `forgotten` carries only entries dropped whole: the manifest of a publication whose files were
+  reclaimed (below), which the node no longer holds whatever objects other entries keep. A learn of an object whose
+  deletion is not yet told, or of a manifest whose drop is not yet told, states the index whole, since a step's learned
+  entries apply before its drops and deletions. Each deletion forgets only objects no other served store (the
+  publication store, the store imports install into, a hydration directory) still holds.
 - **Custody of a peer import.** **Reading taken** (issue 0051), where "Explicit peer imports" leaves it open:
   - The row is journaled `importing` before the import is asked, with no names; once the import answers, `importing` with
     the names the install is about to link (`objects/<name>` of its objects and chain documents, `roots/<digest>` of its
@@ -1220,6 +1221,37 @@ the node holds. **Readings taken**:
     the held index.
   - A release clears the attempt's directory but for the cancel marker, which stays with the released row; the row is
     dropped after `lifecycle.terminal_retention_secs`, with what is left of the attempt.
+- **The owners of the publication store.** **Reading taken** (issue 0051), where "Node-side collection" names the owner
+  list: the node gathers it as paths under the store (`objects/<name>`, `roots/<digest>`), one list for every reclaim of
+  the store and for the release of an import's custody. It names each publication record's copies and the roots it keeps
+  (a handoff's export record included, but a record whose files were reclaimed), each rootfs head's objects and the lower
+  layers its document references, the served closure of each artifact row (the objects its grants name, and each chain
+  document it serves with the objects that document names), the names each import in custody linked, and each import's
+  kept entry. An unfinished cut's objects are kept by their candidate record. A gathering waits while a publication owes
+  work or a maintenance job runs, since neither names yet what it holds, and stops at a served closure whose record does
+  not read. The names hold in both stores the node writes: the publication store (`<artifact root>/published`) and the
+  store imports install into (`<data>/published`).
+- **Reclaiming the publication store.** **Reading taken** (issue 0051):
+  - The activity lock is taken by every disk encoder across its encode and its commit: a publication's encode, a round's
+    root encode, a cut's export and a compaction. Each reclaim of the store holds it exclusive: the retirement, a handoff
+    export's reclaim, a landed publication's eviction and an ended publication's reclaim. An encoder that finds it held
+    waits for its next pass (a publication's step fails retryably); a reclaim that finds it held waits likewise.
+  - The retirement runs in the maintenance pass and in each lifecycle sweep. An entry of the encode cache is kept for a
+    reuse for an hour; past it, the object it names is recorded as a candidate (where it is not one) and the entry goes.
+    A candidate older than `lifecycle.orphan_age_guard_secs` that no owner names leaves the store, whatever its name.
+    So an unnamed object leaves an hour and the guard after its encode, and the cache keeps its whole hour of reuse.
+    `.disk-folds` names no cache the node writes; nothing ages it.
+  - A publication's files are reclaimed as one: the objects its copies and its encoded record name and the root it keeps,
+    where no other owner names them, then its laid-out closure and the store's records of it. Its manifest leaves the
+    held index whole, and its record is marked reclaimed: no gathering names it and no start learns it again.
+  - A handoff's export record is the job row: a `held` outcome carries every copy its root binds. It is reclaimed by the
+    artifact's release, by the handoff's rollback and by the sweep of exports whose artifact has no row. A release
+    refuses only a publication that still owes work, and leaves an export it cannot reclaim now to that sweep.
+  - A landed publication is a job `ready` at the origin that is no handoff's export. The disk guard evicts landed
+    publications after laid-out closures, the one that ended first first, while the publication store's filesystem is
+    above `evict_above`, until it is back at `evict_to`. A job that ended (`ready`, `failed` or `cancelled`) has its
+    files reclaimed by the sweep from half of `lifecycle.terminal_retention_secs` on, so one held back has the rest of
+    its retention before the row goes.
 - **Telling.** The keepers' pass, once a second, tells the remote process it finds serving. A process it has not told gets
   the index whole; a told one gets one step of the entries learned or grown since. A telling that fails, or whose answer is
   not the position sent, states the index whole again, so an answer lost after the step applied cannot lose a later step. A

@@ -54,6 +54,12 @@ pub enum PublicationError {
         location: Location,
     },
 
+    #[snafu(display("the store's objects are being reclaimed: the encode waits"))]
+    Reclaiming {
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("the closure is not the one its seal saw: {reason}"))]
     ClosureChanged {
         reason: String,
@@ -248,6 +254,7 @@ impl PublicationError {
                 }
             }
             PublicationError::Io { .. }
+            | PublicationError::Reclaiming { .. }
             | PublicationError::Delta { .. }
             | PublicationError::Copy { .. }
             | PublicationError::Extents { .. }

@@ -272,6 +272,10 @@ pub fn encode(
     let Some(row) = &order.artifact else {
         return ArtifactGoneSnafu { artifact }.fail();
     };
+    // The objects an encode writes are named only once its record is: reclamation waits for it.
+    let _activity = store
+        .encoding()?
+        .ok_or_else(|| crate::error::ReclaimingSnafu.build())?;
     let chained = check_plans(order, row)?;
     let laid = store.lay_out(&artifact, &order.operation_id, &row.checkpoint, &row.layout)?;
     stop.check()?;

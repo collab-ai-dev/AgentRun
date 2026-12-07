@@ -347,6 +347,151 @@ fn objects_are_retired_only_while_the_maintenance_ledger_is_idle() {
     assert!(!store.object_path(&orphan).exists());
 }
 
+// ---------------------------------------------------------------- the store's owners
+
+/// A node whose candidates are old enough a second after they are recorded.
+fn guarded_node() -> FakeNode {
+    FakeNode::with(Default::default(), |settings| {
+        settings.orphan_age_guard = Duration::from_secs(1);
+    })
+}
+
+fn content(name: &ObjectName) -> ObjectDigest {
+    match name {
+        ObjectName::Content(digest) => *digest,
+        ObjectName::Assigned(_) => panic!("{name} is not named by its content"),
+    }
+}
+
+#[test]
+fn a_content_named_candidate_no_owner_names_is_retired_and_forgotten() {
+    let node = guarded_node();
+    let engine = node.engine();
+    let core = &engine.core;
+    let store = engine.publication_store().unwrap();
+    let loose = ObjectDigest::from_bytes([1; 32]);
+    let named = ObjectDigest::from_bytes([2; 32]);
+    for digest in [loose, named] {
+        store
+            .write_object(&ObjectName::Content(digest), b"bytes")
+            .unwrap();
+    }
+    // An import's kept entry names one; the held index holds both.
+    crate::entry::held::keep_entry(
+        &crate::entry::held::imports_dir(&node.settings.data_dir).join("m.entry"),
+        ObjectDigest::from_bytes([8; 32]),
+        &[named],
+    );
+    core.held
+        .learn(ObjectDigest::from_bytes([9; 32]), [loose], None);
+    super::record_candidates(
+        core,
+        sandbox(),
+        mutation().operation_id,
+        [loose, named]
+            .map(|digest| ObjectName::Content(digest).to_string())
+            .into_iter(),
+    )
+    .unwrap();
+    node.clock.advance(5_000);
+
+    assert_eq!(engine.maintain(None).retired, 1);
+    assert!(!store.object_path(&ObjectName::Content(loose)).exists());
+    assert!(store.object_path(&ObjectName::Content(named)).exists());
+    assert!(
+        engine.held_manifests().is_empty(),
+        "the entry of what went is dropped"
+    );
+    let left = core
+        .store
+        .node()
+        .read(|view| view.rootfs_objects_before(i64::MAX, 100))
+        .unwrap();
+    assert!(left.is_empty(), "every candidate is settled: {left:?}");
+}
+
+#[test]
+fn an_aged_entry_of_the_encode_cache_leaves_its_object_to_retirement() {
+    let node = guarded_node();
+    let engine = node.engine();
+    let store = engine.publication_store().unwrap();
+    let images = tempfile::tempdir().unwrap();
+    let layer = |fill: u8| {
+        let image = images.path().join(format!("image-{fill}"));
+        fs::write(&image, vec![fill; 8192]).unwrap();
+        agentrun_publication::disk::image_layer(
+            &store,
+            &image,
+            Default::default(),
+            &agentrun_publication::Stop::new(),
+        )
+        .unwrap()
+    };
+    let (aged, young) = (layer(7), layer(9));
+    let entries = agentrun_publication::disk::cache_entries(&store).unwrap();
+    assert_eq!(entries.len(), 2);
+    let entry = entries
+        .iter()
+        .find(|entry| entry.name.as_ref() == Some(&aged.name))
+        .unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&entry.path)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - 2 * super::CACHE_KEPT)
+        .unwrap();
+    engine.core.held.learn(
+        ObjectDigest::from_bytes([3; 32]),
+        [content(&aged.name)],
+        None,
+    );
+
+    // The aged entry goes and records its object, which the guard keeps for now.
+    assert_eq!(engine.maintain(None).retired, 0);
+    let entries = agentrun_publication::disk::cache_entries(&store).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].name.as_ref(), Some(&young.name));
+    assert!(store.holds(&aged.name, aged.encoded_size));
+
+    node.clock.advance(5_000);
+    assert_eq!(engine.sweep().retired, 1, "the sweep retires it too");
+    assert!(!store.holds(&aged.name, aged.encoded_size));
+    assert!(store.holds(&young.name, young.encoded_size));
+    assert!(engine.held_manifests().is_empty());
+}
+
+#[test]
+fn retirement_and_the_encoders_put_each_other_off() {
+    let node = guarded_node();
+    let engine = node.engine();
+    let store = engine.publication_store().unwrap();
+    let loose = ObjectName::Content(ObjectDigest::from_bytes([1; 32]));
+    store.write_object(&loose, b"bytes").unwrap();
+    super::record_candidates(
+        &engine.core,
+        sandbox(),
+        mutation().operation_id,
+        std::iter::once(loose.to_string()),
+    )
+    .unwrap();
+    node.clock.advance(5_000);
+
+    let encoding = store.encoding().unwrap().unwrap();
+    assert!(store.reclaiming().unwrap().is_none());
+    assert_eq!(
+        engine.maintain(None).retired,
+        0,
+        "an encoder holds the store"
+    );
+    assert!(store.object_path(&loose).exists());
+    drop(encoding);
+
+    let reclaiming = store.reclaiming().unwrap().unwrap();
+    assert!(store.encoding().unwrap().is_none());
+    drop(reclaiming);
+    assert_eq!(engine.maintain(None).retired, 1);
+}
+
 // ---------------------------------------------------------------- roots over a told chain
 
 /// Writes a block of `byte` at block `block` of the root drive `drive` of the sandbox's run, as

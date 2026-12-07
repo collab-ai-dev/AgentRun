@@ -216,6 +216,15 @@ struct JobRecord {
     /// When the job was blocked: a job blocked before this process started is due at once.
     #[serde(default)]
     blocked_at_ms: Option<i64>,
+    /// The publication store's files of the job were taken (a landed publication evicted, a
+    /// handoff's export reclaimed, an ended job before its row goes): the record names nothing
+    /// the node holds, and its manifest is not held.
+    #[serde(default, skip_serializing_if = "is_false")]
+    reclaimed: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// A job read from its row.
@@ -1160,6 +1169,7 @@ impl<D: Driver + 'static> Engine<D> {
                 held_root: None,
                 reason: None,
                 blocked_at_ms: None,
+                reclaimed: false,
             },
         };
         let row = job.row(core.now_ms())?;
@@ -1518,13 +1528,14 @@ impl<D: Driver + 'static> Engine<D> {
                 record.reason = None;
                 learn_held(core, record);
             }
-            Next::Outcome(PublicationOutcome::Held { root })
+            Next::Outcome(PublicationOutcome::Held { root, objects })
                 if moved.phase == JobPhase::Sending =>
             {
                 moved.phase = JobPhase::Published;
                 let record = &mut moved.record;
                 record.location = None;
-                record.copies.clear();
+                // The export's record: every object it holds in the store, and its root.
+                record.copies = objects;
                 record.held_root = Some(root);
                 record.uploads.clear();
                 record.attempt = 0;
@@ -1568,6 +1579,9 @@ fn held_of(
     Vec<agentrun_identity::ObjectDigest>,
     &str,
 )> {
+    if record.reclaimed {
+        return None;
+    }
     let encoded = record.encoded.as_ref()?;
     let manifest = agentrun_identity::ObjectDigest::from_bytes(*encoded.manifest_digest.as_bytes());
     let objects = record
@@ -1589,11 +1603,283 @@ fn learn_held<D: Driver + 'static>(core: &Core<D>, record: &JobRecord) {
     }
 }
 
-/// The names, under the publication store, the node's publications hold (`objects/<name>` of
-/// every copy a root binds, `roots/<digest>` of a handoff's kept root), and whether a job still
-/// owes work, whose objects no record names yet.
-pub(crate) fn published_names<D: Driver + 'static>(
+/// Reclaims the export record of `artifact`, a handoff's publication held for the node's peers:
+/// see [`reclaim_files`]. Answers what was taken; none where no export record is held. Refused
+/// while the job owes work, while an encoder holds the store, or while the owners cannot be
+/// gathered.
+pub(crate) fn reclaim_export<D: Driver + 'static>(
     core: &Core<D>,
+    artifact: ArtifactId,
+) -> Result<Option<crate::entry::owners::Taken>> {
+    let Some(job) = read_job(core, &artifact)? else {
+        return Ok(None);
+    };
+    if job.record.held_root.is_none() {
+        return Ok(None);
+    }
+    reclaim_files(core, job, "a handoff's export was reclaimed").map(Some)
+}
+
+/// Evicts the landed publication of `artifact`, one the origin holds and whose readiness was
+/// acknowledged: see [`reclaim_files`]. Answers what was taken; none where the job is no landed
+/// publication the node still holds.
+pub(crate) fn evict_landed<D: Driver + 'static>(
+    core: &Core<D>,
+    artifact: ArtifactId,
+) -> Result<Option<crate::entry::owners::Taken>> {
+    let Some(job) = read_job(core, &artifact)? else {
+        return Ok(None);
+    };
+    if !landed(&job) {
+        return Ok(None);
+    }
+    reclaim_files(core, job, "a landed publication was evicted").map(Some)
+}
+
+/// Whether `job` is a landed publication the node still holds: ready, stored at the origin, no
+/// handoff's export, not reclaimed.
+fn landed(job: &Job) -> bool {
+    job.phase == JobPhase::Ready
+        && job.record.location.is_some()
+        && job.record.held_root.is_none()
+        && !job.record.reclaimed
+}
+
+/// The landed publications the node holds, the one that ended first first, with when each ended.
+pub(crate) fn landed_publications<D: Driver + 'static>(
+    core: &Core<D>,
+) -> Result<Vec<(i64, ArtifactId)>> {
+    let rows = core
+        .store
+        .node()
+        .read(|view| view.publication_intents_in(JobPhase::Ready.as_str()))
+        .context(StoreSnafu)?;
+    let mut landed_jobs = Vec::new();
+    for row in &rows {
+        let job = Job::of(row)?;
+        if landed(&job) {
+            landed_jobs.push((job.ended_at_ms.unwrap_or(0), job.artifact_id));
+        }
+    }
+    landed_jobs.sort();
+    Ok(landed_jobs)
+}
+
+/// Reclaims the files of every job that ended before `before_ms` and was not reclaimed, before
+/// history retention drops its row: answers how many were. One refused is tried at the next
+/// sweep.
+pub(crate) fn reclaim_ended<D: Driver + 'static>(core: &Core<D>, before_ms: i64) -> usize {
+    let rows = match core.store.node().read(|view| {
+        let mut rows = Vec::new();
+        for phase in [JobPhase::Ready, JobPhase::Failed, JobPhase::Cancelled] {
+            rows.extend(view.publication_intents_in(phase.as_str())?);
+        }
+        Ok(rows)
+    }) {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::warn!(%error, "the ended publications were not read");
+            return 0;
+        }
+    };
+    let mut reclaimed = 0;
+    for row in &rows {
+        if row.ended_at_ms.is_none_or(|ended| ended >= before_ms) {
+            continue;
+        }
+        let job = match Job::of(row) {
+            Ok(job) if !job.record.reclaimed => job,
+            Ok(_) => continue,
+            Err(error) => {
+                tracing::warn!(artifact = %row.artifact_id, %error, "an ended publication does not read");
+                continue;
+            }
+        };
+        let artifact = job.artifact_id;
+        match reclaim_files(core, job, "an ended publication's files were reclaimed") {
+            Ok(_) => reclaimed += 1,
+            Err(error) => {
+                tracing::info!(%artifact, %error, "an ended publication's files wait for the next sweep");
+                // The next would wait for the same owners.
+                break;
+            }
+        }
+    }
+    reclaimed
+}
+
+/// Takes the publication store's files of `job`: under the store's activity lock held exclusive,
+/// each object its copies and its encoded record name and the root it keeps, where no other owner
+/// names them; then the laid-out closure and the records the store keeps for the artifact. Its
+/// manifest leaves the held index, and the record is emptied and marked reclaimed. Refused
+/// while the job owes work, while an encoder holds the store, or while the owners cannot be
+/// gathered.
+fn reclaim_files<D: Driver + 'static>(
+    core: &Core<D>,
+    mut job: Job,
+    done: &'static str,
+) -> Result<crate::entry::owners::Taken> {
+    let artifact = job.artifact_id;
+    let refused = |why: String| EngineError::Unsupported {
+        what: format!("the reclaim of the publication files of {artifact} now: {why}"),
+        location: snafu::location!(),
+    };
+    if JobPhase::OWED.contains(&job.phase) {
+        return Err(refused("its publication owes work".to_owned()));
+    }
+    let store_error = |what: &'static str| {
+        move |error: agentrun_publication::PublicationError| {
+            Core::<D>::subsystem(
+                "publication store",
+                what,
+                agentrun_error::BoxError::new(error),
+            )
+        }
+    };
+    let published = core.publication_dir();
+    let store = agentrun_publication::store::PublicationStore::open(&published)
+        .map_err(store_error("open the publication store"))?;
+    let Some(_activity) = store
+        .reclaiming()
+        .map_err(store_error("take the store's activity lock"))?
+    else {
+        return Err(refused("an encoder holds the publication store".to_owned()));
+    };
+    let owners = match core.gather_owners(crate::entry::owners::Except::Publication(artifact))? {
+        crate::entry::owners::Gathered::Owners(owners) => owners,
+        crate::entry::owners::Gathered::Waits(why) => return Err(refused(why)),
+    };
+    let encoded = agentrun_publication::encode::EncodedPublication::read(&store, &artifact)
+        .ok()
+        .flatten()
+        .map(|encoded| encoded.objects())
+        .unwrap_or_default();
+    let held = job
+        .record
+        .held_root
+        .as_deref()
+        .and_then(|root| agentrun_identity::ObjectDigest::parse(root).ok());
+    let kept = std::fs::read_to_string(published.join(format!("{artifact}.root")))
+        .ok()
+        .and_then(|text| agentrun_identity::ObjectDigest::parse(text.trim()).ok());
+    let paths: std::collections::BTreeSet<String> = job
+        .record
+        .copies
+        .iter()
+        .map(|copy| crate::entry::owners::object_path(&copy.name))
+        .chain(
+            encoded
+                .iter()
+                .map(|object| crate::entry::owners::object_path(&object.name)),
+        )
+        .chain(
+            held.into_iter()
+                .chain(kept)
+                .map(|root| crate::entry::owners::root_path(&root)),
+        )
+        .collect();
+    let taken = core.take_unowned(&published, paths, &owners);
+    store
+        .release(&artifact)
+        .map_err(store_error("release a publication's files"))?;
+    if let Some((manifest, _, _)) = held_of(&job.record) {
+        core.held.drop_entry(manifest);
+    }
+    // The record names nothing once its files went: a crash before this takes them again,
+    // finding them gone.
+    let from = job.phase;
+    job.record.copies.clear();
+    job.record.held_root = None;
+    job.record.reclaimed = true;
+    if !swap(core, from, &job)? {
+        tracing::debug!(%artifact, "a publication's record moved on while its files were reclaimed");
+    }
+    tracing::info!(
+        %artifact,
+        removed = taken.removed.len(),
+        bytes = taken.bytes,
+        gone = taken.gone.len(),
+        "{done}"
+    );
+    Ok(taken)
+}
+
+impl<D: Driver + 'static> Engine<D> {
+    /// Evicts landed publications, the one that ended first first, while the publication store's
+    /// filesystem is above `evict_above`, until it is back at `evict_to`: answers how many went and
+    /// the bytes that freed. A pass stops at the first eviction refused: the next one would be too.
+    pub(crate) fn guard_landed(&self) -> (usize, u64) {
+        let core = &self.core;
+        let Some(need) = core
+            .disk
+            .measure(&core.publication_dir())
+            .and_then(|reading| crate::flat::eviction_need(reading, core.settings.disk_watermarks))
+        else {
+            return (0, 0);
+        };
+        let landed = match landed_publications(core) {
+            Ok(landed) => landed,
+            Err(error) => {
+                tracing::warn!(%error, "the landed publications were not read");
+                return (0, 0);
+            }
+        };
+        let (mut evicted, mut bytes) = (0, 0u64);
+        for (_, artifact) in landed {
+            if bytes >= need {
+                break;
+            }
+            match evict_landed(core, artifact) {
+                Ok(Some(taken)) => {
+                    evicted += 1;
+                    bytes = bytes.saturating_add(taken.bytes);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::info!(%artifact, %error, "a landed publication waits for the next pass of the guard");
+                    break;
+                }
+            }
+        }
+        (evicted, bytes)
+    }
+}
+
+/// The artifacts whose export record the node holds with no artifact row: the sweep reclaims
+/// them.
+pub(crate) fn orphan_exports<D: Driver + 'static>(core: &Core<D>) -> Result<Vec<ArtifactId>> {
+    let rows = core
+        .store
+        .node()
+        .read(|view| {
+            let mut rows = Vec::new();
+            for phase in JobPhase::ALL {
+                for row in view.publication_intents_in(phase.as_str())? {
+                    if view.artifact(&row.artifact_id)?.is_none() {
+                        rows.push(row);
+                    }
+                }
+            }
+            Ok(rows)
+        })
+        .context(StoreSnafu)?;
+    let mut orphans = Vec::new();
+    for row in &rows {
+        let job = Job::of(row)?;
+        if job.record.held_root.is_some() && !JobPhase::OWED.contains(&job.phase) {
+            orphans.push(job.artifact_id);
+        }
+    }
+    Ok(orphans)
+}
+
+/// The paths, under the publication store, the node's publication records hold, but `skip`'s:
+/// `objects/<name>` of every copy a root binds and `roots/<digest>` of the root the store keeps
+/// for the artifact (a handoff's included); and whether a job still owes work, whose objects no
+/// record names yet.
+pub(crate) fn publication_owners<D: Driver + 'static>(
+    core: &Core<D>,
+    skip: Option<ArtifactId>,
 ) -> Result<(std::collections::BTreeSet<String>, bool)> {
     let rows = core
         .store
@@ -1606,25 +1892,34 @@ pub(crate) fn published_names<D: Driver + 'static>(
             Ok(rows)
         })
         .context(StoreSnafu)?;
+    let published = core.publication_dir();
     let mut names = std::collections::BTreeSet::new();
     let mut owed = false;
     for row in &rows {
         let job = Job::of(row)?;
         owed |= JobPhase::OWED.contains(&job.phase);
+        if Some(job.artifact_id) == skip {
+            continue;
+        }
         names.extend(
             job.record
                 .copies
                 .iter()
-                .map(|copy| format!("objects/{}", copy.name)),
+                .map(|copy| crate::entry::owners::object_path(&copy.name)),
         );
-        if let Some(root) = job
+        let held = job
             .record
             .held_root
             .as_deref()
-            .and_then(|root| agentrun_identity::ObjectDigest::parse(root).ok())
-        {
-            names.insert(format!("roots/{root}"));
-        }
+            .and_then(|root| agentrun_identity::ObjectDigest::parse(root).ok());
+        let kept = std::fs::read_to_string(published.join(format!("{}.root", job.artifact_id)))
+            .ok()
+            .and_then(|text| agentrun_identity::ObjectDigest::parse(text.trim()).ok());
+        names.extend(
+            held.into_iter()
+                .chain(kept)
+                .map(|root| crate::entry::owners::root_path(&root)),
+        );
     }
     Ok((names, owed))
 }

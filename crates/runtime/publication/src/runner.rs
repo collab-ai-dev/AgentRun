@@ -270,8 +270,9 @@ impl<O: PublicationOrigin, R: CopyRegistry> Publisher<O, R> {
                 .await
                 .context(TaskSnafu);
                 match joined.and_then(|r| r) {
-                    Ok(root) => PublicationOutcome::Held {
+                    Ok((root, objects)) => PublicationOutcome::Held {
                         root: root.to_string(),
+                        objects,
                     },
                     Err(error) => failed(&error, BTreeMap::new()),
                 }

@@ -595,6 +595,9 @@ pub enum PublicationOutcome {
     Held {
         /// The canonical root's name.
         root: String,
+        /// Every copy the root binds, each an object the export holds in the store.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        objects: Vec<SentCopy>,
     },
     /// A round or a stop is one more generation of the handoff's chain.
     Generation {

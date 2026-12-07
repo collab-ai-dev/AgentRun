@@ -1834,9 +1834,16 @@ pub(crate) fn load_checkpoint<D: Driver + 'static>(
             what: format!("checkpoint {artifact_id} is not held here"),
             location: snafu::location!(),
         })?;
+    checkpoint_of_row(&row)
+}
+
+/// The checkpoint record an artifact row holds.
+pub(crate) fn checkpoint_of_row(
+    row: &agentrun_node_store::ArtifactRow,
+) -> Result<CheckpointRecord> {
     let value: serde_json::Value = row.body.decode("artifacts").context(StoreSnafu)?;
     let section = Section::new(value).ok_or_else(|| EngineError::ArtifactUnavailable {
-        what: format!("checkpoint {artifact_id} records nothing"),
+        what: format!("checkpoint {} records nothing", row.artifact_id),
         location: snafu::location!(),
     })?;
     decode(&section, "a checkpoint record")

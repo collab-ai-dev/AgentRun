@@ -333,7 +333,13 @@ fn a_handoff_keeps_its_root_for_the_peers_and_stores_nothing_in_the_origin() {
         peers_only: true,
         ..bed.order()
     };
-    let root = hold_for_peers(&bed.store, &bed.journal, &order).unwrap();
+    let (root, copies) = hold_for_peers(&bed.store, &bed.journal, &order).unwrap();
+    // It names every object the export holds.
+    assert_eq!(copies.iter().map(|copy| copy.name).collect::<Vec<_>>(), {
+        let mut names: Vec<_> = bed.encoded.objects().iter().map(|o| o.name).collect();
+        names.sort();
+        names
+    });
     // Nothing reached the origin: no object, no root.
     fn files(dir: &std::path::Path) -> usize {
         fs::read_dir(dir).map_or(0, |entries| {
@@ -363,6 +369,6 @@ fn a_handoff_keeps_its_root_for_the_peers_and_stores_nothing_in_the_origin() {
     // Held again (a step sent again), the same root.
     assert_eq!(
         hold_for_peers(&bed.store, &bed.journal, &order).unwrap(),
-        root
+        (root, copies)
     );
 }

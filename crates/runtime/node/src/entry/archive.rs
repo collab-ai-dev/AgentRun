@@ -692,9 +692,9 @@ impl<D: Driver + 'static> Engine<D> {
         Ok(())
     }
 
-    /// A handoff that did not commit rolls back: its publication is cancelled, the row is
-    /// paused again and the archive row goes, then the held VM runs again (or the checkpoint
-    /// restore is owed), and the migration is told where the sandbox is.
+    /// A handoff that did not commit rolls back: its publication is cancelled and its export
+    /// reclaimed, the row is paused again and the archive row goes, then the held VM runs again
+    /// (or the checkpoint restore is owed), and the migration is told where the sandbox is.
     fn handoff_failed(
         &self,
         entry: &std::sync::Arc<SandboxEntry>,
@@ -708,6 +708,10 @@ impl<D: Driver + 'static> Engine<D> {
         };
         let attempt = archive.attempt(self);
         self.cancel_archive_publication(archive);
+        // What the export laid out for the target is no one's now.
+        if let Err(error) = crate::entry::publish::reclaim_export(core, archive.artifact) {
+            tracing::info!(artifact = %archive.artifact, %error, "a rolled-back handoff's export waits for the sweep");
+        }
         set_state(core, entry, &archive.record.operation_id, NodeState::Paused)?;
         delete_archive(core, archive)?;
         report.ended += 1;
