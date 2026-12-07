@@ -400,6 +400,7 @@ impl ServedBacking for FakeServed {
         Some(PresentedDevice {
             record: self.record.clone(),
             block_device: self.path.clone(),
+            part_map: None,
         })
     }
 

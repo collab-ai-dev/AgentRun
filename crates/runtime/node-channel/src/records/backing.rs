@@ -17,6 +17,9 @@ pub const MEMORY_OWNER: &str = "pager.owner.json";
 pub const MEMORY_ARMED: &str = "pager.armed.json";
 /// A memory backing's presented device.
 pub const MEMORY_DEVICE: &str = "pager.device.json";
+/// A part device's descriptor, beside the record that presents it: a sealed delta naming the
+/// part, with the part's map and no payload, whose parent is the base the part is mapped over.
+pub const PART_DESCRIPTOR: &str = "part.m.cow";
 /// A memory backing's liveness.
 pub const MEMORY_PROGRESS: &str = "pager.progress.json";
 /// A memory backing's failure.

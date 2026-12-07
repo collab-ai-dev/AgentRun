@@ -479,6 +479,18 @@ async fn a_part_device_presents_its_packed_pages() {
     let backing = off_runtime(move || driver.open_memory(&spec, ctx)).unwrap();
     let device = backing.device().unwrap();
     assert!(device.record.size < chain.image.len() as u64);
+    // Its map is what generation 1 owns: pages 1 and 2 of data, page 5 zero.
+    let map = device.part_map.clone().unwrap();
+    let owned: Vec<(u64, agentrun_cow::Ownership)> = map.owned().collect();
+    assert_eq!(
+        owned,
+        vec![
+            (1, agentrun_cow::Ownership::Data),
+            (2, agentrun_cow::Ownership::Data),
+            (5, agentrun_cow::Ownership::Zero),
+        ]
+    );
+    assert_eq!(map.size(), chain.image.len() as u64);
     let served = served
         .lock()
         .get(&device.record.device_id)

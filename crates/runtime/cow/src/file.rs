@@ -272,6 +272,52 @@ pub fn create_delta(path: &Path, header: &DeltaHeader) -> Result<File> {
     Ok(file)
 }
 
+/// Writes a remote part's descriptor at `path` (mode 0600; the call fails if the name exists):
+/// `header`, sealed and naming its part, over the map `map` and no payload, at the file's exact
+/// length; its map, its map's CRC table, then its header. A descriptor a write left torn is
+/// refused by its header or its CRCs, and is written again by its holder.
+pub fn write_descriptor(path: &Path, header: &DeltaHeader, map: &OwnershipMap) -> Result<File> {
+    ensure!(
+        header.part_kind == PartKind::RemoteDescriptor && header.sealed && header.remote.is_some(),
+        FileSnafu {
+            reason: "a descriptor is sealed and names its part",
+        }
+    );
+    // The header refuses itself before anything is written.
+    header.encode().context(FormatSnafu)?;
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .context(PathIoSnafu {
+            op: "create the descriptor",
+            path,
+        })?;
+    let result = (|| {
+        file.set_len(header.file_length()).context(IoSnafu {
+            op: "set the descriptor's length",
+        })?;
+        let io = PositionalIo::new(file.try_clone().context(IoSnafu {
+            op: "dup the descriptor",
+        })?);
+        let layout = header.layout();
+        let pages = (0..layout.map_pages()).filter(|page| !map.page_is_inherit(*page));
+        write_map_pages(&io, &layout, pages, |page, out| {
+            if let Some(bytes) = map.page(page) {
+                out.copy_from_slice(bytes);
+            }
+        })?;
+        write_seal_tail(&io, header, &map.encode_crc_table()).map(|_| ())
+    })();
+    if let Err(error) = result {
+        let _ = std::fs::remove_file(path);
+        return Err(error);
+    }
+    Ok(file)
+}
+
 /// Writes map pages `pages` (in order) of a seal, coalesced into runs of at most 256
 /// consecutive pages per write; `fill` writes page `p`'s bytes into its buffer.
 pub fn write_map_pages(

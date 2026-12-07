@@ -542,6 +542,10 @@ impl<P: DevicePlane> DeviceDriver<P> {
             }
             None => (DeviceKind::Whole, opened.chain),
         };
+        let part_map = match kind {
+            DeviceKind::Part => Some(Arc::new(part_map(&chain)?)),
+            DeviceKind::Whole => None,
+        };
         let plan = playback::plan(spec, &opened.document, &chain, plays_back);
         let order = playback::order(spec, &opened.document);
         let source: DeviceSource<BrokerObject> = DeviceSource::new(kind, chain, opened.readers)
@@ -591,8 +595,32 @@ impl<P: DevicePlane> DeviceDriver<P> {
             device,
             record,
             reads,
+            part_map,
         })
     }
+}
+
+/// The map of the part `part`, a chain seen through the part's generations: each page they own,
+/// data or zero.
+fn part_map(part: &agentrun_pager::GenerationChain) -> Result<agentrun_cow::OwnershipMap> {
+    let refused = |error: agentrun_cow::FormatError| {
+        RemoteError::refused(format!("a part's map: {error}"), false)
+    };
+    let mut map = agentrun_cow::OwnershipMap::new(part.bytes()).map_err(refused)?;
+    let mut page = 0;
+    while page < part.pages() {
+        let (source, n) = part.run_from(page, u64::MAX);
+        let ownership = match source {
+            agentrun_pager::PageSource::Unowned => None,
+            agentrun_pager::PageSource::Zero { .. } => Some(agentrun_cow::Ownership::Zero),
+            agentrun_pager::PageSource::Data { .. } => Some(agentrun_cow::Ownership::Data),
+        };
+        if let Some(ownership) = ownership {
+            map.set_range(page..page + n, ownership).map_err(refused)?;
+        }
+        page += n.max(1);
+    }
+    Ok(map)
 }
 
 /// A backing served by one device.
@@ -615,6 +643,7 @@ impl ServedBacking for DeviceBacking {
         Some(PresentedDevice {
             record: self.record.clone(),
             block_device: device.block_path(),
+            part_map: None,
         })
     }
 

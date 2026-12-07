@@ -110,6 +110,8 @@ pub struct Founded {
     pub record: DeviceRecord,
     /// The record of its guests' first reads.
     pub reads: Option<Arc<ReadRecord>>,
+    /// A part device's map.
+    pub part_map: Option<Arc<agentrun_cow::OwnershipMap>>,
 }
 
 /// A backing that founds or joins a shared device.
@@ -132,6 +134,8 @@ pub struct SharedDevice {
     record: DeviceRecord,
     block: PathBuf,
     reads: Option<Arc<ReadRecord>>,
+    /// A part device's map, which each member's descriptor records.
+    part_map: Option<Arc<agentrun_cow::OwnershipMap>>,
     state: Mutex<MemoryDevice<u64>>,
     members: Mutex<HashMap<u64, BackingEvents>>,
     device: Mutex<Option<Box<dyn PlaneDevice>>>,
@@ -246,6 +250,7 @@ impl SharedDevices {
             device,
             record,
             reads,
+            part_map,
         } = found()?;
         let block = device.block_path();
         let mut members = HashMap::new();
@@ -255,6 +260,7 @@ impl SharedDevices {
             record,
             block,
             reads,
+            part_map,
             state: Mutex::new(MemoryDevice::found(
                 key.to_owned(),
                 device.dev_id(),
@@ -376,6 +382,7 @@ impl ServedBacking for Membership {
         Some(PresentedDevice {
             record: self.shared.record.clone(),
             block_device: self.shared.block.clone(),
+            part_map: self.shared.part_map.clone(),
         })
     }
 

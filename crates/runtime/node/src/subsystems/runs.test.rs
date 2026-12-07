@@ -283,3 +283,56 @@ fn plan_of(
 ) -> super::RunPlan {
     super::plan_with(writer, below, base, blocks, cap, join, &[])
 }
+
+#[test]
+fn a_parts_runs_map_its_device_at_each_range_s_packed_place() {
+    // The part owns 2..5 as data with 5..7 zero (one range with data), 10..12 zero alone (no
+    // data: not packed), and 20..22 as data.
+    let mut part = OwnershipMap::new(32 * BLOCK).unwrap();
+    part.set_range(2..5, Ownership::Data).unwrap();
+    part.set_range(5..7, Ownership::Zero).unwrap();
+    part.set_range(10..12, Ownership::Zero).unwrap();
+    part.set_range(20..22, Ownership::Data).unwrap();
+    let packing = super::Packing::of(&part);
+    assert_eq!(packing.device_block(2), Some(0));
+    assert_eq!(packing.device_block(6), Some(4));
+    assert_eq!(packing.device_block(10), None);
+    assert_eq!(packing.device_block(20), Some(5));
+    assert_eq!(packing.device_block(21), Some(6));
+    assert_eq!(packing.device_block(30), None);
+
+    // A newer layer splits the first range: the part's run after it maps from its packed place.
+    let mut top = OwnershipMap::new(32 * BLOCK).unwrap();
+    top.set(3, Ownership::Data).unwrap();
+    let table = super::derive_placed(
+        &[top, part],
+        &[
+            super::Place::Payload(1 << 20),
+            super::Place::Packed(packing),
+        ],
+        32 * BLOCK,
+        None,
+    );
+    let runs: Vec<(u64, u64, RunSource, u64)> = table
+        .runs
+        .iter()
+        .map(|run| {
+            (
+                run.first / BLOCK,
+                run.length / BLOCK,
+                run.source,
+                run.offset,
+            )
+        })
+        .collect();
+    assert_eq!(
+        runs,
+        vec![
+            (2, 1, RunSource::Layer(2), 0),
+            (3, 1, RunSource::Layer(1), (1 << 20) + 3 * BLOCK),
+            (4, 3, RunSource::Layer(2), 2 * BLOCK),
+            (10, 2, RunSource::Zero, 0),
+            (20, 2, RunSource::Layer(2), 5 * BLOCK),
+        ]
+    );
+}

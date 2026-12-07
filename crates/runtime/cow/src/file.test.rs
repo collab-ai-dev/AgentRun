@@ -245,3 +245,41 @@ fn the_lock_is_exclusive_and_waits_a_bounded_time() {
     drop(second);
     lock_exclusive(&first, &path, Duration::ZERO).unwrap();
 }
+
+#[test]
+fn a_descriptor_holds_its_map_and_part_and_no_payload() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("part.m.cow");
+    let size = 64 * BLOCK;
+    let mut map = OwnershipMap::new(size).unwrap();
+    map.set_range(2..5, Ownership::Data).unwrap();
+    map.set_range(5..7, Ownership::Zero).unwrap();
+    map.set(40, Ownership::Data).unwrap();
+    let part = crate::delta::RemotePart {
+        digest: [7; 32],
+        first: 2,
+        last: 3,
+    };
+    let descriptor = DeltaHeader {
+        sealed: true,
+        part_kind: PartKind::RemoteDescriptor,
+        remote: Some(part),
+        ..header(size)
+    };
+    // A descriptor is sealed and names its part.
+    assert!(write_descriptor(&path, &header(size), &map).is_err());
+    assert!(!path.exists());
+
+    write_descriptor(&path, &descriptor, &map).unwrap();
+    let (file, io) = open(&path);
+    let read = read_header(&io).unwrap();
+    assert_eq!(read, descriptor);
+    assert_eq!(fs::metadata(&path).unwrap().len(), descriptor.file_length());
+    assert!(
+        descriptor.file_length() <= descriptor.payload_offset(),
+        "it holds no payload"
+    );
+    assert_eq!(load_sealed_map(&file, &io, &read).unwrap(), map);
+    // The name stands: a second write is refused.
+    assert!(write_descriptor(&path, &descriptor, &map).is_err());
+}
