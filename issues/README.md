@@ -147,7 +147,7 @@ GitHub be the record; do one or the other for all issues, not a mix.
 | [0023](bug/0023-paused-handoff-target-recapture-over-memory-device.md) | bug | A paused handoff's target cannot pause a guest it restored over a memory device | closed | p1 | M8 |
 | [0024](bug/0024-vmm-hangs-on-ublk-release-after-remote-process-ends.md) | bug | A VMM restored over ublk devices hangs on exit once its remote process is gone; the devices stay | closed | p2 | M8 |
 | [0025](feature/0025-flat-memory-image-catalog.md) | feature | The node builds no flat memory image catalog: no reconcile, lease or eviction of flat images | closed | p2 | M2 |
-| [0026](feature/0026-flat-memory-image-build.md) | feature | Flat memory image build: the settling loop's fill of a remote part remains | open | p2 | M3 |
+| [0026](feature/0026-flat-memory-image-build.md) | feature | Flat memory image build: the settling loop's fill of a remote part remains | closed | p2 | M3 |
 | [0027](bug/0027-later-handoff-candidate-restores-without-the-closure.md) | bug | A later candidate of a peers-only handoff restores without importing the closure | closed | p1 | M8 |
 | [0028](test-infra/0028-rounds-differential-scenario-not-built.md) | test-infra | The rounds differential scenario has no acceptance implementation | closed | p2 | M8 |
 | [0029](feature/0029-boot-line-reclaim-page-reporting-kernel-features.md) | feature | The cold boot's command line has no DAMON reclaim, page reporting or kernel features; a restore's hello no reclaim age | closed | p2 | M1 |
@@ -172,4 +172,5 @@ GitHub be the record; do one or the other for all issues, not a mix.
 | [0048](feature/0048-the-agents-sentry-sees-no-mount-but-the-root.md) | feature | The agent's sentry sees no mount but the tenant's root: the view is never synchronized | closed | p2 | M10 |
 | [0049](feature/0049-held-index-forgetting-and-peer-reads-of-roots-and-documents.md) | feature | The held index forgets nothing on deletion, and no read finds a root or a chain document through a peer | closed | p3 | M6 |
 | [0050](feature/0050-a-sentry-guests-requests-resolve-no-path-in-the-tenant-tree.md) | feature | A sentry guest's requests resolve no path within the tenant tree: mounts, placeholders and files land in the guest's own root | closed | p1 | M10 |
-| [0051](feature/0051-no-deletion-path-reclaims-what-a-node-holds-for-its-peers.md) | feature | No deletion path reclaims what a node holds for its peers: imports, unnamed layers and landed publications stay, and the held index forgets nothing | open | p2 | M6 |
+| [0051](feature/0051-no-deletion-path-reclaims-what-a-node-holds-for-its-peers.md) | feature | No deletion path reclaims what a node holds for its peers: imports, unnamed layers and landed publications stay, and the held index forgets nothing | closed | p2 | M6 |
+| [0052](feature/0052-no-restore-maps-a-remote-part.md) | feature | No restore maps a remote part: the planner's part rows, the part's descriptor and the fill of a part are not built | open | p2 | M3 |

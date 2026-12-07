@@ -3,8 +3,10 @@ id: 26
 title: "Flat memory image build: the settling loop's fill of a remote part remains"
 type: feature
 labels: [type/feature, area/node, area/remote, priority/p2]
-status: open
+status: closed
 opened: 2026-12-04
+closed: 2026-12-07
+resolution: every criterion met; the fill of a remote part moves to issue 0052, with the remote parts it fills
 milestone: M3
 ---
 
@@ -109,6 +111,16 @@ None. Without a build the catalog serves only images a test installs.
   decoding the whole chain again.
 - [x] A restore of an image reads its `read_first` runs ahead on a real backend (`r2.startup.read-ahead` on Firecracker,
   2026-12-06).
+
+## Resolution
+
+Every criterion is met. Two lines of "Not built" remain:
+
+- The link of a node-configured template's startup checkpoint. That checkpoint is never published, so the first
+  criterion excludes it by its own terms.
+- The settling loop's fill of a remote part. It needs remote parts, which no node code makes: no restore maps a part
+  device, and no chain holds a part's descriptor. It moves to issue 0052, together with the planner's part rows, the part's
+  descriptor and the pause's copy from a part device.
 
 ## References
 
