@@ -130,3 +130,108 @@ fn a_kept_entry_gathers_what_each_keeping_named_and_only_fetched_closures_and_im
     assert_eq!(fetched, vec![(digest(1), gathered)]);
     assert_eq!(imported, vec![(digest(3), vec![digest(30)])]);
 }
+
+fn bytes(digests: &[ObjectDigest]) -> Vec<Vec<u8>> {
+    digests.iter().map(|d| d.as_bytes().to_vec()).collect()
+}
+
+/// A ledger whose index the remote process `(1, 1)` was told, answered at its position.
+fn told(ledger: &HeldLedger, now: Instant) {
+    let update = ledger.update((1, 1), now).unwrap();
+    ledger.answered(Some(position(&update)), now);
+}
+
+#[test]
+fn a_deleted_object_leaves_every_entry_and_an_entry_left_with_none_goes() {
+    let ledger = HeldLedger::new(2);
+    let now = Instant::now();
+    ledger.learn(digest(1), [digest(10), digest(11)], None);
+    ledger.learn(digest(2), [digest(10)], None);
+    told(&ledger, now);
+
+    // An object no entry names changes nothing and owes no step.
+    assert!(!ledger.forget_deleted([digest(99)]));
+    assert!(ledger.update((1, 1), now).is_none());
+
+    assert!(ledger.forget_deleted([digest(10), digest(99)]));
+    assert_eq!(ledger.manifests(), vec![digest(1)]);
+    let step = ledger.update((1, 1), now).unwrap();
+    assert!(!step.replace);
+    assert!(step.learned.is_empty());
+    assert_eq!(step.deleted, bytes(&[digest(10)]));
+    assert!(step.forgotten.is_empty());
+    ledger.answered(Some(position(&step)), now);
+
+    // The last object of the last entry: the entry goes with it.
+    assert!(ledger.forget_deleted([digest(11)]));
+    assert!(!ledger.forget_deleted([digest(11)]));
+    assert!(ledger.manifests().is_empty());
+    let step = ledger.update((1, 1), now).unwrap();
+    assert!(!step.replace);
+    assert_eq!(step.deleted, bytes(&[digest(11)]));
+    assert!(step.forgotten.is_empty());
+    ledger.answered(Some(position(&step)), now);
+    assert!(ledger.update((1, 1), now).is_none());
+}
+
+#[test]
+fn an_entry_learned_and_emptied_before_its_step_is_never_told() {
+    let ledger = HeldLedger::new(2);
+    let now = Instant::now();
+    told(&ledger, now);
+    ledger.learn(digest(1), [digest(10)], None);
+    ledger.learn(digest(2), [digest(20), digest(10)], None);
+    ledger.forget_deleted([digest(10)]);
+    let step = ledger.update((1, 1), now).unwrap();
+    assert_eq!(manifests(&step), vec![digest(2).as_bytes().to_vec()]);
+    assert_eq!(step.learned[0].objects, bytes(&[digest(20)]));
+    assert_eq!(step.deleted, bytes(&[digest(10)]));
+}
+
+#[test]
+fn a_learn_that_meets_a_forgetting_not_yet_told_states_the_index_whole() {
+    let ledger = HeldLedger::new(2);
+    let now = Instant::now();
+    ledger.learn(digest(1), [digest(10)], None);
+    ledger.learn(digest(2), [digest(20)], None);
+    told(&ledger, now);
+
+    // The object comes back before its deletion is told: a step would learn it, then delete it.
+    ledger.forget_deleted([digest(10)]);
+    ledger.learn(digest(3), [digest(10)], None);
+    let whole = ledger.update((1, 1), now).unwrap();
+    assert!(whole.replace);
+    assert!(whole.deleted.is_empty());
+    assert_eq!(whole.learned.len(), 2);
+    ledger.answered(Some(position(&whole)), now);
+
+    // An entry emptied and learned again with other objects is a step: its deletion takes only
+    // the object deleted, after the learn.
+    ledger.forget_deleted([digest(20)]);
+    ledger.learn(digest(2), [digest(21)], None);
+    let step = ledger.update((1, 1), now).unwrap();
+    assert!(!step.replace);
+    assert_eq!(manifests(&step), vec![digest(2).as_bytes().to_vec()]);
+    assert_eq!(step.learned[0].objects, bytes(&[digest(21)]));
+    assert_eq!(step.deleted, bytes(&[digest(20)]));
+}
+
+#[test]
+fn a_restatement_asked_while_a_step_is_in_flight_survives_its_answer() {
+    let ledger = HeldLedger::new(2);
+    let now = Instant::now();
+    ledger.learn(digest(1), [digest(10)], None);
+    told(&ledger, now);
+    ledger.forget_deleted([digest(10)]);
+    let step = ledger.update((1, 1), now).unwrap();
+    assert_eq!(step.deleted, bytes(&[digest(10)]));
+    // A deletion, then the object again, while the step is unanswered.
+    ledger.forget_deleted([digest(10)]);
+    ledger.learn(digest(5), [digest(50)], None);
+    ledger.forget_deleted([digest(50)]);
+    ledger.learn(digest(6), [digest(50)], None);
+    ledger.answered(Some(position(&step)), now);
+    let whole = ledger.update((1, 1), now).unwrap();
+    assert!(whole.replace);
+    assert_eq!(manifests(&whole), vec![digest(6).as_bytes().to_vec()]);
+}

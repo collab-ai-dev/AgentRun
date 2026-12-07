@@ -91,6 +91,15 @@ pub trait RemoteStore: Send + Sync {
         }))
     }
 
+    /// Fences one peer import for good: a late outcome of it is never taken, and its files are
+    /// left to the node. A busy writer makes it retryable.
+    fn cancel_peer_import(
+        &self,
+        _cancel: &agentrun_node_channel::records::peer::CancelPeerImport,
+    ) -> Result<(), BoxError> {
+        Err(no_peer("a peer import's cancel"))
+    }
+
     /// Fetches one document whole from one named peer, before its deadline.
     fn fetch_peer_document(
         &self,
@@ -969,6 +978,13 @@ impl RemoteStore for RemoteChannel {
         import: &agentrun_node_channel::records::peer::PeerImport,
     ) -> Result<agentrun_node_channel::records::peer::PeerImported, BoxError> {
         RemoteChannel::import_peer(self, import).map_err(BoxError::new)
+    }
+
+    fn cancel_peer_import(
+        &self,
+        cancel: &agentrun_node_channel::records::peer::CancelPeerImport,
+    ) -> Result<(), BoxError> {
+        RemoteChannel::cancel_peer_import(self, cancel).map_err(BoxError::new)
     }
 
     fn fetch_peer_document(

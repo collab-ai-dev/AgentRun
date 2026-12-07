@@ -6,13 +6,21 @@
 //! template is registered and a handoff is exported or imported. It learns each published row,
 //! each fetched closure and each import again at start: a fetch keeps the entry it learned in
 //! the closure's directory ([`HELD_ENTRY`]), so it goes with the closure, and an import keeps
-//! its own under the published directory's `held/`, beside the objects it installed there. The remote process's provider inventory names an entry only while it
-//! holds one of its objects complete, so an entry whose objects a cache evicted states
+//! its own under the published directory's `held/`, beside the objects it installed there. The
+//! remote process's provider inventory names an entry only while it holds one of its objects
+//! complete, so an entry whose objects a cache evicted states
 //! nothing, and nothing is forgotten for it here.
 //!
+//! An object deleted for good is forgotten: it leaves every entry that names it, and an entry
+//! left with none goes, here as in the remote process, which drops it on the same deletion. The
+//! deletion that names the object is the one to ask, and only for an object no other served
+//! store still holds complete.
+//!
 //! The index is stated whole to a remote process not yet told, then one numbered step of the
-//! entries learned since, at a position (epoch, sequence); the epoch is this control
-//! process's. A telling that fails, or whose answer is not the position sent, states the index
+//! entries learned and the objects deleted since, at a position (epoch, sequence); the epoch is
+//! this control process's. The remote process applies a step's learned entries before its
+//! deletions, so a learn of an object whose deletion is not yet told states the index whole
+//! instead. A telling that fails, or whose answer is not the position sent, states the index
 //! whole again: a lost answer cannot then lose a step. A failed telling waits 100 ms, doubling
 //! to 30 s; nothing waits on any of it.
 
@@ -80,6 +88,36 @@ pub(crate) fn keep_entry(path: &Path, manifest: ObjectDigest, objects: &[ObjectD
     }
 }
 
+/// Drops `objects` from the entry kept at `path`, and the entry once it names none. A failure
+/// is logged: a restart then learns objects the inventory no longer finds complete, which state
+/// nothing.
+pub(crate) fn drop_kept(path: &Path, objects: &[ObjectDigest]) {
+    let Some((manifest, kept)) = kept_entry(path) else {
+        return;
+    };
+    let left: Vec<ObjectDigest> = kept
+        .into_iter()
+        .filter(|object| !objects.contains(object))
+        .collect();
+    let dropped = if left.is_empty() {
+        std::fs::remove_file(path)
+    } else {
+        let staged = path.with_extension("entry.tmp");
+        serde_json::to_vec(&KeptEntry {
+            manifest,
+            objects: left,
+        })
+        .map_err(std::io::Error::other)
+        .and_then(|bytes| std::fs::write(&staged, bytes))
+        .and_then(|()| std::fs::rename(&staged, path))
+    };
+    if let Err(error) = dropped
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(path = %path.display(), %error, "a held entry kept what was deleted");
+    }
+}
+
 /// The entry kept at `path`, where one is and reads.
 fn kept_entry(path: &Path) -> Option<Entry> {
     let bytes = std::fs::read(path).ok()?;
@@ -131,12 +169,31 @@ struct Ledger {
     entries: BTreeMap<ObjectDigest, Learned>,
     /// The entries learned or grown since the last step told.
     pending: BTreeSet<ObjectDigest>,
+    /// The objects deleted since the last step told.
+    deleted: BTreeSet<ObjectDigest>,
+    /// The next telling states the index whole, whatever the last one's answer.
+    restating: bool,
     telling: Option<Telling>,
     seq: u64,
     told: Option<Serving>,
     wait: Duration,
     next_at: Option<Instant>,
     relearned: bool,
+}
+
+impl Ledger {
+    /// Whether a step is owed: an entry learned or an object deleted since the last.
+    fn owes_step(&self) -> bool {
+        !(self.pending.is_empty() && self.deleted.is_empty())
+    }
+
+    /// States the index whole at the next telling, in place of the step it owes, even where a
+    /// telling in flight is answered at its position.
+    fn restate(&mut self) {
+        self.restating = true;
+        self.pending.clear();
+        self.deleted.clear();
+    }
 }
 
 /// The index of held manifests and where telling it stands.
@@ -163,7 +220,8 @@ impl HeldLedger {
         objects: impl IntoIterator<Item = ObjectDigest>,
         canonical: Option<&[u8]>,
     ) -> bool {
-        let mut ledger = self.inner.lock();
+        let mut guard = self.inner.lock();
+        let ledger = &mut *guard;
         let entry = ledger.entries.entry(manifest).or_default();
         let before = entry.clone();
         entry.objects.extend(objects);
@@ -174,8 +232,48 @@ impl HeldLedger {
         }
         let changed = *entry != before;
         if changed {
-            ledger.pending.insert(manifest);
+            // A step applies its learned entries before its deletions: one that would learn
+            // what it also forgets is stated whole instead.
+            let undoes = entry
+                .objects
+                .difference(&before.objects)
+                .any(|object| ledger.deleted.contains(object));
+            if undoes {
+                ledger.restate();
+            } else {
+                ledger.pending.insert(manifest);
+            }
         }
+        changed
+    }
+
+    /// Forgets `objects`, deleted for good: each leaves every entry that names it, and an entry
+    /// left with none goes. Answers whether the index changed.
+    pub(crate) fn forget_deleted(&self, objects: impl IntoIterator<Item = ObjectDigest>) -> bool {
+        let objects: BTreeSet<ObjectDigest> = objects.into_iter().collect();
+        let mut guard = self.inner.lock();
+        let ledger = &mut *guard;
+        let mut named = BTreeSet::new();
+        let mut emptied = Vec::new();
+        for (manifest, entry) in &mut ledger.entries {
+            let before = entry.objects.len();
+            entry.objects.retain(|object| {
+                let deleted = objects.contains(object);
+                if deleted {
+                    named.insert(*object);
+                }
+                !deleted
+            });
+            if entry.objects.len() != before && entry.objects.is_empty() {
+                emptied.push(*manifest);
+            }
+        }
+        for manifest in &emptied {
+            ledger.entries.remove(manifest);
+            ledger.pending.remove(manifest);
+        }
+        let changed = !named.is_empty();
+        ledger.deleted.extend(named);
         changed
     }
 
@@ -198,15 +296,20 @@ impl HeldLedger {
         if ledger.telling.is_some() || ledger.next_at.is_some_and(|at| now < at) {
             return None;
         }
-        let replace = ledger.told != Some(serving);
-        if !replace && ledger.pending.is_empty() {
+        let replace = ledger.told != Some(serving) || ledger.restating;
+        if !replace && !ledger.owes_step() {
             return None;
         }
-        let sent: Vec<ObjectDigest> = if replace {
+        let (sent, deleted): (Vec<ObjectDigest>, _) = if replace {
+            ledger.restating = false;
             ledger.pending.clear();
-            ledger.entries.keys().copied().collect()
+            ledger.deleted.clear();
+            (ledger.entries.keys().copied().collect(), BTreeSet::new())
         } else {
-            std::mem::take(&mut ledger.pending).into_iter().collect()
+            (
+                std::mem::take(&mut ledger.pending).into_iter().collect(),
+                std::mem::take(&mut ledger.deleted),
+            )
         };
         let at = (self.epoch, ledger.seq.saturating_add(1));
         let learned = sent
@@ -232,8 +335,12 @@ impl HeldLedger {
             }),
             replace,
             learned,
+            // An entry a deletion empties goes on the remote process's side with the deletion.
             forgotten: Vec::new(),
-            deleted: Vec::new(),
+            deleted: deleted
+                .iter()
+                .map(|object| object.as_bytes().to_vec())
+                .collect(),
         })
     }
 

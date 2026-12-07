@@ -84,6 +84,7 @@ pub use entry::{
     read_tools_drive, resume_size, sentry_boot_line, sentry_of, toolkits,
 };
 pub use entry::{BUILD_GRACE, build_lifecycle};
+pub use entry::{CUSTODY_PAGE, CustodyPhase, CustodyReport, STALE_IMPORT, Settlement, UNADOPTED};
 pub use entry::{DistributionLevel, FlatAsk, HYDRATION_TICK, HeldStartup, HydrationReport};
 pub use entry::{HELD_FIRST_RETRY, HELD_MOST_RETRY};
 pub use entry::{HeadStore, MaintenanceReport, RootfsAccepted, RootfsDisposition, RootfsSettings};

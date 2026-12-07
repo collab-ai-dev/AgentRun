@@ -1,6 +1,6 @@
 //! The lifecycle sweep: the write probe, unrecorded kills, unaccounted VMMs, unreserved
-//! launches, expiry, idle pause and own pauses waiting for a retry, unclaimed checkpoints,
-//! history retention and lock pruning.
+//! launches, expiry, idle pause and own pauses waiting for a retry, unclaimed checkpoints, the
+//! custody of peer imports, history retention and lock pruning.
 //!
 //! The sweep never ends a sandbox with a create or restore in flight, never writes a terminal
 //! state for a VM whose kill was ambiguous, and passes over a sandbox whose lock another call
@@ -52,6 +52,8 @@ pub struct SweepReport {
     pub locks_pruned: usize,
     /// The disk guard's pass over the flat memory images.
     pub disk: crate::flat::DiskGuardReport,
+    /// The reconciliation of the custody of peer imports.
+    pub custody: crate::entry::custody::CustodyReport,
 }
 
 impl<D: Driver + 'static> Engine<D> {
@@ -91,6 +93,9 @@ impl<D: Driver + 'static> Engine<D> {
         report.own_pause_failures = failures;
         report.orphans_removed = self.remove_orphans();
         report.kept_copies_removed = self.remove_kept_copies();
+        if core.store.degraded().is_none() {
+            report.custody = self.reconcile_custody();
+        }
         report.disk = self.guard_disk();
         match core.store.history_pass(now) {
             Ok(history) => report.history = Some(history),

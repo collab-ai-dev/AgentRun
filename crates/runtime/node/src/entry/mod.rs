@@ -8,6 +8,7 @@ pub(crate) mod capture;
 pub(crate) mod capture_mounts;
 pub(crate) mod condemn;
 pub(crate) mod create;
+pub(crate) mod custody;
 mod death;
 mod delete;
 pub(crate) mod diagnostics;
@@ -72,6 +73,7 @@ pub use admit::NetworkBinding;
 pub use archive::{ArchiveOwner, ArchivePlan, ArchiveReport, ArchiveStage};
 pub use cancel::CancelOutcome;
 pub use condemn::{CondemnationMode, HeldCondemnation};
+pub use custody::{CUSTODY_PAGE, CustodyPhase, CustodyReport, STALE_IMPORT, Settlement, UNADOPTED};
 pub use diagnostics::{DiagnosticsAsk, DrainReport};
 pub use disk_settle::DiskSettleReport;
 pub use environment::{

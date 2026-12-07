@@ -2888,6 +2888,16 @@ pub struct FakeRemote {
     pub hot_held: Mutex<BTreeMap<String, u64>>,
     /// Every set of ranges withdrawn.
     pub forgets: Mutex<Vec<agentrun_node_channel::records::jobs::ForgetRanges>>,
+    /// The objects an import brings into its attempt, by name; none fails every import.
+    pub import_objects: Mutex<Option<BTreeMap<String, Vec<u8>>>>,
+    /// The imports root, where an import writes its attempt.
+    pub import_into: Mutex<Option<PathBuf>>,
+    /// Every import asked.
+    pub imports: Mutex<Vec<agentrun_node_channel::records::peer::PeerImport>>,
+    /// Every import's cancel asked.
+    pub import_cancels: Mutex<Vec<agentrun_identity::OperationId>>,
+    /// Whether a cancel answers that the import's writer is busy.
+    pub cancels_busy: std::sync::atomic::AtomicBool,
 }
 
 impl FakeRemote {
@@ -3076,6 +3086,72 @@ impl crate::subsystems::RemoteStore for FakeRemote {
 
     fn flattens(&self) -> bool {
         self.serves_flattens.load(Ordering::SeqCst)
+    }
+
+    /// Writes the import's objects and a root into its attempt, as the remote process's
+    /// worker does; fails where no objects are set.
+    fn import_peer(
+        &self,
+        import: &agentrun_node_channel::records::peer::PeerImport,
+    ) -> Result<agentrun_node_channel::records::peer::PeerImported, BoxError> {
+        self.imports.lock().push(import.clone());
+        let Some(objects) = self.import_objects.lock().clone() else {
+            return Err(BoxError::new(crate::EngineError::RemoteRefused {
+                what: "an import".to_owned(),
+                reason: "the peer holds no closure".to_owned(),
+                retryable: true,
+                location: snafu::location!(),
+            }));
+        };
+        let dir = self
+            .import_into
+            .lock()
+            .clone()
+            .unwrap()
+            .join("attempts")
+            .join(import.attempt.to_string());
+        fs::create_dir_all(dir.join("objects")).unwrap();
+        let mut bytes = 0;
+        for (name, data) in &objects {
+            fs::write(dir.join("objects").join(name), data).unwrap();
+            bytes += data.len() as u64;
+        }
+        fs::write(dir.join("root"), b"root").unwrap();
+        Ok(agentrun_node_channel::records::peer::PeerImported {
+            attempt: import.attempt,
+            artifact: import.artifact,
+            manifest: import.manifest,
+            root: import.root,
+            objects: u32::try_from(objects.len()).unwrap(),
+            bytes,
+            fetched_bytes: bytes,
+        })
+    }
+
+    /// Leaves the cancel marker in the attempt, or answers a busy writer.
+    fn cancel_peer_import(
+        &self,
+        cancel: &agentrun_node_channel::records::peer::CancelPeerImport,
+    ) -> Result<(), BoxError> {
+        self.import_cancels.lock().push(cancel.attempt);
+        if let Some(root) = self.import_into.lock().clone() {
+            let dir = root.join("attempts").join(cancel.attempt.to_string());
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join(agentrun_node_channel::records::peer::IMPORT_CANCELLED),
+                b"",
+            )
+            .unwrap();
+        }
+        if self.cancels_busy.load(Ordering::SeqCst) {
+            return Err(BoxError::new(crate::EngineError::RemoteRefused {
+                what: "a cancel".to_owned(),
+                reason: "the import's writer is busy".to_owned(),
+                retryable: true,
+                location: snafu::location!(),
+            }));
+        }
+        Ok(())
     }
 
     fn cancel_flatten(&self, key: &str) -> Result<(), BoxError> {

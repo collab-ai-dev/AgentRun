@@ -220,6 +220,8 @@ impl NodeView<'_> {
         custody(attempt: &str) -> Option<CustodyRow> = node_sql::get_custody;
         /// Up to `limit` custody rows not released, by attempt after `after`.
         custody_page(after: &str, limit: usize) -> Vec<CustodyRow> = node_sql::custody_page;
+        /// Up to `limit` custody rows released before `cutoff_ms`, earliest release first.
+        custody_released_before(cutoff_ms: i64, limit: usize) -> Vec<CustodyRow> = node_sql::custody_released_before;
         /// A checkpoint in custody.
         custody_checkpoint(id: &ArtifactId) -> Option<CustodyCheckpointRow> = node_sql::get_custody_checkpoint;
         /// The checkpoints an attempt holds in custody.

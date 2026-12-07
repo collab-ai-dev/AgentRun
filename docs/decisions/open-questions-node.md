@@ -1200,14 +1200,26 @@ the node holds. **Readings taken**:
   on laid-out closures and imports: a fetch keeps the entry it learned in the closure's directory (`held.entry`), so the
   entry goes with the closure. An import keeps its own under the published directory's `held/`, one file per manifest,
   beside the objects it installed. The first telling after a start learns those again too.
-- **Forgetting.** No step forgets an entry yet. The four deletions that would name what they deleted do not exist yet:
-  - the maintenance retirement removes only objects under assigned names, which no entry names;
-  - there is no sweep of unnamed layers;
-  - there is no eviction of landed publications;
-  - there is no reclaim of a handoff's export record, and no custody of a peer import.
-
-  Issue 0051 builds the forgetting with them. Meanwhile the inventory reads completeness where the objects are, so an entry
-  whose objects were deleted states nothing, and the index only keeps a digest it no longer needs.
+- **Forgetting.** **Reading taken** (issue 0051): an object deleted for good leaves every entry that names it, and an
+  entry left with none goes. A step carries the objects as `deleted`; the remote process drops the entries they empty on
+  the same deletion, so a step's `forgotten` stays empty. A learn of an object whose deletion is not yet told states the
+  index whole, since a step's learned entries apply before its deletions. The release of a peer import's custody (below)
+  is the first deletion that forgets. Until the others exist (issue 0051), the inventory reads completeness where the
+  objects are, so an entry whose objects were deleted states nothing.
+- **Custody of a peer import.** **Reading taken** (issue 0051), where "Explicit peer imports" leaves it open:
+  - The row is journaled `importing` before the import is asked, with no names; once the import answers, `importing` with
+    the names the install is about to link (`objects/<name>` of its objects and chain documents, `roots/<digest>` of its
+    root), only those the publication store does not hold yet; and `held` once installed. The import is answered only
+    once `held` is journaled. The holder incarnation is the node and its instance, as the import names it.
+  - Adoption: a sweep releases `adopted` a `held` row whose checkpoint has an artifact row on the node, before its 600 s
+    bound, and a stale `importing` or `cancelling` row it cancels likewise. An adopted release keeps the files.
+  - A `deleted` or `abandoned` release takes a linked name only while it is still one inode with the attempt's file, and
+    not one a publication's copies, a handoff's kept root or a rootfs head names. A name another import in custody holds
+    as the same inode passes to that import's row. A release that would take names waits while a publication owes work
+    or a maintenance job runs. Objects no hydration directory holds go for good: they leave the import's kept entry and
+    the held index.
+  - A release clears the attempt's directory but for the cancel marker, which stays with the released row; the row is
+    dropped after `lifecycle.terminal_retention_secs`, with what is left of the attempt.
 - **Telling.** The keepers' pass, once a second, tells the remote process it finds serving. A process it has not told gets
   the index whole; a told one gets one step of the entries learned or grown since. A telling that fails, or whose answer is
   not the position sent, states the index whole again, so an answer lost after the step applied cannot lose a later step. A

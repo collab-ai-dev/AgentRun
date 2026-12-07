@@ -450,6 +450,7 @@ fn every_node_table_round_trips() {
             assert_eq!(view.custody("attempt-1")?, Some(custody.clone()));
             assert_eq!(view.custody_page("", 10)?, vec![custody.clone()]);
             assert!(view.custody_page("attempt-1", 10)?.is_empty());
+            assert!(view.custody_released_before(i64::MAX, 10)?.is_empty());
             assert_eq!(
                 view.custody_checkpoint(&other)?,
                 Some(custody_checkpoint.clone())
@@ -493,6 +494,31 @@ fn every_node_table_round_trips() {
             .phase,
         "uploading"
     );
+
+    // A released custody leaves the page of those owed and is found past its retention.
+    let released = CustodyRow {
+        attempt_id: "attempt-2".to_owned(),
+        phase: "released".to_owned(),
+        updated_at_ms: 30,
+        released_at_ms: Some(30),
+        body: body(json!({"holder": "peer"})),
+    };
+    store
+        .node()
+        .write(WriterUse::Handoffs, |txn| txn.put_custody(&released))
+        .unwrap();
+    store
+        .node()
+        .read(|view| {
+            assert_eq!(view.custody_page("", 10)?, vec![custody.clone()]);
+            assert!(view.custody_released_before(30, 10)?.is_empty());
+            assert_eq!(
+                view.custody_released_before(31, 10)?,
+                vec![released.clone()]
+            );
+            Ok(())
+        })
+        .unwrap();
 
     // A kept copy goes with its artifact; custody checkpoints go with their custody.
     store

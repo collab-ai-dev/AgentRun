@@ -806,15 +806,7 @@ impl<D: Driver + 'static> Engine<D> {
                 return;
             }
         };
-        let mut named = BTreeSet::new();
-        for head in &heads {
-            if let Ok(record) = decode_head(head) {
-                if let Ok(document) = record.document() {
-                    named.extend(document.lowers.iter().map(|lower| lower.name.to_string()));
-                }
-                named.extend(record.objects.into_iter().map(|object| object.name));
-            }
-        }
+        let named = head_names(&heads);
         for candidate in candidates {
             if !named.contains(&candidate.digest) && owned_by_unfinished(core, &candidate) {
                 continue;
@@ -839,6 +831,21 @@ impl<D: Driver + 'static> Engine<D> {
             }
         }
     }
+}
+
+/// The names of the objects `heads` hold: each head's own and the lower layers its document
+/// references.
+pub(crate) fn head_names(heads: &[RootfsHeadRow]) -> BTreeSet<String> {
+    let mut named = BTreeSet::new();
+    for head in heads {
+        if let Ok(record) = decode_head(head) {
+            if let Ok(document) = record.document() {
+                named.extend(document.lowers.iter().map(|lower| lower.name.to_string()));
+            }
+            named.extend(record.objects.into_iter().map(|object| object.name));
+        }
+    }
+    named
 }
 
 /// How an export ended.

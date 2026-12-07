@@ -45,7 +45,7 @@ pub const PEER_EXTENT: u64 = 4 << 20;
 pub const PEER_FETCHES: usize = 2;
 
 /// The marker a cancel leaves in an attempt's directory.
-pub const CANCELLED: &str = "cancelled";
+pub const CANCELLED: &str = agentrun_node_channel::records::peer::IMPORT_CANCELLED;
 /// The request an attempt is bound to.
 pub const ORDER: &str = "order.json";
 

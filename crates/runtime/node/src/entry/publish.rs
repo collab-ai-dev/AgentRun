@@ -1589,6 +1589,46 @@ fn learn_held<D: Driver + 'static>(core: &Core<D>, record: &JobRecord) {
     }
 }
 
+/// The names, under the publication store, the node's publications hold (`objects/<name>` of
+/// every copy a root binds, `roots/<digest>` of a handoff's kept root), and whether a job still
+/// owes work, whose objects no record names yet.
+pub(crate) fn published_names<D: Driver + 'static>(
+    core: &Core<D>,
+) -> Result<(std::collections::BTreeSet<String>, bool)> {
+    let rows = core
+        .store
+        .node()
+        .read(|view| {
+            let mut rows = Vec::new();
+            for phase in JobPhase::ALL {
+                rows.extend(view.publication_intents_in(phase.as_str())?);
+            }
+            Ok(rows)
+        })
+        .context(StoreSnafu)?;
+    let mut names = std::collections::BTreeSet::new();
+    let mut owed = false;
+    for row in &rows {
+        let job = Job::of(row)?;
+        owed |= JobPhase::OWED.contains(&job.phase);
+        names.extend(
+            job.record
+                .copies
+                .iter()
+                .map(|copy| format!("objects/{}", copy.name)),
+        );
+        if let Some(root) = job
+            .record
+            .held_root
+            .as_deref()
+            .and_then(|root| agentrun_identity::ObjectDigest::parse(root).ok())
+        {
+            names.insert(format!("roots/{root}"));
+        }
+    }
+    Ok((names, owed))
+}
+
 /// Learns the manifest of every row published, readied or not, as held; answers how many rows
 /// it read.
 pub(crate) fn learn_published<D: Driver + 'static>(core: &Core<D>) -> usize {

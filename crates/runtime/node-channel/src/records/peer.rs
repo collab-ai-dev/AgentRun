@@ -18,6 +18,9 @@ pub const MAX_IMPORT_DEPTH: u32 = 1_024;
 pub const MAX_IMPORT_DOCUMENT_BYTES: u64 = 16 << 20;
 /// The furthest ahead an import's deadline may be.
 pub const MAX_IMPORT_AHEAD: Duration = Duration::from_secs(30 * 60);
+/// The permanent marker a cancel writes in an import's attempt directory: no request of the
+/// attempt runs past it.
+pub const IMPORT_CANCELLED: &str = "cancelled";
 
 /// One named peer: its endpoint, its incarnation and the addresses it is dialed at.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

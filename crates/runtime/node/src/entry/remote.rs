@@ -975,20 +975,49 @@ impl<D: Driver + 'static> Engine<D> {
     /// Imports the closure of `import`'s checkpoint from the named peer before a restore reads
     /// it: the remote process fetches the root, the chain documents and every object from that
     /// peer alone, and the node hard-links the verified objects into its publication store,
-    /// which every read of the node finds before an origin. Answers how the import ended; a
-    /// failure leaves the restore to read the closure from the durable origin.
+    /// which every read of the node finds before an origin. The import is in custody from
+    /// before it is asked until a sweep releases it; it is answered only once journaled `held`.
+    /// Answers how the import ended; a failure leaves the restore to read the closure from the
+    /// durable origin.
     pub fn import_from_peer(
         &self,
         import: &agentrun_node_channel::records::peer::PeerImport,
     ) -> Result<agentrun_node_channel::records::peer::PeerImported> {
+        use crate::entry::custody::{CustodyPhase, CustodyRecord, attempt_dir, to_link};
         let core = &self.core;
         core.check_alive()?;
-        let imported = core.remote.import_peer(import).map_err(|error| {
-            Core::<D>::subsystem("remote process", "import a closure from a peer", error)
-        })?;
+        let attempt = import.attempt;
+        let mut record = CustodyRecord {
+            artifact: import.artifact,
+            manifest: import.manifest,
+            root: import.root,
+            holder: import.holder.clone(),
+            linked: Vec::new(),
+            settlement: None,
+        };
+        core.journal_custody(attempt, CustodyPhase::Importing, &record)?;
+        let imported = match core.remote.import_peer(import) {
+            Ok(imported) => imported,
+            Err(error) => {
+                core.abandon_import(attempt, &record);
+                return Err(Core::<D>::subsystem(
+                    "remote process",
+                    "import a closure from a peer",
+                    error,
+                ));
+            }
+        };
         if let Some(root) = &core.settings.peer_imports {
-            let attempt = root.join("attempts").join(import.attempt.to_string());
+            let attempt = attempt_dir(root, import.attempt);
             let published = core.settings.data_dir.join("published");
+            // What the install links is journaled before it links it.
+            record.linked = to_link(&attempt, &published, &imported.root);
+            if let Err(error) =
+                core.journal_custody(import.attempt, CustodyPhase::Importing, &record)
+            {
+                core.abandon_import(import.attempt, &record);
+                return Err(error);
+            }
             let objects = install_imported(&attempt.join("objects"), &published.join("objects"));
             install_imported_documents(&attempt, &published, &imported.root);
             // The import holds its closure for the node's peers as a publication would, and
@@ -1003,6 +1032,9 @@ impl<D: Driver + 'static> Engine<D> {
             );
             core.held.learn(manifest, objects, None);
         }
+        // An install not journaled `held` is no grant: its row stays `importing`, which a sweep
+        // cancels and releases once stale.
+        core.journal_custody(attempt, CustodyPhase::Held, &record)?;
         Ok(imported)
     }
 
