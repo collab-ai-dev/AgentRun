@@ -116,7 +116,7 @@ impl StartAssembly for SimAssembly {
         checkpoint: &Path,
         saved: &VmDescription,
         _process: Option<BackendId>,
-        _memory: Option<&agentrun_node::flat::MappedImage>,
+        _memory: agentrun_node::flat::PlannedMemory<'_>,
     ) -> Result<LaidOutRestore, BoxError> {
         self.runs.lock().insert(sandbox, (generation.0, true));
         Ok(LaidOutRestore {
