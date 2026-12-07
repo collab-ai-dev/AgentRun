@@ -343,7 +343,7 @@ fn the_disks_a_distribution_asked_are_taken_back_after_those_restores_noted() {
 
 #[test]
 fn a_start_that_read_the_served_record_before_a_settle_opens_the_device_bare() {
-    let (node, remote, disk, shown, drive) = served_checkpoint(false);
+    let (node, remote, disk, _, drive) = served_checkpoint(false);
     let engine = node.engine();
     restore(&node, &remote, &disk);
     let directory = closure_dir(&node, remote.artifact_id);
@@ -355,10 +355,14 @@ fn a_start_that_read_the_served_record_before_a_settle_opens_the_device_bare() {
     super::rewrite_served(&directory, &before).unwrap();
     let served = restore(&node, &remote, &disk);
     assert_eq!(node.backings.roots.lock().len(), 2, "the start is served");
-    // Reading a writer over a block device base needs Linux.
-    if cfg!(target_os = "linux") {
-        assert!(read_disk(&node, served, drive, shown.len()) == shown);
-    }
+    // Its writer stands on the served device itself, not on the chain the settle laid out. (The
+    // fake's device is a plain file, which no writer reads through as a block device.)
+    let writer = std::fs::read(node.run_dir_of(served).join(writer_name(drive))).unwrap();
+    let header = agentrun_cow::DeltaHeader::decode(&writer[..4096]).unwrap();
+    assert_eq!(
+        header.parent_kind,
+        agentrun_cow::delta::ParentKind::DeviceDescriptor
+    );
 }
 
 #[test]

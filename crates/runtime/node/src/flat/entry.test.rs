@@ -92,10 +92,12 @@ fn an_entry_is_incomplete_unless_its_image_is_the_file_it_names() {
     fs::write(&image, vec![0u8; 4096]).unwrap();
     fs::set_permissions(&image, fs::Permissions::from_mode(0o444)).unwrap();
     assert!(!entry.complete(&dir, image_id(1)));
-    // The same length in another file: another inode.
-    fs::remove_file(&image).unwrap();
-    fs::write(&image, vec![0u8; 2 * 4096]).unwrap();
-    fs::set_permissions(&image, fs::Permissions::from_mode(0o444)).unwrap();
+    // The same length in another file: another inode. It is written beside the image and
+    // renamed over it, since a filesystem may give a new file the number of one just removed.
+    let other = dir.join("other");
+    fs::write(&other, vec![0u8; 2 * 4096]).unwrap();
+    fs::set_permissions(&other, fs::Permissions::from_mode(0o444)).unwrap();
+    fs::rename(&other, &image).unwrap();
     assert!(!entry.complete(&dir, image_id(1)));
     // Gone.
     fs::remove_file(&image).unwrap();
