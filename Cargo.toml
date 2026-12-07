@@ -264,6 +264,11 @@ opt-level = 3
 debug = "line-tables-only"
 strip = "none"
 
+# Line tables keep file:line in backtraces and panics while cutting the debug-info bulk of every
+# target dir (several agents build in parallel, each with its own target dir).
+[profile.dev]
+debug = "line-tables-only"
+
 # Tests hash whole simulated disks; an unoptimized SHA-256 makes the acceptance scenarios crawl in debug builds.
 [profile.dev.package.sha2]
 opt-level = 3
