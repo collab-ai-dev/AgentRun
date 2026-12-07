@@ -240,6 +240,18 @@ pub(crate) struct Hydration {
     creates: Mutex<(usize, Option<Instant>)>,
 }
 
+impl Hydration {
+    /// The memory chains of the startup checkpoints pushed here.
+    pub(crate) fn pushed_chains(&self) -> Vec<ChainIdentity> {
+        self.state
+            .lock()
+            .held
+            .iter()
+            .filter_map(HeldStartup::memory_chain)
+            .collect()
+    }
+}
+
 /// How long after the last create ends starts stay hot.
 const STARTS_COOL: Duration = Duration::from_millis(100);
 

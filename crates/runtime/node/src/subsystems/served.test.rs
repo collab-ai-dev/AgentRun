@@ -49,10 +49,10 @@ fn a_run_opens_its_backings_and_closes_them_when_its_vmm_exits() {
     let closure = closure();
     assert!(!runs.holds(sandbox(), generation));
     let node = runs
-        .open_memory(sandbox(), generation, &closure, Playback::default())
+        .open_memory(sandbox(), generation, &closure, Playback::default(), None)
         .unwrap()
         .unwrap();
-    assert_eq!(runs.memory_node(sandbox(), generation), Some(node));
+    assert_eq!(runs.memory_node(sandbox(), generation), Some(node.node));
     // The run holds its backings from its layout, before any VMM runs it.
     assert!(runs.holds(sandbox(), generation));
     assert!(!runs.holds(sandbox(), ExecutionGeneration(4)));
@@ -113,6 +113,7 @@ fn a_closure_with_no_memory_chain_opens_no_memory_backing() {
             ExecutionGeneration(1),
             &closure,
             Playback::default(),
+            None,
         )
         .unwrap()
         .is_none()

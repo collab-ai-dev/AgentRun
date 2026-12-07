@@ -354,6 +354,375 @@ fn a_served_closure_whose_chain_is_decoded_here_maps_the_image_and_opens_no_memo
     assert_eq!((view[0].chain, view[0].leases), (Some(chain), 1));
 }
 
+/// A served closure whose memory chain is two generations (7, then 9) over a chain of its first
+/// alone, of which the node decoded an image: the closure's chain, the closure and its disk.
+fn served_over_a_prefix_image(
+    node: &FakeNode,
+) -> (
+    agentrun_identity::ChainIdentity,
+    RemoteCheckpoint,
+    RemoteDisk,
+) {
+    node.remote.serves_flattens.store(true, Ordering::SeqCst);
+    let engine = node.engine();
+    let base = crate::testing::memory_chain(node, true, &[7]);
+    engine.core.flat_builds.note(base, crate::testing::tenant());
+    assert_eq!(engine.build_flat(&|| false).built, 1);
+    let chain = crate::testing::memory_chain(node, true, &[7, 9]);
+    // The origin holds the chain's objects, which a publication over it holds whole first.
+    let objects = node.settings.data_dir.join("published").join("objects");
+    for entry in std::fs::read_dir(&objects).unwrap().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        node.remote.objects.lock().insert(name, entry.path());
+    }
+    let (mut remote, disk, _) = published_served(node);
+    let manifest = engine.core.chain_document(chain).unwrap().0;
+    if let Some(served) = remote.served.as_mut() {
+        served.memory = Some(ServedChain {
+            document: agentrun_identity::ObjectDigest::from_bytes(*chain.as_bytes()),
+            manifest,
+        });
+    }
+    (chain, remote, disk)
+}
+
+/// Writes `byte` into page `page` of the memory writer at `path` as a VMM's diff does.
+fn write_memory_page(path: &std::path::Path, page: u64, byte: u8) {
+    use std::os::unix::fs::FileExt;
+    let file = std::fs::File::options().write(true).open(path).unwrap();
+    let header = agentrun_cow::DeltaHeader::decode(&std::fs::read(path).unwrap()[..4096]).unwrap();
+    file.write_all_at(&[byte; 4096], header.payload_offset() + page * 4096)
+        .unwrap();
+    file.write_all_at(&[1], 4096 + page).unwrap();
+}
+
+#[test]
+fn a_served_closure_over_an_image_of_its_older_generations_maps_the_newer_from_a_part_device() {
+    let node = FakeNode::served_layered();
+    let (chain, remote, disk) = served_over_a_prefix_image(&node);
+    let engine = node.engine();
+    let id = sandbox();
+    let created = engine
+        .create_from_published(
+            remote_request(&node, id, &remote),
+            remote.clone(),
+            vec![disk.clone()],
+        )
+        .unwrap();
+    assert_eq!(created.sandbox.state(), NodeState::Running);
+    // One memory backing: the device of the part of the newer generation, over the image the
+    // run links.
+    let memory = node.backings.memory.lock().clone();
+    assert_eq!(memory.len(), 1);
+    let device = memory[0].device.clone().unwrap();
+    let part = device.part.clone().unwrap();
+    assert_eq!(
+        (part.chain, part.first, part.last),
+        (
+            agentrun_identity::ObjectDigest::from_bytes(*chain.as_bytes()).to_string(),
+            1,
+            1
+        )
+    );
+    let local = node.local.clone().unwrap();
+    let run = local.run_dir(id, agentrun_identity::ExecutionGeneration(1));
+    assert_eq!(
+        device.base.as_deref().and_then(std::path::Path::parent),
+        Some(run.as_path())
+    );
+    // The run's chain: the part's descriptor over the image, the device beside it; the VMM is
+    // lent the device in the descriptor's place.
+    let head = crate::flat::part_name(chain, 1, 1);
+    let header =
+        agentrun_cow::DeltaHeader::decode(&std::fs::read(run.join(&head)).unwrap()[..4096])
+            .unwrap();
+    assert_eq!(
+        header.part_kind,
+        agentrun_cow::delta::PartKind::RemoteDescriptor
+    );
+    assert_eq!(
+        (header.parent_kind, header.parent_name.as_str()),
+        (agentrun_cow::delta::ParentKind::RawFile, "memory.base")
+    );
+    let lent = node.host.restored_layers();
+    assert_eq!(lent.len(), 1);
+    let (base, layers, runs) = &lent[0];
+    assert_eq!(base, &run.join("memory.base"));
+    assert_eq!(layers, &vec![run.join("memory.part.0.dev")]);
+    let table =
+        agentrun_cow::RunTable::decode(&std::fs::read(runs.as_ref().unwrap()).unwrap()).unwrap();
+    assert_eq!(table.layers, 1);
+    // The part owns every page: one packed range from the device's start.
+    assert!(
+        table
+            .runs
+            .iter()
+            .all(|run| run.source == agentrun_cow::RunSource::Layer(1) && run.offset == run.first),
+        "{table:?}"
+    );
+    // The settling loop is asked for the part's copy.
+    let due = engine
+        .core
+        .flat_builds
+        .due(std::time::Instant::now() + std::time::Duration::from_secs(3600));
+    assert!(due.iter().any(|wanted| wanted.chain == chain), "{due:?}");
+
+    // A snapshot: the guest wrote pages 0 and 2, and the seal's merge joins page 1 between
+    // them and page 3 after them into one run, each read from the part's device.
+    write_memory_page(&run.join("memory.cow"), 0, 0xA0);
+    write_memory_page(&run.join("memory.cow"), 2, 0xA2);
+    let artifact = engine
+        .snapshot(
+            id,
+            crate::SnapshotRequest {
+                mutation: crate::testing::mutation(),
+                hook_timeout_ms: None,
+            },
+        )
+        .unwrap()
+        .artifact_id;
+    let record = crate::entry::create::load_checkpoint(&engine.core, &artifact).unwrap();
+    let held: crate::subsystems::HeldChains =
+        serde_json::from_value(record.disk_chain.clone().unwrap()).unwrap();
+    let hold = agentrun_chains::Hold::open(local.delta_root(), &held.hold).unwrap();
+    let held_head = held.memory.clone().unwrap();
+    let held_chain = hold.chain(&held_head).unwrap();
+    assert_eq!(
+        held_chain.sealed()[1].name,
+        head,
+        "the part lies under the layer"
+    );
+    let newest = std::fs::read(hold.dir().join(&held_chain.sealed()[0].name)).unwrap();
+    let sealed = agentrun_cow::SealedDelta::decode(&newest).unwrap();
+    assert_eq!(
+        sealed
+            .map()
+            .owned()
+            .map(|(page, _)| page)
+            .collect::<Vec<_>>(),
+        vec![0, 1, 2, 3]
+    );
+    for (page, byte) in [(0usize, 0xA0u8), (1, 9), (2, 0xA2), (3, 9)] {
+        let at = sealed.header().payload_offset() as usize + page * 4096;
+        assert!(
+            newest[at..at + 4096].iter().all(|b| *b == byte),
+            "page {page} holds {byte:#x}"
+        );
+    }
+
+    // Its publication stops at the part: one generation over the closure's chain, holding the
+    // pages the guest's layer owns.
+    engine
+        .ensure_publication(crate::entry::publish::tests::order(
+            artifact,
+            agentrun_identity::OperationId::new_create(),
+        ))
+        .unwrap();
+    engine.turn_publication(artifact).unwrap();
+    let steps = node.publisher.state.lock().steps.clone();
+    let sealed_chain = steps
+        .iter()
+        .find_map(|step| {
+            step["memory"]["sealed"]["chain"]
+                .as_str()
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| panic!("a sealed memory plan: {steps:#?}"));
+    let published = agentrun_identity::ChainIdentity::parse(&sealed_chain).unwrap();
+    let (_, document) = engine.core.chain_document(published).unwrap();
+    assert_eq!(document.generations.len(), 3);
+    assert_eq!(document.generations[2].owned_pages, 4);
+
+    // A fork of the snapshot stands on its own base and the part from its device: the guest's
+    // layer above the part's device. The restore asks the build for the part's copy again.
+    engine.core.flat_builds.ended(
+        chain,
+        crate::flat::BuildEnd::Built,
+        std::time::Instant::now(),
+    );
+    let fork = sandbox();
+    let mut request = node.boot_request(fork);
+    request.source = StartSource::Checkpoint {
+        artifact_id: artifact,
+    };
+    engine.create(request.clone()).unwrap();
+    let memory = node.backings.memory.lock().clone();
+    assert_eq!(memory.len(), 2);
+    let fork_run = local.run_dir(fork, agentrun_identity::ExecutionGeneration(1));
+    let device = memory[1].device.clone().unwrap();
+    assert_eq!(
+        (device.part.clone().unwrap().first, device.base.clone()),
+        (1, Some(fork_run.join("memory.base")))
+    );
+    let due = engine
+        .core
+        .flat_builds
+        .due(std::time::Instant::now() + std::time::Duration::from_secs(3600));
+    assert!(due.iter().any(|wanted| wanted.chain == chain), "{due:?}");
+    let lent = node.host.restored_layers();
+    let (base, layers, _) = lent.last().unwrap();
+    assert_eq!(base, &fork_run.join("memory.base"));
+    assert_eq!(
+        layers,
+        &vec![
+            fork_run.join(&held_chain.sealed()[0].name),
+            fork_run.join("memory.part.0.dev")
+        ]
+    );
+
+    // The settling loop fills the part, and the next restore of the chain maps the copy with
+    // no device.
+    assert_eq!(engine.build_flat(&|| false).built, 1);
+    assert!(engine.core.parts.find(chain, 1, 1).is_some());
+    let next = sandbox();
+    engine
+        .create_from_published(
+            remote_request(&node, next, &remote),
+            remote.clone(),
+            vec![disk],
+        )
+        .unwrap();
+    assert_eq!(
+        node.backings.memory.lock().len(),
+        2,
+        "no device for the copy"
+    );
+    let lent = node.host.restored_layers();
+    let (_, layers, _) = lent.last().unwrap();
+    let copy = local
+        .run_dir(next, agentrun_identity::ExecutionGeneration(1))
+        .join(&head);
+    assert_eq!(layers, &vec![copy]);
+    // So does the next fork of the snapshot: the copy in the descriptor's place.
+    let again = sandbox();
+    request.sandbox_id = again;
+    engine.create(request).unwrap();
+    assert_eq!(
+        node.backings.memory.lock().len(),
+        2,
+        "no device for the copy"
+    );
+    let again_run = local.run_dir(again, agentrun_identity::ExecutionGeneration(1));
+    let lent = node.host.restored_layers();
+    let (_, layers, runs) = lent.last().unwrap();
+    assert_eq!(
+        layers,
+        &vec![
+            again_run.join(&held_chain.sealed()[0].name),
+            again_run.join(&head)
+        ]
+    );
+    use std::os::unix::fs::MetadataExt;
+    assert_eq!(
+        std::fs::metadata(again_run.join(&head)).unwrap().ino(),
+        std::fs::metadata(&engine.core.parts.find(chain, 1, 1).unwrap().path)
+            .unwrap()
+            .ino()
+    );
+    // Its run table maps the copy's payload, not a device's packing.
+    let table =
+        agentrun_cow::RunTable::decode(&std::fs::read(runs.as_ref().unwrap()).unwrap()).unwrap();
+    assert_eq!(table.layers, 2);
+}
+
+/// A held chain over a part whose base was a device, as a capture over a template pushed here
+/// holds it: a fork maps an image of the generations below the part in the device's place, with
+/// the part from its device over it, then its filled copy once the build filled one.
+#[test]
+fn a_held_chain_over_a_part_on_a_device_maps_an_image_of_the_generations_below_it() {
+    use std::os::unix::fs::MetadataExt;
+    let node = FakeNode::served_layered();
+    let (chain, remote, disk) = served_over_a_prefix_image(&node);
+    let engine = node.engine();
+    let id = sandbox();
+    engine
+        .create_from_published(remote_request(&node, id, &remote), remote, vec![disk])
+        .unwrap();
+    let artifact = engine
+        .snapshot(
+            id,
+            crate::SnapshotRequest {
+                mutation: crate::testing::mutation(),
+                hook_timeout_ms: None,
+            },
+        )
+        .unwrap()
+        .artifact_id;
+    let local = node.local.clone().unwrap();
+    let record = crate::entry::create::load_checkpoint(&engine.core, &artifact).unwrap();
+    let held: crate::subsystems::HeldChains =
+        serde_json::from_value(record.disk_chain.clone().unwrap()).unwrap();
+    let hold = agentrun_chains::Hold::open(local.delta_root(), &held.hold).unwrap();
+    let head = crate::flat::part_name(chain, 1, 1);
+    let descriptor = hold.dir().join(&head);
+    let bytes = std::fs::read(&descriptor).unwrap();
+    let sealed = agentrun_cow::SealedDelta::decode(&bytes).unwrap();
+    let mut header = sealed.header().clone();
+    header.parent_kind = agentrun_cow::delta::ParentKind::DeviceDescriptor;
+    std::fs::remove_file(&descriptor).unwrap();
+    agentrun_cow::file::write_descriptor(&descriptor, &header, sealed.map()).unwrap();
+    let offer = engine
+        .core
+        .plan_under_part(std::path::Path::new(&record.directory))
+        .unwrap();
+    assert_eq!((offer.generations, offer.under_hold), (1, true));
+    assert!(offer.part.is_none());
+
+    let fork = sandbox();
+    let mut request = node.boot_request(fork);
+    request.source = StartSource::Checkpoint {
+        artifact_id: artifact,
+    };
+    engine.create(request.clone()).unwrap();
+    let run = local.run_dir(fork, agentrun_identity::ExecutionGeneration(1));
+    // The part device stands over the image the run links, not over a device of its own.
+    let memory = node.backings.memory.lock().clone();
+    let device = memory.last().unwrap().device.clone().unwrap();
+    assert_eq!(device.base, Some(run.join("memory.base")));
+    let link = run.join(format!("flat-memory-{}", offer.id));
+    assert_eq!(
+        std::fs::metadata(run.join("memory.base")).unwrap().ino(),
+        std::fs::metadata(&link).unwrap().ino()
+    );
+    assert_eq!(
+        std::fs::metadata(&link).unwrap().ino(),
+        std::fs::metadata(&offer.image).unwrap().ino()
+    );
+    let restamped =
+        agentrun_cow::DeltaHeader::decode(&std::fs::read(run.join(&head)).unwrap()[..4096])
+            .unwrap();
+    assert_eq!(
+        restamped.parent_kind,
+        agentrun_cow::delta::ParentKind::RawFile
+    );
+    let lent = node.host.restored_layers();
+    let (base, layers, _) = lent.last().unwrap();
+    assert_eq!(base, &run.join("memory.base"));
+    assert_eq!(layers.last(), Some(&run.join("memory.part.0.dev")));
+
+    // Once the build filled the part, the next fork maps the copy over the image: no device.
+    assert_eq!(engine.build_flat(&|| false).built, 1);
+    let devices = node.backings.memory.lock().len();
+    let again = sandbox();
+    request.sandbox_id = again;
+    engine.create(request).unwrap();
+    assert_eq!(
+        node.backings.memory.lock().len(),
+        devices,
+        "no device for the copy"
+    );
+    let run = local.run_dir(again, agentrun_identity::ExecutionGeneration(1));
+    let lent = node.host.restored_layers();
+    let (_, layers, _) = lent.last().unwrap();
+    assert_eq!(layers.last(), Some(&run.join(&head)));
+    assert_eq!(
+        std::fs::metadata(run.join(&head)).unwrap().ino(),
+        std::fs::metadata(&engine.core.parts.find(chain, 1, 1).unwrap().path)
+            .unwrap()
+            .ino()
+    );
+}
+
 #[test]
 fn a_checkpoint_captured_over_a_served_closure_is_not_planned_as_the_closure_s_chain() {
     let node = FakeNode::served();

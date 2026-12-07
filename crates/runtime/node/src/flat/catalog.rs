@@ -60,6 +60,13 @@ pub struct Offer {
     /// Where the image holds a prefix of the chain: the filled part of the chain's newer
     /// generations a restore lays over it. None for an image of the whole chain.
     pub part: Option<crate::flat::FilledPart>,
+    /// Where the image holds a prefix of the chain and the node holds no filled part: the remote
+    /// part of the newer generations a restore maps from its device over the image.
+    pub remote: Option<crate::flat::RemotePart>,
+    /// The image is of the generations below the remote part a checkpoint's held chain lies
+    /// over: the restore lays the held chain over it, `part` the part's filled copy where the
+    /// node holds one.
+    pub under_hold: bool,
 }
 
 /// An installed image.
@@ -322,6 +329,8 @@ impl FlatCatalog {
                 generations: entry.generations.len(),
                 read_first: entry.read_first.clone(),
                 part: None,
+                remote: None,
+                under_hold: false,
             })
     }
 

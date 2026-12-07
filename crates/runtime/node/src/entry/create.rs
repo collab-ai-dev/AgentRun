@@ -939,6 +939,12 @@ impl<D: Driver + 'static> Engine<D> {
             _ => options,
         };
         let directory = std::path::PathBuf::from(&checkpoint.directory);
+        // A published closure the remote process serves is the chain its record names. A
+        // checkpoint captured over such a closure carries the record too, but its memory is its
+        // own: its chain is not the closure's.
+        let fetched = crate::entry::remote::is_fetched_closure(&directory)
+            .then(|| served_chain(&directory))
+            .flatten();
         // The plan of the checkpoint's memory: a flat image of its whole chain where the node
         // holds one, leased before the admission. A checkpoint creates restore from is a base:
         // one restored with no image is wanted by the build.
@@ -949,23 +955,34 @@ impl<D: Driver + 'static> Engine<D> {
             // A checkpoint whose publication made a chain of its own image is that chain: its
             // restores map the image the publication linked, and read its first reads ahead.
             .or_else(|| crate::entry::publish::own_chain(core, &artifact_id))
-            // A published closure the remote process serves is the chain its record names: its
-            // restores map an image decoded here, where one is. A checkpoint captured over such a
-            // closure carries the record too, but its memory is its own: its chain is not the
-            // closure's.
-            .or_else(|| {
-                crate::entry::remote::is_fetched_closure(&directory)
-                    .then(|| served_chain(&directory))
-                    .flatten()
-            });
+            // A served closure's restores map an image decoded here, where one is.
+            .or(fetched);
         // The part an inbound running handoff's rounds filled is sealed before the plan.
         if let Some(chain) = chain {
             crate::entry::round_part::finish(core, artifact_id, chain);
         }
-        let flat = core.plan_flat(chain);
-        if let (Some(chain), None) = (chain, &flat) {
+        // A served closure may map its chain's newest generations from a part device of the
+        // remote process: over an image of the older ones here, or over the device of a template
+        // pushed here that holds them.
+        let part_device = chain.is_some()
+            && fetched == chain
+            && core.assembly.lays_parts()
+            && core.assembly.serves_remote();
+        let flat = core.plan_flat_over(chain, part_device);
+        let template_part = match (&flat, chain) {
+            (None, Some(chain)) if part_device => core.template_part(chain),
+            _ => None,
+        };
+        // A chain the restore maps from a device is wanted by the build: its image, or the
+        // filled copy of its part over the image of its older generations.
+        if let Some(chain) = chain
+            && flat.as_ref().is_none_or(|offer| offer.remote.is_some())
+        {
             core.flat_builds.note(chain, request.sandbox_id.tenant());
         }
+        // A held chain over a part whose base was a device maps an image of the generations
+        // below the part in the device's place, where one is offered.
+        let flat = flat.or_else(|| core.plan_under_part(&directory));
         let Some(saved) = crate::restore::describe(core, &directory) else {
             return Err(EngineError::ArtifactUnavailable {
                 what: format!("the files of checkpoint {artifact_id} are gone"),
@@ -1100,6 +1117,7 @@ impl<D: Driver + 'static> Engine<D> {
             cancel: attempt.cancel_flag(),
             after_restore: checkpoint.after_restore && warm.is_none(),
             class: Some(request.class),
+            part: template_part,
         };
         // A checkpoint of the disks alone is booted, not restored: its boot record comes with it.
         let restored = match crate::entry::disk_pause::DiskCheckpoint::read(&directory) {

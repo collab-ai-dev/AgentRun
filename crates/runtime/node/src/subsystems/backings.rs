@@ -22,8 +22,8 @@ use agentrun_identity::SandboxId;
 use agentrun_net::channel::frames::{FrameReader, send_frame};
 use agentrun_node_channel::records::backing::{
     DiskReadRecord, MEMORY_DEVICE, MEMORY_READS, MemoryBackingOwner, MemoryBackingSpec,
-    MemoryReadRecord, PresentedMemoryDevice, ROOT_OWNER, ROOT_READS, RootfsBackingOwner,
-    RootfsBackingSpec,
+    MemoryReadRecord, PART_DESCRIPTOR, PresentedMemoryDevice, ROOT_OWNER, ROOT_READS,
+    RootfsBackingOwner, RootfsBackingSpec,
 };
 use agentrun_node_channel::remote::v1 as wire;
 use agentrun_node_channel::{ContractVersion, encode_frame};
@@ -364,6 +364,11 @@ pub struct ServedMemory {
     pub backing: u64,
     /// The memory device's node.
     pub node: PathBuf,
+    /// A part device's descriptor, as the remote process wrote it: the part's map.
+    pub descriptor: Option<PathBuf>,
+    /// The node of the device of the generations below a part, where the part's device
+    /// presents its base too.
+    pub base: Option<PathBuf>,
     /// What the run keeps open.
     pub hold: Box<dyn BackingHold>,
 }
@@ -575,9 +580,40 @@ impl ServedBackings for RemoteBackings {
                 false,
             )));
         };
+        // A part's device presents the part's descriptor beside its record, and the device of
+        // its base where the spec names no base the node maps.
+        let part = spec.device.as_ref().filter(|device| device.part.is_some());
+        let descriptor = part.map(|_| spec.state_dir.join(PART_DESCRIPTOR));
+        let over_device = part.is_some_and(|asked| asked.base.is_none());
+        let base = over_device.then(|| device.base.clone()).flatten();
+        let missing = if descriptor
+            .as_ref()
+            .is_some_and(|path| std::fs::symlink_metadata(path).is_err())
+        {
+            Some("a part's device presents no descriptor")
+        } else if over_device && base.is_none() {
+            Some("a part's device presents no device of its base")
+        } else {
+            None
+        };
+        if let Some(reason) = missing {
+            let _ = self.close(
+                BackingKind::Memory,
+                spec.sandbox,
+                spec.execution,
+                Some(opened.owner.backing),
+            );
+            return Err(BoxError::new(refused(
+                "a memory backing's open",
+                reason,
+                false,
+            )));
+        }
         Ok(ServedMemory {
             backing: opened.owner.backing,
             node: device.block_device,
+            descriptor,
+            base,
             hold: Box::new(RemoteHold {
                 connection: opened.connection,
                 _device: None,

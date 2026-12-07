@@ -46,6 +46,10 @@ pub(crate) struct RestoreInput<'a> {
     /// The class of the sandbox the restore starts, none for the class its checkpoint
     /// describes: a best-effort guest takes its class's reclaim age in its hello.
     pub class: Option<SandboxClass>,
+    /// The remote part of the checkpoint's chain the restore maps from a part device, over the
+    /// device of the generations below it that the part's device presents: a chain over a
+    /// template pushed here.
+    pub part: Option<crate::flat::RemotePart>,
 }
 
 /// A restore that failed.
@@ -161,7 +165,10 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
             input.checkpoint,
             &saved,
             process.id(),
-            guard.mapped(),
+            crate::flat::PlannedMemory {
+                image: guard.mapped(),
+                part: input.part.as_ref(),
+            },
         )
         .map_err(|error| {
             not_started(Core::<D>::subsystem(
@@ -188,6 +195,15 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
     };
     let seed = seed(core).map_err(unwind)?;
     let layered = core.assembly.memory_layers(input.sandbox, input.generation);
+    // A part the run maps from its device until a filled copy is held: its chain is wanted by
+    // the build, which fills the copy the next restore maps.
+    if let Some(part) = core
+        .assembly
+        .memory_part_device(input.sandbox, input.generation)
+        && core.parts.find(part.chain, part.first, part.last).is_none()
+    {
+        core.flat_builds.note(part.chain, input.sandbox.tenant());
+    }
     // A served closure's memory is the remote process's memory device, which the VMM maps.
     let device = match core.assembly.memory_device(input.sandbox, input.generation) {
         Some(node) => Some(

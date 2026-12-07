@@ -12,7 +12,7 @@ use agentrun_error::BoxError;
 use agentrun_identity::{BackendId, ExecutionGeneration, SandboxId};
 use agentrun_node_channel::records::RecordVersion;
 use agentrun_node_channel::records::backing::{
-    MemoryBackingSpec, MemoryDeviceSpec, Playback, RootfsBackingSpec,
+    DevicePart, MemoryBackingSpec, MemoryDeviceSpec, Playback, RootfsBackingSpec,
 };
 use ahash::AHashMap;
 use parking_lot::Mutex;
@@ -30,6 +30,30 @@ pub const MEMORY_DEVICE_IO_BYTES: u32 = 256 << 10;
 pub const FAULT_DEADLINE_MS: u64 = 30_000;
 /// The pages a memory device's playback warms at most (1 GiB).
 pub const PLAYBACK_BUDGET_PAGES: u64 = (1 << 30) / 4096;
+
+/// A part a run's memory device presents: generations `first` to `last` of the closure's memory
+/// chain, over `base` where the run maps a base of its own, else over the device of the
+/// generations below the part that the part's device presents.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PartOpen {
+    /// The chain's first generation the part holds.
+    pub first: u32,
+    /// Its last: the chain's newest.
+    pub last: u32,
+    /// The base the run maps under the part.
+    pub base: Option<PathBuf>,
+}
+
+/// The nodes of a run's memory devices.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MemoryNodes {
+    /// The device: the whole chain's, or a part's.
+    pub node: PathBuf,
+    /// A part's descriptor as the remote process wrote it.
+    pub descriptor: Option<PathBuf>,
+    /// The device of the generations below a part, where its device presents them.
+    pub base: Option<PathBuf>,
+}
 
 /// What one run stands on.
 #[derive(Debug, Default)]
@@ -119,7 +143,8 @@ impl ServedRuns {
         generation: ExecutionGeneration,
         closure: &ServedClosure,
         playback: Playback,
-    ) -> Result<Option<PathBuf>, BoxError> {
+        part: Option<&PartOpen>,
+    ) -> Result<Option<MemoryNodes>, BoxError> {
         let Some(chain) = &closure.memory else {
             return Ok(None);
         };
@@ -144,19 +169,27 @@ impl ServedRuns {
                 queue_depth: MEMORY_DEVICE_DEPTH,
                 max_io_bytes: MEMORY_DEVICE_IO_BYTES,
                 resume: None,
-                part: None,
-                base: None,
+                part: part.map(|part| DevicePart {
+                    chain: chain.document.to_string(),
+                    first: part.first,
+                    last: part.last,
+                }),
+                base: part.and_then(|part| part.base.clone()),
             }),
             playback,
             playback_install: None,
             playback_budget_pages: PLAYBACK_BUDGET_PAGES,
         })?;
-        let node = served.node.clone();
+        let nodes = MemoryNodes {
+            node: served.node.clone(),
+            descriptor: served.descriptor,
+            base: served.base,
+        };
         let mut runs = self.runs.lock();
         let run = runs.entry((sandbox, generation.0)).or_default();
         run.memory = Some((served.backing, served.node, served.hold));
         run.closure.get_or_insert_with(|| Arc::new(closure.clone()));
-        Ok(Some(node))
+        Ok(Some(nodes))
     }
 
     /// Each run that stands on backings, with the closure they serve, whether it maps the

@@ -151,6 +151,75 @@ fn artifact() -> ArtifactId {
     ArtifactId::new_v7(true, tenant())
 }
 
+/// A template pushed here whose chain is the older generations of a closure's chain: the
+/// restore maps the template's device under a part device of the newer generations, which the
+/// part device presents too, as the base it asks for none of.
+#[test]
+fn a_closure_over_a_template_pushed_here_asks_a_part_device_of_its_newer_generations() {
+    let pushed = pushed_with(&[7]);
+    let node = FakeNode::served_layered_with(|settings| {
+        settings.hydration_dirs = vec![settings.data_dir.join("hydrated")];
+    });
+    node.remote.serves_fills.store(true, Ordering::SeqCst);
+    *node.remote.fill_into.lock() = Some(node.settings.hydration_dirs[0].clone());
+    *node.remote.fill_objects.lock() = pushed.objects.clone();
+    let engine = node.engine();
+    let held = engine
+        .lay_out_startup(
+            artifact(),
+            DistributionLevel::Full,
+            Some(&pushed.served),
+            &[],
+        )
+        .unwrap();
+    engine.hold_startups(vec![held]);
+    let chain = memory_chain(&node, true, &[7, 9]);
+    let other = memory_chain(&node, true, &[8, 9]);
+    assert_eq!(
+        engine.core.template_part(chain),
+        Some(crate::flat::RemotePart {
+            chain,
+            first: 1,
+            last: 1
+        })
+    );
+    // A chain the template's is not the older generations of, or the template's own, has none.
+    assert_eq!(engine.core.template_part(other), None);
+    assert_eq!(engine.core.template_part(pushed.chain), None);
+
+    let mut served = pushed.served.clone();
+    served.memory = Some(ServedChain {
+        manifest: engine.core.chain_document(chain).unwrap().0,
+        document: ObjectDigest::from_bytes(*chain.as_bytes()),
+    });
+    let mut remote = node.publish_remote();
+    remote
+        .files
+        .retain(|file| file.name != crate::testing::MEMORY_FILE);
+    remote.holes = vec![(crate::testing::MEMORY_FILE.to_owned(), 1 << 20)];
+    remote.served = Some(served);
+    let id = crate::testing::sandbox();
+    let created =
+        engine.create_from_published(node.remote_request(id, &remote), remote, Vec::new());
+    let memory = node.backings.memory.lock().clone();
+    assert_eq!(memory.len(), 1);
+    let device = memory[0].device.clone().unwrap();
+    let part = device.part.unwrap();
+    assert_eq!(
+        (part.chain, part.first, part.last, device.base),
+        (
+            ObjectDigest::from_bytes(*chain.as_bytes()).to_string(),
+            1,
+            1,
+            None
+        )
+    );
+    // The fake's device is no block device: binding the base it presents refuses, and the
+    // device is closed.
+    assert!(created.is_err());
+    assert!(!node.backings.closed.lock().is_empty());
+}
+
 #[test]
 fn a_full_startup_s_chain_is_filled_whole_then_decoded_and_makes_no_job_after() {
     let pushed = pushed();

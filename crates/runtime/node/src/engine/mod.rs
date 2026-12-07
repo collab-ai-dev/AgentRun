@@ -1092,11 +1092,22 @@ impl<D: Driver + 'static> Core<D> {
         &self,
         chain: Option<agentrun_identity::ChainIdentity>,
     ) -> Option<crate::flat::Offer> {
+        self.plan_flat_over(chain, false)
+    }
+
+    /// [`Core::plan_flat`] for a restore that may map the chain's newest generations from a
+    /// part device (`part_device`): an image of the chain's older generations then serves with
+    /// the remote part of the newer ones where the node holds no filled copy of it.
+    pub(crate) fn plan_flat_over(
+        &self,
+        chain: Option<agentrun_identity::ChainIdentity>,
+        part_device: bool,
+    ) -> Option<crate::flat::Offer> {
         let chain = chain?;
         let offer = self
             .flat
             .offers_any()
-            .then(|| self.offer_of(chain))
+            .then(|| self.offer_of(chain, part_device))
             .flatten();
         if offer.is_none() {
             METRICS.flat_memory_misses_total.inc();
@@ -1149,7 +1160,11 @@ impl<D: Driver + 'static> Core<D> {
 
     /// The offered image of the whole chain `chain`, read from its document in the publication
     /// store.
-    fn offer_of(&self, chain: agentrun_identity::ChainIdentity) -> Option<crate::flat::Offer> {
+    fn offer_of(
+        &self,
+        chain: agentrun_identity::ChainIdentity,
+        part_device: bool,
+    ) -> Option<crate::flat::Offer> {
         let (_, document) = self.chain_document(chain)?;
         let generations = crate::flat::GenerationNames::of_chain(&document);
         let offer = self.flat.offer(&generations)?;
@@ -1162,11 +1177,69 @@ impl<D: Driver + 'static> Core<D> {
         if !self.assembly.lays_parts() {
             return None;
         }
-        let part = self.parts.find(chain, first, last)?;
-        Some(crate::flat::Offer {
-            part: Some(part),
+        match self.parts.find(chain, first, last) {
+            Some(part) => Some(crate::flat::Offer {
+                part: Some(part),
+                ..offer
+            }),
+            // The part from its device over the image: the mapped source of the older
+            // generations, and the device of the newer ones only.
+            None if part_device => Some(crate::flat::Offer {
+                remote: Some(crate::flat::RemotePart { chain, first, last }),
+                ..offer
+            }),
+            None => None,
+        }
+    }
+
+    /// The image of the generations below the remote part the held memory chain of `checkpoint`
+    /// lies over, where the part's base is a device: the restore maps the image in the device's
+    /// place, and the part's filled copy where the node holds one. None where no image holds
+    /// exactly those generations.
+    pub(crate) fn plan_under_part(
+        &self,
+        checkpoint: &std::path::Path,
+    ) -> Option<crate::flat::Offer> {
+        let part = self.assembly.held_part_over_device(checkpoint)?;
+        let (_, document) = self.chain_document(part.chain)?;
+        let generations = crate::flat::GenerationNames::of_chain(&document);
+        let below = generations.get(..usize::try_from(part.first).ok()?)?;
+        let offer = self.flat.offer(below)?;
+        (offer.generations == below.len()).then(|| crate::flat::Offer {
+            part: self.parts.find(part.chain, part.first, part.last),
+            remote: None,
+            under_hold: true,
             ..offer
         })
+    }
+
+    /// The remote part of `chain` above a template pushed here, which a restore maps from a part
+    /// device over the template's device: the generations from the first a pushed startup
+    /// checkpoint's memory chain does not hold to the chain's newest, where that chain is a
+    /// proper prefix of `chain` over the same memory. None where the node lays no part.
+    pub(crate) fn template_part(
+        &self,
+        chain: agentrun_identity::ChainIdentity,
+    ) -> Option<crate::flat::RemotePart> {
+        if !self.assembly.lays_parts() {
+            return None;
+        }
+        let (_, document) = self.chain_document(chain)?;
+        let generations = crate::flat::GenerationNames::of_chain(&document);
+        let held = self
+            .hydration
+            .pushed_chains()
+            .into_iter()
+            .filter(|pushed| *pushed != chain)
+            .filter_map(|pushed| {
+                let (_, template) = self.chain_document(pushed)?;
+                let below = crate::flat::GenerationNames::of_chain(&template);
+                (template.regions == document.regions && generations.starts_with(&below))
+                    .then_some(below.len())
+            })
+            .max()?;
+        let (first, last) = part_after(held, generations.len())?;
+        Some(crate::flat::RemotePart { chain, first, last })
     }
 
     /// Takes the lease of the image a restore's plan chose, before the start's admission. An

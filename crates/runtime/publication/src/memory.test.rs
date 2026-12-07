@@ -347,6 +347,18 @@ fn layers_over(
         fs::create_dir_all(&hold).unwrap();
         lay_served_layers(&hold);
     }
+    encode_hold(root, store, parent, &hold, len, subject)
+}
+
+/// The layers `m1.cow` heads in `hold`, encoded over `parent`.
+fn encode_hold(
+    root: &std::path::Path,
+    store: &PublicationStore,
+    parent: ChainIdentity,
+    hold: &std::path::Path,
+    len: u64,
+    subject: ArtifactId,
+) -> Result<EncodedMemory> {
     let base = root.join("memory.base");
     fs::File::create(&base)
         .unwrap()
@@ -359,7 +371,7 @@ fn layers_over(
         store,
         &LayersOver {
             parent,
-            dir: &hold,
+            dir: hold,
             head: "m1.cow",
             base: &base,
             regions: &regions,
@@ -404,6 +416,94 @@ fn layers_over_a_served_chain_are_one_generation_over_it() {
     assert_eq!(read_memory(document, &from_store(&store)), expected);
     assert!(memory.objects.iter().all(|o| store.holds(&o.name, o.size)));
     assert!(holds_whole(&store, memory.identity(), 0).unwrap());
+}
+
+/// A layer over a remote part of `part`'s generation 0 in `hold`: the part's descriptor
+/// `p.cow`, owning every page, and `m1.cow` over it, owning pages 7 and 100.
+fn lay_over_a_part(hold: &std::path::Path, part: ChainIdentity) {
+    use agentrun_cow::delta::{
+        DeltaHeader, FlushPolicy, ParentKind, PartKind, PayloadCache, RemotePart,
+    };
+    let disk = crate::testkit::DISK;
+    let header = DeltaHeader {
+        size: disk,
+        sealed: true,
+        parent_kind: ParentKind::RawFile,
+        parent_name: "memory.base".to_owned(),
+        flush_policy: FlushPolicy::Order,
+        payload_cache: PayloadCache::PageCache,
+        level: 0,
+        part_kind: PartKind::RemoteDescriptor,
+        allocate_ahead: 0,
+        rebase: false,
+        remote: Some(RemotePart {
+            digest: *part.as_bytes(),
+            first: 0,
+            last: 0,
+        }),
+    };
+    let mut map = agentrun_cow::OwnershipMap::new(disk).unwrap();
+    map.set_range(0..disk / PAGE, agentrun_cow::Ownership::Data)
+        .unwrap();
+    agentrun_cow::file::write_descriptor(&hold.join("p.cow"), &header, &map).unwrap();
+    crate::testkit::sealed_delta(
+        hold,
+        "m1.cow",
+        ParentKind::SealedDelta,
+        "p.cow",
+        disk,
+        &[(7, Some(0xD7)), (100, Some(0xE4))],
+    );
+}
+
+#[test]
+fn layers_over_a_part_of_the_parent_s_newest_generations_stop_at_the_part() {
+    let root = tempfile::tempdir().unwrap();
+    let checkpoint = Checkpoint::new(root.path());
+    let store = PublicationStore::open(&root.path().join("published")).unwrap();
+    let disk = crate::testkit::DISK;
+    let parent = lineage(&checkpoint, &store, disk, Compression::Lz4).unwrap();
+    let before = read_memory(parent.document.document(), &from_store(&store));
+    let hold = root.path().join("part-hold");
+    fs::create_dir_all(&hold).unwrap();
+    lay_over_a_part(&hold, parent.identity());
+    let memory = encode_hold(
+        root.path(),
+        &store,
+        parent.identity(),
+        &hold,
+        disk,
+        artifact(),
+    )
+    .unwrap();
+    // The part's pages are the parent's: the new generation owns only the layer's two.
+    let document = memory.document.document();
+    assert_eq!(document.generations.len(), 2);
+    assert_eq!(document.generations[1].owned_pages, 2);
+    let mut expected = before;
+    for (page, byte) in [(7u64, 0xD7u8), (100, 0xE4)] {
+        let at = (page * PAGE) as usize;
+        expected[at..at + PAGE as usize].fill(byte);
+    }
+    assert_eq!(read_memory(document, &from_store(&store)), expected);
+
+    // A part of another chain is no part of the parent: the layers are refused.
+    let other = root.path().join("other-hold");
+    fs::create_dir_all(&other).unwrap();
+    lay_over_a_part(&other, ChainIdentity::of_bytes(b"another chain"));
+    let error = encode_hold(
+        root.path(),
+        &store,
+        parent.identity(),
+        &other,
+        disk,
+        artifact(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, crate::PublicationError::Refused { .. }),
+        "{error:?}"
+    );
 }
 
 #[test]

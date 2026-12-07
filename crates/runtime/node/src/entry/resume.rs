@@ -236,12 +236,16 @@ impl<D: Driver + 'static> Engine<D> {
         let directory = PathBuf::from(&snapshot.directory);
         // The plan of the checkpoint's memory: a flat image of its whole chain where the node
         // holds one, leased before the admission.
-        let flat = core.plan_flat(
-            snapshot
-                .memory_chain
-                .as_ref()
-                .and_then(|section| crate::entry::encode::identity_of(section.value())),
-        );
+        let flat = core
+            .plan_flat(
+                snapshot
+                    .memory_chain
+                    .as_ref()
+                    .and_then(|section| crate::entry::encode::identity_of(section.value())),
+            )
+            // A held chain over a part whose base was a device: an image of the generations
+            // below the part in the device's place.
+            .or_else(|| core.plan_under_part(&directory));
         let Some(saved) = describe(core, &directory) else {
             return Err(EngineError::conflict(sandbox, entry.state, "resume"));
         };
@@ -495,6 +499,7 @@ pub(crate) fn restore_own<D: Driver + 'static>(
         after_restore: row.record.after_restore,
         // A row keeps no class: the sandbox's own checkpoint carries it.
         class: None,
+        part: None,
     };
     let live = match restore_vm(core, &input, guard) {
         Ok(live) => live,

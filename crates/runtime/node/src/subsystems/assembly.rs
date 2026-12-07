@@ -202,7 +202,8 @@ pub trait StartAssembly: Send + Sync {
     /// Lays out a restore of the checkpoint in `checkpoint` (whose VM was `saved`) for one run
     /// of `sandbox`, into the chain directory of `process` where the start took one. Where
     /// `memory` names a flat memory image, the run links it and maps it as the guest's memory in
-    /// place of the checkpoint's own.
+    /// place of the checkpoint's own, or under the held chain's part; where it names a part
+    /// above a template pushed here, the run maps it from its device over the template's.
     fn lay_out_restore(
         &self,
         sandbox: SandboxId,
@@ -210,7 +211,7 @@ pub trait StartAssembly: Send + Sync {
         checkpoint: &Path,
         saved: &VmDescription,
         process: Option<BackendId>,
-        memory: Option<&crate::flat::MappedImage>,
+        memory: crate::flat::PlannedMemory<'_>,
     ) -> Result<LaidOutRestore, BoxError>;
 
     /// The flat memory image the run of the VMM `backend_id` links, where its start mapped one.
@@ -312,6 +313,22 @@ pub trait StartAssembly: Send + Sync {
     /// Each run that stands on backings of the remote process, with the closure they serve.
     fn running_closures(&self) -> Vec<RunningClosure> {
         Vec::new()
+    }
+
+    /// The remote part the held memory chain of `checkpoint` lies over where the part's base is
+    /// a device: the generations below it are no file here.
+    fn held_part_over_device(&self, _checkpoint: &Path) -> Option<crate::flat::RemotePart> {
+        None
+    }
+
+    /// The remote part the run of `sandbox` at `generation` maps from a part device, where its
+    /// memory lies over one; none where it maps no part device.
+    fn memory_part_device(
+        &self,
+        _sandbox: SandboxId,
+        _generation: ExecutionGeneration,
+    ) -> Option<crate::flat::RemotePart> {
+        None
     }
 
     /// The memory device the restore laid out for the run of `sandbox` at `generation` maps,

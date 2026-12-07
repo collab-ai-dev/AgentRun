@@ -508,7 +508,9 @@ pub struct LayersOver<'a> {
 
 /// Encodes the layers `input` names as one more generation of the chain the guest's memory
 /// device served: the generation owns each page a layer owns, read from the newest layer that
-/// holds it, a page a layer owns as zero stored as zero. Nothing of the parent is read.
+/// holds it, a page a layer owns as zero stored as zero. Nothing of the parent is read. Layers
+/// over a remote part of the parent stop at the part: the part is the parent's newest
+/// generations, and only the layers above it are encoded.
 pub fn encode_layers_over(
     store: &PublicationStore,
     input: &LayersOver<'_>,
@@ -548,10 +550,31 @@ pub fn encode_layers_over(
         }
         .fail();
     }
+    // The layers above a remote part, which must be the parent's newest generations.
+    let part = chain.sealed().iter().position(|sealed| {
+        sealed.header.part_kind == agentrun_cow::delta::PartKind::RemoteDescriptor
+    });
+    if let Some(at) = part {
+        let names_parent = chain.sealed()[at]
+            .header
+            .remote
+            .as_ref()
+            .is_some_and(|remote| {
+                remote.digest == *input.parent.as_bytes()
+                    && usize::try_from(remote.last).ok() == parent.generations.len().checked_sub(1)
+            });
+        if !names_parent {
+            return refused(format!(
+                "layers over a remote part that is not the newest of {}",
+                input.parent
+            ));
+        }
+    }
+    let above = part.map_or(usize::MAX, |at| at + usize::from(chain.writer().is_some()));
     let reader = ChainReader::open(&chain, input.base).context(ChainSnafu)?;
     let mut owned = vec![0u64; pages.div_ceil(64) as usize];
     let mut position = 0;
-    while let Some(map) = reader.map(position) {
+    while let Some(map) = reader.map(position).filter(|_| position < above) {
         stop.check()?;
         for (block, _) in map.owned() {
             if let Some(word) = owned.get_mut((block / 64) as usize) {

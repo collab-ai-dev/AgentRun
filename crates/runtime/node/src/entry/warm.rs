@@ -841,6 +841,7 @@ impl<D: Driver + 'static> Engine<D> {
             after_restore: false,
             // Stock is sold as the default class.
             class: Some(SandboxClass::LatencySensitive),
+            part: None,
         };
         let live = match restore_vm(core, &input, guard) {
             Ok(live) => live,

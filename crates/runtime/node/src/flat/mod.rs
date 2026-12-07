@@ -29,11 +29,21 @@ pub use entry::{
     ENTRY_FILE, EntryFile, FlatEntry, GenerationNames, IMAGE_FILE, ImageId, ReadRun, STAGING_DIR,
     read_first_bound, read_first_of,
 };
-pub use parts::{FilledPart, PartLease, PartStore, PartsEvicted};
+pub use parts::{FilledPart, PartLease, PartStore, PartsEvicted, RemotePart, part_name};
 
 /// The prefix of the name a run links its mapped image under, in the VM's chain directory: the
 /// image ID follows, so a restart finds what each adopted VMM maps.
 const MAPPED_PREFIX: &str = "flat-memory-";
+
+/// What a restore's plan chose to map as its memory in place of the checkpoint's own.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PlannedMemory<'a> {
+    /// A flat memory image, under the lease the start holds.
+    pub image: Option<&'a MappedImage>,
+    /// The remote part of the closure's chain above a template pushed here, which the run maps
+    /// from its device over the template's generations.
+    pub part: Option<&'a RemotePart>,
+}
 
 /// The image a restore maps as its memory with no device, under the lease its start holds.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -47,6 +57,12 @@ pub struct MappedImage {
     /// The filled part of the chain's newer generations a restore lays over the image, where
     /// the image holds a prefix of the chain.
     pub part: Option<FilledPart>,
+    /// The remote part of the chain's newer generations a restore maps from its device over
+    /// the image, where the image holds a prefix of the chain and the node holds no filled copy.
+    pub remote: Option<RemotePart>,
+    /// The image is of the generations below the remote part the checkpoint's held chain lies
+    /// over, which the restore lays over it: `part` is that part's filled copy, where held.
+    pub under_hold: bool,
 }
 
 impl MappedImage {
@@ -57,6 +73,8 @@ impl MappedImage {
             image: offer.image.clone(),
             read_first: offer.read_first.clone(),
             part: offer.part.clone(),
+            remote: offer.remote,
+            under_hold: offer.under_hold,
         }
     }
 

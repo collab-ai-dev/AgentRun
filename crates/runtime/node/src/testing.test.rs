@@ -153,6 +153,9 @@ struct HostState {
     forms: Vec<agentrun_vmm_driver::MemoryForm>,
     /// Each read-ahead asked: the image and its runs.
     read_aheads: Vec<(PathBuf, Vec<agentrun_vmm_driver::ByteRun>)>,
+    /// The memory layers each restore over layers was lent: its base, its layers (newest first)
+    /// and its run table.
+    restored_layers: Vec<(PathBuf, Vec<PathBuf>, Option<PathBuf>)>,
     calls: Vec<&'static str>,
     /// The CPU time every VMM reads, in microseconds past its 1 ms start.
     cpu_usec: u64,
@@ -208,6 +211,11 @@ impl FakeHost {
     /// Each read-ahead asked so far: the image and its runs.
     pub fn read_aheads(&self) -> Vec<(PathBuf, Vec<agentrun_vmm_driver::ByteRun>)> {
         self.state.lock().read_aheads.clone()
+    }
+
+    /// The memory layers each restore over layers was lent, in order.
+    pub fn restored_layers(&self) -> Vec<(PathBuf, Vec<PathBuf>, Option<PathBuf>)> {
+        self.state.lock().restored_layers.clone()
     }
 
     /// Arms a fault for the next call of its kind.
@@ -754,6 +762,13 @@ impl Driver for FakeDriver {
             description,
             ProcState::Restored,
         );
+        if let agentrun_vmm_driver::MemorySource::Layers { base, layers, runs } = &request.memory {
+            self.host.state.lock().restored_layers.push((
+                base.to_path_buf(),
+                layers.to_vec(),
+                runs.map(Path::to_path_buf),
+            ));
+        }
         if let Some(proc) = self.host.state.lock().procs.get_mut(&vm.backend_id) {
             proc.stands_on_memory = matches!(
                 request.memory,
@@ -1176,17 +1191,22 @@ impl Driver for FakeDriver {
         &self,
         dir: &Path,
     ) -> agentrun_vmm_driver::Result<Option<agentrun_vmm_driver::MemoryImageLayout>> {
-        // A checkpoint keeps the base of its layers beside it.
+        // A checkpoint keeps the base of its layers beside it, as long as the guest's memory.
         let Some(checkpoint) = FakeDriver::read_checkpoint(dir)
             .filter(|_| dir.join(crate::subsystems::MEMORY_BASE).exists())
         else {
             return Ok(None);
         };
+        let memory = fs::metadata(dir.join(crate::subsystems::MEMORY_BASE))
+            .map(|meta| meta.len())
+            .ok()
+            .filter(|len| *len > 0)
+            .unwrap_or_else(|| checkpoint.description.memory_bytes());
         Ok(Some(agentrun_vmm_driver::MemoryImageLayout {
             image: crate::subsystems::MEMORY_BASE.to_owned(),
             state: CHECKPOINT_FILE.to_owned(),
             page_size: 4096,
-            regions: vec![(0, checkpoint.description.memory_bytes())],
+            regions: vec![(0, memory)],
             backend: "fake".to_owned(),
             snapshot_format: "fake-v1".to_owned(),
         }))
@@ -2415,7 +2435,7 @@ impl StartAssembly for FakeAssembly {
         checkpoint: &Path,
         saved: &VmDescription,
         _process: Option<BackendId>,
-        _memory: Option<&crate::flat::MappedImage>,
+        _memory: crate::flat::PlannedMemory<'_>,
     ) -> Result<LaidOutRestore, BoxError> {
         Ok(LaidOutRestore {
             spec: saved.spec().clone(),
@@ -2571,6 +2591,8 @@ pub struct FakeBackings {
     pub root_reads: Mutex<Option<agentrun_node_channel::records::backing::DiskReadRecord>>,
     /// Every flush of a root device's record: the sandbox and the execution.
     pub root_flushes: Mutex<Vec<(SandboxId, u64)>>,
+    /// The store a part's device reads its chain's objects from.
+    pub objects: PathBuf,
 }
 
 impl FakeBackings {
@@ -2617,10 +2639,24 @@ impl crate::subsystems::ServedBackings for FakeBackings {
         spec: agentrun_node_channel::records::backing::MemoryBackingSpec,
     ) -> Result<crate::subsystems::ServedMemory, BoxError> {
         let (backing, node) = self.device()?;
+        let device = spec.device.clone();
+        let part = device.as_ref().and_then(|device| device.part.clone());
+        let mut descriptor = None;
+        let mut base = None;
+        if let Some(part) = &part {
+            let path = self.dir.join(format!("part-{backing}.m.cow"));
+            present_part(&self.objects, &spec.manifest, part, &path, &node);
+            descriptor = Some(path);
+            if device.as_ref().is_some_and(|device| device.base.is_none()) {
+                base = Some(self.device()?.1);
+            }
+        }
         self.memory.lock().push(spec);
         Ok(crate::subsystems::ServedMemory {
             backing,
             node,
+            descriptor,
+            base,
             hold: Box::new(FakeHold(Arc::clone(&self.ended))),
         })
     }
@@ -2644,6 +2680,98 @@ impl crate::subsystems::ServedBackings for FakeBackings {
         self.root_flushes.lock().push((sandbox, execution));
         Ok(self.root_reads.lock().clone())
     }
+}
+
+/// Presents `part` of the memory chain `manifest` as the remote process does: its descriptor at
+/// `descriptor` (the part's map, read from the generations' bitmaps in `objects`) and its packed
+/// pages in the device file `node`, each data page read from its generation's raw data.
+fn present_part(
+    objects: &Path,
+    manifest: &str,
+    part: &agentrun_node_channel::records::backing::DevicePart,
+    descriptor: &Path,
+    node: &Path,
+) {
+    use agentrun_artifact_format::{
+        GenerationBitmap, GenerationData, MemoryChainDocument, PAGE_SIZE,
+    };
+    use std::os::unix::fs::FileExt;
+    let document = MemoryChainDocument::decode(manifest.as_bytes()).unwrap();
+    let size: u64 = document.regions.iter().map(|region| region.len).sum();
+    let pages = size / PAGE_SIZE;
+    let read = |name: &agentrun_artifact_format::ObjectName| {
+        fs::read(objects.join(name.to_string())).unwrap_or_default()
+    };
+    let mut map = agentrun_cow::OwnershipMap::new(size).unwrap();
+    // Each page the part owns: its newest generation's ownership, and its data.
+    let mut data: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
+    let mut seen = vec![false; pages as usize];
+    for generation in document.generations[part.first as usize..=part.last as usize]
+        .iter()
+        .rev()
+    {
+        let owned = GenerationBitmap::decode(&read(&generation.owned.name), pages).unwrap();
+        let zero = GenerationBitmap::decode(&read(&generation.zero.name), pages).unwrap();
+        let raw = match &generation.data {
+            GenerationData::Raw { object } => read(&object.name),
+            _ => Vec::new(),
+        };
+        let mut rank = 0u64;
+        for page in 0..pages {
+            if !owned.get(page) {
+                continue;
+            }
+            let is_zero = zero.get(page);
+            let at = (rank * PAGE_SIZE) as usize;
+            if !is_zero {
+                rank += 1;
+            }
+            if seen[page as usize] {
+                continue;
+            }
+            seen[page as usize] = true;
+            if is_zero {
+                map.set_range(page..page + 1, agentrun_cow::Ownership::Zero)
+                    .unwrap();
+            } else {
+                map.set_range(page..page + 1, agentrun_cow::Ownership::Data)
+                    .unwrap();
+                let mut bytes = raw
+                    .get(at..at + PAGE_SIZE as usize)
+                    .map(<[u8]>::to_vec)
+                    .unwrap_or_default();
+                bytes.resize(PAGE_SIZE as usize, 0);
+                data.insert(page, bytes);
+            }
+        }
+    }
+    let packing = agentrun_cow::Packing::of(&map);
+    let device = fs::File::create(node).unwrap();
+    device.set_len(packing.blocks() * PAGE_SIZE).unwrap();
+    for (page, bytes) in &data {
+        let at = packing.device_block(*page).unwrap();
+        device.write_all_at(bytes, at * PAGE_SIZE).unwrap();
+    }
+    let digest = agentrun_identity::ObjectDigest::parse(&part.chain).unwrap();
+    let header = agentrun_cow::DeltaHeader {
+        size,
+        sealed: true,
+        parent_kind: agentrun_cow::delta::ParentKind::RawFile,
+        parent_name: "memory.base".to_owned(),
+        flush_policy: agentrun_cow::delta::FlushPolicy::Order,
+        payload_cache: agentrun_cow::delta::PayloadCache::PageCache,
+        level: 0,
+        part_kind: agentrun_cow::delta::PartKind::RemoteDescriptor,
+        allocate_ahead: 0,
+        rebase: false,
+        remote: Some(agentrun_cow::delta::RemotePart {
+            digest: *digest.as_bytes(),
+            first: part.first,
+            last: part.last,
+        }),
+    };
+    let _ = fs::remove_file(descriptor);
+    agentrun_cow::file::write_descriptor(descriptor, &header, &map).unwrap();
 }
 
 /// What the fake remote process's publication steps did and will do.
@@ -3350,6 +3478,17 @@ impl FakeNode {
         FakeNode::build_with(TemplateHooks::default(), |_| {}, true, None, true, false)
     }
 
+    /// [`FakeNode::served`] over a backend that captures memory as Firecracker does, whose
+    /// assembly lays memory out in layers: a part of a served chain maps from its device.
+    pub fn served_layered() -> FakeNode {
+        FakeNode::served_layered_with(|_| {})
+    }
+
+    /// [`FakeNode::served_layered`] with its settings changed by `tune`.
+    pub fn served_layered_with(tune: impl FnOnce(&mut EngineSettings)) -> FakeNode {
+        FakeNode::build_with(TemplateHooks::default(), tune, true, None, true, true)
+    }
+
     /// [`FakeNode::served`] with its settings changed by `tune`.
     pub fn served_with(tune: impl FnOnce(&mut EngineSettings)) -> FakeNode {
         FakeNode::build_with(TemplateHooks::default(), tune, true, None, true, false)
@@ -3412,6 +3551,7 @@ impl FakeNode {
         fs::create_dir_all(&devices).unwrap();
         let backings = Arc::new(FakeBackings {
             dir: devices,
+            objects: dir.path().join("published").join("objects"),
             ..FakeBackings::default()
         });
         let mut settings =

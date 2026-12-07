@@ -47,13 +47,34 @@ impl FilledPart {
 
     /// The name a run links the part under, in its VM's chain directory.
     pub fn link_name(&self) -> String {
-        format!(
-            "part.{}.{}-{}{PART_SUFFIX}",
-            hex_of(self.chain),
-            self.first,
-            self.last
-        )
+        part_name(self.chain, self.first, self.last)
     }
+}
+
+/// A remote part a restore maps from a part device of the remote process: generations `first`
+/// to `last` of `chain`, its newest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RemotePart {
+    /// The chain it is a part of.
+    pub chain: ChainIdentity,
+    /// Its first generation, counted from the chain's base.
+    pub first: u32,
+    /// Its last generation: the chain's newest.
+    pub last: u32,
+}
+
+impl RemotePart {
+    /// The name of the part's descriptor in a VM's chain directory: the name a filled copy of
+    /// the part takes in its place.
+    pub fn link_name(&self) -> String {
+        part_name(self.chain, self.first, self.last)
+    }
+}
+
+/// The name of the part of `chain` from `first` to `last` in a VM's chain directory, its
+/// descriptor's or its filled copy's.
+pub fn part_name(chain: ChainIdentity, first: u32, last: u32) -> String {
+    format!("part.{}.{first}-{last}{PART_SUFFIX}", hex_of(chain))
 }
 
 /// The 64 lowercase hex digits of `chain`.

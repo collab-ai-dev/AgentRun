@@ -276,7 +276,10 @@ those pages: the table, still a function of the maps, maps the base there, and n
 Firecracker driver's given-back ranges (the capture's `given_back`, the manifest's `discarded`), marks each over data owned zero,
 and, above the cap, leaves the smallest spans made only of pages given back over base data unmarked first, at most count − cap of
 them, before any merge.)* A chain over a remote part stays unplanned on this build: its merge's pages are read from the
-part's device, which only the remote process serves (Linux).
+part's device, which only the remote process serves (Linux). *(Since: the engine reads a part's blocks from its device, so the
+plan runs over a part wherever each part's device is linked beside the chain, and its merge copies the part's pages from the
+device; a chain over a part with no device beside it is sealed as the VMM wrote it. See
+[A remote part mapped from its device](#a-remote-part-mapped-from-its-device).)*
 
 ### Where a running guest's memory fold waits
 
@@ -866,7 +869,9 @@ installs and the disk guard's eviction of idle images. V04 and V07 run on the si
 ([node/memory/layers.md](../node/memory/layers.md#build)) is built too: the link of a checkpoint's own image, the decode (the build a push asks
 for included), the driver's read-ahead of `read_first`, and restores over an image of a prefix of their chain with the filled
 part of the newer generations ([Filled parts](../node/memory/layers.md#filled-parts) is otherwise not built: nothing fills a
-part of a remote part's descriptor, and no settling loop chooses one).
+part of a remote part's descriptor, and no settling loop chooses one). *(Since: a restore maps a remote part, and the build
+fills the part a restore maps from its device; see
+[A remote part mapped from its device](#a-remote-part-mapped-from-its-device).)*
 **Readings taken**, each for the restore's speed and the node's density where the design leaves the choice:
 
 - A generation is named by its objects (`owned`, `zero`, and `data` and its index where it has them). An entry lists its chain's
@@ -1290,3 +1295,47 @@ it holds, and reads them so:
   most every 5 s, under the fact report's lock. What never changes of a root (each image's assembly, its layers and its
   bootstrap) is kept once every image's chain document is known. The revision rises only when a computation changes the
   set.
+
+## Found while mapping a remote part from its device
+
+### A remote part mapped from its device
+
+[node/memory/README.md](../node/memory/README.md#sources-of-a-restore) plans a chain whose newest generations are a remote part,
+and [node/memory/layers.md](../node/memory/layers.md#parts) gives the part a descriptor and a device. The node builds both.
+**Readings taken**, each for the restore's speed and the node's density where the design leaves the choice:
+
+- **Names.** The part's device node is linked as `memory.part.<i>.dev` (`i` counts the chain's parts from the newest, 0
+  first) in the VM's chain directory, beside the descriptor and `memory.device`, not in the run directory: the engine
+  opens a part's device beside the chain it walks. The descriptor is `part.<chain>.<first>-<last>.m.cow` there, the name a
+  filled copy takes, so a copy replaces the descriptor and its device in one place.
+- **The descriptor.** The member serving a part device writes the descriptor (`part.m.cow` in the backing's directory, as
+  `PresentedMemoryDevice` says). The node writes it again for each restore with its parent set to the base the run stands
+  it on (`memory.base`: a file, or the descriptor of a device), so one descriptor serves every base. The descriptor's
+  digest, first and last must name the part asked.
+- **Packing.** A part device lays the part's maximal owned ranges, data or zero, that hold at least one data block one
+  after another from its first byte. The engine reads a part's block at its packed offset, and the run table maps it so.
+- **A part over no base.** `MemoryDeviceSpec.part` with no `base` asks the part device to present the generations below
+  the part too, as the whole device of those generations. That device has the key a template's own device has, so one
+  pushed here is shared. `PresentedMemoryDevice.base` names its node. No wire field is added. The run binds that device
+  with the part's chain digest as its content. No chain document of exactly those generations need exist, and a held
+  chain's descriptor names only its part's chain; the part's first generation bounds what the device holds.
+- **The rows.** A node plans part rows only where it lays parts and serves remote closures:
+  - A fetched closure whose chain's oldest generations are an offered image here maps the image, then the newer
+    generations' filled copy, or their part device where no copy is held.
+  - A fetched closure with no such image, whose chain starts with the memory chain of a startup checkpoint pushed here,
+    maps the template's generations from the device the part device presents below it. A decoded template is an offered
+    image, so that row's mapped form is the first.
+  - A held chain over a part over its own base maps the part's filled copy, or its device over the base.
+  - A held chain over a part whose base was a device maps an image of exactly the generations below the part in the
+    device's place, with the filled copy or the part device over it. Where no such image is offered, it maps the base
+    device the part device presents.
+- **Leases.** The part device and the device presented below it are one memory backing of the run, which the run holds
+  and closes as one. A device-bound base (a template's) needs a block device: binding it refuses on a node without one.
+- **A pause.** A pause over a part copies the merge's pages from the part's device. A publication of a checkpoint over a
+  part encodes only the layers above the descriptor, as one generation over the part's chain, and is refused where the
+  part is not that chain's newest generations.
+- **The settling loop's choice.** Each restore that maps a part from its device with no filled copy held tells the build
+  the part's chain. Create, resume and warm all do; so does a create of a fetched closure planned over a device. The want
+  stays until a build fills the copy. A paused guest's part is therefore wanted from the restore it paused after, and
+  its next resume maps the copy. The build fills the part over the image of the generations below where one is offered,
+  and decodes the whole chain otherwise. A failed build is tried again after 5 minutes.
