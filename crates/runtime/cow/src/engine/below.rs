@@ -11,7 +11,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
-use snafu::{ResultExt, ensure};
+use snafu::{OptionExt, ResultExt, ensure};
 
 use super::error::{
     BlockSnafu, ChainFullSnafu, FileSnafu, FormatSnafu, IndexSnafu, PathIoSnafu, Result,
@@ -19,17 +19,40 @@ use super::error::{
 use super::io::{FileIo, FileRole, IoFactory};
 use super::live::LiveMap;
 use crate::chain_index::{INDEX_PAGE, IndexHeader, OWNER_ZERO, Owner};
-use crate::delta::{MAP_PAGE, MAX_LAYERS, Ownership, ParentKind, PartKind, check_chain_depth};
+use crate::delta::{
+    BLOCK, MAP_PAGE, MAX_LAYERS, Ownership, Packing, ParentKind, PartKind, check_chain_depth,
+    part_device_name,
+};
 use crate::device::{DEVICE_HEADER, DeviceDescriptor, MAX_DEVICE_NAME};
-use crate::file::{check_length, read_full, read_header};
+use crate::file::{check_length, load_sealed_map, read_full, read_header};
 
 /// A sealed delta the writer stands on.
 #[derive(Debug)]
 pub(crate) struct Layer {
+    /// What its blocks read from: its file, or a remote part's device.
     pub(crate) io: Arc<dyn FileIo>,
     pub(crate) payload_offset: u64,
     pub(crate) inode: u64,
     pub(crate) name: String,
+    /// A remote part's packing on its device, which `io` reads: none for a layer that holds its
+    /// payload.
+    pub(crate) packing: Option<Packing>,
+}
+
+impl Layer {
+    /// The offset of disk offset `at` in what `io` reads: within the payload, or at the block's
+    /// place on a part's device. A run of the layer's blocks lies in one packed range.
+    pub(crate) fn offset_of(&self, at: u64) -> Result<u64> {
+        match &self.packing {
+            None => Ok(self.payload_offset + at),
+            Some(packing) => {
+                let block = packing.device_block(at / BLOCK).context(FileSnafu {
+                    reason: "a remote part's device does not hold a block its map owns",
+                })?;
+                Ok(block * BLOCK + at % BLOCK)
+            }
+        }
+    }
 }
 
 /// Where a block that the writer does not own reads from.
@@ -231,6 +254,7 @@ pub(crate) fn attach_below(
     let mut layers: Vec<Arc<Layer>> = Vec::new();
     let mut kind = kind;
     let mut name = name.to_owned();
+    let mut parts = 0;
     while kind == ParentKind::SealedDelta {
         check_chain_depth(layers.len() + 1).context(FormatSnafu)?;
         let path = dir.join(&name);
@@ -253,19 +277,29 @@ pub(crate) fn attach_below(
                 reason: "a delta of the chain below the writer is not sealed",
             }
         );
-        ensure!(
-            header.part_kind == PartKind::Payload,
-            FileSnafu {
-                reason: "a remote part's descriptor holds no payload a disk engine reads",
-            }
-        );
         header.check_parent_size(size).context(FormatSnafu)?;
         check_length(&file, &header)?;
+        // A remote part's descriptor holds no payload: its blocks read from the part's device,
+        // linked beside the chain, at their places in the part's packing.
+        let (io, packing) = match header.part_kind {
+            PartKind::Payload => (io, None),
+            PartKind::RemoteDescriptor => {
+                let packing = Packing::of(&load_sealed_map(&file, io.as_ref(), &header)?);
+                let device_path = dir.join(part_device_name(parts));
+                parts += 1;
+                let device = File::open(&device_path).context(PathIoSnafu {
+                    op: "open a remote part's device",
+                    path: &device_path,
+                })?;
+                (factory.wrap(device, FileRole::Layer), Some(packing))
+            }
+        };
         layers.push(Arc::new(Layer {
             io,
             payload_offset: header.payload_offset(),
             inode,
             name: name.clone(),
+            packing,
         }));
         kind = header.parent_kind;
         name = header.parent_name;

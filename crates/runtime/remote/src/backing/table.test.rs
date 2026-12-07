@@ -366,7 +366,7 @@ fn a_part_device_s_descriptor_names_its_part_over_the_base_and_holds_its_map() {
         b"torn",
     )
     .unwrap();
-    super::write_part_descriptor(&records, &spec, &part, &map).unwrap();
+    super::write_part_descriptor(&records, &spec, &part, &map, false).unwrap();
 
     let path = records.path(crate::records::backing::PART_DESCRIPTOR);
     let file = std::fs::File::open(&path).unwrap();

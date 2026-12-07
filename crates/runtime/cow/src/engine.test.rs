@@ -1168,3 +1168,65 @@ fn an_unwritten_chunk_read_into_the_page_cache_rebuilds_unowned() {
     assert_eq!(map.get(1), Some(Ownership::Data));
     assert_eq!(map.get(2), Some(Ownership::Inherit));
 }
+
+#[test]
+fn a_writer_over_a_remote_part_reads_the_part_s_blocks_from_its_device() {
+    let fixture = Fixture::new(SIZE, |header| {
+        header.parent_kind = ParentKind::SealedDelta;
+        header.parent_name = "part.m.cow".to_owned();
+    });
+    // The part owns blocks 4..6 as data, 6 as zero and 9 as data: its device packs 4..7 at 0
+    // and 9 at 3.
+    let mut map = crate::OwnershipMap::new(SIZE).unwrap();
+    map.set_range(4..6, Ownership::Data).unwrap();
+    map.set_range(6..7, Ownership::Zero).unwrap();
+    map.set_range(9..10, Ownership::Data).unwrap();
+    let mut header = writer_header(ParentKind::RawFile, "drive-0.base", SIZE);
+    header.sealed = true;
+    header.part_kind = PartKind::RemoteDescriptor;
+    header.remote = Some(crate::delta::RemotePart {
+        digest: [7; 32],
+        first: 1,
+        last: 2,
+    });
+    crate::file::write_descriptor(&fixture.path("part.m.cow"), &header, &map).unwrap();
+    write_index(&fixture, &["part.m.cow"]);
+    let device = File::create(fixture.path(&crate::delta::part_device_name(0))).unwrap();
+    for (at, byte) in [(0u64, 0xA4u8), (1, 0xA5), (2, 0), (3, 0xA9)] {
+        device.write_all_at(&[byte; B_LEN], at * B).unwrap();
+    }
+    let mut engine = fixture.open();
+    let mut expected = base_image(SIZE);
+    expected[4 * B_LEN..5 * B_LEN].fill(0xA4);
+    expected[5 * B_LEN..6 * B_LEN].fill(0xA5);
+    expected[6 * B_LEN..7 * B_LEN].fill(0);
+    expected[9 * B_LEN..10 * B_LEN].fill(0xA9);
+    assert_eq!(read_all(&mut engine), expected);
+    // A partial write over a part's block merges the block the device holds.
+    engine.write(9 * B + 512, &[0xEE; 512]).unwrap();
+    let mut block = vec![0u8; B_LEN];
+    engine.read(9 * B, &mut block).unwrap();
+    assert!(block[..512].iter().all(|b| *b == 0xA9));
+    assert!(block[512..1024].iter().all(|b| *b == 0xEE));
+}
+
+#[test]
+fn a_remote_part_with_no_device_beside_it_is_refused() {
+    let fixture = Fixture::new(SIZE, |header| {
+        header.parent_kind = ParentKind::SealedDelta;
+        header.parent_name = "part.m.cow".to_owned();
+    });
+    let mut map = crate::OwnershipMap::new(SIZE).unwrap();
+    map.set_range(4..6, Ownership::Data).unwrap();
+    let mut header = writer_header(ParentKind::RawFile, "drive-0.base", SIZE);
+    header.sealed = true;
+    header.part_kind = PartKind::RemoteDescriptor;
+    header.remote = Some(crate::delta::RemotePart {
+        digest: [7; 32],
+        first: 1,
+        last: 2,
+    });
+    crate::file::write_descriptor(&fixture.path("part.m.cow"), &header, &map).unwrap();
+    write_index(&fixture, &["part.m.cow"]);
+    assert!(CowEngine::open(&fixture.path("drive"), fixture.options()).is_err());
+}

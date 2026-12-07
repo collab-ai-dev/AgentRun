@@ -34,8 +34,8 @@ mod testkit;
 
 pub use chain_index::{ChainIndex, IndexHeader, IndexLayout, Owner};
 pub use delta::{
-    BlockSource, Chain, DeltaHeader, DeltaLayout, Ownership, OwnershipMap, RawFile, Resolved,
-    SealedDelta,
+    BlockSource, Chain, DeltaHeader, DeltaLayout, Ownership, OwnershipMap, Packing, RawFile,
+    Resolved, SealedDelta, part_device_name,
 };
 pub use device::{DeviceDescriptor, DeviceRecord};
 pub use dirty_set::{DirtySet, DirtySlot};

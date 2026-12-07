@@ -13,10 +13,12 @@
 
 mod header;
 mod map;
+mod packing;
 mod reader;
 
 pub use header::{DeltaHeader, FlushPolicy, ParentKind, PartKind, PayloadCache, RemotePart};
 pub use map::{Ownership, OwnershipMap};
+pub use packing::{Packing, part_device_name};
 pub use reader::{
     BlockSource, Chain, RawFile, Resolved, SealedDelta, check_chain_depth, check_sealed_depth,
 };

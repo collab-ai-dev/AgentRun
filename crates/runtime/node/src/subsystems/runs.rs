@@ -147,56 +147,7 @@ fn spans_of(maps: &[&OwnershipMap], blocks: u64, base: Option<&BaseData<'_>>) ->
     spans
 }
 
-/// A remote part's packing: each maximal range of blocks its descriptor owns, data or zero,
-/// that holds a block of data, laid one after another on the part's device in block order.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Packing {
-    /// The ranges, in block order, each with the device block it starts at.
-    ranges: Vec<(Range<u64>, u64)>,
-}
-
-impl Packing {
-    /// The packing of a part whose map is `map`.
-    pub fn of(map: &OwnershipMap) -> Packing {
-        let mut ranges = Vec::new();
-        let mut current: Option<(Range<u64>, bool)> = None;
-        let mut placed = 0u64;
-        let mut close = |current: &mut Option<(Range<u64>, bool)>| {
-            if let Some((range, true)) = current.take() {
-                let length = range.end - range.start;
-                ranges.push((range, placed));
-                placed += length;
-            }
-        };
-        for (block, ownership) in map.owned() {
-            let data = ownership == Ownership::Data;
-            match current.as_mut() {
-                Some((range, has_data)) if range.end == block => {
-                    range.end = block + 1;
-                    *has_data |= data;
-                }
-                _ => {
-                    close(&mut current);
-                    current = Some((block..block + 1, data));
-                }
-            }
-        }
-        close(&mut current);
-        Packing { ranges }
-    }
-
-    /// The device block `block` of the image lies at, where the part holds it packed.
-    pub fn device_block(&self, block: u64) -> Option<u64> {
-        let at = self
-            .ranges
-            .partition_point(|(range, _)| range.start <= block)
-            .checked_sub(1)?;
-        let (range, start) = self.ranges.get(at)?;
-        range
-            .contains(&block)
-            .then(|| start + (block - range.start))
-    }
-}
+pub use agentrun_cow::Packing;
 
 /// Where a layer's runs map it: a layer holding its payload at an offset, or a remote part's
 /// device at each page's place in its packing.

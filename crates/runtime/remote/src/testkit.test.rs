@@ -72,7 +72,7 @@ impl BuiltChain {
     }
 }
 
-fn page_bytes(generation: u8, page: u64) -> Vec<u8> {
+pub(crate) fn page_bytes(generation: u8, page: u64) -> Vec<u8> {
     vec![generation.wrapping_mul(31).wrapping_add(page as u8).max(1); PAGE_SIZE as usize]
 }
 
@@ -401,6 +401,7 @@ impl ServedBacking for FakeServed {
             record: self.record.clone(),
             block_device: self.path.clone(),
             part_map: None,
+            base_device: None,
         })
     }
 

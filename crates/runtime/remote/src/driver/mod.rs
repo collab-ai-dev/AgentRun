@@ -463,8 +463,34 @@ impl<P: DevicePlane> BackingDriver for DeviceDriver<P> {
             liveness: Arc::clone(&ctx.liveness),
         };
         let shared = Arc::clone(&self.shared);
+        // A part over no base the opener maps presents its base too: the generations below the
+        // part as a whole chain of their own, joined first, which every part above them shares.
+        if let Some(part) = device.part.as_ref().filter(|part| part.first > 0)
+            && device.base.is_none()
+        {
+            let below = shared::below_key(&document, part.first, shape);
+            let base = shared.found_or_join(&below, member.clone(), None, || {
+                self.found_memory(spec, Presents::Below(part.first), shape, &ctx)
+            })?;
+            let part = match shared.found_or_join(&key, member, resumed, || {
+                self.found_memory(spec, Presents::Part(part), shape, &ctx)
+            }) {
+                Ok(part) => part,
+                Err(error) => {
+                    if let Err(closed) = base.close() {
+                        tracing::warn!(backing = ctx.backing, %closed, "a part's base device was not left");
+                    }
+                    return Err(error);
+                }
+            };
+            return Ok(Box::new(shared::Paired { part, base }));
+        }
+        let presents = match &device.part {
+            Some(part) => Presents::Part(part),
+            None => Presents::Whole,
+        };
         shared.found_or_join(&key, member, resumed, || {
-            self.found_memory(spec, device, shape, &ctx)
+            self.found_memory(spec, presents, shape, &ctx)
         })
     }
 
@@ -513,7 +539,7 @@ impl<P: DevicePlane> DeviceDriver<P> {
     fn found_memory(
         &self,
         spec: &MemoryBackingSpec,
-        device: &crate::records::backing::MemoryDeviceSpec,
+        presents: Presents<'_>,
         shape: DeviceShape,
         ctx: &OpenContext,
     ) -> Result<shared::Founded> {
@@ -529,18 +555,19 @@ impl<P: DevicePlane> DeviceDriver<P> {
         })?;
         // A replacement that takes the device back, and a pager's take-over, play nothing back.
         let plays_back = ctx.resume.is_none() && spec.take_over.is_none();
-        let (kind, chain) = match &device.part {
-            Some(part) => {
-                let window = opened
-                    .chain
-                    .window(part.first as usize, part.last as usize)
-                    .map_err(|source| RemoteError::Pager {
-                        source,
-                        location: snafu::location!(),
-                    })?;
-                (DeviceKind::Part, window)
-            }
-            None => (DeviceKind::Whole, opened.chain),
+        let window = |first: u32, last: u32| {
+            opened
+                .chain
+                .window(first as usize, last as usize)
+                .map_err(|source| RemoteError::Pager {
+                    source,
+                    location: snafu::location!(),
+                })
+        };
+        let (kind, chain) = match presents {
+            Presents::Part(part) => (DeviceKind::Part, window(part.first, part.last)?),
+            Presents::Below(first) => (DeviceKind::Whole, window(0, first.saturating_sub(1))?),
+            Presents::Whole => (DeviceKind::Whole, opened.chain),
         };
         let part_map = match kind {
             DeviceKind::Part => Some(Arc::new(part_map(&chain)?)),
@@ -600,6 +627,17 @@ impl<P: DevicePlane> DeviceDriver<P> {
     }
 }
 
+/// What a memory device presents of its chain.
+#[derive(Clone, Copy, Debug)]
+enum Presents<'a> {
+    /// Every generation.
+    Whole,
+    /// A part's generations, packed.
+    Part(&'a crate::records::backing::DevicePart),
+    /// The generations below a part's first, as a whole chain of their own.
+    Below(u32),
+}
+
 /// The map of the part `part`, a chain seen through the part's generations: each page they own,
 /// data or zero.
 fn part_map(part: &agentrun_pager::GenerationChain) -> Result<agentrun_cow::OwnershipMap> {
@@ -644,6 +682,7 @@ impl ServedBacking for DeviceBacking {
             record: self.record.clone(),
             block_device: device.block_path(),
             part_map: None,
+            base_device: None,
         })
     }
 

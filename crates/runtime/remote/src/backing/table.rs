@@ -465,7 +465,7 @@ impl Backings {
                 spec.device.as_ref().and_then(|d| d.part.as_ref()),
                 device.part_map.as_deref(),
             ) {
-                write_part_descriptor(records, spec, part, map)?;
+                write_part_descriptor(records, spec, part, map, device.base_device.is_some())?;
             }
             records.publish(
                 MEMORY_DEVICE,
@@ -475,7 +475,13 @@ impl Backings {
                     device_id: device.record.device_id,
                     block_device: device.block_device,
                     part: spec.device.as_ref().and_then(|d| d.part.clone()),
-                    base: spec.device.as_ref().and_then(|d| d.base.clone()),
+                    // The base the opener maps, or the device of the generations below the part
+                    // that the part's device presents.
+                    base: spec
+                        .device
+                        .as_ref()
+                        .and_then(|d| d.base.clone())
+                        .or_else(|| device.base_device.clone()),
                 },
             )?;
         }
@@ -1025,13 +1031,14 @@ mod tests;
 
 /// Writes the descriptor of the part `part` of `spec`'s chain, whose map is `map`, beside the
 /// record presenting its device: a sealed delta naming the part, over the base the part is
-/// mapped over (`memory.base` where the spec names none), with no payload. One a crash left is
-/// replaced.
+/// mapped over (`memory.base` where the spec names none, a device's descriptor where the part's
+/// device presents its base), with no payload. One a crash left is replaced.
 fn write_part_descriptor(
     records: &RecordDir,
     spec: &MemoryBackingSpec,
     part: &crate::records::backing::DevicePart,
     map: &agentrun_cow::OwnershipMap,
+    base_device: bool,
 ) -> Result<()> {
     let digest = agentrun_identity::ContentDigest::parse(&part.chain)
         .map_err(|_| RemoteError::refused("a part names no chain document", false))?;
@@ -1047,7 +1054,11 @@ fn write_part_descriptor(
     let header = agentrun_cow::DeltaHeader {
         size: map.size(),
         sealed: true,
-        parent_kind: agentrun_cow::delta::ParentKind::RawFile,
+        parent_kind: if base_device {
+            agentrun_cow::delta::ParentKind::DeviceDescriptor
+        } else {
+            agentrun_cow::delta::ParentKind::RawFile
+        },
         parent_name,
         flush_policy: agentrun_cow::delta::FlushPolicy::Order,
         payload_cache: agentrun_cow::delta::PayloadCache::PageCache,

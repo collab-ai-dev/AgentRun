@@ -165,6 +165,7 @@ impl ServedBacking for FileDevice {
             record: self.record.clone(),
             block_device: self.path.clone(),
             part_map: None,
+            base_device: None,
         })
     }
 

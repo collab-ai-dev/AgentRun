@@ -44,12 +44,48 @@ pub fn device_key(
     part: Option<&DevicePart>,
     shape: DeviceShape,
 ) -> String {
+    match part {
+        Some(part) => key_of(
+            b"part",
+            document,
+            part.first as usize,
+            part.last as usize,
+            shape,
+        ),
+        None => key_of(
+            b"whole",
+            document,
+            0,
+            document.generations.len().saturating_sub(1),
+            shape,
+        ),
+    }
+}
+
+/// The key of the device that presents the generations of `document` below `first` as a whole
+/// chain of their own: the base a part from `first` lies over. Its key is the key of a whole
+/// chain of those generations, so a template's own device and the base of every part above it
+/// are one device.
+pub fn below_key(document: &MemoryChainDocument, first: u32, shape: DeviceShape) -> String {
+    key_of(
+        b"whole",
+        document,
+        0,
+        (first as usize).saturating_sub(1),
+        shape,
+    )
+}
+
+/// The key of a device of `kind` presenting generations `first` to `last` of `document`.
+fn key_of(
+    kind: &[u8],
+    document: &MemoryChainDocument,
+    first: usize,
+    last: usize,
+    shape: DeviceShape,
+) -> String {
     let mut hash = Sha256::new();
-    hash.update(if part.is_some() {
-        b"part" as &[u8]
-    } else {
-        b"whole"
-    });
+    hash.update(kind);
     let regions: Vec<String> = document
         .regions
         .iter()
@@ -61,10 +97,6 @@ pub fn device_key(
         })
         .collect();
     hash.update(format!("{{\"page_size\":4096,\"regions\":[{}]}}", regions.join(",")).as_bytes());
-    let (first, last) = match part {
-        Some(part) => (part.first as usize, part.last as usize),
-        None => (0, document.generations.len().saturating_sub(1)),
-    };
     let mut object = |object: &ChainObject| {
         hash.update(object.name.to_string().as_bytes());
         hash.update(object.size.to_le_bytes());
@@ -115,7 +147,7 @@ pub struct Founded {
 }
 
 /// A backing that founds or joins a shared device.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Member {
     /// The backing's ID.
     pub backing: u64,
@@ -383,6 +415,7 @@ impl ServedBacking for Membership {
             record: self.shared.record.clone(),
             block_device: self.shared.block.clone(),
             part_map: self.shared.part_map.clone(),
+            base_device: None,
         })
     }
 
@@ -444,6 +477,54 @@ impl ServedBacking for Membership {
         if let Some(device) = self.devices.leave(&self.shared, self.member) {
             device.leave();
         }
+    }
+}
+
+/// One member of a part's device and of the device of the generations below the part, which
+/// the part's device presents as its base: either device that ends ends the member.
+#[derive(Debug)]
+pub struct Paired {
+    /// The membership of the part's device.
+    pub part: Box<dyn ServedBacking>,
+    /// The membership of the device below it.
+    pub base: Box<dyn ServedBacking>,
+}
+
+impl ServedBacking for Paired {
+    fn device(&self) -> Option<PresentedDevice> {
+        let base = self.base.device()?;
+        let mut part = self.part.device()?;
+        part.base_device = Some(base.block_device);
+        Some(part)
+    }
+
+    fn descriptor(&self) -> Result<Option<OwnedFd>> {
+        self.part.descriptor()
+    }
+
+    fn expect_vmm(&self, vmm: ExpectedVmm) -> Result<()> {
+        self.part.expect_vmm(vmm)?;
+        self.base.expect_vmm(vmm)
+    }
+
+    /// The base's reads are the image's: the part's device records none.
+    fn flush_reads(&self) -> Result<()> {
+        self.base.flush_reads()
+    }
+
+    fn in_flight(&self) -> u64 {
+        self.part.in_flight().saturating_add(self.base.in_flight())
+    }
+
+    fn close(self: Box<Self>) -> Result<()> {
+        let part = self.part.close();
+        let base = self.base.close();
+        part.and(base)
+    }
+
+    fn leave(self: Box<Self>) {
+        self.part.leave();
+        self.base.leave();
     }
 }
 

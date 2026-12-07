@@ -52,3 +52,20 @@ fn a_device_key_covers_the_generations_it_presents_and_the_shape() {
     deeper.queue_depth = 128;
     assert_ne!(whole, device_key(&document, None, deeper));
 }
+
+#[test]
+fn the_device_below_a_part_is_the_whole_device_of_those_generations() {
+    let chain = memory_chain(32);
+    let document = MemoryChainDocument::decode(chain.text.as_bytes()).unwrap();
+    let mut template = document.document().clone();
+    template.generations.truncate(1);
+    assert_eq!(
+        super::below_key(&document, 1, shape()),
+        device_key(&template, None, shape()),
+        "a template's own device is the base of every part above it"
+    );
+    assert_ne!(
+        super::below_key(&document, 1, shape()),
+        device_key(&document, None, shape())
+    );
+}
