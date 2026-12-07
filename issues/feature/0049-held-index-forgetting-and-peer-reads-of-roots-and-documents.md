@@ -3,8 +3,10 @@ id: 49
 title: "The held index forgets nothing on deletion, and no read finds a root or a chain document through a peer"
 type: feature
 labels: [type/feature, area/node, area/remote, priority/p3]
-status: open
+status: closed
 opened: 2026-12-07
+closed: 2026-12-07
+resolution: fixed in 1f39687; the forgetting and the deletion paths move to issue 0051
 milestone: M6
 ---
 
@@ -49,10 +51,39 @@ because what they hang on is not built.
 ## Acceptance criteria
 
 - [ ] Each deletion path, once built, forgets exactly what it deleted, and an entry left with no object is dropped.
-- [ ] A read of a root or a chain document no peer is hinted for states an interest of its kind, and one that is hinted
+- [x] A read of a root or a chain document no peer is hinted for states an interest of its kind, and one that is hinted
       reads the holder before the origin.
-- [ ] An interest names the artifact its read is for, so a provider whose binding differs is not hinted for it.
-- [ ] The remote process reloads the hints on a wake of their directory.
+- [x] An interest names the artifact its read is for, so a provider whose binding differs is not hinted for it.
+- [x] The remote process reloads the hints on a wake of their directory.
+
+## Resolution
+
+- `1f39687`.
+- **Reads of roots and documents** (`crates/runtime/remote/src/durable.rs`). Where the process reads peers, `ReadRoot`
+  and `FetchDocument` (a chain document by its content name) ask a hinted holder first, then the origin. They ask at most
+  two holders, each for at most 5 s within the read's deadline. A root is checked against its name and the artifact and
+  manifest it must bind, and a document against its digest. A read that finds no holder hinted notes an interest of its
+  kind. A root's names the artifact and the tenant of the read (`ReadRoot` now passes its tenant). A document's names
+  neither. One read of a key is shared by every reader, as before.
+- **Interests' kinds and artifacts.** `remote-reads`' interest carries its kind (manifest, root, document) and the
+  artifact, and a broker's settings carry the artifact it reads for. The record the remote process writes names
+  `publication_root`, `blob_document` and `artifact_id`. The control process posts them (`crates/runtime/daemon/src/cell.rs`):
+  a document's with no tenant and no artifact, a manifest's or a root's only with its tenant.
+- **The artifact a read is for.** A served closure's record keeps the checkpoint it is of (`ServedClosure.artifact`, set
+  at its fetch), and the backing specs carry it to the broker and to its range reads. A held checkpoint's fill jobs carry
+  it too (`HydrationJob.artifact`). A running chain's fill names none, since one chain may stand under several
+  checkpoints.
+- **The hints' wake** (`crates/runtime/remote/src/wake.rs`). On Linux an inotify watch of the run directory answers a
+  write or a rename of the members, policy or hints record, and the reload runs then as well as every 2 s. Elsewhere, or
+  where the watch cannot be made, the tick alone reloads them. The descriptor is registered with the runtime through
+  `agentrun-uffd-sys`'s safe wrapper, so the remote crate keeps no unsafe code.
+- Criterion 1 moves to issue 0051. None of the four deletions exists, and a peer import has no custody to release, so a
+  forgetting would have no caller. Issue 0051 builds the forgetting with them.
+- Tests: `durable.test.rs` (a root and a document with no holder note their interests), `tests/peer.rs` (a chain
+  document read from a hinted holder over mutual TLS when the origin holds none), `wake.test.rs` (on Linux, a named
+  record renamed or written in wakes and another file does not), `cell.test.rs` (the kinds posted), and
+  `discovery.test.rs`.
+- Readings, in `docs/decisions/open-questions-node.md` ("Peer discovery's inventory, interests and held manifests").
 
 ## References
 
