@@ -176,7 +176,7 @@ pub struct PublicationStatus {
     pub content: Option<EncodedContent>,
     /// The root's durable location, once sent.
     pub location: Option<String>,
-    /// Every copy the root binds, once sent.
+    /// Every copy the root binds, once sent to an origin; none for a root held here.
     pub copies: Vec<SentCopy>,
     /// A handoff's canonical root, kept for the node's peers: its publication went to no origin.
     pub held_root: Option<String>,
@@ -270,7 +270,12 @@ impl Job {
             reason: record.reason.clone(),
             content: record.encoded.clone(),
             location: record.location.clone(),
-            copies: record.copies.clone(),
+            // A held root went to no origin: the copies its record keeps are the export's, which
+            // no transition binds.
+            copies: match record.held_root {
+                Some(_) => Vec::new(),
+                None => record.copies.clone(),
+            },
             held_root: record.held_root.clone(),
             ended_at_ms: self.ended_at_ms,
         }

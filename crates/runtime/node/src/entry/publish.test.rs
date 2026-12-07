@@ -1273,7 +1273,13 @@ fn laid_job(
         .unwrap();
     let turned = engine.turn_publication(artifact).unwrap();
     assert_eq!(turned.phase, JobPhase::Published);
-    assert_eq!(turned.copies.len(), objects.len());
+    // A held root binds nothing at an origin: its record keeps the copies as the export's.
+    let record = super::read_job(&engine.core, &artifact)
+        .unwrap()
+        .unwrap()
+        .record;
+    assert_eq!(record.copies.len(), objects.len());
+    assert_eq!(turned.copies.len(), if sent { objects.len() } else { 0 });
 }
 
 fn digest(n: u8) -> agentrun_identity::ObjectDigest {
