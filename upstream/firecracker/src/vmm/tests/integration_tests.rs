@@ -323,6 +323,7 @@ fn verify_create_snapshot(
         sync_snapshot_files: true,
         mem_file_offset: None,
         mem_file_direct: false,
+        mem_file_skip_zero: false,
     };
 
     controller

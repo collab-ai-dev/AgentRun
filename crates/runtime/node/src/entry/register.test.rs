@@ -9,7 +9,10 @@ use agentrun_identity::{ArtifactId, ContentDigest, ObjectDigest};
 use agentrun_image_builder::{EncodeOptions, EncodedImage, RemoteImage};
 use agentrun_node_store::NodeState;
 use agentrun_vmm_driver::Driver as _;
-use agentrun_vmm_ir::{DiskAtime, GuestArch, GuestRuntime, HostPath, ImageFile, ToolsDrive};
+use agentrun_vmm_ir::{
+    DiskAtime, GuestArch, GuestRuntime, HostPath, ImageFile, OverlayTransport, ToolsDrive,
+    VmDescription,
+};
 
 use super::{
     GuestKit, RegisterOutcome, TemplateRegistration, application_of, check_template_name, hooks_of,
@@ -114,6 +117,7 @@ pub(crate) fn kit(dir: &Path) -> GuestKit {
         },
         kernel: None,
         boot_args: "console=off".to_owned(),
+        kernel_features: agentrun_vmm_driver::KernelFeatures::default(),
         default_size: Size::new(1, 512).unwrap(),
         disk_atime: DiskAtime::Noatime,
         free_page_hinting: true,
@@ -163,6 +167,16 @@ fn a_registered_template_boots_and_a_second_registration_is_idempotent() {
         .register_template(&registration(&node, "py", manifest.clone()))
         .unwrap();
     assert!(matches!(first, RegisterOutcome::Registered(_)));
+    // The template's root manifest is learned as held.
+    let RegisterOutcome::Registered(identity) = &first else {
+        unreachable!()
+    };
+    assert_eq!(
+        engine.held_manifests(),
+        vec![agentrun_identity::ObjectDigest::from_bytes(
+            *identity.root.as_bytes()
+        )]
+    );
     let template = node.assembly.resolve_template("py").unwrap();
     let overlay = template.spec.overlay.as_ref().unwrap();
     assert_eq!(
@@ -674,4 +688,149 @@ fn a_node_file_that_names_no_command_line_boots_the_quiet_default() {
         assert!(base.boot_args.split(' ').any(|word| word == "console=off"));
         assert!(base.boot_args.split(' ').any(|word| word == "quiet"));
     }
+}
+
+#[test]
+fn the_node_file_gives_each_backend_its_kernel_features_and_the_start_names_them() {
+    let mut configuration = agentrun_node_config::NodeConfiguration::default();
+    configuration
+        .vmm
+        .firecracker
+        .kernel_features
+        .lockup_detector = true;
+    configuration.vmm.firecracker.boot_args = Some("console=off debugfs=on".to_owned());
+    configuration.vmm.cloud_hv.kernel_features.pv_spinlocks = true;
+    let firecracker = super::GuestBase::of_node_file(
+        &configuration.control(),
+        agentrun_node_config::Backend::Firecracker,
+        GuestArch::X86_64,
+    )
+    .unwrap();
+    assert!(firecracker.kernel_features.lockup_detector);
+    assert!(!firecracker.kernel_features.pv_spinlocks);
+    assert_eq!(
+        firecracker.kernel_features_kept(),
+        "cpu_mitigations=off, lockup_detector=kept, selinux=off, debugfs=named by the base, \
+         pv_spinlocks=off"
+    );
+    let kit = firecracker.with_tools(kit(Path::new("/k")).tools);
+    assert!(kit.kernel_features.lockup_detector);
+    let cloud_hv = super::GuestBase::of_node_file(
+        &configuration.control(),
+        agentrun_node_config::Backend::CloudHv,
+        GuestArch::Aarch64,
+    )
+    .unwrap();
+    assert!(cloud_hv.kernel_features.pv_spinlocks);
+    assert!(
+        cloud_hv
+            .kernel_features_kept()
+            .ends_with("pv_spinlocks=absent on this architecture"),
+        "{}",
+        cloud_hv.kernel_features_kept()
+    );
+    configuration.vmm.firecracker.runtime.platform.os = agentrun_node_config::GuestOs::Android;
+    let android = super::GuestBase::of_node_file(
+        &configuration.control(),
+        agentrun_node_config::Backend::Firecracker,
+        GuestArch::X86_64,
+    )
+    .unwrap();
+    assert!(
+        android.kernel_features_kept().contains("selinux=kept"),
+        "{}",
+        android.kernel_features_kept()
+    );
+}
+
+#[test]
+fn a_base_that_names_what_the_node_renders_is_refused_at_start() {
+    for base in [
+        "console=off init=/sbin/init",
+        "maxcpus=2",
+        "agentrun_root=x",
+        "aspace=on",
+    ] {
+        let mut configuration = agentrun_node_config::NodeConfiguration::default();
+        configuration.vmm.cloud_hv.boot_args = Some(base.to_owned());
+        assert!(
+            super::GuestBase::of_node_file(
+                &configuration.control(),
+                agentrun_node_config::Backend::CloudHv,
+                GuestArch::X86_64,
+            )
+            .is_err(),
+            "{base}"
+        );
+    }
+    let mut configuration = agentrun_node_config::NodeConfiguration::default();
+    configuration.vmm.cloud_hv.boot_args =
+        Some("console=off damon_reclaim.min_age=1 mitigations=auto nopvspin".to_owned());
+    super::GuestBase::of_node_file(
+        &configuration.control(),
+        agentrun_node_config::Backend::CloudHv,
+        GuestArch::X86_64,
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_template_s_images_take_the_transport_the_node_decided() {
+    let dir = tempfile::tempdir().unwrap();
+    let decoded = |name: &str, fill: u8| super::Decoded {
+        path: dir.path().join(name),
+        digest: ObjectDigest::from_bytes([fill; 32]),
+        size: 2 * MIB,
+    };
+    let upper = decoded("upper.img", 1);
+    let lowers = [decoded("lower.erofs", 2), decoded("layer.erofs", 3)];
+    for transport in [OverlayTransport::Block, OverlayTransport::Pmem] {
+        let spec = super::template_spec(
+            &kit(dir.path()),
+            &upper,
+            &lowers,
+            Vec::new(),
+            Size::new(1, 512).unwrap(),
+            false,
+            transport,
+        )
+        .unwrap();
+        assert_eq!(spec.overlay.as_ref().unwrap().transport, transport);
+        let layout = VmDescription::new(spec).unwrap().layout();
+        let dax = layout
+            .lower_args()
+            .iter()
+            .any(|arg| arg == "agentrun_lower_dax=1");
+        assert_eq!(dax, transport == OverlayTransport::Pmem, "{transport:?}");
+        assert_eq!(
+            layout.pmem().len(),
+            if transport == OverlayTransport::Pmem {
+                2
+            } else {
+                0
+            }
+        );
+    }
+}
+
+#[test]
+fn a_node_that_decided_lower_dax_lays_its_templates_out_as_pmem_and_a_vmm_without_pmem_refuses_them()
+ {
+    let node = FakeNode::with(TemplateHooks::default(), |settings| {
+        settings.guest = Some(kit(&settings.system_dir));
+        settings.lower_dax = true;
+    });
+    let work = node.dir.path().join("work");
+    fs::create_dir_all(&work).unwrap();
+    let manifest = overlay_root(&work, &work.join("origin"), 2, 0x41);
+    // The simulated VMM attaches no pmem: the template is refused before it is held.
+    let refused = node
+        .engine()
+        .register_template(&registration(&node, "py", manifest))
+        .unwrap_err();
+    assert!(
+        matches!(refused, crate::error::EngineError::Unsupported { .. }),
+        "{refused}"
+    );
+    assert!(node.assembly.resolve_template("py").is_err());
 }

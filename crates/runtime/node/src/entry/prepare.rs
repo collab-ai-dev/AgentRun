@@ -6,6 +6,10 @@
 //!   build is done with it; a kill that fails leaves the row to that bound.
 //! - **Operations.** The capture and the kill journal operations of their own, derived from the
 //!   build's: a node that restarts forgets the build, whose operation then has no disposition.
+//! - **Record.** Once the build sandbox ended, the first reads of a checkpoint sealed as the
+//!   artifact the cell named, which its publication carries to other nodes, are recorded where
+//!   the node records them (`recorder`). A node's own startup checkpoint is restored only here,
+//!   from its image, and records nothing.
 
 use std::time::Duration;
 
@@ -55,6 +59,13 @@ impl<D: Driver + 'static> Engine<D> {
         artifact: Option<ArtifactId>,
         hooks: bool,
     ) -> Result<ArtifactId> {
+        // The recorder runs under the build's network, which the build's row names.
+        let network = self
+            .core
+            .row_any(&sandbox)
+            .ok()
+            .flatten()
+            .and_then(|entry| crate::entry::admit::binding_of(&entry));
         let captured = self.startup_steps(sandbox, operation).and_then(|()| {
             let request = SnapshotRequest {
                 mutation: derived(operation, "startup-capture"),
@@ -63,7 +74,11 @@ impl<D: Driver + 'static> Engine<D> {
             self.snapshot_as(sandbox, request, artifact, hooks)
         });
         self.end_build(sandbox, operation);
-        Ok(captured?.artifact_id)
+        let captured = captured?.artifact_id;
+        if artifact.is_some() {
+            self.record_startup(captured, operation, network);
+        }
+        Ok(captured)
     }
 
     /// Ends the build sandbox `sandbox` of the build `operation`, and drops its row; a kill

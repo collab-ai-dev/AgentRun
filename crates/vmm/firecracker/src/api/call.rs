@@ -6,9 +6,9 @@ use serde::Serialize;
 
 use super::model::{
     Action, ActionType, Balloon, BalloonUpdate, BootSource, DirtyBitmap, Drive, DriveUpdate,
-    HotplugMemory, HotplugMemoryUpdate, MachineConfig, MemoryLayers, MemoryReadAdvice,
-    NetworkInterface, NetworkInterfaceUpdate, Pmem, SnapshotCreate, SnapshotLoad, VcpuCgroup,
-    VmRunState, VmState, Vsock, WrittenPages,
+    HintingStart, HotplugMemory, HotplugMemoryUpdate, MachineConfig, MemoryLayers,
+    MemoryReadAdvice, NetworkInterface, NetworkInterfaceUpdate, Pmem, SnapshotCreate, SnapshotLoad,
+    VcpuCgroup, VmRunState, VmState, Vsock, WrittenPages,
 };
 
 /// One request of the Firecracker API.
@@ -62,6 +62,12 @@ pub enum ApiCall {
     GetHotplugMemory,
     /// `PATCH /balloon`.
     PatchBalloon(BalloonUpdate),
+    /// `PATCH /balloon/hinting/start`.
+    StartHinting(HintingStart),
+    /// `GET /balloon/hinting/status`.
+    GetHintingStatus,
+    /// `PATCH /balloon/hinting/stop`.
+    StopHinting,
     /// `GET /`: the VM's state; the VMM answers it at once.
     GetInstanceInfo,
 }
@@ -74,8 +80,12 @@ impl ApiCall {
             | ApiCall::PatchNetworkInterface(_)
             | ApiCall::PatchVm(_)
             | ApiCall::PatchHotplugMemory(_)
-            | ApiCall::PatchBalloon(_) => Method::PATCH,
-            ApiCall::GetHotplugMemory | ApiCall::GetInstanceInfo => Method::GET,
+            | ApiCall::PatchBalloon(_)
+            | ApiCall::StartHinting(_)
+            | ApiCall::StopHinting => Method::PATCH,
+            ApiCall::GetHotplugMemory | ApiCall::GetHintingStatus | ApiCall::GetInstanceInfo => {
+                Method::GET
+            }
             _ => Method::PUT,
         }
     }
@@ -99,6 +109,9 @@ impl ApiCall {
                 format!("/network-interfaces/{}", update.iface_id)
             }
             ApiCall::Balloon(_) | ApiCall::PatchBalloon(_) => "/balloon".into(),
+            ApiCall::StartHinting(_) => "/balloon/hinting/start".into(),
+            ApiCall::GetHintingStatus => "/balloon/hinting/status".into(),
+            ApiCall::StopHinting => "/balloon/hinting/stop".into(),
             ApiCall::InstanceStart => "/actions".into(),
             ApiCall::WrittenPages(_) => "/written-pages".into(),
             ApiCall::MemoryLayers(_) => "/memory-layers".into(),
@@ -140,11 +153,14 @@ impl ApiCall {
             ApiCall::PatchHotplugMemory(_) => "PATCH /hotplug/memory",
             ApiCall::GetHotplugMemory => "GET /hotplug/memory",
             ApiCall::PatchBalloon(_) => "PATCH /balloon",
+            ApiCall::StartHinting(_) => "PATCH /balloon/hinting/start",
+            ApiCall::GetHintingStatus => "GET /balloon/hinting/status",
+            ApiCall::StopHinting => "PATCH /balloon/hinting/stop",
             ApiCall::GetInstanceInfo => "GET /",
         }
     }
 
-    /// The request's JSON body; none for a `GET`.
+    /// The request's JSON body; none for a `GET` and for a stop of a hinting run.
     pub fn body(&self) -> Result<Option<Vec<u8>>, serde_json::Error> {
         fn json<T: Serialize>(value: &T) -> Result<Option<Vec<u8>>, serde_json::Error> {
             serde_json::to_vec(value).map(Some)
@@ -174,7 +190,11 @@ impl ApiCall {
             ApiCall::DirtyPagesHarvest(body) | ApiCall::DirtyPagesRestore(body) => json(body),
             ApiCall::PatchHotplugMemory(body) => json(body),
             ApiCall::PatchBalloon(body) => json(body),
-            ApiCall::GetHotplugMemory | ApiCall::GetInstanceInfo => Ok(None),
+            ApiCall::StartHinting(body) => json(body),
+            ApiCall::GetHotplugMemory
+            | ApiCall::GetHintingStatus
+            | ApiCall::StopHinting
+            | ApiCall::GetInstanceInfo => Ok(None),
         }
     }
 }

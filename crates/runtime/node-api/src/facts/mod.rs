@@ -10,6 +10,7 @@
 
 mod holdings;
 pub(crate) mod inventory;
+mod provider;
 mod report;
 mod roster;
 
@@ -28,6 +29,7 @@ use tonic::{Request, Response, Status, Streaming};
 
 pub use holdings::{Holding, Holdings, TemplateHoldings};
 pub(crate) use inventory::inventory;
+pub use provider::ProviderInventorySource;
 pub(crate) use report::{
     CatalogIndex, Published, ReportSources, StateEncoder, StatePublisher, TenantOrdinals,
 };

@@ -164,6 +164,8 @@ impl ServedBacking for FileDevice {
         Some(PresentedDevice {
             record: self.record.clone(),
             block_device: self.path.clone(),
+            part_map: None,
+            base_device: None,
         })
     }
 
@@ -236,6 +238,9 @@ pub async fn start(
             members: None,
             admission: None,
             discovery: None,
+            inventory_dirs: Vec::new(),
+            inventory_documents: Vec::new(),
+            inventory_roots: Vec::new(),
             measured: Vec::new(),
             measure_every: Duration::from_secs(5),
         },
@@ -318,6 +323,7 @@ pub fn memory_spec(system: &Path, execution: u64, incarnation: &str) -> MemoryBa
         manifest: "{}".into(),
         source: "origin".into(),
         tenant_id: tenant(),
+        artifact: None,
         grants: Vec::new(),
         listener_path: state_dir.join("pager.sock"),
         state_dir,
@@ -351,6 +357,7 @@ pub fn root_spec(system: &Path, execution: u64, incarnation: &str) -> RootfsBack
         manifest: "{}".into(),
         source: "origin".into(),
         tenant_id: tenant(),
+        artifact: None,
         grants: Vec::new(),
         owner_path: dir.join("owner.json"),
         playback_budget_bytes: 0,

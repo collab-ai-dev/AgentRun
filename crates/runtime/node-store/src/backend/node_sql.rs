@@ -1023,6 +1023,23 @@ pub(crate) fn custody_page(
     )
 }
 
+/// Up to `limit` custody rows released before `cutoff_ms`, earliest release first.
+pub(crate) fn custody_released_before(
+    conn: &Connection,
+    cutoff_ms: i64,
+    limit: usize,
+) -> SqlResult<Vec<CustodyRow>> {
+    collect(
+        conn,
+        &format!(
+            "{CUSTODY} WHERE released_at IS NOT NULL AND released_at < ?1 \
+             ORDER BY released_at, attempt_id LIMIT ?2"
+        ),
+        params![cutoff_ms, limit as i64],
+        custody,
+    )
+}
+
 pub(crate) fn delete_custody(conn: &Connection, id: &str) -> SqlResult<bool> {
     changed(conn, "DELETE FROM custody WHERE attempt_id = ?1", [id])
 }

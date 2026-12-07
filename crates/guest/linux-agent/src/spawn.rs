@@ -272,10 +272,48 @@ impl Hook {
     }
 }
 
+/// Starts a process: in the agent's sentry in a sentry guest (the sentry's start and the request
+/// on a birth thread), else on a birth thread of its own.
+pub fn start(
+    births: &Births,
+    launcher: &Launcher,
+    sentry: Option<&crate::sentry::AgentSentry>,
+    spec: LaunchSpec,
+) -> BoxFuture<Result<SpawnedProcess, SpawnError>> {
+    let stopped =
+        || SpawnError::refused(agentrun_agent_core::internal("the birth threads stopped"));
+    if let Some(sentry) = sentry {
+        let sentry = sentry.clone();
+        let asked = births.run(move || sentry.ask_start(&spec));
+        return Box::pin(async move {
+            match asked.await {
+                Some(Ok(asked)) => asked.started().await,
+                Some(Err(error)) => Err(error),
+                None => Err(stopped()),
+            }
+        });
+    }
+    let launcher = launcher.clone();
+    let on_birth = launcher.clone();
+    let started = births.run(move || start_blocking(&on_birth, spec));
+    Box::pin(async move {
+        match started.await {
+            Some(Ok(started)) => drive(&launcher, started),
+            Some(Err(error)) => Err(error),
+            None => Err(stopped()),
+        }
+    })
+}
+
 /// Builds and starts a process, on a birth thread.
 pub fn start_blocking(launcher: &Launcher, spec: LaunchSpec) -> Result<Started, SpawnError> {
     match &spec.confinement {
         None | Some(Confinement::None(_)) => {}
+        Some(Confinement::Kernel(_)) => {
+            return Err(SpawnError::refused(agentrun_agent_core::unsupported(
+                "this guest was not built with the sentry",
+            )));
+        }
         Some(_) => {
             return Err(SpawnError::refused(agentrun_agent_core::unsupported(
                 "this agent confines no process yet",

@@ -19,11 +19,18 @@ development Mac.
 | Area | Not validated | Design gate |
 |---|---|---|
 | Sentry | The full gate on real switcher hardware: gVisor's syscall suite, the cost exit, the fast path (S9), confinement (S8), OCI drills (S10) | `docs/sentry/gates.md`, `docs/sentry/README.md` |
+| Sentry | `MountTest.MaxRecursiveBind` within its timeout under TCG and within the cost budget against native on a real switcher host, now that copies share their source's guest mount (issue 0009) | `docs/sentry/files-and-paths.md`, `docs/sentry/costs.md` |
+| Sentry | The agent's own sentry in a sentry guest: started at boot (or by the first execution with no tenant root), every execution and session in it, listed first by diagnostics, its watchdog paced by a lease's looks, its end ending every process with 137 (issue 0013) | `docs/sentry/integration.md` ("Start", "Diagnostics") |
+| Sentry | The agent's drills of the view of the mounts in a sentry guest: a mount present at the start and one made after it seen in the sentry with their flags, a strict release with a holder answering busy and the mount coming back, the release after the holder ended, and an ended sentry leaving no bind point, bind or control directory (issue 0048) | `docs/sentry/integration.md` ("Mounts", "Tests") |
 | VMM | The Firecracker and Cloud Hypervisor series (AgentRun's patches): never run on x86_64 KVM | `docs/vmm/firecracker.md`, `docs/vmm/cloud-hypervisor.md` |
 | Guests | Windows and macOS guests on Cloud Hypervisor (macOS on Apple hardware); `r4.windows-macos-android` | `docs/guest/windows.md`, `docs/guest/macos.md`, R4 |
 | PVM | `r3.cloud-hypervisor-pvm` and PVM qualification | `docs/vmm/pvm.md` |
+| Mobility | `r3.migration.running` with the rounds' part taken: a restored guest whose template image the target holds decoded, its rounds placed into a part the restore maps (issue 0008) | `docs/lifecycle/migration.md` |
 | Devices | PCI with MSI/MSI-X interrupts (disabled with `pci=nomsi` on the nested host; see issue 0001) | `docs/vmm/host-qualification.md` |
+| Memory | Cloud Hypervisor's startup shed (the wait for the VMM's anonymous memory to hold) on a real guest: `r1.startup.shed` on Cloud Hypervisor (issue 0011) | `docs/node/memory/README.md` ("Guest reclaim") |
+| Devices | Overlay images as read-only pmem mounted with DAX: the pmem device proof holding, and R1 passing with the lowers as pmem (the nested host fails the proof; issue 0035) | `docs/vmm/firecracker.md` ("Pmem size"), `docs/node/disks/roots.md` |
 | Scale | `r1.burst.1000` (1,000 creates of 2 vCPU / 4 GiB guests within the start bound) and density figures | `docs/implementation/benchmarks.md`, `docs/architecture/budgets.md` |
+| Publication | A template publication whose root the remote process serves from a device: the frozen cut, the pin of the device and the encode over it, on Firecracker and Cloud Hypervisor (issue 0012) | `docs/node/disks/chains.md` ("Frozen cuts") |
 
 ## Current environment and why it falls short
 
@@ -64,4 +71,4 @@ Firecracker on the nested aarch64 host, R1: 30 pass, 1 fail, 2 needs-linux, 1 si
 - `docs/implementation/acceptance.md`, `docs/implementation/milestones.md` (M8 to M10),
   `docs/vmm/host-qualification.md`
 - `crates/tools/bench/tests/acceptance/`
-- Issues 0001, 0005, 0015, 0020
+- Issues 0001, 0005, 0008, 0015, 0020

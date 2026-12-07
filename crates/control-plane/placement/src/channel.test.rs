@@ -52,7 +52,7 @@ fn the_hello_names_the_identity_and_the_sections() {
     assert_eq!(hello.version, Some(ContractVersion { major: 1, minor: 0 }));
     assert_eq!(hello.node_id, "node-a");
     assert_eq!(hello.stream_epoch, 3);
-    assert_eq!(hello.sections.len(), 7);
+    assert_eq!(hello.sections.len(), 8);
     // The hello vector carries the same fields.
     let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../../fixtures/vectors/placement/messages.valid.json");

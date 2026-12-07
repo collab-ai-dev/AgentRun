@@ -15,6 +15,7 @@ fn the_defaults_of_the_node_file_give_the_design_defaults() {
     assert_eq!(settings.bounds.peer_serves, 32);
     assert_eq!(settings.keeper.worker_stall, Duration::from_secs(120));
     assert_eq!(settings.driver.disk, DeviceShape::DEFAULT);
+    assert!(!settings.driver.background_peer_first);
     assert_eq!(settings.admission.max_requests, 32);
     assert_eq!(settings.admission.concurrency_limit, 8);
     assert_eq!(settings.admission.background_percent, 50);
@@ -51,7 +52,9 @@ fn the_threads_the_peer_limits_and_the_identity_come_from_the_node_file() {
     provider.limits.max_consumers = 16;
     provider.allowed_endpoints = vec!["ab".repeat(32)];
     configuration.remote_block.range_identity_path = Some("/etc/agentrun/range.key".into());
+    configuration.remote_read.background_peer_first = true;
     let settings = ProcessSettings::from_section(&configuration.remote(), 32);
+    assert!(settings.driver.background_peer_first);
     assert_eq!(
         (
             settings.bounds.serving_threads,

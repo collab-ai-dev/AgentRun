@@ -19,6 +19,11 @@
 //!   restore path sits above them, the entry points above restore, recovery on top.
 //! - The egress worker supervisor ([`egress`]): groups, assignment, versions and spares, the
 //!   processes started through the binary's launcher.
+//! - The flat memory catalog ([`flat`]): the images a restore maps as its memory with no device,
+//!   reconciled once at the restart, leased for each VMM that maps one, and evicted by the disk
+//!   guard on the lifecycle sweep.
+//! - The maintenance ledger: the bytes the node's maintenance jobs hold on each filesystem, and
+//!   the room they are admitted by.
 
 #![forbid(unsafe_code)]
 
@@ -28,7 +33,11 @@ pub mod egress;
 mod engine;
 mod entry;
 mod error;
+pub mod flat;
+mod hot;
+mod hydrated;
 mod kp;
+mod ledger;
 mod metrics;
 mod placement;
 pub mod policies;
@@ -53,32 +62,36 @@ pub use entry::encode::{EncodeRecord, SelectedObject, SelectedRecord};
 pub use entry::{
     ARTIFACT_PLACEHOLDER, ArchiveOwner, ArchivePlan, ArchiveReport, ArchiveStage, ArchivedLease,
     CancelOutcome, CarriedFile, Command, CondemnationMode, CreateOutcome, CreateRequest,
-    DiagnosticsAsk, DiscardOutcome, DrainReport, FenceOutcome, ForkOutcome, ForkRequest, GuestKit,
-    HandoffFailure, HandoffOutcome, HeldCondemnation, JobPhase, KillOutcome, LifecyclePolicy,
-    MAX_POLICY_BUDGET, MAX_PREPARATIONS, Mutation, NetworkBinding, PatchRequest, PauseRequest,
-    PolicyUpdate, ProbeReport, PublicationKind, PublicationOrder, PublicationStatus,
+    DiagnosticsAsk, DiscardOutcome, DiskSettleReport, DrainReport, FenceOutcome, ForkOutcome,
+    ForkRequest, GuestKit, HandoffFailure, HandoffOutcome, HeldCondemnation, JobPhase, KillOutcome,
+    LifecyclePolicy, MAX_POLICY_BUDGET, MAX_PREPARATIONS, Mutation, NetworkBinding, PatchRequest,
+    PauseRequest, PolicyUpdate, ProbeReport, PublicationKind, PublicationOrder, PublicationStatus,
     RegisterOutcome, RemoteCheckpoint, RemoteDisk, ReplicaReport, ReplicaStage, ResizeOutcome,
-    ResizeRequest, RestoreStatus, RollbackRequest, RoundPrefetch, RoundPrefetched, SandboxView,
-    SnapshotOutcome, SnapshotRequest, StartOptions, StartSource, StockBuild, SweepReport,
-    TakeRequest, TemplateDisk, TemplateIdentity, TemplatePull, TemplateRegistration,
+    ResizeRequest, RestoreStatus, RollbackRequest, RootSet, RoundPrefetch, RoundPrefetched,
+    SandboxView, SnapshotOutcome, SnapshotRequest, StartOptions, StartSource, StockBuild,
+    SweepReport, TakeRequest, TemplateDisk, TemplateIdentity, TemplatePull, TemplateRegistration,
     WarmBuildRequest, WarmFailure, WarmKillOutcome, WarmProbeReport, WarmProfile, accepts,
     check_template_name, configured_registrations, hold_registered_files,
 };
 pub use entry::{
-    ApplicationRestartRequest, ApplicationView, BindingPhase, BindingView, ConfiguredDrive,
-    CutDisk, EnvironmentChange, EnvironmentUpdate, EnvironmentView, ExportEntry, ExportRequest,
-    ExportsView, GuestBase, GuestMetrics, GuestSentry, GuestSentryLauncher, LayerPlan, LayerReport,
-    PUBLICATIONS_AT_ONCE, PinnedTools, PoolPin, PublishTools, RegisteredRoot, RegisteredTemplate,
-    ResumeRequest, SnapshotView, StartupBuildSettings, StartupCheckpoint, TemplateOrder,
-    ToolkitImageRef, ToolkitMode, ToolkitMount, ToolkitStart, UsageView, check_environment,
-    kernel_switcher, node_tenant, read_reference, read_registered, read_tools_drive, resume_size,
-    sentry_boot_line, sentry_of, toolkits,
+    ApplicationRestartRequest, ApplicationView, BindingPhase, BindingView, BuildImages,
+    ConfiguredDrive, CutDisk, EnvironmentChange, EnvironmentUpdate, EnvironmentView, ExportEntry,
+    ExportRequest, ExportsView, GuestBase, GuestMetrics, GuestSentry, GuestSentryLauncher,
+    ImageFacts, LayerPlan, LayerReport, PUBLICATIONS_AT_ONCE, PinnedTools, PoolPin, PublishTools,
+    RegisteredRoot, RegisteredTemplate, ResumeRequest, SnapshotView, StartupBuildSettings,
+    StartupCheckpoint, TemplateOrder, ToolkitImageRef, ToolkitMode, ToolkitMount, ToolkitStart,
+    UsageView, check_environment, kernel_switcher, node_tenant, read_reference, read_registered,
+    read_tools_drive, resume_size, sentry_boot_line, sentry_of, toolkits,
 };
 pub use entry::{BUILD_GRACE, build_lifecycle};
+pub use entry::{CUSTODY_PAGE, CustodyPhase, CustodyReport, STALE_IMPORT, Settlement, UNADOPTED};
+pub use entry::{DistributionLevel, FlatAsk, HYDRATION_TICK, HeldStartup, HydrationReport};
+pub use entry::{HELD_FIRST_RETRY, HELD_MOST_RETRY};
 pub use entry::{HeadStore, MaintenanceReport, RootfsAccepted, RootfsDisposition, RootfsSettings};
+pub use entry::{RootHolding, RootImage, RootShape, StartupHolding};
 pub use error::{EngineError, RECOVERING_RETRY_AFTER, Result, refusal_code};
 pub use kp::{Crash, Point};
-pub use metrics::{EngineMetrics, METRICS};
+pub use metrics::{EngineMetrics, METRICS, StartupFillState, TemplateTargetState};
 pub use placement::{
     ActorEvent, ActorSettings, OfferClaim, OfferView, PlacementActor, Redeemed, TicketEnd,
     TicketRequest,

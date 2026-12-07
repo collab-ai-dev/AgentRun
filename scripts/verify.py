@@ -786,6 +786,24 @@ def musl_compiler(target):
     return found
 
 
+def in_linux_shell(gate):
+    """Runs `gate` of this script through AGENTRUN_LINUX_SHELL (a command prefix that runs a command
+    on a Linux host where this repository is at the same path), in a target directory of that
+    host's own (AGENTRUN_LINUX_TARGET_DIR there, else a cache directory), so its build never
+    mixes with this host's."""
+    import shlex
+
+    prefix = shlex.split(os.environ["AGENTRUN_LINUX_SHELL"])
+    command = (
+        f"cd {shlex.quote(ROOT)} && exec env -u AGENTRUN_LINUX_SHELL "
+        'CARGO_TARGET_DIR="${AGENTRUN_LINUX_TARGET_DIR:-$HOME/.cache/agentrun/verify-target}" '
+        f"python3 scripts/verify.py --only {shlex.quote(gate)}"
+    )
+    print(f"  through AGENTRUN_LINUX_SHELL: {command}", flush=True)
+    if subprocess.run(prefix + ["bash", "-lc", command], env=ENV).returncode != 0:
+        raise GateFailure(f"the {gate} gate failed through AGENTRUN_LINUX_SHELL")
+
+
 def gate_musl():
     ws = workspace()
     packages = [p for p in PURE_RUNTIME + GUEST_AGENTS if p in ws]
@@ -794,10 +812,22 @@ def gate_musl():
     args = []
     for p in packages:
         args += ["-p", p]
+    compilers = {}
+    for target in MUSL_TARGETS:
+        if not compiles_c(target, args):
+            continue
+        try:
+            compilers[target] = musl_compiler(target)
+        except GateFailure:
+            # A host with no musl C compiler (a bare Mac) runs the gate on its Linux shell.
+            if sys.platform != "linux" and os.environ.get("AGENTRUN_LINUX_SHELL"):
+                in_linux_shell("musl")
+                return
+            raise
     for target in MUSL_TARGETS:
         env = dict(ENV)
-        if compiles_c(target, args):
-            found = musl_compiler(target)
+        if target in compilers:
+            found = compilers[target]
             env.update(found)
             named = ", ".join(f"{k}={v}" for k, v in found.items()) or "the caller's CC"
             print(f"  {target}: the closure compiles C with {named}")

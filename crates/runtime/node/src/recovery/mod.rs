@@ -4,7 +4,8 @@
 //! Inventory reads the unrecorded kills, discovers the live VMMs, adopts each whose owner claim
 //! verifies and names its row's sandbox, tenant and execution generation, finishes or unwinds
 //! every operation a crash interrupted by the evidence each row gives, holds the VMMs no row
-//! accounts for, and rebuilds the launch ledger. The captures and restores that must run again
+//! accounts for, and rebuilds the launch ledger. A sandbox of role `build` is ended instead,
+//! since the restart forgot its build. The captures and restores that must run again
 //! run next, under recovery access. The settling phase then asks every adopted guest whether it
 //! is usable; only an answer that proves it unusable quarantines. The node serves once every
 //! guest answered once or the settling deadline passed.
@@ -18,7 +19,8 @@ use agentrun_error::{Disposition, ErrorExt};
 use agentrun_identity::{BackendId, ExecutionGeneration, ExecutionId, OperationId, SandboxId};
 use agentrun_launch::StartKind as PlanStart;
 use agentrun_node_store::{
-    CancelEnd, CancelRecord, NodeState, OperationEntry, OperationPhase, SandboxEntry, WriterUse,
+    CancelEnd, CancelRecord, NodeState, OperationEntry, OperationPhase, SandboxEntry, SandboxRole,
+    WriterUse,
 };
 use agentrun_vmm_driver::discovery::{AdoptionExpectation, DiscoveredVm, remove_run_dir};
 use agentrun_vmm_driver::{Capture, CaptureForm, Driver, MemoryForm, Vm};
@@ -61,6 +63,8 @@ pub struct InventoryReport {
     pub gone_removed: usize,
     /// Operations whose sandbox is gone, recorded.
     pub orphan_operations: usize,
+    /// The flat memory catalog's reconcile.
+    pub flat_memory: crate::flat::ReconcileReport,
 }
 
 /// What the settling phase found.
@@ -113,6 +117,9 @@ impl<D: Driver + 'static> Engine<D> {
             }
         }
         let deferred = self.inventory(&mut report)?;
+        // The flat memory catalog is rebuilt from its files once every adopted execution took
+        // the lease of the image it maps, and before anything is offered, built or evicted.
+        report.flat_memory = core.flat.reconcile();
         // Attachments of a sandbox whose row ended or went while nothing tore them down.
         for sandbox in core.mounts.holders() {
             let orphaned = core
@@ -215,6 +222,13 @@ impl<D: Driver + 'static> Engine<D> {
             }
             let vmms = owned.remove(&sandbox).unwrap_or_default();
             let operations = in_flight.remove(&sandbox).unwrap_or_default();
+            if entry.record.role == Some(SandboxRole::Build) {
+                if let Err(error) = self.end_build_row(&entry, vmms, operations, &unowned, report) {
+                    tracing::error!(%sandbox, %error, "a build sandbox did not end; it is quarantined");
+                    let _ = self.quarantine(&entry, entry.record.backend_id, None, report);
+                }
+                continue;
+            }
             if let Err(error) =
                 self.recover_row(&entry, vmms, operations, &unowned, report, &mut deferred)
             {
@@ -362,8 +376,12 @@ impl<D: Driver + 'static> Engine<D> {
 
     /// Files an adopted VMM for its row and watches its exit.
     fn hold(&self, sandbox: SandboxId, live: LiveVm<D::Vm>, report: &mut InventoryReport) {
-        self.core
-            .launched(sandbox, live.generation, &live.vm, None, None);
+        self.core.launched(
+            sandbox,
+            live.generation,
+            &live.vm,
+            self.core.adopted(live.backend_id),
+        );
         self.core.live.file(sandbox, live);
         report.adopted += 1;
     }
@@ -559,7 +577,12 @@ impl<D: Driver + 'static> Engine<D> {
                     if let Some(vm) = vm
                         && let Some(live) = self.adopt(&vm, vm.manifest.owner_lease.generation)
                     {
-                        core.launched(sandbox, live.generation, &live.vm, None, None);
+                        core.launched(
+                            sandbox,
+                            live.generation,
+                            &live.vm,
+                            core.adopted(live.backend_id),
+                        );
                         core.live.file(sandbox, live);
                     }
                     self.fail_operation(&operation, Disposition::NotApplied)?;
@@ -601,7 +624,12 @@ impl<D: Driver + 'static> Engine<D> {
                         // guest never received its environment and application, so nothing
                         // finalizes it.
                         if let Some(live) = self.adopt(&vm, generation) {
-                            core.launched(sandbox, live.generation, &live.vm, None, None);
+                            core.launched(
+                                sandbox,
+                                live.generation,
+                                &live.vm,
+                                core.adopted(live.backend_id),
+                            );
                             core.live.file(sandbox, live);
                         }
                         self.quarantine(entry, Some(vm.backend_id), Some(&operation), report)
@@ -617,7 +645,12 @@ impl<D: Driver + 'static> Engine<D> {
                         };
                         // The restored VM survived: the restore is finalized, and settling
                         // asks its guest.
-                        core.launched(sandbox, live.generation, &live.vm, None, None);
+                        core.launched(
+                            sandbox,
+                            live.generation,
+                            &live.vm,
+                            core.adopted(live.backend_id),
+                        );
                         report.adopted += 1;
                         let execution = ExecutionId::of_local_resume(operation.operation_id);
                         let draft = advance(&operation.to_draft(), OperationPhase::Restoring);
@@ -665,7 +698,12 @@ impl<D: Driver + 'static> Engine<D> {
                 if let Some(vm) = vm
                     && let Some(live) = self.adopt(&vm, vm.manifest.owner_lease.generation)
                 {
-                    core.launched(sandbox, live.generation, &live.vm, None, None);
+                    core.launched(
+                        sandbox,
+                        live.generation,
+                        &live.vm,
+                        core.adopted(live.backend_id),
+                    );
                     core.live.file(sandbox, live);
                 }
                 let draft = operation.to_draft();
@@ -714,13 +752,89 @@ impl<D: Driver + 'static> Engine<D> {
                 if let Some(vm) = vm
                     && let Some(live) = self.adopt(&vm, vm.manifest.owner_lease.generation)
                 {
-                    core.launched(sandbox, live.generation, &live.vm, None, None);
+                    core.launched(
+                        sandbox,
+                        live.generation,
+                        &live.vm,
+                        core.adopted(live.backend_id),
+                    );
                     core.live.file(sandbox, live);
                 }
                 Ok(())
             }
             NodeState::Ended => Ok(()),
         }
+    }
+
+    /// A row of role `build` is ended, not recovered, whatever its state: the restart forgot
+    /// its build, whose operation then has no disposition. Its VMM is adopted and ended with
+    /// the run (its network and mounts released), each operation in flight fails `not_applied`
+    /// (nothing it sealed is recorded), and the row goes, as a build drops the row of the
+    /// sandbox it ended, so a build asked again starts afresh. A VMM the node cannot end or
+    /// cannot verify quarantines the row.
+    fn end_build_row(
+        &self,
+        entry: &Arc<SandboxEntry>,
+        vmms: Vec<DiscoveredVm>,
+        operations: Vec<OperationEntry>,
+        unowned: &[BackendId],
+        report: &mut InventoryReport,
+    ) -> Result<()> {
+        let core = &self.core;
+        let sandbox = entry.sandbox_id;
+        if vmms.len() > 1 {
+            let backend = vmms.first().map(|vm| vm.backend_id);
+            for vm in &vmms {
+                core.unaccounted.lock().insert(vm.backend_id);
+            }
+            return self.quarantine(entry, backend, operations.first(), report);
+        }
+        if entry.state == NodeState::Ended && vmms.is_empty() && operations.is_empty() {
+            // A build that ended its sandbox and did not drop the row.
+            core.store
+                .shard_for(&sandbox)
+                .write(WriterUse::Step, |txn| txn.delete_row(&sandbox))
+                .context(StoreSnafu)?;
+            return Ok(());
+        }
+        match vmms.into_iter().next() {
+            Some(vm) => {
+                let Some(live) = self.adopt(&vm, vm.manifest.owner_lease.generation) else {
+                    return self.quarantine(entry, Some(vm.backend_id), operations.first(), report);
+                };
+                // Filed with its launch, so its exit releases what its start laid out.
+                core.launched(
+                    sandbox,
+                    live.generation,
+                    &live.vm,
+                    core.adopted(live.backend_id),
+                );
+                core.live.file(sandbox, live);
+            }
+            None => {
+                if let Some(backend) = entry.record.backend_id
+                    && unowned.contains(&backend)
+                {
+                    return self.quarantine(entry, Some(backend), operations.first(), report);
+                }
+            }
+        }
+        for operation in &operations {
+            self.fail_operation(operation, Disposition::NotApplied)?;
+        }
+        // No end reason, as a build's own end of its sandbox records none.
+        let operation = OperationId::new_create();
+        if let Err(error) = end_run(core, entry, &operation, None, None, true) {
+            tracing::warn!(%sandbox, %error, "a build sandbox's VMM did not end");
+            return self.quarantine(entry, entry.record.backend_id, None, report);
+        }
+        core.store
+            .shard_for(&sandbox)
+            .write(WriterUse::Step, |txn| txn.delete_row(&sandbox))
+            .context(StoreSnafu)?;
+        tracing::info!(%sandbox, "a build sandbox the restart found was ended");
+        report.ended += 1;
+        Ok(())
     }
 
     /// A `creating` or `restoring` row is ended, not recovered: its VMM is killed, and the

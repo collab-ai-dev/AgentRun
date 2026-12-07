@@ -8,9 +8,14 @@
 //!    (`planned`, guest owed).
 //! 3. The guest's filesystems freeze, its vCPUs pause for the seal and switch of the root's
 //!    writer, they resume and the guest thaws. No row is written inside the freeze.
-//! 4. Every sealed delta, and the base (a file base linked or copied, a device base's
-//!    descriptor), is linked into `holds/rootfs-export-<operation>` of the delta root, owned by
-//!    `exports/rootfs-export-<operation>` of the system directory, so the hold outlives a restart.
+//! 4. Every sealed delta is linked into `holds/rootfs-export-<operation>` of the delta root,
+//!    owned by `exports/rootfs-export-<operation>` of the system directory, so the hold outlives a
+//!    restart. A base whose chain the node was told (a decoded template it pulled, or the chain
+//!    a served device's descriptor names) is held as that chain's document, and a device's as
+//!    its record too: the export references the chain's layers and encodes only the sandbox's
+//!    own. Any other file base is linked (or copied across filesystems) and exported as an
+//!    image. A served root whose chain the node was not told is refused before the guest is
+//!    touched.
 //! 5. The row records the complete capture (`captured`), and the node answers the owned block
 //!    count of the newest sealed delta and the head revision it reserved: the node owns the
 //!    capture and has recovered the guest; the encode and the upload come later.
@@ -23,10 +28,12 @@
 use std::collections::BTreeSet;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use agentrun_artifact_format::{DiskChainDocument, Frozen};
 use agentrun_chains::{DataDirectory, DiskChain, Hold, link_or_copy};
 use agentrun_cow::delta::{BLOCK, ParentKind};
+use agentrun_cow::{DeviceDescriptor, DeviceRecord};
 use agentrun_identity::{ExecutionId, OperationId, SandboxId};
 use agentrun_node_config::RemoteBlockSettings;
 use agentrun_node_store::{BodyCodec, OperationPhase, RootfsCutRow, WriterUse};
@@ -39,6 +46,8 @@ use crate::engine::{Access, Core, Engine};
 use crate::entry::publish_template::{CUTS, frozen_switch, index_cut, thaw};
 use crate::entry::{Command, Mutation, check_accepts, live_row};
 use crate::error::{ChainSnafu, EngineError, Result, StoreSnafu};
+use crate::ledger::Need;
+use crate::subsystems::chain_documents;
 
 /// The kind of cut a persistent root-disk checkpoint writes.
 pub(crate) const ROOTFS_CHECKPOINT: &str = "rootfs_checkpoint";
@@ -141,16 +150,100 @@ pub struct RootfsDisposition {
     pub disposition: agentrun_error::Disposition,
 }
 
-/// The base a capture's hold keeps under the name the chain gives it. A served device's chain
-/// is refused: the node holds no chain document of the device's content to encode over.
+/// The base a capture's hold keeps.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum HeldBase {
-    /// A raw image: a hard link, or across filesystems a copy.
+    /// A raw image: a hard link, or across filesystems a copy, under the name the chain gives
+    /// it.
     File {
         /// Its name in the hold.
         name: String,
     },
+    /// A chain the node was told: its document in the hold, whose layers the export references
+    /// by name. A served device's base also leaves its record under the descriptor's name.
+    Chain {
+        /// The document's name in the hold.
+        document: String,
+        /// The chain's assembly digest.
+        assembly: String,
+    },
+}
+
+/// A chain the node was told that a root's base is.
+#[derive(Debug)]
+pub(crate) struct ToldBase {
+    /// The chain's document.
+    pub document: Frozen<DiskChainDocument>,
+    /// The record a served device's descriptor leaves in a hold; none for a file base.
+    pub record: Option<DeviceRecord>,
+}
+
+/// The chain the node was told that the base of `chain` (walked in its VM's directory `dir`)
+/// is: the assembly a served device's descriptor names, or the one a decoded image is the
+/// realization of, each looked up in the map of `data_dir`. None for a file base the node was
+/// not told, which the export encodes as an image. A device base the node was not told, or of
+/// another size than the root, refuses: nothing names what the export would encode over.
+pub(crate) fn told_base(
+    data_dir: &Path,
+    dir: &Path,
+    chain: &DiskChain,
+) -> Result<Option<ToldBase>> {
+    let (kind, base) = chain.base();
+    match kind {
+        ParentKind::RawFile => {
+            let Some(assembly) = std::fs::canonicalize(dir.join(base))
+                .ok()
+                .as_deref()
+                .and_then(chain_documents::decoded_assembly)
+            else {
+                return Ok(None);
+            };
+            Ok(chain_documents::told(data_dir, &assembly)
+                .filter(|document| document.virtual_size == chain.size())
+                .map(|document| ToldBase {
+                    document,
+                    record: None,
+                }))
+        }
+        ParentKind::DeviceDescriptor => {
+            let descriptor = read_descriptor(&dir.join(base))?;
+            let Some(document) = chain_documents::told(data_dir, &descriptor.content) else {
+                return Err(served_root("whose chain the node was not told"));
+            };
+            if document.virtual_size != chain.size() {
+                return Err(served_root(
+                    "of another size than the chain its device serves",
+                ));
+            }
+            Ok(Some(ToldBase {
+                document,
+                record: Some(DeviceRecord::from(&descriptor)),
+            }))
+        }
+        ParentKind::SealedDelta => Err(EngineError::invalid("a chain whose base is a delta")),
+    }
+}
+
+/// The served device's descriptor at `path`.
+pub(crate) fn read_descriptor(path: &Path) -> Result<DeviceDescriptor> {
+    let bytes = std::fs::read(path).map_err(|error| EngineError::Io {
+        what: "read a served device's descriptor",
+        path: path.to_path_buf(),
+        error,
+        location: snafu::location!(),
+    })?;
+    DeviceDescriptor::decode(&bytes).map_err(|error| {
+        EngineError::invalid(format!(
+            "the descriptor {} does not decode: {error}",
+            path.display()
+        ))
+    })
+}
+
+/// The name a hold keeps the document of the chain its base `base` is under.
+fn document_name(base: &str) -> String {
+    format!("{base}.chain")
 }
 
 /// A root-disk checkpoint's record, the body of its `rootfs_cuts` row.
@@ -242,14 +335,19 @@ pub(crate) fn owner_dir(system_dir: &Path, operation: OperationId) -> PathBuf {
     system_dir.join("exports").join(hold_name(operation))
 }
 
-/// The refusal of a root served from a device.
-fn served_root() -> EngineError {
-    unsupported("a root-disk checkpoint of a root served from a device")
+/// The refusal of a root served from a device `which` the export has nothing to encode over.
+fn served_root(which: &str) -> EngineError {
+    unsupported(format!(
+        "a root-disk checkpoint of a root served from a device {which}"
+    ))
 }
 
-/// The kind of base the guest's root chain stands on, where its description names a delta
-/// drive the node can walk.
-fn root_base<D: Driver + 'static>(core: &Core<D>, sandbox: SandboxId) -> Option<ParentKind> {
+/// The guest's root chain and the directory it is walked in, where its description names a
+/// delta drive the node can walk.
+fn root_chain<D: Driver + 'static>(
+    core: &Core<D>,
+    sandbox: SandboxId,
+) -> Option<(PathBuf, DiskChain)> {
     let description = core
         .live
         .with(&sandbox, |live| core.driver.vm_description(&live.vm))??;
@@ -260,7 +358,18 @@ fn root_base<D: Driver + 'static>(core: &Core<D>, sandbox: SandboxId) -> Option<
     DiskChain::from_writer(dir, &name)
         .or_else(|_| DiskChain::from_head(dir, &name))
         .ok()
-        .map(|chain| chain.base().0)
+        .map(|chain| (dir.to_path_buf(), chain))
+}
+
+/// How long a cut that copies its base waits for the maintenance ledger's room.
+pub const CUT_ROOM_WAIT: Duration = Duration::from_secs(30);
+
+/// The bytes a hold of `file` in `hold` writes: its written bytes where the two lie on separate
+/// filesystems and a link cannot hold it; none where a link can.
+fn copied_bytes(file: &Path, hold: &Path) -> Option<u64> {
+    let source = std::fs::metadata(file).ok()?;
+    let target = std::fs::metadata(hold).ok()?;
+    (source.dev() != target.dev()).then(|| source.blocks().saturating_mul(512))
 }
 
 fn capacity(detail: impl Into<String>) -> EngineError {
@@ -466,8 +575,10 @@ impl<D: Driver + 'static> Engine<D> {
         let target = core
             .target(&entry, backend, generation)
             .ok_or_else(|| EngineError::invalid("a running row names no execution"))?;
-        if root_base(core, sandbox) == Some(ParentKind::DeviceDescriptor) {
-            return Err(served_root());
+        // A served root the export has nothing to encode over refuses before the guest is
+        // touched.
+        if let Some((dir, chain)) = root_chain(core, sandbox) {
+            told_base(&core.settings.data_dir, &dir, &chain)?;
         }
 
         // The backlog: a cut that owes its guest or was not accepted refuses; otherwise the
@@ -585,8 +696,10 @@ impl<D: Driver + 'static> Engine<D> {
         })
     }
 
-    /// Links the cut's sealed deltas and its base into the capture's hold; answers the newest
-    /// sealed delta's name, the base held and the answer's block count.
+    /// Links the cut's sealed deltas into the capture's hold, and its base: the document of the
+    /// chain the node was told that it is (and a served device's record), else a file base
+    /// itself. Answers the newest sealed delta's name, the base held and the answer's block
+    /// count.
     fn hold_cut(&self, operation: OperationId, cut: &RootCut) -> Result<(String, HeldBase, u64)> {
         let core = &self.core;
         let sealed = cut.sealed.as_path();
@@ -617,8 +730,30 @@ impl<D: Driver + 'static> Engine<D> {
         })?;
         let (kind, base) = chain.base();
         let base = base.to_owned();
-        let held = match kind {
-            ParentKind::RawFile => {
+        let told = told_base(&core.settings.data_dir, dir, &chain)?;
+        let held = match (told, kind) {
+            (Some(told), _) => {
+                let name = document_name(&base);
+                let path = hold.dir().join(&name);
+                std::fs::write(&path, told.document.bytes()).map_err(|error| EngineError::Io {
+                    what: "hold the base's chain document",
+                    path,
+                    error,
+                    location: snafu::location!(),
+                })?;
+                if let Some(record) = &told.record {
+                    hold.put_device_record(&base, record).context(ChainSnafu {
+                        what: "hold a served device's record",
+                    })?;
+                }
+                HeldBase::Chain {
+                    document: name,
+                    assembly: chain_documents::assembly_text(
+                        told.document.assembly_digest().as_bytes(),
+                    ),
+                }
+            }
+            (None, ParentKind::RawFile) => {
                 let source = dir.join(&base);
                 let file = std::fs::canonicalize(&source).map_err(|error| EngineError::Io {
                     what: "resolve the chain's base",
@@ -626,14 +761,31 @@ impl<D: Driver + 'static> Engine<D> {
                     error,
                     location: snafu::location!(),
                 })?;
+                // A base on another filesystem is copied: a foreground job of the maintenance
+                // ledger by its written bytes. A link writes nothing and takes no charge.
+                let _charge = match copied_bytes(&file, hold.dir()) {
+                    Some(bytes) => Some(
+                        core.ledger
+                            .foreground(
+                                hold.dir(),
+                                &Need {
+                                    staging: 0,
+                                    output: bytes,
+                                    pins: Vec::new(),
+                                },
+                                Instant::now() + CUT_ROOM_WAIT,
+                            )
+                            .map_err(|refused| capacity(format!("the cut's base: {refused}")))?,
+                    ),
+                    None => None,
+                };
                 link_or_copy(&file, &hold.dir().join(&base)).context(ChainSnafu {
                     what: "hold the chain's base",
                 })?;
                 HeldBase::File { name: base }
             }
-            ParentKind::DeviceDescriptor => return Err(served_root()),
-            ParentKind::SealedDelta => {
-                return Err(EngineError::invalid("a chain whose base is a delta"));
+            (None, _) => {
+                return Err(served_root("whose chain the node was not told"));
             }
         };
         let blocks = owned_blocks(&hold.dir().join(&head))?;

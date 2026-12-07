@@ -1,0 +1,1625 @@
+//! The hydration of the memory chains running guests read and of the startup checkpoints the
+//! cell pushed and the node laid out.
+//!
+//! Each run that maps a memory device of the remote process makes its chain's whole job
+//! (`memory-<chain>`, read for the run's tenant) unless `hydration.automatic` is off: its head
+//! objects, then its data objects newest first, from generation 0. Each root device a run stands
+//! on makes its disk chain's job (`rootfs-<document>`): the chain's layers in chain order. A held checkpoint's memory
+//! jobs follow its template's level: at every level the chain's head job (`memory-head-<chain>`:
+//! each generation's owned bitmap, zero bitmap and frame index, newest generation first); at
+//! `full` also the whole chain, keyed as a running chain's job is, so the two share one fill.
+//! Its disk jobs follow its memory jobs: at every level each disk chain's head job
+//! (`rootfs-head-<document>`: the bootstrap extents its document does not carry, warmed into the
+//! sparse cache), at `disk` and `full` also the whole chain, keyed as a running disk's job is. At
+//! `hot` its hot jobs follow every disk job: its memory chain's playback plan (`hot-memory-<chain>`)
+//! and each disk chain's read record (`hot-rootfs-<document>`), each cut at
+//! `hydration.hot_cap_bytes` and warmed into the sparse cache, held in the ledger of hot entries
+//! (`hot`). A finished head job counts as held for 15 minutes, a hot job for an hour. A memory
+//! chain decoded here as a flat image makes no job, nor does a checkpoint the node built.
+//!
+//! A pass derives the jobs again, running chains first, cancels the fills of jobs no longer
+//! derived, and walks the queue: the jobs that waited at the last pass in their places, less
+//! those no longer derived or now running; then the jobs of the sandboxes that started running
+//! since, in start order; then every other job in derivation order. It starts each job that
+//! misses objects from the node's stores while fewer than `hydration.max_fills` fill: none while
+//! the hydration store's disk is pressed, none while another job of its chain fills (they share
+//! the chain's bitmaps), and none within 30 s of the job's last unfinished fill. A job not
+//! started keeps its place and the walk goes on. A job names only the objects the stores lack.
+//! Each fill runs on a thread of its own, blocked on the remote process, and its end wakes the
+//! next pass, as does a sandbox that started running. While starts are hot (a create runs, or
+//! the last ended less than 100 ms ago) passes are spaced 250 ms apart from their beginnings,
+//! so one pass takes every sandbox that started meanwhile.
+//!
+//! A held checkpoint is *ready* once each flat form its template's ask names is settled: a flat
+//! disk (asked at `disk` and `full`) where it has no disk chain to lay out, a flat memory image
+//! (asked at `full`) where it has no memory chain or the chain is decoded here.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use agentrun_artifact_format::{
+    ChainObject, DiskChainDocument, GenerationData, MemoryChainDocument, ObjectName,
+};
+use agentrun_identity::{ArtifactId, ChainIdentity, ObjectDigest, SandboxId, TenantId};
+use agentrun_node_channel::records::RecordVersion;
+use agentrun_node_channel::records::backing::{Grant, LogicalExtent};
+use agentrun_node_channel::records::jobs::{
+    Fate, ForgetRanges, HotJob, HotOutcome, HydrationJob, JobKind, JobObject,
+};
+use agentrun_vmm_driver::Driver;
+use parking_lot::{Condvar, Mutex};
+
+use crate::engine::{Core, Engine};
+use crate::entry::maintenance::{publication, publication_store};
+use crate::error::{EngineError, Result};
+use crate::flat::GenerationNames;
+use crate::hot::{HOT_HELD, HotLedger};
+use crate::hydrated::Standings;
+use crate::metrics::METRICS;
+use crate::subsystems::{ServedClosure, ServedDisk};
+
+/// The period of the hydration loop when nothing wakes it.
+pub const HYDRATION_TICK: Duration = Duration::from_secs(5);
+
+/// How long a job whose fill did not finish waits before it runs again.
+pub const FILL_RETRY: Duration = Duration::from_secs(30);
+
+/// How long a finished head job of extents counts as held.
+pub const HEAD_HELD: Duration = Duration::from_secs(15 * 60);
+
+/// A template's distribution level, which a held checkpoint's jobs follow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DistributionLevel {
+    /// The manifests and documents.
+    Head,
+    /// Also the data a start reads first.
+    Hot,
+    /// The disk whole.
+    Disk,
+    /// The disk and the memory whole.
+    Full,
+}
+
+/// The settled forms a template's distribution asks of its startup checkpoints.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FlatAsk {
+    /// A flat disk: heeded at `disk` and `full`.
+    pub disk: bool,
+    /// A flat memory image: heeded at `full`.
+    pub memory: bool,
+}
+
+/// A startup checkpoint the cell pushed, laid out here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldStartup {
+    /// The checkpoint.
+    pub artifact: ArtifactId,
+    /// Its template's level.
+    pub level: DistributionLevel,
+    /// The settled forms its template asks.
+    pub flat: FlatAsk,
+    /// Its memory chain, where the node fills it: none where the node built the checkpoint or
+    /// its publication stores no memory chain.
+    memory: Option<HeldChain>,
+    /// Its disk chains, where the node fills them.
+    disks: Vec<HeldStartupDisk>,
+    /// The hot jobs of its chains, memory first; each pass gives them the node's cap.
+    hot: Vec<HotChain>,
+    /// The references whose starts use its hot data: its own, and its template's where known.
+    starts: Vec<String>,
+    /// What fetches its closure for a settle of its disks, where it has disk chains.
+    closure: Option<Arc<crate::entry::disk_settle::KnownClosure>>,
+}
+
+/// A chain a held checkpoint's hot job warms.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HotChain {
+    key: String,
+    /// The chain's document.
+    document: ObjectDigest,
+    kind: JobKind,
+    job: HotJob,
+}
+
+/// A disk chain a held checkpoint's jobs fill.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HeldStartupDisk {
+    /// The chain's layers, whole.
+    whole: HeldDisk,
+    /// The bootstrap extents its document does not carry, by object.
+    head: Vec<JobObject>,
+}
+
+/// A memory chain a job fills.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HeldChain {
+    chain: ChainIdentity,
+    generations: Vec<GenerationNames>,
+    /// Each generation's bitmaps and frame index, the newest generation first.
+    head: Vec<JobObject>,
+    /// Each generation's data, the newest generation first.
+    data: Vec<JobObject>,
+}
+
+impl HeldStartup {
+    /// A checkpoint this node built: its objects are the node's own, and nothing is filled.
+    pub fn built_here(artifact: ArtifactId, level: DistributionLevel) -> Self {
+        HeldStartup {
+            starts: vec![artifact.to_string()],
+            artifact,
+            level,
+            flat: FlatAsk::default(),
+            memory: None,
+            disks: Vec::new(),
+            hot: Vec::new(),
+            closure: None,
+        }
+    }
+
+    /// Keeps `remote` and its chained `disks`, from which a settle fetches the checkpoint's
+    /// closure to lay its disks out; a checkpoint with no disk chain keeps nothing.
+    pub fn with_closure(
+        mut self,
+        remote: crate::RemoteCheckpoint,
+        disks: Vec<crate::RemoteDisk>,
+    ) -> Self {
+        if !self.disks.is_empty() {
+            self.closure = Some(Arc::new(crate::entry::disk_settle::KnownClosure {
+                remote,
+                disks,
+            }));
+        }
+        self
+    }
+
+    /// What fetches its closure for a settle of its disks.
+    pub(crate) fn closure(&self) -> Option<Arc<crate::entry::disk_settle::KnownClosure>> {
+        self.closure.clone()
+    }
+
+    /// The same checkpoint, a startup checkpoint of the template `reference`: a start of that
+    /// template uses its hot data.
+    pub fn of_template(mut self, reference: &str) -> Self {
+        if !self.starts.iter().any(|known| known == reference) {
+            self.starts.push(reference.to_owned());
+        }
+        self
+    }
+
+    /// The memory chain its jobs fill, where any.
+    pub fn memory_chain(&self) -> Option<ChainIdentity> {
+        self.memory.as_ref().map(|held| held.chain)
+    }
+
+    /// Whether each flat form its ask names is settled; `decoded` answers whether its memory
+    /// chain is decoded here.
+    fn ready(&self, decoded: impl Fn(&HeldChain) -> bool, laid: bool) -> bool {
+        let disk = !self.flat.disk
+            || !matches!(
+                self.level,
+                DistributionLevel::Disk | DistributionLevel::Full
+            )
+            || self.disks.is_empty()
+            || laid;
+        let memory = !self.flat.memory
+            || self.level != DistributionLevel::Full
+            || self.memory.as_ref().is_none_or(decoded);
+        disk && memory
+    }
+}
+
+/// What one hydration pass did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HydrationReport {
+    /// Jobs derived.
+    pub derived: usize,
+    /// Of those, the ones the stores hold whole.
+    pub complete: usize,
+    /// Fills started.
+    pub started: usize,
+    /// Fills still running.
+    pub running: usize,
+    /// Jobs not started: a retry not due, the disk pressed, or every fill taken.
+    pub waiting: usize,
+    /// Fills cancelled because their job is no longer derived.
+    pub cancelled: usize,
+    /// Of the waiting, the jobs whose missing bytes the store's budget has no room for.
+    pub over_budget: usize,
+    /// The bytes the derived jobs miss.
+    pub missing_bytes: u64,
+}
+
+/// The held checkpoints and the fills that run.
+#[derive(Debug, Default)]
+pub(crate) struct Hydration {
+    state: Mutex<HydrationState>,
+    wake: Condvar,
+    /// The last start of each template, by reference, and of each checkpoint, by artifact.
+    started: Mutex<ahash::AHashMap<String, Instant>>,
+    /// The creates that run, and when the last one ended.
+    creates: Mutex<(usize, Option<Instant>)>,
+}
+
+impl Hydration {
+    /// The memory chains of the startup checkpoints pushed here.
+    pub(crate) fn pushed_chains(&self) -> Vec<ChainIdentity> {
+        self.state
+            .lock()
+            .held
+            .iter()
+            .filter_map(HeldStartup::memory_chain)
+            .collect()
+    }
+}
+
+/// How long after the last create ends starts stay hot.
+const STARTS_COOL: Duration = Duration::from_millis(100);
+
+/// The least time from one pass's beginning to the next's while starts are hot.
+pub const HOT_PASS_SPACING: Duration = Duration::from_millis(250);
+
+/// A create that runs, until dropped.
+#[derive(Debug)]
+pub(crate) struct CreateRunning<'a> {
+    hydration: &'a Hydration,
+}
+
+impl Drop for CreateRunning<'_> {
+    fn drop(&mut self) {
+        let mut creates = self.hydration.creates.lock();
+        creates.0 = creates.0.saturating_sub(1);
+        creates.1 = Some(Instant::now());
+    }
+}
+
+#[derive(Debug, Default)]
+struct HydrationState {
+    held: Vec<HeldStartup>,
+    /// The key of each running fill, with the document of the chain it fills.
+    running: Vec<(String, ObjectDigest)>,
+    retry: ahash::AHashMap<String, Instant>,
+    /// Each finished head job of extents, until it counts as held no more.
+    ranged: ahash::AHashMap<String, Instant>,
+    /// The memory chains of the running guests' closures, by document and source, as the last
+    /// pass read them.
+    chains: ahash::AHashMap<(ObjectDigest, String), Arc<HeldChain>>,
+    /// Their disk chains, likewise.
+    disks: ahash::AHashMap<(ObjectDigest, String), Arc<HeldDisk>>,
+    /// What this engine last added to the process's waiting jobs and missing bytes.
+    reported: (i64, i64),
+    /// The bytes each running fill of the store misses, by key: what it commits of the budget.
+    committed: ahash::AHashMap<String, u64>,
+    /// What an eviction may take of the store's objects, as the last pass found.
+    standings: Arc<Standings>,
+    /// The hot entries.
+    hot: HotLedger,
+    /// What this engine last added to the process's hot entries, held bytes and budget.
+    hot_reported: (i64, i64, i64),
+    /// When the first pass ran: an idle entry's span counts from it where nothing started since.
+    epoch: Option<Instant>,
+    /// The held checkpoints whose asked flat forms are settled.
+    ready: Vec<ArtifactId>,
+    /// The keys of the jobs that waited at the last pass, in their places.
+    queue: Vec<String>,
+    /// The keys of the jobs the last pass found held whole.
+    complete: ahash::AHashSet<String>,
+    /// The sandboxes that started running since the last pass, in start order.
+    started: Vec<SandboxId>,
+    woken: bool,
+}
+
+impl Hydration {
+    /// Records a start of `reference`: a template's or a checkpoint's.
+    pub(crate) fn started(&self, reference: String) {
+        self.started.lock().insert(reference, Instant::now());
+    }
+
+    /// The last start of any of `references`.
+    fn last_start(&self, references: &[String]) -> Option<Instant> {
+        let started = self.started.lock();
+        references
+            .iter()
+            .filter_map(|reference| started.get(reference).copied())
+            .max()
+    }
+
+    /// Marks a create running until the answer is dropped.
+    pub(crate) fn create_running(&self) -> CreateRunning<'_> {
+        self.creates.lock().0 += 1;
+        CreateRunning { hydration: self }
+    }
+
+    /// Whether starts are hot at `now`: a create runs, or the last ended less than 100 ms ago.
+    fn starts_hot(&self, now: Instant) -> bool {
+        let creates = self.creates.lock();
+        creates.0 > 0
+            || creates
+                .1
+                .is_some_and(|ended| now.saturating_duration_since(ended) < STARTS_COOL)
+    }
+
+    /// Records that `sandbox` started running and wakes the next pass: its jobs go first after
+    /// those that waited.
+    pub(crate) fn started_running(&self, sandbox: SandboxId) {
+        let mut state = self.state.lock();
+        if !state.started.contains(&sandbox) {
+            state.started.push(sandbox);
+        }
+        state.woken = true;
+        drop(state);
+        self.wake.notify_all();
+    }
+
+    /// Wakes the next pass.
+    pub(crate) fn wake(&self) {
+        self.state.lock().woken = true;
+        self.wake.notify_all();
+    }
+
+    /// Waits until something wakes the pass or `period` passes; answers whether something woke
+    /// it.
+    pub(crate) fn wait(&self, period: Duration) -> bool {
+        let mut state = self.state.lock();
+        if !state.woken {
+            let _ = self.wake.wait_for(&mut state, period);
+        }
+        std::mem::take(&mut state.woken)
+    }
+}
+
+impl<D: Driver + 'static> Engine<D> {
+    /// Lays out the pushed startup checkpoint `artifact`, which the remote process serves from
+    /// `served`, for `level`; `disks` are the disk chains a restore of it would serve, beside
+    /// those `served` names. The memory chain's document is written into the publication store,
+    /// where the flat memory build reads it, and each object its jobs fill, of the memory chain
+    /// and of each disk chain, is named with the copy the root grants it. An object that is not
+    /// named by its content, or that the root grants no copy of, refuses.
+    pub fn lay_out_startup(
+        &self,
+        artifact: ArtifactId,
+        level: DistributionLevel,
+        served: Option<&ServedClosure>,
+        disks: &[crate::RemoteDisk],
+    ) -> Result<HeldStartup> {
+        let core = &self.core;
+        core.check_alive()?;
+        let memory = match served
+            .and_then(|served| served.memory.as_ref().map(|chain| (served, chain)))
+        {
+            None => None,
+            Some((served, chain)) => {
+                let frozen =
+                    MemoryChainDocument::decode(chain.manifest.as_bytes()).map_err(|error| {
+                        EngineError::invalid(format!(
+                            "the memory chain of {artifact} does not decode: {error}"
+                        ))
+                    })?;
+                let identity = frozen.identity();
+                if *identity.as_bytes() != *chain.document.as_bytes() {
+                    return Err(EngineError::invalid(format!(
+                        "the memory chain of {artifact} names {} and holds another document",
+                        chain.document
+                    )));
+                }
+                let chain_held =
+                    held_chain(identity, frozen.document(), &served.source, &served.grants)?;
+                publication_store(&core.settings)?
+                    .write_object(
+                        &ObjectName::Content(ObjectDigest::from_bytes(*identity.as_bytes())),
+                        frozen.bytes(),
+                    )
+                    .map_err(publication("write a pushed memory chain's document"))?;
+                Some(chain_held)
+            }
+        };
+        let mut hot = Vec::new();
+        if let (Some(served), Some(chain)) = (served, served.and_then(|s| s.memory.as_ref())) {
+            hot.push(HotChain {
+                key: format!("hot-memory-{}", chain.document),
+                document: chain.document,
+                kind: JobKind::Memory,
+                job: HotJob::Memory {
+                    source: served.source.clone(),
+                    manifest: chain.manifest.clone(),
+                    grants: served.grants.clone(),
+                    cap_bytes: 0,
+                },
+            });
+        }
+        let disks = match served {
+            None => Vec::new(),
+            Some(served) => {
+                let mut chains = served.disks.clone();
+                for disk in disks {
+                    if !chains.iter().any(|known| known.drive == disk.drive) {
+                        chains.push(crate::entry::remote::served_disk(&artifact, disk)?);
+                    }
+                }
+                for disk in &chains {
+                    hot.push(HotChain {
+                        key: format!("hot-rootfs-{}", disk.chain.document),
+                        document: disk.chain.document,
+                        kind: JobKind::Rootfs,
+                        job: HotJob::Disk {
+                            source: served.source.clone(),
+                            manifest: disk.chain.manifest.clone(),
+                            grants: served.grants.clone(),
+                            hint: Vec::new(),
+                            cap_bytes: 0,
+                        },
+                    });
+                }
+                chains
+                    .iter()
+                    .map(|disk| {
+                        let (whole, head) = disk_objects(served, disk)?;
+                        Ok(HeldStartupDisk { whole, head })
+                    })
+                    .collect::<Result<Vec<_>>>()?
+            }
+        };
+        Ok(HeldStartup {
+            starts: vec![artifact.to_string()],
+            artifact,
+            level,
+            flat: FlatAsk::default(),
+            memory,
+            disks,
+            hot,
+            closure: None,
+        })
+    }
+
+    /// The startup checkpoints laid out here, replacing the set before; wakes the hydration
+    /// pass.
+    pub fn hold_startups(&self, held: Vec<HeldStartup>) {
+        let hydration = &self.core.hydration;
+        hydration.state.lock().held = held;
+        self.settle_ready();
+        hydration.wake();
+    }
+
+    /// The startup checkpoints laid out here.
+    pub(crate) fn held_startups(&self) -> Vec<HeldStartup> {
+        self.core.hydration.state.lock().held.clone()
+    }
+
+    /// A settle laid disks out: the ready checkpoints are found again and the hydration pass
+    /// derives its jobs again.
+    pub(crate) fn disks_settled(&self) {
+        self.settle_ready();
+        self.core.hydration.wake();
+    }
+
+    /// The held checkpoints whose asked flat forms are settled.
+    pub fn ready_startups(&self) -> Vec<ArtifactId> {
+        self.core.hydration.state.lock().ready.clone()
+    }
+
+    /// What the node holds of each startup checkpoint laid out here, by artifact.
+    pub fn startup_holdings(&self) -> Vec<(ArtifactId, crate::entry::holding::StartupHolding)> {
+        let core = &self.core;
+        let held = core.hydration.state.lock().held.clone();
+        let decoded: Vec<bool> = held
+            .iter()
+            .map(|startup| {
+                startup
+                    .memory
+                    .as_ref()
+                    .is_some_and(|memory| decoded_here(core, memory))
+            })
+            .collect();
+        let state = core.hydration.state.lock();
+        held.iter()
+            .zip(decoded)
+            .map(|(startup, decoded)| {
+                let warmed = match startup.level {
+                    DistributionLevel::Head | DistributionLevel::Disk => false,
+                    DistributionLevel::Hot => startup
+                        .hot
+                        .iter()
+                        .filter(|chain| !(decoded && chain.kind == JobKind::Memory))
+                        .all(|chain| {
+                            state
+                                .hot
+                                .entries()
+                                .iter()
+                                .any(|entry| entry.key == chain.key)
+                        }),
+                    DistributionLevel::Full => {
+                        startup.memory.as_ref().is_none_or(|memory| {
+                            decoded || state.complete.contains(&format!("memory-{}", memory.chain))
+                        }) && startup.disks.iter().all(|disk| {
+                            state
+                                .complete
+                                .contains(&format!("rootfs-{}", disk.whole.document))
+                        })
+                    }
+                };
+                (
+                    startup.artifact,
+                    crate::entry::holding::StartupHolding {
+                        warmed,
+                        flat_disk: startup.disks.is_empty()
+                            || core.disk_settling.laid(startup.artifact),
+                        flat_memory: startup.memory.is_none() || decoded,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// How long the hydration thread waits before a pass that began at `began`, at `now`: while
+    /// starts are hot, until 250 ms from that beginning; otherwise not at all.
+    pub fn hydration_spacing(&self, began: Instant, now: Instant) -> Duration {
+        if self.core.hydration.starts_hot(now) {
+            HOT_PASS_SPACING.saturating_sub(now.saturating_duration_since(began))
+        } else {
+            Duration::ZERO
+        }
+    }
+
+    /// Finds which held checkpoints are ready, logs each that became so, and moves the process's
+    /// held and ready checkpoints by what changed.
+    fn settle_ready(&self) {
+        let core = &self.core;
+        let held = core.hydration.state.lock().held.clone();
+        let ready: Vec<ArtifactId> = held
+            .iter()
+            .filter(|startup| {
+                startup.ready(
+                    |memory| decoded_here(core, memory),
+                    core.disk_settling.laid(startup.artifact),
+                )
+            })
+            .map(|startup| startup.artifact)
+            .collect();
+        let mut state = core.hydration.state.lock();
+        // A push that replaced the held set meanwhile is settled by its own call.
+        if state.held != held {
+            return;
+        }
+        for artifact in ready
+            .iter()
+            .filter(|artifact| !state.ready.contains(artifact))
+        {
+            tracing::info!(%artifact, "a pushed startup checkpoint is ready");
+        }
+        let moved = i64::try_from(ready.len()).unwrap_or(i64::MAX)
+            - i64::try_from(state.ready.len()).unwrap_or(i64::MAX);
+        if moved != 0 {
+            METRICS
+                .startup_fill_checkpoints
+                .with(crate::metrics::StartupFillState::Ready)
+                .add(moved);
+            METRICS
+                .startup_fill_checkpoints
+                .with(crate::metrics::StartupFillState::Held)
+                .add(-moved);
+        }
+        state.ready = ready;
+    }
+
+    /// One hydration pass.
+    pub fn hydrate(&self) -> HydrationReport {
+        let core = &self.core;
+        let mut report = HydrationReport::default();
+        if core.check_alive().is_err() || !core.remote.fills() {
+            return report;
+        }
+        let tenant = match crate::entry::startup::node_tenant() {
+            Ok(tenant) => tenant,
+            Err(error) => {
+                tracing::warn!(%error, "no hydration runs");
+                return report;
+            }
+        };
+        let (running, disks) = self.running_jobs();
+        let (held, waited, started) = {
+            let mut state = core.hydration.state.lock();
+            (
+                state.held.clone(),
+                state.queue.clone(),
+                std::mem::take(&mut state.started),
+            )
+        };
+        self.settle_ready();
+        let jobs = queue(
+            derive(core, &running, &disks, &held, tenant),
+            &waited,
+            &started_keys(&started, &running, &disks),
+        );
+        report.derived = jobs.len();
+        let mut waiting: Vec<String> = Vec::new();
+        let hot_starts: ahash::AHashMap<&str, &[String]> = held
+            .iter()
+            .flat_map(|startup| {
+                startup
+                    .hot
+                    .iter()
+                    .map(move |chain| (chain.key.as_str(), startup.starts.as_slice()))
+            })
+            .collect();
+        {
+            let now = Instant::now();
+            let mut state = core.hydration.state.lock();
+            state.epoch.get_or_insert(now);
+            state.hot.derived(
+                jobs.iter()
+                    .filter(|(_, job)| job.hot.is_some())
+                    .map(|(_, job)| job.key.as_str()),
+                now,
+            );
+        }
+        self.sweep_hot();
+        let standings = Arc::new(standings(core, &running, &disks, &held, &jobs));
+        core.hydration.state.lock().standings = Arc::clone(&standings);
+        let running = core.hydration.state.lock().running.clone();
+        for (key, _) in running
+            .iter()
+            .filter(|(key, _)| !jobs.iter().any(|(_, job)| &job.key == key))
+        {
+            report.cancelled += 1;
+            if let Err(error) = core.remote.cancel_fill(key) {
+                tracing::warn!(%error, key, "a fill's cancel failed");
+            }
+        }
+        let dirs = core.chain_object_dirs();
+        let pressed = core.settings.hydration_dirs.first().is_some_and(|dir| {
+            crate::entry::flat_build::pressed(core.disk.measure(dir), core.settings.disk_watermarks)
+        });
+        let now = Instant::now();
+        core.hydration
+            .state
+            .lock()
+            .ranged
+            .retain(|_, until| *until > now);
+        let budget = crate::hydrated::budget(
+            &core.settings.hydration_dirs,
+            core.settings.hydration_max_bytes,
+            core.disk.as_ref(),
+        );
+        let mut committed = committed(core, &jobs, &standings);
+        let mut complete = ahash::AHashSet::new();
+        for (chain, mut job) in jobs {
+            job.objects.retain(|object| !held_whole(&dirs, object));
+            let hot = job.hot.is_some();
+            let ranged = hot || job.objects.iter().any(|object| !object.extents.is_empty());
+            let held = ranged
+                && core
+                    .hydration
+                    .state
+                    .lock()
+                    .ranged
+                    .get(&job.key)
+                    .is_some_and(|until| *until > now);
+            if (job.objects.is_empty() && !hot) || held {
+                report.complete += 1;
+                complete.insert(job.key);
+                continue;
+            }
+            let missing = job.objects.iter().map(missing_bytes).sum::<u64>();
+            report.missing_bytes += missing;
+            {
+                let mut state = core.hydration.state.lock();
+                if state.running.iter().any(|(key, _)| *key == job.key) {
+                    report.running += 1;
+                    continue;
+                }
+                // A chain's jobs share its bitmaps: one fills at a time, so neither finds the
+                // other's objects busy.
+                if pressed
+                    || state.running.len() >= core.settings.hydration_max_fills.max(1)
+                    || state.running.iter().any(|(_, running)| *running == chain)
+                    || state.retry.get(&job.key).is_some_and(|due| *due > now)
+                {
+                    report.waiting += 1;
+                    waiting.push(job.key);
+                    continue;
+                }
+                // A hot job must also be allowed: not lost within the hour, not let go as idle
+                // unless its template started since, and held already or within the budget.
+                if let Some(HotJob::Disk { cap_bytes, .. } | HotJob::Memory { cap_bytes, .. }) =
+                    &job.hot
+                {
+                    let starts = hot_starts.get(job.key.as_str()).copied().unwrap_or(&[]);
+                    let admitted = state.hot.admit(
+                        &job.key,
+                        *cap_bytes,
+                        core.settings.hydration_hot_budget_bytes,
+                        now,
+                        |at| {
+                            core.hydration
+                                .last_start(starts)
+                                .is_some_and(|start| start > at)
+                        },
+                    );
+                    if let Err(refused) = admitted {
+                        if refused == crate::hot::Refused::Budget {
+                            METRICS.hot_skipped_for_budget_total.inc();
+                        }
+                        report.waiting += 1;
+                        waiting.push(job.key);
+                        continue;
+                    }
+                }
+                // A job of extents warms the sparse cache and writes nothing into the store; the
+                // objects running guests read are beyond the budget.
+                let stored = job
+                    .objects
+                    .iter()
+                    .filter(|object| object.extents.is_empty() && !standings.read(&object.digest))
+                    .fold(0u64, |sum, object| sum.saturating_add(object.size));
+                if budget.is_some_and(|budget| committed.saturating_add(stored) > budget) {
+                    report.waiting += 1;
+                    report.over_budget += 1;
+                    waiting.push(job.key);
+                    continue;
+                }
+                committed = committed.saturating_add(stored);
+                state.committed.insert(job.key.clone(), stored);
+                state.running.push((job.key.clone(), chain));
+            }
+            report.started += 1;
+            METRICS.hydration_fills.inc();
+            self.spawn_fill(job);
+        }
+        {
+            let mut state = core.hydration.state.lock();
+            state.queue = waiting;
+            state.complete = complete;
+        }
+        self.report(&report);
+        report
+    }
+
+    /// Moves the process's waiting jobs and missing bytes by what this pass changed of this
+    /// engine's.
+    fn report(&self, report: &HydrationReport) {
+        let waiting = i64::try_from(report.waiting).unwrap_or(i64::MAX);
+        let missing = i64::try_from(report.missing_bytes).unwrap_or(i64::MAX);
+        {
+            let mut state = self.core.hydration.state.lock();
+            let (was_waiting, was_missing) = state.reported;
+            METRICS.hydration_waiting.add(waiting - was_waiting);
+            METRICS.hydration_missing_bytes.add(missing - was_missing);
+            state.reported = (waiting, missing);
+        }
+        self.report_hot();
+    }
+
+    /// Moves the process's hot entries, held bytes and budget by what changed of this engine's.
+    fn report_hot(&self) {
+        let budget =
+            i64::try_from(self.core.settings.hydration_hot_budget_bytes).unwrap_or(i64::MAX);
+        let mut state = self.core.hydration.state.lock();
+        let now = (
+            i64::try_from(state.hot.entries().len()).unwrap_or(i64::MAX),
+            i64::try_from(state.hot.held_bytes()).unwrap_or(i64::MAX),
+            budget,
+        );
+        let was = state.hot_reported;
+        METRICS.hot_entries.add(now.0 - was.0);
+        METRICS.hot_held_bytes.add(now.1 - was.1);
+        METRICS.hot_budget_bytes.add(now.2 - was.2);
+        state.hot_reported = now;
+    }
+
+    /// The pass's sweep of the hot entries: lets go each entry no pass derived for ten minutes,
+    /// each whose template has not started for `hydration.hot_idle_days`, then the longest
+    /// unused beyond `hydration.hot_budget_bytes`, and withdraws their chunks no kept entry
+    /// names from the sparse cache.
+    fn sweep_hot(&self) {
+        let core = &self.core;
+        let hydration = &core.hydration;
+        let now = Instant::now();
+        let gone = {
+            let mut state = hydration.state.lock();
+            let epoch = *state.epoch.get_or_insert(now);
+            state.hot.sweep(
+                now,
+                core.settings.hydration_hot_budget_bytes,
+                core.settings.hydration_hot_idle,
+                epoch,
+                |starts| hydration.last_start(starts),
+            )
+        };
+        for let_go in gone {
+            METRICS.hot_let_go_bytes_total.add(let_go.bytes);
+            let reclaimed = if let_go.withdraw.is_empty() {
+                0
+            } else {
+                let ranges = ForgetRanges {
+                    version: RecordVersion::CURRENT,
+                    ranges: let_go.withdraw,
+                };
+                match core.remote.forget(&ranges) {
+                    Ok(reclaimed) => reclaimed,
+                    Err(error) => {
+                        tracing::warn!(key = %let_go.key, %error, "a hot entry's chunks were not withdrawn");
+                        0
+                    }
+                }
+            };
+            METRICS.hot_reclaimed_bytes_total.add(reclaimed);
+            tracing::info!(
+                key = %let_go.key,
+                why = ?let_go.why,
+                bytes = let_go.bytes,
+                reclaimed,
+                "a hot entry is let go"
+            );
+        }
+    }
+
+    /// Records the hot fill of `key` in the ledger; answers whether it finished.
+    fn hot_filled(&self, key: &str, outcome: &HotOutcome) -> bool {
+        let hydration = &self.core.hydration;
+        METRICS
+            .hydration_filled_bytes_total
+            .add(outcome.fetched_bytes);
+        METRICS.hydration_cached_bytes_total.add(outcome.held_bytes);
+        let filled = {
+            let mut state = hydration.state.lock();
+            let starts = state
+                .held
+                .iter()
+                .find(|startup| startup.hot.iter().any(|chain| chain.key == key))
+                .map(|startup| startup.starts.clone())
+                .unwrap_or_default();
+            let known = state.hot.entries().iter().any(|entry| entry.key == key);
+            // A fill that failed part way records what it brought in only where the ledger held
+            // nothing of it: its held bytes measure no loss.
+            if outcome.failure.is_none() || (!known && !outcome.ranges.is_empty()) {
+                Some(state.hot.filled(key, starts, outcome, Instant::now()))
+            } else {
+                None
+            }
+        };
+        self.report_hot();
+        let ranges = outcome.ranges.len();
+        match &outcome.failure {
+            None => tracing::info!(
+                key,
+                ranges,
+                held_bytes = outcome.held_bytes,
+                fetched_bytes = outcome.fetched_bytes,
+                lost = filled == Some(crate::hot::Filled::Lost),
+                "a hot fill ended"
+            ),
+            Some(failure) => tracing::warn!(
+                key,
+                ranges,
+                fetched_bytes = outcome.fetched_bytes,
+                %failure,
+                "a hot fill failed"
+            ),
+        }
+        outcome.failure.is_none()
+    }
+
+    /// The chains the runs on backings read, each with its run's tenant: the memory chain of
+    /// each run on a memory device and the disk chain of each root device; none where
+    /// `hydration.automatic` is off. A chain that does not decode, or names an object the root
+    /// grants no copy of, makes no job.
+    fn running_jobs(&self) -> (Running<HeldChain>, Running<HeldDisk>) {
+        let core = &self.core;
+        let runs = core.assembly.running_closures();
+        let (mut known_chains, mut known_disks) = {
+            let mut state = core.hydration.state.lock();
+            (
+                std::mem::take(&mut state.chains),
+                std::mem::take(&mut state.disks),
+            )
+        };
+        let (mut kept_chains, mut kept_disks) = (ahash::AHashMap::new(), ahash::AHashMap::new());
+        let (mut chains, mut disks) = (Vec::new(), Vec::new());
+        for run in runs {
+            let sandbox = run.sandbox;
+            let closure = &run.closure;
+            if let Some(served) = closure.memory.as_ref().filter(|_| run.memory) {
+                let key = (served.document, closure.source.clone());
+                let held = cached(&mut known_chains, &kept_chains, &key, || {
+                    running_chain(sandbox, closure)
+                });
+                match held {
+                    Ok(held) => {
+                        kept_chains.insert(key, Arc::clone(&held));
+                        chains.push((sandbox, held));
+                    }
+                    Err(error) => {
+                        tracing::debug!(%sandbox, %error, "a running chain makes no hydration job");
+                    }
+                }
+            }
+            for disk in closure
+                .disks
+                .iter()
+                .filter(|disk| run.drives.contains(&disk.drive))
+            {
+                let key = (disk.chain.document, closure.source.clone());
+                let held = cached(&mut known_disks, &kept_disks, &key, || {
+                    held_disk(closure, disk)
+                });
+                match held {
+                    Ok(held) => {
+                        kept_disks.insert(key, Arc::clone(&held));
+                        disks.push((sandbox, held));
+                    }
+                    Err(error) => {
+                        tracing::debug!(%sandbox, drive = disk.drive, %error, "a running disk chain makes no hydration job");
+                    }
+                }
+            }
+        }
+        {
+            let mut state = core.hydration.state.lock();
+            state.chains = kept_chains;
+            state.disks = kept_disks;
+        }
+        (chains, disks)
+    }
+
+    /// Sweeps the hydration store to its budget, keeping what the last pass found kept and what
+    /// a maintenance job pins.
+    pub fn sweep_hydration(&self) -> crate::hydrated::Evicted {
+        let core = &self.core;
+        let Some(budget) = crate::hydrated::budget(
+            &core.settings.hydration_dirs,
+            core.settings.hydration_max_bytes,
+            core.disk.as_ref(),
+        ) else {
+            return crate::hydrated::Evicted::default();
+        };
+        let standings = Arc::clone(&core.hydration.state.lock().standings);
+        let ledger = &core.ledger;
+        let evicted =
+            crate::hydrated::sweep(&core.settings.hydration_dirs, &standings, budget, &|name| {
+                ledger.pinned(name)
+            });
+        if evicted.objects > 0 {
+            tracing::info!(
+                objects = evicted.objects,
+                bytes = evicted.bytes,
+                budget,
+                "the hydration store is swept to its budget"
+            );
+        }
+        evicted
+    }
+
+    /// The disk guard's step over the hydration store: objects of `standing` on a pressed
+    /// filesystem.
+    pub(crate) fn guard_hydration(
+        &self,
+        standing: crate::hydrated::Standing,
+    ) -> crate::hydrated::Evicted {
+        let core = &self.core;
+        let standings = Arc::clone(&core.hydration.state.lock().standings);
+        let ledger = &core.ledger;
+        crate::hydrated::guard(
+            &core.settings.hydration_dirs,
+            &standings,
+            standing,
+            core.disk.as_ref(),
+            core.settings.disk_watermarks,
+            &|name| ledger.pinned(name),
+        )
+    }
+
+    /// Runs the fill of `job` on a thread of its own.
+    fn spawn_fill(&self, job: HydrationJob) {
+        let engine = self.clone();
+        let key = job.key.clone();
+        let spawned = std::thread::Builder::new()
+            .name("hydration-fill".to_owned())
+            .spawn(move || engine.run_fill(&job));
+        if let Err(error) = spawned {
+            tracing::warn!(%error, key, "a fill's thread did not start");
+            self.fill_ended(&key, false, None);
+        }
+    }
+
+    fn run_fill(&self, job: &HydrationJob) {
+        let started = Instant::now();
+        let finished = match self.core.remote.fill(job) {
+            Ok(outcome) => {
+                let count = |wanted: fn(&Fate) -> bool| {
+                    outcome
+                        .objects
+                        .iter()
+                        .filter(|object| wanted(&object.fate))
+                        .count()
+                };
+                let size = |digest: ObjectDigest| {
+                    job.objects
+                        .iter()
+                        .find(|asked| asked.digest == digest)
+                        .map_or(0, |asked| asked.size)
+                };
+                let filled_bytes: u64 = outcome
+                    .objects
+                    .iter()
+                    .filter(|object| matches!(object.fate, Fate::Filled))
+                    .map(|object| size(object.digest))
+                    .sum();
+                let warmed_bytes: u64 = outcome
+                    .objects
+                    .iter()
+                    .map(|object| match object.fate {
+                        Fate::Warmed { fetched_bytes } => fetched_bytes,
+                        _ => 0,
+                    })
+                    .sum();
+                let cached_bytes: u64 = outcome
+                    .objects
+                    .iter()
+                    .filter(|object| matches!(object.fate, Fate::Held))
+                    .map(|object| size(object.digest))
+                    .sum();
+                METRICS
+                    .hydration_filled_bytes_total
+                    .add(filled_bytes + warmed_bytes);
+                METRICS.hydration_cached_bytes_total.add(cached_bytes);
+                let filled = count(|fate| matches!(fate, Fate::Filled));
+                let held = count(|fate| matches!(fate, Fate::Held));
+                let warmed = count(|fate| matches!(fate, Fate::Warmed { .. }));
+                let unfinished = job.objects.len().saturating_sub(filled + held + warmed);
+                tracing::info!(
+                    key = %job.key,
+                    objects = job.objects.len(),
+                    filled,
+                    held,
+                    warmed,
+                    unfinished,
+                    filled_bytes,
+                    warmed_bytes,
+                    cached_bytes,
+                    took_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    "a hydration fill ended"
+                );
+                let hot = match (&job.hot, &outcome.hot) {
+                    (None, _) => true,
+                    (Some(_), Some(hot)) => self.hot_filled(&job.key, hot),
+                    (Some(_), None) => {
+                        tracing::warn!(key = %job.key, "a hot fill answered no hot outcome");
+                        false
+                    }
+                };
+                unfinished == 0 && hot
+            }
+            Err(error) => {
+                tracing::warn!(key = %job.key, %error, "a hydration fill failed");
+                false
+            }
+        };
+        let held_for = if job.hot.is_some() {
+            Some(HOT_HELD)
+        } else if job.objects.iter().any(|object| !object.extents.is_empty()) {
+            Some(HEAD_HELD)
+        } else {
+            None
+        };
+        self.fill_ended(&job.key, finished, held_for);
+    }
+
+    /// The end of the fill of `key`: one that finished and warmed ranges counts as held for
+    /// `held_for`; one that did not waits 30 s before its job runs again.
+    fn fill_ended(&self, key: &str, finished: bool, held_for: Option<Duration>) {
+        let hydration = &self.core.hydration;
+        METRICS.hydration_fills.dec();
+        if !finished {
+            METRICS.hydration_failed_total.inc();
+        }
+        {
+            let mut state = hydration.state.lock();
+            state.running.retain(|(running, _)| running != key);
+            state.committed.remove(key);
+            if finished {
+                state.retry.remove(key);
+                if let Some(held_for) = held_for {
+                    state
+                        .ranged
+                        .insert(key.to_owned(), Instant::now() + held_for);
+                }
+            } else {
+                state
+                    .retry
+                    .insert(key.to_owned(), Instant::now() + FILL_RETRY);
+            }
+        }
+        hydration.wake();
+    }
+
+    /// Wakes the next hydration pass.
+    pub fn wake_hydration(&self) {
+        self.core.hydration.wake();
+    }
+
+    /// Waits until a held set, a fill's end or `period` wakes the next pass; answers whether
+    /// something woke it.
+    pub fn wait_hydration(&self, period: Duration) -> bool {
+        self.core.hydration.wait(period)
+    }
+}
+
+/// The jobs, each once by key with the document of the chain it fills: each running memory
+/// chain's whole job and each running disk chain's job, read for its run's tenant, then the held
+/// checkpoints' head and whole-chain jobs in the set's order, then their hot jobs, read for the
+/// node's own `tenant` and for the checkpoint each fills.
+fn derive<D: Driver + 'static>(
+    core: &Core<D>,
+    running: &Running<HeldChain>,
+    disks: &Running<HeldDisk>,
+    held: &[HeldStartup],
+    tenant: TenantId,
+) -> Vec<(ObjectDigest, HydrationJob)> {
+    let mut jobs: Vec<(ObjectDigest, HydrationJob)> = Vec::new();
+    let mut push_job = |document: ObjectDigest, job: HydrationJob| {
+        if !jobs.iter().any(|(_, known)| known.key == job.key) {
+            jobs.push((document, job));
+        }
+    };
+    let mut push = |document: ObjectDigest,
+                    key: String,
+                    kind: JobKind,
+                    (tenant, artifact): (TenantId, Option<ArtifactId>),
+                    objects: Vec<JobObject>| {
+        push_job(
+            document,
+            HydrationJob {
+                version: RecordVersion::CURRENT,
+                key,
+                kind,
+                tenant_id: tenant,
+                artifact,
+                objects,
+                hot: None,
+            },
+        );
+    };
+    let document = |chain: ChainIdentity| ObjectDigest::from_bytes(*chain.as_bytes());
+    // A running guest's chains are left to their origins where hydration is not automatic.
+    let (running, disks) = if core.settings.hydration_automatic {
+        (running.as_slice(), disks.as_slice())
+    } else {
+        (&[][..], &[][..])
+    };
+    for (sandbox, memory) in running {
+        if decoded_here(core, memory) {
+            continue;
+        }
+        push(
+            document(memory.chain),
+            format!("memory-{}", memory.chain),
+            JobKind::Memory,
+            (sandbox.tenant(), None),
+            memory.whole(),
+        );
+    }
+    for (sandbox, disk) in disks {
+        push(
+            disk.document,
+            format!("rootfs-{}", disk.document),
+            JobKind::Rootfs,
+            (sandbox.tenant(), None),
+            disk.objects.clone(),
+        );
+    }
+    for startup in held {
+        let Some(memory) = &startup.memory else {
+            continue;
+        };
+        if decoded_here(core, memory) {
+            continue;
+        }
+        push(
+            document(memory.chain),
+            format!("memory-head-{}", memory.chain),
+            JobKind::Memory,
+            (tenant, Some(startup.artifact)),
+            memory.head.clone(),
+        );
+        if startup.level == DistributionLevel::Full {
+            push(
+                document(memory.chain),
+                format!("memory-{}", memory.chain),
+                JobKind::Memory,
+                (tenant, Some(startup.artifact)),
+                memory.whole(),
+            );
+        }
+    }
+    // Every held checkpoint's memory jobs first, then their disk jobs; disks laid out here make
+    // none.
+    for startup in held
+        .iter()
+        .filter(|startup| !core.disk_settling.laid(startup.artifact))
+    {
+        for disk in &startup.disks {
+            if !disk.head.is_empty() {
+                push(
+                    disk.whole.document,
+                    format!("rootfs-head-{}", disk.whole.document),
+                    JobKind::Rootfs,
+                    (tenant, Some(startup.artifact)),
+                    disk.head.clone(),
+                );
+            }
+            if matches!(
+                startup.level,
+                DistributionLevel::Disk | DistributionLevel::Full
+            ) {
+                push(
+                    disk.whole.document,
+                    format!("rootfs-{}", disk.whole.document),
+                    JobKind::Rootfs,
+                    (tenant, Some(startup.artifact)),
+                    disk.whole.objects.clone(),
+                );
+            }
+        }
+    }
+    // Then the hot jobs of the checkpoints held `hot`; a memory chain decoded here plays back
+    // from its flat image and makes none.
+    for startup in held
+        .iter()
+        .filter(|startup| startup.level == DistributionLevel::Hot)
+    {
+        let decoded = startup
+            .memory
+            .as_ref()
+            .is_some_and(|memory| decoded_here(core, memory));
+        for chain in &startup.hot {
+            if decoded && chain.kind == JobKind::Memory {
+                continue;
+            }
+            let mut job = chain.job.clone();
+            match &mut job {
+                HotJob::Disk { cap_bytes, .. } | HotJob::Memory { cap_bytes, .. } => {
+                    *cap_bytes = core.settings.hydration_hot_cap_bytes;
+                }
+            }
+            push_job(
+                chain.document,
+                HydrationJob {
+                    version: RecordVersion::CURRENT,
+                    key: chain.key.clone(),
+                    kind: chain.kind,
+                    tenant_id: tenant,
+                    artifact: Some(startup.artifact),
+                    objects: Vec::new(),
+                    hot: Some(job),
+                },
+            );
+        }
+    }
+    jobs
+}
+
+/// The chains running guests read, each with its run's sandbox.
+type Running<T> = Vec<(SandboxId, Arc<T>)>;
+
+/// The keys of the jobs of `started`'s running chains, in start order.
+fn started_keys(
+    started: &[SandboxId],
+    running: &Running<HeldChain>,
+    disks: &Running<HeldDisk>,
+) -> Vec<String> {
+    let mut keys = Vec::new();
+    for sandbox in started {
+        for (_, memory) in running.iter().filter(|(of, _)| of == sandbox) {
+            keys.push(format!("memory-{}", memory.chain));
+        }
+        for (_, disk) in disks.iter().filter(|(of, _)| of == sandbox) {
+            keys.push(format!("rootfs-{}", disk.document));
+        }
+    }
+    keys
+}
+
+/// `jobs` in queue order: those of `waited` in their places, then those of `started` in theirs,
+/// then the rest in derivation order. A key no job has is passed over.
+fn queue<T>(
+    jobs: Vec<(T, HydrationJob)>,
+    waited: &[String],
+    started: &[String],
+) -> Vec<(T, HydrationJob)> {
+    let mut rest: Vec<Option<(T, HydrationJob)>> = jobs.into_iter().map(Some).collect();
+    let mut out = Vec::with_capacity(rest.len());
+    for key in waited.iter().chain(started) {
+        if let Some(job) = rest
+            .iter_mut()
+            .find(|job| job.as_ref().is_some_and(|(_, job)| &job.key == key))
+            .and_then(Option::take)
+        {
+            out.push(job);
+        }
+    }
+    out.extend(rest.into_iter().flatten());
+    out
+}
+
+/// The bytes `object` brings: its extents, or the whole object.
+fn missing_bytes(object: &JobObject) -> u64 {
+    if object.extents.is_empty() {
+        object.size
+    } else {
+        object
+            .extents
+            .iter()
+            .fold(0u64, |sum, extent| sum.saturating_add(extent.length))
+    }
+}
+
+/// What the store's budget already holds for the pass: the bytes the hydration store holds
+/// whole of every whole-object job's objects that no running guest reads, each once, and what
+/// the fills that run commit.
+fn committed<D: Driver + 'static>(
+    core: &Core<D>,
+    jobs: &[(ObjectDigest, HydrationJob)],
+    standings: &Standings,
+) -> u64 {
+    let dirs = &core.settings.hydration_dirs;
+    let mut counted: ahash::AHashSet<ObjectDigest> = ahash::AHashSet::new();
+    let mut held = 0u64;
+    for (_, job) in jobs {
+        if job.objects.iter().any(|object| !object.extents.is_empty()) {
+            continue;
+        }
+        for object in &job.objects {
+            if !standings.read(&object.digest)
+                && counted.insert(object.digest)
+                && held_whole(dirs, object)
+            {
+                held = held.saturating_add(object.size);
+            }
+        }
+    }
+    let running = core
+        .hydration
+        .state
+        .lock()
+        .committed
+        .values()
+        .fold(0u64, |sum, bytes| sum.saturating_add(*bytes));
+    held.saturating_add(running)
+}
+
+/// The standings of the store's objects this pass finds: kept where a derived job names them or
+/// a running guest reads them, read where a running guest does, redundant where they belong to
+/// a held checkpoint's memory chain decoded here.
+fn standings<D: Driver + 'static>(
+    core: &Core<D>,
+    running: &Running<HeldChain>,
+    disks: &Running<HeldDisk>,
+    held: &[HeldStartup],
+    jobs: &[(ObjectDigest, HydrationJob)],
+) -> Standings {
+    let mut read: ahash::AHashSet<ObjectDigest> = ahash::AHashSet::new();
+    for (_, memory) in running {
+        read.extend(memory.whole().iter().map(|object| object.digest));
+    }
+    for (_, disk) in disks {
+        read.extend(disk.objects.iter().map(|object| object.digest));
+    }
+    let kept: ahash::AHashSet<ObjectDigest> = jobs
+        .iter()
+        .flat_map(|(_, job)| job.objects.iter().map(|object| object.digest))
+        .collect();
+    let mut redundant: ahash::AHashSet<ObjectDigest> = ahash::AHashSet::new();
+    for memory in held.iter().filter_map(|startup| startup.memory.as_ref()) {
+        if decoded_here(core, memory) {
+            redundant.extend(memory.whole().iter().map(|object| object.digest));
+        }
+    }
+    Standings::new(kept, read, redundant)
+}
+
+/// A disk chain a running guest's root device serves, and the objects its job fills.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HeldDisk {
+    /// The chain's document.
+    document: ObjectDigest,
+    /// Its layers, in chain order.
+    objects: Vec<JobObject>,
+}
+
+/// What `known` held of `key` last pass, or `kept` holds of it this pass, else `read`.
+fn cached<T>(
+    known: &mut ahash::AHashMap<(ObjectDigest, String), Arc<T>>,
+    kept: &ahash::AHashMap<(ObjectDigest, String), Arc<T>>,
+    key: &(ObjectDigest, String),
+    read: impl FnOnce() -> Result<T>,
+) -> Result<Arc<T>> {
+    match known.remove(key).or_else(|| kept.get(key).cloned()) {
+        Some(held) => Ok(held),
+        None => read().map(Arc::new),
+    }
+}
+
+/// The disk chain `disk` of `closure`: its layers in chain order, read by the closure's source
+/// under the copies its root grants.
+fn held_disk(closure: &ServedClosure, disk: &ServedDisk) -> Result<HeldDisk> {
+    disk_objects(closure, disk).map(|(whole, _)| whole)
+}
+
+/// The disk chain `disk` of `closure`, read by the closure's source under the copies its root
+/// grants: its layers in chain order, and the bootstrap extents its document does not carry,
+/// by object in the order the document first names them.
+fn disk_objects(closure: &ServedClosure, disk: &ServedDisk) -> Result<(HeldDisk, Vec<JobObject>)> {
+    let frozen = DiskChainDocument::decode(disk.chain.manifest.as_bytes()).map_err(|error| {
+        EngineError::invalid(format!(
+            "the disk chain of drive {} does not decode: {error}",
+            disk.drive
+        ))
+    })?;
+    let document = frozen.document();
+    let mut objects: Vec<JobObject> = Vec::new();
+    for layer in &document.lowers {
+        let object = job_object(
+            &layer.name,
+            layer.encoded_size,
+            &closure.source,
+            &closure.grants,
+        )?;
+        if !objects.iter().any(|known| known.digest == object.digest) {
+            objects.push(object);
+        }
+    }
+    let mut head: Vec<JobObject> = Vec::new();
+    for bootstrap in document
+        .bootstrap
+        .iter()
+        .filter(|bootstrap| bootstrap.bytes.is_none())
+    {
+        let extent = LogicalExtent {
+            offset: bootstrap.extent.offset,
+            length: bootstrap.extent.length,
+        };
+        let name = bootstrap.object.to_string();
+        if let Some(known) = head.iter_mut().find(|known| known.blob == name) {
+            known.extents.push(extent);
+            continue;
+        }
+        let whole = objects
+            .iter()
+            .find(|object| object.blob == name)
+            .ok_or_else(|| {
+                EngineError::invalid(format!(
+                    "the disk chain of drive {} bootstraps from {name}, which is none of its layers",
+                    disk.drive
+                ))
+            })?;
+        head.push(JobObject {
+            extents: vec![extent],
+            ..whole.clone()
+        });
+    }
+    Ok((
+        HeldDisk {
+            document: disk.chain.document,
+            objects,
+        },
+        head,
+    ))
+}
+
+impl HeldChain {
+    /// The whole chain's objects: the head objects, then the data newest first.
+    fn whole(&self) -> Vec<JobObject> {
+        let mut objects = self.head.clone();
+        for object in &self.data {
+            if !objects.iter().any(|known| known.digest == object.digest) {
+                objects.push(object.clone());
+            }
+        }
+        objects
+    }
+}
+
+/// The chain the memory device of `sandbox`'s run serves from `closure`.
+fn running_chain(sandbox: SandboxId, closure: &ServedClosure) -> Result<HeldChain> {
+    let Some(served) = &closure.memory else {
+        return Err(EngineError::invalid(format!(
+            "the closure {sandbox} runs on serves no memory"
+        )));
+    };
+    let frozen = MemoryChainDocument::decode(served.manifest.as_bytes()).map_err(|error| {
+        EngineError::invalid(format!(
+            "the memory chain {sandbox} runs on does not decode: {error}"
+        ))
+    })?;
+    let identity = frozen.identity();
+    if *identity.as_bytes() != *served.document.as_bytes() {
+        return Err(EngineError::invalid(format!(
+            "the memory chain {sandbox} runs on names {} and holds another document",
+            served.document
+        )));
+    }
+    held_chain(
+        identity,
+        frozen.document(),
+        &closure.source,
+        &closure.grants,
+    )
+}
+
+/// Whether a flat image of the whole chain is offered here: its objects are redundant.
+fn decoded_here<D: Driver + 'static>(core: &Core<D>, memory: &HeldChain) -> bool {
+    core.flat
+        .offer(&memory.generations)
+        .is_some_and(|offer| offer.generations == memory.generations.len())
+}
+
+/// Whether one of `dirs` holds `object` whole.
+fn held_whole(dirs: &[std::path::PathBuf], object: &JobObject) -> bool {
+    let name = ObjectName::Content(object.digest).to_string();
+    dirs.iter().any(|dir| {
+        std::fs::symlink_metadata(dir.join(&name))
+            .is_ok_and(|meta| meta.is_file() && meta.len() == object.size)
+    })
+}
+
+/// The jobs' view of the chain `document`, its objects read by `source` under the copies
+/// `grants` name.
+fn held_chain(
+    chain: ChainIdentity,
+    document: &MemoryChainDocument,
+    source: &str,
+    grants: &[Grant],
+) -> Result<HeldChain> {
+    let mut head: Vec<JobObject> = Vec::new();
+    let mut data: Vec<JobObject> = Vec::new();
+    let add = |into: &mut Vec<JobObject>, object: &ChainObject| -> Result<()> {
+        let object = job_object(&object.name, object.size, source, grants)?;
+        if !into.iter().any(|known| known.digest == object.digest) {
+            into.push(object);
+        }
+        Ok(())
+    };
+    for generation in document.generations.iter().rev() {
+        add(&mut head, &generation.owned)?;
+        add(&mut head, &generation.zero)?;
+        match &generation.data {
+            GenerationData::Empty => {}
+            GenerationData::Raw { object } => add(&mut data, object)?,
+            GenerationData::Zfile { object, index, .. } => {
+                add(&mut head, index)?;
+                add(&mut data, object)?;
+            }
+        }
+    }
+    Ok(HeldChain {
+        chain,
+        generations: GenerationNames::of_chain(document),
+        head,
+        data,
+    })
+}
+
+/// One object of a fill: named by its content, read under the copy the root grants it.
+fn job_object(name: &ObjectName, size: u64, source: &str, grants: &[Grant]) -> Result<JobObject> {
+    let ObjectName::Content(digest) = *name else {
+        return Err(EngineError::invalid(format!(
+            "the chain object {name} is not named by its content"
+        )));
+    };
+    let blob = name.to_string();
+    let grant = grants
+        .iter()
+        .find(|grant| grant.blob == blob)
+        .ok_or_else(|| EngineError::invalid(format!("the root grants no copy of {blob}")))?;
+    Ok(JobObject {
+        source: source.to_owned(),
+        blob,
+        copy: grant.copy,
+        digest,
+        size,
+        extents: Vec::new(),
+    })
+}
+
+#[cfg(test)]
+#[path = "hydration.test.rs"]
+mod tests;

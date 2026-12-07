@@ -1,0 +1,336 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use super::*;
+use crate::flat::entry::IMAGE_FILE;
+use crate::flat::fixture::{chain, image_id, make_writable, write_image, write_image_in};
+
+struct Bed {
+    _dir: tempfile::TempDir,
+    data: PathBuf,
+    root: PathBuf,
+}
+
+fn bed() -> Bed {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let root = data.join("flat-memory");
+    fs::create_dir_all(&root).unwrap();
+    Bed {
+        _dir: dir,
+        data,
+        root,
+    }
+}
+
+impl Bed {
+    fn catalog(&self) -> Arc<FlatCatalog> {
+        FlatCatalog::open(std::slice::from_ref(&self.data)).unwrap()
+    }
+
+    fn device(&self) -> u64 {
+        fs::metadata(&self.root).unwrap().dev()
+    }
+}
+
+fn names(root: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(root)
+        .unwrap()
+        .map(|item| item.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+fn offered(catalog: &FlatCatalog) -> Vec<ImageId> {
+    catalog
+        .view()
+        .into_iter()
+        .filter(|image| image.offered)
+        .map(|image| image.id)
+        .collect()
+}
+
+#[test]
+fn a_second_reconcile_changes_nothing() {
+    let bed = bed();
+    write_image(&bed.root, image_id(2), chain("x", 3), 1);
+    write_image(&bed.root, image_id(1), chain("x", 3), 1);
+    write_image(&bed.root, image_id(3), chain("x", 2), 1);
+    let catalog = bed.catalog();
+    assert!(
+        catalog.offer(&chain("x", 3)).is_none(),
+        "nothing is offered before the reconcile"
+    );
+    let first = catalog.reconcile();
+    assert_eq!(
+        first,
+        ReconcileReport {
+            ran: true,
+            offered: 2,
+            held: 0,
+            removed: 1,
+            failed: 0,
+        }
+    );
+    let view = catalog.view();
+    let files = names(&bed.root);
+    assert_eq!(
+        files,
+        vec![
+            image_id(1).to_string(),
+            image_id(3).to_string(),
+            STAGING_DIR.to_owned()
+        ]
+    );
+    // A build lands between the two calls: the second call leaves it.
+    write_image(&bed.root, image_id(9), chain("y", 1), 1);
+    assert_eq!(catalog.reconcile(), ReconcileReport::default());
+    assert_eq!(catalog.view(), view);
+    assert_eq!(names(&bed.root).len(), files.len() + 1);
+    // A new catalog over the same files (a restart in the same process) reconciles to the same
+    // images, with the build's.
+    fs::remove_dir_all(bed.root.join(image_id(9).to_string())).unwrap();
+    let again = bed.catalog();
+    assert_eq!(again.reconcile().removed, 0);
+    assert_eq!(again.view(), view);
+}
+
+#[test]
+fn an_offer_names_the_longest_prefix_of_a_chain() {
+    let bed = bed();
+    write_image(&bed.root, image_id(1), chain("x", 1), 1);
+    write_image(&bed.root, image_id(2), chain("x", 2), 2);
+    write_image(&bed.root, image_id(3), chain("y", 1), 1);
+    let catalog = bed.catalog();
+    catalog.reconcile();
+    let offer = catalog.offer(&chain("x", 4)).unwrap();
+    assert_eq!(offer.id, image_id(2));
+    assert_eq!(offer.generations, 2);
+    assert_eq!(offer.length, 2 * 4096);
+    assert_eq!(
+        offer.image,
+        bed.root.join(image_id(2).to_string()).join(IMAGE_FILE)
+    );
+    assert_eq!(catalog.offer(&chain("x", 1)).unwrap().id, image_id(1));
+    assert!(catalog.offer(&chain("z", 3)).is_none());
+}
+
+#[test]
+fn a_lease_and_an_eviction_of_one_image_never_both_succeed() {
+    let bed = bed();
+    write_image(&bed.root, image_id(1), chain("x", 1), 4);
+    write_image(&bed.root, image_id(2), chain("y", 1), 4);
+    let catalog = bed.catalog();
+    catalog.reconcile();
+    // A leased image stays; an idle one goes, and its lease then fails.
+    let lease = catalog.lease(image_id(1)).unwrap();
+    let evicted = catalog.evict(bed.device(), u64::MAX);
+    assert_eq!(evicted.images, vec![image_id(2)]);
+    assert!(evicted.bytes > 0);
+    assert!(catalog.lease(image_id(2)).is_none());
+    assert!(catalog.offer(&chain("y", 1)).is_none());
+    assert!(!bed.root.join(image_id(2).to_string()).exists());
+    assert!(!bed.root.join(format!("{}.gone", image_id(2))).exists());
+    drop(lease);
+    assert_eq!(
+        catalog.evict(bed.device(), u64::MAX).images,
+        vec![image_id(1)]
+    );
+
+    // Raced from two threads, again and again.
+    for round in 0..200u8 {
+        let bed = self::bed();
+        write_image(&bed.root, image_id(round), chain("x", 1), 1);
+        let catalog = bed.catalog();
+        catalog.reconcile();
+        let device = bed.device();
+        let leasing = {
+            let catalog = Arc::clone(&catalog);
+            std::thread::spawn(move || catalog.lease(image_id(round)))
+        };
+        let evicted = catalog.evict(device, u64::MAX);
+        let lease = leasing.join().unwrap();
+        assert!(
+            lease.is_some() != evicted.images.contains(&image_id(round)),
+            "round {round}: leased {} and evicted {:?}",
+            lease.is_some(),
+            evicted.images
+        );
+    }
+}
+
+#[test]
+fn an_eviction_skips_an_image_another_name_links_and_takes_the_least_recently_leased() {
+    let bed = bed();
+    for n in 1..=3 {
+        write_image(&bed.root, image_id(n), chain(&format!("c{n}"), 1), 1);
+    }
+    let linked = bed.root.join(image_id(1).to_string()).join(IMAGE_FILE);
+    let other = bed.data.join("memory.base");
+    fs::hard_link(&linked, &other).unwrap();
+    let catalog = bed.catalog();
+    catalog.reconcile();
+    drop(catalog.lease(image_id(2)).unwrap());
+    drop(catalog.lease(image_id(3)).unwrap());
+    drop(catalog.lease(image_id(2)).unwrap());
+    // Image 3 was leased least recently; image 1 is linked elsewhere.
+    let one = catalog.evict(bed.device(), 1);
+    assert_eq!(one.images, vec![image_id(3)]);
+    let rest = catalog.evict(bed.device(), u64::MAX);
+    assert_eq!(rest.images, vec![image_id(2)]);
+    assert_eq!(offered(&catalog), vec![image_id(1)]);
+    // Another filesystem's images are not this one's.
+    fs::remove_file(&other).unwrap();
+    assert!(
+        catalog
+            .evict(bed.device().wrapping_add(1), u64::MAX)
+            .images
+            .is_empty()
+    );
+    assert_eq!(
+        catalog.evict(bed.device(), u64::MAX).images,
+        vec![image_id(1)]
+    );
+}
+
+#[test]
+fn nothing_is_evicted_or_leased_before_the_reconcile() {
+    let bed = bed();
+    write_image(&bed.root, image_id(1), chain("x", 1), 1);
+    let catalog = bed.catalog();
+    assert!(catalog.evict(bed.device(), u64::MAX).images.is_empty());
+    assert!(catalog.lease(image_id(1)).is_none());
+    assert!(bed.root.join(image_id(1).to_string()).exists());
+}
+
+#[test]
+fn a_held_duplicate_goes_at_its_last_lease() {
+    let bed = bed();
+    write_image(&bed.root, image_id(1), chain("x", 3), 1);
+    write_image(&bed.root, image_id(2), chain("x", 3), 1);
+    let catalog = bed.catalog();
+    // Two executions a restart adopted map image 2.
+    let first = catalog.adopt(image_id(2));
+    let second = catalog.adopt(image_id(2));
+    catalog.reconcile();
+    // The held one is offered; the idle lower one went.
+    assert_eq!(offered(&catalog), vec![image_id(2)]);
+    assert!(!bed.root.join(image_id(1).to_string()).exists());
+    drop(first);
+    drop(second);
+    assert_eq!(offered(&catalog), vec![image_id(2)]);
+    assert!(bed.root.join(image_id(2).to_string()).exists());
+}
+
+#[test]
+fn a_held_incomplete_image_is_kept_for_its_holder_and_goes_at_its_last_lease() {
+    let bed = bed();
+    let one = write_image(&bed.root, image_id(1), chain("x", 3), 1);
+    write_image(&bed.root, image_id(2), chain("x", 3), 1);
+    make_writable(&one);
+    let catalog = bed.catalog();
+    let lease = catalog.adopt(image_id(1));
+    catalog.reconcile();
+    assert_eq!(offered(&catalog), vec![image_id(2)]);
+    let view = catalog.view();
+    assert_eq!(view.len(), 2);
+    assert!(!view[0].offered && view[0].leases == 1);
+    // Offered to nobody.
+    assert_eq!(catalog.offer(&chain("x", 3)).unwrap().id, image_id(2));
+    assert!(catalog.lease(image_id(1)).is_none());
+    drop(lease);
+    assert!(!one.exists());
+    assert_eq!(catalog.view().len(), 1);
+    assert_eq!(
+        names(&bed.root),
+        vec![image_id(2).to_string(), STAGING_DIR.to_owned()]
+    );
+}
+
+#[test]
+fn a_lease_adopted_and_given_back_before_the_reconcile_holds_nothing() {
+    let bed = bed();
+    write_image(&bed.root, image_id(1), chain("x", 3), 1);
+    write_image(&bed.root, image_id(2), chain("x", 3), 1);
+    let catalog = bed.catalog();
+    drop(catalog.adopt(image_id(2)));
+    catalog.reconcile();
+    assert_eq!(offered(&catalog), vec![image_id(1)]);
+    assert!(!bed.root.join(image_id(2).to_string()).exists());
+}
+
+#[test]
+fn an_install_offers_a_staged_image_unless_its_chain_has_one() {
+    let bed = bed();
+    let catalog = bed.catalog();
+    let (id, staged) = catalog.stage().unwrap();
+    write_image_in(&staged, id, chain("x", 2), 1);
+    assert!(
+        catalog.install(&staged).is_err(),
+        "no install before the reconcile"
+    );
+    catalog.reconcile();
+    assert_eq!(catalog.install(&staged).unwrap(), Installed::Offered(id));
+    assert!(!staged.exists());
+    assert_eq!(catalog.offer(&chain("x", 2)).unwrap().id, id);
+    // A second image of the chain is a duplicate, removed.
+    let (other, staged) = catalog.stage().unwrap();
+    write_image_in(&staged, other, chain("x", 2), 1);
+    assert_eq!(catalog.install(&staged).unwrap(), Installed::Duplicate(id));
+    assert!(!bed.root.join(other.to_string()).exists());
+    // An image whose entry is not complete in place is refused and removed.
+    let (broken, staged) = catalog.stage().unwrap();
+    write_image_in(&staged, broken, chain("y", 1), 1);
+    make_writable(&staged);
+    assert!(catalog.install(&staged).is_err());
+    assert!(!bed.root.join(broken.to_string()).exists());
+    assert!(catalog.offer(&chain("y", 1)).is_none());
+    // A directory outside the staging directory is no staged image.
+    let outside = bed.data.join(ImageId::new().to_string());
+    fs::create_dir_all(&outside).unwrap();
+    assert!(catalog.install(&outside).is_err());
+    assert_eq!(
+        names(&bed.root),
+        vec![id.to_string(), STAGING_DIR.to_owned()]
+    );
+}
+
+#[test]
+fn a_name_left_by_a_crash_between_a_removal_s_rename_and_its_removal_goes_at_the_next_reconcile() {
+    let bed = bed();
+    let grave = bed.root.join(format!("{}.gone", image_id(1)));
+    fs::create_dir_all(&grave).unwrap();
+    fs::write(grave.join(IMAGE_FILE), b"x").unwrap();
+    let catalog = bed.catalog();
+    assert_eq!(catalog.reconcile().removed, 1);
+    assert_eq!(names(&bed.root), vec![STAGING_DIR.to_owned()]);
+}
+
+#[test]
+fn an_image_a_distribution_asked_for_is_evicted_after_every_other() {
+    let bed = bed();
+    for n in 1..=3 {
+        let dir = write_image(&bed.root, image_id(n), chain(&format!("c{n}"), 1), 1);
+        let EntryFile::Parsed(mut entry) = FlatEntry::read(&dir) else {
+            panic!("the entry parses");
+        };
+        entry.chain = crate::flat::fixture::chain_id(&format!("c{n}"));
+        entry.write(&dir).unwrap();
+    }
+    let catalog = bed.catalog();
+    catalog.reconcile();
+    // Image 1 was leased least recently, but a distribution asks for its chain.
+    drop(catalog.lease(image_id(1)).unwrap());
+    drop(catalog.lease(image_id(2)).unwrap());
+    drop(catalog.lease(image_id(3)).unwrap());
+    catalog.set_asked([crate::flat::fixture::chain_id("c1")]);
+    assert_eq!(
+        catalog.evict(bed.device(), u64::MAX).images,
+        vec![image_id(2), image_id(3), image_id(1)]
+    );
+}

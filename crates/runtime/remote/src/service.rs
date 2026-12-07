@@ -296,10 +296,22 @@ impl RemoteService {
         let Ok(sandbox) = SandboxId::parse(&flush.sandbox) else {
             return refuse(format!("{:?} is not a sandbox", flush.sandbox), false);
         };
-        match self.backings.flush_memory(sandbox, flush.execution).await {
+        // An unspecified kind is the memory backing, as callers before the kind meant.
+        let (kind, what) = match wire::BackingKind::try_from(flush.kind) {
+            Ok(wire::BackingKind::Unspecified | wire::BackingKind::Memory) => {
+                (BackingKind::Memory, "memory")
+            }
+            Ok(wire::BackingKind::Rootfs) => (BackingKind::Rootfs, "root"),
+            Err(_) => return refuse("a flush of no backing kind", false),
+        };
+        match self
+            .backings
+            .flush_reads(kind, sandbox, flush.execution)
+            .await
+        {
             Ok(true) => answer::Answer::Flushed(wire::Flushed {}),
             Ok(false) => refuse(
-                "no memory backing of that execution serves",
+                format!("no {what} backing of that execution serves"),
                 self.recovering(),
             ),
             Err(error) => refused(&error),
@@ -525,8 +537,9 @@ impl RemoteService {
                 false,
             );
         };
+        let tenant = agentrun_identity::TenantId::parse(&read.tenant).ok();
         match origin
-            .read_root(&read.root, &artifact, &manifest, until)
+            .read_root(&read.root, &artifact, &manifest, tenant, until)
             .await
         {
             Ok(document) => answer::Answer::Document(wire::Document {
@@ -688,6 +701,17 @@ impl RemoteService {
     /// The held manifests' index, for the range provider's inventory.
     pub fn held_manifests(&self) -> Vec<ObjectDigest> {
         self.held.lock().manifests().copied().collect()
+    }
+
+    /// Each held manifest with the objects held for it, for the range provider's inventory.
+    pub fn held_entries(&self) -> Vec<(ObjectDigest, Vec<ObjectDigest>)> {
+        let held = self.held.lock();
+        held.manifests()
+            .filter_map(|manifest| {
+                let entry = held.entry(manifest)?;
+                Some((*manifest, entry.objects.iter().copied().collect()))
+            })
+            .collect()
     }
 }
 

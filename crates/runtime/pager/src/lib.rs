@@ -12,6 +12,8 @@
 //!   the base's data runs; [`file_advice`] and [`device_advice`].
 //! - The memory device as a source: [`memory_device_key`], [`PackedRanges`] and
 //!   [`DeviceSource`], the bytes a memory device serves.
+//! - [`ReadRecord`]: the pages a restore's guest read first, in order, normalized into the runs
+//!   of a chain's recorded order.
 //! - [`playback_plan`] and its [`windows`]; [`PrefaultLimit`], [`prefault_reads`] and
 //!   [`prefault_read`] under [`FairPermits`].
 //! - Succession records: [`RemovalJournal`], [`ReadingMark`], [`VmRecord`],
@@ -35,6 +37,7 @@ mod metrics;
 mod peer;
 mod playback;
 mod prefault;
+mod reads;
 mod sets;
 mod source;
 mod span;
@@ -58,11 +61,14 @@ pub use mapping::{
 };
 pub use metrics::{METRICS, PagerMetrics};
 pub use peer::{PeerIdentity, read_start_time, staging_name, start_time_of};
-pub use playback::{DEFAULT_PLAYBACK_MIB, Playback, WINDOW_PAGES, playback_plan, windows};
+pub use playback::{
+    DEFAULT_PLAYBACK_MIB, Playback, WINDOW_PAGES, plan_extents, playback_plan, windows,
+};
 pub use prefault::{
     FairPermits, NODE_PREFAULT_READS, PREFAULT_READ, Permit, PrefaultLimit, prefault_read,
     prefault_reads,
 };
+pub use reads::{RECORD_SLOTS, ReadRecord, SEGMENT_SLOTS};
 pub use sets::PageSet;
 pub use source::{DeviceKind, DeviceSource, KeyShape, PackedRanges, memory_device_key};
 pub use span::{DEFAULT_SPAN_PAGES, SLOT_PAGES, Span, SpanSource, plan_span, span_pages};

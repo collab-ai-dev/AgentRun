@@ -446,3 +446,72 @@ async fn named_peer_fetches_bring_documents_and_objects_in() {
         .join(ObjectName::Content(a).to_string());
     assert_eq!(std::fs::read(stored).unwrap(), big);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chain_document_is_read_from_a_hinted_holder_before_the_origin() {
+    use agentrun_origin::{DirectoryOrigin, Origin, PhysicalCopy};
+    use agentrun_remote::documents::DocumentFetches;
+    use agentrun_remote::durable::{DocumentPeers, DurableOrigin};
+    use agentrun_remote::fill::{FillSettings, FillSources, Fills};
+    use agentrun_remote_reads::Holder;
+
+    let provider = provider(AdmissionLimits::default()).await;
+    let consumer = identity(8);
+    admit(&provider.view, &consumer, "node-h/1");
+    let bytes = b"{\"chain\":\"held by a peer\"}";
+    let digest = digest_of(bytes);
+    std::fs::write(
+        provider
+            .documents
+            .join(ObjectName::Content(digest).to_string()),
+        bytes,
+    )
+    .unwrap();
+
+    // An origin that holds no copy of it.
+    let dir = tempfile::tempdir().unwrap();
+    let origin =
+        Origin::Directory(DirectoryOrigin::new("drill", &dir.path().join("origin")).unwrap());
+    let engine = Engine::new(EngineSettings::default());
+    let fills = Fills::new(
+        Arc::new(StoreDirs::new(vec![dir.path().join("hydrated")], 95)),
+        None,
+        FillSources {
+            engine: Arc::clone(&engine),
+            cache: None,
+            sources: Vec::new(),
+            peers: None,
+        },
+        FillSettings {
+            verify_digest: true,
+            background_peer_first: false,
+        },
+        tokio::runtime::Handle::current(),
+    );
+    let durable = DurableOrigin::new(
+        origin,
+        engine.scheduler().clone(),
+        DocumentFetches::default(),
+        fills,
+    );
+    let client = PeerClient::new(consumer, "node-h/1".into(), ClientSettings::default());
+    durable.set_peers(DocumentPeers::new(Arc::clone(&engine), client));
+    let copy = agentrun_identity::CopyId::parse("0190f1e2d3c47a5b8c6d7e8f90a1b2c3").unwrap();
+    let key = PhysicalCopy::new(ObjectName::Content(digest), copy).key();
+
+    // No hint: the origin alone, which holds none.
+    assert!(durable.fetch_document(&key, soon()).await.is_err());
+
+    // Hinted: the holder serves it, checked against its digest.
+    engine.discovery().lock().apply_hints(
+        digest,
+        vec![Holder {
+            endpoint: endpoint_of(&provider),
+            weight: 1,
+            expires: Instant::now() + Duration::from_secs(60),
+        }],
+        Instant::now(),
+    );
+    let document = durable.fetch_document(&key, soon()).await.unwrap();
+    assert_eq!(document.bytes().as_ref(), bytes);
+}

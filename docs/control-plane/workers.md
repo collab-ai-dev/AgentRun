@@ -37,7 +37,7 @@ pass running in this process, at most 32 at once.
 | `fork` | Coordinator | [The fork coordinator](#fork-coordinator) |
 | `template_prepare` | Coordinator | Asks the node to build a startup checkpoint, then seals, publishes, readies and records it. A coordinator-driven publication runs so: the API server staged the artifact with the operation; the worker asks the node `PUT /internal/v1/artifacts/{id}/publication {operation_id, fence}` and reads its status until the node answers its manifest, chains, object digests and durable location; it then seals and readies the artifact on the store itself (indexing object lists over 4,096 first) |
 | `template_publish` | Coordinator | Records a published version and, if asked, its source's memory |
-| `toolkit_build` | Coordinator | Reads the build's result from the node its plan names and settles the toolkit `ready` or `failed`; a node that keeps no result 30 s past the start fails it |
+| `toolkit_build` | Coordinator | Reads the build's result from the node its plan names and settles the toolkit `ready` or `failed`. A node that keeps no result of a build whose source the plan keeps sealed under a key the worker holds is sent the build again, until the build's deadline; otherwise a node that keeps no result 30 s past the start fails it |
 | `pause` | Node | Observes only; fails the operation at its deadline (`pause_operation_ttl_secs`) with `operation_outcome_ambiguous` |
 | `migrate` | Node | Observes only; the store refuses to fail one whose handoff has committed; the handoff round steps it |
 
@@ -219,7 +219,8 @@ The admin worker's flags, with their defaults (design goals, not measured):
 | `metrics_listen`, `metrics_exit_file`, `metrics_file`, `metrics_file_interval_secs` | `127.0.0.1:2672`, none, none, 60 | Metrics, served and written |
 
 The admin worker takes flags and environment only, with no file. `SANDBOX_STORE_TOKEN` and `SANDBOX_NODE_CONTROL_TOKEN` are
-required; the warm controller's token is required with an API server URL (without one no warm stock is built, and the worker
+required; `SANDBOX_TOOLKIT_SEAL_KEYS` holds the API servers' toolkit seal keys (each 32 bytes as unpadded base64url, separated by
+whitespace), and without it no toolkit build is sent again; the warm controller's token is required with an API server URL (without one no warm stock is built, and the worker
 logs it); without the migrator's token or an API server URL the handoff round, the evacuation sweep and the replica restores do
 not run. Checks: `interval_secs` above 0 and below the lease; the call timeout 1 to below the lease; the quota interval above 0;
 tombstone retention at least a day; the warm bounds above.

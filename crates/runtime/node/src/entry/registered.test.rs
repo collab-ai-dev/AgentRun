@@ -13,7 +13,7 @@ use agentrun_node_store::NodeState;
 use agentrun_vmm_ir::{DiskAtime, GuestArch, GuestRuntime, Root, RootBacking};
 use sha2::Digest as _;
 
-use super::{RegisteredTemplate, decoded_path, localize_overlay, read_registered};
+use super::{RegisteredTemplate, decoded_path, localize_overlay, localize_tools, read_registered};
 use crate::entry::GuestBase;
 use crate::entry::register::tests::overlay_root;
 use crate::subsystems::PublicationReads;
@@ -47,6 +47,7 @@ fn base() -> GuestBase {
         runtime: GuestRuntime::linux(GuestArch::X86_64),
         kernel: None,
         boot_args: "console=off".to_owned(),
+        kernel_features: agentrun_vmm_driver::KernelFeatures::default(),
         default_size: Size::new(1, 512).unwrap(),
         disk_atime: DiskAtime::Noatime,
         free_page_hinting: true,
@@ -438,6 +439,36 @@ fn a_restore_reads_each_overlay_image_from_this_node_s_decoded_store() {
 }
 
 #[test]
+fn a_restore_boots_the_tools_image_this_node_pools() {
+    let own = tempfile::tempdir().unwrap();
+    let pool = own.path().join("tools");
+    fs::create_dir_all(&pool).unwrap();
+    let digest = agentrun_identity::ObjectDigest::from_bytes([7; 32]);
+    let text = digest.to_string();
+    let hex = text.strip_prefix("sha256:").unwrap_or(&text);
+    fs::write(pool.join(format!("{hex}.img")), vec![0u8; 4096]).unwrap();
+    let drive = |path: &str, size_bytes: u64| agentrun_vmm_ir::ToolsDrive {
+        image: agentrun_vmm_ir::ImageFile {
+            path: agentrun_vmm_ir::HostPath::new(path).unwrap(),
+            digest,
+            size_bytes,
+        },
+        agent_wire: agentrun_artifact_format::AgentVersion { major: 1, minor: 0 },
+    };
+    // The node the checkpoint was captured on pooled it under its own data directory.
+    let mut tools = drive(&format!("/var/lib/source/system/tools/{hex}.img"), 4096);
+    localize_tools(&mut tools, own.path());
+    assert_eq!(tools.image.path.as_path(), pool.join(format!("{hex}.img")));
+    // A pooled file of another size is not the image: the drive is left as named.
+    let mut other = drive("/var/lib/source/system/tools/x.img", 8192);
+    localize_tools(&mut other, own.path());
+    assert_eq!(
+        other.image.path.as_str(),
+        "/var/lib/source/system/tools/x.img"
+    );
+}
+
+#[test]
 fn a_version_s_start_shapes_its_vm() {
     let node = node();
     let published = publish(&node, 1);
@@ -479,4 +510,34 @@ fn a_version_s_start_shapes_its_vm() {
     unready.start = Some(serde_json::json!({"argv": ["srv"], "env": {}}));
     let root = read_registered(&reads(&node), unready, u64::MAX).unwrap();
     assert!(node.engine().registered_pull(root).is_err());
+}
+
+#[test]
+fn a_registered_template_s_images_take_the_transport_the_node_decided() {
+    for lower_dax in [false, true] {
+        let node = FakeNode::local_with(|settings| {
+            settings.guest_base = Some(base());
+            settings.lower_dax = lower_dax;
+        });
+        let published = publish(&node, 2);
+        let template = RegisteredTemplate::from_reference(&published.reference).unwrap();
+        let root = read_registered(&reads(&node), template, u64::MAX).unwrap();
+        let pulled = node.engine().registered_pull(root);
+        if lower_dax {
+            // The images are pmem, which the simulated VMM does not attach: refused before
+            // anything is pulled.
+            let refused = pulled.unwrap_err();
+            assert!(
+                matches!(refused, crate::error::EngineError::Unsupported { .. })
+                    && refused.to_string().contains("pmem"),
+                "{refused}"
+            );
+        } else {
+            let pull = pulled.unwrap();
+            let overlay = pull.template.spec.overlay.as_ref().unwrap();
+            assert_eq!(overlay.transport, agentrun_vmm_ir::OverlayTransport::Block);
+        }
+        // A startup build maps the images as pmem only where the VMM attaches pmem.
+        assert!(!node.engine().startup_image_facts().pmem);
+    }
 }

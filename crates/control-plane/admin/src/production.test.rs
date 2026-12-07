@@ -8,6 +8,7 @@ fn tokens() -> Tokens {
         node_control: crate::keyring::NodeTokens::parse("node-a=node-a-control-token").unwrap(),
         warm_controller: None,
         migrator: None,
+        toolkit_seal: agentrun_internal_api::seal::SealKeys::default(),
     }
 }
 

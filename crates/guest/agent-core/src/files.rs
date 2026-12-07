@@ -19,7 +19,7 @@ use crate::error::{conflict, internal, invalid, not_found, refusal};
 use crate::platform::{DownloadSource, UploadOpen, UploadSink};
 
 /// The mode of a file an upload creates when the open names none.
-const DEFAULT_MODE: u32 = 0o644;
+pub const DEFAULT_MODE: u32 = 0o644;
 
 /// The refusal of an I/O error on `path`.
 pub fn io_refusal(error: &io::Error, path: &str) -> AgentError {
@@ -43,7 +43,7 @@ fn absolute(path: &str) -> Result<&Path, AgentError> {
 }
 
 /// Refuses a type that does not move: a FIFO, a socket, a directory.
-fn movable(metadata: &Metadata, path: &str) -> Result<(), AgentError> {
+pub fn movable(metadata: &Metadata, path: &str) -> Result<(), AgentError> {
     let kind = metadata.file_type();
     if kind.is_file() || kind.is_block_device() || kind.is_char_device() {
         Ok(())
@@ -115,6 +115,11 @@ impl UploadSink for Atomic {
     }
 }
 
+/// An in-place upload's sink over its open file.
+pub fn in_place(file: File) -> Box<dyn UploadSink> {
+    Box::new(InPlace { file })
+}
+
 /// Opens an upload's file.
 pub fn open_upload(open: &UploadOpen) -> Result<Box<dyn UploadSink>, AgentError> {
     let target = absolute(&open.path)?;
@@ -140,7 +145,7 @@ pub fn open_upload(open: &UploadOpen) -> Result<Box<dyn UploadSink>, AgentError>
                 file.set_permissions(std::fs::Permissions::from_mode(mode))
                     .map_err(|error| io_refusal(&error, &open.path))?;
             }
-            Ok(Box::new(InPlace { file }))
+            Ok(in_place(file))
         }
         TransferCommit::Atomic => {
             let name = target
@@ -174,18 +179,12 @@ struct Source {
     file: File,
 }
 
-impl DownloadSource for Source {
-    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
-        self.file.read_at(buf, offset)
-    }
-}
-
-/// Opens a download's file: the source and its size (a device's by its end).
-pub fn open_download(path: &str) -> Result<(Box<dyn DownloadSource>, u64), AgentError> {
-    let target = absolute(path)?;
-    let metadata = std::fs::metadata(target).map_err(|error| io_refusal(&error, path))?;
-    movable(&metadata, path)?;
-    let mut file = File::open(target).map_err(|error| io_refusal(&error, path))?;
+/// A download's source over its open file, and its size (a device's by its end).
+pub fn download_of(
+    mut file: File,
+    metadata: &Metadata,
+    path: &str,
+) -> Result<(Box<dyn DownloadSource>, u64), AgentError> {
     let size = if metadata.file_type().is_file() {
         metadata.len()
     } else {
@@ -199,6 +198,21 @@ pub fn open_download(path: &str) -> Result<(Box<dyn DownloadSource>, u64), Agent
     Ok((Box::new(Source { file }), size))
 }
 
+impl DownloadSource for Source {
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        self.file.read_at(buf, offset)
+    }
+}
+
+/// Opens a download's file: the source and its size (a device's by its end).
+pub fn open_download(path: &str) -> Result<(Box<dyn DownloadSource>, u64), AgentError> {
+    let target = absolute(path)?;
+    let metadata = std::fs::metadata(target).map_err(|error| io_refusal(&error, path))?;
+    movable(&metadata, path)?;
+    let file = File::open(target).map_err(|error| io_refusal(&error, path))?;
+    download_of(file, &metadata, path)
+}
+
 /// A path's metadata.
 pub fn stat(request: &FileStatRequest) -> Result<FileStatResponse, AgentError> {
     let path = absolute(&request.path)?;
@@ -208,6 +222,11 @@ pub fn stat(request: &FileStatRequest) -> Result<FileStatResponse, AgentError> {
         std::fs::symlink_metadata(path)
     }
     .map_err(|error| io_refusal(&error, &request.path))?;
+    Ok(stat_answer(&request.path, &metadata))
+}
+
+/// The answer to a stat of `path` whose metadata is `metadata`.
+pub fn stat_answer(path: &str, metadata: &Metadata) -> FileStatResponse {
     let kind = metadata.file_type();
     let kind = if kind.is_file() {
         FileKind::Regular
@@ -220,14 +239,14 @@ pub fn stat(request: &FileStatRequest) -> Result<FileStatResponse, AgentError> {
     };
     let seconds = u64::try_from(metadata.mtime()).unwrap_or(0);
     let nanos = u64::try_from(metadata.mtime_nsec()).unwrap_or(0);
-    Ok(FileStatResponse {
-        path: request.path.clone(),
+    FileStatResponse {
+        path: path.to_owned(),
         kind,
         size: metadata.len(),
         mode: Some(u64::from(metadata.mode() & 0o7777)),
         modified_unix_nanos: seconds.saturating_mul(1_000_000_000).saturating_add(nanos),
         windows_attributes: None,
-    })
+    }
 }
 
 #[cfg(test)]

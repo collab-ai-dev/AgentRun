@@ -380,7 +380,7 @@ fn resolver_of(resolver: Option<&dyn ArtifactResolver>) -> Result<&dyn ArtifactR
 
 /// The pull of the registered template `template` names, or none where the node holds it: its
 /// documents read through the resolver, its VM built by the engine.
-fn registered_pull<D: Driver + 'static>(
+pub(crate) fn registered_pull<D: Driver + 'static>(
     engine: &Engine<D>,
     resolver: Option<&dyn ArtifactResolver>,
     template: &internal::RegisteredTemplateRef,
@@ -448,7 +448,7 @@ pub(crate) fn start_workload<D: Driver + 'static>(
                     options.start.as_ref(),
                 )?
             }
-            Some(Registered::Snapshot(_)) => {
+            Some(Registered::Snapshot(..)) => {
                 return Err(NodeApiError::invalid("warm stock is built by a boot"));
             }
         };
@@ -473,17 +473,40 @@ pub(crate) fn start_workload<D: Driver + 'static>(
                 None => Ok(engine.create_placed(create, offer, options)?),
             }
         }
-        Some(Registered::Snapshot(source)) => {
+        Some(Registered::Snapshot(source, template)) => {
             if let StartSource::Checkpoint { artifact_id } = &create.source
                 && engine.holds_artifact(artifact_id)
             {
                 return Ok(engine.create_placed(create, offer, options)?);
             }
+            let started = std::time::Instant::now();
             let (remote, disks) = resolver_of(resolver)?
                 .checkpoint(&source, create.sandbox_id, deadline_of(create.budget))
                 .context(crate::error::ResolveSnafu {
                     what: "a published snapshot",
                 })?;
+            // The checkpoint lies over its template's images and tools image: a node that does
+            // not hold the template pulls it next, within the start's budget.
+            let mut create = create;
+            if let Some(template) = template {
+                let reference = template.artifact_id.clone();
+                let left = create.budget.saturating_sub(started.elapsed());
+                if let Some(pull) =
+                    registered_pull(engine, resolver, &template, &reference, left, None)?
+                {
+                    engine
+                        .pull_for_restore(&pull, create.budget.saturating_sub(started.elapsed()))?;
+                    create.budget = create.budget.saturating_sub(started.elapsed());
+                    if create.budget.is_zero() {
+                        return Err(NodeApiError::from(
+                            agentrun_node::EngineError::BudgetExhausted {
+                                what: "the template's pull spent the attempt's budget".to_owned(),
+                                location: snafu::location!(),
+                            },
+                        ));
+                    }
+                }
+            }
             Ok(engine.create_from_published_with(create, remote, disks, offer, options)?)
         }
     }
@@ -911,11 +934,13 @@ pub(crate) fn pause_plan(request: &internal::NodePauseRequest) -> Result<Option<
     Ok(plan)
 }
 
-/// Runs a start of `sandbox` and answers its ready answer.
+/// Runs a start of `sandbox` and answers its ready answer. `restarted` says the start replaced
+/// the application, which the ready guest then started anew.
 async fn ready_verb<D, F>(
     shared: &Shared<D>,
     sandbox: SandboxId,
     mutation: Mutation,
+    restarted: bool,
     call: F,
 ) -> Result<Response>
 where
@@ -927,13 +952,23 @@ where
         .run(LaneKind::Starts, move |engine| {
             let replayed = journaled(engine, &sandbox, &mutation.operation_id, &mutation.digest)?;
             let view = call(engine)?;
-            Ok((
-                resume_ready(&view, &owner, disk_mib(engine, &view))?,
-                replayed,
-            ))
+            let ready = resume_ready(&view, &owner, disk_mib(engine, &view))?;
+            Ok((restarted_ready(ready, restarted), replayed))
         })
         .await?;
     Ok(replayable(StatusCode::OK, &ready, replayed))
+}
+
+/// `ready`, answering a started application where the verb replaced it: a ready guest started
+/// it anew, whether the run restored the guest or booted it cold.
+fn restarted_ready(
+    mut ready: internal::NodeResumeReady,
+    restarted: bool,
+) -> internal::NodeResumeReady {
+    if restarted {
+        ready.application_start = internal::ApplicationStart::Started;
+    }
+    ready
 }
 
 async fn resume<D: Driver + 'static>(
@@ -957,11 +992,12 @@ async fn resume<D: Driver + 'static>(
         })?,
         run: None,
     };
+    let restart_application = request.restart_application == Some(true);
     let resume = ResumeRequest {
         mutation,
         vcpus: request.vcpus,
         mem_mib: request.mem_mib,
-        restart_application: request.restart_application == Some(true),
+        restart_application,
     };
     let owner = shared.owner.clone();
     let restored = shared
@@ -977,11 +1013,17 @@ async fn resume<D: Driver + 'static>(
         })
         .await?;
     if let Some(ready) = restored {
+        // The replay answers as the restore it replays did.
+        let ready = restarted_ready(ready, restart_application);
         return Ok(replayable(StatusCode::OK, &ready, true));
     }
-    ready_verb(shared, sandbox, mutation, move |engine| {
-        Ok(engine.resume_with(sandbox, resume)?)
-    })
+    ready_verb(
+        shared,
+        sandbox,
+        mutation,
+        restart_application,
+        move |engine| Ok(engine.resume_with(sandbox, resume)?),
+    )
     .await
 }
 
@@ -1021,7 +1063,7 @@ async fn rollback<D: Driver + 'static>(
         &sandbox,
         Some(execution(request.execution_id)),
     )?;
-    ready_verb(shared, sandbox, mutation, move |engine| {
+    ready_verb(shared, sandbox, mutation, false, move |engine| {
         Ok(engine.rollback(
             sandbox,
             RollbackRequest {
@@ -1149,6 +1191,7 @@ async fn restore<D: Driver + 'static>(
         activation_pause,
         restart_application,
         diagnostics,
+        roots: crate::start::root_set(&request.rootfs),
         ..StartOptions::default()
     };
     let resolver = shared.settings.resolver.clone();
@@ -1188,12 +1231,11 @@ async fn restore<D: Driver + 'static>(
             };
             let outcome = engine.restore_archived(create, lease, remote, options)?;
             let view = outcome.sandbox;
-            let mut ready = resume_ready(&view, &owner, disk_mib(engine, &view))?;
-            if restart_application {
-                // The restore replaced the application, which a ready guest started anew.
-                ready.application_start = internal::ApplicationStart::Started;
-            }
-            Ok((ready, outcome.replayed))
+            let ready = resume_ready(&view, &owner, disk_mib(engine, &view))?;
+            Ok((
+                restarted_ready(ready, restart_application),
+                outcome.replayed,
+            ))
         })
         .await?;
     Ok(replayable(StatusCode::OK, &ready, replayed))
@@ -1892,9 +1934,10 @@ async fn materialize_inner<D: Driver + 'static>(
             network,
             archive_target: Some(request.archive_target.to_string()),
             fork_child: true,
+            roots: crate::start::root_set(&request.rootfs),
             ..StartOptions::default()
         },
-        registered: Some(Registered::Snapshot(Box::new(request.source.clone()))),
+        registered: Some(Registered::Snapshot(Box::new(request.source.clone()), None)),
         warm: None,
     };
     let resolver = shared.settings.resolver.clone();
@@ -2369,14 +2412,57 @@ async fn template_targets<D: Driver + 'static>(
 ) -> Response {
     let result = (|| {
         let push: internal::TemplateTargetPush = decode(&body)?;
-        let answer =
-            shared
-                .targets
-                .lock()
-                .accept(push, shared.owner.backend, &shared.settings.origins)?;
+        let (answer, chains, templates) = {
+            let mut targets = shared.targets.lock();
+            let answer = targets.accept(push, shared.owner.backend, &shared.settings.origins)?;
+            (
+                answer,
+                crate::targets::flat_memory_chains(targets.templates()),
+                targets.templates().to_vec(),
+            )
+        };
+        shared.engine.distribute_flat(&chains);
+        shared.startups.push(
+            &shared.engine,
+            shared.settings.resolver.as_ref(),
+            &templates,
+            &node_class(&shared),
+        );
+        // A node with a durable origin and a remote disk plane pulls its targets ahead.
+        if let Some(resolver) = &shared.settings.resolver
+            && !shared.settings.origins.is_empty()
+            && shared
+                .settings
+                .root_realizations
+                .contains(&internal::RootfsRealization::Served)
+        {
+            let puller =
+                crate::distribution::EnginePuller::new(shared.engine.clone(), Arc::clone(resolver));
+            shared.templates.push(Arc::new(puller), &templates);
+        }
         Ok(json(StatusCode::OK, &answer))
     })();
     answer(result, OperationKind::Other)
+}
+
+/// The class the node lays out pushed startup checkpoints of, and the planes it serves them by.
+fn node_class<D: Driver + 'static>(shared: &Shared<D>) -> crate::startups::NodeClass {
+    let settings = &shared.settings;
+    crate::startups::NodeClass {
+        cpu_templates: crate::facts::inventory::cpu_templates(&shared.engine, settings).map(
+            |(current, mut qualified)| {
+                qualified.push(current);
+                qualified
+            },
+        ),
+        restore_format: crate::facts::inventory::restore_format(&shared.engine),
+        agent_wires: settings.agent_wires.clone(),
+        origins: settings.origins.clone(),
+        memory_plane: !settings.memory_backends.is_empty(),
+        disk_plane: settings
+            .root_realizations
+            .contains(&internal::RootfsRealization::Served),
+    }
 }
 
 async fn prepare_startup<D: Driver + 'static>(
@@ -2397,6 +2483,11 @@ async fn prepare_startup_inner<D: Driver + 'static>(
 ) -> Result<Response> {
     let request: internal::NodeTemplatePrepareRequest = decode(body)?;
     shared.serving()?;
+    // A build that would fill its images before it maps them refuses `hydrate: false`.
+    shared
+        .engine
+        .startup_image_facts()
+        .build_images(request.hydrate.unwrap_or(true))?;
     let identity = shared.engine.identity();
     let order = crate::prepare::order_of(&request, identity.instance(), identity.node_tag())?;
     let tenant = order.sandbox.tenant();
@@ -2423,8 +2514,9 @@ async fn prepare_startup_inner<D: Driver + 'static>(
         shared.settings.native(),
     )?;
     // A build sandbox lives at most its build's budget and a grace, whatever lifecycle the
-    // request names.
+    // request names, and carries the role a restart's inventory ends.
     start.create.lifecycle = agentrun_node::build_lifecycle(start.create.budget);
+    start.options.role = Some(agentrun_node_store::SandboxRole::Build);
     shared.prepares.start(
         shared.engine.clone(),
         shared.settings.resolver.clone(),

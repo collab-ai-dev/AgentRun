@@ -89,6 +89,42 @@ Firecracker on the same host: R1 30 pass, 1 fail (`r1.burst.simulated-50`, see i
 - The differences from the series' passing proof VMs (`binary.rs`: one squashfs root,
   `console=hvc0`, no `shared=on`, no virtio-fs) have not been bisected.
 
+## Diagnosis (2026-12-06, on `59eb824`)
+
+The guest is not silent because it fails to boot. The node gives a Cloud Hypervisor VM no console
+(`serial` Null, `console` Off), so the guest's kernel log was read from the VMM process's memory
+(`/proc/<pid>/mem`, the 512 MiB guest RAM mapping). The node-launched guest boots its kernel, enumerates
+its six virtio-pci devices, and stops at `virtio_blk virtio0: [vda] 1536 4096-byte logical blocks`.
+Its first read of vda never completes.
+
+Reproduced without the node: a guest with one raw read-only disk (the tools drive),
+`console=hvc0 root=/dev/vda rootfstype=erofs` and a virtio console written to a file:
+
+- About half the boots lose the first read, whatever the disk options (`sparse`,
+  `guest_block_size=4096`, io_uring on or off): the outcome varies between identical runs.
+- The request was served: `vm.counters` names one 4 KiB read on the disk while the guest waits.
+- The completion's interrupt is held: the Lima VM's KVM `vgic-state` (debugfs) shows the device's
+  LPI (8194, and 8199) pending and enabled on vCPU 0, and the guest never takes it. A pause and resume
+  of the VM, which re-enters every vCPU, does not deliver it either.
+- With the VMM's threads pinned to one CPU, 8 of 8 boots mount the root. On two CPUs 1 of 10 hangs,
+  and 2 of 10 beside busy tasks (which keep the vCPU's WFI trapped). So the loss comes with
+  cross-CPU injection, and not from the halted vCPU's wake-up.
+- `pci=nomsi` cannot help a guest that uses its devices. Cloud Hypervisor's aarch64 PCI host node
+  has an empty `interrupt-map` (no INTx), so no virtio-pci device has an interrupt. With
+  `console=hvc0 pci=nomsi` the guest prints nothing; with MSI on it prints its whole boot.
+- `console=ttyAMA0` shows nothing because the acceptance artifacts' Cloud Hypervisor kernel is built
+  without `CONFIG_SERIAL_AMBA_PL011`, not because the guest is stuck.
+- Firecracker's virtio-mmio devices take wired SPIs and lose nothing on the same host. Its R1 and R3
+  runs pass.
+
+Reading: a limit of the nested host (the Lima VM's KVM, running on Apple's hypervisor, presents an
+LPI it holds pending to the nested vCPU unreliably). The loss is below the node, the VMM and the
+guest. It is recorded in `docs/decisions/open-questions-vmm-guest.md` ("Runtime proofs on a nested
+aarch64 host") and in the supported-hosts table of `docs/vmm/host-qualification.md`, where Cloud
+Hypervisor on aarch64 was already not qualified. No node change follows. The design pins no VMM
+thread, and the node's own probe cannot tell this host from a sound one short of booting guests
+until one loses an interrupt.
+
 ## Proposed next steps
 
 1. Run the same scenarios on an x86_64 KVM host or bare-metal aarch64 first; if they pass, close
@@ -100,7 +136,7 @@ Firecracker on the same host: R1 30 pass, 1 fail (`r1.burst.simulated-50`, see i
 
 - [ ] R1 lifecycle scenarios pass on the Cloud Hypervisor backend on an x86_64 KVM host, or on
       bare-metal aarch64.
-- [ ] Either the nested-aarch64 failure is reproduced and fixed, or it is recorded as a host
+- [x] Either the nested-aarch64 failure is reproduced and fixed, or it is recorded as a host
       limit in the host qualification with the evidence.
 
 ## References

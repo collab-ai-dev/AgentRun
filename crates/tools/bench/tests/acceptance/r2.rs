@@ -26,6 +26,12 @@ const SETTLE: Duration = Duration::from_secs(40);
 pub fn catalog() -> Vec<Scenario> {
     vec![
         Scenario::run("r2.e2b.sdk", "R2", "The pinned E2B SDK creates, lists, runs and kills through the facade of a cell", e2b_sdk),
+        Scenario::run("r2.startup.recorded", "R2", "A startup checkpoint prepared through the cell publishes the order its recorder read its memory in, and a startup restore runs", startup_recorded).within(Duration::from_secs(420)),
+        Scenario::run("r2.startup.read-ahead", "R2", "A startup checkpoint's image, linked once its publication encodes its chain, is mapped by its node's restores, which read its recorded first reads ahead", startup_read_ahead).within(Duration::from_secs(420)),
+        Scenario::run("r2.startup.distributed", "R2", "A template distributed full with a flat memory image and, by default, a flat disk: the node that did not build its startup checkpoint lays it out, fills its memory chain whole, decodes it, fills its disk chain and lays the disk out, reports it ready, and its restore maps the image over the laid-out disk", startup_distributed).within(Duration::from_secs(600)),
+        Scenario::run("r2.startup.hot", "R2", "A template distributed hot: the node that did not build its startup checkpoint warms its memory playback plan into the sparse cache, holds it in its ledger of hot entries, and a startup restore runs there", startup_hot).within(Duration::from_secs(600)),
+        Scenario::run("r2.discovery.peer", "R2", "Peer discovery with no seed: the node that built a startup checkpoint states it in its provider inventory, the other node's first reads of it post an interest the cell answers with that node, and its later fills read that node", discovery_peer).within(Duration::from_secs(600)),
+        Scenario::run("r2.hydration.running", "R2", "A startup restore on the node that did not build the checkpoint runs over the remote process's devices, and that node fills the running memory and disk chains whole into its hydration store", hydration_running).within(Duration::from_secs(600)),
         Scenario::run("r2.warm-stock.frozen-takes", "R2", "Takes of frozen stock under a burst", warm_frozen),
         Scenario::linux("r2.warm-stock.live-mounts", "R2", "A take with live mounts", "live mounts are an NFSv3 gateway and rclone mounted inside a real guest; the simulated guest mounts nothing"),
         Scenario::run("r2.cell-lifecycle.boot", "R2", "A create placed on one of three nodes through either of two replicas", cell_boot),
@@ -105,6 +111,795 @@ fn e2b_sdk() -> Outcome {
             .join(" | ")
     );
     Ok(())
+}
+
+/// A startup checkpoint of a registered template prepared through the cell: built, sealed,
+/// published and readied; a create restores the checkpoint and runs a command. Over a real
+/// backend the build's recorder restores it over a memory device and its publication's memory
+/// chain names the pages that restore read first, in order; the build's node is then drained, so
+/// the create restores the published checkpoint on the other node, which does not hold the
+/// template: it pulls the template's images and tools first, and restores over a memory device
+/// that plays that order back.
+fn startup_recorded() -> Outcome {
+    let cell = cell(2, 1)?;
+    let (client, template) = prepare_startup(&cell)?;
+    startup_recorded_over(&cell, &client, &template)
+}
+
+/// A startup checkpoint prepared through a cell of one node, then restored there. Over a real
+/// backend the build's publication made a chain of the checkpoint's own image, its recorded first
+/// reads as its order, and linked that image as a flat memory image: the restore maps it, and the
+/// driver asks the recorded first reads of the page cache ahead.
+fn startup_read_ahead() -> Outcome {
+    let cell = cell(1, 1)?;
+    let (client, template) = prepare_startup(&cell)?;
+    let node = &cell.nodes[0];
+    if crate::real::is_real() {
+        crate::node::until(
+            "the build's node links the checkpoint's image as a flat memory image",
+            Duration::from_secs(30),
+            || node.control_log_holds("a checkpoint's image is linked as a flat memory image"),
+        )?;
+    }
+    cell.block_on(async {
+        let request: CreateSandboxRequest = model(json!({"source": {
+            "kind": "restore", "from": {"kind": "startup"}, "template": template.to_string()
+        }}))?;
+        let created = client
+            .create_sandbox(&request)
+            .await
+            .ctx("a startup restore over the linked image")?;
+        let id = id_of(&created)?;
+        let (code, out) = exec(&client, &id, &["/bin/echo", "mapped"]).await?;
+        ensure!(
+            code == 0 && out == "mapped\n",
+            "echo answered {code} {out:?}"
+        );
+        Ok::<_, String>(())
+    })?;
+    if !crate::real::is_real() {
+        return Ok(());
+    }
+    let asked = || node.log_lines("control", "an image's first reads are asked ahead");
+    crate::node::until(
+        "the restore reads the image's recorded first reads ahead",
+        Duration::from_secs(30),
+        || {
+            asked()
+                .iter()
+                .any(|line| !line.contains("steps=0") && !line.contains("bytes=0"))
+        },
+    )
+    .map_err(|error| format!("{error}; the node's read-aheads: {:?}", asked()))
+}
+
+/// Every closure under `root` a restore or a settle fetched: its directory and its served
+/// record's text, where it serves anything.
+fn fetched_closures(root: &std::path::Path) -> Vec<(std::path::PathBuf, Option<String>)> {
+    let mut found = Vec::new();
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                continue;
+            }
+            let path = entry.path();
+            if entry.file_name().to_string_lossy().starts_with("remote-") {
+                let served = std::fs::read_to_string(path.join("served.json")).ok();
+                found.push((path, served));
+            } else {
+                dirs.push(path);
+            }
+        }
+    }
+    found
+}
+
+/// A template distributed `full` with `flat_memory` on a cell of two nodes, which asks a flat
+/// disk by default: on real hardware the node that did not build its startup checkpoint lays it
+/// out, fills its memory chain whole into its hydration store and decodes it, fills its disk
+/// chain whole, fetches the closure and lays the disk out of it, then reports the checkpoint
+/// ready, and pulls the template ahead;
+/// with the builder drained, a startup restore lands there over the laid-out disk, no root
+/// served, and reads the decoded image's first reads ahead.
+fn startup_distributed() -> Outcome {
+    let cell = cell(2, 1)?;
+    let (client, template) = prepare_startup(&cell)?;
+    cell.block_on(async {
+        let request: agentrun_sdk::models::TemplateDistributionRequest =
+            model(json!({"level": "full", "flat_memory": true}))?;
+        client
+            .set_template_distribution(&template, &request)
+            .await
+            .ctx("distribute the template full")?;
+        Ok::<_, String>(())
+    })?;
+    let restorer = if crate::real::is_real() {
+        let built = cell
+            .nodes
+            .iter()
+            .position(|node| {
+                node.control_log_holds("a startup checkpoint's first reads are recorded")
+            })
+            .ok_or("no node logged the build's recorded reads")?;
+        let other = &cell.nodes[1 - built];
+        let lines = |what: &str| other.log_lines("control", what);
+        for (what, wanted, within) in [
+            (
+                "lays the pushed startup checkpoint out",
+                "a pushed startup checkpoint is laid out",
+                120,
+            ),
+            ("fills its memory chain", "a hydration fill ended", 180),
+            (
+                "decodes its memory chain into a flat image",
+                "a flat memory image is built",
+                180,
+            ),
+        ] {
+            crate::node::until(
+                &format!("the node that did not build the checkpoint {what}"),
+                Duration::from_secs(within),
+                || !lines(wanted).is_empty(),
+            )
+            .map_err(|error| {
+                format!(
+                    "{error}; its lay-outs: {:?}; its declines: {:?}; its fills: {:?}",
+                    lines("a pushed startup checkpoint"),
+                    lines("is declined"),
+                    lines("a hydration fill"),
+                )
+            })?;
+        }
+        // Its disk job follows. The chain is small enough that its document carries every
+        // bootstrap extent inline, so it has no head job to warm.
+        crate::node::until(
+            "the node that did not build the checkpoint fills its disk chain whole",
+            Duration::from_secs(180),
+            || {
+                lines("a hydration fill ended").iter().any(|line| {
+                    line.contains("key=rootfs-sha256:") && line.contains("unfinished=0")
+                })
+            },
+        )
+        .map_err(|error| format!("{error}; its fills: {:?}", lines("a hydration fill")))?;
+        eprintln!("the fills: {:?}", lines("a hydration fill ended"));
+        // With its layers held whole, a settle fetches the closure the node does not hold yet
+        // and lays the disk out of them; both asked flat forms are then settled: it is ready.
+        let laid = || lines("a served disk is laid out");
+        crate::node::until(
+            "the node that did not build the checkpoint lays its disk out",
+            Duration::from_secs(90),
+            || laid().iter().any(|line| line.contains("fetched=true")),
+        )
+        .map_err(|error| {
+            format!(
+                "{error}; its settles: {:?} {:?}",
+                laid(),
+                lines("a served disk was not laid out")
+            )
+        })?;
+        crate::node::until(
+            "the node that did not build the checkpoint reports it ready",
+            Duration::from_secs(60),
+            || !lines("a pushed startup checkpoint is ready").is_empty(),
+        )?;
+        eprintln!("its lay-outs of a served disk: {:?}", laid());
+        // Its metrics count the fills and the held checkpoint.
+        let token = std::fs::read_to_string(other.root.join("control.token"))
+            .map_err(|error| format!("the node's control token: {error}"))?;
+        let scraped = crate::raw::call(other.api, "GET", "/metrics", token.trim(), &[], None)?;
+        let text = scraped.body.as_str().unwrap_or_default();
+        let value = |series: &str| {
+            text.lines()
+                .find_map(|line| line.strip_prefix(series)?.trim().parse::<f64>().ok())
+        };
+        let (filled, ready) = (
+            value("agentrun_hydration_filled_bytes_total"),
+            value("agentrun_startup_fill_checkpoints{state=\"ready\"}"),
+        );
+        ensure!(
+            scraped.status == 200
+                && filled.is_some_and(|bytes| bytes > 0.0)
+                && ready.is_some_and(|count| count >= 1.0),
+            "the node's metrics count no fill or no ready checkpoint: {} filled {filled:?} ready {ready:?}",
+            scraped.status
+        );
+        eprintln!("its metrics: filled bytes {filled:?}, ready checkpoints {ready:?}");
+        // The distribution owner pulled the pushed template ahead of any create of it.
+        let pulled = || lines("a pushed template's pull ended");
+        crate::node::until(
+            "the node that did not build the checkpoint pulls the pushed template",
+            Duration::from_secs(120),
+            || pulled().iter().any(|line| line.contains("end=Held")),
+        )
+        .map_err(|error| {
+            format!(
+                "{error}; its pulls: {:?} {:?}",
+                pulled(),
+                lines("a pushed template's pull failed")
+            )
+        })?;
+        eprintln!("its template pulls: {:?}", pulled());
+        let name = &cell.nodes[built].setup.name;
+        let answer = crate::rest::evacuate(&cell, name, 30)?;
+        ensure!(
+            answer.status < 300,
+            "the evacuation of {name} is refused: {} {}",
+            answer.status,
+            answer.body
+        );
+        Some(1 - built)
+    } else {
+        None
+    };
+    cell.block_on(async {
+        let request: CreateSandboxRequest = model(json!({"source": {
+            "kind": "restore", "from": {"kind": "startup"}, "template": template.to_string()
+        }}))?;
+        let created = client
+            .create_sandbox(&request)
+            .await
+            .ctx("a startup restore on the node that did not build the checkpoint")?;
+        let id = id_of(&created)?;
+        let (code, out) = exec(&client, &id, &["/bin/echo", "decoded"]).await?;
+        ensure!(
+            code == 0 && out == "decoded\n",
+            "echo answered {code} {out:?}"
+        );
+        Ok::<_, String>(())
+    })?;
+    let Some(restorer) = restorer else {
+        return Ok(());
+    };
+    let node = &cell.nodes[restorer];
+    // The restore took the closure the settle laid out: it serves no disk.
+    let closures = fetched_closures(&node.root);
+    ensure!(
+        !closures.is_empty(),
+        "the restorer holds no fetched closure"
+    );
+    ensure!(
+        closures.iter().all(|(_, served)| served
+            .as_ref()
+            .is_none_or(|text| !text.contains("\"disks\""))),
+        "a fetched closure still serves its disk: {closures:?}"
+    );
+    let asked = || node.log_lines("control", "an image's first reads are asked ahead");
+    crate::node::until(
+        "the restore maps the decoded image and reads its first reads ahead",
+        Duration::from_secs(30),
+        || {
+            asked()
+                .iter()
+                .any(|line| !line.contains("steps=0") && !line.contains("bytes=0"))
+        },
+    )
+    .map_err(|error| format!("{error}; the node's read-aheads: {:?}", asked()))
+}
+
+/// A template distributed `hot` on a cell of two nodes: on real hardware the node that did not
+/// build its startup checkpoint lays it out and warms its memory chain's playback plan into the
+/// sparse cache, cut at `hydration.hot_cap_bytes`, and warms its disk chain's recorded first
+/// reads; its metrics count the hot entries; with the builder drained, a startup restore lands
+/// there.
+fn startup_hot() -> Outcome {
+    let cell = cell(2, 1)?;
+    let (client, template) = prepare_startup(&cell)?;
+    cell.block_on(async {
+        let request: agentrun_sdk::models::TemplateDistributionRequest =
+            model(json!({"level": "hot"}))?;
+        client
+            .set_template_distribution(&template, &request)
+            .await
+            .ctx("distribute the template hot")?;
+        Ok::<_, String>(())
+    })?;
+    let restorer = if crate::real::is_real() {
+        let built = cell
+            .nodes
+            .iter()
+            .position(|node| {
+                node.control_log_holds("a startup checkpoint's first reads are recorded")
+            })
+            .ok_or("no node logged the build's recorded reads")?;
+        let other = &cell.nodes[1 - built];
+        let lines = |what: &str| other.log_lines("control", what);
+        let warmed = |prefix: &str| {
+            lines("a hot fill ended").into_iter().any(|line| {
+                line.contains(&format!("key=\"{prefix}-sha256:"))
+                    && !line.contains("ranges=0")
+                    && !line.contains("fetched_bytes=0 ")
+            })
+        };
+        // The disk chain's prefetch list is the blocks the build's recorder read first: its hot
+        // fill warms them, as the memory chain's warms its recorded order.
+        crate::node::until(
+            "the node that did not build the checkpoint warms its memory and disk chains hot",
+            Duration::from_secs(240),
+            || warmed("hot-memory") && warmed("hot-rootfs"),
+        )
+        .map_err(|error| {
+            format!(
+                "{error}; its lay-outs: {:?}; its hot fills: {:?}; its fills: {:?}",
+                lines("a pushed startup checkpoint"),
+                lines("a hot fill"),
+                lines("a hydration fill"),
+            )
+        })?;
+        eprintln!("its hot fills: {:?}", lines("a hot fill ended"));
+        let token = std::fs::read_to_string(other.root.join("control.token"))
+            .map_err(|error| format!("the node's control token: {error}"))?;
+        let scraped = crate::raw::call(other.api, "GET", "/metrics", token.trim(), &[], None)?;
+        let text = scraped.body.as_str().unwrap_or_default();
+        let value = |series: &str| {
+            text.lines()
+                .find_map(|line| line.strip_prefix(series)?.trim().parse::<f64>().ok())
+        };
+        let (entries, held, budget) = (
+            value("agentrun_hot_entries"),
+            value("agentrun_hot_held_bytes"),
+            value("agentrun_hot_budget_bytes"),
+        );
+        ensure!(
+            scraped.status == 200
+                && entries.is_some_and(|count| count >= 1.0)
+                && held.is_some_and(|bytes| bytes > 0.0)
+                && budget.is_some_and(|bytes| bytes > 0.0),
+            "the node's metrics count no hot entry: {} entries {entries:?} held {held:?} budget {budget:?}",
+            scraped.status
+        );
+        eprintln!("its hot metrics: entries {entries:?}, held bytes {held:?}, budget {budget:?}");
+        // No flat form is heeded at `hot`: the held checkpoint is ready at once.
+        ensure!(
+            !lines("a pushed startup checkpoint is ready").is_empty(),
+            "the held checkpoint is not reported ready"
+        );
+        // The cell counts both nodes among the template's hot holders, from the holdings they
+        // report: the one that built the checkpoint holds it whole.
+        let names = [
+            cell.nodes[built].setup.name.clone(),
+            other.setup.name.clone(),
+        ];
+        let last = std::cell::RefCell::new(serde_json::Value::Null);
+        crate::node::until(
+            "the cell counts both nodes as holding the template hot",
+            Duration::from_secs(60),
+            || {
+                let answer = cell.block_on(async {
+                    let answer = client
+                        .get_template_distribution(&template)
+                        .await
+                        .ctx("read the template's distribution")?;
+                    serde_json::to_value(&answer).map_err(|error| error.to_string())
+                });
+                let Ok(answer) = answer else {
+                    return false;
+                };
+                let holds = answer["holders"].as_array().is_some_and(|holders| {
+                    holders.iter().any(|holders| {
+                        holders["level"] == "hot"
+                            && holders["nodes"].as_array().is_some_and(|nodes| {
+                                names
+                                    .iter()
+                                    .all(|name| nodes.iter().any(|node| node == name))
+                            })
+                    })
+                });
+                *last.borrow_mut() = answer;
+                holds
+            },
+        )
+        .map_err(|error| format!("{error}; the last distribution: {}", last.borrow()))?;
+        eprintln!("the distribution: {}", last.borrow());
+        let name = &cell.nodes[built].setup.name;
+        let answer = crate::rest::evacuate(&cell, name, 30)?;
+        ensure!(
+            answer.status < 300,
+            "the evacuation of {name} is refused: {} {}",
+            answer.status,
+            answer.body
+        );
+        Some(1 - built)
+    } else {
+        None
+    };
+    cell.block_on(async {
+        let request: CreateSandboxRequest = model(json!({"source": {
+            "kind": "restore", "from": {"kind": "startup"}, "template": template.to_string()
+        }}))?;
+        let created = client
+            .create_sandbox(&request)
+            .await
+            .ctx("a startup restore on the node that did not build the checkpoint")?;
+        let id = id_of(&created)?;
+        let (code, out) = exec(&client, &id, &["/bin/echo", "hot"]).await?;
+        ensure!(code == 0 && out == "hot\n", "echo answered {code} {out:?}");
+        Ok::<_, String>(())
+    })?;
+    if let Some(restorer) = restorer {
+        let prefaults = cell.nodes[restorer].log_lines("remote", "a memory device's prefault");
+        eprintln!("the restore's prefaults: {prefaults:?}");
+    }
+    Ok(())
+}
+
+fn hydration_running() -> Outcome {
+    // A store budget of one byte: a running guest's chains fill beyond it, and once the guest
+    // ends the sweep gives them up.
+    let cell = Cell::new(&CellSetup {
+        nodes: 2,
+        node: "\n[hydration]\nmax_bytes = 1\n".to_owned(),
+        ..CellSetup::default()
+    })?;
+    let (client, template) = prepare_startup(&cell)?;
+    // On real hardware the node that built the checkpoint is drained, so the restore runs on
+    // the other node, over the memory device of the published chain.
+    let restorer = if crate::real::is_real() {
+        let built = cell
+            .nodes
+            .iter()
+            .position(|node| {
+                node.control_log_holds("a startup checkpoint's first reads are recorded")
+            })
+            .ok_or("no node logged the build's recorded reads")?;
+        let name = &cell.nodes[built].setup.name;
+        let answer = crate::rest::evacuate(&cell, name, 30)?;
+        ensure!(
+            answer.status < 300,
+            "the evacuation of {name} is refused: {} {}",
+            answer.status,
+            answer.body
+        );
+        Some(1 - built)
+    } else {
+        None
+    };
+    let id = cell.block_on(async {
+        let request: CreateSandboxRequest = model(json!({"source": {
+            "kind": "restore", "from": {"kind": "startup"}, "template": template.to_string()
+        }}))?;
+        let created = client
+            .create_sandbox(&request)
+            .await
+            .ctx("a startup restore on the node that did not build the checkpoint")?;
+        let id = id_of(&created)?;
+        let (code, out) = exec(&client, &id, &["/bin/echo", "served"]).await?;
+        ensure!(
+            code == 0 && out == "served\n",
+            "echo answered {code} {out:?}"
+        );
+        Ok::<_, String>(id)
+    })?;
+    let Some(restorer) = restorer else {
+        return Ok(());
+    };
+    let node = &cell.nodes[restorer];
+    let fills = || node.log_lines("control", "a hydration fill ended");
+    let of = |prefix: &str| {
+        fills()
+            .into_iter()
+            .filter(|line| line.contains(prefix) && !line.contains("-head-"))
+            .collect::<Vec<_>>()
+    };
+    for (what, prefix) in [
+        ("memory chain", "key=memory-"),
+        ("disk chain", "key=rootfs-"),
+    ] {
+        crate::node::until(
+            &format!("the node fills the running guest's {what} whole"),
+            Duration::from_secs(180),
+            || of(prefix).iter().any(|line| line.contains("unfinished=0")),
+        )
+        .map_err(|error| format!("{error}; its fills: {:?}", fills()))?;
+        eprintln!("the running {what}'s fills: {:?}", of(prefix));
+    }
+    // The guest ends: nothing keeps its objects, and a sweep gives them up to the budget.
+    cell.block_on(async { client.delete_sandbox(&id).await.ctx("kill") })?;
+    let swept = || node.log_lines("control", "the hydration store is swept to its budget");
+    crate::node::until(
+        "the node sweeps the ended guest's chains out of its hydration store",
+        Duration::from_secs(150),
+        || !swept().is_empty(),
+    )?;
+    eprintln!("the sweep: {:?}", swept());
+    Ok(())
+}
+
+fn discovery_peer() -> Outcome {
+    // A fill is a background read: it leads with a known holder only where the node says so.
+    let cell = Cell::new(&CellSetup {
+        nodes: 2,
+        replicas: 1,
+        node: "\n[remote_read]\nbackground_peer_first = true\n".to_owned(),
+        ..CellSetup::default()
+    })?;
+    let (client, template) = prepare_startup(&cell)?;
+    let distribute = |level: &str| {
+        cell.block_on(async {
+            let request: agentrun_sdk::models::TemplateDistributionRequest =
+                model(json!({ "level": level }))?;
+            client
+                .set_template_distribution(&template, &request)
+                .await
+                .ctx("distribute the template")?;
+            Ok::<_, String>(())
+        })
+    };
+    // The simulated backend's nodes run no remote process: nothing reads a peer.
+    if !crate::real::is_real() {
+        return distribute("hot");
+    }
+    let built = cell
+        .nodes
+        .iter()
+        .position(|node| node.control_log_holds("a startup checkpoint's first reads are recorded"))
+        .ok_or("no node logged the build's recorded reads")?;
+    let (builder, reader) = (&cell.nodes[built], &cell.nodes[1 - built]);
+    // Hot first: the reader's first reads of the checkpoint find no holder, read the origin and
+    // post an interest, which the cell answers with the builder.
+    distribute("hot")?;
+    let hinted = || reader.log_lines("remote", "the range hints are applied");
+    crate::node::until(
+        "the reader is hinted the builder for the checkpoint it reads",
+        Duration::from_secs(240),
+        || !hinted().is_empty(),
+    )
+    .map_err(|error| {
+        format!(
+            "{error}; its hot fills: {:?}; its interests: {:?}; the builder's inventory: {:?}",
+            reader.log_lines("control", "a hot fill ended"),
+            std::fs::read_to_string(reader.root.join("run/remote.range-interests.json")).ok(),
+            std::fs::read_to_string(builder.root.join("run/remote.provider-inventory.json")).ok(),
+        )
+    })?;
+    eprintln!("the reader's hints: {:?}", hinted());
+    // Full: the reader fills the memory chain whole, reading the builder before the origin.
+    distribute("full")?;
+    let fills = || reader.log_lines("control", "a hydration fill ended");
+    crate::node::until(
+        "the reader fills the checkpoint's memory chain whole",
+        Duration::from_secs(240),
+        || {
+            fills().iter().any(|line| {
+                line.contains("key=memory-sha256:")
+                    && line.contains("unfinished=0")
+                    && !line.contains("filled_bytes=0 ")
+            })
+        },
+    )
+    .map_err(|error| format!("{error}; its fills: {:?}", fills()))?;
+    let served = || builder.log_lines("remote", "a peer is served its first range");
+    crate::node::until(
+        "the builder serves the reader a range",
+        Duration::from_secs(10),
+        || !served().is_empty(),
+    )
+    .map_err(|error| format!("{error}; the reader's fills: {:?}", fills()))?;
+    eprintln!("the builder served: {:?}", served());
+    // The holder the reader was hinted is the builder's endpoint.
+    let endpoint = std::fs::read_to_string(builder.root.join("run/remote.peer-endpoint.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|record| record["endpoint"].as_str().map(str::to_owned))
+        .ok_or("the builder states no peer endpoint")?;
+    let hints = std::fs::read_to_string(reader.root.join("run/remote.range-hints.json"))
+        .map_err(|error| format!("the reader's hints: {error}"))?;
+    ensure!(
+        hints.contains(&endpoint),
+        "the reader's hints name another holder than the builder {endpoint}: {hints}"
+    );
+    Ok(())
+}
+
+/// Registers the template `base` and prepares its startup checkpoint through the cell; answers a
+/// client of the cell and the template's name.
+fn prepare_startup(
+    cell: &Cell,
+) -> Result<(agentrun_sdk::Client, agentrun_sdk::TemplateName), String> {
+    cell.register_envd_template("base", "0.2.0")?;
+    let tenant = cell.tenant.ok_or("the cell names no tenant `acme`")?;
+    let template = agentrun_sdk::TemplateName::new(tenant, "base").ctx("template name")?;
+    let client = cell.client(0)?;
+    cell.block_on(async {
+        let request: agentrun_sdk::models::TemplateStartupRequest =
+            model(json!({"vcpus": 1, "mem_mib": 512}))?;
+        let prepared = client
+            .prepare_template_startup(&template, &request)
+            .await
+            .ctx("prepare the startup checkpoint")?;
+        let ended = match client
+            .wait_operation(
+                &prepared.operation_id,
+                Duration::from_secs(1),
+                Duration::from_secs(300),
+            )
+            .await
+        {
+            Ok(ended) => ended,
+            Err(error) => {
+                let last = client.get_operation(&prepared.operation_id).await;
+                return Err(format!(
+                    "the prepare did not end: {error}; it reads {last:?}"
+                ));
+            }
+        };
+        ensure!(
+            serde_json::to_value(ended.state).ctx("state")? == json!("succeeded"),
+            "the prepare ended {:?}: {:?}",
+            ended.state,
+            ended.error
+        );
+        Ok(())
+    })?;
+    Ok((client, template))
+}
+
+/// The rest of [`startup_recorded`] over the prepared checkpoint of `template`.
+fn startup_recorded_over(
+    cell: &Cell,
+    client: &agentrun_sdk::Client,
+    template: &agentrun_sdk::TemplateName,
+) -> Outcome {
+    let mut recorded = Vec::new();
+    for document in memory_chains(&cell.root.join("origin").join("objects"))? {
+        let runs = document.prefetch.len();
+        let pages: u64 = document.prefetch.iter().map(|run| run.pages).sum();
+        eprintln!(
+            "a published memory chain of {} pages names {runs} prefetch runs of {pages} pages",
+            document.total_pages()
+        );
+        recorded.push((runs, pages));
+    }
+    ensure!(
+        !recorded.is_empty(),
+        "the publication holds no memory chain"
+    );
+    // The simulated backend serves no memory device: no recorder runs there.
+    ensure!(
+        !crate::real::is_real() || recorded.iter().any(|(runs, _)| *runs > 0),
+        "no published memory chain names a recorded order: {recorded:?}"
+    );
+    let disks = disk_chains(&cell.root.join("origin").join("objects"))?;
+    for (identity, document) in &disks {
+        let bytes: u64 = document.prefetch.iter().map(|extent| extent.length).sum();
+        eprintln!(
+            "a published disk chain {identity} of {} bytes over {} layers names {} prefetch ranges of {bytes} bytes",
+            document.virtual_size,
+            document.lowers.len(),
+            document.prefetch.len()
+        );
+    }
+    let restorer = if crate::real::is_real() {
+        let built = cell
+            .nodes
+            .iter()
+            .position(|node| {
+                node.control_log_holds("a startup checkpoint's first reads are recorded")
+            })
+            .ok_or("no node logged the build's recorded reads")?;
+        // The recorder's root device recorded the blocks its restore read first: the disk chain
+        // it named is published, its prefetch list those blocks.
+        let lines = cell.nodes[built]
+            .log_lines("control", "a startup checkpoint's first reads are recorded");
+        let named = lines
+            .iter()
+            .find_map(|line| {
+                let (_, rest) = line.split_once("disk_chain=\"")?;
+                rest.split_once('"').map(|(chain, _)| chain.to_owned())
+            })
+            .ok_or_else(|| format!("the recorder named no disk chain: {lines:?}"))?;
+        let (_, published) = disks
+            .iter()
+            .find(|(identity, _)| *identity == named)
+            .ok_or_else(|| format!("the recorder's disk chain {named} is not published"))?;
+        ensure!(
+            !published.prefetch.is_empty() && published.lowers.len() > 1,
+            "the recorder's disk chain {named} names {} prefetch ranges over {} layers",
+            published.prefetch.len(),
+            published.lowers.len()
+        );
+        let name = &cell.nodes[built].setup.name;
+        let answer = crate::rest::evacuate(cell, name, 30)?;
+        ensure!(
+            answer.status < 300,
+            "the evacuation of {name} is refused: {} {}",
+            answer.status,
+            answer.body
+        );
+        Some(1 - built)
+    } else {
+        None
+    };
+    cell.block_on(async {
+        let request: CreateSandboxRequest = model(json!({"source": {
+            "kind": "restore", "from": {"kind": "startup"}, "template": template.to_string()
+        }}))?;
+        let created = client
+            .create_sandbox(&request)
+            .await
+            .ctx("a startup restore")?;
+        let id = id_of(&created)?;
+        let (code, out) = exec(client, &id, &["/bin/echo", "restored"]).await?;
+        ensure!(
+            code == 0 && out == "restored\n",
+            "echo answered {code} {out:?}"
+        );
+        Ok::<_, String>(())
+    })?;
+    let Some(restorer) = restorer else {
+        return Ok(());
+    };
+    let played = |node: &crate::node::Node| {
+        node.log_lines("remote", "a memory device's prefault ended")
+            .into_iter()
+            .chain(node.log_lines("remote", "a memory device's prefault stopped"))
+            .collect::<Vec<_>>()
+    };
+    crate::node::until(
+        "the restore's memory device plays the recorded order back",
+        Duration::from_secs(60),
+        || {
+            played(&cell.nodes[restorer])
+                .iter()
+                .any(|line| line.contains("order=\"recorded\""))
+        },
+    )
+    .map_err(|error| {
+        format!(
+            "{error}; the restoring node's prefaults: {:?}",
+            played(&cell.nodes[restorer])
+        )
+    })
+}
+
+/// The memory chain documents among the objects under `dir`.
+fn memory_chains(
+    dir: &std::path::Path,
+) -> Result<Vec<agentrun_artifact_format::MemoryChainDocument>, String> {
+    chain_documents(dir, |bytes| {
+        agentrun_artifact_format::MemoryChainDocument::decode(bytes)
+            .ok()
+            .map(|document| document.document().clone())
+    })
+}
+
+/// The disk chain documents among the objects under `dir`, each with its identity.
+fn disk_chains(
+    dir: &std::path::Path,
+) -> Result<Vec<(String, agentrun_artifact_format::DiskChainDocument)>, String> {
+    chain_documents(dir, |bytes| {
+        agentrun_artifact_format::DiskChainDocument::decode(bytes)
+            .ok()
+            .map(|document| (document.identity().to_string(), document.document().clone()))
+    })
+}
+
+/// The objects under `dir` of at most 1 MiB that `decode` reads as a document.
+fn chain_documents<T>(
+    dir: &std::path::Path,
+    decode: impl Fn(&[u8]) -> Option<T>,
+) -> Result<Vec<T>, String> {
+    let mut found = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).ctx("list the origin's objects")? {
+            let path = entry.ctx("an origin entry")?.path();
+            let meta = std::fs::metadata(&path).ctx("an origin object")?;
+            if meta.is_dir() {
+                pending.push(path);
+            } else if meta.len() <= 1 << 20
+                && let Ok(bytes) = std::fs::read(&path)
+                && let Some(document) = decode(&bytes)
+            {
+                found.push(document);
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// The E2B SDK's own client against the facade: create with metadata, list by it, pause, kill
@@ -592,6 +1387,9 @@ fn redis_loss() -> Outcome {
 }
 
 fn replica_loss() -> Outcome {
+    // Two bursts of eight creates, one on each replica.
+    const BURST: usize = 8;
+    crate::real::needs_cpus(2 * BURST)?;
     let mut cell = cell(3, 2)?;
     let surviving = cell.client(0)?;
     // The dead replica's callers keep what an ambiguous answer lists, so the check can find it.
@@ -611,7 +1409,7 @@ fn replica_loss() -> Outcome {
                 .ok()?;
             Some(runtime.block_on(async move {
                 let mut handles = Vec::new();
-                for _ in 0..8 {
+                for _ in 0..BURST {
                     let client = client.clone();
                     let request = request.clone();
                     handles.push(tokio::spawn(async move {

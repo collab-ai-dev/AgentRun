@@ -10,6 +10,7 @@
 use std::path::{Path, PathBuf};
 
 use agentrun_domain::{SandboxLimits, TokenRate};
+use agentrun_vmm_driver::boot_line::{self, BootLine};
 use agentrun_vmm_driver::{DriverError, Result};
 use agentrun_vmm_ir::{
     DeviceLayout, DriveRole, DriveSlot, GuestOs, PmemRole, Root, RootBacking, VmDescription,
@@ -49,6 +50,8 @@ pub struct Translation<'a> {
     pub firmware: Option<&'a Path>,
     /// The node's base command line.
     pub boot_args: &'a str,
+    /// What the line takes from the node after the layout's words.
+    pub boot_line: BootLine,
     /// The CPU profile file of the VM's template, where one applies.
     pub cpu_profile: Option<PathBuf>,
     pub max_phys_bits: Option<u8>,
@@ -194,8 +197,9 @@ pub fn nic_configs(description: &VmDescription) -> Vec<(NetConfig, usize)> {
 }
 
 /// The kernel command line of a kernel-booted guest: the node's base, then what the boot shape
-/// and the device layout fix, in the order the init reads them.
-pub fn kernel_cmdline(description: &VmDescription, base: &str) -> Result<String> {
+/// and the device layout fix, in the order the init reads them, then the node's own words of
+/// `line` (reclaim, page reporting, the kernel features it turns off).
+pub fn kernel_cmdline(description: &VmDescription, base: &str, line: &BootLine) -> Result<String> {
     let spec = description.spec();
     let layout = description.layout();
     let mut args: Vec<String> = base.split_ascii_whitespace().map(str::to_string).collect();
@@ -219,6 +223,7 @@ pub fn kernel_cmdline(description: &VmDescription, base: &str) -> Result<String>
     if spec.runtime.os == GuestOs::Android {
         args.push("agentrun_android=1".to_string());
     }
+    args.extend(boot_line::node_words(description, base, line));
     let line = args.join(" ");
     if line.len() >= MAX_CMDLINE_BYTES {
         return Err(DriverError::unsupported(
@@ -268,7 +273,11 @@ pub fn vm_config(description: &VmDescription, with: &Translation<'_>) -> Result<
         PayloadConfig {
             kernel: Some(kernel.to_path_buf()),
             firmware: None,
-            cmdline: Some(kernel_cmdline(description, with.boot_args)?),
+            cmdline: Some(kernel_cmdline(
+                description,
+                with.boot_args,
+                &with.boot_line,
+            )?),
         }
     } else {
         let Some(firmware) = with.firmware else {

@@ -13,14 +13,13 @@ use agentrun_guest_wire::operations::{
     QuiesceGuestRequest, RestartApplicationRequest, RunHookRequest, SetEnvironmentRequest,
     SetMemoryGuardRequest, SetOnlineMemoryRequest, SetOnlineVcpusRequest, ThawGuestRequest,
 };
-use agentrun_guest_wire::{
-    Hello, HelloAck, IdempotencyKey, ReclaimGuestRequest, ReclaimStep, RestoreSeed,
-};
+use agentrun_guest_wire::{Hello, HelloAck, IdempotencyKey, ReclaimGuestRequest, ReclaimStep};
 use tokio::runtime::Handle;
 
 use crate::subsystems::{
     ApplicationRestart, CancelFlag, CommandEnd, EnvironmentDelivery, EnvironmentMode, GuestAgent,
     GuestApplication, GuestEnvironment, GuestError, GuestTarget, HookOutcome, HookPoint,
+    RestoreHello,
 };
 
 /// How often a readiness wait looks at its cancel flag.
@@ -159,6 +158,15 @@ fn http_success(head: &[u8]) -> bool {
         && words
             .next()
             .is_some_and(|code| code.len() == 3 && code.starts_with('2'))
+}
+
+/// The hello of a readiness wait: a fresh boot's, or a restore's with its seed and the reclaim
+/// age a restored best-effort guest takes.
+fn hello_of(restore: Option<RestoreHello<'_>>) -> Hello {
+    match restore {
+        Some(restore) => Hello::restore(restore.seed.clone(), restore.reclaim_min_age_ms),
+        None => Hello::fresh(),
+    }
 }
 
 /// A bound in whole milliseconds a wire field holds.
@@ -490,15 +498,12 @@ impl GuestAgent for LinkedGuest {
     fn wait_ready(
         &self,
         target: &GuestTarget,
-        seed: Option<&RestoreSeed>,
+        restore: Option<RestoreHello<'_>>,
         deadline: Instant,
         cancel: &CancelFlag,
     ) -> Result<HelloAck, GuestError> {
         let link = self.link(target);
-        let hello = match seed {
-            Some(seed) => Hello::restore(seed.clone(), None),
-            None => Hello::fresh(),
-        };
+        let hello = hello_of(restore);
         let deadline = tokio::time::Instant::from_std(deadline);
         let cancel = cancel.clone();
         let waited = self.runtime.block_on(async move {

@@ -45,6 +45,19 @@ series' memory, restore, pause and stock proofs boot their guest with `pci=nomsi
 the rate a guest sees, and the interrupt routes a restore gives at once are proved by unit tests only, until an x86_64
 or bare-metal aarch64 host runs them.
 
+**Found since**, on that host (Lima `vz` on an Apple M3; the Lima VM runs Linux 7.0 as the guest's hypervisor): a
+completion's interrupt is lost, not its request. A guest with one raw disk loses its first read in about half its boots:
+the VMM served the read (`vm.counters` names one 4 KiB read), and the hypervisor's vGIC holds the device's LPI pending
+and enabled on vCPU 0 while the guest waits, through a pause and a resume of the VM. With the VMM's threads on one CPU
+no boot of 8 lost it; on two CPUs 1 of 10, and 2 of 10 beside busy tasks, so it is not the halted vCPU's wake-up.
+`pci=nomsi` is no remedy for a guest that uses its devices: Cloud Hypervisor's PCI host node maps no INTx (its
+`interrupt-map` is empty), so no virtio-pci device has an interrupt (with `console=hvc0 pci=nomsi` a guest prints
+nothing), and the acceptance artifacts' Cloud Hypervisor kernel has no PL011 driver (with `console=ttyAMA0` it prints
+nothing either). Firecracker's virtio-mmio devices take wired SPIs and lose none (its runs on the same host pass).
+**Reading taken**: a limit of the nested host, below the node and the VMM; Cloud Hypervisor on aarch64 stays not
+qualified ([vmm/host-qualification.md](../vmm/host-qualification.md#supported-hosts)), and the node's Cloud Hypervisor
+scenarios wait for an x86_64 or bare-metal aarch64 host.
+
 ## Found while running the acceptance scenarios on real KVM
 
 ### The KVM check on an arm64 host
@@ -242,8 +255,48 @@ and the initial delay again after a restore's seed; a liveness end counts as a f
   samples and offers but keeps the log cursors.
 - The OCI runtime's index is parsed and listed by `SentryIndex` of `agentrun-sentry-control`, which the agent's diagnostics and
   the OCI runtime's lister both use; the writer stays in `agentrun-sentry-oci`, the only process that writes entries.
-- **Still open**: the agent starts no sentry of its own, so `sentries` lists only the OCI runtime's sentries, and a request of the
-  lease paces no watchdog.
+- The agent's own sentry is read in process. A drain asks it through the agent's connection and reads its log from the
+  agent's ring, so the agent writes no entry of the OCI runtime's index and each record keeps one writer. It comes first in a
+  drain, its cursor is `agent:<ring serial>`, and it is dumped where no container is named. Each look of a lease asks its
+  `Health`, which paces its watchdog; with no lease no check runs.
+
+### The agent's own sentry
+
+- **Starts.** Starts run one at a time, under a lock that also holds the one user of a tenant with no root. That user is
+  checked again under the lock, so two first executions as different users cannot both start a sentry. A boot start that
+  fails is logged, and the next execution that finds no live sentry starts one. The boot start runs on the blocking pool, after
+  the move into the workload's cgroup and before the listeners accept.
+- **The binary.** The sentry beside the agent: the tools drive's where the agent runs from the drive, else the image's.
+- **Leaders.** A process in the sentry has no guest PID: its leader is held under PID 0 and is never matched to an OOM kill of
+  the kernel's log. An end for memory marks it through the platform instead, once the leader ended.
+- **The view's stack.** The sentry's view stacks a second `AddBind` at a path over the first, and `RemoveBind` takes the top
+  one, so the agent keeps, for each tenant path, the binds that entered there from the bottom up. A mount over a mount enters
+  on top of the one it covers, whose bind below the bind point is then detached; the sentry keeps its copy, covered, so the
+  covered mount shows again when the top one goes (a placeholder under an export). A bind leaves from the top of its path
+  when its path left the view, or when its mount left the agent's table (not merely covered). Binds leave before any enters, the
+  deepest paths first; then each enters, the shallowest first.
+- **A mount over a mount in `mountinfo`.** The kernel makes the covered mount the parent of the one over it. The view's walk up
+  from a mount steps through a parent at the same point to what that parent sits on; any other parent must be on top at its
+  point.
+- **A bind's propagation.** Each bind is made private in the stage before its remount, so a later mount or unmount at the
+  tenant's place does not reach the sentry's copy through a peer group of the source; it becomes shared again where it lands
+  below the bind point.
+- **A start whose view fails** ends that start, so no process runs without a mount of its tree; the next execution starts
+  another sentry. The availability cost is one failed execution; a process that ran with a mount missing could write into
+  the directory under it.
+- **A request's sync** runs after every mount-changing request, whether or not it succeeded, so a request that failed halfway
+  leaves no view behind it. A view that did not follow fails a request that succeeded, with a retryable internal error; a
+  request that failed keeps its own error, and the view's failure is logged.
+- **The releases.** A disk, NFS or virtio-fs unmount releases its copy strictly; the force-detach of a live mount from before a
+  restore, and the removal of a parked scratch path's tmpfs, release it detached. A sentry that is gone, or ends during a
+  release or a sync, has nothing to release: its binds go with its end.
+- **Paths of a sentry guest.** Every path a request names is a tenant path. A mount target, a made directory, a disk's
+  attributes, the tenant's `/etc/passwd` and the existence of an export are opened from a descriptor of the tree with
+  `RESOLVE_IN_ROOT`; a mount lands on the opened directory through `/proc/self/fd`. A strict unmount takes a path (a
+  descriptor would hold the mount busy): it refuses one that passes a link, and unmounts with `UMOUNT_NOFOLLOW`. Uploads,
+  downloads and stats resolve the same way; an atomic upload renames below its directory's descriptor. With the tenant's
+  user namespace a disk root's owner is the tenant's user in the tenant's range, and a file an upload creates is the range's
+  first ID, the tenant's root.
 
 ## Found while building Cloud Hypervisor's layered captures
 
@@ -270,8 +323,9 @@ Firecracker node does, and the driver chooses what the VMM is lent:
 [node/disks/chains.md](../node/disks/chains.md#frozen-cuts) says Cloud Hypervisor refuses both frozen cuts before the guest is
 touched. The driver now has every step of one: `vm.pause`, the root's cut by `vm.local-cow-update` (switch) while the vCPUs
 stand, `vm.resume`. **Reading taken**: a template publication's frozen cut runs on Cloud Hypervisor as on Firecracker. A
-publication whose root chain stands on a served device stays refused, for the reason "A root served from a device has no chain
-document to encode over" gives. The persistent root-disk checkpoint keeps its own refusal until its owner lifts it.
+publication whose root chain stands on a served device reads the device through its pin, as "The chain a captured root
+stands on" in [open-questions-node.md](open-questions-node.md) says. The persistent root-disk checkpoint keeps its own refusal
+until its owner lifts it.
 
 ### What `memory: source` captures, and when
 
@@ -283,3 +337,110 @@ source's own disks (its version's lowers and its sealed upper), never the new ve
 refused before the guest is touched. The registration records the checkpoint as produced by its source. A `boot` of such a version is
 refused `unsupported_combination`, as its prepare already was. The cell knows no scratch disk of a sandbox, so that refusal comes from
 the node. Warm boot stock is refused only where its build goes through a create's boot.
+
+## Found while rendering a cold boot's reclaim, page reporting and kernel features
+
+### Where the three rows go on the line
+
+[guest/boot-contract.md](../guest/boot-contract.md#kernel-command-line) puts the kernel features "after the base" and gives no place
+for DAMON reclaim and page reporting. **Reading taken**: both drivers render the base, then their own words (the init, the root, the
+access times, `maxcpus=`, the hot-plug state, the lower stack, Android's word), then the three rows in the table's order: DAMON reclaim
+(or `agentrun_reclaim_min_age_ms=` for a guest whose memory grows, where [contracts/guest-wire.md](../contracts/guest-wire.md#boot-arguments)
+orders it after Android's word), `page_reporting.page_reporting_order=6`, then the kernel features in their stated order. The init,
+the agent and the kernel read each word by name, so the place only keeps every base word ahead of the node's.
+
+### What "unless the base names it" leaves out of DAMON reclaim
+
+**Reading taken**: each `damon_reclaim.*` word is left out where the base names its parameter, and the node adds the rest; the
+monitored range's two ends are one choice, left out together where the base names either. A parameter is named as the kernel matches
+it: the part before `=`, with `-` and `_` alike. A base that tunes one quota then still runs the reclaim the node's density counts on,
+where leaving out the whole module would turn it off (`enabled` is `N` unless a word sets it). `min_age` is in microseconds: the
+class's age times 1,000. The range spells out the guest's boot memory, which is its size: a guest whose memory grows takes the agent's
+age instead, whatever the base names of the module.
+
+### Which arguments name a kernel feature
+
+**Reading taken**: a base names a feature where it names one of the parameters that turn it on or off: `mitigations` for
+`cpu_mitigations`; `nowatchdog`, `nosoftlockup`, `nmi_watchdog` and `watchdog_thresh` for `lockup_detector`; `selinux`; `debugfs`;
+`nopvspin` for `pv_spinlocks`. The single mitigation switches (`spectre_v2=`, `pti=` and the like) do not name `cpu_mitigations`: the
+node still adds `mitigations=off`, the faster guest. The start reports a feature the base names as "named by the base" even where the
+node file keeps it, since the base's word is what the guest gets. A sentry guest's line takes no `mitigations=off` from the features,
+whatever its base: its start decides its mitigations.
+
+### SELinux and debugfs of an Android guest
+
+The page has an Android guest keep SELinux and debugfs "unless told otherwise", and every feature off "unless `true`". **Reading
+taken**: `kernel_features.selinux` and `kernel_features.debugfs` left out of the node file follow the guest (off for Linux, kept for
+Android); `false` turns them off on Android too, `true` keeps them on Linux. The other three features read the same on both.
+
+### The class a restored guest's hello names
+
+[vmm/jail.md](../vmm/jail.md#priority) gives a restored best-effort guest its class's age in its hello. **Reading taken**: a create
+from a checkpoint takes the create's class; a resume of a paused sandbox the class its own checkpoint describes (a row keeps no class);
+a restore of warm stock latency-sensitive, the class stock is sold as. A latency-sensitive guest's hello names no age: it keeps the age
+its line booted with, which a template's startup build boots at latency-sensitive. A disk-only checkpoint booted cold takes the age of
+the class its description carries, as its jail takes that class's priority.
+
+### Bounds of a class's reclaim age
+
+[inventories/settings.md](../inventories/settings.md) gives `classes.*.reclaim_min_age_ms` defaults and no range. **Reading taken**:
+the node file is refused at start for an age below 1 ms or above a day (an age of 0 pages out every file page it samples). A class's
+section that names no age keeps its class's own: a `[classes.best_effort]` section that sets only limits keeps 5,000, not the 30,000 a
+section of no class would take.
+
+## Found while deciding Firecracker's features by their proofs
+
+### When the start proofs run
+
+The [feature matrix](../vmm/host-qualification.md#feature-matrix) names a proof for each Firecracker feature it does not probe from
+the kernel or the binary, and step 9 of [node/control-process.md](../node/control-process.md) probes the host, but no page says
+when a proof that boots a VMM runs or whether its answer outlives the start. **Reading taken**: at step 9, once the binary passes
+its own probes (`firecracker`, `firecracker_vm_ahead`, `firecracker_threads_ahead`), the proofs that need no node host run at once,
+each on its own thread in its own directory under `<system_dir>/proofs/`: `firecracker_tap_queue`, `firecracker_memory_runs`, `firecracker_discard`,
+`firecracker_direct_io`, `firecracker_read_advice`, `firecracker_rounds`, `firecracker_pagemap` and `firecracker_pmem_device`. A
+feature set `off` runs no proof, and a required one always runs its proof. A proof whose kernel precondition is absent
+(`PAGEMAP_SCAN` for the pagemap) does not run, and the precondition's finding is its answer. Each answer is that feature's probe
+in the step's one decision: one `capability decided` line each, a required feature or one set `on` whose proof fails refuses the
+start, and `auto` takes the answer. The vCPU cgroup, memory device and memory hotplug proofs need the node's VMM host and stay
+after the driver is composed. The TAP queue proof needs a TAP that touches no namespace of the node: the control process makes
+one in a network namespace of its own that no path names, which the queue holds, so both go when the last copy closes. The
+proof's VMM inherits a copy at whatever number it has and names it `fd:<N>`; another proof's VMM spawned at that moment may
+inherit it too, and closes it when it ends. With `vmm.firecracker.kernel` a VM starts on the queue; without one, which a node
+whose templates name their kernels may lack, the proof ends once the VMM takes the NIC (a binary without inherited queues refuses
+it, as no interface name holds `:`), so a required proof never refuses a node for want of a kernel to prove on.
+
+### How long a proof's answer is kept
+
+**Reading taken**: an answer that held is kept under `<system_dir>/proofs/`, keyed by the binary and, for a proof that boots a
+guest, the guest kernel and the tools drive (each by path, size and modification time), and by the host kernel's release and
+version. A later start takes the kept answer without running the proof. A failure is not kept: a passing failure (a loaded host,
+a VMM slow to listen) is proved again at the next start instead of keeping a feature off or the node refused. A host that fails
+for good pays its proofs' time at every start.
+
+### The guest of the rounds proof
+
+[vmm/firecracker.md](../vmm/firecracker.md#dirty-page-rounds) proves rounds by harvesting twice "on a probe VM whose guest writes
+known pages", and no page names that guest. **Reading taken**: a VM of 1 vCPU and 128 MiB with dirty-page tracking on, booted on
+`vmm.firecracker.kernel` with the tools drive as its root where the node names one, else on the kernel alone (its vCPU still
+writes the kernel's clock while its boot stops at the missing root). The proof harvests through the same lent set a running
+migration's round uses, once while the guest runs and once after it is paused. It passes when both sets decode, describe the same
+memory slots, cover the guest's memory, and each holds written pages. Which pages were written is not checked, since the bare
+kernel writes no page the proof chose. The pagemap proof runs the same two harvests over a VM restored from that guest's snapshot
+with `PUT /written-pages` `pagemap` and tracking on; a third VMM then loads the snapshot paused and starts the dirty log
+(`PUT /written-pages` `dirty_log`).
+
+### Which proof decides `lower_dax`, and what a proved feature turns on
+
+**Reading taken**: `lower_dax` ("the VMM attaches pmem") takes the answer of the `firecracker_pmem_device` proof. **Found since**:
+a proof that only booted a VM with a read-only pmem device over a 2 MiB loop device held on the nested aarch64 host (Lima `vz` on an
+Apple M3, Linux 7.0 as the guest's hypervisor), where a guest that runs a program from a read-only pmem device mounted with DAX ends
+its VMM: `KVM_RUN` fails with `ENOSYS` ("KVM failed to emulate an instruction") at the first exec from the device. The same image runs
+without DAX, and with DAX over a writable pmem device. A lower image is shared by every guest over it, so it is never attached
+writable. **Reading taken**: the proof boots a guest from the tools drive attached as a read-only pmem device over a loop device,
+mounted with DAX; the guest's init, run from the device, runs one more program from it and exits, the kernel reboots, and the VMM
+must exit cleanly within 30 s. Both capabilities take that answer, since a served image as pmem is mapped the same way; a node with
+no tools drive runs no such proof and attaches no pmem. Its answer is kept under a name of its own, so an answer an earlier proof kept
+is not read. Read advice is proved by a VMM that keeps `random` advice asked before any load,
+and direct I/O by a VMM that holds a 1 MiB loop drive `O_DIRECT`. A proved feature only allows its path. Proving rounds or the
+pagemap does not turn dirty-page tracking on: a node whose snapshot mode loads its VMs untracked (`anon`) takes no rounds and lends
+no pagemap, whatever the proofs found.

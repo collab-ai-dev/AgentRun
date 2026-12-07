@@ -33,6 +33,7 @@ mod auth;
 mod boundary;
 pub mod cell;
 mod control;
+mod distribution;
 mod error;
 mod facts;
 pub mod mobility;
@@ -47,6 +48,7 @@ mod resolve;
 mod server;
 mod settings;
 mod start;
+pub mod startups;
 mod targets;
 pub mod toolkits;
 
@@ -56,11 +58,12 @@ pub use auth::Credentials;
 pub use control::ControlVerbs;
 pub use error::{NodeApiError, Result};
 pub use facts::{
-    FactStreamServer, Holding, Holdings, RosterFeed, StateSnapshot, TemplateHoldings, WarmCount,
+    FactStreamServer, Holding, Holdings, ProviderInventorySource, RosterFeed, StateSnapshot,
+    TemplateHoldings, WarmCount,
 };
 pub use placement::PlacementServer;
 pub use public::PublicRoutes;
 pub use resolve::{ArtifactResolver, PublishedResolver};
-pub use server::NodeApi;
+pub use server::{NodeApi, WeakNodeApi};
 pub use settings::{HostFacts, NodeApiSettings, PeerEndpointSource, PeerKey, PlacementBounds};
 pub use start::PolicySync;

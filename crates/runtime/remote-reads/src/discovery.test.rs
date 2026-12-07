@@ -153,15 +153,23 @@ fn members_expire_and_are_bounded() {
 #[test]
 fn interests_are_noted_once_and_posted_sixty_four_at_a_time() {
     let mut discovery = Discovery::new();
+    let interest = |n: u8, blob: &str| Interest {
+        digest: digest(n),
+        kind: InterestKind::Manifest,
+        blob: blob.to_owned(),
+        tenant: None,
+        artifact: None,
+    };
     for n in 0..100u8 {
-        discovery.note_interest(digest(n));
-        discovery.note_interest(digest(n));
+        discovery.note_interest(interest(n, "first"));
+        discovery.note_interest(interest(n, "second"));
     }
     let first = discovery.interests();
     assert_eq!(first.len(), MAX_INTERESTS);
-    assert_eq!(first[0], digest(0));
+    // A digest noted again keeps its first read.
+    assert_eq!(first[0], interest(0, "first"));
     discovery.forget_interest(&digest(0));
-    assert_eq!(discovery.interests()[0], digest(1));
+    assert_eq!(discovery.interests()[0].digest, digest(1));
 }
 
 #[test]

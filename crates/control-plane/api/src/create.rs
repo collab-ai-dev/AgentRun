@@ -24,9 +24,9 @@ use agentrun_error::{Condition, PublicCode};
 use agentrun_identity::{ArtifactId, OperationId, SandboxId, TenantId};
 use agentrun_internal_api::models as internal;
 use agentrun_scheduling::{
-    DISK, FailureClass, MEMORY, NATIVE_NETWORK_SLOTS, NodeKey, PlacementConstraints,
-    ResourceMeaning, ResourceVector, SANDBOX, UnixMs, Unplaced, VCPU, VirtRequirement,
-    standard_catalog,
+    DISK, FailureClass, MEMORY, NATIVE_NETWORK_SLOTS, NodeKey, NodeSnapshot, PlacementConstraints,
+    ResourceMeaning, ResourceVector, SANDBOX, TemplateDistance, UnixMs, Unplaced, VCPU,
+    VirtRequirement, standard_catalog,
 };
 
 use crate::answer::same_shape;
@@ -912,9 +912,9 @@ impl CreateBoundary {
 
     /// The build a startup checkpoint request of `template` asks, under `mutation`, staged as
     /// `artifact`: the version (named, else the latest) booted under its owner at the request's
-    /// shape and class on one node of the table that has room, the most memory first. A version
-    /// holds checkpoints of at most [`STARTUP_CLASSES_MAX`] node classes: once it does, only a
-    /// node of one of them builds.
+    /// shape and class on one node that has room, chosen by [`pick_build_node`] from the table
+    /// and the placement step's facts. A version holds checkpoints of at most
+    /// [`STARTUP_CLASSES_MAX`] node classes: once it does, only a node of one of them builds.
     pub async fn startup_build(
         &self,
         caller: &TenantCaller,
@@ -956,7 +956,8 @@ impl CreateBoundary {
         let network = self.network(caller.tenant, policy, None).await?;
         let view = self.nodes.view();
         let nodes: Vec<&crate::nodes::NodeEntry> = view.nodes().map(|n| &**n).collect();
-        let node = pick_build_node(&record, &nodes, mem_mib.saturating_mul(MIB))?.clone();
+        let facts = self.placer.node_facts();
+        let node = pick_build_node(&record, &nodes, &facts, mem_mib.saturating_mul(MIB))?.clone();
         let tenant = caller.tenant;
         let operation = OperationId::from_uuid(mutation.operation_id);
         let sandbox = SandboxId::create_attempt(
@@ -989,7 +990,9 @@ impl CreateBoundary {
             limits,
             diagnostics: None,
             memory_guard: None,
-            remote_memory: Vec::new(),
+            // The build's recorder restores over a memory device, as every start of the
+            // checkpoint may: the tenant's backends, as a create carries them.
+            remote_memory: policy.remote_memory.clone(),
             rootfs: policy.rootfs.clone(),
             archive_target: internal::ArchiveTarget::None,
             archive_after_secs: None,
@@ -1386,12 +1389,16 @@ fn class_of(node: &crate::nodes::NodeEntry) -> Option<(&str, u64, &str)> {
     Some((family, *revision, node.cpu_templates.first()?))
 }
 
-/// The node of `nodes` a startup build of `record` runs on: one with `memory_bytes` to spare
-/// whose class the version holds where it already holds [`STARTUP_CLASSES_MAX`] classes; the
-/// one that sells the most memory.
+/// The node of `nodes` a startup build of `record` runs on: one of a class the version may take
+/// (one it holds, where it already holds [`STARTUP_CLASSES_MAX`]). Where the placement step
+/// reads facts, one live placeable node that reads the version's origin and has `memory_bytes`
+/// free: nearest the template's bytes (its holding of the registered template), then the most
+/// free memory. Where it reads none, the node that sells the most memory among those that sell
+/// `memory_bytes`.
 pub fn pick_build_node<'a>(
     record: &internal::StoreTemplateRecord,
     nodes: &[&'a crate::nodes::NodeEntry],
+    facts: &[Arc<NodeSnapshot>],
     memory_bytes: u64,
 ) -> Result<&'a crate::nodes::NodeEntry> {
     let mut distinct: Vec<(&str, u64, &str)> = record
@@ -1425,6 +1432,9 @@ pub fn pick_build_node<'a>(
             )
         });
     }
+    if !facts.is_empty() {
+        return nearest_build_node(record, classed, facts, memory_bytes);
+    }
     classed
         .into_iter()
         .filter(|node| node.memory_bytes >= memory_bytes)
@@ -1438,6 +1448,50 @@ pub fn pick_build_node<'a>(
             ApiError::refused(
                 PublicCode::CapacityUnavailable,
                 "no node of this cell has room for the build",
+            )
+        })
+}
+
+/// The node of `classed` nearest the bytes of `record`, then with the most free memory, among
+/// those `facts` show live, placeable, reading the version's origin and with `memory_bytes` free.
+fn nearest_build_node<'a>(
+    record: &internal::StoreTemplateRecord,
+    classed: Vec<&'a crate::nodes::NodeEntry>,
+    facts: &[Arc<NodeSnapshot>],
+    memory_bytes: u64,
+) -> Result<&'a crate::nodes::NodeEntry> {
+    // A node holds a registered template under its artifact ID's text.
+    let key = ArtifactId::parse(&record.artifact_id)
+        .map(|artifact| artifact.to_string())
+        .unwrap_or_else(|_| record.artifact_id.clone());
+    classed
+        .into_iter()
+        .filter_map(|node| {
+            let fact = facts.iter().find(|fact| {
+                fact.key.node_id == node.node_id && fact.key.incarnation.uuid() == node.instance
+            })?;
+            let free = fact.free.get(MEMORY);
+            let usable =
+                fact.placeable && free >= memory_bytes && fact.origins.contains(&record.origin);
+            let distance = fact
+                .holdings
+                .as_ref()
+                .and_then(|holdings| holdings.get(&key))
+                .map_or(TemplateDistance::NotHeld, |flags| flags.distance());
+            usable.then_some((node, distance, free))
+        })
+        .min_by_key(|(node, distance, free)| {
+            (
+                *distance,
+                std::cmp::Reverse(*free),
+                node.node_id.to_string(),
+            )
+        })
+        .map(|(node, ..)| node)
+        .ok_or_else(|| {
+            ApiError::refused(
+                PublicCode::CapacityUnavailable,
+                "no live node of this cell that reads the template's origin has room for the build",
             )
         })
 }

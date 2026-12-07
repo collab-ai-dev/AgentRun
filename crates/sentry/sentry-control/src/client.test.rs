@@ -231,3 +231,107 @@ fn events_can_be_read_on_their_own() {
     let mut none = [0u8; 1];
     assert!(stream.read(&mut none).is_err());
 }
+
+#[test]
+fn a_split_client_numbers_on_and_its_reader_keeps_what_came_early() {
+    let (stream, mut server) = pair();
+    let sentry = thread::spawn(move || {
+        server.hello();
+        // An event right behind the hello reply, read with it by the client.
+        server.send(&Event::Started { pid: 4 }.encode());
+        let (id, request) = server.request();
+        assert_eq!(id, 2);
+        assert_eq!(request, Request::Health);
+        server.send(&Reply::Done.encode(id));
+        server
+    });
+    let client = ControlClient::hello(stream).unwrap();
+    let (mut sender, mut reader) = client.split().unwrap();
+    assert_eq!(sender.next_id(), 2);
+    assert_eq!(sender.send(&Request::Health, &[]).unwrap(), 2);
+    assert_eq!(sender.next_id(), 3);
+    assert_eq!(
+        reader.receive().unwrap(),
+        Received::Incoming(Incoming::Event(Event::Started { pid: 4 }))
+    );
+    assert_eq!(
+        reader.receive().unwrap(),
+        Received::Incoming(Incoming::Reply {
+            id: 2,
+            reply: Reply::Done
+        })
+    );
+    let _server = sentry.join().unwrap();
+}
+
+#[test]
+fn a_reader_drops_a_kindless_frame_and_an_unknown_kind() {
+    let (stream, mut server) = pair();
+    let sentry = thread::spawn(move || {
+        server.hello();
+        // A length field of 4: an ID and no kind.
+        server.send(&[4, 0, 0, 0, 9, 0, 0, 0]);
+        server.send(&crate::frame::encode_frame(5, 77, |_| {}));
+        // A reply kind whose payload does not read.
+        server.send(&crate::frame::encode_frame(6, Reply::SPAWNED, |_| {}));
+        server.send(&Reply::Done.encode(7));
+        server
+    });
+    let (_sender, mut reader) = ControlClient::hello(stream).unwrap().split().unwrap();
+    assert_eq!(
+        reader.receive().unwrap(),
+        Received::Dropped { id: 9, kind: None }
+    );
+    assert_eq!(
+        reader.receive().unwrap(),
+        Received::Dropped {
+            id: 5,
+            kind: Some(77)
+        }
+    );
+    assert_eq!(
+        reader.receive().unwrap(),
+        Received::Dropped {
+            id: 6,
+            kind: Some(Reply::SPAWNED)
+        }
+    );
+    assert_eq!(
+        reader.receive().unwrap(),
+        Received::Incoming(Incoming::Reply {
+            id: 7,
+            reply: Reply::Done
+        })
+    );
+    let _server = sentry.join().unwrap();
+}
+
+#[test]
+fn a_reader_ends_at_a_short_or_oversized_length_and_at_the_end() {
+    for bytes in [
+        vec![3u8, 0, 0, 0, 1, 0, 0],
+        (FRAME_BOUND + 1).to_le_bytes().to_vec(),
+    ] {
+        let (stream, mut server) = pair();
+        let sentry = thread::spawn(move || {
+            server.hello();
+            server.send(&bytes);
+            server
+        });
+        let (_sender, mut reader) = ControlClient::hello(stream).unwrap().split().unwrap();
+        assert!(matches!(
+            reader.receive(),
+            Err(Error::Truncated { .. } | Error::FrameTooLarge { .. })
+        ));
+        let _server = sentry.join().unwrap();
+    }
+    let (stream, mut server) = pair();
+    let sentry = thread::spawn(move || {
+        server.hello();
+        drop(server);
+    });
+    let (sender, mut reader) = ControlClient::hello(stream).unwrap().split().unwrap();
+    sentry.join().unwrap();
+    assert!(matches!(reader.receive(), Err(Error::Closed { .. })));
+    sender.shutdown();
+}

@@ -290,6 +290,172 @@ async fn a_memory_device_serves_its_chain_and_counts_its_reads() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_memory_device_records_its_first_reads_and_a_flush_publishes_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = memory_chain(32);
+    chain.write_to(&dir.path().join("store"));
+    let (driver, served) = driver(dir.path(), Arc::new(Kernel::default()));
+    let mut spec = memory_spec(dir.path(), 1, "i");
+    spec.manifest = chain.text.clone();
+    let records = dir.path().join("member");
+    std::fs::create_dir_all(&records).unwrap();
+    let ctx = context(&records, None);
+    let backing = off_runtime(move || driver.open_memory(&spec, ctx)).unwrap();
+    let device = backing.device().unwrap();
+    let served = served
+        .lock()
+        .get(&device.record.device_id)
+        .cloned()
+        .unwrap();
+    // Pages 5 and 6, then 2 (half a page), then 5 again and 7 to 9.
+    let mut buf = vec![0u8; 2 * 4096];
+    served.read_at(5 * 4096, &mut buf).unwrap();
+    let mut half = vec![0u8; 2048];
+    served.read_at(2 * 4096 + 1024, &mut half).unwrap();
+    let mut buf = vec![0u8; 5 * 4096];
+    served.read_at(5 * 4096, &mut buf).unwrap();
+    backing.flush_reads().unwrap();
+    let path = records.join(crate::records::backing::MEMORY_READS);
+    let record: crate::records::backing::MemoryReadRecord =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(record.reads, 3);
+    assert!(!record.full);
+    assert_eq!(record.runs, vec![[5, 2], [2, 1], [7, 3]]);
+    // A later flush publishes the record as it grew.
+    let mut buf = vec![0u8; 4096];
+    served.read_at(0, &mut buf).unwrap();
+    backing.flush_reads().unwrap();
+    let record: crate::records::backing::MemoryReadRecord =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(record.reads, 4);
+    assert_eq!(record.runs, vec![[5, 2], [2, 1], [7, 3], [0, 1]]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_root_device_records_its_first_reads_in_blocks_and_a_flush_publishes_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let (text, objects) = crate::testkit::disk_chain(4 << 20, &[]);
+    let store = dir.path().join("store");
+    std::fs::create_dir_all(&store).unwrap();
+    for (name, bytes) in &objects {
+        std::fs::write(store.join(name.to_string()), bytes).unwrap();
+    }
+    let (driver, served) = driver(dir.path(), Arc::new(Kernel::default()));
+    let mut spec = crate::testkit::root_spec(dir.path(), 1, "i");
+    spec.manifest = text;
+    let records = dir.path().join("root");
+    std::fs::create_dir_all(&records).unwrap();
+    let ctx = context(&records, None);
+    let backing = off_runtime(move || driver.open_rootfs(&spec, ctx)).unwrap();
+    let device = backing.device().unwrap();
+    let served = served
+        .lock()
+        .get(&device.record.device_id)
+        .cloned()
+        .unwrap();
+    // Part of block 2, then blocks 256 and 257, then blocks 2 and 3.
+    let mut part = vec![0u8; 512];
+    served.read_at(8192 + 100, &mut part).unwrap();
+    assert!(
+        part.iter().all(|byte| *byte == 0x33),
+        "the top layer's block"
+    );
+    let mut buf = vec![0u8; 8192];
+    served.read_at(1 << 20, &mut buf).unwrap();
+    assert!(buf.iter().all(|byte| *byte == 0x22), "the base's block");
+    served.read_at(8192, &mut buf).unwrap();
+    backing.flush_reads().unwrap();
+    let path = records.join(crate::records::backing::ROOT_READS);
+    let record: crate::records::backing::DiskReadRecord =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(record.reads, 3);
+    assert!(!record.full);
+    assert_eq!(record.block_bytes, 4096);
+    assert_eq!(record.runs, vec![[2, 1], [256, 2], [3, 1]]);
+    assert_eq!(
+        record.extents(),
+        vec![(8192, 4096), (1 << 20, 8192), (12_288, 4096)]
+    );
+    backing.close().unwrap();
+}
+
+#[test]
+fn a_root_device_records_in_its_logical_blocks_and_never_below_a_page() {
+    assert_eq!(super::read_block_bytes(512), 4096);
+    assert_eq!(super::read_block_bytes(4096), 4096);
+    assert_eq!(super::read_block_bytes(16_384), 16_384);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_founder_of_a_shared_device_publishes_its_read_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = memory_chain(32);
+    chain.write_to(&dir.path().join("store"));
+    let (driver, served) = driver(dir.path(), Arc::new(Kernel::default()));
+    let driver = Arc::new(driver);
+    let mut spec = memory_spec(dir.path(), 1, "i");
+    spec.manifest = chain.text.clone();
+    let open = |backing: u64| {
+        let records = dir.path().join(format!("member-{backing}"));
+        std::fs::create_dir_all(&records).unwrap();
+        let driver = Arc::clone(&driver);
+        let mut spec = spec.clone();
+        spec.execution = backing;
+        let ctx = member(&records, None, backing);
+        (off_runtime(move || driver.open_memory(&spec, ctx)), records)
+    };
+    let (founder, founder_records) = open(1);
+    let (joined, joined_records) = open(2);
+    let (founder, joined) = (founder.unwrap(), joined.unwrap());
+    let device = joined.device().unwrap().record.device_id;
+    let served = served.lock().get(&device).cloned().unwrap();
+    let mut buf = vec![0u8; 4096];
+    served.read_at(3 * 4096, &mut buf).unwrap();
+    founder.flush_reads().unwrap();
+    joined.flush_reads().unwrap();
+    let path = founder_records.join(crate::records::backing::MEMORY_READS);
+    let record: crate::records::backing::MemoryReadRecord =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(record.runs, vec![[3, 1]]);
+    assert!(
+        !joined_records
+            .join(crate::records::backing::MEMORY_READS)
+            .exists(),
+        "a member that joined publishes no record"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_part_device_publishes_no_read_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = memory_chain(32);
+    chain.write_to(&dir.path().join("store"));
+    let (driver, _) = driver(dir.path(), Arc::new(Kernel::default()));
+    let mut spec = memory_spec(dir.path(), 1, "i");
+    spec.manifest = chain.text.clone();
+    spec.device = Some(MemoryDeviceSpec {
+        queues: 1,
+        queue_depth: 64,
+        max_io_bytes: 256 << 10,
+        resume: None,
+        part: Some(DevicePart {
+            chain: "c".into(),
+            first: 1,
+            last: 1,
+        }),
+        base: Some(dir.path().join("memory.base")),
+    });
+    let ctx = context(dir.path(), None);
+    let backing = off_runtime(move || driver.open_memory(&spec, ctx)).unwrap();
+    backing.flush_reads().unwrap();
+    assert!(
+        !dir.path()
+            .join(crate::records::backing::MEMORY_READS)
+            .exists()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_part_device_presents_its_packed_pages() {
     let dir = tempfile::tempdir().unwrap();
     let chain = memory_chain(32);
@@ -313,6 +479,18 @@ async fn a_part_device_presents_its_packed_pages() {
     let backing = off_runtime(move || driver.open_memory(&spec, ctx)).unwrap();
     let device = backing.device().unwrap();
     assert!(device.record.size < chain.image.len() as u64);
+    // Its map is what generation 1 owns: pages 1 and 2 of data, page 5 zero.
+    let map = device.part_map.clone().unwrap();
+    let owned: Vec<(u64, agentrun_cow::Ownership)> = map.owned().collect();
+    assert_eq!(
+        owned,
+        vec![
+            (1, agentrun_cow::Ownership::Data),
+            (2, agentrun_cow::Ownership::Data),
+            (5, agentrun_cow::Ownership::Zero),
+        ]
+    );
+    assert_eq!(map.size(), chain.image.len() as u64);
     let served = served
         .lock()
         .get(&device.record.device_id)
@@ -325,6 +503,69 @@ async fn a_part_device_presents_its_packed_pages() {
         &chain.image[4096..8192],
         "the part's first packed page is page 1"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_part_over_no_base_presents_the_generations_below_it_as_a_device_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = memory_chain(32);
+    chain.write_to(&dir.path().join("store"));
+    let (driver, served) = driver(dir.path(), Arc::new(Kernel::default()));
+    let driver = Arc::new(driver);
+    let mut spec = memory_spec(dir.path(), 1, "i");
+    spec.manifest = chain.text.clone();
+    let part = |base: Option<std::path::PathBuf>| MemoryDeviceSpec {
+        queues: 1,
+        queue_depth: 64,
+        max_io_bytes: 256 << 10,
+        resume: None,
+        part: Some(DevicePart {
+            chain: "c".into(),
+            first: 1,
+            last: 1,
+        }),
+        base,
+    };
+    let open = |device: MemoryDeviceSpec, backing: u64| {
+        let records = dir.path().join(format!("member-{backing}"));
+        std::fs::create_dir_all(&records).unwrap();
+        let driver = Arc::clone(&driver);
+        let mut spec = spec.clone();
+        spec.execution = backing;
+        spec.device = Some(device);
+        let ctx = member(&records, None, backing);
+        off_runtime(move || driver.open_memory(&spec, ctx)).unwrap()
+    };
+    let paired = open(part(None), 1);
+    let device = paired.device().unwrap();
+    let base = device.base_device.clone().expect("the base's device");
+    assert_ne!(base, device.block_device);
+    // The base is generation 0 alone, at the image's offsets: page 1 is generation 0's.
+    let below = served
+        .lock()
+        .values()
+        .find(|served| served.size() == chain.image.len() as u64)
+        .cloned()
+        .expect("a device of the image's size");
+    let mut page = vec![0u8; 4096];
+    below.read_at(4096, &mut page).unwrap();
+    assert_eq!(
+        page,
+        crate::testkit::page_bytes(0, 1),
+        "page 1 is generation 0's"
+    );
+    // A part over a base the opener maps presents none, and joins the same part device.
+    let mapped = open(part(Some(dir.path().join("image"))), 2);
+    let alone = mapped.device().unwrap();
+    assert_eq!(alone.base_device, None);
+    assert_eq!(alone.record.device_id, device.record.device_id);
+    // A second pair joins both devices; the base stays while one member stands.
+    let again = open(part(None), 3);
+    assert_eq!(again.device().unwrap().base_device, Some(base.clone()));
+    paired.close().unwrap();
+    assert!(again.device().is_some());
+    again.close().unwrap();
+    mapped.close().unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -30,6 +30,14 @@ pub fn layer_map() -> String {
     format!("0 {RANGE_FIRST} {RANGE_SIZE}\n{MOUNTER_ID} 0 1\n")
 }
 
+/// The map of a sentry's namespace, for users and for groups alike: the tenant's range only.
+pub fn tenant_map() -> String {
+    format!("0 {RANGE_FIRST} {RANGE_SIZE}\n")
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) use linux::make_user_namespace;
+
 /// One step of the tree's preparation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Step {
@@ -231,7 +239,7 @@ mod linux {
     pub(super) fn execute(step: &Step, userns: &mut Option<OwnedFd>) -> Result<(), Error> {
         match step {
             Step::IdmapCopies => {
-                let ns = make_user_namespace()?;
+                let ns = make_user_namespace(&layer_map())?;
                 for (source, name) in [(STORAGE_LOWER, "lower"), (STORAGE_ROOT, "root")] {
                     let target = format!("{IDMAP_DIR}/{name}");
                     std::fs::create_dir_all(&target).map_err(system(format!("make {target}")))?;
@@ -341,9 +349,15 @@ mod linux {
         let _ = std::os::unix::fs::symlink(MACHINE_ID_PATH, &machine_id);
     }
 
-    /// A user namespace carrying the layers' map: a child enters it, the guest's root writes
-    /// its maps, and the namespace is opened before the child ends.
-    fn make_user_namespace() -> Result<OwnedFd, Error> {
+    /// One make at a time: the child holds a copy of every descriptor open at its fork until
+    /// it executes, so two makes at once would keep each other's children waiting.
+    static MAKING: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+    /// A user namespace carrying `map` for users and groups: a child enters it, the guest's root
+    /// writes its maps (each in one write, as the kernel takes no second), and the namespace is
+    /// opened before the child ends.
+    pub(crate) fn make_user_namespace(map: &str) -> Result<OwnedFd, Error> {
+        let _making = MAKING.lock();
         let exe =
             std::fs::read_link("/proc/self/exe").map_err(system("name the agent's binary"))?;
         let mut child = std::process::Command::new(exe)
@@ -363,7 +377,6 @@ mod linux {
             if entered[0] != b'1' {
                 return Err(refused("the child could not enter a user namespace"));
             }
-            let map = layer_map();
             for file in ["uid_map", "gid_map"] {
                 let path = format!("/proc/{}/{file}", child.id());
                 std::fs::OpenOptions::new()

@@ -1,0 +1,460 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use agentrun_chains::names::{image_name, writer_name};
+use agentrun_cow::{CowEngine, EngineOptions};
+use agentrun_identity::{ArtifactId, SandboxId};
+
+use super::DiskSettleReport;
+use crate::entry::hydration::{DistributionLevel, FlatAsk};
+use crate::subsystems::ServedClosure;
+use crate::testing::FakeNode;
+use crate::{RemoteCheckpoint, RemoteDisk};
+
+fn sandbox() -> SandboxId {
+    crate::testing::sandbox()
+}
+
+/// A served node and a published checkpoint whose disk is a chain the node may serve, each of
+/// its layers named by a copy of its own where `copies` (as a pushed root names them): the node,
+/// the checkpoint, its disk, the disk's first bytes and its drive.
+fn served_checkpoint(copies: bool) -> (FakeNode, RemoteCheckpoint, RemoteDisk, Vec<u8>, u32) {
+    let node = FakeNode::served();
+    let (mut remote, disk, shown, drive) = node.publish_remote_chain(false);
+    let document = agentrun_artifact_format::DiskChainDocument::decode(&disk.document).unwrap();
+    let grants = document
+        .document()
+        .lowers
+        .iter()
+        .filter(|_| copies)
+        .map(|layer| agentrun_node_channel::records::backing::Grant {
+            blob: layer.name.to_string(),
+            copy: agentrun_identity::CopyId::new_v7(),
+        })
+        .collect();
+    remote.served = Some(ServedClosure {
+        source: "sha256:0123".to_owned(),
+        artifact: None,
+        grants,
+        memory: None,
+        disks: Vec::new(),
+    });
+    (node, remote, disk, shown, drive)
+}
+
+/// Puts every layer of `disk` whole in the node's publication store, as a fill would.
+fn hold_layers(node: &FakeNode, disk: &RemoteDisk) {
+    let document = agentrun_artifact_format::DiskChainDocument::decode(&disk.document).unwrap();
+    let store = node.settings.data_dir.join("published").join("objects");
+    std::fs::create_dir_all(&store).unwrap();
+    for layer in &document.document().lowers {
+        let name = layer.name.to_string();
+        let origin = node.remote.objects.lock().get(&name).cloned().unwrap();
+        std::fs::copy(origin, store.join(&name)).unwrap();
+    }
+}
+
+fn restore(node: &FakeNode, remote: &RemoteCheckpoint, disk: &RemoteDisk) -> SandboxId {
+    let id = sandbox();
+    node.engine()
+        .create_from_published(
+            node.remote_request(id, remote),
+            remote.clone(),
+            vec![disk.clone()],
+        )
+        .unwrap();
+    id
+}
+
+fn closure_dir(node: &FakeNode, artifact: ArtifactId) -> PathBuf {
+    PathBuf::from(
+        crate::entry::create::load_checkpoint(&node.engine().core, &artifact)
+            .unwrap()
+            .directory,
+    )
+}
+
+/// The first `len` bytes of the disk a restored sandbox's writer serves.
+fn read_disk(node: &FakeNode, id: SandboxId, drive: u32, len: usize) -> Vec<u8> {
+    let view = node.engine().get(id).unwrap();
+    let run = node.local.as_ref().unwrap().run_dir(id, view.generation());
+    let mut engine =
+        CowEngine::open(&run.join(writer_name(drive)), EngineOptions::default()).unwrap();
+    let mut bytes = vec![0xffu8; len];
+    engine.read(0, &mut bytes).unwrap();
+    bytes
+}
+
+#[test]
+fn a_served_disk_is_laid_out_once_its_layers_are_held_and_the_next_restore_opens_it() {
+    let (node, remote, disk, shown, drive) = served_checkpoint(false);
+    let engine = node.engine();
+    restore(&node, &remote, &disk);
+    assert_eq!(
+        node.backings.roots.lock().len(),
+        1,
+        "the first restore is served"
+    );
+    let directory = closure_dir(&node, remote.artifact_id);
+    assert_eq!(
+        ServedClosure::read(&directory)
+            .unwrap()
+            .unwrap()
+            .disks
+            .len(),
+        1
+    );
+
+    // Its layers are not held yet: nothing is laid out.
+    let report = engine.settle_disks(&|| false);
+    assert_eq!(report.candidates, 1);
+    assert_eq!(report.waiting, 1);
+    assert_eq!(report.laid, 0);
+
+    hold_layers(&node, &disk);
+    let report = engine.settle_disks(&|| false);
+    assert_eq!(report.laid, 1, "{report:?}");
+    assert_eq!(report.fetched, 0);
+    // The record serves nothing any more, and the closure names the disk's image.
+    assert!(ServedClosure::read(&directory).unwrap().is_none());
+    assert!(directory.join(image_name(drive)).is_file());
+
+    // The next restore opens no device and reads the chain from the laid-out disk.
+    let again = restore(&node, &remote, &disk);
+    assert_eq!(node.backings.roots.lock().len(), 1);
+    assert!(read_disk(&node, again, drive, shown.len()) == shown);
+    // Nothing is left to settle.
+    assert_eq!(engine.settle_disks(&|| false), DiskSettleReport::default());
+}
+
+#[test]
+fn a_closure_whose_layers_a_restore_read_by_their_copies_is_laid_out_too() {
+    let (node, remote, disk, _, _) = served_checkpoint(true);
+    restore(&node, &remote, &disk);
+    hold_layers(&node, &disk);
+    let report = node.engine().settle_disks(&|| false);
+    assert_eq!(report.laid, 1, "{report:?}");
+}
+
+#[test]
+fn a_stopped_pass_settles_nothing() {
+    let (node, remote, disk, _, _) = served_checkpoint(false);
+    restore(&node, &remote, &disk);
+    hold_layers(&node, &disk);
+    assert_eq!(
+        node.engine().settle_disks(&|| true),
+        DiskSettleReport::default()
+    );
+}
+
+#[test]
+fn a_pushed_checkpoint_asking_a_flat_disk_is_fetched_laid_out_and_then_ready() {
+    let (node, remote, disk, shown, drive) = served_checkpoint(true);
+    let engine = node.engine();
+    let artifact = remote.artifact_id;
+    let mut startup = engine
+        .lay_out_startup(
+            artifact,
+            DistributionLevel::Disk,
+            remote.served.as_ref(),
+            std::slice::from_ref(&disk),
+        )
+        .unwrap()
+        .with_closure(remote.clone(), vec![disk.clone()]);
+    startup.flat = FlatAsk {
+        disk: true,
+        memory: false,
+    };
+    engine.hold_startups(vec![startup]);
+    assert!(engine.ready_startups().is_empty());
+    let flat_disk = || {
+        engine
+            .startup_holdings()
+            .into_iter()
+            .find(|(held, _)| *held == artifact)
+            .unwrap()
+            .1
+            .flat_disk
+    };
+    assert!(!flat_disk());
+
+    // Its layers are not held: its closure is not fetched.
+    let report = engine.settle_disks(&|| false);
+    assert_eq!(report.waiting, 1);
+    assert!(!engine.holds_artifact(&artifact));
+
+    hold_layers(&node, &disk);
+    let report = engine.settle_disks(&|| false);
+    assert_eq!((report.fetched, report.laid), (1, 1), "{report:?}");
+    assert!(engine.holds_artifact(&artifact));
+    // A fetched closure is not one the node built.
+    assert!(!engine.built_artifact(&artifact));
+    assert_eq!(engine.ready_startups(), vec![artifact]);
+    assert!(flat_disk());
+
+    // A start of the checkpoint opens no device.
+    let id = restore(&node, &remote, &disk);
+    assert!(node.backings.roots.lock().is_empty());
+    assert!(read_disk(&node, id, drive, shown.len()) == shown);
+}
+
+#[test]
+fn a_closure_s_lock_is_taken_once_and_waited_for_until_its_deadline() {
+    let node = FakeNode::new();
+    let settling = &node.engine().core.disk_settling;
+    let artifact = ArtifactId::new_v7(false, sandbox().tenant());
+    let held = settling.try_lock(artifact).unwrap();
+    assert!(settling.try_lock(artifact).is_none());
+    let began = Instant::now();
+    assert!(
+        settling
+            .lock(artifact, began + Duration::from_millis(50))
+            .is_none()
+    );
+    assert!(began.elapsed() >= Duration::from_millis(50));
+    // Another closure's lock is free.
+    let other = ArtifactId::new_v7(false, sandbox().tenant());
+    assert!(settling.try_lock(other).is_some());
+    drop(held);
+    assert!(settling.lock(artifact, Instant::now()).is_some());
+}
+
+/// A reading of a filesystem 90% full, with 15,000 bytes over `capacity.disk.evict_to`.
+fn pressed() -> Option<crate::flat::DiskReading> {
+    Some(crate::flat::DiskReading {
+        size: 100_000,
+        available: 10_000,
+    })
+}
+
+#[test]
+fn a_laid_out_disk_is_taken_back_under_pressure_and_laid_out_again_once_there_is_room() {
+    let (node, remote, disk, shown, drive) = served_checkpoint(false);
+    let engine = node.engine();
+    restore(&node, &remote, &disk);
+    hold_layers(&node, &disk);
+    assert_eq!(engine.settle_disks(&|| false).laid, 1);
+    let directory = closure_dir(&node, remote.artifact_id);
+    // Below the watermark nothing is taken back.
+    assert_eq!(engine.guard_disk().laid_evicted, 0);
+
+    *node.disk.0.lock() = pressed();
+    let report = engine.guard_disk();
+    assert_eq!(report.laid_evicted, 1, "{report:?}");
+    assert!(report.laid_evicted_bytes > 0, "{report:?}");
+    // The closure serves its disk again, over a hole of the chain's size.
+    let served = ServedClosure::read(&directory).unwrap().unwrap();
+    assert_eq!(served.disks.len(), 1);
+    assert_eq!(served.source, "sha256:0123");
+    let document = agentrun_artifact_format::DiskChainDocument::decode(&disk.document).unwrap();
+    let hole = std::fs::metadata(directory.join(image_name(drive))).unwrap();
+    assert_eq!(hole.len(), document.document().virtual_size);
+    let served_restore = restore(&node, &remote, &disk);
+    assert_eq!(
+        node.backings.roots.lock().len(),
+        2,
+        "the next restore is served"
+    );
+    let _ = served_restore;
+    // While the filesystem is pressed no settle has room to lay it out again.
+    let report = engine.settle_disks(&|| false);
+    assert_eq!((report.laid, report.failed), (0, 1), "{report:?}");
+
+    *node.disk.0.lock() = None;
+    assert_eq!(engine.settle_disks(&|| false).laid, 1);
+    let again = restore(&node, &remote, &disk);
+    assert_eq!(node.backings.roots.lock().len(), 2);
+    assert!(read_disk(&node, again, drive, shown.len()) == shown);
+}
+
+#[test]
+fn the_disks_a_distribution_asked_are_taken_back_after_those_restores_noted() {
+    let (node, noted, noted_disk, _, _) = served_checkpoint(true);
+    let engine = node.engine();
+    restore(&node, &noted, &noted_disk);
+    hold_layers(&node, &noted_disk);
+    // A second checkpoint, pushed with a flat disk asked.
+    let (mut pushed, pushed_disk, _, _) = node.publish_remote_chain(false);
+    pushed.served = noted.served.clone();
+    if let Some(served) = pushed.served.as_mut() {
+        let document =
+            agentrun_artifact_format::DiskChainDocument::decode(&pushed_disk.document).unwrap();
+        served
+            .grants
+            .extend(document.document().lowers.iter().map(|layer| {
+                agentrun_node_channel::records::backing::Grant {
+                    blob: layer.name.to_string(),
+                    copy: agentrun_identity::CopyId::new_v7(),
+                }
+            }));
+    }
+    let mut startup = engine
+        .lay_out_startup(
+            pushed.artifact_id,
+            DistributionLevel::Full,
+            pushed.served.as_ref(),
+            std::slice::from_ref(&pushed_disk),
+        )
+        .unwrap()
+        .with_closure(pushed.clone(), vec![pushed_disk.clone()]);
+    startup.flat = FlatAsk {
+        disk: true,
+        memory: false,
+    };
+    engine.hold_startups(vec![startup]);
+    hold_layers(&node, &pushed_disk);
+    let report = engine.settle_disks(&|| false);
+    assert_eq!(report.laid, 2, "{report:?}");
+    assert_eq!(engine.ready_startups(), vec![pushed.artifact_id]);
+
+    // The pressure is less than either disk frees: the noted closure goes, the asked one stays.
+    *node.disk.0.lock() = pressed();
+    assert_eq!(engine.guard_disk().laid_evicted, 1);
+    let noted_dir = closure_dir(&node, noted.artifact_id);
+    let pushed_dir = closure_dir(&node, pushed.artifact_id);
+    assert_eq!(
+        ServedClosure::read(&noted_dir)
+            .unwrap()
+            .unwrap()
+            .disks
+            .len(),
+        1
+    );
+    assert!(
+        ServedClosure::read(&pushed_dir)
+            .unwrap()
+            .is_none_or(|served| served.disks.is_empty())
+    );
+    assert_eq!(engine.ready_startups(), vec![pushed.artifact_id]);
+    // Then the asked one, which is no longer ready.
+    assert_eq!(engine.guard_disk().laid_evicted, 1);
+    assert_eq!(
+        ServedClosure::read(&pushed_dir)
+            .unwrap()
+            .unwrap()
+            .disks
+            .len(),
+        1
+    );
+    assert!(engine.ready_startups().is_empty());
+}
+
+#[test]
+fn a_start_that_read_the_served_record_before_a_settle_opens_the_device_bare() {
+    let (node, remote, disk, _, drive) = served_checkpoint(false);
+    let engine = node.engine();
+    restore(&node, &remote, &disk);
+    let directory = closure_dir(&node, remote.artifact_id);
+    let before = ServedClosure::read(&directory).unwrap().unwrap();
+    hold_layers(&node, &disk);
+    assert_eq!(engine.settle_disks(&|| false).laid, 1);
+    // The record as a start read it before the settle: it still names the disk, while the hold
+    // keeps the chain the settle laid out over the image.
+    super::rewrite_served(&directory, &before).unwrap();
+    let served = restore(&node, &remote, &disk);
+    assert_eq!(node.backings.roots.lock().len(), 2, "the start is served");
+    // Its writer stands on the served device itself, not on the chain the settle laid out. (The
+    // fake's device is a plain file, which no writer reads through as a block device.)
+    let writer = std::fs::read(node.run_dir_of(served).join(writer_name(drive))).unwrap();
+    let header = agentrun_cow::DeltaHeader::decode(&writer[..4096]).unwrap();
+    assert_eq!(
+        header.parent_kind,
+        agentrun_cow::delta::ParentKind::DeviceDescriptor
+    );
+}
+
+#[test]
+fn a_restarted_node_takes_back_what_a_settle_laid_out_and_knows_the_closure_again_on_restore() {
+    let (node, remote, disk, _, drive) = served_checkpoint(false);
+    let engine = node.engine();
+    restore(&node, &remote, &disk);
+    hold_layers(&node, &disk);
+    assert_eq!(engine.settle_disks(&|| false).laid, 1);
+    let directory = closure_dir(&node, remote.artifact_id);
+    let settled = super::read_settled(&directory).unwrap().unwrap();
+    assert_eq!(
+        settled
+            .disks
+            .iter()
+            .map(|disk| disk.drive)
+            .collect::<Vec<_>>(),
+        vec![drive]
+    );
+    // What a restart forgets.
+    engine.core.disk_settling.laid.lock().clear();
+    engine.core.disk_settling.noted.lock().clear();
+
+    *node.disk.0.lock() = pressed();
+    assert_eq!(engine.guard_disk().laid_evicted, 1);
+    assert!(super::read_settled(&directory).unwrap().is_none());
+    assert_eq!(
+        ServedClosure::read(&directory)
+            .unwrap()
+            .unwrap()
+            .disks
+            .len(),
+        1
+    );
+    // A second pass finds nothing more to take back.
+    assert_eq!(engine.guard_disk().laid_evicted, 0);
+
+    // The next restore of the held closure notes it again; a settle lays it out once there is
+    // room.
+    *node.disk.0.lock() = None;
+    assert_eq!(engine.settle_disks(&|| false).candidates, 0);
+    restore(&node, &remote, &disk);
+    assert_eq!(engine.settle_disks(&|| false).laid, 1);
+}
+
+#[test]
+fn a_closure_the_node_built_is_never_laid_out_or_taken_back() {
+    let (node, remote, disk, _, _) = served_checkpoint(false);
+    let engine = node.engine();
+    let built = engine
+        .snapshot(
+            node.create(),
+            crate::SnapshotRequest {
+                mutation: crate::testing::mutation(),
+                hook_timeout_ms: None,
+            },
+        )
+        .unwrap()
+        .artifact_id;
+    let directory = closure_dir(&node, built);
+    // It serves a disk, as a capture of a run over a served disk would.
+    restore(&node, &remote, &disk);
+    std::fs::copy(
+        closure_dir(&node, remote.artifact_id).join(crate::subsystems::SERVED_CLOSURE),
+        directory.join(crate::subsystems::SERVED_CLOSURE),
+    )
+    .unwrap();
+    let served = ServedClosure::read(&directory).unwrap().unwrap();
+    assert_eq!(served.disks.len(), 1);
+    // Only the built closure is looked at.
+    engine.core.disk_settling.noted.lock().clear();
+    let before: Vec<_> = std::fs::read_dir(&directory)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name())
+        .collect();
+    hold_layers(&node, &disk);
+    // Named as if a restore took it with a served disk.
+    let named = RemoteCheckpoint {
+        artifact_id: built,
+        ..remote
+    };
+    engine.core.disk_settling.recall(&named, &[disk]);
+    let report = engine.settle_disks(&|| false);
+    assert_eq!((report.laid, report.failed), (0, 0), "{report:?}");
+    *node.disk.0.lock() = pressed();
+    assert_eq!(engine.guard_disk().laid_evicted, 0);
+    let after: Vec<_> = std::fs::read_dir(&directory)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name())
+        .collect();
+    assert_eq!(before, after);
+    assert_eq!(ServedClosure::read(&directory).unwrap().unwrap(), served);
+}

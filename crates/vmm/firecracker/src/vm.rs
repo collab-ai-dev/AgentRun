@@ -97,6 +97,9 @@ pub(crate) struct VmState {
     pub unanswered: bool,
     /// Whether the restore advised reading a page at a time.
     pub advised_random: bool,
+    /// The layers a restore lent the VMM, which it maps guest memory from beside the base:
+    /// empty where it lent none, `None` where the driver does not know them (a VM it adopted).
+    pub mapped_layers: Option<Vec<crate::written::MappedSource>>,
 }
 
 /// The shared part of a handle.
@@ -111,6 +114,9 @@ pub(crate) struct VmInner {
     pub state: Mutex<VmState>,
     /// Whether the run directory went and the leaf was retired.
     pub released: AtomicBool,
+    /// Whether the driver sent the VMM its `SIGKILL`: a VMM that exited without one ended on its
+    /// own, and its log says why.
+    pub signalled: AtomicBool,
 }
 
 impl VmInner {
@@ -127,6 +133,17 @@ impl VmInner {
     /// Marks the VM released; answers whether this call is the first.
     pub fn release_once(&self) -> bool {
         !self.released.swap(true, Ordering::SeqCst)
+    }
+
+    /// Sends the VMM `SIGKILL`, marked first as the driver's own.
+    pub fn signal(&self) -> std::io::Result<()> {
+        self.signalled.store(true, Ordering::SeqCst);
+        self.process.kill()
+    }
+
+    /// Whether the driver sent the VMM its `SIGKILL`.
+    pub fn signalled(&self) -> bool {
+        self.signalled.load(Ordering::SeqCst)
     }
 }
 

@@ -21,6 +21,9 @@ sha2.workspace = true
 snafu.workspace = true
 tracing.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { workspace = true, features = ["fs"] }
+
 [dev-dependencies]
 agentrun-vmm-ir = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true

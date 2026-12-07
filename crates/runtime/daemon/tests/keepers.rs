@@ -1,7 +1,8 @@
 //! The keepers of the remote process's backings, over the simulated backend and a remote
 //! process that answers what the test says: a backing that ended ends its run with
-//! `backing_lost`; a backing no running execution holds is closed; a remote process that does
-//! not serve has nothing judged.
+//! `backing_lost`; a backing no execution of the node holds is closed, and one a start or a
+//! restore holds before its row runs is kept; a remote process that does not serve has nothing
+//! judged; a serving one is told the held manifests whole once.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -55,6 +56,9 @@ fn serve(
                 wire::request::Request::Close(close) => {
                     closes.lock().push(close);
                     wire::answer::Answer::Closed(wire::Closed {})
+                }
+                wire::request::Request::HeldManifests(update) => {
+                    wire::answer::Answer::HeldAt(update.at.unwrap_or_default())
                 }
                 other => panic!("an unexpected request {other:?}"),
             };
@@ -112,6 +116,47 @@ fn an_ended_backing_ends_its_run_and_an_unheld_one_is_closed() {
 }
 
 #[test]
+fn a_restore_s_backings_are_held_before_its_row_runs() {
+    let node = Node::new();
+    let running = node.create();
+    let generation = node.engine().get(running).unwrap().generation().0;
+    // The restore of `restoring` laid out its run on served devices; its VM may run on them
+    // while its row is not running yet. An earlier run of the same sandbox holds nothing.
+    let restoring = sandbox();
+    node.assembly.holding.lock().push((restoring, 2));
+    let dir = tempfile::Builder::new().prefix("kp").tempdir().unwrap();
+    let socket = dir.path().join("r.sock");
+    let closes = Arc::new(Mutex::new(Vec::new()));
+    let _server = serve(
+        socket.clone(),
+        wire::Phase::Serving,
+        vec![
+            summary(running, generation, false),
+            summary(restoring, 2, false),
+            summary(restoring, 1, false),
+        ],
+        Arc::clone(&closes),
+    );
+    let mut keepers = BackingKeepers::new(RemoteChannel::new(&socket), KeeperSettings::default());
+    let report = keepers.pass(node.engine(), tokio::time::Instant::now());
+    assert!(report.serving);
+    assert!(report.ended.is_empty());
+    let closed = closes.lock().clone();
+    assert_eq!(closed.len(), 1, "{closed:?}");
+    assert_eq!(closed[0].sandbox, restoring.to_string());
+    assert_eq!(closed[0].execution, 1);
+    assert_eq!(
+        node.engine().get(running).unwrap().state(),
+        NodeState::Running
+    );
+    // Once the run gives its backings back, they are closed as no execution's.
+    node.assembly.holding.lock().clear();
+    keepers.pass(node.engine(), tokio::time::Instant::now());
+    let closed = closes.lock().clone();
+    assert_eq!(closed.len(), 3, "{closed:?}");
+}
+
+#[test]
 fn a_remote_process_that_does_not_serve_has_nothing_judged() {
     let node = Node::new();
     let running = node.create();
@@ -144,4 +189,24 @@ fn a_remote_process_that_does_not_serve_has_nothing_judged() {
             .pass(node.engine(), tokio::time::Instant::now())
             .serving
     );
+}
+
+#[test]
+fn a_serving_remote_process_is_told_the_held_manifests_whole_once() {
+    let node = Node::new();
+    let dir = tempfile::Builder::new().prefix("kp").tempdir().unwrap();
+    let socket = dir.path().join("r.sock");
+    let closes = Arc::new(Mutex::new(Vec::new()));
+    let _server = serve(
+        socket.clone(),
+        wire::Phase::Serving,
+        Vec::new(),
+        Arc::clone(&closes),
+    );
+    let mut keepers = BackingKeepers::new(RemoteChannel::new(&socket), KeeperSettings::default());
+    let first = keepers.pass(node.engine(), tokio::time::Instant::now());
+    assert_eq!(first.told_held, Some(0));
+    // Told, with nothing learned since: the next pass tells nothing.
+    let second = keepers.pass(node.engine(), tokio::time::Instant::now());
+    assert_eq!(second.told_held, None);
 }

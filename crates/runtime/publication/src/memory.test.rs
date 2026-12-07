@@ -179,6 +179,49 @@ fn a_sealed_chain_is_checked_against_its_identity_subject_and_objects() {
 }
 
 #[test]
+fn a_recorded_order_is_a_document_of_its_own_over_the_same_objects() {
+    let root = tempfile::tempdir().unwrap();
+    let checkpoint = Checkpoint::new(root.path());
+    let store = PublicationStore::open(&root.path().join("published")).unwrap();
+    let memory = seed(&checkpoint, &store, Compression::Lz4).unwrap();
+    assert!(memory.document.prefetch.is_empty());
+    let order = vec![
+        PageRun {
+            first_page: 3,
+            pages: 2,
+        },
+        PageRun {
+            first_page: 0,
+            pages: 1,
+        },
+    ];
+    let recorded = with_prefetch(&store, memory.identity(), order.clone()).unwrap();
+    assert_ne!(recorded.identity(), memory.identity());
+    assert_eq!(recorded.document.prefetch, order);
+    assert_eq!(recorded.objects, memory.objects);
+    // The store holds it as a sealed chain of the same subject.
+    let sealed = sealed_chain(&store, recorded.identity(), checkpoint.artifact).unwrap();
+    assert_eq!(sealed.document.prefetch, order);
+    // Runs past the image, or that overlap, are refused.
+    let past = vec![PageRun {
+        first_page: PAGES,
+        pages: 1,
+    }];
+    assert!(with_prefetch(&store, memory.identity(), past).is_err());
+    let overlapping = vec![
+        PageRun {
+            first_page: 0,
+            pages: 2,
+        },
+        PageRun {
+            first_page: 1,
+            pages: 1,
+        },
+    ];
+    assert!(with_prefetch(&store, memory.identity(), overlapping).is_err());
+}
+
+#[test]
 fn a_memory_image_names_zstd_level_1_unless_it_names_another() {
     assert_eq!(Compression::MEMORY_DEFAULT, Compression::Zstd(1));
     for (text, compression) in [
@@ -269,6 +312,221 @@ fn a_lineage_whose_regions_disagree_with_its_size_is_refused() {
     );
 }
 
+/// Two layers a guest wrote over its memory device, newest `m1.cow`: pages 3 and 7 and one
+/// given back (9) in the older, 7 again and 100 in the newer.
+fn lay_served_layers(hold: &std::path::Path) {
+    use agentrun_cow::delta::ParentKind;
+    crate::testkit::sealed_delta(
+        hold,
+        "m0.cow",
+        ParentKind::DeviceDescriptor,
+        "memory.base",
+        crate::testkit::DISK,
+        &[(3, Some(0xC3)), (7, Some(0xC7)), (9, None)],
+    );
+    crate::testkit::sealed_delta(
+        hold,
+        "m1.cow",
+        ParentKind::SealedDelta,
+        "m0.cow",
+        crate::testkit::DISK,
+        &[(7, Some(0xD7)), (100, Some(0xE4))],
+    );
+}
+
+/// The layers of [`lay_served_layers`], laid once under `root`, encoded over `parent`.
+fn layers_over(
+    root: &std::path::Path,
+    store: &PublicationStore,
+    parent: ChainIdentity,
+    len: u64,
+    subject: ArtifactId,
+) -> Result<EncodedMemory> {
+    let hold = root.join("served-hold");
+    if !hold.exists() {
+        fs::create_dir_all(&hold).unwrap();
+        lay_served_layers(&hold);
+    }
+    encode_hold(root, store, parent, &hold, len, subject)
+}
+
+/// The layers `m1.cow` heads in `hold`, encoded over `parent`.
+fn encode_hold(
+    root: &std::path::Path,
+    store: &PublicationStore,
+    parent: ChainIdentity,
+    hold: &std::path::Path,
+    len: u64,
+    subject: ArtifactId,
+) -> Result<EncodedMemory> {
+    let base = root.join("memory.base");
+    fs::File::create(&base)
+        .unwrap()
+        .set_len(crate::testkit::DISK)
+        .unwrap();
+    let state = root.join("served.vmstate");
+    fs::write(&state, vec![0x77; 4096]).unwrap();
+    let regions = [Region { guest_base: 0, len }];
+    encode_layers_over(
+        store,
+        &LayersOver {
+            parent,
+            dir: hold,
+            head: "m1.cow",
+            base: &base,
+            regions: &regions,
+            vmm: VmmIdentity {
+                backend: "firecracker".to_owned(),
+                snapshot_format: "firecracker-14".to_owned(),
+                cpu_template: "T2S".to_owned(),
+            },
+            state: &state,
+            compression: Compression::MEMORY_DEFAULT,
+            subject,
+            producer: "agentrun-test 1",
+        },
+        &Stop::new(),
+    )
+}
+
+#[test]
+fn layers_over_a_served_chain_are_one_generation_over_it() {
+    let root = tempfile::tempdir().unwrap();
+    let checkpoint = Checkpoint::new(root.path());
+    let store = PublicationStore::open(&root.path().join("published")).unwrap();
+    let disk = crate::testkit::DISK;
+    let parent = lineage(&checkpoint, &store, disk, Compression::Lz4).unwrap();
+    let before = read_memory(parent.document.document(), &from_store(&store));
+    let subject = artifact();
+    let memory = layers_over(root.path(), &store, parent.identity(), disk, subject).unwrap();
+    let document = memory.document.document();
+    // The parent's generation, then one owning the four pages the layers own.
+    assert_eq!(document.generations.len(), 2);
+    assert_eq!(document.generations[1].owned_pages, 4);
+    assert_eq!(document.generations[1].zero_pages, 1);
+    assert_eq!(document.subject, subject);
+    assert_eq!(document.vmm.backend, "firecracker");
+    let mut expected = before;
+    for (page, byte) in [(3u64, 0xC3u8), (7, 0xD7), (100, 0xE4)] {
+        let at = (page * PAGE) as usize;
+        expected[at..at + PAGE as usize].fill(byte);
+    }
+    let at = (9 * PAGE) as usize;
+    expected[at..at + PAGE as usize].fill(0);
+    assert_eq!(read_memory(document, &from_store(&store)), expected);
+    assert!(memory.objects.iter().all(|o| store.holds(&o.name, o.size)));
+    assert!(holds_whole(&store, memory.identity(), 0).unwrap());
+}
+
+/// A layer over a remote part of `part`'s generation 0 in `hold`: the part's descriptor
+/// `p.cow`, owning every page, and `m1.cow` over it, owning pages 7 and 100.
+fn lay_over_a_part(hold: &std::path::Path, part: ChainIdentity) {
+    use agentrun_cow::delta::{
+        DeltaHeader, FlushPolicy, ParentKind, PartKind, PayloadCache, RemotePart,
+    };
+    let disk = crate::testkit::DISK;
+    let header = DeltaHeader {
+        size: disk,
+        sealed: true,
+        parent_kind: ParentKind::RawFile,
+        parent_name: "memory.base".to_owned(),
+        flush_policy: FlushPolicy::Order,
+        payload_cache: PayloadCache::PageCache,
+        level: 0,
+        part_kind: PartKind::RemoteDescriptor,
+        allocate_ahead: 0,
+        rebase: false,
+        remote: Some(RemotePart {
+            digest: *part.as_bytes(),
+            first: 0,
+            last: 0,
+        }),
+    };
+    let mut map = agentrun_cow::OwnershipMap::new(disk).unwrap();
+    map.set_range(0..disk / PAGE, agentrun_cow::Ownership::Data)
+        .unwrap();
+    agentrun_cow::file::write_descriptor(&hold.join("p.cow"), &header, &map).unwrap();
+    crate::testkit::sealed_delta(
+        hold,
+        "m1.cow",
+        ParentKind::SealedDelta,
+        "p.cow",
+        disk,
+        &[(7, Some(0xD7)), (100, Some(0xE4))],
+    );
+}
+
+#[test]
+fn layers_over_a_part_of_the_parent_s_newest_generations_stop_at_the_part() {
+    let root = tempfile::tempdir().unwrap();
+    let checkpoint = Checkpoint::new(root.path());
+    let store = PublicationStore::open(&root.path().join("published")).unwrap();
+    let disk = crate::testkit::DISK;
+    let parent = lineage(&checkpoint, &store, disk, Compression::Lz4).unwrap();
+    let before = read_memory(parent.document.document(), &from_store(&store));
+    let hold = root.path().join("part-hold");
+    fs::create_dir_all(&hold).unwrap();
+    lay_over_a_part(&hold, parent.identity());
+    let memory = encode_hold(
+        root.path(),
+        &store,
+        parent.identity(),
+        &hold,
+        disk,
+        artifact(),
+    )
+    .unwrap();
+    // The part's pages are the parent's: the new generation owns only the layer's two.
+    let document = memory.document.document();
+    assert_eq!(document.generations.len(), 2);
+    assert_eq!(document.generations[1].owned_pages, 2);
+    let mut expected = before;
+    for (page, byte) in [(7u64, 0xD7u8), (100, 0xE4)] {
+        let at = (page * PAGE) as usize;
+        expected[at..at + PAGE as usize].fill(byte);
+    }
+    assert_eq!(read_memory(document, &from_store(&store)), expected);
+
+    // A part of another chain is no part of the parent: the layers are refused.
+    let other = root.path().join("other-hold");
+    fs::create_dir_all(&other).unwrap();
+    lay_over_a_part(&other, ChainIdentity::of_bytes(b"another chain"));
+    let error = encode_hold(
+        root.path(),
+        &store,
+        parent.identity(),
+        &other,
+        disk,
+        artifact(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, crate::PublicationError::Refused { .. }),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn layers_over_a_chain_the_store_lacks_or_of_another_size_are_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let checkpoint = Checkpoint::new(root.path());
+    let store = PublicationStore::open(&root.path().join("published")).unwrap();
+    let disk = crate::testkit::DISK;
+    let parent = lineage(&checkpoint, &store, disk, Compression::Lz4).unwrap();
+    let missing = ChainIdentity::of_bytes(b"a chain no store holds");
+    let error = layers_over(root.path(), &store, missing, disk, artifact()).unwrap_err();
+    assert!(
+        matches!(error, crate::PublicationError::Gone { .. }),
+        "{error:?}"
+    );
+    let error =
+        layers_over(root.path(), &store, parent.identity(), disk / 2, artifact()).unwrap_err();
+    assert!(
+        matches!(error, crate::PublicationError::Refused { .. }),
+        "{error:?}"
+    );
+}
+
 /// A file of `pages` pages at their offsets: each `(page, byte)` written whole, the rest holes.
 fn round_file(path: &std::path::Path, pages: u64, written: &[(u64, u8)]) {
     use std::os::unix::fs::FileExt;
@@ -296,6 +554,7 @@ fn over<'a>(
         producer: "agentrun-test 1",
         reserve: 1,
         owned: None,
+        lineage: false,
     }
 }
 
@@ -416,4 +675,101 @@ fn a_generation_past_the_deepest_or_of_another_checkpoint_is_refused() {
         encode_over(&store, &other, &Stop::new()),
         Err(crate::PublicationError::Refused { .. })
     ));
+}
+
+#[test]
+fn a_first_round_lies_over_the_chain_of_another_checkpoint_of_its_tenant() {
+    let root = tempfile::tempdir().unwrap();
+    let checkpoint = Checkpoint::new(root.path());
+    let store = PublicationStore::open(&root.path().join("published")).unwrap();
+    // The chain the guest was restored from, named for its own checkpoint.
+    let restored = seed(&checkpoint, &store, Compression::Lz4).unwrap();
+    let parent = restored.identity();
+    let mut expected = read_memory(restored.document.document(), &from_store(&store));
+    // The handoff's checkpoint, of the same tenant.
+    let subject = artifact();
+    let file = root.path().join("1.memory");
+    round_file(&file, PAGES, &[(1, 0x11), (6, 0x66)]);
+    let named: Vec<std::ops::Range<u64>> = vec![
+        std::ops::Range {
+            start: PAGE,
+            end: 2 * PAGE,
+        },
+        std::ops::Range {
+            start: 6 * PAGE,
+            end: 7 * PAGE,
+        },
+    ];
+    let first = GenerationOver {
+        owned: Some(&named[..]),
+        ..over(&file, Some(parent), subject)
+    };
+    assert!(
+        matches!(
+            encode_over(&store, &first, &Stop::new()),
+            Err(crate::PublicationError::Refused { .. })
+        ),
+        "another checkpoint's chain is a parent only as the lineage"
+    );
+    let one = encode_over(
+        &store,
+        &GenerationOver {
+            lineage: true,
+            ..first.clone()
+        },
+        &Stop::new(),
+    )
+    .unwrap();
+    let document = one.document.document();
+    assert_eq!(document.subject, subject);
+    assert_eq!(document.generations.len(), 2);
+    assert_eq!(
+        document.vmm.backend, "firecracker",
+        "the parent's VMM stands"
+    );
+    assert_eq!(document.state.size, 8192);
+    expected[PAGE as usize..(2 * PAGE) as usize].fill(0x11);
+    expected[(6 * PAGE) as usize..(7 * PAGE) as usize].fill(0x66);
+    assert_eq!(read_memory(document, &from_store(&store)), expected);
+
+    // Another tenant's chain is no lineage.
+    let elsewhere = ArtifactId::new_v7(
+        false,
+        agentrun_identity::TenantId::parse("t9z8y7x6").unwrap(),
+    );
+    assert!(matches!(
+        encode_over(
+            &store,
+            &GenerationOver {
+                lineage: true,
+                ..over(&file, Some(parent), elsewhere)
+            },
+            &Stop::new()
+        ),
+        Err(crate::PublicationError::Refused { .. })
+    ));
+}
+
+#[test]
+fn a_chain_is_held_whole_only_with_every_object_and_room_over_it() {
+    let root = tempfile::tempdir().unwrap();
+    let checkpoint = Checkpoint::new(root.path());
+    let store = PublicationStore::open(&root.path().join("published")).unwrap();
+    let encoded = seed(&checkpoint, &store, Compression::Lz4).unwrap();
+    let chain = encoded.identity();
+    assert!(holds_whole(&store, chain, 2).unwrap());
+    assert!(
+        !holds_whole(&store, chain, usize::from(MAX_GENERATION_DEPTH)).unwrap(),
+        "no room for the generations over it"
+    );
+    let unknown = ChainIdentity::from_bytes([7; 32]);
+    assert!(!holds_whole(&store, unknown, 2).unwrap());
+    let document = ObjectName::Content(ObjectDigest::from_bytes(*chain.as_bytes()));
+    let object = encoded
+        .objects
+        .iter()
+        .find(|o| o.size > 0 && o.name != document)
+        .unwrap();
+    fs::remove_file(store.object_path(&object.name)).unwrap();
+    assert!(!holds_whole(&store, chain, 2).unwrap());
 }

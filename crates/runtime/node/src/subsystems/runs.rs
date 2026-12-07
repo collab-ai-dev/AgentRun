@@ -30,7 +30,7 @@ use std::path::Path;
 
 use agentrun_chains::DiskChain;
 use agentrun_chains::index::maps;
-use agentrun_cow::delta::{BLOCK, Ownership, OwnershipMap};
+use agentrun_cow::delta::{BLOCK, Ownership, OwnershipMap, PartKind};
 use agentrun_cow::{Run, RunSource, RunTable};
 
 /// The fewest runs a cap allows: every memory up to 4 GiB.
@@ -147,12 +147,41 @@ fn spans_of(maps: &[&OwnershipMap], blocks: u64, base: Option<&BaseData<'_>>) ->
     spans
 }
 
+pub use agentrun_cow::Packing;
+
+/// Where a layer's runs map it: a layer holding its payload at an offset, or a remote part's
+/// device at each page's place in its packing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// The layer's payload begins at this byte of its file.
+    Payload(u64),
+    /// The part's device, packed.
+    Packed(Packing),
+}
+
 /// Derives the run table of `maps` (newest first) over a memory file of `file_size` bytes,
 /// each layer's runs mapping it at `payload_offsets[k - 1] + first`. Zero runs apart only by
 /// holes of the base join where the base's data blocks `base` are known.
 pub fn derive_over(
     maps: &[OwnershipMap],
     payload_offsets: &[u64],
+    file_size: u64,
+    base: Option<&[Range<u64>]>,
+) -> RunTable {
+    let places: Vec<Place> = payload_offsets
+        .iter()
+        .copied()
+        .map(Place::Payload)
+        .collect();
+    derive_placed(maps, &places, file_size, base)
+}
+
+/// Derives the run table of `maps` (newest first) over a memory file of `file_size` bytes, each
+/// layer's runs mapping it where `places[k - 1]` puts them. Zero runs apart only by holes of the
+/// base join where the base's data blocks `base` are known.
+pub fn derive_placed(
+    maps: &[OwnershipMap],
+    places: &[Place],
     file_size: u64,
     base: Option<&[Range<u64>]>,
 ) -> RunTable {
@@ -172,15 +201,21 @@ pub fn derive_over(
                     offset: 0,
                 },
                 Kind::Layer(layer) => {
-                    let base = payload_offsets
-                        .get(usize::try_from(layer - 1).unwrap_or(usize::MAX))
-                        .copied()
-                        .unwrap_or(0);
+                    // A span of one layer lies within one range the layer owns: a part's
+                    // device holds it whole, from the range's packed place on.
+                    let offset = match places.get(usize::try_from(layer - 1).unwrap_or(usize::MAX))
+                    {
+                        Some(Place::Payload(base)) => base + first,
+                        Some(Place::Packed(packing)) => {
+                            packing.device_block(span.start).unwrap_or(0) * BLOCK
+                        }
+                        None => first,
+                    };
                     Run {
                         first,
                         length,
                         source: RunSource::Layer(layer),
-                        offset: base + first,
+                        offset,
                     }
                 }
             }
@@ -199,7 +234,8 @@ pub fn derive(maps: &[OwnershipMap], payload_offsets: &[u64], file_size: u64) ->
 }
 
 /// The run table of the memory chain `head` heads in `dir`, over a base whose data blocks are
-/// `base` where known, and the names of its layers newest first.
+/// `base` where known, and the names of its layers newest first. A remote part's descriptor
+/// maps its device at its packing.
 pub fn of_chain(
     dir: &Path,
     head: &str,
@@ -207,13 +243,17 @@ pub fn of_chain(
 ) -> agentrun_chains::Result<(RunTable, Vec<String>, DiskChain)> {
     let chain = DiskChain::from_head(dir, head)?;
     let layer_maps = maps(&chain)?;
-    let offsets: Vec<u64> = chain
+    let places: Vec<Place> = chain
         .sealed()
         .iter()
-        .map(|sealed| sealed.header.payload_offset())
+        .zip(&layer_maps)
+        .map(|(sealed, map)| match sealed.header.part_kind {
+            PartKind::Payload => Place::Payload(sealed.header.payload_offset()),
+            PartKind::RemoteDescriptor => Place::Packed(Packing::of(map)),
+        })
         .collect();
     let names = chain.sealed().iter().map(|s| s.name.clone()).collect();
-    let table = derive_over(&layer_maps, &offsets, chain.size(), base);
+    let table = derive_placed(&layer_maps, &places, chain.size(), base);
     Ok((table, names, chain))
 }
 

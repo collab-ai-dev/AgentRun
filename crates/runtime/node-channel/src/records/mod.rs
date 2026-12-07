@@ -1,13 +1,14 @@
 //! The remote channel's records: what the remote process keeps verbatim and the control process
 //! reads or sends as JSON. A backing's specification, owner and device; a fill's and a
-//! flatten's job and outcome; the reads of one named peer. Both ends of the channel decode one
-//! definition of each.
+//! flatten's job and outcome; the reads of one named peer; the discovery records the remote
+//! process states. Both ends of the channel decode one definition of each.
 //!
 //! Each record that carries a version names the channel version that wrote it
 //! ([`RecordVersion`]); a reader of one major reads a record of its own major, skipping fields
 //! it does not know.
 
 pub mod backing;
+pub mod discovery;
 pub mod jobs;
 pub mod peer;
 

@@ -41,7 +41,7 @@ use agentrun_vmm_driver::{
     BalloonRequest, Capture, CaptureForm, CaptureRequest, Checkpointed, CreateRequest, Driver,
     DriverError, Ended, ExitStatus, ExitWatch, HandleBack, MemorySource, MetricSample, ProbeLine,
     ProbeReport, ResizeRequest, Resized, RestoreRequest, Result, RootCut, Round, RoundRequest,
-    SnapshotDescription, StartRequest, VmShape, VmUsage,
+    ShedRequest, SnapshotDescription, StartRequest, VmShape, VmUsage,
 };
 use agentrun_vmm_ir::{
     CapabilityMatrix, HostPath, HostProofs, MemoryState, OwnerManifest, RestoreFormatKey,
@@ -87,6 +87,8 @@ pub struct FirecrackerDriver {
     template_bodies: RwLock<HashMap<ObjectDigest, serde_json::Value>>,
     data_runs: DataRunCache,
     unanswered: AtomicU32,
+    /// The read-ahead of the flat memory images restores map.
+    read_ahead: agentrun_vmm_driver::read_ahead::ReadAhead,
     background: Arc<Background>,
     slow: SlowSteps,
     /// The proofs the node gave: the start's capabilities, then what its start-up proofs found.
@@ -204,6 +206,7 @@ impl FirecrackerDriver {
             format_key,
             data_runs: DataRunCache::new(),
             unanswered: AtomicU32::new(0),
+            read_ahead: agentrun_vmm_driver::read_ahead::ReadAhead::new(config.burst_restores_at),
             slow: SlowSteps::new(),
             proofs: RwLock::new(config.features.proofs),
             taken: Mutex::new(HashMap::new()),
@@ -580,8 +583,10 @@ impl FirecrackerDriver {
                 saved_limits: None,
                 unanswered: false,
                 advised_random: false,
+                mapped_layers: Some(Vec::new()),
             }),
             released: std::sync::atomic::AtomicBool::new(false),
+            signalled: std::sync::atomic::AtomicBool::new(false),
         }))
     }
 
@@ -795,7 +800,7 @@ impl FirecrackerDriver {
         };
         let description = start.description.clone();
         // The line is bounded before the VM takes a process.
-        plan::kernel_command_line(&description, request.boot_args)
+        plan::kernel_command_line(&description, request.boot_args, &request.boot_line)
             .map_err(|error| DriverError::unsupported("create", error.to_string()))?;
         let template = {
             let templates = self.templates.read().map_err(|_| poisoned())?;
@@ -832,6 +837,7 @@ impl FirecrackerDriver {
                 description: &description,
                 kernel: kernel.as_str(),
                 boot_args: request.boot_args,
+                boot_line: request.boot_line,
                 cpu_template: template.as_ref(),
                 track_dirty_pages: self.tracking(false),
                 drives: self.drive_options(),
@@ -975,7 +981,8 @@ impl FirecrackerDriver {
                 ));
             }
         };
-        let pagemap = self.config.features.pagemap;
+        // Pagemap takes a VM's written pages only where it loads with tracking on.
+        let pagemap = self.config.features.pagemap && self.tracking(layered);
         let written = Some(if pagemap {
             WrittenPages::Pagemap
         } else {
@@ -1070,6 +1077,12 @@ impl FirecrackerDriver {
             }
         } else {
             None
+        };
+        // What the VMM maps from each lent layer, read before it is lent; a layer that cannot
+        // be read leaves them unknown.
+        inner.state.lock().mapped_layers = match &lent {
+            Some(lent) => lent.sources().ok(),
+            None => Some(Vec::new()),
         };
         let calls = plan::restore_calls(&RestoreInputs {
             description: &description,
@@ -1425,19 +1438,8 @@ impl Driver for FirecrackerDriver {
     }
 
     fn read_ahead(&self, image: &Path, runs: &[agentrun_vmm_driver::ByteRun]) {
-        #[cfg(target_os = "linux")]
-        if let Ok(file) = fs::File::open(image) {
-            for run in runs.iter().take(1024) {
-                let _ = rustix::fs::fadvise(
-                    &file,
-                    run.offset,
-                    std::num::NonZeroU64::new(run.len),
-                    rustix::fs::Advice::WillNeed,
-                );
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        let _ = (image, runs);
+        self.read_ahead
+            .start(image, runs, self.unanswered.load(Ordering::Relaxed));
     }
 
     fn reconnect_io(&self, op: OperationId, vm: &FirecrackerVm) -> Result<()> {
@@ -1540,8 +1542,7 @@ impl Driver for FirecrackerDriver {
             return Ok(());
         }
         vm.inner
-            .process
-            .kill()
+            .signal()
             .map_err(|error| host_error("end", Disposition::Indeterminate, "send SIGKILL", error))
     }
 
@@ -1561,18 +1562,22 @@ impl Driver for FirecrackerDriver {
         let _ = op;
         let inner = Arc::clone(&vm.inner);
         if let Some(status) = inner.process.exit().status() {
-            warn_tail(
-                &inner.backend_id.to_string(),
-                "a kill found the VMM exited",
-                &inner.run_dir.vmm_log(),
-            );
+            // A VMM that `end` signalled and that died of it exited as asked; any other exit
+            // says why in its log.
+            if !(inner.signalled() && status == ExitStatus::KILLED) {
+                warn_tail(
+                    &inner.backend_id.to_string(),
+                    "a kill found the VMM exited",
+                    &inner.run_dir.vmm_log(),
+                );
+            }
             self.release(&inner, false);
             return Ok(Ended {
                 status,
                 already_exited: true,
             });
         }
-        if let Err(error) = inner.process.kill()
+        if let Err(error) = inner.signal()
             && inner.process.exit().status().is_none()
         {
             return Err(HandleBack::keep(
@@ -1623,7 +1628,7 @@ impl Driver for FirecrackerDriver {
             }
             Err(error) => return Err(HandleBack::keep(vm, error)),
         };
-        if let Err(error) = inner.process.kill()
+        if let Err(error) = inner.signal()
             && inner.process.exit().status().is_none()
         {
             let disposition = match self.move_off_sealed(&inner) {
@@ -1821,6 +1826,38 @@ impl Driver for FirecrackerDriver {
             })
     }
 
+    fn shed(&self, op: OperationId, vm: &FirecrackerVm, request: ShedRequest) -> Result<()> {
+        let _ = op;
+        {
+            let state = vm.inner.state.lock();
+            if !state.manifest.spec.spec().free_page_hinting {
+                return Err(DriverError::unsupported(
+                    "shed",
+                    "the VM's balloon hints no free pages",
+                ));
+            }
+            // A restored guest's pages are its checkpoint's: no hinting reaches it.
+            if !matches!(state.manifest.memory, MemoryState::Booted { .. }) {
+                return Err(DriverError::unsupported(
+                    "shed",
+                    "a restored guest takes no hinting run",
+                ));
+            }
+            if state.phase != Phase::Running {
+                return Err(DriverError::failed(
+                    "shed",
+                    Disposition::NotApplied,
+                    "the guest's vCPUs do not run",
+                ));
+            }
+        }
+        let calls = crate::hinting::ApiHinting {
+            api: vm.inner.api(),
+            bound: self.config.timeouts.control,
+        };
+        crate::hinting::run(&calls, request.deadline, crate::hinting::HINTING_POLL)
+    }
+
     fn resize(
         &self,
         op: OperationId,
@@ -1905,8 +1942,10 @@ impl Driver for FirecrackerDriver {
                 saved_limits: None,
                 unanswered: false,
                 advised_random: false,
+                mapped_layers: None,
             }),
             released: std::sync::atomic::AtomicBool::new(false),
+            signalled: std::sync::atomic::AtomicBool::new(false),
         });
         let phase = match self.instance_state(&inner).as_deref() {
             Some(InstanceInfo::RUNNING) => Phase::Running,

@@ -76,9 +76,16 @@ async fn a_close_or_a_flush_while_recovering_is_refused_retryably() {
         refused(&answer_of(&service, close.clone()).await),
         Some(true)
     );
+    // An unspecified kind is the memory backing.
     let flush = request::Request::FlushMemory(wire::FlushMemory {
         sandbox: sandbox().to_string(),
         execution: 1,
+        kind: wire::BackingKind::Unspecified as i32,
+    });
+    let flush_root = request::Request::FlushMemory(wire::FlushMemory {
+        sandbox: sandbox().to_string(),
+        execution: 1,
+        kind: wire::BackingKind::Rootfs as i32,
     });
     assert_eq!(
         refused(&answer_of(&service, flush.clone()).await),
@@ -90,6 +97,7 @@ async fn a_close_or_a_flush_while_recovering_is_refused_retryably() {
         answer::Answer::Closed(_)
     ));
     assert_eq!(refused(&answer_of(&service, flush).await), Some(false));
+    assert_eq!(refused(&answer_of(&service, flush_root).await), Some(false));
 }
 
 #[tokio::test]

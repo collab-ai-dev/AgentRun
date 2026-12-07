@@ -746,7 +746,10 @@ impl VmmHost for NodeHost {
         if self.config.change_owners {
             std::os::unix::fs::lchown(path, None, Some(self.config.account.group_gid))?;
         }
-        fs::set_permissions(path, fs::Permissions::from_mode(0o640))
+        // The group reads it; the owner writes it only where it wrote it before: a sealed file
+        // stays without a write bit, which marks it as one that never changes.
+        let owner_writes = fs::metadata(path)?.permissions().mode() & 0o200;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o440 | owner_writes))
     }
 
     fn retire(&self, leaf: CgroupLeaf, killed: bool) {

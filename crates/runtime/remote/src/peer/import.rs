@@ -45,7 +45,7 @@ pub const PEER_EXTENT: u64 = 4 << 20;
 pub const PEER_FETCHES: usize = 2;
 
 /// The marker a cancel leaves in an attempt's directory.
-pub const CANCELLED: &str = "cancelled";
+pub const CANCELLED: &str = agentrun_node_channel::records::peer::IMPORT_CANCELLED;
 /// The request an attempt is bound to.
 pub const ORDER: &str = "order.json";
 
@@ -222,7 +222,10 @@ impl PeerImports {
                     false,
                 ));
             }
-            let document = self.document(peer, &digest, left, until).await?;
+            // An import has other holders, and the origin, to try: a busy answer is its own.
+            let document = self
+                .document(peer, &digest, left, until, Instant::now())
+                .await?;
             fetched_bytes += document.len() as u64;
             document_bytes += document.len() as u64;
             write_file(dir.join("documents").join(hex_digest(&digest)), document).await?;
@@ -357,16 +360,18 @@ impl PeerImports {
         Ok(())
     }
 
+    /// Reads one document from `peer`, asking again while it answers busy until `busy_until`
+    /// (an instant already past asks once).
     async fn document(
         &self,
         peer: &PeerEndpoint,
         digest: &ObjectDigest,
         maximum: u64,
         until: Instant,
+        busy_until: Instant,
     ) -> Result<Bytes> {
-        let document = self
-            .client
-            .document(
+        let document = while_busy(busy_until, || {
+            self.client.document(
                 peer,
                 DocumentRead {
                     version: version(),
@@ -377,8 +382,9 @@ impl PeerImports {
                 },
                 until,
             )
-            .await
-            .map_err(RemoteError::from)?;
+        })
+        .await
+        .map_err(RemoteError::from)?;
         let hashed: [u8; 32] = Sha256::digest(&document).into();
         if hashed != *digest.as_bytes() {
             return Err(RemoteError::refused(
@@ -401,8 +407,17 @@ impl PeerImports {
         let _turn = tokio::time::timeout_at(until, Arc::clone(&self.fetches).acquire_owned())
             .await
             .map_err(|_| RemoteError::refused("the fetch's deadline passed", true))?;
-        self.document(&peer, &request.digest, request.maximum_bytes, until)
-            .await
+        // A round's fetch has no other holder to try: a provider whose view of the members
+        // trails the cell is asked again for a while.
+        let busy_until = until.min(Instant::now() + BUSY_WAIT_MOST);
+        self.document(
+            &peer,
+            &request.digest,
+            request.maximum_bytes,
+            until,
+            busy_until,
+        )
+        .await
     }
 
     /// Fetches into `store` the objects of `request` it does not hold complete.
@@ -542,6 +557,37 @@ enum Linking {
 
 /// Links the complete local copy of `object` at `target` under a private name, copying across
 /// filesystems; `false` where the node holds none.
+/// How long an object's range read answered busy waits before it asks again.
+const BUSY_PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// The longest pause between two asks of a read answered busy.
+const BUSY_PAUSE_MOST: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How long a round's document read asks again while answered busy: a little over two
+/// refreshes of a provider's view of the members (asked of the cell every 2 s).
+pub(crate) const BUSY_WAIT_MOST: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Runs `read` again while the peer answers busy, the pause doubling from [`BUSY_PAUSE`] to
+/// [`BUSY_PAUSE_MOST`], as long as the next ask would start before `until`: a busy answer (the
+/// peer's view of the members trails the cell, or its share for this consumer is spent) can be
+/// answered later. Any other answer is the read's.
+async fn while_busy<T, F, Fut>(until: Instant, mut read: F) -> std::result::Result<T, PeerFailure>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::result::Result<T, PeerFailure>>,
+{
+    let mut pause = BUSY_PAUSE;
+    loop {
+        match read().await {
+            Err(PeerFailure::Busy) if Instant::now() + pause < until => {
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(BUSY_PAUSE_MOST);
+            }
+            answer => return answer,
+        }
+    }
+}
+
 fn link_held(dirs: &[PathBuf], object: &SizedDigest, target: &Path) -> bool {
     let name = ObjectName::Content(object.digest).to_string();
     for dir in dirs {
@@ -607,7 +653,7 @@ async fn fetch_object(
             Ok(bytes) => bytes,
             Err(PeerFailure::Busy) => {
                 drop(turn);
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                tokio::time::sleep(BUSY_PAUSE).await;
                 continue;
             }
             Err(failure) => {

@@ -56,7 +56,7 @@ pub const DESCRIPTORS_PER_SANDBOX: u64 = 128;
 pub const DESCRIPTORS_BESIDES: u64 = 4_096;
 /// How often the shared state is probed.
 pub const PROBE_INTERVAL: Duration = Duration::from_secs(1);
-/// How often discovery records are reloaded.
+/// How often discovery records are reloaded with no wake of their directory.
 pub const DISCOVERY_RELOAD: Duration = Duration::from_secs(2);
 /// How long a stop gives fetches.
 pub const STOP_FETCHES: Duration = Duration::from_secs(2);
@@ -286,9 +286,12 @@ pub fn refuse_other_major(system_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The discovery records the control process writes for this process, reloaded every 2 s.
+/// The discovery records the control process writes for this process, reloaded on a wake of
+/// their directory and every 2 s, and the directory where this process states its own.
 #[derive(Debug, Clone)]
 pub struct DiscoveryRecords {
+    /// The run directory.
+    pub run_dir: PathBuf,
     /// `remote.range-members.json`.
     pub members: PathBuf,
     /// `remote.range-policy.json`.
@@ -301,6 +304,7 @@ impl DiscoveryRecords {
     /// The records under `run_dir`.
     pub fn under(run_dir: &Path) -> Self {
         DiscoveryRecords {
+            run_dir: run_dir.to_owned(),
             members: run_dir.join("remote.range-members.json"),
             policy: run_dir.join("remote.range-policy.json"),
             hints: run_dir.join("remote.range-hints.json"),
@@ -374,6 +378,10 @@ pub fn apply_hints(engine: &Engine, bytes: &[u8]) -> usize {
                 })
             })
             .collect();
+        // A digest hinted is no longer an interest to post.
+        if !holders.is_empty() {
+            discovery.forget_interest(&digest);
+        }
         discovery.apply_hints(digest, holders, now);
         applied += 1;
     }
@@ -391,6 +399,11 @@ pub struct ProcessParts {
     pub members: Option<Arc<MemberView>>,
     pub admission: Option<ProviderAdmission>,
     pub discovery: Option<DiscoveryRecords>,
+    /// The directories whose objects the provider inventory finds complete.
+    pub inventory_dirs: Vec<PathBuf>,
+    /// The directories the provider serves chain documents and publication roots from.
+    pub inventory_documents: Vec<PathBuf>,
+    pub inventory_roots: Vec<PathBuf>,
     /// The stores whose filesystems are measured, and how often.
     pub measured: Vec<Arc<StoreDirs>>,
     pub measure_every: Duration,
@@ -449,6 +462,24 @@ impl RemoteProcess {
             )));
         }
         if let Some(records) = parts.discovery {
+            let generation = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| {
+                    u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+                });
+            tasks.push(tokio::spawn(crate::inventory::state(
+                crate::inventory::InventoryParts {
+                    service: Arc::clone(&service),
+                    engine: engine.clone(),
+                    admission: parts.admission.clone(),
+                    dirs: parts.inventory_dirs,
+                    documents: parts.inventory_documents,
+                    roots: parts.inventory_roots,
+                    run_dir: records.run_dir.clone(),
+                    generation,
+                },
+                stop.clone(),
+            )));
             tasks.push(tokio::spawn(reload(
                 records,
                 parts.members,
@@ -537,9 +568,17 @@ async fn reload(
     let mut stamps = [FileStamp::default(); 3];
     let mut tick = tokio::time::interval(DISCOVERY_RELOAD);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let names: Vec<String> = [&records.members, &records.policy, &records.hints]
+        .iter()
+        .filter_map(|path| path.file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut wake = crate::wake::DirWake::new(&records.run_dir, &names);
     loop {
         tokio::select! {
             _ = tick.tick() => {}
+            () = wake.woken() => {}
             () = stop.cancelled() => return,
         }
         let paths = [
@@ -576,7 +615,10 @@ async fn reload(
                 }
                 _ => {
                     if let Some(engine) = &engine {
-                        apply_hints(engine, &bytes);
+                        let hinted = apply_hints(engine, &bytes);
+                        if hinted > 0 {
+                            tracing::info!(hinted, "the range hints are applied");
+                        }
                     }
                 }
             }

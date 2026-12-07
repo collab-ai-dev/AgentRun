@@ -65,6 +65,12 @@ fn a_reused_thread_reads_its_clocks_from_its_base() {
 
 #[test]
 fn an_execute_only_program_is_checked_through_its_path_descriptor_and_reopened() {
+    if let Some(call) = sys::unserved_call() {
+        eprintln!(
+            "skipped: this host answers ENOSYS to `{call}`, a call of every kernel the sentry runs on; a translator of x86-64 code (Rosetta) answers so"
+        );
+        return;
+    }
     let dir = scratch("exec-only");
     let prog = dir.join("prog");
     std::fs::write(&prog, b"\x7fELF-not-really").unwrap();
@@ -101,6 +107,12 @@ fn an_execute_only_program_is_checked_through_its_path_descriptor_and_reopened()
 
 #[test]
 fn a_program_with_no_execute_right_answers_the_guests_error() {
+    if let Some(call) = sys::unserved_call() {
+        eprintln!(
+            "skipped: this host answers ENOSYS to `{call}`, a call of every kernel the sentry runs on; a translator of x86-64 code (Rosetta) answers so"
+        );
+        return;
+    }
     let dir = scratch("no-exec");
     let prog = dir.join("prog");
     std::fs::write(&prog, b"#!/bin/sh\n").unwrap();

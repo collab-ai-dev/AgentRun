@@ -2,6 +2,9 @@ use agentrun_artifact_format::PageRun;
 
 use super::*;
 use crate::chain::tests::{chain, layered};
+use crate::fetch::tests::{data, zfile};
+use agentrun_layer_codec::ZFile;
+use agentrun_remote_reads::ObjectRef;
 
 fn runs(list: &[(u64, u64)]) -> Vec<PageRun> {
     list.iter()
@@ -63,4 +66,39 @@ fn the_budget_cuts_the_last_run() {
     let plan = playback_plan(Playback::Recorded, &c, &prefetch, 0, true);
     assert_eq!(plan, vec![0..200, 500..900]);
     assert_eq!(windows(&plan), vec![0..200, 500..756, 756..900]);
+}
+
+#[test]
+fn a_plan_lies_in_its_generations_data_objects() {
+    // The base's 8 data pages are raw; the layer's 2 data pages are a ZFile of one frame.
+    let c = layered();
+    let base = PageFetch::Raw {
+        object: ObjectRef::new(crate::fetch::tests::name(1), 8 * PAGE_SIZE),
+    };
+    let (file, _) = zfile(&data(2));
+    let layer = PageFetch::Zfile {
+        object: ObjectRef::new(crate::fetch::tests::name(2), file.len() as u64),
+        zfile: ZFile::open(file.as_slice()).unwrap(),
+    };
+    let fetches = [base, layer];
+    let fetch_of = |generation: usize| fetches.get(generation);
+    let frame = fetches[1].object_range(0, 1).unwrap();
+    assert_eq!(
+        fetches[1].object_range(1, 1),
+        Some(frame.clone()),
+        "both pages lie in one frame"
+    );
+    // Page 2 is the layer's, 3 reads as zero, 0..2 and 4 are the base's: plan order is kept,
+    // and touching pieces of one object are one range.
+    assert_eq!(
+        plan_extents(&c, fetch_of, &[4..5, 0..4]),
+        vec![
+            (0, 4 * PAGE_SIZE..5 * PAGE_SIZE),
+            (0, 0..2 * PAGE_SIZE),
+            (1, frame),
+        ]
+    );
+    assert_eq!(fetches[0].object_range(7, 2), None, "past the data");
+    assert_eq!(PageFetch::Empty.object_range(0, 1), None);
+    assert!(plan_extents(&c, |_| None, &[0..4, 4..8]).is_empty());
 }

@@ -15,6 +15,7 @@ fn translation<'a>(run_dir: &'a Path) -> Translation<'a> {
         kernel: Some(Path::new("/k/vmlinux")),
         firmware: None,
         boot_args: "console=off panic=1",
+        boot_line: BootLine::default(),
         cpu_profile: None,
         max_phys_bits: Some(46),
         disk_queues: 4,
@@ -85,15 +86,59 @@ fn pmem_lowers_and_limits_translate() {
 #[test]
 fn the_command_line_is_bounded_and_ordered() {
     let description = VmDescription::new(resizable_spec("/c").unwrap()).unwrap();
-    let line = kernel_cmdline(&description, "console=off").unwrap();
+    let line = kernel_cmdline(&description, "console=off", &BootLine::default()).unwrap();
     assert_eq!(
         line,
         "console=off maxcpus=2 memhp_default_state=online_movable init=/agentrun/init \
          agentrun_root=block:/dev/vdb agentrun_disk_atime=noatime agentrun_lower=/dev/vdc \
-         agentrun_lower_devices=/dev/vdd"
+         agentrun_lower_devices=/dev/vdd agentrun_reclaim_min_age_ms=30000 \
+         page_reporting.page_reporting_order=6 mitigations=off nowatchdog selinux=0 debugfs=off \
+         nopvspin"
     );
     let long = "x".repeat(MAX_CMDLINE_BYTES);
-    assert!(kernel_cmdline(&description, &long).is_err());
+    assert!(kernel_cmdline(&description, &long, &BootLine::default()).is_err());
+}
+
+#[test]
+fn a_fixed_guest_takes_the_reclaim_of_its_class_and_range() {
+    let mut spec = linux_spec("/c").unwrap();
+    spec.runtime.architecture = GuestArch::Aarch64;
+    let description = VmDescription::new(spec).unwrap();
+    let best_effort = BootLine {
+        reclaim_min_age_ms: 5_000,
+        ..BootLine::default()
+    };
+    let line = kernel_cmdline(&description, "console=off", &best_effort).unwrap();
+    assert!(
+        line.ends_with(
+            "agentrun_lower_devices=/dev/vdd damon_reclaim.enabled=Y \
+             damon_reclaim.min_age=5000000 damon_reclaim.quota_ms=20 \
+             damon_reclaim.quota_sz=1073741824 damon_reclaim.quota_reset_interval_ms=500 \
+             damon_reclaim.wmarks_high=990 damon_reclaim.wmarks_mid=990 \
+             damon_reclaim.wmarks_low=200 damon_reclaim.wmarks_interval=1000000 \
+             damon_reclaim.skip_anon=Y damon_reclaim.monitor_region_start=2147483648 \
+             damon_reclaim.monitor_region_end=4294967296 page_reporting.page_reporting_order=6 \
+             mitigations=off nowatchdog selinux=0 debugfs=off"
+        ),
+        "{line}"
+    );
+    let kept = BootLine {
+        kernel_features: agentrun_vmm_driver::KernelFeatures {
+            lockup_detector: true,
+            ..agentrun_vmm_driver::KernelFeatures::default()
+        },
+        ..BootLine::default()
+    };
+    let line = kernel_cmdline(
+        &description,
+        "console=off damon_reclaim.enabled=N page_reporting.page_reporting_order=9 debugfs=on",
+        &kept,
+    )
+    .unwrap();
+    assert!(!line.contains("damon_reclaim.enabled=Y"), "{line}");
+    assert!(line.contains("damon_reclaim.min_age=30000000"), "{line}");
+    assert_eq!(line.matches("page_reporting_order").count(), 1, "{line}");
+    assert!(line.ends_with("mitigations=off selinux=0"), "{line}");
 }
 
 #[test]
@@ -121,6 +166,7 @@ fn a_firmware_guest_needs_firmware_and_a_macos_one_desktop_devices() {
     assert!(config.cpus.kvm_hyperv);
     assert_eq!(config.disks[0].guest_block_size, 512);
     assert_eq!(config.disks[1].id, "d1");
+    // A firmware guest has no command line, so it takes none of the node's words.
     assert!(config.payload.cmdline.is_none());
     spec.runtime.os = GuestOs::Macos;
     let mac = VmDescription::new(spec).unwrap();

@@ -8,7 +8,9 @@ use super::fs_state;
 use super::path::{self, target_of, walk};
 use super::trees::Tree;
 use super::types::{MNT_NOEXEC, MNT_RDONLY, MNT_RELATIME, O_DIRECTORY, O_PATH};
-use super::view::{FIRST_VIEW_ID, Guest, Mount, Source, View, below, new_mount_id};
+use super::view::{
+    FIRST_VIEW_ID, GuestFlags, Mount, MountLive, Source, View, below, copy_guest, new_mount_id,
+};
 use crate::context::ThreadContext;
 use crate::platform::{Errno, Host, HostFd, SysResult};
 
@@ -53,6 +55,8 @@ pub fn first_view(host: &Arc<dyn Host>) -> SysResult<View> {
             src: b"".as_slice().into(),
             own: None,
             made: None,
+            guest: GuestFlags::new(0),
+            live: MountLive::new(0),
             held: false,
             holds: None,
             devpts: None,
@@ -77,6 +81,8 @@ pub fn first_view(host: &Arc<dyn Host>) -> SysResult<View> {
             src: b.source.into(),
             own: None,
             made: None,
+            guest: GuestFlags::new(b.flags),
+            live: MountLive::new(b.flags),
             held: false,
             holds: None,
             devpts: None,
@@ -103,6 +109,7 @@ pub(super) fn bind_of(
 ) -> SysResult<Mount> {
     let m = &source.mount;
     let mut own = None;
+    let mut guest = GuestFlags::new(flags);
     let src = match &m.source {
         Source::Tree { tree, .. } => Source::Tree {
             tree: *tree,
@@ -117,18 +124,11 @@ pub(super) fn bind_of(
             if m.held {
                 Source::Real { root, file: None }
             } else {
-                match host.mount_copy(root.raw(), flags & MNT_RDONLY != 0, flags & MNT_NOEXEC != 0)
-                {
-                    Ok(copy) => {
-                        own = Some(Guest::new(copy.token, Arc::clone(host)));
-                        Source::Real {
-                            root: HostFd::new(copy.root, Arc::clone(host)),
-                            file: None,
-                        }
-                    }
-                    Err(e) if e == Errno::ENODEV => Source::Real { root, file: None },
-                    Err(e) => return Err(e),
-                }
+                let (root, its_own, its_guest) =
+                    copy_guest(host, &ctx.kernel.fs.remount_lock, m, &root, flags)?;
+                own = its_own;
+                guest = its_guest;
+                Source::Real { root, file: None }
             }
         }
         Source::Real { root, file } => {
@@ -182,6 +182,8 @@ pub(super) fn bind_of(
         src: Arc::clone(&m.src),
         own,
         made: m.made.clone(),
+        guest,
+        live: MountLive::new(flags),
         held: m.held,
         holds: m.holds.clone(),
         devpts: m.devpts.clone(),
@@ -217,7 +219,7 @@ fn read_only(ctx: &mut ThreadContext, view: &View, path: &[u8]) -> SysResult<()>
     let mut below_place = below_place;
     below_place.sort_by_key(|m| m.path.len());
     for m in below_place {
-        let mut copy = m.as_ref().clone();
+        let mut copy = m.copied();
         copy.id = new_mount_id();
         copy.parent = 0;
         view.add(copy);
@@ -260,6 +262,8 @@ fn mask(ctx: &mut ThreadContext, view: &View, path: &[u8]) -> SysResult<()> {
         src: tree.fs_type().into(),
         own: None,
         made: None,
+        guest: GuestFlags::new(MNT_RDONLY),
+        live: MountLive::new(MNT_RDONLY | MNT_RELATIME),
         held: false,
         holds: None,
         devpts: None,

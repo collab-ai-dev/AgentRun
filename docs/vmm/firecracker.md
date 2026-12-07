@@ -131,7 +131,7 @@ The node gives the first NIC's queue at descriptor 3, then one per NIC.
 | Item | Specification |
 |---|---|
 | Behavior | A pmem backing file is sized by [Block device size](#block-device-size): `BLKGETSIZE64` for a block device, `lseek(SEEK_END)` for a regular file; an error fails the device, never panics |
-| Proof | Boot a VM with a pmem device over a loop device of 2 MiB (capability `firecracker_pmem_device`) |
+| Proof | Boot a guest from the tools drive attached as a read-only pmem device over a loop device and mounted with DAX; the guest runs programs from it and ends, and the VMM exits cleanly (capabilities `firecracker_pmem_device` and `lower_dax`). A host whose KVM cannot serve a read-only pmem device's DAX mapping ends the VMM with an error, and the proof fails |
 
 ## vCPU threads in a prepared cgroup
 
@@ -250,14 +250,16 @@ the filesystem of the run directory; keep the artifact store on the data directo
 **Other calls.** A pause is `PATCH /vm {state: Paused}` (35 s; on an error `GET /` must read Paused, Running answers
 `still_running`, anything else is indeterminate); a resume `PATCH /vm {state: Resumed}`. A capture that resumes: give back the
 rounds (`PUT /dirty-pages/restore`) where rounds were taken and the capture is not held; raise `memory.max` by the guest's memory
-for buffered writes; pause; take the last round's set (`PUT /dirty-pages/harvest`) where rounds ran; `PUT /snapshot/create {snapshot_type: Diff, snapshot_path, mem_file_path, sync_snapshot_files: false, mem_file_offset?, mem_file_direct?}` (timeout
+for buffered writes; pause; take the last round's set (`PUT /dirty-pages/harvest`) where rounds ran; `PUT /snapshot/create {snapshot_type: Diff, snapshot_path, mem_file_path, sync_snapshot_files: false, mem_file_offset?, mem_file_direct?, mem_file_skip_zero?}` (`mem_file_skip_zero` only for an image) (timeout
 the larger of 120 s and the memory at 64 MiB/s; a full dump is always refused); read the given-back pages from
-`/proc/<pid>/maps`; `PATCH /drives/<id>` sealing each writable drive, then naming its child where the guest runs on;
+`/proc/<pid>/maps` (a page the VMM maps from the base or from a layer its restore lent is not given back, and a VM whose lent
+layers the driver does not know, one it adopted, gives none back); `PATCH /drives/<id>` sealing each writable drive, then naming its child where the guest runs on;
 `PUT /written-pages {source: dirty_log}` where it applies; resume (a held capture stays paused); restore `memory.max`. A resize
 raises `memory.max`, writes `cpu.max` and the weight, `PATCH /hotplug/memory {requested_size_mib}` (the size less the boot
 memory), polls `GET /hotplug/memory` for `plugged_size_mib` every 5 ms, waits out a shrink, patches the limiters and lowers
 `memory.max`. Firecracker hot-plugs no filesystem (`unsupported`). An end is `SIGKILL` answered at once; a kill waits at most
-2 s on the pidfd, retires the leaf and removes `vms/<id>` in every root; an exited VMM's last 8 KiB of log is reported first.
+2 s on the pidfd, retires the leaf and removes `vms/<id>` in every root; the last 8 KiB of log of a VMM that exited other than
+by the driver's own `SIGKILL` is reported first.
 
 ### Memory layout
 
@@ -320,8 +322,8 @@ pages in layers, every VM over one template shares one page cache.
 
 | Item | Specification |
 |---|---|
-| API | `PUT /snapshot/create` takes `mem_file_offset: u64` (optional) and `mem_file_direct: bool` (default false) |
-| Behavior | Only `snapshot_type: "Diff"`. The VMM opens the existing memory file write-only, never creating, truncating or resizing it; its length must be at least `offset + memory size`, else 400. It writes each dirty page at `offset + its file offset`, skipping clean ranges and unplugged slots by seeking. With `mem_file_direct`, the file is opened `O_DIRECT`. Each write is at most 16 MiB. It syncs only with `sync_snapshot_files`, which the node never sets. |
+| API | `PUT /snapshot/create` takes `mem_file_offset: u64` (optional), `mem_file_direct: bool` and `mem_file_skip_zero: bool` (each default false) |
+| Behavior | Only `snapshot_type: "Diff"`. The VMM opens the existing memory file write-only, never creating, truncating or resizing it; its length must be at least `offset + memory size`, else 400. It writes each dirty page at `offset + its file offset`, skipping clean ranges and unplugged slots by seeking. With `mem_file_direct`, the file is opened `O_DIRECT`. With `mem_file_skip_zero` (the caller asserts the file is new, so its holes read as zero) it reads each named page once, in memory, up to its first byte that is not zero, and leaves a page that reads as zero a hole: a page the guest gave back (the shed's hinting discarded it) maps the host's zero page on that read and allocates nothing. The driver asks it only for an image, never for a diff or a layer, whose hole means the page beneath. Each write is at most 16 MiB. It syncs only with `sync_snapshot_files`, which the node never sets. |
 | State | The VM must be paused, as upstream requires |
 | Failure | On success the device record is reset; on failure KVM's bitmap is stored back into the device record. The memory file is written after the state file, so a failed memory write leaves the state file written. |
 

@@ -105,6 +105,10 @@ pub const SERVED_CLOSURE: &str = "served.json";
 pub struct ServedClosure {
     /// The digest a holder of the closure's objects is found by: its manifest's.
     pub source: String,
+    /// The checkpoint the closure is of, where known: its reads find the peers that bind it to
+    /// the source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<agentrun_identity::ArtifactId>,
     /// The physical copy of every object the publication root references.
     pub grants: Vec<agentrun_node_channel::records::backing::Grant>,
     /// The memory chain, served by a memory device.
@@ -122,6 +126,19 @@ pub struct ServedChain {
     pub manifest: String,
     /// The document's digest, the content identity of what the device serves.
     pub document: ObjectDigest,
+}
+
+/// A run that stands on backings of the remote process, and the closure they serve.
+#[derive(Clone, Debug)]
+pub struct RunningClosure {
+    /// The run's sandbox.
+    pub sandbox: SandboxId,
+    /// The closure its backings serve.
+    pub closure: std::sync::Arc<ServedClosure>,
+    /// Whether the run maps the closure's memory device.
+    pub memory: bool,
+    /// The drives whose root devices the run stands on.
+    pub drives: Vec<u32>,
 }
 
 /// A disk of a published closure a root backing serves.
@@ -183,7 +200,10 @@ pub trait StartAssembly: Send + Sync {
     ) -> Result<VmSpec, BoxError>;
 
     /// Lays out a restore of the checkpoint in `checkpoint` (whose VM was `saved`) for one run
-    /// of `sandbox`, into the chain directory of `process` where the start took one.
+    /// of `sandbox`, into the chain directory of `process` where the start took one. Where
+    /// `memory` names a flat memory image, the run links it and maps it as the guest's memory in
+    /// place of the checkpoint's own, or under the held chain's part; where it names a part
+    /// above a template pushed here, the run maps it from its device over the template's.
     fn lay_out_restore(
         &self,
         sandbox: SandboxId,
@@ -191,7 +211,13 @@ pub trait StartAssembly: Send + Sync {
         checkpoint: &Path,
         saved: &VmDescription,
         process: Option<BackendId>,
+        memory: crate::flat::PlannedMemory<'_>,
     ) -> Result<LaidOutRestore, BoxError>;
+
+    /// The flat memory image the run of the VMM `backend_id` links, where its start mapped one.
+    fn mapped_image(&self, _backend_id: BackendId) -> Option<crate::flat::ImageId> {
+        None
+    }
 
     /// Lays out a cold boot of the checkpoint of the disks alone in `checkpoint` for one run of
     /// `sandbox`: `saved` is the checkpoint's VM at the boot's size, and the answer the VM the
@@ -265,10 +291,44 @@ pub trait StartAssembly: Send + Sync {
         MemoryForm::Image
     }
 
+    /// Whether a restore laid out here can lay a filled part of a chain's newer generations
+    /// over a flat memory image of the generations below them, as layered memory.
+    fn lays_parts(&self) -> bool {
+        false
+    }
+
     /// Whether this node serves a published closure's memory and disks from the remote
     /// process's devices ([`ServedClosure`]), so a fetch lays none of them out.
     fn serves_remote(&self) -> bool {
         false
+    }
+
+    /// Whether the run of `sandbox` at `generation` holds backings of the remote process that
+    /// its layout opened and nothing has given back yet: a start or a restore holds them
+    /// before its row runs.
+    fn holds_backings(&self, _sandbox: SandboxId, _generation: ExecutionGeneration) -> bool {
+        false
+    }
+
+    /// Each run that stands on backings of the remote process, with the closure they serve.
+    fn running_closures(&self) -> Vec<RunningClosure> {
+        Vec::new()
+    }
+
+    /// The remote part the held memory chain of `checkpoint` lies over where the part's base is
+    /// a device: the generations below it are no file here.
+    fn held_part_over_device(&self, _checkpoint: &Path) -> Option<crate::flat::RemotePart> {
+        None
+    }
+
+    /// The remote part the run of `sandbox` at `generation` maps from a part device, where its
+    /// memory lies over one; none where it maps no part device.
+    fn memory_part_device(
+        &self,
+        _sandbox: SandboxId,
+        _generation: ExecutionGeneration,
+    ) -> Option<crate::flat::RemotePart> {
+        None
     }
 
     /// The memory device the restore laid out for the run of `sandbox` at `generation` maps,
@@ -279,6 +339,33 @@ pub trait StartAssembly: Send + Sync {
         _generation: ExecutionGeneration,
     ) -> Option<PathBuf> {
         None
+    }
+
+    /// Has each restore of the recorder `sandbox` stand on `closure` in place of its checkpoint's
+    /// own record, playing nothing back; none forgets it. A startup build's recorder restores the
+    /// build's checkpoint over the chain the build encoded, so the device records its reads.
+    fn record_over(&self, _sandbox: SandboxId, _closure: Option<ServedClosure>) {}
+
+    /// The read record of the memory device the run of `sandbox` at `generation` stands on, as
+    /// its backing publishes it now: the image's pages the guests read first, in order. None
+    /// where the run stands on no memory device or the device keeps no record.
+    fn memory_reads(
+        &self,
+        _sandbox: SandboxId,
+        _generation: ExecutionGeneration,
+    ) -> Result<Option<agentrun_node_channel::records::backing::MemoryReadRecord>, BoxError> {
+        Ok(None)
+    }
+
+    /// The read record of the root device the run of `sandbox` at `generation` stands on, as
+    /// its backing publishes it now: the disk's blocks the guest read first, in order. None
+    /// where the run stands on no root device or the device keeps no record.
+    fn disk_reads(
+        &self,
+        _sandbox: SandboxId,
+        _generation: ExecutionGeneration,
+    ) -> Result<Option<agentrun_node_channel::records::backing::DiskReadRecord>, BoxError> {
+        Ok(None)
     }
 
     /// Releases what a seal retained for the checkpoint in `directory`, whose files go.
@@ -307,5 +394,13 @@ pub trait StartAssembly: Send + Sync {
             what: "a published disk chain on a node that lays out no chain".to_owned(),
             location: snafu::location!(),
         }))
+    }
+
+    /// Takes back what [`StartAssembly::lay_out_published`] laid out of drive `drive` of the
+    /// closure in `checkpoint`: the delta and its index leave the closure's hold. A run that
+    /// laid the chain out keeps its own links to them. Answers the bytes freed now: those of
+    /// files no run links.
+    fn unlay_published(&self, _checkpoint: &Path, _drive: u32) -> Result<u64, BoxError> {
+        Ok(0)
     }
 }

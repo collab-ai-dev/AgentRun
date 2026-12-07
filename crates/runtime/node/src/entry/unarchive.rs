@@ -115,7 +115,7 @@ impl<D: Driver + 'static> Engine<D> {
                         "the restore names another checkpoint than its descriptor",
                     ));
                 }
-                let sealing = self.fetch_closure(&request, &remote, &disks)?;
+                let sealing = self.fetch_unheld(&request, &remote, &disks, options.roots)?;
                 let created = self.create_with(&request, None, None, &options);
                 drop(sealing);
                 created

@@ -7,10 +7,12 @@ use agentrun_identity::{ArtifactId, ArtifactPurpose, OperationId, Uuid};
 use agentrun_node_store::NodeState;
 
 use super::{BUILD_GRACE, build_lifecycle};
+use agentrun_vmm_driver::Disposition;
+
 use crate::EngineError;
 use crate::entry::StartupBuildSettings;
 use crate::subsystems::CommandEnd;
-use crate::testing::{FakeNode, sandbox};
+use crate::testing::{FakeFault, FakeNode, sandbox};
 
 fn running(node: &FakeNode) -> agentrun_identity::SandboxId {
     let id = sandbox();
@@ -87,6 +89,69 @@ fn the_shed_carries_the_configured_steps_before_the_stop() {
         ]
     );
     assert_eq!(key, &format!("{operation}:shed"));
+}
+
+fn with_steps() -> FakeNode {
+    FakeNode::local_with(|settings| {
+        settings.startup_build.reclaim_steps = vec![ReclaimStep::Sync];
+        settings.startup_build.settle_commands = Vec::new();
+    })
+}
+
+/// The sheds the driver was asked.
+fn sheds(node: &FakeNode) -> usize {
+    node.host
+        .calls()
+        .iter()
+        .filter(|call| **call == "shed")
+        .count()
+}
+
+#[test]
+fn the_backend_sheds_after_the_agent_s_steps_only_where_the_plan_names_steps() {
+    let node = FakeNode::new();
+    let id = running(&node);
+    node.engine()
+        .capture_startup(id, OperationId::from_uuid(Uuid::now_v7()), None, false)
+        .unwrap();
+    assert_eq!(sheds(&node), 0, "a stop alone sheds nothing");
+
+    let node = with_steps();
+    let id = running(&node);
+    node.engine()
+        .capture_startup(id, OperationId::from_uuid(Uuid::now_v7()), None, false)
+        .unwrap();
+    let calls = node.host.calls();
+    let shed = calls.iter().position(|call| *call == "shed").unwrap();
+    assert!(
+        calls[shed..].iter().any(|call| call.contains("snapshot")),
+        "the capture follows the shed: {calls:?}"
+    );
+    assert_eq!(sheds(&node), 1);
+}
+
+#[test]
+fn a_shed_that_ends_short_goes_on_and_one_in_doubt_fails_the_build() {
+    let node = with_steps();
+    node.host
+        .inject(FakeFault::ShedFails(Disposition::NotApplied));
+    let id = running(&node);
+    assert!(
+        node.engine()
+            .capture_startup(id, OperationId::from_uuid(Uuid::now_v7()), None, false)
+            .is_ok(),
+        "a shed stopped at its bound costs the checkpoint only its size"
+    );
+
+    node.host
+        .inject(FakeFault::ShedFails(Disposition::Indeterminate));
+    let id = running(&node);
+    let error = node
+        .engine()
+        .capture_startup(id, OperationId::from_uuid(Uuid::now_v7()), None, false)
+        .unwrap_err();
+    assert!(matches!(error, EngineError::Driver { .. }), "{error}");
+    assert!(gone(&node, id), "a failed build ends its sandbox");
 }
 
 #[test]

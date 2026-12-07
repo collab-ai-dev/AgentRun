@@ -1,6 +1,7 @@
 //! The lifecycle sweep: the write probe, unrecorded kills, unaccounted VMMs, unreserved
-//! launches, expiry, idle pause and own pauses waiting for a retry, unclaimed checkpoints,
-//! history retention and lock pruning.
+//! launches, expiry, idle pause and own pauses waiting for a retry, unclaimed checkpoints, the
+//! custody of peer imports, the exports of artifacts with no row, the publication store's
+//! retirement, history retention and lock pruning.
 //!
 //! The sweep never ends a sandbox with a create or restore in flight, never writes a terminal
 //! state for a VM whose kill was ambiguous, and passes over a sandbox whose lock another call
@@ -50,9 +51,57 @@ pub struct SweepReport {
     pub history: Option<HistoryReport>,
     /// Locks forgotten.
     pub locks_pruned: usize,
+    /// The disk guard's pass over the flat memory images.
+    pub disk: crate::flat::DiskGuardReport,
+    /// The reconciliation of the custody of peer imports.
+    pub custody: crate::entry::custody::CustodyReport,
+    /// Handoff exports reclaimed whose artifact has no row.
+    pub exports_reclaimed: usize,
+    /// Objects retired from the publication store, the encode cache's included.
+    pub retired: usize,
+    /// Ended publications whose files were reclaimed, from half their retention on.
+    pub ended_reclaimed: usize,
 }
 
 impl<D: Driver + 'static> Engine<D> {
+    /// The publication store's retirement, the encode cache's aging first: answers how many
+    /// objects went.
+    fn sweep_publication_store(&self) -> usize {
+        let store = match crate::entry::maintenance::publication_store(&self.core.settings) {
+            Ok(store) => store,
+            Err(error) => {
+                tracing::warn!(%error, "the sweep has no publication store");
+                return 0;
+            }
+        };
+        let mut report = crate::entry::MaintenanceReport::default();
+        self.retire_objects(&store, &mut report);
+        report.retired
+    }
+
+    /// Reclaims each handoff export whose artifact has no row: answers how many went.
+    fn reclaim_orphan_exports(&self) -> usize {
+        let core = &self.core;
+        let orphans = match crate::entry::publish::orphan_exports(core) {
+            Ok(orphans) => orphans,
+            Err(error) => {
+                tracing::warn!(%error, "the exports were not read");
+                return 0;
+            }
+        };
+        let mut reclaimed = 0;
+        for artifact in orphans {
+            match crate::entry::publish::reclaim_export(core, artifact) {
+                Ok(Some(_)) => reclaimed += 1,
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::info!(%artifact, %error, "an export with no row waits for the next sweep");
+                }
+            }
+        }
+        reclaimed
+    }
+
     /// One pass of the lifecycle sweep.
     pub fn sweep(&self) -> SweepReport {
         let core = &self.core;
@@ -89,6 +138,18 @@ impl<D: Driver + 'static> Engine<D> {
         report.own_pause_failures = failures;
         report.orphans_removed = self.remove_orphans();
         report.kept_copies_removed = self.remove_kept_copies();
+        if core.store.degraded().is_none() {
+            report.custody = self.reconcile_custody();
+            report.exports_reclaimed = self.reclaim_orphan_exports();
+            report.retired = self.sweep_publication_store();
+        }
+        report.disk = self.guard_disk();
+        // An ended publication's files are reclaimed from half its retention on, so one the
+        // owners hold back has the rest of it before retention drops its row.
+        let retention_ms =
+            i64::try_from(core.store.config().terminal_retention.as_millis()).unwrap_or(i64::MAX);
+        report.ended_reclaimed =
+            crate::entry::publish::reclaim_ended(core, now.saturating_sub(retention_ms / 2));
         match core.store.history_pass(now) {
             Ok(history) => report.history = Some(history),
             Err(error) => tracing::warn!(%error, "history retention failed"),

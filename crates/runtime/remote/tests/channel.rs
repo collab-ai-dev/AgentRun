@@ -218,6 +218,7 @@ async fn a_memory_open_answers_its_owner_and_the_control_side_closing_ends_nothi
     let flush = request::Request::FlushMemory(wire::FlushMemory {
         sandbox: sandbox().to_string(),
         execution: 5,
+        kind: wire::BackingKind::Memory as i32,
     });
     assert!(matches!(
         ask(&socket, flush).await,

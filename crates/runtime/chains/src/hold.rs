@@ -7,7 +7,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use agentrun_cow::delta::ParentKind;
-use agentrun_cow::device::DeviceRecord;
+use agentrun_cow::device::{DeviceDescriptor, DeviceRecord};
 use snafu::{ResultExt, ensure};
 
 use crate::chain::DiskChain;
@@ -132,7 +132,8 @@ impl Hold {
 
 /// A pin: the chain of one cut, which a publication reads while the cut's VM may end. A file
 /// base is kept by a hard link in `retained-bases/` of the VM's data directory, or across disks
-/// a copy, which the pin reaches by a symlink. A pin never changes.
+/// a copy, which the pin reaches by a symlink; a served device's by a link of its descriptor.
+/// A pin never changes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pin {
     dir: PathBuf,
@@ -194,6 +195,32 @@ impl Pin {
             path: &link,
         })?;
         Ok(outcome)
+    }
+
+    /// Keeps the served device a chain in `from` stands on for the pin: a link of its
+    /// descriptor `descriptor` (the lease the serving process keeps the device by) and, under
+    /// the alias the descriptor names, a symlink to the same device node. Answers the alias in
+    /// the pin, which reads as the device.
+    pub fn keep_device(&self, from: &Path, descriptor: &str) -> Result<PathBuf> {
+        check_name(descriptor)?;
+        let path = from.join(descriptor);
+        let bytes = fs::read(&path).context(IoSnafu {
+            op: "read a device descriptor",
+            path: &path,
+        })?;
+        let alias = DeviceDescriptor::decode(&bytes).context(FormatSnafu)?.name;
+        let named = from.join(&alias);
+        let node = from.join(fs::read_link(&named).context(IoSnafu {
+            op: "read a served device's alias",
+            path: &named,
+        })?);
+        link_once(&path, &self.dir.join(descriptor))?;
+        let kept = self.dir.join(&alias);
+        std::os::unix::fs::symlink(&node, &kept).context(IoSnafu {
+            op: "name a pinned device",
+            path: &kept,
+        })?;
+        Ok(kept)
     }
 
     /// Removes the pin.

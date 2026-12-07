@@ -10,6 +10,7 @@ use agentrun_chains::cut::{Cut, Drive, DriveUpdater};
 use agentrun_chains::ensure_parent_index;
 use agentrun_chains::names::{next_writer_name, sealed_name};
 use agentrun_chains::root::VmDir;
+use agentrun_chains::round_owned::ROUND_MEMORY_FILE;
 use agentrun_chains::writer::Writer;
 use agentrun_cow::{DriveUpdate, RunTable};
 use agentrun_error::{BoxError, Disposition};
@@ -1035,14 +1036,23 @@ impl Inner {
             .map_err(|error| DriverError::io("take_round", Disposition::Indeterminate, error))?;
         let runs = rounds::decode_set(&bytes)?;
         let pieces = rounds::plan_copy(&ranges, &runs)?;
+        // The node encodes the round from its file, the image's length (the saved ranges end
+        // to end), each copied page at its offset.
+        let image = ranges
+            .iter()
+            .map(|range| range.length)
+            .fold(0u64, u64::saturating_add);
         let memory = OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(false)
-            .open(request.dir.join(staging::MEMORY_FILE))
+            .open(request.dir.join(ROUND_MEMORY_FILE))
+            .and_then(|memory| memory.set_len(image).map(|()| memory))
             .map_err(|error| DriverError::io("take_round", Disposition::Indeterminate, error))?;
         let mut buf = vec![0u8; ROUND_COPY_CHUNK];
+        let mut owned = agentrun_chains::round_owned::OwnedRuns::new();
         for piece in pieces {
+            owned.push(piece.offset..piece.offset + piece.length);
             let mut done = 0u64;
             while done < piece.length {
                 let len = usize::try_from((piece.length - done).min(ROUND_COPY_CHUNK as u64))
@@ -1057,6 +1067,10 @@ impl Inner {
                 done += len as u64;
             }
         }
+        // What the copy wrote, so the encode needs no filesystem that shows holes.
+        owned
+            .write(request.dir)
+            .map_err(|error| DriverError::io("take_round", Disposition::Indeterminate, error))?;
         Ok(Round {
             number,
             pages: rounds::pages(&runs),

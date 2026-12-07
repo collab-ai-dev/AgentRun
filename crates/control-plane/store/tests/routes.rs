@@ -2505,6 +2505,116 @@ async fn a_tenant_holds_at_most_five_toolkits() {
         .refused(429, "quota_exceeded");
 }
 
+/// A toolkit build's operation whose plan keeps the build and its sealed source.
+fn sealed_build(n: u128, key: &str) -> Value {
+    let id = op(n);
+    let toolkit = artifact_id(n);
+    let mut body = create_operation(id, TENANT, key, key);
+    body["kind"] = json!("toolkit_build");
+    body["requested_completion"] = json!("artifact_ready");
+    body["deadline"] = Value::Null;
+    body["coordinator_plan"] = json!({
+        "source_node": null,
+        "target_node": {"node_id": "node-a", "instance_uid": op(900).to_string()},
+        "fork_source_request": null,
+        "accepted_at": START_MS,
+        "toolkit_build": {
+            "request": {
+                "operation_id": id.to_string(),
+                "toolkit": toolkit,
+                "tenant_id": TENANT,
+                "source": {"url": "https://tools.example.com/kit.tar"},
+                "format": "tar",
+                "extract": true,
+                "owner": {"uid": 0, "gid": 0},
+                "max_image_bytes": 20 << 20,
+                "deadline_ms": START_MS + 300_000,
+                "allowed_hosts": ["tools.example.com"]
+            },
+            "sealed_source": {"key_id": "0123456789abcdef", "sealed": "A".repeat(64)}
+        }
+    });
+    let mut stage = stage(&toolkit, id, "toolkit");
+    stage["toolkit"] = json!({"owner": {"uid": 0, "gid": 0}, "pushed": false});
+    body["artifact_stage"] = stage;
+    body
+}
+
+#[tokio::test]
+async fn a_toolkit_build_s_sealed_source_is_kept_while_it_runs_and_erased_when_it_ends() {
+    let h = Harness::new();
+    let sealed = |view: &Value| {
+        view["coordinator_plan"]["toolkit_build"]
+            .get("sealed_source")
+            .cloned()
+    };
+    // Failed by the deadline sweep.
+    let created = h
+        .post("/internal/v1/operations", API, sealed_build(60, "tk60"))
+        .await;
+    let view = created.expect(201).clone();
+    assert_eq!(sealed(&view).unwrap()["key_id"], "0123456789abcdef");
+    let path = format!("/internal/v1/operations/{}", op(60));
+    let read = h.get(&path, ADMIN).await;
+    assert!(sealed(read.expect(200)).is_some());
+    let pending = h
+        .get("/internal/v1/operations/pending?limit=10", ADMIN)
+        .await;
+    assert!(sealed(&pending.expect(200)["events"][0]["operation"]).is_some());
+    let failure = json!({"error": {"code": "attempt_expired", "message": "deadline", "retryable": false, "request_id": op(77).to_string()}});
+    let failed = h.post(&format!("{path}/failure"), ADMIN, failure).await;
+    let failed = failed.expect(200).clone();
+    assert_eq!(failed["status"], "failed");
+    assert_eq!(sealed(&failed), None);
+    // The build as sent stays; only its sealed source goes.
+    assert_eq!(
+        failed["coordinator_plan"]["toolkit_build"]["request"]["source"]["url"],
+        "https://tools.example.com/kit.tar"
+    );
+    let read = h.get(&path, ADMIN).await;
+    assert_eq!(sealed(read.expect(200)), None);
+    // A replay of its key answers the ended operation, sealed source erased.
+    let replay = h
+        .post("/internal/v1/operations", API, sealed_build(60, "tk60"))
+        .await;
+    assert_eq!(sealed(replay.expect(200)), None);
+
+    // Completed by its coordinator's milestone.
+    h.post("/internal/v1/operations", API, sealed_build(61, "tk61"))
+        .await
+        .expect(201);
+    let path = format!("/internal/v1/operations/{}", op(61));
+    h.post(
+        &format!("{path}/lease"),
+        ADMIN,
+        json!({"holder": "w1", "ttl_secs": 30}),
+    )
+    .await
+    .expect(200);
+    let running = h
+        .call(
+            Method::PATCH,
+            &path,
+            Some(ADMIN),
+            Some(milestone(1, "w1", 1, "running")),
+        )
+        .await;
+    assert!(sealed(running.expect(200)).is_some());
+    let done = h
+        .call(
+            Method::PATCH,
+            &path,
+            Some(ADMIN),
+            Some(milestone(2, "w1", 1, "completed")),
+        )
+        .await;
+    let done = done.expect(200).clone();
+    assert_eq!(done["status"], "completed");
+    assert_eq!(sealed(&done), None);
+    let read = h.get(&path, API).await;
+    assert_eq!(sealed(read.expect(200)), None);
+}
+
 #[tokio::test]
 async fn the_toolkit_hosts_are_replaced_whole() {
     let h = Harness::new();

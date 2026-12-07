@@ -165,3 +165,68 @@ fn a_publication_step_runs_and_a_stop_cancels_the_jobs_in_flight() {
     ));
     let _: Option<SandboxId> = None;
 }
+
+#[test]
+fn a_round_is_asked_again_while_the_remote_process_restarts_and_answers_its_chain() {
+    let (_dir, path) = socket();
+    let chain = agentrun_identity::ChainIdentity::from_bytes([7; 32]);
+    let generation = format!(r#"{{"outcome":"generation","memory_chain":"{chain}"}}"#);
+    let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = std::sync::Arc::clone(&asked);
+    let server = serve(path.clone(), 2, move |request| {
+        assert!(matches!(request, wire::request::Request::Publish(_)));
+        if counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            return vec![wire::answer::Answer::Refused(wire::Refused {
+                reason: "the remote process restarts".to_owned(),
+                retryable: true,
+            })];
+        }
+        vec![
+            wire::answer::Answer::Accepted(wire::Accepted {}),
+            wire::answer::Answer::Published(wire::Record {
+                json: generation.clone().into_bytes(),
+            }),
+        ]
+    });
+    let root = tempfile::tempdir().unwrap();
+    let publication = RemotePublication::new(RemoteChannel::new(&path)).with_rounds(
+        super::super::RoundEncoder::new(
+            root.path(),
+            agentrun_publication::Compression::Lz4,
+            agentrun_publication::Compression::Lz4,
+        ),
+    );
+    let sandbox = crate::testing::sandbox();
+    let artifact = ArtifactId::new_v7(false, sandbox.tenant());
+    let round_dir = root.path().join("rounds").join("0002");
+    let parent = agentrun_identity::ContentDigest::from_bytes([3; 32]);
+    let encoded = publication
+        .encode_round(&super::super::RoundEncode {
+            sandbox,
+            artifact,
+            round: 2,
+            dir: &round_dir,
+            parent: Some(parent),
+            lineage: false,
+            root_cut: None,
+        })
+        .unwrap();
+    assert_eq!(encoded.memory_chain.as_bytes(), chain.as_bytes());
+    assert_eq!(encoded.rootfs_chain, None);
+    let asked = server.join().unwrap();
+    assert_eq!(asked.len(), 2, "asked once more after the refusal");
+    let wire::request::Request::Publish(publish) = &asked[1] else {
+        panic!("{:?}", asked[1]);
+    };
+    let (_, step) = agentrun_publication::PublicationStep::from_request(publish).unwrap();
+    let agentrun_publication::PublicationStep::Round(order) = step else {
+        panic!("{step:?}");
+    };
+    assert_eq!(order.artifact_id, artifact);
+    assert_eq!(order.round, 2);
+    assert_eq!(order.dir, round_dir);
+    assert_eq!(
+        order.parent.map(|p| *p.as_bytes()),
+        Some(*parent.as_bytes())
+    );
+}

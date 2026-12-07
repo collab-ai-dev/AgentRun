@@ -2,7 +2,9 @@
 //! handlers, the clock source's rewrite, the end-wait's polls, the memory watch's files, and the
 //! backend's reads of the sentry's own `/proc`.
 
+use std::cell::UnsafeCell;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use agentrun_sentry_kernel::fs::AttachedKind;
@@ -117,31 +119,131 @@ pub fn start_signals(console: bool) {
     };
 }
 
-/// The fault handler: a `fault` record with the signal, the address, the instruction pointer,
-/// its offset in the image and the thread, then the default action, which runs the fault again.
+/// The bytes of the stack the first fault's records are written on.
+const LAST_WORDS_STACK: usize = 64 * 1024;
+
+/// The stack the first fault's records are written on. The alternate stack the standard library
+/// gives each thread is the C library's minimum, of which the kernel's signal frame takes much;
+/// one static stack, untouched until a fault, costs the threads nothing.
+#[repr(C, align(16))]
+struct LastWordsStack(UnsafeCell<[u8; LAST_WORDS_STACK]>);
+
+#[allow(unsafe_code)]
+// SAFETY: the bytes are only ever the stack of the one fault handler that takes them (by the
+// swap of `LAST_WORDS_TAKEN`), reached by their address; no reference to them is made.
+unsafe impl Sync for LastWordsStack {}
+
+static LAST_WORDS: LastWordsStack = LastWordsStack(UnsafeCell::new([0; LAST_WORDS_STACK]));
+/// Whether a fault handler took the last-words stack.
+static LAST_WORDS_TAKEN: AtomicBool = AtomicBool::new(false);
+
+/// What the kernel gave a fault handler.
+#[repr(C)]
+struct Fault {
+    signo: i32,
+    info: *mut libc::siginfo_t,
+    ctx: *mut libc::c_void,
+}
+
+/// The fault handler: the first fault writes its records on the last-words stack; a fault of
+/// another thread meanwhile writes its own on its alternate stack. Then the default action runs
+/// the fault again.
 extern "C" fn on_fault(signo: i32, info: *mut libc::siginfo_t, ctx: *mut libc::c_void) {
+    let fault = Fault { signo, info, ctx };
+    if LAST_WORDS_TAKEN.swap(true, Ordering::Acquire) {
+        last_words(&fault);
+    } else {
+        on_last_words_stack(&fault);
+    }
+    default_action(signo);
+}
+
+/// Puts back the default action of `signo`, as `SA_RESETHAND` did when the handler was entered,
+/// so that the fault, run again, ends the sentry even where the entry left the handler in place
+/// (a translator of x86_64 code may).
+#[allow(unsafe_code)]
+fn default_action(signo: i32) {
+    // The kernel's `sigaction`: the handler (0, the default), the flags, the restorer, the mask.
+    let action = [0u64; 4];
+    // SAFETY: the action is four words on this stack, borrowed for the call; no old action is
+    // written back.
+    let _ = unsafe {
+        call(
+            libc::SYS_rt_sigaction,
+            args(&[signo as u64, action.as_ptr() as u64, 0, 8]),
+        )
+    };
+}
+
+/// Runs `last_words(fault)` on the last-words stack, and comes back to this one.
+#[allow(unsafe_code)]
+fn on_last_words_stack(fault: &Fault) {
+    let top = LAST_WORDS.0.get() as u64 + LAST_WORDS_STACK as u64;
+    // SAFETY: `top` is the 16-byte aligned end of the static stack, which this thread alone took.
+    // The stack pointer is kept in `r12`, which the callee saves, and put back after the call.
+    // The call follows the C convention: its one argument in `rdi`, every register it may change
+    // marked clobbered; `last_words` neither unwinds nor answers anything.
+    unsafe {
+        core::arch::asm!(
+            "mov r12, rsp",
+            "mov rsp, {top}",
+            "call {f}",
+            "mov rsp, r12",
+            top = in(reg) top,
+            f = sym last_words,
+            in("rdi") fault as *const Fault,
+            out("r12") _,
+            clobber_abi("C"),
+        );
+    }
+}
+
+/// A fault's records: a `fault` record with the signal, the address, the instruction pointer,
+/// its offset in the image and the thread; then, for a thread that recorded its stack bounds, a
+/// `fault frames` record with the faulting function and its callers. It allocates nothing and
+/// takes no lock: the log writes records with no limit from a buffer on the stack, and the frames
+/// are walked into fixed buffers.
+extern "C" fn last_words(fault: &Fault) {
+    let Fault { signo, info, ctx } = *fault;
     #[allow(unsafe_code)]
     // SAFETY: the kernel passes a valid `siginfo_t` and `ucontext_t` to an `SA_SIGINFO` handler;
     // both are read only.
-    let (addr, ip) = unsafe {
+    let (addr, ip, sp, bp) = unsafe {
         let addr = (*info).si_addr() as u64;
-        let uc = ctx.cast::<libc::ucontext_t>();
-        let ip = (*uc).uc_mcontext.gregs[libc::REG_RIP as usize] as u64;
-        (addr, ip)
+        let gregs = &(*ctx.cast::<libc::ucontext_t>()).uc_mcontext.gregs;
+        (
+            addr,
+            gregs[libc::REG_RIP as usize] as u64,
+            gregs[libc::REG_RSP as usize] as u64,
+            gregs[libc::REG_RBP as usize] as u64,
+        )
     };
-    if let Some(log) = super::start::log() {
-        let base = super::start::base();
+    let Some(log) = super::start::log() else {
+        return;
+    };
+    let base = super::start::base();
+    let tid = i64::from(sys::gettid());
+    log.write(
+        Level::Error,
+        Limit::None,
+        "fault",
+        &[
+            ("signal", Value::Int(i64::from(signo))),
+            ("addr", Value::Uint(addr)),
+            ("ip", Value::Uint(ip)),
+            ("offset", Value::Uint(ip.wrapping_sub(base))),
+            ("tid", Value::Int(tid)),
+        ],
+    );
+    let mut field = [0u8; super::frames::FRAMES_FIELD];
+    if let Some(len) = super::frames::fault_frames(ip, sp, bp, &mut field) {
+        // The field is ASCII: `0x`, hexadecimal digits and commas.
+        let frames = std::str::from_utf8(&field[..len]).unwrap_or_default();
         log.write(
             Level::Error,
             Limit::None,
-            "fault",
-            &[
-                ("signal", Value::Int(i64::from(signo))),
-                ("addr", Value::Uint(addr)),
-                ("ip", Value::Uint(ip)),
-                ("offset", Value::Uint(ip.wrapping_sub(base))),
-                ("tid", Value::Int(i64::from(sys::gettid()))),
-            ],
+            "fault frames",
+            &[("frames", Value::Str(frames)), ("tid", Value::Int(tid))],
         );
     }
 }

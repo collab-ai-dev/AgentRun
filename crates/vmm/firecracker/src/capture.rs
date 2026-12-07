@@ -219,11 +219,12 @@ fn create_empty(path: &Path, size: u64) -> io::Result<File> {
 }
 
 impl FirecrackerDriver {
-    /// Decides where a capture writes the memory, before anything changes.
+    /// Decides where a capture writes the memory of `memory`'s form, before anything changes.
     fn memory_target(
         &self,
         state: &VmState,
         request: &CaptureRequest<'_>,
+        memory: MemoryForm,
         run_capture_dir: &Path,
         image: u64,
         operation: &'static str,
@@ -242,7 +243,7 @@ impl FirecrackerDriver {
             own: true,
             form,
         };
-        match request.memory {
+        match memory {
             MemoryForm::Image => {
                 let fresh_boot = matches!(
                     state.manifest.memory,
@@ -365,7 +366,18 @@ impl FirecrackerDriver {
             .run_dir
             .capture_dir(&name)
             .map_err(|error| DriverError::unsupported(operation, error.to_string()))?;
-        let target = self.memory_target(&state, request, &run_capture_dir, image, operation)?;
+        // A held capture taken after rounds is the rest of them: a diff in its own file of the
+        // pages written since the last round, whatever form the node asked, whole only over the
+        // rounds' chain.
+        let memory = if form == CaptureForm::Held && state.rounds.taken > 0 {
+            MemoryForm::Diff
+        } else {
+            request.memory
+        };
+        let target =
+            self.memory_target(&state, request, memory, &run_capture_dir, image, operation)?;
+        // The rounds the capture stands on: the stop's own harvest is not one of them.
+        let rounds_taken = state.rounds.taken;
         // The files the VMM writes: made empty for its account, linked into a directory of its
         // run directory for the request.
         let state_file = request.dir.join(STATE_FILE);
@@ -474,6 +486,9 @@ impl FirecrackerDriver {
             sync_snapshot_files: false,
             mem_file_offset: target.offset,
             mem_file_direct: target.direct,
+            // An image is a new file of holes: a page the guest gave back, or zeroed, stays one.
+            // A diff's or a layer's hole means the page beneath, so they write every page.
+            mem_file_skip_zero: target.form == ManifestForm::Image,
         });
         if let Err(error) = inner
             .api()
@@ -650,7 +665,7 @@ impl FirecrackerDriver {
             remote_base: false,
             discarded: discarded.clone(),
             rounds: if form == CaptureForm::Held {
-                state.rounds.taken
+                rounds_taken
             } else {
                 0
             },
@@ -708,7 +723,7 @@ impl FirecrackerDriver {
             form,
             dir: request.dir.to_path_buf(),
             files,
-            memory: request.memory,
+            memory,
             memory_bytes: image,
             disks,
             description,
@@ -722,7 +737,9 @@ impl FirecrackerDriver {
     }
 
     /// The image ranges a guest mapped from files gave back, read from the paused VMM's maps;
-    /// only where the VM took its written pages from pagemap. A read that fails gives none.
+    /// only where the VM took its written pages from pagemap. What the VMM maps from the base and
+    /// from every layer its restore lent is mapped; a VM whose lent layers the driver does not
+    /// know gives none, as does a read that fails.
     fn given_back(
         &self,
         inner: &VmInner,
@@ -737,16 +754,16 @@ impl FirecrackerDriver {
             return Vec::new();
         };
         let read = (|| -> std::result::Result<Vec<std::ops::Range<u64>>, FirecrackerError> {
+            let identity = agentrun_vmm_driver::FileIdentity::of_path(base.as_path())
+                .map_err(|error| FirecrackerError::host("stat the base", error))?;
+            let Some(sources) =
+                crate::written::mapped_sources(identity, state.mapped_layers.as_deref())
+            else {
+                return Ok(Vec::new());
+            };
             let maps = fs::read_to_string(format!("/proc/{}/maps", inner.process.pid()))
                 .map_err(|error| FirecrackerError::host("read the VMM's maps", error))?;
             let lines = crate::written::parse_maps(&maps)?;
-            let identity = agentrun_vmm_driver::FileIdentity::of_path(base.as_path())
-                .map_err(|error| FirecrackerError::host("stat the base", error))?;
-            let sources = [crate::written::MappedSource {
-                identity,
-                shift: 0,
-                holds_data: true,
-            }];
             let written = written_ranges(target, image);
             crate::written::given_back(&lines, &sources, image, &written)
         })();
@@ -901,6 +918,11 @@ impl FirecrackerDriver {
                 fs::copy(journaled, request.dir.join(ROUND_SET_FILE))
                     .map_err(|error| FirecrackerError::host("copy the round's set", error))?;
             }
+            // What the copy wrote, so the encode needs no filesystem that shows holes.
+            report
+                .owned
+                .write(request.dir)
+                .map_err(|error| FirecrackerError::host("write the round's owned runs", error))?;
             Ok(report.pages)
         })();
         match copied {

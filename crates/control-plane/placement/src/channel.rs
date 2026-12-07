@@ -20,8 +20,9 @@ use crate::error::{
 use agentrun_fact_wire::{FactPayload, inflate};
 use agentrun_placement_wire::convert::{self, NodeRejection, Offer};
 
-/// The state sections a scheduler reads.
-pub const SCHEDULER_SECTIONS: [facts::StateSection; 7] = [
+/// The state sections a scheduler reads: those a round weighs, and the provider inventory the
+/// replica's peer discovery indexes.
+pub const SCHEDULER_SECTIONS: [facts::StateSection; 8] = [
     facts::StateSection::Totals,
     facts::StateSection::Tenants,
     facts::StateSection::Host,
@@ -29,6 +30,7 @@ pub const SCHEDULER_SECTIONS: [facts::StateSection; 7] = [
     facts::StateSection::Images,
     facts::StateSection::Warm,
     facts::StateSection::Mounts,
+    facts::StateSection::RangeProvider,
 ];
 
 /// What a node's frame means to the scheduler.

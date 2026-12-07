@@ -427,6 +427,8 @@ fn mounts_and_mountinfo_show_the_view() {
         src: Arc::from(&b"proc"[..]),
         own: None,
         made: None,
+        guest: crate::fs::view::GuestFlags::new(0),
+        live: crate::fs::view::MountLive::new(0),
         held: false,
         holds: None,
         devpts: None,

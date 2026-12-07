@@ -169,3 +169,58 @@ would add one (`artifact_unavailable`), which is a wire change.
 V19 expects `agentrun_condemned_object_touches_total` to stay 0 on every node. The node exports no such counter, so the harness checks
 the copies and the records instead: K.c1 is gone, the late delete answers absent, and K.c2 backs the ready record. **Meanwhile**: no
 counter. It belongs to the node's handling of held condemnations.
+
+## Found while running a startup build through the cell on Firecracker
+
+### The memory backends of a build and of a local-only create
+
+[contracts/node-control.md](../contracts/node-control.md) gives a workload `remote_memory`, the memory backends its start accepts,
+and the internal schema required exactly one. [contracts/api/sandboxes.md](../contracts/api/sandboxes.md) has a create's
+`source_policy: local_only` narrow the tenant's memory backends, whose only member is `device`: a local-only create named none,
+which the schema refused, so every node refused the create as invalid. **Reading taken**: a workload's `remote_memory` holds at
+most one backend and may hold none; the other requests that name memory backends still name one. The startup build's workload
+names the tenant's backends, as a create's does: its recorder restores over a memory device, as a later start of the checkpoint
+may.
+
+### The operation a startup build's seal names
+
+The store stages a startup checkpoint under the build's operation and refuses a seal that names another. The node journaled the
+capture under an operation of its own and named that one in the checkpoint's descriptor, so no prepare through the cell ever
+sealed. **Reading taken**: the build's descriptor names the build's operation, as the request names it.
+
+### The replica's index of provider inventories, and the hints it answers
+
+[control-plane/facts.md](../control-plane/facts.md#peer-discovery) has each replica keep a bounded index of the provider
+inventories it sees, and answer each posted interest with hints. **Readings taken**:
+
+- **Where the index lives.** The consumer table gives the section to the API server's own `NodeFacts.Subscribe` stream,
+  which no replica runs yet: a replica sees a node's facts only through its placement worker's channel. Until it does, the
+  scheduler's subscription also reads the `range_provider` section. This avoids a second stream per node, and a node states the
+  section only when its inventory changes. The index is the inventories of the view's opened nodes, at most 2,048. A node
+  whose stream closes leaves the index with it.
+- **What a hint needs.** A provider is hinted where its statement is still valid, it does not drain, its read permits and
+  buffer bytes are above zero, it is not the caller, and it is an admitted node that registered a peer endpoint. A plain
+  interest is matched in the manifests, a publication root's in the roots, and a blob document's in the documents.
+- **Rotation.** Up to 8 providers are answered per interest. A turn kept per replica, advanced once per request, rotates
+  where the list of qualifying providers starts.
+- **Expiry.** A hint expires when its statement does, at most 125 s ahead, in whole seconds.
+- **The caller.** A caller that is not an admitted node is refused as forbidden, as one whose consumer endpoint differs is.
+- **Bindings.** No inventory states artifact bindings yet, so no hint is excluded for a binding that differs.
+
+### The holders a distribution answers
+
+[control-plane/templates.md](../control-plane/templates.md) has `GET .../distribution` count the nodes holding each level
+and form. It counts them from the holdings that the replica's scheduler view last read, keyed by the latest version's
+artifact. The `PUT` and `DELETE` answers count them the same way. Each level maps to the flags as follows:
+
+| Holder | Flags |
+|---|---|
+| `head` | `head` |
+| `hot` | `hot` |
+| `disk` | `encoded` or `realized`: the root whole |
+| `full` | the root whole, and `hot` where the ask is `full` |
+| `flat_disk_nodes`, `flat_memory_nodes` | `flat_disk`, `flat_memory` |
+
+A node states `hot` by what the pushed level asks of its startup checkpoints. Only at a `full` ask does `hot` mean their
+chains are whole, so only then does it count toward `full`. The answer always lists the four levels, each with its nodes
+named once and in order. A node at two incarnations counts once.

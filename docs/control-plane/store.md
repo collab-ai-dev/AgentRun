@@ -152,7 +152,7 @@ columns hold JSON with every field present.
 | `deadline_at` | INTEGER | The admin worker fails an open operation past it |
 | `lease_holder`, `lease_fence`, `lease_until` |  | Each pass of a coordinated operation holds a lease; the store refuses a write after it |
 | `stamp` | INTEGER | Feed order |
-| `body` | TEXT | The plan with defaults resolved at acceptance, children, results, errors. A `fork` names its parent sandbox and stages one `snapshot` artifact; its children may be empty only for a snapshot |
+| `body` | TEXT | The plan with defaults resolved at acceptance, children, results, errors. A `fork` names its parent sandbox and stages one `snapshot` artifact; its children may be empty only for a snapshot. A `toolkit_build` keeps its build and may keep its source sealed; the transaction that ends the operation drops the sealed source |
 
 ### Anchors and lifecycle records
 

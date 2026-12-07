@@ -15,7 +15,9 @@ use agentrun_domain::{IdempotencyKey, PageLimit};
 use agentrun_error::PublicCode;
 use agentrun_identity::{DigestRoute, OperationId, SandboxId, TenantId};
 use agentrun_internal_api::models as internal;
+use agentrun_internal_api::seal::SealKeys;
 use agentrun_internal_api::validate::Validated;
+use arc_swap::ArcSwap;
 use base64::Engine as _;
 use http::{Method, StatusCode};
 use serde::de::DeserializeOwned;
@@ -177,6 +179,7 @@ pub struct ApiService {
     clock: Arc<dyn Clock>,
     list: ListSettings,
     migration: Option<crate::config::MigrationSettings>,
+    toolkit_seal: ArcSwap<SealKeys>,
 }
 
 fn digest_of<T: Serialize>(route: DigestRoute, body: &T) -> Result<String> {
@@ -274,7 +277,19 @@ impl ApiService {
             clock,
             list,
             migration: None,
+            toolkit_seal: ArcSwap::from_pointee(SealKeys::default()),
         }
+    }
+
+    /// The same service sealing each toolkit build's source under `keys`.
+    pub fn with_toolkit_seal(self, keys: SealKeys) -> Self {
+        self.set_toolkit_seal(keys);
+        self
+    }
+
+    /// Installs the toolkit seal keys a reload read.
+    pub fn set_toolkit_seal(&self, keys: SealKeys) {
+        self.toolkit_seal.store(Arc::new(keys));
     }
 
     /// The same service under the cell's migration settings.
@@ -937,6 +952,7 @@ impl ApiService {
                     template_prepare_request: None,
                     template_publish: None,
                     migration_on_timeout: None,
+                    toolkit_build: None,
                 }),
                 artifact_stage: Some(internal::ArtifactStageRequest {
                     artifact_id: artifact.to_string(),
@@ -2001,6 +2017,7 @@ impl ApiService {
                     template_prepare_request: None,
                     template_publish: Some(plan),
                     migration_on_timeout: None,
+                    toolkit_build: None,
                 }),
                 artifact_stage: Some(internal::ArtifactStageRequest {
                     artifact_id: checkpoint.to_string(),
@@ -2086,6 +2103,7 @@ impl ApiService {
                     template_prepare_request: Some(build.request),
                     template_publish: None,
                     migration_on_timeout: None,
+                    toolkit_build: None,
                 }),
                 artifact_stage: Some(internal::ArtifactStageRequest {
                     artifact_id: artifact.to_string(),
@@ -2127,6 +2145,19 @@ pub fn keyless(request: &public::ToolkitRequest) -> public::ToolkitRequest {
     kept
 }
 
+/// Whether a failed send of a toolkit build is one the admin worker repeats: no answer, or a
+/// refusal that says to ask again.
+pub fn worker_resends(error: &ApiError) -> bool {
+    error.is_unreachable()
+        || matches!(
+            error,
+            ApiError::Answered {
+                retryable: true,
+                ..
+            }
+        )
+}
+
 /// The host of a source URL (`scheme://[user@]host[:port]/...`), lowercase.
 pub fn source_host(url: &str) -> Option<String> {
     let (_, rest) = url.split_once("://")?;
@@ -2142,9 +2173,14 @@ pub fn source_host(url: &str) -> Option<String> {
 impl ApiService {
     /// `POST /v1/toolkits`: takes the source's key out of the request first, checks the
     /// source's hosts against the cell's allow list, records the build operation with the
-    /// toolkit staged under it on the roomiest node of the table, sends the node the build with
-    /// the key, and answers `202` with the toolkit and its operation. A replay sends the build
-    /// again (the node answers the one its operation started).
+    /// toolkit staged under it on the roomiest node of the table and the build in its plan, sends
+    /// the node the build with the key, and answers `202` with the toolkit and its operation. A
+    /// replay sends the build again (the node answers the one its operation started).
+    ///
+    /// The plan keeps the build with no key and no query, and, where the replica holds toolkit
+    /// seal keys, the whole source sealed under the first, which the admin worker opens to send
+    /// the build again while the node keeps no result of it. A send that gets no answer or a
+    /// retryable refusal is then the worker's to repeat, and the caller is answered `202`.
     pub async fn create_toolkit(
         &self,
         caller: &TenantCaller,
@@ -2199,6 +2235,36 @@ impl ApiService {
                 )
             })?;
         let now = i64::try_from(self.clock.unix_ms()).unwrap_or(i64::MAX);
+        let recorded = internal::NodeToolkitBuildRequest {
+            operation_id: uuid_of(operation),
+            toolkit: artifact.to_string(),
+            tenant_id: caller.tenant.to_string(),
+            source: internal::NodeToolkitSource {
+                url: kept.source.url.clone(),
+                endpoint: kept.source.endpoint.clone(),
+                region: kept.source.region.clone(),
+                access_key_id: None,
+                secret_access_key: None,
+                session_token: None,
+            },
+            format: same_shape("toolkit format", &request.format)?,
+            extract: request.extract.unwrap_or(true),
+            owner: owner.clone(),
+            max_image_bytes: TOOLKIT_IMAGE_MAX_BYTES,
+            deadline_ms: u64::try_from(now.saturating_add(TOOLKIT_BUILD_DEADLINE_MS)).unwrap_or(0),
+            allowed_hosts: catalog.hosts.clone(),
+        };
+        let sealed_source = self
+            .toolkit_seal
+            .load()
+            .seal(&internal::NodeToolkitBuildRequest {
+                source: secret.clone(),
+                ..recorded.clone()
+            })
+            .map_err(|source| ApiError::Seal {
+                source,
+                location: snafu::location!(),
+            })?;
         let (view_op, created) = self
             .store
             .create_operation(&internal::OperationCreateRequest {
@@ -2221,6 +2287,10 @@ impl ApiService {
                     template_prepare_request: None,
                     template_publish: None,
                     migration_on_timeout: None,
+                    toolkit_build: Some(internal::ToolkitBuildPlan {
+                        request: recorded.clone(),
+                        sealed_source,
+                    }),
                 }),
                 artifact_stage: Some(internal::ArtifactStageRequest {
                     artifact_id: artifact.to_string(),
@@ -2239,30 +2309,31 @@ impl ApiService {
                 deadline: None,
             })
             .await?;
-        // The build goes to the node the operation names, which a replay may not have picked.
-        let planned = view_op
-            .coordinator_plan
-            .as_ref()
+        // The build goes to the node the operation names, which a replay may not have picked, as
+        // the operation records it (a replay's record is the first request's), with this
+        // request's source.
+        let plan = view_op.coordinator_plan.as_ref();
+        let planned = plan
             .and_then(|p| p.target_node.as_ref())
             .and_then(|t| view.incarnation(&t.node_id, &t.instance_uid).cloned());
+        let kept_build = plan.and_then(|p| p.toolkit_build.as_ref());
+        let resent_by_worker = kept_build.is_some_and(|b| b.sealed_source.is_some());
         if let Some(node) = planned {
-            let build = internal::NodeToolkitBuildRequest {
-                operation_id: uuid_of(operation),
-                toolkit: artifact.to_string(),
-                tenant_id: caller.tenant.to_string(),
-                source: secret,
-                format: same_shape("toolkit format", &request.format)?,
-                extract: request.extract.unwrap_or(true),
-                owner: owner.clone(),
-                max_image_bytes: TOOLKIT_IMAGE_MAX_BYTES,
-                deadline_ms: u64::try_from(
-                    view_op.created_at.saturating_add(TOOLKIT_BUILD_DEADLINE_MS),
-                )
-                .unwrap_or(0),
-                allowed_hosts: catalog.hosts.clone(),
+            let mut build = match kept_build {
+                Some(kept) => kept.request.clone(),
+                // An operation recorded without its build: its deadline is its acceptance's.
+                None => internal::NodeToolkitBuildRequest {
+                    deadline_ms: u64::try_from(
+                        view_op.created_at.saturating_add(TOOLKIT_BUILD_DEADLINE_MS),
+                    )
+                    .unwrap_or(0),
+                    ..recorded
+                },
             };
+            build.source = secret;
             let body = encode("toolkit build", &build)?;
-            self.client
+            let sent = self
+                .client
                 .verb::<internal::NodeToolkitBuild>(
                     &node,
                     Method::POST,
@@ -2270,7 +2341,18 @@ impl ApiService {
                     Some(body),
                     nodes::FAST,
                 )
-                .await?;
+                .await;
+            match sent {
+                Ok(_) => {}
+                Err(error) if resent_by_worker && worker_resends(&error) => {
+                    tracing::info!(
+                        operation_id = %uuid_of(operation),
+                        error = %error,
+                        "a toolkit build was not sent; the admin worker sends it again"
+                    );
+                }
+                Err(error) => return Err(error),
+            }
         }
         let stored = crate::resources::toolkit_catalog(&self.store)
             .await

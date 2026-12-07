@@ -201,6 +201,10 @@ impl Node {
                 start: start(description, &claim),
                 kernel: Some(&kernel),
                 boot_args: "console=off quiet",
+                boot_line: agentrun_vmm_driver::BootLine {
+                    reclaim_min_age_ms: 5_000,
+                    ..agentrun_vmm_driver::BootLine::default()
+                },
             },
         )
     }
@@ -268,6 +272,14 @@ fn a_create_configures_the_vm_in_order_and_starts_it() {
         line.starts_with("console=off quiet init=/agentrun/init agentrun_root=block:/dev/vdb"),
         "{line}"
     );
+    assert!(line.contains(" damon_reclaim.min_age=5000000 "), "{line}");
+    assert!(
+        line.ends_with(
+            " page_reporting.page_reporting_order=6 mitigations=off nowatchdog selinux=0 \
+             debugfs=off nopvspin"
+        ),
+        "{line}"
+    );
     assert_eq!(requests[3].body["io_engine"], "LocalCow");
     assert_eq!(requests[3].body["path_on_host"], "d1");
     assert_eq!(requests[2].body["io_engine"], "Sync");
@@ -333,6 +345,7 @@ fn a_create_with_a_nic_passes_its_queue() {
                 start: request,
                 kernel: Some(&kernel),
                 boot_args: "",
+                boot_line: agentrun_vmm_driver::BootLine::default(),
             },
         )
         .unwrap();
@@ -586,6 +599,8 @@ fn a_snapshot_pauses_writes_a_diff_cuts_each_disk_and_resumes() {
     assert_eq!(create["snapshot_type"], "Diff");
     assert_eq!(create["sync_snapshot_files"], false);
     assert_eq!(create["mem_file_direct"], true);
+    // A diff's hole means the page beneath: every page it names is written.
+    assert!(create.get("mem_file_skip_zero").is_none());
     assert!(
         create["snapshot_path"]
             .as_str()
@@ -695,12 +710,21 @@ fn a_snapshot_that_fails_after_the_pause_resumes_still_running() {
 fn a_full_image_is_refused_after_the_first_capture() {
     let node = node();
     let vm = node.create(&node.description()).unwrap();
+    let vmm = node.vmm(&vm);
+    vmm.clear();
     let first = node.checkpoint_dir("img1");
     let capture_one = node
         .driver
         .snapshot(op(), &vm, capture(&first, MemoryForm::Image))
         .unwrap();
     assert_eq!(capture_one.memory, MemoryForm::Image);
+    // An image is a new file of holes: the VMM leaves each page that reads as zero one.
+    let requests = vmm.requests();
+    let create = requests
+        .iter()
+        .find(|request| request.method == "PUT" && request.path == "/snapshot/create")
+        .unwrap();
+    assert_eq!(create.body["mem_file_skip_zero"], true);
     let manifest = CheckpointManifest::read(&first).unwrap().unwrap();
     assert_eq!(manifest.memory_form, ManifestForm::Image);
     let second = node.checkpoint_dir("img2");
@@ -764,6 +788,8 @@ fn a_booted_guest_that_runs_on_after_its_image_writes_its_next_capture_into_a_la
         create["mem_file_offset"].as_u64().unwrap(),
         agentrun_cow::delta::payload_offset(size)
     );
+    // A layer's hole means the page beneath: every page it names is written.
+    assert!(create.get("mem_file_skip_zero").is_none());
     let manifest = CheckpointManifest::read(&second).unwrap().unwrap();
     assert_eq!(manifest.memory_form, ManifestForm::Layered);
     // The guest runs on: its next capture is a layer again, into the writer the node stands.
@@ -957,6 +983,49 @@ fn a_restore_links_its_files_loads_and_runs_after_reconnect() {
     assert_eq!(vm.phase(), Phase::Running);
     node.driver.guest_answered(&vm);
     assert_eq!(node.driver.unanswered_restores(), 0);
+}
+
+#[test]
+fn a_node_whose_vms_load_untracked_takes_no_written_pages_from_pagemap() {
+    let node = node();
+    let dir = checkpointed(&node, "untracked");
+    // A node whose start proved pagemap, in a snapshot mode that tracks no booted VM.
+    let mut settings = config(
+        node.dir.path(),
+        &node.host,
+        &node.key,
+        &node.rt,
+        NodeFeatures {
+            pagemap: true,
+            ..features()
+        },
+    );
+    settings.track_dirty_pages = false;
+    let driver = FirecrackerDriver::new(settings, node.host.clone()).unwrap();
+    let description = node.description();
+    let claim = node.claim();
+    let memory = dir.join(MEMORY_FILE);
+    let vm = driver
+        .restore(
+            op(),
+            RestoreRequest {
+                start: start(&description, &claim),
+                checkpoint: &dir,
+                memory: MemorySource::LocalImage {
+                    path: &memory,
+                    lineage: &[],
+                },
+                mode: RestoreMode::Mmap,
+            },
+        )
+        .unwrap();
+    let vmm = node.vmm(&vm);
+    assert_eq!(vmm.lines(), ["PUT /snapshot/load"]);
+    assert_eq!(vmm.requests()[0].body["track_dirty_pages"], false);
+    assert_eq!(
+        vm.manifest().written_pages,
+        Some(agentrun_vmm_ir::WrittenPages::DirtyLog)
+    );
 }
 
 #[test]
@@ -1185,6 +1254,50 @@ fn rounds_are_harvested_journaled_and_given_back() {
 }
 
 #[test]
+fn a_held_capture_after_rounds_is_a_diff_over_them_whatever_form_was_asked() {
+    let node = node();
+    let vm = node.create(&node.description()).unwrap();
+    let vmm = node.vmm(&vm);
+    for (number, name) in [(1, "round-a"), (2, "round-b")] {
+        let round = node
+            .driver
+            .take_round(
+                op(),
+                &vm,
+                RoundRequest {
+                    dir: &node.checkpoint_dir(name),
+                    deadline: Instant::now() + Duration::from_secs(5),
+                },
+            )
+            .unwrap();
+        assert_eq!(round.number, number);
+    }
+    vmm.clear();
+    // A booted guest's first capture is asked as an image; after rounds it holds only the pages
+    // written since the last one, so it is a diff whatever the node asked.
+    let dir = node.checkpoint_dir("stop");
+    let held = node
+        .driver
+        .checkpoint_held(op(), &vm, capture(&dir, MemoryForm::Image))
+        .unwrap();
+    assert_eq!(held.memory, MemoryForm::Diff);
+    assert_eq!(
+        vmm.lines(),
+        [
+            "PATCH /vm",
+            "PUT /dirty-pages/harvest",
+            "PUT /snapshot/create",
+            "PATCH /drives/d1"
+        ]
+    );
+    let manifest = CheckpointManifest::read(&dir).unwrap().unwrap();
+    assert_eq!(manifest.memory_form, ManifestForm::Diff);
+    assert_eq!(manifest.rounds, 2, "the stop's own harvest is not a round");
+    assert!(node.driver.memory_image(&dir).unwrap().is_none());
+    assert!(node.driver.memory_diff_layout(&dir).unwrap().is_some());
+}
+
+#[test]
 fn a_harvest_with_no_answer_is_indeterminate_and_settled_before_the_next_exchange() {
     let node = node_timed(
         features(),
@@ -1352,6 +1465,71 @@ fn a_balloon_target_is_patched() {
     let last = node.vmm(&vm).requests().pop().unwrap();
     assert_eq!(last.line(), "PATCH /balloon");
     assert_eq!(last.body, serde_json::json!({"amount_mib": 256}));
+}
+
+fn shed(within: Duration) -> agentrun_vmm_driver::ShedRequest {
+    agentrun_vmm_driver::ShedRequest {
+        deadline: Instant::now() + within,
+    }
+}
+
+#[test]
+fn a_shed_runs_one_hinting_run_until_the_vmm_reads_it_done() {
+    let node = node();
+    let vm = node.create(&node.description()).unwrap();
+    let vmm = node.vmm(&vm);
+    vmm.clear();
+    node.driver
+        .shed(op(), &vm, shed(Duration::from_secs(5)))
+        .unwrap();
+    let requests = vmm.requests();
+    let lines: Vec<String> = requests.iter().map(support::Request::line).collect();
+    assert_eq!(
+        lines,
+        [
+            "PATCH /balloon/hinting/start",
+            "GET /balloon/hinting/status",
+            "GET /balloon/hinting/status",
+            "GET /balloon/hinting/status",
+        ]
+    );
+    assert_eq!(
+        requests[0].body,
+        serde_json::json!({"acknowledge_on_stop": true})
+    );
+}
+
+#[test]
+fn a_shed_past_its_bound_stops_the_run_not_applied() {
+    let node = node();
+    let vm = node.create(&node.description()).unwrap();
+    let vmm = node.vmm(&vm);
+    vmm.stall_hinting();
+    vmm.clear();
+    let error = node
+        .driver
+        .shed(op(), &vm, shed(Duration::from_millis(40)))
+        .unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied);
+    let lines = vmm.lines();
+    assert_eq!(lines.first().unwrap(), "PATCH /balloon/hinting/start");
+    assert_eq!(lines.last().unwrap(), "PATCH /balloon/hinting/stop");
+}
+
+#[test]
+fn a_shed_of_a_vm_whose_balloon_hints_nothing_is_refused_before_any_request() {
+    let node = node();
+    let mut spec = linux_spec(node.images().to_str().unwrap()).unwrap();
+    spec.free_page_hinting = false;
+    let vm = node.create(&node.spec(spec)).unwrap();
+    let vmm = node.vmm(&vm);
+    vmm.clear();
+    let error = node
+        .driver
+        .shed(op(), &vm, shed(Duration::from_secs(5)))
+        .unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied);
+    assert!(vmm.lines().is_empty());
 }
 
 // ---- inventory

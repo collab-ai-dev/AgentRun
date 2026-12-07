@@ -481,3 +481,62 @@ fn the_development_profile_is_valid_as_it_is() {
 fn the_default_path_is_the_node_file() {
     assert_eq!(DEFAULT_PATH, "/etc/agentrun/config.toml");
 }
+
+#[test]
+fn a_class_section_without_an_age_keeps_its_class_age() {
+    let file = format!(
+        "{STANDALONE}\n[classes.best_effort.limits]\nburst_secs = 10\n\
+         [classes.latency_sensitive]\nreclaim_min_age_ms = 20000\n"
+    );
+    let c = NodeConfiguration::parse(&file).unwrap();
+    assert_eq!(c.classes.best_effort.reclaim_min_age_ms, 5_000);
+    assert_eq!(c.classes.best_effort.limits.burst_secs, 10);
+    assert_eq!(c.classes.latency_sensitive.reclaim_min_age_ms, 20_000);
+    assert_eq!(
+        c.classes
+            .of(agentrun_domain::SandboxClass::BestEffort)
+            .reclaim_min_age_ms,
+        5_000
+    );
+    assert!(violations(&c).is_empty());
+}
+
+#[test]
+fn a_reclaim_age_is_a_millisecond_to_a_day() {
+    let mut c = standalone();
+    c.classes.best_effort.reclaim_min_age_ms = 0;
+    c.classes.latency_sensitive.reclaim_min_age_ms = crate::RECLAIM_MIN_AGE_MAX_MS + 1;
+    assert_eq!(
+        violations(&c),
+        [
+            "classes.latency_sensitive.reclaim_min_age_ms",
+            "classes.best_effort.reclaim_min_age_ms"
+        ]
+    );
+    c.classes.best_effort.reclaim_min_age_ms = 1;
+    c.classes.latency_sensitive.reclaim_min_age_ms = crate::RECLAIM_MIN_AGE_MAX_MS;
+    assert!(violations(&c).is_empty());
+}
+
+#[test]
+fn kernel_features_are_off_unless_named_and_selinux_and_debugfs_may_be_unset() {
+    let c = standalone();
+    assert_eq!(
+        c.vmm.firecracker.kernel_features,
+        crate::KernelFeatures::default()
+    );
+    assert_eq!(c.vmm.firecracker.kernel_features.selinux, None);
+    let file = format!(
+        "{STANDALONE}\n[vmm.firecracker.kernel_features]\nselinux = false\ndebugfs = true\n\
+         lockup_detector = true\n[vmm.cloud_hv.kernel_features]\npv_spinlocks = true\n"
+    );
+    let c = NodeConfiguration::parse(&file).unwrap();
+    let features = c.vmm.firecracker.kernel_features;
+    assert_eq!(features.selinux, Some(false));
+    assert_eq!(features.debugfs, Some(true));
+    assert!(features.lockup_detector && !features.cpu_mitigations && !features.pv_spinlocks);
+    assert!(c.vmm.cloud_hv.kernel_features.pv_spinlocks);
+    assert!(violations(&c).is_empty());
+    let typo = format!("{STANDALONE}\n[vmm.cloud_hv.kernel_features]\nselinux = \"no\"\n");
+    assert!(NodeConfiguration::parse(&typo).is_err());
+}

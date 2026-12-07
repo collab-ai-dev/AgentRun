@@ -33,8 +33,8 @@ use crate::clock::unix_millis;
 use crate::error::{IoSnafu, RemoteError, Result, TaskSnafu};
 use crate::records::backing::{
     DeviceRecord, MEMORY_ARMED, MEMORY_DEVICE, MEMORY_ERROR, MEMORY_OWNER, MEMORY_PROGRESS,
-    MEMORY_SPEC, MemoryBackingOwner, MemoryBackingSpec, PresentedMemoryDevice, Progress,
-    ROOT_BACKING, ROOT_ERROR, ROOT_OWNER, ROOT_PROGRESS, ROOT_SPEC, RootfsBacking,
+    MEMORY_SPEC, MemoryBackingOwner, MemoryBackingSpec, PART_DESCRIPTOR, PresentedMemoryDevice,
+    Progress, ROOT_BACKING, ROOT_ERROR, ROOT_OWNER, ROOT_PROGRESS, ROOT_SPEC, RootfsBacking,
     RootfsBackingOwner, RootfsBackingSpec, TakeOver,
 };
 use crate::records::{self, Loaded, RecordDir, RecordVersion, RecordWaker, RecordWakes};
@@ -461,6 +461,12 @@ impl Backings {
     ) -> Result<MemoryBackingOwner> {
         if let Some(device) = served.device() {
             records.write(DEVICE_RECORD, &device.record)?;
+            if let (Some(part), Some(map)) = (
+                spec.device.as_ref().and_then(|d| d.part.as_ref()),
+                device.part_map.as_deref(),
+            ) {
+                write_part_descriptor(records, spec, part, map, device.base_device.is_some())?;
+            }
             records.publish(
                 MEMORY_DEVICE,
                 &PresentedMemoryDevice {
@@ -469,7 +475,13 @@ impl Backings {
                     device_id: device.record.device_id,
                     block_device: device.block_device,
                     part: spec.device.as_ref().and_then(|d| d.part.clone()),
-                    base: spec.device.as_ref().and_then(|d| d.base.clone()),
+                    // The base the opener maps, or the device of the generations below the part
+                    // that the part's device presents.
+                    base: spec
+                        .device
+                        .as_ref()
+                        .and_then(|d| d.base.clone())
+                        .or_else(|| device.base_device.clone()),
                 },
             )?;
         }
@@ -619,14 +631,16 @@ impl Backings {
         }
     }
 
-    /// Publishes the read record of the memory backing serving `sandbox`'s `execution`.
-    pub async fn flush_memory(
+    /// Publishes the read record of the backing of `kind` serving `sandbox`'s `execution`;
+    /// whether one serves it.
+    pub async fn flush_reads(
         &self,
+        kind: BackingKind,
         sandbox: agentrun_identity::SandboxId,
         execution: u64,
     ) -> Result<bool> {
         let key = BackingKey {
-            kind: BackingKind::Memory,
+            kind,
             sandbox,
             execution,
         };
@@ -1014,3 +1028,57 @@ fn summarize_root(dir: &Path) -> Option<(String, u64, bool)> {
 #[cfg(test)]
 #[path = "table.test.rs"]
 mod tests;
+
+/// Writes the descriptor of the part `part` of `spec`'s chain, whose map is `map`, beside the
+/// record presenting its device: a sealed delta naming the part, over the base the part is
+/// mapped over (`memory.base` where the spec names none, a device's descriptor where the part's
+/// device presents its base), with no payload. One a crash left is replaced.
+fn write_part_descriptor(
+    records: &RecordDir,
+    spec: &MemoryBackingSpec,
+    part: &crate::records::backing::DevicePart,
+    map: &agentrun_cow::OwnershipMap,
+    base_device: bool,
+) -> Result<()> {
+    let digest = agentrun_identity::ContentDigest::parse(&part.chain)
+        .map_err(|_| RemoteError::refused("a part names no chain document", false))?;
+    let parent_name = spec
+        .device
+        .as_ref()
+        .and_then(|device| device.base.as_deref())
+        .and_then(|base| base.file_name())
+        .map_or_else(
+            || PART_BASE.to_owned(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+    let header = agentrun_cow::DeltaHeader {
+        size: map.size(),
+        sealed: true,
+        parent_kind: if base_device {
+            agentrun_cow::delta::ParentKind::DeviceDescriptor
+        } else {
+            agentrun_cow::delta::ParentKind::RawFile
+        },
+        parent_name,
+        flush_policy: agentrun_cow::delta::FlushPolicy::Order,
+        payload_cache: agentrun_cow::delta::PayloadCache::PageCache,
+        level: 0,
+        part_kind: agentrun_cow::delta::PartKind::RemoteDescriptor,
+        allocate_ahead: 0,
+        rebase: false,
+        remote: Some(agentrun_cow::delta::RemotePart {
+            digest: *digest.as_bytes(),
+            first: part.first,
+            last: part.last,
+        }),
+    };
+    let path = records.path(PART_DESCRIPTOR);
+    crate::records::remove(&path)?;
+    agentrun_cow::file::write_descriptor(&path, &header, map)
+        .map(drop)
+        .map_err(|error| RemoteError::refused(format!("a part's descriptor: {error}"), true))
+}
+
+/// The base a part's descriptor names where the spec names none: the memory base of a VM's
+/// directory.
+const PART_BASE: &str = "memory.base";

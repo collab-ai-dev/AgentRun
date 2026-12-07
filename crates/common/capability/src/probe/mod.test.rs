@@ -101,4 +101,30 @@ fn off_linux_every_probe_answers_not_linux() {
     let report = crate::DoctorReport::run_all(&prober, |_| None);
     assert!(!report.passed());
     assert!(report.row(C::Kvm).unwrap().refused);
+    // No precondition holds off Linux, so no proof runs.
+    assert_eq!(
+        prober.precondition(C::FirecrackerPagemap),
+        ProbeOutcome::not_linux()
+    );
+}
+
+/// On Linux a capability whose answer is its proof alone has nothing to probe first, and one
+/// whose answer needs a kernel precondition first gives that precondition whatever proof it
+/// was handed.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_precondition_is_the_kernel_part_alone() {
+    let prober = HostProber::new(ProbeContext::default())
+        .with_proof(C::FirecrackerRounds, ProbeOutcome::absent("no harvest"))
+        .with_proof(C::FirecrackerPagemap, ProbeOutcome::present("two harvests"));
+    assert_eq!(
+        prober.precondition(C::FirecrackerRounds),
+        ProbeOutcome::present("no kernel precondition")
+    );
+    let pagemap = prober.precondition(C::FirecrackerPagemap);
+    assert!(
+        pagemap.found.to_ascii_lowercase().contains("pagemap"),
+        "{pagemap}"
+    );
+    assert!(!pagemap.found.contains("two harvests"), "{pagemap}");
 }

@@ -6,6 +6,7 @@ use agentrun_remote_reads::{Engine, EngineSettings};
 
 use super::{CANCELLED, ORDER, PeerImports, link_held};
 use crate::clock::unix_millis;
+use crate::peer::client::PeerFailure;
 use crate::peer::{ClientSettings, PeerClient, RangeIdentity};
 use crate::records::peer::{CancelPeerImport, ImportLimits, NamedPeer, PeerImport, SizedDigest};
 use crate::testkit::{artifact, content};
@@ -138,4 +139,61 @@ async fn imports_of_one_closure_take_turns_and_wait_no_longer_than_their_deadlin
     // Every turn ended: the next asks forget them.
     let _ = imports.turn_of(artifact());
     assert_eq!(imports.turns(), 1);
+}
+
+#[tokio::test]
+async fn a_read_answered_busy_is_asked_again_until_its_deadline() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    // Busy twice (the provider's view of the members trails the cell), then served.
+    let asked = AtomicU32::new(0);
+    let until = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let answer = super::while_busy(until, || async {
+        if asked.fetch_add(1, Ordering::SeqCst) < 2 {
+            Err(PeerFailure::Busy)
+        } else {
+            Ok(7u32)
+        }
+    })
+    .await;
+    assert!(matches!(answer, Ok(7)));
+    assert_eq!(asked.load(Ordering::SeqCst), 3);
+
+    // Busy until the deadline: asked at 0, 100 and 300 ms (the pause doubles); the next ask
+    // would start past the deadline, so the busy answer is the read's.
+    let asked = AtomicU32::new(0);
+    let started = tokio::time::Instant::now();
+    let until = started + std::time::Duration::from_millis(500);
+    let answer: std::result::Result<u32, PeerFailure> = super::while_busy(until, || async {
+        asked.fetch_add(1, Ordering::SeqCst);
+        Err(PeerFailure::Busy)
+    })
+    .await;
+    assert!(matches!(answer, Err(PeerFailure::Busy)));
+    assert!(started.elapsed() < std::time::Duration::from_millis(500));
+    assert_eq!(asked.load(Ordering::SeqCst), 3);
+
+    // An instant already past asks once.
+    let asked = AtomicU32::new(0);
+    let answer: std::result::Result<u32, PeerFailure> =
+        super::while_busy(tokio::time::Instant::now(), || async {
+            asked.fetch_add(1, Ordering::SeqCst);
+            Err(PeerFailure::Busy)
+        })
+        .await;
+    assert!(matches!(answer, Err(PeerFailure::Busy)));
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+
+    // Any other answer is not asked again.
+    let asked = AtomicU32::new(0);
+    let answer: std::result::Result<u32, PeerFailure> = super::while_busy(until, || async {
+        asked.fetch_add(1, Ordering::SeqCst);
+        Err(PeerFailure::Refused {
+            reason: "no".into(),
+            retryable: false,
+        })
+    })
+    .await;
+    assert!(matches!(answer, Err(PeerFailure::Refused { .. })));
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
 }

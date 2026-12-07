@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-use agentrun_identity::{CopyId, SandboxId, TenantId};
+use agentrun_identity::{ArtifactId, CopyId, SandboxId, TenantId};
 use serde::{Deserialize, Serialize};
 
 use super::RecordVersion;
@@ -17,10 +17,15 @@ pub const MEMORY_OWNER: &str = "pager.owner.json";
 pub const MEMORY_ARMED: &str = "pager.armed.json";
 /// A memory backing's presented device.
 pub const MEMORY_DEVICE: &str = "pager.device.json";
+/// A part device's descriptor, beside the record that presents it: a sealed delta naming the
+/// part, with the part's map and no payload, whose parent is the base the part is mapped over.
+pub const PART_DESCRIPTOR: &str = "part.m.cow";
 /// A memory backing's liveness.
 pub const MEMORY_PROGRESS: &str = "pager.progress.json";
 /// A memory backing's failure.
 pub const MEMORY_ERROR: &str = "pager.error";
+/// A memory backing's read record.
+pub const MEMORY_READS: &str = "pager.reads";
 /// A root backing's specification.
 pub const ROOT_SPEC: &str = "worker.spec.json";
 /// A root backing's record, written before its device exists.
@@ -31,6 +36,8 @@ pub const ROOT_OWNER: &str = "owner.json";
 pub const ROOT_PROGRESS: &str = "worker.progress.json";
 /// A root backing's failure.
 pub const ROOT_ERROR: &str = "worker.error";
+/// A root backing's read record.
+pub const ROOT_READS: &str = "worker.reads";
 
 /// What one object of a backing may be read as: the blob it is, and its physical copy on the
 /// durable origin.
@@ -104,6 +111,10 @@ pub struct MemoryBackingSpec {
     pub source: String,
     /// The reader.
     pub tenant_id: TenantId,
+    /// The checkpoint read, where the opener knows it: the peers its reads find are those
+    /// that bind it to the source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<ArtifactId>,
     pub grants: Vec<Grant>,
     /// Inside `state_dir`, mode 0600, one-shot.
     pub listener_path: PathBuf,
@@ -165,6 +176,53 @@ pub struct PresentedMemoryDevice {
     pub base: Option<PathBuf>,
 }
 
+/// `pager.reads`: the read record of a memory backing's device, as a flush published it: the
+/// image's pages its guests read first, in first-read order, each page once, adjacent runs joined.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryReadRecord {
+    #[serde(default)]
+    pub version: RecordVersion,
+    /// The reads the device recorded, every slot of a full record included; it grows as the
+    /// guests read, and a reader measures the record's growth by it.
+    pub reads: u64,
+    /// Whether the record had no slot left: a later first read was not recorded.
+    pub full: bool,
+    /// `[first_page, pages]` runs.
+    pub runs: Vec<[u64; 2]>,
+}
+
+/// `worker.reads`: the read record of a root backing's device, as a flush published it: the
+/// disk's blocks its guest read first, in first-read order, each block once, adjacent runs
+/// joined, at most a disk chain's prefetch bound of runs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskReadRecord {
+    #[serde(default)]
+    pub version: RecordVersion,
+    /// The reads the device recorded, every slot of a full record included.
+    pub reads: u64,
+    /// Whether the record had no slot left: a later first read was not recorded.
+    pub full: bool,
+    /// The bytes of one block of the runs: the disk's logical block, at least 4 KiB.
+    pub block_bytes: u64,
+    /// `[first_block, blocks]` runs.
+    pub runs: Vec<[u64; 2]>,
+}
+
+impl DiskReadRecord {
+    /// The runs as byte extents of the disk: `(offset, length)`.
+    pub fn extents(&self) -> Vec<(u64, u64)> {
+        self.runs
+            .iter()
+            .map(|[first, blocks]| {
+                (
+                    first.saturating_mul(self.block_bytes),
+                    blocks.saturating_mul(self.block_bytes),
+                )
+            })
+            .collect()
+    }
+}
+
 /// A held flat base a root's lowest layers are realized by.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HeldBase {
@@ -203,6 +261,9 @@ pub struct RootfsBackingSpec {
     pub manifest: String,
     pub source: String,
     pub tenant_id: TenantId,
+    /// The checkpoint read, where the opener knows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<ArtifactId>,
     pub grants: Vec<Grant>,
     /// Inside the state directory.
     pub owner_path: PathBuf,

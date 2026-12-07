@@ -37,10 +37,10 @@ use agentrun_vmm_driver::timeouts::CHECKPOINT_SURVIVOR_LOG_EVERY;
 use agentrun_vmm_driver::validate::{check_description, check_restore};
 use agentrun_vmm_driver::vmm_log::{VMM_LOG_FILE, warn_tail};
 use agentrun_vmm_driver::{
-    BalloonRequest, Capture, CaptureForm, CaptureRequest, Checkpointed, CreateRequest, Driver,
-    DriverError, Ended, ExitStatus, ExitWatch, HandleBack, MemoryForm, MemoryImageLayout,
+    BalloonRequest, BootLine, Capture, CaptureForm, CaptureRequest, Checkpointed, CreateRequest,
+    Driver, DriverError, Ended, ExitStatus, ExitWatch, HandleBack, MemoryForm, MemoryImageLayout,
     MetricSample, ProbeLine, ProbeReport, ResizeRequest, Resized, RestoreRequest, Result, Round,
-    RoundRequest, SnapshotDescription, StartRequest, VmShape, VmUsage,
+    RoundRequest, ShedRequest, SnapshotDescription, StartRequest, VmShape, VmUsage,
 };
 use agentrun_vmm_ir::{
     CapabilityMatrix, FsAttachment, GuestOs, HostPath, JailNetwork, JailShape, MemoryState,
@@ -93,6 +93,8 @@ pub(crate) struct Inner {
     pub(crate) templates: RwLock<CpuTemplateSet>,
     pub(crate) sequence: AtomicU64,
     pub(crate) advice: ReadAdvice,
+    /// The read-ahead of the flat memory images restores map.
+    pub(crate) read_ahead: agentrun_vmm_driver::read_ahead::ReadAhead,
     pub(crate) shares: Mutex<ShareSchedule<BackendId>>,
     pub(crate) leaves: Mutex<Vec<(BackendId, Arc<dyn LeafControl>)>>,
     pub(crate) pool: Mutex<ProcessPool<Taken>>,
@@ -134,6 +136,9 @@ impl CloudHypervisorDriver {
         Ok(CloudHypervisorDriver {
             inner: Arc::new(Inner {
                 advice: ReadAdvice::new(config.burst_restores_at),
+                read_ahead: agentrun_vmm_driver::read_ahead::ReadAhead::new(
+                    config.burst_restores_at,
+                ),
                 config,
                 host,
                 matrix,
@@ -445,6 +450,7 @@ impl Inner {
         description: &VmDescription,
         kernel: Option<&'a Path>,
         boot_args: &'a str,
+        boot_line: BootLine,
         run_dir: &'a Path,
     ) -> Translation<'a> {
         Translation {
@@ -453,6 +459,7 @@ impl Inner {
             kernel: kernel.or(self.config.kernel.as_deref()),
             firmware: self.config.firmware.as_deref(),
             boot_args,
+            boot_line,
             cpu_profile: self.cpu_profile(description),
             max_phys_bits: self.config.max_phys_bits,
             disk_queues: self.config.disk_queues,
@@ -592,7 +599,7 @@ impl Inner {
         let description = start.description;
         self.preflight(start)?;
         if description.spec().runtime.boots_kernel() {
-            translate::kernel_cmdline(description, request.boot_args)?;
+            translate::kernel_cmdline(description, request.boot_args, &request.boot_line)?;
         }
         let mut taken = self.take(description)?;
         let deadline = start.deadline;
@@ -602,7 +609,14 @@ impl Inner {
                 self.prepare(&taken, start, description, MemoryState::BOOTED, deadline)?;
             let run_dir = taken.run_dir.path().to_path_buf();
             let kernel = request.kernel.map(HostPath::as_path);
-            let with = self.translation(&taken, description, kernel, request.boot_args, &run_dir);
+            let with = self.translation(
+                &taken,
+                description,
+                kernel,
+                request.boot_args,
+                request.boot_line,
+                &run_dir,
+            );
             let config = translate::vm_config(description, &with)?;
             let bound = Instant::now() + control;
             taken
@@ -844,6 +858,36 @@ impl Inner {
         self.write_manifest(vm, |manifest| {
             manifest.attached_fs.retain(|fs| fs.tag != tag)
         })
+    }
+
+    /// Waits until the VMM's anonymous memory holds, where the guest's balloon reports its free
+    /// pages: there is no hinting to ask.
+    fn shed(&self, vm: &ChVm, request: ShedRequest) -> Result<()> {
+        let description = vm.description();
+        let spec = description.spec();
+        if !(spec.runtime.os == GuestOs::Linux
+            && spec.free_page_hinting
+            && self.config.balloon_free_page_reporting)
+        {
+            return Err(DriverError::unsupported(
+                "shed",
+                "the VM's balloon reports no free pages",
+            ));
+        }
+        if vm.phase() != VmPhase::Running {
+            return Err(DriverError::failed(
+                "shed",
+                Disposition::NotApplied,
+                "the guest's vCPUs do not run",
+            ));
+        }
+        let held = crate::shed::wait_until_held(
+            || vm.leaf.anon_bytes(),
+            crate::shed::HoldRule::SHED,
+            request.deadline,
+        )?;
+        tracing::debug!(backend_id = %vm.backend_id, held, "the VMM's anonymous memory holds");
+        Ok(())
     }
 
     fn balloon(&self, vm: &ChVm, request: BalloonRequest) -> Result<()> {
@@ -1175,9 +1219,15 @@ fn give_chain(account: &AccountConfig, description: &VmDescription, pid: u32) ->
         std::os::unix::fs::chown(writer, Some(id), Some(id))
             .map_err(|error| refused("give", writer, error))?;
     }
+    // The group reads a sealed file; the owner writes it only where it wrote it before, so a
+    // file with no write bit keeps none.
     for file in &sealed {
         std::os::unix::fs::chown(file, None, Some(account.group_gid))
-            .and_then(|()| fs::set_permissions(file, fs::Permissions::from_mode(0o640)))
+            .and_then(|()| fs::metadata(file))
+            .and_then(|meta| {
+                let owner_writes = meta.permissions().mode() & 0o200;
+                fs::set_permissions(file, fs::Permissions::from_mode(0o440 | owner_writes))
+            })
             .map_err(|error| refused("share", file, error))?;
     }
     Ok(())
@@ -1307,6 +1357,11 @@ impl Driver for CloudHypervisorDriver {
         let result = self.inner.create(request);
         log_outcome("create", op, &result);
         result
+    }
+
+    fn read_ahead(&self, image: &Path, runs: &[agentrun_vmm_driver::ByteRun]) {
+        let unanswered = self.inner.advice.unanswered();
+        self.inner.read_ahead.start(image, runs, unanswered);
     }
 
     fn restore(&self, op: OperationId, request: RestoreRequest<'_>) -> Result<ChVm> {
@@ -1565,6 +1620,11 @@ impl Driver for CloudHypervisorDriver {
     fn balloon(&self, op: OperationId, vm: &ChVm, request: BalloonRequest) -> Result<()> {
         let _ = op;
         self.inner.balloon(vm, request)
+    }
+
+    fn shed(&self, op: OperationId, vm: &ChVm, request: ShedRequest) -> Result<()> {
+        let _ = op;
+        self.inner.shed(vm, request)
     }
 
     fn resize(&self, op: OperationId, vm: &ChVm, request: ResizeRequest) -> Result<Resized> {

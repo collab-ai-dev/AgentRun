@@ -232,3 +232,23 @@ fn a_sealed_plan_names_the_chain_the_control_process_encoded() {
     );
     assert_eq!(encoded.manifest_digest, seeded.manifest_digest);
 }
+
+#[test]
+fn an_encode_meeting_a_reclaim_of_the_store_waits_retryably_and_writes_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    let checkpoint = Checkpoint::new(root.path());
+    let store = store_of(root.path());
+    let order = checkpoint.encode_order(Compression::Lz4);
+    let reclaiming = store.reclaiming().unwrap().unwrap();
+    let error = encode(&store, &order, PRODUCER, &Stop::new()).unwrap_err();
+    assert_eq!(error.class(), FailureClass::Retryable, "{error}");
+    assert!(object_files(&store).is_empty());
+    drop(reclaiming);
+    encode(&store, &order, PRODUCER, &Stop::new()).unwrap();
+    // An encoder holds the lock shared: another may too, a reclaim may not.
+    let encoding = store.encoding().unwrap().unwrap();
+    assert!(store.encoding().unwrap().is_some());
+    assert!(store.reclaiming().unwrap().is_none());
+    drop(encoding);
+    assert!(store.reclaiming().unwrap().is_some());
+}

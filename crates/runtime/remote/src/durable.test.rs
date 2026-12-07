@@ -13,8 +13,11 @@ use crate::fill::{FillSettings, FillSources, Fills, StoreDirs};
 use crate::testkit::{artifact, content, copy};
 
 fn durable(root: &std::path::Path) -> DurableOrigin {
+    durable_over(root, Engine::new(EngineSettings::default()))
+}
+
+fn durable_over(root: &std::path::Path, engine: Arc<Engine>) -> DurableOrigin {
     let origin = Origin::Directory(DirectoryOrigin::new("drill", &root.join("origin")).unwrap());
-    let engine = Engine::new(EngineSettings::default());
     let fills = Fills::new(
         Arc::new(StoreDirs::new(vec![root.join("hydrated")], 95)),
         None,
@@ -26,6 +29,7 @@ fn durable(root: &std::path::Path) -> DurableOrigin {
         },
         FillSettings {
             verify_digest: false,
+            background_peer_first: false,
         },
         Handle::current(),
     );
@@ -196,4 +200,69 @@ fn an_object_is_named_by_its_copy_key_or_its_name() {
     let object = parse_object(&name.to_string(), 1).unwrap();
     assert_eq!(object.copy, None);
     assert!(parse_object("junk", 1).is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_root_or_a_document_no_holder_is_hinted_for_notes_an_interest_of_its_kind_and_reads_the_origin()
+ {
+    use agentrun_remote_reads::InterestKind;
+
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::new(EngineSettings::default());
+    let durable = durable_over(dir.path(), Arc::clone(&engine));
+    let client = crate::peer::PeerClient::new(
+        crate::peer::RangeIdentity::from_secret(&[3; 32]).unwrap(),
+        "node-a/1".into(),
+        crate::peer::ClientSettings::default(),
+    );
+    durable.set_peers(super::DocumentPeers::new(Arc::clone(&engine), client));
+
+    // A chain document, by its content name.
+    let bytes = b"{\"chain\":2}";
+    let name = content(bytes);
+    let key = PhysicalCopy::new(name, copy()).key();
+    durable
+        .store(vec![(
+            key.clone(),
+            StoreSource::Bytes {
+                data: Bytes::from_static(bytes),
+                digest: String::new(),
+            },
+        )])
+        .await
+        .unwrap();
+    let document = durable.fetch_document(&key, soon()).await.unwrap();
+    assert_eq!(document.bytes().as_ref(), bytes);
+    let agentrun_artifact_format::ObjectName::Content(digest) = name else {
+        unreachable!()
+    };
+    let noted = engine.discovery().lock().interests();
+    assert_eq!(noted.len(), 1);
+    assert_eq!(noted[0].digest, digest);
+    assert_eq!(noted[0].kind, InterestKind::Document);
+    assert_eq!((noted[0].tenant, noted[0].artifact), (None, None));
+
+    // A root: its interest names the artifact and the tenant it reads for, though the origin
+    // holds no such root.
+    let root = content(b"a root");
+    let agentrun_artifact_format::ObjectName::Content(root) = root else {
+        unreachable!()
+    };
+    let tenant = artifact().tenant();
+    let refused = durable
+        .read_root(
+            &agentrun_origin::RootCopy { root, copy: copy() }.key(),
+            &artifact(),
+            &agentrun_identity::ContentDigest::of_bytes(b"m"),
+            Some(tenant),
+            soon(),
+        )
+        .await;
+    assert!(refused.is_err());
+    let noted = engine.discovery().lock().interests();
+    assert_eq!(noted.len(), 2);
+    assert_eq!(noted[1].digest, root);
+    assert_eq!(noted[1].kind, InterestKind::Root);
+    assert_eq!(noted[1].artifact, Some(artifact()));
+    assert_eq!(noted[1].tenant, Some(tenant));
 }

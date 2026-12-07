@@ -547,6 +547,14 @@ pub trait Publication: Send + Sync {
         false
     }
 
+    /// Whether the publisher's store holds the memory chain `chain` whole (its document and
+    /// every object it names), with room for a round and the stop over it. A guest whose memory
+    /// stands on another checkpoint's chain takes rounds only where its chain is held so.
+    fn holds_chain(&self, chain: agentrun_identity::ChainIdentity) -> bool {
+        let _ = chain;
+        false
+    }
+
     /// Encodes one round of a running handoff: its pages as one more generation over the
     /// round before, and the root's chain at its cut, laid out for the node's peers.
     fn encode_round(&self, round: &RoundEncode<'_>) -> Result<EncodedRound, BoxError> {
@@ -598,8 +606,12 @@ pub struct RoundEncode<'a> {
     pub round: u32,
     /// The directory the driver wrote the round into.
     pub dir: &'a std::path::Path,
-    /// The chain of the round before; none at the first round.
+    /// The chain of the round before; at the first round, the chain the guest's memory stands
+    /// on, or none for a booted guest's.
     pub parent: Option<agentrun_identity::ContentDigest>,
+    /// The parent is the chain the guest's memory stands on, another checkpoint's: the first
+    /// round of a guest that did not boot.
+    pub lineage: bool,
     /// The root's cut at this round, where it was cut.
     pub root_cut: Option<&'a agentrun_vmm_driver::RootCut>,
 }

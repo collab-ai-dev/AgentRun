@@ -229,3 +229,55 @@ fn the_mounts_of_a_sandbox_whose_row_went_are_torn_down_at_a_restart() {
     restarted(&mut node, &adapter);
     assert!(adapter.plane().ledger().attachments().unwrap().is_empty());
 }
+
+#[test]
+fn a_cold_boot_takes_its_class_age_and_only_a_restored_best_effort_guest_is_told_its_own() {
+    use agentrun_domain::SandboxClass;
+    let node = FakeNode::with(TemplateHooks::default(), |settings| {
+        settings.classes.best_effort.reclaim_min_age_ms = 4_000;
+        settings.classes.latency_sensitive.reclaim_min_age_ms = 20_000;
+    });
+    let source = node.create();
+    let mut best_effort = node.boot_request(sandbox());
+    best_effort.class = SandboxClass::BestEffort;
+    node.engine().create(best_effort).unwrap();
+    let ages: Vec<u64> = node
+        .host
+        .boot_lines()
+        .iter()
+        .map(|line| line.reclaim_min_age_ms)
+        .collect();
+    assert_eq!(
+        ages,
+        [20_000, 4_000],
+        "each cold boot carries its class's age"
+    );
+    let artifact = node
+        .engine()
+        .snapshot(
+            source,
+            crate::SnapshotRequest {
+                mutation: mutation(),
+                hook_timeout_ms: None,
+            },
+        )
+        .unwrap()
+        .artifact_id;
+    let mut restored = Vec::new();
+    for class in [SandboxClass::BestEffort, SandboxClass::LatencySensitive] {
+        let id = sandbox();
+        let mut request = node.boot_request(id);
+        request.class = class;
+        request.source = crate::StartSource::Checkpoint {
+            artifact_id: artifact,
+        };
+        node.engine().create(request).unwrap();
+        restored.push(id);
+    }
+    assert_eq!(
+        node.guest.script.lock().reclaim_ages,
+        [(restored[0], Some(4_000)), (restored[1], None)],
+        "a latency-sensitive guest keeps the age its line booted with"
+    );
+    assert_eq!(node.host.boot_lines().len(), 2, "a restore boots no line");
+}

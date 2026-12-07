@@ -15,6 +15,7 @@ mod metrics;
 pub mod ready;
 mod record;
 pub mod retry;
+pub mod rounds;
 pub mod runner;
 pub mod selected;
 pub mod send;
@@ -27,7 +28,8 @@ pub use metrics::{ENCODE_METRICS, EncodeMetrics, METRICS, PublicationMetrics};
 pub use record::{
     AnyCompressor, ArtifactRow, Compression, CutDisk, DiskBase, DiskPlan, EncodeOrder,
     EncodedContent, FlatDisk, LayoutEntry, LocalDisk, MemoryImage, MemoryPlan, PublicationOutcome,
-    PublicationStep, SendOrder, SentCopy, StepClass, StepKind, StepRecord, ToolsDrive,
+    PublicationStep, RoundOrder, SendOrder, SentCopy, StepClass, StepKind, StepRecord, StopOrder,
+    ToolsDrive,
 };
 pub use stop::Stop;
 

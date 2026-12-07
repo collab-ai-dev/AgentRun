@@ -1,0 +1,154 @@
+//! The disk guard's step for flat memory images: each filesystem that holds a catalog's images is
+//! measured by its own reading, and one above `capacity.disk.evict_above` gives up idle images
+//! toward `capacity.disk.evict_to`.
+
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+
+use crate::flat::catalog::FlatCatalog;
+use crate::flat::parts::PartStore;
+
+const PPM: u64 = 1_000_000;
+
+/// One filesystem's reading: its size and the bytes the node may still write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiskReading {
+    /// The filesystem's size in bytes.
+    pub size: u64,
+    /// The bytes available to the node.
+    pub available: u64,
+}
+
+impl DiskReading {
+    /// The bytes in use: all the node cannot write.
+    pub fn used(&self) -> u64 {
+        self.size.saturating_sub(self.available)
+    }
+
+    /// The share in use, in millionths; an empty filesystem is none.
+    pub fn used_ppm(&self) -> u64 {
+        if self.size == 0 {
+            return 0;
+        }
+        let ppm = u128::from(self.used()) * u128::from(PPM) / u128::from(self.size);
+        u64::try_from(ppm).unwrap_or(PPM)
+    }
+}
+
+/// Measures the filesystem that holds a directory: one `statvfs` on a host, a model on the
+/// simulated one.
+pub trait DiskMeter: Send + Sync {
+    /// The reading of the filesystem that holds `dir`; none where it cannot be measured.
+    fn measure(&self, dir: &Path) -> Option<DiskReading>;
+}
+
+/// The meter of a node whose disks are not measured: the guard never acts.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Unmeasured;
+
+impl DiskMeter for Unmeasured {
+    fn measure(&self, _dir: &Path) -> Option<DiskReading> {
+        None
+    }
+}
+
+/// The watermarks the guard acts on, in millionths of a filesystem.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiskWatermarks {
+    /// `capacity.disk.evict_above`: above it the guard evicts.
+    pub evict_above_ppm: u64,
+    /// `capacity.disk.evict_to`: what eviction works toward.
+    pub evict_to_ppm: u64,
+}
+
+impl Default for DiskWatermarks {
+    fn default() -> Self {
+        DiskWatermarks {
+            evict_above_ppm: 850_000,
+            evict_to_ppm: 750_000,
+        }
+    }
+}
+
+/// What one pass of the guard over the images did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DiskGuardReport {
+    /// Filesystems measured.
+    pub measured: usize,
+    /// Of those, the ones above `evict_above`.
+    pub over: usize,
+    /// Images evicted.
+    pub evicted: usize,
+    /// Their bytes.
+    pub evicted_bytes: u64,
+    /// Filled parts evicted, once the images evicted were not enough.
+    pub parts_evicted: usize,
+    /// Their bytes.
+    pub parts_evicted_bytes: u64,
+    /// Objects of the hydration store evicted: redundant ones before the images, others after.
+    pub hydrated_evicted: usize,
+    /// Their bytes.
+    pub hydrated_evicted_bytes: u64,
+    /// Closures whose laid-out disks were taken back, after every object of the store.
+    pub laid_evicted: usize,
+    /// The bytes that freed.
+    pub laid_evicted_bytes: u64,
+    /// Landed publications evicted from the publication store, after the laid-out closures.
+    pub landed_evicted: usize,
+    /// The bytes that freed.
+    pub landed_evicted_bytes: u64,
+}
+
+/// What a filesystem read as `reading` gives up, by `marks`: none at or below `evict_above`,
+/// else the bytes above `evict_to`.
+pub(crate) fn eviction_need(reading: DiskReading, marks: DiskWatermarks) -> Option<u64> {
+    if reading.used_ppm() <= marks.evict_above_ppm {
+        return None;
+    }
+    let target = u128::from(reading.size) * u128::from(marks.evict_to_ppm) / u128::from(PPM);
+    let need = u128::from(reading.used()).saturating_sub(target);
+    Some(u64::try_from(need).unwrap_or(u64::MAX))
+}
+
+/// One pass of the guard over the filesystems of `catalog`'s images, each judged once by its
+/// own reading: idle images go first, then idle filled parts of `parts`. An image or part a lease
+/// holds is never evicted, nor one another name links.
+pub fn guard(
+    catalog: &FlatCatalog,
+    parts: &PartStore,
+    meter: &dyn DiskMeter,
+    marks: DiskWatermarks,
+) -> DiskGuardReport {
+    let mut report = DiskGuardReport::default();
+    let mut judged: Vec<u64> = Vec::new();
+    for root in catalog.roots() {
+        let Ok(meta) = fs::metadata(root) else {
+            continue;
+        };
+        let device = meta.dev();
+        if judged.contains(&device) {
+            continue;
+        }
+        judged.push(device);
+        let Some(reading) = meter.measure(root) else {
+            continue;
+        };
+        report.measured += 1;
+        let Some(need) = eviction_need(reading, marks) else {
+            continue;
+        };
+        report.over += 1;
+        let evicted = catalog.evict(device, need);
+        report.evicted += evicted.images.len();
+        report.evicted_bytes = report.evicted_bytes.saturating_add(evicted.bytes);
+        let parts = parts.evict(device, need.saturating_sub(evicted.bytes));
+        report.parts_evicted += parts.parts;
+        report.parts_evicted_bytes = report.parts_evicted_bytes.saturating_add(parts.bytes);
+    }
+    report
+}
+
+#[cfg(test)]
+#[path = "disk.test.rs"]
+mod tests;

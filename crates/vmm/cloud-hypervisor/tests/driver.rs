@@ -184,6 +184,7 @@ impl Node {
                 start: start(description, &claim, NetworkAttachment::None),
                 kernel: None,
                 boot_args: "console=off reboot=k panic=1 root=/dev/vda rw",
+                boot_line: agentrun_vmm_driver::BootLine::default(),
             },
         )
     }
@@ -273,6 +274,17 @@ fn a_boot_creates_boots_and_moves_its_sockets() {
         cmdline.contains("agentrun_lower=/dev/vdc agentrun_lower_devices=/dev/vdd"),
         "{cmdline}"
     );
+    assert!(
+        cmdline.contains(" damon_reclaim.enabled=Y damon_reclaim.min_age=30000000 "),
+        "{cmdline}"
+    );
+    assert!(
+        cmdline.ends_with(
+            " page_reporting.page_reporting_order=6 mitigations=off nowatchdog selinux=0 \
+             debugfs=off nopvspin"
+        ),
+        "{cmdline}"
+    );
     assert_eq!(
         config["payload"]["kernel"],
         node.path("vmlinux").display().to_string()
@@ -352,6 +364,7 @@ fn a_nic_is_added_with_its_tap_queues_as_descriptors() {
                 ),
                 kernel: None,
                 boot_args: "console=off",
+                boot_line: agentrun_vmm_driver::BootLine::default(),
             },
         )
         .unwrap();
@@ -1502,6 +1515,46 @@ fn the_balloon_is_a_resize_of_its_size() {
     );
 }
 
+fn shed(within: Duration) -> agentrun_vmm_driver::ShedRequest {
+    agentrun_vmm_driver::ShedRequest {
+        deadline: Instant::now() + within,
+    }
+}
+
+#[test]
+fn a_shed_waits_on_the_anonymous_memory_and_sends_the_vmm_nothing() {
+    let node = node();
+    let vm = node.create(&node.linux()).unwrap();
+    let before = api(&node, &vm).endpoints().len();
+    let started = Instant::now();
+    // The fake leaf's anonymous memory never moves, but it holds only after 5 s: a shorter
+    // deadline ends the wait.
+    let error = node
+        .driver
+        .shed(op(), &vm, shed(Duration::from_millis(120)))
+        .unwrap_err();
+    assert!(started.elapsed() >= Duration::from_millis(120));
+    assert_eq!(error.disposition(), Disposition::NotApplied);
+    assert_eq!(api(&node, &vm).endpoints().len(), before);
+}
+
+#[test]
+fn a_shed_of_a_vm_whose_balloon_reports_nothing_is_refused() {
+    let node = node();
+    node.make_writer();
+    let mut spec = linux_spec(&node.chain_dir()).unwrap();
+    spec.free_page_hinting = false;
+    let vm = node.create(&node.description(spec)).unwrap();
+    let started = Instant::now();
+    let error = node
+        .driver
+        .shed(op(), &vm, shed(Duration::from_secs(5)))
+        .unwrap_err();
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert_eq!(error.disposition(), Disposition::NotApplied);
+    assert!(matches!(error, DriverError::Unsupported { .. }), "{error}");
+}
+
 // ---- rounds
 
 #[test]
@@ -1537,8 +1590,14 @@ fn a_round_copies_the_set_from_the_vmm_and_gives_it_back() {
         2,
         "a cold guest's first round lends the set and the pagemap"
     );
-    let memory = fs::read(dir.join("memory-ranges")).unwrap();
+    let memory = fs::read(dir.join("round.memory")).unwrap();
+    // The image's length: the saved ranges end to end.
     assert_eq!(memory.len(), 16384);
+    // What the copy wrote, by the runs of the set.
+    assert_eq!(
+        agentrun_chains::round_owned::read_owned(&dir).unwrap(),
+        Some(vec![0..8192, 12288..16384])
+    );
     // The run at 12288 lies in the second range: host 0x9000_0000 + 4096.
     let expected = 0xA5u8 ^ (((0x9000_0000u64 + 4096) as usize) as u8 & 0x0f);
     assert_eq!(memory[12288], expected);

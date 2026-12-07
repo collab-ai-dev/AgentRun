@@ -1288,11 +1288,41 @@ async fn a_toolkit_build_keeps_no_key_and_its_toolkit_mounts_and_exports() {
         "https://Tools.Example.com/kit.tar?sig=abc"
     );
     assert_eq!(sent[0].allowed_hosts, ["tools.example.com"]);
-    // The key is not part of the request's identity: another key replays the build, sent again.
+    // The operation keeps the build with no key and no query, and, with no seal key, no source.
+    let stored = store_admin(
+        &cell.store,
+        Method::GET,
+        &format!("/internal/v1/operations/{operation}"),
+        serde_json::Value::Null,
+    )
+    .await;
+    let text = stored.to_string();
+    for secret in ["AKID", "s3cr3t", "sig=abc"] {
+        assert!(!text.contains(secret), "{secret} in {text}");
+    }
+    let kept = &stored["coordinator_plan"]["toolkit_build"];
+    assert_eq!(
+        kept["request"]["source"]["url"],
+        "https://Tools.Example.com/kit.tar"
+    );
+    assert!(kept.get("sealed_source").is_none(), "{kept}");
+    // The key is not part of the request's identity: another key replays the build, sent again
+    // as the operation records it.
     let again = build(source("another"), "tk-1").await;
     assert_eq!(again.status, StatusCode::ACCEPTED, "{}", again.body);
     assert_eq!(again.header("idempotency-replayed"), Some("true"));
     assert_eq!(again.body["toolkit"]["toolkit_id"], toolkit.as_str());
+    let resent: Vec<_> = cell
+        .nodes
+        .iter()
+        .flat_map(|node| node.toolkit_builds.lock().clone())
+        .collect();
+    assert_eq!(resent.len(), 2);
+    assert_eq!(
+        resent[1].source.secret_access_key.as_deref(),
+        Some("another")
+    );
+    assert_eq!(resent[1].deadline_ms, resent[0].deadline_ms);
 
     // A create mounting a toolkit still building is a retryable conflict.
     let create = |body: serde_json::Value| {
@@ -1380,4 +1410,151 @@ async fn a_toolkit_build_keeps_no_key_and_its_toolkit_mounts_and_exports() {
         )
         .await;
     assert_eq!(foreign.status, StatusCode::NOT_FOUND, "{}", foreign.body);
+}
+
+fn sealed_source_request(secret: &str) -> serde_json::Value {
+    json!({
+        "source": {
+            "url": "https://tools.example.com/kit.tar?X-Amz-Signature=presigned",
+            "access_key_id": "AKIDSEALED",
+            "secret_access_key": secret,
+            "session_token": "session-sealed"
+        },
+        "format": "tar"
+    })
+}
+
+async fn refuse_toolkit_builds(cell: &Cell, refusal: Option<(StatusCode, &'static str, bool)>) {
+    store_admin(
+        &cell.store,
+        Method::PUT,
+        "/internal/v1/toolkits/hosts",
+        json!({"hosts": ["tools.example.com"]}),
+    )
+    .await;
+    for node in &cell.nodes {
+        *node.toolkit_build_refusal.lock() = refusal;
+    }
+}
+
+#[tokio::test]
+async fn a_toolkit_build_whose_send_fails_is_the_worker_s_with_its_source_sealed() {
+    let cell = Cell::with(store_router(), TOOLKIT_SEAL).await;
+    refuse_toolkit_builds(
+        &cell,
+        Some((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "capacity_unavailable",
+            true,
+        )),
+    )
+    .await;
+    let accepted = cell
+        .call_with(
+            Method::POST,
+            "/v1/toolkits",
+            Some(TENANT_TOKEN),
+            Some(sealed_source_request("s3cr3t-sealed")),
+            &key("tk-sealed"),
+        )
+        .await;
+    assert_eq!(accepted.status, StatusCode::ACCEPTED, "{}", accepted.body);
+    assert_eq!(accepted.body["toolkit"]["state"], "building");
+    let operation = accepted.body["operation"]["operation_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let stored = store_admin(
+        &cell.store,
+        Method::GET,
+        &format!("/internal/v1/operations/{operation}"),
+        serde_json::Value::Null,
+    )
+    .await;
+    // The record holds no key and no query in the clear.
+    let text = stored.to_string();
+    for secret in ["AKIDSEALED", "s3cr3t-sealed", "session-sealed", "presigned"] {
+        assert!(!text.contains(secret), "{secret} in {text}");
+    }
+    let plan: agentrun_internal_api::models::ToolkitBuildPlan =
+        serde_json::from_value(stored["coordinator_plan"]["toolkit_build"].clone()).unwrap();
+    assert_eq!(plan.request.source.url, "https://tools.example.com/kit.tar");
+    assert_eq!(plan.request.source.secret_access_key, None);
+    let accepted_at = stored["coordinator_plan"]["accepted_at"].as_u64().unwrap();
+    assert_eq!(plan.request.deadline_ms, accepted_at + 300_000);
+    // The holder of the cell's seal key opens the whole source.
+    let sealed = plan.sealed_source.clone().unwrap();
+    let keys = agentrun_internal_api::seal::SealKeys::parse(SEAL_KEY).unwrap();
+    let source = keys.open(&plan.request, &sealed).unwrap();
+    assert_eq!(
+        source.url,
+        "https://tools.example.com/kit.tar?X-Amz-Signature=presigned"
+    );
+    assert_eq!(source.access_key_id.as_deref(), Some("AKIDSEALED"));
+    assert_eq!(source.secret_access_key.as_deref(), Some("s3cr3t-sealed"));
+    assert_eq!(source.session_token.as_deref(), Some("session-sealed"));
+
+    // A refusal no resend gets past is answered to the caller.
+    refuse_toolkit_builds(
+        &cell,
+        Some((StatusCode::BAD_REQUEST, "invalid_request", false)),
+    )
+    .await;
+    let refused = cell
+        .call_with(
+            Method::POST,
+            "/v1/toolkits",
+            Some(TENANT_TOKEN),
+            Some(sealed_source_request("s3cr3t-other")),
+            &key("tk-refused"),
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
+}
+
+#[tokio::test]
+async fn without_a_seal_key_a_failed_toolkit_send_is_answered_to_the_caller() {
+    let cell = Cell::new().await;
+    refuse_toolkit_builds(
+        &cell,
+        Some((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "capacity_unavailable",
+            true,
+        )),
+    )
+    .await;
+    let failed = cell
+        .call_with(
+            Method::POST,
+            "/v1/toolkits",
+            Some(TENANT_TOKEN),
+            Some(sealed_source_request("s3cr3t-unsealed")),
+            &key("tk-unsealed"),
+        )
+        .await;
+    assert_eq!(
+        failed.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        failed.body
+    );
+    // The caller's retry under the same key sends it again.
+    refuse_toolkit_builds(&cell, None).await;
+    let retried = cell
+        .call_with(
+            Method::POST,
+            "/v1/toolkits",
+            Some(TENANT_TOKEN),
+            Some(sealed_source_request("s3cr3t-unsealed")),
+            &key("tk-unsealed"),
+        )
+        .await;
+    assert_eq!(retried.status, StatusCode::ACCEPTED, "{}", retried.body);
+    let sent: Vec<_> = cell
+        .nodes
+        .iter()
+        .flat_map(|node| node.toolkit_builds.lock().clone())
+        .collect();
+    assert_eq!(sent.len(), 1);
 }

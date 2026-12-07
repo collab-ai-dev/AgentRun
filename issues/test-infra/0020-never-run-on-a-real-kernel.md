@@ -61,3 +61,40 @@ context and pacer with unit tests only.
 - `docs/guest/linux-agent.md`, `docs/guest/boot-contract.md`, `docs/sentry/confinement.md` ("Dumps"),
   `docs/sentry/io-and-pseudo-files.md`, `docs/sentry/switcher-kernel.md`
 - Issues 0010, 0017
+
+## Progress
+
+Two rows have a run against a real kernel: the Lima VM's own, `7.0.0-44-generic` (aarch64),
+at `9172e0d` plus the tests below. That kernel is a host's, not the boot contract's guest kernel,
+but these rows read and write only the kernel's ordinary files and ioctls, which are the same.
+
+| Row | Test | Result |
+|---|---|---|
+| Guest diagnostics recorder | `diagnostics::tests::a_look_over_a_real_kernel_s_files_reads_every_field` (Linux only, no root; runs in every Linux test run): one look over the real `/proc`, `/sys/devices/system/cpu/online`, `/` and the test's own cgroup v2 directory, at a watermark of 0 | Passes. The cgroup was `user.slice/user-501.slice/session-4.scope`, whose `memory.max` reads `max`, so the fall back to `MemTotal` ran too. The test's own `/proc/self/stat` line parses to its `comm`, state `R`, the real parent and an RSS within a factor 2 of `VmRSS` (a wrong page size would be 4 or more) |
+| `ReclaimGuest` steps | `reclaim::tests::the_steps_run_over_a_real_kernel` (Linux only, `#[ignore]`: needs root and drops the host's page cache, compacts its memory, trims its filesystems): `Sync`, `DropCaches`, `CompactMemory`, `Fstrim` through `KernelReclaim` | Passes as root: every step `ran` (370 ms, 1,284 ms, 2,309 ms, 424 ms); file pages 11,607,646,208 to 127,983,616 bytes; the trim took `/`, `/boot` and `/boot/efi` (ext4, ext4, vfat) and discarded 29,423,772,160 bytes |
+
+The whole `agentrun-linux-agent` lib suite also ran natively on that kernel: 154 passed, the one
+ignored above. `cargo clippy -p agentrun-linux-agent --all-targets -- -D warnings` there is clean.
+
+The guest DAMON row ran on 2026-12-06, at `80b4c7b` plus the scenario. It used the boot contract's
+guest kernel (the kit's 6.18.48, with `CONFIG_DAMON_SYSFS`, `_PADDR` and `_RECLAIM`) on real
+Firecracker in the Lima VM, with a tools drive built from the tree.
+
+| Row | Test | Result |
+|---|---|---|
+| Guest DAMON reclaim context and pacer | Acceptance scenario `r1.guest.damon-reclaim` (real backends only): a best-effort guest whose memory grows (1,024 to 1,280 MiB), read through exec | Passes in 132 s. The agent's context runs at once (`kdamonds/0/state` `on`) with `paddr` operations, a `pageout` scheme of `nr_accesses` max 0, `age/min` 50 (5 s in 100 ms intervals), quota 20 ms, watermark low 200, and at least one region. The pacer stops it within its third look, which needs the scheme's stats (`update_schemes_stats`, `sz_applied`) to read on the real kernel. 48 MiB of new file pages start it again at the next look. The same scenario's fixed-memory guest runs the kernel's `damon_reclaim` instead, `enabled` `Y` at its class's age (issue 0029) |
+
+The `ReclaimGuest` steps also ran inside a real guest on 2026-12-06: the acceptance scenario
+`r1.startup.shed` names `drop_caches` and `compact_memory` as a startup build's reclaim steps, on
+real Firecracker with the kit's 6.18.48 guest kernel. A build fails unless every step and the stop
+answer `ran`; it passes, and the checkpoint's memory holds 53 MiB of data against 109 MiB without
+the steps (issue 0011).
+
+The first run failed for a stale kit, not the code: the tools drive in `/opt/acceptance-kvm/tools`
+predates the agent's DAMON context. The drive built from the tree is at
+`/opt/acceptance-kvm/tools-current/tools.erofs`. No difference between the fakes and the kernel
+was found.
+
+Still without a real run:
+- Sentry dump and file answers: the switcher host (issue 0017).
+

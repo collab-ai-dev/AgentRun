@@ -1,7 +1,16 @@
 //! Flattens: one memory chain this node holds whole, decoded into a new file, or the pages of
-//! later generations placed onto a file (`onto`). Only the job's `roots` are read; nothing is
-//! fetched. Each data object is checked against its digest before it is used, so a flatten
-//! never places a page of an object that is not what its chain names.
+//! later generations placed onto a file (`onto`), or into an empty layer the node made (`into`).
+//! Only the job's `roots` are read; nothing is fetched.
+//!
+//! A flatten into a layer fills a sealed layer that copies a part of the chain: the generations
+//! `onto` names (every generation where it names none), which must be consecutive. The layer is an
+//! empty writer of the chain's size; each page whose newest owner is in the part is written to its
+//! payload as data or marked zero, every other page is left to the layer's parent, and the layer
+//! is sealed naming the part (the chain's identity, its first and last generation, counted from
+//! the chain's base). The node names the chain it expects in `into.chain`.
+//!
+//! Each data object is checked against its digest before it is used, so a flatten never places a
+//! page of an object that is not what its chain names.
 //!
 //! A request for a key already running waits for it. A cancel waits 20 s, then answers a
 //! retryable refusal.
@@ -14,7 +23,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use agentrun_artifact_format::{GenerationData, ObjectName, PAGE_SIZE};
+use agentrun_artifact_format::{GenerationData, MemoryChainDocument, ObjectName, PAGE_SIZE};
+use agentrun_cow::delta::{PartKind, RemotePart};
+use agentrun_cow::{DeltaHeader, Ownership, OwnershipMap, PositionalIo};
 use agentrun_error::{ErrorExt, InternalCode, StatusCode, stack_trace_debug};
 use agentrun_layer_codec::{ByteSource, ReadScratch};
 use agentrun_pager::PageSource;
@@ -237,13 +248,6 @@ fn io_failed(what: &str, error: &io::Error) -> FlattenEnd {
 
 /// Runs one flatten to its end. Blocking.
 fn run(job: &FlattenJob, stop: &AtomicBool) -> FlattenEnd {
-    if job.into.is_some() {
-        return FlattenEnd::Failed {
-            reason: "a flatten into a layer is not served by this remote process".into(),
-            retryable: false,
-            out_of_space: false,
-        };
-    }
     let dirs: Arc<Vec<CompleteDirectory>> = Arc::new(
         job.roots
             .iter()
@@ -277,17 +281,43 @@ fn run(job: &FlattenJob, stop: &AtomicBool) -> FlattenEnd {
         .onto
         .as_ref()
         .map(|o| o.generations.iter().map(|g| *g as usize).collect());
-    let file = match open_output(job) {
-        Ok(file) => file,
-        Err(error) => return io_failed("cannot open the output", &error),
-    };
     let chain = &opened.chain;
     let image_bytes = chain.bytes();
+    let mut layer = match &job.into {
+        Some(into) => match Layer::open(
+            job,
+            into,
+            image_bytes,
+            chain_generations(&opened),
+            onto.as_ref(),
+        ) {
+            Ok(layer) => Some(layer),
+            Err(end) => return end,
+        },
+        None => None,
+    };
+    let file = match &layer {
+        Some(layer) => match layer.file.try_clone() {
+            Ok(file) => file,
+            Err(error) => return io_failed("cannot open the layer", &error),
+        },
+        None => match open_output(job) {
+            Ok(file) => file,
+            Err(error) => return io_failed("cannot open the output", &error),
+        },
+    };
     if onto.is_none()
+        && layer.is_none()
         && let Err(error) = file.set_len(image_bytes)
     {
         return io_failed("cannot size the output", &error);
     }
+    // Where a page of the image lies in the output: its place, or its block of a layer's payload.
+    let payload = layer.as_ref().map(|layer| layer.header.layout());
+    let at = |page: u64| match &payload {
+        Some(layout) => layout.block_offset(page),
+        None => page * PAGE_SIZE,
+    };
     let mut scratch = ReadScratch::new();
     let mut buf = vec![0u8; (RUN_PAGES * PAGE_SIZE) as usize];
     let zeros = vec![0u8; (RUN_PAGES * PAGE_SIZE) as usize];
@@ -305,7 +335,11 @@ fn run(job: &FlattenJob, stop: &AtomicBool) -> FlattenEnd {
             PageSource::Zero { generation } => {
                 if placed(generation) {
                     zero_pages += n;
-                    if onto.is_some() {
+                    if let Some(layer) = layer.as_mut() {
+                        if let Err(error) = layer.own(page..page + n, Ownership::Zero) {
+                            return error;
+                        }
+                    } else if onto.is_some() {
                         if let Err(error) = file.write_all_at(&zeros[..bytes], page * PAGE_SIZE) {
                             return io_failed("cannot write the output", &error);
                         }
@@ -335,8 +369,13 @@ fn run(job: &FlattenJob, stop: &AtomicBool) -> FlattenEnd {
                             out_of_space: false,
                         };
                     }
-                    if let Err(error) = file.write_all_at(out, page * PAGE_SIZE) {
+                    if let Err(error) = file.write_all_at(out, at(page)) {
                         return io_failed("cannot write the output", &error);
+                    }
+                    if let Some(layer) = layer.as_mut()
+                        && let Err(error) = layer.own(page..page + n, Ownership::Data)
+                    {
+                        return error;
                     }
                     data_pages += n;
                     written += bytes as u64;
@@ -344,6 +383,11 @@ fn run(job: &FlattenJob, stop: &AtomicBool) -> FlattenEnd {
             }
         }
         page += n;
+    }
+    if let Some(layer) = layer
+        && let Err(error) = layer.end()
+    {
+        return error;
     }
     if !job.keep_writable
         && let Err(error) = file.set_permissions(std::fs::Permissions::from_mode(0o444))
@@ -356,6 +400,162 @@ fn run(job: &FlattenJob, stop: &AtomicBool) -> FlattenEnd {
         zero_pages,
         written_bytes: written,
         verified_bytes: verified,
+    }
+}
+
+/// The number of generations of the chain `opened` reads.
+fn chain_generations<S>(opened: &crate::chains::OpenedMemory<S>) -> usize {
+    opened.document.generations.len()
+}
+
+/// A flatten's empty layer: its file, its header, and the map its pages own.
+struct Layer {
+    file: File,
+    header: DeltaHeader,
+    map: OwnershipMap,
+    part: RemotePart,
+    /// The flatten seals the layer; else it leaves its map written whole for the next step.
+    seals: bool,
+}
+
+impl Layer {
+    /// Opens the empty writer `into` names for the part of `job`'s chain that `onto` names.
+    fn open(
+        job: &FlattenJob,
+        into: &crate::records::jobs::IntoLayer,
+        image_bytes: u64,
+        generations: usize,
+        onto: Option<&BTreeSet<usize>>,
+    ) -> std::result::Result<Self, FlattenEnd> {
+        let refused = |reason: String| FlattenEnd::Failed {
+            reason,
+            retryable: false,
+            out_of_space: false,
+        };
+        let identity = match MemoryChainDocument::decode(job.manifest.as_bytes()) {
+            Ok(frozen) => frozen.identity(),
+            Err(error) => return Err(refused(error.to_string())),
+        };
+        if into.chain != identity.to_string() {
+            return Err(refused(format!(
+                "the layer is of chain {}, and the job's chain is {identity}",
+                into.chain
+            )));
+        }
+        let (first, last) = match onto {
+            Some(part) => match (part.first(), part.last()) {
+                (Some(first), Some(last)) if last - first + 1 == part.len() => (*first, *last),
+                _ => return Err(refused("a layer's part is consecutive generations".into())),
+            },
+            None if generations > 0 => (0, generations - 1),
+            None => return Err(refused("a chain of no generation fills no layer".into())),
+        };
+        if last >= generations {
+            return Err(refused(format!(
+                "the chain has {generations} generations, and the part ends at {last}"
+            )));
+        }
+        let (Ok(placed), Ok(last)) = (u32::try_from(first), u32::try_from(last)) else {
+            return Err(refused("a part's generation is past u32".into()));
+        };
+        // A layer filled in steps is the part from the first step's first generation; a later
+        // step places what comes after what the steps before it placed.
+        let first = match into.steps {
+            Some(steps) if steps.first > placed => {
+                return Err(refused(format!(
+                    "a step places generation {placed}, below the part's first, {}",
+                    steps.first
+                )));
+            }
+            Some(steps) => steps.first,
+            None => placed,
+        };
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&into.payload)
+            .map_err(|error| io_failed("cannot open the layer", &error))?;
+        let io = PositionalIo::new(
+            file.try_clone()
+                .map_err(|error| io_failed("cannot open the layer", &error))?,
+        );
+        let header = agentrun_cow::file::read_header(&io)
+            .map_err(|error| refused(format!("the layer: {error}")))?;
+        if header.sealed || header.remote.is_some() || header.part_kind != PartKind::Payload {
+            return Err(refused("the layer is not an empty writer".into()));
+        }
+        if header.size != image_bytes {
+            return Err(refused(format!(
+                "the layer is of {} bytes, and the chain of {image_bytes}",
+                header.size
+            )));
+        }
+        agentrun_cow::file::check_length(&file, &header)
+            .map_err(|error| refused(format!("the layer: {error}")))?;
+        let map = if placed > first {
+            agentrun_cow::file::load_written_map(&file, &io, &header)
+                .map_err(|error| refused(format!("the layer's map: {error}")))?
+        } else {
+            OwnershipMap::new(header.size)
+                .map_err(|error| refused(format!("the layer: {error}")))?
+        };
+        Ok(Layer {
+            file,
+            header,
+            map,
+            part: RemotePart {
+                digest: *identity.as_bytes(),
+                first,
+                last,
+            },
+            seals: into.steps.is_none_or(|steps| steps.seal),
+        })
+    }
+
+    /// Records that the layer owns `pages` as `ownership`.
+    fn own(
+        &mut self,
+        pages: std::ops::Range<u64>,
+        ownership: Ownership,
+    ) -> std::result::Result<(), FlattenEnd> {
+        self.map
+            .set_range(pages, ownership)
+            .map_err(|error| FlattenEnd::Failed {
+                reason: format!("the layer's map: {error}"),
+                retryable: false,
+                out_of_space: false,
+            })
+    }
+
+    /// Writes the layer's map; then, where the flatten seals it, its CRC table and its header
+    /// sealed and naming its part.
+    fn end(self) -> std::result::Result<(), FlattenEnd> {
+        let io = PositionalIo::new(
+            self.file
+                .try_clone()
+                .map_err(|error| io_failed("cannot seal the layer", &error))?,
+        );
+        let layout = self.header.layout();
+        let pages = (0..layout.map_pages()).filter(|page| !self.map.page_is_inherit(*page));
+        let sealing = |error: agentrun_cow::EngineError| FlattenEnd::Failed {
+            reason: format!("cannot seal the layer: {error}"),
+            retryable: true,
+            out_of_space: false,
+        };
+        agentrun_cow::file::write_map_pages(&io, &layout, pages, |page, out| {
+            if let Some(bytes) = self.map.page(page) {
+                out.copy_from_slice(bytes);
+            }
+        })
+        .map_err(sealing)?;
+        if !self.seals {
+            return Ok(());
+        }
+        let mut header = self.header;
+        header.remote = Some(self.part);
+        agentrun_cow::file::write_seal_tail(&io, &header, &self.map.encode_crc_table())
+            .map_err(sealing)?;
+        Ok(())
     }
 }
 

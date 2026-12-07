@@ -11,6 +11,7 @@ use super::ServedRuns;
 use crate::subsystems::assembly::{ServedChain, ServedClosure, ServedDisk};
 use crate::subsystems::backings::{BackingKind, ServedBackings};
 use crate::testing::FakeBackings;
+use agentrun_node_channel::records::backing::Playback;
 
 fn sandbox() -> SandboxId {
     SandboxId::parse("ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6").unwrap()
@@ -23,6 +24,7 @@ fn closure() -> ServedClosure {
     };
     ServedClosure {
         source: "sha256:00".to_owned(),
+        artifact: None,
         grants: Vec::new(),
         memory: Some(chain("{\"memory\":1}")),
         disks: vec![ServedDisk {
@@ -45,11 +47,15 @@ fn a_run_opens_its_backings_and_closes_them_when_its_vmm_exits() {
     let vm = VmDir::at(&vm_dir);
     let generation = ExecutionGeneration(3);
     let closure = closure();
+    assert!(!runs.holds(sandbox(), generation));
     let node = runs
-        .open_memory(sandbox(), generation, &closure)
+        .open_memory(sandbox(), generation, &closure, Playback::default(), None)
         .unwrap()
         .unwrap();
-    assert_eq!(runs.memory_node(sandbox(), generation), Some(node));
+    assert_eq!(runs.memory_node(sandbox(), generation), Some(node.node));
+    // The run holds its backings from its layout, before any VMM runs it.
+    assert!(runs.holds(sandbox(), generation));
+    assert!(!runs.holds(sandbox(), ExecutionGeneration(4)));
     let base = runs
         .open_disk(&vm, sandbox(), generation, &closure, &closure.disks[0])
         .unwrap();
@@ -85,6 +91,7 @@ fn a_run_opens_its_backings_and_closes_them_when_its_vmm_exits() {
         ]
     );
     assert_eq!(runs.memory_node(sandbox(), generation), None);
+    assert!(!runs.holds(sandbox(), generation));
     // A second exit of the same VMM closes nothing.
     runs.release(backend);
     assert_eq!(backings.closed.lock().len(), 2);
@@ -101,9 +108,15 @@ fn a_closure_with_no_memory_chain_opens_no_memory_backing() {
     let mut closure = closure();
     closure.memory = None;
     assert!(
-        runs.open_memory(sandbox(), ExecutionGeneration(1), &closure)
-            .unwrap()
-            .is_none()
+        runs.open_memory(
+            sandbox(),
+            ExecutionGeneration(1),
+            &closure,
+            Playback::default(),
+            None,
+        )
+        .unwrap()
+        .is_none()
     );
     assert!(backings.memory.lock().is_empty());
     runs.close_run(sandbox(), 1);

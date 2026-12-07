@@ -93,6 +93,7 @@ impl ProcessSettings {
                     ),
                     max_io_bytes: narrow(device.max_io_bytes, DeviceShape::DEFAULT.max_io_bytes),
                 },
+                background_peer_first: section.remote_read.background_peer_first,
             },
             provider_enabled: provider.enabled,
             provider_bind: provider.bind_addr,

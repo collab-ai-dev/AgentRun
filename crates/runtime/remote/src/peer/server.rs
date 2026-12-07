@@ -155,7 +155,13 @@ pub struct PeerServer {
     admission: ProviderAdmission,
     held: Arc<dyn HeldBytes>,
     settings: ProviderSettings,
+    /// The consumers served a range so far, each logged at its first: at most
+    /// [`MOST_LOGGED_CONSUMERS`].
+    served: parking_lot::Mutex<ahash::AHashSet<String>>,
 }
+
+/// The most consumers whose first served read a provider logs.
+pub const MOST_LOGGED_CONSUMERS: usize = 4_096;
 
 impl std::fmt::Debug for PeerServer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -192,7 +198,21 @@ impl PeerServer {
             admission,
             held,
             settings,
+            served: parking_lot::Mutex::new(ahash::AHashSet::new()),
         }))
+    }
+
+    /// Logs the first range served to `consumer`, of `object`.
+    fn first_served(&self, consumer: &str, object: &ObjectDigest) {
+        let first = {
+            let mut served = self.served.lock();
+            served.len() < MOST_LOGGED_CONSUMERS
+                && !served.contains(consumer)
+                && served.insert(consumer.to_owned())
+        };
+        if first {
+            tracing::info!(%consumer, %object, "a peer is served its first range");
+        }
     }
 
     /// The provider's endpoint ID.
@@ -415,6 +435,7 @@ impl PeerServer {
         let granted = place.granted();
         let digest =
             ObjectDigest::from_bytes(read.object_digest.as_slice().try_into().unwrap_or([0; 32]));
+        self.first_served(&consumer, &digest);
         let held = Arc::clone(&self.held);
         let (size, offset, length) = (read.object_size, read.offset, read.length);
         let deadline = Duration::from_millis(read.deadline_ms.max(1));

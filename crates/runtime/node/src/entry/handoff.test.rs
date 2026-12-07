@@ -642,3 +642,211 @@ fn a_crash_in_a_round_ends_the_delivery_and_recovery_runs_the_guest_on() {
     assert_eq!(told.len(), 1);
     assert_eq!(told[0].1.outcome, HandoffOutcome::RunningOnSource);
 }
+
+// ---- what a guest's first round lies over
+
+/// Names `chain` as the memory chain an encode installed on `artifact`'s row, and, where `held`,
+/// as one the publisher's store holds whole.
+fn install_chain(
+    node: &FakeNode,
+    artifact: agentrun_identity::ArtifactId,
+    held: bool,
+) -> agentrun_identity::ChainIdentity {
+    let chain = agentrun_identity::ChainIdentity::of_bytes(artifact.to_string().as_bytes());
+    let engine = node.engine();
+    engine
+        .core
+        .store
+        .node()
+        .write(agentrun_node_store::WriterUse::StepRecords, |txn| {
+            let mut row = txn.artifact(&artifact)?.unwrap();
+            let mut record: crate::engine::CheckpointRecord = row.body.decode("artifacts")?;
+            record.memory_chain = Some(serde_json::json!({ "document": chain.to_string() }));
+            row.body = agentrun_node_store::BodyCodec::json("artifacts", &record)?;
+            txn.put_artifact(&row)
+        })
+        .unwrap();
+    if held {
+        node.publisher.state.lock().held_chains.push(chain);
+    }
+    chain
+}
+
+fn digest(chain: agentrun_identity::ChainIdentity) -> agentrun_identity::ContentDigest {
+    agentrun_identity::ContentDigest::from_bytes(*chain.as_bytes())
+}
+
+/// Pauses `id` and resumes it: a guest restored from its pause's checkpoint, which answers.
+fn paused_and_resumed(node: &FakeNode, id: SandboxId) -> agentrun_identity::ArtifactId {
+    let engine = node.engine();
+    engine
+        .pause(
+            id,
+            crate::PauseRequest {
+                mutation: mutation(),
+                filesystem_only: false,
+                drop_page_cache: false,
+                hook_timeout_ms: None,
+                archived: false,
+            },
+        )
+        .unwrap();
+    let checkpoint = engine
+        .core
+        .row(&id)
+        .unwrap()
+        .record
+        .snapshot
+        .as_ref()
+        .unwrap()
+        .artifact_id;
+    assert_eq!(
+        engine.resume(id, mutation()).unwrap().state(),
+        NodeState::Running
+    );
+    checkpoint
+}
+
+#[test]
+fn a_restored_guest_lays_its_first_round_over_the_chain_it_was_restored_from() {
+    let node = rounds_node(&[50_000, 20]);
+    let id = node.create();
+    let checkpoint = paused_and_resumed(&node, id);
+    let chain = install_chain(&node, checkpoint, true);
+    let paused = node
+        .engine()
+        .handoff_pause(id, mutation(), rounds_record(8, "abort"))
+        .unwrap();
+    assert_eq!(paused.state(), NodeState::Paused);
+    assert_eq!(calls(&node, "take_round"), 2);
+    let encodes = node.publisher.state.lock().round_encodes.clone();
+    assert_eq!(encodes.len(), 2);
+    assert_eq!(encodes[0].2, Some(digest(chain)), "over the restored chain");
+    assert!(encodes[0].4, "another checkpoint's chain, as the lineage");
+    let relayed = node.archives.handoff_rounds.lock().clone();
+    assert_eq!(encodes[1].2, Some(relayed[0].memory_chain));
+    assert!(!encodes[1].4, "the second round lies over the first");
+}
+
+#[test]
+fn a_restored_guest_takes_no_round_where_its_chain_is_not_held_whole() {
+    for installed in [false, true] {
+        let node = rounds_node(&[50_000, 20]);
+        let id = node.create();
+        let checkpoint = paused_and_resumed(&node, id);
+        if installed {
+            install_chain(&node, checkpoint, false);
+        }
+        let paused = node
+            .engine()
+            .handoff_pause(id, mutation(), rounds_record(8, "abort"))
+            .unwrap();
+        assert_eq!(
+            paused.state(),
+            NodeState::Paused,
+            "the stop captures every page"
+        );
+        assert_eq!(calls(&node, "take_round"), 0);
+    }
+}
+
+#[test]
+fn a_sealed_running_capture_is_what_the_first_round_lies_over() {
+    let node = rounds_node(&[50_000, 20]);
+    let id = node.create();
+    let snapshot = node
+        .engine()
+        .snapshot(
+            id,
+            crate::SnapshotRequest {
+                mutation: mutation(),
+                hook_timeout_ms: None,
+            },
+        )
+        .unwrap()
+        .artifact_id;
+    let chain = install_chain(&node, snapshot, true);
+    node.engine()
+        .handoff_pause(id, mutation(), rounds_record(8, "abort"))
+        .unwrap();
+    let encodes = node.publisher.state.lock().round_encodes.clone();
+    assert_eq!(
+        encodes[0].2,
+        Some(digest(chain)),
+        "the capture started the record again"
+    );
+    assert!(encodes[0].4);
+}
+
+#[test]
+fn a_capture_that_never_sealed_leaves_the_guest_without_rounds() {
+    let node = rounds_node(&[50_000, 20]);
+    let id = node.create();
+    node.host.inject(crate::testing::FakeFault::CaptureFails(
+        Disposition::StillRunning,
+    ));
+    node.engine()
+        .snapshot(
+            id,
+            crate::SnapshotRequest {
+                mutation: mutation(),
+                hook_timeout_ms: None,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(state(&node, id), NodeState::Running);
+    node.engine()
+        .handoff_pause(id, mutation(), rounds_record(8, "abort"))
+        .unwrap();
+    assert_eq!(
+        calls(&node, "take_round"),
+        0,
+        "what the memory lies over is not known"
+    );
+}
+
+#[test]
+fn a_guest_restored_from_a_checkpoint_the_node_published_lays_its_first_round_over_that_chain() {
+    let node = rounds_node(&[50_000, 20]);
+    let id = node.create();
+    let checkpoint = paused_and_resumed(&node, id);
+    // The node's own publication of the checkpoint encoded its memory as a chain the store
+    // holds; the checkpoint's record names none.
+    let chain = agentrun_identity::ChainIdentity::of_bytes(b"the published chain");
+    {
+        let mut state = node.publisher.state.lock();
+        state.held_chains.push(chain);
+        state
+            .outcomes
+            .push(agentrun_publication::PublicationOutcome::Encoded {
+                content: agentrun_publication::EncodedContent {
+                    manifest_digest: agentrun_identity::ContentDigest::of_bytes(b"root"),
+                    manifest: "{}".to_owned(),
+                    memory_chain: Some(chain),
+                    rootfs_chain: None,
+                    objects: 1,
+                    bytes: 1,
+                },
+            });
+    }
+    let engine = node.engine();
+    engine
+        .ensure_publication(crate::entry::publish::tests::order(
+            checkpoint,
+            agentrun_identity::OperationId::new_create(),
+        ))
+        .unwrap();
+    engine.turn_publication(checkpoint).unwrap();
+    let paused = engine
+        .handoff_pause(id, mutation(), rounds_record(8, "abort"))
+        .unwrap();
+    assert_eq!(paused.state(), NodeState::Paused);
+    assert_eq!(calls(&node, "take_round"), 2);
+    let encodes = node.publisher.state.lock().round_encodes.clone();
+    assert_eq!(
+        encodes[0].2,
+        Some(digest(chain)),
+        "over the published chain"
+    );
+    assert!(encodes[0].4, "another checkpoint's chain, as the lineage");
+}

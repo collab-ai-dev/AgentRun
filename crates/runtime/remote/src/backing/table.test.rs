@@ -193,8 +193,18 @@ async fn a_flush_and_the_expected_vmm_reach_the_backing() {
     let backings = table(dir.path(), Arc::clone(&driver), 1);
     let spec = serde_json::to_vec(&memory_spec(dir.path(), 5, "inc-1")).unwrap();
     let mut opened = backings.open_memory(&spec).await.unwrap();
-    assert!(backings.flush_memory(sandbox(), 5).await.unwrap());
-    assert!(!backings.flush_memory(sandbox(), 6).await.unwrap());
+    assert!(
+        backings
+            .flush_reads(BackingKind::Memory, sandbox(), 5)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !backings
+            .flush_reads(BackingKind::Memory, sandbox(), 6)
+            .await
+            .unwrap()
+    );
     let vmm = ExpectedVmm {
         pid: 77,
         start_time: 8,
@@ -323,4 +333,60 @@ async fn a_restart_ends_what_it_cannot_take_back_and_removes_what_has_no_device(
         records::load::<RootfsBackingOwner>(&unreadable.join("owner.json")),
         Loaded::Absent
     ));
+}
+
+#[test]
+fn a_part_device_s_descriptor_names_its_part_over_the_base_and_holds_its_map() {
+    let dir = tempfile::tempdir().unwrap();
+    let records = crate::records::RecordDir::new(
+        dir.path().to_path_buf(),
+        crate::records::RecordWaker::new().0,
+    );
+    let chain = agentrun_identity::ContentDigest::from_bytes([4; 32]);
+    let part = crate::records::backing::DevicePart {
+        chain: chain.to_string(),
+        first: 2,
+        last: 3,
+    };
+    let mut spec = memory_spec(dir.path(), 1, "i");
+    spec.device = Some(crate::records::backing::MemoryDeviceSpec {
+        queues: 1,
+        queue_depth: 64,
+        max_io_bytes: 256 << 10,
+        resume: None,
+        part: Some(part.clone()),
+        base: Some("/vm/memory.image".into()),
+    });
+    let mut map = agentrun_cow::OwnershipMap::new(16 * 4096).unwrap();
+    map.set_range(3..6, agentrun_cow::Ownership::Data).unwrap();
+    map.set(9, agentrun_cow::Ownership::Zero).unwrap();
+    // A descriptor a crash left is replaced.
+    std::fs::write(
+        records.path(crate::records::backing::PART_DESCRIPTOR),
+        b"torn",
+    )
+    .unwrap();
+    super::write_part_descriptor(&records, &spec, &part, &map, false).unwrap();
+
+    let path = records.path(crate::records::backing::PART_DESCRIPTOR);
+    let file = std::fs::File::open(&path).unwrap();
+    let io = agentrun_cow::PositionalIo::new(file.try_clone().unwrap());
+    let header = agentrun_cow::file::read_header(&io).unwrap();
+    assert_eq!(
+        header.part_kind,
+        agentrun_cow::delta::PartKind::RemoteDescriptor
+    );
+    assert_eq!(header.parent_name, "memory.image");
+    assert_eq!(
+        header.remote,
+        Some(agentrun_cow::delta::RemotePart {
+            digest: [4; 32],
+            first: 2,
+            last: 3,
+        })
+    );
+    assert_eq!(
+        agentrun_cow::file::load_sealed_map(&file, &io, &header).unwrap(),
+        map
+    );
 }

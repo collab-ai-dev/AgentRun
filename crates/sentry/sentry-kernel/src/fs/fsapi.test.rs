@@ -282,7 +282,10 @@ fn open_tree_clones_a_mount_as_a_detached_tree() {
             ],
         )
         .unwrap_or_else(|e| panic!("{e}"));
-    assert!(c.fs().log().iter().any(|e| matches!(e, FsLog::Copy(..))));
+    assert!(
+        !c.fs().log().iter().any(|e| matches!(e, FsLog::Copy(..))),
+        "the clone reads through its source's guest mount"
+    );
     assert_eq!(view(&c).counts().1, 1);
     assert_eq!(
         move_mount(

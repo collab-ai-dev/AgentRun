@@ -8,17 +8,25 @@ pub(crate) mod capture;
 pub(crate) mod capture_mounts;
 pub(crate) mod condemn;
 pub(crate) mod create;
+pub(crate) mod custody;
 mod death;
 mod delete;
 pub(crate) mod diagnostics;
 pub(crate) mod disk_pause;
+pub(crate) mod disk_settle;
 pub(crate) mod encode;
 pub(crate) mod environment;
 mod exports;
+pub(crate) mod flat_build;
 pub(crate) mod fork;
 pub(crate) mod handoff;
+pub(crate) mod held;
+pub(crate) mod holding;
+pub(crate) mod hydration;
 mod kill;
 pub(crate) mod maintenance;
+pub(crate) mod memory_start;
+pub(crate) mod owners;
 mod patch;
 pub(crate) mod pause;
 pub(crate) mod policy_update;
@@ -29,6 +37,7 @@ pub(crate) mod publish;
 pub(crate) mod publish_template;
 pub(crate) mod pull;
 mod reads;
+pub(crate) mod recorder;
 mod register;
 pub(crate) mod registered;
 pub(crate) mod remote;
@@ -37,7 +46,9 @@ mod resize;
 pub(crate) mod resume;
 mod rollback;
 pub(crate) mod rootfs_cut;
+pub(crate) mod round_part;
 pub(crate) mod rounds;
+pub(crate) mod served_hold;
 pub(crate) mod slots;
 pub(crate) mod snapshot;
 mod startup;
@@ -63,14 +74,20 @@ pub use admit::NetworkBinding;
 pub use archive::{ArchiveOwner, ArchivePlan, ArchiveReport, ArchiveStage};
 pub use cancel::CancelOutcome;
 pub use condemn::{CondemnationMode, HeldCondemnation};
+pub use custody::{CUSTODY_PAGE, CustodyPhase, CustodyReport, STALE_IMPORT, Settlement, UNADOPTED};
 pub use diagnostics::{DiagnosticsAsk, DrainReport};
+pub use disk_settle::DiskSettleReport;
 pub use environment::{
     ApplicationRestartRequest, ApplicationView, EnvironmentChange, EnvironmentUpdate,
     EnvironmentView, check_entries as check_environment,
 };
 pub use exports::ExportRequest;
+pub use flat_build::{FLAT_BUILD_TICK, FlatBuildReport};
 pub use fork::{ForkOutcome, ForkRequest};
 pub use handoff::{HandoffFailure, HandoffOutcome};
+pub use held::{HELD_FIRST_RETRY, HELD_MOST_RETRY};
+pub use holding::{RootHolding, RootImage, RootShape, StartupHolding};
+pub use hydration::{DistributionLevel, FlatAsk, HYDRATION_TICK, HeldStartup, HydrationReport};
 pub use kill::KillOutcome;
 pub use maintenance::{HeadStore, MaintenanceReport};
 pub use patch::PatchRequest;
@@ -99,7 +116,7 @@ pub use remote::{ARTIFACT_PLACEHOLDER, CarriedFile, RemoteCheckpoint, RemoteDisk
 pub use replica::{ReplicaReport, ReplicaStage};
 pub use resume::{ResumeRequest, resume_size};
 pub use rootfs_cut::{RootfsAccepted, RootfsDisposition, RootfsSettings};
-pub use startup::{StartupBuildSettings, StartupCheckpoint, node_tenant};
+pub use startup::{BuildImages, ImageFacts, StartupBuildSettings, StartupCheckpoint, node_tenant};
 pub use sweep::SweepReport;
 pub use toolkits::{ToolkitImageRef, ToolkitMode, ToolkitMount, ToolkitStart};
 pub use unarchive::{DiscardOutcome, FenceOutcome, RestoreStatus};
@@ -320,6 +337,45 @@ pub struct StartOptions {
     /// The source policy a take names (`local_only`, or the remote sources it allows): its
     /// row records it. Stock is built from what the node holds, so every policy admits it.
     pub source_policy: Option<serde_json::Value>,
+    /// The root realizations the start allows.
+    pub roots: RootSet,
+    /// What the sandbox is to the node, which its row records: a startup build's sandbox is a
+    /// `build`, which a restart of the control process ends. None for a tenant's sandbox.
+    pub role: Option<agentrun_node_store::SandboxRole>,
+}
+
+/// The root realizations a start allows: a disk the publication stores as a chain is served by
+/// the remote process where `served` is allowed and the node serves, else laid out where
+/// `assembled` is allowed, else refused. A disk the closure holds as a file is either.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RootSet {
+    /// The remote process may serve the root from its devices.
+    pub served: bool,
+    /// The node may lay the root out from the layers it holds or fetches.
+    pub assembled: bool,
+}
+
+impl Default for RootSet {
+    /// Both, as a start that names none allows.
+    fn default() -> Self {
+        RootSet {
+            served: true,
+            assembled: true,
+        }
+    }
+}
+
+impl RootSet {
+    /// The set's subject in a refusal: its realizations, sorted and joined by `,`.
+    pub fn subject(self) -> String {
+        match (self.assembled, self.served) {
+            (true, true) => "assembled,served",
+            (true, false) => "assembled",
+            (false, true) => "served",
+            (false, false) => "",
+        }
+        .to_owned()
+    }
 }
 
 /// The tenancy and the lease of an archived resume's restore on its target node.
@@ -348,6 +404,7 @@ impl StartOptions {
             && self.toolkits.is_empty()
             && self.start.is_none()
             && self.source_policy.is_none()
+            && self.roots == RootSet::default()
     }
 }
 
@@ -586,6 +643,28 @@ impl<D: Driver + 'static> Engine<D> {
             .row_any(&sandbox)?
             .ok_or_else(|| NotFoundSnafu { sandbox }.build())?;
         Ok(self.view(entry))
+    }
+
+    /// Whether an execution of this node holds the remote process's backings of the run of
+    /// `sandbox` at `execution`: the run opened them and has not given them back (a start or a
+    /// restore holds them before its row runs), or its row runs at that generation (a run a
+    /// restart adopted).
+    pub fn holds_backings(&self, sandbox: SandboxId, execution: u64) -> bool {
+        if self
+            .core
+            .assembly
+            .holds_backings(sandbox, ExecutionGeneration(execution))
+        {
+            return true;
+        }
+        self.core
+            .row_any(&sandbox)
+            .ok()
+            .flatten()
+            .is_some_and(|entry| {
+                entry.state == NodeState::Running
+                    && entry.record.execution_generation.0 == execution
+            })
     }
 
     pub(crate) fn view(&self, entry: Arc<SandboxEntry>) -> SandboxView {

@@ -175,6 +175,9 @@ pub struct NodeApiSettings {
     pub peer_key: PeerKey,
     /// The remote process's peer endpoint, which the registration states.
     pub peer_endpoint: PeerEndpointSource,
+    /// The remote process's provider inventory record, which the facts state; none states no
+    /// inventory.
+    pub range_inventory: Option<Arc<crate::facts::ProviderInventorySource>>,
     /// The node's network policy catalog: a managed node's cell fills it, and on a node with
     /// native networking every start's network is bound in it, named by its effective digest.
     /// With none, a preparation hint is refused `network_unavailable`, and a native start's
@@ -223,6 +226,7 @@ impl Default for NodeApiSettings {
             templates: None,
             peer_key: PeerKey::default(),
             peer_endpoint: PeerEndpointSource::default(),
+            range_inventory: None,
             policies: None,
             policy_sync: None,
             toolkit_builds: None,

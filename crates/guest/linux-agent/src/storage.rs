@@ -24,25 +24,34 @@
 //!   busy, then flushes the device and parks the path under an empty read-only `tmpfs`, so a write
 //!   in the gap fails with `EROFS`.
 //!
+//! - In a sentry guest every path a request names is a tenant path: its mount lands at its place
+//!   in the tenant tree ([`Places`]), resolved within the tree, and a disk's owner is read from
+//!   the tenant's `/etc/passwd` and given in the tenant's IDs. Before a strict unmount the
+//!   sentry's copy of the mount is released ([`Release`]), so a tenant that holds a file of it
+//!   keeps the unmount busy; a detach releases it detached.
+//!
 //! Every system call goes through [`MountSys`], so the decisions are tested anywhere and the
 //! calls themselves on Linux alone.
 
 use std::collections::HashMap;
 use std::io;
 use std::net::IpAddr;
+use std::sync::Arc;
 
 use agentrun_guest_wire::AgentError;
 use agentrun_guest_wire::operations::{
     BlockFilesystem, MountBlockRequest, MountBlockResponse, MountExportRequest,
     MountExportResponse, MountFilesystemsRequest, MountFilesystemsResponse, MountNfsRequest,
     MountNfsResponse, MountToolkitsRequest, MountToolkitsResponse, MountedFilesystem,
-    ToolkitGuestMountMode, UnmountBlockRequest, UnmountBlockResponse, UnmountFilesystemsRequest,
+    PlaceNfsPlaceholdersRequest, PlaceNfsPlaceholdersResponse, ToolkitGuestMountMode,
+    UnmountBlockRequest, UnmountBlockResponse, UnmountFilesystemsRequest,
     UnmountFilesystemsResponse, UnmountNfsRequest, UnmountNfsResponse,
 };
 use parking_lot::Mutex;
 
 use crate::mounts::{MountLine, parse_mountinfo};
 use crate::placeholders::PLACEHOLDER_SOURCE;
+use crate::within::Places;
 
 /// Where the tree of toolkit mounts is mounted.
 pub const TOOLKITS_TREE: &str = "/run/agentrun-storage/toolkits";
@@ -151,11 +160,38 @@ struct Block {
     mounted: bool,
 }
 
+/// Why the sentry's copy of a mount was not released.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Released {
+    /// A tenant holds a file of it: the processes that hold it, as `<pid> (<command>)`.
+    Busy(Vec<String>),
+    /// Another failure.
+    Failed(String),
+}
+
+/// What a sentry guest does before an unmount: the sentry's copy of the mount released.
+pub trait Release: Send + Sync {
+    /// Releases the sentry's copy of the mount at the tenant path `path`: strictly, refusing
+    /// while a tenant holds a file of it, or detached.
+    fn release(&self, path: &str, strict: bool) -> Result<(), Released>;
+}
+
 /// What the agent mounted, by name.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct Storage {
+    places: Places,
+    release: Option<Arc<dyn Release>>,
     live: Mutex<HashMap<String, Live>>,
     blocks: Mutex<HashMap<String, Block>>,
+}
+
+impl std::fmt::Debug for Storage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Storage")
+            .field("places", &self.places)
+            .field("release", &self.release.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 fn invalid(message: impl Into<String>) -> AgentError {
@@ -258,9 +294,50 @@ pub fn resolve_owner(owner: &str, passwd: &str) -> Option<(u32, u32)> {
 }
 
 impl Storage {
-    /// An agent that mounted nothing.
-    pub fn new() -> Self {
-        Storage::default()
+    /// An agent that mounted nothing, whose paths land where `places` puts them, releasing the
+    /// sentry's copy of a mount through `release` in a sentry guest.
+    pub fn new(places: Places, release: Option<Arc<dyn Release>>) -> Self {
+        Storage {
+            places,
+            release,
+            ..Storage::default()
+        }
+    }
+
+    /// Releases the sentry's copy of the mount at `path` (`what`), where a sentry runs.
+    fn release(&self, path: &str, strict: bool, what: &str) -> Result<(), AgentError> {
+        let Some(release) = &self.release else {
+            return Ok(());
+        };
+        release
+            .release(path, strict)
+            .map_err(|released| match released {
+                Released::Busy(holders) => busy(what, &holders),
+                Released::Failed(why) => agentrun_agent_core::internal(format!(
+                    "cannot release the sentry's copy of {what}: {why}"
+                )),
+            })
+    }
+
+    /// Answers `place_nfs_placeholders`: every path the request names, each holding a
+    /// placeholder (or an export over one) when it answers.
+    pub fn place_placeholders(
+        &self,
+        sys: &dyn MountSys,
+        request: &PlaceNfsPlaceholdersRequest,
+    ) -> Result<PlaceNfsPlaceholdersResponse, AgentError> {
+        let mounts = self.mounts(sys)?;
+        let needed = crate::placeholders::needed(&request.guest_paths, &mounts, &self.places)
+            .map_err(invalid)?;
+        for path in needed {
+            self.place(sys, &path, PLACEHOLDER_SOURCE)?;
+        }
+        let guest_paths = request
+            .guest_paths
+            .iter()
+            .map(|path| path_of(path))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(PlaceNfsPlaceholdersResponse { guest_paths })
     }
 
     fn mounts(&self, sys: &dyn MountSys) -> Result<Vec<MountLine>, AgentError> {
@@ -269,11 +346,13 @@ impl Storage {
             .map_err(|error| failed("cannot read the mounts", error))
     }
 
-    /// Mounts an empty read-only `tmpfs` at `path` from `source`, its directory made first.
+    /// Mounts an empty read-only `tmpfs` at the tenant path `path` from `source`, its directory
+    /// made first.
     fn place(&self, sys: &dyn MountSys, path: &str, source: &str) -> Result<(), AgentError> {
-        sys.make_dir(path)
+        let at = self.places.at(path);
+        sys.make_dir(&at)
             .map_err(|error| failed(&format!("cannot make {path}"), error))?;
-        sys.mount(source, path, "tmpfs", EMPTY_TMPFS, "size=4k,mode=0755")
+        sys.mount(source, &at, "tmpfs", EMPTY_TMPFS, "size=4k,mode=0755")
             .map_err(|error| failed(&format!("a placeholder at {path}"), error))
     }
 
@@ -294,9 +373,10 @@ impl Storage {
         }
         let mut live = self.live.lock();
         for (mount, path, server, port) in checked {
+            let at = self.places.at(&path);
             let mounts = self.mounts(sys)?;
             let held = live.get(&mount.name).cloned();
-            let on_top_nfs = top(&mounts, &path).is_some_and(is_nfs);
+            let on_top_nfs = top(&mounts, &at).is_some_and(is_nfs);
             if let Some(held) = &held
                 && held.path != path
             {
@@ -321,11 +401,12 @@ impl Storage {
             }
             if on_top_nfs {
                 // Made before a restore: its server is gone.
-                sys.unmount(&path, true)
+                self.release(&path, false, &format!("the live mount {}", mount.name))?;
+                sys.unmount(&at, true)
                     .map_err(|error| failed(&format!("cannot detach {path}"), error))?;
             }
             let mounts = self.mounts(sys)?;
-            if !holds_placeholder(&mounts, &path) {
+            if !holds_placeholder(&mounts, &at) {
                 self.place(sys, &path, PLACEHOLDER_SOURCE)?;
             }
             let flags = Flags {
@@ -337,7 +418,7 @@ impl Storage {
             };
             sys.mount(
                 &nfs_source(server, "/"),
-                &path,
+                &at,
                 "nfs",
                 flags,
                 &nfs_data(server, port, &live_options(mount.cache)),
@@ -382,11 +463,13 @@ impl Storage {
             if !held.mounted {
                 continue;
             }
+            let at = self.places.at(&held.path);
             let mounts = self.mounts(sys)?;
-            if top(&mounts, &held.path).is_some_and(is_nfs) {
-                sys.unmount(&held.path, false).map_err(|error| {
-                    busy_or_failed(sys, &held.path, &format!("the live mount {name}"), error)
-                })?;
+            if top(&mounts, &at).is_some_and(is_nfs) {
+                let what = format!("the live mount {name}");
+                self.release(&held.path, true, &what)?;
+                sys.unmount(&at, false)
+                    .map_err(|error| busy_or_failed(sys, &at, &what, error))?;
             }
             held.mounted = false;
         }
@@ -443,18 +526,19 @@ impl Storage {
         };
         let mut paths = Vec::with_capacity(targets.len());
         for (mount, path) in targets {
+            let at = self.places.at(&path);
             let mounts = self.mounts(sys)?;
-            if top(&mounts, &path).is_some() {
+            if top(&mounts, &at).is_some() {
                 // In place already: kept.
                 paths.push(path);
                 continue;
             }
             let lower = format!("{TOOLKITS_TREE}/{}", mount.index);
-            sys.make_dir(&path)
+            sys.make_dir(&at)
                 .map_err(|error| failed(&format!("cannot make {path}"), error))?;
             match mount.mode {
                 ToolkitGuestMountMode::Ro => sys
-                    .bind(&lower, &path, true)
+                    .bind(&lower, &at, true)
                     .map_err(|error| failed(&format!("cannot bind {lower}"), error))?,
                 ToolkitGuestMountMode::Rw => {
                     let base = format!("{uppers}/{}", mount.toolkit);
@@ -471,7 +555,7 @@ impl Storage {
                         .map_err(|error| failed(&format!("cannot set {upper}"), error))?;
                     sys.mount(
                         "agentrun-toolkit",
-                        &path,
+                        &at,
                         "overlay",
                         Flags::default(),
                         &format!(
@@ -507,14 +591,15 @@ impl Storage {
                 request.name
             )));
         }
+        let at = self.places.at(&path);
         let mounts = self.mounts(sys)?;
-        if !top(&mounts, &path).is_some_and(is_nfs) {
-            if !holds_placeholder(&mounts, &path) {
+        if !top(&mounts, &at).is_some_and(is_nfs) {
+            if !holds_placeholder(&mounts, &at) {
                 self.place(sys, &path, PLACEHOLDER_SOURCE)?;
             }
             sys.mount(
                 &nfs_source(server, "/exports"),
-                &path,
+                &at,
                 "nfs",
                 Flags {
                     read_only: true,
@@ -527,7 +612,7 @@ impl Storage {
             .map_err(|error| failed("cannot mount the exports' tree", error))?;
         }
         let exported = format!("{path}/{}", request.name);
-        if !sys.exists(&exported) {
+        if !sys.exists(&self.places.at(&exported)) {
             return Err(agentrun_agent_core::not_found(format!(
                 "the export {} is not in the tree",
                 request.name
@@ -560,10 +645,13 @@ impl Storage {
         }
         let owner = match request.root.as_ref().and_then(|root| root.owner.as_ref()) {
             Some(owner) => {
-                let passwd = sys.read_text("/etc/passwd").unwrap_or_default();
-                Some(resolve_owner(owner, &passwd).ok_or_else(|| {
+                let passwd = sys
+                    .read_text(&self.places.at("/etc/passwd"))
+                    .unwrap_or_default();
+                let found = resolve_owner(owner, &passwd).ok_or_else(|| {
                     invalid(format!("the image lists no user {owner:?} to own the disk"))
-                })?)
+                })?;
+                Some(self.places.owner(found))
             }
             None => None,
         };
@@ -571,6 +659,7 @@ impl Storage {
         if mode.is_some_and(|mode| mode > 0o7777) {
             return Err(invalid("a disk root's mode is past 0o7777"));
         }
+        let at = self.places.at(&path);
         let mut blocks = self.blocks.lock();
         if let Some(held) = blocks.get(&request.name) {
             if held.device != request.device || held.path != path {
@@ -581,8 +670,7 @@ impl Storage {
             }
             let mounts = self.mounts(sys)?;
             if held.mounted
-                && top(&mounts, &path)
-                    .is_some_and(|mount| !holds_placeholder(&mounts, &mount.point))
+                && top(&mounts, &at).is_some_and(|mount| !holds_placeholder(&mounts, &mount.point))
             {
                 return Ok(MountBlockResponse {
                     name: request.name.clone(),
@@ -591,11 +679,12 @@ impl Storage {
             }
         }
         let mounts = self.mounts(sys)?;
-        if holds_placeholder(&mounts, &path) {
-            sys.unmount(&path, false)
+        if holds_placeholder(&mounts, &at) {
+            self.release(&path, false, &format!("the parked {path}"))?;
+            sys.unmount(&at, false)
                 .map_err(|error| failed(&format!("cannot take the parked {path} away"), error))?;
         }
-        sys.make_dir(&path)
+        sys.make_dir(&at)
             .map_err(|error| failed(&format!("cannot make {path}"), error))?;
         let data = match request.fs {
             BlockFilesystem::Ext4 => "noinit_itable",
@@ -603,7 +692,7 @@ impl Storage {
         };
         sys.mount(
             &request.device,
-            &path,
+            &at,
             request.fs.as_str(),
             Flags {
                 nodev: true,
@@ -614,9 +703,9 @@ impl Storage {
         )
         .map_err(|error| failed(&format!("cannot mount {}", request.device), error))?;
         if (mode.is_some() || owner.is_some())
-            && let Err(error) = sys.set_attributes(&path, mode, owner)
+            && let Err(error) = sys.set_attributes(&at, mode, owner)
         {
-            let _ = sys.unmount(&path, false);
+            let _ = sys.unmount(&at, false);
             return Err(failed(
                 &format!("cannot give {path} its owner and mode"),
                 error,
@@ -654,11 +743,12 @@ impl Storage {
             {
                 return Err(invalid(format!("the tag {:?} is not a tag", mount.tag)));
             }
+            let at = self.places.at(&path);
             let mounts = self.mounts(sys)?;
-            let found = top(&mounts, &path)
+            let found = top(&mounts, &at)
                 .is_some_and(|line| line.filesystem == "virtiofs" && line.source == mount.tag);
             if !found {
-                sys.make_dir(&path)
+                sys.make_dir(&at)
                     .map_err(|error| failed(&format!("cannot make {path}"), error))?;
                 let flags = Flags {
                     read_only: mount.read_only,
@@ -669,7 +759,7 @@ impl Storage {
                 };
                 let deadline = std::time::Instant::now() + FILESYSTEM_TAG_WAIT;
                 loop {
-                    match sys.mount(&mount.tag, &path, "virtiofs", flags, "") {
+                    match sys.mount(&mount.tag, &at, "virtiofs", flags, "") {
                         Ok(()) => break,
                         // The device has not appeared yet: virtio-fs knows no such tag.
                         Err(error)
@@ -706,13 +796,15 @@ impl Storage {
         let mut tags = Vec::with_capacity(request.mounts.len());
         for mount in &request.mounts {
             let path = path_of(&mount.mount_point)?;
+            let at = self.places.at(&path);
             let mounts = self.mounts(sys)?;
-            if top(&mounts, &path)
+            if top(&mounts, &at)
                 .is_some_and(|line| line.filesystem == "virtiofs" && line.source == mount.tag)
             {
-                sys.unmount(&path, false).map_err(|error| {
-                    busy_or_failed(sys, &path, &format!("the filesystem {}", mount.tag), error)
-                })?;
+                let what = format!("the filesystem {}", mount.tag);
+                self.release(&path, true, &what)?;
+                sys.unmount(&at, false)
+                    .map_err(|error| busy_or_failed(sys, &at, &what, error))?;
             }
             tags.push(mount.tag.clone());
         }
@@ -733,16 +825,13 @@ impl Storage {
             });
         };
         if held.mounted {
+            let at = self.places.at(&held.path);
             let mounts = self.mounts(sys)?;
-            if top(&mounts, &held.path).is_some_and(|mount| mount.source == held.device) {
-                sys.unmount(&held.path, false).map_err(|error| {
-                    busy_or_failed(
-                        sys,
-                        &held.path,
-                        &format!("the scratch disk {}", request.name),
-                        error,
-                    )
-                })?;
+            if top(&mounts, &at).is_some_and(|mount| mount.source == held.device) {
+                let what = format!("the scratch disk {}", request.name);
+                self.release(&held.path, true, &what)?;
+                sys.unmount(&at, false)
+                    .map_err(|error| busy_or_failed(sys, &at, &what, error))?;
             }
             sys.flush_device(&held.device)
                 .map_err(|error| failed(&format!("cannot flush {}", held.device), error))?;
@@ -756,26 +845,96 @@ impl Storage {
     }
 }
 
+/// A busy unmount of `what`, naming its holders.
+fn busy(what: &str, holders: &[String]) -> AgentError {
+    agentrun_agent_core::conflict(format!(
+        "{what} is busy: held by {}",
+        if holders.is_empty() {
+            "an unnamed process".to_owned()
+        } else {
+            holders.join(", ")
+        }
+    ))
+}
+
 /// A refused unmount: busy, naming its holders, or another failure.
 fn busy_or_failed(sys: &dyn MountSys, path: &str, what: &str, error: io::Error) -> AgentError {
     if error.raw_os_error() == Some(16) {
-        let holders = sys.holders(path);
-        agentrun_agent_core::conflict(format!(
-            "{what} is busy: held by {}",
-            if holders.is_empty() {
-                "an unnamed process".to_owned()
-            } else {
-                holders.join(", ")
-            }
-        ))
+        busy(what, &sys.holders(path))
     } else {
         failed(&format!("cannot unmount {what}"), error)
     }
 }
 
-/// The kernel's mounts, on Linux.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct KernelMounts;
+/// The kernel's mounts, on Linux. A path below the tenant tree is resolved within the tree: a
+/// mount lands on the directory so opened, through its descriptor; a directory is made one
+/// component at a time; a strict unmount refuses a path that passes a link.
+#[derive(Clone, Debug, Default)]
+pub struct KernelMounts {
+    // Off Linux no call reaches the kernel, so no path is resolved.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    tree: Option<String>,
+}
+
+impl KernelMounts {
+    /// The kernel's mounts where `places` puts a request's paths.
+    pub fn new(places: &Places) -> KernelMounts {
+        KernelMounts {
+            tree: places.tree_path().map(str::to_owned),
+        }
+    }
+
+    /// The tree and the tenant path of `path`, where it is in the tree.
+    #[cfg(target_os = "linux")]
+    fn within(&self, path: &str) -> Option<(&str, String)> {
+        let tree = self.tree.as_deref()?;
+        crate::within::tenant_path(path, tree).map(|rest| (tree, rest))
+    }
+
+    /// Opens `path` as a call's target: within the tree where it is in it.
+    #[cfg(target_os = "linux")]
+    fn target(&self, path: &str) -> io::Result<Target> {
+        use rustix::fs::{Mode, OFlags};
+        Ok(match self.within(path) {
+            Some((tree, rest)) => Target::Opened(crate::within::resolve::open(
+                tree,
+                &rest,
+                OFlags::PATH,
+                Mode::empty(),
+            )?),
+            None => Target::Path(path.to_owned()),
+        })
+    }
+}
+
+/// A call's target: a path of the agent's, or a file opened within the tree.
+#[cfg(target_os = "linux")]
+enum Target {
+    Path(String),
+    Opened(std::os::fd::OwnedFd),
+}
+
+#[cfg(target_os = "linux")]
+impl Target {
+    /// The path a call takes to reach it.
+    fn path(&self) -> String {
+        match self {
+            Target::Path(path) => path.clone(),
+            Target::Opened(fd) => crate::within::resolve::through(fd),
+        }
+    }
+
+    /// Opens it for reading or for a change of its attributes.
+    fn file(&self) -> io::Result<std::fs::File> {
+        use rustix::fs::{Mode, OFlags};
+        let fd = rustix::fs::open(
+            self.path().as_str(),
+            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        Ok(std::fs::File::from(fd))
+    }
+}
 
 #[cfg(target_os = "linux")]
 impl MountSys for KernelMounts {
@@ -805,17 +964,27 @@ impl MountSys for KernelMounts {
             }
         }
         let data = std::ffi::CString::new(data).map_err(|_| io::ErrorKind::InvalidInput)?;
-        rustix::mount::mount(source, target, fstype, bits, data.as_c_str()).map_err(io::Error::from)
+        let target = self.target(target)?;
+        rustix::mount::mount(
+            source,
+            target.path().as_str(),
+            fstype,
+            bits,
+            data.as_c_str(),
+        )
+        .map_err(io::Error::from)
     }
 
     fn bind(&self, source: &str, target: &str, read_only: bool) -> io::Result<()> {
         use rustix::mount::MountFlags;
-        rustix::mount::mount_bind(source, target)?;
+        rustix::mount::mount_bind(source, self.target(target)?.path().as_str())?;
         if read_only {
+            // The bind's own root, opened again now that it is mounted.
+            let bound = self.target(target)?.path();
             let flags =
                 MountFlags::BIND | MountFlags::RDONLY | MountFlags::NODEV | MountFlags::NOSUID;
-            if let Err(error) = rustix::mount::mount_remount(target, flags, c"") {
-                let _ = rustix::mount::unmount(target, rustix::mount::UnmountFlags::DETACH);
+            if let Err(error) = rustix::mount::mount_remount(bound.as_str(), flags, c"") {
+                let _ = rustix::mount::unmount(bound.as_str(), rustix::mount::UnmountFlags::DETACH);
                 return Err(error.into());
             }
         }
@@ -824,21 +993,33 @@ impl MountSys for KernelMounts {
 
     fn unmount(&self, target: &str, force_detach: bool) -> io::Result<()> {
         use rustix::mount::UnmountFlags;
-        let flags = if force_detach {
-            UnmountFlags::FORCE | UnmountFlags::DETACH
-        } else {
-            UnmountFlags::empty()
-        };
-        rustix::mount::unmount(target, flags).map_err(io::Error::from)
+        if force_detach {
+            // A detach does not mind the descriptor that reaches it.
+            let target = self.target(target)?;
+            return rustix::mount::unmount(
+                target.path().as_str(),
+                UnmountFlags::FORCE | UnmountFlags::DETACH,
+            )
+            .map_err(io::Error::from);
+        }
+        // A descriptor would hold the mount busy: the path is checked for links, then unmounted
+        // by its name.
+        if let Some((tree, rest)) = self.within(target) {
+            crate::within::resolve::without_links(tree, &rest)?;
+        }
+        rustix::mount::unmount(target, UnmountFlags::NOFOLLOW).map_err(io::Error::from)
     }
 
     fn make_dir(&self, path: &str) -> io::Result<()> {
-        std::fs::create_dir_all(path)
+        match self.within(path) {
+            Some((tree, rest)) => crate::within::resolve::make_dirs(tree, &rest, 0o755),
+            None => std::fs::create_dir_all(path),
+        }
     }
 
     fn attributes(&self, path: &str) -> io::Result<Attributes> {
         use std::os::unix::fs::MetadataExt;
-        let metadata = std::fs::metadata(path)?;
+        let metadata = self.target(path)?.file()?.metadata()?;
         Ok(Attributes {
             mode: metadata.mode() & 0o7777,
             uid: metadata.uid(),
@@ -853,17 +1034,27 @@ impl MountSys for KernelMounts {
         owner: Option<(u32, u32)>,
     ) -> io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
+        let file = self.target(path)?.file()?;
         if let Some((uid, gid)) = owner {
-            std::os::unix::fs::chown(path, Some(uid), Some(gid))?;
+            std::os::unix::fs::fchown(&file, Some(uid), Some(gid))?;
         }
         if let Some(mode) = mode {
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+            file.set_permissions(std::fs::Permissions::from_mode(mode))?;
         }
         Ok(())
     }
 
     fn exists(&self, path: &str) -> bool {
-        std::fs::symlink_metadata(path).is_ok()
+        match self.within(path) {
+            Some((tree, rest)) => crate::within::resolve::open(
+                tree,
+                &rest,
+                rustix::fs::OFlags::PATH | rustix::fs::OFlags::NOFOLLOW,
+                rustix::fs::Mode::empty(),
+            )
+            .is_ok(),
+            None => std::fs::symlink_metadata(path).is_ok(),
+        }
     }
 
     // A strict unmount before a capture cuts the disk for consistency: its dirty data must be
@@ -881,7 +1072,10 @@ impl MountSys for KernelMounts {
     }
 
     fn read_text(&self, path: &str) -> io::Result<String> {
-        std::fs::read_to_string(path)
+        use std::io::Read as _;
+        let mut text = String::new();
+        self.target(path)?.file()?.read_to_string(&mut text)?;
+        Ok(text)
     }
 }
 

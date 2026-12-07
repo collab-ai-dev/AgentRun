@@ -30,7 +30,7 @@ use agentrun_node_api::cell::{
     NodeAddresses, abandon_answer, archive_abandon, archive_fail, commit_answer, handoff_fail,
     replica_answer,
 };
-use agentrun_node_api::{NodeApi, NodeApiSettings, PeerKey, TemplateHoldings};
+use agentrun_node_api::{NodeApi, NodeApiSettings, PeerKey, TemplateHoldings, WeakNodeApi};
 use agentrun_node_config::{GuestProfile, NodeConfiguration, Origin, Transport as Listened};
 use agentrun_tls::{ConnectorSettings, HopIdentity, IdentityFiles, PooledConnector};
 use bytes::Bytes;
@@ -262,11 +262,12 @@ impl AttemptNames {
 }
 
 /// The engine's archive calls to the cell, over `client`, with bodies the node's interfaces
-/// build once they exist.
+/// build once they exist. The engine holds the archives and the interfaces hold the engine, so
+/// the archives hold the interfaces weakly: a stopped node's engine and interfaces are freed.
 pub struct CellArchives<B: agentrun_vmm_driver::Driver + 'static> {
     client: CellClient,
     names: AttemptNames,
-    api: Arc<OnceLock<NodeApi<B>>>,
+    api: Arc<OnceLock<WeakNodeApi<B>>>,
     runtime: Handle,
 }
 
@@ -285,7 +286,7 @@ impl<B: agentrun_vmm_driver::Driver + 'static> CellArchives<B> {
     pub fn new(
         client: CellClient,
         names: AttemptNames,
-        api: Arc<OnceLock<NodeApi<B>>>,
+        api: Arc<OnceLock<WeakNodeApi<B>>>,
         runtime: Handle,
     ) -> Self {
         CellArchives {
@@ -294,6 +295,16 @@ impl<B: agentrun_vmm_driver::Driver + 'static> CellArchives<B> {
             api,
             runtime,
         }
+    }
+
+    /// The node's interfaces: none before they are built or after the process let them go.
+    fn interfaces(&self) -> std::result::Result<NodeApi<B>, BoxError> {
+        let api = self
+            .api
+            .get()
+            .ok_or_else(|| unanswered("the node's interfaces are not built yet"))?;
+        api.upgrade()
+            .ok_or_else(|| unanswered("the node's interfaces are gone"))
     }
 
     fn call<T: serde::Serialize, A: serde::de::DeserializeOwned>(
@@ -322,7 +333,12 @@ impl<B: agentrun_vmm_driver::Driver + 'static> ArchiveAuthority for CellArchives
     /// endpoint the node states now: a target the cell names no endpoint to could import
     /// nothing, and the closure would reach no origin either.
     fn handoffs_to_peers(&self) -> bool {
-        let Some(peer) = self.api.get().and_then(NodeApi::peer_endpoint) else {
+        let Some(peer) = self
+            .api
+            .get()
+            .and_then(WeakNodeApi::upgrade)
+            .and_then(|api| api.peer_endpoint())
+        else {
             return false;
         };
         self.client
@@ -331,10 +347,7 @@ impl<B: agentrun_vmm_driver::Driver + 'static> ArchiveAuthority for CellArchives
     }
 
     fn commit(&self, attempt: &ArchiveAttempt) -> std::result::Result<ArchiveAnswer, BoxError> {
-        let api = self
-            .api
-            .get()
-            .ok_or_else(|| unanswered("the node's interfaces are not built yet"))?;
+        let api = self.interfaces()?;
         let id = self.names.name(attempt)?;
         let request = api.archive_commit(attempt, id).map_err(BoxError::new)?;
         let answer: internal::ArchiveCommitAnswer =
@@ -358,10 +371,7 @@ impl<B: agentrun_vmm_driver::Driver + 'static> ArchiveAuthority for CellArchives
     }
 
     fn handoff(&self, attempt: &ArchiveAttempt) -> std::result::Result<ArchiveAnswer, BoxError> {
-        let api = self
-            .api
-            .get()
-            .ok_or_else(|| unanswered("the node's interfaces are not built yet"))?;
+        let api = self.interfaces()?;
         let id = self.names.name(attempt)?;
         let request = api.handoff_commit(attempt, id).map_err(BoxError::new)?;
         let answer: internal::ArchiveCommitAnswer =
@@ -420,10 +430,7 @@ impl<B: agentrun_vmm_driver::Driver + 'static> ArchiveAuthority for CellArchives
     }
 
     fn replica_commit(&self, round: &ReplicaRound) -> std::result::Result<ReplicaAnswer, BoxError> {
-        let api = self
-            .api
-            .get()
-            .ok_or_else(|| unanswered("the node's interfaces are not built yet"))?;
+        let api = self.interfaces()?;
         let request = api.replica_commit(round).map_err(BoxError::new)?;
         let answer: internal::ReplicaCommitAnswer =
             self.call("/internal/v1/replicas:commit", &request)?;
@@ -756,11 +763,94 @@ pub fn members_due(
     }
 }
 
-/// Keeps the remote process's view of the cluster's range members: every 2 s a managed node
-/// asks its cell (`artifacts/ranges:discover`) for every page of members and, when they changed
-/// or each minute, writes them where the remote process reloads them
-/// (`remote.range-members.json`), so a peer of the cell reads what this node holds. A node with
-/// no peer endpoint yet asks nothing.
+/// The interests the remote process recorded under `run_dir`, as the cell's discovery takes
+/// them: at most 64, each of a manifest, a publication root or a chain document. A manifest's or
+/// a root's names the tenant it reads for and the artifact where its read knew it; a document's
+/// names neither.
+pub fn posted_interests(run_dir: &std::path::Path) -> Vec<internal::RangeDiscoveryInterest> {
+    use agentrun_node_channel::records::discovery::{
+        INTERESTS_RECORD, InterestsRecord, MAX_INTERESTS,
+    };
+    let Some(record) = std::fs::read(run_dir.join(INTERESTS_RECORD))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<InterestsRecord>(&bytes).ok())
+    else {
+        return Vec::new();
+    };
+    record
+        .interests
+        .into_iter()
+        .take(MAX_INTERESTS)
+        // A manifest's or a root's interest names the tenant it reads for; one with none is not
+        // posted. A document's admission needs only its digest.
+        .filter(|interest| {
+            (interest.blob_document || interest.tenant.is_some())
+                && !interest.blob.is_empty()
+                && interest.blob.len() <= 240
+        })
+        .map(|interest| internal::RangeDiscoveryInterest {
+            publication_root: interest.publication_root && !interest.blob_document,
+            blob_document: interest.blob_document,
+            artifact_id: interest
+                .artifact_id
+                .filter(|_| !interest.blob_document)
+                .map(|artifact| artifact.to_string()),
+            manifest_digest: interest
+                .digest
+                .as_bytes()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+            tenant_id: interest
+                .tenant
+                .filter(|_| !interest.blob_document)
+                .map(|tenant| tenant.to_string()),
+            blob: interest.blob,
+            operation_id: None,
+        })
+        .collect()
+}
+
+/// The hints record the remote process reloads, of the cell's answer `covered`: each digest's
+/// providers by the kind of digest it is.
+pub fn hints_record(covered: &[internal::RangeDiscoveryCoverage]) -> serde_json::Value {
+    let mut record = serde_json::json!({ "manifests": {}, "roots": {}, "documents": {} });
+    for coverage in covered
+        .iter()
+        .filter(|coverage| !coverage.providers.is_empty())
+    {
+        let kind = if coverage.blob_document {
+            "documents"
+        } else if coverage.publication_root {
+            "roots"
+        } else {
+            "manifests"
+        };
+        let providers: Vec<serde_json::Value> = coverage
+            .providers
+            .iter()
+            .map(|hint| {
+                serde_json::json!({
+                    "endpoint": hint.identity.endpoint_id,
+                    "node_instance": hint.identity.node_instance_key,
+                    "direct_addresses": hint.direct_addresses,
+                    "read_permits": hint.available_read_permits.min(u64::from(u32::MAX)),
+                    "expires_at": hint.expires_at_unix_seconds,
+                })
+            })
+            .collect();
+        record[kind][coverage.manifest_digest.as_str()] = serde_json::Value::Array(providers);
+    }
+    record
+}
+
+/// Keeps the remote process's view of the cluster's range members and of the peers that hold
+/// what it reads: every 2 s a managed node asks its cell (`artifacts/ranges:discover`) for every
+/// page of members, posting with the first the interests its remote process recorded
+/// (`remote.range-interests.json`). It writes the members, when they changed or each minute,
+/// where the remote process reloads them (`remote.range-members.json`), so a peer of the cell
+/// reads what this node holds; and the hints answered, when they changed, beside them
+/// (`remote.range-hints.json`). A node with no peer endpoint yet asks nothing.
 pub async fn keep_members(
     client: CellClient,
     endpoint: agentrun_node_api::PeerEndpointSource,
@@ -770,6 +860,12 @@ pub async fn keep_members(
     let mut tick = tokio::time::interval(MEMBERS_EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut written: Option<(Vec<(String, String)>, u64)> = None;
+    let run_dir = members
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_default();
+    let hints_path = run_dir.join("remote.range-hints.json");
+    let mut hints_written: Option<serde_json::Value> = None;
     loop {
         tokio::select! {
             _ = tick.tick() => {}
@@ -778,11 +874,18 @@ pub async fn keep_members(
         let Some(own) = endpoint.get() else { continue };
         let mut cursor: Option<String> = None;
         let mut entries = Vec::new();
+        let mut interests = {
+            let run_dir = run_dir.clone();
+            tokio::task::spawn_blocking(move || posted_interests(&run_dir))
+                .await
+                .unwrap_or_default()
+        };
+        let mut covered: Option<Vec<internal::RangeDiscoveryCoverage>> = None;
         let complete = loop {
             let request = serde_json::json!({
                 "consumer_endpoint": own.endpoint_id,
                 "member_cursor": cursor,
-                "interests": [],
+                "interests": std::mem::take(&mut interests),
             });
             let answer = client
                 .post("/internal/v1/artifacts/ranges:discover", &request)
@@ -804,6 +907,9 @@ pub async fn keep_members(
                     break false;
                 }
             };
+            if covered.is_none() {
+                covered = Some(page.interests);
+            }
             entries.extend(page.members.into_iter().map(|member| {
                 serde_json::json!({
                     "endpoint": member.identity.endpoint_id,
@@ -816,6 +922,16 @@ pub async fn keep_members(
                 None => break true,
             }
         };
+        // The hints of the answered interests, written when they changed.
+        if let Some(covered) = covered.filter(|covered| !covered.is_empty()) {
+            let record = hints_record(&covered);
+            if hints_written.as_ref() != Some(&record) {
+                match agentrun_remote::records::store(&hints_path, &record) {
+                    Ok(()) => hints_written = Some(record),
+                    Err(error) => tracing::warn!(%error, "the range hints were not written"),
+                }
+            }
+        }
         if complete {
             let mut keys: Vec<(String, String)> = entries
                 .iter()
@@ -912,6 +1028,13 @@ pub fn fill_settings(
     let advertised = crate::control::data_plane_address(configuration);
     settings.peer_endpoint =
         agentrun_node_api::PeerEndpointSource::new(move || peer_endpoint(&record, &advertised));
+    // The facts state the remote process's provider inventory, which it writes beside its
+    // endpoint, on a node whose remote process serves its peers.
+    settings.range_inventory = configuration.remote_block.range_provider.enabled.then(|| {
+        std::sync::Arc::new(agentrun_node_api::ProviderInventorySource::under(
+            &node.run_dir,
+        ))
+    });
     settings.fact_streams = fact_streams(node.consumer_replicas);
     settings.policies = policies;
 }

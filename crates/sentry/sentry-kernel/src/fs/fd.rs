@@ -193,6 +193,10 @@ pub struct OpenFile {
     /// Set when a detaching unmount moved the file's place to a detached place: the file's path
     /// there, and the place's pin, which the file keeps until its last drop.
     pub detached: std::sync::OnceLock<(Arc<[u8]>, Arc<super::view::Pin>)>,
+    /// Set by the open of a real file through a view mount: its hold on that mount, which reads
+    /// the mount's `noexec` and counts the file as a writer of the mount when it is open for
+    /// writing.
+    pub through: std::sync::OnceLock<super::view::Through>,
 }
 
 impl Drop for OpenFile {
@@ -219,6 +223,7 @@ impl OpenFile {
             posix_locked: AtomicBool::new(false),
             lock_end: std::sync::OnceLock::new(),
             detached: std::sync::OnceLock::new(),
+            through: std::sync::OnceLock::new(),
         })
     }
 

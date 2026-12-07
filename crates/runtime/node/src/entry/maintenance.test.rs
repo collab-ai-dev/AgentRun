@@ -5,14 +5,18 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use agentrun_artifact_format::ObjectName;
+use agentrun_artifact_format::{DiskChainDocument, ObjectName};
 use agentrun_error::BoxError;
-use agentrun_identity::SandboxId;
+use agentrun_identity::{ObjectDigest, OperationId, SandboxId};
 use parking_lot::Mutex;
 
 use super::{HeadRecord, HeadStore, compaction_due, compaction_window, decode_head};
-use crate::entry::rootfs_cut::{RootfsRow, hold_name, phase};
-use crate::testing::{FakeNode, mutation};
+use crate::entry::rootfs_cut::{HeldBase, RootfsRow, hold_name, phase};
+use crate::subsystems::chain_documents::CHAIN_DOCUMENTS;
+use crate::testing::{FakeNode, mutation, sandbox};
+
+/// A registered template the node does not hold until it pulls it.
+const PULLED: &str = "t0a1b2c3/pulled:1";
 
 /// An origin in a directory.
 struct Origin {
@@ -279,4 +283,416 @@ fn a_chain_is_due_near_its_ceiling_and_its_window_stops_at_what_the_store_lacks(
         compaction_window(&document, |name, _| *name != newest),
         None
     );
+}
+
+#[test]
+fn an_export_the_maintenance_ledger_has_no_room_for_waits_for_the_next_pass() {
+    let node = FakeNode::new();
+    let id = node.create();
+    ext4_base(&node, id);
+    write_root(&node, id, 300, 1);
+    let first = mutation();
+    node.engine().checkpoint_rootfs(id, first).unwrap();
+    // 85 % used: nothing more fits under `evict_above`.
+    node.disk.set(1 << 30, (1 << 30) * 15 / 100);
+    let report = node.engine().maintain(None);
+    assert_eq!((report.exported, report.waiting), (0, 1), "{report:?}");
+    assert_eq!(cut_phase(&node, first.operation_id), phase::CAPTURED);
+    node.disk.set(1 << 30, 1 << 29);
+    let report = node.engine().maintain(None);
+    assert_eq!(report.exported, 1, "{report:?}");
+    assert!(node.engine().core.ledger.idle());
+}
+
+#[test]
+fn objects_are_retired_only_while_the_maintenance_ledger_is_idle() {
+    let node = FakeNode::with(Default::default(), |settings| {
+        settings.orphan_age_guard = Duration::from_secs(1);
+    });
+    let id = node.create();
+    ext4_base(&node, id);
+    write_root(&node, id, 300, 1);
+    node.engine().checkpoint_rootfs(id, mutation()).unwrap();
+    node.engine().maintain(None);
+    let (_, record) = head(&node, id);
+    let store = node.engine().publication_store().unwrap();
+    let tenant = record
+        .objects
+        .iter()
+        .find_map(|object| match ObjectName::parse(&object.name) {
+            Ok(ObjectName::Assigned(name)) => Some(name.tenant()),
+            _ => None,
+        })
+        .unwrap();
+    let orphan = ObjectName::Assigned(agentrun_identity::AssignedName::new_v7(tenant));
+    store.write_object(&orphan, b"orphan").unwrap();
+    super::record_candidates(
+        &node.engine().core,
+        id,
+        mutation().operation_id,
+        std::iter::once(orphan.to_string()),
+    )
+    .unwrap();
+    node.clock.advance(5_000);
+    let engine = node.engine();
+    let running = engine
+        .core
+        .ledger
+        .background(&store.objects(), &crate::ledger::Need::default())
+        .unwrap();
+    assert_eq!(engine.maintain(None).retired, 0);
+    assert!(store.object_path(&orphan).exists());
+    drop(running);
+    assert_eq!(engine.maintain(None).retired, 1);
+    assert!(!store.object_path(&orphan).exists());
+}
+
+// ---------------------------------------------------------------- the store's owners
+
+/// A node whose candidates are old enough a second after they are recorded.
+fn guarded_node() -> FakeNode {
+    FakeNode::with(Default::default(), |settings| {
+        settings.orphan_age_guard = Duration::from_secs(1);
+    })
+}
+
+fn content(name: &ObjectName) -> ObjectDigest {
+    match name {
+        ObjectName::Content(digest) => *digest,
+        ObjectName::Assigned(_) => panic!("{name} is not named by its content"),
+    }
+}
+
+#[test]
+fn a_content_named_candidate_no_owner_names_is_retired_and_forgotten() {
+    let node = guarded_node();
+    let engine = node.engine();
+    let core = &engine.core;
+    let store = engine.publication_store().unwrap();
+    let loose = ObjectDigest::from_bytes([1; 32]);
+    let named = ObjectDigest::from_bytes([2; 32]);
+    for digest in [loose, named] {
+        store
+            .write_object(&ObjectName::Content(digest), b"bytes")
+            .unwrap();
+    }
+    // An import's kept entry names one; the held index holds both.
+    crate::entry::held::keep_entry(
+        &crate::entry::held::imports_dir(&node.settings.data_dir).join("m.entry"),
+        ObjectDigest::from_bytes([8; 32]),
+        &[named],
+    );
+    core.held
+        .learn(ObjectDigest::from_bytes([9; 32]), [loose], None);
+    super::record_candidates(
+        core,
+        sandbox(),
+        mutation().operation_id,
+        [loose, named]
+            .map(|digest| ObjectName::Content(digest).to_string())
+            .into_iter(),
+    )
+    .unwrap();
+    node.clock.advance(5_000);
+
+    assert_eq!(engine.maintain(None).retired, 1);
+    assert!(!store.object_path(&ObjectName::Content(loose)).exists());
+    assert!(store.object_path(&ObjectName::Content(named)).exists());
+    assert!(
+        engine.held_manifests().is_empty(),
+        "the entry of what went is dropped"
+    );
+    let left = core
+        .store
+        .node()
+        .read(|view| view.rootfs_objects_before(i64::MAX, 100))
+        .unwrap();
+    assert!(left.is_empty(), "every candidate is settled: {left:?}");
+}
+
+#[test]
+fn an_aged_entry_of_the_encode_cache_leaves_its_object_to_retirement() {
+    let node = guarded_node();
+    let engine = node.engine();
+    let store = engine.publication_store().unwrap();
+    let images = tempfile::tempdir().unwrap();
+    let layer = |fill: u8| {
+        let image = images.path().join(format!("image-{fill}"));
+        fs::write(&image, vec![fill; 8192]).unwrap();
+        agentrun_publication::disk::image_layer(
+            &store,
+            &image,
+            Default::default(),
+            &agentrun_publication::Stop::new(),
+        )
+        .unwrap()
+    };
+    let (aged, young) = (layer(7), layer(9));
+    let entries = agentrun_publication::disk::cache_entries(&store).unwrap();
+    assert_eq!(entries.len(), 2);
+    let entry = entries
+        .iter()
+        .find(|entry| entry.name.as_ref() == Some(&aged.name))
+        .unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&entry.path)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - 2 * super::CACHE_KEPT)
+        .unwrap();
+    engine.core.held.learn(
+        ObjectDigest::from_bytes([3; 32]),
+        [content(&aged.name)],
+        None,
+    );
+
+    // The aged entry goes and records its object, which the guard keeps for now.
+    assert_eq!(engine.maintain(None).retired, 0);
+    let entries = agentrun_publication::disk::cache_entries(&store).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].name.as_ref(), Some(&young.name));
+    assert!(store.holds(&aged.name, aged.encoded_size));
+
+    node.clock.advance(5_000);
+    assert_eq!(engine.sweep().retired, 1, "the sweep retires it too");
+    assert!(!store.holds(&aged.name, aged.encoded_size));
+    assert!(store.holds(&young.name, young.encoded_size));
+    assert!(engine.held_manifests().is_empty());
+}
+
+#[test]
+fn retirement_and_the_encoders_put_each_other_off() {
+    let node = guarded_node();
+    let engine = node.engine();
+    let store = engine.publication_store().unwrap();
+    let loose = ObjectName::Content(ObjectDigest::from_bytes([1; 32]));
+    store.write_object(&loose, b"bytes").unwrap();
+    super::record_candidates(
+        &engine.core,
+        sandbox(),
+        mutation().operation_id,
+        std::iter::once(loose.to_string()),
+    )
+    .unwrap();
+    node.clock.advance(5_000);
+
+    let encoding = store.encoding().unwrap().unwrap();
+    assert!(store.reclaiming().unwrap().is_none());
+    assert_eq!(
+        engine.maintain(None).retired,
+        0,
+        "an encoder holds the store"
+    );
+    assert!(store.object_path(&loose).exists());
+    drop(encoding);
+
+    let reclaiming = store.reclaiming().unwrap().unwrap();
+    assert!(store.encoding().unwrap().is_none());
+    drop(reclaiming);
+    assert_eq!(engine.maintain(None).retired, 1);
+}
+
+// ---------------------------------------------------------------- roots over a told chain
+
+/// Writes a block of `byte` at block `block` of the root drive `drive` of the sandbox's run, as
+/// its guest would through the drive's engine.
+fn write_laid_out(node: &FakeNode, sandbox: SandboxId, drive: u32, block: u64, byte: u8) {
+    let dir = node.run_dir_of(sandbox);
+    let drive = agentrun_chains::Drive::new(
+        agentrun_chains::VmDir::at(&dir),
+        drive,
+        &dir.join(format!("d{drive}")),
+    );
+    agentrun_chains::ensure_parent_index(&drive).unwrap();
+    let mut engine =
+        agentrun_cow::CowEngine::open(drive.link(), agentrun_cow::EngineOptions::default())
+            .unwrap();
+    engine.write(block * 4096, &[byte; 4096]).unwrap();
+    engine.flush().unwrap();
+}
+
+/// Writes a block of `byte` at block `block` of the current writer of the root drive `drive` of
+/// the sandbox's run without reading its base, as an engine records a whole-block write: the
+/// payload, then the block's byte of the map. A served device's base opens on Linux alone.
+fn write_writer(node: &FakeNode, sandbox: SandboxId, drive: u32, block: u64, byte: u8) {
+    let link = node.run_dir_of(sandbox).join(format!("d{drive}"));
+    let path = fs::canonicalize(link).unwrap();
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    let io = agentrun_cow::PositionalIo::new(file.try_clone().unwrap());
+    let layout = agentrun_cow::file::read_header(&io).unwrap().layout();
+    file.write_all_at(&[byte; 4096], layout.block_offset(block))
+        .unwrap();
+    file.write_all_at(
+        &[agentrun_cow::delta::Ownership::Data.as_byte()],
+        layout.map_offset() + block,
+    )
+    .unwrap();
+}
+
+fn captured(node: &FakeNode, operation: OperationId) -> RootfsRow {
+    let stored = node
+        .engine()
+        .store()
+        .node()
+        .read(|view| view.rootfs_cut(&operation))
+        .unwrap()
+        .unwrap();
+    RootfsRow::decode(&stored).unwrap()
+}
+
+fn held(node: &FakeNode, operation: OperationId) -> PathBuf {
+    node.settings
+        .data_dir
+        .join("deltas")
+        .join("holds")
+        .join(hold_name(operation))
+}
+
+/// Checks that the head of `sandbox` stands on the chain `base` (its lowers, then one layer of
+/// the sandbox's own) and owns only that layer and its document, which `origin` stored alone.
+fn assert_head_over(node: &FakeNode, sandbox: SandboxId, base: &[u8], origin: &Origin) {
+    let base = DiskChainDocument::decode(base).unwrap();
+    let (revision, record) = head(node, sandbox);
+    assert_eq!(revision, 1);
+    let document = record.document().unwrap();
+    assert_eq!(document.lowers.len(), base.lowers.len() + 1);
+    assert_eq!(
+        document.lowers[..base.lowers.len()],
+        base.lowers[..],
+        "the head references the chain's layers"
+    );
+    assert_eq!(
+        document.subject,
+        ObjectDigest::from_bytes(*base.identity().as_bytes())
+    );
+    assert_eq!(document.filesystem, base.filesystem);
+    // The head owns the sandbox's layer and its document; no layer of the chain is its own.
+    assert_eq!(record.objects.len(), 2, "{:?}", record.objects);
+    let keys = origin.keys.lock().clone();
+    for lower in &base.lowers {
+        let name = lower.name.to_string();
+        assert!(
+            !record.objects.iter().any(|object| object.name == name),
+            "{name}"
+        );
+        assert!(
+            !keys.iter().any(|key| key.contains(&name)),
+            "{name} is not uploaded again"
+        );
+    }
+    let own = document.lowers.last().unwrap().name.to_string();
+    assert_eq!(record.objects[0].name, own);
+    assert_eq!(keys.len(), 2, "the sandbox's layer and the document");
+}
+
+#[test]
+fn a_capture_over_a_pulled_template_references_its_layers_and_uploads_only_its_own() {
+    let node = FakeNode::local();
+    let (drive, size) = node.template_drive();
+    let (disk, _) = node.publish_chain(size, drive, false);
+    let pull = node.template_pull(
+        PULLED,
+        "origin-1",
+        crate::TemplateDisk::Chain {
+            document: disk.document.clone(),
+        },
+    );
+    let id = sandbox();
+    node.engine()
+        .create_pulling(node.template_request(id, PULLED), pull)
+        .unwrap();
+    write_laid_out(&node, id, drive, 300, 1);
+    let first = mutation();
+    node.engine().checkpoint_rootfs(id, first).unwrap();
+
+    // The hold keeps the template's chain document in place of its image.
+    let row = captured(&node, first.operation_id);
+    let Some(HeldBase::Chain { document, .. }) = &row.capture.base else {
+        panic!("a chain base: {:?}", row.capture.base);
+    };
+    let hold = held(&node, first.operation_id);
+    assert_eq!(fs::read(hold.join(document)).unwrap(), disk.document);
+    let names: Vec<String> = fs::read_dir(&hold)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        !names.iter().any(|name| name.ends_with(".base")),
+        "the image is not held: {names:?}"
+    );
+
+    let origin = Origin::new(&node.dir.path().join("origin"));
+    let report = node.engine().maintain(Some(&origin));
+    assert_eq!(report.exported, 1, "{report:?}");
+    assert_eq!(report.published, 1, "{report:?}");
+    assert_head_over(&node, id, &disk.document, &origin);
+    assert!(!hold.exists(), "the hold goes once the head is installed");
+}
+
+#[test]
+fn a_root_served_from_a_device_is_captured_over_the_chain_it_serves() {
+    let node = FakeNode::served();
+    let (id, drive, document) = node.restore_served_root();
+    // The descriptor names the assembly of the chain the device serves.
+    let descriptor = fs::read(
+        node.run_dir_of(id)
+            .join(agentrun_chains::device_descriptor_name(drive)),
+    )
+    .unwrap();
+    let descriptor = agentrun_cow::DeviceDescriptor::decode(&descriptor).unwrap();
+    assert_eq!(
+        &descriptor.content,
+        DiskChainDocument::decode(&document)
+            .unwrap()
+            .assembly_digest()
+            .as_bytes()
+    );
+    write_writer(&node, id, drive, 300, 1);
+    let first = mutation();
+    node.engine().checkpoint_rootfs(id, first).unwrap();
+    assert!(node.host.calls().contains(&"cut_root"));
+
+    // The hold keeps the chain's document and the device's record: no lease of the device.
+    let row = captured(&node, first.operation_id);
+    let Some(HeldBase::Chain { document: name, .. }) = &row.capture.base else {
+        panic!("a chain base: {:?}", row.capture.base);
+    };
+    let hold = held(&node, first.operation_id);
+    assert_eq!(fs::read(hold.join(name)).unwrap(), document);
+    let record = fs::read(hold.join(agentrun_chains::device_descriptor_name(drive))).unwrap();
+    let record = agentrun_cow::DeviceRecord::decode(&record).unwrap();
+    assert_eq!(record.content, descriptor.content);
+
+    let origin = Origin::new(&node.dir.path().join("origin"));
+    let report = node.engine().maintain(Some(&origin));
+    assert_eq!(report.exported, 1, "{report:?}");
+    assert_eq!(report.published, 1, "{report:?}");
+    assert_head_over(&node, id, &document, &origin);
+}
+
+#[test]
+fn a_served_root_whose_chain_the_node_was_not_told_is_refused_untouched() {
+    let node = FakeNode::served();
+    let (id, _, _) = node.restore_served_root();
+    fs::remove_dir_all(node.settings.data_dir.join(CHAIN_DOCUMENTS)).unwrap();
+    let attempt = mutation();
+    let error = node.engine().checkpoint_rootfs(id, attempt).unwrap_err();
+    assert!(
+        matches!(error, crate::EngineError::Unsupported { .. }),
+        "{error:?}"
+    );
+    assert!(!node.host.calls().contains(&"cut_root"));
+    assert!(node.guest.script.lock().freezes.is_empty());
+    let planned = node
+        .engine()
+        .store()
+        .node()
+        .read(|view| view.rootfs_cut(&attempt.operation_id))
+        .unwrap();
+    assert!(planned.is_none(), "no capture is planned");
 }

@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::ops::Range;
 
 use agentrun_vmm_ir::GuestArch;
 
@@ -123,12 +124,14 @@ fn copies_place_pages_at_their_image_offsets_and_count_faults() {
         },
     ];
     let report = copy_runs(&memory, &runs, 4096, &out).unwrap();
+    assert_eq!((report.pages, report.unreadable), (2, 1));
+    // The page that faulted is in no owned run: it keeps the page beneath.
     assert_eq!(
-        report,
-        CopyReport {
-            pages: 2,
-            unreadable: 1
-        }
+        report.owned.into_runs(),
+        vec![Range {
+            start: 4096,
+            end: 12288
+        }]
     );
     let bytes = fs::read(dir.path().join("m")).unwrap();
     assert_eq!(bytes[4096], 0xAA);

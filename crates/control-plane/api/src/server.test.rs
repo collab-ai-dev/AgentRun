@@ -156,6 +156,47 @@ fn a_missing_or_malformed_secret_refuses_the_read() {
     assert!(read_secrets(&config, &MapSecrets::new()).is_err());
 }
 
+const SEAL_KEY: &str = "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8";
+
+fn sealing() -> ServerConfig {
+    ServerConfig::parse(&format!(
+        "{CONFIG}\n[toolkits]\nseal_key_file = \"/s/seal\"\n"
+    ))
+    .unwrap()
+}
+
+#[test]
+fn the_toolkit_seal_keys_are_read_with_the_secrets() {
+    let config = ServerConfig::parse(CONFIG).unwrap();
+    let read = read_secrets(&config, &secrets()).unwrap();
+    assert!(read.toolkit_seal.is_empty(), "no [toolkits], no key");
+    let s = secrets();
+    s.put("/s/seal", format!("{SEAL_KEY}\n"));
+    let read = read_secrets(&sealing(), &s).unwrap();
+    assert_eq!(read.toolkit_seal.len(), 1);
+    tables(&sealing(), &read, &ids()).unwrap();
+    // A seal key is one identity: no bearer, token or other secret may hold it.
+    for path in ["/s/acme", "/s/store", "/s/nodea-control", "/s/dp"] {
+        let s = secrets();
+        s.put("/s/seal", SEAL_KEY);
+        s.put(path, SEAL_KEY);
+        let read = read_secrets(&sealing(), &s).unwrap();
+        assert!(
+            tables(&sealing(), &read, &ids()).is_err(),
+            "{path} holds the seal key"
+        );
+    }
+    // A key file that is not keys is refused without quoting it.
+    let s = secrets();
+    s.put("/s/seal", "not-a-seal-key-0123456789");
+    let error = match read_secrets(&sealing(), &s) {
+        Err(error) => error,
+        Ok(_) => panic!("a malformed seal key is read"),
+    };
+    assert!(!error.to_string().contains("not-a-seal-key"), "{error}");
+    assert!(read_secrets(&sealing(), &secrets()).is_err(), "no key file");
+}
+
 #[test]
 fn a_tenant_s_policy_and_terms_come_from_its_section() {
     let config = ServerConfig::parse(CONFIG).unwrap();

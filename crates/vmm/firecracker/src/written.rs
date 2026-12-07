@@ -99,6 +99,25 @@ pub struct MappedSource {
     pub holds_data: bool,
 }
 
+/// The files whose mappings cover image bytes of a VM restored over the base `base`: the base,
+/// then each layer the restore lent, which the VMM maps runs of. `None` where the lent layers are
+/// not known: a range a layer maps would read as given back, so none is read.
+pub fn mapped_sources(
+    base: FileIdentity,
+    layers: Option<&[MappedSource]>,
+) -> Option<Vec<MappedSource>> {
+    let layers = layers?;
+    Some(
+        std::iter::once(MappedSource {
+            identity: base,
+            shift: 0,
+            holds_data: true,
+        })
+        .chain(layers.iter().copied())
+        .collect(),
+    )
+}
+
 /// The image ranges a guest gave back: `[0, image_bytes)` less what every source's mappings cover,
 /// less `written`. A source that holds data and of which nothing is mapped refuses the read.
 pub fn given_back(

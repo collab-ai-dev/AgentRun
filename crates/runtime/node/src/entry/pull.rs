@@ -33,7 +33,7 @@ use crate::entry::registered::{PoolPin, decoded_path};
 use crate::entry::warm::WarmSpec;
 use crate::entry::{CreateOutcome, CreateRequest, StartOptions, StartSource};
 use crate::error::{EngineError, Result, StaleInstanceSnafu};
-use crate::subsystems::{RemoteFile, ResolvedTemplate};
+use crate::subsystems::{RemoteFile, ResolvedTemplate, chain_documents};
 
 /// The wait a busy pull advises.
 const BUSY_RETRY_MS: u64 = 1_000;
@@ -268,6 +268,17 @@ impl<D: Driver + 'static> Engine<D> {
                 .with_subject(RefusalSubject::Origin(pull.origin.clone())),
             ));
         }
+        // A pulled template's root stands on what the remote process fetched: a start that
+        // allows no served root is no start of a template this node does not hold.
+        if !options.roots.served {
+            return Err(EngineError::refused(
+                Refusal::new(
+                    RefusalCode::NodeInfeasible,
+                    "the allowed root realizations exclude served, which a pull needs",
+                )
+                .with_subject(RefusalSubject::RootRealization(options.roots.subject())),
+            ));
+        }
         if core.gate.in_inventory() {
             return Err(EngineError::recovering("its inventory"));
         }
@@ -281,6 +292,38 @@ impl<D: Driver + 'static> Engine<D> {
             });
         }
         self.create_with(&request, warm, offer, &options)
+    }
+
+    /// Pulls the registered template a restore of one of its checkpoints lays out over (its
+    /// images and the tools image it pins), or joins its pull in flight, within `budget`: a
+    /// checkpoint names the template's files where the node that captured it held them, and a
+    /// restore runs only over files this node holds. A held template starts no pull.
+    pub fn pull_for_restore(&self, pull: &TemplatePull, budget: std::time::Duration) -> Result<()> {
+        let core = &self.core;
+        core.check_alive()?;
+        let deadline = Instant::now() + budget;
+        if core
+            .assembly
+            .resolve_template(&pull.template.reference)
+            .is_ok()
+        {
+            return Ok(());
+        }
+        if let Some(origin) = &core.settings.durable_origin
+            && *origin != pull.origin
+        {
+            return Err(EngineError::refused(
+                Refusal::new(
+                    RefusalCode::NodeInfeasible,
+                    "the template is published to another origin than the node's",
+                )
+                .with_subject(RefusalSubject::Origin(pull.origin.clone())),
+            ));
+        }
+        if core.gate.in_inventory() {
+            return Err(EngineError::recovering("its inventory"));
+        }
+        self.pull_template(pull, deadline)
     }
 
     /// Pulls the template, or joins its pull in flight, until `deadline`.
@@ -477,7 +520,9 @@ fn key_of(name: &str, copies: &BTreeMap<String, String>) -> String {
 }
 
 /// Decodes the chain `document` into the decoded store where it does not hold it, fetching its
-/// layers into `staging` (named after `label`) through `fetch`; answers the decoded image.
+/// layers into `staging` (named after `label`) through `fetch`; answers the decoded image. The
+/// node records the chain it was told, whose layers the origin holds: a capture over the image
+/// references them.
 fn decode_fetched(
     document: &[u8],
     copies: &BTreeMap<String, String>,
@@ -486,12 +531,14 @@ fn decode_fetched(
     label: &str,
     fetch: &dyn Fn(&[RemoteFile]) -> Result<u64>,
 ) -> Result<PathBuf> {
+    let bytes = document;
     let document = DiskChainDocument::decode(document)
         .map(|frozen| frozen.into_parts().0)
         .map_err(|error| EngineError::ArtifactUnavailable {
             what: format!("the template's chain does not decode: {error}"),
             location: snafu::location!(),
         })?;
+    chain_documents::record_or_warn(data, bytes);
     let path = decoded_path(data, &document);
     if fs::metadata(&path).is_ok_and(|meta| meta.len() == document.virtual_size) {
         return Ok(path);

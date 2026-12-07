@@ -215,7 +215,7 @@ impl Generation {
                 read_full(
                     layer.io.as_ref(),
                     buf,
-                    layer.payload_offset + at,
+                    layer.offset_of(at)?,
                     "read a sealed delta",
                 )
             }
@@ -915,6 +915,7 @@ impl CowEngine {
             payload_offset: generation.layout.payload_offset,
             inode: generation.writer.inode,
             name: header.parent_name.clone(),
+            packing: None,
         });
         let rebased = if header.rebase {
             let old = &generation.writer.header;

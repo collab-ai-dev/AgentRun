@@ -44,6 +44,14 @@ use parking_lot::{Condvar, Mutex};
 /// The prefix of the answer of a scenario that runs on the simulated backend only.
 pub const SIM_ONLY: &str = "simulated backend only: ";
 
+/// The prefix of the answer of a scenario that runs on a real backend only: the simulated
+/// backend's guests hold no bytes.
+pub const REAL_ONLY: &str = "a real backend only: ";
+
+/// The prefix of the answer of a scenario a real backend runs only on a host of more logical
+/// CPUs than this one has.
+pub const NEEDS_HOST: &str = "a larger host only: ";
+
 /// The backend a run's nodes run over.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
@@ -110,6 +118,29 @@ pub fn needs_sim(why: &str) -> Result<(), String> {
     } else {
         Ok(())
     }
+}
+
+/// Answers a scenario that needs a real backend's guest on the simulated backend, saying why.
+pub fn needs_real(why: &str) -> Result<(), String> {
+    if is_real() {
+        Ok(())
+    } else {
+        Err(format!("{REAL_ONLY}{why}"))
+    }
+}
+
+/// Answers a scenario that starts `guests` guests of one vCPU at once, on a real backend, as not
+/// runnable where the host has fewer logical CPUs than that: each start's VMM and guest keep a CPU
+/// busy while they load and wake, so on fewer CPUs the starts slow past their budgets and the
+/// result says nothing about the code. The simulated backend's guests take no CPU.
+pub fn needs_cpus(guests: usize) -> Result<(), String> {
+    let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    if !is_real() || cpus >= guests {
+        return Ok(());
+    }
+    Err(format!(
+        "{NEEDS_HOST}{guests} guests start at once and the host has {cpus} logical CPUs"
+    ))
 }
 
 /// What a real backend's nodes are made of.
@@ -214,6 +245,11 @@ pub fn node_file_sections(template: &str, root: &Path, node: &str) -> Result<Str
         .boot_args
         .as_ref()
         .map_or_else(String::new, |line| format!("boot_args = {line:?}\n"));
+    // Lines a run adds to the backend's table, such as a feature turned off.
+    let boot_args = match std::env::var("AGENTRUN_ACCEPTANCE_VMM_EXTRA") {
+        Ok(extra) if !extra.is_empty() => format!("{boot_args}{}\n", extra.replace(';', "\n")),
+        _ => boot_args,
+    };
     let pool = kit.pool;
     Ok(format!(
         r#"
@@ -730,6 +766,17 @@ impl RealHost {
         let pids = self.leaf_procs(vmm);
         signal(&pids, rustix::process::Signal::KILL);
         !pids.is_empty()
+    }
+
+    /// `SIGKILL`s every VMM and waits at most `bound` for their leaves to empty.
+    pub fn end_vmms(&self, bound: Duration) {
+        for vmm in self.live() {
+            self.crash(vmm);
+        }
+        let deadline = Instant::now() + bound;
+        while Instant::now() < deadline && !self.live().is_empty() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     /// Arms kill point `name` in the running control process.

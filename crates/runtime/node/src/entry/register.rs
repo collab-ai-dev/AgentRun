@@ -27,8 +27,8 @@ use agentrun_domain::{BootShape, SandboxClass, SandboxLimits, Size};
 use agentrun_guest_wire::boot::SentryArguments;
 use agentrun_identity::{ContentDigest, ObjectDigest};
 use agentrun_node_store::{BodyCodec, TemplateRow, WriterUse};
-use agentrun_vmm_driver::Driver;
 use agentrun_vmm_driver::validate::check_description;
+use agentrun_vmm_driver::{Driver, KernelFeatures};
 use agentrun_vmm_ir::{
     BlockSize, DiskAtime, GuestRuntime, HostPath, HostProofs, ImageFile, OverlayStack,
     OverlayTransport, Root, RootBacking, RootLayout, ToolsDrive, VmDescription, VmSpec,
@@ -55,6 +55,8 @@ pub struct GuestKit {
     pub kernel: Option<HostPath>,
     /// The node's base command line.
     pub boot_args: String,
+    /// The kernel features the node keeps; a cold boot's line turns the others off.
+    pub kernel_features: KernelFeatures,
     /// The size a boot that names none runs at.
     pub default_size: Size,
     /// The access-time mode of the guest's writable disks.
@@ -127,6 +129,9 @@ pub struct GuestBase {
     pub kernel: Option<HostPath>,
     /// The node's base command line.
     pub boot_args: String,
+    /// The backend's kernel features (`vmm.<backend>.kernel_features`): what a cold boot's line
+    /// keeps on.
+    pub kernel_features: KernelFeatures,
     /// The size a boot that names none runs at.
     pub default_size: Size,
     /// The access-time mode of the guest's writable disks.
@@ -144,9 +149,10 @@ pub const DEFAULT_BOOT_ARGS: &str = "console=off reboot=k panic=1 i8042.dumbkbd 
 
 impl GuestBase {
     /// The base the node file gives a node of `backend` whose guests are of `architecture`:
-    /// the backend's runtime, kernel and base command line, the machine's default size and
-    /// free page reporting, the template section's access-time mode (`noatime` where it names
-    /// none).
+    /// the backend's runtime, kernel, base command line and kernel features, the machine's
+    /// default size and free page reporting, the template section's access-time mode
+    /// (`noatime` where it names none). A base command line that names an argument the node
+    /// renders is refused.
     pub fn of_node_file(
         control: &agentrun_node_config::ControlSection<'_>,
         backend: agentrun_node_config::Backend,
@@ -154,11 +160,12 @@ impl GuestBase {
     ) -> Result<GuestBase> {
         let vmm = control.vmm;
         // Only Firecracker's section names another guest system than Linux.
-        let (os, kernel, boot_args) = match backend {
+        let (os, kernel, boot_args, features) = match backend {
             agentrun_node_config::Backend::CloudHv => (
                 agentrun_vmm_ir::GuestOs::Linux,
                 vmm.cloud_hv.kernel.as_ref(),
                 vmm.cloud_hv.boot_args.clone(),
+                vmm.cloud_hv.kernel_features,
             ),
             _ => (
                 match vmm.firecracker.runtime.platform.os {
@@ -167,8 +174,12 @@ impl GuestBase {
                 },
                 vmm.firecracker.kernel.as_ref(),
                 vmm.firecracker.boot_args.clone(),
+                vmm.firecracker.kernel_features,
             ),
         };
+        let boot_args = boot_args.unwrap_or_else(|| DEFAULT_BOOT_ARGS.to_owned());
+        agentrun_guest_wire::boot::base_command_line(&boot_args, false)
+            .map_err(|error| invalid(format!("the node's base command line: {error}")))?;
         let machine = control.machine;
         let default_size = Size::new(machine.default_vcpus, machine.default_mem_mib)
             .map_err(|error| invalid(error.to_string()))?;
@@ -184,12 +195,25 @@ impl GuestBase {
                 boot: agentrun_vmm_ir::GuestBoot::LinuxKernel,
             },
             kernel: kernel.map(|path| host_path(path)).transpose()?,
-            boot_args: boot_args.unwrap_or_else(|| DEFAULT_BOOT_ARGS.to_owned()),
+            boot_args,
+            kernel_features: KernelFeatures {
+                cpu_mitigations: features.cpu_mitigations,
+                lockup_detector: features.lockup_detector,
+                selinux: features.selinux,
+                debugfs: features.debugfs,
+                pv_spinlocks: features.pv_spinlocks,
+            },
             default_size,
             disk_atime,
             free_page_hinting: machine.balloon_free_page_reporting,
             network_adapter_profile_version: 1,
         })
+    }
+
+    /// What a cold-booted guest of this base keeps of each kernel feature, as the node's start
+    /// logs it: off, kept, named by the base, or absent on this architecture.
+    pub fn kernel_features_kept(&self) -> String {
+        self.kernel_features.summary(&self.runtime, &self.boot_args)
     }
 
     /// The kit of this base booting `tools`.
@@ -199,6 +223,7 @@ impl GuestBase {
             tools,
             kernel: self.kernel,
             boot_args: self.boot_args,
+            kernel_features: self.kernel_features,
             default_size: self.default_size,
             disk_atime: self.disk_atime,
             free_page_hinting: self.free_page_hinting,
@@ -720,8 +745,9 @@ fn read_chain(dir: &Path, manifest: &Manifest) -> Result<DiskChainDocument> {
 }
 
 /// The root the manifest at `path` names: an overlay upper, its layers and, over two or more,
-/// its image of metadata, each read from the file its digest names in the same directory.
-fn read_root(path: &Path) -> Result<(ContentDigest, ConfiguredRoot)> {
+/// its image of metadata, each read from the file its digest names in the same directory; and
+/// the manifest's bytes.
+fn read_root(path: &Path) -> Result<(ContentDigest, ConfiguredRoot, Vec<u8>)> {
     let dir = path
         .parent()
         .ok_or_else(|| invalid("a manifest path names its directory"))?;
@@ -781,6 +807,7 @@ fn read_root(path: &Path) -> Result<(ContentDigest, ConfiguredRoot)> {
             direct,
             runtime,
         },
+        bytes,
     ))
 }
 
@@ -825,7 +852,7 @@ fn host_path(path: &Path) -> Result<HostPath> {
 }
 
 /// The template's VM: the kit's runtime, tools drive and default size, its writable disk over
-/// `upper` and its lowers as read-only drives.
+/// `upper` and its lowers over `transport`.
 fn template_spec(
     kit: &GuestKit,
     upper: &Decoded,
@@ -833,6 +860,7 @@ fn template_spec(
     direct: Vec<String>,
     size: Size,
     sentry: bool,
+    transport: OverlayTransport,
 ) -> Result<VmSpec> {
     let boot = BootShape::at_create(size, None, None).map_err(|e| invalid(e.to_string()))?;
     let images = lowers
@@ -864,7 +892,7 @@ fn template_spec(
         overlay: Some(OverlayStack {
             images,
             direct,
-            transport: OverlayTransport::Block,
+            transport,
         }),
         data_disks: Vec::new(),
         filesystems: Vec::new(),
@@ -1017,7 +1045,7 @@ impl<D: Driver + 'static> Engine<D> {
                 sentry_boot_line(&kit.boot_args, arguments)?
             }
         };
-        let (root_digest, root) = read_root(&registration.manifest)?;
+        let (root_digest, root, manifest_bytes) = read_root(&registration.manifest)?;
         let identity = TemplateIdentity {
             backend: backend.to_owned(),
             root: root_digest,
@@ -1080,6 +1108,7 @@ impl<D: Driver + 'static> Engine<D> {
             root.direct.clone(),
             device_only,
             sentry.is_some(),
+            crate::entry::registered::image_transport(&core.settings),
         )?;
         let probe = VmDescription::new(probe).map_err(|error| invalid(error.to_string()))?;
         check_description(&probe, core.driver.capabilities(), &HostProofs::ALL)
@@ -1091,6 +1120,7 @@ impl<D: Driver + 'static> Engine<D> {
             root.direct,
             kit.default_size,
             sentry.is_some(),
+            crate::entry::registered::image_transport(&core.settings),
         )?;
         VmDescription::new(spec.clone()).map_err(|error| invalid(error.to_string()))?;
         let identity_value =
@@ -1146,6 +1176,13 @@ impl<D: Driver + 'static> Engine<D> {
         core.assembly
             .install_pulled(&template, Some(&upper.path))
             .map_err(|error| Core::<D>::subsystem("start assembly", "hold a template", error))?;
+        // A peer reads the template's objects by its root manifest, whose blobs the remote
+        // process binds from these bytes.
+        core.held.learn(
+            ObjectDigest::from_bytes(*root_digest.as_bytes()),
+            std::iter::empty(),
+            Some(&manifest_bytes),
+        );
         Ok(match held {
             Some(_) => RegisterOutcome::Held(identity),
             None => RegisterOutcome::Registered(identity),

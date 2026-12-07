@@ -25,10 +25,18 @@ fn a_journal_keeps_its_sets_in_order_until_they_are_given_back() {
     ];
     assert_eq!(read_journal(run.path()).unwrap(), sets);
     let round = run.path().join("round-1");
-    write_round(&round, &sets[0], 8192 + 1).unwrap();
+    write_round(&round, &sets[0], 8192 + 1, 10).unwrap();
     assert_eq!(
         fs::metadata(round.join(ROUND_MEMORY_FILE)).unwrap().len(),
         3 * 4096
+    );
+    // The round names the pages it copied, no further than the image.
+    assert_eq!(
+        agentrun_chains::round_owned::read_owned(&round).unwrap(),
+        Some(vec![std::ops::Range {
+            start: 0,
+            end: 3 * 4096
+        }])
     );
     assert_eq!(
         fs::read(round.join(ROUND_SET_FILE)).unwrap(),

@@ -12,7 +12,7 @@ use agentrun_cp_placement::engine::{Outcome, PlaceRequest, Reason, Unplaceable};
 pub use agentrun_cp_placement::worker::WarmHeld;
 use agentrun_cp_placement::worker::{Membership, PlacementWorker, Strays};
 use agentrun_identity::{InstanceId, OperationId, SandboxId, TenantId};
-use agentrun_scheduling::{NodeKey, TenantTerms};
+use agentrun_scheduling::{NodeKey, NodeSnapshot, TenantTerms};
 
 use crate::error::{ApiError, Result};
 use crate::nodes::{NodeClient, NodeTable};
@@ -34,6 +34,18 @@ pub trait Placer: Send + Sync + std::fmt::Debug + 'static {
     /// facts.
     fn warm_stock(&self, tenant: TenantId) -> Vec<WarmHeld> {
         let _ = tenant;
+        Vec::new()
+    }
+
+    /// The facts of each node the step's view holds (liveness, free room, origins, holdings);
+    /// none where the step reads no facts.
+    fn node_facts(&self) -> Vec<Arc<NodeSnapshot>> {
+        Vec::new()
+    }
+
+    /// The provider inventory each node the step's view holds last stated; none where the step
+    /// reads no facts.
+    fn range_inventories(&self) -> Vec<agentrun_cp_placement::view::RangeInventory> {
         Vec::new()
     }
 }
@@ -70,6 +82,14 @@ impl<D: NodeDialer> Placer for WorkerPlacer<D> {
 
     fn warm_stock(&self, tenant: TenantId) -> Vec<WarmHeld> {
         self.worker.warm_stock(tenant)
+    }
+
+    fn node_facts(&self) -> Vec<Arc<NodeSnapshot>> {
+        self.worker.node_facts()
+    }
+
+    fn range_inventories(&self) -> Vec<agentrun_cp_placement::view::RangeInventory> {
+        self.worker.range_inventories()
     }
 
     fn set_terms(&self, tenant: TenantId, terms: TenantTerms) -> Result<()> {

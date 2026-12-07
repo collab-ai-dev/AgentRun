@@ -191,6 +191,12 @@ pub struct HeldChains {
     pub memory: Option<String>,
 }
 
+/// The name, in a checkpoint's hold, of the first reads the root device of the run it was
+/// captured from recorded of its served drive `drive`: the cut's prefetch list.
+pub fn drive_reads_name(drive: u32) -> String {
+    format!("drive-{drive}.reads.json")
+}
+
 /// The node's realization of starts over local disk chains.
 #[derive(Debug)]
 pub struct LocalAssembly {
@@ -202,6 +208,8 @@ pub struct LocalAssembly {
     folds: MemoryFolds,
     served: Option<ServedRuns>,
     base_data: BaseDataCache,
+    /// The closures recorders restore over, by recorder.
+    recording: Mutex<AHashMap<SandboxId, ServedClosure>>,
 }
 
 /// A base file's identity and the memory's size: device, inode, length, change time (seconds
@@ -330,6 +338,116 @@ enum MemoryBase<'a> {
     },
 }
 
+/// What a remote part a run maps lies over.
+#[derive(Clone, Copy, Debug)]
+enum UnderPart<'a> {
+    /// A file the run maps: an image of the generations below the part, or the checkpoint's
+    /// own base.
+    File(&'a Path),
+    /// The device of the generations below the part, which the part's device presents, and
+    /// the document of the chain whose generations it serves.
+    Device(&'a Path, [u8; 32]),
+}
+
+/// The remote part a held memory chain holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HeldPart {
+    /// The descriptor's name in the hold.
+    name: String,
+    /// The part.
+    part: crate::flat::RemotePart,
+    /// The part lies over a device's base, of which the checkpoint keeps no file.
+    over_device: bool,
+}
+
+/// The remote part of the memory chain `head` heads in `hold`, where it holds one.
+fn held_part(hold: &Hold, head: &str) -> Option<HeldPart> {
+    remote_part_of(&hold.chain(head).ok()?)
+}
+
+/// A held memory chain over a remote part, as a restore lays it out.
+struct HeldOver<'a> {
+    /// The hold.
+    hold: &'a Hold,
+    /// The chain's head in the hold.
+    head: &'a str,
+    /// The part the chain lies over.
+    held: &'a HeldPart,
+    /// The image of the generations below the part, where the part's base was a device and
+    /// the restore planned one.
+    under: Option<&'a crate::flat::MappedImage>,
+}
+
+/// The remote part `chain` lies over, where it lies over one.
+fn remote_part_of(chain: &DiskChain) -> Option<HeldPart> {
+    let sealed = chain
+        .sealed()
+        .iter()
+        .find(|sealed| sealed.header.part_kind == PartKind::RemoteDescriptor)?;
+    let remote = sealed.header.remote.as_ref()?;
+    Some(HeldPart {
+        name: sealed.name.clone(),
+        part: crate::flat::RemotePart {
+            chain: agentrun_identity::ChainIdentity::from_bytes(remote.digest),
+            first: remote.first,
+            last: remote.last,
+        },
+        over_device: sealed.header.parent_kind == ParentKind::DeviceDescriptor,
+    })
+}
+
+/// Writes the remote part's descriptor `from` as `to`, over the memory base of `to`'s directory
+/// as a base of `parent_kind`, in place of a file there: the part's map and its name, refused
+/// where `from` is no descriptor of `part`.
+fn restamp_descriptor(
+    from: &Path,
+    to: &Path,
+    parent_kind: ParentKind,
+    part: &crate::flat::RemotePart,
+) -> Result<(), BoxError> {
+    let bytes = fs::read(from).map_err(io_error("read a part's descriptor", from))?;
+    let sealed = agentrun_cow::SealedDelta::decode(&bytes)
+        .map_err(|error| invalid(format!("a part's descriptor: {error}")))?;
+    let header = sealed.header();
+    let names = header.remote.as_ref().is_some_and(|remote| {
+        remote.digest == *part.chain.as_bytes()
+            && (remote.first, remote.last) == (part.first, part.last)
+    });
+    if header.part_kind != PartKind::RemoteDescriptor || !names {
+        return Err(invalid(format!(
+            "{} is no descriptor of the part {}-{} of {}",
+            from.display(),
+            part.first,
+            part.last,
+            part.chain
+        )));
+    }
+    let mut header = header.clone();
+    header.parent_kind = parent_kind;
+    header.parent_name = MEMORY_BASE.to_owned();
+    match fs::remove_file(to) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(io_error("remove a stale descriptor", to)(error)),
+    }
+    agentrun_cow::file::write_descriptor(to, &header, sealed.map())
+        .map(drop)
+        .map_err(|error| invalid(format!("write a part's descriptor: {error}")))
+}
+
+/// Names the part device's node `node` in `dir` as the device of the chain's newest part, in
+/// place of a name there.
+fn link_part_device(node: &Path, dir: &Path) -> Result<PathBuf, BoxError> {
+    let link = dir.join(agentrun_cow::part_device_name(0));
+    match fs::remove_file(&link) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(io_error("remove a stale part device", &link)(error)),
+    }
+    symlink(node, &link).map_err(io_error("name a part's device", &link))?;
+    Ok(link)
+}
+
 /// Writes the record of the closure `closure` into `dir`, in place of one there.
 fn write_served(closure: &ServedClosure, dir: &Path) -> Result<(), BoxError> {
     let path = dir.join(SERVED_CLOSURE);
@@ -363,6 +481,28 @@ fn carry_served(capture: &Capture) -> Result<(), BoxError> {
         Some(closure) => write_served(&closure, &capture.dir),
         None => Ok(()),
     }
+}
+
+/// Writes `record` as JSON at `path`: staged beside it, then renamed over it.
+fn write_record<T: serde::Serialize>(
+    path: &Path,
+    record: &T,
+    what: &'static str,
+) -> Result<(), BoxError> {
+    let bytes = serde_json::to_vec(record).map_err(|error| {
+        boxed(EngineError::Record {
+            what,
+            error,
+            location: snafu::location!(),
+        })
+    })?;
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let staged = path.with_file_name(format!(".{name}.tmp"));
+    fs::write(&staged, bytes).map_err(io_error("write a record", &staged))?;
+    fs::rename(&staged, path).map_err(io_error("place a record", path))
 }
 
 /// Whether the memory chain in the VM directory `dir` stands on a served memory device.
@@ -662,6 +802,7 @@ impl LocalAssembly {
             folds: MemoryFolds::default(),
             served: None,
             base_data: BaseDataCache::default(),
+            recording: Mutex::new(AHashMap::new()),
         })
     }
 
@@ -923,38 +1064,170 @@ impl LocalAssembly {
         generation: ExecutionGeneration,
         checkpoint: &Path,
         saved: &VmDescription,
+        planned: crate::flat::PlannedMemory<'_>,
     ) -> Result<LaidOutRestore, BoxError> {
-        let served = ServedClosure::read(checkpoint)?;
+        let crate::flat::PlannedMemory {
+            image: memory,
+            part,
+        } = planned;
+        // A recorder restores over the closure it was given, with no playback: it would record
+        // its own playback.
+        let recording = self.recording.lock().get(&sandbox).cloned();
+        let playback = match recording {
+            Some(_) => agentrun_node_channel::records::backing::Playback::Off,
+            None => agentrun_node_channel::records::backing::Playback::default(),
+        };
+        let own = ServedClosure::read(checkpoint)?;
+        // A disk a recorder's closure serves that the checkpoint's own does not is the
+        // checkpoint's whole held chain: no hold lies over its device.
+        let whole: Vec<u32> = recording
+            .as_ref()
+            .map(|closure| {
+                closure
+                    .disks
+                    .iter()
+                    .map(|disk| disk.drive)
+                    .filter(|drive| own.as_ref().is_none_or(|own| own.disk(*drive).is_none()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let served = recording.or(own);
         let spec = self.lay_out_disks(
             vm,
             checkpoint,
             saved,
             served
                 .as_ref()
-                .map(|closure| (closure, sandbox, generation)),
+                .map(|closure| (closure, sandbox, generation, whole.as_slice())),
         )?;
         if let Some(closure) = &served {
             write_served(closure, vm.path())?;
         }
-        let device = match &served {
-            Some(closure) => self
-                .served_runs()?
-                .open_memory(sandbox, generation, closure)?
-                .zip(closure.memory.as_ref()),
-            None => None,
-        };
         let name = hold_name(checkpoint)?;
         let hold = Hold::open(&self.root, &name).ok();
+        // The remote part the held memory chain holds, where it holds one: the run maps it from
+        // its filled copy or its own device, never from the whole chain's.
+        let held = hold
+            .as_ref()
+            .and_then(|hold| held_part(hold, &memory_head(&name)));
+        // An image of the generations below the held chain's part lies under the held chain;
+        // any other is the run's whole memory.
+        let (memory, under) = match memory {
+            Some(mapped) if mapped.under_hold => (None, held.as_ref().map(|_| mapped)),
+            memory => (memory, None),
+        };
+        // A flat image of the chain is the run's memory: no memory device serves it.
+        let device = match (&served, memory, part, &held) {
+            (Some(closure), None, None, None) => self
+                .served_runs()?
+                .open_memory(sandbox, generation, closure, playback, None)?
+                .map(|nodes| nodes.node)
+                .zip(closure.memory.as_ref()),
+            _ => None,
+        };
+        let run = (sandbox, generation, playback);
+        // A flat memory image of the checkpoint's whole chain is its memory: the run links it,
+        // so the image's inode stays while the VMM maps it, and stands on it as on an image.
+        if let Some(mapped) = memory {
+            let image = vm.file(&mapped.link_name());
+            link_file(&mapped.image, &image)?;
+            // An image of a prefix of the chain: the filled part of the newer generations lies
+            // over it, and the run maps the two as layered memory.
+            if let Some(part) = &mapped.part {
+                let layered = self.stand_on_part(vm, &image, part)?;
+                self.layered.lock().insert((sandbox, generation.0), layered);
+                return Ok(LaidOutRestore {
+                    spec,
+                    memory: RestoreMemory {
+                        image,
+                        lineage: Vec::new(),
+                    },
+                    mode: RestoreMode::Mmap,
+                });
+            }
+            // An image of a prefix of the chain whose newer generations no filled copy holds:
+            // their part's device serves them over the image.
+            if let Some(remote) = &mapped.remote {
+                let layered = self.stand_on_part_device(
+                    vm,
+                    run,
+                    served.as_ref(),
+                    UnderPart::File(&image),
+                    remote,
+                )?;
+                self.layered.lock().insert((sandbox, generation.0), layered);
+                return Ok(LaidOutRestore {
+                    spec,
+                    memory: RestoreMemory {
+                        image,
+                        lineage: Vec::new(),
+                    },
+                    mode: RestoreMode::Mmap,
+                });
+            }
+            let layered = if self.settings.layered_memory {
+                Some(self.stand_on_image(vm.path(), &image)?)
+            } else {
+                None
+            };
+            if let Some(layered) = layered {
+                self.layered.lock().insert((sandbox, generation.0), layered);
+            }
+            return Ok(LaidOutRestore {
+                spec,
+                memory: RestoreMemory {
+                    image,
+                    lineage: Vec::new(),
+                },
+                mode: RestoreMode::Mmap,
+            });
+        }
         let image = checkpoint.join(&self.settings.memory_file);
+        // A chain over a template pushed here: the part's device presents the template's
+        // generations as the device below it.
+        if let Some(part) = part {
+            let layered = self.stand_on_part_device(
+                vm,
+                run,
+                served.as_ref(),
+                UnderPart::Device(Path::new(""), *part.chain.as_bytes()),
+                part,
+            )?;
+            self.layered.lock().insert((sandbox, generation.0), layered);
+            return Ok(LaidOutRestore {
+                spec,
+                memory: RestoreMemory {
+                    image,
+                    lineage: Vec::new(),
+                },
+                mode: RestoreMode::Mmap,
+            });
+        }
         let mut layered = None;
         if let Some(hold) = &hold {
             let head = memory_head(&name);
             if fs::symlink_metadata(hold.dir().join(&head)).is_ok() {
-                let base = match &device {
-                    Some((node, chain)) => MemoryBase::Device { node, chain },
-                    None => MemoryBase::Checkpoint(checkpoint),
-                };
-                layered = Some(self.lay_out_memory(vm, hold, &head, base)?);
+                layered = Some(match &held {
+                    Some(held) => self.lay_out_over_part(
+                        vm,
+                        run,
+                        served.as_ref(),
+                        HeldOver {
+                            hold,
+                            head: &head,
+                            held,
+                            under,
+                        },
+                        checkpoint,
+                    )?,
+                    None => {
+                        let base = match &device {
+                            Some((node, chain)) => MemoryBase::Device { node, chain },
+                            None => MemoryBase::Checkpoint(checkpoint),
+                        };
+                        self.lay_out_memory(vm, hold, &head, base)?
+                    }
+                });
             }
         }
         if layered.is_none()
@@ -986,19 +1259,27 @@ impl LocalAssembly {
     }
 
     /// Lays out each writable disk of a checkpoint's VM `saved` in `vm`: a new writer over the
-    /// disk's sealed chain in the checkpoint's hold, or over a flat closure's image. Answers the
-    /// VM naming the new writers.
+    /// disk's sealed chain in the checkpoint's hold, or over a flat closure's image. A disk the
+    /// `served` closure names stands on a device of its chain, with the hold above the device;
+    /// a drive `served` lists as whole (a recorder's, whose device serves the whole held chain)
+    /// has no hold above it. Answers the VM naming the new writers.
     fn lay_out_disks(
         &self,
         vm: &VmDir,
         checkpoint: &Path,
         saved: &VmDescription,
-        served: Option<(&ServedClosure, SandboxId, ExecutionGeneration)>,
+        served: Option<(&ServedClosure, SandboxId, ExecutionGeneration, &[u32])>,
     ) -> Result<VmSpec, BoxError> {
         let name = hold_name(checkpoint)?;
         let slots = saved_slots(saved);
         let hold = Hold::open(&self.root, &name).ok();
         let mut spec = saved.spec().clone();
+        // A layout that opens no served device never reads a disk the checkpoint's served record
+        // names: the checkpoint stands only a hole for it.
+        let unopened = match served {
+            Some(_) => None,
+            None => ServedClosure::read(checkpoint)?,
+        };
         for slot in &slots {
             let size = saved
                 .layout()
@@ -1007,18 +1288,31 @@ impl LocalAssembly {
                 .find(|drive| u32::try_from(drive.index).ok() == Some(slot.index))
                 .map_or(0, |drive| drive.size_bytes);
             // A disk a backing serves: a writer of its own over the served device.
-            if let Some((closure, sandbox, generation)) = served
+            if let Some((closure, sandbox, generation, whole)) = served
                 && let Some(disk) = closure.disk(slot.index)
             {
+                // The node is told the chain the device serves: a capture over the device
+                // references its layers.
+                super::chain_documents::record_or_warn(
+                    self.data.path(),
+                    disk.chain.manifest.as_bytes(),
+                );
                 let base = self
                     .served_runs()?
                     .open_disk(vm, sandbox, generation, closure, disk)?;
                 // A checkpoint of a run over the device holds the layers the run wrote above it.
                 let head = sealed_name(&name, slot.index, None);
+                // A device that serves the whole held chain stands for the hold too. Only a
+                // chain a capture held over the device is laid out over it: one a settle laid
+                // out of the disk's layers stands on its image, and a start that read the served
+                // record before the settle rewrote it opens the device bare.
                 let writer = match hold
                     .as_ref()
-                    .filter(|hold| fs::symlink_metadata(hold.dir().join(&head)).is_ok())
-                {
+                    .filter(|_| !whole.contains(&slot.index))
+                    .filter(|hold| {
+                        hold.chain(&head)
+                            .is_ok_and(|chain| chain.base().0 == ParentKind::DeviceDescriptor)
+                    }) {
                     Some(hold) => lay_out(
                         hold,
                         &head,
@@ -1033,6 +1327,19 @@ impl LocalAssembly {
                 };
                 name_writer(&mut spec, slot, &writer.path)?;
                 continue;
+            }
+            if unopened
+                .as_ref()
+                .is_some_and(|closure| closure.disk(slot.index).is_some())
+            {
+                return Err(boxed(EngineError::ArtifactUnavailable {
+                    what: format!(
+                        "drive {} of checkpoint {name} lies over a served disk this start opens no \
+                         device of",
+                        slot.index
+                    ),
+                    location: snafu::location!(),
+                }));
             }
             let image = checkpoint.join(image_name(slot.index));
             let held = hold.as_ref().filter(|hold| {
@@ -1209,6 +1516,49 @@ impl LocalAssembly {
         Ok(Some(held))
     }
 
+    /// Keeps, in the hold of `held`, the first reads the root device of `sandbox`'s served run
+    /// recorded of the one served drive the capture holds a chain of: its cut's prefetch list. A
+    /// run over no served drive, or over more than one, keeps none. A flush that fails is
+    /// logged, and the capture seals without a record: its cut keeps its parent's hint.
+    fn keep_disk_reads(&self, sandbox: SandboxId, capture: &Capture, held: &HeldChains) {
+        let Some(served) = &self.served else {
+            return;
+        };
+        let Some(generation) = served.root_run(sandbox) else {
+            return;
+        };
+        let Ok(Some(closure)) = ServedClosure::read(&capture.dir) else {
+            return;
+        };
+        let mut drives = held
+            .drives
+            .iter()
+            .filter(|drive| closure.disk(drive.drive).is_some());
+        let (Some(drive), None) = (drives.next(), drives.next()) else {
+            return;
+        };
+        let record = match served.disk_reads(sandbox, generation) {
+            Ok(Some(record)) if !record.runs.is_empty() => record,
+            Ok(_) => return,
+            Err(error) => {
+                tracing::warn!(%sandbox, %error, "a capture over a served disk keeps no read record");
+                return;
+            }
+        };
+        let kept = Hold::open(&self.root, &held.hold)
+            .map_err(chain_error("open a checkpoint's hold"))
+            .and_then(|hold| {
+                write_record(
+                    &hold.dir().join(drive_reads_name(drive.drive)),
+                    &record,
+                    "a served disk's read record",
+                )
+            });
+        if let Err(error) = kept {
+            tracing::warn!(%sandbox, %error, "a capture over a served disk keeps no read record");
+        }
+    }
+
     /// Stands the memory writer of the next capture of a guest that runs on after `capture`, in
     /// its chain directory `dir`: over the image a booted guest's first capture wrote, or over
     /// the layer a layered capture sealed, laid out as its hold keeps the chain. A writer that
@@ -1262,6 +1612,326 @@ impl LocalAssembly {
             }
             _ => Ok(()),
         }
+    }
+
+    /// Lays the filled part `part` over the flat memory image `image` in `vm`: the image linked
+    /// as the base, the part linked under its part name, the run table of the two, and a writer
+    /// over the part for the next capture. Answers the memory a restore maps.
+    fn stand_on_part(
+        &self,
+        vm: &VmDir,
+        image: &Path,
+        part: &crate::flat::FilledPart,
+    ) -> Result<LayeredMemory, BoxError> {
+        if !self.settings.layered_memory {
+            return Err(boxed(EngineError::invalid(
+                "a filled part needs layered memory",
+            )));
+        }
+        let base = vm.file(MEMORY_BASE);
+        link_base(image, &base)?;
+        let head = part.link_name();
+        let layer = vm.file(&head);
+        link_file(&part.path, &layer)?;
+        let (table, _, chain) =
+            runs::of_chain(vm.path(), &head, None).map_err(chain_error("derive a run table"))?;
+        let bytes = table.encode().map_err(|error| invalid(error.to_string()))?;
+        let runs = vm.file(&runs_name(&head));
+        fs::write(&runs, bytes).map_err(io_error("write a run table", &runs))?;
+        if fs::symlink_metadata(vm.file(MEMORY_WRITER)).is_err() {
+            agentrun_chains::Writer::create(
+                vm.path(),
+                MEMORY_WRITER,
+                ParentKind::SealedDelta,
+                &head,
+                chain.size(),
+                self.settings.writer,
+            )
+            .map_err(chain_error("create a memory writer over a filled part"))?;
+        }
+        Ok(LayeredMemory {
+            base,
+            layers: vec![layer],
+            runs: Some(runs),
+        })
+    }
+
+    /// Opens the device of `part` of `served`'s memory chain for the run `run`: over `base`
+    /// where the run maps a base file, else over the device of the generations below the part,
+    /// which the part's device presents.
+    fn open_part_device(
+        &self,
+        run: (
+            SandboxId,
+            ExecutionGeneration,
+            agentrun_node_channel::records::backing::Playback,
+        ),
+        served: Option<&ServedClosure>,
+        part: &crate::flat::RemotePart,
+        base: Option<PathBuf>,
+    ) -> Result<crate::subsystems::served::MemoryNodes, BoxError> {
+        let unavailable = |what: String| {
+            boxed(EngineError::ArtifactUnavailable {
+                what,
+                location: snafu::location!(),
+            })
+        };
+        let closure = served
+            .filter(|closure| {
+                closure
+                    .memory
+                    .as_ref()
+                    .is_some_and(|memory| memory.document.as_bytes() == part.chain.as_bytes())
+            })
+            .ok_or_else(|| {
+                unavailable(format!(
+                    "the part {}-{} of {} lies in no closure the remote process serves here",
+                    part.first, part.last, part.chain
+                ))
+            })?;
+        let (sandbox, generation, playback) = run;
+        let open = crate::subsystems::served::PartOpen {
+            first: part.first,
+            last: part.last,
+            base,
+        };
+        self.served_runs()?
+            .open_memory(sandbox, generation, closure, playback, Some(&open))?
+            .filter(|nodes| nodes.descriptor.is_some())
+            .ok_or_else(|| {
+                unavailable(format!(
+                    "the remote process presents no device of the part {}-{} of {}",
+                    part.first, part.last, part.chain
+                ))
+            })
+    }
+
+    /// Names the base a part lies over as `memory.base` in `vm`: a file by a link, a device by
+    /// its descriptor. Answers the base the VMM maps and the part's parent kind.
+    fn stand_part_base(
+        &self,
+        vm: &VmDir,
+        base: UnderPart<'_>,
+    ) -> Result<(PathBuf, ParentKind), BoxError> {
+        match base {
+            UnderPart::File(file) => {
+                let base = vm.file(MEMORY_BASE);
+                link_base(file, &base)?;
+                Ok((base, ParentKind::RawFile))
+            }
+            UnderPart::Device(node, content) => {
+                agentrun_chains::bind_memory_device(vm, MEMORY_BASE, node, content)
+                    .map_err(chain_error("bind a part's base device"))?;
+                Ok((
+                    vm.file(agentrun_chains::MEMORY_DEVICE_ALIAS),
+                    ParentKind::DeviceDescriptor,
+                ))
+            }
+        }
+    }
+
+    /// Maps the remote part `part` of `served`'s memory chain from its device over `base` in
+    /// `vm`: the base named, the part's descriptor written under its part name over it, the
+    /// device named beside it, the run table of the two, and a writer over the part for the next
+    /// capture. A base `UnderPart::Device` is the device the part's device presents. Answers the
+    /// memory a restore maps.
+    fn stand_on_part_device(
+        &self,
+        vm: &VmDir,
+        run: (
+            SandboxId,
+            ExecutionGeneration,
+            agentrun_node_channel::records::backing::Playback,
+        ),
+        served: Option<&ServedClosure>,
+        base: UnderPart<'_>,
+        part: &crate::flat::RemotePart,
+    ) -> Result<LayeredMemory, BoxError> {
+        if !self.settings.layered_memory {
+            return Err(boxed(EngineError::invalid(
+                "a remote part needs layered memory",
+            )));
+        }
+        let mapped = match base {
+            UnderPart::File(file) => Some(file.to_path_buf()),
+            UnderPart::Device(..) => None,
+        };
+        let nodes = self.open_part_device(run, served, part, mapped)?;
+        let base = match base {
+            UnderPart::File(_) => base,
+            UnderPart::Device(_, content) => UnderPart::Device(
+                nodes.base.as_deref().ok_or_else(|| {
+                    invalid("a part's device over no base file presents no base device")
+                })?,
+                content,
+            ),
+        };
+        let (base, parent_kind) = self.stand_part_base(vm, base)?;
+        let head = part.link_name();
+        let descriptor = nodes
+            .descriptor
+            .as_deref()
+            .ok_or_else(|| invalid("a part's device presents no descriptor"))?;
+        restamp_descriptor(descriptor, &vm.file(&head), parent_kind, part)?;
+        let device = link_part_device(&nodes.node, vm.path())?;
+        let (table, _, chain) =
+            runs::of_chain(vm.path(), &head, None).map_err(chain_error("derive a run table"))?;
+        let bytes = table.encode().map_err(|error| invalid(error.to_string()))?;
+        let runs = vm.file(&runs_name(&head));
+        fs::write(&runs, bytes).map_err(io_error("write a run table", &runs))?;
+        if fs::symlink_metadata(vm.file(MEMORY_WRITER)).is_err() {
+            agentrun_chains::Writer::create(
+                vm.path(),
+                MEMORY_WRITER,
+                ParentKind::SealedDelta,
+                &head,
+                chain.size(),
+                self.settings.writer,
+            )
+            .map_err(chain_error("create a memory writer over a remote part"))?;
+        }
+        Ok(LayeredMemory {
+            base,
+            layers: vec![device],
+            runs: Some(runs),
+        })
+    }
+
+    /// The filled copy of `part` the part store holds, where it holds one.
+    fn filled_copy(&self, part: &crate::flat::RemotePart) -> Option<PathBuf> {
+        let path = self
+            .data
+            .memory_parts()
+            .ok()?
+            .join(crate::flat::FilledPart::file_name(
+                part.chain, part.first, part.last,
+            ));
+        fs::metadata(&path)
+            .is_ok_and(|meta| meta.is_file())
+            .then_some(path)
+    }
+
+    /// Links a held memory chain that holds the remote part `held` into `vm`, as
+    /// [`LocalAssembly::lay_out_memory`] does: over the checkpoint's own base, the part's
+    /// filled copy in the descriptor's place where the part store holds one, else the part from
+    /// its device; over a base of which the checkpoint keeps no file, the part's device and the
+    /// device of the generations below it, which the part's device presents.
+    #[allow(clippy::too_many_arguments)]
+    fn lay_out_over_part(
+        &self,
+        vm: &VmDir,
+        run: (
+            SandboxId,
+            ExecutionGeneration,
+            agentrun_node_channel::records::backing::Playback,
+        ),
+        served: Option<&ServedClosure>,
+        over: HeldOver<'_>,
+        checkpoint: &Path,
+    ) -> Result<LayeredMemory, BoxError> {
+        let HeldOver {
+            hold,
+            head,
+            held,
+            under,
+        } = over;
+        if !self.settings.layered_memory {
+            return Err(boxed(EngineError::invalid(
+                "a remote part needs layered memory",
+            )));
+        }
+        let chain = hold
+            .chain(head)
+            .map_err(chain_error("read a memory chain"))?;
+        // The file the part lies over: the checkpoint's own base, or the image of the
+        // generations below a part whose base was a device, linked so its inode stays while the
+        // VMM maps it. A part over a device with no such image stays over the device.
+        let file = match (held.over_device, under) {
+            (false, _) => Some(checkpoint.join(MEMORY_BASE)),
+            (true, Some(mapped)) => {
+                let image = vm.file(&mapped.link_name());
+                link_file(&mapped.image, &image)?;
+                Some(image)
+            }
+            (true, None) => None,
+        };
+        let filled = match (held.over_device, under) {
+            (false, _) => self.filled_copy(&held.part),
+            (true, Some(mapped)) => mapped.part.as_ref().map(|part| part.path.clone()),
+            (true, None) => None,
+        };
+        let nodes = match (&filled, &file) {
+            (Some(_), _) => None,
+            (None, Some(_)) => {
+                Some(self.open_part_device(run, served, &held.part, Some(vm.file(MEMORY_BASE)))?)
+            }
+            (None, None) => Some(self.open_part_device(run, served, &held.part, None)?),
+        };
+        let (base, parent_kind) = match (&file, &nodes) {
+            (Some(file), _) => self.stand_part_base(vm, UnderPart::File(file))?,
+            (None, Some(nodes)) => {
+                let node = nodes.base.as_deref().ok_or_else(|| {
+                    invalid("a part's device over no base file presents no base device")
+                })?;
+                self.stand_part_base(vm, UnderPart::Device(node, *held.part.chain.as_bytes()))?
+            }
+            (None, None) => return Err(invalid("a held part stands on nothing")),
+        };
+        let mut layers = Vec::with_capacity(chain.sealed().len());
+        for sealed in chain.sealed() {
+            let to = vm.file(&sealed.name);
+            let from = hold.dir().join(&sealed.name);
+            if sealed.name != held.name {
+                link_file(&from, &to)?;
+                layers.push(to);
+                continue;
+            }
+            match (&filled, &nodes) {
+                // A filled copy is a part over a file: the base the run stands it on.
+                (Some(copy), _) => {
+                    link_file(copy, &to)?;
+                    layers.push(to);
+                }
+                (None, Some(nodes)) => {
+                    restamp_descriptor(&from, &to, parent_kind, &held.part)?;
+                    layers.push(link_part_device(&nodes.node, vm.path())?);
+                }
+                (None, None) => return Err(invalid("a held part maps from nowhere")),
+            }
+        }
+        // The hold's run table maps the part from its device; a filled copy's place in the
+        // chain is its payload, and the run directory derives its table again.
+        let runs = vm.file(&runs_name(head));
+        let held_runs = hold.dir().join(runs_name(head));
+        if filled.is_none() && fs::symlink_metadata(&held_runs).is_ok() {
+            link_file(&held_runs, &runs)?;
+        } else {
+            let (table, _, _) =
+                runs::of_chain(vm.path(), head, None).map_err(chain_error("derive a run table"))?;
+            let bytes = table.encode().map_err(|error| invalid(error.to_string()))?;
+            fs::write(&runs, bytes).map_err(io_error("write a run table", &runs))?;
+        }
+        agentrun_chains::Writer::create(
+            vm.path(),
+            MEMORY_WRITER,
+            ParentKind::SealedDelta,
+            head,
+            chain.size(),
+            self.settings.writer,
+        )
+        .map_err(chain_error("create a memory writer"))?;
+        if local_layers(&chain) >= FOLD_AT {
+            self.folds.submit(FoldJob {
+                merging: self.root.merging(),
+                dir: vm.path().to_path_buf(),
+                head: head.to_owned(),
+            });
+        }
+        Ok(LayeredMemory {
+            base,
+            layers,
+            runs: Some(runs),
+        })
     }
 
     /// Stands a memory writer on the memory image `image` in the chain directory `dir`: the
@@ -1359,6 +2029,45 @@ impl LocalAssembly {
             drives,
             memory,
         })
+    }
+
+    /// Stands, in the checkpoint of a run over a served closure, a hole of its size for each
+    /// file a chain stands for once the checkpoint is published as extensions of the closure's
+    /// chains: `memory.base` where the hold keeps memory layers over the memory device, and the
+    /// image of each drive whose held chain lies over a served disk. A file there stays.
+    fn stand_served_holes(&self, capture: &Capture, held: &HeldChains) -> Result<(), BoxError> {
+        let Some(closure) = ServedClosure::read(&capture.dir)? else {
+            return Ok(());
+        };
+        let hold = Hold::open(&self.root, &held.hold).map_err(chain_error("open a hold"))?;
+        let mut holes = Vec::new();
+        if closure.memory.is_some()
+            && let Some(head) = &held.memory
+        {
+            let chain = hold
+                .chain(head)
+                .map_err(chain_error("read a held memory chain"))?;
+            holes.push((MEMORY_BASE.to_owned(), chain.size()));
+        }
+        for drive in &held.drives {
+            if closure.disk(drive.drive).is_none() {
+                continue;
+            }
+            let chain = hold
+                .chain(&drive.head)
+                .map_err(chain_error("read a held chain"))?;
+            holes.push((image_name(drive.drive), chain.size()));
+        }
+        for (name, size) in holes {
+            let path = capture.dir.join(&name);
+            if fs::symlink_metadata(&path).is_ok() {
+                continue;
+            }
+            fs::File::create_new(&path)
+                .and_then(|file| file.set_len(size))
+                .map_err(io_error("stand a served chain's file as a hole", &path))?;
+        }
+        Ok(())
     }
 
     fn seal_drive(
@@ -1551,9 +2260,9 @@ impl LocalAssembly {
     }
 
     /// Plans the runs of the memory writer in `dir` over the chain below it and writes the
-    /// plan into it: the pages its merges cover copied from the layer or the base that holds
-    /// them, the rest marked owned zero. A chain that stands on a remote part or a served memory
-    /// device, whose pages only the device serves, is sealed as the VMM wrote it.
+    /// plan into it: the pages its merges cover copied from the layer, the part's device or the
+    /// base that holds them, the rest marked owned zero. A chain over a served memory device of
+    /// its whole chain, whose pages only the device serves, is sealed as the VMM wrote it.
     fn plan_memory(
         &self,
         dir: &Path,
@@ -1570,8 +2279,17 @@ impl LocalAssembly {
         }
         let chain = DiskChain::from_writer(dir, MEMORY_WRITER)
             .map_err(chain_error("read a memory chain"))?;
-        if local_layers(&chain) < chain.sealed().len() {
-            tracing::debug!(dir = %dir.display(), "a memory chain over a part is sealed unplanned");
+        // A remote part's pages are read from its device, linked beside the chain: a merge
+        // copies them from there. A part whose device is not linked is sealed unplanned.
+        let parts = chain
+            .sealed()
+            .iter()
+            .filter(|sealed| sealed.header.part_kind == PartKind::RemoteDescriptor)
+            .count();
+        if (0..parts).any(|part| {
+            fs::symlink_metadata(dir.join(agentrun_cow::part_device_name(part))).is_err()
+        }) {
+            tracing::debug!(dir = %dir.display(), "a memory chain over a part with no device is sealed unplanned");
             return Ok(());
         }
         let below =
@@ -1969,9 +2687,10 @@ impl StartAssembly for LocalAssembly {
         checkpoint: &Path,
         saved: &VmDescription,
         process: Option<BackendId>,
+        memory: crate::flat::PlannedMemory<'_>,
     ) -> Result<LaidOutRestore, BoxError> {
         let vm = self.fresh_run(sandbox, generation, process)?;
-        let laid = self.lay_out_restore_in(&vm, sandbox, generation, checkpoint, saved);
+        let laid = self.lay_out_restore_in(&vm, sandbox, generation, checkpoint, saved, memory);
         if laid.is_err() {
             self.layered.lock().remove(&(sandbox, generation.0));
             if let Some(served) = &self.served {
@@ -2005,13 +2724,15 @@ impl StartAssembly for LocalAssembly {
 
     fn seal(
         &self,
-        _sandbox: SandboxId,
+        sandbox: SandboxId,
         capture: &Capture,
     ) -> Result<Option<serde_json::Value>, BoxError> {
         carry_served(capture)?;
         let Some(held) = self.seal_in(capture)? else {
             return Ok(None);
         };
+        self.stand_served_holes(capture, &held)?;
+        self.keep_disk_reads(sandbox, capture, &held);
         serde_json::to_value(&held).map(Some).map_err(|error| {
             boxed(EngineError::Record {
                 what: "a hold's chains",
@@ -2026,6 +2747,14 @@ impl StartAssembly for LocalAssembly {
             served.release(backend_id);
         }
         self.release_backend(sandbox, backend_id)
+    }
+
+    fn mapped_image(&self, backend_id: BackendId) -> Option<crate::flat::ImageId> {
+        let dir = self.root.vms().join(backend_id.to_string());
+        fs::read_dir(dir).ok()?.find_map(|item| {
+            let name = item.ok()?.file_name();
+            crate::flat::MappedImage::linked(name.to_str()?)
+        })
     }
 
     fn launched(&self, sandbox: SandboxId, generation: ExecutionGeneration, backend_id: BackendId) {
@@ -2071,6 +2800,10 @@ impl StartAssembly for LocalAssembly {
         self.layered.lock().remove(&(sandbox, generation.0))
     }
 
+    fn lays_parts(&self) -> bool {
+        self.settings.layered_memory
+    }
+
     fn held_memory(&self, checkpoint: &Path) -> Option<LayeredMemory> {
         let name = hold_name(checkpoint).ok()?;
         let hold = Hold::open(&self.root, &name).ok()?;
@@ -2102,6 +2835,25 @@ impl StartAssembly for LocalAssembly {
         self.served.as_ref().is_some_and(ServedRuns::serves)
     }
 
+    fn held_part_over_device(&self, checkpoint: &Path) -> Option<crate::flat::RemotePart> {
+        let name = hold_name(checkpoint).ok()?;
+        let hold = Hold::open(&self.root, &name).ok()?;
+        held_part(&hold, &memory_head(&name))
+            .filter(|held| held.over_device)
+            .map(|held| held.part)
+    }
+
+    fn memory_part_device(
+        &self,
+        sandbox: SandboxId,
+        generation: ExecutionGeneration,
+    ) -> Option<crate::flat::RemotePart> {
+        let dir = self.run_dir(sandbox, generation);
+        fs::symlink_metadata(dir.join(agentrun_cow::part_device_name(0))).ok()?;
+        let chain = DiskChain::from_writer(&dir, MEMORY_WRITER).ok()?;
+        remote_part_of(&chain).map(|held| held.part)
+    }
+
     fn memory_device(
         &self,
         sandbox: SandboxId,
@@ -2110,6 +2862,53 @@ impl StartAssembly for LocalAssembly {
         self.served
             .as_ref()
             .and_then(|served| served.memory_node(sandbox, generation))
+    }
+
+    fn running_closures(&self) -> Vec<crate::subsystems::RunningClosure> {
+        self.served
+            .as_ref()
+            .map(|served| served.running_closures())
+            .unwrap_or_default()
+    }
+
+    fn record_over(&self, sandbox: SandboxId, closure: Option<ServedClosure>) {
+        let mut recording = self.recording.lock();
+        match closure {
+            Some(closure) => {
+                recording.insert(sandbox, closure);
+            }
+            None => {
+                recording.remove(&sandbox);
+            }
+        }
+    }
+
+    fn memory_reads(
+        &self,
+        sandbox: SandboxId,
+        generation: ExecutionGeneration,
+    ) -> Result<Option<agentrun_node_channel::records::backing::MemoryReadRecord>, BoxError> {
+        match &self.served {
+            Some(served) => served.memory_reads(sandbox, generation),
+            None => Ok(None),
+        }
+    }
+
+    fn disk_reads(
+        &self,
+        sandbox: SandboxId,
+        generation: ExecutionGeneration,
+    ) -> Result<Option<agentrun_node_channel::records::backing::DiskReadRecord>, BoxError> {
+        match &self.served {
+            Some(served) => served.disk_reads(sandbox, generation),
+            None => Ok(None),
+        }
+    }
+
+    fn holds_backings(&self, sandbox: SandboxId, generation: ExecutionGeneration) -> bool {
+        self.served
+            .as_ref()
+            .is_some_and(|served| served.holds(sandbox, generation))
     }
 
     fn release_checkpoint(&self, directory: &Path) -> Result<(), BoxError> {
@@ -2122,6 +2921,42 @@ impl StartAssembly for LocalAssembly {
 
     fn lay_out_published(&self, checkpoint: &Path, disk: &PublishedDisk) -> Result<(), BoxError> {
         self.lay_out_published_in(checkpoint, disk)
+    }
+
+    fn unlay_published(&self, checkpoint: &Path, drive: u32) -> Result<u64, BoxError> {
+        use std::os::unix::fs::MetadataExt as _;
+        let name = hold_name(checkpoint)?;
+        let head = sealed_name(&name, drive, None);
+        let Ok(hold) = Hold::open(&self.root, &name) else {
+            return Ok(0);
+        };
+        let Ok(chain) = hold.chain(&head) else {
+            return Ok(0);
+        };
+        let mut files: Vec<PathBuf> = chain
+            .sealed()
+            .iter()
+            .map(|sealed| hold.dir().join(&sealed.name))
+            .collect();
+        files.push(hold.dir().join(agentrun_chains::names::index_name(&head)));
+        let mut freed = 0u64;
+        for file in files {
+            let Ok(meta) = fs::symlink_metadata(&file) else {
+                continue;
+            };
+            match fs::remove_file(&file) {
+                Ok(()) => {
+                    if meta.nlink() == 1 {
+                        freed = freed.saturating_add(meta.blocks().saturating_mul(512));
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(io_error("take back a laid-out disk", &file)(error));
+                }
+            }
+        }
+        Ok(freed)
     }
 
     fn install_pulled(

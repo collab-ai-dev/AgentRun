@@ -31,6 +31,8 @@ pub struct Launch {
     pub lease: Option<LaunchLease>,
     /// Its host memory reservation, while held.
     pub reservation: Option<MemoryReservation>,
+    /// The lease of the flat memory image the VMM maps.
+    pub flat: Option<crate::flat::FlatLease>,
     /// Whether the VMM exited.
     pub exited: bool,
     /// Whether a seal holds the release: the capture's disks are still read from the layout.

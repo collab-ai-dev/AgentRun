@@ -68,17 +68,46 @@ const RUN: &str = "_ZN15agentrun_sentry6worker3run17h0123456789abcdefE";
 const CONTENDED: &str = "_ZN3std3sys4sync5mutex5futex5Mutex14lock_contended17h0123456789abcdefE";
 const WAIT: &str = "_ZN3std3sys3pal4unix5futex10futex_wait17h0123456789abcdefE";
 const TABLE: &str = "_ZN15agentrun_sentry5TABLE17h0123456789abcdefE";
+// `parking_lot`'s park, mutex slow path and condition variable wait, the lock interface's takes,
+// and a function of the sentry that locks, as a build of the sentry names them.
+const PARK: &str = "_RINvNtCsX2Is4mBAnY_16parking_lot_core11parking_lot4parkNCNvMs1_NtCs2q4GyqvEhN4_11parking_lot9raw_mutexNtBZ_8RawMutex9lock_slow0NCBT_s_0NCBT_s0_0EB11_";
+const PARK_CV: &str = "_RINvNtCsX2Is4mBAnY_16parking_lot_core11parking_lot4parkNCNvMs_NtCs2q4GyqvEhN4_11parking_lot7condvarNtBY_7Condvar19wait_until_internal0NCBT_s_0NCBT_s0_0EB10_";
+const LOCK_SLOW: &str = "_RNvMs1_NtCs2q4GyqvEhN4_11parking_lot9raw_mutexNtB5_8RawMutex9lock_slow";
+const RAW_LOCK: &str = "_RNvXNtCs2q4GyqvEhN4_11parking_lot9raw_mutexNtB2_8RawMutexNtNtCsaEyAxdKwDta_8lock_api5mutex8RawMutex4lockCsDwfKwBFw1L_15agentrun_sentry";
+const MUTEX_LOCK: &str = "_RNvMs2_NtCsaEyAxdKwDta_8lock_api5mutexINtB5_5MutexNtNtCs2q4GyqvEhN4_11parking_lot9raw_mutex8RawMutexINtNtCs4NRVxsYgnAr_4core6option6OptionINtNtCscdodAO9FK5_5alloc5boxed3BoxDINtNtNtB1F_3ops8function6FnOnceTbEEp6OutputuNtNtB1F_6marker4SendEL_EEE4lockCsDwfKwBFw1L_15agentrun_sentry";
+const WAIT_UNTIL: &str =
+    "_RNvMs_NtCs2q4GyqvEhN4_11parking_lot7condvarNtB4_7Condvar19wait_until_internal";
+const TAKE: &str = "_RNvMNtCsDwfKwBFw1L_15agentrun_sentry3logNtB2_6Bucket4take";
 
 fn sentry_spec(symtab: bool, id: u8) -> Spec {
-    let mut code = vec![0x90; 0x700];
-    for at in [0x410, 0x120, 0x220] {
+    let mut code = vec![0x90; 0xa00];
+    // Each call returns 5 bytes past it: the `parking_lot` functions call at 0x20 past their
+    // start, `take` also at 0x30.
+    for at in [
+        0x410, 0x120, 0x220, 0x820, 0x860, 0x8a0, 0x8e0, 0x920, 0x930, 0x960, 0x9a0,
+    ] {
         code[at..at + 5].copy_from_slice(&[0xe8, 0, 0, 0, 0]);
     }
     code[0x300..0x302].copy_from_slice(&[0x0f, 0x05]);
     let sub = vec![0x44, 0x0e, 0x20];
+    let parked = [
+        (PARK, 0x1800),
+        (LOCK_SLOW, 0x1840),
+        (RAW_LOCK, 0x1880),
+        (MUTEX_LOCK, 0x18c0),
+        (TAKE, 0x1900),
+        (WAIT_UNTIL, 0x1940),
+        (PARK_CV, 0x1980),
+    ]
+    .map(|(name, start)| Func {
+        name,
+        start,
+        len: 0x40,
+        program: sub.clone(),
+    });
     Spec {
         code: vec![(0x1000, code)],
-        funcs: vec![
+        funcs: [
             Func {
                 name: CONTENDED,
                 start: 0x1100,
@@ -103,7 +132,10 @@ fn sentry_spec(symtab: bool, id: u8) -> Spec {
                 len: 0x100,
                 program: sub,
             },
-        ],
+        ]
+        .into_iter()
+        .chain(parked)
+        .collect(),
         objects: vec![(TABLE, 0x3800, 0x40)],
         build_id: Some(vec![id; 20]),
         symtab,
@@ -286,6 +318,80 @@ lock 0x55553810 agentrun_sentry::TABLE+0x10: 2 threads
     assert_eq!(text, want);
 }
 
+/// Adds a thread of the sentry in `futex` on `word`, its stack at `sp` holding `returns` where a
+/// walk through functions of 0x20 bytes of frame reads them (one every 0x20 bytes from `sp`).
+fn parked_thread(f: &mut Fake, tid: i32, comm: &str, word: u64, sp: u64, returns: &[u64]) {
+    let line = format!(
+        "202 {word:#x} 0x80 0x1 0x0 0x0 0x0 {sp:#x} {:#x}",
+        BIAS + 0x1302
+    );
+    f.files
+        .insert(format!("101/task/{tid}/stat"), stat(tid, comm, "S", (0, 0)));
+    f.files
+        .insert(format!("101/task/{tid}/syscall"), line.into_bytes());
+    let words: Vec<(u64, u64)> = returns
+        .iter()
+        .enumerate()
+        .map(|(i, r)| (i as u64 * 0x20, BIAS + r))
+        .collect();
+    f.mem.push(stack(sp, &words));
+    let maps = f.files.get_mut("101/maps").unwrap();
+    let start = sp & !0xfff;
+    maps.extend(format!("{start:x}-{:x} rw-p 00000000 00:00 0\n", start + 0x2000).bytes());
+}
+
+#[test]
+fn threads_parked_on_a_parking_lot_mutex_are_listed_by_the_place_that_takes_it() {
+    let mut f = sentry(build(&sentry_spec(true, 0xab)));
+    // Three threads wait for the log's lock: two where `take` locks at 0x1920, one where it
+    // locks at 0x1930. Each parks on a word of its own.
+    let take_a = [0x1825, 0x1865, 0x18a5, 0x18e5, 0x1925, 0x1415];
+    let take_b = [0x1825, 0x1865, 0x18a5, 0x18e5, 0x1935, 0x1415];
+    parked_thread(&mut f, 107, "log-a", 0x7ff0_0f00, 0x7ff9_1000, &take_a);
+    parked_thread(&mut f, 108, "log-b", 0x7ff0_1f00, 0x7ff8_1000, &take_a);
+    parked_thread(&mut f, 109, "log-c", 0x7ff0_2f00, 0x7ff7_1000, &take_b);
+    // A condition variable's wait is no lock's.
+    parked_thread(
+        &mut f,
+        110,
+        "pool",
+        0x7ff0_3f00,
+        0x7ff6_1000,
+        &[0x19a5, 0x1965, 0x1415],
+    );
+    let text = dump(&f, 101, &[], None).unwrap();
+    assert!(
+        text.contains(
+            "
+thread 107 log-a state S cpu 0 ms host-call 202 futex 0x7ff00f00 pc +0x1302 syscall+0x2
+  frame +0x1825 parking_lot_core::parking_lot::park::<<parking_lot::raw_mutex::RawMutex>::lock_slow::{closure#0}, <parking_lot::raw_mutex::RawMutex>::lock_slow::{closure#1}, <parking_lot::raw_mutex::RawMutex>::lock_slow::{closure#2}>+0x25
+  frame +0x1865 <parking_lot::raw_mutex::RawMutex>::lock_slow+0x25
+"
+        ),
+        "{text}"
+    );
+    // The condition variable's waiter is walked, and listed under no lock.
+    assert!(
+        text.contains(
+            "  frame +0x1965 <parking_lot::condvar::Condvar>::wait_until_internal+0x25\n"
+        ),
+        "{text}"
+    );
+    let locks = text.split("\nlocks waited for\n").nth(1).unwrap();
+    assert_eq!(
+        locks,
+        "lock 0x55553810 agentrun_sentry::TABLE+0x10: 2 threads
+  thread 101 from agentrun_sentry::worker::run
+  thread 104 from agentrun_sentry::worker::run
+lock at +0x1925 <agentrun_sentry::log::Bucket>::take+0x25: 2 threads
+  thread 107 from <agentrun_sentry::log::Bucket>::take
+  thread 108 from <agentrun_sentry::log::Bucket>::take
+lock at +0x1935 <agentrun_sentry::log::Bucket>::take+0x35: 1 threads
+  thread 109 from <agentrun_sentry::log::Bucket>::take
+"
+    );
+}
+
 #[test]
 fn a_binary_with_no_symbol_table_prints_offsets() {
     let f = sentry(build(&sentry_spec(false, 0xab)));
@@ -374,6 +480,35 @@ fn lock_code_names() {
     assert!(is_lock_code("std::sys::pal::unix::futex::futex_wait"));
     assert!(is_lock_code("<std::sync::poison::mutex::Mutex<T>>::lock"));
     assert!(!is_lock_code("agentrun_sentry::worker::run"));
+    // `parking_lot`'s slow paths, by their legacy and v0 names.
+    for wait in [
+        "parking_lot::raw_mutex::RawMutex::lock_slow",
+        "<parking_lot::raw_mutex::RawMutex>::lock_slow",
+        "<parking_lot::raw_rwlock::RawRwLock>::lock_exclusive_slow",
+        "<parking_lot::raw_rwlock::RawRwLock>::lock_shared_slow",
+        "<parking_lot::raw_rwlock::RawRwLock>::lock_upgradable_slow",
+        "<parking_lot::raw_rwlock::RawRwLock>::upgrade_slow",
+    ] {
+        assert!(is_parked_lock(wait), "{wait}");
+        assert!(is_parked_lock_code(wait), "{wait}");
+    }
+    for other in [
+        "<parking_lot::raw_mutex::RawMutex>::unlock_slow",
+        "<parking_lot::raw_rwlock::RawRwLock>::try_upgrade_slow",
+        "<parking_lot::condvar::Condvar>::wait_until_internal",
+        "<parking_lot::raw_mutex::RawMutex>::lock_slow::{closure#0}",
+        "parking_lot_core::parking_lot::park::<<parking_lot::raw_mutex::RawMutex>::lock_slow>",
+        "app::lock_slow",
+    ] {
+        assert!(!is_parked_lock(other), "{other}");
+    }
+    assert!(is_parked_lock_code(
+        "parking_lot_core::parking_lot::park::<x>"
+    ));
+    assert!(is_parked_lock_code(
+        "<lock_api::mutex::Mutex<parking_lot::raw_mutex::RawMutex, T>>::lock"
+    ));
+    assert!(!is_parked_lock_code("<agentrun_sentry::log::Bucket>::take"));
 }
 
 #[cfg(not(target_os = "linux"))]

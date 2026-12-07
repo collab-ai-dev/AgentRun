@@ -108,6 +108,12 @@ pub struct PresentedDevice {
     pub record: DeviceRecord,
     /// Its block device.
     pub block_device: PathBuf,
+    /// A part device's map: the pages its generations own, data or zero, which its descriptor
+    /// records.
+    pub part_map: Option<std::sync::Arc<agentrun_cow::OwnershipMap>>,
+    /// The block device of the generations below a part, where the part's device presents its
+    /// base too.
+    pub base_device: Option<PathBuf>,
 }
 
 /// The VMM a backing's guest runs in, as the control process names it on the backing's

@@ -137,13 +137,41 @@ struct HeldSeed {
     expires: Instant,
 }
 
+/// What an interest's digest is the digest of.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum InterestKind {
+    /// A manifest, whose objects the read asked for.
+    #[default]
+    Manifest,
+    /// A publication root, by its own digest.
+    Root,
+    /// A canonical chain document, by its own digest.
+    Document,
+}
+
+/// A digest read without a hint, with the read that noted it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Interest {
+    /// The digest holders are found by.
+    pub digest: ObjectDigest,
+    /// What the digest is of.
+    pub kind: InterestKind,
+    /// The object the read asked for.
+    pub blob: String,
+    /// The tenant the read is for, where its broker knows it.
+    pub tenant: Option<agentrun_identity::TenantId>,
+    /// The artifact the read is for, where its broker knows it: a holder that binds it to
+    /// another manifest is not hinted. A document's names none.
+    pub artifact: Option<agentrun_identity::ArtifactId>,
+}
+
 /// What a remote process knows of other nodes' holdings.
 #[derive(Debug, Default)]
 pub struct Discovery {
     hints: AHashMap<ObjectDigest, Vec<Holder>>,
     members: AHashMap<String, (PeerEndpoint, Instant)>,
     seeds: VecDeque<HeldSeed>,
-    interests: Vec<ObjectDigest>,
+    interests: Vec<Interest>,
     interested: AHashSet<ObjectDigest>,
 }
 
@@ -258,23 +286,24 @@ impl Discovery {
         out
     }
 
-    /// Notes a digest read without a hint: an interest to post.
-    pub fn note_interest(&mut self, digest: ObjectDigest) {
-        if self.interested.insert(digest) {
-            self.interests.push(digest);
+    /// Notes a digest read without a hint: an interest to post. A digest noted already keeps
+    /// its first read.
+    pub fn note_interest(&mut self, interest: Interest) {
+        if self.interested.insert(interest.digest) {
+            self.interests.push(interest);
         }
     }
 
     /// The interests of the next post: at most 64, oldest first; they stay noted until
     /// [`Discovery::forget_interest`].
-    pub fn interests(&self) -> Vec<ObjectDigest> {
-        self.interests.iter().take(MAX_INTERESTS).copied().collect()
+    pub fn interests(&self) -> Vec<Interest> {
+        self.interests.iter().take(MAX_INTERESTS).cloned().collect()
     }
 
     /// Drops an interest (its object was read, or hinted).
     pub fn forget_interest(&mut self, digest: &ObjectDigest) {
         if self.interested.remove(digest) {
-            self.interests.retain(|d| d != digest);
+            self.interests.retain(|interest| interest.digest != *digest);
         }
     }
 

@@ -773,10 +773,26 @@ impl Node {
         Ok(())
     }
 
+    /// A real node's control process's log so far; empty where it has none.
+    pub fn control_log(&self) -> String {
+        std::fs::read_to_string(log_path(&self.root, "control")).unwrap_or_default()
+    }
+
     /// Whether a real node's control process logged `what`.
     pub fn control_log_holds(&self, what: &str) -> bool {
         std::fs::read_to_string(log_path(&self.root, "control"))
             .is_ok_and(|text| text.contains(what))
+    }
+
+    /// The lines of a real node's `process` log (`control`, `remote` or `net`) that hold `what`,
+    /// with their colour codes taken out.
+    pub fn log_lines(&self, process: &str, what: &str) -> Vec<String> {
+        std::fs::read_to_string(log_path(&self.root, process))
+            .unwrap_or_default()
+            .lines()
+            .map(plain)
+            .filter(|line| line.contains(what))
+            .collect()
     }
 
     /// The node file's path.
@@ -870,6 +886,11 @@ impl Node {
 
 impl Drop for Node {
     fn drop(&mut self) {
+        // A real node's VMMs end first, while its remote process still serves their devices: a
+        // VMM whose memory or disk device lost its server cannot finish its exit.
+        if let Host::Real(host) = &self.host {
+            host.end_vmms(Duration::from_secs(10));
+        }
         self.stop();
         match &self.host {
             Host::Sim(host) => {
@@ -883,6 +904,26 @@ impl Drop for Node {
             }
         }
     }
+}
+
+/// `line` with its terminal escape sequences (an escape, `[`, then bytes up to a final one from
+/// `@` to `~`) taken out.
+fn plain(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' && chars.peek() == Some(&'[') {
+            chars.next();
+            for c in chars.by_ref() {
+                if ('@'..='~').contains(&c) {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// Where a real node's process `what` logs: the kit's log directory, under the node directory's

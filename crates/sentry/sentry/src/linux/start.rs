@@ -47,6 +47,15 @@ pub fn log() -> Option<&'static Arc<Log>> {
     LOG.get()
 }
 
+/// Keeps the log, and reads the image (its base and its unwind tables), for the panic hook and
+/// the fault handler, which may read neither for the first time.
+pub fn keep_log(log: &Arc<Log>) {
+    let _ = LOG.set(Arc::clone(log));
+    if let Some(image) = super::frames::image() {
+        let _ = BASE.set(image.base);
+    }
+}
+
 /// The image's base, for a fault's offset.
 pub fn base() -> u64 {
     BASE.get().copied().unwrap_or(0)
@@ -89,10 +98,7 @@ pub fn run(o: &Options) -> i32 {
     let vdso = settle_clock();
     // 2. The log, the umask, the signals, the process ID.
     let log = Arc::new(make_log(o.log_fd));
-    let _ = LOG.set(Arc::clone(&log));
-    if let Some(image) = super::frames::image() {
-        let _ = BASE.set(image.base);
-    }
+    keep_log(&log);
     install_panic_hook();
     match start_sentry(o, &log, vdso) {
         Ok(code) => code,
@@ -164,6 +170,9 @@ fn start_sentry(o: &Options, log: &Arc<Log>, vdso: Option<(u64, u64)>) -> Result
     super::platform::start_signals(o.console_fd.is_some());
     let pid = plain(libc::SYS_getpid, [0; 6]).map_err(fail("getpid"))? as i32;
     let _ = PID.set(pid);
+    // The first thread's stack bounds, while the C library may still make the calls it finds
+    // them by: the filter refuses them later.
+    super::frames::record_stack();
     super::platform::install_fault_handlers();
     // 3. The options that need --confine, and the one user's identity.
     o.check()?;
@@ -499,21 +508,19 @@ fn start_sentry(o: &Options, log: &Arc<Log>, vdso: Option<(u64, u64)>) -> Result
             start_memory_watch(cgroup, &backend, log, &early_off);
             let mut sweep = sweep;
             let ended = Arc::clone(&events);
-            let end_thread = std::thread::Builder::new()
-                .stack_size(crate::endwait::STACK)
-                .spawn(move || {
-                    end.wait(&waits, &mut sweep);
-                    let code = ended.code().unwrap_or(0);
-                    if let Some(l) = LOG.get() {
-                        l.write(
-                            Level::Info,
-                            Limit::None,
-                            "end",
-                            &[("code", Value::Int(i64::from(code)))],
-                        );
-                    }
-                    super::waiter::exit(code)
-                });
+            let end_thread = crate::spawn::spawn(crate::endwait::STACK, move || {
+                end.wait(&waits, &mut sweep);
+                let code = ended.code().unwrap_or(0);
+                if let Some(l) = LOG.get() {
+                    l.write(
+                        Level::Info,
+                        Limit::None,
+                        "end",
+                        &[("code", Value::Int(i64::from(code)))],
+                    );
+                }
+                super::waiter::exit(code)
+            });
             if end_thread.is_err() {
                 return Err(start("the end-wait thread could not start"));
             }
@@ -800,17 +807,15 @@ fn spawn_program(kernel: &Arc<Kernel>, o: &Options, program: &[Vec<u8>]) -> Resu
 /// The side server of a start with `--exec`, on a 256 KiB thread: no memory watch.
 fn serve_side(fd: i32, server: Arc<Server>, log: &Arc<Log>) {
     let l = Arc::clone(log);
-    let _ = std::thread::Builder::new()
-        .stack_size(crate::control::server::READER_STACK)
-        .spawn(move || {
-            let ended = server.serve(&listener(fd));
-            l.write(
-                Level::Error,
-                Limit::None,
-                "control channel ended",
-                &[("error", Value::Int(i64::from(ended.errno)))],
-            );
-        });
+    let _ = crate::spawn::spawn(crate::control::server::READER_STACK, move || {
+        let ended = server.serve(&listener(fd));
+        l.write(
+            Level::Error,
+            Limit::None,
+            "control channel ended",
+            &[("error", Value::Int(i64::from(ended.errno)))],
+        );
+    });
 }
 
 /// The memory watch: with a cgroup whose four files open, a 128 KiB thread.
@@ -846,9 +851,7 @@ fn start_memory_watch(
     let mut watch = MemoryWatch::new(Arc::clone(early_off));
     watch.first_look(&files);
     let b = Arc::clone(backend);
-    let _ = std::thread::Builder::new()
-        .stack_size(crate::watch::STACK)
-        .spawn(move || watch.run(&files, &*b));
+    let _ = crate::spawn::spawn(crate::watch::STACK, move || watch.run(&files, &*b));
 }
 
 /// The watchdog thread: a check every quarter of the bound; with the abort action any finding
@@ -859,20 +862,18 @@ fn start_watchdog(
     action: WatchdogAction,
     bound: Duration,
 ) {
-    let _ = std::thread::Builder::new()
-        .stack_size(crate::watchdog::STACK)
-        .spawn(move || {
-            loop {
-                super::platform::pause(check_period(bound));
-                let f = backend.check(&requests.now());
-                if f.any() && action == WatchdogAction::Abort {
-                    backend
-                        .log
-                        .write(Level::Error, Limit::None, "watchdog abort", &[]);
-                    super::waiter::exit(134);
-                }
+    let _ = crate::spawn::spawn(crate::watchdog::STACK, move || {
+        loop {
+            super::platform::pause(check_period(bound));
+            let f = backend.check(&requests.now());
+            if f.any() && action == WatchdogAction::Abort {
+                backend
+                    .log
+                    .write(Level::Error, Limit::None, "watchdog abort", &[]);
+                super::waiter::exit(134);
             }
-        });
+        }
+    });
 }
 
 /// The host's own descriptors of the sysfs trees and the cgroup: copies, so the start's own

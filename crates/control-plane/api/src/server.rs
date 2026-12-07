@@ -8,7 +8,7 @@
 //!
 //! **Reload.** On `SIGHUP` the replica reads its configuration and secrets again and installs all
 //! of it or none of it: added tenants (registered first), new fairness terms, new credential
-//! tables, rate limits, node admissions and the store token. A reload that changes another
+//! tables, rate limits, node admissions, the store token and the toolkit seal keys. A reload that changes another
 //! setting, removes a tenant, names a secret it cannot read, adds a tenant the store does not
 //! register, or carries terms the engine refuses is refused whole and the running tables stay. A
 //! tenant that waits for the store never fails a reload.
@@ -23,6 +23,7 @@ use agentrun_cp_e2b::{E2bKey, FacadeConfig, KeyEntry, KeyRing, PathPrefix, SdkDo
 use agentrun_domain::ReturnMargin;
 use agentrun_identity::{NodeId, TenantId};
 use agentrun_internal_api::models as internal;
+use agentrun_internal_api::seal::SealKeys;
 use agentrun_metrics::Registry;
 use agentrun_scheduling::{Share, TenantTerms, Weight};
 use ahash::{AHashMap, AHashSet};
@@ -147,6 +148,9 @@ struct Secrets {
     tenants: Vec<(Vec<Vec<u8>>, Option<E2bKey>)>,
     nodes: Vec<(Vec<Vec<u8>>, Arc<str>)>,
     services: Vec<(Role, Vec<Vec<u8>>)>,
+    toolkit_seal: SealKeys,
+    /// Each toolkit seal key's text, which no identity may hold.
+    toolkit_seal_texts: Vec<Vec<u8>>,
 }
 
 fn utf8(what: &str, bytes: Vec<u8>) -> Result<String> {
@@ -214,12 +218,28 @@ fn read_secrets(config: &ServerConfig, source: &dyn SecretSource) -> Result<Secr
             services.push((role, tokens));
         }
     }
+    let (toolkit_seal, toolkit_seal_texts) = match &config.toolkits {
+        Some(section) => {
+            let what = "toolkits.seal_key_file";
+            let text = utf8(what, source.read(&section.seal_key_file)?)?;
+            let keys = SealKeys::parse(&text)
+                .map_err(|error| ApiError::config(format!("{what}: {error}")))?;
+            let texts = text
+                .split_ascii_whitespace()
+                .map(|key| key.as_bytes().to_vec())
+                .collect();
+            (keys, texts)
+        }
+        None => (SealKeys::default(), Vec::new()),
+    };
     Ok(Secrets {
         store_token,
         ticket_seed,
         tenants,
         nodes,
         services,
+        toolkit_seal,
+        toolkit_seal_texts,
     })
 }
 
@@ -284,6 +304,9 @@ fn tables(
         )?;
     }
     keyring.forbid(secrets.store_token.as_bytes(), "the store token")?;
+    for key in &secrets.toolkit_seal_texts {
+        keyring.forbid(key, "a toolkit seal key")?;
+    }
     for (section, (_, key)) in config.tenants.iter().zip(&secrets.tenants) {
         if let Some(key) = key {
             keyring.forbid(
@@ -581,7 +604,8 @@ impl ApiServer {
             .with_migration(match &config.migration {
                 Some(section) => section.settings()?,
                 None => None,
-            }),
+            })
+            .with_toolkit_seal(secrets.toolkit_seal.clone()),
         );
         let state = Arc::new(Shared {
             resources: Arc::new(Resources::new(Arc::clone(&store), Arc::clone(&policies))),
@@ -754,6 +778,7 @@ impl ApiServer {
         self.auth.install(tables);
         self.state.client.set_admissions(admissions);
         self.state.store.set_token(secrets.store_token);
+        self.state.service.set_toolkit_seal(secrets.toolkit_seal);
         Ok(())
     }
 
@@ -864,6 +889,7 @@ impl ApiServer {
         self.auth.install(tables);
         self.state.client.set_admissions(admissions);
         self.state.store.set_token(secrets.store_token);
+        self.state.service.set_toolkit_seal(secrets.toolkit_seal);
         *self.ids.lock() = ids;
         *self.config.lock() = config;
         if let Err(error) = self.refresh_nodes().await {

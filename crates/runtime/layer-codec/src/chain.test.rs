@@ -1,5 +1,10 @@
+use std::ops::Range;
+
+use std::cell::RefCell;
+
 use super::{ChainReader, OpenLayer, overlay};
 use crate::lsmt::{LayerEncoder, SegmentMapping};
+use crate::source::{ByteSource, SliceError};
 use crate::zfile::{ReadScratch, ZFileEncoder};
 
 const DISK: u64 = 4 << 20;
@@ -88,5 +93,77 @@ fn a_chain_reads_as_its_merged_disk() {
         assert_eq!(piece, expected[4000..14_000]);
         let mut past = [0u8; 1];
         assert!(chain.read(DISK, &mut past, &mut scratch).is_err());
+    }
+}
+
+/// An object's bytes that note each read made of them.
+struct Noted {
+    bytes: Vec<u8>,
+    reads: RefCell<Vec<Range<u64>>>,
+}
+
+impl ByteSource for Noted {
+    type Error = SliceError;
+
+    fn len(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SliceError> {
+        self.reads
+            .borrow_mut()
+            .push(offset..offset + buf.len() as u64);
+        self.bytes.as_slice().read_exact_at(offset, buf)
+    }
+}
+
+#[test]
+fn a_range_of_the_disk_lies_in_the_object_ranges_it_names() {
+    let base = layer(&[(0, Some(1), 1 << 20), (2 << 20, Some(2), 4096)]);
+    let top = layer(&[
+        (4096, Some(3), 8192),
+        (512 << 10, None, 4096),
+        (2 << 20, None, 512),
+    ]);
+    for encode in [None, Some(4096), Some(65_536)] {
+        let store = |raw: &Vec<u8>| Noted {
+            bytes: match encode {
+                Some(block) => zfile(raw, block),
+                None => raw.clone(),
+            },
+            reads: RefCell::new(Vec::new()),
+        };
+        let layers = vec![
+            OpenLayer::open(store(&base)).unwrap(),
+            OpenLayer::open(store(&top)).unwrap(),
+        ];
+        let chain = ChainReader::from_layers(DISK, layers).unwrap();
+        for (offset, length) in [
+            (4000, 10_000),
+            (0, DISK),
+            (510 << 10, 8192),
+            (3 << 20, 4096),
+        ] {
+            for layer in chain.layers() {
+                layer.source().reads.borrow_mut().clear();
+            }
+            let extents = chain.object_extents(offset, length).unwrap();
+            let mut scratch = ReadScratch::new();
+            let mut buf = vec![0u8; length as usize];
+            chain.read(offset, &mut buf, &mut scratch).unwrap();
+            for (position, layer) in chain.layers().iter().enumerate() {
+                for read in layer.source().reads.borrow().iter() {
+                    assert!(
+                        extents.iter().any(|(at, range)| *at == position
+                            && range.start <= read.start
+                            && read.end <= range.end),
+                        "{encode:?} {offset}+{length}: layer {position} read {read:?} outside {extents:?}"
+                    );
+                }
+            }
+        }
+        // Past the disk is refused; a range no layer maps lies nowhere.
+        assert!(chain.object_extents(DISK - 1, 2).is_err());
+        assert!(chain.object_extents(3 << 20, 4096).unwrap().is_empty());
     }
 }

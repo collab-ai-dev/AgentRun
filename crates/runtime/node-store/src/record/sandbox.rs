@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use agentrun_domain::{BootShape, MemResize, Size};
+use agentrun_domain::{BootShape, MemResize, SandboxClass, SandboxLimits, Size};
 use agentrun_identity::{
     ArtifactId, BackendId, ExecutionGeneration, ExecutionId, OperationId, RosterSequence,
     SandboxId, SemanticDigest, Tenancy, TenantId,
@@ -20,6 +20,15 @@ text_enum! {
         Boot => "boot",
         /// A restore from a checkpoint.
         Restore => "restore",
+    }
+}
+
+text_enum! {
+    /// What a sandbox is to its node beside a tenant's sandbox.
+    SandboxRole {
+        /// A startup build's sandbox: a restart of the control process forgets its build, so its
+        /// inventory ends it.
+        Build => "build",
     }
 }
 
@@ -240,12 +249,31 @@ pub struct SandboxRecord {
     /// The memory resize the VM was built for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_resize: Option<MemResize>,
+    /// The class the run was started as; a row that names none is latency-sensitive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class: Option<SandboxClass>,
+    /// The disk and egress rates the run was started with; a row that names none is unlimited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<SandboxLimits>,
+    /// What the sandbox is to the node; none for a tenant's sandbox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<SandboxRole>,
 }
 
 impl SandboxRecord {
     /// The checkpoint the row stands on, if any.
     pub fn checkpoint(&self) -> Option<&ArtifactId> {
         self.snapshot.as_ref().map(|snapshot| &snapshot.artifact_id)
+    }
+
+    /// The class the run was started as.
+    pub fn class(&self) -> SandboxClass {
+        self.class.unwrap_or(SandboxClass::LatencySensitive)
+    }
+
+    /// The disk and egress rates the run was started with.
+    pub fn limits(&self) -> SandboxLimits {
+        self.limits.unwrap_or(SandboxLimits::UNLIMITED)
     }
 }
 

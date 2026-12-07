@@ -184,6 +184,43 @@ impl PublicationStore {
             .is_ok_and(|meta| meta.is_file() && meta.len() == size)
     }
 
+    /// Holds the activity lock shared, as a disk encoder does across its encode and the commit of
+    /// what it encoded: none while reclamation holds it.
+    pub fn encoding(&self) -> Result<Option<Activity>> {
+        self.activity(true)
+    }
+
+    /// Holds the activity lock exclusive, as reclamation does: none while an encoder holds it.
+    pub fn reclaiming(&self) -> Result<Option<Activity>> {
+        self.activity(false)
+    }
+
+    fn activity(&self, shared: bool) -> Result<Option<Activity>> {
+        let path = self.root.join(ACTIVITY_LOCK);
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .context(IoSnafu {
+                op: "open the activity lock",
+                path: &path,
+            })?;
+        let held = if shared {
+            file.try_lock_shared()
+        } else {
+            file.try_lock()
+        };
+        match held {
+            Ok(()) => Ok(Some(Activity { _file: file })),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(error)) => Err(error).context(IoSnafu {
+                op: "take the activity lock",
+                path: &path,
+            }),
+        }
+    }
+
     /// The laid-out closure of `artifact`.
     pub fn closure_dir(&self, artifact: &ArtifactId) -> PathBuf {
         self.root.join(artifact.to_string())
@@ -509,6 +546,16 @@ impl PublicationStore {
         }
         remove_if_present(&self.encoded_path(artifact))
     }
+}
+
+/// The lock file at the store's root that orders the disk encoders and reclamation: an encoder
+/// holds it shared, reclamation exclusive, neither waiting for it.
+pub const ACTIVITY_LOCK: &str = ".disk-activity.lock";
+
+/// A hold of the store's activity lock; dropped, it lets the lock go.
+#[derive(Debug)]
+pub struct Activity {
+    _file: File,
 }
 
 /// Writes `bytes` at `path` whole: a staged file beside it, renamed over it.

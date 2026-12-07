@@ -108,3 +108,30 @@ fn names_are_distinct_for_pause_and_resume() {
         ApiCall::PatchVm(VmRunState::Resumed).name()
     );
 }
+
+#[test]
+fn a_hinting_run_is_a_start_status_reads_and_a_stop_of_the_balloon() {
+    let start = ApiCall::StartHinting(HintingStart {
+        acknowledge_on_stop: true,
+    });
+    assert_eq!(start.method(), Method::PATCH);
+    assert_eq!(start.path(), "/balloon/hinting/start");
+    assert_eq!(
+        json(&start),
+        serde_json::json!({"acknowledge_on_stop": true})
+    );
+    assert_eq!(ApiCall::GetHintingStatus.method(), Method::GET);
+    assert_eq!(ApiCall::GetHintingStatus.path(), "/balloon/hinting/status");
+    assert!(ApiCall::GetHintingStatus.body().unwrap().is_none());
+    assert_eq!(ApiCall::StopHinting.method(), Method::PATCH);
+    assert_eq!(ApiCall::StopHinting.path(), "/balloon/hinting/stop");
+    assert!(ApiCall::StopHinting.body().unwrap().is_none());
+    let status: crate::api::model::HintingStatus =
+        serde_json::from_value(serde_json::json!({"host_cmd": 1, "guest_cmd": 0, "more": 2}))
+            .unwrap();
+    assert_eq!(status.host_cmd, 1);
+    assert_eq!(status.guest_cmd, Some(0));
+    let status: crate::api::model::HintingStatus =
+        serde_json::from_value(serde_json::json!({"host_cmd": 2})).unwrap();
+    assert_eq!(status.guest_cmd, None);
+}

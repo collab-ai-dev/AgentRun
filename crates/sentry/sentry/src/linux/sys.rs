@@ -267,6 +267,39 @@ pub fn gettid() -> i32 {
     plain(libc::SYS_gettid, [0; 6]).map_or(0, |t| t as i32)
 }
 
+/// The first of the open and access calls the sentry makes (`openat2`, `faccessat2`) that this
+/// host answers `ENOSYS`, for a test of them to skip on: every kernel the sentry runs on serves
+/// both, while a translator of x86-64 code (Rosetta's for Linux) serves neither.
+#[cfg(test)]
+#[allow(unsafe_code)]
+pub fn unserved_call() -> Option<&'static str> {
+    match openat2(
+        libc::AT_FDCWD,
+        b"/",
+        (libc::O_PATH | libc::O_CLOEXEC) as u64,
+        0,
+        0,
+    ) {
+        Err(Errno::ENOSYS) => return Some("openat2"),
+        Ok(fd) => drop(close(fd)),
+        Err(_) => {}
+    }
+    let root = c"/";
+    // SAFETY: the path is a NUL-terminated string borrowed for the call.
+    let access = unsafe {
+        call(
+            libc::SYS_faccessat2,
+            args(&[
+                libc::AT_FDCWD as u64,
+                root.as_ptr() as u64,
+                libc::F_OK as u64,
+                0,
+            ]),
+        )
+    };
+    (access == Err(Errno::ENOSYS)).then_some("faccessat2")
+}
+
 #[cfg(test)]
 #[path = "sys.test.rs"]
 mod tests;

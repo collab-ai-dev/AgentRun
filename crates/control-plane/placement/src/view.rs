@@ -457,6 +457,45 @@ impl NodeView {
         self.nodes.get_mut(key).map(|entry| &mut entry.refusals)
     }
 
+    /// The provider inventory each opened node's facts last stated: the replica's index of who
+    /// holds what for peer discovery, of at most [`MAX_RANGE_PROVIDERS`] providers.
+    pub fn range_inventories(&self) -> Vec<RangeInventory> {
+        self.nodes
+            .iter()
+            .filter(|(_, entry)| entry.facts.is_open())
+            .filter_map(|(key, entry)| {
+                let inventory = entry.facts.state().range_provider()?.inventory.as_ref()?;
+                let digests = |list: &[Vec<u8>]| -> std::collections::BTreeSet<[u8; 32]> {
+                    list.iter()
+                        .filter_map(|digest| <[u8; 32]>::try_from(digest.as_slice()).ok())
+                        .collect()
+                };
+                Some(RangeInventory {
+                    key: key.clone(),
+                    manifests: digests(&inventory.manifest_digests),
+                    roots: digests(&inventory.root_manifests),
+                    documents: digests(&inventory.document_digests),
+                    bindings: inventory
+                        .artifact_bindings
+                        .iter()
+                        .filter_map(|(artifact, manifest)| {
+                            Some((artifact.clone(), hex32(manifest)?))
+                        })
+                        .collect(),
+                    read_permits: inventory.available_read_permits,
+                    buffer_bytes: inventory.available_buffer_bytes,
+                    draining: inventory.draining,
+                    generation: inventory.generation,
+                    sequence: inventory.sequence,
+                    valid_until_ms: inventory
+                        .sampled_at_ms
+                        .saturating_add(i64::from(inventory.valid_for_secs.min(120)) * 1000),
+                })
+            })
+            .take(MAX_RANGE_PROVIDERS)
+            .collect()
+    }
+
     /// Prunes every node's expired refusals: at the start of every admission turn.
     pub fn prune_refusals(&mut self, now: UnixMs) {
         for entry in self.nodes.values_mut() {
@@ -530,6 +569,48 @@ fn scalars_of(facts: &FactConsumer) -> Scalars {
 }
 
 /// A node's free room: allocatable less committed and offered.
+/// The most providers a replica's discovery index holds.
+pub const MAX_RANGE_PROVIDERS: usize = 2_048;
+
+/// A node's provider inventory as its facts last stated it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RangeInventory {
+    /// The node.
+    pub key: NodeKey,
+    /// The manifests it holds any object of complete.
+    pub manifests: std::collections::BTreeSet<[u8; 32]>,
+    /// The publication roots it holds.
+    pub roots: std::collections::BTreeSet<[u8; 32]>,
+    /// The canonical blob documents it holds.
+    pub documents: std::collections::BTreeSet<[u8; 32]>,
+    /// The manifest each root it holds binds its artifact to, by artifact.
+    pub bindings: std::collections::BTreeMap<String, [u8; 32]>,
+    /// The peer reads it admitted when sampled.
+    pub read_permits: u32,
+    /// The buffer bytes those reads might take.
+    pub buffer_bytes: u64,
+    /// It drains: it is hinted to no reader.
+    pub draining: bool,
+    /// Its remote process's incarnation.
+    pub generation: u64,
+    /// The statement's number in that incarnation.
+    pub sequence: u64,
+    /// When the statement stops being valid, in Unix milliseconds.
+    pub valid_until_ms: i64,
+}
+
+/// The 32 bytes of a 64-digit hex digest.
+fn hex32(text: &str) -> Option<[u8; 32]> {
+    if text.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (index, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(text.get(index * 2..index * 2 + 2)?, 16).ok()?;
+    }
+    Some(out)
+}
+
 fn free_of(inventory: &Inventory, state: &NodeState) -> ResourceVector {
     match state.totals() {
         Some(totals) => inventory

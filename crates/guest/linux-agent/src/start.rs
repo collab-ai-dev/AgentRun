@@ -146,10 +146,37 @@ mod linux {
             privileged: rustix::process::geteuid().is_root(),
             reaped: Arc::clone(&reaped),
         };
+        // In a sentry guest, the agent's own sentry: every execution and session runs in it.
+        let sentry_binary = boot.sentry.as_ref().map(|_| {
+            let agent = std::env::current_exe().unwrap_or_default();
+            std::path::PathBuf::from(crate::sentry::args::sentry_binary(&agent))
+        });
+        let sentry = boot
+            .sentry
+            .as_ref()
+            .zip(sentry_binary.clone())
+            .map(|(arguments, binary)| {
+                let host = crate::sentry::system::KernelHost {
+                    binary,
+                    tree: crate::tenant::TENANT_TREE.into(),
+                    children: Arc::clone(&children),
+                    reaped: Arc::clone(&reaped),
+                };
+                let ended = Arc::clone(&oom);
+                crate::sentry::AgentSentry::new(
+                    Box::new(host),
+                    crate::sentry::SentrySettings::of(arguments),
+                    crate::tenant::TENANT_TREE.into(),
+                    Arc::new(move |end: &crate::sentry::link::MemoryEnd| {
+                        crate::sentry::record_memory_end(&ended, end);
+                    }),
+                )
+            });
         let application = Arc::new(crate::application::Application::new(Arc::new(
             crate::application::LinuxAppHost {
                 births: births.clone(),
                 launcher: launcher.clone(),
+                sentry: sentry.clone(),
             },
         )));
         let reclaim_hold = Arc::new(crate::reclaim::ReclaimHold {
@@ -157,6 +184,13 @@ mod linux {
             floor: AtomicU64::new(0),
         });
         let reclaim_age = Arc::new(Mutex::new(boot.reclaim_min_age_ms));
+        // In a sentry guest every path a request names is the tenant's.
+        let places = match &boot.sentry {
+            Some(arguments) => {
+                crate::within::Places::tree(crate::tenant::TENANT_TREE, arguments.user_namespace)
+            }
+            None => crate::within::Places::root(),
+        };
         let guest = Arc::new(LinuxGuest {
             rootfs,
             vm_generation_device: vm_generation_device("/sys/bus/platform/drivers/vmgenid"),
@@ -165,7 +199,13 @@ mod linux {
             births,
             launcher,
             environment: parking_lot::Mutex::new(crate::application::Environment::new(epoch)),
-            storage: crate::storage::Storage::new(),
+            storage: crate::storage::Storage::new(
+                places.clone(),
+                sentry
+                    .clone()
+                    .map(|sentry| Arc::new(sentry) as Arc<dyn crate::storage::Release>),
+            ),
+            places,
             resize: crate::memory::Resize::of_guest(
                 pid1,
                 boot.sentry.is_some(),
@@ -197,7 +237,11 @@ mod linux {
                 ..Metadata::default()
             }),
             started,
+            sentry: sentry.clone(),
         });
+        if let Some(sentry) = &sentry {
+            guest.diagnostics.attach_sentry(Arc::new(sentry.clone()));
+        }
         let agent = Agent::new(Arc::clone(&guest), AgentBounds::DEFAULT);
         guest.application.attach_checks(Arc::new(agent.clone()));
         tokio::spawn(read_kernel_log(agent.clone(), Arc::clone(&oom)));
@@ -227,12 +271,23 @@ mod linux {
                 },
             )
             .map_err(system("start the memory guard"))?;
+            // The sentry's code is charged to the root, out of the workload's reclaim.
+            if let Some(binary) = &sentry_binary {
+                crate::sentry::system::read_ahead(binary);
+            }
             cgroup::enter()?;
             // Before the orphan collector, which would reap the mode's process first.
             if boot.android {
                 start_android();
             }
             tokio::spawn(reaper::collect_orphans(children, reaped));
+        }
+        // After the move into the workload's cgroup and before the listeners accept, so no
+        // tenant code runs before the sentry.
+        if let Some(sentry) = sentry
+            && let Err(error) = tokio::task::spawn_blocking(move || sentry.boot_start()).await
+        {
+            log::line(&format!("the sentry's boot start did not run: {error}"));
         }
         log::line(&format!(
             "ready: {} listening on vsock {AGENT_PORT} and {FORWARD_PORT}",

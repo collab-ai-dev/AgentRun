@@ -26,10 +26,8 @@ pub fn reopen(
         return Err(Errno::ENOTDIR);
     }
     let writes = matches!(flags & O_ACCMODE, 1 | 2) && flags & O_PATH == 0 || flags & O_TRUNC != 0;
-    if writes
-        && crate::fs::meta::mount_of(ctx, file.mount, file.path.as_deref())
-            .is_some_and(|m| m.read_only())
-    {
+    let mount = crate::fs::meta::mount_of(ctx, file.mount, file.path.as_deref());
+    if writes && mount.as_ref().is_some_and(|m| m.read_only()) {
         return Err(Errno::EROFS);
     }
     let guest = if flags & O_PATH != 0 {
@@ -44,7 +42,7 @@ pub fn reopen(
     } else {
         file.kind
     };
-    Ok(OpenFile::new(OpenFileInit {
+    let again = OpenFile::new(OpenFileInit {
         kind,
         status: open_status(flags),
         real: Some(HostFd::new(fd, host)),
@@ -52,7 +50,20 @@ pub fn reopen(
         mount: file.mount,
         id,
         object: file.object.clone(),
-    }))
+    });
+    // The new file holds the mount the first one's open went through, else the caller's mount of
+    // that ID.
+    let live = match file.through.get() {
+        Some(through) => Some(Arc::clone(through.live())),
+        None => mount.map(|m| Arc::clone(&m.live)),
+    };
+    if let Some(live) = live {
+        let opens_writing = matches!(flags & O_ACCMODE, 1 | 2) && flags & O_PATH == 0;
+        let _ = again
+            .through
+            .set(crate::fs::view::Through::new(&live, opens_writing));
+    }
+    Ok(again)
 }
 
 #[cfg(test)]

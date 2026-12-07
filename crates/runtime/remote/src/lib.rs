@@ -37,6 +37,8 @@ mod error;
 pub mod fill;
 pub mod flatten;
 pub mod held;
+pub mod hot;
+pub mod inventory;
 pub mod keeper;
 pub mod metrics;
 pub mod peer;
@@ -45,6 +47,7 @@ pub mod publication;
 pub mod records;
 pub mod service;
 pub mod settings;
+pub mod wake;
 
 pub use backing::{BackingDriver, BackingKey, BackingKind, Backings, ServedBacking};
 pub use bound::{MemoryBound, ThreadBound};

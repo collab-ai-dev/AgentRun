@@ -99,15 +99,30 @@ pub fn load(
 }
 
 /// Writes a change of an operation: moves its revision and its stamp, and ends it when its status
-/// is terminal.
+/// is terminal. An operation that ends keeps no sealed source of a toolkit build.
 pub fn save_change(tx: &mut dyn Tx, stored: &mut Stored) -> Result<()> {
     let now = tx.now_ms()?;
     stored.view.revision = stored.view.revision.saturating_add(1);
     stored.view.updated_at = now;
     stored.stamp = tx.stamp()?;
     let ended = terminal(stored.view.status).then_some(now);
+    if ended.is_some() {
+        erase_sealed(&mut stored.view);
+    }
     tx.update(&row_of(stored, ended)?)?;
     Ok(())
+}
+
+/// Drops the sealed source a toolkit build's plan keeps: nothing sends the build once its
+/// operation has ended.
+pub fn erase_sealed(view: &mut InternalOperationView) {
+    if let Some(build) = view
+        .coordinator_plan
+        .as_mut()
+        .and_then(|plan| plan.toolkit_build.as_mut())
+    {
+        build.sealed_source = None;
+    }
 }
 
 /// Creates an operation, or answers the one this key already made. A replay with another request

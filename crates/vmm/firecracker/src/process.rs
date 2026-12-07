@@ -136,7 +136,8 @@ pub trait VmmHost: Send + Sync + fmt::Debug {
     /// that changes no owner does nothing.
     fn give(&self, path: &Path, account: Option<&VmmAccount>) -> io::Result<()>;
 
-    /// Makes a file a restore links into a run directory readable by the VMMs' group.
+    /// Makes a file a restore links into a run directory readable by the VMMs' group; a file
+    /// with no write bit gets none.
     fn share(&self, path: &Path) -> io::Result<()>;
 
     /// Retires the leaf of a VM that ended; a killed leaf has time to empty.

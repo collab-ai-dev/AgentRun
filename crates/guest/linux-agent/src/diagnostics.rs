@@ -14,10 +14,13 @@
 //!   ring overwrote before a request confirmed it is counted.
 //! - **Bounds.** A sample scans at most 4,096 processes; a command line, sampled only where the
 //!   request asks, is at most 256 bytes; an answer at most 512 KiB.
+//! - **The agent's sentry.** Once attached, it comes first in each drain and each dump, and each
+//!   look asks its check (`Health`), whether or not the look takes a sample: the lease paces its
+//!   watchdog, and with no lease no check runs.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use agentrun_guest_wire::AgentError;
@@ -28,7 +31,7 @@ use agentrun_guest_wire::operations::{
 };
 use parking_lot::{Condvar, Mutex};
 
-use agentrun_agent_core::sentries::{self, Cursors};
+use agentrun_agent_core::sentries::{self, Cursors, OwnSentry};
 
 use crate::guard::GuardShared;
 use crate::oom::OomRecord;
@@ -191,6 +194,14 @@ struct Shared {
     oom: Arc<OomRecord>,
     /// The sentries' log cursors; a drain holds them.
     cursors: Mutex<Cursors>,
+    /// The agent's own sentry, in a sentry guest.
+    own: OnceLock<Arc<dyn OwnSentry>>,
+}
+
+impl Shared {
+    fn own(&self) -> Option<&dyn OwnSentry> {
+        self.own.get().map(|own| &**own)
+    }
 }
 
 /// The recorder.
@@ -271,8 +282,15 @@ impl Recorder {
                 guard,
                 oom,
                 cursors: Mutex::new(Cursors::default()),
+                own: OnceLock::new(),
             }),
         }
+    }
+
+    /// Attaches the agent's own sentry: it is drained and dumped first, and each look asks its
+    /// check. Attached once.
+    pub fn attach_sentry(&self, own: Arc<dyn OwnSentry>) {
+        let _ = self.shared.own.set(own);
     }
 
     /// Answers a request, with each sentry of the guest where it asks. Blocks: a drain of the
@@ -293,6 +311,7 @@ impl Recorder {
             answer.sentries = Some(sentries::drain(
                 &self.shared.paths.sentry_index,
                 &self.shared.paths.proc,
+                self.shared.own(),
                 &mut cursors,
                 answer.offer,
             ));
@@ -347,6 +366,7 @@ impl Recorder {
             sentries: sentries::dumps(
                 &self.shared.paths.sentry_index,
                 &self.shared.paths.proc,
+                self.shared.own(),
                 request.containers.as_deref(),
             ),
         }
@@ -609,7 +629,11 @@ fn cmdline_text(raw: &[u8]) -> String {
 
 impl Sampler {
     /// One look: a sample, or none where the guest is below the watermark with nothing new.
+    /// Each look first asks the check of the agent's sentry, which paces its watchdog.
     fn look(&mut self, shared: &Shared, settings: Settings) -> Option<DiagnosticSample> {
+        if let Some(own) = shared.own() {
+            own.pace();
+        }
         let paths = &shared.paths;
         let read = |path: PathBuf| std::fs::read_to_string(path).unwrap_or_default();
         let (cpu_now, procs_running, procs_blocked) = parse_stat(&read(paths.proc.join("stat")));

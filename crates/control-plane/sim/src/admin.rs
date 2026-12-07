@@ -28,9 +28,9 @@ use agentrun_internal_api::models::{
     NodeForkSourceRequest, NodeMaterializeRequest, NodeMaterializeResult, NodeOperationAccepted,
     NodeOperationDisposition, NodePublicationRequest, NodePublicationStatus, NodeRecord,
     NodeRestoreAttempt, NodeRestoreFence, NodeRestoreFenceAnswer, NodeRestoreStatus,
-    NodeTemplatePrepareRequest, NodeToolkitBuild, TemplateTargetAck, TemplateTargetPush,
-    WarmCreateRequest, WarmCreated, WarmResolution, WarmResolveRequest, WarmStockKillRequest,
-    WarmStockKilled, WarmStockList, WarmStockListRequest,
+    NodeTemplatePrepareRequest, NodeToolkitBuild, NodeToolkitBuildRequest, TemplateTargetAck,
+    TemplateTargetPush, WarmCreateRequest, WarmCreated, WarmResolution, WarmResolveRequest,
+    WarmStockKillRequest, WarmStockKilled, WarmStockList, WarmStockListRequest,
 };
 use parking_lot::Mutex;
 use snafu::ResultExt;
@@ -366,6 +366,14 @@ impl NodeApi for SimNodes {
     ) -> CallResult<NodeToolkitBuild> {
         unsupported("read a toolkit build")
     }
+
+    async fn send_toolkit_build(
+        &self,
+        _node: &NodeTarget,
+        _request: &NodeToolkitBuildRequest,
+    ) -> CallResult<NodeToolkitBuild> {
+        unsupported("send a toolkit build")
+    }
 }
 
 /// The warm controller's API server routes, answered by the simulation's API server role.
@@ -577,6 +585,7 @@ impl AdminProcess {
             clock,
             tenure,
             metrics: &METRICS,
+            toolkit_seal: agentrun_internal_api::seal::SealKeys::default(),
         });
         let worker = Arc::new(Worker::new(Arc::clone(&ctx), epoch));
         Ok(AdminProcess {

@@ -253,6 +253,7 @@ impl Checkpoint {
             deltas: self.deltas.clone(),
             compression,
             content_names: false,
+            recorded: None,
         })
     }
 

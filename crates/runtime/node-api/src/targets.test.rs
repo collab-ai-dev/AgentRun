@@ -1,6 +1,6 @@
 use agentrun_internal_api::models as internal;
 
-use super::Targets;
+use super::{Targets, flat_memory_chains};
 
 fn template(
     artifact: &str,
@@ -106,5 +106,44 @@ fn a_push_is_accepted_only_where_it_advances_and_each_entry_is_judged_alone() {
         targets
             .accept(push(0, 3, Vec::new()), SIM, &origins)
             .is_err()
+    );
+}
+
+fn startup(chain: Option<agentrun_identity::ChainIdentity>) -> internal::RegisteredStartupRef {
+    let mut startup = internal::RegisteredStartupRef::new(
+        "art1-t0a1b2c3-0190f000aaaa7bbb8ccc0000000000f1".to_owned(),
+        format!("sha256:{}", "cd".repeat(32)),
+        "fingerprint".to_owned(),
+        "T2".to_owned(),
+        internal::RestoreFormat::new("firecracker".to_owned(), 1),
+        "1".to_owned(),
+        "boot".to_owned(),
+        2,
+        512,
+        1024,
+        1,
+        "origin://origin-a/objects/startup".to_owned(),
+    );
+    startup.memory_chain = chain.map(|chain| internal::MemoryChainRef::new(chain.to_string()));
+    startup
+}
+
+#[test]
+fn the_full_templates_startups_are_the_chains_the_flat_build_wants() {
+    let chain = |tag: &str| agentrun_identity::ChainIdentity::of_bytes(tag.as_bytes());
+    let mut full = template("a", "origin-a", SIM);
+    full.level = internal::DistributionLevel::Full;
+    full.startups = vec![startup(Some(chain("full"))), startup(None)];
+    let mut asked = template("b", "origin-a", SIM);
+    asked.level = internal::DistributionLevel::Full;
+    asked.flat_memory = true;
+    asked.startups = vec![startup(Some(chain("asked"))), startup(Some(chain("full")))];
+    let mut disk = template("c", "origin-a", SIM);
+    disk.level = internal::DistributionLevel::Disk;
+    disk.flat_memory = true;
+    disk.startups = vec![startup(Some(chain("disk")))];
+    assert_eq!(
+        flat_memory_chains(&[full, asked, disk]),
+        vec![(chain("full"), true), (chain("asked"), true)]
     );
 }

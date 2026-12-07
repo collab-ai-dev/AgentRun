@@ -11,7 +11,9 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use agentrun_agent_link::LinkConfig;
-use agentrun_capability::{CapabilityFamily, DoctorReport, HostCapabilities, HostProber, Process};
+use agentrun_capability::{
+    CapabilityFamily, DoctorReport, HostCapabilities, HostCapability, HostProber, Process,
+};
 use agentrun_error::BoxError;
 use agentrun_identity::{InstanceId, NodeId, Uuid};
 use agentrun_launch::{
@@ -37,7 +39,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::backend::{
     Backend, BackendInputs, BackendKind, HostFacts, decided_capabilities, probe_context,
-    vmm_namespace,
+    prove_at_start, vmm_namespace,
 };
 use crate::cell::{AttemptNames, CellArchives, CellClient};
 use crate::error::{DaemonError, Result, boxed};
@@ -539,7 +541,7 @@ async fn prepare_workers(supervisor: Arc<EgressSupervisor>, stop: CancellationTo
 pub fn cell_archives<B: Backend>(
     client: Option<CellClient>,
     system_dir: &Path,
-    interfaces: Arc<OnceLock<NodeApi<B>>>,
+    interfaces: Arc<OnceLock<agentrun_node_api::WeakNodeApi<B>>>,
 ) -> Option<Arc<dyn ArchiveAuthority>> {
     let client = client?;
     Some(Arc::new(CellArchives::new(
@@ -646,7 +648,11 @@ fn qualify(kind: BackendKind, configuration: &NodeConfiguration) -> Result<Quali
         BackendKind::Simulated => Vec::new(),
         real => decided_capabilities(Process::Control, Some(real), configuration),
     };
-    let prober = HostProber::new(probe_context(Some(configuration)));
+    let mut prober = HostProber::new(probe_context(Some(configuration)));
+    // Firecracker's proofs that need no node host answer before the decision, as its probes.
+    if kind == BackendKind::Firecracker {
+        prove_at_start(&mut prober, &wanted, configuration);
+    }
     let capabilities =
         HostCapabilities::decide(Process::Control, &wanted, &prober, &CapabilityFamily::new())
             .map_err(boxed("qualify the host"))?;
@@ -811,11 +817,31 @@ impl<B: Backend> ControlProcess<B> {
         settings.guest = guest_kit(&configuration, B::KIND)?;
         // A registered template boots the tools and kernel its version pins over the node's
         // own guest base.
-        settings.guest_base = Some(guest_base(&configuration, B::KIND)?);
+        let base = guest_base(&configuration, B::KIND)?;
+        if real {
+            tracing::info!(
+                backend = B::KIND.as_str(),
+                kept = %base.kernel_features_kept(),
+                "what a cold-booted guest keeps of each kernel feature"
+            );
+        }
+        settings.guest_base = Some(base);
         settings.artifact_root = configuration.artifact_storage.root.clone();
+        settings.durable_origin = crate::cell::origins_of(&configuration).into_iter().next();
         // The remote process keeps its named-peer imports beside its first hydration directory.
         let remote = crate::remote::settings(&configuration);
-        settings.peer_imports = crate::remote::hydration_dirs(&configuration, &remote)
+        settings.hydration_dirs = crate::remote::hydration_dirs(&configuration, &remote);
+        settings.hydration_automatic = configuration.hydration.automatic;
+        settings.hydration_max_fills =
+            usize::try_from(configuration.hydration.max_fills).unwrap_or(usize::MAX);
+        settings.hydration_max_bytes = configuration.hydration.max_bytes;
+        settings.hydration_hot_cap_bytes = configuration.hydration.hot_cap_bytes;
+        settings.hydration_hot_budget_bytes = configuration.hydration.hot_budget_bytes;
+        settings.hydration_hot_idle = std::time::Duration::from_secs(
+            u64::from(configuration.hydration.hot_idle_days) * 24 * 60 * 60,
+        );
+        settings.peer_imports = settings
+            .hydration_dirs
             .first()
             .and_then(|dir| dir.parent())
             .map(|dir| dir.join(agentrun_remote::compose::IMPORTS_DIR));
@@ -884,6 +910,9 @@ impl<B: Backend> ControlProcess<B> {
                 .await
                 .map_err(|error| DaemonError::refused(format!("the probes ended: {error}")))??
         };
+        // A template's overlay images are pmem devices mounted with DAX where the node decided
+        // `lower_dax`: the VMM attaches pmem and the node holds each image decoded.
+        settings.lower_dax = qualified.capabilities.is_enabled(HostCapability::LowerDax);
 
         progress.enter("read the credentials, resolve the instance, load the owner lease key");
         let node_id = NodeId::parse(if node.node_id.is_empty() {
@@ -1000,7 +1029,8 @@ impl<B: Backend> ControlProcess<B> {
         }
         // The archive calls build their bodies through the node's interfaces, which exist once
         // the engine does.
-        let interfaces: Arc<OnceLock<NodeApi<B>>> = Arc::new(OnceLock::new());
+        let interfaces: Arc<OnceLock<agentrun_node_api::WeakNodeApi<B>>> =
+            Arc::new(OnceLock::new());
         // One client of the cell, which the archive calls and the control-plane link share.
         let cell = crate::cell::cell_client(&configuration)?.map(|client| {
             // One registration the archive calls, a start's policy sync and the control-plane
@@ -1021,8 +1051,11 @@ impl<B: Backend> ControlProcess<B> {
         )?);
         // The node encodes a running handoff's rounds into its own publication store.
         let rounds = RoundEncoder::of(&settings);
+        let rounds_dir = settings.snapshots_dir();
         let published_store = settings.data_dir.join("published");
+        let disk = driver.disk_meter();
         let mut parts = EngineParts::new(settings, store, driver, node_identity, guest, assembly);
+        parts.disk = disk;
         // The host's memory as it stands now: the first admission reads no placeholder.
         if let Some(reading) = std::fs::read_to_string("/proc/meminfo")
             .ok()
@@ -1047,6 +1080,7 @@ impl<B: Backend> ControlProcess<B> {
             parts.archives = archives;
         }
         let engine = Engine::new(parts).map_err(boxed("build the engine"))?;
+        RoundEncoder::report_holes(&rounds_dir);
         mounts.bind(&engine)?;
 
         verdict
@@ -1121,7 +1155,7 @@ impl<B: Backend> ControlProcess<B> {
         ));
         let api = NodeApi::new(engine.clone(), api_settings, credentials, tickets)
             .map_err(boxed("build the node's interfaces"))?;
-        let _ = interfaces.set(api.clone());
+        let _ = interfaces.set(api.downgrade());
         let Some(Listen::Tcp(listen)) = configuration.api.listen.clone() else {
             return Err(DaemonError::refused(
                 "this build listens on a TCP control address",

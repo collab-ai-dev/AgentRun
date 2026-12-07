@@ -15,5 +15,6 @@
 | `DELETE /v1/toolkits/{toolkit_id}` | idempotency key | `200` with the final record; a building toolkit is a retryable `409`; running sandboxes keep the image they hold |
 | `PUT /v1/toolkits/{toolkit_id}/distribution` | `pushed`; idempotency key | `200`: whether nodes hold the image ahead of starts |
 
-**The source key is taken out of the request before anything else reads it**, reaches the building node alone, and no record keeps it or the
-URL's query. The source's host must be on the operator's allow list. A tenant holds at most 5 toolkits; an image is at most 20 MiB.
+**The source key is taken out of the request before anything else reads it**, reaches the building node, and no record keeps it or the
+URL's query in the clear: where the cell holds toolkit seal keys, the build's operation keeps the whole source sealed, for the admin worker
+to send the build again, until the operation ends. The source's host must be on the operator's allow list. A tenant holds at most 5 toolkits; an image is at most 20 MiB.

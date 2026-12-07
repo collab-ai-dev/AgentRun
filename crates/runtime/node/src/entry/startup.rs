@@ -13,6 +13,19 @@
 //! 3. **Shed and stop.** One reclaim request carries the configured steps and, last,
 //!    `stop_reclaim`, each within the step budget. A step or a stop that does not answer `ran`
 //!    fails the build; a stop answered `unsupported` (a guest that runs no reclaim) does not.
+//! 4. **The backend's shed.** Where the plan names steps, the backend then sheds the guest's
+//!    free pages within the shed bound (Firecracker's free page hinting run, Cloud Hypervisor's
+//!    wait for its anonymous memory to hold). A shed that ends short of its goal (`not_applied`:
+//!    refused, or stopped at its bound) costs the checkpoint only its size, so it is logged and
+//!    the build goes on; one whose end the driver cannot see fails the build, since the guest
+//!    could still hold the pages it hinted.
+//!
+//! **The images.** A build maps an overlay root's images as pmem where the node lays them out so
+//! and its VMM attaches pmem, so no drive's page cache enters the checkpoint: the decoded files
+//! where the node holds every image decoded, else the devices that serve them where its VMM maps
+//! one as pmem, else the decoded files after the hydration loop filled every image, which a build
+//! that names `hydrate: false` refuses (`unsupported`). A node that lays images out as drives
+//! maps them as drives and refuses nothing.
 //!
 //! **A node-configured template's checkpoint** is the template booted at a shape, ready, its
 //! `before_checkpoint` hook run, captured, and the build sandbox ended. A start of the template
@@ -32,13 +45,15 @@ use agentrun_domain::{SandboxClass, SandboxLimits, Size};
 use agentrun_guest_wire::ReclaimGuestRequest;
 use agentrun_guest_wire::operations::{ReclaimResult, ReclaimStep};
 use agentrun_identity::{ArtifactId, OperationId, SandboxId, SemanticDigest, TenantId, Uuid};
-use agentrun_node_store::WriterUse;
-use agentrun_vmm_driver::Driver;
+use agentrun_node_store::{SandboxRole, WriterUse};
+use agentrun_vmm_driver::{Disposition, Driver, ShedRequest};
+use agentrun_vmm_ir::{OverlayTransport, Support};
 use serde::{Deserialize, Serialize};
 use snafu::ResultExt;
 
 use crate::engine::Engine;
-use crate::entry::{CreateRequest, StartSource, live_row};
+use crate::entry::registered::image_transport;
+use crate::entry::{CreateRequest, StartOptions, StartSource, live_row};
 use crate::error::{EngineError, Result, StoreSnafu};
 use crate::restore::guest_failure;
 use crate::subsystems::{CommandEnd, GuestError};
@@ -48,6 +63,54 @@ const KEY_PREFIX: &str = "startup-checkpoint:";
 
 /// The longest step budget the agent wire takes.
 const STEP_BUDGET_MAX: Duration = Duration::from_secs(60);
+
+/// How a startup build's VM maps an overlay root's images.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BuildImages {
+    /// As read-only drives: the node does not lay images out as pmem.
+    Drives,
+    /// As pmem over the decoded files the node holds.
+    Decoded,
+    /// As pmem over the devices that serve them, waiting on no fill.
+    ServedDevices,
+    /// As pmem over the decoded files, once the hydration loop filled every image's objects.
+    Filled,
+}
+
+/// What decides how a startup build maps its images.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImageFacts {
+    /// The node lays an overlay root's images out as pmem, and its VMM attaches pmem.
+    pub pmem: bool,
+    /// The node holds every image decoded once it holds the template.
+    pub every_image_decoded: bool,
+    /// The VMM maps a device the remote process serves as a pmem device.
+    pub pmem_over_served_device: bool,
+}
+
+impl ImageFacts {
+    /// How the build maps its images; one that would fill them first refuses `hydrate: false`.
+    pub fn build_images(self, hydrate: bool) -> Result<BuildImages> {
+        if !self.pmem {
+            return Ok(BuildImages::Drives);
+        }
+        if self.every_image_decoded {
+            return Ok(BuildImages::Decoded);
+        }
+        if self.pmem_over_served_device {
+            return Ok(BuildImages::ServedDevices);
+        }
+        if !hydrate {
+            return Err(EngineError::Unsupported {
+                what: "a startup build with hydrate false: the build fills its images before \
+                       it maps them, and this node's VMM maps no served device"
+                    .to_owned(),
+                location: snafu::location!(),
+            });
+        }
+        Ok(BuildImages::Filled)
+    }
+}
 
 /// The bounds of a startup build's steps between its ready guest and its capture.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -64,6 +127,8 @@ pub struct StartupBuildSettings {
     pub reclaim_steps: Vec<ReclaimStep>,
     /// Each shed step's bound, the stop's included.
     pub reclaim_step_budget: Duration,
+    /// The bound of the backend's shed after the steps.
+    pub shed_bound: Duration,
 }
 
 impl Default for StartupBuildSettings {
@@ -75,6 +140,7 @@ impl Default for StartupBuildSettings {
             trim_budget: Duration::from_millis(1_000),
             reclaim_steps: Vec::new(),
             reclaim_step_budget: Duration::from_millis(5_000),
+            shed_bound: Duration::from_millis(10_000),
         }
     }
 }
@@ -112,6 +178,7 @@ impl StartupBuildSettings {
             reclaim_step_budget: Duration::from_millis(
                 template.startup_reclaim.step_budget_ms.max(1),
             ),
+            shed_bound: Duration::from_millis(template.startup_reclaim.hinting_bound_ms.max(1)),
         })
     }
 }
@@ -193,6 +260,19 @@ fn key(template: &str) -> String {
 }
 
 impl<D: Driver + 'static> Engine<D> {
+    /// This node's facts for how a startup build maps a registered template's images. Its pull
+    /// decodes every image into the decoded store before the VM boots, so it holds each decoded.
+    pub fn startup_image_facts(&self) -> ImageFacts {
+        let matrix = self.core.driver.capabilities();
+        ImageFacts {
+            pmem: image_transport(&self.core.settings) == OverlayTransport::Pmem
+                && matrix.overlay_pmem,
+            every_image_decoded: true,
+            // The node checks its descriptions against every host proof.
+            pmem_over_served_device: matrix.pmem_over_served_device != Support::No,
+        }
+    }
+
     /// The startup checkpoint of `template`, where one was built.
     pub fn startup_checkpoint(&self, template: &str) -> Result<Option<StartupCheckpoint>> {
         self.core.check_alive()?;
@@ -308,7 +388,44 @@ impl<D: Driver + 'static> Engine<D> {
                 }
             }
         }
-        Ok(())
+        if plan.reclaim_steps.is_empty() {
+            return Ok(());
+        }
+        self.backend_shed(sandbox, operation)
+    }
+
+    /// The backend's shed of the build sandbox's free pages, within the plan's shed bound.
+    fn backend_shed(&self, sandbox: SandboxId, operation: OperationId) -> Result<()> {
+        let core = &self.core;
+        let Some(live) = core.live.take(&sandbox) else {
+            return Err(EngineError::recovering(format!(
+                "sandbox {sandbox}: the node does not hold its VM"
+            )));
+        };
+        let started = std::time::Instant::now();
+        let shed = core.driver.shed(
+            operation,
+            &live.vm,
+            ShedRequest {
+                deadline: started + core.settings.startup_build.shed_bound,
+            },
+        );
+        core.live.file(sandbox, live);
+        match shed {
+            Ok(()) => {
+                tracing::info!(%sandbox, took_ms = started.elapsed().as_millis(), "the backend shed the build's free pages");
+                Ok(())
+            }
+            Err(error) if error.disposition() == Disposition::NotApplied => {
+                tracing::info!(%sandbox, %error, "the backend did not shed the build's free pages");
+                Ok(())
+            }
+            Err(source) => Err(EngineError::Driver {
+                operation: "shed the guest's free pages",
+                source,
+                location: snafu::location!(),
+            }),
+        }
     }
 
     /// Builds the startup checkpoint of the held template `template` at `size`: a boot, ready,
@@ -354,7 +471,13 @@ impl<D: Driver + 'static> Engine<D> {
             metadata: std::collections::BTreeMap::new(),
             disk_mib: None,
         };
-        self.create(request)?;
+        self.create_with_options(
+            request,
+            StartOptions {
+                role: Some(SandboxRole::Build),
+                ..StartOptions::default()
+            },
+        )?;
         let captured = self.capture_startup(sandbox, operation, None, true)?;
         let startup = StartupCheckpoint {
             template: template.to_owned(),

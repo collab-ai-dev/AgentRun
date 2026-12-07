@@ -16,6 +16,7 @@
 use std::path::PathBuf;
 
 use agentrun_domain::SandboxLimits;
+use agentrun_vmm_driver::boot_line::{self, BootLine};
 use agentrun_vmm_driver::jail::descriptors::CHILD_FIRST_FD;
 use agentrun_vmm_ir::{
     DeviceLayout, DriveRole, DriveSlot, GuestOs, PmemRole, PmemSlot, Root, VmDescription,
@@ -187,9 +188,14 @@ pub fn drive_request(
 
 /// The kernel arguments the device layout fixes, after the node's base: the init, the root and
 /// the disk access time; `maxcpus` of a resizable VM; the hot-plug state of a VM whose memory
-/// grows; the overlay's lower; Android's word. The line, with what Firecracker appends, must fit
-/// its 2,048 bytes.
-pub fn kernel_command_line(description: &VmDescription, base: &str) -> Result<String> {
+/// grows; the overlay's lower; Android's word; then the node's own words of `line` (reclaim,
+/// page reporting, the kernel features it turns off). The line, with what Firecracker appends,
+/// must fit its 2,048 bytes.
+pub fn kernel_command_line(
+    description: &VmDescription,
+    base: &str,
+    line: &BootLine,
+) -> Result<String> {
     let spec = description.spec();
     let layout = description.layout();
     let mut words: Vec<String> = base.split_ascii_whitespace().map(str::to_string).collect();
@@ -224,6 +230,7 @@ pub fn kernel_command_line(description: &VmDescription, base: &str) -> Result<St
     if spec.runtime.os == GuestOs::Android {
         words.push("agentrun_android=1".into());
     }
+    words.extend(boot_line::node_words(description, base, line));
     let line = words.join(" ");
     if line.len() + FIRECRACKER_ROOT_SUFFIX.len() + 1 > MAX_CMDLINE_BYTES {
         return Err(FirecrackerError::refused(format!(
@@ -240,6 +247,8 @@ pub struct BootInputs<'a> {
     pub description: &'a VmDescription,
     pub kernel: &'a str,
     pub boot_args: &'a str,
+    /// What the line takes from the node after the layout's words.
+    pub boot_line: BootLine,
     /// The pinned CPU template's body, where the node qualified a catalog.
     pub cpu_template: Option<&'a serde_json::Value>,
     pub track_dirty_pages: bool,
@@ -275,7 +284,7 @@ pub fn boot_calls(
     }
     calls.push(ApiCall::BootSource(BootSource {
         kernel_image_path: inputs.kernel.to_string(),
-        boot_args: kernel_command_line(description, inputs.boot_args)?,
+        boot_args: kernel_command_line(description, inputs.boot_args, &inputs.boot_line)?,
     }));
     for slot in layout.drives() {
         let engine = drive_engine(slot, inputs.drives.raw_engine, is_delta);

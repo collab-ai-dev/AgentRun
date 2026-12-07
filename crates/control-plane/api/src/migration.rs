@@ -445,6 +445,7 @@ impl ApiService {
             Err(error) => Some((internal::MigrationReason::SourceFailed, error.to_string())),
         };
         if let Some((reason, message)) = refused {
+            tracing::warn!(sandbox = %p.sandbox, source = %p.source.node_id, ?reason, %message, "a migration's source refused its handoff");
             self.release_inbound(&p.target, p.sandbox, p.operation)
                 .await;
             self.fail_migration(p.operation, reason, Some(outcome_here), &message)
@@ -961,6 +962,27 @@ impl ApiService {
         let source = self
             .ready_source(&recovery.artifact_id, sandbox, Some(&recovery.peers))
             .await?;
+        // A checkpoint only its peers hold restores from the closure the target holds: the
+        // plan's target holds it since the commit (its hold answers at once), and a later
+        // candidate imports it now from a holder.
+        if let Some(held) = &source.held {
+            let hold = internal::NodeArtifactHoldRequest {
+                migration_id: recovery.migration_id,
+                sandbox_id: sandbox.to_string(),
+                tenancy: attempt.tenancy.clone(),
+                held: held.clone(),
+                deadline_at: u64::try_from(attempt.lease_until).unwrap_or(0),
+            };
+            self.client()
+                .verb::<internal::NodeArtifactHoldResult>(
+                    target,
+                    Method::POST,
+                    &format!("/internal/v1/artifacts/{}:hold", held.artifact_id),
+                    Some(encode("closure hold", &hold)?),
+                    NODE_CALL,
+                )
+                .await?;
+        }
         let plan = &recovery.restore_plan;
         let (resume_mode, restore_spec) = match &recovery.anchor {
             internal::SandboxAnchor::ActiveAnchor(a) => (

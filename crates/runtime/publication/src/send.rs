@@ -169,12 +169,13 @@ pub async fn send<O: PublicationOrigin, R: CopyRegistry>(
 /// The `send` step of a handoff: no byte goes to the origin. The closure the encode laid out
 /// stays in the publication store, and the canonical root (each object's copy minted once and
 /// kept in the plan, so a step sent again answers the same root) is kept where the node's range
-/// provider reads roots. Answers the root's name.
+/// provider reads roots. Answers the root's name and every copy it binds: what the export
+/// holds in the store.
 pub fn hold_for_peers(
     store: &PublicationStore,
     journal: &StepJournal,
     order: &SendOrder,
-) -> Result<agentrun_identity::ObjectDigest> {
+) -> Result<(agentrun_identity::ObjectDigest, Vec<SentCopy>)> {
     let artifact = order.artifact_id;
     let Some(encoded) = EncodedPublication::read(store, &artifact)? else {
         return GoneSnafu {
@@ -227,7 +228,8 @@ pub fn hold_for_peers(
         }
     };
     let root = build_root(store, &encoded, &plan)?;
-    store.keep_root(&artifact, &root)
+    let kept = store.keep_root(&artifact, &root)?;
+    Ok((kept, plan.copies))
 }
 
 /// The send's plan: the kept one where it publishes this manifest, its reused copies asked

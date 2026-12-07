@@ -722,6 +722,8 @@ pub struct LinuxAppHost {
     pub births: crate::spawn::Births,
     /// What a spawn needs beside its request.
     pub launcher: crate::spawn::Launcher,
+    /// The agent's own sentry, in a sentry guest: the application runs in it.
+    pub sentry: Option<crate::sentry::AgentSentry>,
 }
 
 /// The execution IDs of the application's launches: apart from the core's.
@@ -744,20 +746,9 @@ impl AppHost for LinuxAppHost {
             confinement: command.confinement,
             oom_score_adj: command.oom_score_adj,
         };
-        let launcher = self.launcher.clone();
-        let on_birth = launcher.clone();
-        let started = self
-            .births
-            .run(move || crate::spawn::start_blocking(&on_birth, spec));
+        let started = crate::spawn::start(&self.births, &self.launcher, self.sentry.as_ref(), spec);
         Box::pin(async move {
-            let spawned = match started.await {
-                Some(Ok(started)) => crate::spawn::drive(&launcher, started),
-                Some(Err(error)) => Err(error),
-                None => {
-                    return Err(agentrun_agent_core::internal("the birth threads stopped"));
-                }
-            }
-            .map_err(|error| error.error)?;
+            let spawned = started.await.map_err(|error| error.error)?;
             drop(spawned.input);
             for (_, mut output) in spawned.outputs {
                 tokio::spawn(async move {

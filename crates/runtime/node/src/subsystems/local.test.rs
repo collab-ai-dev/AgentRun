@@ -206,7 +206,14 @@ fn a_pause_seals_into_a_hold_and_a_restore_lays_a_new_writer_over_it() {
     let saved = VmDescription::new(spec.clone()).unwrap();
     let laid = fixture
         .assembly
-        .lay_out_restore(sandbox, ExecutionGeneration(2), &capture.dir, &saved, None)
+        .lay_out_restore(
+            sandbox,
+            ExecutionGeneration(2),
+            &capture.dir,
+            &saved,
+            None,
+            crate::flat::PlannedMemory::default(),
+        )
         .unwrap();
     let run = fixture.assembly.run_dir(sandbox, ExecutionGeneration(2));
     let writer = root_writer(&laid.spec);
@@ -236,6 +243,63 @@ fn a_pause_seals_into_a_hold_and_a_restore_lays_a_new_writer_over_it() {
 }
 
 #[test]
+fn a_restore_over_a_flat_memory_image_links_it_by_its_id_and_maps_it() {
+    use std::os::unix::fs::MetadataExt;
+    let fixture = fixture();
+    let sandbox = sandbox();
+    let spec = fixture.boot(sandbox, 1);
+    fixture
+        .assembly
+        .launched(sandbox, ExecutionGeneration(1), backend(1));
+    let capture = fixture.capture("cp-flat", &spec, CaptureForm::Ends);
+    fixture.assembly.seal(sandbox, &capture).unwrap();
+    fixture.assembly.release(sandbox, backend(1)).unwrap();
+    let image = fixture.dir.path().join("flat.img");
+    fs::write(&image, vec![0u8; 4096]).unwrap();
+    let mapped = crate::flat::MappedImage {
+        remote: None,
+        under_hold: false,
+        id: crate::flat::ImageId::new(),
+        image: image.clone(),
+        read_first: Vec::new(),
+        part: None,
+    };
+
+    let saved = VmDescription::new(spec.clone()).unwrap();
+    let laid = fixture
+        .assembly
+        .lay_out_restore(
+            sandbox,
+            ExecutionGeneration(2),
+            &capture.dir,
+            &saved,
+            None,
+            crate::flat::PlannedMemory {
+                image: Some(&mapped),
+                part: None,
+            },
+        )
+        .unwrap();
+    let run = fixture.assembly.run_dir(sandbox, ExecutionGeneration(2));
+    // The run maps the image through a link of its own, one inode with the catalog's file.
+    assert_eq!(laid.memory.image, run.join(mapped.link_name()));
+    assert_eq!(
+        fs::metadata(&laid.memory.image).unwrap().ino(),
+        fs::metadata(&image).unwrap().ino()
+    );
+    // A restart finds the image the VMM maps by the link's name.
+    fixture
+        .assembly
+        .launched(sandbox, ExecutionGeneration(2), backend(2));
+    assert_eq!(fixture.assembly.mapped_image(backend(2)), Some(mapped.id));
+    assert_eq!(fixture.assembly.mapped_image(backend(3)), None);
+    // The release takes the link away; the image stays the catalog's.
+    fixture.assembly.release(sandbox, backend(2)).unwrap();
+    assert_eq!(fixture.assembly.mapped_image(backend(2)), None);
+    assert_eq!(fs::metadata(&image).unwrap().nlink(), 1);
+}
+
+#[test]
 fn a_checkpoint_of_a_run_over_a_served_closure_names_the_closure_and_copies_no_device() {
     let fixture = fixture();
     let sandbox = sandbox();
@@ -249,6 +313,7 @@ fn a_checkpoint_of_a_run_over_a_served_closure_names_the_closure_and_copies_no_d
     let run = fixture.assembly.run_dir(sandbox, ExecutionGeneration(1));
     let closure = crate::subsystems::ServedClosure {
         source: "sha256:source".to_owned(),
+        artifact: None,
         grants: Vec::new(),
         memory: None,
         disks: Vec::new(),
@@ -297,7 +362,14 @@ fn a_snapshot_cuts_the_running_disk_and_a_rollback_restores_the_cut() {
     let saved = VmDescription::new(spec).unwrap();
     let laid = fixture
         .assembly
-        .lay_out_restore(sandbox, ExecutionGeneration(2), &capture.dir, &saved, None)
+        .lay_out_restore(
+            sandbox,
+            ExecutionGeneration(2),
+            &capture.dir,
+            &saved,
+            None,
+            crate::flat::PlannedMemory::default(),
+        )
         .unwrap();
     let rolled = fixture.assembly.run_dir(sandbox, ExecutionGeneration(2));
     assert_eq!(root_writer(&laid.spec), rolled.join(writer_name(drive)));
@@ -333,6 +405,7 @@ fn a_hold_stays_within_its_depth_over_many_pauses() {
                 &capture.dir,
                 &saved,
                 None,
+                crate::flat::PlannedMemory::default(),
             )
             .unwrap()
             .spec;
@@ -348,7 +421,14 @@ fn a_restore_of_a_checkpoint_with_no_hold_is_refused_and_leaves_nothing() {
     let saved = VmDescription::new(spec).unwrap();
     let error = fixture
         .assembly
-        .lay_out_restore(sandbox, ExecutionGeneration(2), &dir, &saved, None)
+        .lay_out_restore(
+            sandbox,
+            ExecutionGeneration(2),
+            &dir,
+            &saved,
+            None,
+            crate::flat::PlannedMemory::default(),
+        )
         .unwrap_err();
     assert!(error.to_string().contains("not held here"), "{error}");
     assert!(
@@ -373,7 +453,14 @@ fn a_flat_closure_is_linked_into_the_run_and_a_writer_laid_over_it() {
     let saved = VmDescription::new(spec).unwrap();
     let laid = fixture
         .assembly
-        .lay_out_restore(sandbox, ExecutionGeneration(2), &dir, &saved, None)
+        .lay_out_restore(
+            sandbox,
+            ExecutionGeneration(2),
+            &dir,
+            &saved,
+            None,
+            crate::flat::PlannedMemory::default(),
+        )
         .unwrap();
     let run = fixture.assembly.run_dir(sandbox, ExecutionGeneration(2));
     assert_eq!(root_writer(&laid.spec), run.join(writer_name(drive)));
@@ -658,6 +745,7 @@ fn a_layered_guest_paused_and_restored_past_the_depth_limit_keeps_a_chain_it_can
                 &capture.dir,
                 &saved,
                 None,
+                crate::flat::PlannedMemory::default(),
             )
             .unwrap()
             .spec;
@@ -767,6 +855,7 @@ fn a_restore_of_fold_at_layers_folds_them_while_the_guest_runs_and_the_next_capt
                 &capture.dir,
                 &saved,
                 None,
+                crate::flat::PlannedMemory::default(),
             )
             .unwrap()
             .spec;
@@ -1046,7 +1135,14 @@ fn a_restore_of_an_image_stands_a_memory_writer_on_the_image_and_takes_layers_af
     let saved = VmDescription::new(spec.clone()).unwrap();
     let laid = fixture
         .assembly
-        .lay_out_restore(sandbox, ExecutionGeneration(2), &capture.dir, &saved, None)
+        .lay_out_restore(
+            sandbox,
+            ExecutionGeneration(2),
+            &capture.dir,
+            &saved,
+            None,
+            crate::flat::PlannedMemory::default(),
+        )
         .unwrap();
     let run = fixture.assembly.run_dir(sandbox, ExecutionGeneration(2));
     let layered = fixture
@@ -1169,7 +1265,14 @@ fn a_node_whose_backend_takes_no_layers_restores_an_image_as_the_image() {
     let saved = VmDescription::new(spec).unwrap();
     fixture
         .assembly
-        .lay_out_restore(sandbox, ExecutionGeneration(2), &capture.dir, &saved, None)
+        .lay_out_restore(
+            sandbox,
+            ExecutionGeneration(2),
+            &capture.dir,
+            &saved,
+            None,
+            crate::flat::PlannedMemory::default(),
+        )
         .unwrap();
     assert!(
         fixture
@@ -1333,6 +1436,7 @@ fn a_checkpoint_that_drops_its_scratch_disks_restores_each_fresh_over_its_base()
             &capture.dir,
             &description,
             None,
+            crate::flat::PlannedMemory::default(),
         )
         .unwrap();
     let run = fixture.assembly.run_dir(sandbox, ExecutionGeneration(2));

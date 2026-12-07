@@ -3824,6 +3824,7 @@ components:
         template_prepare_request: {$ref: "#/components/schemas/NodeTemplatePrepareRequest"}
         template_publish: {$ref: "#/components/schemas/TemplatePublishPlan"}
         migration_on_timeout: {$ref: "#/components/schemas/HandoffOnTimeout"}
+        toolkit_build: {$ref: "#/components/schemas/ToolkitBuildPlan"}
     DataPlaneEndpoint:
       type: object
       additionalProperties: false
@@ -6365,7 +6366,12 @@ components:
         limits: {$ref: "#/components/schemas/SandboxLimits"}
         diagnostics: {$ref: "#/components/schemas/SandboxDiagnosticsRequest"}
         memory_guard: {$ref: "#/components/schemas/SandboxMemoryGuardRequest"}
-        remote_memory: {$ref: "#/components/schemas/RemoteMemoryBackends"}
+        remote_memory:
+          description: The memory backends the start accepts; none where the create's source policy keeps it local.
+          type: array
+          maxItems: 1
+          uniqueItems: true
+          items: {$ref: "#/components/schemas/RemoteMemoryBackend"}
         rootfs: {$ref: "#/components/schemas/RootfsRealizations"}
         archive_target: {$ref: "#/components/schemas/ArchiveTarget"}
         archive_after_secs: {type: integer, format: int64, minimum: 1}
@@ -7255,6 +7261,14 @@ components:
         boot_fingerprint: {$ref: "#/components/schemas/BootFingerprint"}
         origin: {$ref: "#/components/schemas/NodeInstanceKey"}
         operation_id: {$ref: "#/components/schemas/OperationId"}
+    SealedToolkitSource:
+      type: object
+      additionalProperties: false
+      required: [key_id, sealed]
+      description: A toolkit build's whole source (its URL and endpoint with their query and fragment, and its key), sealed under one of the cell's toolkit seal keys and bound to its build's operation, toolkit and tenant. Only a holder of the key opens it.
+      properties:
+        key_id: {type: string, pattern: "^[0-9a-f]{16}$", description: "The key that sealed it: the first 8 bytes of the key's SHA-256, in hex."}
+        sealed: {type: string, minLength: 38, maxLength: 131072, pattern: "^[A-Za-z0-9_-]+$", description: "Unpadded base64url of the 12-byte nonce, then the AES-256-GCM ciphertext of the source's JSON with its 16-byte tag."}
     ServedFrom: {type: string, enum: [warm, snapshot, template]}
     SnapshotReuse:
       type: string
@@ -7829,6 +7843,18 @@ components:
         bytes_per_sec: {type: [integer, "null"], format: int64, minimum: 1}
         operations_per_sec: {type: [integer, "null"], format: int64, minimum: 1}
         burst_secs: {type: integer, format: int32, minimum: 1, maximum: 3600}
+    ToolkitBuildPlan:
+      type: object
+      additionalProperties: false
+      required: [request]
+      description: A toolkit build as its operation records it, so the admin worker can send it again to the node the plan names while that node keeps no result of it.
+      properties:
+        request:
+          description: The build as sent, its source with no key and no query or fragment of its URL or endpoint.
+          $ref: "#/components/schemas/NodeToolkitBuildRequest"
+        sealed_source:
+          description: The whole source, sealed; absent where the API server holds no toolkit seal key. The store erases it when the operation ends.
+          $ref: "#/components/schemas/SealedToolkitSource"
     ToolkitFailRequest:
       type: object
       additionalProperties: false

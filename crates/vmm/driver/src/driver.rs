@@ -101,8 +101,12 @@ pub struct CreateRequest<'a> {
     pub start: StartRequest<'a>,
     /// The guest kernel a kernel-booted guest boots.
     pub kernel: Option<&'a HostPath>,
-    /// The node's base command line; the driver adds what the device layout fixes.
+    /// The node's base command line; the driver adds what the device layout fixes, then the
+    /// words of [`boot_line`](Self::boot_line).
     pub boot_args: &'a str,
+    /// What the line takes from the node after the layout's words: the sandbox class's reclaim
+    /// age and the node's kernel features.
+    pub boot_line: crate::BootLine,
 }
 
 /// Where a restore takes the guest's memory from.
@@ -306,6 +310,14 @@ pub struct RootCut {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BalloonRequest {
     pub target_mib: u64,
+}
+
+/// A shed of a booted guest's free pages, once its own reclaim ran: what a startup build asks
+/// before its capture, so the checkpoint holds fewer pages.
+#[derive(Clone, Copy, Debug)]
+pub struct ShedRequest {
+    /// When the shed gives up: past it, the shed ends what it started and answers `not_applied`.
+    pub deadline: Instant,
 }
 
 /// A checkpoint as its backend describes it.
@@ -648,6 +660,15 @@ pub trait Driver: Send + Sync {
     fn balloon(&self, op: OperationId, vm: &Self::Vm, request: BalloonRequest) -> Result<()> {
         let _ = (op, vm, request);
         unsupported("balloon")
+    }
+
+    /// Sheds a running booted guest's free pages, within the request's deadline. A shed that
+    /// ends short of its goal (its deadline passed, and what it started was ended) answers
+    /// `not_applied`: the guest holds what it held, only more pages; one whose end the driver
+    /// cannot see answers `indeterminate`.
+    fn shed(&self, op: OperationId, vm: &Self::Vm, request: ShedRequest) -> Result<()> {
+        let _ = (op, vm, request);
+        unsupported("shed")
     }
 
     // ---- size

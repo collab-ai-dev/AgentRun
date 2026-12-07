@@ -125,9 +125,13 @@ message Close {
   reserved 5;
 }
 
+// Has one execution's backing of `kind` publish its read record now: a memory
+// device's pages or a root device's blocks, in first-read order. An unspecified
+// kind is the memory backing.
 message FlushMemory {
   string sandbox = 1;
   uint64 execution = 2;
+  BackingKind kind = 3;
 }
 
 message Fill {

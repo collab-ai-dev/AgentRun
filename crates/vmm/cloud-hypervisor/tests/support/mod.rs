@@ -555,6 +555,10 @@ impl LeafControl for FakeLeaf {
         })
     }
 
+    fn anon_bytes(&self) -> std::io::Result<u64> {
+        Ok(48 << 20)
+    }
+
     fn oom_kills(&self) -> std::io::Result<u64> {
         Ok(0)
     }

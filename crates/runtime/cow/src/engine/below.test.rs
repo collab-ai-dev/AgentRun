@@ -18,6 +18,7 @@ fn layer(name: &str) -> Arc<Layer> {
         payload_offset: 0,
         inode: 1,
         name: name.to_owned(),
+        packing: None,
     })
 }
 

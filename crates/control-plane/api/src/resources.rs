@@ -12,6 +12,7 @@ use agentrun_domain::{IdempotencyKey, PageLimit};
 use agentrun_error::PublicCode;
 use agentrun_identity::{DigestRoute, TemplateName, TenantId};
 use agentrun_internal_api::models as internal;
+use agentrun_scheduling::{HoldingFlags, NodeSnapshot};
 use base64::Engine as _;
 use http::{Method, StatusCode};
 
@@ -292,18 +293,103 @@ pub fn template_version(record: &internal::StoreTemplateRecord) -> Result<public
     })
 }
 
-fn distribution(record: &internal::StoreTemplateRecord) -> Result<public::TemplateDistribution> {
+/// The distribution of the template `record` names, with the nodes of `nodes` that hold each
+/// level and settled form of its latest version, from the holdings they last reported.
+fn distribution(
+    record: &internal::StoreTemplateRecord,
+    nodes: &[Arc<NodeSnapshot>],
+) -> Result<public::TemplateDistribution> {
+    let level: Option<public::DistributionLevel> = record
+        .distribution
+        .map(|l| same_shape("distribution level", &l))
+        .transpose()?;
+    let held = Held::of(
+        &record.artifact_id,
+        level,
+        nodes
+            .iter()
+            .map(|node| (node.key.node_id.as_str(), node.holdings.as_ref())),
+    );
     Ok(public::TemplateDistribution {
-        level: record
-            .distribution
-            .map(|l| same_shape("distribution level", &l))
-            .transpose()?,
+        level,
         flat_disk: record.flat_disk,
         flat_memory: record.flat_memory,
-        holders: Vec::new(),
-        flat_disk_nodes: Vec::new(),
-        flat_memory_nodes: Vec::new(),
+        holders: vec![
+            public::DistributionHolders::new(public::DistributionLevel::Head, held.head),
+            public::DistributionHolders::new(public::DistributionLevel::Hot, held.hot),
+            public::DistributionHolders::new(public::DistributionLevel::Disk, held.disk),
+            public::DistributionHolders::new(public::DistributionLevel::Full, held.full),
+        ],
+        flat_disk_nodes: held.flat_disk,
+        flat_memory_nodes: held.flat_memory,
     })
+}
+
+/// The nodes holding each level and settled form of one template, each named once, in order.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Held {
+    /// Its head.
+    head: Vec<String>,
+    /// Its hot data.
+    hot: Vec<String>,
+    /// Its root whole: encoded in the remote plane or realized flat.
+    disk: Vec<String>,
+    /// Its root whole and, asked at `full`, its startup checkpoints' chains whole.
+    full: Vec<String>,
+    /// Its startup checkpoints' disks laid out flat.
+    flat_disk: Vec<String>,
+    /// Its startup checkpoints' memory decoded flat.
+    flat_memory: Vec<String>,
+}
+
+impl Held {
+    /// The nodes of `nodes` (each named with its holdings) holding the template `artifact`, asked
+    /// at `level`. A node states its startup checkpoints warmed by what the level asks of them,
+    /// so only a `full` ask makes a warmed node hold `full`.
+    fn of<'a>(
+        artifact: &str,
+        level: Option<public::DistributionLevel>,
+        nodes: impl IntoIterator<
+            Item = (
+                &'a str,
+                Option<&'a std::collections::BTreeMap<String, HoldingFlags>>,
+            ),
+        >,
+    ) -> Self {
+        let mut sets: [std::collections::BTreeSet<&str>; 6] = Default::default();
+        let full = level == Some(public::DistributionLevel::Full);
+        for (node, holdings) in nodes {
+            let Some(flags) = holdings.and_then(|holdings| holdings.get(artifact)) else {
+                continue;
+            };
+            let whole = flags.encoded || flags.realized;
+            for (index, holds) in [
+                flags.head,
+                flags.hot,
+                whole,
+                whole && flags.hot && full,
+                flags.flat_disk,
+                flags.flat_memory,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if holds {
+                    sets[index].insert(node);
+                }
+            }
+        }
+        let [head, hot, disk, full, flat_disk, flat_memory] =
+            sets.map(|set| set.into_iter().map(str::to_owned).collect());
+        Held {
+            head,
+            hot,
+            disk,
+            full,
+            flat_disk,
+            flat_memory,
+        }
+    }
 }
 
 /// The store-backed resources of the public API.
@@ -1022,9 +1108,10 @@ impl Resources {
         caller: &TenantCaller,
         owner: &str,
         name: &str,
+        nodes: &[Arc<NodeSnapshot>],
     ) -> Result<Answer> {
         let record = self.template(caller, owner, name, None).await?;
-        Answer::ok(&distribution(&record)?)
+        Answer::ok(&distribution(&record, nodes)?)
     }
 
     /// `PUT` (a level) or `DELETE` (a withdrawal) of `/v1/templates/{owner}/{name}/distribution`.
@@ -1035,19 +1122,22 @@ impl Resources {
         name: &str,
         request: Option<public::TemplateDistributionRequest>,
         key: &IdempotencyKey,
+        nodes: &[Arc<NodeSnapshot>],
     ) -> Result<Answer> {
         check_key(DigestRoute::TemplatesDistribution, &request, key)?;
         let template = Self::template_name(owner, name)?;
         if template.tenant() != caller.tenant {
             return Err(not_found("template"));
         }
+        let level: Option<internal::DistributionLevel> = request
+            .as_ref()
+            .map(|r| same_shape("distribution level", &r.level))
+            .transpose()?;
+        let flat_disk = asked_flat_disk(level.as_ref(), request.as_ref().and_then(|r| r.flat_disk));
         let body = internal::StoreTemplateDistribution {
             reader: caller.tenant.to_string(),
-            distribution: request
-                .as_ref()
-                .map(|r| same_shape("distribution level", &r.level))
-                .transpose()?,
-            flat_disk: request.as_ref().and_then(|r| r.flat_disk).unwrap_or(false),
+            distribution: level,
+            flat_disk,
             flat_memory: request
                 .as_ref()
                 .and_then(|r| r.flat_memory)
@@ -1066,8 +1156,17 @@ impl Resources {
             )
             .await?;
         self.read_back().await;
-        Answer::ok(&distribution(&record)?)
+        Answer::ok(&distribution(&record, nodes)?)
     }
+}
+
+/// Whether a distribution at `level` asks a flat disk: as `asked` says where it says, else at
+/// the levels that hold the disk whole (`disk` and `full`).
+fn asked_flat_disk(level: Option<&internal::DistributionLevel>, asked: Option<bool>) -> bool {
+    asked.unwrap_or(matches!(
+        level,
+        Some(internal::DistributionLevel::Disk | internal::DistributionLevel::Full)
+    ))
 }
 
 #[cfg(test)]

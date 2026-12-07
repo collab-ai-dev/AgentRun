@@ -5,12 +5,21 @@
 //! Arguments follow the test harness's: names (substrings) select scenarios, `--exact` matches
 //! them whole, `--skip NAME` leaves one out, `--list` prints the catalog, `--test-threads N`
 //! bounds how many run at once; other flags of the standard harness are accepted and ignored.
+//!
+//! A host that sleeps during a run (a Mac, or the VM a Mac runs) pauses the run and moves its wall
+//! clock on at the wake, so every wall-clock deadline passes at once and every timing is void. A
+//! watcher compares the wall clock with the monotonic clock (which a sleep does not move) every
+//! [`CLOCK_TICK`] and counts each step of the wall clock past [`CLOCK_JUMP`] (a drift, which a VM's
+//! clock shows by a few percent, is no step); the scoreboard records the steps, for the run and
+//! for each scenario. On macOS the runner holds `caffeinate` for its own life, so the host stays
+//! awake while it runs (a closed lid on battery still sleeps).
 
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use parking_lot::Mutex;
 
@@ -24,6 +33,8 @@ pub enum Kind {
     /// Needs a Linux/KVM host: what a mock here would not test of ours.
     NeedsLinux(&'static str),
     /// Runs here once the part of the product it checks is built; the reason names its issue.
+    /// Every scenario of the catalog runs today; the kind stays for the next one that cannot.
+    #[allow(dead_code)]
     Unbuilt(&'static str),
 }
 
@@ -75,6 +86,7 @@ impl Scenario {
     }
 
     /// A scenario that runs here but checks a part of the product not built yet.
+    #[allow(dead_code)]
     pub const fn unbuilt(
         id: &'static str,
         release: &'static str,
@@ -106,6 +118,58 @@ pub struct Verdict {
     pub status: &'static str,
     pub reason: String,
     pub seconds: f64,
+    /// The seconds the wall clock stepped away from the monotonic clock while it ran.
+    pub clock_gap: f64,
+}
+
+/// How often the watcher compares the two clocks.
+pub const CLOCK_TICK: Duration = Duration::from_millis(500);
+
+/// A step of the wall clock away from the monotonic clock within one tick past which it counts:
+/// the host slept, or the wall clock was set.
+pub const CLOCK_JUMP: Duration = Duration::from_secs(2);
+
+/// The milliseconds of every step the watcher counted since the run began.
+static STEPPED_MS: AtomicU64 = AtomicU64::new(0);
+
+/// The seconds the wall clock stepped since the run began.
+fn stepped() -> f64 {
+    STEPPED_MS.load(Ordering::Acquire) as f64 / 1000.0
+}
+
+/// Starts the watcher: every tick, the wall clock's move beyond the monotonic clock's (either
+/// way) counts where it passes [`CLOCK_JUMP`].
+fn watch_clocks() {
+    let _ = std::thread::Builder::new()
+        .name("clock-watcher".to_owned())
+        .spawn(|| {
+            let (mut wall, mut monotonic) = (SystemTime::now(), Instant::now());
+            loop {
+                std::thread::sleep(CLOCK_TICK);
+                let (now_wall, now_monotonic) = (SystemTime::now(), Instant::now());
+                let moved = match now_wall.duration_since(wall) {
+                    Ok(moved) => moved.as_secs_f64(),
+                    Err(back) => -back.duration().as_secs_f64(),
+                };
+                let step = (moved - now_monotonic.duration_since(monotonic).as_secs_f64()).abs();
+                if step > CLOCK_JUMP.as_secs_f64() {
+                    STEPPED_MS.fetch_add((step * 1000.0) as u64, Ordering::AcqRel);
+                }
+                (wall, monotonic) = (now_wall, now_monotonic);
+            }
+        });
+}
+
+/// On macOS, keeps the host awake while this process lives: `caffeinate` waits for its end.
+fn keep_awake() {
+    if cfg!(target_os = "macos") {
+        let _ = std::process::Command::new("caffeinate")
+            .args(["-dims", "-w", &std::process::id().to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
 }
 
 #[derive(Debug, Default)]
@@ -191,6 +255,7 @@ fn message(panic: &(dyn std::any::Any + Send)) -> String {
 /// failure; its thread is left behind, as a hung run's would be.
 fn run_one(scenario: &Scenario, body: fn() -> Outcome) -> Verdict {
     let started = Instant::now();
+    let stepped_before = stepped();
     let (sender, receiver) = mpsc::channel();
     let spawned = std::thread::Builder::new()
         .name(scenario.id.to_owned())
@@ -208,6 +273,14 @@ fn run_one(scenario: &Scenario, body: fn() -> Outcome) -> Verdict {
             Ok(Ok(Err(reason))) if reason.starts_with(crate::real::SIM_ONLY) => {
                 ("sim-only", reason[crate::real::SIM_ONLY.len()..].to_owned())
             }
+            Ok(Ok(Err(reason))) if reason.starts_with(crate::real::REAL_ONLY) => (
+                "needs-linux",
+                reason[crate::real::REAL_ONLY.len()..].to_owned(),
+            ),
+            Ok(Ok(Err(reason))) if reason.starts_with(crate::real::NEEDS_HOST) => (
+                "needs-host",
+                reason[crate::real::NEEDS_HOST.len()..].to_owned(),
+            ),
             Ok(Ok(Err(reason))) => ("fail", reason),
             Ok(Err(panic)) => ("fail", format!("panicked: {}", message(&*panic))),
             Err(_) => (
@@ -226,6 +299,7 @@ fn run_one(scenario: &Scenario, body: fn() -> Outcome) -> Verdict {
         status,
         reason,
         seconds: started.elapsed().as_secs_f64(),
+        clock_gap: stepped() - stepped_before,
     }
 }
 
@@ -233,7 +307,7 @@ fn json_text(text: &str) -> String {
     serde_json::Value::String(text.to_owned()).to_string()
 }
 
-fn write_scoreboard(path: &PathBuf, verdicts: &[Verdict]) -> std::io::Result<()> {
+fn write_scoreboard(path: &PathBuf, verdicts: &[Verdict], clock_gap: f64) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -247,23 +321,29 @@ fn write_scoreboard(path: &PathBuf, verdicts: &[Verdict]) -> std::io::Result<()>
     let mut text = String::from("{\n");
     text.push_str(&format!("  \"host\": {},\n", json_text(&host)));
     text.push_str(&format!(
-        "  \"counts\": {{\"pass\": {}, \"fail\": {}, \"needs-linux\": {}, \"sim-only\": {}, \"unbuilt\": {}}},\n",
+        "  \"clock_gap\": {clock_gap:.2},\n  \"clock_jumped\": {},\n",
+        clock_gap > 0.0
+    ));
+    text.push_str(&format!(
+        "  \"counts\": {{\"pass\": {}, \"fail\": {}, \"needs-linux\": {}, \"needs-host\": {}, \"sim-only\": {}, \"unbuilt\": {}}},\n",
         count("pass"),
         count("fail"),
         count("needs-linux"),
+        count("needs-host"),
         count("sim-only"),
         count("unbuilt")
     ));
     text.push_str("  \"scenarios\": [\n");
     for (at, verdict) in verdicts.iter().enumerate() {
         text.push_str(&format!(
-            "    {{\"scenario\": {}, \"release\": {}, \"title\": {}, \"status\": {}, \"reason\": {}, \"seconds\": {:.2}}}{}\n",
+            "    {{\"scenario\": {}, \"release\": {}, \"title\": {}, \"status\": {}, \"reason\": {}, \"seconds\": {:.2}, \"clock_gap\": {:.2}}}{}\n",
             json_text(verdict.id),
             json_text(verdict.release),
             json_text(verdict.title),
             json_text(verdict.status),
             json_text(&verdict.reason),
             verdict.seconds,
+            verdict.clock_gap,
             if at + 1 == verdicts.len() { "" } else { "," }
         ));
     }
@@ -300,6 +380,8 @@ pub fn main(catalog: Vec<Scenario>) -> ! {
         })
         .unwrap_or(2)
         .max(1);
+    keep_awake();
+    watch_clocks();
     println!("\nrunning {} tests", chosen.len());
     let verdicts: Arc<Mutex<Vec<Verdict>>> = Arc::default();
     let queue: Arc<Mutex<std::collections::VecDeque<Scenario>>> =
@@ -321,6 +403,7 @@ pub fn main(catalog: Vec<Scenario>) -> ! {
                             status: "needs-linux",
                             reason: reason.to_owned(),
                             seconds: 0.0,
+                            clock_gap: 0.0,
                         },
                         Kind::Unbuilt(reason) => Verdict {
                             id: scenario.id,
@@ -329,6 +412,7 @@ pub fn main(catalog: Vec<Scenario>) -> ! {
                             status: "unbuilt",
                             reason: reason.to_owned(),
                             seconds: 0.0,
+                            clock_gap: 0.0,
                         },
                         Kind::Run(body) => run_one(&scenario, body),
                     };
@@ -339,6 +423,9 @@ pub fn main(catalog: Vec<Scenario>) -> ! {
                             format!("ignored, simulated backend only: {}", verdict.reason)
                         }
                         "unbuilt" => format!("ignored, not built yet: {}", verdict.reason),
+                        "needs-host" => {
+                            format!("ignored, needs a larger host: {}", verdict.reason)
+                        }
                         _ => format!("ignored, needs Linux/KVM: {}", verdict.reason),
                     };
                     let mut out = std::io::stdout().lock();
@@ -358,7 +445,12 @@ pub fn main(catalog: Vec<Scenario>) -> ! {
     let passed = verdicts.iter().filter(|v| v.status == "pass").count();
     let linux = verdicts
         .iter()
-        .filter(|v| matches!(v.status, "needs-linux" | "sim-only" | "unbuilt"))
+        .filter(|v| {
+            matches!(
+                v.status,
+                "needs-linux" | "needs-host" | "sim-only" | "unbuilt"
+            )
+        })
         .count();
     if !failed.is_empty() {
         println!("\nfailures:\n");
@@ -370,8 +462,14 @@ pub fn main(catalog: Vec<Scenario>) -> ! {
             println!("    {}", verdict.id);
         }
     }
+    let clock_gap = stepped();
+    if clock_gap > 0.0 {
+        println!(
+            "\nthe wall clock stepped {clock_gap:.0} s away from the monotonic clock: the host slept or its clock was set during the run, so its timings and wall-clock deadlines are void; the scoreboard marks the scenarios it reached"
+        );
+    }
     let path = scoreboard_path();
-    match write_scoreboard(&path, &verdicts) {
+    match write_scoreboard(&path, &verdicts, clock_gap) {
         Ok(()) => println!("\nscoreboard: {}", path.display()),
         Err(error) => println!(
             "\nthe scoreboard was not written to {}: {error}",

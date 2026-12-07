@@ -55,6 +55,10 @@ pub(crate) struct Shared<D: Driver + 'static> {
     pub(crate) holds: crate::mobility::HoldFlights,
     /// The startup builds this process started.
     pub(crate) prepares: Arc<crate::prepare::StartupBuilds>,
+    /// The startup checkpoints of the accepted template targets, and their lay-out.
+    pub(crate) startups: Arc<crate::startups::PushedStartups>,
+    /// The distribution owner of pushed templates.
+    pub(crate) templates: Arc<crate::distribution::PushedTemplates>,
 }
 
 impl<D: Driver + 'static> Shared<D> {
@@ -84,6 +88,12 @@ impl<D: Driver + 'static> Shared<D> {
             actor: Some(Arc::clone(&self.actor)),
             mount_plane: self.settings.mount_plane.clone(),
             holdings: self.settings.templates.clone(),
+            startups: Some(Arc::clone(&self.startups)),
+            range_provider: self
+                .settings
+                .range_inventory
+                .clone()
+                .map(|source| (source, self.settings.peer_endpoint.clone())),
         };
         let snapshot = self
             .run(LaneKind::Reads, move |engine| {
@@ -148,6 +158,35 @@ impl<D: Driver + 'static> Clone for NodeApi<D> {
         NodeApi {
             shared: Arc::clone(&self.shared),
         }
+    }
+}
+
+/// The interfaces of a node, held without keeping them alive: what a part of the engine keeps,
+/// since the interfaces keep the engine.
+pub struct WeakNodeApi<D: Driver + 'static> {
+    shared: std::sync::Weak<Shared<D>>,
+}
+
+impl<D: Driver + 'static> Clone for WeakNodeApi<D> {
+    fn clone(&self) -> Self {
+        WeakNodeApi {
+            shared: std::sync::Weak::clone(&self.shared),
+        }
+    }
+}
+
+impl<D: Driver + 'static> std::fmt::Debug for WeakNodeApi<D> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WeakNodeApi")
+            .field("alive", &(self.shared.strong_count() > 0))
+            .finish()
+    }
+}
+
+impl<D: Driver + 'static> WeakNodeApi<D> {
+    /// The interfaces, while the process still holds them.
+    pub fn upgrade(&self) -> Option<NodeApi<D>> {
+        self.shared.upgrade().map(|shared| NodeApi { shared })
     }
 }
 
@@ -217,6 +256,8 @@ impl<D: Driver + 'static> NodeApi<D> {
                 targets: parking_lot::Mutex::new(crate::targets::Targets::default()),
                 holds: crate::mobility::HoldFlights::default(),
                 prepares: crate::prepare::StartupBuilds::new(),
+                startups: crate::startups::PushedStartups::new(),
+                templates: crate::distribution::PushedTemplates::new(),
             }),
         })
     }
@@ -224,6 +265,13 @@ impl<D: Driver + 'static> NodeApi<D> {
     /// The engine.
     pub fn engine(&self) -> &Engine<D> {
         &self.shared.engine
+    }
+
+    /// A handle on these interfaces that does not keep them alive.
+    pub fn downgrade(&self) -> WeakNodeApi<D> {
+        WeakNodeApi {
+            shared: Arc::downgrade(&self.shared),
+        }
     }
 
     /// Whether the node states a peer endpoint to its cell: the endpoint its handoffs' targets

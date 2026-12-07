@@ -643,7 +643,14 @@ async fn a_busy_or_failing_peer_is_passed_over() {
     let ObjectName::Content(digest) = other.name else {
         unreachable!()
     };
-    assert_eq!(rig2.engine.discovery().lock().interests(), vec![digest]);
+    let interests = rig2.engine.discovery().lock().interests();
+    assert_eq!(
+        interests
+            .iter()
+            .map(|interest| (interest.digest, interest.blob.clone()))
+            .collect::<Vec<_>>(),
+        vec![(digest, other.name.to_string())]
+    );
 }
 
 #[tokio::test(start_paused = true)]

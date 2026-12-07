@@ -41,6 +41,17 @@ use crate::subsystems::{PublicationReads, ResolvedTemplate, TemplateHooks};
 /// The most images a root names besides itself: 4 layers and an image of metadata.
 const MAX_IMAGES: usize = 5;
 
+/// How a template's VM attaches its overlay root's images: as pmem devices where the node
+/// decided `lower_dax`, otherwise as read-only drives. A node lays a template out only over
+/// images it holds decoded, so the decision alone chooses.
+pub(crate) fn image_transport(settings: &crate::settings::EngineSettings) -> OverlayTransport {
+    if settings.lower_dax {
+        OverlayTransport::Pmem
+    } else {
+        OverlayTransport::Block
+    }
+}
+
 /// A file of the tools pool a version pins: a tools image or a kernel, by digest.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PoolPin {
@@ -333,9 +344,10 @@ pub fn read_registered(
 
 /// Where the decoded store holds the flat image of `document`.
 pub(crate) fn decoded_path(data_dir: &Path, document: &DiskChainDocument) -> PathBuf {
-    data_dir
-        .join("decoded")
-        .join(format!("{}.img", document.assembly_digest()).replace(':', "-"))
+    crate::subsystems::chain_documents::decoded_image(
+        data_dir,
+        document.assembly_digest().as_bytes(),
+    )
 }
 
 /// Points each overlay image of a restored run at this node's decoded store: a checkpoint names
@@ -358,6 +370,26 @@ pub(crate) fn localize_overlay(overlay: Option<&mut OverlayStack>, data_dir: &Pa
         if let Ok(path) = HostPath::from_path(&local) {
             image.path = path;
         }
+    }
+}
+
+/// Points a restored run's tools drive at this node's tools pool: a checkpoint names the image
+/// where the node that captured it pooled it, and every node pools a tools image under its own
+/// data directory by its digest. An image this node does not pool is left as named.
+pub(crate) fn localize_tools(tools: &mut ToolsDrive, data_dir: &Path) {
+    let pin = PoolPin {
+        digest: tools.image.digest,
+        size: tools.image.size_bytes,
+        copy: None,
+    };
+    let local = pin.path(data_dir);
+    let pooled = std::fs::metadata(&local)
+        .is_ok_and(|meta| meta.is_file() && meta.len() == tools.image.size_bytes);
+    if local.as_path() == tools.image.path.as_path() || !pooled {
+        return;
+    }
+    if let Ok(path) = HostPath::from_path(&local) {
+        tools.image.path = path;
     }
 }
 
@@ -490,7 +522,7 @@ impl<D: Driver + 'static> Engine<D> {
                 let overlay = OverlayStack {
                     images,
                     direct: direct.clone(),
-                    transport: OverlayTransport::Block,
+                    transport: image_transport(&core.settings),
                 };
                 (runtime, RootLayout::OverlayUpper, Some(overlay), kernel)
             }

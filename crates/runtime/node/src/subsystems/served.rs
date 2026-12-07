@@ -6,17 +6,18 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use agentrun_artifact_format::DiskChainDocument;
 use agentrun_chains::{ExpectedDevice, VmDir, bind_device};
 use agentrun_error::BoxError;
 use agentrun_identity::{BackendId, ExecutionGeneration, SandboxId};
 use agentrun_node_channel::records::RecordVersion;
 use agentrun_node_channel::records::backing::{
-    MemoryBackingSpec, MemoryDeviceSpec, Playback, RootfsBackingSpec,
+    DevicePart, MemoryBackingSpec, MemoryDeviceSpec, Playback, RootfsBackingSpec,
 };
 use ahash::AHashMap;
 use parking_lot::Mutex;
 
-use crate::subsystems::assembly::{ServedClosure, ServedDisk};
+use crate::subsystems::assembly::{RunningClosure, ServedClosure, ServedDisk};
 use crate::subsystems::backings::{BackingHold, BackingKind, ServedBackings};
 
 /// The queues of a memory device a restore asks for.
@@ -30,11 +31,37 @@ pub const FAULT_DEADLINE_MS: u64 = 30_000;
 /// The pages a memory device's playback warms at most (1 GiB).
 pub const PLAYBACK_BUDGET_PAGES: u64 = (1 << 30) / 4096;
 
+/// A part a run's memory device presents: generations `first` to `last` of the closure's memory
+/// chain, over `base` where the run maps a base of its own, else over the device of the
+/// generations below the part that the part's device presents.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PartOpen {
+    /// The chain's first generation the part holds.
+    pub first: u32,
+    /// Its last: the chain's newest.
+    pub last: u32,
+    /// The base the run maps under the part.
+    pub base: Option<PathBuf>,
+}
+
+/// The nodes of a run's memory devices.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MemoryNodes {
+    /// The device: the whole chain's, or a part's.
+    pub node: PathBuf,
+    /// A part's descriptor as the remote process wrote it.
+    pub descriptor: Option<PathBuf>,
+    /// The device of the generations below a part, where its device presents them.
+    pub base: Option<PathBuf>,
+}
+
 /// What one run stands on.
 #[derive(Debug, Default)]
 struct ServedRun {
     memory: Option<(u64, PathBuf, Box<dyn BackingHold>)>,
     roots: Vec<(u32, u64, Box<dyn BackingHold>)>,
+    /// The closure its backings serve.
+    closure: Option<Arc<ServedClosure>>,
 }
 
 /// The runs that stand on backings, by sandbox and generation, and the VMM each one runs in.
@@ -59,6 +86,55 @@ impl ServedRuns {
         self.backings.serves()
     }
 
+    /// The read record of the memory device the run of `sandbox` at `generation` stands on, as
+    /// its backing publishes it now; none where the run stands on no memory device or the
+    /// device keeps no record.
+    pub(crate) fn memory_reads(
+        &self,
+        sandbox: SandboxId,
+        generation: ExecutionGeneration,
+    ) -> Result<Option<agentrun_node_channel::records::backing::MemoryReadRecord>, BoxError> {
+        let stands = self
+            .runs
+            .lock()
+            .get(&(sandbox, generation.0))
+            .is_some_and(|run| run.memory.is_some());
+        if !stands {
+            return Ok(None);
+        }
+        self.backings.memory_reads(sandbox, generation.0)
+    }
+
+    /// The read record of the root device the run of `sandbox` at `generation` stands on, as
+    /// its backing publishes it now; none where the run stands on no root device or the device
+    /// keeps no record.
+    pub(crate) fn disk_reads(
+        &self,
+        sandbox: SandboxId,
+        generation: ExecutionGeneration,
+    ) -> Result<Option<agentrun_node_channel::records::backing::DiskReadRecord>, BoxError> {
+        let stands = self
+            .runs
+            .lock()
+            .get(&(sandbox, generation.0))
+            .is_some_and(|run| !run.roots.is_empty());
+        if !stands {
+            return Ok(None);
+        }
+        self.backings.disk_reads(sandbox, generation.0)
+    }
+
+    /// The generation of the one run of `sandbox` that stands on a root device, where one does.
+    pub(crate) fn root_run(&self, sandbox: SandboxId) -> Option<ExecutionGeneration> {
+        let runs = self.runs.lock();
+        let mut standing = runs
+            .iter()
+            .filter(|((of, _), run)| *of == sandbox && !run.roots.is_empty())
+            .map(|((_, generation), _)| ExecutionGeneration(*generation));
+        let one = standing.next()?;
+        standing.next().is_none().then_some(one)
+    }
+
     /// Opens the memory backing of `closure` for the run of `sandbox` at `generation`; answers
     /// the memory device's node.
     pub(crate) fn open_memory(
@@ -66,7 +142,9 @@ impl ServedRuns {
         sandbox: SandboxId,
         generation: ExecutionGeneration,
         closure: &ServedClosure,
-    ) -> Result<Option<PathBuf>, BoxError> {
+        playback: Playback,
+        part: Option<&PartOpen>,
+    ) -> Result<Option<MemoryNodes>, BoxError> {
         let Some(chain) = &closure.memory else {
             return Ok(None);
         };
@@ -79,6 +157,7 @@ impl ServedRuns {
             manifest: chain.manifest.clone(),
             source: closure.source.clone(),
             tenant_id: sandbox.tenant(),
+            artifact: closure.artifact,
             grants: closure.grants.clone(),
             listener_path: PathBuf::new(),
             state_dir: PathBuf::new(),
@@ -90,24 +169,50 @@ impl ServedRuns {
                 queue_depth: MEMORY_DEVICE_DEPTH,
                 max_io_bytes: MEMORY_DEVICE_IO_BYTES,
                 resume: None,
-                part: None,
-                base: None,
+                part: part.map(|part| DevicePart {
+                    chain: chain.document.to_string(),
+                    first: part.first,
+                    last: part.last,
+                }),
+                base: part.and_then(|part| part.base.clone()),
             }),
-            playback: Playback::default(),
+            playback,
             playback_install: None,
             playback_budget_pages: PLAYBACK_BUDGET_PAGES,
         })?;
-        let node = served.node.clone();
+        let nodes = MemoryNodes {
+            node: served.node.clone(),
+            descriptor: served.descriptor,
+            base: served.base,
+        };
+        let mut runs = self.runs.lock();
+        let run = runs.entry((sandbox, generation.0)).or_default();
+        run.memory = Some((served.backing, served.node, served.hold));
+        run.closure.get_or_insert_with(|| Arc::new(closure.clone()));
+        Ok(Some(nodes))
+    }
+
+    /// Each run that stands on backings, with the closure they serve, whether it maps the
+    /// memory device, and the drives of its root devices.
+    pub(crate) fn running_closures(&self) -> Vec<RunningClosure> {
         self.runs
             .lock()
-            .entry((sandbox, generation.0))
-            .or_default()
-            .memory = Some((served.backing, served.node, served.hold));
-        Ok(Some(node))
+            .iter()
+            .filter_map(|((sandbox, _), run)| {
+                run.closure.as_ref().map(|closure| RunningClosure {
+                    sandbox: *sandbox,
+                    closure: Arc::clone(closure),
+                    memory: run.memory.is_some(),
+                    drives: run.roots.iter().map(|(drive, _, _)| *drive).collect(),
+                })
+            })
+            .collect()
     }
 
     /// Opens the root backing of `disk` for the run of `sandbox` at `generation`, binds its
-    /// device into `vm` as the drive's base and answers the base for the drive's writer.
+    /// device into `vm` as the drive's base and answers the base for the drive's writer. The
+    /// descriptor names the assembly of the chain the device serves; a manifest that does not
+    /// decode as a disk chain names its own digest.
     pub(crate) fn open_disk(
         &self,
         vm: &VmDir,
@@ -125,6 +230,7 @@ impl ServedRuns {
             manifest: disk.chain.manifest.clone(),
             source: closure.source.clone(),
             tenant_id: sandbox.tenant(),
+            artifact: closure.artifact,
             grants: closure.grants.clone(),
             owner_path: PathBuf::new(),
             playback_budget_bytes: 0,
@@ -133,6 +239,9 @@ impl ServedRuns {
             lowers: Vec::new(),
             device_root: None,
         })?;
+        let content = DiskChainDocument::decode(disk.chain.manifest.as_bytes())
+            .map(|document| *document.assembly_digest().as_bytes())
+            .unwrap_or(*disk.chain.document.as_bytes());
         let bound = bind_device(
             vm,
             disk.drive,
@@ -142,15 +251,15 @@ impl ServedRuns {
                 size: served.device.size,
                 disk_sequence: served.device.disk_sequence,
             },
-            *disk.chain.document.as_bytes(),
+            content,
         );
         let backing = served.backing;
-        self.runs
-            .lock()
-            .entry((sandbox, generation.0))
-            .or_default()
-            .roots
-            .push((disk.drive, backing, served.hold));
+        {
+            let mut runs = self.runs.lock();
+            let run = runs.entry((sandbox, generation.0)).or_default();
+            run.roots.push((disk.drive, backing, served.hold));
+            run.closure.get_or_insert_with(|| Arc::new(closure.clone()));
+        }
         bound.map_err(BoxError::new)
     }
 
@@ -206,6 +315,12 @@ impl ServedRuns {
         if let Some((sandbox, execution)) = self.by_backend.lock().remove(&backend_id) {
             self.close_run(sandbox, execution);
         }
+    }
+
+    /// Whether the run of `sandbox` at `generation` holds backings it opened: from its layout
+    /// until its VMM exits or its start unwinds, whatever its row's state.
+    pub(crate) fn holds(&self, sandbox: SandboxId, generation: ExecutionGeneration) -> bool {
+        self.runs.lock().contains_key(&(sandbox, generation.0))
     }
 
     /// Whether a backing of the run of `sandbox` at `generation` ended.

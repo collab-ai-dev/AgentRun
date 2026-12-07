@@ -75,15 +75,20 @@ and a held capture taken after rounds holds only the pages written since the las
 carries would lose their pages. **Meanwhile**: the publisher states whether it carries rounds (`Publication::encodes_rounds`); a
 handoff takes rounds only where it does and its closure goes to its peers, and every other handoff takes none and its stop
 captures every page. The node's rounds (harvest, root cut, encode seam, `archives:handoff-round`, the stop rules, give back,
-record and recovery) run against a publisher that encodes them; the remote process's encode of a round and of the stop over the
-rounds' chain is still open.
+record and recovery) run against a publisher that encodes them, and the remote process encodes each round and the stop over the
+rounds' chain ([where the rounds are encoded](#where-the-rounds-are-encoded)).
 
 ### Smaller readings of the rounds
 
 - The rounds run after the guest's `before_checkpoint` hook and before the `pausing` commit, so the hook's writes are in the
   rounds; rounds that abort run `source_resumed`, as an aborted hook does.
 - A round's target fetch that fails (the cell or the target refused it, or no answer came) is a round that failed: every round is
-  given back and the stop captures every page, rather than failing the move. Rounds that cannot be given back refuse the capture:
+  given back and the stop captures every page, rather than failing the move.
+- A peer answers `busy` to a caller its view of the members does not name yet; the view trails the cell by a refresh (asked
+  every 2 s), so a target whose node joined moments ago meets it. **Reading taken**: a round's fetch has no other holder, so its
+  chain document is asked again while answered busy, the pause doubling from 100 ms to 1 s, for at most 5 s and never past the
+  fetch's deadline (its objects' range reads already ask again until the deadline). A closure's import from a holder does not:
+  the next holder, then the origin, is tried, and a busy holder that held the import to its deadline would starve them. Rounds that cannot be given back refuse the capture:
   the guest runs on and the migration is told `source_failed`, `running_on_source`.
 - A root cut a driver refuses as unsupported (the root is no local chain) ends the cuts and the rounds go on; any other refusal is
   read as no room in the root's chain and ends the rounds `deepest`. Each cut takes an operation of its own, since a driver names
@@ -98,18 +103,53 @@ rounds' chain is still open.
 
 [node/memory/capture.md](../node/memory/capture.md#rounds) encodes each round as one more generation over the round before. It
 encodes the first round over the chain the guest was paged from, over its lineage's chain, or over the chain of no page
-written for a booted guest. A running node does not name the chain a restored guest was paged from. **Reading taken**: only
-a guest whose memory is a booted guest's takes rounds: a boot of a template, served neither from a warm stock nor from a
-checkpoint, and never paused since. Its first round holds every page it wrote since it booted, so it is encoded as a seed in
-which each page it did not copy reads as zero. That is the extension over the chain of no page written, with that chain
-folded in. Every other running handoff takes no round, and its stop captures every page, as for the guests the design
-already lists.
+written for a booted guest. **Reading taken**: the first round lies over the chain of the memory the guest's written-page
+record starts at, and the node records that memory in the row's `memory` section ("where the guest's memory came from at
+its latest start"):
+
+| The guest | `memory` | Its first round |
+|---|---|---|
+| Booted from a template, or booted cold over a filesystem-only checkpoint | `{"from": "boot"}` | A seed in which each page it did not copy reads as zero: the extension over the chain of no page written, with that chain folded in |
+| Restored from a checkpoint (a create from a snapshot, a handoff's target, a resume, a rollback) | `{"from": "checkpoint", "checkpoint": "<id>"}` | One more generation over that checkpoint's memory chain |
+| Taken from warm stock | `{"from": "warm"}` | None: the stop captures every page |
+| Captured while running (a snapshot, a replica round) since its start | `captured` names the capture's checkpoint | One more generation over that checkpoint's memory chain |
+
+The record a VMM keeps of the written pages starts again at each capture after which the guest runs on, so the capture's
+checkpoint, not the start, is what the first round lies over. The `snapshotting` commit names the capture in flight
+(`capturing`); the seal that records its checkpoint moves it to `captured`. A capture that fails leaves `capturing` set:
+whether its VMM cleared its record is not known, so the guest takes no round until its next start or its next sealed
+capture. A row that records no `memory` (written before this reading) takes no round.
+
+The first round lies over a checkpoint's chain only where all of these hold, else the guest takes no round and its stop
+captures every page:
+
+- the checkpoint is the handoff's tenant's, so a moved checkpoint never names another tenant's objects;
+- an encode installed the checkpoint's memory chain on its artifact row;
+- the node's publication store holds the chain's document and every object it names, so the target can fetch them from
+  this node as its peer, with room for one round and the stop (`max_generation_depth`). A chain with no such room is not
+  folded into the first round ([lifecycle/migration.md](../lifecycle/migration.md), step 7): its guest takes no round.
+
+The round's document keeps the chain's regions, VMM and state, and the stop's generation names its own. A generation over a
+chain of another checkpoint is encoded only with the encode told so (`lineage`), and only where that checkpoint is the
+subject's tenant's. Warm stock stays out: its row does not say which captures its stock went through before the take.
+The backends need no change: Firecracker's first harvest of a VM on pagemap joins the pagemap's private pages, and Cloud
+Hypervisor's first round adds the private ranges of the pagemap its restore lent, so a restored guest's first round holds
+every page it wrote since its restore.
 
 ### Where the rounds are encoded
 
-The publisher that carries rounds is the node's remote publisher. It encodes each round into the node's publication store,
-the one the remote process reads: the memory under `snapshot.memory_object_compression` and the root's chain at the
-round's cut under `snapshot.disk_object_compression`. A root over a base that is not a file, or one that does not encode,
+The publisher that carries rounds is the node's remote publisher. **Reading taken**: the remote process encodes each round,
+and the stop over the rounds, as two more publication steps the control process orders over `Publish`: `round` and
+`stop` ([contracts/node-channels.md](../contracts/node-channels.md#records-carried-as-json)). They belong to no publication
+job: the handoff's checkpoint has no job while its rounds run, and the stop's encode is asked while its job is planned. So
+each runs at once, outside any job's fence, keeps no record, and answers `generation` with the chain. Every generation is
+named by its content, so a step asked again encodes the same objects and answers the same chain: the control process asks
+a step again while the remote process answers a retryable refusal (a restart), backing off from 100 ms to 1 s, for at most
+10 s, and a round still failing then gives every round back as any failed round does. The round's pages go into the node's
+publication store under `snapshot.memory_object_compression` and the root's chain at the round's cut under
+`snapshot.disk_object_compression`. The control process keeps only the checks it makes of that store before a round (the
+chain a restored guest's first round lies over). The format of a round's owned runs moved to `agentrun-chains`, which
+the backends and the publication both depend on. A root over a base that is not a file, or one that does not encode,
 leaves the round's `rootfs_chain` empty, and the target fetches the disk at the stop. The memory generations are named by
 content, not by assigned names. A generation encoded again names the same objects, so a retry needs no selected result.
 A round's document names a placeholder VMM (`rounds`) and an empty VMM state. The stop's generation names the capture's
@@ -117,13 +157,17 @@ regions, VMM and state.
 
 ### What a round owns
 
-A round's generation owns the pages its file holds data in: the backend writes each copied page at its image offset into a
-sparse file, and the holes are the pages it did not copy. Only a filesystem that shows holes page by page can say this, so
-an extension over a round is refused on any other. A 16-page probe beside the file checks this, and on macOS (APFS) it
-always fails. There the second round fails and gives every round back, and the stop captures every page. A round does not
-read the backend's set to find its pages, because mapping the set's guest addresses to image offsets needs the backend's
-memory layout. A page the copy could not read (the guest gave it back) is a hole, so it keeps the page beneath. Each round
-leaves one generation free for the stop and is refused where none would stay.
+A round's generation owns the pages its copy wrote. The backend writes each copied page at its image offset into a sparse
+file of the image's length, `round.memory`, and names the byte runs it wrote in `round.owned` beside it: an 8-byte magic,
+then each run's start and end as little-endian `u64`s, sorted and disjoint, written whole under a temporary name and renamed.
+The backend knows these offsets because it wrote them, so the round needs neither the backend's memory layout nor a
+filesystem that shows holes. A page the copy could not read (the guest gave it back) is in no run, so it keeps the page
+beneath. Firecracker, Cloud Hypervisor and the simulated backend name their runs (the simulated guest holds no bytes: its
+round names its first pages, which read as zero). **Reading taken**: a round whose directory holds no `round.owned` owns the
+pages its file holds data in, as before; only a filesystem that shows holes page by page can say this, so such an extension
+is refused on any other. A 16-page probe checks this; the node runs it once at start on the directory of the rounds' files
+and logs a filesystem that fails it. Cloud Hypervisor's round file is `round.memory` like the others, sized to its saved
+ranges end to end. Each round leaves one generation free for the stop and is refused where none would stay.
 
 ### The stop over the rounds
 
@@ -179,5 +223,30 @@ device is bound. A `memory.device` alias links the node, a `memory.base` device 
 incarnation, and the writer stands on the descriptor. The device ends with the VMM, so the seal keeps the layer as the VMM wrote
 it, with no plan copying gap pages from the base. The checkpoint keeps no base. Instead it carries the closure's served record,
 which the run directory keeps from its layout, so a restore opens the closure's devices again: disks lay their held chain over
-the device, and memory lays its held layers over it. Publishing such a checkpoint as an extension of the served chain is not
-built; its memory takes the blob path.
+the device, and memory lays its held layers over it.
+
+Such a checkpoint is published as extensions of the closure's chains. **Reading taken**: before it sends or rounds anything
+over a closure, the node holds the closure's chains whole in its publication store. It writes each chain's document from the
+served record and fetches each object the store lacks from the durable origin, by the copy the closure's grants name. The seal
+stands a hole of the chain's size for `memory.base` and for the image of each drive whose held chain lies over a served disk,
+so the artifact's layout names the file each chain stands for. The memory's held layers are encoded as one generation over the
+chain the device served, published as a sealed chain; a drive's sealed deltas become content-named layers over the served
+disk's chain. Memory over a served chain that no plan extends refuses the publication: it is never sent as its hole. A target
+drops a served record the closure carries, which names the source's devices, and writes its own from the root it imported. A
+guest running over the devices takes its rounds over the served chain.
+
+## Found while running the simulated migrations on a filesystem that shows no holes
+
+### What the stop over the rounds owns
+
+[What a round owns](#what-a-round-owns) has a round own the runs its backend names in `round.owned`, so a round needs no
+filesystem that shows holes, but [the stop over the rounds](#the-stop-over-the-rounds) said nothing of what the stop's
+generation owns: the encode took the diff file's data runs, which it refuses on a filesystem that shows no holes page by page
+(macOS's). Since a held capture after rounds is a diff encoded over the rounds' chain before any plan that takes its file
+whole, every simulated migration with rounds on such a filesystem held its publication forever: the source never emptied and
+the target never ran. The simulated backend also wrote the form the node asked (an image, for a booted guest's first
+capture) where Firecracker writes a diff. **Reading taken**: the stop's generation owns the runs its backend names beside
+its diff in the round's format (`round.owned` in the capture's directory), else its file's data runs, as a round's does. The
+simulated backend writes a held capture taken after rounds as a diff whatever form was asked, as Firecracker does, and names
+the runs it wrote (its first page, where the placeholder lies). Firecracker names none: its diff is sparse, and the
+filesystems a node runs on show holes.

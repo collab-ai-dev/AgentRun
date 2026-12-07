@@ -1098,7 +1098,10 @@ pub(crate) async fn launch<P: GuestPlatform>(
         .processes
         .lock()
         .insert(reference, Arc::clone(&process));
-    shared.leaders.lock().insert(pid, Arc::clone(&process));
+    // A leader with no guest PID is named by no OOM kill of the kernel's log.
+    if pid != 0 {
+        shared.leaders.lock().insert(pid, Arc::clone(&process));
+    }
     for (index, (_, output)) in spawned.outputs.into_iter().enumerate() {
         let reclaimer = Arc::clone(shared);
         let task = tokio::spawn(pump(

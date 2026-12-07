@@ -118,6 +118,7 @@ fn create(
             start: start(description, &claim),
             kernel: None,
             boot_args: "console=off",
+            boot_line: agentrun_vmm_driver::BootLine::default(),
         },
     )
 }
@@ -766,6 +767,54 @@ fn a_resize_is_accepted_within_the_shape_and_recorded() {
 }
 
 #[test]
+fn a_shed_of_a_running_guest_is_recorded_and_a_fault_fails_it() {
+    let node = node();
+    let vm = create(
+        &node,
+        &node.backend,
+        &node.description(linux_spec("/srv/x").unwrap()),
+    )
+    .unwrap();
+    let shed = |within: Duration| agentrun_vmm_driver::ShedRequest {
+        deadline: Instant::now() + within,
+    };
+    node.backend
+        .shed(op(), &vm, shed(Duration::from_secs(10)))
+        .unwrap();
+    let recorded = node
+        .host
+        .events()
+        .into_iter()
+        .filter(|event| event.call == "shed")
+        .map(|event| event.failed)
+        .collect::<Vec<_>>();
+    assert_eq!(recorded, [None]);
+
+    let error = node
+        .backend
+        .shed(op(), &vm, shed(Duration::ZERO))
+        .unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied);
+    node.host.inject_for(
+        vm.backend_id(),
+        Fault::ShedFails(Disposition::Indeterminate),
+    );
+    let error = node
+        .backend
+        .shed(op(), &vm, shed(Duration::from_secs(10)))
+        .unwrap_err();
+    assert_eq!(error.disposition(), Disposition::Indeterminate);
+
+    node.backend.suspend(op(), &vm).unwrap();
+    let error = node
+        .backend
+        .shed(op(), &vm, shed(Duration::from_secs(10)))
+        .unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied);
+    node.backend.kill(op(), vm).unwrap();
+}
+
+#[test]
 fn a_fixed_vm_refuses_a_resize() {
     let node = node();
     let vm = create(
@@ -1068,6 +1117,7 @@ fn the_shared_host_of_a_system_directory_is_one_host() {
                 start: start(&description, &claim),
                 kernel: None,
                 boot_args: "console=off",
+                boot_line: agentrun_vmm_driver::BootLine::default(),
             },
         )
         .unwrap();
@@ -1198,17 +1248,33 @@ fn a_held_capture_is_the_rest_of_the_rounds_and_its_resume_gives_them_back() {
     node.backend
         .take_round(op(), &vm, round_in(&node.capture_dir("r1")))
         .unwrap();
+    // The node asks an image, a booted guest's first capture; after rounds the capture is a
+    // diff whatever form was asked, as on Firecracker, and names the runs it wrote.
+    let dir = node.capture_dir("h");
     let held = node
         .backend
         .checkpoint_held(
             op(),
             &vm,
             CaptureRequest {
-                memory: MemoryForm::Diff,
-                ..capture(&node.capture_dir("h"))
+                memory: MemoryForm::Image,
+                ..capture(&dir)
             },
         )
         .unwrap();
+    assert_eq!(held.memory, MemoryForm::Diff);
+    assert!(node.backend.memory_diff_layout(&dir).unwrap().is_some());
+    assert!(node.backend.memory_image(&dir).unwrap().is_none());
+    let owned = agentrun_chains::round_owned::read_owned(&dir)
+        .unwrap()
+        .expect("the diff names its runs");
+    assert_eq!(owned.len(), 1);
+    assert_eq!(owned[0], 0..4096);
+    assert!(
+        held.files
+            .iter()
+            .any(|file| file.name == agentrun_chains::round_owned::ROUND_OWNED_FILE)
+    );
     assert_eq!(journal(&vm), 1, "a held capture keeps the journal");
     assert!(
         node.backend

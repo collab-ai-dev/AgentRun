@@ -49,6 +49,39 @@ fn given_back_is_unmapped_less_written() {
 }
 
 #[test]
+fn the_pages_a_lent_layer_maps_are_not_given_back() {
+    // The base maps [0, 2 MiB) and [4, 6 MiB); layer 7 maps image [2 MiB, 2 MiB + 8 KiB) from
+    // its payload at file offset 0x3000 + image offset.
+    let maps = format!("{MAPS}7f0000700000-7f0000702000 r--p 00203000 fd:01 7 /d/x.m.cow\n");
+    let lines = parse_maps(&maps).unwrap();
+    let layer = MappedSource {
+        identity: FileIdentity {
+            dev: (253 << 8) | 1,
+            ino: 7,
+        },
+        shift: 0x3000,
+        holds_data: true,
+    };
+    let image = 0x800000;
+    let sources = mapped_sources(base().identity, Some(&[layer])).unwrap();
+    assert_eq!(sources, vec![base(), layer]);
+    let back = given_back(&lines, &sources, image, &[]).unwrap();
+    assert_eq!(back, vec![0x202000..0x400000, 0x600000..0x800000]);
+    // The base alone reads the layer's pages as given back.
+    let base_only = given_back(&lines, &[base()], image, &[]).unwrap();
+    assert_eq!(base_only[0], 0x200000..0x400000);
+}
+
+#[test]
+fn a_vm_whose_lent_layers_are_not_known_reads_no_sources() {
+    assert_eq!(mapped_sources(base().identity, None), None);
+    assert_eq!(
+        mapped_sources(base().identity, Some(&[])),
+        Some(vec![base()])
+    );
+}
+
+#[test]
 fn a_layer_shifts_by_its_payload_offset() {
     let lines = parse_maps("7f0000000000-7f0000001000 r--p 00003000 fd:01 7 /d/x.m.cow\n").unwrap();
     let layer = MappedSource {

@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -618,4 +619,60 @@ fn a_real_ext4_disk_publishes_through_the_encoder() {
     );
     assert_eq!(cut_rows(&node), 0);
     assert_eq!(pins(&node), 0);
+}
+
+/// Publishes the next version from a sandbox whose root the remote process serves from a
+/// device; answers the base the encode read the cut over.
+fn publish_served(node: &FakeNode, id: SandboxId) -> PathBuf {
+    let order = order(node, id);
+    let tools = Tools::new(&node.dir.path().join("origin"), change());
+    node.engine().publish_template(&order, &tools).unwrap();
+    assert!(node.host.calls().contains(&"cut_root"));
+    assert_eq!(cut_rows(node), 0, "the row is discharged");
+    assert_eq!(pins(node), 0, "the pin goes with the publication");
+    let plans = tools.plans.lock();
+    plans[0].disk.base.clone()
+}
+
+#[test]
+fn a_publication_of_a_root_served_from_a_device_reads_the_device_through_its_pin() {
+    let node = FakeNode::served();
+    let (id, drive, _) = node.restore_served_root();
+    let base = publish_served(&node, id);
+    // No realization of the device's chain is on the node: the encode read the device, kept
+    // under its alias in the pin.
+    assert_eq!(
+        base.file_name().unwrap().to_string_lossy(),
+        agentrun_chains::device_alias(drive)
+    );
+}
+
+#[test]
+fn a_publication_of_a_root_served_from_a_device_reads_its_decoded_realization() {
+    let node = FakeNode::served();
+    let (id, drive, document) = node.restore_served_root();
+    let decoded = decoded_path(
+        &node.settings.data_dir,
+        agentrun_artifact_format::DiskChainDocument::decode(&document)
+            .unwrap()
+            .document(),
+    );
+    let descriptor = agentrun_chains::device_descriptor_name(drive);
+    let size = agentrun_cow::DeviceDescriptor::decode(
+        &fs::read(node.run_dir_of(id).join(&descriptor)).unwrap(),
+    )
+    .unwrap()
+    .size;
+    fs::create_dir_all(decoded.parent().unwrap()).unwrap();
+    fs::File::create(&decoded).unwrap().set_len(size).unwrap();
+    let base = publish_served(&node, id);
+    // The decoded store holds the chain the device serves: the encode read that file,
+    // retained as the cut's base.
+    assert_eq!(base.file_name().unwrap().to_string_lossy(), descriptor);
+    let inode = fs::metadata(&decoded).unwrap().ino();
+    let retained = fs::read_dir(node.settings.data_dir.join("retained-bases"))
+        .unwrap()
+        .flatten()
+        .any(|entry| entry.metadata().unwrap().ino() == inode);
+    assert!(retained, "the realization is retained as a file base");
 }

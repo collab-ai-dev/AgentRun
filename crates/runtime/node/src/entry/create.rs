@@ -10,7 +10,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use agentrun_domain::BootShape;
+use agentrun_domain::{BootShape, SandboxLimits};
 use agentrun_identity::{
     ArtifactId, BackendId, ExecutionGeneration, ExecutionId, OperationId, Tenancy,
 };
@@ -36,6 +36,7 @@ use crate::engine::{
 use crate::entry::admit::{
     TakenProcess, close_admission, lend_network, network_section, open_admission,
 };
+use crate::entry::memory_start::MemoryStart;
 use crate::entry::warm::WarmSpec;
 use crate::entry::{
     CreateOutcome, CreateRequest, StartOptions, StartSource, ended_draft, running_deadline,
@@ -164,6 +165,8 @@ impl<D: Driver + 'static> Engine<D> {
             }
         };
         let _lock = core.lock(sandbox, Access::Mutate)?;
+        // While a create runs, hydration passes gather the sandboxes that start.
+        let _running = core.hydration.create_running();
         if let Some(outcome) = self.dedup(request, options)? {
             return Ok(outcome);
         }
@@ -195,6 +198,14 @@ impl<D: Driver + 'static> Engine<D> {
                 })
             }
         };
+        if created.is_ok() {
+            // A start of a template, or of a checkpoint, keeps its hot data from going idle.
+            core.hydration.started(match &request.source {
+                StartSource::Template { reference } => reference.clone(),
+                StartSource::Checkpoint { artifact_id } => artifact_id.to_string(),
+                StartSource::Startup { template } => template.clone(),
+            });
+        }
         if created.is_err() && !options.is_empty() {
             // A start that left no run gives back what it bound; a quarantined one keeps it
             // until its kill.
@@ -707,6 +718,7 @@ impl<D: Driver + 'static> Engine<D> {
         record.archive_target = options.archive_target.clone();
         record.archive_after_secs = options.archive_after_secs;
         record.replica_period_secs = options.replica_period_secs;
+        record.role = options.role;
         record.diagnostics = options.diagnostics.as_ref().and_then(|ask| {
             crate::entry::diagnostics::DiagnosticsSection::of(
                 ask,
@@ -828,6 +840,7 @@ impl<D: Driver + 'static> Engine<D> {
                 },
                 kernel: template.kernel.as_ref(),
                 boot_args: &template.boot_args,
+                boot_line: core.settings.boot_line(laid.spec().priority),
             },
         );
         let vm = match created {
@@ -868,8 +881,7 @@ impl<D: Driver + 'static> Engine<D> {
             }
         };
         kp::kp_cr3(&operation);
-        let (lease, reservation) = guard.hand_over();
-        core.launched(sandbox, generation, &vm, lease, reservation);
+        core.launched(sandbox, generation, &vm, guard.hand_over());
         let live = LiveVm {
             backend_id: vm.backend_id(),
             generation,
@@ -927,6 +939,50 @@ impl<D: Driver + 'static> Engine<D> {
             _ => options,
         };
         let directory = std::path::PathBuf::from(&checkpoint.directory);
+        // A published closure the remote process serves is the chain its record names. A
+        // checkpoint captured over such a closure carries the record too, but its memory is its
+        // own: its chain is not the closure's.
+        let fetched = crate::entry::remote::is_fetched_closure(&directory)
+            .then(|| served_chain(&directory))
+            .flatten();
+        // The plan of the checkpoint's memory: a flat image of its whole chain where the node
+        // holds one, leased before the admission. A checkpoint creates restore from is a base:
+        // one restored with no image is wanted by the build.
+        let chain = checkpoint
+            .memory_chain
+            .as_ref()
+            .and_then(crate::entry::encode::identity_of)
+            // A checkpoint whose publication made a chain of its own image is that chain: its
+            // restores map the image the publication linked, and read its first reads ahead.
+            .or_else(|| crate::entry::publish::own_chain(core, &artifact_id))
+            // A served closure's restores map an image decoded here, where one is.
+            .or(fetched);
+        // The part an inbound running handoff's rounds filled is sealed before the plan.
+        if let Some(chain) = chain {
+            crate::entry::round_part::finish(core, artifact_id, chain);
+        }
+        // A served closure may map its chain's newest generations from a part device of the
+        // remote process: over an image of the older ones here, or over the device of a template
+        // pushed here that holds them.
+        let part_device = chain.is_some()
+            && fetched == chain
+            && core.assembly.lays_parts()
+            && core.assembly.serves_remote();
+        let flat = core.plan_flat_over(chain, part_device);
+        let template_part = match (&flat, chain) {
+            (None, Some(chain)) if part_device => core.template_part(chain),
+            _ => None,
+        };
+        // A chain the restore maps from a device is wanted by the build: its image, or the
+        // filled copy of its part over the image of its older generations.
+        if let Some(chain) = chain
+            && flat.as_ref().is_none_or(|offer| offer.remote.is_some())
+        {
+            core.flat_builds.note(chain, request.sandbox_id.tenant());
+        }
+        // A held chain over a part whose base was a device maps an image of the generations
+        // below the part in the device's place, where one is offered.
+        let flat = flat.or_else(|| core.plan_under_part(&directory));
         let Some(saved) = crate::restore::describe(core, &directory) else {
             return Err(EngineError::ArtifactUnavailable {
                 what: format!("the files of checkpoint {artifact_id} are gone"),
@@ -987,6 +1043,7 @@ impl<D: Driver + 'static> Engine<D> {
         record.archive_target = options.archive_target.clone();
         record.archive_after_secs = options.archive_after_secs;
         record.replica_period_secs = options.replica_period_secs;
+        record.role = options.role;
         record.diagnostics = options.diagnostics.as_ref().and_then(|ask| {
             crate::entry::diagnostics::DiagnosticsSection::of(
                 ask,
@@ -1006,6 +1063,10 @@ impl<D: Driver + 'static> Engine<D> {
         record.after_restore_owed = warm.is_some() && checkpoint.after_restore;
         let _building = self.reserve_warm(request, &record, warm)?;
         let mut guard = StartGuard::new(core);
+        if let Some(offer) = &flat {
+            let (lease, image) = core.lease_flat(offer)?;
+            guard.hold_flat(lease, image);
+        }
         guard.hold_lease(
             core.plan_launch_of(
                 PlanStart::Restore,
@@ -1055,6 +1116,8 @@ impl<D: Driver + 'static> Engine<D> {
             deadline: attempt.deadline(),
             cancel: attempt.cancel_flag(),
             after_restore: checkpoint.after_restore && warm.is_none(),
+            class: Some(request.class),
+            part: template_part,
         };
         // A checkpoint of the disks alone is booted, not restored: its boot record comes with it.
         let restored = match crate::entry::disk_pause::DiskCheckpoint::read(&directory) {
@@ -1319,7 +1382,7 @@ impl<D: Driver + 'static> Engine<D> {
         admitted: &Admitted<'_>,
         live: LiveVm<D::Vm>,
         attempt: &AttemptGuard,
-        seed: Option<&agentrun_guest_wire::RestoreSeed>,
+        seed: Option<crate::subsystems::RestoreHello<'_>>,
         warm: Option<&WarmSpec>,
         mounted: &MountedLive,
     ) -> std::result::Result<LiveVm<D::Vm>, StartFailed<D::Vm>> {
@@ -1487,6 +1550,15 @@ impl<D: Driver + 'static> Engine<D> {
         draft.record.deadline_ms =
             running_deadline(core, admitted.entry.record.lifecycle.ttl_secs, now);
         draft.record.served_from = Some(served_from);
+        // Where the guest's memory came from: what a handoff's first round lies over.
+        let start = &admitted.entry.record.start;
+        match (start.kind, start.checkpoint) {
+            (StartKind::Boot, _) => MemoryStart::boot().write(&mut draft.record)?,
+            (StartKind::Restore, Some(checkpoint)) => {
+                MemoryStart::restored(checkpoint).write(&mut draft.record)?;
+            }
+            (StartKind::Restore, None) => draft.record.memory = None,
+        }
         draft.record.timing = section(&timing)?;
         if let Some(environment) = admitted.environment.lock().take() {
             draft.record.environment = section(&environment)?;
@@ -1766,6 +1838,9 @@ fn new_record<D: Driver + 'static>(
         tools_image: facts.tools_image.clone(),
         vcpus_max: boot.resizable().then_some(boot.vcpus_max()),
         mem_resize: boot.mem_resize(),
+        class: Some(request.class),
+        limits: (request.limits != SandboxLimits::UNLIMITED).then_some(request.limits),
+        role: None,
     })
 }
 
@@ -1783,9 +1858,16 @@ pub(crate) fn load_checkpoint<D: Driver + 'static>(
             what: format!("checkpoint {artifact_id} is not held here"),
             location: snafu::location!(),
         })?;
+    checkpoint_of_row(&row)
+}
+
+/// The checkpoint record an artifact row holds.
+pub(crate) fn checkpoint_of_row(
+    row: &agentrun_node_store::ArtifactRow,
+) -> Result<CheckpointRecord> {
     let value: serde_json::Value = row.body.decode("artifacts").context(StoreSnafu)?;
     let section = Section::new(value).ok_or_else(|| EngineError::ArtifactUnavailable {
-        what: format!("checkpoint {artifact_id} records nothing"),
+        what: format!("checkpoint {} records nothing", row.artifact_id),
         location: snafu::location!(),
     })?;
     decode(&section, "a checkpoint record")
@@ -1908,6 +1990,15 @@ pub(crate) fn start_application<D: Driver + 'static>(
         }
         std::thread::sleep(period.min(until.saturating_duration_since(Instant::now())));
     }
+}
+
+/// The memory chain the served closure in `directory` names, where it names one.
+fn served_chain(directory: &std::path::Path) -> Option<agentrun_identity::ChainIdentity> {
+    let closure = crate::subsystems::ServedClosure::read(directory).ok()??;
+    let chain = closure.memory?;
+    Some(agentrun_identity::ChainIdentity::from_bytes(
+        *chain.document.as_bytes(),
+    ))
 }
 
 #[cfg(test)]

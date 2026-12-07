@@ -46,3 +46,18 @@ fn a_seed_carries_no_version() {
             .is_none()
     );
 }
+
+#[test]
+fn a_disk_read_record_states_its_runs_as_byte_extents_of_the_disk() {
+    let record = super::backing::DiskReadRecord {
+        version: RecordVersion::default(),
+        reads: 3,
+        full: false,
+        block_bytes: 4096,
+        runs: vec![[10, 2], [0, 1]],
+    };
+    assert_eq!(record.extents(), vec![(40_960, 8192), (0, 4096)]);
+    let text = serde_json::to_string(&record).unwrap();
+    let back: super::backing::DiskReadRecord = serde_json::from_str(&text).unwrap();
+    assert_eq!(back, record);
+}

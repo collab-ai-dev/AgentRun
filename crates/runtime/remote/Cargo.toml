@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 agentrun-artifact-format.workspace = true
 agentrun-capability.workspace = true
+agentrun-cow.workspace = true
 agentrun-error.workspace = true
 agentrun-fact-wire.workspace = true
 agentrun-identity.workspace = true
@@ -24,6 +25,7 @@ agentrun-publication.workspace = true
 agentrun-remote-reads.workspace = true
 agentrun-tls.workspace = true
 agentrun-ublk.workspace = true
+ahash.workspace = true
 bytes.workspace = true
 ed25519-dalek.workspace = true
 hex.workspace = true
@@ -43,6 +45,9 @@ tokio.workspace = true
 tokio-rustls.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+agentrun-uffd-sys.workspace = true
 
 [dev-dependencies]
 agentrun-ublk-sys.workspace = true

@@ -340,7 +340,24 @@ impl Flight {
         };
         *self.budget.lock() = None;
         self.progress.notify_waiters();
+        self.write_done.notify_waiters();
         writing
+    }
+
+    /// Waits until the run's cache write is over, will never happen, or the run is withdrawn.
+    pub async fn written(&self) {
+        loop {
+            let notified = self.write_done.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let state = self.state.lock();
+                if state.write == WriteState::Done || state.withdrawn {
+                    return;
+                }
+            }
+            notified.await;
+        }
     }
 
     /// Waits for a running cache write to end.

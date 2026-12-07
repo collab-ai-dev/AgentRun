@@ -115,12 +115,27 @@ fn named() -> Vec<Scenario> {
             "A guest writer's acknowledged values survive pauses, forks and handoffs (V22)",
             "the check reads a real guest's disk blocks and memory pages with direct I/O; the simulated backend has no guest memory or disk content",
         ),
-        Scenario::linux(
+        Scenario::run(
             "named.rounds-differential",
             "R1",
             "A multi-queue local COW drive written while rounds harvest equals the guest's own log",
-            "the writes come from a real guest through the VMM's multi-queue virtio-blk device, and rounds harvest the VMM's dirty pages",
-        ),
+            rounds_differential,
+        )
+        .within(Duration::from_secs(900)),
+        Scenario::run(
+            "named.rounds-differential.restored",
+            "R1",
+            "The rounds differential of a guest restored from a published checkpoint",
+            rounds_differential_restored,
+        )
+        .within(Duration::from_secs(900)),
+        Scenario::run(
+            "named.rounds-differential.restored-here",
+            "R1",
+            "The rounds differential of a guest restored on the node that published its checkpoint",
+            rounds_differential_restored_here,
+        )
+        .within(Duration::from_secs(900)),
         Scenario::run(
             "named.live-policy-update-refused",
             "R1",
@@ -180,11 +195,11 @@ fn vectors() -> Vec<Scenario> {
             "(d), (e): a take whose caller leaves before and after the take's commit",
             v03_take,
         ),
-        Scenario::unbuilt(
+        Scenario::run(
             "v04.source-loss",
             "R1",
             "Source loss between selection and retention: retryable `artifact_unavailable`",
-            "the node builds no flat memory image catalog, so no restore plans a flat image for the disk guard to evict, issue 0025",
+            v04,
         ),
         Scenario::linux(
             "v05.partial-writes",
@@ -198,11 +213,11 @@ fn vectors() -> Vec<Scenario> {
             "Concurrent producers on a dirty record",
             "the dirty record is the VMM's, marked by a 4-queue drive of a running guest",
         ),
-        Scenario::unbuilt(
+        Scenario::run(
             "v07.reconcile-twice",
             "R1",
             "A reconcile called twice in one process keeps one catalog",
-            "the node builds no flat memory image catalog and so no reconcile of its image directories, issue 0025",
+            v07,
         ),
         Scenario::linux(
             "v08.relief-across-filesystems",
@@ -417,7 +432,11 @@ fn cell(nodes: usize, replicas: usize) -> Result<Cell, String> {
 
 /// Starts an evacuation of `node` through replica 0's operator route, after the operator's
 /// drain closed the node's admission.
-fn evacuate(cell: &Cell, node: &str, deadline_secs: u64) -> Result<crate::raw::Answer, String> {
+pub(crate) fn evacuate(
+    cell: &Cell,
+    node: &str,
+    deadline_secs: u64,
+) -> Result<crate::raw::Answer, String> {
     let held = cell
         .nodes
         .iter()
@@ -546,6 +565,410 @@ fn migration_paused() -> Outcome {
             state(&resumed),
             state(&moved)
         );
+        Ok(())
+    })
+}
+
+/// Why the rounds differential needs a real backend.
+const DIFFERENTIAL_REAL: &str = "the writes come from a real guest through the VMM's multi-queue virtio-blk device, and rounds harvest the VMM's dirty pages";
+
+/// The pages of the writer's memory file and of its disk file, each.
+const DIFF_PAGES: usize = 4096;
+/// A page of either file.
+const DIFF_PAGE: usize = 4096;
+
+/// The guest's writer: each step writes one page of a memory file (tmpfs) and one page of a disk
+/// file past the page cache, each page the step's number right-aligned and closed by a newline,
+/// then the step's line in its log (in memory too), until told to stop. Its pages are spread by
+/// two strides prime to the page count, so every page is written again while rounds harvest.
+const DIFF_WRITER: &str = r#"pages=4096
+mem=/dev/shm/rounds.mem
+disk=/var/tmp/rounds.disk
+log=/dev/shm/rounds.log
+page=/dev/shm/rounds.page
+i=0
+while [ ! -e /dev/shm/rounds.stop ]; do
+  m=$(( (i * 7919) % pages ))
+  d=$(( (i * 104729) % pages ))
+  printf '%4095s
+' "$i" > $page
+  dd if=$page of=$mem bs=4096 seek=$m count=1 conv=notrunc 2>/dev/null || exit 3
+  dd if=$page of=$disk bs=4096 seek=$d count=1 conv=notrunc oflag=direct 2>/dev/null || exit 4
+  echo "$i $m $d" >> $log
+  i=$((i + 1))
+done
+echo "$i" > /dev/shm/rounds.done
+"#;
+
+/// Lays the writer's files out (zero pages; the disk file written past the page cache, so its
+/// device holds it) and starts the writer in a session of its own, which outlives the call.
+const DIFF_START: &str = "set -e; \
+dd if=/dev/zero of=/dev/shm/rounds.mem bs=4096 count=4096 2>/dev/null; \
+dd if=/dev/zero of=/var/tmp/rounds.disk bs=4096 count=4096 oflag=direct 2>/dev/null; \
+: > /dev/shm/rounds.log; rm -f /dev/shm/rounds.stop /dev/shm/rounds.done; \
+setsid sh /dev/shm/rounds-writer.sh </dev/null >/dev/null 2>&1 &";
+
+fn rounds_differential() -> Outcome {
+    crate::real::needs_real(DIFFERENTIAL_REAL)?;
+    let cell = cell(2, 1)?;
+    let client = cell.client(0)?;
+    let id = cell.block_on(async { id_of(&create_running(&client).await?) })?;
+    differential(&cell, &client, &id)
+}
+
+fn rounds_differential_restored() -> Outcome {
+    crate::real::needs_real(DIFFERENTIAL_REAL)?;
+    let cell = cell(2, 1)?;
+    let client = cell.client(0)?;
+    let id = cell.block_on(async {
+        let source = id_of(&create_running(&client).await?)?;
+        let artifact = published_snapshot(&client, &source).await?;
+        client
+            .delete_sandbox(&source)
+            .await
+            .ctx("end the snapshot's source")?;
+        let restored = client
+            .create_sandbox(&model(json!({
+                "source": {
+                    "kind": "restore",
+                    "from": {"kind": "snapshot", "snapshot": artifact},
+                    "template": crate::node::TEMPLATE
+                }
+            }))?)
+            .await
+            .ctx("create from the published snapshot")?;
+        ensure!(
+            state(&restored) == "running",
+            "the restored sandbox answers `{}`",
+            state(&restored)
+        );
+        id_of(&restored)
+    })?;
+    crate::node::until("the snapshot's source ends", SETTLE, || {
+        cell.live_vmms() == 1
+    })?;
+    differential(&cell, &client, &id)
+}
+
+/// The rounds differential of a guest restored on the node that took and published its
+/// snapshot: the other node is drained while the restore is placed, so the guest runs over the
+/// node's own checkpoint and its rounds lie over the chain that publication encoded.
+fn rounds_differential_restored_here() -> Outcome {
+    crate::real::needs_real(DIFFERENTIAL_REAL)?;
+    let cell = cell(2, 1)?;
+    let client = cell.client(0)?;
+    let (source, artifact) = cell.block_on(async {
+        let source = id_of(&create_running(&client).await?)?;
+        let artifact = published_snapshot(&client, &source).await?;
+        Ok::<_, String>((source, artifact))
+    })?;
+    let here = busy_node(&cell).ok_or("no node runs the snapshot's source")?;
+    let other = &cell.nodes[1 - here];
+    cell.block_on(async {
+        client
+            .delete_sandbox(&source)
+            .await
+            .ctx("end the snapshot's source")
+    })?;
+    crate::node::until("the snapshot's source ends", SETTLE, || {
+        cell.live_vmms() == 0
+    })?;
+    let drain = |method: &str| {
+        let answer = crate::raw::call(
+            other.api,
+            method,
+            "/v1/drain",
+            crate::node::ADMIN_TOKEN,
+            &[],
+            None,
+        )?;
+        ensure!(
+            answer.status < 300,
+            "{method} /v1/drain of {} answered {} {}",
+            other.setup.name,
+            answer.status,
+            answer.body
+        );
+        Ok::<_, String>(())
+    };
+    drain("POST")?;
+    let restored = cell.block_on(async {
+        let restored = client
+            .create_sandbox(&model(json!({
+                "source": {
+                    "kind": "restore",
+                    "from": {"kind": "snapshot", "snapshot": artifact},
+                    "template": crate::node::TEMPLATE
+                }
+            }))?)
+            .await
+            .ctx("create from the published snapshot");
+        restored.and_then(|restored| {
+            ensure!(
+                state(&restored) == "running",
+                "the restored sandbox answers `{}`",
+                state(&restored)
+            );
+            id_of(&restored)
+        })
+    });
+    drain("DELETE")?;
+    let id = restored?;
+    ensure!(
+        busy_node(&cell) == Some(here),
+        "the restore was placed on {}, not on the node that published the snapshot",
+        other.setup.name
+    );
+    differential(&cell, &client, &id)
+}
+
+/// The lines of the guest's log so far.
+async fn logged(
+    client: &agentrun_sdk::Client,
+    id: &agentrun_sdk::SandboxId,
+) -> Result<u64, String> {
+    let (code, out) = exec(
+        client,
+        id,
+        &["/bin/sh", "-c", "wc -l < /dev/shm/rounds.log"],
+    )
+    .await?;
+    ensure!(code == 0, "the log's count answered {code}");
+    out.trim().parse().ctx("the log's line count")
+}
+
+/// Waits until the guest's log holds `lines` lines; answers how many it holds.
+async fn until_logged(
+    client: &agentrun_sdk::Client,
+    id: &agentrun_sdk::SandboxId,
+    lines: u64,
+    bound: Duration,
+) -> Result<u64, String> {
+    let deadline = std::time::Instant::now() + bound;
+    loop {
+        let now = logged(client, id).await?;
+        if now >= lines {
+            return Ok(now);
+        }
+        ensure!(
+            std::time::Instant::now() < deadline,
+            "the writer logged {now} of {lines} steps within {} s",
+            bound.as_secs()
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// The rounds the source's control process logged for `id` since its log held `from` bytes.
+fn rounds_logged(log: &str, from: usize, id: &agentrun_sdk::SandboxId) -> Option<u64> {
+    let sandbox = id.to_string();
+    log.get(from..)?
+        .lines()
+        .filter(|line| line.contains("a handoff's rounds ended") && line.contains(&sandbox))
+        .filter_map(|line| {
+            let plain: String = strip_colour(line);
+            let at = plain.find("rounds=")? + "rounds=".len();
+            plain[at..]
+                .split(|c: char| !c.is_ascii_digit())
+                .next()?
+                .parse()
+                .ok()
+        })
+        .next_back()
+}
+
+/// A log line without its terminal colour sequences.
+fn strip_colour(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            for end in chars.by_ref() {
+                if end.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The page a step writes: its number right-aligned in 4,095 bytes, then a newline.
+fn diff_page(step: u64) -> Vec<u8> {
+    format!("{step:>4095}\n").into_bytes()
+}
+
+/// Compares a file of `DIFF_PAGES` pages with the last step its log names for each page (a page
+/// no step names is zero); answers the pages that differ.
+fn diff_file(name: &str, bytes: &[u8], last: &[Option<u64>]) -> Result<(), String> {
+    ensure!(
+        bytes.len() == DIFF_PAGES * DIFF_PAGE,
+        "the {name} file holds {} bytes, not {}",
+        bytes.len(),
+        DIFF_PAGES * DIFF_PAGE
+    );
+    let zero = vec![0u8; DIFF_PAGE];
+    let wrong: Vec<String> = bytes
+        .chunks(DIFF_PAGE)
+        .zip(last)
+        .enumerate()
+        .filter_map(|(page, (held, step))| {
+            let wanted = step.map_or_else(|| zero.clone(), diff_page);
+            (held != wanted.as_slice()).then(|| {
+                let shown = String::from_utf8_lossy(held)
+                    .trim()
+                    .chars()
+                    .take(12)
+                    .collect::<String>();
+                format!("page {page}: wanted step {step:?}, holds `{shown}`")
+            })
+        })
+        .collect();
+    ensure!(
+        wrong.is_empty(),
+        "{} pages of the {name} file differ from the guest's log: {}",
+        wrong.len(),
+        wrong.iter().take(5).cloned().collect::<Vec<_>>().join("; ")
+    );
+    Ok(())
+}
+
+/// The rounds differential of a running sandbox `id`: its writer runs while an evacuation moves
+/// it with rounds, then the target's memory and disk files equal what the guest's log says.
+fn differential(
+    cell: &Cell,
+    client: &agentrun_sdk::Client,
+    id: &agentrun_sdk::SandboxId,
+) -> Outcome {
+    cell.block_on(async {
+        let agent = client.agent(id).await.ctx("connect to the guest agent")?;
+        agent
+            .upload_bytes(
+                "/dev/shm/rounds-writer.sh",
+                DIFF_WRITER.as_bytes(),
+                &agentrun_sdk::data_plane::UploadOptions::default(),
+            )
+            .await
+            .ctx("upload the writer")?;
+        let (code, out) = exec(client, id, &["/bin/sh", "-c", DIFF_START]).await?;
+        ensure!(code == 0, "the writer's start answered {code}: {out}");
+        until_logged(client, id, 200, SETTLE).await.map(drop)
+    })?;
+    let source = busy_node(cell).ok_or("no node runs the sandbox")?;
+    let from = cell.nodes[source].control_log().len();
+    let answer = evacuate(cell, &cell.nodes[source].setup.name, 120)?;
+    ensure!(
+        answer.status < 300,
+        "the evacuation is refused: {} {}",
+        answer.status,
+        answer.body
+    );
+    let mut most = 0;
+    crate::node::until(
+        "the source empties and the target runs",
+        Duration::from_secs(180),
+        || {
+            most = most.max(cell.live_vmms());
+            cell.nodes[source].live_vmms() == 0 && cell.live_vmms() == 1
+        },
+    )?;
+    ensure!(most <= 1, "{most} VMMs ran the sandbox at once");
+    let rounds = rounds_logged(&cell.nodes[source].control_log(), from, id);
+    cell.block_on(async {
+        until_state(client, id, &["running"], SETTLE).await?;
+        // The writer runs on in the target before it is stopped.
+        let moved = logged(client, id).await?;
+        until_logged(client, id, moved + 50, SETTLE).await?;
+        let (code, _) = exec(client, id, &["/bin/sh", "-c", "touch /dev/shm/rounds.stop"]).await?;
+        ensure!(code == 0, "the stop answered {code}");
+        let deadline = std::time::Instant::now() + SETTLE;
+        loop {
+            let (code, _) = exec(
+                client,
+                id,
+                &["/bin/sh", "-c", "test -e /dev/shm/rounds.done"],
+            )
+            .await?;
+            if code == 0 {
+                break;
+            }
+            ensure!(
+                std::time::Instant::now() < deadline,
+                "the writer did not stop within {} s",
+                SETTLE.as_secs()
+            );
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        // The disk file read past the page cache, from the target's device.
+        let (code, out) = exec(
+            client,
+            id,
+            &[
+                "/bin/sh",
+                "-c",
+                "dd if=/var/tmp/rounds.disk of=/dev/shm/rounds.disk.read bs=4096 iflag=direct 2>&1",
+            ],
+        )
+        .await?;
+        ensure!(code == 0, "the disk's read answered {code}: {out}");
+        let agent = client.agent(id).await.ctx("connect to the moved guest")?;
+        let log = agent
+            .download_bytes("/dev/shm/rounds.log")
+            .await
+            .ctx("download the log")?;
+        let done = agent
+            .download_bytes("/dev/shm/rounds.done")
+            .await
+            .ctx("download the writer's end")?;
+        let memory = agent
+            .download_bytes("/dev/shm/rounds.mem")
+            .await
+            .ctx("download the memory file")?;
+        let disk = agent
+            .download_bytes("/dev/shm/rounds.disk.read")
+            .await
+            .ctx("download the disk file")?;
+        let steps: u64 = String::from_utf8_lossy(&done)
+            .trim()
+            .parse()
+            .ctx("the writer's step count")?;
+        let mut last_memory = vec![None; DIFF_PAGES];
+        let mut last_disk = vec![None; DIFF_PAGES];
+        let text = String::from_utf8_lossy(&log);
+        let mut count = 0u64;
+        for line in text.lines() {
+            let fields: Vec<u64> = line
+                .split_whitespace()
+                .map(str::parse)
+                .collect::<Result<_, _>>()
+                .ctx("a log line")?;
+            ensure!(
+                fields.len() == 3 && fields[0] == count,
+                "log line {count} is `{line}`: the log lost or reordered a step"
+            );
+            let (m, d) = (fields[1] as usize, fields[2] as usize);
+            ensure!(
+                m < DIFF_PAGES && d < DIFF_PAGES,
+                "log line `{line}` names no page"
+            );
+            last_memory[m] = Some(count);
+            last_disk[d] = Some(count);
+            count += 1;
+        }
+        ensure!(
+            count == steps,
+            "the log holds {count} steps and the writer ended after {steps}"
+        );
+        diff_file("memory", &memory, &last_memory)?;
+        diff_file("disk", &disk, &last_disk)?;
+        // The data is checked first: a move without rounds must keep it too.
+        let rounds = rounds.ok_or(format!(
+            "memory and disk equal the guest's log after {steps} steps, but the source logged no rounds of the sandbox's handoff"
+        ))?;
+        ensure!(rounds >= 1, "the handoff took {rounds} rounds");
+        println!("  {steps} steps, {rounds} rounds; memory and disk equal the guest's log");
         Ok(())
     })
 }
@@ -1723,6 +2146,490 @@ impl NodeDbLock {
     }
 }
 
+/// The flat memory directory of `node`'s first data directory.
+fn flat_root(node: &Node) -> std::path::PathBuf {
+    node.configuration
+        .node
+        .data_dirs()
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| node.configuration.node.system_dir.clone())
+        .join("flat-memory")
+}
+
+/// Image ID `n` of a vector: a lower `n` is a lower ID.
+fn vector_image(n: u8) -> agentrun_node::flat::ImageId {
+    let mut bytes = [0x01; 16];
+    bytes[15] = n;
+    agentrun_node::flat::ImageId::from_uuid(agentrun_identity::Uuid::from_bytes(bytes))
+}
+
+/// Generations 1 to `n` of the chain `tag`, each named by objects of its own.
+fn vector_generations(tag: &str, n: usize) -> Vec<agentrun_node::flat::GenerationNames> {
+    (1..=n)
+        .map(|at| {
+            let name = |what: &str| {
+                agentrun_identity::ObjectDigest::of_bytes(format!("{tag}{at}:{what}").as_bytes())
+                    .to_string()
+            };
+            agentrun_node::flat::GenerationNames {
+                owned: name("owned"),
+                zero: name("zero"),
+                data: Some(name("data")),
+                index: None,
+            }
+        })
+        .collect()
+}
+
+/// Writes a complete image directory into `dir`: an image of `pages` pages, read only, and
+/// last its entry naming `generations` of chain `chain`.
+fn write_flat_image(
+    dir: &std::path::Path,
+    id: agentrun_node::flat::ImageId,
+    chain: agentrun_identity::ChainIdentity,
+    generations: Vec<agentrun_node::flat::GenerationNames>,
+    pages: usize,
+) -> Outcome {
+    use agentrun_node::flat::{FlatEntry, IMAGE_FILE};
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(dir).ctx("an image directory")?;
+    let image = dir.join(IMAGE_FILE);
+    std::fs::write(&image, vec![0x5a; pages * 4096]).ctx("an image")?;
+    std::fs::set_permissions(&image, std::fs::Permissions::from_mode(0o444)).ctx("chmod")?;
+    let entry = FlatEntry::describe(dir, id, chain, generations, IMAGE_FILE, Vec::new())
+        .ctx("describe an image")?;
+    entry.write(dir).ctx("an entry")
+}
+
+/// The names under `root`, sorted.
+fn names_under(root: &std::path::Path) -> Result<Vec<String>, String> {
+    let mut names = std::fs::read_dir(root)
+        .ctx("list the flat memory directory")?
+        .map(|item| {
+            item.map(|item| item.file_name().to_string_lossy().into_owned())
+                .map_err(|e| e.to_string())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    names.sort();
+    Ok(names)
+}
+
+/// V07: image directories I1 and I2 of chain X (generations 1 to 3), I3 of X (1 to 2), then a
+/// reconcile at the control process's start, a second call in the same process, and a restart
+/// of the control process within this process. The catalog after each equals the first: I1
+/// (the lower ID) offered and I2 removed with its directory, whatever the listing order, and
+/// I3 kept as its own chain's entry.
+fn v07() -> Outcome {
+    let mut node = Node::new(crate::node::NodeSetup::standalone("node-a"))?;
+    let root = flat_root(&node);
+    let (i1, i2, i3) = (vector_image(1), vector_image(2), vector_image(3));
+    let x = agentrun_identity::ChainIdentity::of_bytes(b"X");
+    // I2 first, so the order the directories were made in is not the IDs' order.
+    write_flat_image(
+        &root.join(i2.to_string()),
+        i2,
+        x,
+        vector_generations("x", 3),
+        2,
+    )?;
+    write_flat_image(
+        &root.join(i1.to_string()),
+        i1,
+        x,
+        vector_generations("x", 3),
+        2,
+    )?;
+    write_flat_image(
+        &root.join(i3.to_string()),
+        i3,
+        x,
+        vector_generations("x", 2),
+        1,
+    )?;
+    node.start()?;
+    let catalog = std::sync::Arc::clone(node.control()?.engine().flat_memory());
+    let first = catalog.view();
+    let offered: Vec<_> = first
+        .iter()
+        .filter(|image| image.offered)
+        .map(|image| (image.id, image.generations))
+        .collect();
+    ensure!(
+        offered == [(i1, 3), (i3, 2)] && first.len() == 2,
+        "the first reconcile kept {first:?}"
+    );
+    let on_disk = names_under(&root)?;
+    let expected = vec![i1.to_string(), i3.to_string(), "staging".to_owned()];
+    ensure!(
+        on_disk == expected,
+        "after the first reconcile the directory holds {on_disk:?}"
+    );
+    let offer = catalog
+        .offer(&vector_generations("x", 3))
+        .ok_or("no image of X (1 to 3) is offered")?;
+    ensure!(offer.id == i1, "X (1 to 3) offers {:?}", offer.id);
+
+    let second = catalog.reconcile();
+    ensure!(!second.ran, "a second reconcile ran: {second:?}");
+    ensure!(
+        catalog.view() == first,
+        "the second call changed the catalog: {:?}",
+        catalog.view()
+    );
+    ensure!(
+        names_under(&root)? == expected,
+        "the second call changed the files"
+    );
+
+    node.restart()?;
+    let again = node.control()?.engine().flat_memory().view();
+    ensure!(
+        again == first,
+        "after a restart in this process the catalog is {again:?}"
+    );
+    ensure!(
+        names_under(&root)? == expected,
+        "the restart's reconcile changed the files"
+    );
+    v07_held()
+}
+
+/// V07, the variant: I1 held by a live execution and incomplete, I2 complete, both of one chain.
+/// The reconcile of a restart offers I2 and keeps I1 for its holder, offered to nobody; I1 goes
+/// with its directory at its last lease.
+fn v07_held() -> Outcome {
+    let mut node = Node::standalone("node-b")?;
+    let client = node.client()?;
+    let (id, chain, generations) = paused_with_chain(&node, &client, 0xc)?;
+    let root = flat_root(&node);
+    let (i1, i2) = (vector_image(1), vector_image(2));
+    write_flat_image(
+        &root.join(i1.to_string()),
+        i1,
+        chain,
+        generations.clone(),
+        4,
+    )?;
+    // The catalog takes I1 in at its next reconcile, a restart's; the resume then maps it.
+    node.restart()?;
+    node.block_on(async {
+        let resumed = client
+            .resume_sandbox(&id, &model::<ResumeRequest>(json!({}))?)
+            .await
+            .ctx("resume")?;
+        ensure!(
+            state(&resumed) == "running",
+            "the resume answers `{}`",
+            state(&resumed)
+        );
+        Ok(())
+    })?;
+    let held = node.control()?.engine().flat_memory().view();
+    ensure!(
+        held.iter()
+            .any(|image| image.id == i1 && image.offered && image.leases == 1),
+        "the resumed execution does not hold I1: {held:?}"
+    );
+    // I2 appears beside it, and I1 loses its seal while its execution maps it.
+    write_flat_image(
+        &root.join(i2.to_string()),
+        i2,
+        chain,
+        generations.clone(),
+        4,
+    )?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let image = root
+            .join(i1.to_string())
+            .join(agentrun_node::flat::IMAGE_FILE);
+        std::fs::set_permissions(&image, std::fs::Permissions::from_mode(0o644)).ctx("chmod")?;
+    }
+    node.restart()?;
+    let catalog = std::sync::Arc::clone(node.control()?.engine().flat_memory());
+    let view = catalog.view();
+    let summary: Vec<_> = view
+        .iter()
+        .map(|image| (image.id, image.offered, image.leases))
+        .collect();
+    ensure!(
+        summary == [(i1, false, 1), (i2, true, 0)],
+        "the reconcile with I1 held and incomplete kept {view:?}"
+    );
+    let offer = catalog
+        .offer(&generations)
+        .ok_or("the chain has no offered image")?;
+    ensure!(offer.id == i2, "the chain offers {:?}", offer.id);
+    // I1's last lease ends with its VMM.
+    node.block_on(async {
+        client.delete_sandbox(&id).await.ctx("delete")?;
+        Ok::<_, String>(())
+    })?;
+    // The catalog renames the image's directory aside, then removes it: both names go.
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    let lingers = || root.join(i1.to_string()).exists() || root.join(format!("{i1}.gone")).exists();
+    while lingers() && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    ensure!(
+        !lingers(),
+        "I1 outlived its last lease: {:?}",
+        catalog.view()
+    );
+    let left = names_under(&root)?;
+    ensure!(
+        left == [i2.to_string(), "staging".to_owned()],
+        "after I1's last lease the directory holds {left:?}"
+    );
+    let after: Vec<_> = catalog
+        .view()
+        .iter()
+        .map(|image| (image.id, image.offered))
+        .collect();
+    ensure!(
+        after == [(i2, true)],
+        "after I1's last lease the catalog is {after:?}"
+    );
+    Ok(())
+}
+
+/// A paused sandbox of `node` whose checkpoint names an encoded memory chain, the chain's
+/// document held in the node's publication store as the node's own encode leaves it. Answers
+/// the sandbox, the chain and its generations.
+fn paused_with_chain(
+    node: &Node,
+    client: &agentrun_sdk::Client,
+    fill: u8,
+) -> Result<
+    (
+        agentrun_sdk::SandboxId,
+        agentrun_identity::ChainIdentity,
+        Vec<agentrun_node::flat::GenerationNames>,
+    ),
+    String,
+> {
+    let id = node.block_on(async {
+        let id = id_of(&create_running(client).await?)?;
+        crate::r2::pause(client, &id, json!({})).await?;
+        Ok::<_, String>(id)
+    })?;
+    let sandbox =
+        agentrun_identity::SandboxId::parse(&id.to_string()).map_err(|e| e.to_string())?;
+    let engine = node.control()?.engine();
+    let artifact = engine
+        .get(sandbox)
+        .map_err(|e| e.to_string())?
+        .checkpoint()
+        .ok_or("a paused sandbox names its checkpoint")?;
+    engine
+        .owe_memory_encode(artifact, sandbox, agentrun_node_store::EncodeOwner::Pause)
+        .map_err(|e| e.to_string())?;
+    let encoded = crate::r2::seeded_chain(artifact, fill)?;
+    let chain = encoded.identity();
+    let generations = agentrun_node::flat::GenerationNames::of_chain(&encoded.document);
+    let data = flat_root(node)
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .ok_or("the flat memory directory has no data directory")?;
+    let store = agentrun_publication::store::PublicationStore::open(&data.join("published"))
+        .map_err(|e| e.to_string())?;
+    let name = agentrun_artifact_format::ObjectName::Content(
+        agentrun_identity::ObjectDigest::from_bytes(*chain.as_bytes()),
+    );
+    store
+        .write_object(&name, encoded.document.bytes())
+        .map_err(|e| e.to_string())?;
+    engine
+        .settle_memory_encode(artifact, move || Ok(encoded))
+        .map_err(|e| e.to_string())?;
+    ensure!(
+        engine.sandbox_memory_chain(sandbox) == Some(chain),
+        "the paused sandbox does not name its chain"
+    );
+    Ok((id, chain, generations))
+}
+
+/// Installs a flat memory image of `generations` of `chain` into `node`'s catalog, as a build
+/// would: staged, then renamed into place and indexed. Answers its ID.
+fn install_flat(
+    node: &Node,
+    chain: agentrun_identity::ChainIdentity,
+    generations: Vec<agentrun_node::flat::GenerationNames>,
+) -> Result<agentrun_node::flat::ImageId, String> {
+    let catalog = std::sync::Arc::clone(node.control()?.engine().flat_memory());
+    let (id, staged) = catalog.stage().map_err(|e| e.to_string())?;
+    write_flat_image(&staged, id, chain, generations, 4)?;
+    match catalog.install(&staged).map_err(|e| e.to_string())? {
+        agentrun_node::flat::Installed::Offered(installed) if installed == id => Ok(id),
+        other => Err(format!("the install answered {other:?}")),
+    }
+}
+
+/// The restores the simulated host's VMMs were asked for.
+fn restores(node: &Node) -> Result<usize, String> {
+    Ok(node
+        .host
+        .sim()?
+        .events()
+        .iter()
+        .filter(|event| event.call == "restore")
+        .count())
+}
+
+/// Sends one resume of `id` under `key`, with no retry.
+fn resume_once(
+    api: std::net::SocketAddr,
+    id: &agentrun_sdk::SandboxId,
+    key: &str,
+) -> Result<crate::raw::Answer, String> {
+    crate::raw::call(
+        api,
+        "POST",
+        &format!("/v1/sandboxes/{id}:resume"),
+        crate::node::TENANT_TOKEN,
+        &[("idempotency-key", key)],
+        Some(&json!({})),
+    )
+}
+
+/// Sends one resume of `id` under `key` from a thread of its own.
+fn resume_aside(
+    node: &Node,
+    id: &agentrun_sdk::SandboxId,
+    key: &'static str,
+) -> std::thread::JoinHandle<Result<crate::raw::Answer, String>> {
+    let (api, id) = (node.api, *id);
+    std::thread::spawn(move || resume_once(api, &id, key))
+}
+
+/// V04: a resume of checkpoint C whose plan chose its flat memory image F. Between the plan and
+/// the lease, a filler fills the filesystem past `capacity.disk.evict_above` and the disk guard
+/// evicts F: the start fails retryable `artifact_unavailable` and restores nothing else in that
+/// attempt. In the other order, the lease first, the guard leaves the leased image; it evicts F
+/// only once the VMM that mapped it is gone. The lease and the eviction never both succeed.
+fn v04() -> Outcome {
+    use agentrun_vmm_simulated::SIM_DISK_BYTES;
+    let node = Node::standalone("node-a")?;
+    let client = node.client()?;
+    let host = node.host.sim()?;
+    let engine = node.control()?.engine().clone();
+    let root = flat_root(&node);
+    let filler = Some(SIM_DISK_BYTES / 100 * 90);
+
+    // The guard between the plan and the lease.
+    let (id, chain, generations) = paused_with_chain(&node, &client, 0xa)?;
+    let f = install_flat(&node, chain, generations)?;
+    let before = restores(&node)?;
+    let between = host.break_at("describe_snapshot", Edge::Return, None);
+    let resume = resume_aside(&node, &id, "v04-plan-then-guard");
+    ensure!(
+        between.wait_held(Duration::from_secs(30)),
+        "the resume never came between its plan and its lease"
+    );
+    host.fill_disk(filler);
+    let guarded = engine.guard_disk();
+    ensure!(
+        guarded.evicted == 1 && !root.join(f.to_string()).exists(),
+        "the disk guard did not evict F: {guarded:?}"
+    );
+    between.release();
+    let answer = resume
+        .join()
+        .map_err(|_| "the resume's thread panicked".to_owned())??;
+    ensure!(
+        answer.status == 503
+            && answer.code() == "artifact_unavailable"
+            && answer.body["retryable"] == json!(true),
+        "the resume whose image went answered {} {}",
+        answer.status,
+        answer.body
+    );
+    ensure!(
+        restores(&node)? == before,
+        "the attempt restored from another source"
+    );
+    ensure!(
+        engine.flat_memory().view().is_empty(),
+        "a lease outlived the failed start: {:?}",
+        engine.flat_memory().view()
+    );
+    node.block_on(async {
+        let read = client.get_sandbox(&id).await.ctx("get")?;
+        ensure!(
+            state(&read) == "paused",
+            "the failed resume left `{}`",
+            state(&read)
+        );
+        Ok(())
+    })?;
+    // The next attempt plans again: with F gone, the checkpoint's own memory serves it.
+    host.fill_disk(None);
+    let answer = resume_once(node.api, &id, "v04-next-attempt")?;
+    ensure!(
+        answer.status == 200 && answer.body["state"] == json!("running"),
+        "the next attempt answered {} {}",
+        answer.status,
+        answer.body
+    );
+    ensure!(
+        restores(&node)? == before + 1,
+        "the next attempt did not restore once"
+    );
+
+    // The lease before the guard: the guard leaves the leased image.
+    let (id, chain, generations) = paused_with_chain(&node, &client, 0xb)?;
+    let f = install_flat(&node, chain, generations)?;
+    let leased = host.break_at("restore", Edge::Entry, None);
+    let resume = resume_aside(&node, &id, "v04-lease-then-guard");
+    ensure!(
+        leased.wait_held(Duration::from_secs(30)),
+        "the resume never reached its restore"
+    );
+    host.fill_disk(filler);
+    let guarded = engine.guard_disk();
+    ensure!(
+        guarded.evicted == 0 && root.join(f.to_string()).exists(),
+        "the disk guard evicted a leased image: {guarded:?}"
+    );
+    leased.release();
+    let answer = resume
+        .join()
+        .map_err(|_| "the resume's thread panicked".to_owned())??;
+    ensure!(
+        answer.status == 200 && answer.body["state"] == json!("running"),
+        "the resume over a leased image answered {} {}",
+        answer.status,
+        answer.body
+    );
+    ensure!(
+        engine.guard_disk().evicted == 0 && root.join(f.to_string()).exists(),
+        "the disk guard evicted the image a running VMM maps"
+    );
+    // The VMM that mapped F ends: its lease goes with it, and then the guard may evict F.
+    node.block_on(async {
+        client.delete_sandbox(&id).await.ctx("delete")?;
+        Ok::<_, String>(())
+    })?;
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while engine
+        .flat_memory()
+        .view()
+        .iter()
+        .any(|image| image.leases > 0)
+        && std::time::Instant::now() < until
+    {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let guarded = engine.guard_disk();
+    host.fill_disk(None);
+    ensure!(
+        guarded.evicted == 1 && !root.join(f.to_string()).exists(),
+        "F stayed after its last lease: {guarded:?}"
+    );
+    Ok(())
+}
+
 /// V10 (c): a seal whose preparation fails after the capture: the node database refuses the
 /// checkpoint's record. The snapshot's sandbox runs on and its operation fails; the pause's run
 /// ends, its VMM gone.
@@ -2837,6 +3744,9 @@ fn v18() -> Outcome {
     let source = busy_node(&cell).ok_or("no node runs the sandbox")?;
     let target = (source + 1) % 3;
     let next = (source + 2) % 3;
+    // The closure is held by its peers alone while the source's answers are dropped: the
+    // candidates import it from the source, whose view of the members must name them first.
+    cell.until_peers_known()?;
     // The source stops at its held capture; meanwhile its answers from the cell are dropped.
     let held = cell.nodes[source]
         .host

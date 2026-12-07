@@ -11084,7 +11084,13 @@
      "$ref": "#/$defs/SandboxMemoryGuardRequest"
     },
     "remote_memory": {
-     "$ref": "#/$defs/RemoteMemoryBackends"
+     "description": "The memory backends the start accepts; none where the create's source policy keeps it local.",
+     "type": "array",
+     "maxItems": 1,
+     "uniqueItems": true,
+     "items": {
+      "$ref": "#/$defs/RemoteMemoryBackend"
+     }
     },
     "rootfs": {
      "$ref": "#/$defs/RootfsRealizations"

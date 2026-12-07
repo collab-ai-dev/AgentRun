@@ -14,6 +14,8 @@ pub const FRAME_BOUND: u32 = 8_388_608;
 pub const HEADER: usize = 9;
 /// The smallest length field that leaves room for a kind.
 pub const MIN_LENGTH: u32 = 5;
+/// The length field of a frame that holds an ID and no kind.
+pub const KINDLESS_LENGTH: u32 = 4;
 
 /// One frame, borrowed from the bytes it was read from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,6 +125,24 @@ impl FrameBuffer {
         let here = (self.buf.len() - self.start).min(length);
         self.start += here;
         self.skip = length - here;
+    }
+
+    /// The length field of the next frame, once its four bytes came.
+    pub fn front_length(&self) -> Option<u32> {
+        frame_length(&self.buf[self.start..])
+    }
+
+    /// Drops the next frame where its length field is [`KINDLESS_LENGTH`] and it came whole:
+    /// answers its ID. `None` while it is short, or where the next frame has another length.
+    pub fn take_kindless(&mut self) -> Option<u32> {
+        if self.front_length() != Some(KINDLESS_LENGTH) {
+            return None;
+        }
+        let total = 4 + KINDLESS_LENGTH as usize;
+        let frame = self.buf.get(self.start..self.start + total)?;
+        let id = u32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]);
+        self.start += total;
+        Some(id)
     }
 
     /// Bytes held that no whole frame took yet.

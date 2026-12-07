@@ -102,7 +102,8 @@ fn projection(result: &SelectedResult) -> serde_json::Value {
     serde_json::json!({ "document": result.identity().to_string() })
 }
 
-fn identity_of(value: &serde_json::Value) -> Option<ChainIdentity> {
+/// The chain a memory chain projection names.
+pub(crate) fn identity_of(value: &serde_json::Value) -> Option<ChainIdentity> {
     value
         .get("document")
         .and_then(serde_json::Value::as_str)

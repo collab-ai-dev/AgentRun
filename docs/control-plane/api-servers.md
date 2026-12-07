@@ -133,6 +133,7 @@ tenant's budget divided by `placement.replicas`; `agentrun_api_rate_limit_reques
 | `ticket` | Signing key ID and seed file |
 | `data_plane`, `warm_controller`, `migration`, `metrics_scraper` | Service token files, one token per line |
 | `e2b` | `path_prefix`, `sdk_domain` (optional) |
+| `toolkits` | `seal_key_file` (optional section) |
 | `tenants`, `nodes` | Tenants by name with their policies, rate limits and tokens; admitted node incarnations with their tokens |
 
 Keys the sections above hold, with their defaults (design goals, not measured):
@@ -155,6 +156,11 @@ timeouts 5,000 ms each (the request timeout at most the create wait); `node_keep
 `node_keep_alive_timeout_ms` 5,000 on the placement channels; `create_return_margin_ms` below `create_return_margin_from_ms`.
 
 - `ticket`: `signing_key_id` (not empty) and `signing_seed_file` (32 bytes, unpadded base64url).
+
+- `toolkits.seal_key_file`: 1 to 8 toolkit seal keys, each 32 bytes as unpadded base64url, separated by whitespace, the sealing one
+first; the admin worker holds the same keys. Each toolkit build's operation keeps its source sealed under the first until it ends
+([node/toolkits-and-exports.md](../node/toolkits-and-exports.md#build)). Without the section no source is kept, and only the caller's
+retry sends a build whose send failed. A reload reads the keys again but neither adds nor removes the section.
 
 - `classes.<class>.limits`: `disk_mib_per_sec`, `disk_iops`, `egress_mbit_per_sec`, `egress_packets_per_sec` (each a vCPU; absent is
 unlimited) and `burst_secs` 30; the tenant's largest sandbox must still fit.

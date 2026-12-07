@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use agentrun_domain::{MemResize, MemResizeMode, SandboxClass, SandboxLimits, Size, VcpusResize};
 use agentrun_error::{BoxError, Disposition};
-use agentrun_guest_wire::{GuestWireVersion, HelloAck, RestoreSeed};
+use agentrun_guest_wire::{GuestWireVersion, HelloAck};
 use agentrun_identity::{
     ArtifactId, BackendId, BackendKind, ContentDigest, ExecutionGeneration, InstanceId, NodeId,
     NodeTag, OperationId, SandboxId, SemanticDigest, TenantId, Uuid,
@@ -42,7 +42,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::subsystems::{
     CancelFlag, GuestAgent, GuestError, GuestTarget, HookOutcome, HookPoint, LaidOutRestore,
-    ResolvedTemplate, RestoreMemory, StartAssembly, TemplateHooks,
+    ResolvedTemplate, RestoreHello, RestoreMemory, StartAssembly, TemplateHooks,
 };
 use crate::{
     CreateRequest, Engine, EngineParts, EngineSettings, LifecyclePolicy, ManualClock, Mutation,
@@ -114,6 +114,8 @@ pub enum FakeFault {
     RoundFails(Disposition),
     /// The next give back of the rounds is refused.
     GiveBackFails,
+    /// The next shed of a guest's free pages fails with this disposition.
+    ShedFails(Disposition),
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -149,6 +151,11 @@ struct HostState {
     firecracker_memory: bool,
     /// The memory form of each capture asked, in order.
     forms: Vec<agentrun_vmm_driver::MemoryForm>,
+    /// Each read-ahead asked: the image and its runs.
+    read_aheads: Vec<(PathBuf, Vec<agentrun_vmm_driver::ByteRun>)>,
+    /// The memory layers each restore over layers was lent: its base, its layers (newest first)
+    /// and its run table.
+    restored_layers: Vec<(PathBuf, Vec<PathBuf>, Option<PathBuf>)>,
     calls: Vec<&'static str>,
     /// The CPU time every VMM reads, in microseconds past its 1 ms start.
     cpu_usec: u64,
@@ -156,6 +163,8 @@ struct HostState {
     rounds: Option<Vec<u64>>,
     /// The sets each VM's journal holds.
     journals: BTreeMap<BackendId, u32>,
+    /// The line each create was given after its layout's words.
+    boot_lines: Vec<agentrun_vmm_driver::BootLine>,
 }
 
 /// The fake host: its VMMs outlive every engine built over it.
@@ -197,6 +206,16 @@ impl FakeHost {
     /// The memory form of each capture asked so far.
     pub fn memory_forms(&self) -> Vec<agentrun_vmm_driver::MemoryForm> {
         self.state.lock().forms.clone()
+    }
+
+    /// Each read-ahead asked so far: the image and its runs.
+    pub fn read_aheads(&self) -> Vec<(PathBuf, Vec<agentrun_vmm_driver::ByteRun>)> {
+        self.state.lock().read_aheads.clone()
+    }
+
+    /// The memory layers each restore over layers was lent, in order.
+    pub fn restored_layers(&self) -> Vec<(PathBuf, Vec<PathBuf>, Option<PathBuf>)> {
+        self.state.lock().restored_layers.clone()
     }
 
     /// Arms a fault for the next call of its kind.
@@ -276,6 +295,11 @@ impl FakeHost {
         self.state.lock().calls.clone()
     }
 
+    /// The line each create was given after its layout's words, in order.
+    pub fn boot_lines(&self) -> Vec<agentrun_vmm_driver::BootLine> {
+        self.state.lock().boot_lines.clone()
+    }
+
     fn answers(&self, backend: BackendId) -> bool {
         self.state
             .lock()
@@ -297,6 +321,64 @@ impl FakeHost {
     }
 }
 
+/// Seals a drive's writer at a cut's switch as a VMM's engine seals it.
+struct Seal(PathBuf);
+
+impl agentrun_chains::DriveUpdater for Seal {
+    fn update(
+        &mut self,
+        update: &agentrun_cow::DriveUpdate,
+    ) -> std::result::Result<(), agentrun_error::BoxError> {
+        if matches!(update, agentrun_cow::DriveUpdate::Switch { .. }) {
+            agentrun_chains::writer::seal(&self.0)
+                .map(drop)
+                .map_err(agentrun_error::BoxError::new)?;
+        }
+        Ok(())
+    }
+}
+
+/// The root drive a local assembly laid out for a VM of `description`: its writer in a chain
+/// directory that attaches it by the link `d<index>`. None for a VM whose root is no such drive.
+pub fn laid_out_root(description: &VmDescription) -> Option<agentrun_chains::Drive> {
+    let layout = description.layout();
+    let slot = layout.drive(agentrun_vmm_ir::DriveRole::TemplateDisk)?;
+    let dir = slot.path.as_path().parent()?;
+    let index = u32::try_from(slot.index).ok()?;
+    let link = dir.join(format!("d{index}"));
+    fs::symlink_metadata(&link).ok()?;
+    Some(agentrun_chains::Drive::new(
+        agentrun_chains::VmDir::at(dir),
+        index,
+        &link,
+    ))
+}
+
+/// A cut of `drive`: its writer sealed and the guest moved to a new writer over it, the sealed
+/// delta named after `op`.
+pub fn cut_drive(
+    drive: &agentrun_chains::Drive,
+    op: OperationId,
+) -> std::result::Result<agentrun_vmm_driver::RootCut, String> {
+    let text = |error: agentrun_chains::ChainError| error.to_string();
+    let dir = drive.vm().path().to_path_buf();
+    let writer = dir.join(drive.writer_name().map_err(text)?);
+    let cut = agentrun_chains::Cut::run(
+        drive,
+        &agentrun_chains::names::sealed_name(&format!("cut-{op}"), drive.index(), None),
+        false,
+        &mut Seal(writer),
+    )
+    .map_err(text)?;
+    let path = |name: &str| {
+        agentrun_vmm_ir::HostPath::from_path(&dir.join(name)).map_err(|e| e.to_string())
+    };
+    Ok(agentrun_vmm_driver::RootCut {
+        sealed: path(&cut.sealed)?,
+        writer: path(&cut.child)?,
+    })
+}
+
 /// A cut of a fake VM's root: its chain under `fake-deltas/<backend id>/` of the system
 /// directory, over a sparse base of 1 GiB, made at its first cut; the writer is sealed as a
 /// VMM's engine seals it and the guest moves to a new writer.
@@ -305,20 +387,6 @@ pub fn fake_cut(
     backend: BackendId,
     op: OperationId,
 ) -> std::result::Result<agentrun_vmm_driver::RootCut, String> {
-    struct Seal(PathBuf);
-    impl agentrun_chains::DriveUpdater for Seal {
-        fn update(
-            &mut self,
-            update: &agentrun_cow::DriveUpdate,
-        ) -> std::result::Result<(), agentrun_error::BoxError> {
-            if matches!(update, agentrun_cow::DriveUpdate::Switch { .. }) {
-                agentrun_chains::writer::seal(&self.0)
-                    .map(drop)
-                    .map_err(agentrun_error::BoxError::new)?;
-            }
-            Ok(())
-        }
-    }
     let text = |error: agentrun_chains::ChainError| error.to_string();
     let dir = system_dir.join("fake-deltas").join(backend.to_string());
     fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
@@ -343,21 +411,7 @@ pub fn fake_cut(
             )
             .map_err(text)?;
     }
-    let writer = dir.join(drive.writer_name().map_err(text)?);
-    let cut = agentrun_chains::Cut::run(
-        &drive,
-        &agentrun_chains::names::sealed_name(&format!("cut-{op}"), 0, None),
-        false,
-        &mut Seal(writer),
-    )
-    .map_err(text)?;
-    let path = |name: &str| {
-        agentrun_vmm_ir::HostPath::from_path(&dir.join(name)).map_err(|e| e.to_string())
-    };
-    Ok(agentrun_vmm_driver::RootCut {
-        sealed: path(&cut.sealed)?,
-        writer: path(&cut.child)?,
-    })
+    cut_drive(&drive, op)
 }
 
 /// A fake VM handle.
@@ -567,6 +621,11 @@ impl FakeDriver {
         serde_json::from_slice(&fs::read(dir.join(CHECKPOINT_FILE)).ok()?).ok()
     }
 
+    /// The VM a checkpoint the fake driver wrote in `dir` saved.
+    pub fn saved_vm(dir: &Path) -> Option<VmDescription> {
+        FakeDriver::read_checkpoint(dir).map(|checkpoint| checkpoint.description)
+    }
+
     fn live(&self, vm: &FakeVm, operation: &'static str) -> Result<(), DriverError> {
         let running = self
             .host
@@ -647,6 +706,7 @@ impl Driver for FakeDriver {
         request: DriverCreate<'_>,
     ) -> agentrun_vmm_driver::Result<FakeVm> {
         self.call("create");
+        self.host.state.lock().boot_lines.push(request.boot_line);
         if request.start.description.spec().cpu_template != self.templates.pinned {
             return Err(DriverError::unsupported("create", "another CPU template"));
         }
@@ -666,6 +726,14 @@ impl Driver for FakeDriver {
             return Err(failed("create", disposition));
         }
         Ok(vm)
+    }
+
+    fn read_ahead(&self, image: &Path, runs: &[agentrun_vmm_driver::ByteRun]) {
+        self.host
+            .state
+            .lock()
+            .read_aheads
+            .push((image.to_path_buf(), runs.to_vec()));
     }
 
     fn restore(
@@ -694,6 +762,13 @@ impl Driver for FakeDriver {
             description,
             ProcState::Restored,
         );
+        if let agentrun_vmm_driver::MemorySource::Layers { base, layers, runs } = &request.memory {
+            self.host.state.lock().restored_layers.push((
+                base.to_path_buf(),
+                layers.to_vec(),
+                runs.map(Path::to_path_buf),
+            ));
+        }
         if let Some(proc) = self.host.state.lock().procs.get_mut(&vm.backend_id) {
             proc.stands_on_memory = matches!(
                 request.memory,
@@ -817,7 +892,12 @@ impl Driver for FakeDriver {
     ) -> agentrun_vmm_driver::Result<agentrun_vmm_driver::RootCut> {
         self.call("cut_root");
         self.live(vm, "cut_root")?;
-        fake_cut(&self.system_dir, vm.backend_id, op).map_err(|error| {
+        let description = self.vm_description(vm);
+        let cut = match description.as_ref().and_then(laid_out_root) {
+            Some(drive) => cut_drive(&drive, op),
+            None => fake_cut(&self.system_dir, vm.backend_id, op),
+        };
+        cut.map_err(|error| {
             agentrun_vmm_driver::DriverError::failed("cut_root", Disposition::NotApplied, error)
         })
     }
@@ -1111,17 +1191,22 @@ impl Driver for FakeDriver {
         &self,
         dir: &Path,
     ) -> agentrun_vmm_driver::Result<Option<agentrun_vmm_driver::MemoryImageLayout>> {
-        // A checkpoint keeps the base of its layers beside it.
+        // A checkpoint keeps the base of its layers beside it, as long as the guest's memory.
         let Some(checkpoint) = FakeDriver::read_checkpoint(dir)
             .filter(|_| dir.join(crate::subsystems::MEMORY_BASE).exists())
         else {
             return Ok(None);
         };
+        let memory = fs::metadata(dir.join(crate::subsystems::MEMORY_BASE))
+            .map(|meta| meta.len())
+            .ok()
+            .filter(|len| *len > 0)
+            .unwrap_or_else(|| checkpoint.description.memory_bytes());
         Ok(Some(agentrun_vmm_driver::MemoryImageLayout {
             image: crate::subsystems::MEMORY_BASE.to_owned(),
             state: CHECKPOINT_FILE.to_owned(),
             page_size: 4096,
-            regions: vec![(0, checkpoint.description.memory_bytes())],
+            regions: vec![(0, memory)],
             backend: "fake".to_owned(),
             snapshot_format: "fake-v1".to_owned(),
         }))
@@ -1140,6 +1225,23 @@ impl Driver for FakeDriver {
     fn delete_snapshot(&self, _op: OperationId, dir: &Path) -> agentrun_vmm_driver::Result<()> {
         let _ = fs::remove_file(dir.join(CHECKPOINT_FILE));
         let _ = fs::remove_file(dir.join(MEMORY_FILE));
+        Ok(())
+    }
+
+    fn shed(
+        &self,
+        _op: OperationId,
+        vm: &FakeVm,
+        _request: agentrun_vmm_driver::ShedRequest,
+    ) -> agentrun_vmm_driver::Result<()> {
+        self.call("shed");
+        self.live(vm, "shed")?;
+        if let Some(FakeFault::ShedFails(disposition)) = self
+            .host
+            .take(|fault| matches!(fault, FakeFault::ShedFails(_)))
+        {
+            return Err(failed("shed", disposition));
+        }
         Ok(())
     }
 
@@ -1262,6 +1364,8 @@ pub struct Script {
     pub sizes: Vec<(SandboxId, u32, u64)>,
     /// Every seed a restore's guest took.
     pub seeds: Vec<(SandboxId, String)>,
+    /// The reclaim age each restore's hello carried.
+    pub reclaim_ages: Vec<(SandboxId, Option<u64>)>,
     /// Guests that disqualify themselves at their next answer.
     pub disqualify: Vec<SandboxId>,
     /// Every live mount a guest mounted: the sandbox and the mount's gateway port.
@@ -1381,7 +1485,7 @@ impl GuestAgent for FakeGuest {
     fn wait_ready(
         &self,
         target: &GuestTarget,
-        seed: Option<&RestoreSeed>,
+        restore: Option<RestoreHello<'_>>,
         deadline: Instant,
         cancel: &CancelFlag,
     ) -> Result<HelloAck, GuestError> {
@@ -1395,11 +1499,14 @@ impl GuestAgent for FakeGuest {
                 });
             }
             if self.host.answers(target.backend_id) {
-                if let Some(seed) = seed {
-                    self.script
-                        .lock()
+                if let Some(restore) = restore {
+                    let mut script = self.script.lock();
+                    script
                         .seeds
-                        .push((target.sandbox_id, seed.machine_id.clone()));
+                        .push((target.sandbox_id, restore.seed.machine_id.clone()));
+                    script
+                        .reclaim_ages
+                        .push((target.sandbox_id, restore.reclaim_min_age_ms));
                 }
                 return Ok(HelloAck {
                     wire: GuestWireVersion::CURRENT,
@@ -2328,6 +2435,7 @@ impl StartAssembly for FakeAssembly {
         checkpoint: &Path,
         saved: &VmDescription,
         _process: Option<BackendId>,
+        _memory: crate::flat::PlannedMemory<'_>,
     ) -> Result<LaidOutRestore, BoxError> {
         Ok(LaidOutRestore {
             spec: saved.spec().clone(),
@@ -2427,6 +2535,25 @@ pub struct FakeNode {
     pub mounts: Option<Arc<dyn crate::subsystems::MountPlane>>,
     /// The fake remote process's backings, where the node's assembly serves closures.
     pub backings: Arc<FakeBackings>,
+    /// The fake measurement of the node's filesystems: none measured until a test sets one.
+    pub disk: Arc<FakeDisk>,
+}
+
+/// One reading every filesystem gives, where a test set it.
+#[derive(Debug, Default)]
+pub struct FakeDisk(pub Mutex<Option<crate::flat::DiskReading>>);
+
+impl FakeDisk {
+    /// Every filesystem reads `size` bytes with `available` of them available.
+    pub fn set(&self, size: u64, available: u64) {
+        *self.0.lock() = Some(crate::flat::DiskReading { size, available });
+    }
+}
+
+impl crate::flat::DiskMeter for FakeDisk {
+    fn measure(&self, _dir: &std::path::Path) -> Option<crate::flat::DiskReading> {
+        *self.0.lock()
+    }
 }
 
 /// One backing a fake serves: whether it ended.
@@ -2460,6 +2587,12 @@ pub struct FakeBackings {
     /// The next opens are refused.
     pub refuse: std::sync::atomic::AtomicBool,
     pub next: AtomicU64,
+    /// The read record every root device publishes, where a test set one.
+    pub root_reads: Mutex<Option<agentrun_node_channel::records::backing::DiskReadRecord>>,
+    /// Every flush of a root device's record: the sandbox and the execution.
+    pub root_flushes: Mutex<Vec<(SandboxId, u64)>>,
+    /// The store a part's device reads its chain's objects from.
+    pub objects: PathBuf,
 }
 
 impl FakeBackings {
@@ -2506,10 +2639,24 @@ impl crate::subsystems::ServedBackings for FakeBackings {
         spec: agentrun_node_channel::records::backing::MemoryBackingSpec,
     ) -> Result<crate::subsystems::ServedMemory, BoxError> {
         let (backing, node) = self.device()?;
+        let device = spec.device.clone();
+        let part = device.as_ref().and_then(|device| device.part.clone());
+        let mut descriptor = None;
+        let mut base = None;
+        if let Some(part) = &part {
+            let path = self.dir.join(format!("part-{backing}.m.cow"));
+            present_part(&self.objects, &spec.manifest, part, &path, &node);
+            descriptor = Some(path);
+            if device.as_ref().is_some_and(|device| device.base.is_none()) {
+                base = Some(self.device()?.1);
+            }
+        }
         self.memory.lock().push(spec);
         Ok(crate::subsystems::ServedMemory {
             backing,
             node,
+            descriptor,
+            base,
             hold: Box::new(FakeHold(Arc::clone(&self.ended))),
         })
     }
@@ -2524,6 +2671,107 @@ impl crate::subsystems::ServedBackings for FakeBackings {
         self.closed.lock().push((kind, execution, backing));
         Ok(())
     }
+
+    fn disk_reads(
+        &self,
+        sandbox: SandboxId,
+        execution: u64,
+    ) -> Result<Option<agentrun_node_channel::records::backing::DiskReadRecord>, BoxError> {
+        self.root_flushes.lock().push((sandbox, execution));
+        Ok(self.root_reads.lock().clone())
+    }
+}
+
+/// Presents `part` of the memory chain `manifest` as the remote process does: its descriptor at
+/// `descriptor` (the part's map, read from the generations' bitmaps in `objects`) and its packed
+/// pages in the device file `node`, each data page read from its generation's raw data.
+fn present_part(
+    objects: &Path,
+    manifest: &str,
+    part: &agentrun_node_channel::records::backing::DevicePart,
+    descriptor: &Path,
+    node: &Path,
+) {
+    use agentrun_artifact_format::{
+        GenerationBitmap, GenerationData, MemoryChainDocument, PAGE_SIZE,
+    };
+    use std::os::unix::fs::FileExt;
+    let document = MemoryChainDocument::decode(manifest.as_bytes()).unwrap();
+    let size: u64 = document.regions.iter().map(|region| region.len).sum();
+    let pages = size / PAGE_SIZE;
+    let read = |name: &agentrun_artifact_format::ObjectName| {
+        fs::read(objects.join(name.to_string())).unwrap_or_default()
+    };
+    let mut map = agentrun_cow::OwnershipMap::new(size).unwrap();
+    // Each page the part owns: its newest generation's ownership, and its data.
+    let mut data: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
+    let mut seen = vec![false; pages as usize];
+    for generation in document.generations[part.first as usize..=part.last as usize]
+        .iter()
+        .rev()
+    {
+        let owned = GenerationBitmap::decode(&read(&generation.owned.name), pages).unwrap();
+        let zero = GenerationBitmap::decode(&read(&generation.zero.name), pages).unwrap();
+        let raw = match &generation.data {
+            GenerationData::Raw { object } => read(&object.name),
+            _ => Vec::new(),
+        };
+        let mut rank = 0u64;
+        for page in 0..pages {
+            if !owned.get(page) {
+                continue;
+            }
+            let is_zero = zero.get(page);
+            let at = (rank * PAGE_SIZE) as usize;
+            if !is_zero {
+                rank += 1;
+            }
+            if seen[page as usize] {
+                continue;
+            }
+            seen[page as usize] = true;
+            if is_zero {
+                map.set_range(page..page + 1, agentrun_cow::Ownership::Zero)
+                    .unwrap();
+            } else {
+                map.set_range(page..page + 1, agentrun_cow::Ownership::Data)
+                    .unwrap();
+                let mut bytes = raw
+                    .get(at..at + PAGE_SIZE as usize)
+                    .map(<[u8]>::to_vec)
+                    .unwrap_or_default();
+                bytes.resize(PAGE_SIZE as usize, 0);
+                data.insert(page, bytes);
+            }
+        }
+    }
+    let packing = agentrun_cow::Packing::of(&map);
+    let device = fs::File::create(node).unwrap();
+    device.set_len(packing.blocks() * PAGE_SIZE).unwrap();
+    for (page, bytes) in &data {
+        let at = packing.device_block(*page).unwrap();
+        device.write_all_at(bytes, at * PAGE_SIZE).unwrap();
+    }
+    let digest = agentrun_identity::ObjectDigest::parse(&part.chain).unwrap();
+    let header = agentrun_cow::DeltaHeader {
+        size,
+        sealed: true,
+        parent_kind: agentrun_cow::delta::ParentKind::RawFile,
+        parent_name: "memory.base".to_owned(),
+        flush_policy: agentrun_cow::delta::FlushPolicy::Order,
+        payload_cache: agentrun_cow::delta::PayloadCache::PageCache,
+        level: 0,
+        part_kind: agentrun_cow::delta::PartKind::RemoteDescriptor,
+        allocate_ahead: 0,
+        rebase: false,
+        remote: Some(agentrun_cow::delta::RemotePart {
+            digest: *digest.as_bytes(),
+            first: part.first,
+            last: part.last,
+        }),
+    };
+    let _ = fs::remove_file(descriptor);
+    agentrun_cow::file::write_descriptor(descriptor, &header, &map).unwrap();
 }
 
 /// What the fake remote process's publication steps did and will do.
@@ -2547,8 +2795,12 @@ pub struct PublisherState {
     pub steps: Vec<serde_json::Value>,
     /// The publisher carries a running handoff's rounds.
     pub encodes_rounds: bool,
-    /// Every round encoded: its checkpoint, its number and the chain of the round before.
-    pub round_encodes: Vec<(ArtifactId, u32, Option<ContentDigest>, bool)>,
+    /// Every round encoded: its checkpoint, its number, the chain of the round before (or the
+    /// one the guest's memory stands on), whether it names its cut, and whether its parent is
+    /// another checkpoint's chain.
+    pub round_encodes: Vec<(ArtifactId, u32, Option<ContentDigest>, bool, bool)>,
+    /// The memory chains the publisher's store holds whole.
+    pub held_chains: Vec<agentrun_identity::ChainIdentity>,
     /// The next round encodes fail.
     pub round_encode_fails: u32,
     /// The rounds are encoded for real, into the node's publication store.
@@ -2633,6 +2885,9 @@ impl crate::subsystems::Publication for FakePublisher {
                     sent_bytes: 1,
                     present_bytes: 0,
                 },
+                PublicationStep::Round(_) | PublicationStep::Stop(_) => {
+                    unreachable!("a handoff's generation is no job's step")
+                }
             }
         } else {
             state.outcomes.remove(0)
@@ -2681,6 +2936,14 @@ impl crate::subsystems::Publication for FakePublisher {
         ))
     }
 
+    fn holds_chain(&self, chain: agentrun_identity::ChainIdentity) -> bool {
+        let state = self.state.lock();
+        match &state.round_encoder {
+            Some(encoder) => encoder.holds(chain),
+            None => state.held_chains.contains(&chain),
+        }
+    }
+
     fn encode_round(
         &self,
         round: &crate::subsystems::RoundEncode<'_>,
@@ -2692,6 +2955,7 @@ impl crate::subsystems::Publication for FakePublisher {
             round.round,
             round.parent,
             round.root_cut.is_some(),
+            round.lineage,
         ));
         if state.round_encode_fails > 0 {
             state.round_encode_fails -= 1;
@@ -2731,9 +2995,46 @@ pub struct FakeRemote {
     pub hydrated: Mutex<std::collections::BTreeSet<String>>,
     /// Every flatten asked.
     pub flattens: Mutex<Vec<agentrun_node_channel::records::jobs::FlattenJob>>,
+    /// Whether it serves the flat memory build's flattens.
+    pub serves_flattens: std::sync::atomic::AtomicBool,
+    /// Every flatten's cancel asked, by key.
+    pub flatten_cancels: Mutex<Vec<String>>,
+    /// Whether it serves the hydration's fills.
+    pub serves_fills: std::sync::atomic::AtomicBool,
+    /// Every fill asked.
+    pub fills: Mutex<Vec<agentrun_node_channel::records::jobs::HydrationJob>>,
+    /// Every fill's cancel asked, by key.
+    pub fill_cancels: Mutex<Vec<String>>,
+    /// The bytes a fill brings, by object name; an object it lacks fails.
+    pub fill_objects: Mutex<BTreeMap<String, Vec<u8>>>,
+    /// Where a fill writes what it brings: the hydration store's directory.
+    pub fill_into: Mutex<Option<PathBuf>>,
+    /// Whether a fill waits, before it writes anything, until [`FakeRemote::release_fills`].
+    pub fill_paused: Mutex<bool>,
+    fill_released: parking_lot::Condvar,
+    /// The bytes the cache already holds of each hot fill's range, by key; none holds nothing.
+    pub hot_held: Mutex<BTreeMap<String, u64>>,
+    /// Every set of ranges withdrawn.
+    pub forgets: Mutex<Vec<agentrun_node_channel::records::jobs::ForgetRanges>>,
+    /// The objects an import brings into its attempt, by name; none fails every import.
+    pub import_objects: Mutex<Option<BTreeMap<String, Vec<u8>>>>,
+    /// The imports root, where an import writes its attempt.
+    pub import_into: Mutex<Option<PathBuf>>,
+    /// Every import asked.
+    pub imports: Mutex<Vec<agentrun_node_channel::records::peer::PeerImport>>,
+    /// Every import's cancel asked.
+    pub import_cancels: Mutex<Vec<agentrun_identity::OperationId>>,
+    /// Whether a cancel answers that the import's writer is busy.
+    pub cancels_busy: std::sync::atomic::AtomicBool,
 }
 
 impl FakeRemote {
+    /// Lets the fills a pause holds go on, and the fills after them run at once.
+    pub fn release_fills(&self) {
+        *self.fill_paused.lock() = false;
+        self.fill_released.notify_all();
+    }
+
     /// Publishes every file of `dir` as an object named `<prefix>/<file name>`; answers the
     /// closure's files.
     pub fn publish_dir(&self, dir: &Path, prefix: &str) -> Vec<crate::subsystems::RemoteFile> {
@@ -2820,8 +3121,9 @@ impl crate::subsystems::RemoteStore for FakeRemote {
         })
     }
 
-    /// Writes the output as holes of the chain's size where every object the chain names is in
-    /// one of the job's roots, as the remote process's decode of a chain of zero pages would.
+    /// Writes the output as holes of the chain's size where each generation's bitmaps are in one
+    /// of the job's roots, as the remote process's decode of a chain of zero pages would: like
+    /// it, the fake reads no VMM state.
     fn flatten(
         &self,
         job: &agentrun_node_channel::records::jobs::FlattenJob,
@@ -2832,7 +3134,7 @@ impl crate::subsystems::RemoteStore for FakeRemote {
             agentrun_artifact_format::MemoryChainDocument::decode(job.manifest.as_bytes())
                 .map_err(BoxError::new)?;
         let document = document.document();
-        let mut names = vec![document.state.name.to_string()];
+        let mut names = Vec::new();
         for generation in &document.generations {
             names.push(generation.owned.name.to_string());
             names.push(generation.zero.name.to_string());
@@ -2846,6 +3148,49 @@ impl crate::subsystems::RemoteStore for FakeRemote {
                 retryable: true,
                 out_of_space: false,
             },
+            None if job.into.is_some() => {
+                // A flatten into a layer seals the node's empty layer as the filled part the
+                // job's generations name; the fake fills no page, so every page reads its base.
+                let file = fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&job.output)
+                    .unwrap();
+                let io = agentrun_cow::PositionalIo::new(file);
+                let mut header = agentrun_cow::file::read_header(&io).unwrap();
+                let generations = job
+                    .onto
+                    .as_ref()
+                    .map(|onto| onto.generations.clone())
+                    .unwrap_or_default();
+                let identity =
+                    agentrun_artifact_format::MemoryChainDocument::decode(job.manifest.as_bytes())
+                        .unwrap()
+                        .identity();
+                // A layer filled in steps is the part from the first step's first generation,
+                // and only its last step seals it.
+                let steps = job.into.as_ref().and_then(|into| into.steps);
+                header.remote = Some(agentrun_cow::delta::RemotePart {
+                    digest: *identity.as_bytes(),
+                    first: steps.map_or_else(
+                        || generations.first().copied().unwrap_or(0),
+                        |steps| steps.first,
+                    ),
+                    last: generations.last().copied().unwrap_or(0),
+                });
+                if steps.is_none_or(|steps| steps.seal) {
+                    let map = agentrun_cow::OwnershipMap::new(header.size).unwrap();
+                    agentrun_cow::file::write_seal_tail(&io, &header, &map.encode_crc_table())
+                        .unwrap();
+                }
+                FlattenEnd::Flattened {
+                    image_bytes: header.size,
+                    data_pages: 0,
+                    zero_pages: 0,
+                    written_bytes: 0,
+                    verified_bytes: 0,
+                }
+            }
             None => {
                 let bytes = document.total_pages() * agentrun_artifact_format::PAGE_SIZE;
                 fs::File::create(&job.output)
@@ -2866,6 +3211,253 @@ impl crate::subsystems::RemoteStore for FakeRemote {
             end,
         })
     }
+
+    fn flattens(&self) -> bool {
+        self.serves_flattens.load(Ordering::SeqCst)
+    }
+
+    /// Writes the import's objects and a root into its attempt, as the remote process's
+    /// worker does; fails where no objects are set.
+    fn import_peer(
+        &self,
+        import: &agentrun_node_channel::records::peer::PeerImport,
+    ) -> Result<agentrun_node_channel::records::peer::PeerImported, BoxError> {
+        self.imports.lock().push(import.clone());
+        let Some(objects) = self.import_objects.lock().clone() else {
+            return Err(BoxError::new(crate::EngineError::RemoteRefused {
+                what: "an import".to_owned(),
+                reason: "the peer holds no closure".to_owned(),
+                retryable: true,
+                location: snafu::location!(),
+            }));
+        };
+        let dir = self
+            .import_into
+            .lock()
+            .clone()
+            .unwrap()
+            .join("attempts")
+            .join(import.attempt.to_string());
+        fs::create_dir_all(dir.join("objects")).unwrap();
+        let mut bytes = 0;
+        for (name, data) in &objects {
+            fs::write(dir.join("objects").join(name), data).unwrap();
+            bytes += data.len() as u64;
+        }
+        fs::write(dir.join("root"), b"root").unwrap();
+        Ok(agentrun_node_channel::records::peer::PeerImported {
+            attempt: import.attempt,
+            artifact: import.artifact,
+            manifest: import.manifest,
+            root: import.root,
+            objects: u32::try_from(objects.len()).unwrap(),
+            bytes,
+            fetched_bytes: bytes,
+        })
+    }
+
+    /// Leaves the cancel marker in the attempt, or answers a busy writer.
+    fn cancel_peer_import(
+        &self,
+        cancel: &agentrun_node_channel::records::peer::CancelPeerImport,
+    ) -> Result<(), BoxError> {
+        self.import_cancels.lock().push(cancel.attempt);
+        if let Some(root) = self.import_into.lock().clone() {
+            let dir = root.join("attempts").join(cancel.attempt.to_string());
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join(agentrun_node_channel::records::peer::IMPORT_CANCELLED),
+                b"",
+            )
+            .unwrap();
+        }
+        if self.cancels_busy.load(Ordering::SeqCst) {
+            return Err(BoxError::new(crate::EngineError::RemoteRefused {
+                what: "a cancel".to_owned(),
+                reason: "the import's writer is busy".to_owned(),
+                retryable: true,
+                location: snafu::location!(),
+            }));
+        }
+        Ok(())
+    }
+
+    fn cancel_flatten(&self, key: &str) -> Result<(), BoxError> {
+        self.flatten_cancels.lock().push(key.to_owned());
+        Ok(())
+    }
+
+    /// Writes each object the fill's sources hold into the hydration store's directory, as
+    /// `<name>`; an object already there is held, one asked by extents is warmed and written
+    /// nowhere, one the sources lack fails.
+    fn fill(
+        &self,
+        job: &agentrun_node_channel::records::jobs::HydrationJob,
+    ) -> Result<agentrun_node_channel::records::jobs::HydratorOutcome, BoxError> {
+        use agentrun_node_channel::records::RecordVersion;
+        use agentrun_node_channel::records::jobs::{Fate, HydratorOutcome, ObjectFate};
+        self.fills.lock().push(job.clone());
+        {
+            let mut paused = self.fill_paused.lock();
+            while *paused {
+                self.fill_released.wait(&mut paused);
+            }
+        }
+        let into = self.fill_into.lock().clone().unwrap();
+        fs::create_dir_all(&into).unwrap();
+        let objects = job
+            .objects
+            .iter()
+            .map(|object| {
+                let name = agentrun_artifact_format::ObjectName::Content(object.digest).to_string();
+                let path = into.join(&name);
+                let fate = if path.exists() {
+                    Fate::Held
+                } else if !object.extents.is_empty() && self.fill_objects.lock().contains_key(&name)
+                {
+                    // Extents warm the sparse cache; nothing lands in the store.
+                    Fate::Warmed {
+                        fetched_bytes: object.extents.iter().map(|extent| extent.length).sum(),
+                    }
+                } else if let Some(bytes) = self.fill_objects.lock().get(&name) {
+                    fs::write(&path, bytes).unwrap();
+                    Fate::Filled
+                } else {
+                    Fate::Failed {
+                        reason: "the origin holds no such object".to_owned(),
+                    }
+                };
+                ObjectFate {
+                    digest: object.digest,
+                    fate,
+                }
+            })
+            .collect();
+        // A hot fill warms one range of 64 KiB, named by its key.
+        let hot = job.hot.as_ref().map(|_| {
+            let digest = agentrun_identity::ObjectDigest::of_bytes(job.key.as_bytes());
+            let held = self.hot_held.lock().get(&job.key).copied().unwrap_or(0);
+            agentrun_node_channel::records::jobs::HotOutcome {
+                ranges: vec![agentrun_node_channel::records::jobs::HotRange {
+                    kind: job.kind,
+                    source: "manifest".to_owned(),
+                    blob: agentrun_artifact_format::ObjectName::Content(digest).to_string(),
+                    digest,
+                    size: 1 << 20,
+                    extents: vec![agentrun_node_channel::records::backing::LogicalExtent {
+                        offset: 0,
+                        length: 64 << 10,
+                    }],
+                }],
+                held_bytes: held,
+                fetched_bytes: (64 << 10) - held.min(64 << 10),
+                failure: None,
+            }
+        });
+        Ok(HydratorOutcome {
+            version: RecordVersion::CURRENT,
+            objects,
+            hot,
+        })
+    }
+
+    fn forget(
+        &self,
+        ranges: &agentrun_node_channel::records::jobs::ForgetRanges,
+    ) -> Result<u64, BoxError> {
+        self.forgets.lock().push(ranges.clone());
+        Ok(ranges
+            .ranges
+            .iter()
+            .flat_map(|range| &range.extents)
+            .map(|extent| extent.length)
+            .sum())
+    }
+
+    fn fills(&self) -> bool {
+        self.serves_fills.load(Ordering::SeqCst)
+    }
+
+    fn cancel_fill(&self, key: &str) -> Result<(), BoxError> {
+        self.fill_cancels.lock().push(key.to_owned());
+        Ok(())
+    }
+}
+
+/// The pages of a chain [`memory_chain`] makes.
+pub const CHAIN_PAGES: u64 = 4;
+
+/// A memory chain of [`CHAIN_PAGES`] pages, one generation for each of `fills`, oldest first,
+/// each owning every page with data pages of its fill (chains of one first fill share their
+/// oldest generation), whose first reads were page 1. Its objects and document are written into
+/// the node's publication store, the data objects only where `with_data`. Answers its identity.
+pub fn memory_chain(
+    node: &FakeNode,
+    with_data: bool,
+    fills: &[u8],
+) -> agentrun_identity::ChainIdentity {
+    use agentrun_artifact_format::{
+        ChainObject, Generation, GenerationBitmap, GenerationData, MemoryChainDocument, ObjectName,
+        PAGE_SIZE, PageRun, Region, VmmIdentity,
+    };
+    use agentrun_identity::ObjectDigest;
+    const PAGES: u64 = CHAIN_PAGES;
+    let objects = node.settings.data_dir.join("published").join("objects");
+    fs::create_dir_all(&objects).unwrap();
+    let written = |bytes: &[u8], write: bool| {
+        let object = ChainObject {
+            media_type: "application/octet-stream".to_owned(),
+            name: ObjectName::Content(ObjectDigest::of_bytes(bytes)),
+            size: bytes.len() as u64,
+        };
+        if write {
+            fs::write(objects.join(object.name.to_string()), bytes).unwrap();
+        }
+        object
+    };
+    let mut owned = GenerationBitmap::new(PAGES);
+    for page in 0..PAGES {
+        owned.set(page);
+    }
+    let generations: Vec<Generation> = fills
+        .iter()
+        .map(|fill| Generation {
+            owned: written(&owned.encode(), true),
+            zero: written(&GenerationBitmap::new(PAGES).encode(), true),
+            data: GenerationData::Raw {
+                object: written(&vec![*fill; (PAGES * PAGE_SIZE) as usize], with_data),
+            },
+            owned_pages: PAGES,
+            zero_pages: 0,
+        })
+        .collect();
+    let frozen = MemoryChainDocument {
+        minimum_reader_major: 2,
+        subject: ArtifactId::new_v7(false, tenant()),
+        regions: vec![Region {
+            guest_base: 0,
+            len: PAGES * PAGE_SIZE,
+        }],
+        vmm: VmmIdentity {
+            backend: "firecracker".into(),
+            snapshot_format: "v1".into(),
+            cpu_template: "none".into(),
+        },
+        generations,
+        state: written(b"vmm state", true),
+        max_generation_depth: 8,
+        producer: "test".into(),
+        prefetch: vec![PageRun {
+            first_page: 1,
+            pages: 1,
+        }],
+    }
+    .freeze()
+    .unwrap();
+    let chain = frozen.identity();
+    let name = ObjectName::Content(ObjectDigest::from_bytes(*chain.as_bytes()));
+    fs::write(objects.join(name.to_string()), frozen.bytes()).unwrap();
+    chain
 }
 
 impl FakeNode {
@@ -2884,6 +3476,22 @@ impl FakeNode {
     /// process's backings ([`FakeNode::backings`]).
     pub fn served() -> FakeNode {
         FakeNode::build_with(TemplateHooks::default(), |_| {}, true, None, true, false)
+    }
+
+    /// [`FakeNode::served`] over a backend that captures memory as Firecracker does, whose
+    /// assembly lays memory out in layers: a part of a served chain maps from its device.
+    pub fn served_layered() -> FakeNode {
+        FakeNode::served_layered_with(|_| {})
+    }
+
+    /// [`FakeNode::served_layered`] with its settings changed by `tune`.
+    pub fn served_layered_with(tune: impl FnOnce(&mut EngineSettings)) -> FakeNode {
+        FakeNode::build_with(TemplateHooks::default(), tune, true, None, true, true)
+    }
+
+    /// [`FakeNode::served`] with its settings changed by `tune`.
+    pub fn served_with(tune: impl FnOnce(&mut EngineSettings)) -> FakeNode {
+        FakeNode::build_with(TemplateHooks::default(), tune, true, None, true, false)
     }
 
     /// [`FakeNode::local`] over a backend that captures memory as Firecracker does: an image
@@ -2943,6 +3551,7 @@ impl FakeNode {
         fs::create_dir_all(&devices).unwrap();
         let backings = Arc::new(FakeBackings {
             dir: devices,
+            objects: dir.path().join("published").join("objects"),
             ..FakeBackings::default()
         });
         let mut settings =
@@ -2995,6 +3604,7 @@ impl FakeNode {
         let mut node = FakeNode {
             local,
             backings,
+            disk: Arc::new(FakeDisk::default()),
             remote: Arc::new(FakeRemote::default()),
             publisher: Arc::new(FakePublisher::default()),
             network: Arc::new(FakeNetwork::default()),
@@ -3062,6 +3672,7 @@ impl FakeNode {
         );
         parts.clock = Arc::new(self.clock.clone());
         parts.remote = Arc::clone(&self.remote) as Arc<dyn crate::subsystems::RemoteStore>;
+        parts.disk = Arc::clone(&self.disk) as Arc<dyn crate::flat::DiskMeter>;
         parts.publication = Arc::clone(&self.publisher) as Arc<dyn crate::subsystems::Publication>;
         parts.network = Arc::clone(&self.network) as Arc<dyn crate::subsystems::NetworkPlane>;
         parts.archives = Arc::clone(&self.archives) as Arc<dyn crate::subsystems::ArchiveAuthority>;
@@ -3168,7 +3779,26 @@ impl FakeNode {
             served: None,
             holes: Vec::new(),
             toolkits: record.toolkits,
+            holds: Some((
+                agentrun_identity::ObjectDigest::of_bytes(b"remote manifest"),
+                vec![agentrun_identity::ObjectDigest::of_bytes(b"remote object")],
+            )),
         }
+    }
+
+    /// A checkpoint published with its template disk stored as a chain, not as a file of the
+    /// closure: the checkpoint, the disk, the bytes the disk shows, and its drive.
+    pub fn publish_remote_chain(
+        &self,
+        base: bool,
+    ) -> (crate::RemoteCheckpoint, crate::RemoteDisk, Vec<u8>, u32) {
+        let mut remote = self.publish_remote();
+        let (drive, size) = self.template_drive();
+        remote
+            .files
+            .retain(|file| file.name != agentrun_chains::names::image_name(drive));
+        let (disk, shown) = self.publish_chain(size, drive, base);
+        (remote, disk, shown, drive)
     }
 
     /// A disk chain of `size` bytes of two layers the layer codec wrote, its objects published to
@@ -3325,6 +3955,61 @@ impl FakeNode {
             artifact_id: remote.artifact_id,
         };
         request
+    }
+
+    /// The template disk's drive and size in the test template's VM.
+    pub fn template_drive(&self) -> (u32, u64) {
+        let spec = linux_spec(&self.dir.path().display().to_string()).unwrap();
+        let description = VmDescription::new(spec).unwrap();
+        let slot = description
+            .layout()
+            .drives()
+            .iter()
+            .find(|slot| slot.role == agentrun_vmm_ir::DriveRole::TemplateDisk)
+            .unwrap()
+            .clone();
+        (u32::try_from(slot.index).unwrap(), slot.size_bytes)
+    }
+
+    /// The chain directory the local assembly laid the run of `sandbox` out in.
+    pub fn run_dir_of(&self, sandbox: SandboxId) -> PathBuf {
+        let generation = self.engine().get(sandbox).unwrap().generation();
+        self.local.as_ref().unwrap().run_dir(sandbox, generation)
+    }
+
+    /// Restores a sandbox of a checkpoint published from this node whose template disk the
+    /// remote process serves, from a chain the fake origin holds ([`FakeNode::publish_chain`]),
+    /// on a node built by [`FakeNode::served`]. Answers the sandbox, the drive and the chain's
+    /// document.
+    pub fn restore_served_root(&self) -> (SandboxId, u32, Vec<u8>) {
+        let mut remote = self.publish_remote();
+        let (drive, size) = self.template_drive();
+        let image = agentrun_chains::names::image_name(drive);
+        remote.files.retain(|file| file.name != image);
+        let (disk, _) = self.publish_chain(size, drive, false);
+        remote.served = Some(crate::subsystems::ServedClosure {
+            source: "sha256:0123".to_owned(),
+            artifact: None,
+            grants: Vec::new(),
+            memory: None,
+            disks: Vec::new(),
+        });
+        let id = sandbox();
+        let document = disk.document.clone();
+        self.engine()
+            .create_from_published(self.remote_request(id, &remote), remote, vec![disk])
+            .unwrap();
+        // The run's root stands on the served device.
+        let writer = self
+            .run_dir_of(id)
+            .join(agentrun_chains::names::writer_name(drive));
+        let header = fs::read(writer).unwrap();
+        let header = agentrun_cow::DeltaHeader::decode(&header[..4096]).unwrap();
+        assert_eq!(
+            header.parent_kind,
+            agentrun_cow::delta::ParentKind::DeviceDescriptor
+        );
+        (id, drive, document)
     }
 
     /// Creates a running resizable sandbox.

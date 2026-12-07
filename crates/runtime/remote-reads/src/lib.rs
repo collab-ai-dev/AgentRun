@@ -42,9 +42,10 @@ pub use budget::{ByteRoom, RoomGuard};
 pub use byte_source::BrokerObject;
 pub use cache::{ABSENT_MEMORY, CacheCounters, ChunkStore, SparseCache, WRITE_PIECE, run_records};
 pub use discovery::{
-    Discovery, Holder, INVENTORY_VALIDITY, InventoryClock, MAX_EXPIRY_AHEAD, MAX_HINTS,
-    MAX_INTERESTS, MAX_INVENTORY_DIGESTS, MAX_MEMBERS, MAX_SEED_DIGESTS, MAX_SEED_PEERS,
-    MAX_SEEDED_DIGESTS, PeerEndpoint, ProviderInventory, SEED_TTL, Seed,
+    Discovery, Holder, INVENTORY_VALIDITY, Interest, InterestKind, InventoryClock,
+    MAX_EXPIRY_AHEAD, MAX_HINTS, MAX_INTERESTS, MAX_INVENTORY_DIGESTS, MAX_MEMBERS,
+    MAX_SEED_DIGESTS, MAX_SEED_PEERS, MAX_SEEDED_DIGESTS, PeerEndpoint, ProviderInventory,
+    SEED_TTL, Seed,
 };
 pub use engine::{
     BACKGROUND_WRITE_BEHIND, Engine, EngineSettings, GUEST_WRITE_BEHIND, HedgeTokens, WINDOW_BUDGET,

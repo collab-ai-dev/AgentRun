@@ -524,6 +524,7 @@ impl PublishedReader {
                 manifest_file: Some(manifest_file.clone()),
                 served: (served_memory.is_some() || !disks.is_empty()).then(|| ServedClosure {
                     source: asked.manifest.to_string(),
+                    artifact: Some(asked.artifact),
                     grants: root
                         .copies
                         .iter()
@@ -537,6 +538,16 @@ impl PublishedReader {
                 }),
                 holes,
                 toolkits,
+                holds: Some((
+                    ObjectDigest::from_bytes(*asked.manifest.as_bytes()),
+                    root.referenced()
+                        .into_iter()
+                        .filter_map(|name| match name {
+                            ObjectName::Content(digest) => Some(digest),
+                            ObjectName::Assigned(_) => None,
+                        })
+                        .collect(),
+                )),
             },
             disks,
         ))

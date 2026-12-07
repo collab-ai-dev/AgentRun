@@ -263,8 +263,13 @@ pub(crate) struct Attempt {
 pub(crate) enum Registered {
     /// A boot of a registered template the node may not hold.
     Template(Box<internal::RegisteredTemplateRef>),
-    /// A restore of a published snapshot the node may not hold.
-    Snapshot(Box<internal::AuthorizedArtifactDescriptor>),
+    /// A restore of a published snapshot the node may not hold, and the registered template it
+    /// was captured from where the start names one: a node that lacks the snapshot pulls the
+    /// template's files first.
+    Snapshot(
+        Box<internal::AuthorizedArtifactDescriptor>,
+        Option<Box<internal::RegisteredTemplateRef>>,
+    ),
 }
 
 /// What a node workload starts: the engine's create, what it binds beside its request, the
@@ -604,15 +609,7 @@ pub(crate) fn workload_start(
     let environment = environment_of(workload.env.as_ref())?;
     let tenant = attempt.sandbox.tenant();
     let network = network_binding(&workload.network, &tenant, &native.into())?;
-    if !workload.rootfs.is_empty()
-        && !workload
-            .rootfs
-            .contains(&internal::RootfsRealization::Assembled)
-    {
-        return Err(NodeApiError::unsupported(
-            "a root realization other than an assembled one",
-        ));
-    }
+    let roots = root_set(&workload.rootfs);
     if workload.tenant_id != tenant.as_str() {
         return Err(NodeApiError::invalid(
             "the workload's tenant is not the sandbox's",
@@ -647,7 +644,7 @@ pub(crate) fn workload_start(
             None,
             None,
             live_mounts(restore.mounts.as_ref(), restore.live_fs.as_ref())?,
-            Some(Registered::Snapshot(Box::new(restore.source.clone()))),
+            Some(Registered::Snapshot(Box::new(restore.source.clone()), None)),
             None,
         ),
         internal::NodeStart::NodeBootRegistered(boot) => {
@@ -676,7 +673,10 @@ pub(crate) fn workload_start(
                 None,
                 None,
                 live_mounts(restore.mounts.as_ref(), restore.live_fs.as_ref())?,
-                Some(Registered::Snapshot(Box::new(restore.source.clone()))),
+                Some(Registered::Snapshot(
+                    Box::new(restore.source.clone()),
+                    Some(Box::new(restore.registered.clone())),
+                )),
                 None,
             )
         }
@@ -713,7 +713,10 @@ pub(crate) fn workload_start(
                 None,
                 None,
                 live_mounts(restore.mounts.as_ref(), restore.live_fs.as_ref())?,
-                Some(Registered::Snapshot(Box::new(restore.source.clone()))),
+                Some(Registered::Snapshot(
+                    Box::new(restore.source.clone()),
+                    Some(Box::new(restore.registered.clone())),
+                )),
                 None,
             )
         }
@@ -787,11 +790,23 @@ pub(crate) fn workload_start(
             replica_period_secs: workload.replica_period_secs,
             toolkits,
             start: application,
+            roots,
             ..StartOptions::default()
         },
         registered,
         warm,
     })
+}
+
+/// The root realizations a start's list allows: both where it names none.
+pub(crate) fn root_set(rootfs: &[internal::RootfsRealization]) -> agentrun_node::RootSet {
+    if rootfs.is_empty() {
+        return agentrun_node::RootSet::default();
+    }
+    agentrun_node::RootSet {
+        served: rootfs.contains(&internal::RootfsRealization::Served),
+        assembled: rootfs.contains(&internal::RootfsRealization::Assembled),
+    }
 }
 
 /// A registered version's start as the engine takes it: the template start's shape.

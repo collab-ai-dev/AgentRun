@@ -3,11 +3,13 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use agentrun_domain::SandboxClass;
 use agentrun_launch::{
     BackendProfile, Charge, ChargePolicy, HostMemorySettings, MAX_SANDBOXES_LIMIT, Overcommit,
     Overhead,
 };
 use agentrun_node_config::ControlSection;
+use agentrun_vmm_driver::{BootLine, KernelFeatures};
 use snafu::ResultExt;
 
 use crate::error::{LaunchSnafu, Result};
@@ -49,6 +51,23 @@ pub struct EngineSettings {
     /// Where the remote process keeps its named-peer imports (`attempts/<attempt>/`); none on a
     /// node that imports nothing from a peer.
     pub peer_imports: Option<PathBuf>,
+    /// The remote process's hydration stores: where it holds objects of chains whole, each
+    /// named as the publication store names it. A build reads a chain's objects there too.
+    pub hydration_dirs: Vec<PathBuf>,
+    /// `hydration.automatic`: whether each running guest's chains are filled.
+    pub hydration_automatic: bool,
+    /// `hydration.max_fills`: the fills that run at once.
+    pub hydration_max_fills: usize,
+    /// `hydration.max_bytes`: what the hydration store may hold beyond the objects running
+    /// guests read; 0 is a quarter of its filesystems, at most 1 TiB.
+    pub hydration_max_bytes: u64,
+    /// The most bytes one hot fill warms of its chain's plan (`hydration.hot_cap_bytes`).
+    pub hydration_hot_cap_bytes: u64,
+    /// The bytes the hot entries may hold in the sparse cache (`hydration.hot_budget_bytes`).
+    pub hydration_hot_budget_bytes: u64,
+    /// How long a hot entry stays while nothing of its template starts
+    /// (`hydration.hot_idle_days`).
+    pub hydration_hot_idle: Duration,
     /// `node.managed`.
     pub managed: bool,
     /// `node.max_sandboxes`.
@@ -161,6 +180,13 @@ pub struct EngineSettings {
     /// The guest base a registered template's VM is built from, with the tools its version
     /// pins; none refuses a start of a registered template the node does not hold.
     pub guest_base: Option<crate::entry::GuestBase>,
+    /// Whether a template's overlay images are attached as pmem devices the guest mounts with
+    /// DAX (`remote_block.lower_dax` as the node decided it at start), rather than as read-only
+    /// drives. Every template the node lays out holds each of its images decoded.
+    pub lower_dax: bool,
+    /// `[classes]`: each class's reclaim age, which a cold boot's line carries and a restored
+    /// best-effort guest's hello.
+    pub classes: agentrun_node_config::ClassesSettings,
     /// The artifact root (`artifact_storage.root`): toolkit images live under it; none keeps
     /// them under the data directory.
     pub artifact_root: Option<PathBuf>,
@@ -173,6 +199,8 @@ pub struct EngineSettings {
     /// The persistent root-disk checkpoints: their backlog's bounds, the maintenance loop's
     /// period and how their layers are stored.
     pub rootfs: crate::entry::RootfsSettings,
+    /// `capacity.disk.evict_above` and `evict_to`: the disk guard's watermarks.
+    pub disk_watermarks: crate::flat::DiskWatermarks,
 }
 
 /// The diagnostics store and its drain: what the store keeps, how often the guests that asked
@@ -220,6 +248,13 @@ impl EngineSettings {
             run_dir: run_dir.into(),
             data_dir: data_dir.into(),
             peer_imports: None,
+            hydration_dirs: Vec::new(),
+            hydration_automatic: true,
+            hydration_max_fills: 8,
+            hydration_max_bytes: 0,
+            hydration_hot_cap_bytes: 32 << 20,
+            hydration_hot_budget_bytes: 10 << 30,
+            hydration_hot_idle: Duration::from_secs(10 * 24 * 60 * 60),
             managed: false,
             max_sandboxes: 4_096,
             max_concurrent_restores: 1_024,
@@ -276,11 +311,14 @@ impl EngineSettings {
             fork_max: 16,
             guest: None,
             guest_base: None,
+            lower_dax: false,
+            classes: agentrun_node_config::ClassesSettings::default(),
             artifact_root: None,
             diagnostics: DiagnosticsSettings::default(),
             memory_object_compression: agentrun_publication::Compression::MEMORY_DEFAULT,
             startup_build: crate::entry::StartupBuildSettings::default(),
             rootfs: crate::entry::RootfsSettings::default(),
+            disk_watermarks: crate::flat::DiskWatermarks::default(),
         }
     }
 
@@ -323,6 +361,11 @@ impl EngineSettings {
         settings.publication_deadline = Duration::from_secs(lifecycle.publication_deadline_secs);
         settings.kept_copy_max_age = Duration::from_secs(lifecycle.kept_copy_max_age_secs);
         settings.reclaim_step_budget = Duration::from_millis(control.reclaim.step_budget_ms.max(1));
+        settings.classes = *control.classes;
+        settings.disk_watermarks = crate::flat::DiskWatermarks {
+            evict_above_ppm: ppm(capacity.disk.evict_above),
+            evict_to_ppm: ppm(capacity.disk.evict_to),
+        };
         settings.startup_build =
             crate::entry::StartupBuildSettings::from_config(control.template, control.reclaim)?;
         let overhead = Overhead {
@@ -399,6 +442,34 @@ impl EngineSettings {
     pub fn unrecorded_kills_dir(&self) -> PathBuf {
         self.run_dir.join("unrecorded-kills")
     }
+
+    /// What a cold boot of a sandbox of `class` takes on its line after the layout's words: the
+    /// class's reclaim age and the node's kernel features (none kept where the node has no
+    /// guest base).
+    pub fn boot_line(&self, class: SandboxClass) -> BootLine {
+        let kernel_features = match (&self.guest_base, &self.guest) {
+            (Some(base), _) => base.kernel_features,
+            (None, Some(kit)) => kit.kernel_features,
+            (None, None) => KernelFeatures::default(),
+        };
+        BootLine {
+            reclaim_min_age_ms: self.classes.of(class).reclaim_min_age_ms,
+            kernel_features,
+        }
+    }
+
+    /// The reclaim age a restored guest of `class` takes in its hello: a best-effort guest's
+    /// class's age, and none for a latency-sensitive guest, which keeps the age its line booted
+    /// with.
+    pub fn restored_reclaim_age(&self, class: SandboxClass) -> Option<u64> {
+        (class == SandboxClass::BestEffort).then(|| self.classes.of(class).reclaim_min_age_ms)
+    }
+}
+
+/// A share of a filesystem in millionths; the node file's check keeps it in (0, 1].
+fn ppm(share: f64) -> u64 {
+    // The clamp keeps the value in [0, 1e6]: the cast loses nothing.
+    (share.clamp(0.0, 1.0) * 1_000_000.0).round() as u64
 }
 
 fn count(places: u32) -> usize {

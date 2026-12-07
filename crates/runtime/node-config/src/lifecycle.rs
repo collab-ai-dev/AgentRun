@@ -3,7 +3,8 @@
 
 use std::path::PathBuf;
 
-use serde::Deserialize;
+use agentrun_domain::SandboxClass;
+use serde::{Deserialize, Deserializer};
 
 use crate::values::{Check, TextDuration, number};
 
@@ -103,27 +104,33 @@ impl LifecycleSettings {
     }
 }
 
-/// The `[classes]` section: each class's reclaim age and standalone limits.
+/// A latency-sensitive guest's reclaim age, in milliseconds.
+pub const LATENCY_SENSITIVE_RECLAIM_MIN_AGE_MS: u64 = 30_000;
+
+/// A best-effort guest's reclaim age, in milliseconds.
+pub const BEST_EFFORT_RECLAIM_MIN_AGE_MS: u64 = 5_000;
+
+/// The longest reclaim age, in milliseconds: a day.
+pub const RECLAIM_MIN_AGE_MAX_MS: u64 = DAY_SECS * 1_000;
+
+/// The `[classes]` section: each class's reclaim age and standalone limits. A class's section
+/// that names no age keeps its class's own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ClassesSettings {
     /// Latency-sensitive sandboxes.
+    #[serde(deserialize_with = "latency_sensitive")]
     pub latency_sensitive: ClassSettings,
     /// Best-effort sandboxes.
+    #[serde(deserialize_with = "best_effort")]
     pub best_effort: ClassSettings,
 }
 
 impl Default for ClassesSettings {
     fn default() -> Self {
         ClassesSettings {
-            latency_sensitive: ClassSettings {
-                reclaim_min_age_ms: 30_000,
-                limits: ClassLimits::default(),
-            },
-            best_effort: ClassSettings {
-                reclaim_min_age_ms: 5_000,
-                limits: ClassLimits::default(),
-            },
+            latency_sensitive: ClassSettings::with_age(LATENCY_SENSITIVE_RECLAIM_MIN_AGE_MS),
+            best_effort: ClassSettings::with_age(BEST_EFFORT_RECLAIM_MIN_AGE_MS),
         }
     }
 }
@@ -140,11 +147,47 @@ pub struct ClassSettings {
 
 impl Default for ClassSettings {
     fn default() -> Self {
+        ClassSettings::with_age(LATENCY_SENSITIVE_RECLAIM_MIN_AGE_MS)
+    }
+}
+
+impl ClassSettings {
+    /// A class of `reclaim_min_age_ms` and no limits.
+    pub const fn with_age(reclaim_min_age_ms: u64) -> Self {
         ClassSettings {
-            reclaim_min_age_ms: 30_000,
-            limits: ClassLimits::default(),
+            reclaim_min_age_ms,
+            limits: ClassLimits::DEFAULT,
         }
     }
+}
+
+/// A class's section as the file writes it: an age it leaves out is its class's own.
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ClassSection {
+    reclaim_min_age_ms: Option<u64>,
+    limits: ClassLimits,
+}
+
+fn class_with_age<'de, D: Deserializer<'de>>(
+    deserializer: D,
+    age_ms: u64,
+) -> Result<ClassSettings, D::Error> {
+    let section = ClassSection::deserialize(deserializer)?;
+    Ok(ClassSettings {
+        reclaim_min_age_ms: section.reclaim_min_age_ms.unwrap_or(age_ms),
+        limits: section.limits,
+    })
+}
+
+fn latency_sensitive<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<ClassSettings, D::Error> {
+    class_with_age(deserializer, LATENCY_SENSITIVE_RECLAIM_MIN_AGE_MS)
+}
+
+fn best_effort<'de, D: Deserializer<'de>>(deserializer: D) -> Result<ClassSettings, D::Error> {
+    class_with_age(deserializer, BEST_EFFORT_RECLAIM_MIN_AGE_MS)
 }
 
 /// A class's per-vCPU ceilings: n vCPUs get n times each; unset is unlimited.
@@ -165,17 +208,20 @@ pub struct ClassLimits {
 
 impl Default for ClassLimits {
     fn default() -> Self {
-        ClassLimits {
-            disk_mib_per_sec: None,
-            disk_iops: None,
-            egress_mbit_per_sec: None,
-            egress_packets_per_sec: None,
-            burst_secs: 30,
-        }
+        ClassLimits::DEFAULT
     }
 }
 
 impl ClassLimits {
+    /// No rate, and buckets of 30 s.
+    pub const DEFAULT: ClassLimits = ClassLimits {
+        disk_mib_per_sec: None,
+        disk_iops: None,
+        egress_mbit_per_sec: None,
+        egress_packets_per_sec: None,
+        burst_secs: 30,
+    };
+
     /// Whether a rate is set.
     pub fn sets_a_rate(&self) -> bool {
         self.disk_mib_per_sec.is_some()
@@ -186,11 +232,25 @@ impl ClassLimits {
 }
 
 impl ClassesSettings {
+    /// The settings of `class`.
+    pub const fn of(&self, class: SandboxClass) -> &ClassSettings {
+        match class {
+            SandboxClass::LatencySensitive => &self.latency_sensitive,
+            SandboxClass::BestEffort => &self.best_effort,
+        }
+    }
+
     pub(crate) fn check(&self, check: &mut Check) {
         for (name, class) in [
             ("latency_sensitive", &self.latency_sensitive),
             ("best_effort", &self.best_effort),
         ] {
+            check.range(
+                &format!("classes.{name}.reclaim_min_age_ms"),
+                class.reclaim_min_age_ms,
+                1,
+                RECLAIM_MIN_AGE_MAX_MS,
+            );
             let limits = &class.limits;
             for (rate, value) in [
                 ("disk_mib_per_sec", limits.disk_mib_per_sec),
@@ -247,7 +307,7 @@ impl WarmSettings {
 }
 
 /// The `[hydration]` section.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct HydrationSettings {
     /// Store directories, one per filesystem; empty is `hydrated/` in each data directory.
@@ -255,6 +315,30 @@ pub struct HydrationSettings {
     /// Bytes the store may hold beyond objects a running guest reads; 0 is
     /// min(filesystem / 4, 1 TiB).
     pub max_bytes: u64,
+    /// Whether each running guest's chains are filled; off, they are left to their origins.
+    pub automatic: bool,
+    /// Fills at once.
+    pub max_fills: u32,
+    /// The most bytes one hot fill warms of its chain's plan.
+    pub hot_cap_bytes: u64,
+    /// The bytes the ledger of hot entries may hold in the sparse cache.
+    pub hot_budget_bytes: u64,
+    /// The days a hot entry stays while nothing of its template starts.
+    pub hot_idle_days: u32,
+}
+
+impl Default for HydrationSettings {
+    fn default() -> Self {
+        HydrationSettings {
+            dirs: Vec::new(),
+            max_bytes: 0,
+            automatic: true,
+            max_fills: 8,
+            hot_cap_bytes: 32 << 20,
+            hot_budget_bytes: 10 << 30,
+            hot_idle_days: 10,
+        }
+    }
 }
 
 impl HydrationSettings {
@@ -262,6 +346,9 @@ impl HydrationSettings {
         for dir in &self.dirs {
             check.absolute("hydration.dirs", dir);
         }
+        check.at_least("hydration.max_fills", self.max_fills, 1);
+        check.at_least("hydration.hot_cap_bytes", self.hot_cap_bytes, 4096);
+        check.at_least("hydration.hot_idle_days", self.hot_idle_days, 1);
     }
 }
 

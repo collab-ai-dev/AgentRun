@@ -11,6 +11,7 @@
 
 mod assembly;
 mod backings;
+pub(crate) mod chain_documents;
 mod guest;
 mod link;
 mod local;
@@ -23,13 +24,18 @@ mod rounds;
 mod runs;
 mod served;
 
+/// The discovery records the remote process states: its provider inventory and its interests.
+pub use agentrun_node_channel::records::discovery::{
+    INTERESTS_RECORD, INVENTORY_RECORD, Interest as RangeInterest, InterestsRecord,
+    MAX_INVENTORY_VALID_SECS, ProviderInventoryRecord,
+};
 /// The records of reads from named peers the node sends.
 pub use agentrun_node_channel::records::peer::{
     ImportLimits, NamedPeer, PeerImport, PeerImported, PeerSeed, SeedPeer,
 };
 pub use assembly::{
-    LaidOutRestore, LayeredMemory, PublishedDisk, ResolvedTemplate, RestoreMemory, SERVED_CLOSURE,
-    ServedChain, ServedClosure, ServedDisk, StartAssembly, TemplateHooks,
+    LaidOutRestore, LayeredMemory, PublishedDisk, ResolvedTemplate, RestoreMemory, RunningClosure,
+    SERVED_CLOSURE, ServedChain, ServedClosure, ServedDisk, StartAssembly, TemplateHooks,
 };
 pub use backings::{
     BackingConnection, BackingHold, BackingKind, DeviceIncarnation, ExpectedVmm, OpenedMemory,
@@ -38,10 +44,12 @@ pub use backings::{
 pub use guest::{
     ApplicationRestart, CancelFlag, CommandEnd, EnvironmentDelivery, EnvironmentMode, GuestAgent,
     GuestApplication, GuestEnvironment, GuestError, GuestTarget, HookOutcome, HookPoint,
+    RestoreHello,
 };
 pub use link::LinkedGuest;
 pub use local::{
-    HeldChains, HeldDrive, LocalAssembly, LocalSettings, MEMORY_BASE, MEMORY_WRITER, TemplateRecord,
+    HeldChains, HeldDrive, LocalAssembly, LocalSettings, MEMORY_BASE, MEMORY_WRITER,
+    TemplateRecord, drive_reads_name,
 };
 pub use mounts::{PlaneMounts, StoreLedger};
 pub use net::{

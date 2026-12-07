@@ -1,8 +1,8 @@
 //! Background work: the lifecycle sweep, the agent probe, the VMM exit watch's chore threads,
 //! the settling of guests still unanswered since a restart, the host memory sampler, the
-//! maintenance loop of root-disk checkpoints and chain heads, and the node store's
-//! checkpointer. Each loop has a fallback period; each stops at [`Background::stop`] or at the
-//! engine's halt.
+//! maintenance loop of root-disk checkpoints and chain heads, the hydration of pushed startup
+//! checkpoints, the build of flat memory images, and the node store's checkpointer. Each loop has
+//! a fallback period; each stops at [`Background::stop`] or at the engine's halt.
 
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -25,6 +25,9 @@ pub const MEMORY_SAMPLE_PERIOD: Duration = Duration::from_secs(1);
 
 /// The tick of the stock probe and refill.
 pub const WARM_TICK: Duration = Duration::from_secs(1);
+
+/// The longest the hydration loop waits before it looks at the stop again.
+const HYDRATION_SLICE: Duration = Duration::from_millis(250);
 
 /// The asks of the diagnostics drain that wait for a thread.
 pub const DRAIN_QUEUE: usize = 512;
@@ -201,6 +204,49 @@ impl<D: Driver + 'static> Engine<D> {
                 }
             })?,
         );
+
+        // The hydration of the pushed startup checkpoints laid out here: a pass at each wake, or
+        // at the tick, and the store's sweep to its budget each minute; the wait is cut in
+        // slices so a stop ends it.
+        threads.push(self.spawn("engine-hydration", &stopper, |engine, stopper| {
+            let mut swept = Instant::now();
+            while !stopper.stopped() {
+                let began = Instant::now();
+                let report = engine.hydrate();
+                if report.started > 0 || report.cancelled > 0 {
+                    tracing::debug!(?report, "a hydration pass ended");
+                }
+                if swept.elapsed() >= crate::hydrated::SWEEP_EVERY {
+                    swept = Instant::now();
+                    let _ = engine.sweep_hydration();
+                }
+                let until = Instant::now() + crate::entry::HYDRATION_TICK;
+                while Instant::now() < until
+                    && !stopper.stopped()
+                    && !engine.wait_hydration(HYDRATION_SLICE)
+                {}
+                // While starts are hot, the sandboxes that start meanwhile gather for one pass.
+                let spacing = engine.hydration_spacing(began, Instant::now());
+                if !spacing.is_zero() && stopper.wait(spacing) {
+                    break;
+                }
+            }
+        })?);
+
+        // The build of flat memory images, one decode at a time, the most wanted first; then the
+        // settling of served disks, one lay-out at a time.
+        threads.push(self.spawn("engine-flat", &stopper, |engine, stopper| {
+            while !stopper.wait(crate::entry::FLAT_BUILD_TICK) {
+                let report = engine.build_flat(&|| stopper.stopped());
+                if report != crate::entry::FlatBuildReport::default() {
+                    tracing::debug!(?report, "a flat memory build pass ended");
+                }
+                let settled = engine.settle_disks(&|| stopper.stopped());
+                if settled.laid > 0 || settled.failed > 0 {
+                    tracing::debug!(?settled, "a served disk settle pass ended");
+                }
+            }
+        })?);
 
         for index in 0..CHORE_THREADS {
             threads.push(self.spawn(

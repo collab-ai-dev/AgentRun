@@ -70,6 +70,9 @@ pub struct SimAssembly {
     pub released: Mutex<Vec<(SandboxId, BackendId)>>,
     /// Each sandbox's run, and whether it stands on memory.
     pub runs: Mutex<BTreeMap<SandboxId, (u64, bool)>>,
+    /// The runs that hold backings of the remote process, as a restore over served devices
+    /// holds them from its layout.
+    pub holding: Mutex<Vec<(SandboxId, u64)>>,
 }
 
 impl StartAssembly for SimAssembly {
@@ -113,6 +116,7 @@ impl StartAssembly for SimAssembly {
         checkpoint: &Path,
         saved: &VmDescription,
         _process: Option<BackendId>,
+        _memory: agentrun_node::flat::PlannedMemory<'_>,
     ) -> Result<LaidOutRestore, BoxError> {
         self.runs.lock().insert(sandbox, (generation.0, true));
         Ok(LaidOutRestore {
@@ -141,6 +145,10 @@ impl StartAssembly for SimAssembly {
     fn release(&self, sandbox: SandboxId, backend_id: BackendId) -> Result<(), BoxError> {
         self.released.lock().push((sandbox, backend_id));
         Ok(())
+    }
+
+    fn holds_backings(&self, sandbox: SandboxId, generation: ExecutionGeneration) -> bool {
+        self.holding.lock().contains(&(sandbox, generation.0))
     }
 
     fn memory_form(&self, sandbox: SandboxId, generation: ExecutionGeneration) -> MemoryForm {
@@ -192,6 +200,7 @@ impl Node {
             hooks,
             released: Mutex::new(Vec::new()),
             runs: Mutex::new(BTreeMap::new()),
+            holding: Mutex::new(Vec::new()),
         });
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)

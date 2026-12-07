@@ -21,7 +21,7 @@ use crate::metadata::MetadataServer;
 use crate::metrics::collect;
 use crate::oom::OomRecord;
 use crate::seed::SeedTaker;
-use crate::spawn::{Births, Launcher, drive, start_blocking};
+use crate::spawn::{Births, Launcher};
 
 /// Runs `work`, which blocks on files and sockets, on a thread of its own.
 fn off_thread(
@@ -77,6 +77,8 @@ pub struct LinuxGuest {
     pub environment_file: std::path::PathBuf,
     /// The template's application.
     pub application: Arc<crate::application::Application<crate::application::LinuxAppHost>>,
+    /// Where a request's paths land: in a sentry guest, the tenant tree.
+    pub places: crate::within::Places,
     /// The storage mounts the node asked for.
     pub storage: crate::storage::Storage,
     /// What a memory resize writes once the plugged memory is online.
@@ -85,6 +87,41 @@ pub struct LinuxGuest {
     pub reclaim: crate::reclaim::Reclaim,
     /// The diagnostics recorder.
     pub diagnostics: crate::diagnostics::Recorder,
+    /// The agent's own sentry, in a sentry guest: every execution and session runs in it.
+    pub sentry: Option<crate::sentry::AgentSentry>,
+}
+
+impl LinuxGuest {
+    /// The kernel's mounts where this guest's paths land.
+    fn mounts(&self) -> crate::storage::KernelMounts {
+        crate::storage::KernelMounts::new(&self.places)
+    }
+
+    /// The answer of a request that changes mounts, once the sentry's view of the mounts has
+    /// followed it, whether or not it succeeded. A view that did not follow fails a request that
+    /// did, with a retryable error.
+    fn mounted(
+        &self,
+        answer: Result<AgentResponse, AgentError>,
+    ) -> Result<AgentResponse, AgentError> {
+        let Some(sentry) = &self.sentry else {
+            return answer;
+        };
+        match (sentry.sync_view(), answer) {
+            (Ok(()), answer) => answer,
+            (Err(why), Err(error)) => {
+                crate::log::line(&format!(
+                    "the sentry's view of the mounts did not change: {why}"
+                ));
+                Err(error)
+            }
+            (Err(why), Ok(_)) => Err(AgentError {
+                code: agentrun_guest_wire::AgentErrorCode::Internal,
+                message: format!("the sentry's view of the mounts did not change: {why}"),
+                retryable: true,
+            }),
+        }
+    }
 }
 
 impl std::fmt::Debug for LinuxGuest {
@@ -212,30 +249,19 @@ impl GuestPlatform for LinuxGuest {
     }
 
     fn spawn(&self, spec: LaunchSpec) -> BoxFuture<Result<SpawnedProcess, SpawnError>> {
-        let launcher = self.launcher.clone();
-        let on_birth = launcher.clone();
-        let started = self.births.run(move || start_blocking(&on_birth, spec));
-        Box::pin(async move {
-            match started.await {
-                Some(Ok(started)) => drive(&launcher, started),
-                Some(Err(error)) => Err(error),
-                None => Err(SpawnError::refused(agentrun_agent_core::internal(
-                    "the birth threads stopped",
-                ))),
-            }
-        })
+        crate::spawn::start(&self.births, &self.launcher, self.sentry.as_ref(), spec)
     }
 
     fn open_upload(&self, open: &UploadOpen) -> Result<Box<dyn UploadSink>, AgentError> {
-        agentrun_agent_core::files::open_upload(open)
+        crate::within::open_upload(&self.places, open)
     }
 
     fn open_download(&self, path: &str) -> Result<(Box<dyn DownloadSource>, u64), AgentError> {
-        agentrun_agent_core::files::open_download(path)
+        crate::within::open_download(&self.places, path)
     }
 
     fn stat(&self, request: &FileStatRequest) -> Result<FileStatResponse, AgentError> {
-        agentrun_agent_core::files::stat(request)
+        crate::within::stat(&self.places, request)
     }
 
     fn operate(
@@ -247,6 +273,9 @@ impl GuestPlatform for LinuxGuest {
                 self.guard
                     .early_kill
                     .store(request.early_kill, Ordering::Release);
+                if let Some(sentry) = &self.sentry {
+                    sentry.set_memory_guard(request.early_kill);
+                }
                 Ok(AgentResponse::MemoryGuardSet)
             }
             AgentRequest::GetMetrics => {
@@ -336,49 +365,51 @@ impl GuestPlatform for LinuxGuest {
                 .quiesce()
                 .map(AgentResponse::GuestQuiesced),
             AgentRequest::ThawGuest(_) => self.seed.freezer.thaw().map(AgentResponse::GuestThawed),
-            AgentRequest::PlaceNfsPlaceholders(request) => {
-                std::fs::read_to_string("/proc/self/mountinfo")
-                    .map_err(|error| {
-                        agentrun_agent_core::internal(format!("cannot read the mounts: {error}"))
-                    })
-                    .and_then(|mountinfo| {
-                        crate::placeholders::place_placeholders(&request, &mountinfo)
-                            .map_err(agentrun_agent_core::invalid)
-                    })
-                    .map(AgentResponse::NfsPlaceholdersPlaced)
-            }
-            AgentRequest::MountNfs(request) => self
-                .storage
-                .mount_nfs(&crate::storage::KernelMounts, &request)
-                .map(AgentResponse::NfsMounted),
-            AgentRequest::UnmountNfs(request) => self
-                .storage
-                .unmount_nfs(&crate::storage::KernelMounts, &request)
-                .map(AgentResponse::NfsUnmounted),
-            AgentRequest::MountToolkits(request) => self
-                .storage
-                .mount_toolkits(&crate::storage::KernelMounts, &request)
-                .map(AgentResponse::ToolkitsMounted),
-            AgentRequest::MountExport(request) => self
-                .storage
-                .mount_export(&crate::storage::KernelMounts, &request)
-                .map(AgentResponse::ExportMounted),
-            AgentRequest::MountFilesystems(request) => self
-                .storage
-                .mount_filesystems(&crate::storage::KernelMounts, &request)
-                .map(AgentResponse::FilesystemsMounted),
-            AgentRequest::UnmountFilesystems(request) => self
-                .storage
-                .unmount_filesystems(&crate::storage::KernelMounts, &request)
-                .map(AgentResponse::FilesystemsUnmounted),
-            AgentRequest::MountBlock(request) => self
-                .storage
-                .mount_block(&crate::storage::KernelMounts, &request)
-                .map(AgentResponse::BlockMounted),
-            AgentRequest::UnmountBlock(request) => self
-                .storage
-                .unmount_block(&crate::storage::KernelMounts, &request)
-                .map(AgentResponse::BlockUnmounted),
+            AgentRequest::PlaceNfsPlaceholders(request) => self.mounted(
+                self.storage
+                    .place_placeholders(&self.mounts(), &request)
+                    .map(AgentResponse::NfsPlaceholdersPlaced),
+            ),
+            AgentRequest::MountNfs(request) => self.mounted(
+                self.storage
+                    .mount_nfs(&self.mounts(), &request)
+                    .map(AgentResponse::NfsMounted),
+            ),
+            AgentRequest::UnmountNfs(request) => self.mounted(
+                self.storage
+                    .unmount_nfs(&self.mounts(), &request)
+                    .map(AgentResponse::NfsUnmounted),
+            ),
+            AgentRequest::MountToolkits(request) => self.mounted(
+                self.storage
+                    .mount_toolkits(&self.mounts(), &request)
+                    .map(AgentResponse::ToolkitsMounted),
+            ),
+            AgentRequest::MountExport(request) => self.mounted(
+                self.storage
+                    .mount_export(&self.mounts(), &request)
+                    .map(AgentResponse::ExportMounted),
+            ),
+            AgentRequest::MountFilesystems(request) => self.mounted(
+                self.storage
+                    .mount_filesystems(&self.mounts(), &request)
+                    .map(AgentResponse::FilesystemsMounted),
+            ),
+            AgentRequest::UnmountFilesystems(request) => self.mounted(
+                self.storage
+                    .unmount_filesystems(&self.mounts(), &request)
+                    .map(AgentResponse::FilesystemsUnmounted),
+            ),
+            AgentRequest::MountBlock(request) => self.mounted(
+                self.storage
+                    .mount_block(&self.mounts(), &request)
+                    .map(AgentResponse::BlockMounted),
+            ),
+            AgentRequest::UnmountBlock(request) => self.mounted(
+                self.storage
+                    .unmount_block(&self.mounts(), &request)
+                    .map(AgentResponse::BlockUnmounted),
+            ),
             AgentRequest::ReclaimGuest(request) => Ok(AgentResponse::GuestReclaimed(
                 self.reclaim.run(&request, &self.storage.scratch_devices()),
             )),

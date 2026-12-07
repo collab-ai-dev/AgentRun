@@ -12,7 +12,8 @@
 //!   file and withdraws its chunks. A publish is tried 4 times.
 //! - Each 16 KiB chunk read back from the sparse cache is checked against its CRC32C by the
 //!   broker; the whole object against its digest only where `hydration.verify_digest` is set.
-//! - Each object is reported filled, held, warmed, busy or failed.
+//! - Each object is reported filled, held, warmed, busy or failed; a hot job's plan is warmed
+//!   after them (`hot`).
 //! - A fill into the publication store refuses memory jobs, hot ranges and partial objects, and
 //!   cancels when its last caller leaves.
 
@@ -154,6 +155,9 @@ pub struct FillSources {
 pub struct FillSettings {
     /// Check each whole object against its digest.
     pub verify_digest: bool,
+    /// A fill's read of an object a peer is known to hold leads with the peer
+    /// (`remote_read.background_peer_first`).
+    pub background_peer_first: bool,
 }
 
 struct Running {
@@ -170,6 +174,8 @@ pub struct Fills {
     settings: FillSettings,
     runtime: Handle,
     running: Mutex<HashMap<(FillTarget, String), Running>>,
+    /// The client a fill reads the holders discovery names through, once the process has one.
+    peers: std::sync::OnceLock<Arc<crate::peer::PeerClient>>,
 }
 
 impl std::fmt::Debug for Fills {
@@ -216,6 +222,67 @@ impl Fills {
             settings,
             runtime,
             running: Mutex::new(HashMap::new()),
+            peers: std::sync::OnceLock::new(),
+        })
+    }
+
+    /// Reads the holders discovery names through `client`, after the stores and before the
+    /// origins: a fill's first read of a manifest no peer is known to hold becomes an interest.
+    /// Set once; a second client is ignored.
+    pub fn set_peers(&self, client: Arc<crate::peer::PeerClient>) {
+        let _ = self.peers.set(client);
+    }
+
+    /// A broker of the Fill class reading for `tenant` and `artifact` the objects of the
+    /// manifest `source`, through the holders discovery names for it where the process reads
+    /// peers.
+    pub fn broker_for(
+        &self,
+        class: RequestClass,
+        source: &str,
+        tenant: Option<agentrun_identity::TenantId>,
+        artifact: Option<agentrun_identity::ArtifactId>,
+    ) -> Result<RangeBroker> {
+        let holder_source = agentrun_identity::ContentDigest::parse(source)
+            .ok()
+            .map(|digest| ObjectDigest::from_bytes(*digest.as_bytes()));
+        let peers: Option<Arc<dyn agentrun_remote_reads::PeerSources>> =
+            match (self.peers.get(), holder_source) {
+                (Some(client), Some(digest)) => Some(Arc::new(crate::peer::client::PeerSet::new(
+                    Arc::clone(client),
+                    crate::peer::client::ReadContext {
+                        artifact_id: artifact.map(|a| a.to_string()).unwrap_or_default(),
+                        manifest_digest: *digest.as_bytes(),
+                        blob: String::new(),
+                        tenant: tenant.map(|tenant| tenant.to_string()).unwrap_or_default(),
+                    },
+                ))),
+                _ => self.sources.peers.clone(),
+            };
+        let settings = BrokerSettings {
+            kind: BrokerKind::Fill,
+            background_class: class,
+            readahead: false,
+            holder_source,
+            tenant,
+            artifact,
+            background_peer_first: self.settings.background_peer_first,
+            ..BrokerSettings::default()
+        };
+        RangeBroker::new(
+            Arc::clone(&self.sources.engine),
+            BrokerConfig {
+                settings,
+                complete: Vec::new(),
+                cache: self.sources.cache.clone(),
+                sources: self.sources.sources.clone(),
+                peers,
+            },
+            self.runtime.clone(),
+        )
+        .map_err(|source| RemoteError::Read {
+            source,
+            location: snafu::location!(),
         })
     }
 
@@ -368,14 +435,32 @@ impl Fills {
             },
         };
         let mut fates = Vec::with_capacity(job.objects.len());
-        let broker = self.broker(RequestClass::Fill);
+        // One broker per manifest the job's objects are read under: its holders are found by it.
+        let mut brokers: Vec<(String, Result<RangeBroker>)> = Vec::new();
+        let tenant = Some(job.tenant_id);
         for object in &job.objects {
             let fate = if stop.is_cancelled() {
                 Fate::Failed {
                     reason: "the fill was cancelled".into(),
                 }
             } else {
-                match &broker {
+                let at = match brokers
+                    .iter()
+                    .position(|(source, _)| *source == object.source)
+                {
+                    Some(at) => at,
+                    None => {
+                        let broker = self.broker_for(
+                            RequestClass::Fill,
+                            &object.source,
+                            tenant,
+                            job.artifact,
+                        );
+                        brokers.push((object.source.clone(), broker));
+                        brokers.len() - 1
+                    }
+                };
+                match &brokers[at].1 {
                     Ok(broker) => self.fill_object(broker, &store, object, stop).await,
                     Err(error) => Fate::Failed {
                         reason: error.to_string(),
@@ -392,10 +477,25 @@ impl Fills {
                 fate,
             });
         }
-        let hot = job.hot.as_ref().map(|_| HotOutcome {
-            failure: Some("hot fills are not served by this remote process".into()),
-            ..HotOutcome::default()
+        let broker = job.hot.as_ref().map(|hot| {
+            let source = match hot {
+                crate::records::jobs::HotJob::Disk { source, .. }
+                | crate::records::jobs::HotJob::Memory { source, .. } => source,
+            };
+            self.broker_for(RequestClass::Fill, source, tenant, job.artifact)
         });
+        let hot = match (&job.hot, &broker) {
+            (None, _) | (_, None) => None,
+            (Some(hot), Some(Ok(broker))) => {
+                let outcome = crate::hot::warm(broker, hot, job.kind, stop).await;
+                METRICS.fill_bytes_total.add(outcome.fetched_bytes);
+                Some(outcome)
+            }
+            (Some(_), Some(Err(error))) => Some(HotOutcome {
+                failure: Some(error.to_string()),
+                ..HotOutcome::default()
+            }),
+        };
         HydratorOutcome {
             version: RecordVersion::CURRENT,
             objects: fates,

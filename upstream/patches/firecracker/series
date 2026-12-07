@@ -31,3 +31,4 @@
 0031-block-restore-a-local-COW-drive-over-a-block-device-.patch
 0032-seccomp-a-local-COW-drive-s-worker-opens-a-cut-s-chi.patch
 0033-block-a-local-COW-drive-s-descriptor-is-its-current-.patch
+0034-vmm-a-diff-snapshot-into-a-new-memory-file-leaves-ze.patch

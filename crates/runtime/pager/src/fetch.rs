@@ -84,6 +84,25 @@ impl PageFetch {
         }
     }
 
+    /// The bytes of the data object that hold `pages` data pages from `data_page`: those pages
+    /// of a raw object, or the whole frames of a ZFile that hold them. `None` for a generation
+    /// with no data object, for no page, and past its data.
+    pub fn object_range(&self, data_page: u64, pages: u64) -> Option<std::ops::Range<u64>> {
+        let start = data_page.checked_mul(PAGE_SIZE)?;
+        let end = data_page.checked_add(pages)?.checked_mul(PAGE_SIZE)?;
+        match self {
+            _ if pages == 0 => None,
+            PageFetch::Empty => None,
+            PageFetch::Raw { object } => (end <= object.size).then_some(start..end),
+            PageFetch::Zfile { zfile, .. } => {
+                let block = u64::from(zfile.block_size());
+                let (from, _) = zfile.frame_extent(start / block)?;
+                let (at, len) = zfile.frame_extent((end - 1) / block)?;
+                Some(from..at.checked_add(u64::from(len))?)
+            }
+        }
+    }
+
     /// Reads `pages` data pages from `data_page` through `reader` as `kind`, handing each
     /// decoded piece to `install` with the page it starts at (counted from `data_page`) as it
     /// lands; `install` answers whether to go on. Answers the pages handed over.

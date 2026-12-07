@@ -3,6 +3,12 @@
 //! in the Startup class. A fetch with a deadline gives up at it, stops the objects in flight,
 //! removes every file it began, and refuses as retryable; a deadline already past is refused
 //! without asking the origin.
+//!
+//! A publication root and a chain document are read from a hinted holder first, where the
+//! process reads peers: at most [`DOCUMENT_HOLDERS`] holders, each for at most
+//! [`DOCUMENT_ATTEMPT`], checked against the digest the read names, then the origin. A read no
+//! holder is hinted for notes an interest of its kind (a root's names its artifact and tenant; a
+//! document's neither), so discovery finds its holders for the next.
 
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
@@ -10,7 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use agentrun_artifact_format::{ObjectName, PublicationRoot, root_name};
-use agentrun_identity::{ArtifactId, ContentDigest, ObjectDigest};
+use agentrun_identity::{ArtifactId, ContentDigest, ObjectDigest, TenantId};
 use agentrun_origin::{
     CopyKey, DurableLocation, Origin, PartPermits, PutOutcome, ReadBounds, RootCopy, Upload,
     UploadOutcome,
@@ -28,6 +34,10 @@ use crate::fill::{Fills, assemble};
 
 /// Objects fetched at once by one `FetchFiles`.
 pub const FILES_AT_ONCE: usize = 4;
+/// The most hinted holders a root or document read asks before the origin.
+pub const DOCUMENT_HOLDERS: usize = 2;
+/// The longest one holder is given for a root or a document.
+pub const DOCUMENT_ATTEMPT: std::time::Duration = std::time::Duration::from_secs(5);
 /// The largest object stored from a file that names no physical copy, read whole.
 pub const MAX_PLAIN_STORE_BYTES: u64 = 64 << 20;
 
@@ -91,6 +101,139 @@ pub struct DurableOrigin {
     documents: DocumentFetches,
     fills: Arc<Fills>,
     fetches: AtomicU64,
+    peers: std::sync::OnceLock<DocumentPeers>,
+}
+
+/// The holders a root or document read asks before the origin: discovery's hints, read through
+/// the peer client.
+#[derive(Clone, Debug)]
+pub struct DocumentPeers {
+    engine: Arc<agentrun_remote_reads::Engine>,
+    client: Arc<crate::peer::PeerClient>,
+}
+
+/// What a read from a holder asks for.
+#[derive(Clone, Debug)]
+enum PeerAsk {
+    Root {
+        digest: ObjectDigest,
+        artifact: ArtifactId,
+        manifest: ContentDigest,
+        tenant: Option<TenantId>,
+    },
+    Document {
+        digest: ObjectDigest,
+    },
+}
+
+impl PeerAsk {
+    fn digest(&self) -> ObjectDigest {
+        match self {
+            PeerAsk::Root { digest, .. } | PeerAsk::Document { digest } => *digest,
+        }
+    }
+}
+
+impl DocumentPeers {
+    /// Reads the hinted holders of `ask` before the origin, through `client`.
+    pub fn new(
+        engine: Arc<agentrun_remote_reads::Engine>,
+        client: Arc<crate::peer::PeerClient>,
+    ) -> Self {
+        DocumentPeers { engine, client }
+    }
+
+    /// The bytes of `ask` from a hinted holder, checked, where one serves them before
+    /// `deadline`; none where no holder is hinted (an interest is then noted for `blob`) or none
+    /// served.
+    async fn read(&self, ask: &PeerAsk, blob: &str, deadline: Instant) -> Option<Bytes> {
+        use agentrun_remote_reads::{Interest, InterestKind};
+        let digest = ask.digest();
+        let holders = {
+            let mut discovery = self.engine.discovery().lock();
+            let holders = discovery.holders(&digest, Instant::now());
+            if holders.is_empty() {
+                let (kind, tenant, artifact) = match ask {
+                    PeerAsk::Root {
+                        artifact, tenant, ..
+                    } => (InterestKind::Root, *tenant, Some(*artifact)),
+                    PeerAsk::Document { .. } => (InterestKind::Document, None, None),
+                };
+                discovery.note_interest(Interest {
+                    digest,
+                    kind,
+                    blob: blob.to_string(),
+                    tenant,
+                    artifact,
+                });
+            }
+            holders
+        };
+        for holder in holders.iter().take(DOCUMENT_HOLDERS) {
+            let until = deadline.min(Instant::now() + DOCUMENT_ATTEMPT);
+            if until <= Instant::now() {
+                return None;
+            }
+            let peer = &holder.endpoint;
+            let read = match ask {
+                PeerAsk::Root {
+                    digest,
+                    artifact,
+                    manifest,
+                    tenant,
+                } => {
+                    let read = crate::peer::wire::RootRead {
+                        version: crate::peer::wire::version(),
+                        request_id: crate::peer::PeerClient::request_id(),
+                        artifact_id: artifact.to_string(),
+                        manifest_digest: manifest.as_bytes().to_vec(),
+                        root_digest: digest.as_bytes().to_vec(),
+                        tenant_id: tenant.map(|t| t.to_string()).unwrap_or_default(),
+                        ends: Some(self.client.ends(peer)),
+                        operation_id: Vec::new(),
+                        maximum_bytes: DocumentKind::Root.max_bytes(),
+                    };
+                    self.client
+                        .root(peer, read, until)
+                        .await
+                        .map_err(|failure| format!("{failure:?}"))
+                        .and_then(|bytes| {
+                            check_root(&bytes, digest, artifact, manifest)
+                                .map(|()| bytes)
+                                .map_err(|error| error.to_string())
+                        })
+                }
+                PeerAsk::Document { digest } => {
+                    let read = crate::peer::wire::DocumentRead {
+                        version: crate::peer::wire::version(),
+                        request_id: crate::peer::PeerClient::request_id(),
+                        digest: digest.as_bytes().to_vec(),
+                        ends: Some(self.client.ends(peer)),
+                        maximum_bytes: DocumentKind::Other.max_bytes(),
+                    };
+                    self.client
+                        .document(peer, read, until)
+                        .await
+                        .map_err(|failure| format!("{failure:?}"))
+                        .and_then(|bytes| {
+                            let hashed: [u8; 32] = Sha256::digest(&bytes).into();
+                            if hashed == *digest.as_bytes() {
+                                Ok(bytes)
+                            } else {
+                                Err(format!("the document does not hash to {digest}"))
+                            }
+                        })
+                }
+            };
+            match read {
+                Ok(bytes) => return Some(bytes),
+                Err(reason) => {
+                    tracing::debug!(peer = peer.endpoint_id(), %digest, %reason, "a hinted holder did not serve a document: the next, then the origin");
+                }
+            }
+        }
+        None
+    }
 }
 
 fn digest_mismatch(key: &str) -> RemoteError {
@@ -123,7 +266,14 @@ impl DurableOrigin {
             documents,
             fills,
             fetches: AtomicU64::new(0),
+            peers: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Reads roots and documents from the holders `peers` hints before the origin. Set once; a
+    /// second is ignored.
+    pub fn set_peers(&self, peers: DocumentPeers) {
+        let _ = self.peers.set(peers);
     }
 
     /// The origin.
@@ -279,34 +429,74 @@ impl DurableOrigin {
         Ok(bytes)
     }
 
-    /// Fetches the document at `key` whole, shared with every other reader of it.
+    /// Fetches the document at `key` whole, shared with every other reader of it: a chain
+    /// document a content name names from a hinted holder first.
     pub async fn fetch_document(&self, key: &str, deadline: Instant) -> Result<HeldDocument> {
         let kind = if key.starts_with(agentrun_origin::ROOTS_DIR) {
             DocumentKind::Root
         } else {
             DocumentKind::Other
         };
-        let origin = self.origin.clone();
-        let owned = key.to_string();
-        self.documents
-            .read(key, kind, Some(deadline), move || async move {
-                read_document(&origin, &owned, kind, deadline).await
-            })
-            .await
+        let ask = match CopyKey::parse(key) {
+            Some(CopyKey::Object(copy)) => match copy.name {
+                ObjectName::Content(digest) => {
+                    Some((PeerAsk::Document { digest }, copy.name.to_string()))
+                }
+                ObjectName::Assigned(_) => None,
+            },
+            _ => None,
+        };
+        self.read_through(key, kind, ask, deadline).await
     }
 
-    /// Fetches the root `root` names and checks it binds `artifact` and `manifest`.
+    /// Fetches the root `root` names and checks it binds `artifact` and `manifest`: from a
+    /// hinted holder first, read for `tenant`.
     pub async fn read_root(
         &self,
         root: &str,
         artifact: &ArtifactId,
         manifest: &ContentDigest,
+        tenant: Option<TenantId>,
         deadline: Instant,
     ) -> Result<HeldDocument> {
         let copy = parse_root(root, self.origin.id())?;
-        let document = self.fetch_document(&copy.key(), deadline).await?;
+        let key = copy.key();
+        let ask = PeerAsk::Root {
+            digest: copy.root,
+            artifact: *artifact,
+            manifest: *manifest,
+            tenant,
+        };
+        let blob = format!("{}{}", agentrun_origin::ROOTS_DIR, copy.root);
+        let document = self
+            .read_through(&key, DocumentKind::Root, Some((ask, blob)), deadline)
+            .await?;
         check_root(document.bytes(), &copy.root, artifact, manifest)?;
         Ok(document)
+    }
+
+    /// Reads `key`, shared with every other reader of it: from the holders of `ask` first where
+    /// one names a peer read, then the origin.
+    async fn read_through(
+        &self,
+        key: &str,
+        kind: DocumentKind,
+        ask: Option<(PeerAsk, String)>,
+        deadline: Instant,
+    ) -> Result<HeldDocument> {
+        let origin = self.origin.clone();
+        let owned = key.to_string();
+        let peers = ask.and_then(|ask| Some((self.peers.get()?.clone(), ask)));
+        self.documents
+            .read(key, kind, Some(deadline), move || async move {
+                if let Some((peers, (ask, blob))) = peers
+                    && let Some(bytes) = peers.read(&ask, &blob, deadline).await
+                {
+                    return Ok(bytes);
+                }
+                read_document(&origin, &owned, kind, deadline).await
+            })
+            .await
     }
 }
 

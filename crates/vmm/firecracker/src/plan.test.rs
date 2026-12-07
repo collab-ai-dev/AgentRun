@@ -21,6 +21,7 @@ fn boot(description: &VmDescription) -> Vec<ApiCall> {
             description,
             kernel: "/kernels/vmlinux",
             boot_args: "console=off quiet",
+            boot_line: BootLine::default(),
             cpu_template: None,
             track_dirty_pages: true,
             drives: OPTIONS,
@@ -91,18 +92,87 @@ fn the_machine_and_the_drives_follow_the_description() {
 }
 
 #[test]
-fn the_command_line_adds_what_the_layout_fixes() {
+fn the_command_line_adds_what_the_layout_fixes_then_the_nodes_words() {
     let description = VmDescription::new(linux_spec("/d").unwrap()).unwrap();
-    let line = kernel_command_line(&description, "console=off quiet").unwrap();
+    let line =
+        kernel_command_line(&description, "console=off quiet", &BootLine::default()).unwrap();
     assert_eq!(
         line,
-        "console=off quiet init=/agentrun/init agentrun_root=block:/dev/vdb agentrun_disk_atime=noatime agentrun_lower=/dev/vdc agentrun_lower_devices=/dev/vdd"
+        "console=off quiet init=/agentrun/init agentrun_root=block:/dev/vdb agentrun_disk_atime=noatime \
+         agentrun_lower=/dev/vdc agentrun_lower_devices=/dev/vdd damon_reclaim.enabled=Y \
+         damon_reclaim.min_age=30000000 damon_reclaim.quota_ms=20 damon_reclaim.quota_sz=1073741824 \
+         damon_reclaim.quota_reset_interval_ms=500 damon_reclaim.wmarks_high=990 \
+         damon_reclaim.wmarks_mid=990 damon_reclaim.wmarks_low=200 \
+         damon_reclaim.wmarks_interval=1000000 damon_reclaim.skip_anon=Y \
+         damon_reclaim.monitor_region_start=4096 damon_reclaim.monitor_region_end=2147483648 \
+         page_reporting.page_reporting_order=6 mitigations=off nowatchdog selinux=0 debugfs=off \
+         nopvspin"
     );
     let resizable = VmDescription::new(resizable_spec("/d").unwrap()).unwrap();
-    let line = kernel_command_line(&resizable, "").unwrap();
+    let best_effort = BootLine {
+        reclaim_min_age_ms: 5_000,
+        ..BootLine::default()
+    };
+    let line = kernel_command_line(&resizable, "", &best_effort).unwrap();
     assert!(line.contains("maxcpus=2"), "{line}");
     assert!(
         line.contains("memhp_default_state=online_movable"),
+        "{line}"
+    );
+    assert!(line.contains("agentrun_reclaim_min_age_ms=5000"), "{line}");
+    assert!(!line.contains("damon_reclaim."), "{line}");
+}
+
+#[test]
+fn the_nodes_words_leave_out_what_the_base_names() {
+    let description = VmDescription::new(linux_spec("/d").unwrap()).unwrap();
+    let base = "console=off damon_reclaim.min_age=60000000 page_reporting.page_reporting_order=8 \
+                nmi_watchdog=1 selinux=1";
+    let line = kernel_command_line(&description, base, &BootLine::default()).unwrap();
+    assert_eq!(line.matches("damon_reclaim.min_age=").count(), 1, "{line}");
+    assert_eq!(line.matches("page_reporting_order=").count(), 1, "{line}");
+    assert!(
+        !line.contains("nowatchdog") && !line.contains("selinux=0"),
+        "{line}"
+    );
+    assert!(
+        line.ends_with("mitigations=off debugfs=off nopvspin"),
+        "{line}"
+    );
+}
+
+#[test]
+fn android_aarch64_and_sentry_guests_take_their_own_features() {
+    let mut android = linux_spec("/d").unwrap();
+    android.runtime.os = GuestOs::Android;
+    android.runtime.architecture = agentrun_vmm_ir::GuestArch::Aarch64;
+    let android = VmDescription::new(android).unwrap();
+    let line = kernel_command_line(&android, "", &BootLine::default()).unwrap();
+    assert!(
+        line.ends_with(
+            "agentrun_android=1 damon_reclaim.enabled=Y damon_reclaim.min_age=30000000 \
+                        damon_reclaim.quota_ms=20 damon_reclaim.quota_sz=1073741824 \
+                        damon_reclaim.quota_reset_interval_ms=500 damon_reclaim.wmarks_high=990 \
+                        damon_reclaim.wmarks_mid=990 damon_reclaim.wmarks_low=200 \
+                        damon_reclaim.wmarks_interval=1000000 damon_reclaim.skip_anon=Y \
+                        damon_reclaim.monitor_region_start=2147483648 \
+                        damon_reclaim.monitor_region_end=4294967296 \
+                        page_reporting.page_reporting_order=6 mitigations=off nowatchdog"
+        ),
+        "{line}"
+    );
+    let mut sentry = linux_spec("/d").unwrap();
+    sentry.sentry = true;
+    let sentry = VmDescription::new(sentry).unwrap();
+    let line = kernel_command_line(
+        &sentry,
+        "console=off aspace=on ia32_emulation=off oops=panic",
+        &BootLine::default(),
+    )
+    .unwrap();
+    assert!(!line.contains("mitigations=off"), "{line}");
+    assert!(
+        line.ends_with("nowatchdog selinux=0 debugfs=off nopvspin"),
         "{line}"
     );
 }
@@ -111,7 +181,7 @@ fn the_command_line_adds_what_the_layout_fixes() {
 fn a_command_line_past_firecrackers_bound_is_refused() {
     let description = VmDescription::new(linux_spec("/d").unwrap()).unwrap();
     let base = "x".repeat(MAX_CMDLINE_BYTES);
-    assert!(kernel_command_line(&description, &base).is_err());
+    assert!(kernel_command_line(&description, &base, &BootLine::default()).is_err());
 }
 
 #[test]
