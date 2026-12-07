@@ -269,8 +269,34 @@ and the initial delay again after a restore's seed; a liveness end counts as a f
 - **The binary.** The sentry beside the agent: the tools drive's where the agent runs from the drive, else the image's.
 - **Leaders.** A process in the sentry has no guest PID: its leader is held under PID 0 and is never matched to an OOM kill of
   the kernel's log. An end for memory marks it through the platform instead, once the leader ended.
-- **Still open**: the sentry's view of the mounts. The agent makes the bind point and the stage, but binds no mount there, so
-  the sentry sees only the tenant tree's root (issue 0048).
+- **The view's stack.** The sentry's view stacks a second `AddBind` at a path over the first, and `RemoveBind` takes the top
+  one, so the agent keeps, for each tenant path, the binds that entered there from the bottom up. A mount over a mount enters
+  on top of the one it covers, whose bind below the bind point is then detached; the sentry keeps its copy, covered, so the
+  covered mount shows again when the top one goes (a placeholder under an export). A bind leaves from the top of its path
+  when its path left the view, or when its mount left the agent's table (not merely covered). Binds leave before any enters, the
+  deepest paths first; then each enters, the shallowest first.
+- **A mount over a mount in `mountinfo`.** The kernel makes the covered mount the parent of the one over it. The view's walk up
+  from a mount steps through a parent at the same point to what that parent sits on; any other parent must be on top at its
+  point.
+- **A bind's propagation.** Each bind is made private in the stage before its remount, so a later mount or unmount at the
+  tenant's place does not reach the sentry's copy through a peer group of the source; it becomes shared again where it lands
+  below the bind point.
+- **A start whose view fails** ends that start, so no process runs without a mount of its tree; the next execution starts
+  another sentry. The availability cost is one failed execution; a process that ran with a mount missing could write into
+  the directory under it.
+- **A request's sync** runs after every mount-changing request, whether or not it succeeded, so a request that failed halfway
+  leaves no view behind it. A view that did not follow fails a request that succeeded, with a retryable internal error; a
+  request that failed keeps its own error, and the view's failure is logged.
+- **The releases.** A disk, NFS or virtio-fs unmount releases its copy strictly; the force-detach of a live mount from before a
+  restore, and the removal of a parked scratch path's tmpfs, release it detached. A sentry that is gone, or ends during a
+  release or a sync, has nothing to release: its binds go with its end.
+- **Paths of a sentry guest.** Every path a request names is a tenant path. A mount target, a made directory, a disk's
+  attributes, the tenant's `/etc/passwd` and the existence of an export are opened from a descriptor of the tree with
+  `RESOLVE_IN_ROOT`; a mount lands on the opened directory through `/proc/self/fd`. A strict unmount takes a path (a
+  descriptor would hold the mount busy): it refuses one that passes a link, and unmounts with `UMOUNT_NOFOLLOW`. Uploads,
+  downloads and stats resolve the same way; an atomic upload renames below its directory's descriptor. With the tenant's
+  user namespace a disk root's owner is the tenant's user in the tenant's range, and a file an upload creates is the range's
+  first ID, the tenant's root.
 
 ## Found while building Cloud Hypervisor's layered captures
 

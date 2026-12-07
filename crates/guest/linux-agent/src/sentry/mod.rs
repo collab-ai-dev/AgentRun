@@ -7,8 +7,14 @@
 //!   lock that also checks the one user again.
 //! - **A start** asks the system for a connected sentry (its directory, its descriptors, its
 //!   process), drains its log into a ring on a thread of its own, says `Hello`, reads the
-//!   connection on a second thread, and posts `MemoryGuard` where the node set it, before any
-//!   process.
+//!   connection on a second thread, posts `MemoryGuard` where the node set it, before any
+//!   process, and synchronizes the view of the mounts; a view that does not synchronize ends the
+//!   start, so no process runs without a mount of its tree.
+//! - **The view** ([`view`]): after each start and each request that changes mounts, every mount
+//!   below the tenant tree but its root enters the sentry through a bind below the bind point and
+//!   `AddBind`, and leaves through `RemoveBind` and a detached unmount of the bind, under the
+//!   view's lock. Before a strict unmount the sentry's copy is released strictly: a tenant that
+//!   holds a file of it keeps the copy busy, which puts it back and names the holders.
 //! - **The end** (the connection's end, a read error, a bad length field): pending requests fail;
 //!   under the start lock the sentry's process group is killed and waited for, every process in it
 //!   ends with 137, and its directory is cleared. The ring outlives the sentry, so a drain still
@@ -20,6 +26,7 @@ pub mod args;
 pub mod launch;
 pub mod link;
 pub mod ring;
+pub mod view;
 // Mounts, the address space device and process groups of the guest's kernel.
 #[cfg(target_os = "linux")]
 pub mod system;
@@ -50,8 +57,10 @@ use self::launch::{
 };
 use self::link::{Leader, Link, MemoryEnd, ReplyReceiver, SENTRY_ENDED};
 use self::ring::LogRing;
+use self::view::{BindFlags, Bound, Entered, Viewed};
 use crate::oom::{COMMAND_MAX, OomKill, OomRecord, OomScope};
 use crate::spawn::FdStream;
+use crate::storage::{MAX_HOLDERS, Release, Released};
 use crate::users::{environment, resolve};
 
 /// The exit code of every process of a sentry that ended.
@@ -114,7 +123,17 @@ impl std::fmt::Debug for Booted {
     }
 }
 
-/// The system under the agent's sentry: the steps of a start and of an end.
+/// Why a bind below the bind point was not unmounted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unbound {
+    /// A strict unmount found it busy: a tenant holds a file of the sentry's copy.
+    Busy,
+    /// Another failure.
+    Failed(String),
+}
+
+/// The system under the agent's sentry: the steps of a start and of an end, and the binds of
+/// the view.
 pub trait SentryHost: Send + Sync + 'static {
     /// Prepares the control directory, the descriptors and the namespace, executes the sentry
     /// and connects to it. A start that fails leaves nothing behind.
@@ -125,6 +144,18 @@ pub trait SentryHost: Send + Sync + 'static {
 
     /// Detaches the sentry's mount area and removes its control directory where it is empty.
     fn clear(&self, dir: &Path);
+
+    /// The agent's mount table, as `/proc/self/mountinfo` reads.
+    fn mountinfo(&self) -> Result<String, String>;
+
+    /// Binds the tenant path `path` below the bind point of `dir` as `name`: bound in the stage
+    /// (not recursively), remounted with `nodev,nosuid` and `flags`, moved below the bind point.
+    /// A failure undoes its steps.
+    fn bind(&self, dir: &Path, name: &str, path: &str, flags: BindFlags) -> Result<(), String>;
+
+    /// Unmounts the bind `name` below the bind point of `dir`, strictly or detached, and removes
+    /// its directory; one that is not mounted is unbound.
+    fn unbind(&self, dir: &Path, name: &str, strict: bool) -> Result<(), Unbound>;
 }
 
 /// A sentry the agent started.
@@ -137,6 +168,8 @@ struct Running {
     dir: PathBuf,
     /// Its end's steps ran.
     ended: AtomicBool,
+    /// The binds the sentry holds: the view's lock.
+    view: Mutex<Entered>,
 }
 
 impl Running {
@@ -306,6 +339,7 @@ impl AgentSentry {
             pid,
             dir: dir.clone(),
             ended: AtomicBool::new(false),
+            view: Mutex::new(Entered::default()),
         });
         let this = self.clone();
         let read = Arc::clone(&running);
@@ -332,6 +366,15 @@ impl AgentSentry {
             ));
         }
         record.running = Some(Arc::clone(&running));
+        drop(record);
+        // Every mount the tree holds enters before the first process; a start whose view does
+        // not follow the tree ends.
+        if let Err(why) = self.sync(&running) {
+            self.finish(&running);
+            return Err(failed(format!(
+                "the sentry's view of the mounts did not change: {why}"
+            )));
+        }
         Ok(running)
     }
 
@@ -350,7 +393,160 @@ impl AgentSentry {
         running.link.shutdown();
         self.inner.host.stop(running.pid);
         running.link.finish_all(ENDED_CODE);
+        let mut view = running.view.lock();
         self.inner.host.clear(&running.dir);
+        *view = Entered::default();
+    }
+
+    /// Synchronizes the live sentry's view of the mounts with the agent's mount table; with no
+    /// live sentry there is nothing to change, as the next start synchronizes. Blocks.
+    pub fn sync_view(&self) -> Result<(), String> {
+        match self.live() {
+            Some(running) => self.sync(&running),
+            None => Ok(()),
+        }
+    }
+
+    /// One synchronization, under the view's lock. A sentry that ended meanwhile changed
+    /// nothing that matters: its binds go with its end.
+    fn sync(&self, running: &Running) -> Result<(), String> {
+        let mut entered = running.view.lock();
+        let mountinfo = self.inner.host.mountinfo()?;
+        let tree = self.inner.tree.to_string_lossy();
+        let viewed = view::view(&mountinfo, &tree);
+        let plan = view::plan(&entered.paths, &viewed, &view::ids(&mountinfo));
+        let mut changed = || -> Result<(), String> {
+            for path in &plan.leaving {
+                self.leave(running, &mut entered, path, false).map_err(
+                    |released| match released {
+                        Released::Busy(_) => format!("{path} stayed busy"),
+                        Released::Failed(why) => why,
+                    },
+                )?;
+            }
+            for (path, viewed) in &plan.entering {
+                self.enter(running, &mut entered, path, viewed)?;
+            }
+            Ok(())
+        };
+        match changed() {
+            Err(_) if !running.alive() => Ok(()),
+            done => done,
+        }
+    }
+
+    /// One bind of `path` enters: bound below the bind point, then `AddBind`; the bind of the
+    /// mount it covers is detached. Under the view's lock.
+    fn enter(
+        &self,
+        running: &Running,
+        entered: &mut Entered,
+        path: &str,
+        viewed: &Viewed,
+    ) -> Result<(), String> {
+        let host = &self.inner.host;
+        let name = entered.name();
+        host.bind(&running.dir, &name, path, viewed.flags)?;
+        let added = running.link.call_waiting(&Request::AddBind {
+            path: path.to_owned(),
+            below: name.clone(),
+        });
+        let refused = match added {
+            Ok(Reply::Done) => None,
+            Ok(Reply::Failed { errno }) => {
+                Some(format!("the sentry refused {path}: errno {errno}"))
+            }
+            Ok(other) => Some(format!(
+                "the sentry answered the bind of {path} with a reply of kind {}",
+                other.kind()
+            )),
+            Err(why) => Some(why),
+        };
+        if let Some(why) = refused {
+            let _ = host.unbind(&running.dir, &name, false);
+            return Err(why);
+        }
+        let binds = entered.paths.entry(path.to_owned()).or_default();
+        if let Some(covered) = binds.last_mut().filter(|covered| covered.mounted) {
+            if let Err(Unbound::Failed(why)) = host.unbind(&running.dir, &covered.name, false) {
+                crate::log::line(&format!(
+                    "the covered bind {} of {path} stays: {why}",
+                    covered.name
+                ));
+            }
+            covered.mounted = false;
+        }
+        binds.push(Bound {
+            id: viewed.id,
+            name,
+            mounted: true,
+        });
+        Ok(())
+    }
+
+    /// The top bind of `path` leaves: `RemoveBind`, then the agent's bind unmounted, strictly or
+    /// detached, and its directory removed. A strict unmount the guest refuses puts the bind back
+    /// and names the holders. Under the view's lock.
+    fn leave(
+        &self,
+        running: &Running,
+        entered: &mut Entered,
+        path: &str,
+        strict: bool,
+    ) -> Result<(), Released> {
+        let Some(top) = entered
+            .paths
+            .get(path)
+            .and_then(|binds| binds.last())
+            .cloned()
+        else {
+            return Ok(());
+        };
+        let link = &running.link;
+        link.call_waiting(&Request::RemoveBind {
+            path: path.to_owned(),
+        })
+        .map_err(Released::Failed)?;
+        if top.mounted
+            && let Err(unbound) = self.inner.host.unbind(&running.dir, &top.name, strict)
+        {
+            let back = link.call_waiting(&Request::AddBind {
+                path: path.to_owned(),
+                below: top.name.clone(),
+            });
+            if !matches!(back, Ok(Reply::Done)) {
+                crate::log::line(&format!(
+                    "the sentry's copy of {path} did not come back after its release failed"
+                ));
+            }
+            return Err(match unbound {
+                Unbound::Busy => Released::Busy(self.holders(running, path)),
+                Unbound::Failed(why) => Released::Failed(why),
+            });
+        }
+        if let Some(binds) = entered.paths.get_mut(path) {
+            binds.pop();
+            if binds.is_empty() {
+                entered.paths.remove(path);
+            }
+        }
+        Ok(())
+    }
+
+    /// The processes of the sentry that hold `path` or a file below it, as `<pid> (<comm>)`;
+    /// a sentry that does not answer names none.
+    fn holders(&self, running: &Running, path: &str) -> Vec<String> {
+        let asked = running.link.call_waiting(&Request::Holders {
+            path: path.to_owned(),
+            limit: u32::try_from(MAX_HOLDERS).unwrap_or(u32::MAX),
+        });
+        match asked {
+            Ok(Reply::List(entries)) => entries
+                .iter()
+                .map(|entry| format!("{} ({})", entry.pid, entry.comm))
+                .collect(),
+            _ => Vec::new(),
+        }
     }
 
     /// The node's early-kill setting: posted to the running sentry at once, and to each sentry
@@ -535,6 +731,21 @@ impl Asked {
                     indeterminate: true,
                 })
             }
+        }
+    }
+}
+
+impl Release for AgentSentry {
+    /// Releases the live sentry's copy of the mount at `path`; with no live sentry, or one that
+    /// ends meanwhile, there is no copy to hold it.
+    fn release(&self, path: &str, strict: bool) -> Result<(), Released> {
+        let Some(running) = self.live() else {
+            return Ok(());
+        };
+        let mut entered = running.view.lock();
+        match self.leave(&running, &mut entered, path, strict) {
+            Err(Released::Failed(_)) if !running.alive() => Ok(()),
+            released => released,
         }
     }
 }

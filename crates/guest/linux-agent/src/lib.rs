@@ -35,6 +35,7 @@ pub mod storage;
 pub mod tenant;
 pub mod users;
 pub mod vsock;
+pub mod within;
 
 /// The wire version line the binary's bytes carry; a tools build reads it from the bytes, so it
 /// works for an agent of another architecture.

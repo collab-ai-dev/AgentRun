@@ -10,6 +10,10 @@
 //! - **End**: `SIGKILL` to the sentry's process group, the sentry reaped, and a wait until no
 //!   process of the group is left (the orphan collector reaps the rest); then the bind point and
 //!   each bind left in the stage detached, and each directory removed where it is empty.
+//! - **A bind of the view**: the tenant's place, opened within the tree, bound (not recursively)
+//!   in the private stage, made private, remounted `nodev,nosuid` with the flags of its line,
+//!   then moved below the shared bind point, where the sentry's slave copy takes it with those
+//!   flags. Its unbind unmounts it there, strictly or detached, and removes its directory.
 
 use std::os::fd::{AsRawFd as _, BorrowedFd, OwnedFd, RawFd};
 use std::os::unix::fs::DirBuilderExt as _;
@@ -25,7 +29,8 @@ use rustix::mount::{MountFlags, MountPropagationFlags, UnmountFlags};
 use rustix::process::{Pid, Signal, WaitOptions};
 
 use super::args::{Launch, control_name, sentry_args};
-use super::{Booted, SentryHost, StartPlan};
+use super::view::BindFlags;
+use super::{Booted, SentryHost, StartPlan, Unbound};
 use crate::spawn::Children;
 
 /// Where every control directory of the agent's sentries lives.
@@ -293,6 +298,89 @@ impl SentryHost for KernelHost {
         let _ = std::fs::remove_dir(&mounts);
         let _ = std::fs::remove_dir(dir);
     }
+
+    fn mountinfo(&self) -> Result<String, String> {
+        std::fs::read_to_string("/proc/self/mountinfo").map_err(failed("read the mount table"))
+    }
+
+    fn bind(&self, dir: &Path, name: &str, path: &str, flags: BindFlags) -> Result<(), String> {
+        let stage = dir.join("stage").join(name);
+        let below = dir.join("mounts").join(name);
+        make_dir(&stage, 0o700, "make a bind's stage")?;
+        let staged = self.stage(&stage, path, flags).and_then(|()| {
+            make_dir(&below, 0o755, "make a bind's place below the bind point")?;
+            rustix::mount::mount_move(&stage, &below).map_err(|error| {
+                let _ = std::fs::remove_dir(&below);
+                errno(&format!("move the bind of {path} below the bind point"))(error)
+            })
+        });
+        if staged.is_err() {
+            let _ = rustix::mount::unmount(&stage, UnmountFlags::DETACH);
+        }
+        let _ = std::fs::remove_dir(&stage);
+        staged
+    }
+
+    fn unbind(&self, dir: &Path, name: &str, strict: bool) -> Result<(), Unbound> {
+        let below = dir.join("mounts").join(name);
+        let flags = if strict {
+            UnmountFlags::NOFOLLOW
+        } else {
+            UnmountFlags::NOFOLLOW | UnmountFlags::DETACH
+        };
+        match rustix::mount::unmount(&below, flags) {
+            // Not mounted (any more): nothing holds it.
+            Ok(()) | Err(rustix::io::Errno::INVAL | rustix::io::Errno::NOENT) => {}
+            Err(rustix::io::Errno::BUSY) => return Err(Unbound::Busy),
+            Err(error) => {
+                return Err(Unbound::Failed(format!(
+                    "cannot unmount the bind {name}: {error}"
+                )));
+            }
+        }
+        let _ = std::fs::remove_dir(&below);
+        Ok(())
+    }
+}
+
+impl KernelHost {
+    /// Binds the tenant's place of `path` at `stage` and gives the bind its flags.
+    fn stage(&self, stage: &Path, path: &str, flags: BindFlags) -> Result<(), String> {
+        let tree = self.tree.to_string_lossy();
+        let place = crate::within::resolve::open(
+            &tree,
+            path,
+            OFlags::PATH | OFlags::DIRECTORY,
+            Mode::empty(),
+        )
+        .map_err(failed(&format!("open {path} in the tenant's tree")))?;
+        rustix::mount::mount_bind(crate::within::resolve::through(&place).as_str(), stage)
+            .map_err(errno(&format!("bind {path} in the stage")))?;
+        // Its own: no later mount or unmount at the tenant's place reaches the sentry's copy.
+        rustix::mount::mount_change(stage, MountPropagationFlags::PRIVATE)
+            .map_err(errno(&format!("make the bind of {path} private")))?;
+        rustix::mount::mount_remount(stage, remount_flags(flags), c"")
+            .map_err(errno(&format!("give the bind of {path} its flags")))
+    }
+}
+
+/// The flags a bind's remount sets: `nodev,nosuid` and its line's, `strictatime` where the line
+/// has neither `noatime` nor `relatime`, since a remount sets every flag anew.
+fn remount_flags(flags: BindFlags) -> MountFlags {
+    let mut bits = MountFlags::BIND | MountFlags::NODEV | MountFlags::NOSUID;
+    for (on, bit) in [
+        (flags.read_only, MountFlags::RDONLY),
+        (flags.noexec, MountFlags::NOEXEC),
+        (flags.noatime, MountFlags::NOATIME),
+        (flags.nodiratime, MountFlags::NODIRATIME),
+        (flags.relatime, MountFlags::RELATIME),
+        (flags.strictatime(), MountFlags::STRICTATIME),
+    ] {
+        if on {
+            bits |= bit;
+        }
+    }
+    bits
 }
 
 /// Reads the sentry binary's loaded segments ahead, so their page cache pages are charged to

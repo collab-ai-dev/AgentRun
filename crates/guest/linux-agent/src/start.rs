@@ -184,6 +184,13 @@ mod linux {
             floor: AtomicU64::new(0),
         });
         let reclaim_age = Arc::new(Mutex::new(boot.reclaim_min_age_ms));
+        // In a sentry guest every path a request names is the tenant's.
+        let places = match &boot.sentry {
+            Some(arguments) => {
+                crate::within::Places::tree(crate::tenant::TENANT_TREE, arguments.user_namespace)
+            }
+            None => crate::within::Places::root(),
+        };
         let guest = Arc::new(LinuxGuest {
             rootfs,
             vm_generation_device: vm_generation_device("/sys/bus/platform/drivers/vmgenid"),
@@ -192,7 +199,13 @@ mod linux {
             births,
             launcher,
             environment: parking_lot::Mutex::new(crate::application::Environment::new(epoch)),
-            storage: crate::storage::Storage::new(),
+            storage: crate::storage::Storage::new(
+                places.clone(),
+                sentry
+                    .clone()
+                    .map(|sentry| Arc::new(sentry) as Arc<dyn crate::storage::Release>),
+            ),
+            places,
             resize: crate::memory::Resize::of_guest(
                 pid1,
                 boot.sentry.is_some(),

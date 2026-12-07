@@ -257,25 +257,13 @@ pub fn tree_is_file(tree: &Path, path: &str) -> bool {
 /// opens it only to look at it.
 #[cfg(target_os = "linux")]
 fn open_in_tree(tree: &Path, path: &str, look: bool) -> std::io::Result<std::os::fd::OwnedFd> {
-    use rustix::fs::{Mode, OFlags, ResolveFlags};
-    let root = rustix::fs::open(
-        tree,
-        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?;
+    use rustix::fs::{Mode, OFlags};
     let access = if look {
         OFlags::PATH
     } else {
         OFlags::RDONLY | OFlags::NONBLOCK
     };
-    rustix::fs::openat2(
-        &root,
-        path.trim_start_matches('/'),
-        access | OFlags::CLOEXEC,
-        Mode::empty(),
-        ResolveFlags::IN_ROOT | ResolveFlags::NO_MAGICLINKS,
-    )
-    .map_err(Into::into)
+    crate::within::resolve::open(&tree.to_string_lossy(), path, access, Mode::empty())
 }
 
 /// Opens `path` below the tree: this system resolves no path within a root.

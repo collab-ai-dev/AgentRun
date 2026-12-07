@@ -22,7 +22,9 @@ use fake::{FakeSentry, connected};
 /// What a fake sentry does with the connection, its log's write end and its start's number.
 type Serve = Arc<dyn Fn(FakeSentry, std::io::PipeWriter, u64) + Send + Sync>;
 
-/// The system under the sentry, for tests: each start runs a fake sentry on a thread.
+/// The system under the sentry, for tests: each start runs a fake sentry on a thread; its
+/// mount table, the paths whose bind fails and the binds a strict unmount finds busy are the
+/// test's.
 struct FakeHost {
     dir: PathBuf,
     plans: Arc<Mutex<Vec<StartPlan>>>,
@@ -30,6 +32,9 @@ struct FakeHost {
     failures: Mutex<u32>,
     starts: AtomicU64,
     serve: Serve,
+    table: Arc<Mutex<String>>,
+    refused: Arc<Mutex<Vec<String>>>,
+    busy: Arc<Mutex<Vec<String>>>,
 }
 
 impl SentryHost for FakeHost {
@@ -64,6 +69,37 @@ impl SentryHost for FakeHost {
     fn clear(&self, dir: &Path) {
         let name = dir.file_name().unwrap().to_string_lossy().into_owned();
         self.events.lock().push(format!("clear {name}"));
+    }
+
+    fn mountinfo(&self) -> Result<String, String> {
+        Ok(self.table.lock().clone())
+    }
+
+    fn bind(&self, dir: &Path, name: &str, path: &str, flags: BindFlags) -> Result<(), String> {
+        let sentry = dir.file_name().unwrap().to_string_lossy().into_owned();
+        if self.refused.lock().iter().any(|refused| refused == path) {
+            self.events.lock().push(format!("refused bind {path}"));
+            return Err(format!("cannot bind {path} in the stage"));
+        }
+        self.events.lock().push(format!(
+            "bind {sentry}/{name} {path} ro={} noexec={} strictatime={}",
+            flags.read_only,
+            flags.noexec,
+            flags.strictatime()
+        ));
+        Ok(())
+    }
+
+    fn unbind(&self, dir: &Path, name: &str, strict: bool) -> Result<(), Unbound> {
+        let sentry = dir.file_name().unwrap().to_string_lossy().into_owned();
+        if strict && self.busy.lock().iter().any(|busy| busy == name) {
+            self.events.lock().push(format!("busy {sentry}/{name}"));
+            return Err(Unbound::Busy);
+        }
+        self.events
+            .lock()
+            .push(format!("unbind {sentry}/{name} strict={strict}"));
+        Ok(())
     }
 }
 
@@ -138,6 +174,25 @@ fn standard(requests: Arc<Mutex<Vec<String>>>) -> Serve {
                         note("kill_session".to_string());
                         sentry.reply(id, &Reply::Done);
                     }
+                    Request::AddBind { path, below } => {
+                        note(format!("add_bind {path} {below}"));
+                        sentry.reply(id, &Reply::Done);
+                    }
+                    Request::RemoveBind { path } => {
+                        note(format!("remove_bind {path}"));
+                        sentry.reply(id, &Reply::Done);
+                    }
+                    Request::Holders { path, limit } => {
+                        note(format!("holders {path} {limit}"));
+                        sentry.reply(
+                            id,
+                            &Reply::List(vec![agentrun_sentry_control::ProcessEntry {
+                                pid: 7,
+                                comm: "sqlite3".to_string(),
+                                ..agentrun_sentry_control::ProcessEntry::default()
+                            }]),
+                        );
+                    }
                     other => {
                         note(format!("kind {}", other.kind()));
                         sentry.reply(id, &Reply::Done);
@@ -155,6 +210,34 @@ struct Fixture {
     requests: Arc<Mutex<Vec<String>>>,
     oom: Arc<OomRecord>,
     tree: tempfile::TempDir,
+    table: Arc<Mutex<String>>,
+    refused: Arc<Mutex<Vec<String>>>,
+    busy: Arc<Mutex<Vec<String>>>,
+}
+
+impl Fixture {
+    /// Sets the agent's mount table: the guest's root, the tree, and `mounts` below the tree as
+    /// `(id, parent, tenant path, options, filesystem)`.
+    fn mount(&self, mounts: &[(u64, u64, &str, &str, &str)]) {
+        let tree = self.tree.path().to_string_lossy().into_owned();
+        let mut table = format!(
+            "1 0 0:1 / / ro - tmpfs none ro\n2 1 0:2 / {tree} rw,relatime - overlay overlay rw\n"
+        );
+        for (id, parent, path, options, filesystem) in mounts {
+            table.push_str(&format!(
+                "{id} {parent} 0:{id} / {tree}{path} {options} - {filesystem} src rw\n"
+            ));
+        }
+        *self.table.lock() = table;
+    }
+
+    fn events(&self) -> Vec<String> {
+        std::mem::take(&mut *self.events.lock())
+    }
+
+    fn requests(&self) -> Vec<String> {
+        std::mem::take(&mut *self.requests.lock())
+    }
 }
 
 fn fixture(tenant_root: bool, failures: u32) -> Fixture {
@@ -177,6 +260,9 @@ fn fixture(tenant_root: bool, failures: u32) -> Fixture {
     let plans = Arc::new(Mutex::new(Vec::new()));
     let events = Arc::new(Mutex::new(Vec::new()));
     let requests = Arc::new(Mutex::new(Vec::new()));
+    let table = Arc::new(Mutex::new(String::new()));
+    let refused = Arc::new(Mutex::new(Vec::new()));
+    let busy = Arc::new(Mutex::new(Vec::new()));
     let host = FakeHost {
         dir: tree.path().join("run"),
         plans: Arc::clone(&plans),
@@ -184,6 +270,9 @@ fn fixture(tenant_root: bool, failures: u32) -> Fixture {
         failures: Mutex::new(failures),
         starts: AtomicU64::new(0),
         serve: standard(Arc::clone(&requests)),
+        table: Arc::clone(&table),
+        refused: Arc::clone(&refused),
+        busy: Arc::clone(&busy),
     };
     let oom = Arc::new(OomRecord::default());
     let recorded = Arc::clone(&oom);
@@ -205,6 +294,9 @@ fn fixture(tenant_root: bool, failures: u32) -> Fixture {
         requests,
         oom,
         tree,
+        table,
+        refused,
+        busy,
     }
 }
 
@@ -606,4 +698,170 @@ fn the_settings_follow_the_command_line() {
             tenant_root: false,
         }
     );
+}
+
+#[test]
+fn every_mount_of_the_tree_enters_at_the_start_and_a_synchronization_follows_the_table() {
+    let fixture = fixture(true, 0);
+    fixture.mount(&[
+        (10, 2, "/run", "rw,nosuid,nodev,relatime", "tmpfs"),
+        (
+            11,
+            10,
+            "/run/agentrun-tools",
+            "ro,nosuid,nodev,noatime",
+            "ext4",
+        ),
+        (12, 2, "/proc", "rw", "proc"),
+        (13, 2, "/data", "rw,noexec", "ext4"),
+    ]);
+    fixture.sentry.boot_start();
+    assert_eq!(
+        fixture.events(),
+        [
+            "start 1",
+            "bind 1/m1 /data ro=false noexec=true strictatime=true",
+            "bind 1/m2 /run ro=false noexec=false strictatime=false",
+            "bind 1/m3 /run/agentrun-tools ro=true noexec=false strictatime=false",
+        ]
+    );
+    assert_eq!(
+        fixture.requests(),
+        [
+            "1 hello",
+            "1 add_bind /data m1",
+            "1 add_bind /run m2",
+            "1 add_bind /run/agentrun-tools m3",
+        ]
+    );
+
+    // A synchronization with nothing new changes nothing.
+    fixture.sentry.sync_view().unwrap();
+    assert!(fixture.events().is_empty());
+    assert!(fixture.requests().is_empty());
+
+    // /data goes and /cache comes: the one leaves detached, then the other enters.
+    fixture.mount(&[
+        (10, 2, "/run", "rw,nosuid,nodev,relatime", "tmpfs"),
+        (
+            11,
+            10,
+            "/run/agentrun-tools",
+            "ro,nosuid,nodev,noatime",
+            "ext4",
+        ),
+        (14, 2, "/cache", "ro,relatime", "nfs"),
+    ]);
+    fixture.sentry.sync_view().unwrap();
+    assert_eq!(
+        fixture.events(),
+        [
+            "unbind 1/m1 strict=false",
+            "bind 1/m4 /cache ro=true noexec=false strictatime=false",
+        ]
+    );
+    assert_eq!(
+        fixture.requests(),
+        ["1 remove_bind /data", "1 add_bind /cache m4"]
+    );
+}
+
+#[test]
+fn a_mount_over_a_mount_enters_on_top_and_the_covered_bind_is_detached() {
+    let fixture = fixture(true, 0);
+    fixture.mount(&[(20, 2, "/data", "ro", "tmpfs")]);
+    fixture.sentry.boot_start();
+    fixture.events();
+    fixture.requests();
+    // An export over the placeholder.
+    fixture.mount(&[
+        (20, 2, "/data", "ro", "tmpfs"),
+        (21, 20, "/data", "rw", "nfs"),
+    ]);
+    fixture.sentry.sync_view().unwrap();
+    assert_eq!(
+        fixture.events(),
+        [
+            "bind 1/m2 /data ro=false noexec=false strictatime=true",
+            "unbind 1/m1 strict=false",
+        ]
+    );
+    assert_eq!(fixture.requests(), ["1 add_bind /data m2"]);
+    // The export goes strictly: its copy is released, and the placeholder's shows again.
+    fixture.sentry.release("/data", true).unwrap();
+    fixture.mount(&[(20, 2, "/data", "ro", "tmpfs")]);
+    fixture.sentry.sync_view().unwrap();
+    assert_eq!(fixture.events(), ["unbind 1/m2 strict=true"]);
+    assert_eq!(fixture.requests(), ["1 remove_bind /data"]);
+}
+
+#[test]
+fn a_strict_release_a_tenant_holds_puts_the_copy_back_and_names_the_holders() {
+    let fixture = fixture(true, 0);
+    fixture.mount(&[(30, 2, "/scratch", "rw", "ext4")]);
+    fixture.sentry.boot_start();
+    fixture.events();
+    fixture.requests();
+    fixture.busy.lock().push("m1".to_string());
+    assert_eq!(
+        fixture.sentry.release("/scratch", true),
+        Err(Released::Busy(vec!["7 (sqlite3)".to_string()]))
+    );
+    assert_eq!(fixture.events(), ["busy 1/m1"]);
+    assert_eq!(
+        fixture.requests(),
+        [
+            "1 remove_bind /scratch",
+            "1 add_bind /scratch m1",
+            "1 holders /scratch 8",
+        ]
+    );
+    // The holder ended: the release goes through, and a path with no bind releases nothing.
+    fixture.busy.lock().clear();
+    fixture.sentry.release("/scratch", true).unwrap();
+    fixture.sentry.release("/elsewhere", true).unwrap();
+    assert_eq!(fixture.events(), ["unbind 1/m1 strict=true"]);
+    assert_eq!(fixture.requests(), ["1 remove_bind /scratch"]);
+}
+
+#[test]
+fn a_start_whose_view_does_not_follow_the_tree_ends_and_the_next_enters_everything_again() {
+    let fixture = fixture(true, 0);
+    fixture.mount(&[(40, 2, "/a", "rw", "ext4"), (41, 2, "/b", "rw", "ext4")]);
+    fixture.refused.lock().push("/b".to_string());
+    fixture.sentry.boot_start();
+    let events = fixture.events();
+    assert_eq!(
+        &events[..3],
+        [
+            "start 1",
+            "bind 1/m1 /a ro=false noexec=false strictatime=true",
+            "refused bind /b"
+        ]
+    );
+    assert!(events.contains(&"stop 101".to_string()), "{events:?}");
+    assert!(events.contains(&"clear 1".to_string()), "{events:?}");
+    // No sentry lives: the release and the synchronization have nothing to change.
+    fixture.sentry.release("/a", true).unwrap();
+    fixture.sentry.sync_view().unwrap();
+    fixture.events();
+    fixture.requests();
+
+    fixture.refused.lock().clear();
+    let runtime = runtime();
+    let process = run(
+        &fixture,
+        &runtime,
+        &spec(LaunchKind::Pipes, &["/usr/bin/tool"], None),
+    );
+    let events = fixture.events();
+    assert_eq!(
+        &events[..3],
+        [
+            "start 2",
+            "bind 2/m1 /a ro=false noexec=false strictatime=true",
+            "bind 2/m2 /b ro=false noexec=false strictatime=true",
+        ]
+    );
+    assert_eq!(runtime.block_on(process.control.exited()).code, 3);
 }

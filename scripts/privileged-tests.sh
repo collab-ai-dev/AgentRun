@@ -66,6 +66,7 @@ suites=(
     "agentrun-image-tools|--lib|the_kernel_and_fsck_read_a_templates_images"
     "agentrun-image-tools|--lib|the_build_makes_the_writable_disk"
     "agentrun-linux-agent|--lib|vsock"
+    "agentrun-linux-agent|--lib|in_a_mount_namespace"
     "agentrun-capability|--lib|probe"
 )
 

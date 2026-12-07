@@ -255,6 +255,14 @@ impl Link {
         }
     }
 
+    /// Sends a request and waits on this thread for its reply, with no bound: the sentry's end
+    /// fails it.
+    pub fn call_waiting(&self, request: &Request) -> Result<Reply, String> {
+        let (waiter, receiver) = std::sync::mpsc::sync_channel(1);
+        self.expect(request, &[], Waiter::Thread(waiter), None)?;
+        receiver.recv().map_err(|_| SENTRY_ENDED.to_string())?
+    }
+
     /// Reads the connection until it ends, then marks the link dead and fails every pending
     /// request. Answers why it ended.
     pub fn read(&self, mut reader: ControlReader) -> String {

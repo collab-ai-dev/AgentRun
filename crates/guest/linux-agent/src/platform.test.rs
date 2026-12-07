@@ -77,7 +77,8 @@ fn guest(dir: &std::path::Path) -> LinuxGuest {
         environment: Mutex::new(crate::application::Environment::new(EPOCH.to_owned())),
         environment_file: dir.join("environment.env"),
         application,
-        storage: crate::storage::Storage::new(),
+        places: crate::within::Places::root(),
+        storage: crate::storage::Storage::new(crate::within::Places::root(), None),
         resize: crate::memory::Resize {
             meminfo: dir.join("meminfo"),
             iomem: dir.join("iomem"),

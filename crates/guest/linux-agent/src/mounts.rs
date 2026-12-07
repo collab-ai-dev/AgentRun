@@ -9,6 +9,10 @@ use agentrun_guest_wire::operations::{RootfsLowerState, RootfsState, RootfsTrans
 /// One line of `mountinfo`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MountLine {
+    /// The mount's ID (0 where the line gives none).
+    pub id: u64,
+    /// Its parent's ID (0 where the line gives none).
+    pub parent: u64,
     /// The mount point.
     pub point: String,
     /// The per-mount options.
@@ -63,6 +67,8 @@ pub fn parse_mountinfo(text: &str) -> Vec<MountLine> {
         .filter_map(|line| {
             let (before, after) = line.split_once(" - ")?;
             let fields: Vec<&str> = before.split(' ').collect();
+            let id = fields.first().and_then(|id| id.parse().ok()).unwrap_or(0);
+            let parent = fields.get(1).and_then(|id| id.parse().ok()).unwrap_or(0);
             let point = unescape(fields.get(4)?);
             let options = fields.get(5)?.split(',').map(str::to_string).collect();
             let mut rest = after.split(' ');
@@ -75,6 +81,8 @@ pub fn parse_mountinfo(text: &str) -> Vec<MountLine> {
                 .map(str::to_string)
                 .collect();
             Some(MountLine {
+                id,
+                parent,
                 point,
                 options,
                 filesystem,

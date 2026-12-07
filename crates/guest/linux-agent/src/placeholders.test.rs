@@ -19,7 +19,7 @@ fn a_path_with_a_placeholder_or_an_export_over_one_is_left_as_it_is() {
         "/fresh/one".to_owned(),
     ];
     assert_eq!(
-        needed(&paths, &mounts).unwrap(),
+        needed(&paths, &mounts, &Places::root()).unwrap(),
         vec!["/fresh/one".to_owned()]
     );
 }
@@ -37,13 +37,13 @@ fn a_path_that_is_not_absolute_and_plain_is_refused() {
         "/run",
     ] {
         assert!(
-            needed(&[path.to_owned()], &[]).is_err(),
+            needed(&[path.to_owned()], &[], &Places::root()).is_err(),
             "{path} is refused"
         );
     }
     // A trailing slash names the same directory.
     assert_eq!(
-        needed(&["/mnt/x/".to_owned()], &[]).unwrap(),
+        needed(&["/mnt/x/".to_owned()], &[], &Places::root()).unwrap(),
         vec!["/mnt/x".to_owned()]
     );
 }
@@ -51,5 +51,23 @@ fn a_path_that_is_not_absolute_and_plain_is_refused() {
 #[test]
 fn more_than_sixteen_paths_are_refused() {
     let paths: Vec<String> = (0..17).map(|i| format!("/m{i}")).collect();
-    assert!(needed(&paths, &[]).is_err());
+    assert!(needed(&paths, &[], &Places::root()).is_err());
+}
+
+#[test]
+fn a_sentry_guests_placeholder_is_needed_where_its_tree_holds_none() {
+    let mounts = parse_mountinfo(
+        "\
+10 1 0:30 / /run/agentrun-tenant rw - overlay overlay rw
+11 10 0:31 / /run/agentrun-tenant/data ro - tmpfs agentrun-placeholder ro
+12 1 0:32 / /cache ro - tmpfs agentrun-placeholder ro
+",
+    );
+    let places = Places::tree("/run/agentrun-tenant", false);
+    let paths = vec!["/data".to_owned(), "/cache".to_owned()];
+    // The guest's own `/cache` is not the tenant's.
+    assert_eq!(
+        needed(&paths, &mounts, &places).unwrap(),
+        vec!["/cache".to_owned()]
+    );
 }
