@@ -130,6 +130,7 @@ fn served(node: &FakeNode, origin: &Path) -> (ServedClosure, PublicationStore) {
         .insert(layer.to_string(), origin.join("layer"));
     let closure = ServedClosure {
         source: ObjectDigest::of_bytes(b"manifest").to_string(),
+        artifact: None,
         grants,
         memory: Some(ServedChain {
             document: ObjectDigest::from_bytes(*memory_document.identity().as_bytes()),

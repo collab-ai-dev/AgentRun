@@ -581,30 +581,40 @@ fn a_handoff_round_reaches_the_cell_and_answers_the_target_s_fetch() {
 }
 
 #[test]
-fn the_recorded_interests_are_posted_as_manifest_interests_and_the_answer_written_as_hints() {
-    use agentrun_identity::ObjectDigest;
+fn the_recorded_interests_are_posted_by_their_kind_and_the_answer_written_as_hints() {
+    use agentrun_identity::{ArtifactId, ObjectDigest};
     use agentrun_node_channel::records::discovery::{INTERESTS_RECORD, Interest, InterestsRecord};
 
     let dir = tempfile::tempdir().unwrap();
     assert!(crate::cell::posted_interests(dir.path()).is_empty());
     let digest = ObjectDigest::of_bytes(b"manifest");
     let tenant = TenantId::parse("t0a1b2c3").unwrap();
+    let artifact = ArtifactId::new_v7(false, tenant);
+    let interest = |blob: &str, tenant: Option<TenantId>| Interest {
+        digest,
+        publication_root: false,
+        blob_document: false,
+        blob: blob.to_owned(),
+        tenant,
+        artifact_id: Some(artifact),
+    };
     let record = InterestsRecord {
         interests: vec![
+            interest("sha256:blob", Some(tenant)),
+            interest("", Some(tenant)),
+            interest("sha256:other", None),
             Interest {
-                digest,
-                blob: "sha256:blob".to_owned(),
-                tenant: Some(tenant),
+                publication_root: true,
+                ..interest("roots/r", Some(tenant))
             },
             Interest {
-                digest,
-                blob: String::new(),
-                tenant: Some(tenant),
+                publication_root: true,
+                ..interest("roots/none", None)
             },
             Interest {
-                digest,
-                blob: "sha256:other".to_owned(),
-                tenant: None,
+                blob_document: true,
+                artifact_id: None,
+                ..interest("sha256:document", None)
             },
         ],
     };
@@ -619,11 +629,20 @@ fn the_recorded_interests_are_posted_as_manifest_interests_and_the_answer_writte
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect();
-    // An interest with no blob, or no tenant, is not posted.
-    assert_eq!(posted.len(), 1);
+    // An interest with no blob, or a manifest's or a root's with no tenant, is not posted.
+    assert_eq!(posted.len(), 3);
     assert_eq!(posted[0].manifest_digest, hex);
     assert_eq!(posted[0].tenant_id, Some(tenant.to_string()));
+    assert_eq!(posted[0].artifact_id, Some(artifact.to_string()));
     assert!(!posted[0].publication_root && !posted[0].blob_document);
+    assert!(posted[1].publication_root && !posted[1].blob_document);
+    assert_eq!(posted[1].artifact_id, Some(artifact.to_string()));
+    // A document's names no artifact and no tenant.
+    assert!(posted[2].blob_document && !posted[2].publication_root);
+    assert_eq!(
+        (posted[2].artifact_id.clone(), posted[2].tenant_id.clone()),
+        (None, None)
+    );
 
     let hint = internal::RangeProviderHint {
         identity: internal::ArtifactProviderIdentity {

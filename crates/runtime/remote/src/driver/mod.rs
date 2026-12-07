@@ -294,12 +294,13 @@ impl<P: DevicePlane> DeviceDriver<P> {
     }
 
     /// A broker of one backing's chain: its holders found by `source` (the manifest digest a
-    /// seed names) and read for `tenant`.
+    /// seed names) and read for `tenant` and `artifact`.
     fn broker_for(
         &self,
         kind: BrokerKind,
         source: Option<&str>,
         tenant: Option<&agentrun_identity::TenantId>,
+        artifact: Option<agentrun_identity::ArtifactId>,
     ) -> Result<RangeBroker> {
         let holder_source = source
             .and_then(|text| agentrun_identity::ContentDigest::parse(text).ok())
@@ -309,7 +310,7 @@ impl<P: DevicePlane> DeviceDriver<P> {
                 (Some(client), Some(digest)) => Some(Arc::new(crate::peer::client::PeerSet::new(
                     Arc::clone(client),
                     crate::peer::client::ReadContext {
-                        artifact_id: String::new(),
+                        artifact_id: artifact.map(|a| a.to_string()).unwrap_or_default(),
                         manifest_digest: *digest.as_bytes(),
                         blob: String::new(),
                         tenant: tenant.map(ToString::to_string).unwrap_or_default(),
@@ -332,6 +333,7 @@ impl<P: DevicePlane> DeviceDriver<P> {
                     background_class: RequestClass::Startup,
                     holder_source,
                     tenant: tenant.copied(),
+                    artifact,
                     background_peer_first: self.settings.background_peer_first,
                     ..BrokerSettings::default()
                 },
@@ -477,8 +479,12 @@ impl<P: DevicePlane> BackingDriver for DeviceDriver<P> {
                 false,
             ));
         }
-        let broker =
-            self.broker_for(BrokerKind::Disk, Some(&spec.source), Some(&spec.tenant_id))?;
+        let broker = self.broker_for(
+            BrokerKind::Disk,
+            Some(&spec.source),
+            Some(&spec.tenant_id),
+            spec.artifact,
+        )?;
         let copies = copies(&spec.grants);
         let (document, reader) = open_disk(&spec.manifest, |object| {
             broker.byte_source(granted(object, &copies), ReadKind::Guest)
@@ -515,6 +521,7 @@ impl<P: DevicePlane> DeviceDriver<P> {
             BrokerKind::Memory,
             Some(&spec.source),
             Some(&spec.tenant_id),
+            spec.artifact,
         )?;
         let copies = copies(&spec.grants);
         let opened = open_memory(&spec.manifest, |object| {

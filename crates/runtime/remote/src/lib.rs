@@ -47,6 +47,7 @@ pub mod publication;
 pub mod records;
 pub mod service;
 pub mod settings;
+pub mod wake;
 
 pub use backing::{BackingDriver, BackingKey, BackingKind, Backings, ServedBacking};
 pub use bound::{MemoryBound, ThreadBound};

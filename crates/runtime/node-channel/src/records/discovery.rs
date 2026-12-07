@@ -60,12 +60,21 @@ pub struct ProviderInventoryRecord {
 /// A digest read without a hint.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Interest {
-    /// The manifest (or chain document) the read finds holders by.
+    /// The manifest, publication root or chain document the read finds holders by.
     pub digest: ObjectDigest,
+    /// The digest is a publication root's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub publication_root: bool,
+    /// The digest is a canonical chain document's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub blob_document: bool,
     /// The object the read asked for.
     pub blob: String,
     /// The tenant the read is for, where known.
     pub tenant: Option<TenantId>,
+    /// The artifact the read is for, where known; never a document's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_id: Option<ArtifactId>,
 }
 
 /// The interests, oldest first; at most 64.

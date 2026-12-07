@@ -1134,7 +1134,7 @@ impl<D: Driver + 'static> Engine<D> {
 /// The jobs, each once by key with the document of the chain it fills: each running memory
 /// chain's whole job and each running disk chain's job, read for its run's tenant, then the held
 /// checkpoints' head and whole-chain jobs in the set's order, then their hot jobs, read for the
-/// node's own `tenant`.
+/// node's own `tenant` and for the checkpoint each fills.
 fn derive<D: Driver + 'static>(
     core: &Core<D>,
     running: &Running<HeldChain>,
@@ -1151,7 +1151,7 @@ fn derive<D: Driver + 'static>(
     let mut push = |document: ObjectDigest,
                     key: String,
                     kind: JobKind,
-                    tenant: TenantId,
+                    (tenant, artifact): (TenantId, Option<ArtifactId>),
                     objects: Vec<JobObject>| {
         push_job(
             document,
@@ -1160,6 +1160,7 @@ fn derive<D: Driver + 'static>(
                 key,
                 kind,
                 tenant_id: tenant,
+                artifact,
                 objects,
                 hot: None,
             },
@@ -1180,7 +1181,7 @@ fn derive<D: Driver + 'static>(
             document(memory.chain),
             format!("memory-{}", memory.chain),
             JobKind::Memory,
-            sandbox.tenant(),
+            (sandbox.tenant(), None),
             memory.whole(),
         );
     }
@@ -1189,7 +1190,7 @@ fn derive<D: Driver + 'static>(
             disk.document,
             format!("rootfs-{}", disk.document),
             JobKind::Rootfs,
-            sandbox.tenant(),
+            (sandbox.tenant(), None),
             disk.objects.clone(),
         );
     }
@@ -1204,7 +1205,7 @@ fn derive<D: Driver + 'static>(
             document(memory.chain),
             format!("memory-head-{}", memory.chain),
             JobKind::Memory,
-            tenant,
+            (tenant, Some(startup.artifact)),
             memory.head.clone(),
         );
         if startup.level == DistributionLevel::Full {
@@ -1212,7 +1213,7 @@ fn derive<D: Driver + 'static>(
                 document(memory.chain),
                 format!("memory-{}", memory.chain),
                 JobKind::Memory,
-                tenant,
+                (tenant, Some(startup.artifact)),
                 memory.whole(),
             );
         }
@@ -1229,7 +1230,7 @@ fn derive<D: Driver + 'static>(
                     disk.whole.document,
                     format!("rootfs-head-{}", disk.whole.document),
                     JobKind::Rootfs,
-                    tenant,
+                    (tenant, Some(startup.artifact)),
                     disk.head.clone(),
                 );
             }
@@ -1241,7 +1242,7 @@ fn derive<D: Driver + 'static>(
                     disk.whole.document,
                     format!("rootfs-{}", disk.whole.document),
                     JobKind::Rootfs,
-                    tenant,
+                    (tenant, Some(startup.artifact)),
                     disk.whole.objects.clone(),
                 );
             }
@@ -1274,6 +1275,7 @@ fn derive<D: Driver + 'static>(
                     key: chain.key.clone(),
                     kind: chain.kind,
                     tenant_id: tenant,
+                    artifact: Some(startup.artifact),
                     objects: Vec::new(),
                     hot: Some(job),
                 },

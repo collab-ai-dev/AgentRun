@@ -258,8 +258,15 @@ pub async fn compose<P: DevicePlane + 'static>(
             |dir| dir.join(IMPORTS_DIR),
         );
     let peer_client = Arc::clone(&client);
-    // A fill reads the holders discovery names, as a backing does.
+    // A fill reads the holders discovery names, as a backing does, and so do the reads of roots
+    // and chain documents.
     fills.set_peers(Arc::clone(&client));
+    if let Some(durable) = &durable {
+        durable.set_peers(crate::durable::DocumentPeers::new(
+            Arc::clone(&engine),
+            Arc::clone(&client),
+        ));
+    }
     let object_dirs =
         import_object_dirs(&composition.hydration_dirs, &store.objects(), &imports_root);
     // A backing reads whole the objects a peer import installed for the node, as an import does.

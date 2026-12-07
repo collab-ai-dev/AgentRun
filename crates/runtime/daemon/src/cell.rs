@@ -764,7 +764,9 @@ pub fn members_due(
 }
 
 /// The interests the remote process recorded under `run_dir`, as the cell's discovery takes
-/// them: at most 64, each a plain manifest interest read for a tenant.
+/// them: at most 64, each of a manifest, a publication root or a chain document. A manifest's or
+/// a root's names the tenant it reads for and the artifact where its read knew it; a document's
+/// names neither.
 pub fn posted_interests(run_dir: &std::path::Path) -> Vec<internal::RangeDiscoveryInterest> {
     use agentrun_node_channel::records::discovery::{
         INTERESTS_RECORD, InterestsRecord, MAX_INTERESTS,
@@ -779,21 +781,30 @@ pub fn posted_interests(run_dir: &std::path::Path) -> Vec<internal::RangeDiscove
         .interests
         .into_iter()
         .take(MAX_INTERESTS)
-        // A manifest's interest names the tenant it reads for; one with none is not posted.
+        // A manifest's or a root's interest names the tenant it reads for; one with none is not
+        // posted. A document's admission needs only its digest.
         .filter(|interest| {
-            interest.tenant.is_some() && !interest.blob.is_empty() && interest.blob.len() <= 240
+            (interest.blob_document || interest.tenant.is_some())
+                && !interest.blob.is_empty()
+                && interest.blob.len() <= 240
         })
         .map(|interest| internal::RangeDiscoveryInterest {
-            publication_root: false,
-            blob_document: false,
-            artifact_id: None,
+            publication_root: interest.publication_root && !interest.blob_document,
+            blob_document: interest.blob_document,
+            artifact_id: interest
+                .artifact_id
+                .filter(|_| !interest.blob_document)
+                .map(|artifact| artifact.to_string()),
             manifest_digest: interest
                 .digest
                 .as_bytes()
                 .iter()
                 .map(|byte| format!("{byte:02x}"))
                 .collect(),
-            tenant_id: interest.tenant.map(|tenant| tenant.to_string()),
+            tenant_id: interest
+                .tenant
+                .filter(|_| !interest.blob_document)
+                .map(|tenant| tenant.to_string()),
             blob: interest.blob,
             operation_id: None,
         })

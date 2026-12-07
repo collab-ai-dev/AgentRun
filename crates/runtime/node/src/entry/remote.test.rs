@@ -290,6 +290,7 @@ fn published_served(node: &FakeNode) -> (RemoteCheckpoint, RemoteDisk, u32) {
     let manifest = "{\"memory chain\":1}".to_owned();
     remote.served = Some(ServedClosure {
         source: "sha256:0123".to_owned(),
+        artifact: None,
         grants: Vec::new(),
         memory: Some(ServedChain {
             document: agentrun_identity::ObjectDigest::of_bytes(manifest.as_bytes()),
@@ -721,6 +722,7 @@ fn a_served_record_a_closure_carries_is_dropped_for_the_one_its_root_serves() {
     std::fs::create_dir_all(&carried).unwrap();
     let source = crate::subsystems::ServedClosure {
         source: "sha256:source".to_owned(),
+        artifact: None,
         grants: Vec::new(),
         memory: None,
         disks: Vec::new(),
@@ -755,6 +757,7 @@ fn over_a_served_disk() -> (FakeNode, agentrun_identity::SandboxId, u32, RemoteD
     let (mut remote, disk, _, drive) = published_chain(&node, false);
     remote.served = Some(ServedClosure {
         source: "sha256:0123".to_owned(),
+        artifact: None,
         grants: Vec::new(),
         memory: None,
         disks: Vec::new(),

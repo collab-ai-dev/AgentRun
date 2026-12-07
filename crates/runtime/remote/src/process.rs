@@ -56,7 +56,7 @@ pub const DESCRIPTORS_PER_SANDBOX: u64 = 128;
 pub const DESCRIPTORS_BESIDES: u64 = 4_096;
 /// How often the shared state is probed.
 pub const PROBE_INTERVAL: Duration = Duration::from_secs(1);
-/// How often discovery records are reloaded.
+/// How often discovery records are reloaded with no wake of their directory.
 pub const DISCOVERY_RELOAD: Duration = Duration::from_secs(2);
 /// How long a stop gives fetches.
 pub const STOP_FETCHES: Duration = Duration::from_secs(2);
@@ -286,8 +286,8 @@ pub fn refuse_other_major(system_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The discovery records the control process writes for this process, reloaded every 2 s, and
-/// the directory where this process states its own.
+/// The discovery records the control process writes for this process, reloaded on a wake of
+/// their directory and every 2 s, and the directory where this process states its own.
 #[derive(Debug, Clone)]
 pub struct DiscoveryRecords {
     /// The run directory.
@@ -568,9 +568,17 @@ async fn reload(
     let mut stamps = [FileStamp::default(); 3];
     let mut tick = tokio::time::interval(DISCOVERY_RELOAD);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let names: Vec<String> = [&records.members, &records.policy, &records.hints]
+        .iter()
+        .filter_map(|path| path.file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut wake = crate::wake::DirWake::new(&records.run_dir, &names);
     loop {
         tokio::select! {
             _ = tick.tick() => {}
+            () = wake.woken() => {}
             () = stop.cancelled() => return,
         }
         let paths = [

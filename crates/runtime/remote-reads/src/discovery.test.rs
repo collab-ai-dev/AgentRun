@@ -155,8 +155,10 @@ fn interests_are_noted_once_and_posted_sixty_four_at_a_time() {
     let mut discovery = Discovery::new();
     let interest = |n: u8, blob: &str| Interest {
         digest: digest(n),
+        kind: InterestKind::Manifest,
         blob: blob.to_owned(),
         tenant: None,
+        artifact: None,
     };
     for n in 0..100u8 {
         discovery.note_interest(interest(n, "first"));

@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use agentrun_identity::{CopyId, ObjectDigest, TenantId};
+use agentrun_identity::{ArtifactId, CopyId, ObjectDigest, TenantId};
 use serde::{Deserialize, Serialize};
 
 use super::RecordVersion;
@@ -74,6 +74,10 @@ pub struct HydrationJob {
     pub key: String,
     pub kind: JobKind,
     pub tenant_id: TenantId,
+    /// The checkpoint the job fills for, where one alone is: the peers its reads find are those
+    /// that bind it to the objects' source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<ArtifactId>,
     pub objects: Vec<JobObject>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hot: Option<HotJob>,

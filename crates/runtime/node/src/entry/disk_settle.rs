@@ -435,6 +435,7 @@ impl<D: Driver + 'static> Engine<D> {
         // settle or eviction finishes.
         let mut settled = read_settled(&directory)?.unwrap_or_else(|| ServedClosure {
             source: served.source.clone(),
+            artifact: served.artifact,
             grants: served.grants.clone(),
             memory: None,
             disks: Vec::new(),
@@ -591,6 +592,7 @@ impl<D: Driver + 'static> Engine<D> {
         })?;
         let mut served = read.unwrap_or_else(|| ServedClosure {
             source: settled.source.clone(),
+            artifact: settled.artifact,
             grants: settled.grants.clone(),
             memory: None,
             disks: Vec::new(),

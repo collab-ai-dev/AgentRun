@@ -46,6 +46,9 @@ tokio-rustls.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+agentrun-uffd-sys.workspace = true
+
 [dev-dependencies]
 agentrun-ublk-sys.workspace = true
 tempfile.workspace = true

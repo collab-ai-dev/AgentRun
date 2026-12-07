@@ -308,6 +308,7 @@ fn a_checkpoint_of_a_run_over_a_served_closure_names_the_closure_and_copies_no_d
     let run = fixture.assembly.run_dir(sandbox, ExecutionGeneration(1));
     let closure = crate::subsystems::ServedClosure {
         source: "sha256:source".to_owned(),
+        artifact: None,
         grants: Vec::new(),
         memory: None,
         disks: Vec::new(),

@@ -24,6 +24,7 @@ fn closure() -> ServedClosure {
     };
     ServedClosure {
         source: "sha256:00".to_owned(),
+        artifact: None,
         grants: Vec::new(),
         memory: Some(chain("{\"memory\":1}")),
         disks: vec![ServedDisk {

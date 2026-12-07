@@ -945,6 +945,7 @@ fn served_layers(
     let document = agentrun_identity::ObjectDigest::of_bytes(manifest.as_bytes());
     let closure = crate::subsystems::ServedClosure {
         source: "sha256:0123".to_owned(),
+        artifact: None,
         grants: Vec::new(),
         memory: Some(crate::subsystems::ServedChain { document, manifest }),
         disks: Vec::new(),

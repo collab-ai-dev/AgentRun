@@ -112,6 +112,7 @@ async fn fill_hot(fills: &Arc<Fills>, kind: JobKind, hot: HotJob) -> HotOutcome 
                 key: "hot-a".into(),
                 kind,
                 tenant_id: tenant(),
+                artifact: None,
                 objects: Vec::new(),
                 hot: Some(hot),
             },

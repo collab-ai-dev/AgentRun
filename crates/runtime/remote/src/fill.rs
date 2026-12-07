@@ -233,13 +233,15 @@ impl Fills {
         let _ = self.peers.set(client);
     }
 
-    /// A broker of the Fill class reading for `tenant` the objects of the manifest `source`,
-    /// through the holders discovery names for it where the process reads peers.
+    /// A broker of the Fill class reading for `tenant` and `artifact` the objects of the
+    /// manifest `source`, through the holders discovery names for it where the process reads
+    /// peers.
     pub fn broker_for(
         &self,
         class: RequestClass,
         source: &str,
         tenant: Option<agentrun_identity::TenantId>,
+        artifact: Option<agentrun_identity::ArtifactId>,
     ) -> Result<RangeBroker> {
         let holder_source = agentrun_identity::ContentDigest::parse(source)
             .ok()
@@ -249,7 +251,7 @@ impl Fills {
                 (Some(client), Some(digest)) => Some(Arc::new(crate::peer::client::PeerSet::new(
                     Arc::clone(client),
                     crate::peer::client::ReadContext {
-                        artifact_id: String::new(),
+                        artifact_id: artifact.map(|a| a.to_string()).unwrap_or_default(),
                         manifest_digest: *digest.as_bytes(),
                         blob: String::new(),
                         tenant: tenant.map(|tenant| tenant.to_string()).unwrap_or_default(),
@@ -263,6 +265,7 @@ impl Fills {
             readahead: false,
             holder_source,
             tenant,
+            artifact,
             background_peer_first: self.settings.background_peer_first,
             ..BrokerSettings::default()
         };
@@ -447,7 +450,12 @@ impl Fills {
                 {
                     Some(at) => at,
                     None => {
-                        let broker = self.broker_for(RequestClass::Fill, &object.source, tenant);
+                        let broker = self.broker_for(
+                            RequestClass::Fill,
+                            &object.source,
+                            tenant,
+                            job.artifact,
+                        );
                         brokers.push((object.source.clone(), broker));
                         brokers.len() - 1
                     }
@@ -474,7 +482,7 @@ impl Fills {
                 crate::records::jobs::HotJob::Disk { source, .. }
                 | crate::records::jobs::HotJob::Memory { source, .. } => source,
             };
-            self.broker_for(RequestClass::Fill, source, tenant)
+            self.broker_for(RequestClass::Fill, source, tenant, job.artifact)
         });
         let hot = match (&job.hot, &broker) {
             (None, _) | (_, None) => None,

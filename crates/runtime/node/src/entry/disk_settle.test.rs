@@ -36,6 +36,7 @@ fn served_checkpoint(copies: bool) -> (FakeNode, RemoteCheckpoint, RemoteDisk, V
         .collect();
     remote.served = Some(ServedClosure {
         source: "sha256:0123".to_owned(),
+        artifact: None,
         grants,
         memory: None,
         disks: Vec::new(),

@@ -26,7 +26,7 @@ use agentrun_node_channel::records::discovery::{
     INTERESTS_RECORD, INVENTORY_RECORD, Interest, InterestsRecord, MAX_INTERESTS,
     MAX_INVENTORY_MANIFESTS, MAX_INVENTORY_VALID_SECS, ProviderInventoryRecord,
 };
-use agentrun_remote_reads::{Engine, InventoryClock};
+use agentrun_remote_reads::{Engine, InterestKind, InventoryClock};
 use sha2::{Digest as _, Sha256};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -236,8 +236,11 @@ pub async fn state(parts: InventoryParts, stop: CancellationToken) {
                 .take(MAX_INTERESTS)
                 .map(|interest| Interest {
                     digest: interest.digest,
+                    publication_root: interest.kind == InterestKind::Root,
+                    blob_document: interest.kind == InterestKind::Document,
                     blob: interest.blob,
                     tenant: interest.tenant,
+                    artifact_id: interest.artifact,
                 })
                 .collect();
             if interests.as_ref() != Some(&noted) {

@@ -105,6 +105,10 @@ pub const SERVED_CLOSURE: &str = "served.json";
 pub struct ServedClosure {
     /// The digest a holder of the closure's objects is found by: its manifest's.
     pub source: String,
+    /// The checkpoint the closure is of, where known: its reads find the peers that bind it to
+    /// the source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<agentrun_identity::ArtifactId>,
     /// The physical copy of every object the publication root references.
     pub grants: Vec<agentrun_node_channel::records::backing::Grant>,
     /// The memory chain, served by a memory device.

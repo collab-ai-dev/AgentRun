@@ -215,8 +215,8 @@ impl<D: Driver + 'static> Engine<D> {
             Some(own) if !own.disks.is_empty() => None,
             _ => self.served_drive(&store, &checkpoint, artifact, &producer),
         };
-        let (source, grants, mut disks) = own
-            .map(|own| (own.source, own.grants, own.disks))
+        let (source, closure_artifact, grants, mut disks) = own
+            .map(|own| (own.source, own.artifact, own.grants, own.disks))
             .unwrap_or_default();
         disks.extend(drive.iter().map(|(drive, served)| ServedDisk {
             drive: *drive,
@@ -224,6 +224,7 @@ impl<D: Driver + 'static> Engine<D> {
         }));
         let closure = ServedClosure {
             source,
+            artifact: closure_artifact,
             grants,
             memory: Some(ServedChain {
                 manifest,

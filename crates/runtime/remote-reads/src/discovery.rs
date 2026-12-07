@@ -137,15 +137,32 @@ struct HeldSeed {
     expires: Instant,
 }
 
+/// What an interest's digest is the digest of.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum InterestKind {
+    /// A manifest, whose objects the read asked for.
+    #[default]
+    Manifest,
+    /// A publication root, by its own digest.
+    Root,
+    /// A canonical chain document, by its own digest.
+    Document,
+}
+
 /// A digest read without a hint, with the read that noted it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Interest {
     /// The digest holders are found by.
     pub digest: ObjectDigest,
+    /// What the digest is of.
+    pub kind: InterestKind,
     /// The object the read asked for.
     pub blob: String,
     /// The tenant the read is for, where its broker knows it.
     pub tenant: Option<agentrun_identity::TenantId>,
+    /// The artifact the read is for, where its broker knows it: a holder that binds it to
+    /// another manifest is not hinted. A document's names none.
+    pub artifact: Option<agentrun_identity::ArtifactId>,
 }
 
 /// What a remote process knows of other nodes' holdings.

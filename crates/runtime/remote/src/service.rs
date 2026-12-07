@@ -537,8 +537,9 @@ impl RemoteService {
                 false,
             );
         };
+        let tenant = agentrun_identity::TenantId::parse(&read.tenant).ok();
         match origin
-            .read_root(&read.root, &artifact, &manifest, until)
+            .read_root(&read.root, &artifact, &manifest, tenant, until)
             .await
         {
             Ok(document) => answer::Answer::Document(wire::Document {

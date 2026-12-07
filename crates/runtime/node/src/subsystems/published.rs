@@ -524,6 +524,7 @@ impl PublishedReader {
                 manifest_file: Some(manifest_file.clone()),
                 served: (served_memory.is_some() || !disks.is_empty()).then(|| ServedClosure {
                     source: asked.manifest.to_string(),
+                    artifact: Some(asked.artifact),
                     grants: root
                         .copies
                         .iter()

@@ -29,6 +29,7 @@ fn job(key: &str, kind: JobKind, objects: Vec<JobObject>) -> HydrationJob {
         key: key.into(),
         kind,
         tenant_id: tenant(),
+        artifact: None,
         objects,
         hot: None,
     }

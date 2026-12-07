@@ -3773,6 +3773,7 @@ impl FakeNode {
         let (disk, _) = self.publish_chain(size, drive, false);
         remote.served = Some(crate::subsystems::ServedClosure {
             source: "sha256:0123".to_owned(),
+            artifact: None,
             grants: Vec::new(),
             memory: None,
             disks: Vec::new(),

@@ -1311,6 +1311,7 @@ dependencies = [
  "agentrun-tls",
  "agentrun-ublk",
  "agentrun-ublk-sys",
+ "agentrun-uffd-sys",
  "ahash",
  "bytes",
  "ed25519-dalek",

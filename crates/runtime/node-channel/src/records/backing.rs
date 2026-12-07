@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-use agentrun_identity::{CopyId, SandboxId, TenantId};
+use agentrun_identity::{ArtifactId, CopyId, SandboxId, TenantId};
 use serde::{Deserialize, Serialize};
 
 use super::RecordVersion;
@@ -108,6 +108,10 @@ pub struct MemoryBackingSpec {
     pub source: String,
     /// The reader.
     pub tenant_id: TenantId,
+    /// The checkpoint read, where the opener knows it: the peers its reads find are those
+    /// that bind it to the source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<ArtifactId>,
     pub grants: Vec<Grant>,
     /// Inside `state_dir`, mode 0600, one-shot.
     pub listener_path: PathBuf,
@@ -254,6 +258,9 @@ pub struct RootfsBackingSpec {
     pub manifest: String,
     pub source: String,
     pub tenant_id: TenantId,
+    /// The checkpoint read, where the opener knows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<ArtifactId>,
     pub grants: Vec<Grant>,
     /// Inside the state directory.
     pub owner_path: PathBuf,

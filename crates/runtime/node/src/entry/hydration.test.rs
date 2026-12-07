@@ -52,6 +52,7 @@ fn pushed_with(fills: &[u8]) -> Pushed {
         chain,
         served: ServedClosure {
             source: format!("sha256:{}", "ab".repeat(32)),
+            artifact: None,
             grants,
             memory: Some(ServedChain {
                 manifest,
@@ -504,6 +505,7 @@ fn a_running_guest_s_served_disk_chain_is_filled_in_chain_order_for_its_tenant()
     *node.remote.fill_objects.lock() = origin;
     remote.served = Some(ServedClosure {
         source: format!("sha256:{}", "cd".repeat(32)),
+        artifact: None,
         grants: layers
             .iter()
             .map(|blob| Grant {
@@ -987,6 +989,7 @@ fn queued(key: &str) -> ((), HydrationJob) {
             key: key.to_owned(),
             kind: JobKind::Memory,
             tenant_id: tenant(),
+            artifact: None,
             objects: Vec::new(),
             hot: None,
         },

@@ -1171,10 +1171,21 @@ the node holds. **Readings taken**:
   fill's broker and every backing's broker.
 - **Interests.** An interest is a manifest a read found no holder for, with the blob and the tenant of that first read, at
   most 64. A tenant is required for any interest that is not a blob document's, so an interest read for no tenant is kept
-  but not posted. An interest the hints answer with a holder is no longer posted.
+  but not posted. An interest the hints answer with a holder is no longer posted. **Reading taken** (issue 0049) on
+  roots, documents and artifacts. A read of a publication root (`ReadRoot`) and of a chain document a content name names
+  (`FetchDocument`) asks a hinted holder first: at most two holders, each for at most 5 s within the read's deadline. It
+  checks a root against its name and the artifact and manifest it must bind, and a document against its digest. Then it
+  asks the origin. A read that finds no holder hinted notes an interest of its kind. A root's names the artifact and the
+  tenant of the read, and its blob is `roots/<digest>`. A document's names neither, and its blob is the document's object
+  name. One read of a key in flight is shared by every reader, so a holder is asked once for it. A backing and a fill name
+  the artifact they read for, so their interests and their range reads name it. A backing's is the checkpoint its served
+  closure is of, which the closure's record keeps from its fetch. A fill's is the held checkpoint its job fills for. A
+  running chain's fill names none, since one chain may stand under several checkpoints.
 - **Posting.** The control process posts the interests with the first page of its members request, every 2 s, so a change
   waits at most one tick. It writes the hints of the interests answered with a holder, and rewrites them only when they
-  change. The remote process reloads them on its records' tick.
+  change. The remote process reloads them on a wake of the run directory and on its records' tick. On Linux the wake is
+  an inotify watch, answering only a write or a rename of one of the three records the control process writes there.
+  Elsewhere, or where the watch cannot be made, the tick alone reloads them.
 - **The facts.** The control process states the inventory while its record is valid, under the node's peer endpoint. It
   states the whole section at the first report and at each change. A record that is missing, stale or unreadable, or a node
   with no peer endpoint, states the section empty, which withdraws the node's hints.
@@ -1193,9 +1204,9 @@ the node holds. **Readings taken**:
   - the maintenance retirement removes only objects under assigned names, which no entry names;
   - there is no sweep of unnamed layers;
   - there is no eviction of landed publications;
-  - there is no reclaim of a handoff's export record.
+  - there is no reclaim of a handoff's export record, and no custody of a peer import.
 
-  Issue 0049 builds the forgetting with them. Meanwhile the inventory reads completeness where the objects are, so an entry
+  Issue 0051 builds the forgetting with them. Meanwhile the inventory reads completeness where the objects are, so an entry
   whose objects were deleted states nothing, and the index only keeps a digest it no longer needs.
 - **Telling.** The keepers' pass, once a second, tells the remote process it finds serving. A process it has not told gets
   the index whole; a told one gets one step of the entries learned or grown since. A telling that fails, or whose answer is
