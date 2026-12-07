@@ -355,6 +355,59 @@ fn a_served_closure_whose_chain_is_decoded_here_maps_the_image_and_opens_no_memo
 }
 
 #[test]
+fn a_checkpoint_captured_over_a_served_closure_is_not_planned_as_the_closure_s_chain() {
+    let node = FakeNode::served();
+    node.remote.serves_flattens.store(true, Ordering::SeqCst);
+    let chain = crate::testing::memory_chain(&node, true, &[7]);
+    let engine = node.engine();
+    engine
+        .core
+        .flat_builds
+        .note(chain, crate::testing::tenant());
+    assert_eq!(engine.build_flat(&|| false).built, 1);
+    let (mut remote, disk, _) = published_served(&node);
+    let manifest = engine.core.chain_document(chain).unwrap().0;
+    if let Some(served) = remote.served.as_mut() {
+        served.memory = Some(ServedChain {
+            document: agentrun_identity::ObjectDigest::from_bytes(*chain.as_bytes()),
+            manifest,
+        });
+    }
+    let id = sandbox();
+    engine
+        .create_from_published(
+            remote_request(&node, id, &remote),
+            remote.clone(),
+            vec![disk],
+        )
+        .unwrap();
+    let artifact = engine
+        .snapshot(
+            id,
+            crate::SnapshotRequest {
+                mutation: crate::testing::mutation(),
+                hook_timeout_ms: None,
+            },
+        )
+        .unwrap()
+        .artifact_id;
+    // The snapshot carries the closure's served record, and its memory is its own: a fork of it
+    // does not map the closure's image, which only the first run leased.
+    let fork = sandbox();
+    let mut request = node.boot_request(fork);
+    request.source = StartSource::Checkpoint {
+        artifact_id: artifact,
+    };
+    engine.create(request).unwrap();
+    let view = engine.core.flat.view();
+    assert_eq!(
+        (view[0].chain, view[0].leases),
+        (Some(chain), 1),
+        "{view:?}"
+    );
+}
+
+#[test]
 fn a_served_closure_restores_over_the_remote_process_devices() {
     let node = FakeNode::served();
     let (remote, disk, drive) = published_served(&node);

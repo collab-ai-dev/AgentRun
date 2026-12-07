@@ -950,8 +950,14 @@ impl<D: Driver + 'static> Engine<D> {
             // restores map the image the publication linked, and read its first reads ahead.
             .or_else(|| crate::entry::publish::own_chain(core, &artifact_id))
             // A published closure the remote process serves is the chain its record names: its
-            // restores map an image decoded here, where one is.
-            .or_else(|| served_chain(&directory));
+            // restores map an image decoded here, where one is. A checkpoint captured over such a
+            // closure carries the record too, but its memory is its own: its chain is not the
+            // closure's.
+            .or_else(|| {
+                crate::entry::remote::is_fetched_closure(&directory)
+                    .then(|| served_chain(&directory))
+                    .flatten()
+            });
         // The part an inbound running handoff's rounds filled is sealed before the plan.
         if let Some(chain) = chain {
             crate::entry::round_part::finish(core, artifact_id, chain);
