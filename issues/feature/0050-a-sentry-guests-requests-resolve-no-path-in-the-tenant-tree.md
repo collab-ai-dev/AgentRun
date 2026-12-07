@@ -3,8 +3,10 @@ id: 50
 title: "A sentry guest's requests resolve no path within the tenant tree: mounts, placeholders and files land in the guest's own root"
 type: feature
 labels: [type/feature, area/guest, area/sentry, priority/p1]
-status: open
+status: closed
 opened: 2026-12-07
+closed: 2026-12-07
+resolution: fixed in 330681c
 milestone: M10
 ---
 
@@ -54,12 +56,28 @@ issue 0048: the view of the mounts can only see a mount that lands in the tree.
 
 ## Acceptance criteria
 
-- [ ] In a sentry guest every storage mount and placeholder lands at its place in the tenant tree,
+- [x] In a sentry guest every storage mount and placeholder lands at its place in the tenant tree,
       and the answer names the tenant's path.
-- [ ] Uploads, downloads and stats open the tenant's files.
-- [ ] A link the tenant made never leads a mount, a made directory, a read or a file operation out
+- [x] Uploads, downloads and stats open the tenant's files.
+- [x] A link the tenant made never leads a mount, a made directory, a read or a file operation out
       of the tree.
-- [ ] A disk root's owner is the tenant's user, in the tenant's range of IDs.
+- [x] A disk root's owner is the tenant's user, in the tenant's range of IDs.
+
+## Resolution
+
+- `330681c`, in `crates/guest/linux-agent/src/within.rs`:
+  - A tenant path `/p` is `<tree>/p`. With the tenant's user namespace, a tenant ID is the guest's ID plus the range's
+    first.
+  - On Linux each path is opened from a descriptor of the tree with `RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS`. A mount
+    lands on the opened directory through `/proc/self/fd`. A directory is made one component at a time. A strict unmount
+    refuses a path that passes a link, and unmounts with `UMOUNT_NOFOLLOW`.
+  - The storage (`storage.rs`) answers the tenant's paths and calls the kernel at their places; placeholders moved into
+    it. A disk root's owner is read from the tenant's `/etc/passwd` and given in the tenant's range.
+  - Uploads, downloads and stats open the tenant's files the same way. An atomic upload renames below its directory's
+    descriptor, and a file an upload creates is the tenant root's.
+- Tests: `within.test.rs`, including a link the tenant made that climbs or points out of the tree on Linux. On the Lima
+  VM, as root in a mount namespace, the storage's in-tree mounts, reads and attributes whatever link the tenant made.
+- Off Linux a path is joined to the tree, which keeps the logic tested on macOS. A guest is Linux.
 
 ## References
 
