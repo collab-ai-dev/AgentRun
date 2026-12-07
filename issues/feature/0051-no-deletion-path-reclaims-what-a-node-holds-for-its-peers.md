@@ -6,7 +6,7 @@ labels: [type/feature, area/node, area/remote, priority/p2]
 status: closed
 opened: 2026-12-07
 closed: 2026-12-07
-resolution: fixed in 1bcf801 and 9c8db14
+resolution: fixed in 1bcf801, 9c8db14 and d701840
 milestone: M6
 ---
 
@@ -98,6 +98,11 @@ Each deletion forgets exactly what it deleted, and only objects no other served 
   - "Reclaiming the publication store".
   - "Forgetting", now revised.
 - `docs/contracts/node-channels.md` gives the `held` outcome its `objects`.
+- `d701840`: a held publication's status names no copies.
+  - Its record keeps them as the export record, but a handoff's commit binds a status's copies at an origin, which a held
+    root has none of. The cell refused the commit, so migrations, evacuations and exports never committed: acceptance
+    scenarios `r3.migration.running`, `r3.migration.paused`, `r3.evacuation`, `v18.unknown-transfer-commit` and
+    `further.16-closure-export-import`.
 
 ## References
 
