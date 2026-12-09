@@ -46,9 +46,9 @@ pub const HOTPLUG_SLOT_MIB: u64 = 128;
 pub const MAX_CMDLINE_BYTES: usize = 2048;
 /// What Firecracker appends for the read-only root drive.
 pub const FIRECRACKER_ROOT_SUFFIX: &str = " root=/dev/vda ro";
-/// The state file a restore links into the run directory.
+/// The state file a restore links into the VM's delta directory.
 pub const RESTORE_STATE: &str = "restore.vmstate";
-/// The memory image a restore links into the run directory.
+/// The memory image a restore links into the VM's delta directory.
 pub const RESTORE_MEMORY: &str = "restore.memory";
 /// The node of a restore's memory device in the run directory.
 pub const RESTORE_MEMORY_DEVICE: &str = "restore.memory-device";
@@ -348,6 +348,8 @@ pub struct RestoreInputs<'a> {
     /// The memory layers lent (their run table and layers ride with the request).
     pub layers: Option<u32>,
     pub advice: Option<ReadAdvice>,
+    /// The state file the VMM loads: its link in the VM's delta directory.
+    pub state: String,
     pub memory: LoadMemory,
     pub track_dirty_pages: bool,
 }
@@ -385,7 +387,7 @@ pub fn restore_calls(inputs: &RestoreInputs<'_>) -> Vec<ApiCall> {
         LoadMemory::Uffd { .. } => None,
     };
     calls.push(ApiCall::SnapshotLoad(SnapshotLoad {
-        snapshot_path: RESTORE_STATE.into(),
+        snapshot_path: inputs.state.clone(),
         mem_backend,
         track_dirty_pages: inputs.track_dirty_pages,
         resume_vm: false,

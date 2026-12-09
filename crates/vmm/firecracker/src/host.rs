@@ -21,9 +21,10 @@ use agentrun_vmm_driver::discovery::{
     HostView, PoolLeftover, parse_start_ticks, parse_status_uid, remove_run_dir,
 };
 use agentrun_vmm_driver::jail::account::{AccountConfig, VmmAccount};
+use agentrun_vmm_driver::jail::capture_dir::{self, CAPTURE_DIR};
 use agentrun_vmm_driver::jail::cgroup::{CgroupLeaf, CgroupTree, CpuShare, LeafPool, cpu_max};
 use agentrun_vmm_driver::jail::ruleset::{RulesetInputs, RulesetPlan, negotiate};
-use agentrun_vmm_driver::jail::run_dir::{API_SOCKET, RunDir};
+use agentrun_vmm_driver::jail::run_dir::{API_SOCKET, RunDir, VMS_DIR};
 use agentrun_vmm_driver::pool::{BuildOutcome, PoolConfig, PoolMarker, ProcessPool, Take};
 use agentrun_vmm_driver::spawn::{SpawnDiagnostics, spawn_wait_error, wait_for_api_socket};
 use agentrun_vmm_driver::{DriverError, ExitSignal, ExitWatch, FileIdentity, VmUsage};
@@ -48,9 +49,10 @@ pub struct NodeHostConfig {
     pub landlock_abi: u32,
     /// The ruleset's grants other than the run and delta directories.
     pub ruleset: RulesetInputs,
-    /// The delta root's `vms/` of the VMs' shard: each VMM reads and writes its own
-    /// `<backend id>/` in it.
-    pub delta_vms: Option<PathBuf>,
+    /// Each data directory's delta root, the first data directory's first: a VMM spawned before
+    /// its VM is known gets `vms/<backend id>` in each, with its `capture/`, and reads and writes
+    /// only those.
+    pub delta_roots: Vec<PathBuf>,
     /// The node's empty network namespace.
     pub netns: PathBuf,
     pub max_sandbox_connections: u64,
@@ -304,15 +306,11 @@ impl NodeHost {
         let backend_id = self.mint()?;
         let run_dir = RunDir::new(&self.config.system_dir, backend_id);
         let leaf = self.config.cgroups.leaf(backend_id);
-        // A process made for no start's own chain directory gets `vms/<backend id>` of the
-        // delta root, made here: a start that takes it lays its disks out there.
-        let own_chain_dir = match chain_dir {
-            Some(_) => None,
-            None => self
-                .config
-                .delta_vms
-                .as_ref()
-                .map(|dir| dir.join(backend_id.to_string())),
+        // A process made for no start's own chain directory gets `vms/<backend id>` of every
+        // delta root, made here: a start that takes it lays its disks out in one of them.
+        let own_dirs = match chain_dir {
+            Some(_) => Vec::new(),
+            None => own_delta_dirs(&self.config.delta_roots, backend_id),
         };
         let undo = |process: Option<&dyn VmmProcess>| {
             if let Some(process) = process {
@@ -321,28 +319,16 @@ impl NodeHost {
             }
             let _ = run_dir.remove();
             remove_leaf(&leaf);
-            if let Some(dir) = &own_chain_dir {
+            for dir in &own_dirs {
                 remove_chain_dir(dir);
             }
         };
         run_dir
             .create(None)
             .map_err(|error| not_applied("make the run directory", error))?;
-        if let Some(dir) = &own_chain_dir {
-            // `vms/` of the delta root is made with it: a node's first spawn (a start-up proof)
-            // comes before any VM's chain.
-            let made = fs::DirBuilder::new()
-                .mode(0o755)
-                .recursive(true)
-                .create(dir)
-                .or_else(|error| match error.kind() {
-                    io::ErrorKind::AlreadyExists if dir.is_dir() => Ok(()),
-                    _ => Err(error),
-                });
-            if let Err(error) = made {
-                undo(None);
-                return Err(not_applied("make the chain directory", error));
-            }
+        if let Err(error) = make_own_dirs(&own_dirs) {
+            undo(None);
+            return Err(not_applied("make the VMM's own directories", error));
         }
         if let Err(error) = make_leaf(&leaf, shape.resizable) {
             undo(None);
@@ -370,11 +356,16 @@ impl NodeHost {
         }
         let mut ruleset = self.config.ruleset.clone();
         ruleset.run_dir = run_dir.path().to_path_buf();
-        // The VM's chain directory where the start names one, else the process's own.
-        ruleset.delta_dir = match chain_dir {
-            Some(dir) => Some(dir.to_path_buf()),
-            None => own_chain_dir.clone(),
-        };
+        // The VM's chain directory where the start names one, else the process's own in every
+        // delta root: no other VM's directory. The VMM makes no file in a `capture/`: it opens
+        // what the node links there, which the delta directory's grant covers.
+        match chain_dir {
+            Some(dir) => ruleset.delta_dir = Some(dir.to_path_buf()),
+            None => {
+                ruleset.delta_dir = own_dirs.first().cloned();
+                ruleset.other_delta_dirs = own_dirs.iter().skip(1).cloned().collect();
+            }
+        }
         let abi = negotiate(self.config.landlock_abi)?;
         let spawned = (|| {
             let given = self
@@ -444,7 +435,7 @@ impl NodeHost {
             account,
             pooled: false,
             oom_score_adj: 0,
-            chain_dir: own_chain_dir,
+            own_dirs,
         })
     }
 
@@ -550,10 +541,47 @@ fn end_units(units: Vec<Launched>) {
         unit.process.exit().wait(Duration::from_secs(2));
         let _ = unit.run_dir.remove();
         remove_leaf(&unit.leaf);
-        if let Some(dir) = &unit.chain_dir {
+        for dir in &unit.own_dirs {
             remove_chain_dir(dir);
         }
     }
+}
+
+/// The directories of its own a VMM spawned before its VM is known gets: `vms/<backend id>` of
+/// each delta root, in the roots' order.
+pub(crate) fn own_delta_dirs(delta_roots: &[PathBuf], backend_id: BackendId) -> Vec<PathBuf> {
+    delta_roots
+        .iter()
+        .map(|root| root.join(VMS_DIR).join(backend_id.to_string()))
+        .collect()
+}
+
+/// Makes a VMM's own directories before its spawn names them, each with its parents, mode
+/// `0755` (`vms/` of a delta root is made with the first: a node's first spawn, a start-up
+/// proof, comes before any VM's chain), and in each its `capture/`, this process's alone.
+pub(crate) fn make_own_dirs(dirs: &[PathBuf]) -> io::Result<()> {
+    for dir in dirs {
+        fs::DirBuilder::new()
+            .mode(0o755)
+            .recursive(true)
+            .create(dir)?;
+        capture_dir::make(&dir.join(CAPTURE_DIR))?;
+    }
+    Ok(())
+}
+
+/// Which of a process's own directories `own` its VM is laid out in: the one that is its chain
+/// directory `chain`, else the first where the VM has no writer; `None` where the chain is in
+/// none of them. A chain named through another path or a link still matches: each is compared
+/// by device and inode.
+pub(crate) fn kept_own_dir(own: &[PathBuf], chain: Option<&Path>) -> Option<usize> {
+    use std::os::unix::fs::MetadataExt;
+    let Some(chain) = chain else {
+        return (!own.is_empty()).then_some(0);
+    };
+    let identity = |path: &Path| fs::metadata(path).ok().map(|meta| (meta.dev(), meta.ino()));
+    let chain = identity(chain)?;
+    own.iter().position(|dir| identity(dir) == Some(chain))
 }
 
 /// Removes a process's own chain directory and what a start laid out in it.
@@ -769,8 +797,8 @@ impl VmmHost for NodeHost {
                 DriverError::io("reclaim_pool_leftovers", Disposition::Indeterminate, error)
             })?;
             self.retire(self.config.cgroups.leaf(leftover.backend_id), true);
-            if let Some(dir) = &self.config.delta_vms {
-                remove_chain_dir(&dir.join(leftover.backend_id.to_string()));
+            for dir in own_delta_dirs(&self.config.delta_roots, leftover.backend_id) {
+                remove_chain_dir(&dir);
             }
             ended += 1;
         }
@@ -804,3 +832,7 @@ impl VmmHost for NodeHost {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "host.test.rs"]
+mod tests;

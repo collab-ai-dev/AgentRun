@@ -180,3 +180,39 @@ fn a_lent_directory_is_the_account_s_until_it_is_taken_back() {
         assert_eq!((meta.uid(), meta.gid()), (0, 0));
     }
 }
+
+#[test]
+fn one_filesystem_is_told_from_another() {
+    let (root, dir, into) = made();
+    assert!(same_filesystem(&dir, &into).unwrap());
+    assert!(same_filesystem(&dir, root.path()).unwrap());
+    // `/dev` is a filesystem of its own on Linux and macOS alike; it is only read.
+    assert!(!same_filesystem(&dir, Path::new("/dev")).unwrap());
+    assert!(!same_filesystem(Path::new("/dev"), &into).unwrap());
+    // A path that is not there answers nothing.
+    let error = same_filesystem(&dir, &root.path().join("missing")).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+}
+
+#[test]
+fn a_lent_link_goes_and_the_file_it_names_stays() {
+    let (_root, dir, into) = made();
+    // The node makes the output empty in the checkpoint and links it into the lent directory.
+    let file = into.join("snapshot.vmstate");
+    fs::write(&file, b"").unwrap();
+    lend(&dir, None).unwrap();
+    fs::hard_link(&file, dir.join("snapshot.vmstate")).unwrap();
+    assert_eq!(fs::metadata(&file).unwrap().nlink(), 2);
+    // What the VMM writes through the link is the checkpoint's file.
+    fs::write(dir.join("snapshot.vmstate"), b"the guest's state").unwrap();
+    take_back(&dir, None).unwrap();
+    clear(&dir).unwrap();
+    assert_eq!(count(&dir), 0);
+    assert_eq!(mode(&dir), CAPTURE_DIR_MODE);
+    assert_eq!(fs::read(&file).unwrap(), b"the guest's state");
+    assert_eq!(fs::metadata(&file).unwrap().nlink(), 1);
+    // The next lend finds the directory empty, and the checkpoint keeps the file.
+    lend(&dir, None).unwrap();
+    assert_eq!(count(&dir), 0);
+    assert!(file.exists());
+}

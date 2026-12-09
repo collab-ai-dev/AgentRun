@@ -485,12 +485,14 @@ impl BackendInputs<'_> {
             .ok_or_else(|| DaemonError::refused("a real backend needs the host's facts"))
     }
 
-    fn first_data_dir(&self) -> PathBuf {
-        let node = &self.configuration.node;
-        node.data_dirs()
+    /// Each data directory's delta root, the first data directory's first.
+    fn delta_roots(&self) -> Vec<PathBuf> {
+        self.configuration
+            .node
+            .data_dirs()
             .into_iter()
-            .next()
-            .unwrap_or_else(|| node.system_dir.clone())
+            .map(|dir| dir.join("deltas"))
+            .collect()
     }
 
     fn account(&self, kind: BackendKind, host: &HostFacts) -> AccountConfig {
@@ -685,7 +687,6 @@ pub fn firecracker_config(
         HostPath::from_path(&inputs.netns).map_err(boxed("name the VMMs' network namespace"))?;
     let disk_queues = u16::try_from(settings.disk_queues)
         .map_err(|_| DaemonError::refused("vmm.firecracker.disk_queues is too large"))?;
-    let data_dir = inputs.first_data_dir();
     let node = &configuration.node;
     let host_config = NodeHostConfig {
         system_dir: node.system_dir.clone(),
@@ -699,7 +700,9 @@ pub fn firecracker_config(
             devices: vec![PathBuf::from("/dev/kvm")],
             ..RulesetInputs::default()
         },
-        delta_vms: Some(data_dir.join("deltas").join("vms")),
+        // A VMM spawned before its VM is known gets its own directory in each, and a start lays
+        // its VM out in one of them.
+        delta_roots: inputs.delta_roots(),
         netns: inputs.netns.clone(),
         max_sandbox_connections: u64::from(configuration.network.ingress.max_sandbox_connections),
         direct_io: features.direct_io_block_devices,
@@ -950,14 +953,9 @@ pub fn cloud_hypervisor_config(
     }
     config.kernel.clone_from(&settings.kernel);
     config.ruleset.read_only_dirs = inputs.read_only_dirs(settings.kernel.as_deref());
-    // Each data directory's delta root, the first first: a VMM spawned before its VM is known
-    // gets its own directory in each, and a start lays its VM out in one of them.
-    config.ruleset.delta_roots = configuration
-        .node
-        .data_dirs()
-        .into_iter()
-        .map(|dir| dir.join("deltas"))
-        .collect();
+    // A VMM spawned before its VM is known gets its own directory in each delta root, and a
+    // start lays its VM out in one of them.
+    config.ruleset.delta_roots = inputs.delta_roots();
     config.host_cpu_identity.clone_from(&host.cpu_identity);
     config.netns_path.clone_from(&inputs.netns);
     config.disk_queues = settings.disk_queues;

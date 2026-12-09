@@ -262,40 +262,59 @@ impl FirecrackerDriver {
     }
 
     /// The process a start runs its VM in: the one it took before its disks were laid out,
-    /// else one launched now with its TAP queues and its writers' chain directory.
+    /// else one launched now with its TAP queues and its writers' chain directory. A process
+    /// with a directory of its own in each delta root keeps the one its VM is laid out in (the
+    /// first where the VM has no writer) and the others go; a VM laid out in none of them is
+    /// refused, and the process ends.
     fn start_process(
         &self,
         start: &StartRequest<'_>,
         description: &VmDescription,
     ) -> std::result::Result<Launched, DriverError> {
-        match start.process {
+        let mut launched = match start.process {
             Some(backend_id) => self.taken.lock().remove(&backend_id).ok_or_else(|| {
                 DriverError::failed(
                     "start",
                     Disposition::NotApplied,
                     format!("the start's process {backend_id} was not taken"),
                 )
-            }),
+            })?,
             None => self.host.launch(LaunchRequest {
                 shape: agentrun_vmm_ir::JailShape::of(description),
                 tap_queues: network_fds(start),
                 chain_dir: chain_dir(description),
                 deadline: start.deadline,
-            }),
+            })?,
+        };
+        if launched.own_dirs.is_empty() {
+            return Ok(launched);
         }
+        let Some(kept) =
+            crate::host::kept_own_dir(&launched.own_dirs, chain_dir(description).as_deref())
+        else {
+            let backend_id = launched.backend_id;
+            self.end_unused(launched);
+            return Err(DriverError::failed(
+                "start",
+                Disposition::NotApplied,
+                format!("the VM is not laid out in a directory of its process {backend_id}"),
+            ));
+        };
+        let kept = launched.own_dirs.swap_remove(kept);
+        for other in std::mem::replace(&mut launched.own_dirs, vec![kept]) {
+            crate::host::remove_chain_dir(&other);
+        }
+        Ok(launched)
     }
 
-    /// Ends a process no VM started in: its run directory, leaf and chain directory go.
+    /// Ends a process no VM started in: its run directory, leaf and own directories go.
     fn end_unused(&self, unit: Launched) {
         let _ = unit.process.kill();
         let _ = unit.process.exit().wait(self.config.timeouts.kill_exit);
         let _ = unit.run_dir.remove();
         self.host.retire(unit.leaf, true);
-        if let Some(dir) = &unit.chain_dir
-            && let Err(error) = fs::remove_dir_all(dir)
-            && error.kind() != io::ErrorKind::NotFound
-        {
-            tracing::warn!(dir = %dir.display(), %error, "a given-back VMM's chain directory was not removed");
+        for dir in &unit.own_dirs {
+            crate::host::remove_chain_dir(dir);
         }
     }
 
@@ -490,8 +509,11 @@ impl FirecrackerDriver {
             }
             writers.push(file);
         }
-        if let Some(dir) = chain_dir(&description)
-            && let Ok(entries) = fs::read_dir(&dir)
+        // The writers' chain directory, which is also the VM's delta directory (else the own
+        // directory its start kept).
+        let chain = chain_dir(&description);
+        if let Some(dir) = &chain
+            && let Ok(entries) = fs::read_dir(dir)
         {
             for entry in entries.flatten() {
                 let path = entry.path();
@@ -508,7 +530,7 @@ impl FirecrackerDriver {
             // the device in place: owned by user 0 and readable by the VMMs' group, in the chain
             // directory, where the ruleset lets the VMM ask a device's size. The VMM opens no
             // node of `/dev`.
-            for alias in served_aliases(&dir) {
+            for alias in served_aliases(dir) {
                 if let Err(error) = alias_as_node(&alias, |node| self.host.share(node)) {
                     return Err(Box::new((
                         parts,
@@ -555,6 +577,7 @@ impl FirecrackerDriver {
             launched.run_dir.vmm_dir().join(API_SOCKET),
             self.config.runtime.clone(),
         );
+        let delta_dir = chain.or_else(|| launched.own_dirs.first().cloned());
         Ok(Arc::new(VmInner {
             backend_id: launched.backend_id,
             run_dir: launched.run_dir,
@@ -562,6 +585,7 @@ impl FirecrackerDriver {
             process: launched.process,
             memory_max: launched.memory_max,
             account: launched.account,
+            delta_dir,
             api: Mutex::new(api),
             state: Mutex::new(VmState {
                 manifest,
@@ -999,8 +1023,20 @@ impl FirecrackerDriver {
             .map_err(|failed| self.abandon(&failed.0, "restore", failed.1))?;
         let parts = Self::parts(&inner);
         let fail = |error: FirecrackerError| self.abandon(&parts, "restore", error);
-        let state_link = inner.run_dir.path().join(RESTORE_STATE);
-        let memory_link = inner.run_dir.path().join(RESTORE_MEMORY);
+        // The checkpoint's files are linked into the VM's delta directory, which the restore
+        // laid out in the checkpoint's shard: no link crosses filesystems, as one into the run
+        // directory, on the system directory's, would where the two are apart.
+        let Some(delta_dir) = inner.delta_dir.clone() else {
+            return Err(fail(FirecrackerError::refused(
+                "the VM has no delta directory to link its checkpoint's files into",
+            )));
+        };
+        let state_link = delta_dir.join(RESTORE_STATE);
+        let memory_link = delta_dir.join(RESTORE_MEMORY);
+        let unlink = || {
+            let _ = fs::remove_file(&state_link);
+            let _ = fs::remove_file(&memory_link);
+        };
         let linked = (|| {
             link_into(&request.checkpoint.join(&saved.state_path), &state_link)?;
             self.host
@@ -1040,11 +1076,12 @@ impl FirecrackerDriver {
             Ok::<_, FirecrackerError>(())
         })();
         if let Err(error) = linked {
+            unlink();
             return Err(fail(error));
         }
         let memory = LoadMemory::File {
             path: match &load_path {
-                LoadPath::Link(_) => RESTORE_MEMORY.to_string(),
+                LoadPath::Link(_) => memory_link.to_string_lossy().into_owned(),
                 LoadPath::Absolute(path) if is_block_device(path) => {
                     RESTORE_MEMORY_DEVICE.to_string()
                 }
@@ -1059,6 +1096,7 @@ impl FirecrackerDriver {
             match crate::written::open_pagemap(inner.process.pid()) {
                 Ok(fd) => Some(fd),
                 Err(error) => {
+                    unlink();
                     return Err(fail(FirecrackerError::host(
                         "open the VMM's pagemap",
                         error,
@@ -1079,6 +1117,7 @@ impl FirecrackerDriver {
             pagemap,
             layers: lent.as_ref().map(MemoryLayer::count),
             advice,
+            state: state_link.to_string_lossy().into_owned(),
             memory,
             track_dirty_pages: self.tracking(layered),
         });
@@ -1113,8 +1152,7 @@ impl FirecrackerDriver {
                 break;
             }
         }
-        let _ = fs::remove_file(&state_link);
-        let _ = fs::remove_file(&memory_link);
+        unlink();
         drop(lent);
         drop(pagemap_fd);
         if let Err(error) = result {
@@ -1181,7 +1219,7 @@ pub(crate) struct LaunchedParts {
 }
 
 enum LoadPath {
-    /// A file the restore hard-links into the run directory.
+    /// A file the restore hard-links into the VM's delta directory.
     Link(PathBuf),
     /// A file the VMM opens where it is.
     Absolute(PathBuf),
@@ -1225,8 +1263,8 @@ fn is_block_device(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|m| m.file_type().is_block_device())
 }
 
-/// Hard-links `from` as `to`, an existing name removed first; a link across filesystems names
-/// the fix.
+/// Hard-links `from` as `to`, an existing name removed first; a link across filesystems is
+/// refused with its cause.
 fn link_into(from: &Path, to: &Path) -> std::result::Result<(), FirecrackerError> {
     match fs::remove_file(to) {
         Ok(()) => {}
@@ -1241,7 +1279,7 @@ fn link_into(from: &Path, to: &Path) -> std::result::Result<(), FirecrackerError
     fs::hard_link(from, to).map_err(|error| {
         if error.raw_os_error() == Some(18) {
             FirecrackerError::refused(format!(
-                "{} is not on the filesystem of the run directory; keep the artifact store on the data directory's filesystem",
+                "{} is not on the filesystem of the VM's delta directory: the VM is not laid out in its checkpoint's shard",
                 from.display()
             ))
         } else {
@@ -1910,6 +1948,8 @@ impl Driver for FirecrackerDriver {
         let api = ApiClient::new(run_dir.api_socket(), self.config.runtime.clone());
         let journal = read_journal(run_dir.path())
             .map_err(|error| DriverError::io("adopt", Disposition::NotApplied, error))?;
+        // A VM with no writer reached its VMM's own directory, which an adoption does not find.
+        let delta_dir = chain_dir(&manifest.spec);
         let inner = Arc::new(VmInner {
             backend_id: found.backend_id,
             run_dir,
@@ -1917,6 +1957,7 @@ impl Driver for FirecrackerDriver {
             process: adopted.process,
             memory_max: adopted.memory_max,
             account: adopted.account,
+            delta_dir,
             api: Mutex::new(api),
             state: Mutex::new(VmState {
                 manifest,
@@ -1993,8 +2034,8 @@ impl Driver for FirecrackerDriver {
             chain_dir: None,
             deadline,
         })?;
-        // A host that keeps no chain directory of a process's own has nothing to lay out in.
-        if launched.chain_dir.is_none() {
+        // A host that keeps no directory of a process's own has nothing to lay out in.
+        if launched.own_dirs.is_empty() {
             self.end_unused(launched);
             return Ok(None);
         }

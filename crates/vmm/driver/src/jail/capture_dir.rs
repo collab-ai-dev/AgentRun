@@ -1,12 +1,21 @@
-//! Where a VMM makes a capture's files: `capture/` of each of its delta directories, on the
-//! checkpoint's filesystem, so each file moves into the checkpoint by a rename.
+//! Where a VMM reaches a capture's files: `capture/` of the VM's delta directory, which its
+//! ruleset grants and which is on the checkpoint's filesystem ([`same_filesystem`]), so nothing a
+//! capture writes crosses filesystems, wherever the system directory is.
 //!
 //! The directory is user 0's, mode `0700`. The node lends it, emptied, to the VMM's account for
-//! one capture's request alone ([`lend`]) and takes it back to user 0 before it moves anything
-//! ([`take_back`]): while the account owns the directory it may rename and replace entries, so a
-//! check followed by a move could check one file and move another. [`take`] then moves each named
-//! file into the checkpoint and checks the moved entry there: a regular file with one link,
-//! owned by the VMM's account, given back to user 0. Anything else the VMM made is removed.
+//! one capture's request alone ([`lend`]) and takes it back to user 0 once the request answered
+//! ([`take_back`]). It serves two forms:
+//!
+//! - A VMM that makes its outputs itself (Cloud Hypervisor) makes them there, and each moves into
+//!   the checkpoint by a rename. The node takes the directory back before it moves anything:
+//!   while the account owns the directory it may rename and replace entries, so a check followed
+//!   by a move could check one file and move another. [`take`] then moves each named file into
+//!   the checkpoint and checks the moved entry there: a regular file with one link, owned by the
+//!   VMM's account, given back to user 0. Anything else the VMM made is removed.
+//! - A VMM that opens outputs the node made (Firecracker) writes each through a hard link the
+//!   node makes there of a file it made empty in the checkpoint and gave to the VMM's account; the
+//!   VMM makes nothing there. Once the request answered the node takes the directory back and
+//!   [`clear`]s it: the links go, and the files they name stay in the checkpoint.
 
 use std::fs;
 use std::io;
@@ -114,6 +123,12 @@ pub fn take(
     }
     let cleared = clear(dir);
     taken.and(cleared)
+}
+
+/// Whether `dir` and `other` are on one filesystem, so a file of one moves or links into the
+/// other.
+pub fn same_filesystem(dir: &Path, other: &Path) -> io::Result<bool> {
+    Ok(fs::metadata(dir)?.dev() == fs::metadata(other)?.dev())
 }
 
 /// Removes everything in `dir`: what a refused or failed capture left, what its VMM made there

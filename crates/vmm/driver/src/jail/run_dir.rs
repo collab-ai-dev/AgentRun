@@ -4,7 +4,9 @@
 //! |---|---|---|
 //! | `vms/<id>/` | user 0, `0711` | The VM's sockets (moved there by the node), `owner.json`, drive symlinks, device nodes, `vmm.log` |
 //! | `vms/<id>/vmm/` | The VMM's account | Where the VMM makes its API socket and log at start; the node moves each into `vms/<id>` before the guest runs, checks it, and removes `vmm/` |
-//! | `vms/<id>/capture.<name>` | The VMM's account, per request | Pause outputs, made empty where the VMM cannot reach and hard-linked in for the request |
+//!
+//! A capture's outputs and a restore's staged checkpoint are reached in the VM's delta directory,
+//! on the checkpoint's filesystem, never here: the run directory is on the system directory's.
 
 use std::fs;
 use std::io;
@@ -14,7 +16,6 @@ use std::path::{Path, PathBuf};
 use agentrun_identity::BackendId;
 use agentrun_vmm_ir::OWNER_MANIFEST_FILE;
 
-use crate::error::{DriverError, Result};
 use crate::pool::POOL_MARKER_FILE;
 use crate::vmm_log::VMM_LOG_FILE;
 
@@ -85,23 +86,6 @@ impl RunDir {
     /// Where the VMM makes its files at start.
     pub fn vmm_dir(&self) -> PathBuf {
         self.path.join(VMM_SUBDIR)
-    }
-
-    /// The directory of a capture's outputs: `capture.<name>`, `name` one normal component.
-    pub fn capture_dir(&self, name: &str) -> Result<PathBuf> {
-        if name.is_empty()
-            || name == "."
-            || name == ".."
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-        {
-            return Err(DriverError::unsupported(
-                "a capture directory",
-                format!("`{name}` is not one normal name"),
-            ));
-        }
-        Ok(self.path.join(format!("capture.{name}")))
     }
 
     /// Makes the run directory, mode 0711, and its `vmm/` directory, mode 0700, owned by the

@@ -174,30 +174,6 @@ fn hold_name(dir: &Path, operation: &'static str) -> Result<String> {
         })
 }
 
-/// Checks that the checkpoint directory `dir` is on the filesystem of the capture's staging
-/// directory `staging`, so each file the VMM makes moves into it by a rename.
-fn same_filesystem(staging: &Path, dir: &Path, operation: &'static str) -> Result<()> {
-    use std::os::unix::fs::MetadataExt;
-    let device = |path: &Path| {
-        fs::metadata(path)
-            .map(|meta| meta.dev())
-            .map_err(|error| DriverError::io(operation, Disposition::NotApplied, error))
-    };
-    if device(staging)? != device(dir)? {
-        return Err(DriverError::failed(
-            operation,
-            Disposition::NotApplied,
-            format!(
-                "the checkpoint directory {} is not on the filesystem of the VM's delta \
-                 directory {}",
-                dir.display(),
-                staging.display()
-            ),
-        ));
-    }
-    Ok(())
-}
-
 fn list_files(dir: &Path) -> std::io::Result<Vec<CapturedFile>> {
     let mut files = Vec::new();
     for entry in fs::read_dir(dir)? {
@@ -651,9 +627,21 @@ impl Inner {
             ));
         };
         let staging = delta_dir.join(CAPTURE_DIR);
-        capture_dir::make(&staging)
+        let same = capture_dir::make(&staging)
+            .and_then(|()| capture_dir::same_filesystem(&staging, request.dir))
             .map_err(|error| DriverError::io(operation, Disposition::NotApplied, error))?;
-        same_filesystem(&staging, request.dir, operation)?;
+        if !same {
+            return Err(DriverError::failed(
+                operation,
+                Disposition::NotApplied,
+                format!(
+                    "the checkpoint directory {} is not on the filesystem of the VM's delta \
+                     directory {}",
+                    request.dir.display(),
+                    delta_dir.display()
+                ),
+            ));
+        }
         let drives = self.chain_drives(vm, &description, operation)?;
         if form == CaptureForm::Resumes {
             for (_, drive) in &drives {

@@ -20,13 +20,6 @@ fn the_layout_names_every_file_under_vms() {
     assert_eq!(run.vmm_log().file_name().unwrap(), "vmm.log");
     assert_eq!(run.vsock_socket().file_name().unwrap(), "vsock.sock");
     assert_eq!(run.api_socket().file_name().unwrap(), "api.sock");
-    assert_eq!(
-        run.capture_dir("2e358a5c").unwrap(),
-        run.path().join("capture.2e358a5c")
-    );
-    for bad in ["", "..", "a/b", "a b"] {
-        assert!(run.capture_dir(bad).is_err(), "{bad:?}");
-    }
     assert_eq!(run.backend_id(), id());
 }
 

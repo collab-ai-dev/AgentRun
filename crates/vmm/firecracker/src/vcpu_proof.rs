@@ -110,7 +110,7 @@ impl FirecrackerDriver {
         let _ = launched.process.kill();
         let _ = launched.process.exit().wait(self.config.timeouts.kill_exit);
         let _ = launched.run_dir.remove();
-        if let Some(dir) = &launched.chain_dir {
+        for dir in &launched.own_dirs {
             crate::host::remove_chain_dir(dir);
         }
         self.host.retire(launched.leaf.clone(), true);

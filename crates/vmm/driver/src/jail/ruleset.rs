@@ -98,15 +98,19 @@ pub struct RulesetInputs {
     /// The VM's run directory: read and write, the `ioctl`s of the device nodes the node makes in
     /// it, files made only in `vmm/`.
     pub run_dir: PathBuf,
-    /// The VM's delta directory: read and write its own files, and the `ioctl`s of the device
-    /// nodes there (each served device's alias, a restore's memory device).
+    /// The VM's delta directory, on the checkpoint's filesystem: read and write its own files
+    /// (a capture's outputs the node links into its `capture/`, a restore's checkpoint files
+    /// linked in), and the `ioctl`s of the device nodes there (each served device's alias, a
+    /// restore's memory device). It makes no file there.
     pub delta_dir: Option<PathBuf>,
     /// The VMM's directories in the other delta roots, granted as its delta directory: a VMM
     /// spawned before its VM is known gets `vms/<backend id>` in every root.
     pub other_delta_dirs: Vec<PathBuf>,
     /// Where the VMM makes a capture's files itself, `capture/` of each of its delta directories:
     /// as its delta directory, and files made there too. The node lends each to the VMM's account
-    /// only while a capture's request runs.
+    /// only while a capture's request runs. Cloud Hypervisor's alone: a Firecracker VMM opens
+    /// the outputs the node links in, which its delta directory's grant covers, and leaves this
+    /// empty.
     pub capture_dirs: Vec<PathBuf>,
     /// A desktop guest's display directory (Cloud Hypervisor): read and write.
     pub display_dir: Option<PathBuf>,
