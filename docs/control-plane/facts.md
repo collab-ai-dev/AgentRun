@@ -50,9 +50,10 @@ by pointer, and a beat costs one comparison a section. Evidence (sandbox-lab): f
 40-42 µs to 3.8 µs at 200 tenants; a create's commit 89-95 to 44-49 µs (M-354).
 
 **Template holdings.** A node reports each registered template whose identity resolves (one that does not is left out, with a
-warning), each flag computed on its own: `encoded` (the remote plane holds every object of every image of its root), `realized`
-(every image has an entry in the realization index), `head` (`encoded`, or every image carries its bootstrap inline, or the
-root's head job filled here), `hot` (`head`, and every wanted hot entry of its startup checkpoints held within the budget),
+warning), whether held whole or at its head ([node/remote-process.md](../node/remote-process.md#pushed-templates)), each flag
+computed on its own: `encoded` (the remote plane holds every object of every image of its root), `realized`
+(every image has an entry in the realization index), `head` (each image encoded, realized, carrying its bootstrap inline, or
+its head job filled here), `hot` (`head`, and every wanted hot entry of its startup checkpoints held within the budget),
 `flat_disk` and `flat_memory` (only for templates the push names: over that target's startup checkpoints of this node's class, a
 disk laid out and a memory decoded; false where the class has none). A template with no remote root has every flag false. The
 holdings revision starts at 0 and rises by one only when a rebuild (at a registration, a forget, after each realization

@@ -333,6 +333,10 @@ An operation keeps a ledger of attempts (node, `not_after`, admission knowledge:
 | Host fault | Retry while `create_retries` (1) and the budget last; else fail `host_faults` |
 | Guest fault, invalid, ambiguous | Fail |
 
+A node's final refusal (`invalid_request`, `duplicate_conflict`, `sender_mismatch`) fails the create with `400 invalid_request`, whose message
+names the refusal's code and detail; a create's later settlement and a query's answer are read in the phase its attempt was sent in. Each
+create's end is logged at `info` where the cell runs: the operation, its node or why none took it, and its attempt count.
+
 An unknown attempt waits for its node's answer until its node is lost or the request deadline plus `clock_skew_allowance_ms` (1,000), then ends `outcome_ambiguous` with a cancel
 queued at its node. **A node is lost for an attempt** when it was silent for `node_silent_beats` (3) beats and the direct way to it failed (a `QueryOperation` during the silence got no
 answer, or its channel ended and no dial brought it back). A beat is the period the node states in its inventory (`node.heartbeat_interval_secs`, 5 s), so a node is silent after 15 s at the default; a control process restart keeps the node's incarnation and its channel is dialed again within a second, so a restart shorter than the silence loses no attempt, and the attempt's answer comes from `QueryOperation` once the channel is back. A lost node's attempt is passed over and cancelled, and the create returns to the queue while retries and budget last. The engine asks

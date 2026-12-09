@@ -223,9 +223,13 @@ runtime crates, for both musl targets. A host with no musl C compiler for a targ
 `AGENTRUN_LINUX_SHELL` names, in that host's own target directory (`AGENTRUN_LINUX_TARGET_DIR` there, else a cache
 directory).
 
-17. **Tests**: `cargo test --workspace`; the control store's on SQLite.
+17. **Tests**: `cargo test --workspace`; the control store's on SQLite. The acceptance scenario of the pinned E2B SDK runs the
+interpreter gate 19 runs: the gate builds the SDK's environment once, as gate 19 does, and names it to the tests
+(`AGENTRUN_E2B_SDK_PYTHON`); the scenario finds no SDK of its own.
 
-18. **Store on PostgreSQL**: the control store's tests again on PostgreSQL, each test in a schema of its own.
+18. **Store on PostgreSQL**: the control store's tests again on PostgreSQL, each test in a schema of its own. Run as root,
+which `initdb` and the server refuse, the gate builds the tests as root and runs the cluster and each test executable as an
+unprivileged account (`AGENTRUN_TEST_POSTGRES_ACCOUNT`, default `postgres`).
 
 19. **E2B conformance**: the official E2B SDK against the facade on the simulated backend
 ([contracts/e2b-facade.md](../contracts/e2b-facade.md)).

@@ -165,7 +165,7 @@ of pages written since the round before, taken and cleared at one instant withou
 | Descriptors | For each request the node lends a fresh directory (mode 0711) holding the file `set`, pre-created for the VMM's account; the VMM opens it by path with `O_WRONLY |
 | Failure | Refused without dirty tracking, without KVM, on a `KVM_GET_DIRTY_LOG` error, a missing or unknown slot, a page size mismatch, a format or I/O error: 400, the VM runs on. A failed file write first gives the set back to the device record, so no page leaves both records. |
 | Caveat | A `KVM_GET_DIRTY_LOG` error on slot k drops the logs already read of slots before k; the node then treats the round as failed and the stop captures every page |
-| Proof | Harvest twice on a probe VM whose guest writes known pages (capability `firecracker_rounds`) |
+| Proof | One harvest of a probe VM right after its start: the set decodes, covers the guest's memory and names a written page (capability `firecracker_rounds`). That a harvest keeps the log recording and that a paused VM's harvest holds its last window are properties of the binary and the kernel, shown by moving a guest by rounds and comparing each page ([decisions/open-questions-vmm-guest.md](../decisions/open-questions-vmm-guest.md#the-guest-of-the-rounds-proof)) |
 
 ## Written pages
 
@@ -205,7 +205,8 @@ true for a layered memory).
 
 2. `PUT /vcpu-cgroup` for a resizable VM ([vCPU threads in a prepared cgroup](#vcpu-threads-in-a-prepared-cgroup)).
 
-3. `PUT /cpu-config` with the qualified CPU template, where one is qualified.
+3. `PUT /cpu-config` with the pinned CPU template, the catalog file's body as it was written, where a catalog is
+qualified ([vmm/jail.md](jail.md#cpu-templates)).
 
 4. `PUT /hotplug/memory` for a VM whose memory grows: its region, `mem_max_mib` less its memory, in blocks of 2 MiB and
 slots of 128 MiB.
@@ -242,13 +243,23 @@ whole, before the vCPUs run (none where neither the snapshot nor the sandbox has
 `vms/<id>` as its working directory, and the node names the tools, root, lower and writable data drives by bare file name,
 relative to it, so a restored state's saved names resolve to the new VM's own links. A read-only extra disk, which is the
 node's, keeps its absolute path. A restore hard-links the snapshot's state file as `restore.vmstate`, and a memory image that is not layered as
-`restore.memory`, into the VM's directory (an existing name removed first), makes them readable by the VMMs' group, and removes
-the links once `/snapshot/load` answers; the VM's delta root is chosen so that these links stay in one filesystem
-([node/disks/roots.md](../node/disks/roots.md#where-each-thing-goes)). A link across filesystems fails with the reason "is not on
-the filesystem of the run directory; keep the artifact store on the data directory's filesystem".
+`restore.memory`, into the VM's delta directory (an existing name removed first), names each to the VMM by its whole path,
+makes them readable by the VMMs' group, and removes the links once `/snapshot/load` answers; the VM's delta root is chosen
+so that these links stay in one filesystem ([node/disks/roots.md](../node/disks/roots.md#where-each-thing-goes)), and nothing
+is linked into the run directory, which is on the system directory's filesystem. A link across filesystems fails with the
+reason "is not on the filesystem of the VM's delta directory: the VM is not laid out in its checkpoint's shard".
 
 **Other calls.** A pause is `PATCH /vm {state: Paused}` (35 s; on an error `GET /` must read Paused, Running answers
-`still_running`, anything else is indeterminate); a resume `PATCH /vm {state: Resumed}`. A capture that resumes: give back the
+`still_running`, anything else is indeterminate); a resume `PATCH /vm {state: Resumed}`.
+
+**Capture outputs.** The VMM opens each output of a capture as an existing file, so the node makes the state file, and the
+memory file where no layer is lent, empty in the checkpoint (`0600`), gives each to the VMM's account, lends `capture/` of
+the VM's delta directory to that account and hard-links each in; `PUT /snapshot/create` names them there by their whole
+paths. When the request answers, whatever it answers, the node takes `capture/` back to user 0, removes the links and gives
+each file back to user 0 ([jail.md](jail.md#run-directory)). The delta directory is in the checkpoint's shard; a checkpoint on
+another filesystem, or a VM with no delta directory, refuses the capture before anything stops (`not_applied`).
+
+A capture that resumes: give back the
 rounds (`PUT /dirty-pages/restore`) where rounds were taken and the capture is not held; raise `memory.max` by the guest's memory
 for buffered writes; pause; take the last round's set (`PUT /dirty-pages/harvest`) where rounds ran; `PUT /snapshot/create {snapshot_type: Diff, snapshot_path, mem_file_path, sync_snapshot_files: false, mem_file_offset?, mem_file_direct?, mem_file_skip_zero?}` (`mem_file_skip_zero` only for an image) (timeout
 the larger of 120 s and the memory at 64 MiB/s; a full dump is always refused); read the given-back pages from

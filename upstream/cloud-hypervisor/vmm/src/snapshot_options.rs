@@ -11,6 +11,10 @@
 //! Without the offset no descriptor may be lent. As for a restore, the HTTP
 //! thread reads the options and takes the descriptors; they are in force
 //! while that one snapshot request runs on the VMM thread.
+//!
+//! `memory_skip_zero: true`, only with `memory_zero_base` at offset 0, says
+//! the layer is a new image whose holes read as zero: the capture leaves
+//! each page that reads as zero a hole.
 
 use std::fs::File;
 use std::sync::{Mutex, MutexGuard};
@@ -28,6 +32,9 @@ pub(crate) struct Named {
     /// A cold private guest: capture over a zero baseline, with the VMM's
     /// pagemap lent after the layer.
     pub(crate) memory_zero_base: bool,
+    /// The layer is a new image at offset 0, whose holes read as zero: the
+    /// capture leaves each page that reads as zero a hole.
+    pub(crate) memory_skip_zero: bool,
 }
 
 /// A layer a capture writes into, and where.
@@ -64,6 +71,11 @@ pub(crate) fn accept(body: &[u8], mut files: Vec<File>) -> Result<(), String> {
         serde_json::from_slice(body).map_err(|e| format!("malformed snapshot options: {e}"))?;
     if named.memory_zero_base && named.memory_layer_offset.is_none() {
         return Err("`memory_zero_base` takes `memory_layer_offset`".into());
+    }
+    if named.memory_skip_zero && !(named.memory_zero_base && named.memory_layer_offset == Some(0)) {
+        return Err(
+            "`memory_skip_zero` takes `memory_zero_base` at `memory_layer_offset` 0".into(),
+        );
     }
     let lent =
         usize::from(named.memory_layer_offset.is_some()) + usize::from(named.memory_zero_base);
@@ -146,5 +158,27 @@ mod tests {
             with(|o| o.layer.as_ref().map(|l| l.offset)),
             Some(Some(4096))
         );
+        assert_eq!(with(|o| o.named.memory_skip_zero), Some(false));
+        drop(_in_force);
+
+        // Zero pages are left holes only over the zero baseline, at offset 0.
+        accept(
+            br#"{"destination_url": "file:///s", "memory_layer_offset": 0, "memory_skip_zero": true}"#,
+            vec![layer()],
+        )
+        .unwrap_err();
+        accept(
+            br#"{"destination_url": "file:///s", "memory_layer_offset": 4096, "memory_zero_base": true, "memory_skip_zero": true}"#,
+            vec![layer(), layer()],
+        )
+        .unwrap_err();
+        accept(
+            br#"{"destination_url": "file:///s", "memory_layer_offset": 0, "memory_zero_base": true, "memory_skip_zero": true}"#,
+            vec![layer(), layer()],
+        )
+        .unwrap();
+        let _in_force = InForce::take();
+        assert_eq!(with(|o| o.named.memory_skip_zero), Some(true));
+        assert!(with(|o| o.pagemap.is_some()).unwrap());
     }
 }

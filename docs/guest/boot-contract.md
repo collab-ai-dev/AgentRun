@@ -59,7 +59,7 @@ sentry start of a node-configuration template on that backend is refused as infe
 
 | Part | Rule |
 |---|---|
-| Base | `vmm.firecracker.boot_args`, `vmm.cloud_hv.boot_args`; must not name an argument the driver renders ([contracts/guest-wire.md](../contracts/guest-wire.md#boot-arguments)) or `pci=`; checked at node start. Default on Firecracker: `console=off reboot=k panic=1 i8042.dumbkbd no_timer_check noreplace-smp raid=noautodetect audit=0 quiet` (the driver appends ` root=/dev/vda ro`); on Cloud Hypervisor the same with `root=/dev/vda rw` after `panic=1`. `i8042.dumbkbd` is measured: the PS/2 probe stalled the boot 508 ms, and without it an L2 boot's p50 went from 599.4 to 66.1 ms (M-96); `noaux`, `nomux` and `nopnp` were measured as no-ops and are not added. The other words are not measured one by one |
+| Base | `vmm.firecracker.boot_args`, `vmm.cloud_hv.boot_args`; must not name an argument the driver renders ([contracts/guest-wire.md](../contracts/guest-wire.md#boot-arguments)) or `pci=`; checked at node start. Default on both backends: `console=off reboot=k panic=1 i8042.dumbkbd no_timer_check noreplace-smp raid=noautodetect audit=0 quiet`. The root is the driver's: Firecracker appends ` root=/dev/vda ro` for its root drive, and on Cloud Hypervisor the driver appends ` root=/dev/vda ro`, as Firecracker's does, before `init=`, after dropping every `root=`, `rootflags=`, `ro` and `rw` the base names (a base written for an earlier node, which named `root=/dev/vda rw`, still starts; on Firecracker the appended root, last on the line, overrides the base's). `i8042.dumbkbd` is measured: the PS/2 probe stalled the boot 508 ms, and without it an L2 boot's p50 went from 599.4 to 66.1 ms (M-96); `noaux`, `nomux` and `nopnp` were measured as no-ops and are not added. The other words are not measured one by one |
 | Resizable | `maxcpus=<vcpus>` for a resizable VM: the guest brings up its size and keeps the other vCPUs it is built with offline |
 | Memory grows | `memhp_default_state=online` (`online_movable` where it also shrinks) |
 | Tools | `init=/agentrun/init`, `agentrun_root=`, `agentrun_disk_atime=`; for an overlay root `agentrun_lower=`, `agentrun_lower_devices=` (two or more layers), `agentrun_lower_dax=1`, `agentrun_direct=`; Android `agentrun_android=1` |
@@ -83,8 +83,9 @@ creates, 4 cells hung or never became ready with paravirtual spinlocks and none 
 usable p50 was 1,822 against 2,038 ms.
 
 Each argument is one visible ASCII token. Firecracker holds the line in 2,048 bytes with its NUL and appends
-` root=/dev/vda ro`; the driver bounds each VM's line before the VM takes a process. Every virtio device is on the
-guest's PCI bus with MSI-X, which adds nothing to the line.
+` root=/dev/vda ro`; on Cloud Hypervisor the line holds the same root, which its driver writes. The driver bounds each
+VM's line before the VM takes a process. Every virtio device is on the guest's PCI bus with MSI-X, which adds nothing to
+the line.
 
 ## Tools drive
 

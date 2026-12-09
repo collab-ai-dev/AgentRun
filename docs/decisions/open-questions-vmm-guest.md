@@ -249,6 +249,11 @@ and the initial delay again after a restore's seed; a liveness end counts as a f
   `memory.events` changed.
 - A look below the watermark reads no process, for its cost; so a process's CPU in a sample is since the sample before, or since
   the process started where no sample saw it.
+- The walk ranks processes by the resident pages of `/proc/<pid>/stat`, one read a process; a process that makes the list reports
+  `rss_bytes` from the resident field of its `/proc/<pid>/statm`, as the memory guard reads it. **Found since** (issue 0060): the
+  kernel reads its per-CPU resident counters unsummed for `stat` and summed for `statm` and `status`, so `stat` reads short by up to
+  vCPUs x max(32, 2 x vCPUs) pages a counter (0.25 MiB at 2 vCPUs, 32 MiB at 64). A row keeps the `stat` count where its process
+  ended before the second read. `smaps_rollup` is not read, for its cost on a process of many mappings.
 - An answer that drains the sentries keeps 128 KiB for samples (512 KiB less the drain's 384 KiB); one that does not keeps 508 KiB.
   `kernel_tasks` is not sampled.
 - The answer's offer also names where each sentry's log was read to; one sequence of offers serves both, and a restore forgets the
@@ -419,15 +424,32 @@ for good pays its proofs' time at every start.
 
 ### The guest of the rounds proof
 
-[vmm/firecracker.md](../vmm/firecracker.md#dirty-page-rounds) proves rounds by harvesting twice "on a probe VM whose guest writes
-known pages", and no page names that guest. **Reading taken**: a VM of 1 vCPU and 128 MiB with dirty-page tracking on, booted on
-`vmm.firecracker.kernel` with the tools drive as its root where the node names one, else on the kernel alone (its vCPU still
-writes the kernel's clock while its boot stops at the missing root). The proof harvests through the same lent set a running
-migration's round uses, once while the guest runs and once after it is paused. It passes when both sets decode, describe the same
-memory slots, cover the guest's memory, and each holds written pages. Which pages were written is not checked, since the bare
-kernel writes no page the proof chose. The pagemap proof runs the same two harvests over a VM restored from that guest's snapshot
-with `PUT /written-pages` `pagemap` and tracking on; a third VMM then loads the snapshot paused and starts the dirty log
-(`PUT /written-pages` `dirty_log`).
+[vmm/firecracker.md](../vmm/firecracker.md#dirty-page-rounds) proves rounds on a probe VM and names no guest for it.
+
+**Reading taken.**
+- The probe VM has 1 vCPU and 128 MiB with dirty-page tracking on. It boots on `vmm.firecracker.kernel`, with the tools drive as
+  its root where the node names one, else on the kernel alone.
+- Every proof guest's command line carries `i8042.dumbkbd`.
+- The proof harvests once, through the same lent set a running migration's round uses, right after `InstanceStart`. That set holds
+  the pages the start wrote, so it does not wait on the guest's boot.
+- It passes when the set decodes, covers the guest's memory, and names a written page.
+- The pagemap proof restores a VM from that guest's snapshot, with `PUT /written-pages` `pagemap` and tracking on, and harvests it
+  once after a 100 ms window. That harvest scans pagemap and moves the VM to the dirty log.
+- A harvest that names no written page is taken again after another 100 ms window, within 2 s in all.
+- A third VMM then loads the snapshot paused and starts the dirty log (`PUT /written-pages` `dirty_log`).
+
+**Found since.**
+- On x86_64 the guest's AT keyboard probe held its boot idle for about half a second (issue 0053).
+- The earlier reading harvested twice, once while the guest ran and once with it paused, and asked each set for a written page.
+  That idle window failed its second harvest on a host that takes rounds.
+- A fault-injected Firecracker, with KVM's log dropped from every harvest after the first or from a paused VM's harvest, passed
+  that two-harvest proof too: a page the VMM's devices wrote filled the second set (issue 0053).
+- A guest moved by rounds on that binary lost 68 to 125 pages.
+
+So no proof that only counts written pages shows that a harvest keeps the log recording, or that a paused VM's harvest holds its
+last window. Both are properties of the binary and the kernel. What shows them is a test that moves a guest by rounds and compares
+each of its pages with the paused guest, and the rounds differential scenario. The proof only shows that the binary takes a set
+from a running VM.
 
 ### Which proof decides `lower_dax`, and what a proved feature turns on
 

@@ -154,7 +154,19 @@ sandbox, as those of every later start of the checkpoint are; no ticket names it
 probe passes again and the guest's reads settle: the record has grown by
 no more than 1/64 in the last 2 s, read every 250 ms, and 30 s at most after the probe. That order becomes the chain's recorded
 order ([artifacts/remote-reads.md](../artifacts/remote-reads.md)). A recording that fails costs the checkpoint its order and nothing
-else. Then the node ends it. Measured (M-294): an AIO guest's record held 82-103 MiB at the probe and 235-268 MiB settled.
+else. Then the node ends it. Measured (M-294): an AIO guest's record held 82-103 MiB at the probe and 235-268 MiB settled. The
+recorder restores over the checkpoint's own disks and records only its memory: **a startup checkpoint's writable disk carries no
+recorded order**, since the restored guest finds what it read of the overlay's writable disk, which holds next to nothing but the
+upper and work directories, in the captured page cache, and reads its files from the images
+([artifacts/remote-reads.md](../artifacts/remote-reads.md#the-record-of-first-reads)). **The recorder records the images' first
+reads where the node's VMM maps a served device as a pmem device** (Firecracker with its pmem-DAX start proof) and the recorder's
+closure serves no disk: the node asks the remote process for one root backing of the images alone, each image a recording device
+read from the decoded image the node holds, and the restore maps each device where the image's file stood. The settle counts the
+images' blocks with the memory's pages; once it settles, the node writes the blocks each image's guest read first into an
+image-reads document in its publication store ([artifacts/formats.md](../artifacts/formats.md#image-reads-document)), which the
+publication stores and its root names. An image read nothing of is left out, and a backing that cannot be opened records no image
+and costs the memory's record nothing. A node whose VMM maps images as drives records none: through a drive the restored guest
+finds its files in the captured page cache, so the record would hold next to nothing.
 
    **Build sandboxes.** The build sandbox and the recorder carry the role `build` on their rows, and their IDs derive from the
 operation ([contracts/identity.md](../contracts/identity.md#how-a-sandbox-id-is-born)). Each lives at most the build's budget (the
@@ -171,8 +183,10 @@ first: the guests read their origins while the build lasts. Measured (M-292): 20
 each later build about 0.6 s longer.
 
    **Limits.** A startup build captures its guest after the readiness probe and the settle, whatever its services still do. A first
-start on a node that has not decoded an overlay root's images reads each of their pages from the origin as the guest faults: no build
-records the images' reads.
+start on a node that has not decoded an overlay root's images reads each of their pages from the origin as the guest faults, except
+what a `hot` fill warmed of a build's image record; a build on a node whose VMM maps images as drives records none. A start that
+pulls the template first decodes every image whole, so the record helps only a node that serves the images. A startup checkpoint's writable disk carries no recorded order (step 7): of its disk chain, a `hot` node
+warms only the blocks that a build booted over a served root read at its boot, which its capture kept as any cut's.
 
 A prepare supersedes only its own class's checkpoint. Nothing prepares a checkpoint without a request, and nothing prepares one again after
 an upgrade or a new tools release: **a new release reaches a template only through a new version.** A node restores a startup checkpoint
@@ -204,7 +218,8 @@ live placeable nodes (of the kind the tenant's policy names), the newest among e
 starts, at a level: `head` (the manifests and documents), `hot` (also the data a start reads first, within a budget), `disk` (the disk whole)
 or `full` (disk and memory whole). A first registration gives the name `hot` while the cell holds fewer than 512 entries; the cell holds at
 most 1,024 (a full set answers `503`). Beyond its level, a request may ask settled forms of the startup checkpoints: `flat_disk` (at `disk`
-and `full`, asked there by default) and `flat_memory` (at `full`). The admin worker pushes the set to every node whose last accepted set
+and `full`, asked there by default) and `flat_memory` (at `full`). A form asked at another level is refused (`invalid_request`): that
+level holds no whole disk, or no whole memory, to settle it from. The admin worker pushes the set to every node whose last accepted set
 differs, when the template generation moves and at least every 30 s. `GET .../distribution` counts the nodes holding each level and form, from
 the holdings they last reported. **A start never waits for distribution.**
 

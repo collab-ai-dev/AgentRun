@@ -125,6 +125,21 @@ Hypervisor on aarch64 was already not qualified. No node change follows. The des
 thread, and the node's own probe cannot tell this host from a sound one short of booting guests
 until one loses an interrupt.
 
+## x86_64 bare-metal run (2026-12-08)
+
+On a bare-metal x86_64 KVM host (kernel 7.0, 240 CPUs) the Cloud Hypervisor guest boots, prints and
+reads its disks with MSI-X on (no `pci=nomsi`): the series' binary tests pass 4 of 4 there. So
+nothing of this issue's silence reproduces off the nested aarch64 host. The node-side path needed
+fixes the nested host never reached, all in the working tree:
+
+- every guest panicked at its root mount: the default boot line named no root (issue 0063);
+- every capture and restore was refused by the jail (issue 0064), by the saved `"Host"` CPU profile
+  (issue 0065), or by a second cut of the live writer (issue 0066).
+
+After them the full acceptance run on Cloud Hypervisor passed 54, failed 18 and ignored 51. Every
+`r1.lifecycle` scenario passes but `resize`. The 18 failures are issues 0062 (as on Firecracker),
+0067, 0068, 0069 and 0070.
+
 ## Proposed next steps
 
 1. Run the same scenarios on an x86_64 KVM host or bare-metal aarch64 first; if they pass, close
@@ -134,8 +149,8 @@ until one loses an interrupt.
 
 ## Acceptance criteria
 
-- [ ] R1 lifecycle scenarios pass on the Cloud Hypervisor backend on an x86_64 KVM host, or on
-      bare-metal aarch64.
+- [x] R1 lifecycle scenarios pass on the Cloud Hypervisor backend on an x86_64 KVM host, or on
+      bare-metal aarch64. (x86_64, 2026-12-08: all but `r1.lifecycle.resize`, issue 0067.)
 - [x] Either the nested-aarch64 failure is reproduced and fixed, or it is recorded as a host
       limit in the host qualification with the evidence.
 

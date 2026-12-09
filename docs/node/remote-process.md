@@ -147,10 +147,18 @@ read by the remote process at each open.
 A backing writes its records before it answers ready and removes them at close. No record is synced.
 Each record names the channel version that wrote it.
 
+A run's backings close when its VMM exits or its start unwinds. The control process first lets go of what the run holds,
+its descriptor of the root device among them, and only then asks: the delete of a device waits for every open of it, so a
+close asked while the node held one waited out its 10 s and left the device to be deleted after the answer. A close of a
+backing that is opening or closing waits for it and answers `Closed`; an open in that case is refused, retryable. The
+remote process logs each close's time (its liveness writer's, its device's) and each device's teardown by step (the
+stop's turn, `STOP_DEV`, the queues' joins, `DEL_DEV`) at debug.
+
 The **liveness record** holds one count that grows only while a serving unit answers its guest (faults
 and pages for a fault loop, requests and pages for a memory device, requests for a disk); it holds no
 metric. The path that moves the count wakes the unit's writer, which writes at most once a second and
-once more when the unit ends. A unit whose guest asks nothing writes nothing.
+once more when the unit ends, at once: the end cuts the writer's wait short, so a close does not wait out its interval. A
+unit whose guest asks nothing writes nothing.
 
 ## The keepers
 
@@ -174,8 +182,12 @@ A VM a keeper ends commits `ended` with `end_reason: backing_lost`
 ([D-61](../decisions/register.md#deviations-from-sandbox-lab)). The keeper takes the VM's handle before the kill, so the VMM's
 exit is not recorded as `vmm_exited`; a kill that is not proven leaves the row as it is for the next pass.
 
+A verdict ends only a run whose row runs: a start or a restore holds its sandbox's lock until its row
+runs, and the keeper waits out no such lock, so a later pass judges that run once it runs.
+
 Each pass also tells the remote process the closes it missed, and closes backings that no execution of
-the node holds.
+the node holds. A run holds each of its backings from the moment the node asks for its open, so a pass
+never closes a backing whose open runs.
 
 ## Fills and hydration
 
@@ -284,13 +296,27 @@ cached and the fills failed, as totals ([operations/metrics.md](../operations/me
 
 A node with a durable origin and a remote disk plane runs the distribution owner. A push of template targets is applied only when
 its fence and revision advance ([contracts/node-control.md](../contracts/node-control.md#template-targets)); a target named again
-with the same content keeps its state and failure count, so a level change starts no pull. A target is *wanted*, *pulling*,
+with the same content keeps its state and failure count, so a level change starts no pull, except one that raises a target
+held at its head to `disk` or `full`: it is no longer held, so it is *wanted* again and pulled whole. A target is *wanted*, *pulling*,
 *held* or *failed* with a retry time. Each wake reads *held* from the catalog (it is never remembered: a held target given back
 is *wanted* again, and one that becomes held wakes the hydration pass), turns a failed target whose retry time passed *wanted*,
 and starts pulls of wanted targets while fewer than 8 pull, each through the same flight a create of that template joins. A
 pull ends *held*, *busy* (every pull place taken: back to *wanted*, with no wake of its own, since the place's holder wakes the
 owner) or *failed*, which backs off 5 s doubling to 5 minutes. An accepted push, a pull's end, a lay-out's end and the remote
 process serving again wake the owner (the last also turns every failed target *wanted*); its only timer is the earliest retry.
+
+**What a pull holds.** A `disk` or `full` target is pulled whole: the template's record, its files and every image decoded. A
+`head` or `hot` target is *held at its head*: the pull tells the node each image's chain, holds the tools files the template
+pins, and writes the template's record in `template-heads/` beside `templates/`, apart from the templates held whole; it
+decodes nothing, and the hydration pass fills its head job. No start resolves a template held at its head. A restore of one
+of its checkpoints maps each image from the remote process's image devices and pulls the template whole in the background,
+as a restore over a template the node does not hold does; a boot pulls it whole first, as a boot of a template the push does
+not name does, so a template whose boots must not wait is distributed at `disk`. A `head` or `hot` target is pulled whole
+where a restore would wait for that pull: the node lacks the remote disk plane, its images are pmem and its VMM maps no
+served device as pmem, the template has no image, an image's origin is not the node's, or a layer has no copy the pull
+names. A template pulled whole loses its head record, and each push lets go of the head records of the templates it no
+longer names. The node reports a template held at its head from that record
+([control-plane/facts.md](../control-plane/facts.md)).
 
 **What a level's jobs hold.** A `head` job holds, for each image of the root (the disk chain and every image under it, each read
 under its own manifest digest), every layer's bootstrap extents the document does not carry inline; an `overlay_metadata` image
@@ -323,7 +349,7 @@ A held checkpoint's jobs follow its template's level, all memory jobs first, the
 | Level | Memory | Disk | Hot |
 |---|---|---|---|
 | `head` | The head job (`memory-head-<chain>`: every generation's bitmaps and frame indexes) | The head job | — |
-| `hot` | The head job | The head job | The disk record's blocks and the memory playback plan, each cut at `hydration.hot_cap_bytes`; the memory one dropped where the memory is decoded |
+| `hot` | The head job | The head job | The disk record's blocks and the memory playback plan, each cut at `hydration.hot_cap_bytes`; the memory one dropped where the memory is decoded. Then each image the build recorded and the node does not hold decoded: its record, cut at `hydration.hot_image_cap_bytes` |
 | `disk` | The head job | The whole disk chain | — |
 | `full` | The head job and the whole chain from generation 0 | The whole disk chain | — |
 
@@ -333,8 +359,9 @@ memory where it has no memory chain or the chain is decoded here. Only checkpoin
 
 A fresh boot of a template reads ahead the disk record of the newest held startup checkpoint of that template (the highest
 ready revision, or the chain built here where the node built it), where that chain's lowers begin with the image's own,
-digest by digest, and its record differs from the image's own hint
-([node/disks/roots.md](disks/roots.md)).
+digest by digest, and it names a record that differs from the image's own hint
+([node/disks/roots.md](disks/roots.md)); a chain that names none, as a startup checkpoint's writable disk does, leaves the
+boot the image's own hint.
 
 Jobs are not stored: a restart of either process derives them again, and each object resumes from what
 the last pass left. A publication can also ask a fill into the publication store (complete disk
@@ -344,7 +371,10 @@ jobs, hot ranges and partial objects, and cancels when its last caller leaves.
 ### Hot data
 
 A template distributed `hot` gets, for each startup checkpoint, two more jobs: the blocks of its disk
-chain that its read record names, and the pages a restore of its memory chain plays back. The remote
+chain that its read record names, and the pages a restore of its memory chain plays back. A startup
+checkpoint's writable disk carries no recorded order
+([control-plane/templates.md](../control-plane/templates.md#startup-checkpoints)): its disk job warms
+only what its chain's prefetch list names, nothing where it names none. The remote
 process opens the chain with no guest, resolves the hint through it, cuts the plan at
 `hydration.hot_cap_bytes`, and warms the extents at background priority. A warm fetches only the chunks the
 object's sparse entry lacks, also where no broker holds the entry open; the plan's extents are joined only where
@@ -355,6 +385,18 @@ what the sparse cache holds, each chunk once. An entry that holds less than half
 is lost, leaves the ledger, and is not filled again for an hour. An entry goes when no pass derives it
 for ten minutes, when its template has not started for `hydration.hot_idle_days` (10), or when the held
 chunks pass the budget (longest unused first); its chunks are then withdrawn from the cache.
+
+**A checkpoint whose root names an image-reads document** ([artifacts/formats.md](../artifacts/formats.md#image-reads-document))
+gets one hot job more for each image it recorded that the node does not hold decoded (`hot-image-<chain>`, its key the image's
+chain document): the lay-out fetches the document into the publication store under the root's copy of it, finds each image's chain
+document among the chains the node was told (its pull of the template records each image's before decoding it), and the job warms the
+image's record through the image's chain, its layers read by the copies the template's push names, cut at
+`hydration.hot_image_cap_bytes` (256 MiB), inside the same `hydration.hot_budget_bytes`. An image whose chain the node was not told,
+or whose layers the push names no copy of, makes no job. Since a node pulls every template pushed to it and decodes its images, the
+job warms an image only until the node holds it decoded; from then each pass derives none, and a start maps the decoded file. Evidence (sandbox-lab): a prototype that held the image records of 20 AIO
+templates whole, in a burst of 1,000 creates, took agent ready from 942 ms to 822 ms at the median and usable from 12.6 s to 11.8 s,
+for about 850 MiB more held; cut at 32 MiB, the records changed nothing. A document that cannot be fetched or read costs only the image jobs; an image
+whose chain cannot be read costs only its own. An image the node holds decoded makes none: a start maps the decoded file.
 
 ## Closing a block device
 

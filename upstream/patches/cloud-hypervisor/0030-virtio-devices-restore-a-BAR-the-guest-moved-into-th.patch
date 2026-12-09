@@ -26,9 +26,9 @@ and a restore allocated the BAR in the 32-bit window and the device
 answered there after resume.
 ---
  virtio-devices/src/transport/pci_device.rs    |  10 +
- .../transport/pci_device/restore_window.rs    | 246 ++++++++++++++++++
+ .../transport/pci_device/restore_window.rs    | 248 ++++++++++++++++++
  vmm/src/carried.rs                            |   2 +
- 3 files changed, 258 insertions(+)
+ 3 files changed, 260 insertions(+)
  create mode 100644 virtio-devices/src/transport/pci_device/restore_window.rs
 
 diff --git a/virtio-devices/src/transport/pci_device.rs b/virtio-devices/src/transport/pci_device.rs
@@ -61,10 +61,10 @@ index 300e6e8..1075d26 100644
                  .ok_or(PciDeviceError::IoAllocationFailed(CAPABILITY_BAR_SIZE))?;
 diff --git a/virtio-devices/src/transport/pci_device/restore_window.rs b/virtio-devices/src/transport/pci_device/restore_window.rs
 new file mode 100644
-index 0000000..e94ef56
+index 0000000..4c47895
 --- /dev/null
 +++ b/virtio-devices/src/transport/pci_device/restore_window.rs
-@@ -0,0 +1,246 @@
+@@ -0,0 +1,248 @@
 +// Copyright © 2026 AgentRun contributors
 +//
 +// SPDX-License-Identifier: Apache-2.0
@@ -107,6 +107,8 @@ index 0000000..e94ef56
 +
 +    use libc::EFD_NONBLOCK;
 +    use pci::{PciBarRegionType, PciDevice};
++    #[cfg(target_arch = "x86_64")]
++    use vm_allocator::GsiApic;
 +    use vm_allocator::SystemAllocator;
 +    use vm_device::interrupt::{
 +        InterruptIndex, InterruptManager, InterruptSourceConfig, InterruptSourceGroup,
@@ -249,7 +251,7 @@ index 0000000..e94ef56
 +            GuestAddress(0x1000_0000),
 +            0x1000,
 +            #[cfg(target_arch = "x86_64")]
-+            &[],
++            &[GsiApic::new(5, 19)],
 +            #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 +            32,
 +        )

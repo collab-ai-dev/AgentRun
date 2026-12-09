@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Tue, 8 Dec 2026 12:30:00 +0800
+Subject: [PATCH] vmm: a local COW disk's backing files draw no warning
+
+A local COW disk reads its parents, so it is opened with
+`backing_files: true`, and its engine refuses to open without it. The
+device manager warned on every such disk that backing files apply only
+to QCOW2 and VMDK images, which is false for this image type and put a
+warning in the log of every start and restore.
+
+The check now names the local COW image type beside QCOW2 and VMDK.
+---
+ vmm/src/device_manager.rs | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/vmm/src/device_manager.rs b/vmm/src/device_manager.rs
+index b0f9c89..16dbc8e 100644
+--- a/vmm/src/device_manager.rs
++++ b/vmm/src/device_manager.rs
+@@ -2921,7 +2921,7 @@ impl DeviceManager {
+             }
+ 
+             if disk_cfg.backing_files
+-                && !matches!(disk_cfg.image_type, ImageType::Qcow2 | ImageType::FlatVmdk)
++                && !matches!(disk_cfg.image_type, ImageType::Qcow2 | ImageType::FlatVmdk | ImageType::LocalCow)
+             {
+                 warn!("Enabling backing_files option only applies for QCOW2 and VMDK files");
+             }

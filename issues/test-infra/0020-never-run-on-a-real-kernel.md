@@ -56,6 +56,42 @@ context and pacer with unit tests only.
 - [ ] Each row of the table has a run against a real kernel, its result linked here.
 - [ ] Differences found are fixed or recorded in the design's open questions.
 
+## Review against sandbox-lab (2026-12-08)
+
+Per-CPU RSS: sandbox-lab's guest diagnostics and its OOM guard read `/proc/<pid>/stat` RSS too
+(`crates/guest/linux-agent/src/diagnostics.rs`, `guard.rs`); its host side reads `statm` and a cached
+`smaps_rollup` (`crates/vmm/cloudhv/src/driver/reporting.rs`, `crates/runtime/remote/src/server/metrics.rs`, cached
+because one read cost about 1/7 s at 41,000 mappings). AgentRun's guard already reads `statm`; only its
+diagnostics read `stat`.
+
+Recommendation (p3): keep `stat` for the walk and the ranking, and read `statm`'s resident field for the rows
+that make the top list (at most two small reads per row, only when a sample is recorded). Diagnostics and the
+guard then agree; `rss_bytes` keeps its meaning (no wire change); the diagnostics test can compare with
+`statm` and drop its 64 MiB workaround. Avoid `smaps_rollup`. The gap is about vCPUs x max(32, 2 x vCPUs) pages
+a counter: 0.25 MiB at 2 vCPUs, 2 MiB at 16, 32 MiB at 64.
+
+## Fix (2026-12-08)
+
+Per-CPU RSS (review above): `crates/guest/linux-agent/src/diagnostics.rs` keeps `/proc/<pid>/stat`
+for the walk and the ranking, and a row of the top list now reports `rss_bytes` from the resident
+field of its `/proc/<pid>/statm` (one small read a row, only when a sample is taken), with the
+`stat` count kept where the process ended between the two reads; the list is ordered by the
+reported count. The parse is the memory guard's, moved out of its `candidate` into
+`guard::statm_resident_pages` so both read `statm` alike. `rss_bytes` keeps its meaning; no wire
+change. `diagnostics.test.rs`: the fake `/proc` carries `statm` files (a new test,
+`the_walk_ranks_by_stat_and_each_row_reads_its_statm`, shows a process ranked out by its `stat`
+count staying out, one ranked in leading by its `statm` count, and a row without `statm` keeping its
+`stat` count); the real-kernel test compares this process's `statm` count with `VmRSS` and no longer
+touches 64 MiB first.
+
+Design page: `docs/decisions/open-questions-vmm-guest.md` ("Readings of the diagnostics recorder")
+records the reading and the size of the gap. `docs/guest/linux-agent.md` names no source for the
+field and is unchanged; `smaps_rollup` is not read.
+
+Tests: `cargo test -p agentrun-linux-agent --lib` on the bare-metal x86_64 VM (240 CPUs, kernel
+7.0, root): 210 passed, five runs in a row, the real-kernel test among them; on macOS the
+diagnostics and guard tests pass (the real-kernel test is Linux only). Clippy clean on both.
+
 ## References
 
 - `docs/guest/linux-agent.md`, `docs/guest/boot-contract.md`, `docs/sentry/confinement.md` ("Dumps"),
@@ -94,6 +130,13 @@ The first run failed for a stale kit, not the code: the tools drive in `/opt/acc
 predates the agent's DAMON context. The drive built from the tree is at
 `/opt/acceptance-kvm/tools-current/tools.erofs`. No difference between the fakes and the kernel
 was found.
+
+On 2026-12-08 the same rows ran on a bare-metal x86_64 KVM host (kernel 7.0, 240 CPUs) with the
+x86_64 guest kernel: `r1.guest.damon-reclaim` and `r1.startup.shed` pass on Firecracker. The
+diagnostics test failed there at first. On 240 CPUs the kernel leaves each CPU's RSS batch unsummed
+in `/proc/<pid>/stat`, so a small process read 3.8 MiB against 23 MiB of `VmRSS`. The test now
+touches 64 MiB first (issue 0060). The product reads the same field: a guest with many vCPUs may see
+per-process RSS short by tens of MiB.
 
 Still without a real run:
 - Sentry dump and file answers: the switcher host (issue 0017).

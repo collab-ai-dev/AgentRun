@@ -20,7 +20,7 @@
 | Fixtures | Every message and record kind of every version is pinned in the owning crate's fixtures, rewritten only under the fixture-write switch |
 | Schemas | These channels are the node's own: both ends ship in one node release. Their messages and field numbers are [schemas/remote-channel.proto](schemas/remote-channel.proto) and [schemas/net-channel.proto](schemas/net-channel.proto) (field 1 of every top-level message is its version); the owning crate builds from them and pins the fixtures above; this page fixes the messages' order and their records' rules. A record a later release must read follows the version rule above: the same major reads it, skipping fields it does not know; another major is kept and not read |
 
-Initial versions: remote channel 1.0, network channel 1.0.
+Initial versions: remote channel 1.0, network channel 1.0. The remote channel is at 1.1: its minor 1 adds a root backing's recording and decoded lowers, its `image_reads`, a backing of the images alone, and the lowers' read records.
 
 ## The remote channel
 
@@ -35,7 +35,7 @@ control process waits on; the connection closing is the first sign the backing e
 
 | Request | Purpose |
 |---|---|
-| `Hello`, `Watch`, `List` | Status; a beat every 500 ms; every backing with records |
+| `Hello`, `Watch`, `List` | Status; a beat every 500 ms; every backing with records: one whose records name no backing the process serves is `ended`, unless an open or a close of its key runs (an open writes its records before it serves) |
 | `OpenMemory`, `OpenRootfs`, `Close` | Open or close one execution's backing. Memberships and descriptor leases decide when an immutable disk device can retire and be reused |
 | `FlushMemory` | Make a memory backing publish its read record now |
 | `Fill`, `CancelFill` | Fill a job into the hydration store, keep complete disk inputs in the publication store, or bring hot ranges into the sparse cache |
@@ -85,10 +85,10 @@ Every other record carries `version` (the channel version, `{major, minor}`); un
 | `ArmedPagerReceipt` (`pager.armed.json`) | `sandbox`, `execution`, `vmm`, `image_bytes`, `generations` |
 | `PresentedMemoryDevice` (`pager.device.json`) | `backing`, `device_id`, `block_device`, `part?`, `base?`; the part's descriptor is `part.m.cow` |
 | A memory backing's other files | `pager.progress.json` (liveness), `pager.error` (the failure), `pager.reads` (the read record, page extents); a pager's own `pager.vm.json`, `pager.removals`, `pager.reading`, `pager.discarded` ([node/memory/layers.md](../node/memory/layers.md#takeover)) |
-| `RootfsBackingSpec` (`worker.spec.json`) | `read_admission?`, `sandbox`, `execution`, `incarnation`, `manifest` (the frozen disk chain document), `source`, `tenant_id`, `grants`, `owner_path` (inside the state directory), `playback_budget_bytes`, `boot_hint` [logical extents] (replaces the manifest's prefetch where not empty), `held_base?` {`image`, `digest`, `size`, `layers`} (used only while the chain still begins with those layers), `lowers` [{`manifest`, `grants`}] (attach order; empty for a whole disk), `device_root?` (the delta root the device base must be in: a hard link stays in one filesystem) |
+| `RootfsBackingSpec` (`worker.spec.json`) | `read_admission?`, `sandbox`, `execution`, `incarnation`, `manifest` (the frozen disk chain document), `source`, `tenant_id`, `grants`, `owner_path` (inside the state directory), `playback_budget_bytes`, `boot_hint` [logical extents] (replaces the manifest's prefetch where not empty), `held_base?` {`image`, `digest`, `size`, `layers`} (used only while the chain still begins with those layers), `lowers` [{`manifest`, `grants`, `recording` (false by default; where true the device records its guest's reads), `decoded?` (the image's flat file the node holds decoded, of the chain's virtual size: the device reads it in place of the chain)}] (attach order; empty for a whole disk), `image_reads?` {`digest`, `size`} (a startup checkpoint's image-reads document, its copy among `grants`: each lower that records nothing plays back its image's record, read on the playback's own task after the device is presented, else the image's own prefetch list), `device_root?` (the delta root the device base must be in: a hard link stays in one filesystem). An empty `manifest` with lowers opens a backing of the images alone, which presents no root device. A lower that records nothing and names no `decoded` file is served by the node's shared device of its image, which every guest of the image on the node maps: its key is the first 16 bytes, in lowercase hex, of a SHA-256 over the JSON of (`manifest`, read admission), so every checkpoint over the image shares it; the open that founds it reads under its own grants and tenant and plays it back, a later open joins it and plays nothing, the last member's close stops it, and an open that would found more than `remote_block.lower_device.max_devices` of them is refused, retryable, before it joins any |
 | `RootfsBacking` (`worker.backing.json`, written before the device exists) | `backing`, `pid`, `start_time`, `sandbox`, `execution`, `incarnation`, `ended` |
-| `RootfsBackingOwner` (`owner.json`) | The above and `device_id`, `block_device`, `base` (the descriptor), `lower_bases`, `lower_devices` (one for each lower, in order) |
-| A root backing's other files | `worker.progress.json`, `worker.reads`, `worker.error` |
+| `RootfsBackingOwner` (`owner.json`) | The above and `device_id`, `block_device`, `base` (the descriptor), `lower_bases` (each lower's block device), `lower_devices` (one for each lower, in order); a backing of the images alone names its first image's device in `device_id`, `block_device` and `base`, and its answer carries that device's descriptor |
+| A root backing's other files | `worker.progress.json`, `worker.reads`, `worker.image-<i>.reads` (the read record of the recording lower `i`, as `worker.reads`, at most 16,384 runs; published by the same flush), `worker.lowers.json` (each lower's device record, in order: what a replacement takes the images back by), `worker.error` |
 | `LowerDeviceSpec` (`lower.spec.json`) | `read_admission?`, `source`, `tenant_id` (the founder's), `manifest`, `grants`, `device` {`queues` 1, `queue_depth` 64, `max_io_bytes` 256 KiB by default}, `playback_budget_bytes`, `held_base?`, `boot_hint`, `resume?`; presented as `lower.device.json` {`device_id`, `block_device`, `base`} |
 | `HydrationJob` | `key`, `kind` (`memory`, `rootfs`), `tenant_id`, `objects` [{`source`, `blob`, `copy`, `digest`, `size`, `extents` (empty: whole)}], `hot?` (`disk` {`source`, `manifest`, `grants`, `hint`, `cap_bytes`} or `memory` {`source`, `manifest`, `grants`, `cap_bytes`}); the store is `hydration` or `publication` |
 | `HydratorOutcome` | `objects` [{`digest`, `fate`: `filled`, `held`, `warmed` {`fetched_bytes`}, `busy`, `failed` {`reason`}}], `hot?` {`ranges` [`HotRange`], `held_bytes`, `fetched_bytes`, `failure?`}; a `HotRange` (also the payload of `Forget`) is {`kind`, `source`, `blob`, `digest`, `size`, `extents`} |
@@ -111,14 +111,20 @@ the listener and owner paths directly inside it; a first open carries no takeove
 before `Opened`; where that answer cannot be written they are removed.
 
 - **Close.** Refused, retryable, while the process recovers; idempotent; a backing named and since replaced is left alone and
-still answered `Closed`. It waits 10 s for the backing's tasks, then abandons them.
+still answered `Closed`. A close of a backing that is opening or closing waits for that lock, at most 20 s (refused, retryable,
+past it), then closes what is left, usually nothing, and answers `Closed`. It waits 10 s for the backing's tasks, then abandons
+them. A device's delete waits for every open of it: the control process closes its own descriptor of a root device before
+it asks.
 
 - **Cancels.** A publication's or a flatten's cancel waits 20 s, then answers a retryable refusal, shorter than the client's 30 s.
 
 - **Fill, flatten, publish.** A request for a key already running waits for it; a fill's or publication's key must be valid.
 `Store` answers `Accepted`, then `Stored`, or refused at the first object that fails. `SeedPeers` is refused (not retryable)
 where the process dials no peer or the seed fails its check. `FlushMemory` is refused where no memory backing of that execution
-serves (retryable while recovering).
+serves (retryable while recovering); `FlushMemory` of kind `rootfs` publishes the root device's record and each recording lower's. A
+backing with a recording lower is not taken back by a replacement process: it ends, and its opener opens it again. Any other
+backing with lowers takes each image back by its recorded device; a shared image device another member took back already is
+joined, and it plays nothing back.
 
 - **Deadlines** are wall-clock Unix milliseconds, since the two processes share no monotonic clock; the reader clamps one to at
 most 24 hours ahead. An accept error sleeps 50 ms and goes on; a peer that fails the uid check loses only its connection.

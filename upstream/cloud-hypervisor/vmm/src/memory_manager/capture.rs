@@ -14,6 +14,9 @@
 //! baseline whose saved ranges equal the snapshot's, so that each page keeps
 //! one offset for the guest's life. A write of guest memory covers at most
 //! 16 MiB.
+//!
+//! With `memory_skip_zero` a cold guest's first capture into a new image
+//! leaves each page that reads as zero a hole.
 
 use std::fs::File;
 use std::io;
@@ -34,6 +37,8 @@ use crate::pagemap::PageMap;
 use crate::pagemap::scan::Find;
 use crate::snapshot_options::{self, Layer};
 use crate::sparse::next_data_extent;
+
+mod zero_pages;
 
 /// The most bytes one write of guest memory covers: a direct write pins
 /// what it names.
@@ -63,8 +68,12 @@ fn capture(mm: &MemoryManager, layer: &Layer) -> io::Result<()> {
         )));
     }
     set_direct(&layer.file)?;
+    let skip_zero = snapshot_options::with(|o| o.named.memory_skip_zero) == Some(true);
+    if skip_zero {
+        zero_pages::check_new(&layer.file, layer.offset, layout.total())?;
+    }
     let (written, taken) = written_pages(mm, &layout)?;
-    write_pages(mm, layer, &layout, &written).inspect_err(|_| mm.give_back(&taken))
+    write_pages(mm, layer, &layout, &written, skip_zero).inspect_err(|_| mm.give_back(&taken))
 }
 
 /// The file ranges of the pages the guest wrote over its baseline, and the
@@ -210,14 +219,20 @@ fn pwrite_all(file: &File, mut host: *const u8, mut len: u64, mut offset: u64) -
 }
 
 /// Writes each written page at the layer's offset plus its file offset.
+/// With `skip_zero` a page that reads as zero is left unwritten.
 pub(super) fn write_pages(
     mm: &MemoryManager,
     layer: &Layer,
     layout: &Layout,
     written: &[Range<u64>],
+    skip_zero: bool,
 ) -> io::Result<()> {
     let memory = mm.guest_memory.memory();
     for (file, gpa, len) in layout.place(written)? {
+        if skip_zero {
+            zero_pages::write_data(&memory, &layer.file, layer.offset + file, gpa, len)?;
+            continue;
+        }
         let host = memory
             .get_host_address(GuestAddress(gpa))
             .map_err(io::Error::other)?;

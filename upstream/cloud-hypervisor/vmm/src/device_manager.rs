@@ -2921,7 +2921,7 @@ impl DeviceManager {
             }
 
             if disk_cfg.backing_files
-                && !matches!(disk_cfg.image_type, ImageType::Qcow2 | ImageType::FlatVmdk)
+                && !matches!(disk_cfg.image_type, ImageType::Qcow2 | ImageType::FlatVmdk | ImageType::LocalCow)
             {
                 warn!("Enabling backing_files option only applies for QCOW2 and VMDK files");
             }
