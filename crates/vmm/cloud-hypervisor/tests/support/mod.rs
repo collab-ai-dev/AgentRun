@@ -71,6 +71,8 @@ pub struct FakeState {
     /// The runs a round's take writes into its set, and the ranges it answers.
     pub round_runs: Vec<(u64, u64)>,
     pub round_ranges: Value,
+    /// The bytes of each set given back, in order.
+    pub given_back: Vec<Vec<u8>>,
     /// A capture leaves a symbolic link (name, target) in place of one of its files, as a
     /// hostile VMM might.
     pub snapshot_link: Option<(String, PathBuf)>,
@@ -435,6 +437,12 @@ fn answer(endpoint: &str, body: &Value, fds: &[OwnedFd], shared: &Shared) -> (u1
                 }
                 (200, state.round_ranges.to_string())
             } else {
+                // A give back ORs the set's pages into the dirty log: what it lent is recorded.
+                let mut set = File::from(fds[0].try_clone().unwrap());
+                let mut bytes = Vec::new();
+                std::io::Seek::rewind(&mut set).unwrap();
+                set.read_to_end(&mut bytes).unwrap();
+                state.given_back.push(bytes);
                 ok()
             }
         }

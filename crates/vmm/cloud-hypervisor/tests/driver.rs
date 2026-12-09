@@ -6,6 +6,7 @@
 mod support;
 
 use std::fs::{self, File};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -1844,14 +1845,367 @@ fn a_round_copies_the_set_from_the_vmm_and_gives_it_back() {
     let expected = 0xA5u8 ^ (((0x9000_0000u64 + 4096) as usize) as u8 & 0x0f);
     assert_eq!(memory[12288], expected);
     assert_eq!(vm.rounds().held().len(), 1);
-    let set = support::identity_of(&dir.join("round-1.set"));
+    // The set lives in the VM's journal, which outlives the round's own directory.
+    let journal = vm.run_dir().join("rounds");
+    let set_path = journal.join("00000001.set");
+    assert_eq!(vm.rounds().held(), std::slice::from_ref(&set_path));
+    assert_eq!(
+        fs::metadata(&journal).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::metadata(&set_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(
+        fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .all(|entry| !entry.file_name().to_string_lossy().ends_with(".set")),
+        "no set in the round's directory"
+    );
+    let set = support::identity_of(&set_path);
     node.driver.give_back_rounds(op(), &vm).unwrap();
     let give = api.calls("vm.memory-round").remove(1);
     assert_eq!(give.body, json!({"verb": "give_back"}));
     assert_eq!(give.fds, vec![set]);
-    assert!(!dir.join("round-1.set").exists());
+    assert_eq!(
+        api.with_state(|s| s.given_back.clone())
+            .iter()
+            .map(|set| runs_of(set))
+            .collect::<Vec<_>>(),
+        vec![vec![(0, 8192), (12288, 4096)]]
+    );
+    assert!(!set_path.exists());
     assert!(vm.rounds().held().is_empty());
     assert!(node.driver.takes_rounds(&vm));
+}
+
+/// The saved ranges of the 2 GiB guest's snapshot, as a round answers them.
+fn whole_ranges() -> Value {
+    json!([{"gpa": 0, "length": 2048u64 << 20, "host": 0x7000_0000u64}])
+}
+
+/// A running guest that took one round over its zero baseline, whose set held `0..8192`; the
+/// round's directory.
+fn after_one_round(node: &Node, vm: &ChVm) -> PathBuf {
+    let api = api(node, vm);
+    api.with_state(|s| {
+        s.round_runs = vec![(0, 8192)];
+        s.round_ranges = whole_ranges();
+    });
+    let dir = node.capture_dir(".held.rounds/0001");
+    node.driver
+        .take_round(
+            op(),
+            vm,
+            RoundRequest {
+                dir: &dir,
+                deadline: Instant::now() + Duration::from_secs(5),
+            },
+        )
+        .unwrap();
+    dir
+}
+
+fn held_capture(node: &Node, vm: &ChVm, dir: &Path) -> agentrun_vmm_driver::Capture {
+    node.driver
+        .checkpoint_held(
+            op(),
+            vm,
+            CaptureRequest {
+                dir,
+                memory: MemoryForm::Image,
+                deadline: Instant::now() + Duration::from_secs(10),
+            },
+        )
+        .unwrap()
+}
+
+fn page_of(path: &Path, offset: u64) -> Vec<u8> {
+    let mut page = vec![0u8; 4096];
+    std::os::unix::fs::FileExt::read_exact_at(&File::open(path).unwrap(), &mut page, offset)
+        .unwrap();
+    page
+}
+
+/// The runs of a set's bytes, `(offset, length)`.
+fn runs_of(set: &[u8]) -> Vec<(u64, u64)> {
+    set.chunks_exact(16)
+        .map(|pair| {
+            let word = |bytes: &[u8]| u64::from_le_bytes(bytes.try_into().unwrap());
+            (word(&pair[..8]), word(&pair[8..]))
+        })
+        .collect()
+}
+
+fn covers(runs: &[(u64, u64)], page: u64) -> bool {
+    runs.iter()
+        .any(|(offset, length)| *offset <= page && page + 4096 <= offset + length)
+}
+
+#[test]
+fn a_held_capture_after_rounds_is_their_rest_in_a_diff_over_them() {
+    let node = node();
+    let vm = node.create(&node.linux()).unwrap();
+    let api = api(&node, &vm);
+    let round_dir = after_one_round(&node, &vm);
+    // With the guest stopped the last set holds the page at 16384; the VMM's own capture adds
+    // the page at 0, which its log took after that set.
+    api.with_state(|s| s.round_runs = vec![(16384, 4096)]);
+    let before = api.endpoints().len();
+    let dir = node.capture_dir("held");
+    let capture = held_capture(&node, &vm, &dir);
+    assert_eq!(
+        api.endpoints()[before..],
+        [
+            "vm.pause",
+            "vm.memory-round",
+            "vm.snapshot",
+            "vm.local-cow-update"
+        ]
+    );
+    let take = api.calls("vm.memory-round").remove(1);
+    assert_eq!(
+        take.body,
+        json!({"verb": "take"}),
+        "the log runs: no pagemap"
+    );
+    assert_eq!(take.fds.len(), 1);
+    // The diff is lent at offset 0 with no baseline: the VMM adds only what it logged.
+    let diff = dir.join("memory-ranges");
+    let snapshot = api.calls("vm.snapshot").remove(0);
+    assert_eq!(
+        snapshot.body,
+        json!({
+            "destination_url": format!("file://{}", node.path("chain").join("capture").display()),
+            "memory_layer_offset": 0,
+        })
+    );
+    assert_eq!(snapshot.fds, vec![support::identity_of(&diff)]);
+    assert!(api.calls("vm.written-pages").is_empty());
+    assert_eq!(capture.memory, MemoryForm::Diff);
+    assert_eq!(vm.phase(), VmPhase::Held);
+    // The file holds the last set's pages and the VMM's, each at its image offset, and nothing
+    // of the rounds before.
+    assert_eq!(fs::metadata(&diff).unwrap().len(), 2048 << 20);
+    let expected = 0xA5u8 ^ (((0x7000_0000u64 + 16384) as usize) as u8 & 0x0f);
+    assert_eq!(page_of(&diff, 16384)[0], expected);
+    assert_eq!(page_of(&diff, 0), vec![0xA5; 4096]);
+    assert_eq!(page_of(&diff, 8192), vec![0; 4096]);
+    // No owned runs name only the set: the encode reads the file's data runs, the VMM's pages
+    // among them.
+    assert!(!dir.join("round.owned").exists());
+    assert!(round_dir.join("round.owned").exists());
+    // The manifest says diff over the one round taken before the stop.
+    let manifest: Value =
+        serde_json::from_slice(&fs::read(dir.join("sandbox-manifest.json")).unwrap()).unwrap();
+    assert_eq!(manifest["memory_form"], "diff");
+    assert_eq!(manifest["rounds"], 1);
+    let layout = node.driver.memory_diff_layout(&dir).unwrap().unwrap();
+    assert_eq!(layout.image, "memory-ranges");
+    assert_eq!(layout.state, "state.json");
+    assert_eq!(layout.regions, vec![(0, 2048 << 20)]);
+    assert!(node.driver.memory_image(&dir).unwrap().is_none());
+    assert!(node.driver.memory_layers_layout(&dir).unwrap().is_none());
+    // The rounds' sets and the last one stay in the journal for a rollback; the node removes
+    // the rounds' own directory.
+    assert_eq!(vm.rounds().held().len(), 2);
+    fs::remove_dir_all(&round_dir).unwrap();
+
+    // A rollback gives back every round's set and the diff's data runs as one more, while the
+    // guest is stopped, and runs it.
+    node.driver.resume_held(op(), &vm, &capture).unwrap();
+    let given = api.with_state(|s| s.given_back.clone());
+    assert_eq!(given.len(), 3);
+    assert_eq!(runs_of(&given[0]), vec![(0, 8192)]);
+    assert_eq!(runs_of(&given[1]), vec![(16384, 4096)]);
+    let diff_runs = runs_of(&given[2]);
+    assert!(
+        covers(&diff_runs, 0) && covers(&diff_runs, 16384),
+        "{diff_runs:?}"
+    );
+    assert!(vm.rounds().held().is_empty());
+    assert_eq!(
+        fs::read_dir(vm.run_dir().join("rounds")).unwrap().count(),
+        0
+    );
+    assert_eq!(api.endpoints().last().unwrap(), "vm.resume");
+    assert_eq!(vm.phase(), VmPhase::Running);
+    assert!(!dir.exists());
+
+    // A capture after the rollback holds no rounds: its memory is what the node asked.
+    let after = snapshot_of(&node, &vm, "after", MemoryForm::Image);
+    assert_eq!(after.memory, MemoryForm::Image);
+}
+
+#[test]
+fn a_failed_capture_after_rounds_gives_them_back_and_leaves_no_diff() {
+    let node = node();
+    let vm = node.create(&node.linux()).unwrap();
+    let api = api(&node, &vm);
+    after_one_round(&node, &vm);
+    api.with_state(|s| s.round_runs = vec![(16384, 4096)]);
+    // The answer is lost: the VMM may have taken pages out of its log into the diff.
+    api.script("vm.snapshot", Reply::Status(500, "disk full".into()));
+    let dir = node.capture_dir("held");
+    let error = node
+        .driver
+        .checkpoint_held(
+            op(),
+            &vm,
+            CaptureRequest {
+                dir: &dir,
+                memory: MemoryForm::Image,
+                deadline: Instant::now() + Duration::from_secs(10),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(error.disposition(), Disposition::StillRunning);
+    assert_eq!(vm.phase(), VmPhase::Running);
+    assert!(!dir.join("memory-ranges").exists());
+    // No capture stands on the rounds: the diff's pages, the round's set and the last set went
+    // back, the guest's next rounds start over the same chain.
+    let given = api.with_state(|s| s.given_back.clone());
+    assert_eq!(given.len(), 3);
+    assert_eq!(runs_of(&given[0]), vec![(0, 8192)]);
+    assert_eq!(runs_of(&given[1]), vec![(16384, 4096)]);
+    assert!(covers(&runs_of(&given[2]), 16384));
+    assert!(vm.rounds().held().is_empty());
+
+    // A last set the VMM refuses fails the stop before the snapshot is asked.
+    after_one_round(&node, &vm);
+    api.script("vm.memory-round", Reply::Status(400, "refused".into()));
+    let before = api.calls("vm.snapshot").len();
+    let error = node
+        .driver
+        .checkpoint_held(
+            op(),
+            &vm,
+            CaptureRequest {
+                dir: &dir,
+                memory: MemoryForm::Image,
+                deadline: Instant::now() + Duration::from_secs(10),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(error.disposition(), Disposition::StillRunning);
+    assert_eq!(api.calls("vm.snapshot").len(), before);
+    assert!(vm.rounds().held().is_empty());
+    assert_eq!(api.endpoints().last().unwrap(), "vm.memory-round");
+}
+
+#[test]
+fn a_restore_refuses_a_diff_over_no_chain() {
+    let node = node();
+    let vm = node.create(&node.linux()).unwrap();
+    after_one_round(&node, &vm);
+    let dir = node.capture_dir("held");
+    held_capture(&node, &vm, &dir);
+    node.driver.kill(op(), vm).unwrap();
+    let description = node.linux();
+    let claim = node.claim();
+    let diff = dir.join("memory-ranges");
+    let linked = node.path("linked-diff");
+    fs::hard_link(&diff, &linked).unwrap();
+    for memory in [
+        MemorySource::LocalImage {
+            path: &diff,
+            lineage: &[],
+        },
+        MemorySource::LocalImage {
+            path: &linked,
+            lineage: &[],
+        },
+        MemorySource::Layers {
+            base: &linked,
+            layers: &[],
+            runs: None,
+        },
+    ] {
+        let spawned = node.host.processes.lock().len();
+        let error = node
+            .driver
+            .restore(
+                op(),
+                RestoreRequest {
+                    start: start(&description, &claim, NetworkAttachment::None),
+                    checkpoint: &dir,
+                    memory,
+                    mode: RestoreMode::Mmap,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(error.disposition(), Disposition::NotApplied);
+        assert!(matches!(error, DriverError::Unsupported { .. }), "{error}");
+        assert_eq!(
+            node.host.processes.lock().len(),
+            spawned,
+            "refused before any VMM is taken"
+        );
+    }
+    // An image of the whole chain restores it.
+    let flat = node.path("flat");
+    File::create(&flat).unwrap().set_len(2048 << 20).unwrap();
+    node.driver
+        .restore(
+            op(),
+            RestoreRequest {
+                start: start(&description, &claim, NetworkAttachment::None),
+                checkpoint: &dir,
+                memory: MemorySource::LocalImage {
+                    path: &flat,
+                    lineage: &[],
+                },
+                mode: RestoreMode::Mmap,
+            },
+        )
+        .unwrap();
+}
+
+#[test]
+fn a_guest_with_no_baseline_takes_no_rounds() {
+    let node = node();
+    // A guest booted with private memory runs over a zero baseline: its dirty log has a base.
+    let cold = node.create(&node.linux()).unwrap();
+    assert!(node.driver.takes_rounds(&cold));
+    node.driver.kill(op(), cold).unwrap();
+    // Shared memory, which a vhost-user device maps, is captured whole.
+    let mut spec = linux_spec(&node.chain_dir()).unwrap();
+    spec.filesystems = vec![FsAttachment {
+        tag: "work".to_string(),
+        socket: HostPath::from_path(&node.path("work.sock")).unwrap(),
+        num_queues: 1,
+        queue_size: 1024,
+    }];
+    let shared = node.create(&node.description(spec)).unwrap();
+    assert!(!node.driver.takes_rounds(&shared));
+    node.driver.kill(op(), shared).unwrap();
+    // A guest restored copy-on-write stands on its checkpoint's pages and takes rounds; one
+    // restored by a copy has no baseline its written pages are found over.
+    let checkpoint = checkpoint_of(&node);
+    let memory = checkpoint.join("memory-ranges");
+    let description = node.linux();
+    let claim = node.claim();
+    for (mode, takes) in [(RestoreMode::Mmap, true), (RestoreMode::Copy, false)] {
+        let vm = node
+            .driver
+            .restore(
+                op(),
+                RestoreRequest {
+                    start: start(&description, &claim, NetworkAttachment::None),
+                    checkpoint: &checkpoint,
+                    memory: MemorySource::LocalImage {
+                        path: &memory,
+                        lineage: &[],
+                    },
+                    mode,
+                },
+            )
+            .unwrap();
+        assert_eq!(node.driver.takes_rounds(&vm), takes, "{mode:?}");
+        node.driver.kill(op(), vm).unwrap();
+    }
 }
 
 // ---- discovery and adoption
@@ -1916,6 +2270,64 @@ fn an_adopted_vm_stands_where_its_vmm_says() {
     // A VM paused when its node stopped is adopted paused, not running.
     assert_eq!(adopted.phase(), VmPhase::Suspended);
     assert!(!api(&node, &vm).calls("vm.info").is_empty());
+}
+
+#[test]
+fn an_adopted_vm_finds_the_sets_its_journal_holds() {
+    let node = node();
+    let vm = node.create(&node.linux()).unwrap();
+    let api = api(&node, &vm);
+    after_one_round(&node, &vm);
+    let journal = vm.run_dir().join("rounds");
+    let first = journal.join("00000001.set");
+    let restarted = CloudHypervisorDriver::new(
+        config(node.dir.path(), &node.key),
+        std::sync::Arc::new(node.host.clone()),
+    )
+    .unwrap();
+    let found = restarted.discover().unwrap();
+    let adopted = restarted
+        .adopt(&found.owned[0], &adoption_expectation())
+        .unwrap();
+    // Every set the journal holds is a round not given back.
+    assert_eq!(adopted.rounds().held(), std::slice::from_ref(&first));
+    assert_eq!(adopted.rounds().taken(), 1);
+    // Its next set takes a name no set had.
+    api.with_state(|s| s.round_runs = vec![(16384, 4096)]);
+    let dir = node.capture_dir(".held.rounds/0002");
+    let round = restarted
+        .take_round(
+            op(),
+            &adopted,
+            RoundRequest {
+                dir: &dir,
+                deadline: Instant::now() + Duration::from_secs(5),
+            },
+        )
+        .unwrap();
+    assert_eq!(round.number, 2);
+    assert_eq!(
+        adopted.rounds().held(),
+        [first.clone(), journal.join("00000002.set")]
+    );
+    // A give back returns both, oldest first, and empties the journal.
+    restarted.give_back_rounds(op(), &adopted).unwrap();
+    let given = api.with_state(|s| s.given_back.clone());
+    assert_eq!(runs_of(&given[0]), vec![(0, 8192)]);
+    assert_eq!(runs_of(&given[1]), vec![(16384, 4096)]);
+    assert_eq!(fs::read_dir(&journal).unwrap().count(), 0);
+    assert!(adopted.rounds().held().is_empty());
+
+    // A journal that cannot be read is never an empty one: the adoption is refused before the
+    // VMM is asked anything.
+    fs::remove_dir(&journal).unwrap();
+    fs::write(&journal, b"not a journal").unwrap();
+    let asked = api.calls("vm.info").len();
+    let error = restarted
+        .adopt(&found.owned[0], &adoption_expectation())
+        .unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied);
+    assert_eq!(api.calls("vm.info").len(), asked);
 }
 
 #[test]

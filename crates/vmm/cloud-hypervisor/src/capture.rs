@@ -13,6 +13,11 @@
 //!   booted guest, every present page over a zero baseline (a superset of what it wrote).
 //! - Shared memory, which a vhost-user device maps, takes no layer and no zero baseline: such a
 //!   guest writes every page into upstream's memory file, whatever form the node asked.
+//! - A handoff's held capture taken while rounds are held is the rest of them, whatever form the
+//!   node asked: a new sparse `memory-ranges` in the checkpoint, into which the node copies the
+//!   last set (taken with the guest paused), lent at offset 0 with no zero baseline and no
+//!   `memory_skip_zero`, so the VMM adds only the pages its dirty log took after that set. The
+//!   checkpoint is a diff: a hole in it is the page beneath, in the rounds' chain.
 //!
 //! The VMM makes each file of its own ([`made_files`]) with `create_new` in `capture/` of the VM's
 //! delta directory, the one place its ruleset lets it make files; the node moves them into the
@@ -63,6 +68,9 @@ pub enum MemoryPlan {
     ZeroImage,
     /// The memory writer, lent at its payload offset; over a zero baseline where `zero_base`.
     Layer { zero_base: bool },
+    /// A fresh diff in the checkpoint, lent at offset 0 over no baseline: the last set's pages
+    /// and what the dirty log took after it, the rest of a handoff's rounds.
+    RestOfRounds,
 }
 
 impl MemoryPlan {
@@ -71,6 +79,7 @@ impl MemoryPlan {
         match self {
             MemoryPlan::Whole | MemoryPlan::ZeroImage => MemoryForm::Image,
             MemoryPlan::Layer { .. } => MemoryForm::Layered,
+            MemoryPlan::RestOfRounds => MemoryForm::Diff,
         }
     }
 
@@ -91,16 +100,24 @@ impl MemoryPlan {
 
 /// Chooses how a capture asked for `asked` writes the memory of a guest that runs on its boot's
 /// private memory (`cold`), shares it (`shared`), and finds its written pages from `written`.
-/// Refuses a diff, which this backend never writes.
+/// A held capture taken while rounds are held (`after_rounds`) is the rest of them, over the
+/// dirty log they started. Any other capture asked for a diff is refused.
 pub fn plan(
     asked: MemoryForm,
     cold: bool,
     shared: bool,
     written: Option<WrittenPages>,
+    after_rounds: bool,
 ) -> std::result::Result<MemoryPlan, &'static str> {
+    if after_rounds {
+        return match (shared, written) {
+            (false, Some(WrittenPages::DirtyLog)) => Ok(MemoryPlan::RestOfRounds),
+            _ => Err("a capture after rounds stands on the dirty log they started"),
+        };
+    }
     match asked {
         MemoryForm::Diff => {
-            Err("a Cloud Hypervisor capture writes an image or a layer, never a diff")
+            Err("a Cloud Hypervisor capture writes a diff only as the rest of a handoff's rounds")
         }
         MemoryForm::Image if cold && !shared => Ok(MemoryPlan::ZeroImage),
         MemoryForm::Image => Ok(MemoryPlan::Whole),
@@ -126,9 +143,9 @@ pub struct MemoryTarget {
     pub own: bool,
 }
 
-/// Opens the file `plan` writes: the image `dir/memory-ranges`, made empty at `bytes`, or the
-/// memory writer in `chain_dir`, which must be an unsealed delta of at least `bytes`. None for a
-/// whole capture, which lends nothing.
+/// Opens the file `plan` writes: the image (or the diff) `dir/memory-ranges`, made new and empty
+/// at `bytes`, or the memory writer in `chain_dir`, which must be an unsealed delta of at least
+/// `bytes`. None for a whole capture, which lends nothing.
 pub fn open_target(
     plan: MemoryPlan,
     dir: &Path,
@@ -137,7 +154,7 @@ pub fn open_target(
 ) -> io::Result<Option<MemoryTarget>> {
     match plan {
         MemoryPlan::Whole => Ok(None),
-        MemoryPlan::ZeroImage => {
+        MemoryPlan::ZeroImage | MemoryPlan::RestOfRounds => {
             let path = dir.join(MEMORY_FILE);
             let file = OpenOptions::new()
                 .read(true)

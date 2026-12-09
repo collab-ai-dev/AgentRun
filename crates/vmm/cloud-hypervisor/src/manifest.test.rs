@@ -121,7 +121,7 @@ fn the_saved_ranges_are_read_from_the_memory_managers_state() {
 }
 
 #[test]
-fn an_image_or_layers_have_a_layout_of_the_saved_ranges() {
+fn an_image_a_diff_or_layers_have_a_layout_of_the_saved_ranges() {
     let dir = tempfile::tempdir().unwrap();
     let ranges = [(1 << 30, 2 << 20), (4 << 30, 4 << 20)];
     std::fs::write(dir.path().join(STATE_FILE), state(&ranges)).unwrap();
@@ -147,16 +147,32 @@ fn an_image_or_layers_have_a_layout_of_the_saved_ranges() {
         .set_len(5 << 20)
         .unwrap();
     assert!(memory_layout_of(&whole, dir.path(), MemoryForm::Image).is_none());
+    // The diff of a held capture after rounds is checked as an image is: its own file, exactly
+    // the ranges, though only the pages since the rounds' last set hold data.
+    let mut diff = manifest();
+    diff.memory_form = MemoryFormText::Diff;
+    diff.rounds = 2;
+    assert!(memory_layout_of(&diff, dir.path(), MemoryForm::Diff).is_none());
+    std::fs::File::options()
+        .write(true)
+        .open(&image)
+        .unwrap()
+        .set_len(6 << 20)
+        .unwrap();
+    let layout = memory_layout_of(&diff, dir.path(), MemoryForm::Diff).unwrap();
+    assert_eq!(layout.image, "memory-ranges");
+    assert_eq!(layout.state, "state.json");
+    assert_eq!(layout.regions, ranges.to_vec());
+    assert!(memory_layout_of(&diff, dir.path(), MemoryForm::Image).is_none());
+    assert!(memory_layout_of(&whole, dir.path(), MemoryForm::Diff).is_none());
     // A layered checkpoint holds no image of its own.
     std::fs::remove_file(&image).unwrap();
+    assert!(memory_layout_of(&diff, dir.path(), MemoryForm::Diff).is_none());
     let mut layered = manifest();
     layered.memory_form = MemoryFormText::Layered;
     let layout = memory_layout_of(&layered, dir.path(), MemoryForm::Layered).unwrap();
     assert_eq!(layout.regions, ranges.to_vec());
     assert!(memory_layout_of(&layered, dir.path(), MemoryForm::Image).is_none());
-    let mut diff = manifest();
-    diff.memory_form = MemoryFormText::Diff;
-    assert!(memory_layout_of(&diff, dir.path(), MemoryForm::Diff).is_none());
     // No state, no layout.
     std::fs::remove_file(dir.path().join(STATE_FILE)).unwrap();
     assert!(memory_layout_of(&layered, dir.path(), MemoryForm::Layered).is_none());

@@ -9,7 +9,9 @@
 //!   checkpoint, and the memory file's data runs ([`MemoryRuns`]).
 //! - [`capture`]: where a capture writes the guest's memory: upstream's file, an image over a
 //!   zero baseline, or the writer of the next memory layer.
-//! - [`rounds`]: memory rounds ([`MemoryRounds`]): the set file, the saved ranges, the copy.
+//! - [`rounds`]: memory rounds ([`MemoryRounds`]): the set file, the VM's journal of sets (which
+//!   outlives each round's directory, and which an adoption reads), the saved ranges, the copy,
+//!   and a file's data runs as a set.
 //! - [`shed`]: the shed of a booted guest's free pages: a wait until the VMM's anonymous memory
 //!   holds.
 //! - [`manifest`]: the checkpoint's `sandbox-manifest.json`.

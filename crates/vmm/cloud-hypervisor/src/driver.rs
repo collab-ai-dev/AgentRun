@@ -7,6 +7,7 @@
 //! | Restore | As a boot to the owner manifest; the checkpoint staged; `vm.memory-read-advice` in a burst; `vm.restore` with the NIC queues, the run table, the layers and the pagemap; the sockets moved; `vm.add-fs` for each filesystem. The guest runs at `vm.resume` |
 //! | Pause, resume | `vm.pause` (on failure `vm.info` must read Paused); `vm.resume` |
 //! | Capture | `vm.pause`; `vm.snapshot` into `capture/` of the VM's delta directory, lent to the VMM's account for the request, its files then moved into the checkpoint; `vm.local-cow-update` per writable drive; `vm.written-pages` where it applies; `vm.resume` unless held |
+//! | Rounds | `vm.memory-round {take}` (the first with the pagemap of a cold guest) into a new set of the VM's journal, each run then copied out of the VMM's memory; a held capture after rounds takes the last set into its diff before `vm.snapshot` at offset 0; `vm.memory-round {give_back}` for each held set |
 //! | Resize | `memory.max`, `cpu.max` and the weight; `vm.resize {desired_ram}` and `vm.info` polled; `vm.rate-limit` |
 //! | Resize proofs (node start) | vCPU: no call. Memory, in a VMM spawned as a fixed VM's: `vm.create` (no disk), `vm.boot`, `vm.resize` up one step and `vm.info` polled, `vm.resize` back and `vm.info` polled; `SIGKILL` |
 //! | Devices | `vm.add-fs`; `vm.remove-device` (a 404 counts as done) and `vm.info` polled |
@@ -1108,6 +1109,10 @@ impl Inner {
                 location: snafu::location!(),
             })?;
         let run_dir = self.run_dir(found.backend_id);
+        // The sets its journal holds, not given back: a journal that cannot be read is one that
+        // cannot be given back, never an empty one.
+        let sets = crate::rounds::read_journal(run_dir.path())
+            .map_err(|error| DriverError::io("adopt", Disposition::NotApplied, error))?;
         // The VMM answers, and says where its guest stands: a process that holds its claim and
         // not its API, or a VM that is not running or paused, is not adopted.
         let api = ApiClient::new(run_dir.api_socket());
@@ -1145,7 +1150,9 @@ impl Inner {
             stocked: false,
             own_dirs: Vec::new(),
         };
-        Ok(Self::handle(taken, found.manifest.clone(), phase, false))
+        let vm = Self::handle(taken, found.manifest.clone(), phase, false);
+        vm.record.lock().rounds = crate::rounds::MemoryRounds::of_journal(sets);
+        Ok(vm)
     }
 
     fn reclaim_pool_leftovers(&self) -> Result<usize> {
@@ -1803,6 +1810,16 @@ impl Driver for CloudHypervisorDriver {
         )
     }
 
+    /// The diff of a held capture taken after rounds: only the pages written since their last
+    /// set, whole only over their chain.
+    fn memory_diff_layout(&self, dir: &Path) -> Result<Option<MemoryImageLayout>> {
+        Ok(
+            crate::manifest::SandboxManifest::read(dir)?.and_then(|manifest| {
+                crate::manifest::memory_layout_of(&manifest, dir, MemoryForm::Diff)
+            }),
+        )
+    }
+
     fn describe_snapshot(&self, dir: &Path) -> Result<Option<SnapshotDescription>> {
         Ok(
             crate::manifest::SandboxManifest::read(dir)?.map(|manifest| SnapshotDescription {
@@ -1888,9 +1905,14 @@ impl Driver for CloudHypervisorDriver {
         self.inner.resize(vm, request)
     }
 
+    /// A guest takes rounds where its pages stand on a baseline the dirty log runs from: its
+    /// boot's private memory (a zero baseline) or a copy-on-write source. Shared memory, or a
+    /// guest restored by a copy, is captured whole and takes none.
     fn takes_rounds(&self, vm: &ChVm) -> bool {
-        let _ = vm;
-        true
+        let record = vm.record.lock();
+        !crate::capture::shared_memory(&record.manifest.spec)
+            && (crate::capture::booted_cold(&record.manifest)
+                || record.manifest.written_pages.is_some())
     }
 
     fn take_round(&self, op: OperationId, vm: &ChVm, request: RoundRequest<'_>) -> Result<Round> {

@@ -441,23 +441,24 @@ pub fn saved_ranges(state: &[u8]) -> Option<Vec<(u64, u64)>> {
 }
 
 /// The layout of a checkpoint's memory, `form` as its manifest records it, in `dir`: the saved
-/// ranges back to back, the state file, the backend and its state format. An image must be the
-/// checkpoint's own `memory-ranges` and hold exactly the ranges; a layered checkpoint names the
-/// base the restore stages under that name. None for any other form, or a checkpoint whose
-/// state or image does not agree.
+/// ranges back to back, the state file, the backend and its state format. An image, or the diff
+/// of a held capture after rounds (only the pages written since their last set, whole only over
+/// their chain), must be the checkpoint's own `memory-ranges` and hold exactly the ranges; a
+/// layered checkpoint names the base the restore stages under that name. None for any other
+/// form, or a checkpoint whose state or file does not agree.
 pub fn memory_layout_of(
     manifest: &SandboxManifest,
     dir: &Path,
     form: MemoryForm,
 ) -> Option<agentrun_vmm_driver::MemoryImageLayout> {
-    if MemoryForm::from(manifest.memory_form) != form || form == MemoryForm::Diff {
+    if MemoryForm::from(manifest.memory_form) != form {
         return None;
     }
     let regions = saved_ranges(&fs::read(dir.join(STATE_FILE)).ok()?)?;
     let total = regions
         .iter()
         .try_fold(0u64, |total, (_, length)| total.checked_add(*length))?;
-    if form == MemoryForm::Image {
+    if matches!(form, MemoryForm::Image | MemoryForm::Diff) {
         let image = fs::metadata(dir.join(crate::restore::MEMORY_FILE)).ok()?;
         if !image.is_file() || image.len() != total {
             return None;
