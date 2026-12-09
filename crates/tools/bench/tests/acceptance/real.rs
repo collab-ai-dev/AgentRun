@@ -7,9 +7,13 @@
 //!
 //! What a scenario reaches of a process in process on the simulated backend it reaches here from
 //! outside: a crash is a `SIGKILL`; a kill point is a debugger's breakpoint on the kill point's
-//! function, at which the debugger kills the process; the VMMs are the processes of the node's
-//! cgroup tree. A scenario that needs the simulated host itself (its faults, the guests' test
-//! double, the engine in process) answers that it runs on the simulated backend only.
+//! function, at which the debugger kills the process (a point the process reaches while it
+//! starts, its adoption, is armed before it runs: the process is started stopped, before its
+//! `exec`); the VMMs are the processes of the node's cgroup tree. A hold that lets an operation
+//! go on is a signal, never a debugger's: a restart's adoption is held by the node's VMMs stopped
+//! (`SIGSTOP`) and continued (`SIGCONT`). A scenario that needs the simulated host itself (its
+//! faults, the guests' test double, the engine in process) answers that it runs on the simulated
+//! backend only.
 //!
 //! A real run runs as root on a host that runs systemd. Before its first scenario it takes its
 //! workers' slots of the host ([`crate::slot`]): each node of a slot has a plane of its own (its
@@ -46,7 +50,7 @@ use std::io::{BufRead as _, BufReader};
 use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -562,6 +566,17 @@ pub fn remove_network_names(node: &str) {
     }
 }
 
+/// How a node's process is started.
+#[derive(Clone, Copy, Debug)]
+enum Launch {
+    /// As root, as the control and remote processes' units start them.
+    Root,
+    /// As root, stopped before its `exec` until a debugger continues it.
+    Stopped,
+    /// As the network account of this UID.
+    Net(u32),
+}
+
 /// One process of a node: the daemon's binary in one of its modes, its output in a log of its
 /// own.
 #[derive(Debug)]
@@ -575,20 +590,27 @@ impl Proc {
     /// Starts `agentrund` with `args`, its log appended to `log`, the service manager's socket at
     /// `notify` where one is given.
     pub fn spawn(args: &[&str], log: &Path, notify: Option<&Path>) -> Result<Proc, String> {
-        Proc::spawn_as(args, log, notify, None)
+        Proc::spawn_as(args, log, notify, Launch::Root)
+    }
+
+    /// Starts `agentrund` with `args` as [`Proc::spawn`] does, through a shell that stops itself
+    /// (`SIGSTOP`) before it replaces itself with the daemon: a debugger attaches to the stopped
+    /// process before the daemon runs, and continues it.
+    pub fn spawn_stopped(args: &[&str], log: &Path, notify: Option<&Path>) -> Result<Proc, String> {
+        Proc::spawn_as(args, log, notify, Launch::Stopped)
     }
 
     /// The network process, run as its unit runs it: the network account, with
     /// `CAP_NET_BIND_SERVICE` and `CAP_DAC_OVERRIDE` its only capabilities.
     pub fn spawn_net(args: &[&str], log: &Path, uid: u32) -> Result<Proc, String> {
-        Proc::spawn_as(args, log, None, Some(uid))
+        Proc::spawn_as(args, log, None, Launch::Net(uid))
     }
 
     fn spawn_as(
         args: &[&str],
         log: &Path,
         notify: Option<&Path>,
-        net_account: Option<u32>,
+        launch: Launch,
     ) -> Result<Proc, String> {
         let kit = kit()?;
         let file = std::fs::OpenOptions::new()
@@ -597,22 +619,29 @@ impl Proc {
             .open(log)
             .map_err(|e| format!("{}: {e}", log.display()))?;
         let err = file.try_clone().map_err(|e| e.to_string())?;
-        let mut command = if let Some(uid) = net_account {
-            let uid = uid.to_string();
-            let mut command = Command::new("setpriv");
-            command.args([
-                &format!("--reuid={uid}"),
-                &format!("--regid={uid}"),
-                "--clear-groups",
-                "--inh-caps=-all,+net_bind_service,+dac_override",
-                "--ambient-caps=-all,+net_bind_service,+dac_override",
-                "--bounding-set=-all,+net_bind_service,+dac_override",
-                "--",
-            ]);
-            command.arg(&kit.agentrund);
-            command
-        } else {
-            Command::new(&kit.agentrund)
+        let mut command = match launch {
+            Launch::Net(uid) => {
+                let uid = uid.to_string();
+                let mut command = Command::new("setpriv");
+                command.args([
+                    &format!("--reuid={uid}"),
+                    &format!("--regid={uid}"),
+                    "--clear-groups",
+                    "--inh-caps=-all,+net_bind_service,+dac_override",
+                    "--ambient-caps=-all,+net_bind_service,+dac_override",
+                    "--bounding-set=-all,+net_bind_service,+dac_override",
+                    "--",
+                ]);
+                command.arg(&kit.agentrund);
+                command
+            }
+            Launch::Stopped => {
+                let mut command = Command::new("bash");
+                command.args(["-c", r#"kill -STOP "$$"; exec "$@""#, "_"]);
+                command.arg(&kit.agentrund);
+                command
+            }
+            Launch::Root => Command::new(&kit.agentrund),
         };
         command
             .args(args)
@@ -753,8 +782,16 @@ pub fn kill_point_of(call: &str, entry: bool) -> Option<&'static str> {
         ("snapshot", false) => "S2",
         ("kill", true) => "K1",
         ("restore", true) => "RS2",
+        // A restart's adoption of a discovered VMM, in its inventory.
+        ("adopt", true) => "AD1",
         _ => return None,
     })
+}
+
+/// Whether a control process reaches kill point `name` while it starts: it is armed before the
+/// process runs.
+pub fn reached_at_start(name: &str) -> bool {
+    name == "AD1"
 }
 
 #[derive(Debug, Default)]
@@ -764,35 +801,81 @@ struct Held {
     ended: bool,
 }
 
-/// A kill point armed in a running control process: a debugger attached to it, a breakpoint on
-/// the kill point's function; when a thread reaches it the debugger kills the process there, as a
-/// `SIGKILL` at that boundary would.
-#[derive(Debug)]
+/// A kill point's debugger, ended with the last handle of its kill point.
+#[derive(Debug, Default)]
+struct Debugger(Mutex<Option<Child>>);
+
+impl Drop for Debugger {
+    fn drop(&mut self) {
+        if let Some(mut gdb) = self.0.lock().take() {
+            let _ = gdb.kill();
+            let _ = gdb.wait();
+        }
+    }
+}
+
+/// A kill point armed in a control process: a debugger attached to it, a breakpoint on the kill
+/// point's function; when a thread reaches it the debugger kills the process there, as a
+/// `SIGKILL` at that boundary would. Its clones watch one debugger.
+#[derive(Clone, Debug)]
 pub struct KillPoint {
     name: &'static str,
     state: Arc<(Mutex<Held>, Condvar)>,
-    gdb: Mutex<Option<Child>>,
+    gdb: Arc<Debugger>,
 }
 
 impl KillPoint {
-    /// Arms kill point `name` in process `pid`; answers once the breakpoint is set and the
-    /// process runs again.
+    /// Kill point `name`, armed in no process yet.
+    fn new(name: &'static str) -> KillPoint {
+        KillPoint {
+            name,
+            state: Arc::default(),
+            gdb: Arc::default(),
+        }
+    }
+
+    /// Arms kill point `name` in running process `pid`; answers once the breakpoint is set and
+    /// the process runs again.
     pub fn arm(pid: u32, name: &'static str, log: &Path) -> Result<KillPoint, String> {
+        let point = KillPoint::new(name);
+        point.attach(pid, log, false)?;
+        Ok(point)
+    }
+
+    /// Attaches the debugger to process `pid` with the breakpoint set, and lets the process go
+    /// on: a running process with `continue`; a process its launcher stopped before its `exec`
+    /// (`stopped`) with `SIGCONT`, the breakpoint pending until the `exec` loads the daemon.
+    fn attach(&self, pid: u32, log: &Path, stopped: bool) -> Result<(), String> {
+        let name = self.name;
         let symbol = kill_point_symbol(name);
-        let mut child = Command::new("gdb")
+        let mut command = Command::new("gdb");
+        command
             .args(["-nx", "-batch", "-p", &pid.to_string()])
             .args(["-ex", "set pagination off"])
             .args(["-ex", "set confirm off"])
-            .args(["-ex", "handle all nostop noprint pass"])
+            .args(["-ex", "handle all nostop noprint pass"]);
+        if stopped {
+            // The launcher's own stop is not passed on: the process would stop again.
+            command
+                .args(["-ex", "handle SIGSTOP nostop noprint nopass"])
+                .args(["-ex", "set breakpoint pending on"]);
+        }
+        let mut child = command
             .args(["-ex", &format!("break {symbol}")])
-            .args(["-ex", "continue"])
+            .args([
+                "-ex",
+                if stopped {
+                    "signal SIGCONT"
+                } else {
+                    "continue"
+                },
+            ])
             .args(["-ex", "kill"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("start gdb: {e}"))?;
-        let state: Arc<(Mutex<Held>, Condvar)> = Arc::default();
         let log = log.to_path_buf();
         for stream in [
             child
@@ -807,7 +890,7 @@ impl KillPoint {
         .into_iter()
         .flatten()
         {
-            let state = Arc::clone(&state);
+            let state = Arc::clone(&self.state);
             let log = log.clone();
             std::thread::spawn(move || {
                 let mut out = std::fs::OpenOptions::new()
@@ -823,9 +906,13 @@ impl KillPoint {
                     }
                     let (held, changed) = &*state;
                     let mut held = held.lock();
-                    // gdb prints the breakpoint's address once it is set, then continues the
-                    // process (a batch run does not say `Continuing.`).
-                    if line.starts_with("Breakpoint 1 at") || line.starts_with("Continuing.") {
+                    // gdb prints the breakpoint's address once it is set (or that it is pending
+                    // until the daemon's binary loads), then continues the process (a batch run
+                    // does not always say `Continuing.`).
+                    if line.starts_with("Breakpoint 1 at")
+                        || (line.starts_with("Breakpoint 1 (") && line.contains("pending"))
+                        || line.starts_with("Continuing")
+                    {
                         held.armed = true;
                     }
                     if line.contains("Breakpoint 1,") || line.contains("hit Breakpoint 1") {
@@ -838,13 +925,9 @@ impl KillPoint {
                 changed.notify_all();
             });
         }
-        let point = KillPoint {
-            name,
-            state,
-            gdb: Mutex::new(Some(child)),
-        };
+        *self.gdb.0.lock() = Some(child);
         let armed = {
-            let (held, changed) = &*point.state;
+            let (held, changed) = &*self.state;
             let deadline = Instant::now() + Duration::from_secs(120);
             let mut guard = held.lock();
             while !guard.armed && !guard.ended {
@@ -857,7 +940,7 @@ impl KillPoint {
         if armed {
             // The `continue` follows the set at once.
             std::thread::sleep(Duration::from_millis(300));
-            Ok(point)
+            Ok(())
         } else {
             Err(format!(
                 "the debugger did not arm {name} ({symbol}) in process {pid}"
@@ -890,12 +973,44 @@ impl KillPoint {
     }
 }
 
-impl Drop for KillPoint {
-    fn drop(&mut self) {
-        if let Some(mut gdb) = self.gdb.lock().take() {
-            let _ = gdb.kill();
-            let _ = gdb.wait();
+/// A restart's adoption held: the node's VMMs stopped (`SIGSTOP`), so a restarted control
+/// process's adoption waits on each one's API socket until the release continues them
+/// (`SIGCONT`). An adoption waits one control request (2 s on Firecracker, 10 s on Cloud
+/// Hypervisor) before it refuses the VMM, so a hold is released at once once its probe answered.
+#[derive(Debug)]
+pub struct VmmHold {
+    leaves: Vec<PathBuf>,
+    api: std::net::SocketAddr,
+    released: AtomicBool,
+}
+
+impl VmmHold {
+    /// Waits until the restarted control process listens: it takes inventory, which ends only
+    /// once its adoption of the held VMMs answered.
+    pub fn wait_held(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if std::net::TcpStream::connect_timeout(&self.api, Duration::from_millis(200)).is_ok() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
         }
+        false
+    }
+
+    /// Continues the held VMMs.
+    pub fn release(&self) {
+        if !self.released.swap(true, Ordering::SeqCst) {
+            for leaf in &self.leaves {
+                signal(&procs(leaf), rustix::process::Signal::CONT);
+            }
+        }
+    }
+}
+
+impl Drop for VmmHold {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
@@ -908,6 +1023,10 @@ pub struct RealHost {
     pub control: AtomicU32,
     /// Where the debugger's output goes.
     pub log: PathBuf,
+    /// The node's control API.
+    pub api: std::net::SocketAddr,
+    /// The kill point the next control process this host starts arms before it runs.
+    at_start: Mutex<Option<KillPoint>>,
 }
 
 fn procs(dir: &Path) -> Vec<i32> {
@@ -990,12 +1109,19 @@ fn holds_procs(dir: &Path) -> bool {
 }
 
 impl RealHost {
-    /// The host of a node of `node_id` over `system_dir`.
-    pub fn new(node_id: &str, system_dir: &Path, log: &Path) -> RealHost {
+    /// The host of a node of `node_id` over `system_dir`, its control API at `api`.
+    pub fn new(
+        node_id: &str,
+        system_dir: &Path,
+        log: &Path,
+        api: std::net::SocketAddr,
+    ) -> RealHost {
         RealHost {
             cgroup: group_of(node_id, system_dir),
             control: AtomicU32::new(0),
             log: log.to_path_buf(),
+            api,
+            at_start: Mutex::new(None),
         }
     }
 
@@ -1067,6 +1193,51 @@ impl RealHost {
         match self.control.load(Ordering::SeqCst) {
             0 => Err("no control process runs".to_owned()),
             pid => KillPoint::arm(pid, name, &self.log),
+        }
+    }
+
+    /// Kill point `name`, to be armed in the next control process this host starts, before it
+    /// runs: a point the process reaches while it starts.
+    pub fn kill_point_at_start(&self, name: &'static str) -> KillPoint {
+        let point = KillPoint::new(name);
+        *self.at_start.lock() = Some(point.clone());
+        point
+    }
+
+    /// The kill point the next start arms, taken by that start.
+    pub fn take_kill_point_at_start(&self) -> Option<KillPoint> {
+        self.at_start.lock().take()
+    }
+
+    /// Arms `point` in control process `pid`, which its launcher stopped before its `exec`, and
+    /// lets it run.
+    pub fn arm_at_start(&self, point: &KillPoint, pid: u32) -> Result<(), String> {
+        let status = Path::new("/proc").join(pid.to_string()).join("status");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !std::fs::read_to_string(&status).is_ok_and(|text| text.contains("\nState:\tT")) {
+            if Instant::now() > deadline {
+                return Err(format!("the launcher {pid} did not stop before its exec"));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        point.attach(pid, &self.log, true)
+    }
+
+    /// Holds a restart's adoption: every VMM of the node stopped until the hold's release.
+    pub fn hold_vmms(&self) -> VmmHold {
+        let leaves: Vec<PathBuf> = self
+            .leaves()
+            .into_iter()
+            .map(|(_, path)| path)
+            .filter(|path| !procs(path).is_empty())
+            .collect();
+        for leaf in &leaves {
+            signal(&procs(leaf), rustix::process::Signal::STOP);
+        }
+        VmmHold {
+            leaves,
+            api: self.api,
+            released: AtomicBool::new(false),
         }
     }
 

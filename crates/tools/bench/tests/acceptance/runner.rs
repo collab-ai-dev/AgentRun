@@ -408,6 +408,7 @@ pub fn main(catalog: Vec<Scenario>) -> ! {
             std::process::exit(101);
         }
     };
+    crate::cli::prepare(chosen.iter().map(|scenario| scenario.id));
     keep_awake();
     watch_clocks();
     println!("\nrunning {} tests", chosen.len());
@@ -427,6 +428,17 @@ pub fn main(catalog: Vec<Scenario>) -> ! {
                     };
                     let mut hung = false;
                     let verdict = match scenario.kind {
+                        // Over a real backend a scenario of a Linux/KVM host is one no body runs
+                        // yet, not one the run's host lacks.
+                        Kind::NeedsLinux(reason) if crate::real::is_real() => Verdict {
+                            id: scenario.id,
+                            release: scenario.release,
+                            title: scenario.title,
+                            status: "unbuilt",
+                            reason: format!("no body runs it on a real backend yet; {reason}"),
+                            seconds: 0.0,
+                            clock_gap: 0.0,
+                        },
                         Kind::NeedsLinux(reason) => Verdict {
                             id: scenario.id,
                             release: scenario.release,

@@ -1086,6 +1086,9 @@ async fn replica_of(cell: &Cell, id: &agentrun_sdk::SandboxId) -> Option<serde_j
 }
 
 fn live_policy_update_refused() -> Outcome {
+    crate::real::needs_sim(
+        "the scenario needs a node with no native network; every real node runs one",
+    )?;
     let mut node = Node::standalone("node-a")?;
     let client = node.client()?;
     let id = node.block_on(async {
@@ -1520,9 +1523,12 @@ fn v01() -> Outcome {
         "(c) is not marked replayed: {:?}",
         replay.headers
     );
-    // (d) A restart; during inventory every route answers 503 with `Retry-After: 1`.
-    let adoption = node.host.break_at("adopt", Edge::Entry, None);
+    // (d) A restart; during inventory every route answers 503 with `Retry-After: 1`. The
+    // restart's adoption is held until a route answered: at the driver's adoption on the
+    // simulated host; over a real backend by the node's VMMs stopped, which the adoption waits on
+    // within its bound of one control request, so the hold ends at the probe's answer.
     node.crash();
+    let adoption = node.host.hold_at("adopt", Edge::Entry, None)?;
     let api = node.api;
     let starting = std::thread::spawn(move || {
         adoption.wait_held(Duration::from_secs(30)).then(|| {
@@ -2098,6 +2104,7 @@ fn v03_take() -> Outcome {
 }
 
 fn v10b() -> Outcome {
+    crate::real::needs_sim("the scenario fails a hook through the simulated guest's workload")?;
     let node = Node::standalone("node-a")?;
     let client = node.client()?;
     node.workload
@@ -2634,11 +2641,14 @@ fn v04() -> Outcome {
 /// checkpoint's record. The snapshot's sandbox runs on and its operation fails; the pause's run
 /// ends, its VMM gone.
 fn v10c() -> Outcome {
+    crate::real::needs_sim(
+        "the scenario refuses the node database's writes while a capture is held; a real node's database has no fault device under it",
+    )?;
     let node = Node::standalone("node-a")?;
     let client = node.client()?;
     let id = node.block_on(async { id_of(&create_running(&client).await?) })?;
     // The snapshot: its capture returns, then every node database write is refused.
-    let captured = node.host.break_at("snapshot", Edge::Return, None);
+    let captured = node.host.hold_at("snapshot", Edge::Return, None)?;
     let snapshot = {
         let client = client.clone();
         node.runtime.spawn(async move {
@@ -2682,7 +2692,7 @@ fn v10c() -> Outcome {
         node.live_vmms()
     );
     // The same for a pause: the seal fails after the VMM was checkpointed, so the run ends.
-    let captured = node.host.break_at("checkpoint", Edge::Return, None);
+    let captured = node.host.hold_at("checkpoint", Edge::Return, None)?;
     let pause = {
         let client = client.clone();
         node.runtime.spawn(async move {
@@ -2900,6 +2910,7 @@ fn v12() -> Outcome {
         ArtifactRow, EncodeOrder, LayoutEntry, MemoryPlan, PublicationStep, SendOrder, StepClass,
     };
 
+    crate::real::needs_sim("the scenario reads the node's engine in process")?;
     let mut cell = cell(2, 1)?;
     // A step the remote process does not answer is asked again after a second, not fifteen.
     for at in 0..cell.nodes.len() {
@@ -3613,6 +3624,7 @@ fn replica_stage(cell: &Cell, index: usize, id: &agentrun_sdk::SandboxId) -> Opt
 }
 
 fn v16() -> Outcome {
+    crate::real::needs_sim("the scenario reads the node's engine in process")?;
     let cell = Cell::new(&CellSetup {
         nodes: 1,
         replicas: 1,
@@ -3914,6 +3926,7 @@ fn archive_until_committing(cell: &Cell) -> Result<agentrun_sdk::SandboxId, Stri
 }
 
 fn v23() -> Outcome {
+    crate::real::needs_sim("the scenario reads the node's engine in process")?;
     let cell = linked_cell()?;
     let client = cell.client(0)?;
     let id = archive_until_committing(&cell)?;
@@ -4002,6 +4015,7 @@ fn v23() -> Outcome {
 }
 
 fn v24() -> Outcome {
+    crate::real::needs_sim("the scenario reads the node's engine in process")?;
     v24_committed()?;
     v24_not_committed()
 }

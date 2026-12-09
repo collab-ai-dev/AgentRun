@@ -1,5 +1,6 @@
 //! The CLI as a client: the `agentrun` binary of this workspace, built into the same target
-//! directory where it is not there yet, run as a child process against a node or a cell.
+//! directory where it is not there yet, run as a child process against a node or a cell. The
+//! build runs once, before the first scenario, never within a scenario's bound.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -35,8 +36,20 @@ pub fn catalog() -> Vec<Scenario> {
     ]
 }
 
+/// Makes the CLI ready before the first scenario where the run selected one of this module's:
+/// its build (a toolchain's sync, a compile) never runs within a scenario's bound. A CLI that
+/// cannot be had fails each of those scenarios with the reason.
+pub fn prepare<'a>(chosen: impl IntoIterator<Item = &'a str>) {
+    let ours: Vec<&str> = catalog().iter().map(|scenario| scenario.id).collect();
+    if chosen.into_iter().any(|id| ours.contains(&id))
+        && let Err(why) = binary()
+    {
+        println!("the CLI scenarios have no CLI: {why}");
+    }
+}
+
 /// The `agentrun` binary: `AGENTRUN_CLI`, else the one beside this test's profile directory,
-/// built there first where it is missing.
+/// built there first where it is missing and this workspace's source tree is there to build it.
 fn binary() -> Result<PathBuf, String> {
     static BUILT: OnceLock<Result<PathBuf, String>> = OnceLock::new();
     BUILT
@@ -54,10 +67,23 @@ fn binary() -> Result<PathBuf, String> {
             if candidate.exists() {
                 return Ok(candidate);
             }
+            let sources = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+            ensure!(
+                sources.exists(),
+                "no CLI at {} and no source tree at {} to build one: set AGENTRUN_CLI to a built `agentrun`",
+                candidate.display(),
+                sources.display()
+            );
             let target = profile
                 .parent()
                 .ok_or("no target directory above the profile")?;
+            // The profile the test binary was built in, by its directory's name.
+            let built_in = match profile.file_name().and_then(|name| name.to_str()) {
+                Some("debug") | None => "dev",
+                Some(name) => name,
+            };
             let cargo = option_env!("CARGO").unwrap_or("cargo");
+            println!("building the CLI for the CLI scenarios ({built_in} profile)");
             let status = Command::new(cargo)
                 .args([
                     "build",
@@ -66,10 +92,12 @@ fn binary() -> Result<PathBuf, String> {
                     "agentrun-cli",
                     "--bin",
                     "agentrun",
+                    "--profile",
+                    built_in,
                     "--target-dir",
                 ])
                 .arg(target)
-                .current_dir(env!("CARGO_MANIFEST_DIR"))
+                .current_dir(sources)
                 .status()
                 .ctx("build the CLI")?;
             ensure!(status.success(), "the CLI's build failed: {status}");

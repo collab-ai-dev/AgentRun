@@ -178,6 +178,12 @@ pub fn catalog() -> Vec<Scenario> {
             restart_rs2,
         ),
         Scenario::run(
+            "r1.restart.ad1-killed-at-adoption",
+            "R1",
+            "KP AD1: a restart dies at its adoption of a running guest's VMM; the next adopts it",
+            restart_ad1,
+        ),
+        Scenario::run(
             "r1.restart.adoption",
             "R1",
             "A restart adopts every running guest; each still execs",
@@ -1329,6 +1335,45 @@ fn restart_rs2() -> Outcome {
         }
         let (code, _) = exec(&client, &id, &["/bin/sh", "-c", "true"]).await?;
         ensure!(code == 0, "the resumed guest's exec answered {code}");
+        Ok(())
+    })
+}
+
+/// A restart that dies at its adoption of the running guest's VMM (over a real backend the
+/// control process starts stopped, so the debugger is in place before it runs), then another
+/// restart: it adopts the same VMM, the run keeps its execution and the guest serves.
+fn restart_ad1() -> Outcome {
+    let mut node = node()?;
+    let client = node.client()?;
+    let (id, execution) = node.block_on(async {
+        let created = create_running(&client).await?;
+        Ok::<_, String>((id_of(&created)?, created.execution_id))
+    })?;
+    let vmm = node.host.live();
+    node.crash();
+    let adoption = node.host.break_at("adopt", Edge::Entry, None);
+    node.start_killed_at(&adoption)?;
+    ensure!(
+        node.host.live() == vmm,
+        "the VMM does not run on after the restart died at its adoption"
+    );
+    node.start_control()?;
+    let client = node.client()?;
+    node.block_on(async {
+        let read = until_running(&client, &id, SETTLE).await?;
+        ensure!(
+            read.execution_id == execution,
+            "the adopted run keeps its execution"
+        );
+        ensure!(
+            node.host.live() == vmm,
+            "the same VMM runs after the restarts"
+        );
+        let (code, out) = exec(&client, &id, &["/bin/echo", "adopted"]).await?;
+        ensure!(
+            code == 0 && out == "adopted\n",
+            "the adopted guest answered {code} {out:?}"
+        );
         Ok(())
     })
 }
