@@ -280,6 +280,37 @@ async fn a_backing_whose_open_runs_is_listed_but_not_ended() {
     );
 }
 
+/// A memory backing writes its owner record only once its device is open: while that open runs
+/// only its specification is on disk, and it is listed with no backing yet, not ended.
+#[tokio::test]
+async fn a_memory_backing_whose_open_runs_is_listed_but_not_ended() {
+    let dir = tempfile::tempdir().unwrap();
+    let driver = FakeDriver::new(&dir.path().join("dev"));
+    let backings = table(dir.path(), Arc::clone(&driver), 1);
+    let spec = serde_json::to_vec(&memory_spec(dir.path(), 5, "inc-1")).unwrap();
+    driver.opens.shut();
+    let opening = tokio::spawn({
+        let backings = Arc::clone(&backings);
+        async move { backings.open_memory(&spec).await }
+    });
+    let mut listed = Vec::new();
+    for _ in 0..500 {
+        listed = backings.list();
+        if !listed.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(listed.len(), 1, "the open wrote its specification");
+    assert_eq!(listed[0].backing, 0, "no owner record yet");
+    assert!(!listed[0].ended, "a backing whose open runs has not ended");
+    driver.opens.open();
+    let opened = opening.await.unwrap().unwrap();
+    let listed = backings.list();
+    assert_eq!(listed[0].backing, opened.id);
+    assert!(!listed[0].ended);
+}
+
 fn copy_dir(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for entry in std::fs::read_dir(from).unwrap().flatten() {
