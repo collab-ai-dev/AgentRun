@@ -5,10 +5,13 @@
 //! format, the start-up proofs, and a booted guest that exercises the changes a node relies on.
 //!
 //! Needs Linux, the binary (`AGENTRUN_FIRECRACKER_BINARY`) and `/dev/kvm`; the boot also needs a
-//! guest kernel (`AGENTRUN_FIRECRACKER_KERNEL`) and a root image (`AGENTRUN_FIRECRACKER_ROOTFS`)
-//! whose `/init` reports on the console: a line `agentrun-guest: <disk> size=<sectors> ...
-//! discard_max=<n> write_zeroes_max=<n> ... nr_queues=<n>` for each of its writable drives `vdb`
-//! and `vdc`; `agentrun-guest: <disk> readback ok`, `<disk> zeroout ok`, `<disk> discard ok ...`
+//! guest kernel (`AGENTRUN_FIRECRACKER_KERNEL`) and a root image: `AGENTRUN_FIRECRACKER_ROOTFS`,
+//! or where it is unset the ext4 proof image `scripts/guest/build-proof-image.sh` builds into the
+//! test's directory (where this host has the builder's tools). The proof image's `/init`
+//! (`scripts/guest/proof-init.c`) reports on the console: a line `agentrun-guest: <disk>
+//! size=<sectors> ... discard_max=<n> write_zeroes_max=<n> ... nr_queues=<n>` for each of its
+//! writable drives `vdb` and `vdc`; `agentrun-guest: <disk> readback ok`, `<disk> zeroout ok`,
+//! `<disk> discard ok ...`
 //! and `<disk> untouched MiB ok` after a write of the drive's first 4 MiB, a zero-out of the
 //! second MiB and a discard of the third; then, each second, `agentrun-guest: tick <n> prev=<n-1 as
 //! 8 digits>` after writing `<n>` as 8 digits into block 1024+n of `vdb` and reading block 1024+n-1
@@ -71,6 +74,45 @@ mod linux {
             return Err("/dev/kvm cannot be opened".into());
         }
         Ok(binary)
+    }
+
+    /// The guest's root image: `AGENTRUN_FIRECRACKER_ROOTFS` where it is set, else the ext4 proof
+    /// image built into `dir`; why neither, where this host lacks the builder's tools.
+    fn proof_root(dir: &Path) -> Result<PathBuf, String> {
+        const VARIABLE: &str = "AGENTRUN_FIRECRACKER_ROOTFS";
+        if std::env::var_os(VARIABLE).is_some() {
+            return env_path(VARIABLE);
+        }
+        let image = dir.join("proof.ext4");
+        let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../scripts/guest/build-proof-image.sh");
+        let build = |check: bool| {
+            let mut command = Command::new("bash");
+            command.arg(&script);
+            if check {
+                command.arg("--check");
+            }
+            command
+                .arg("--ext4")
+                .arg(&image)
+                .stdin(Stdio::null())
+                .output()
+                .map_err(|error| format!("{VARIABLE} is not set, and bash does not run: {error}"))
+        };
+        let check = build(true)?;
+        if !check.status.success() {
+            return Err(format!(
+                "{VARIABLE} is not set, and this host cannot build the proof image: {}",
+                String::from_utf8_lossy(&check.stderr).trim()
+            ));
+        }
+        let built = build(false)?;
+        assert!(
+            built.status.success(),
+            "the proof image did not build:\n{}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        Ok(image)
     }
 
     macro_rules! need {
@@ -506,9 +548,9 @@ mod linux {
     fn a_guest_boots_is_captured_cut_and_restored() {
         let binary = need!(binary());
         let kernel = need!(env_path("AGENTRUN_FIRECRACKER_KERNEL"));
-        let rootfs = need!(env_path("AGENTRUN_FIRECRACKER_ROOTFS"));
         let dir = tempfile::tempdir().unwrap();
         let dir = dir.path();
+        let rootfs = need!(proof_root(dir));
         let runtime = runtime();
         let cgroup = VcpuCgroup::make(&format!("agentrun-binary-test-{}", std::process::id()));
         if cgroup.is_none() {
@@ -787,13 +829,13 @@ mod linux {
     fn a_guest_moved_with_rounds_runs_on_from_its_rounds_and_stop() {
         let binary = need!(binary());
         let kernel = need!(env_path("AGENTRUN_FIRECRACKER_KERNEL"));
-        let rootfs = need!(env_path("AGENTRUN_FIRECRACKER_ROOTFS"));
         if !is_root() {
             eprintln!("skipped: reading the VMM's memory needs root");
             return;
         }
         let dir = tempfile::tempdir().unwrap();
         let dir = dir.path();
+        let rootfs = need!(proof_root(dir));
         let runtime = runtime();
         let vmm = boot(&binary, &kernel, &rootfs, dir, None, &runtime);
         vmm.await_console(0, "tick 2 prev=00000001", BOOT_WAIT);

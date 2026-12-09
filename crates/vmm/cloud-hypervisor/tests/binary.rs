@@ -6,8 +6,11 @@
 //!
 //! Needs Linux, `/dev/kvm` open for reading and writing, and the binary, named by
 //! `AGENTRUN_CLOUD_HYPERVISOR_BINARY`. The booted guest also needs a guest kernel
-//! (`AGENTRUN_CLOUD_HYPERVISOR_KERNEL`) and a root image (`AGENTRUN_CLOUD_HYPERVISOR_ROOTFS`, a
-//! squashfs) whose `/init` reports on the console: `agentrun-guest: <disk> readback ok` after a
+//! (`AGENTRUN_CLOUD_HYPERVISOR_KERNEL`) and a squashfs root image:
+//! `AGENTRUN_CLOUD_HYPERVISOR_ROOTFS`, or where it is unset the proof image
+//! `scripts/guest/build-proof-image.sh` builds into the test's directory (where this host has the
+//! builder's tools). The proof image's `/init` (`scripts/guest/proof-init.c`) reports on the
+//! console, among its other lines: `agentrun-guest: <disk> readback ok` after a
 //! write of its writable drive `vdb` read back, then each second `agentrun-guest: tick <n>
 //! prev=<n-1 as 8 digits>` after writing `<n>` as 8 digits into block 1024+n of `vdb` and reading
 //! block 1024+n-1 back past the page cache. `AGENTRUN_CLOUD_HYPERVISOR_CMDLINE` adds to the
@@ -176,6 +179,52 @@ mod linux {
         Some(path)
     }
 
+    /// The guest's root image: `AGENTRUN_CLOUD_HYPERVISOR_ROOTFS` where it is set, else the
+    /// squashfs proof image built into `dir`; none, saying why, where this host lacks the
+    /// builder's tools.
+    fn proof_root(dir: &Path) -> Option<PathBuf> {
+        const VARIABLE: &str = "AGENTRUN_CLOUD_HYPERVISOR_ROOTFS";
+        if std::env::var_os(VARIABLE).is_some() {
+            return env_file(VARIABLE);
+        }
+        let image = dir.join("proof.squashfs");
+        let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../scripts/guest/build-proof-image.sh");
+        let build = |check: bool| {
+            let mut command = Command::new("bash");
+            command.arg(&script);
+            if check {
+                command.arg("--check");
+            }
+            command
+                .arg("--squashfs")
+                .arg(&image)
+                .stdin(Stdio::null())
+                .output()
+        };
+        let check = match build(true) {
+            Ok(check) => check,
+            Err(error) => {
+                eprintln!("skipped: {VARIABLE} is not set, and bash does not run: {error}");
+                return None;
+            }
+        };
+        if !check.status.success() {
+            eprintln!(
+                "skipped: {VARIABLE} is not set, and this host cannot build the proof image: {}",
+                String::from_utf8_lossy(&check.stderr).trim()
+            );
+            return None;
+        }
+        let built = build(false).unwrap();
+        assert!(
+            built.status.success(),
+            "the proof image did not build:\n{}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        Some(image)
+    }
+
     /// The size of the local COW data drive.
     const DATA_SIZE: u64 = 64 << 20;
     /// How long a guest has to boot and report: generous, for nested virtualization.
@@ -301,12 +350,12 @@ mod linux {
         let Some(kernel) = env_file("AGENTRUN_CLOUD_HYPERVISOR_KERNEL") else {
             return;
         };
-        let Some(rootfs) = env_file("AGENTRUN_CLOUD_HYPERVISOR_ROOTFS") else {
-            return;
-        };
         let extra = std::env::var("AGENTRUN_CLOUD_HYPERVISOR_CMDLINE").unwrap_or_default();
         let dir = tempfile::tempdir().unwrap();
         let dir = dir.path();
+        let Some(rootfs) = proof_root(dir) else {
+            return;
+        };
         fs::File::create(dir.join("data.base"))
             .unwrap()
             .set_len(DATA_SIZE)
