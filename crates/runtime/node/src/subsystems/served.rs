@@ -3,6 +3,10 @@
 //! served disk on a read-only device with a writer of its own above it. Each run's backings
 //! are opened at its layout and closed when its VMM exits or its start unwinds; the run holds
 //! them from the moment each open is asked.
+//!
+//! One root backing serves an execution. A run that stands on no served disk maps its overlay
+//! images from a root backing of the images alone: a startup build's recorder maps each image it
+//! records from a recording device of that backing, which reads the image's decoded file.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -13,7 +17,8 @@ use agentrun_error::BoxError;
 use agentrun_identity::{BackendId, ExecutionGeneration, SandboxId};
 use agentrun_node_channel::records::RecordVersion;
 use agentrun_node_channel::records::backing::{
-    DevicePart, MemoryBackingSpec, MemoryDeviceSpec, Playback, RootfsBackingSpec,
+    DevicePart, ImageReadsRef, LowerSpec, MemoryBackingSpec, MemoryDeviceSpec, Playback,
+    RootfsBackingSpec,
 };
 use ahash::AHashMap;
 use parking_lot::Mutex;
@@ -56,11 +61,27 @@ pub(crate) struct MemoryNodes {
     pub base: Option<PathBuf>,
 }
 
+/// The overlay images a run maps from devices a root backing serves: each image's place among
+/// the overlay's, the lower each device serves (in the same order), and the image-reads document
+/// whose records the devices play back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ImagesToServe {
+    /// Each image's place among the overlay's images.
+    pub places: Vec<usize>,
+    /// The lower each image's device serves, in the order of `places`.
+    pub lowers: Vec<LowerSpec>,
+    /// The image-reads document the closure names, where it names one.
+    pub image_reads: Option<ImageReadsRef>,
+}
+
 /// What one run stands on.
 #[derive(Debug, Default)]
 struct ServedRun {
     memory: Option<(u64, PathBuf, Box<dyn BackingHold>)>,
     roots: Vec<(u32, u64, Box<dyn BackingHold>)>,
+    /// The root backing of the run's images alone, where it stands on no root device: the
+    /// backing, each image's place among the overlay's, and the hold.
+    images: Option<(u64, Vec<usize>, Box<dyn BackingHold>)>,
     /// The closure its backings serve.
     closure: Option<Arc<ServedClosure>>,
 }
@@ -123,6 +144,125 @@ impl ServedRuns {
             return Ok(None);
         }
         self.backings.disk_reads(sandbox, generation.0)
+    }
+
+    /// The read records of the recording image devices the run of `sandbox` at `generation`
+    /// maps, as their backing publishes them now: each image's place among the overlay's, and
+    /// its record. Empty where the run maps none.
+    pub(crate) fn image_reads(
+        &self,
+        sandbox: SandboxId,
+        generation: ExecutionGeneration,
+    ) -> Result<
+        Vec<(
+            usize,
+            Option<agentrun_node_channel::records::backing::DiskReadRecord>,
+        )>,
+        BoxError,
+    > {
+        let places = self
+            .runs
+            .lock()
+            .get(&(sandbox, generation.0))
+            .and_then(|run| run.images.as_ref().map(|(_, places, _)| places.clone()));
+        let Some(places) = places else {
+            return Ok(Vec::new());
+        };
+        let records = self
+            .backings
+            .lower_reads(sandbox, generation.0, places.len())?;
+        Ok(places.into_iter().zip(records).collect())
+    }
+
+    /// Opens one root backing of `images` alone for the recorder run of `sandbox` at
+    /// `generation`, each image a recording device that reads its decoded file; answers each
+    /// device's node, in the order of `images`. A run that stands on a root device already
+    /// opens none: one root backing serves an execution.
+    pub(crate) fn open_images(
+        &self,
+        sandbox: SandboxId,
+        generation: ExecutionGeneration,
+        closure: &ServedClosure,
+        images: &[crate::subsystems::assembly::RecordingImage],
+    ) -> Result<Vec<PathBuf>, BoxError> {
+        self.open_lowers(
+            sandbox,
+            generation,
+            closure,
+            &ImagesToServe {
+                places: images.iter().map(|image| image.index).collect(),
+                lowers: images
+                    .iter()
+                    .map(|image| LowerSpec {
+                        manifest: image.manifest.clone(),
+                        grants: Vec::new(),
+                        recording: true,
+                        decoded: Some(image.decoded.clone()),
+                    })
+                    .collect(),
+                image_reads: None,
+            },
+        )
+    }
+
+    /// Opens one root backing of the images `images` names alone for the run of `sandbox` at
+    /// `generation`, which stands on no served disk; answers each device's node, in the order of
+    /// `images`. A run that stands on a root device already opens none: one root backing serves
+    /// an execution.
+    pub(crate) fn open_lowers(
+        &self,
+        sandbox: SandboxId,
+        generation: ExecutionGeneration,
+        closure: &ServedClosure,
+        images: &ImagesToServe,
+    ) -> Result<Vec<PathBuf>, BoxError> {
+        let stands = self
+            .runs
+            .lock()
+            .get(&(sandbox, generation.0))
+            .is_some_and(|run| !run.roots.is_empty() || run.images.is_some());
+        if stands || images.lowers.is_empty() {
+            return Err(BoxError::new(crate::error::EngineError::invalid(
+                "a run's images are served only by a root backing of their own",
+            )));
+        }
+        self.hold_from_open(sandbox, generation);
+        let served = self.backings.open_root(RootfsBackingSpec {
+            version: RecordVersion::CURRENT,
+            read_admission: None,
+            sandbox,
+            execution: generation.0,
+            incarnation: String::new(),
+            // No disk of its own: a backing of the images alone.
+            manifest: String::new(),
+            source: closure.source.clone(),
+            tenant_id: sandbox.tenant(),
+            artifact: closure.artifact,
+            grants: closure.grants.clone(),
+            owner_path: PathBuf::new(),
+            playback_budget_bytes: 0,
+            boot_hint: Vec::new(),
+            held_base: None,
+            lowers: images.lowers.clone(),
+            image_reads: images.image_reads.clone(),
+            device_root: None,
+        })?;
+        let nodes = served.lowers.clone();
+        let backing = served.backing;
+        {
+            let mut runs = self.runs.lock();
+            let run = runs.entry((sandbox, generation.0)).or_default();
+            run.images = Some((backing, images.places.clone(), served.hold));
+            run.closure.get_or_insert_with(|| Arc::new(closure.clone()));
+        }
+        if nodes.len() != images.lowers.len() {
+            return Err(BoxError::new(crate::error::EngineError::invalid(format!(
+                "a backing of {} images presents {} devices",
+                images.lowers.len(),
+                nodes.len()
+            ))));
+        }
+        Ok(nodes)
     }
 
     /// The generation of the one run of `sandbox` that stands on a root device, where one does.
@@ -301,9 +441,15 @@ impl ServedRuns {
             return;
         };
         let memory = run.memory.map(|(backing, _, _)| backing);
-        // One root backing serves an execution: its disks share its device.
-        let root = run.roots.first().map(|(_, backing, _)| *backing);
+        // One root backing serves an execution: its disks share its device, and a recorder's
+        // images have one of their own where it stands on no root device.
+        let root = run
+            .roots
+            .first()
+            .map(|(_, backing, _)| *backing)
+            .or_else(|| run.images.as_ref().map(|(backing, _, _)| *backing));
         drop(run.roots);
+        drop(run.images);
         if let Some(backing) = memory {
             self.close(BackingKind::Memory, sandbox, execution, backing);
         }

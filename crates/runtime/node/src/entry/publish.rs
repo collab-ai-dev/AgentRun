@@ -474,6 +474,8 @@ fn closure_row<D: Driver + 'static>(
             .map(serde_json::to_string)
             .transpose()
             .map_err(|error| EngineError::invalid(format!("a checkpoint's toolkits: {error}")))?,
+        // A startup build's image-reads document is named before the encode.
+        image_reads: None,
     })
 }
 
@@ -601,6 +603,25 @@ fn recorded_of<D: Driver + 'static>(
         .read(|view| view.metadata(&crate::entry::recorder::recorded_key(artifact)))
         .ok()??;
     agentrun_identity::ChainIdentity::parse(&text).ok()
+}
+
+/// The image-reads document the startup build of `artifact` wrote into the publication store, as
+/// the node's store names it; none where the build recorded no image.
+fn image_reads_of<D: Driver + 'static>(
+    core: &Core<D>,
+    artifact: ArtifactId,
+) -> Option<agentrun_publication::store::StoredObject> {
+    let text = core
+        .store
+        .node()
+        .read(|view| view.metadata(&crate::entry::recorder::image_reads_key(artifact)))
+        .ok()??;
+    let (name, size) = crate::entry::recorder::parse_image_reads(&text)?;
+    Some(agentrun_publication::store::StoredObject {
+        name,
+        size,
+        media_type: crate::entry::recorder::IMAGE_READS_MEDIA_TYPE.to_owned(),
+    })
 }
 
 /// The disk's encode plan of a checkpoint whose hold keeps a drive's chain over the base the
@@ -1031,6 +1052,12 @@ impl<D: Driver + 'static> Engine<D> {
         let mut order = order;
         if order.encode.artifact.is_none() {
             order.encode.artifact = Some(closure_row(core, &checkpoint)?);
+        }
+        // A startup build's image-reads document goes with the checkpoint, its root naming it.
+        if let Some(row) = order.encode.artifact.as_mut()
+            && row.image_reads.is_none()
+        {
+            row.image_reads = image_reads_of(core, order.artifact_id);
         }
         // A checkpoint whose layers lie over a served closure is sent as extensions of the
         // closure's chains, which the node holds whole first: never as the holes the seal stood

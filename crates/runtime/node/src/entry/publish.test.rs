@@ -619,6 +619,131 @@ fn a_checkpoint_of_memory_layers_is_encoded_here_as_one_generation_over_its_line
     assert_eq!(named.as_str(), Some(chain.to_string().as_str()));
 }
 
+/// The first value named `key` in a step, not null.
+fn named(value: &serde_json::Value, key: &str) -> Option<serde_json::Value> {
+    match value {
+        serde_json::Value::Object(map) => map
+            .get(key)
+            .filter(|found| !found.is_null())
+            .cloned()
+            .or_else(|| map.values().find_map(|value| named(value, key))),
+        serde_json::Value::Array(items) => items.iter().find_map(|value| named(value, key)),
+        _ => None,
+    }
+}
+
+#[test]
+fn a_startup_build_s_image_reads_document_is_named_by_the_row_of_its_publication() {
+    use agentrun_artifact_format::{Extent, ImageReads, ImageRecord, ObjectName};
+
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let source = node.create();
+    let snapshot = || {
+        engine
+            .snapshot(
+                source,
+                SnapshotRequest {
+                    mutation: mutation(),
+                    hook_timeout_ms: None,
+                },
+            )
+            .unwrap()
+            .artifact_id
+    };
+    // A checkpoint whose build recorded no image: its row names no document.
+    let unrecorded = snapshot();
+    engine
+        .ensure_publication(order(unrecorded, OperationId::new_create()))
+        .unwrap();
+    engine.turn_publication(unrecorded).unwrap();
+    let steps = node.publisher.state.lock().steps.clone();
+    assert!(!steps.is_empty());
+    assert!(
+        steps
+            .iter()
+            .all(|step| named(step, "image_reads").is_none())
+    );
+
+    // The build's recorder wrote a document into the publication store and named it in the
+    // node's store.
+    let artifact = snapshot();
+    let frozen = ImageReads {
+        images: vec![ImageRecord {
+            image: agentrun_identity::ChainIdentity::from_bytes([4; 32]),
+            reads: vec![Extent {
+                offset: 0,
+                length: 8192,
+            }],
+        }],
+    }
+    .freeze()
+    .unwrap();
+    let name = ObjectName::Content(frozen.digest());
+    let size = frozen.bytes().len() as u64;
+    let store = crate::entry::maintenance::publication_store(&node.settings).unwrap();
+    store.write_object(&name, frozen.bytes()).unwrap();
+    engine
+        .store()
+        .node()
+        .write(agentrun_node_store::WriterUse::Metadata, |txn| {
+            txn.put_metadata(
+                &crate::entry::recorder::image_reads_key(artifact),
+                &crate::entry::recorder::image_reads_text(&name, size),
+            )
+        })
+        .unwrap();
+    node.publisher.state.lock().steps.clear();
+    engine
+        .ensure_publication(order(artifact, OperationId::new_create()))
+        .unwrap();
+    engine.turn_publication(artifact).unwrap();
+    let steps = node.publisher.state.lock().steps.clone();
+    let row = steps
+        .iter()
+        .find_map(|step| named(step, "image_reads"))
+        .expect("the row names the document");
+    assert_eq!(row["name"], name.to_string(), "{row}");
+    assert_eq!(row["size"], size);
+    assert_eq!(
+        row["media_type"],
+        crate::entry::recorder::IMAGE_READS_MEDIA_TYPE
+    );
+
+    // A row the order carries keeps the document it names.
+    let carried = snapshot();
+    engine
+        .store()
+        .node()
+        .write(agentrun_node_store::WriterUse::Metadata, |txn| {
+            txn.put_metadata(
+                &crate::entry::recorder::image_reads_key(carried),
+                &crate::entry::recorder::image_reads_text(&name, size),
+            )
+        })
+        .unwrap();
+    let other = agentrun_publication::store::StoredObject {
+        name: ObjectName::Content(agentrun_identity::ObjectDigest::of_bytes(b"another")),
+        size: 7,
+        media_type: crate::entry::recorder::IMAGE_READS_MEDIA_TYPE.to_owned(),
+    };
+    let mut ordered = order(carried, OperationId::new_create());
+    let checkpoint = crate::entry::create::load_checkpoint(&engine.core, &carried).unwrap();
+    let mut row = super::closure_row(&engine.core, &checkpoint).unwrap();
+    assert_eq!(row.image_reads, None);
+    row.image_reads = Some(other.clone());
+    ordered.encode.artifact = Some(row);
+    node.publisher.state.lock().steps.clear();
+    engine.ensure_publication(ordered).unwrap();
+    engine.turn_publication(carried).unwrap();
+    let steps = node.publisher.state.lock().steps.clone();
+    let kept = steps
+        .iter()
+        .find_map(|step| named(step, "image_reads"))
+        .expect("the row keeps its document");
+    assert_eq!(kept["name"], other.name.to_string(), "{kept}");
+}
+
 /// The memory chain an artifact row of a step names, wherever the step's JSON holds it.
 fn memory_chain(value: &serde_json::Value) -> Option<serde_json::Value> {
     match value {

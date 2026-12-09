@@ -213,6 +213,7 @@ impl Checkpoint {
             layout,
             memory_chain: None,
             toolkits: None,
+            image_reads: None,
         };
         Checkpoint {
             artifact,

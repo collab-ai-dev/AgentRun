@@ -3067,6 +3067,7 @@ fn v12() -> Outcome {
         ],
         memory_chain: None,
         toolkits: None,
+        image_reads: None,
     };
     let disagreeing = PublicationStep::Encode(Box::new(EncodeOrder {
         artifact_id: artifact,

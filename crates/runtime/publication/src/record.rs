@@ -248,6 +248,10 @@ pub struct ArtifactRow {
     /// The checkpoint's toolkit mounts, export path and exports, as compact JSON.
     #[serde(default)]
     pub toolkits: Option<String>,
+    /// The image-reads document the checkpoint's startup build wrote into the node's
+    /// publication store, which the root names.
+    #[serde(default)]
+    pub image_reads: Option<crate::store::StoredObject>,
 }
 
 impl ArtifactRow {

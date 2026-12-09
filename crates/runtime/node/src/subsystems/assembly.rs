@@ -141,6 +141,18 @@ pub struct RunningClosure {
     pub drives: Vec<u32>,
 }
 
+/// An overlay image a startup build's recorder maps from a recording device of its own, which
+/// reads the image's decoded file and records the blocks the restored guest reads first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordingImage {
+    /// The image's place among the overlay's images.
+    pub index: usize,
+    /// The canonical text of the image's chain document.
+    pub manifest: String,
+    /// The image's decoded flat file on this node.
+    pub decoded: PathBuf,
+}
+
 /// A disk of a published closure a root backing serves.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ServedDisk {
@@ -346,6 +358,11 @@ pub trait StartAssembly: Send + Sync {
     /// build's checkpoint over the chain the build encoded, so the device records its reads.
     fn record_over(&self, _sandbox: SandboxId, _closure: Option<ServedClosure>) {}
 
+    /// Has each restore of the recorder `sandbox` map `images` from recording devices of one
+    /// root backing of their own, each reading the image's decoded file; none forgets them. A
+    /// restore that cannot open them maps the files and records none of them.
+    fn record_images(&self, _sandbox: SandboxId, _images: Option<Vec<RecordingImage>>) {}
+
     /// The read record of the memory device the run of `sandbox` at `generation` stands on, as
     /// its backing publishes it now: the image's pages the guests read first, in order. None
     /// where the run stands on no memory device or the device keeps no record.
@@ -355,6 +372,23 @@ pub trait StartAssembly: Send + Sync {
         _generation: ExecutionGeneration,
     ) -> Result<Option<agentrun_node_channel::records::backing::MemoryReadRecord>, BoxError> {
         Ok(None)
+    }
+
+    /// The read records of the recording image devices the run of `sandbox` at `generation`
+    /// maps, as their backing publishes them now: each image's place among the overlay's, and
+    /// its record (none where its device keeps none). Empty where the run maps none.
+    fn image_reads(
+        &self,
+        _sandbox: SandboxId,
+        _generation: ExecutionGeneration,
+    ) -> Result<
+        Vec<(
+            usize,
+            Option<agentrun_node_channel::records::backing::DiskReadRecord>,
+        )>,
+        BoxError,
+    > {
+        Ok(Vec::new())
     }
 
     /// Releases what a seal retained for the checkpoint in `directory`, whose files go.

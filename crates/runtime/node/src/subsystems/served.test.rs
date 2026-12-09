@@ -34,6 +34,14 @@ fn closure() -> ServedClosure {
     }
 }
 
+fn recording(index: usize) -> crate::subsystems::RecordingImage {
+    crate::subsystems::RecordingImage {
+        index,
+        manifest: format!("{{\"image\":{index}}}"),
+        decoded: std::path::PathBuf::from(format!("/data/decoded/sha256-{index}.img")),
+    }
+}
+
 #[test]
 fn a_run_opens_its_backings_and_closes_them_when_its_vmm_exits() {
     let dir = tempfile::tempdir().unwrap();
@@ -179,6 +187,7 @@ impl ServedBackings for LeasedBackings {
                 size: 1 << 20,
                 disk_sequence: 7,
             },
+            lowers: Vec::new(),
             hold,
         })
     }
@@ -277,7 +286,13 @@ impl ServedBackings for ProbedBackings {
         spec: agentrun_node_channel::records::backing::RootfsBackingSpec,
     ) -> Result<crate::subsystems::ServedRoot, agentrun_error::BoxError> {
         self.probe(BackingKind::Rootfs, spec.sandbox, spec.execution)?;
-        self.leased.open_root(spec)
+        let lowers = spec.lowers.len();
+        let mut root = self.leased.open_root(spec)?;
+        // Each lower image's device, beside the root's.
+        root.lowers = (0..lowers)
+            .map(|index| root.node.with_extension(format!("lower{index}")))
+            .collect();
+        Ok(root)
     }
 
     fn open_memory(
@@ -327,9 +342,16 @@ fn a_run_holds_its_backings_while_their_opens_run() {
     runs.open_memory(sandbox(), generation, &closure, Playback::default(), None)
         .unwrap();
     let _ = runs.open_disk(&vm, sandbox(), generation, &closure, &closure.disks[0]);
+    // A recorder's images alone open a root backing of their own, held as well while it opens.
+    runs.open_images(sandbox(), ExecutionGeneration(2), &closure, &[recording(0)])
+        .unwrap();
     assert_eq!(
         *backings.held.lock(),
-        vec![(BackingKind::Memory, true), (BackingKind::Rootfs, true)]
+        vec![
+            (BackingKind::Memory, true),
+            (BackingKind::Rootfs, true),
+            (BackingKind::Rootfs, true)
+        ]
     );
     // An open that fails leaves the hold to the lay-out's close of the run.
     backings.refuse.store(true, Ordering::SeqCst);
@@ -341,4 +363,105 @@ fn a_run_holds_its_backings_while_their_opens_run() {
     assert!(runs.holds(sandbox(), generation));
     runs.close_run(sandbox(), generation.0);
     assert!(!runs.holds(sandbox(), generation));
+}
+
+#[test]
+fn a_recorder_maps_its_images_from_one_backing_of_recording_devices_that_read_their_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let backings = Arc::new(FakeBackings {
+        dir: dir.path().to_path_buf(),
+        ..FakeBackings::default()
+    });
+    let runs = ServedRuns::new(Arc::clone(&backings) as Arc<dyn ServedBackings>);
+    let generation = ExecutionGeneration(5);
+    let mut closure = closure();
+    closure.disks.clear();
+    // Before any image is mapped, the run reads no image record.
+    assert!(runs.image_reads(sandbox(), generation).unwrap().is_empty());
+    let nodes = runs
+        .open_images(
+            sandbox(),
+            generation,
+            &closure,
+            &[recording(0), recording(2)],
+        )
+        .unwrap();
+    assert_eq!(nodes.len(), 2);
+    assert!(runs.holds(sandbox(), generation));
+    let spec = backings.roots.lock()[0].clone();
+    // A backing of the images alone: no disk of its own, each image recording, read from its
+    // decoded file.
+    assert!(spec.manifest.is_empty());
+    assert_eq!(spec.lowers.len(), 2);
+    assert!(spec.lowers.iter().all(|lower| lower.recording));
+    assert_eq!(
+        spec.lowers[1].decoded.as_deref(),
+        Some(std::path::Path::new("/data/decoded/sha256-2.img"))
+    );
+    assert_eq!(spec.lowers[1].manifest, "{\"image\":2}");
+    assert_eq!(spec.execution, 5);
+
+    let record = agentrun_node_channel::records::backing::DiskReadRecord {
+        version: agentrun_node_channel::records::RecordVersion::CURRENT,
+        reads: 1,
+        full: false,
+        block_bytes: 4096,
+        runs: vec![[3, 1]],
+    };
+    *backings.lower_reads.lock() = vec![None, Some(record.clone())];
+    // Each record is answered with its image's place among the overlay's.
+    assert_eq!(
+        runs.image_reads(sandbox(), generation).unwrap(),
+        vec![(0, None), (2, Some(record))]
+    );
+    // One root backing serves an execution: a second is refused, as are images beside a disk.
+    assert!(
+        runs.open_images(sandbox(), generation, &closure, &[recording(0)])
+            .is_err()
+    );
+    runs.close_run(sandbox(), 5);
+    assert_eq!(
+        backings.closed.lock().clone(),
+        vec![(BackingKind::Rootfs, 5, Some(1))]
+    );
+    assert!(!runs.holds(sandbox(), generation));
+}
+
+#[test]
+fn a_run_that_stands_on_a_root_device_maps_no_recording_image() {
+    let dir = tempfile::tempdir().unwrap();
+    let backings = Arc::new(FakeBackings {
+        dir: dir.path().to_path_buf(),
+        ..FakeBackings::default()
+    });
+    let runs = ServedRuns::new(Arc::clone(&backings) as Arc<dyn ServedBackings>);
+    let vm_dir = dir.path().join("vm");
+    std::fs::create_dir(&vm_dir).unwrap();
+    let vm = VmDir::at(&vm_dir);
+    let generation = ExecutionGeneration(4);
+    let closure = closure();
+    runs.open_disk(&vm, sandbox(), generation, &closure, &closure.disks[0])
+        .unwrap();
+    // One root backing serves an execution: the run's disk has it, so no backing of recording
+    // images opens beside it, and the run reads no image record.
+    assert!(
+        runs.open_images(sandbox(), generation, &closure, &[recording(0)])
+            .is_err()
+    );
+    assert_eq!(backings.roots.lock().len(), 1);
+    assert!(backings.roots.lock()[0].lowers.is_empty());
+    assert!(runs.image_reads(sandbox(), generation).unwrap().is_empty());
+    assert!(backings.root_flushes.lock().is_empty());
+    // An empty list of images opens nothing either.
+    assert!(
+        runs.open_images(sandbox(), ExecutionGeneration(6), &closure, &[])
+            .is_err()
+    );
+    assert_eq!(backings.roots.lock().len(), 1);
+    // The run's close closes the one root backing, its disk's.
+    runs.close_run(sandbox(), 4);
+    assert_eq!(
+        backings.closed.lock().clone(),
+        vec![(BackingKind::Rootfs, 4, Some(1))]
+    );
 }

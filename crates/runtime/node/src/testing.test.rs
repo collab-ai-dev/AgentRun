@@ -2570,6 +2570,8 @@ pub struct FakeBackings {
     pub root_reads: Mutex<Option<agentrun_node_channel::records::backing::DiskReadRecord>>,
     /// Every flush of a root device's record: the sandbox and the execution.
     pub root_flushes: Mutex<Vec<(SandboxId, u64)>>,
+    /// The read record each lower image's device publishes, where a test set one.
+    pub lower_reads: Mutex<Vec<Option<agentrun_node_channel::records::backing::DiskReadRecord>>>,
     /// The store a part's device reads its chain's objects from.
     pub objects: PathBuf,
 }
@@ -2600,6 +2602,14 @@ impl crate::subsystems::ServedBackings for FakeBackings {
         let size = agentrun_artifact_format::DiskChainDocument::decode(spec.manifest.as_bytes())
             .map(|document| document.virtual_size)
             .unwrap_or(1 << 20);
+        // Each lower image's device, a file of its own.
+        let lowers = (0..spec.lowers.len())
+            .map(|index| {
+                let lower = self.dir.join(format!("ublkb{backing}-lower{index}"));
+                fs::write(&lower, b"").unwrap();
+                lower
+            })
+            .collect();
         self.roots.lock().push(spec);
         Ok(crate::subsystems::ServedRoot {
             backing,
@@ -2609,6 +2619,7 @@ impl crate::subsystems::ServedBackings for FakeBackings {
                 size,
                 disk_sequence: 7,
             },
+            lowers,
             hold: Box::new(FakeHold(Arc::clone(&self.ended))),
         })
     }
@@ -2659,6 +2670,87 @@ impl crate::subsystems::ServedBackings for FakeBackings {
         self.root_flushes.lock().push((sandbox, execution));
         Ok(self.root_reads.lock().clone())
     }
+
+    fn lower_reads(
+        &self,
+        sandbox: SandboxId,
+        execution: u64,
+        lowers: usize,
+    ) -> Result<Vec<Option<agentrun_node_channel::records::backing::DiskReadRecord>>, BoxError>
+    {
+        self.root_flushes.lock().push((sandbox, execution));
+        let mut reads = self.lower_reads.lock().clone();
+        reads.resize(lowers, None);
+        Ok(reads)
+    }
+}
+
+/// The canonical text of an image's chain of one layer named by `seed`.
+pub fn image_chain(seed: &[u8]) -> String {
+    image_chain_of(seed, agentrun_artifact_format::RootRole::Disk)
+}
+
+/// [`image_chain`] of the role `root`.
+pub fn image_chain_of(seed: &[u8], root: agentrun_artifact_format::RootRole) -> String {
+    use agentrun_artifact_format::{
+        BootstrapExtent, DiskChainDocument, DiskLayer, Extent, FilesystemProfile, ObjectName,
+    };
+    let layer = DiskLayer {
+        media_type: "application/vnd.oci.image.layer.v1.tar".into(),
+        name: ObjectName::Content(agentrun_identity::ObjectDigest::of_bytes(seed)),
+        encoded_size: 1 << 22,
+        payload: Extent {
+            offset: 512,
+            length: (1 << 22) - 1024,
+        },
+        layer_size: 1 << 30,
+        index: Extent {
+            offset: 4096,
+            length: 16 * 256,
+        },
+        index_entries: 256,
+    };
+    let bytes = DiskChainDocument {
+        minimum_reader_major: 2,
+        subject: agentrun_identity::ObjectDigest::of_bytes(seed),
+        logical_block_size: 4096,
+        virtual_size: 1 << 30,
+        // An overlay's images are EROFS; the metadata image has a device of each layer.
+        filesystem: match &root {
+            agentrun_artifact_format::RootRole::OverlayMetadata { layers } => {
+                FilesystemProfile::Erofs {
+                    block_size: 4096,
+                    inline_data: false,
+                    incompat_features: 0,
+                    extra_devices: u16::try_from(layers.len()).unwrap(),
+                }
+            }
+            _ => FilesystemProfile::Ext4 {
+                block_size: 4096,
+                incompat_features: 0x2c2,
+                ro_compat_features: 0x46b,
+            },
+        },
+        root,
+        bootstrap: vec![BootstrapExtent {
+            object: layer.name,
+            extent: Extent {
+                offset: 0,
+                length: 4,
+            },
+            bytes: None,
+        }],
+        lowers: vec![layer],
+        writable_upper_alignment: 4096,
+        max_layer_depth: 16,
+        producer: "test".into(),
+        prefetch: Vec::new(),
+    }
+    .freeze()
+    .unwrap()
+    .bytes()
+    .to_vec();
+    String::from_utf8(bytes).unwrap()
 }
 
 /// Presents `part` of the memory chain `manifest` as the remote process does: its descriptor at

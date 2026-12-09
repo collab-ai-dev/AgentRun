@@ -25,6 +25,9 @@
 //!   `vms/<backend id>` (its spawn made it, and its ruleset grants it), and names it
 //!   `vms/<sandbox>.g<generation>` by a link. The release after the VMM's exit (and after a
 //!   restart) removes both names.
+//! - **A startup build's recorder** maps each overlay image it records through
+//!   `image-<i>.device` in its run's directory: an alias of a recording device of one root
+//!   backing of the images alone, which reads the image's decoded file.
 //! - **A launch's VMM** whose start took no process is named `vms/<backend id>`, a symlink to its
 //!   run's chain directory, so the release finds what to remove. A start unwound before any VM
 //!   removes its directory at once; a checkpoint's removal releases its hold.
@@ -64,8 +67,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::EngineError;
 use crate::subsystems::assembly::{
-    LaidOutRestore, LayeredMemory, PublishedDisk, ResolvedTemplate, RestoreMemory, SERVED_CLOSURE,
-    ServedChain, ServedClosure, StartAssembly, TemplateHooks,
+    LaidOutRestore, LayeredMemory, PublishedDisk, RecordingImage, ResolvedTemplate, RestoreMemory,
+    SERVED_CLOSURE, ServedChain, ServedClosure, StartAssembly, TemplateHooks,
 };
 use crate::subsystems::backings::ServedBackings;
 use crate::subsystems::runs;
@@ -210,6 +213,8 @@ pub struct LocalAssembly {
     base_data: BaseDataCache,
     /// The closures recorders restore over, by recorder.
     recording: Mutex<AHashMap<SandboxId, ServedClosure>>,
+    /// The images recorders map from recording devices, by recorder.
+    recording_images: Mutex<AHashMap<SandboxId, Vec<RecordingImage>>>,
 }
 
 /// A base file's identity and the memory's size: device, inode, length, change time (seconds
@@ -803,6 +808,7 @@ impl LocalAssembly {
             served: None,
             base_data: BaseDataCache::default(),
             recording: Mutex::new(AHashMap::new()),
+            recording_images: Mutex::new(AHashMap::new()),
         })
     }
 
@@ -1079,7 +1085,7 @@ impl LocalAssembly {
         };
         let own = ServedClosure::read(checkpoint)?;
         let served = recording.or(own);
-        let spec = self.lay_out_disks(
+        let mut spec = self.lay_out_disks(
             vm,
             checkpoint,
             saved,
@@ -1089,6 +1095,11 @@ impl LocalAssembly {
         )?;
         if let Some(closure) = &served {
             write_served(closure, vm.path())?;
+        }
+        // A recorder maps the images it records from recording devices.
+        let images = self.recording_images.lock().get(&sandbox).cloned();
+        if let (Some(images), Some(closure)) = (images, &served) {
+            self.map_recording_images(vm, sandbox, generation, closure, &images, &mut spec);
         }
         let name = hold_name(checkpoint)?;
         let hold = Hold::open(&self.root, &name).ok();
@@ -1364,6 +1375,44 @@ impl LocalAssembly {
             name_writer(&mut spec, slot, &writer.path)?;
         }
         Ok(spec)
+    }
+
+    /// Has the recorder run of `sandbox` at `generation` map `images` from recording devices of
+    /// one root backing of their own: each image's path in `spec` becomes an alias in `vm` of its
+    /// device's node, which the VMM's driver makes a node of the device. A backing that does not
+    /// open leaves every image on its file, and the recording records none of them.
+    fn map_recording_images(
+        &self,
+        vm: &VmDir,
+        sandbox: SandboxId,
+        generation: ExecutionGeneration,
+        closure: &ServedClosure,
+        images: &[RecordingImage],
+        spec: &mut VmSpec,
+    ) {
+        let Some(overlay) = spec.overlay.as_mut() else {
+            return;
+        };
+        let nodes = match self
+            .served_runs()
+            .and_then(|runs| runs.open_images(sandbox, generation, closure, images))
+        {
+            Ok(nodes) => nodes,
+            Err(error) => {
+                tracing::warn!(%sandbox, %error, "a recorder's images are not served: it maps their files and records none of them");
+                return;
+            }
+        };
+        for (image, node) in images.iter().zip(&nodes) {
+            let pointed = alias_image(vm, image.index, node);
+            match (pointed, overlay.images.get_mut(image.index)) {
+                (Ok(path), Some(file)) => file.path = path,
+                (Ok(_), None) => {}
+                (Err(reason), _) => {
+                    tracing::warn!(%sandbox, image = image.index, %reason, "a recorder maps an image's file: its reads are not recorded");
+                }
+            }
+        }
     }
 
     /// Stands a memory writer on the served memory device at `node`, which serves `chain`, in
@@ -2640,6 +2689,19 @@ fn link_file(from: &Path, to: &Path) -> Result<(), BoxError> {
     }
 }
 
+/// Makes `image-<index>.device` in `vm` an alias of the device node `node` and answers it: a run
+/// maps an image a device serves through it, which the VMM's driver makes a node of the device.
+fn alias_image(vm: &VmDir, index: usize, node: &Path) -> Result<HostPath, String> {
+    let alias = vm.file(&format!("image-{index}.device"));
+    match fs::remove_file(&alias) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.to_string()),
+    }
+    .and_then(|()| symlink(node, &alias).map_err(|error| error.to_string()))
+    .and_then(|()| HostPath::from_path(&alias).map_err(|error| error.to_string()))
+}
+
 impl StartAssembly for LocalAssembly {
     fn resolve_template(&self, reference: &str) -> Result<ResolvedTemplate, BoxError> {
         Ok(self.template(reference)?.resolved())
@@ -2865,6 +2927,18 @@ impl StartAssembly for LocalAssembly {
         }
     }
 
+    fn record_images(&self, sandbox: SandboxId, images: Option<Vec<RecordingImage>>) {
+        let mut recording = self.recording_images.lock();
+        match images {
+            Some(images) => {
+                recording.insert(sandbox, images);
+            }
+            None => {
+                recording.remove(&sandbox);
+            }
+        }
+    }
+
     fn memory_reads(
         &self,
         sandbox: SandboxId,
@@ -2873,6 +2947,23 @@ impl StartAssembly for LocalAssembly {
         match &self.served {
             Some(served) => served.memory_reads(sandbox, generation),
             None => Ok(None),
+        }
+    }
+
+    fn image_reads(
+        &self,
+        sandbox: SandboxId,
+        generation: ExecutionGeneration,
+    ) -> Result<
+        Vec<(
+            usize,
+            Option<agentrun_node_channel::records::backing::DiskReadRecord>,
+        )>,
+        BoxError,
+    > {
+        match &self.served {
+            Some(served) => served.image_reads(sandbox, generation),
+            None => Ok(Vec::new()),
         }
     }
 
