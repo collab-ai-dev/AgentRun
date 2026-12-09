@@ -717,15 +717,11 @@ impl Backings {
             .sum()
     }
 
-    /// Every backing with records, as `List` answers it.
+    /// Every backing with records, as `List` answers it. A backing whose records name no backing
+    /// this process serves ended, unless an open or a close of its key runs: an open writes its
+    /// records before it serves, and a backing whose open runs has not ended.
     pub fn list(&self) -> Vec<wire::BackingSummary> {
         let mut out = Vec::new();
-        let live: HashMap<BackingKey, (u64, bool)> = self
-            .entries
-            .lock()
-            .iter()
-            .map(|(k, e)| (k.clone(), (e.id, e.events.ended().is_some())))
-            .collect();
         for kind in [BackingKind::Memory, BackingKind::Rootfs] {
             for (key, dir) in self.record_dirs(kind) {
                 let summary = match kind {
@@ -735,10 +731,7 @@ impl Backings {
                 let Some((incarnation, id, ended)) = summary else {
                     continue;
                 };
-                let ended = match live.get(&key) {
-                    Some((live_id, live_ended)) if *live_id == id => *live_ended,
-                    _ => true,
-                } || ended;
+                let ended = ended || self.ended_since(&key, id);
                 out.push(wire::BackingSummary {
                     kind: match kind {
                         BackingKind::Memory => wire::BackingKind::Memory,
@@ -753,6 +746,20 @@ impl Backings {
             }
         }
         out
+    }
+
+    /// Whether backing `id` of `key`, whose records were read, ended. The key's lock is looked
+    /// at before the served backings: an open serves its backing before it lets the lock go, so
+    /// an open that runs is never missed by both looks. Records that name no backing yet (0)
+    /// ended unless an open of the key runs: no served backing has that number.
+    fn ended_since(&self, key: &BackingKey, id: u64) -> bool {
+        if self.busy.lock().contains(key) {
+            return false;
+        }
+        match self.entries.lock().get(key) {
+            Some(entry) if entry.id == id => entry.events.ended().is_some(),
+            _ => true,
+        }
     }
 
     fn record_dirs(&self, kind: BackingKind) -> Vec<(BackingKey, PathBuf)> {
@@ -1057,19 +1064,22 @@ fn remove(dir: &Path) -> Reopen {
     }
 }
 
+/// A memory backing's records: the incarnation, the backing and whether its record says it
+/// ended. A specification with no owner yet names no backing (0), which the list judges.
 fn summarize_memory(dir: &Path) -> Option<(String, u64, bool)> {
     let spec = records::load::<MemoryBackingSpec>(&dir.join(MEMORY_SPEC)).record()?;
     match records::load::<MemoryBackingOwner>(&dir.join(MEMORY_OWNER)).record() {
         Some(owner) => Some((owner.incarnation, owner.backing, owner.ended)),
-        None => Some((spec.incarnation, 0, true)),
+        None => Some((spec.incarnation, 0, false)),
     }
 }
 
+/// A root backing's records, as [`summarize_memory`] answers them.
 fn summarize_root(dir: &Path) -> Option<(String, u64, bool)> {
     let spec = records::load::<RootfsBackingSpec>(&dir.join(ROOT_SPEC)).record()?;
     match records::load::<RootfsBacking>(&dir.join(ROOT_BACKING)).record() {
         Some(backing) => Some((backing.incarnation, backing.backing, backing.ended)),
-        None => Some((spec.incarnation, 0, true)),
+        None => Some((spec.incarnation, 0, false)),
     }
 }
 

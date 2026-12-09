@@ -232,6 +232,63 @@ async fn a_close_of_a_closing_backing_waits_for_it_and_an_open_is_refused() {
     assert!(!backings.paths().dir(&key).exists());
 }
 
+/// A backing whose open runs has written its records and is not served yet: it is listed, not
+/// ended, so a keeper never ends the run that waits on it. Records no open or served backing
+/// stands behind are ended.
+#[tokio::test]
+async fn a_backing_whose_open_runs_is_listed_but_not_ended() {
+    let dir = tempfile::tempdir().unwrap();
+    let driver = FakeDriver::new(&dir.path().join("dev"));
+    let backings = table(dir.path(), Arc::clone(&driver), 1);
+    let spec = serde_json::to_vec(&root_spec(dir.path(), 5, "inc-1")).unwrap();
+    let key = key(BackingKind::Rootfs, 5);
+    driver.opens.shut();
+    let opening = tokio::spawn({
+        let backings = Arc::clone(&backings);
+        async move { backings.open_rootfs(&spec).await }
+    });
+    let mut listed = Vec::new();
+    for _ in 0..500 {
+        listed = backings.list();
+        if !listed.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(listed.len(), 1, "the open wrote its records");
+    assert!(!listed[0].ended, "a backing whose open runs has not ended");
+    assert_eq!(backings.serving(), 0);
+    driver.opens.open();
+    let opened = opening.await.unwrap().unwrap();
+    let listed = backings.list();
+    assert_eq!(listed[0].backing, opened.id);
+    assert!(!listed[0].ended);
+    // Records whose backing this process does not serve, with no open of the key, ended.
+    let left = backings.paths().dir(&key);
+    let other = backings.paths().dir(&BackingKey {
+        execution: 6,
+        ..key.clone()
+    });
+    std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+    copy_dir(&left, &other);
+    let listed = backings.list();
+    assert_eq!(listed.len(), 2);
+    assert!(
+        listed
+            .iter()
+            .any(|summary| summary.execution == 6 && summary.ended)
+    );
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap().flatten() {
+        if entry.file_type().unwrap().is_file() {
+            std::fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_flush_and_the_expected_vmm_reach_the_backing() {
     let dir = tempfile::tempdir().unwrap();

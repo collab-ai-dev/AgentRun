@@ -298,8 +298,8 @@ pub(crate) struct DriverLog {
     pub flushed: u32,
 }
 
-/// Holds every close of a fake device while it is shut, as a device's delete waits for an open
-/// of it that is still held.
+/// Holds every close (or open) of a fake device while it is shut, as a device's delete waits for
+/// an open of it that is still held.
 #[derive(Debug, Default)]
 pub(crate) struct Gate {
     shut: Mutex<bool>,
@@ -334,6 +334,8 @@ pub(crate) struct FakeDriver {
     pub lost: Mutex<Vec<u32>>,
     /// Every device's close passes it.
     pub closes: Arc<Gate>,
+    /// Every open passes it.
+    pub opens: Arc<Gate>,
 }
 
 impl FakeDriver {
@@ -350,10 +352,12 @@ impl FakeDriver {
             log: Arc::new(Mutex::new(DriverLog::default())),
             lost: Mutex::new(Vec::new()),
             closes: Arc::new(Gate::default()),
+            opens: Arc::new(Gate::default()),
         })
     }
 
     fn open(&self, ctx: OpenContext) -> Result<Box<dyn ServedBacking>> {
+        self.opens.pass();
         let device_id = match &ctx.resume {
             Some(record) => {
                 if self.lost.lock().contains(&record.device_id) {

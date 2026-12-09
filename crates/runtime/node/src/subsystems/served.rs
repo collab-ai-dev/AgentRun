@@ -1,7 +1,8 @@
 //! The served runs of the local assembly: a restore of a published closure the node does not
 //! hold whole stands on backings of the remote process, its memory on a memory device and each
 //! served disk on a read-only device with a writer of its own above it. Each run's backings
-//! are opened at its layout and closed when its VMM exits or its start unwinds.
+//! are opened at its layout and closed when its VMM exits or its start unwinds; the run holds
+//! them from the moment each open is asked.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -148,6 +149,7 @@ impl ServedRuns {
         let Some(chain) = &closure.memory else {
             return Ok(None);
         };
+        self.hold_from_open(sandbox, generation);
         let served = self.backings.open_memory(MemoryBackingSpec {
             version: RecordVersion::CURRENT,
             read_admission: None,
@@ -221,6 +223,7 @@ impl ServedRuns {
         closure: &ServedClosure,
         disk: &ServedDisk,
     ) -> Result<String, BoxError> {
+        self.hold_from_open(sandbox, generation);
         let served = self.backings.open_root(RootfsBackingSpec {
             version: RecordVersion::CURRENT,
             read_admission: None,
@@ -320,6 +323,13 @@ impl ServedRuns {
         if let Some((sandbox, execution)) = self.by_backend.lock().remove(&backend_id) {
             self.close_run(sandbox, execution);
         }
+    }
+
+    /// Holds the run of `sandbox` at `generation` from the open of its first backing on: the
+    /// remote process lists a backing while its open runs, and the keeper closes each listed
+    /// backing no run holds. A lay-out that fails closes the run, and the hold goes with it.
+    fn hold_from_open(&self, sandbox: SandboxId, generation: ExecutionGeneration) {
+        self.runs.lock().entry((sandbox, generation.0)).or_default();
     }
 
     /// Whether the run of `sandbox` at `generation` holds backings it opened: from its layout
