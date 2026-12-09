@@ -36,6 +36,15 @@ fn fake_proc(dir: &Path, busy: u64) {
             format!("{pid} ({comm}) S 1 1 1 0 -1 0 0 0 0 0 {ticks} 0 0 0 20 0 2 0 100 4096 {rss_pages}\n"),
         )
         .unwrap();
+        // size resident shared text lib data dt: the summed count a row reports, above the
+        // stat line's; process 30 has none, as a process that ended after the walk.
+        if pid != 30 {
+            std::fs::write(
+                process.join("statm"),
+                format!("4096 {} 10 1 0 100 0\n", rss_pages + 50),
+            )
+            .unwrap();
+        }
         std::fs::write(process.join("oom_score_adj"), "-500\n").unwrap();
         let mut cmdline = format!("/bin/{pid}\0--flag\0").into_bytes();
         cmdline.extend(std::iter::repeat_n(b'x', 400));
@@ -145,7 +154,8 @@ fn a_guest_past_the_watermark_is_sampled() {
     assert_eq!(sample.top[0].comm, "a) (b");
     assert_eq!(sample.top[1].comm, "busy");
     assert_eq!(sample.top[1].cpu_ms, 100);
-    assert_eq!(sample.top[0].rss_bytes, 900 * PAGE);
+    // Its row's resident count is its statm's.
+    assert_eq!(sample.top[0].rss_bytes, 950 * PAGE);
     assert_eq!(sample.top[0].oom_score_adj, -500);
     assert_eq!(sample.top[0].cmdline, None);
     assert!(sample.root_total_bytes.is_some());
@@ -197,6 +207,41 @@ fn busy_cpus_pass_the_watermark_and_the_busiest_process_joins_the_largest() {
     let answer = recorder.request(&asked, ANSWER_MOST);
     let last = answer.samples.last().unwrap();
     assert_eq!(last.top[1].cpu_ms, 500);
+    recorder.forget();
+}
+
+#[test]
+fn the_walk_ranks_by_stat_and_each_row_reads_its_statm() {
+    let dir = tempfile::tempdir().unwrap();
+    fake_proc(dir.path(), 0);
+    // Process 1's stat line reads 100 pages, its statm 2,000.
+    std::fs::write(dir.path().join("proc/1/statm"), "5000 2000 10 1 0 100 0\n").unwrap();
+    let (recorder, _) = recorder(dir.path());
+    recorder.request(&request(50), ANSWER_MOST);
+    let mut sampler = Sampler::default();
+    recorder.look_now(&mut sampler);
+    let rows = |sample: &DiagnosticSample| -> Vec<(u64, u64)> {
+        sample
+            .top
+            .iter()
+            .map(|process| (process.pid, process.rss_bytes / PAGE))
+            .collect()
+    };
+    // One largest by the stat lines (process 20), and the busiest (process 30).
+    let answer = recorder.request(&request(50), ANSWER_MOST);
+    assert_eq!(rows(&answer.samples[0]), vec![(20, 950), (30, 10)]);
+    // Two largest: process 1 joins and leads by its statm.
+    let mut asked = request(50);
+    asked.top_n = 2;
+    asked.ack_offer = Some(answer.offer);
+    recorder.request(&asked, ANSWER_MOST);
+    let mut sampler = Sampler::default();
+    recorder.look_now(&mut sampler);
+    let answer = recorder.request(&asked, ANSWER_MOST);
+    assert_eq!(
+        rows(answer.samples.last().unwrap()),
+        vec![(1, 2000), (20, 950), (30, 10)]
+    );
     recorder.forget();
 }
 
@@ -527,15 +572,17 @@ fn a_look_over_a_real_kernel_s_files_reads_every_field() {
     assert_eq!(own.state, "R");
     assert_eq!(own.ppid, u64::from(std::os::unix::process::parent_id()));
     assert!(own.threads >= 1);
+    // The resident count a row reports, this process's statm, against VmRSS: the kernel sums its
+    // per-CPU counters for both (a stat line reads them unsummed, short by tens of MiB on a host
+    // of many CPUs). Read moments apart while other tests allocate: a page size other than the
+    // kernel's would be a factor of 4 or more.
+    let rss = statm_rss_bytes(Path::new("/proc/self")).unwrap();
     let status = std::fs::read_to_string("/proc/self/status").unwrap();
     let rss_kib = meminfo_field(&status, "VmRSS") / 1024;
-    // The same counter in pages and in KiB, read moments apart: a page size other than the
-    // kernel's would be a factor of 4 or more.
-    let ratio = own.rss_bytes as f64 / (rss_kib * 1024) as f64;
+    let ratio = rss as f64 / (rss_kib * 1024) as f64;
     assert!(
         (0.5..2.0).contains(&ratio),
-        "rss {} against VmRSS {rss_kib} KiB",
-        own.rss_bytes
+        "statm rss {rss} against VmRSS {rss_kib} KiB"
     );
 }
 

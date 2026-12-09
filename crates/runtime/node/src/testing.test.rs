@@ -50,34 +50,13 @@ use crate::{
 };
 
 /// A scratch directory on a filesystem that maps a file's extents: on Linux a local assembly reads
-/// a payload's written allocation by them. The first of the temporary directory, `/var/tmp` and
-/// the test binary's own directory where `FileMapping::check_dir` answers (tmpfs, a common
-/// `TMPDIR`, refuses `FS_IOC_FIEMAP`). Where none does, the test fails, naming each refusal, since
-/// the engine cannot run there either.
+/// a payload's written allocation by them.
 pub fn extent_dir(prefix: &str) -> tempfile::TempDir {
-    let mut candidates = vec![std::env::temp_dir(), PathBuf::from("/var/tmp")];
-    if let Some(dir) = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(Path::to_path_buf))
-    {
-        candidates.push(dir);
-    }
-    let mut refusals = Vec::new();
-    for candidate in candidates {
-        match agentrun_block_sys::FileMapping::check_dir(&candidate) {
-            Ok(()) => {
-                return tempfile::Builder::new()
-                    .prefix(prefix)
-                    .tempdir_in(&candidate)
-                    .unwrap();
-            }
-            Err(error) => refusals.push(format!("{}: {error}", candidate.display())),
-        }
-    }
-    panic!(
-        "no scratch directory here maps extents: {}",
-        refusals.join("; ")
-    );
+    let root = agentrun_block_sys::test_support::extent_scratch_root().unwrap();
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir_in(root)
+        .unwrap()
 }
 
 /// The template every test boots.
@@ -3541,12 +3520,9 @@ impl FakeNode {
         served: bool,
         layered: bool,
     ) -> FakeNode {
-        // A local assembly reads a payload's written allocation by its extents.
-        let dir = if local {
-            extent_dir("n")
-        } else {
-            tempfile::Builder::new().prefix("n").tempdir().unwrap()
-        };
+        // A local assembly reads a payload's written allocation by its extents, and so does the
+        // cut of any node's root drive.
+        let dir = extent_dir("n");
         let devices = dir.path().join("devices");
         fs::create_dir_all(&devices).unwrap();
         let backings = Arc::new(FakeBackings {

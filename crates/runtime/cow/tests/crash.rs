@@ -17,6 +17,7 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::time::Duration;
 
 use agentrun_block_sys::ExtentCopy;
 use agentrun_cow::delta::{
@@ -31,6 +32,8 @@ use agentrun_cow::{
 const B: usize = BLOCK as usize;
 const BLOCKS: u64 = 48;
 const SIZE: u64 = BLOCKS * BLOCK;
+/// How long an open waits for the writer's lock: a node's writer open waits as long.
+const LOCK_WAIT: Duration = Duration::from_secs(1);
 
 /// The calls a process may still make before it dies; negative for no limit.
 #[derive(Debug)]
@@ -151,9 +154,15 @@ struct Disk {
     base: Vec<u8>,
 }
 
+/// A scratch directory on a filesystem that maps a file's extents: a writer that allocates ahead
+/// reads its written allocation by them.
+fn extent_dir() -> tempfile::TempDir {
+    tempfile::tempdir_in(agentrun_block_sys::test_support::extent_scratch_root().unwrap()).unwrap()
+}
+
 impl Disk {
     fn new(allocate_ahead: u8, payload_cache: PayloadCache) -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = extent_dir();
         let mut base = vec![0u8; SIZE as usize];
         for block in 0..BLOCKS {
             base[block as usize * B..(block as usize + 1) * B].fill(base_byte(block));
@@ -181,11 +190,15 @@ impl Disk {
         self.dir.path().join("drive-0.cow")
     }
 
+    /// Opens the drive as a process that starts after the last one died: waiting for the
+    /// writer's lock as a node's open does, since the kernel may release a closed descriptor's
+    /// lock a moment after its close returns. A writer the test leaks still fails the open.
     fn open(&self, budget: &Arc<Budget>) -> CowEngine {
         CowEngine::open(
             &self.dir.path().join("drive"),
             EngineOptions {
                 factory: Arc::new(CrashFactory(budget.clone())),
+                lock_wait: LOCK_WAIT,
                 ..EngineOptions::default()
             },
         )

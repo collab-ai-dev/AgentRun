@@ -52,8 +52,10 @@ const OFFERS_OPEN: usize = 8;
 const ENVELOPE: usize = 4 << 10;
 /// The kernel's clock ticks a second, for `/proc` CPU times.
 const TICKS: u64 = 100;
-/// A page, for `/proc/<pid>/stat`'s resident pages.
+/// A page, for the resident pages of `/proc/<pid>/stat` and `/proc/<pid>/statm`.
 const PAGE: u64 = agentrun_sentry_memory::PAGE_BYTES;
+/// The bytes of a `/proc/<pid>/statm` read: its seven numbers.
+const STATM_MOST: usize = 128;
 
 /// Where a look reads.
 #[derive(Clone, Debug)]
@@ -746,7 +748,10 @@ impl Sampler {
     }
 
     /// The largest and the busiest processes, largest first; the processes and threads read,
-    /// and whether more were there than a sample reads.
+    /// and whether more were there than a sample reads. The walk ranks each process by the
+    /// resident pages of its `stat`, one read a process; a row of the list then takes them from
+    /// its `statm`, whose count the kernel sums across CPUs (a guest of many vCPUs reads `stat`
+    /// short by tens of MiB), and keeps the `stat` count where the process is gone.
     fn processes(
         &mut self,
         paths: &DiagnosticsPaths,
@@ -798,8 +803,7 @@ impl Sampler {
                 chosen.push(index);
             }
         }
-        chosen.sort_by_key(|index| std::cmp::Reverse(stats[*index].0.rss_bytes));
-        let top = chosen
+        let mut top: Vec<DiagnosticProcess> = chosen
             .into_iter()
             .map(|index| {
                 let (stat, used) = &stats[index];
@@ -809,7 +813,7 @@ impl Sampler {
                     ppid: stat.ppid,
                     state: stat.state.clone(),
                     comm: stat.comm.clone(),
-                    rss_bytes: stat.rss_bytes,
+                    rss_bytes: statm_rss_bytes(&dir).unwrap_or(stat.rss_bytes),
                     cpu_ms: used.saturating_mul(1000) / TICKS,
                     threads: stat.threads,
                     oom_score_adj: std::fs::read_to_string(dir.join("oom_score_adj"))
@@ -823,6 +827,7 @@ impl Sampler {
                 }
             })
             .collect();
+        top.sort_by_key(|process| std::cmp::Reverse(process.rss_bytes));
         (top, process_count, thread_count, truncated)
     }
 }
@@ -835,6 +840,13 @@ fn read_prefix(path: &Path, most: usize) -> Vec<u8> {
         let _ = file.take(most as u64).read_to_end(&mut bytes);
     }
     bytes
+}
+
+/// The resident bytes of the process whose `/proc` directory is `dir`, from its `statm`; none
+/// where it cannot be read (the process ended).
+fn statm_rss_bytes(dir: &Path) -> Option<u64> {
+    let statm = read_prefix(&dir.join("statm"), STATM_MOST);
+    crate::guard::statm_resident_pages(&statm).map(|pages| pages.saturating_mul(PAGE))
 }
 
 /// Whether the recorder's thread looks (for tests).

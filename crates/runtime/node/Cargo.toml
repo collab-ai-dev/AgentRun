@@ -43,7 +43,7 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-agentrun-block-sys.workspace = true
+agentrun-block-sys = { workspace = true, features = ["test-support"] }
 agentrun-image-builder.workspace = true
 agentrun-vmm-ir = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true

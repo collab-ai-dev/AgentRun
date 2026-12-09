@@ -1140,8 +1140,10 @@ fn a_job_that_waited_keeps_its_place_ahead_of_one_derived_before_it() {
     // A third checkpoint now derives ahead of the others; the first's whole job waited, so it
     // goes first, and the third's waits behind the second's.
     engine.hold_startups(vec![lay(&third), lay(&first), lay(&second)]);
+    *node.remote.fill_paused.lock() = true;
     let report = engine.hydrate();
     assert_eq!((report.complete, report.started, report.waiting), (3, 1, 2));
+    node.remote.release_fills();
     settled(engine);
     let keys: Vec<String> = node
         .remote
