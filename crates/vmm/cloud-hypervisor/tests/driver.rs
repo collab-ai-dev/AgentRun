@@ -956,6 +956,44 @@ fn a_capture_refuses_what_its_vmm_left_in_the_staging_directory() {
     assert_eq!(vm.phase(), VmPhase::Running);
 }
 
+#[test]
+fn a_capture_into_a_staging_directory_seals_under_its_checkpoint_s_name() {
+    let node = node();
+    let vm = node.create(&node.linux()).unwrap();
+    let dir = node.capture_dir(".snap.tmp");
+    snapshot_of(&node, &vm, ".snap.tmp", MemoryForm::Image);
+    assert!(node.path("chain").join("snap.d0.cow").exists());
+    assert!(!node.path("chain").join("capture.d0.cow").exists());
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.join("sandbox-manifest.json")).unwrap()).unwrap();
+    assert_eq!(manifest["snapshot_dir"], "snap");
+    // A directory no hold name derives from is refused before the guest stops: nothing is
+    // sealed under a name no hold finds.
+    let api = api(&node, &vm);
+    let before = api.endpoints().len();
+    let odd = node.capture_dir(".odd");
+    let error = node
+        .driver
+        .snapshot(
+            op(),
+            &vm,
+            CaptureRequest {
+                dir: &odd,
+                memory: MemoryForm::Image,
+                deadline: Instant::now() + Duration::from_secs(10),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied);
+    assert_eq!(
+        api.endpoints().len(),
+        before,
+        "nothing was asked of the VMM"
+    );
+    assert!(!node.path("chain").join("capture.d0.cow").exists());
+    assert_eq!(fs::read_dir(&odd).unwrap().count(), 0);
+}
+
 /// Stands the writer of the guest's next memory layer in its chain directory, as the node does.
 fn stand_memory_writer(node: &Node, size: u64) -> PathBuf {
     let chain = node.path("chain");

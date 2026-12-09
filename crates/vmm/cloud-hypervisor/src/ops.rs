@@ -155,11 +155,23 @@ struct Memory {
     node_local: Option<String>,
 }
 
-fn hold_name(dir: &Path) -> String {
-    dir.file_name()
-        .map(|name| name.to_string_lossy().into_owned())
+/// The hold a capture into `dir` seals into: the checkpoint's own name, also where `dir` is the
+/// node's staging directory for it, so the node's hold finds the drives this capture cut. A
+/// directory no hold name derives from is refused before anything stops: a capture sealed
+/// under another name would be one no hold finds.
+fn hold_name(dir: &Path, operation: &'static str) -> Result<String> {
+    agentrun_chains::names::hold_of_checkpoint(dir)
         .filter(|name| !name.is_empty() && !name.starts_with('.'))
-        .unwrap_or_else(|| "capture".to_string())
+        .ok_or_else(|| {
+            DriverError::failed(
+                operation,
+                Disposition::NotApplied,
+                format!(
+                    "no hold name derives from the checkpoint directory {}",
+                    dir.display()
+                ),
+            )
+        })
 }
 
 /// Checks that the checkpoint directory `dir` is on the filesystem of the capture's staging
@@ -596,8 +608,9 @@ impl Inner {
     /// The VMM makes the snapshot's files in `capture/` of the VM's delta directory, lent to its
     /// account for the `vm.snapshot` alone; the node takes the directory back before it moves
     /// each file into the checkpoint, and keeps a file only where it is regular, has one link and
-    /// is the VMM's ([`capture_dir::take`]). A VM with no delta directory, or a checkpoint on
-    /// another filesystem than it, is refused before the pause.
+    /// is the VMM's ([`capture_dir::take`]). A VM with no delta directory, a checkpoint on
+    /// another filesystem than it, or a checkpoint directory no hold name derives from, is
+    /// refused before the pause.
     pub(crate) fn capture(
         &self,
         vm: &ChVm,
@@ -605,6 +618,7 @@ impl Inner {
         form: CaptureForm,
     ) -> Result<Capture> {
         let operation = form.operation();
+        let hold = hold_name(request.dir, operation)?;
         match vm.phase() {
             VmPhase::Running | VmPhase::Suspended => {}
             phase => {
@@ -734,7 +748,6 @@ impl Inner {
                 owner.is_some(),
             )
             .map_err(|error| DriverError::io(operation, Disposition::StillRunning, error))?;
-            let hold = hold_name(request.dir);
             let mut disks = Vec::with_capacity(drives.len());
             for (slot, drive) in &drives {
                 let mut updater = LocalCowUpdater::new(
@@ -864,6 +877,8 @@ impl Inner {
         drives: &[(DriveSlot, Drive)],
         memory: &Memory,
     ) -> Result<()> {
+        // Derived before the capture stopped anything, so it answers here.
+        let hold = hold_name(request.dir, form.operation())?;
         let owner = vm.manifest();
         let spec = description.spec();
         let mut writable_disks = Vec::new();
@@ -871,7 +886,7 @@ impl Inner {
         let mut scratch = Vec::new();
         for (slot, drive) in drives {
             let name = if form == CaptureForm::Resumes {
-                sealed_name(&hold_name(request.dir), drive.index(), None)
+                sealed_name(&hold, drive.index(), None)
             } else {
                 drive.writer_name().unwrap_or_default()
             };
@@ -923,7 +938,7 @@ impl Inner {
             format_key: self.format_key.clone(),
             template: owner.template.clone(),
             agent_version: spec.tools.agent_wire.to_string(),
-            snapshot_dir: hold_name(request.dir),
+            snapshot_dir: hold,
             shape: CompatibilityShape::of(description),
             rootfs_backing,
             writable_disks,
