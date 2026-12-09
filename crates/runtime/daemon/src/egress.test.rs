@@ -182,15 +182,20 @@ fn a_worker_refuses_settings_it_cannot_read() {
     assert!(refused.is_err());
 }
 
-/// A launcher that records the units it was asked to start and stop.
+/// A launcher that records the units it was asked to start and stop, and refuses to start one
+/// while `refuse` is set.
 #[derive(Debug, Default)]
 struct Recorded {
     started: parking_lot::Mutex<Vec<WorkerUnit>>,
     stopped: parking_lot::Mutex<Vec<String>>,
+    refuse: std::sync::atomic::AtomicBool,
 }
 
 impl super::WorkerLauncher for std::sync::Arc<Recorded> {
     fn start(&self, unit: &WorkerUnit) -> crate::Result<()> {
+        if self.refuse.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(crate::DaemonError::refused("the service manager refused"));
+        }
         self.started.lock().push(unit.clone());
         Ok(())
     }
@@ -201,30 +206,65 @@ impl super::WorkerLauncher for std::sync::Arc<Recorded> {
     }
 }
 
-#[test]
-fn the_supervisor_retains_the_executable_and_starts_its_groups_as_transient_units() {
-    let dir = tempfile::tempdir().unwrap();
+/// A node's configuration under `dir` with two spare groups, and its installed executable.
+fn workers_under(dir: &Path) -> (NodeConfiguration, PathBuf) {
     let mut configuration = configuration();
-    configuration.node.system_dir = dir.path().join("system");
-    configuration.node.run_dir = dir.path().join("run");
+    configuration.node.system_dir = dir.join("system");
+    configuration.node.run_dir = dir.join("run");
     configuration.network.native.workers.spare_groups = 2;
-    let deny = dir.path().join("deny.txt");
+    let deny = dir.join("deny.txt");
     std::fs::write(&deny, b"10.0.0.0/8\n").unwrap();
     configuration.network.deny_always_file = Some(deny);
     configuration.network.internal_allow_file = None;
-    let source = dir.path().join("agentrund");
+    let source = dir.join("agentrund");
     std::fs::write(&source, b"the executable").unwrap();
+    (configuration, source)
+}
+
+fn first_group(
+    configuration: &NodeConfiguration,
+    source: &Path,
+    recorded: &std::sync::Arc<Recorded>,
+) -> crate::Result<(agentrun_node::egress::EgressSupervisor, super::FirstGroup)> {
+    let launcher = super::UnitLauncher::new(configuration.clone(), std::sync::Arc::clone(recorded));
+    super::first_group(configuration, source, std::sync::Arc::new(launcher))
+}
+
+fn execution(generation: u64) -> agentrun_node::egress::ExecutionKey {
+    agentrun_node::egress::ExecutionKey {
+        epoch: 1,
+        sandbox: agentrun_identity::SandboxId::parse(
+            "ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6",
+        )
+        .unwrap(),
+        generation,
+    }
+}
+
+#[test]
+fn a_start_retains_the_executable_and_starts_one_group_as_a_transient_unit_before_it_is_ready() {
+    let dir = tempfile::tempdir().unwrap();
+    let (configuration, source) = workers_under(dir.path());
     let recorded = std::sync::Arc::new(Recorded::default());
-    let launcher =
-        super::UnitLauncher::new(configuration.clone(), std::sync::Arc::clone(&recorded));
-    let supervisor = super::supervisor(&configuration, &source, std::sync::Arc::new(launcher));
-    let version = supervisor.active();
-    assert!(
-        version.is_none(),
-        "a version is a candidate until it prepares a group"
-    );
-    assert_eq!(supervisor.prepare_all(), 2);
+    let (supervisor, first) = first_group(&configuration, &source, &recorded).unwrap();
+    assert_eq!((first.taken, first.started), (0, true));
+    assert!(first.retained <= first.took);
     let version = supervisor.active().unwrap();
+    assert_eq!(
+        recorded.started.lock().len(),
+        1,
+        "one group before the node is ready, not every spare"
+    );
+    assert!(
+        supervisor.has_place(),
+        "a networked create admitted at once finds a place"
+    );
+    assert_eq!(
+        supervisor.prepare_all(),
+        1,
+        "the other spare group is prepared off the start's path"
+    );
+    assert!(supervisor.assign(execution(1)).is_ok());
     let started = recorded.started.lock().clone();
     assert_eq!(started.len(), 2);
     for unit in &started {
@@ -253,6 +293,49 @@ fn the_supervisor_retains_the_executable_and_starts_its_groups_as_transient_unit
     // Retained again, the executable and the version are the same ones.
     let again = super::retain(&configuration, &source).unwrap();
     assert_eq!(again, version);
+}
+
+#[test]
+fn a_restart_whose_groups_are_taken_back_starts_none_before_it_is_ready() {
+    let dir = tempfile::tempdir().unwrap();
+    let (configuration, source) = workers_under(dir.path());
+    let recorded = std::sync::Arc::new(Recorded::default());
+    let (before, _) = first_group(&configuration, &source, &recorded).unwrap();
+    assert_eq!(before.prepare_all(), 1);
+    drop(before);
+    let (again, first) = first_group(&configuration, &source, &recorded).unwrap();
+    assert_eq!((first.taken, first.started), (2, false));
+    assert_eq!(recorded.started.lock().len(), 2, "no unit started again");
+    assert!(again.assign(execution(1)).is_ok());
+}
+
+#[test]
+fn a_start_whose_first_group_does_not_start_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (configuration, source) = workers_under(dir.path());
+    let recorded = std::sync::Arc::new(Recorded::default());
+    recorded
+        .refuse
+        .store(true, std::sync::atomic::Ordering::Release);
+    assert!(first_group(&configuration, &source, &recorded).is_err());
+    assert!(recorded.started.lock().is_empty());
+    // The record of the group that did not start is gone: the next start takes nothing back.
+    recorded
+        .refuse
+        .store(false, std::sync::atomic::Ordering::Release);
+    let (supervisor, first) = first_group(&configuration, &source, &recorded).unwrap();
+    assert_eq!((first.taken, first.started), (0, true));
+    assert!(supervisor.assign(execution(1)).is_ok());
+}
+
+#[test]
+fn a_start_with_no_executable_and_no_group_taken_back_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (configuration, source) = workers_under(dir.path());
+    std::fs::remove_file(&source).unwrap();
+    let recorded = std::sync::Arc::new(Recorded::default());
+    assert!(first_group(&configuration, &source, &recorded).is_err());
+    assert!(recorded.started.lock().is_empty());
 }
 
 #[test]

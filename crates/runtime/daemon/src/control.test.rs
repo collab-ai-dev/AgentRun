@@ -197,8 +197,14 @@ fn the_development_profile_starts_is_ready_serves_health_and_stops() {
     assert!(
         seen[..ready]
             .iter()
-            .any(|message| message.contains("STATUS=control 7/27")),
+            .any(|message| message.contains("STATUS=control 7/28")),
         "{seen:?}"
+    );
+    assert!(
+        seen[..ready]
+            .iter()
+            .any(|message| message.contains("prepare the first egress worker group")),
+        "the node is ready once a networked create finds a group: {seen:?}"
     );
 }
 

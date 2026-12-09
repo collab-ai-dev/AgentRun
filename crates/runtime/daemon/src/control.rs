@@ -65,6 +65,7 @@ pub const START_ORDER: &[Step] = &[
     not_composed("load the range identity, claim the hydration directory"),
     step("build the engine and the mount plane"),
     not_composed("build the ticket signer and the tenant state"),
+    step("prepare the first egress worker group"),
     step("bind the control listener and send READY=1"),
     step("serve"),
     step("take inventory"),
@@ -904,6 +905,18 @@ impl<B: Backend> ControlProcess<B> {
         })
         .await
         .map_err(|error| DaemonError::refused(format!("the store's opening ended: {error}")))??;
+        // The first egress worker group is prepared while the start goes on: retaining the
+        // executable and starting the group overlap the steps up to the one that waits for it.
+        let first_group = worker_source.map(|source| {
+            let configuration = configuration.clone();
+            tokio::task::spawn_blocking(move || {
+                let launcher = crate::egress::UnitLauncher::new(
+                    configuration.clone(),
+                    crate::egress::SystemdRun,
+                );
+                crate::egress::first_group(&configuration, &source, Arc::new(launcher))
+            })
+        });
 
         progress.enter("probe the host capabilities");
         let qualified = {
@@ -1100,6 +1113,31 @@ impl<B: Backend> ControlProcess<B> {
             }))
             .map_err(|_| DaemonError::refused("the watchdog's verdict was set twice"))?;
 
+        progress.enter("prepare the first egress worker group");
+        // A node takes no networked create before an egress worker group of its active version
+        // has a place: the supervisor is attached with one, before the node is ready.
+        let egress = match first_group {
+            Some(preparing) => {
+                let waited = std::time::Instant::now();
+                let (supervisor, _) = preparing.await.map_err(|error| {
+                    DaemonError::refused(format!(
+                        "the first egress worker group's preparation ended: {error}"
+                    ))
+                })??;
+                tracing::info!(
+                    waited_ms = u64::try_from(waited.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    "the start waited for the first egress worker group"
+                );
+                Some(Arc::new(supervisor))
+            }
+            None => None,
+        };
+        if let (Some(native), Some(supervisor)) = (&native, &egress) {
+            native.attach_supervisor(Arc::clone(supervisor));
+            // The group's feed is dialled now, not at the next maintenance pass.
+            native.feeds().maintain();
+        }
+
         progress.enter("bind the control listener and send READY=1");
         let mut api_settings = NodeApiSettings {
             version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -1259,19 +1297,9 @@ impl<B: Backend> ControlProcess<B> {
             engine.clone(),
             draining.clone(),
         ));
-        let egress = worker_source.map(|source| {
-            let launcher =
-                crate::egress::UnitLauncher::new(configuration.clone(), crate::egress::SystemdRun);
-            let supervisor = Arc::new(crate::egress::supervisor(
-                &configuration,
-                &source,
-                Arc::new(launcher),
-            ));
-            tokio::spawn(prepare_workers(Arc::clone(&supervisor), draining.clone()));
-            supervisor
-        });
-        if let (Some(native), Some(supervisor)) = (&native, &egress) {
-            native.attach_supervisor(Arc::clone(supervisor));
+        // The other spare groups, and a version offered later, are prepared off the start's path.
+        if let Some(supervisor) = &egress {
+            tokio::spawn(prepare_workers(Arc::clone(supervisor), draining.clone()));
         }
         Ok(ControlProcess {
             engine,

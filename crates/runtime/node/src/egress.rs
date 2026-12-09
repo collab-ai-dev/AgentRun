@@ -233,6 +233,21 @@ impl EgressSupervisor {
         self.state.lock().active.clone()
     }
 
+    /// Whether an execution placed now finds a place: a prepared group of the active version
+    /// has room. What a node needs before it takes a networked create.
+    pub fn has_place(&self) -> bool {
+        let state = self.state.lock();
+        let Some(active) = &state.active else {
+            return false;
+        };
+        let max = self.settings.max_executions.max(1);
+        state.groups.values().any(|group| {
+            group.state == GroupState::Prepared
+                && group.record.version == active.version
+                && group.executions.len() < max
+        })
+    }
+
     /// Takes a place for `execution` in a prepared group of the active version; memory alone.
     pub fn assign(&self, execution: ExecutionKey) -> Result<Uuid, AssignRefusal> {
         let mut state = self.state.lock();
