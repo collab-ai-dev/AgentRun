@@ -68,13 +68,10 @@ fn lifecycle_cell() -> Result<Cell, String> {
 }
 
 fn e2b_sdk() -> Outcome {
-    let python = std::env::var("AGENTRUN_E2B_SDK_PYTHON").ok().or_else(|| {
-        let home = std::env::var("HOME").ok()?;
-        let cached = format!("{home}/.cache/agentrun/e2b-sdk/2.26.0/venv/bin/python");
-        std::path::Path::new(&cached).exists().then_some(cached)
-    });
-    let Some(python) = python else {
-        return Err("the pinned E2B SDK is not installed: set AGENTRUN_E2B_SDK_PYTHON (the verification script's e2b-conformance gate builds it)".to_owned());
+    // The verification script builds the pinned SDK's environment and names its interpreter.
+    let Some(python) = std::env::var_os("AGENTRUN_E2B_SDK_PYTHON").filter(|path| !path.is_empty())
+    else {
+        return Err("no pinned E2B SDK: set AGENTRUN_E2B_SDK_PYTHON to its environment's interpreter (the verification script's tests and e2b-conformance gates build it and set it)".to_owned());
     };
     let cell = cell(1, 1)?;
     // The facade starts only a registered template whose start runs the SDK daemon, on the
