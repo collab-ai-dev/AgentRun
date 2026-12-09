@@ -18,40 +18,129 @@ fn set(slots: &[(u32, u64, u64)], written: &[(usize, u64)]) -> DirtySet {
     }
 }
 
+/// A step a proof took on its VM.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Step {
+    Run(Duration),
+    Harvest,
+}
+
+/// A VM whose harvests answer `sets` in order, then sets with no written page.
+struct FakeVm {
+    sets: std::collections::VecDeque<DirtySet>,
+    steps: Vec<Step>,
+}
+
+impl FakeVm {
+    /// Harvests that find `written` pages each, in order.
+    fn finding(written: &[u64]) -> FakeVm {
+        let sets = written
+            .iter()
+            .map(|&count| {
+                let pages: Vec<(usize, u64)> = (0..count).map(|page| (0, page)).collect();
+                set(&[(0, 0, 128 * MIB)], &pages)
+            })
+            .collect();
+        FakeVm {
+            sets,
+            steps: Vec::new(),
+        }
+    }
+
+    /// The windows of [`ROUND_RUN`] the guest ran after its first harvest.
+    fn windows(&self) -> usize {
+        let first = self
+            .steps
+            .iter()
+            .position(|step| *step == Step::Harvest)
+            .unwrap_or(self.steps.len());
+        self.steps[first..]
+            .iter()
+            .filter(|step| **step == Step::Run(ROUND_RUN))
+            .count()
+    }
+}
+
+impl HarvestedVm for FakeVm {
+    fn run(&mut self, time: Duration) {
+        self.steps.push(Step::Run(time));
+    }
+
+    fn harvest(&mut self) -> Result<DirtySet, String> {
+        self.steps.push(Step::Harvest);
+        Ok(self
+            .sets
+            .pop_front()
+            .unwrap_or_else(|| set(&[(0, 0, 128 * MIB)], &[])))
+    }
+}
+
 #[test]
-fn two_harvests_with_written_pages_over_the_guest_s_memory_hold() {
-    let first = set(&[(0, 0, 128 * MIB)], &[(0, 1), (0, 2), (0, 300)]);
-    let second = set(&[(0, 0, 128 * MIB)], &[(0, 2)]);
-    let found = harvests_verdict(&first, &second, 128 * MIB).unwrap();
-    assert!(found.contains("3 pages written while it ran"), "{found}");
-    assert!(found.contains("then 1 at its pause"), "{found}");
+fn a_harvest_with_written_pages_over_the_guest_s_memory_holds() {
+    let one = set(&[(0, 0, 128 * MIB)], &[(0, 1), (0, 2), (0, 300)]);
+    let found = harvest_verdict(&one, 128 * MIB).unwrap();
+    assert!(found.ends_with("over 1 slots: 3 pages written"), "{found}");
     // Memory split into slots is covered whole.
     let split = set(&[(0, 0, 64 * MIB), (1, 4 << 30, 64 * MIB)], &[(1, 0)]);
-    assert!(harvests_verdict(&split, &split, 128 * MIB).is_ok());
+    assert!(harvest_verdict(&split, 128 * MIB).is_ok());
 }
 
 #[test]
-fn a_harvest_without_written_pages_fails_the_proof() {
-    let written = set(&[(0, 0, 128 * MIB)], &[(0, 1)]);
+fn a_harvest_without_written_pages_or_short_of_the_memory_fails_the_proof() {
     let empty = set(&[(0, 0, 128 * MIB)], &[]);
-    let why = harvests_verdict(&empty, &written, 128 * MIB).unwrap_err();
-    assert!(why.contains("first harvest"), "{why}");
-    let why = harvests_verdict(&written, &empty, 128 * MIB).unwrap_err();
-    assert!(why.contains("second harvest"), "{why}");
+    let why = harvest_verdict(&empty, 128 * MIB).unwrap_err();
+    assert!(why.contains("holds no written page"), "{why}");
+    let short = set(&[(0, 0, 64 * MIB)], &[(0, 1)]);
+    let why = harvest_verdict(&short, 128 * MIB).unwrap_err();
+    assert!(why.contains("cover"), "{why}");
 }
 
 #[test]
-fn harvests_of_other_slots_or_short_of_the_memory_fail_the_proof() {
-    let one = set(&[(0, 0, 128 * MIB)], &[(0, 1)]);
-    let other = set(&[(1, 0, 128 * MIB)], &[(0, 1)]);
-    let why = harvests_verdict(&one, &other, 128 * MIB).unwrap_err();
-    assert!(why.contains("different memory slots"), "{why}");
-    let mut paged = one.clone();
-    paged.page_size = 8192;
-    assert!(harvests_verdict(&one, &paged, 128 * MIB).is_err());
-    let short = set(&[(0, 0, 64 * MIB)], &[(0, 1)]);
-    let why = harvests_verdict(&short, &short, 128 * MIB).unwrap_err();
-    assert!(why.contains("cover"), "{why}");
+fn a_started_guest_is_harvested_once_at_once() {
+    let mut vm = FakeVm::finding(&[3]);
+    let found = one_harvest_of(&mut vm, Duration::ZERO, 128 * MIB).unwrap();
+    assert!(found.ends_with("3 pages written"), "{found}");
+    assert_eq!(vm.steps, vec![Step::Run(Duration::ZERO), Step::Harvest]);
+}
+
+#[test]
+fn a_guest_whose_harvest_names_nothing_is_harvested_again_until_its_writes_show() {
+    let mut vm = FakeVm::finding(&[0, 0, 5]);
+    let found = one_harvest_of(&mut vm, ROUND_RUN, 128 * MIB).unwrap();
+    assert!(found.contains("5 pages written"), "{found}");
+    assert!(found.ends_with("after 2 more windows of 100 ms"), "{found}");
+    assert_eq!(
+        vm.steps,
+        vec![
+            Step::Run(ROUND_RUN),
+            Step::Harvest,
+            Step::Run(ROUND_RUN),
+            Step::Harvest,
+            Step::Run(ROUND_RUN),
+            Step::Harvest,
+        ]
+    );
+}
+
+#[test]
+fn a_guest_that_never_writes_fails_the_proof_within_its_windows() {
+    let mut vm = FakeVm::finding(&[]);
+    let why = one_harvest_of(&mut vm, Duration::ZERO, 128 * MIB).unwrap_err();
+    assert!(why.contains("holds no written page"), "{why}");
+    assert_eq!(vm.windows(), WRITE_WINDOWS as usize);
+    assert_eq!(vm.steps.last(), Some(&Step::Harvest));
+    // About 2 s of windows at most.
+    assert!(ROUND_RUN * WRITE_WINDOWS <= Duration::from_secs(2));
+}
+
+#[test]
+fn a_harvest_is_taken_again_only_without_writes_and_within_the_windows() {
+    let empty = set(&[(0, 0, 128 * MIB)], &[]);
+    let written = set(&[(0, 0, 128 * MIB)], &[(0, 9)]);
+    assert!(harvest_again(&empty, 0));
+    assert!(harvest_again(&empty, WRITE_WINDOWS - 1));
+    assert!(!harvest_again(&empty, WRITE_WINDOWS));
+    assert!(!harvest_again(&written, 0));
 }
 
 #[test]

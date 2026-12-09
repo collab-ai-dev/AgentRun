@@ -403,7 +403,7 @@ fn lines(requests: &Mutex<Vec<Request>>) -> Vec<String> {
 }
 
 #[test]
-fn the_rounds_proof_harvests_a_running_then_a_paused_tracked_guest() {
+fn the_rounds_proof_harvests_a_tracked_guest_once_right_after_its_start() {
     let runtime = runtime();
     let dir = tempfile::tempdir().unwrap();
     let requests = serve_fake(dir.path(), true);
@@ -417,7 +417,7 @@ fn the_rounds_proof_harvests_a_running_then_a_paused_tracked_guest() {
         runtime.handle(),
     )
     .unwrap();
-    assert!(found.contains("2 pages written while it ran"), "{found}");
+    assert!(found.ends_with("2 pages written"), "{found}");
     assert_eq!(
         lines(&requests),
         [
@@ -426,23 +426,20 @@ fn the_rounds_proof_harvests_a_running_then_a_paused_tracked_guest() {
             "PUT /drives/tools",
             "PUT /actions",
             "PUT /dirty-pages/harvest",
-            "PATCH /vm",
-            "PUT /dirty-pages/harvest",
         ]
     );
     let requests = requests.lock().clone();
     assert_eq!(requests[0].body["track_dirty_pages"], true);
     assert_eq!(requests[0].body["mem_size_mib"], 128);
     assert_eq!(requests[2].body["is_read_only"], true);
-    // Each harvest names the lent set beside the VMM, as a round names it in a run directory.
+    // The harvest names the lent set beside the VMM, as a round names it in a run directory.
     assert_eq!(requests[4].body["bitmap_path"], "round-set/set");
-    assert_eq!(requests[5].body["state"], "Paused");
     // The lent directory is gone after.
     assert!(!dir.path().join("round-set").exists());
 }
 
 #[test]
-fn a_rounds_proof_whose_harvests_find_no_written_page_fails() {
+fn a_rounds_proof_whose_harvest_finds_no_written_page_fails() {
     let runtime = runtime();
     let dir = tempfile::tempdir().unwrap();
     let requests = serve_fake(dir.path(), false);
@@ -459,7 +456,10 @@ fn a_rounds_proof_whose_harvests_find_no_written_page_fails() {
     // Without a tools drive the guest boots the bare kernel.
     let requests = requests.lock().clone();
     assert!(!requests.iter().any(|r| r.line == "PUT /drives/tools"));
-    assert_eq!(requests[1].body["boot_args"], "console=off panic=0");
+    assert_eq!(
+        requests[1].body["boot_args"],
+        "console=off panic=0 i8042.dumbkbd"
+    );
 }
 
 #[test]
@@ -504,8 +504,6 @@ fn the_pagemap_proof_restores_on_pagemap_and_starts_the_dirty_log_paused() {
                 "PUT /written-pages",
                 "PUT /snapshot/load",
                 "PUT /dirty-pages/harvest",
-                "PATCH /vm",
-                "PUT /dirty-pages/harvest",
                 "PUT /written-pages",
                 "PUT /snapshot/load",
                 "PUT /written-pages",
@@ -515,8 +513,8 @@ fn the_pagemap_proof_restores_on_pagemap_and_starts_the_dirty_log_paused() {
         assert_eq!(requests[6].body["source"], "pagemap");
         assert_eq!(requests[7].body["track_dirty_pages"], true);
         assert_eq!(requests[7].body["resume_vm"], true);
-        assert_eq!(requests[12].body["resume_vm"], false);
-        assert_eq!(requests[13].body["source"], "dirty_log");
+        assert_eq!(requests[10].body["resume_vm"], false);
+        assert_eq!(requests[11].body["source"], "dirty_log");
     }
     // The snapshot's files are gone after.
     assert!(!dir.path().join("proof.vmstate").exists());

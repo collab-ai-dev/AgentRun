@@ -86,6 +86,12 @@ fn the_hotplug_guest_keeps_a_process_alive_on_the_tools_root() {
     );
     assert!(kernel.contains("init=/agentrun/bin/sh"), "{kernel}");
     assert!(init.starts_with("-c \"") && init.ends_with('"'), "{init}");
+    // The keyboard probe would hold the boot idle where a proof times its harvests.
+    assert!(kernel.starts_with(PROBE_BOOT_ARGS), "{kernel}");
+    assert!(
+        PROBE_BOOT_ARGS.contains("i8042.dumbkbd"),
+        "{PROBE_BOOT_ARGS}"
+    );
 }
 
 #[test]
