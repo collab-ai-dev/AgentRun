@@ -25,6 +25,13 @@ pub use agentrun_chains::round_owned::ROUND_MEMORY_FILE as ROUND_MEMORY;
 /// The directory of the node's publication store under its artifact root.
 const PUBLISHED_DIR: &str = "published";
 
+/// The directory whose filesystem the start probes for holes in place of `dir`: `dir` itself, or,
+/// before the node's first capture makes it, its nearest existing ancestor, where that capture
+/// will make it.
+fn holes_probe_dir(dir: &Path) -> &Path {
+    dir.ancestors().find(|path| path.is_dir()).unwrap_or(dir)
+}
+
 /// The orders of a running handoff's rounds, into the node's publication store.
 #[derive(Clone, Debug)]
 pub struct RoundEncoder {
@@ -50,6 +57,7 @@ impl RoundEncoder {
     /// file's holes page by page. A round whose backend names the pages it copied needs no such
     /// filesystem; one whose backend names none extends the chain only on one.
     pub fn report_holes(dir: &Path) {
+        let dir = holes_probe_dir(dir);
         match agentrun_publication::memory::shows_holes(dir) {
             Ok(true) => {
                 tracing::debug!(dir = %dir.display(), "the rounds' filesystem shows holes page by page");
