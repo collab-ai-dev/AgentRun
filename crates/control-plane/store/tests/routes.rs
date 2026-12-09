@@ -2099,6 +2099,22 @@ async fn templates_are_registered_read_distributed_and_deleted_by_version() {
     )
     .await
     .refused(404, "not_found");
+    // A settled form is refused at a level that does not hold what it is made from.
+    for (level, flat_disk, flat_memory) in [
+        (json!("hot"), true, false),
+        (json!("head"), true, false),
+        (json!(null), true, false),
+        (json!("disk"), false, true),
+        (json!("hot"), false, true),
+    ] {
+        h.put(
+            &format!("/internal/v1/templates/{t}/base/distribution"),
+            API,
+            json!({"reader": t, "distribution": level, "flat_disk": flat_disk, "flat_memory": flat_memory}),
+        )
+        .await
+        .refused(400, "invalid_request");
+    }
     h.delete(&format!("/internal/v1/templates/{t}/base?version=2"), API)
         .await
         .refused(409, "lifecycle_conflict");

@@ -269,6 +269,67 @@ fn a_key_inserted_first_is_contended_and_nothing_of_the_transaction_stays() {
     assert_eq!(read(&db, |tx| tx.count(Table::Tenants, &[])).unwrap(), 1);
 }
 
+/// The database itself refuses a row that breaks a table's check, whatever wrote it, and keeps
+/// nothing of the transaction: a template name's settled form at a level that cannot hold it.
+#[test]
+fn a_row_that_breaks_a_check_is_refused_and_nothing_of_the_transaction_stays() {
+    let db = SqliteDatabase::open_in_memory(clock()).unwrap();
+    let name = |name: &str, level: Option<&str>, disk: i64, memory: i64| {
+        Row::new(
+            Table::TemplateNames,
+            vec![
+                Value::text("t0a1b2c3"),
+                Value::text(name),
+                Value::opt_text(level),
+                Value::Int(disk),
+                Value::Int(memory),
+            ],
+        )
+        .unwrap()
+    };
+    let kept = [
+        (Some("disk"), 1, 0),
+        (Some("full"), 1, 1),
+        (Some("hot"), 0, 0),
+        (None, 0, 0),
+    ];
+    for (i, (level, disk, memory)) in kept.into_iter().enumerate() {
+        write(&db, |tx| {
+            tx.insert(&name(&format!("kept-{i}"), level, disk, memory))
+        })
+        .unwrap();
+    }
+    let refused = [
+        (Some("hot"), 1, 0),
+        (Some("head"), 1, 0),
+        (None, 1, 0),
+        (Some("disk"), 0, 1),
+        (None, 0, 1),
+        (Some("full"), 2, 0),
+    ];
+    for (level, disk, memory) in refused {
+        let error = write(&db, |tx| {
+            tx.insert(&name("first", Some("full"), 0, 0))?;
+            tx.insert(&name("refused", level, disk, memory))
+        })
+        .unwrap_err();
+        assert!(
+            matches!(&error, StoreError::Backend { reason, .. } if reason.contains("CHECK constraint")),
+            "{level:?} {disk} {memory}: {error:?}"
+        );
+    }
+    // An update that breaks the check is refused as well.
+    let error = write(&db, |tx| tx.update(&name("kept-2", Some("hot"), 1, 0))).unwrap_err();
+    assert!(
+        matches!(&error, StoreError::Backend { reason, .. } if reason.contains("CHECK constraint")),
+        "{error:?}"
+    );
+    assert_eq!(
+        read(&db, |tx| tx.count(Table::TemplateNames, &[])).unwrap(),
+        kept.len() as i64
+    );
+}
+
 #[test]
 fn a_column_moves_in_place() {
     let db = SqliteDatabase::open_in_memory(clock()).unwrap();

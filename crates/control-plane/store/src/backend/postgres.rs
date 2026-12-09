@@ -203,6 +203,9 @@ fn create_statements(def: &TableDef) -> Vec<String> {
             target.key.join(", ")
         ));
     }
+    for check in def.checks {
+        parts.push(format!("CHECK ({})", check.condition()));
+    }
     let mut out = vec![format!("CREATE TABLE {} ({})", def.name, parts.join(", "))];
     for index in def.indexes {
         let partial = match &index.partial {
