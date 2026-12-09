@@ -493,3 +493,65 @@ fn a_part_device_s_descriptor_names_its_part_over_the_base_and_holds_its_map() {
         map
     );
 }
+
+#[tokio::test]
+async fn a_root_backing_keeps_its_image_devices_records_and_a_replacement_takes_them_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let driver = FakeDriver::new(&dir.path().join("dev"));
+    let first = table(dir.path(), Arc::clone(&driver), 1);
+    let lower = crate::records::backing::LowerSpec {
+        manifest: "image".to_owned(),
+        grants: Vec::new(),
+        recording: false,
+        decoded: None,
+    };
+    let mut spec = root_spec(dir.path(), 6, "inc-1");
+    spec.lowers = vec![lower.clone(), lower];
+    first
+        .open_rootfs(&serde_json::to_vec(&spec).unwrap())
+        .await
+        .unwrap();
+    let records_dir = first.paths().dir(&key(BackingKind::Rootfs, 6));
+    let kept = records::load::<crate::records::backing::LowerDeviceRecords>(
+        &records_dir.join(crate::records::backing::ROOT_LOWERS),
+    )
+    .record()
+    .unwrap();
+    let owner = records::load::<RootfsBackingOwner>(&records_dir.join("owner.json"))
+        .record()
+        .unwrap();
+    let ids: Vec<u32> = kept.devices.iter().map(|device| device.device_id).collect();
+    assert_eq!(
+        ids, owner.lower_devices,
+        "one record for each image, in order"
+    );
+    assert_eq!(ids.len(), 2);
+    assert_eq!(
+        owner.lower_bases,
+        ids.iter()
+            .map(|id| std::path::PathBuf::from(format!("/dev/ublkb{id}")))
+            .collect::<Vec<_>>(),
+        "the owner names each image's block device"
+    );
+    first.leave_all().await;
+
+    let second = table(dir.path(), Arc::clone(&driver), 2);
+    let recovered = second.recover().await;
+    assert_eq!(recovered.reopened.len(), 1, "{recovered:?}");
+    let resumed = driver.log.lock().lowers_resumed.clone();
+    assert_eq!(resumed.len(), 1);
+    assert_eq!(resumed[0].1, ids, "each image is taken back by its record");
+
+    // A root backing of no image keeps no such record.
+    second
+        .open_rootfs(&serde_json::to_vec(&root_spec(dir.path(), 7, "inc-1")).unwrap())
+        .await
+        .unwrap();
+    assert!(
+        !second
+            .paths()
+            .dir(&key(BackingKind::Rootfs, 7))
+            .join(crate::records::backing::ROOT_LOWERS)
+            .exists()
+    );
+}

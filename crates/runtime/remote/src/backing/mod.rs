@@ -180,6 +180,9 @@ pub struct OpenContext {
     pub events: BackingEvents,
     /// The device an earlier process served it on, for a replacement to take back.
     pub resume: Option<DeviceRecord>,
+    /// The device an earlier process served each of its lower images on, in attach order: a
+    /// replacement joins each, or takes it back.
+    pub lowers: Vec<DeviceRecord>,
 }
 
 /// A backing being served.
@@ -199,6 +202,17 @@ pub trait ServedBacking: Send + Sync + fmt::Debug {
     /// Requests or faults it holds unanswered now.
     fn in_flight(&self) -> u64 {
         0
+    }
+
+    /// Each lower image's device and block device, in attach order; none for a whole disk.
+    fn lowers(&self) -> Vec<(u32, PathBuf)> {
+        Vec::new()
+    }
+
+    /// Each lower image's device record, in attach order, which a replacement takes them back
+    /// by; none for a whole disk.
+    fn lower_records(&self) -> Vec<DeviceRecord> {
+        Vec::new()
     }
 
     /// Stops serving and takes its devices down. Blocking.

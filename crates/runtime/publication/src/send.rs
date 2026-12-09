@@ -481,6 +481,7 @@ pub fn build_root(
             size: t.size,
         }),
         toolkits,
+        image_reads: None,
         bundle: Vec::new(),
         copies,
     };

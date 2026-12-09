@@ -14,8 +14,9 @@ pub struct ContractVersion {
 }
 
 impl ContractVersion {
-    /// The remote channel's version this build speaks.
-    pub const REMOTE: ContractVersion = ContractVersion { major: 1, minor: 0 };
+    /// The remote channel's version this build speaks: minor 1 adds a root backing's recording
+    /// and decoded lower images, its image-reads document and a backing of images alone.
+    pub const REMOTE: ContractVersion = ContractVersion { major: 1, minor: 1 };
 
     /// The network channel's version this build speaks: minor 1 adds a route's `auto_resume`
     /// and its desktop devices.

@@ -38,6 +38,14 @@ pub const ROOT_PROGRESS: &str = "worker.progress.json";
 pub const ROOT_ERROR: &str = "worker.error";
 /// A root backing's read record.
 pub const ROOT_READS: &str = "worker.reads";
+/// The records of a root backing's lower image devices, one per lower in attach order.
+pub const ROOT_LOWERS: &str = "worker.lowers.json";
+
+/// The read record of a root backing's recording lower image `index` (attach order): a
+/// [`DiskReadRecord`] of at most 16,384 runs.
+pub fn lower_reads(index: usize) -> String {
+    format!("worker.image-{index}.reads")
+}
 
 /// What one object of a backing may be read as: the blob it is, and its physical copy on the
 /// durable origin.
@@ -238,6 +246,21 @@ pub struct LowerSpec {
     /// The frozen chain document of the image, as its canonical text.
     pub manifest: String,
     pub grants: Vec<Grant>,
+    /// Whether the image's device records the guest's first reads of it: a device of the
+    /// backing's own, which plays nothing back and no replacement takes back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recording: bool,
+    /// The image's decoded flat file on the node, which its device reads in place of its chain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decoded: Option<PathBuf>,
+}
+
+/// The image-reads document a root backing's images play back: its content name
+/// (`sha256:<hex>`) and its size.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageReadsRef {
+    pub digest: String,
+    pub size: u64,
 }
 
 /// A logical extent of a disk: bytes `[offset, offset + length)`.
@@ -274,9 +297,13 @@ pub struct RootfsBackingSpec {
     pub boot_hint: Vec<LogicalExtent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held_base: Option<HeldBase>,
-    /// Attach order; empty for a whole disk.
+    /// Attach order; empty for a whole disk. With an empty `manifest`, a backing of the images
+    /// alone: no root device and no `worker.reads`.
     #[serde(default)]
     pub lowers: Vec<LowerSpec>,
+    /// The image-reads document the images' shared devices play back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_reads: Option<ImageReadsRef>,
     /// The delta root the device base must be in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_root: Option<PathBuf>,
@@ -314,11 +341,21 @@ pub struct RootfsBackingOwner {
     pub block_device: PathBuf,
     /// The device's descriptor file.
     pub base: PathBuf,
+    /// Each lower image's block device, in attach order.
     #[serde(default)]
     pub lower_bases: Vec<PathBuf>,
     /// One for each lower, in order.
     #[serde(default)]
     pub lower_devices: Vec<u32>,
+}
+
+/// `worker.lowers.json`: the record of each lower image's device of a root backing, in attach
+/// order, which a replacement joins or takes back.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LowerDeviceRecords {
+    #[serde(default)]
+    pub version: RecordVersion,
+    pub devices: Vec<DeviceRecord>,
 }
 
 /// The liveness record: one count that grows only while a serving unit answers its guest.

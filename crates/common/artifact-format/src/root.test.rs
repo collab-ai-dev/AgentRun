@@ -70,6 +70,7 @@ fn root(carried: &[u8]) -> PublicationRoot {
         rootfs_base: None,
         tools: None,
         toolkits: Some(RawJson::parse(r#"{"mounts":[{"slot":1}]}"#).unwrap()),
+        image_reads: None,
         bundle: vec![SizedObject {
             name: ObjectName::Content(ObjectDigest::from_bytes(*document.as_bytes())),
             size: carried.len() as u64,
@@ -142,4 +143,118 @@ fn the_body_holds_no_newline_and_the_version_comes_first() {
     assert!(stored.starts_with(b"{\"version\":4,"));
     let decoded = PublicationRoot::decode(&stored).unwrap();
     assert_eq!(decoded.carried().next().unwrap().1, doc);
+}
+
+/// The root with an image-reads document of `reads` bytes, its copy bound.
+fn with_image_reads(mut root: PublicationRoot, reads: &[u8]) -> PublicationRoot {
+    let name = ObjectName::Content(ObjectDigest::of_bytes(reads));
+    root.image_reads = Some(SizedObject {
+        name,
+        size: reads.len() as u64,
+    });
+    root.copies.push(CopyEntry {
+        name,
+        copy: parse_hyphenated_v7(COPY).unwrap(),
+    });
+    root.copies.sort_by_key(|a| a.name);
+    root
+}
+
+#[test]
+fn a_root_names_its_image_reads_after_its_toolkits_and_binds_their_copy() {
+    let doc = br#"{"major":2}"#;
+    let root = with_image_reads(root(doc), b"{\"major\":1}");
+    let stored = root.encode(&[doc]).unwrap();
+    let text = std::str::from_utf8(PublicationRoot::decode(&stored).unwrap().body())
+        .unwrap()
+        .to_owned();
+    let toolkits = text.find("\"toolkits\":").unwrap();
+    let image_reads = text.find("\"image_reads\":{\"digest\":").unwrap();
+    let bundle = text.find("\"bundle\":").unwrap();
+    assert!(toolkits < image_reads && image_reads < bundle, "{text}");
+    assert_eq!(PublicationRoot::decode(&stored).unwrap().root(), &root);
+    assert!(root.referenced().contains(&root.image_reads.unwrap().name));
+
+    let mut unbound = root.clone();
+    let name = unbound.image_reads.unwrap().name;
+    unbound.copies.retain(|entry| entry.name != name);
+    assert_eq!(
+        unbound.encode(&[doc]).unwrap_err().refusal(),
+        Refusal::Copies
+    );
+}
+
+#[test]
+fn a_root_without_image_reads_writes_no_key() {
+    let doc = br#"{"major":2}"#;
+    let mut root = root(doc);
+    let stored = root.encode(&[doc]).unwrap();
+    let decoded = PublicationRoot::decode(&stored).unwrap();
+    let text = std::str::from_utf8(decoded.body()).unwrap();
+    assert!(!text.contains("image_reads"), "{text}");
+    assert_eq!(decoded.root().image_reads, None);
+    // Nor does a root without toolkits: the document follows the tools directly.
+    root.toolkits = None;
+    let root = with_image_reads(root, b"reads");
+    let stored = root.encode(&[doc]).unwrap();
+    let decoded = PublicationRoot::decode(&stored).unwrap();
+    let text = std::str::from_utf8(decoded.body()).unwrap();
+    assert!(text.contains("\"tools\":null,\"image_reads\":{"), "{text}");
+    assert_eq!(decoded.root(), &root);
+}
+
+#[test]
+fn an_image_reads_document_is_never_bundled_nor_assigned_a_name() {
+    let doc = br#"{"major":2}"#;
+    let reads = b"{\"major\":1}";
+    let mut bundled = with_image_reads(root(doc), reads);
+    let named = bundled.image_reads.unwrap();
+    bundled.bundle.push(named);
+    let error = bundled.encode(&[doc, reads]).unwrap_err();
+    assert_eq!(error.refusal(), Refusal::Invalid);
+    assert!(error.to_string().contains("in the bundle"), "{error}");
+
+    let mut assigned = root(doc);
+    let name = ObjectName::parse("uuid7:t0a1b2c3-01a22be779c07d9d9d9d9d9d9d9d9d9e").unwrap();
+    assigned.image_reads = Some(SizedObject { name, size: 11 });
+    assigned.copies.push(CopyEntry {
+        name,
+        copy: parse_hyphenated_v7(COPY).unwrap(),
+    });
+    assigned.copies.sort_by_key(|a| a.name);
+    let error = assigned.encode(&[doc]).unwrap_err();
+    assert_eq!(error.refusal(), Refusal::Invalid);
+    assert!(
+        error.to_string().contains("not named by its content"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_reader_refuses_a_key_it_does_not_know_where_the_bundle_belongs() {
+    let doc = br#"{"major":2}"#;
+    let root = with_image_reads(root(doc), b"{\"major\":1}");
+    let stored = root.encode(&[doc]).unwrap();
+    let text = std::str::from_utf8(&stored).unwrap();
+    // Another name in the document's place.
+    let renamed = text.replacen("\"image_reads\":", "\"first_reads\":", 1);
+    assert_eq!(
+        PublicationRoot::decode(renamed.as_bytes())
+            .unwrap_err()
+            .refusal(),
+        Refusal::Key
+    );
+    // The document after the bundle, out of its order.
+    let start = text.find(",\"image_reads\":").unwrap();
+    let end = start + text[start..].find("},").unwrap() + 1;
+    let member = text[start..end].to_owned();
+    let mut moved = text.replacen(&member, "", 1);
+    let copies = moved.find(",\"copies\":").unwrap();
+    moved.insert_str(copies, &member);
+    assert_eq!(
+        PublicationRoot::decode(moved.as_bytes())
+            .unwrap_err()
+            .refusal(),
+        Refusal::Key
+    );
 }

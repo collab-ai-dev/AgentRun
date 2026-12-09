@@ -25,7 +25,7 @@ fn a_record_round_trips_and_names_its_version() {
     .unwrap();
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(
-        text.contains("\"version\":{\"major\":1,\"minor\":0}"),
+        text.contains("\"version\":{\"major\":1,\"minor\":1}"),
         "{text}"
     );
     match load::<Sample>(&path) {

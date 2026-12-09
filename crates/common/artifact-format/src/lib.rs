@@ -1,4 +1,5 @@
-//! Every portable format as data: manifests, closures, chain documents, roots, chunks, bitmaps.
+//! Every portable format as data: manifests, closures, chain documents, roots, image-reads
+//! documents, chunks, bitmaps.
 //!
 //! Each format has an encoder and a decoder that validates what it reads; none performs I/O.
 //! A document (a manifest, a disk or memory chain document) is frozen by validation and
@@ -12,6 +13,7 @@ mod chunk;
 mod disk_chain;
 mod error;
 mod frozen;
+mod image_reads;
 pub mod json;
 mod manifest;
 mod memory_chain;
@@ -30,6 +32,10 @@ pub use disk_chain::{
 };
 pub use error::{FormatError, Refusal, Result};
 pub use frozen::Frozen;
+pub use image_reads::{
+    IMAGE_READ_BLOCK, IMAGE_READS_MAJOR, ImageReads, ImageRecord, MAX_IMAGE_READS,
+    MAX_IMAGE_READS_BYTES, MAX_IMAGE_READS_IMAGES,
+};
 pub use manifest::{
     ArtifactKind, Blob, MANIFEST_VERSION, MAX_ARTIFACT_BYTES, MAX_BLOB_BYTES, MAX_BLOB_NAME_BYTES,
     MAX_BLOBS, MAX_MANIFEST_BYTES, Manifest, check_blob_name,

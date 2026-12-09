@@ -240,6 +240,7 @@ impl ServedRuns {
             boot_hint: Vec::new(),
             held_base: None,
             lowers: Vec::new(),
+            image_reads: None,
             device_root: None,
         })?;
         let content = DiskChainDocument::decode(disk.chain.manifest.as_bytes())

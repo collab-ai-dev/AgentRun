@@ -12,7 +12,8 @@
 //!   the backing's tasks, then abandons them.
 //! - At a start, every backing with records is reopened: memory backings first, then root
 //!   backings. A device that cannot be taken back ends its backing. A record that cannot be read
-//!   stays; a directory that holds a specification and no device record is removed.
+//!   stays; a directory that holds a specification and no device record is removed. A root
+//!   backing's lower images are taken back by the device records `worker.lowers.json` keeps.
 
 use std::collections::{HashMap, HashSet};
 use std::os::fd::OwnedFd;
@@ -33,10 +34,10 @@ use super::{
 use crate::clock::unix_millis;
 use crate::error::{IoSnafu, RemoteError, Result, TaskSnafu};
 use crate::records::backing::{
-    DeviceRecord, MEMORY_ARMED, MEMORY_DEVICE, MEMORY_ERROR, MEMORY_OWNER, MEMORY_PROGRESS,
-    MEMORY_SPEC, MemoryBackingOwner, MemoryBackingSpec, PART_DESCRIPTOR, PresentedMemoryDevice,
-    Progress, ROOT_BACKING, ROOT_ERROR, ROOT_OWNER, ROOT_PROGRESS, ROOT_SPEC, RootfsBacking,
-    RootfsBackingOwner, RootfsBackingSpec, TakeOver,
+    DeviceRecord, LowerDeviceRecords, MEMORY_ARMED, MEMORY_DEVICE, MEMORY_ERROR, MEMORY_OWNER,
+    MEMORY_PROGRESS, MEMORY_SPEC, MemoryBackingOwner, MemoryBackingSpec, PART_DESCRIPTOR,
+    PresentedMemoryDevice, Progress, ROOT_BACKING, ROOT_ERROR, ROOT_LOWERS, ROOT_OWNER,
+    ROOT_PROGRESS, ROOT_SPEC, RootfsBacking, RootfsBackingOwner, RootfsBackingSpec, TakeOver,
 };
 use crate::records::{self, Loaded, RecordDir, RecordVersion, RecordWaker, RecordWakes};
 
@@ -323,6 +324,7 @@ impl Backings {
                         liveness,
                         events,
                         resume: None,
+                        lowers: Vec::new(),
                     },
                 )?;
                 match this.write_memory_records(&records, &spec, id, served.as_ref()) {
@@ -410,6 +412,7 @@ impl Backings {
                         liveness,
                         events,
                         resume: None,
+                        lowers: Vec::new(),
                     },
                 )?;
                 let written = this
@@ -547,6 +550,17 @@ impl Backings {
             .device()
             .ok_or_else(|| RemoteError::refused("a root backing presents no device", true))?;
         records.write(DEVICE_RECORD, &device.record)?;
+        // Each lower image's device, which a replacement joins or takes back.
+        let lowers = served.lowers();
+        if !lowers.is_empty() {
+            records.write(
+                ROOT_LOWERS,
+                &LowerDeviceRecords {
+                    version: RecordVersion::CURRENT,
+                    devices: served.lower_records(),
+                },
+            )?;
+        }
         let owner = RootfsBackingOwner {
             version: RecordVersion::CURRENT,
             backing: id,
@@ -559,8 +573,8 @@ impl Backings {
             device_id: device.record.device_id,
             block_device: device.block_device.clone(),
             base: device.block_device,
-            lower_bases: Vec::new(),
-            lower_devices: Vec::new(),
+            lower_bases: lowers.iter().map(|(_, path)| path.clone()).collect(),
+            lower_devices: lowers.iter().map(|(id, _)| *id).collect(),
         };
         let name = spec.owner_path.file_name().map_or_else(
             || ROOT_OWNER.to_string(),
@@ -875,6 +889,7 @@ impl Backings {
                 liveness: Arc::clone(&liveness),
                 events: events.clone(),
                 resume: device,
+                lowers: Vec::new(),
             },
         );
         let served = match served {
@@ -937,6 +952,16 @@ impl Backings {
         if owner.ended {
             return Reopen::Left;
         }
+        // Each lower image's device, which the replacement joins or takes back.
+        let lowers = if spec.lowers.is_empty() {
+            Vec::new()
+        } else {
+            match records::load::<LowerDeviceRecords>(&dir.join(ROOT_LOWERS)) {
+                Loaded::Record(lowers) => lowers.devices,
+                Loaded::Absent => Vec::new(),
+                Loaded::OtherMajor(_) | Loaded::Unreadable(_) => return Reopen::Left,
+            }
+        };
         let progress = dir.join(ROOT_PROGRESS);
         let (records, liveness, events, waker) = self.reopen_parts(dir, &progress);
         let id = owner.backing;
@@ -949,6 +974,7 @@ impl Backings {
                 liveness: Arc::clone(&liveness),
                 events: events.clone(),
                 resume: Some(device),
+                lowers,
             },
         );
         let served = match served {

@@ -94,6 +94,10 @@ impl ProcessSettings {
                     max_io_bytes: narrow(device.max_io_bytes, DeviceShape::DEFAULT.max_io_bytes),
                 },
                 background_peer_first: section.remote_read.background_peer_first,
+                max_image_devices: narrow(
+                    u64::from(block.lower_device.max_devices),
+                    crate::driver::MAX_IMAGE_DEVICES,
+                ),
             },
             provider_enabled: provider.enabled,
             provider_bind: provider.bind_addr,

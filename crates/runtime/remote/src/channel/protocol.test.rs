@@ -58,5 +58,5 @@ fn only_an_opened_root_carries_a_descriptor() {
     let closed = wire::answer::Answer::Closed(wire::Closed {});
     assert!(!answer_carries_descriptor(&closed));
     let answer = envelope(closed);
-    assert_eq!(answer.version, Some(wire::Version { major: 1, minor: 0 }));
+    assert_eq!(answer.version, Some(wire::Version { major: 1, minor: 1 }));
 }
