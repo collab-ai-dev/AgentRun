@@ -8,6 +8,7 @@
 //! | Pause, resume | `vm.pause` (on failure `vm.info` must read Paused); `vm.resume` |
 //! | Capture | `vm.pause`; `vm.snapshot` into `capture/` of the VM's delta directory, lent to the VMM's account for the request, its files then moved into the checkpoint; `vm.local-cow-update` per writable drive; `vm.written-pages` where it applies; `vm.resume` unless held |
 //! | Resize | `memory.max`, `cpu.max` and the weight; `vm.resize {desired_ram}` and `vm.info` polled; `vm.rate-limit` |
+//! | Resize proofs (node start) | vCPU: no call. Memory, in a VMM spawned as a fixed VM's: `vm.create` (no disk), `vm.boot`, `vm.resize` up one step and `vm.info` polled, `vm.resize` back and `vm.info` polled; `SIGKILL` |
 //! | Devices | `vm.add-fs`; `vm.remove-device` (a 404 counts as done) and `vm.info` polled |
 //! | End | `SIGKILL`; there is no shutdown call |
 
@@ -109,6 +110,8 @@ pub(crate) struct Inner {
     pub(crate) refilling: AtomicBool,
     pub(crate) stopping: AtomicBool,
     pub(crate) survivors: FailureTracker,
+    /// What the node's start-up proofs proved: the settings' until they answer.
+    pub(crate) proofs: RwLock<agentrun_vmm_ir::HostProofs>,
 }
 
 /// The Cloud Hypervisor driver.
@@ -143,6 +146,7 @@ impl CloudHypervisorDriver {
         let templates = derived_set(&config.host_cpu_identity);
         Ok(CloudHypervisorDriver {
             inner: Arc::new(Inner {
+                proofs: RwLock::new(config.proofs),
                 advice: ReadAdvice::new(config.burst_restores_at),
                 read_ahead: agentrun_vmm_driver::read_ahead::ReadAhead::new(
                     config.burst_restores_at,
@@ -539,7 +543,7 @@ impl Inner {
 
     /// What every start checks before anything exists.
     pub(crate) fn preflight(&self, start: &StartRequest<'_>) -> Result<()> {
-        check_description(start.description, &self.matrix, &self.config.proofs)?;
+        check_description(start.description, &self.matrix, &self.proofs())?;
         start.network.check(start.description)?;
         self.templates()
             .check(&start.description.spec().cpu_template)?;
@@ -1621,7 +1625,7 @@ impl Driver for CloudHypervisorDriver {
             &request.memory,
             request.mode,
             &self.inner.matrix,
-            &self.inner.config.proofs,
+            &self.inner.proofs(),
         )?;
         let result = self.inner.restore(request);
         log_outcome("restore", op, &result);

@@ -974,8 +974,9 @@ impl<B: Backend> ControlProcess<B> {
             host: qualified.host.as_ref(),
             netns: qualified.netns.clone(),
         })?;
-        // The proofs that boot a VM (Firecracker's): each answers before the node serves.
-        if B::KIND == BackendKind::Firecracker {
+        // The proofs that boot a VM (Firecracker's and Cloud Hypervisor's): each answers
+        // before the node serves.
+        if B::KIND != BackendKind::Simulated {
             tokio::task::block_in_place(|| driver.run_start_proofs(&configuration));
         }
 

@@ -18,6 +18,8 @@
 //!   or a test's).
 //! - [`spawn`] and the Linux host: the VMM's command line, its jail, its spawn.
 //! - [`advice`]: the memory read advice of a burst of restores, and the driver's metrics.
+//! - [`resize_proof`]: the start-up proofs of a resize: the vCPU resize's facts, found with no
+//!   VM, and the memory resize proof ([`MemoryAnswer`]), which boots one.
 
 #![deny(unsafe_code)]
 
@@ -33,6 +35,7 @@ pub mod host;
 pub mod linux;
 pub mod manifest;
 mod ops;
+pub mod resize_proof;
 pub mod restore;
 pub mod rounds;
 pub mod shed;
@@ -45,6 +48,7 @@ pub use config::CloudHypervisorConfig;
 pub use driver::{CloudHypervisorDriver, OWNER_MANIFEST_VERSION, STOCK_SHAPE};
 pub use error::{ApiResult, ChError, backend_error};
 pub use ops::{LocalCowUpdater, chain_drive, chain_index};
+pub use resize_proof::MemoryAnswer;
 pub use restore::{MemoryRuns, RestoreRequest};
 pub use rounds::MemoryRounds;
 pub use vm::{ChVm, VmPhase};

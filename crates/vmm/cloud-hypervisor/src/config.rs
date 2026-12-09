@@ -61,7 +61,9 @@ pub struct CloudHypervisorConfig {
     pub host_cpu: Option<CpuTemplate>,
     /// The directory of the CPU profile files, each named by its template's digest.
     pub cpu_profile_dir: Option<PathBuf>,
-    /// What the node's start-up proofs proved.
+    /// What each VM is checked against until the node's start-up proofs answer
+    /// (`CloudHypervisorDriver::set_proofs`), which then replace it: by default nothing is
+    /// proved, so a VM that needs a proved feature is refused.
     pub proofs: HostProofs,
     /// `KVM_CAP_TSC_CONTROL`: a macOS guest needs it.
     pub tsc_control: bool,

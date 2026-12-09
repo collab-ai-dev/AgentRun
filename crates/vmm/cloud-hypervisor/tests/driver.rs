@@ -460,6 +460,10 @@ fn a_resizable_vm_is_refused_on_a_host_that_proved_no_vcpu_cgroup() {
     let error = node.create(&description).unwrap_err();
     assert_eq!(error.disposition(), Disposition::NotApplied);
     assert!(node.host.processes.lock().is_empty(), "nothing was spawned");
+    // Once the start-up proofs prove it, the same VM starts: the proofs are read at each start.
+    node.driver.set_proofs(agentrun_vmm_ir::HostProofs::ALL);
+    let vm = node.create(&description).unwrap();
+    assert_eq!(api(&node, &vm).endpoints()[0], "vm.vcpu-cgroup");
 }
 
 #[test]
