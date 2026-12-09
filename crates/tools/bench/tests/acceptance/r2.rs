@@ -199,7 +199,8 @@ fn fetched_closures(root: &std::path::Path) -> Vec<(std::path::PathBuf, Option<S
 /// disk by default: on real hardware the node that did not build its startup checkpoint lays it
 /// out, fills its memory chain whole into its hydration store and decodes it, fills its disk
 /// chain whole, fetches the closure and lays the disk out of it, then reports the checkpoint
-/// ready, and pulls the template ahead;
+/// ready, and pulls the template whole ahead (its first registration pushed it `hot`, held at
+/// its head; raised to `full`, it is wanted again);
 /// with the builder drained, a startup restore lands there over the laid-out disk, no root
 /// served, and reads the decoded image's first reads ahead.
 fn startup_distributed() -> Outcome {
@@ -306,12 +307,18 @@ fn startup_distributed() -> Outcome {
             scraped.status
         );
         eprintln!("its metrics: filled bytes {filled:?}, ready checkpoints {ready:?}");
-        // The distribution owner pulled the pushed template ahead of any create of it.
+        // The distribution owner pulled the pushed template whole ahead of any create of it: its
+        // first registration pushed it `hot`, which holds it at its head, and the `full` push
+        // made it wanted again.
         let pulled = || lines("a pushed template's pull ended");
         crate::node::until(
-            "the node that did not build the checkpoint pulls the pushed template",
+            "the node that did not build the checkpoint pulls the pushed template whole",
             Duration::from_secs(120),
-            || pulled().iter().any(|line| line.contains("end=Held")),
+            || {
+                pulled()
+                    .iter()
+                    .any(|line| line.contains("level=Full") && line.contains("end=Held"))
+            },
         )
         .map_err(|error| {
             format!(
@@ -379,9 +386,11 @@ fn startup_distributed() -> Outcome {
 }
 
 /// A template distributed `hot` on a cell of two nodes: on real hardware the node that did not
-/// build its startup checkpoint lays it out and warms its memory chain's playback plan into the
-/// sparse cache, cut at `hydration.hot_cap_bytes`; its metrics count the hot entries; with the
-/// builder drained, a startup restore lands there.
+/// build its startup checkpoint holds the template at its head, decoding nothing, lays the
+/// checkpoint out and warms its memory chain's playback plan into the sparse cache, cut at
+/// `hydration.hot_cap_bytes`; its metrics count the hot entries; with the builder drained, a
+/// startup restore lands there, maps the template's images from served devices and pulls the
+/// template in the background.
 fn startup_hot() -> Outcome {
     let cell = cell(2, 1)?;
     let (client, template) = prepare_startup(&cell)?;
@@ -404,6 +413,23 @@ fn startup_hot() -> Outcome {
             .ok_or("no node logged the build's recorded reads")?;
         let other = &cell.nodes[1 - built];
         let lines = |what: &str| other.log_lines("control", what);
+        // The distribution owner holds the pushed template at its head: nothing is decoded.
+        crate::node::until(
+            "the node that did not build the checkpoint holds the pushed template at its head",
+            Duration::from_secs(120),
+            || !lines("a pushed template is held at its head").is_empty(),
+        )
+        .map_err(|error| {
+            format!(
+                "{error}; its pulls: {:?} {:?}",
+                lines("a pushed template's pull ended"),
+                lines("a pushed template's pull failed")
+            )
+        })?;
+        eprintln!(
+            "its template pulls: {:?}",
+            lines("a pushed template's pull ended")
+        );
         let warmed = |prefix: &str| {
             lines("a hot fill ended").into_iter().any(|line| {
                 line.contains(&format!("key=\"{prefix}-sha256:"))
@@ -518,8 +544,32 @@ fn startup_hot() -> Outcome {
         Ok::<_, String>(())
     })?;
     if let Some(restorer) = restorer {
-        let prefaults = cell.nodes[restorer].log_lines("remote", "a memory device's prefault");
+        let node = &cell.nodes[restorer];
+        let prefaults = node.log_lines("remote", "a memory device's prefault");
         eprintln!("the restore's prefaults: {prefaults:?}");
+        // The template held at its head: the restore mapped its images from served devices and
+        // pulls it whole in the background.
+        let background = || {
+            node.log_lines(
+                "control",
+                "a template a restore maps from served devices is pulled in the background",
+            )
+        };
+        crate::node::until(
+            "the restore's template is pulled in the background",
+            Duration::from_secs(120),
+            || !background().is_empty(),
+        )
+        .map_err(|error| {
+            format!(
+                "{error}; its background pulls: {:?}",
+                node.log_lines(
+                    "control",
+                    "a template a restore maps from served devices was not pulled"
+                )
+            )
+        })?;
+        eprintln!("its background pulls: {:?}", background());
     }
     Ok(())
 }

@@ -14,6 +14,11 @@
 //! checkpoint does, the node holds the template's tools image, maps each image it does not hold
 //! decoded from the remote process's device of it, and pulls the template on a thread of its own,
 //! one per template. Later starts map the decoded files.
+//!
+//! A template pushed at `head` or `hot` is held at its head where such a restore would not wait
+//! for its pull: the node is told each image's chain and holds the tools files it pins, and its
+//! record is kept apart from the templates held whole, so no start resolves it; nothing is
+//! decoded. Its record goes once the template is pulled whole, or once no push names it.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -412,6 +417,98 @@ impl<D: Driver + 'static> Engine<D> {
             .iter()
             .map(|document| served_image(document, &pull.copies))
             .collect()
+    }
+
+    /// Holds the registered template of `pull` at its head, within `budget`, where a restore of
+    /// its checkpoints maps its images from the remote process's devices: the tools files it
+    /// pins, each image's chain told to the node, and its record held apart from the templates
+    /// the node holds whole, naming what the head jobs of its images read (by `source`, the
+    /// template's manifest digest, under the copies its push names). Nothing is decoded: a
+    /// restore maps the images from the devices that serve them and pulls the template in the
+    /// background, and a boot pulls it whole. Answers true where the node holds the template
+    /// whole already; false, holding nothing, where a restore would wait for the pull instead
+    /// ([`Engine::serve_images_for_restore`]).
+    pub fn hold_template_head(
+        &self,
+        pull: &TemplatePull,
+        source: &str,
+        budget: std::time::Duration,
+    ) -> Result<bool> {
+        let core = &self.core;
+        core.check_alive()?;
+        if core
+            .assembly
+            .resolve_template(&pull.template.reference)
+            .is_ok()
+        {
+            return Ok(true);
+        }
+        if self.served_images_of(pull).is_none() {
+            return Ok(false);
+        }
+        if core.gate.in_inventory() {
+            return Err(EngineError::recovering("its inventory"));
+        }
+        let deadline_ms = u64::try_from(core.now_ms())
+            .unwrap_or(0)
+            .saturating_add(u64::try_from(budget.as_millis()).unwrap_or(u64::MAX));
+        // The chains first: a startup checkpoint's lay-out finds its image records' chains.
+        let mut images = Vec::with_capacity(pull.images.len());
+        for document in &pull.images {
+            let assembly = chain_documents::record(&core.settings.data_dir, document)?;
+            images.push(chain_documents::assembly_text(&assembly));
+        }
+        hold_pool(
+            core.remote.as_ref(),
+            &core.settings.data_dir,
+            &pull.origin,
+            &pull.pool,
+            deadline_ms,
+        )?;
+        core.assembly
+            .install_template_head(
+                &pull.template,
+                crate::subsystems::TemplateHead {
+                    source: source.to_owned(),
+                    images,
+                    copies: pull.copies.clone(),
+                },
+            )
+            .map_err(|error| {
+                fault(
+                    &pull.origin,
+                    format!("the template's head is not held: {error}"),
+                )
+            })?;
+        Ok(true)
+    }
+
+    /// Whether the node holds the template `reference` at its head, or whole.
+    pub fn holds_template_head(&self, reference: &str) -> bool {
+        self.core.assembly.holds_template_head(reference) || self.holds_template(reference)
+    }
+
+    /// Lets go of the head records of the templates `kept` does not keep; answers how many went.
+    pub fn let_go_template_heads(&self, kept: &dyn Fn(&str) -> bool) -> usize {
+        let assembly = &self.core.assembly;
+        let mut gone = 0;
+        for head in assembly.template_heads() {
+            let reference = &head.template.reference;
+            if kept(reference) {
+                continue;
+            }
+            match assembly.let_go_template_head(reference) {
+                Ok(true) => {
+                    gone += 1;
+                    tracing::info!(template = %reference, "a template no longer pushed is no longer held at its head");
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(template = %reference, %error, "a template's head record was not let go");
+                }
+            }
+        }
+        gone
     }
 
     /// Pulls the template of `pull` on a thread of its own within `budget`, where no thread

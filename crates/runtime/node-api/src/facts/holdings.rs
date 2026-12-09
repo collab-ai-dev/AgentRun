@@ -1,12 +1,14 @@
 //! The node's template holdings as the fact streams state them: each template record the node
-//! holds whose identity resolves, by its reference, with its identity digest and readiness. The
-//! holdings revision starts at 0 and rises by one each time a read finds another set.
+//! holds whose identity resolves, by its reference, with its identity digest and readiness: the
+//! templates it holds whole, and those it holds at their head, stated from their head records
+//! (a template held whole states its own record). The holdings revision starts at 0 and rises by
+//! one each time a read finds another set.
 //!
 //! Each flag is computed on its own:
 //!
 //! - `encoded`, `realized` and `head` from the template's root as the engine holds it: the remote
-//!   plane's stores hold every layer of every image; the decoded store holds every image; every
-//!   image is encoded, every image is realized, or every image carries its bootstrap inline. A
+//!   plane's stores hold every layer of every image; the decoded store holds every image; each
+//!   image is encoded or realized, carries its bootstrap inline, or its head job is held. A
 //!   template the node assembled from a local root has no remote root, so every flag is false.
 //! - `hot` where the root's head is held and the push names the template at `hot` or `full` with
 //!   startup checkpoints of the node's class, each laid out here and warmed: at `hot` its wanted
@@ -15,10 +17,11 @@
 //! - `flat_disk` and `flat_memory` where the push names the template with startup checkpoints of
 //!   the node's class, each laid out here with that form settled.
 //!
-//! The records are the start assembly's, one file per template under its directory; a read
-//! lists the directory again only when its modification time moved or [`REREAD_AFTER`] passed,
-//! and computes the flags again at most every [`REFLAG_AFTER`]. What never changes of a root (its
-//! images and their chains) is kept once the node was told every image's chain.
+//! The records are the start assembly's, one file per template under its directory and under
+//! the directory of the templates held at their head beside it; a read lists them again only
+//! when the modification time of either moved or [`REREAD_AFTER`] passed, and computes the flags
+//! again at most every [`REFLAG_AFTER`]. What never changes of a root (its images and their
+//! chains) is kept once the node was told every image's chain.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -113,25 +116,29 @@ struct Known {
 
 #[derive(Debug, Default)]
 struct Cached {
-    modified: Option<SystemTime>,
+    /// The modification times of the template directory and of the head directory.
+    modified: (Option<SystemTime>, Option<SystemTime>),
     read_at: Option<Instant>,
     flagged_at: Option<Instant>,
     known: BTreeMap<String, Known>,
     holdings: Arc<Holdings>,
 }
 
-/// The holdings of the template records under one directory.
+/// The holdings of the template records under one directory, and of the head records beside it.
 #[derive(Debug)]
 pub struct TemplateHoldings {
     dir: PathBuf,
+    heads: PathBuf,
     cached: Mutex<Cached>,
 }
 
 impl TemplateHoldings {
-    /// The holdings of the records under `dir`.
+    /// The holdings of the records under `dir`, and of the head records beside it.
     pub fn new(dir: impl Into<PathBuf>) -> Self {
+        let dir = dir.into();
         TemplateHoldings {
-            dir: dir.into(),
+            heads: agentrun_node::subsystems::template_heads_dir(&dir),
+            dir,
             cached: Mutex::new(Cached::default()),
         }
     }
@@ -145,14 +152,13 @@ impl TemplateHoldings {
         source: &dyn HoldingSource,
         pushed: &dyn Fn() -> BTreeMap<String, TemplateStartups>,
     ) -> Arc<Holdings> {
-        let modified = std::fs::metadata(&self.dir)
-            .and_then(|meta| meta.modified())
-            .ok();
+        let modified_of = |dir: &Path| std::fs::metadata(dir).and_then(|meta| meta.modified()).ok();
+        let modified = (modified_of(&self.dir), modified_of(&self.heads));
         let mut cached = self.cached.lock();
         let listed = cached
             .read_at
             .is_some_and(|read_at| read_at.elapsed() < REREAD_AFTER)
-            && modified.is_some()
+            && modified.0.is_some()
             && cached.modified == modified;
         let flagged = cached
             .flagged_at
@@ -163,7 +169,7 @@ impl TemplateHoldings {
         let first = cached.read_at.is_none();
         if !listed {
             let before = std::mem::take(&mut cached.known);
-            cached.known = read_records(&self.dir, before);
+            cached.known = read_records(&self.dir, &self.heads, before);
             cached.modified = modified;
             cached.read_at = Some(Instant::now());
         }
@@ -259,22 +265,50 @@ fn flags(
     readiness
 }
 
-/// The records under `dir`, each keeping what `before` knew of its root where its identity is
+/// The records under `dir`, then those of the templates held at their head under `heads` that
+/// `dir` holds no record of, each keeping what `before` knew of its root where its identity is
 /// the same.
-fn read_records(dir: &Path, mut before: BTreeMap<String, Known>) -> BTreeMap<String, Known> {
+fn read_records(
+    dir: &Path,
+    heads: &Path,
+    mut before: BTreeMap<String, Known>,
+) -> BTreeMap<String, Known> {
     let mut templates = BTreeMap::new();
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return templates;
+    let listed = |dir: &Path| -> Vec<(String, PathBuf)> {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            .map(|entry| {
+                (
+                    entry.file_name().to_string_lossy().into_owned(),
+                    entry.path(),
+                )
+            })
+            .filter(|(name, _)| !name.starts_with('.') && name.ends_with(".json"))
+            .collect()
     };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with('.') || !name.ends_with(".json") {
-            continue;
+    let read = |path: &Path, head: bool| -> Option<TemplateRecord> {
+        let bytes = std::fs::read(path).ok()?;
+        if head {
+            serde_json::from_slice::<agentrun_node::subsystems::TemplateHeadRecord>(&bytes)
+                .ok()
+                .map(|head| head.template)
+        } else {
+            serde_json::from_slice::<TemplateRecord>(&bytes).ok()
         }
-        let record = std::fs::read(entry.path())
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<TemplateRecord>(&bytes).ok());
-        let Some(record) = record else {
+    };
+    let records = listed(dir)
+        .into_iter()
+        .map(|(name, path)| (name, path, false))
+        .chain(
+            listed(heads)
+                .into_iter()
+                .map(|(name, path)| (name, path, true)),
+        );
+    for (name, path, head) in records {
+        let Some(record) = read(&path, head) else {
             tracing::warn!(record = %name, "a template record that does not read is not stated");
             continue;
         };
@@ -285,6 +319,10 @@ fn read_records(dir: &Path, mut before: BTreeMap<String, Known>) -> BTreeMap<Str
             );
             continue;
         };
+        // A template held whole states its own record.
+        if head && templates.contains_key(&record.reference) {
+            continue;
+        }
         match digest_of("a template identity", identity) {
             Ok(digest) => {
                 let identity_digest = digest.to_string();

@@ -426,6 +426,35 @@ pub trait StartAssembly: Send + Sync {
         }))
     }
 
+    /// Holds `template` at its head: its record kept apart from the templates held whole, so
+    /// no start resolves it, beside `head`, what the head jobs of its images read; read again
+    /// after a restart. Holding the template whole lets the head record go.
+    fn install_template_head(
+        &self,
+        _template: &ResolvedTemplate,
+        _head: super::local::TemplateHead,
+    ) -> Result<(), BoxError> {
+        Err(BoxError::new(crate::error::EngineError::Unsupported {
+            what: "a template held at its head on a node that holds no template".to_owned(),
+            location: snafu::location!(),
+        }))
+    }
+
+    /// The templates held at their head.
+    fn template_heads(&self) -> Vec<super::local::TemplateHeadRecord> {
+        Vec::new()
+    }
+
+    /// Whether the template `reference` is held at its head.
+    fn holds_template_head(&self, _reference: &str) -> bool {
+        false
+    }
+
+    /// Lets go of the head record of the template `reference`; answers whether there was one.
+    fn let_go_template_head(&self, _reference: &str) -> Result<bool, BoxError> {
+        Ok(false)
+    }
+
     /// Lays out `disk` of the published closure in `checkpoint`, where it is not laid out yet:
     /// the closure's `drive-<i>.img` names the image, and the layers above it become one sealed
     /// delta under the closure's hold, which a restore lays out as a capture's chain.

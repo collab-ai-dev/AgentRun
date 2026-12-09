@@ -4,9 +4,10 @@
 //!   decoded store, named by their assembly. Each is *realized* where that file is there, and
 //!   *encoded* where the node was told its chain and the remote plane's stores hold each of the
 //!   chain's layers whole. The root's *head* is held where a start reads its first bytes without
-//!   the origin: every image is encoded, every image is realized, or every image's document
-//!   carries its bootstrap inline. A root that stands on any file outside the decoded store (one
-//!   assembled from a local directory) holds nothing.
+//!   the origin: each image is encoded or realized, its document carries its bootstrap inline,
+//!   or the head job of a template held at its head warmed it within the span it counts as held.
+//!   A root that stands on any file outside the decoded store (one assembled from a local
+//!   directory) holds nothing.
 //! - **Its shape** is what never changes of one root: each image's assembly, its layers and whether
 //!   its bootstrap is inline, read from the chain documents the node was told. A shape every image
 //!   of which has its chain is complete and may be kept for the template's life.
@@ -74,8 +75,8 @@ impl RootShape {
 /// What the node holds of a template's root now.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RootHolding {
-    /// Every image is encoded, every image is realized, or every image carries its bootstrap
-    /// inline.
+    /// Every image's head is held: the image is encoded or realized, carries its bootstrap
+    /// inline, or its head job is held.
     pub head: bool,
     /// The remote plane's stores hold every layer of every image whole.
     pub encoded: bool,
@@ -149,19 +150,27 @@ impl<D: Driver + 'static> Engine<D> {
             return RootHolding::default();
         }
         let data_dir = &self.core.settings.data_dir;
-        let realized = shape.images.iter().all(|image| {
+        let image_realized = |image: &RootImage| {
             std::fs::symlink_metadata(chain_documents::decoded_image(data_dir, &image.assembly))
                 .is_ok_and(|meta| meta.is_file())
-        });
+        };
         let dirs = self.core.chain_object_dirs();
-        let encoded = shape.images.iter().all(|image| {
+        let image_encoded = |image: &RootImage| {
             image.layers.as_ref().is_some_and(|layers| {
                 layers
                     .iter()
                     .all(|(name, size)| held_whole(&dirs, name, *size))
             })
+        };
+        let realized = shape.images.iter().all(image_realized);
+        let encoded = shape.images.iter().all(image_encoded);
+        // Each image's head: carried inline, or held decoded, encoded, or by its head job.
+        let head = shape.images.iter().all(|image| {
+            image.inline_bootstrap
+                || image_realized(image)
+                || image_encoded(image)
+                || self.image_head_held(&image.assembly)
         });
-        let head = encoded || realized || shape.images.iter().all(|image| image.inline_bootstrap);
         RootHolding {
             head,
             encoded,

@@ -2440,7 +2440,8 @@ async fn template_targets<D: Driver + 'static>(
             &templates,
             &node_class(&shared),
         );
-        // A node with a durable origin and a remote disk plane pulls its targets ahead.
+        // A node with a durable origin and a remote disk plane holds its targets ahead: at
+        // their head or whole, as their level asks.
         if let Some(resolver) = &shared.settings.resolver
             && !shared.settings.origins.is_empty()
             && shared
@@ -2448,8 +2449,11 @@ async fn template_targets<D: Driver + 'static>(
                 .root_realizations
                 .contains(&internal::RootfsRealization::Served)
         {
-            let puller =
-                crate::distribution::EnginePuller::new(shared.engine.clone(), Arc::clone(resolver));
+            let puller = crate::distribution::EnginePuller::new(
+                shared.engine.clone(),
+                Arc::clone(resolver),
+                Some(Arc::clone(&shared.startups)),
+            );
             shared.templates.push(Arc::new(puller), &templates);
         }
         Ok(json(StatusCode::OK, &answer))

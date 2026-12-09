@@ -13,6 +13,8 @@ struct Scripted {
     pulls: Mutex<Vec<String>>,
     became_held: AtomicUsize,
     stopped: AtomicBool,
+    /// The templates each push kept the head records of.
+    kept_heads: Mutex<Vec<Vec<String>>>,
 }
 
 impl Puller for Scripted {
@@ -20,8 +22,8 @@ impl Puller for Scripted {
         !self.stopped.load(Ordering::SeqCst)
     }
 
-    fn holds(&self, reference: &str) -> bool {
-        self.held.lock().contains(reference)
+    fn holds(&self, template: &internal::RegisteredTemplateRef) -> bool {
+        self.held.lock().contains(&template.artifact_id)
     }
 
     fn pull(&self, template: &internal::RegisteredTemplateRef) -> PullEnd {
@@ -41,6 +43,15 @@ impl Puller for Scripted {
 
     fn became_held(&self) {
         self.became_held.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn let_go_heads(&self, templates: &[internal::RegisteredTemplateRef]) {
+        self.kept_heads.lock().push(
+            templates
+                .iter()
+                .map(|template| template.artifact_id.clone())
+                .collect(),
+        );
     }
 }
 
@@ -211,4 +222,31 @@ fn the_owner_s_thread_pulls_each_pushed_target_until_it_is_held() {
     assert_eq!(pulls.iter().filter(|p| *p == "template-1").count(), 1);
     assert_eq!(pulls.iter().filter(|p| *p == "template-2").count(), 2);
     node.stopped.store(true, Ordering::SeqCst);
+}
+
+/// A target is held at its head where it is pushed at `head` or `hot`, with a startup checkpoint
+/// or none (its boots pull it whole); at `disk` or `full` it is pulled whole.
+#[test]
+fn a_head_or_hot_target_is_held_at_its_head_and_a_disk_or_full_one_whole() {
+    use internal::DistributionLevel::{Disk, Full, Head, Hot};
+    for (level, head) in [(Head, true), (Hot, true), (Disk, false), (Full, false)] {
+        assert_eq!(at_head(&target(1, level)), head, "{level:?}");
+    }
+}
+
+/// Each push lets go of what the node holds at its head of the templates it no longer names.
+#[test]
+fn a_push_lets_go_of_the_heads_of_templates_it_no_longer_names() {
+    let owner = PushedTemplates::new();
+    let node = Arc::new(Scripted::default());
+    node.stopped.store(true, Ordering::SeqCst);
+    owner.push(Arc::clone(&node) as Arc<dyn Puller>, &[head(1), head(2)]);
+    owner.push(Arc::clone(&node) as Arc<dyn Puller>, &[head(2)]);
+    assert_eq!(
+        *node.kept_heads.lock(),
+        vec![
+            vec!["template-1".to_owned(), "template-2".to_owned()],
+            vec!["template-2".to_owned()]
+        ]
+    );
 }
