@@ -225,7 +225,7 @@ pub fn msr_kind(address: u32) -> Option<FieldKind> {
 
 /// The bits of a CPUID register whose 1 means less: forced to 1 as a template enters, and exempt
 /// from the host check (`FDP_EXCPTN_ONLY` and FPU CS/DS deprecated).
-fn cpuid_inverted(key: CpuidKey) -> u64 {
+pub fn cpuid_inverted(key: CpuidKey) -> u64 {
     if key == CpuidKey::new(0x7, 0, Register::Ebx) {
         (1 << 6) | (1 << 13)
     } else {
@@ -234,7 +234,7 @@ fn cpuid_inverted(key: CpuidKey) -> u64 {
 }
 
 /// The inverted bits of an MSR (`RSBA`, `RRSBA`).
-fn msr_inverted(address: u32) -> u64 {
+pub fn msr_inverted(address: u32) -> u64 {
     if address == MSR_ARCH_CAPABILITIES {
         (1 << 2) | (1 << 19)
     } else {
@@ -261,6 +261,27 @@ pub enum Exclusion {
     MissingBits { register: String, bits: u64 },
     /// A KVM capability the host does not have.
     Capability { name: String },
+}
+
+impl fmt::Display for Exclusion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Exclusion::OutsidePolicy { register } => {
+                write!(f, "{register} is outside the field policy")
+            }
+            Exclusion::HostLacks { register } => write!(f, "the host lacks {register}"),
+            Exclusion::Above {
+                register,
+                template,
+                host,
+            } => write!(f, "{register} {template:#x} is above the host's {host:#x}"),
+            Exclusion::Differs { register } => write!(f, "{register} differs from the host's"),
+            Exclusion::MissingBits { register, bits } => {
+                write!(f, "the host lacks bits {bits:#x} of {register}")
+            }
+            Exclusion::Capability { name } => write!(f, "the host lacks KVM capability {name}"),
+        }
+    }
 }
 
 /// A CPU template's content.
@@ -299,6 +320,18 @@ impl CpuTemplate {
         }
         self.msrs.insert(address, bits);
         Ok(self)
+    }
+
+    /// Sets a CPUID register to a value, every bit specified: a host's register.
+    pub fn with_cpuid_value(mut self, key: CpuidKey, value: u32) -> Self {
+        self.cpuid.insert(key, Bits::exact(32, u64::from(value)));
+        self
+    }
+
+    /// Sets an MSR to a value, every bit specified: a host's MSR.
+    pub fn with_msr_value(mut self, address: u32, value: u64) -> Self {
+        self.msrs.insert(address, Bits::exact(64, value));
+        self
     }
 
     /// The template's CPUID registers.
@@ -537,43 +570,133 @@ fn compare(
     }
 }
 
-/// A node's configured catalog: each entry normalized as it entered.
+/// A catalog file: the name it is known by (its path) and its bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatalogFile {
+    pub name: String,
+    pub bytes: Vec<u8>,
+}
+
+/// Where a catalog entry came from: the name of its file and the file's body, where it was read
+/// from one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Source {
+    name: String,
+    body: Option<Value>,
+}
+
+/// A node's configured catalog: each entry normalized as it entered, with the file it was read
+/// from.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CpuTemplateCatalog {
     entries: Vec<CpuTemplate>,
+    sources: Vec<Source>,
 }
 
 impl CpuTemplateCatalog {
-    /// A catalog of these templates, normalized and validated; duplicate digests refuse it.
+    /// A catalog of these templates, normalized and validated; duplicate digests refuse it. Each
+    /// is named by its place (`#1` first).
     pub fn new(templates: Vec<CpuTemplate>) -> Result<Self> {
+        let sources = (1..=templates.len())
+            .map(|place| Source {
+                name: format!("#{place}"),
+                body: None,
+            })
+            .collect();
+        CpuTemplateCatalog::of(templates, sources)
+    }
+
+    fn of(templates: Vec<CpuTemplate>, sources: Vec<Source>) -> Result<Self> {
         let mut entries = Vec::with_capacity(templates.len());
         let mut digests = BTreeSet::new();
-        for mut template in templates {
+        for (mut template, source) in templates.into_iter().zip(&sources) {
             template.normalize();
-            template.validate()?;
+            template
+                .validate()
+                .map_err(|error| named(&source.name, error))?;
             if !digests.insert(template.digest()) {
                 return refuse(format!(
-                    "the digest {} is in the catalog twice",
+                    "{}: the digest {} is in the catalog twice",
+                    source.name,
                     template.digest()
                 ));
             }
             entries.push(template);
         }
-        Ok(CpuTemplateCatalog { entries })
+        Ok(CpuTemplateCatalog { entries, sources })
     }
 
-    /// Parses catalog files in the helper's format.
+    /// Parses catalog files in the helper's format, each named by its place.
     pub fn parse(files: &[&[u8]]) -> Result<Self> {
-        let templates = files
+        let files: Vec<CatalogFile> = files
             .iter()
-            .map(|bytes| CpuTemplate::parse_helper(bytes))
-            .collect::<Result<Vec<_>>>()?;
-        CpuTemplateCatalog::new(templates)
+            .enumerate()
+            .map(|(index, bytes)| CatalogFile {
+                name: format!("#{}", index + 1),
+                bytes: bytes.to_vec(),
+            })
+            .collect();
+        CpuTemplateCatalog::read(&files)
+    }
+
+    /// Reads catalog files in the helper's format, keeping each file's name and body. A file that
+    /// does not parse, or whose template is not valid, refuses the catalog, naming the file.
+    pub fn read(files: &[CatalogFile]) -> Result<Self> {
+        let mut templates = Vec::with_capacity(files.len());
+        let mut sources = Vec::with_capacity(files.len());
+        for file in files {
+            let template =
+                CpuTemplate::parse_helper(&file.bytes).map_err(|error| named(&file.name, error))?;
+            let body = serde_json::from_slice(&file.bytes).ok();
+            templates.push(template);
+            sources.push(Source {
+                name: file.name.clone(),
+                body,
+            });
+        }
+        CpuTemplateCatalog::of(templates, sources)
     }
 
     /// The entries.
     pub fn entries(&self) -> &[CpuTemplate] {
         &self.entries
+    }
+
+    /// Whether the catalog has no entry.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn place(&self, digest: &ObjectDigest) -> Option<usize> {
+        self.entries
+            .iter()
+            .position(|template| template.digest() == *digest)
+    }
+
+    /// The template of `digest`.
+    pub fn template(&self, digest: &ObjectDigest) -> Option<&CpuTemplate> {
+        self.place(digest).map(|place| &self.entries[place])
+    }
+
+    /// The name of the file of the template of `digest`.
+    pub fn name(&self, digest: &ObjectDigest) -> Option<&str> {
+        self.place(digest)
+            .and_then(|place| self.sources.get(place))
+            .map(|source| source.name.as_str())
+    }
+
+    /// The body of the file of the template of `digest`, as the file wrote it, where it was read
+    /// from one.
+    pub fn body(&self, digest: &ObjectDigest) -> Option<&Value> {
+        self.place(digest)
+            .and_then(|place| self.sources.get(place))
+            .and_then(|source| source.body.as_ref())
+    }
+
+    fn name_at(&self, place: usize) -> &str {
+        self.sources
+            .get(place)
+            .map_or("a template", |source| source.name.as_str())
     }
 }
 
@@ -619,43 +742,88 @@ pub fn derived_set(host_identity: &[u8]) -> CpuTemplateSet {
     }
 }
 
+/// The most exclusions a refusal states of one template.
+const STATED_EXCLUSIONS: usize = 4;
+
 /// Qualifies a catalog on a host: every entry the host presents qualifies; none refuses the
-/// start; of the qualified entries, those no other contains are maximal, and exactly one must be,
-/// which becomes the pinned template. An unreadable host CPU refuses the start.
+/// start, stating why the host presents each; of the qualified entries, those no other contains
+/// are maximal, and exactly one must be, which becomes the pinned template. An unreadable host
+/// CPU refuses the start.
 pub fn qualify(catalog: &CpuTemplateCatalog, host: Option<&CpuTemplate>) -> Result<CpuTemplateSet> {
     let Some(host) = host else {
         return refuse("the host CPU cannot be read and a catalog is configured");
     };
-    let qualified: Vec<&CpuTemplate> = catalog
-        .entries
-        .iter()
-        .filter(|template| host.presents(template))
-        .collect();
-    if qualified.is_empty() {
-        return refuse("the host presents no template of the catalog");
+    let mut qualified: Vec<(usize, &CpuTemplate)> = Vec::new();
+    let mut excluded: Vec<String> = Vec::new();
+    for (place, template) in catalog.entries.iter().enumerate() {
+        let exclusions = host.exclusions(template);
+        if exclusions.is_empty() {
+            qualified.push((place, template));
+            continue;
+        }
+        let mut stated: Vec<String> = exclusions
+            .iter()
+            .take(STATED_EXCLUSIONS)
+            .map(ToString::to_string)
+            .collect();
+        if exclusions.len() > STATED_EXCLUSIONS {
+            stated.push(format!("{} more", exclusions.len() - STATED_EXCLUSIONS));
+        }
+        excluded.push(format!(
+            "{} ({}): {}",
+            catalog.name_at(place),
+            template.digest(),
+            stated.join(", ")
+        ));
     }
-    let maximal: Vec<&CpuTemplate> = qualified
+    if qualified.is_empty() {
+        return refuse(if excluded.is_empty() {
+            "the catalog holds no template".to_string()
+        } else {
+            format!(
+                "the host presents no template of the catalog: {}",
+                excluded.join("; ")
+            )
+        });
+    }
+    let maximal: Vec<(usize, &CpuTemplate)> = qualified
         .iter()
         .enumerate()
-        .filter(|(i, template)| {
+        .filter(|(i, (_, template))| {
             !qualified
                 .iter()
                 .enumerate()
-                .any(|(j, other)| *i != j && template.contained_in(other))
+                .any(|(j, (_, other))| *i != j && template.contained_in(other))
         })
-        .map(|(_, template)| *template)
+        .map(|(_, entry)| *entry)
         .collect();
-    let [pinned] = maximal.as_slice() else {
+    let [(_, pinned)] = maximal.as_slice() else {
+        let names: Vec<&str> = maximal
+            .iter()
+            .map(|(place, _)| catalog.name_at(*place))
+            .collect();
         return refuse(format!(
-            "{} maximal templates: a create could pin none of them",
-            maximal.len()
+            "{} maximal templates ({}): a create could pin none of them",
+            maximal.len(),
+            names.join(", ")
         ));
     };
     Ok(CpuTemplateSet {
         pinned: pinned.digest(),
-        qualified: qualified.iter().map(|template| template.digest()).collect(),
+        qualified: qualified
+            .iter()
+            .map(|(_, template)| template.digest())
+            .collect(),
         derived: false,
     })
+}
+
+/// A refusal of the file `name`: its reason, the file named.
+fn named(name: &str, error: DriverError) -> DriverError {
+    match error {
+        DriverError::CpuTemplate { reason, .. } => cpu_error(format!("{name}: {reason}")),
+        other => other,
+    }
 }
 
 fn refuse<T>(reason: impl Into<String>) -> Result<T> {

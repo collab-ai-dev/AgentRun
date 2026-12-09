@@ -32,27 +32,25 @@ pub(crate) fn capabilities<D: Driver + 'static>(
     capabilities
 }
 
-/// The CPU templates the node's guests run under: the configured one or the driver's pinned
-/// template as the current, and every template the driver qualified. None where the driver
-/// states none.
+/// The CPU templates the node's guests run under: the configured one or the pinned template as
+/// the current, and every template the driver qualified at the engine's start. The driver is
+/// not asked again: it qualifies the node's catalog once, and asking it with none would put
+/// the node back on its derived template.
 pub(crate) fn cpu_templates<D: Driver + 'static>(
     engine: &Engine<D>,
     settings: &NodeApiSettings,
 ) -> Option<(String, Vec<String>)> {
-    let set = engine.driver().cpu_templates(None).ok();
+    let set = engine.cpu_templates();
     let current = if settings.cpu_template.is_empty() {
-        set.as_ref()?.pinned.to_string()
+        set.pinned.to_string()
     } else {
         settings.cpu_template.clone()
     };
     let mut qualified: Vec<String> = set
+        .qualified
         .iter()
-        .flat_map(|set| {
-            set.qualified
-                .iter()
-                .chain(std::iter::once(&set.pinned))
-                .map(ToString::to_string)
-        })
+        .chain(std::iter::once(&set.pinned))
+        .map(ToString::to_string)
         .collect();
     qualified.sort();
     qualified.dedup();

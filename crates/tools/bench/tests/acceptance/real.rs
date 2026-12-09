@@ -42,6 +42,10 @@
 //! - `AGENTRUN_ACCEPTANCE_POOL`: the VMM process pool's depth (default 0: every VMM hosts a VM);
 //! - `AGENTRUN_ACCEPTANCE_MEM_MIB`: the machine's default guest memory (default 512);
 //! - `AGENTRUN_ACCEPTANCE_SNAPSHOT_MODE`: the node file's `snapshot.mode` (default: the backend's);
+//! - `AGENTRUN_ACCEPTANCE_CPU_TEMPLATES`: `<file>[,<file>...]`, the CPU template catalog every
+//!   node file names in `[cpu] templates` (default: none, each node derives its template from its
+//!   host); a Firecracker run also names its helper, as
+//!   `AGENTRUN_ACCEPTANCE_VMM_EXTRA="cpu_template_helper = \"<path>\""`;
 //! - `AGENTRUN_ACCEPTANCE_SLOT_DIR`: the host-wide directory of the slots' locks (default
 //!   `/run/agentrun-acceptance`);
 //! - `AGENTRUN_ACCEPTANCE_SLOT_WAIT`: the seconds a run waits for a free slot (default 600).
@@ -317,7 +321,7 @@ control_uid = 0
 marks = "{marks}"
 claim_directory = "/run/agentrun-host"
 policy_directory = "{root}/egress-policies"
-{snapshot}
+{snapshot}{cpu}
 [template.artifacts.{template}]
 backend = "{backend}"
 remote_rootfs = {{ manifest_path = "{manifest}" }}
@@ -337,7 +341,25 @@ remote_rootfs = {{ manifest_path = "{manifest}" }}
             (Backend::CloudHypervisor, _) => "\n[snapshot]\nmode = \"full\"\n".to_owned(),
             _ => String::new(),
         },
+        cpu = cpu_section(),
     ))
+}
+
+/// The node file's `[cpu]` section of a run that gives every node a CPU template catalog
+/// (`AGENTRUN_ACCEPTANCE_CPU_TEMPLATES`); none otherwise.
+fn cpu_section() -> String {
+    match std::env::var("AGENTRUN_ACCEPTANCE_CPU_TEMPLATES") {
+        Ok(files) if !files.trim().is_empty() => {
+            let files: Vec<String> = files
+                .split(',')
+                .map(str::trim)
+                .filter(|file| !file.is_empty())
+                .map(|file| format!("{file:?}"))
+                .collect();
+            format!("\n[cpu]\ntemplates = [{}]\n", files.join(", "))
+        }
+        _ => String::new(),
+    }
 }
 
 /// The network process's account of node `node`: each node of a host claims an account of its

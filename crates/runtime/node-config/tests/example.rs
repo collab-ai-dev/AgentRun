@@ -223,6 +223,9 @@ architecture = "x86_64"
 [vmm.firecracker.runtime.boot]
 kind = "linux"
 
+[cpu]
+templates = ["/etc/agentrun/cpu/baseline.json", "/etc/agentrun/cpu/hide-rdseed.json"]
+
 [remote]
 startup_floor = 0
 fill_floor = 0
@@ -461,6 +464,11 @@ fn a_full_managed_firecracker_file_parses_and_validates() {
     assert_eq!(c.snapshot.memory_object_compression, Compression::None);
     assert_eq!(c.vmm.backend, Some(Backend::Firecracker));
     assert!(c.vmm.firecracker.kernel_features.cpu_mitigations);
+    // The catalog's files, read through the helper of the node's Firecracker release.
+    assert!(c.cpu.has_catalog());
+    assert_eq!(c.cpu.templates.len(), 2);
+    assert!(c.vmm.firecracker.cpu_template_helper.is_some());
+    assert_eq!(c.control().cpu.templates, c.cpu.templates);
     assert_eq!(
         c.vmm.firecracker.runtime.platform.architecture.as_deref(),
         Some("x86_64")
@@ -541,6 +549,10 @@ fn the_full_file_refuses_each_breaking_edit() {
             "max_create_budget_secs = 86401",
         ),
         ("ticket_ttl_secs = 600", "ticket_ttl_secs = 86401"),
+        (
+            "cpu_template_helper = \"/opt/agentrun/bin/cpu-template-helper-1a2b3c\"\n",
+            "",
+        ),
         ("mode = \"soft-dirty\"", "mode = \"full\""),
         (
             "enabled = true\nguest_profile",

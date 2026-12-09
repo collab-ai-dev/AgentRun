@@ -114,6 +114,14 @@ fn node_with(features: NodeFeatures) -> Node {
 }
 
 fn node_timed(features: NodeFeatures, timeouts: Timeouts) -> Node {
+    node_configured(features, |settings, _| settings.timeouts = timeouts)
+}
+
+/// A node whose driver's settings `change` edits, given the node's directory.
+fn node_configured(
+    features: NodeFeatures,
+    change: impl FnOnce(&mut FirecrackerConfig, &Path),
+) -> Node {
     let dir = tempfile::Builder::new()
         .prefix("f")
         .tempdir_in("/tmp")
@@ -122,7 +130,7 @@ fn node_timed(features: NodeFeatures, timeouts: Timeouts) -> Node {
     let key = OwnerKey::from_bytes([9; 32]);
     let host = FakeHost::new(dir.path());
     let mut settings = config(dir.path(), &host, &key, &rt, features);
-    settings.timeouts = timeouts;
+    change(&mut settings, dir.path());
     let driver = FirecrackerDriver::new(settings, host.clone()).unwrap();
     // A drive chain: a raw base and the root's first writer over it.
     let data = DataDirectory::open(&dir.path().join("data")).unwrap();
@@ -1707,4 +1715,106 @@ fn a_seal_the_vmm_refuses_runs_the_guest_again_not_applied() {
     node.driver
         .checkpoint_held(op(), &vm, capture(&again, MemoryForm::Diff))
         .unwrap();
+}
+
+// ---- CPU templates
+
+/// A bitmap of 32 bits with `value` at `bit` and every other bit unspecified.
+fn one_bit(bit: u32, value: char) -> String {
+    (0..32u32)
+        .rev()
+        .map(|b| if b == bit { value } else { 'x' })
+        .collect()
+}
+
+#[test]
+fn a_catalog_qualified_through_the_helper_boots_under_its_file() {
+    // A stand-in helper whose dump is a host with RDSEED (`cpuid(0x7,0,ebx)` bit 18).
+    let dump = format!(
+        r#"{{"cpuid_modifiers":[{{"leaf":"0x7","subleaf":"0x0","flags":1,"modifiers":[{{"register":"ebx","bitmap":"0b{:032b}"}}]}}]}}"#,
+        1u32 << 18
+    );
+    let node = node_configured(features(), |settings, dir| {
+        use std::os::unix::fs::PermissionsExt;
+        let helper = dir.join("cpu-template-helper");
+        fs::write(
+            &helper,
+            format!("#!/bin/sh\nprintf '%s' '{dump}' > \"$4\"\n"),
+        )
+        .unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+        settings.template_helper = Some(helper);
+    });
+    let hide = format!(
+        r#"{{"cpuid_modifiers": [{{"leaf": "0x7", "subleaf": "0x0", "flags": 1,
+            "modifiers": [{{"register": "ebx", "bitmap": "0b{}"}}]}}]}}"#,
+        one_bit(18, '0')
+    );
+    let catalog = agentrun_vmm_driver::cpu_template::CpuTemplateCatalog::read(&[
+        agentrun_vmm_driver::cpu_template::CatalogFile {
+            name: "hide-rdseed.json".into(),
+            bytes: hide.clone().into_bytes(),
+        },
+    ])
+    .unwrap();
+    let set = node.driver.cpu_templates(Some(&catalog)).unwrap();
+    assert!(!set.derived);
+    assert_eq!(set.pinned, catalog.entries()[0].digest());
+
+    let mut spec = node.description().spec().clone();
+    spec.cpu_template = set.pinned;
+    let vm = node.create(&VmDescription::new(spec).unwrap()).unwrap();
+    let requests = node.vmm(&vm).requests();
+    let config = requests
+        .iter()
+        .find(|request| request.line() == "PUT /cpu-config")
+        .expect("the create sends the pinned template");
+    // The catalog's file as the operator wrote it.
+    assert_eq!(
+        config.body,
+        serde_json::from_str::<serde_json::Value>(&hide).unwrap()
+    );
+
+    // A catalog the host does not present refuses, naming the file.
+    let needs = agentrun_vmm_driver::cpu_template::CpuTemplateCatalog::read(&[
+        agentrun_vmm_driver::cpu_template::CatalogFile {
+            name: "needs-adx.json".into(),
+            bytes: format!(
+                r#"{{"cpuid_modifiers": [{{"leaf": "0x7", "subleaf": "0x0", "flags": 1,
+                    "modifiers": [{{"register": "ebx", "bitmap": "0b{}"}}]}}]}}"#,
+                one_bit(19, '1')
+            )
+            .into_bytes(),
+        },
+    ])
+    .unwrap();
+    let error = node
+        .driver
+        .cpu_templates(Some(&needs))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("needs-adx.json"), "{error}");
+}
+
+#[test]
+fn a_catalog_with_no_helper_is_refused() {
+    let node = node();
+    let catalog = agentrun_vmm_driver::cpu_template::CpuTemplateCatalog::read(&[
+        agentrun_vmm_driver::cpu_template::CatalogFile {
+            name: "hide-rdseed.json".into(),
+            bytes: format!(
+                r#"{{"cpuid_modifiers": [{{"leaf": "0x7", "subleaf": "0x0", "flags": 1,
+                    "modifiers": [{{"register": "ebx", "bitmap": "0b{}"}}]}}]}}"#,
+                one_bit(18, '0')
+            )
+            .into_bytes(),
+        },
+    ])
+    .unwrap();
+    let error = node.driver.cpu_templates(Some(&catalog)).unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied);
+    let error = error.to_string();
+    assert!(error.contains("no CPU template helper"), "{error}");
+    // The node stays on the template derived from its host.
+    assert!(node.driver.cpu_templates(None).unwrap().derived);
 }

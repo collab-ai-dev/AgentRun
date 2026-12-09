@@ -11,7 +11,8 @@ use agentrun_node_config::{DevProfile, MemoryProtection, NodeConfiguration};
 use agentrun_vmm_simulated::SimBackend;
 
 use super::{
-    ControlProcess, descriptor_need, host_boot, load, protection_mismatches, read_protection,
+    ControlProcess, cpu_catalog, descriptor_need, host_boot, load, protection_mismatches,
+    read_protection,
 };
 use crate::backend::BackendKind;
 use crate::systemd::{Manager, Notifier, NotifyAddress};
@@ -29,6 +30,58 @@ fn a_node_file_is_loaded_and_checked() {
     std::fs::write(&path, "[vmm]\nbackend = \"simulated\"\n").unwrap();
     assert!(load(&path).is_err(), "a file without a listener is refused");
     assert!(load(&dir.path().join("absent.toml")).is_err());
+}
+
+#[test]
+fn the_cpu_catalog_is_read_from_its_files_and_a_bad_one_is_named() {
+    let dir = short_dir("cc");
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, node_file(dir.path())).unwrap();
+    let mut configuration = load(&path).unwrap();
+    // A node that names no catalog reads none.
+    assert!(cpu_catalog(&configuration).unwrap().is_none());
+
+    let baseline = dir.path().join("baseline.json");
+    let body = format!(
+        r#"{{"cpuid_modifiers": [{{"leaf": "0x1", "subleaf": "0x0", "flags": 0,
+            "modifiers": [{{"register": "ecx", "bitmap": "0b{}1"}}]}}]}}"#,
+        "x".repeat(31)
+    );
+    std::fs::write(&baseline, &body).unwrap();
+    configuration.cpu.templates = vec![baseline.clone()];
+    let catalog = cpu_catalog(&configuration).unwrap().unwrap();
+    assert_eq!(catalog.entries().len(), 1);
+    let digest = catalog.entries()[0].digest();
+    let name = baseline.display().to_string();
+    assert_eq!(catalog.name(&digest), Some(name.as_str()));
+    assert_eq!(
+        catalog.body(&digest),
+        Some(&serde_json::from_str::<serde_json::Value>(&body).unwrap())
+    );
+
+    // A file that cannot be read refuses the start, named.
+    let absent = dir.path().join("absent.json");
+    configuration.cpu.templates = vec![baseline.clone(), absent.clone()];
+    let error = cpu_catalog(&configuration).unwrap_err().to_string();
+    assert!(
+        error.contains("read the CPU template") && error.contains(&absent.display().to_string()),
+        "{error}"
+    );
+
+    // A file that holds no valid template refuses the start, named.
+    let bad = dir.path().join("bad.json");
+    std::fs::write(&bad, r#"{"vcpu_features": []}"#).unwrap();
+    configuration.cpu.templates = vec![baseline, bad.clone()];
+    let error = cpu_catalog(&configuration).unwrap_err();
+    let crate::error::DaemonError::Component { what, source, .. } = &error else {
+        panic!("not the catalog's refusal: {error:?}");
+    };
+    assert_eq!(what, "read cpu.templates");
+    let reason = source.to_string();
+    assert!(
+        reason.contains(&format!("{}: an unknown template member", bad.display())),
+        "{reason}"
+    );
 }
 
 #[test]

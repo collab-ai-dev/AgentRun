@@ -958,6 +958,16 @@ pub fn cloud_hypervisor_config(
     // start lays its VM out in one of them.
     config.ruleset.delta_roots = inputs.delta_roots();
     config.host_cpu_identity.clone_from(&host.cpu_identity);
+    // A node with a catalog writes its CPU profiles in a directory of its run directory, which
+    // a host reset clears with the KVM they were rendered against.
+    if configuration.cpu.has_catalog() {
+        config.cpu_profile_dir = Some(
+            configuration
+                .node
+                .run_dir
+                .join(agentrun_vmm_cloud_hypervisor::cpu_profile::PROFILE_DIR),
+        );
+    }
     config.netns_path.clone_from(&inputs.netns);
     config.disk_queues = settings.disk_queues;
     config.guest_disk_read_ahead_kib = settings.guest_disk_read_ahead_kib;

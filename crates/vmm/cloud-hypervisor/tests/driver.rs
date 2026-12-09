@@ -2392,3 +2392,142 @@ fn the_format_key_names_the_release_line_and_the_capabilities_the_host() {
     let set = node.driver.cpu_templates(None).unwrap();
     assert!(set.derived);
 }
+
+// ---- CPU templates
+
+/// A host that has RDSEED (`cpuid(0x7,0,ebx)` bit 18).
+fn rdseed_host() -> agentrun_vmm_cloud_hypervisor::cpu_profile::HostCpu {
+    use agentrun_vmm_cloud_hypervisor::cpu_profile::{CpuidEntry, HostCpu};
+    HostCpu {
+        cpuid: vec![CpuidEntry {
+            function: 7,
+            index: 0,
+            eax: 0,
+            ebx: 1 << 18,
+            ecx: 0,
+            edx: 0,
+        }],
+        msr_index: vec![0x10],
+        feature_msrs: Vec::new(),
+    }
+}
+
+fn catalog_file(
+    name: &str,
+    bit: u32,
+    value: char,
+) -> agentrun_vmm_driver::cpu_template::CatalogFile {
+    let bitmap: String = (0..32u32)
+        .rev()
+        .map(|b| if b == bit { value } else { 'x' })
+        .collect();
+    agentrun_vmm_driver::cpu_template::CatalogFile {
+        name: name.to_string(),
+        bytes: format!(
+            r#"{{"cpuid_modifiers":[{{"leaf":"0x7","subleaf":"0x0","flags":1,
+                "modifiers":[{{"register":"ebx","bitmap":"0b{bitmap}"}}]}}]}}"#
+        )
+        .into_bytes(),
+    }
+}
+
+#[test]
+fn a_catalog_writes_each_qualified_profile_and_a_create_names_its_file() {
+    let node = node_with(|config| {
+        config.host_cpu = Some(rdseed_host());
+        config.cpu_profile_dir = Some(config.system_dir.join("cpu-profiles"));
+    });
+    let dir = node.driver.config().cpu_profile_dir.clone().unwrap();
+    assert!(dir.is_dir(), "the driver makes its profile directory");
+    let catalog = agentrun_vmm_driver::cpu_template::CpuTemplateCatalog::read(&[catalog_file(
+        "hide-rdseed.json",
+        18,
+        '0',
+    )])
+    .unwrap();
+    let set = node.driver.cpu_templates(Some(&catalog)).unwrap();
+    assert!(!set.derived);
+    assert_eq!(node.driver.templates(), set);
+    let file = agentrun_vmm_cloud_hypervisor::cpu_profile::profile_file(&dir, &set.pinned);
+    let profile: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    assert_eq!(
+        profile["cpuid"]["adjustments"][0][1],
+        serde_json::json!({"replacements": "0x0", "mask": "0xfffbdfbf"})
+    );
+    assert_eq!(
+        fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o444
+    );
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+
+    let description = node.linux();
+    assert_eq!(description.spec().cpu_template, set.pinned);
+    let vm = node.create(&description).unwrap();
+    let config = body(&api(&node, &vm), "vm.create");
+    assert_eq!(
+        config["cpus"]["profile"],
+        serde_json::json!({"File": file.to_str().unwrap()})
+    );
+}
+
+#[test]
+fn a_catalog_the_host_does_not_present_refuses_naming_its_templates() {
+    let node = node_with(|config| {
+        config.host_cpu = Some(rdseed_host());
+        config.cpu_profile_dir = Some(config.system_dir.join("cpu-profiles"));
+    });
+    let dir = node.driver.config().cpu_profile_dir.clone().unwrap();
+    let catalog = agentrun_vmm_driver::cpu_template::CpuTemplateCatalog::read(&[catalog_file(
+        "needs-adx.json",
+        19,
+        '1',
+    )])
+    .unwrap();
+    let error = node.driver.cpu_templates(Some(&catalog)).unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied);
+    let error = error.to_string();
+    assert!(
+        error.contains("the host presents no template of the catalog: needs-adx.json"),
+        "{error}"
+    );
+    assert!(
+        error.contains("bits 0x80000 of cpuid(0x7,0,ebx)"),
+        "{error}"
+    );
+    // Nothing was written and the node keeps the template it had.
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+    assert!(node.driver.templates().derived);
+
+    // A catalog needs the directory its profiles are written in.
+    let bare = node_with(|config| config.host_cpu = Some(rdseed_host()));
+    let error = bare
+        .driver
+        .cpu_templates(Some(&catalog))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("no CPU profile directory"), "{error}");
+}
+
+/// Off x86_64 Linux a driver has no KVM to ask what its host offers.
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+#[test]
+fn a_catalog_is_refused_where_kvm_cannot_be_asked() {
+    let node = node_with(|config| {
+        config.cpu_profile_dir = Some(config.system_dir.join("cpu-profiles"));
+    });
+    let catalog = agentrun_vmm_driver::cpu_template::CpuTemplateCatalog::read(&[catalog_file(
+        "hide-rdseed.json",
+        18,
+        '0',
+    )])
+    .unwrap();
+    let error = node
+        .driver
+        .cpu_templates(Some(&catalog))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("/dev/kvm does not say what this host offers"),
+        "{error}"
+    );
+}

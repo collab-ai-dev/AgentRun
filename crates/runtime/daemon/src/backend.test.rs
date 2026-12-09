@@ -464,6 +464,24 @@ fn the_cloud_hypervisor_driver_is_composed_from_the_node_file_and_the_host() {
             PathBuf::from("/data1/deltas")
         ]
     );
+    // A node with no CPU template catalog applies no profile; one with a catalog writes its
+    // profiles in its run directory.
+    assert_eq!(config.cpu_profile_dir, None);
+    let mut cataloged = configuration.clone();
+    cataloged.cpu.templates = vec!["/etc/agentrun/cpu/baseline.json".into()];
+    let cataloged_config = cloud_hypervisor_config(&BackendInputs {
+        configuration: &cataloged,
+        owner_key: OwnerKey::from_bytes([7; 32]),
+        runtime: runtime.handle().clone(),
+        capabilities: &capabilities,
+        host: Some(&host),
+        netns: "/run/netns/ariso-abc".into(),
+    })
+    .unwrap();
+    assert_eq!(
+        cataloged_config.cpu_profile_dir,
+        Some(configuration.node.run_dir.join("cpu-profiles"))
+    );
 
     // A binary the process did not qualify is refused.
     let unqualified = decided(&[HostCapability::Landlock]);

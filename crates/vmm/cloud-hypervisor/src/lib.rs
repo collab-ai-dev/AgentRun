@@ -16,6 +16,8 @@
 //!   holds.
 //! - [`manifest`]: the checkpoint's `sandbox-manifest.json`.
 //! - [`features`]: a binary qualified by its feature list.
+//! - [`cpu_profile`]: what the host's KVM offers a guest ([`cpu_profile::HostCpu`]), and each
+//!   qualified CPU template rendered against it as a profile file a create or restore names.
 //! - [`CloudHypervisorDriver`]: the driver interface, over a [`host::ChHost`] (the Linux host,
 //!   or a test's).
 //! - [`spawn`] and the Linux host: the VMM's command line, its jail, its spawn.
@@ -29,6 +31,7 @@ pub mod advice;
 pub mod api;
 pub mod capture;
 pub mod config;
+pub mod cpu_profile;
 mod driver;
 mod error;
 pub mod features;

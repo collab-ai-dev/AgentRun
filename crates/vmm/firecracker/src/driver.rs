@@ -1361,7 +1361,15 @@ impl Driver for FirecrackerDriver {
                 bodies.retain(|digest, _| set.qualifies(digest));
                 for entry in catalog.entries() {
                     let digest = entry.digest();
-                    if !set.qualifies(&digest) || bodies.contains_key(&digest) {
+                    if !set.qualifies(&digest) {
+                        continue;
+                    }
+                    // The catalog file's own body, as the operator wrote it.
+                    if let Some(body) = catalog.body(&digest) {
+                        bodies.insert(digest, body.clone());
+                        continue;
+                    }
+                    if bodies.contains_key(&digest) {
                         continue;
                     }
                     // A body rebuilt from the parsed template is kept only where it names the

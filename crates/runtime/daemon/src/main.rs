@@ -63,7 +63,8 @@ fn run(command: Command) -> Result<ExitCode, DaemonError> {
             })
         }
         Command::Check { config } => {
-            control::load(&config)?;
+            let configuration = control::load(&config)?;
+            control::cpu_catalog(&configuration)?;
             println!("{}: valid", config.display());
             Ok(ExitCode::SUCCESS)
         }

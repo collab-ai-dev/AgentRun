@@ -424,7 +424,7 @@ pub struct FakeDriver {
     system_dir: PathBuf,
     matrix: CapabilityMatrix,
     format_key: RestoreFormatKey,
-    templates: CpuTemplateSet,
+    templates: Mutex<CpuTemplateSet>,
     start: u64,
     sequence: AtomicU64,
 }
@@ -444,7 +444,7 @@ impl FakeDriver {
             system_dir: system_dir.to_path_buf(),
             matrix,
             format_key: RestoreFormatKey::simulated().unwrap(),
-            templates: derived_set(b"fake"),
+            templates: Mutex::new(derived_set(b"fake")),
             start: u64::from_be_bytes(Uuid::now_v7().as_bytes()[8..].try_into().unwrap()),
             sequence: AtomicU64::new(1),
         }
@@ -632,11 +632,28 @@ impl Driver for FakeDriver {
         self.format_key.clone()
     }
 
+    /// A catalog is qualified on a host that has RDSEED (`cpuid(0x7,0,ebx)` bit 18) and nothing
+    /// else.
     fn cpu_templates(
         &self,
-        _catalog: Option<&CpuTemplateCatalog>,
+        catalog: Option<&CpuTemplateCatalog>,
     ) -> agentrun_vmm_driver::Result<CpuTemplateSet> {
-        Ok(self.templates.clone())
+        let set = match catalog {
+            None => derived_set(b"fake"),
+            Some(catalog) => {
+                let host = agentrun_vmm_driver::cpu_template::CpuTemplate::new().with_cpuid_value(
+                    agentrun_vmm_driver::cpu_template::CpuidKey::new(
+                        7,
+                        0,
+                        agentrun_vmm_driver::cpu_template::Register::Ebx,
+                    ),
+                    1 << 18,
+                );
+                agentrun_vmm_driver::cpu_template::qualify(catalog, Some(&host))?
+            }
+        };
+        *self.templates.lock() = set.clone();
+        Ok(set)
     }
 
     fn vm_shape(&self, vm: &FakeVm) -> VmShape {
@@ -686,7 +703,7 @@ impl Driver for FakeDriver {
     ) -> agentrun_vmm_driver::Result<FakeVm> {
         self.call("create");
         self.host.state.lock().boot_lines.push(request.boot_line);
-        if request.start.description.spec().cpu_template != self.templates.pinned {
+        if request.start.description.spec().cpu_template != self.templates.lock().pinned {
             return Err(DriverError::unsupported("create", "another CPU template"));
         }
         let vm = self.spawn(
@@ -2516,6 +2533,8 @@ pub struct FakeNode {
     pub backings: Arc<FakeBackings>,
     /// The fake measurement of the node's filesystems: none measured until a test sets one.
     pub disk: Arc<FakeDisk>,
+    /// The node's CPU template catalog, where a test sets one.
+    pub cpu_catalog: Option<CpuTemplateCatalog>,
 }
 
 /// One reading every filesystem gives, where a test set it.
@@ -3697,6 +3716,7 @@ impl FakeNode {
             clock: ManualClock::new(START_MS),
             settings,
             engine: None,
+            cpu_catalog: None,
             dir,
         };
         node.boot();
@@ -3747,6 +3767,7 @@ impl FakeNode {
         if let Some(mounts) = &self.mounts {
             parts.mounts = Arc::clone(mounts);
         }
+        parts.cpu_catalog = self.cpu_catalog.clone();
         Engine::new(parts).unwrap()
     }
 

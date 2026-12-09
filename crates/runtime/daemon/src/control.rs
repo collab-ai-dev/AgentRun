@@ -33,6 +33,7 @@ use agentrun_node_config::{Listen, MemoryProtection, NodeConfiguration, TokenSou
 use agentrun_node_store::{NodeStore, RowObserver, StoreConfig, StoreIdentity};
 use agentrun_ticket::{IssuerKey, KeyId, TicketIssuer};
 use agentrun_tls::{HopIdentity, HopListener, IdentityFiles, ListenerMode, ListenerSettings};
+use agentrun_vmm_driver::cpu_template::{CatalogFile, CpuTemplateCatalog};
 use snafu::IntoError as _;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -92,6 +93,30 @@ pub fn load(path: &Path) -> Result<NodeConfiguration> {
         .validate()
         .map_err(|e| config(BoxError::new(e)))?;
     Ok(configuration)
+}
+
+/// Reads the node's CPU template catalog (`cpu.templates`): each file in the CPU template
+/// helper's format. A file that cannot be read, or holds no valid template, refuses the start
+/// and is named. None where the node names no catalog.
+pub fn cpu_catalog(configuration: &NodeConfiguration) -> Result<Option<CpuTemplateCatalog>> {
+    let paths = &configuration.cpu.templates;
+    if paths.is_empty() {
+        return Ok(None);
+    }
+    let files = paths
+        .iter()
+        .map(|path| {
+            std::fs::read(path)
+                .map(|bytes| CatalogFile {
+                    name: path.display().to_string(),
+                    bytes,
+                })
+                .map_err(|error| DaemonError::io("read the CPU template", path, error))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    CpuTemplateCatalog::read(&files)
+        .map(Some)
+        .map_err(boxed("read cpu.templates"))
 }
 
 /// `agentrund --doctor`: every probe run once, one line per feature (or JSON); answers the
@@ -789,6 +814,8 @@ impl<B: Backend> ControlProcess<B> {
         configuration
             .validate()
             .map_err(boxed("validate the configuration"))?;
+        // The catalog is read once, here: the engine's driver qualifies it.
+        let cpu_catalog = cpu_catalog(&configuration)?;
         // An egress worker's executable is settled before anything starts: a node that cannot
         // name it refuses to start.
         let worker_source = if configuration.network.native.enabled {
@@ -1093,6 +1120,7 @@ impl<B: Backend> ControlProcess<B> {
         let disk = driver.disk_meter();
         let mut parts = EngineParts::new(settings, store, driver, node_identity, guest, assembly);
         parts.disk = disk;
+        parts.cpu_catalog = cpu_catalog;
         // The host's memory as it stands now: the first admission reads no placeholder.
         if let Some(reading) = std::fs::read_to_string("/proc/meminfo")
             .ok()

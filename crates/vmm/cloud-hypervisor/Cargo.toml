@@ -28,7 +28,8 @@ snafu.workspace = true
 tracing.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-# The system calls rustix does not wrap: landlock_restrict_self, close_range, process_vm_readv.
+# The system calls rustix does not wrap: landlock_restrict_self, close_range, process_vm_readv,
+# and the KVM ioctls that read the host's supported CPUID and MSRs for a CPU profile.
 libc.workspace = true
 
 [dev-dependencies]

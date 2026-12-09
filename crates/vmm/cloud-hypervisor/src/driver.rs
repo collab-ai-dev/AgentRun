@@ -129,6 +129,17 @@ impl CloudHypervisorDriver {
     /// a binary that lacks a required feature is refused.
     pub fn new(config: CloudHypervisorConfig, host: Arc<dyn ChHost>) -> Result<Self> {
         config.check()?;
+        // The profile directory exists before any VMM is spawned: a ruleset grants only what
+        // exists at its spawn, and a stocked VMM may restore under a profile written after it.
+        if let Some(dir) = &config.cpu_profile_dir {
+            crate::cpu_profile::prepare_directory(dir).map_err(|error| {
+                DriverError::io(
+                    "make the CPU profile directory",
+                    Disposition::NotApplied,
+                    error,
+                )
+            })?;
+        }
         let format_key =
             RestoreFormatKey::cloud_hypervisor(config.kvm_abi, config.binary_version.line)
                 .map_err(|error| {
@@ -565,15 +576,47 @@ impl Inner {
         if templates.derived {
             return None;
         }
-        let digest = description.spec().cpu_template.to_string();
-        let name = digest
-            .strip_prefix("sha256:")
-            .unwrap_or(&digest)
-            .to_string();
         self.config
             .cpu_profile_dir
             .as_ref()
-            .map(|dir| dir.join(format!("{name}.json")))
+            .map(|dir| crate::cpu_profile::profile_file(dir, &description.spec().cpu_template))
+    }
+
+    /// Qualifies a catalog on what the host's KVM offers, and writes the profile file of each
+    /// template it qualifies.
+    fn qualify_profiles(&self, catalog: &CpuTemplateCatalog) -> Result<CpuTemplateSet> {
+        let refuse = |reason: String| DriverError::CpuTemplate {
+            reason,
+            location: snafu::location!(),
+        };
+        let Some(dir) = self.config.cpu_profile_dir.as_deref() else {
+            return Err(refuse(
+                "a catalog is configured and no CPU profile directory".to_string(),
+            ));
+        };
+        let host = match &self.config.host_cpu {
+            Some(host) => host.clone(),
+            None => crate::cpu_profile::HostCpu::read().map_err(|error| {
+                refuse(format!(
+                    "/dev/kvm does not say what this host offers: {error}"
+                ))
+            })?,
+        };
+        let set = qualify(catalog, Some(&host.template()))?;
+        let written =
+            crate::cpu_profile::write_profiles(dir, &host, catalog, &set).map_err(|error| {
+                DriverError::io("write the CPU profiles", Disposition::NotApplied, error)
+            })?;
+        for (digest, file) in set.qualified.iter().zip(&written) {
+            tracing::info!(
+                template = %digest,
+                name = catalog.name(digest).unwrap_or_default(),
+                pinned = *digest == set.pinned,
+                profile = %file.display(),
+                "CPU template qualified"
+            );
+        }
+        Ok(set)
     }
 
     /// A macOS guest's framebuffer file.
@@ -1527,16 +1570,7 @@ impl Driver for CloudHypervisorDriver {
     fn cpu_templates(&self, catalog: Option<&CpuTemplateCatalog>) -> Result<CpuTemplateSet> {
         let set = match catalog {
             None => derived_set(&self.inner.config.host_cpu_identity),
-            Some(catalog) => {
-                let set = qualify(catalog, self.inner.config.host_cpu.as_ref())?;
-                if self.inner.config.cpu_profile_dir.is_none() {
-                    return Err(DriverError::CpuTemplate {
-                        reason: "a catalog is configured and no CPU profile directory".to_string(),
-                        location: snafu::location!(),
-                    });
-                }
-                set
-            }
+            Some(catalog) => self.inner.qualify_profiles(catalog)?,
         };
         match self.inner.templates.write() {
             Ok(mut current) => *current = set.clone(),
