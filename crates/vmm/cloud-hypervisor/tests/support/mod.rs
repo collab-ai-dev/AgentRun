@@ -53,6 +53,8 @@ pub struct FakeState {
     pub state: String,
     /// A capture installed a zero baseline.
     pub zero_base: bool,
+    /// A capture into a new image left its zero pages holes.
+    pub skipped_zero: bool,
     /// The VM was restored copy-on-write.
     pub copy_on_write: bool,
     pub config: Value,
@@ -371,6 +373,7 @@ fn answer(endpoint: &str, body: &Value, fds: &[OwnedFd], shared: &Shared) -> (u1
                 "snapshot_data": null,
             });
             fs::write(dir.join("state.json"), vm.to_string()).unwrap();
+            let skip_zero = body["memory_skip_zero"] == true;
             match body["memory_layer_offset"].as_u64() {
                 // A layer lent: one page written at the offset, no memory file of its own.
                 Some(offset) => {
@@ -378,11 +381,16 @@ fn answer(endpoint: &str, body: &Value, fds: &[OwnedFd], shared: &Shared) -> (u1
                     if fds.len() != 1 + usize::from(zero_base) {
                         return (400, format!("{} descriptors lent", fds.len()));
                     }
+                    if skip_zero && (!zero_base || offset != 0) {
+                        return (400, "memory_skip_zero needs a zero baseline at 0".into());
+                    }
+                    state.skipped_zero |= skip_zero;
                     let layer = File::from(fds[0].try_clone().unwrap());
                     std::os::unix::fs::FileExt::write_all_at(&layer, &[0xA5; 4096], offset)
                         .unwrap();
                     state.zero_base |= zero_base;
                 }
+                None if skip_zero => return (400, "memory_skip_zero and no layer".into()),
                 None if !fds.is_empty() => return (400, "a descriptor and no layer".into()),
                 None => fs::write(dir.join("memory-ranges"), vec![0u8; 8192]).unwrap(),
             }

@@ -812,7 +812,8 @@ fn startup_shed() -> Outcome {
     Ok(())
 }
 
-/// Every checkpoint memory file under `dir`: a `memory.*` file in a `snapshots` directory.
+/// Every checkpoint memory file under `dir`: a memory file of either real backend in a
+/// `snapshots` directory.
 fn checkpoint_memory(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -824,13 +825,18 @@ fn checkpoint_memory(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>)
             Ok(kind)
                 if kind.is_file()
                     && path.to_string_lossy().contains("/snapshots/")
-                    && entry.file_name().to_string_lossy().starts_with("memory.") =>
+                    && is_memory_file(&entry.file_name().to_string_lossy()) =>
             {
                 found.push(path);
             }
             _ => {}
         }
     }
+}
+
+/// Whether a checkpoint's file is its memory, on either real backend.
+fn is_memory_file(name: &str) -> bool {
+    name.starts_with("memory.") || name == "memory-ranges"
 }
 
 /// The 4 KiB pages of `file` that hold any byte other than zero.

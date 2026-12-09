@@ -19,7 +19,7 @@ pub const RELEASE_LINE: u64 = 55;
 pub const BUILD_FEATURES: [&str; 3] = ["io_uring", "kvm", "local-cow"];
 
 /// The features of the changes every node needs.
-pub const REQUIRED_FEATURES: [&str; 20] = [
+pub const REQUIRED_FEATURES: [&str; 21] = [
     "mapped_memory_chain",
     "direct_memory_snapshot",
     "memory_layers",
@@ -40,6 +40,7 @@ pub const REQUIRED_FEATURES: [&str; 20] = [
     "memory_rounds",
     "cold_memory_rounds",
     "local_cow_update",
+    "memory_skip_zero",
 ];
 
 /// The features of the macOS devices a node with desktop guests needs.

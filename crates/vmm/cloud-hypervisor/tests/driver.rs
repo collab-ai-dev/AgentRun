@@ -842,9 +842,14 @@ fn a_snapshot_pauses_captures_cuts_and_resumes() {
             "destination_url": format!("file://{}", staging.display()),
             "memory_layer_offset": 0,
             "memory_zero_base": true,
+            "memory_skip_zero": true,
         })
     );
     assert_eq!(api.calls("vm.snapshot")[0].fds.len(), 2);
+    assert!(
+        api.with_state(|s| s.skipped_zero),
+        "a new image leaves its zero pages holes"
+    );
     assert_eq!(
         body(&api, "vm.written-pages"),
         json!({"source": "dirty_log"})
@@ -1093,6 +1098,10 @@ fn a_layer_of_a_guest_whose_log_did_not_start_is_taken_over_zero() {
     assert_eq!(capture.memory, MemoryForm::Layered);
     let snapshot = api.calls("vm.snapshot").remove(1);
     assert_eq!(snapshot.body["memory_zero_base"], true);
+    assert!(
+        snapshot.body.get("memory_skip_zero").is_none(),
+        "a layer's hole is the page beneath"
+    );
     assert_eq!(snapshot.fds.len(), 2, "the layer, then the pagemap");
     assert_eq!(
         vm.manifest().written_pages,

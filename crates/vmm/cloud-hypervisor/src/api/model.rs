@@ -305,6 +305,10 @@ pub struct SnapshotBody {
     pub memory_layer_offset: Option<u64>,
     #[serde(skip_serializing_if = "is_false")]
     pub memory_zero_base: bool,
+    /// The layer is a new image whose holes read as zero: a page that reads as zero stays a
+    /// hole. Only with `memory_zero_base` at offset 0.
+    #[serde(skip_serializing_if = "is_false")]
+    pub memory_skip_zero: bool,
 }
 
 /// `vm.local-cow-update`'s body: exactly one verb.

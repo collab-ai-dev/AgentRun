@@ -92,6 +92,11 @@ fn a_plans_form_and_baseline() {
     assert!(MemoryPlan::Layer { zero_base: true }.zero_base());
     assert!(!MemoryPlan::Layer { zero_base: false }.zero_base());
     assert!(!MemoryPlan::Whole.zero_base());
+    // Only a new image leaves its zero pages holes: in a layer a hole is the page beneath.
+    assert!(MemoryPlan::ZeroImage.skip_zero());
+    assert!(!MemoryPlan::Layer { zero_base: true }.skip_zero());
+    assert!(!MemoryPlan::Layer { zero_base: false }.skip_zero());
+    assert!(!MemoryPlan::Whole.skip_zero());
 }
 
 #[test]
@@ -128,9 +133,18 @@ fn a_zero_image_is_made_empty_at_the_guests_size() {
     let body = snapshot_body(dir.path(), MemoryPlan::ZeroImage, Some(&target));
     assert_eq!(body.memory_layer_offset, Some(0));
     assert!(body.memory_zero_base);
+    assert!(
+        body.memory_skip_zero,
+        "a new image leaves its zero pages holes"
+    );
     let whole = snapshot_body(dir.path(), MemoryPlan::Whole, None);
     assert_eq!(whole.memory_layer_offset, None);
     assert!(!whole.memory_zero_base);
+    assert!(!whole.memory_skip_zero);
+    // Never asked without a layer lent.
+    let unlent = snapshot_body(dir.path(), MemoryPlan::ZeroImage, None);
+    assert!(!unlent.memory_zero_base);
+    assert!(!unlent.memory_skip_zero);
 }
 
 #[test]
@@ -154,14 +168,15 @@ fn a_layer_is_the_unsealed_writer_at_its_payload_offset() {
     let body = snapshot_body(&checkpoint, plan, Some(&target));
     assert_eq!(body.memory_layer_offset, Some(target.offset));
     assert!(!body.memory_zero_base);
-    assert!(
-        snapshot_body(
-            &checkpoint,
-            MemoryPlan::Layer { zero_base: true },
-            Some(&target)
-        )
-        .memory_zero_base
+    assert!(!body.memory_skip_zero);
+    let over_zero = snapshot_body(
+        &checkpoint,
+        MemoryPlan::Layer { zero_base: true },
+        Some(&target),
     );
+    assert!(over_zero.memory_zero_base);
+    // A layer's hole is the page beneath: its zero pages are written.
+    assert!(!over_zero.memory_skip_zero);
     // Smaller than the guest, or sealed: refused.
     assert!(open_target(plan, &checkpoint, Some(&chain), 4 << 20).is_err());
     seal(&path).unwrap();

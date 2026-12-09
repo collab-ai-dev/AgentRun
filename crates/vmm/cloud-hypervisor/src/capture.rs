@@ -5,6 +5,8 @@
 //!   a layer at offset 0 over a zero baseline (`memory_zero_base`, the VMM's pagemap lent after
 //!   the layer): every page present or swapped but the zero page, at its offset in the memory
 //!   file, so the image is sparse, and the VMM holds a baseline from which its dirty log runs.
+//!   The image is new and wholly a hole, so the VMM leaves each page that reads as zero unwritten
+//!   (`memory_skip_zero`); a layer or a diff never asks it, since a hole there is the page beneath.
 //! - A guest the node stood a memory writer for (`memory.cow` in its chain directory) is
 //!   captured into that writer at its payload offset: the pages its dirty log holds, or, before
 //!   the log runs, the private copies its pagemap finds over its restore's source, or, for a
@@ -70,6 +72,12 @@ impl MemoryPlan {
             MemoryPlan::Whole | MemoryPlan::ZeroImage => MemoryForm::Image,
             MemoryPlan::Layer { .. } => MemoryForm::Layered,
         }
+    }
+
+    /// Whether the VMM may leave a page that reads as zero a hole: only in a new image over a
+    /// zero baseline, never in a layer or a diff, whose hole means the page beneath.
+    pub fn skip_zero(self) -> bool {
+        self == MemoryPlan::ZeroImage
     }
 
     /// Whether the VMM holds a zero baseline once the capture stood.
@@ -189,12 +197,15 @@ pub fn made_files(lent: bool) -> Vec<&'static str> {
 }
 
 /// `vm.snapshot`'s body: the destination (the directory the VMM makes the capture's files in),
-/// and the layer's offset and zero baseline where the capture lends one.
+/// and the layer's offset and zero baseline where the capture lends one; a new image leaves its
+/// zero pages holes.
 pub fn snapshot_body(dir: &Path, plan: MemoryPlan, target: Option<&MemoryTarget>) -> SnapshotBody {
+    let lent = target.is_some();
     SnapshotBody {
         destination_url: file_url(dir),
         memory_layer_offset: target.map(|target| target.offset),
-        memory_zero_base: target.is_some() && plan.zero_base(),
+        memory_zero_base: lent && plan.zero_base(),
+        memory_skip_zero: lent && plan.skip_zero(),
     }
 }
 

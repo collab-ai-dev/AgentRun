@@ -46,6 +46,34 @@ fn bodies_name_only_what_the_node_sets() {
         serde_json::to_value(ResizeBody::default()).unwrap(),
         json!({})
     );
+    // A whole capture names its destination alone; a layer its offset; a new image over a zero
+    // baseline asks for its zero pages to stay holes.
+    let snapshot = |offset: Option<u64>, zero_base: bool, skip_zero: bool| {
+        serde_json::to_value(SnapshotBody {
+            destination_url: "file:///s".into(),
+            memory_layer_offset: offset,
+            memory_zero_base: zero_base,
+            memory_skip_zero: skip_zero,
+        })
+        .unwrap()
+    };
+    assert_eq!(
+        snapshot(None, false, false),
+        json!({"destination_url": "file:///s"})
+    );
+    assert_eq!(
+        snapshot(Some(4096), false, false),
+        json!({"destination_url": "file:///s", "memory_layer_offset": 4096})
+    );
+    assert_eq!(
+        snapshot(Some(0), true, true),
+        json!({
+            "destination_url": "file:///s",
+            "memory_layer_offset": 0,
+            "memory_zero_base": true,
+            "memory_skip_zero": true,
+        })
+    );
 }
 
 #[test]
