@@ -373,7 +373,7 @@ impl Inner {
             _ => (None, Vec::new()),
         };
         let burst = self.advice.begin(local_files);
-        let mut taken = self.take(&description)?;
+        let mut taken = self.take(&description, start.process)?;
         let result = (|| -> Result<PreparedRestore> {
             let owner = self.prepare(
                 &taken,
@@ -384,8 +384,9 @@ impl Inner {
             )?;
             // Staged in the VM's delta directory, in the checkpoint's shard, so every link stays
             // on one filesystem; the run directory only where the VM has none.
-            let delta_dir =
-                delta_dir_of(&description).unwrap_or_else(|| taken.run_dir.path().to_path_buf());
+            let delta_dir = self
+                .vm_delta_dir(taken.backend_id, &description)
+                .unwrap_or_else(|| taken.run_dir.path().to_path_buf());
             let run_dir = taken.run_dir.path().to_path_buf();
             let layout = description.layout();
             let rewrite = ConfigRewrite {
@@ -628,7 +629,7 @@ impl Inner {
         // The VMM makes the capture's files in its delta directory's `capture/`, on the
         // checkpoint's filesystem, so each moves into the checkpoint by a rename; both are
         // checked before the guest stops.
-        let Some(delta_dir) = delta_dir_of(&description) else {
+        let Some(delta_dir) = self.vm_delta_dir(vm.backend_id, &description) else {
             return Err(DriverError::failed(
                 operation,
                 Disposition::NotApplied,

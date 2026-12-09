@@ -950,6 +950,14 @@ pub fn cloud_hypervisor_config(
     }
     config.kernel.clone_from(&settings.kernel);
     config.ruleset.read_only_dirs = inputs.read_only_dirs(settings.kernel.as_deref());
+    // Each data directory's delta root, the first first: a VMM spawned before its VM is known
+    // gets its own directory in each, and a start lays its VM out in one of them.
+    config.ruleset.delta_roots = configuration
+        .node
+        .data_dirs()
+        .into_iter()
+        .map(|dir| dir.join("deltas"))
+        .collect();
     config.host_cpu_identity.clone_from(&host.cpu_identity);
     config.netns_path.clone_from(&inputs.netns);
     config.disk_queues = settings.disk_queues;

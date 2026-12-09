@@ -440,6 +440,30 @@ fn the_cloud_hypervisor_driver_is_composed_from_the_node_file_and_the_host() {
             config.ruleset.read_only_dirs
         );
     }
+    // A VMM spawned before its VM is known gets its own directory in each data directory's
+    // delta root: a node with no data directory keeps its deltas in its system directory.
+    assert_eq!(
+        config.ruleset.delta_roots,
+        vec![configuration.node.system_dir.join("deltas")]
+    );
+    let mut split = configuration.clone();
+    split.node.data_dirs = vec!["/data0".into(), "/data1".into()];
+    let split_config = cloud_hypervisor_config(&BackendInputs {
+        configuration: &split,
+        owner_key: OwnerKey::from_bytes([7; 32]),
+        runtime: runtime.handle().clone(),
+        capabilities: &capabilities,
+        host: Some(&host),
+        netns: "/run/netns/ariso-abc".into(),
+    })
+    .unwrap();
+    assert_eq!(
+        split_config.ruleset.delta_roots,
+        vec![
+            PathBuf::from("/data0/deltas"),
+            PathBuf::from("/data1/deltas")
+        ]
+    );
 
     // A binary the process did not qualify is refused.
     let unqualified = decided(&[HostCapability::Landlock]);

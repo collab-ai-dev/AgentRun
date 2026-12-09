@@ -61,8 +61,8 @@ use crate::config::CloudHypervisorConfig;
 use crate::error::ChError;
 use crate::host::{ChHost, LeafControl, SpawnRequest, Spawned};
 use crate::spawn::{
-    POINTER_SOCKET, VmmCommand, descriptor_plan, plan_ruleset, staged_api_socket,
-    staged_pointer_socket, staged_vsock_socket,
+    POINTER_SOCKET, VmmCommand, delta_dirs, descriptor_plan, own_delta_dir, plan_ruleset,
+    staged_api_socket, staged_pointer_socket, staged_vsock_socket,
 };
 use crate::translate::{self, DesktopDevices, Translation};
 use crate::vm::{ChVm, VmPhase, VmRecord};
@@ -83,6 +83,9 @@ pub(crate) struct Taken {
     pub(crate) api: ApiClient,
     /// Whether the VMM came from the stock, prepared ahead.
     pub(crate) stocked: bool,
+    /// The delta directories its spawn made of its own (`vms/<backend id>` of each delta root),
+    /// which go with it until a start claims it and keeps the one its VM is laid out in.
+    pub(crate) own_dirs: Vec<PathBuf>,
 }
 
 /// What the driver shares with its background threads.
@@ -100,6 +103,9 @@ pub(crate) struct Inner {
     pub(crate) shares: Mutex<ShareSchedule<BackendId>>,
     pub(crate) leaves: Mutex<Vec<(BackendId, Arc<dyn LeafControl>)>>,
     pub(crate) pool: Mutex<ProcessPool<Taken>>,
+    /// The VMMs starts took before laying their disks out, until each start's create or restore
+    /// claims its own.
+    pub(crate) taken: Mutex<Vec<Taken>>,
     pub(crate) refilling: AtomicBool,
     pub(crate) stopping: AtomicBool,
     pub(crate) survivors: FailureTracker,
@@ -150,6 +156,7 @@ impl CloudHypervisorDriver {
                 shares: Mutex::new(ShareSchedule::default()),
                 leaves: Mutex::new(Vec::new()),
                 pool: Mutex::new(pool),
+                taken: Mutex::new(Vec::new()),
                 refilling: AtomicBool::new(false),
                 stopping: AtomicBool::new(false),
                 survivors: FailureTracker::new(
@@ -176,10 +183,12 @@ impl CloudHypervisorDriver {
         self.inner.housekeep(now);
     }
 
-    /// Stops the background refill, and ends every stocked VMM.
+    /// Stops the background refill, and ends every stocked VMM and every VMM a start took and
+    /// has not claimed.
     pub fn shutdown(&self) {
         self.inner.stopping.store(true, Ordering::Release);
-        let drained = self.inner.pool.lock().drain();
+        let mut drained = self.inner.pool.lock().drain();
+        drained.append(&mut self.inner.taken.lock());
         self.inner.end_units(drained);
     }
 
@@ -223,29 +232,42 @@ impl Inner {
 
     // ---- the spawn
 
-    /// Spawns a VMM and waits for its API socket. A failure ends what it spawned and removes its
-    /// directory: `not_applied`, retryable after the time waited.
-    pub(crate) fn spawn(&self, resizable: bool, delta_dir: Option<&Path>) -> Result<Taken> {
+    /// Spawns a VMM and waits for its API socket. Its delta directories are the VM's chain
+    /// directory `chain_dir` where the spawn knows its VM, else its own in every delta root, made
+    /// here; each gets its `capture/`. A failure ends what it spawned and removes its
+    /// directories: `not_applied`, retryable after the time waited.
+    pub(crate) fn spawn(&self, resizable: bool, chain_dir: Option<&Path>) -> Result<Taken> {
         let backend_id = self.mint()?;
         let run_dir = self.run_dir(backend_id);
         let leaf = self.leaf(backend_id);
         let not_applied =
             |error| DriverError::io("the VMM's spawn", Disposition::NotApplied, error);
-        run_dir.create(None).map_err(not_applied)?;
-        // The ruleset grants only what exists at the spawn: the VM's delta directory gets its
-        // `capture/` first.
-        let delta_dirs: Vec<PathBuf> = delta_dir.map(Path::to_path_buf).into_iter().collect();
-        if let Err(error) = make_delta_dirs(&delta_dirs) {
+        let delta_dirs = delta_dirs(&self.config.ruleset, backend_id, chain_dir);
+        let own_dirs = if chain_dir.is_some() {
+            Vec::new()
+        } else {
+            delta_dirs.clone()
+        };
+        let undo = || {
             let _ = run_dir.remove();
+            remove_own_dirs(&own_dirs);
+        };
+        // The ruleset grants only what exists at the spawn: the run directory, and each delta
+        // directory with its `capture/`, are made first.
+        if let Err(error) = run_dir
+            .create(None)
+            .and_then(|()| make_delta_dirs(&delta_dirs, chain_dir.is_none()))
+        {
+            undo();
             return Err(not_applied(error));
         }
         let planned =
-            match plan_ruleset(&self.config.ruleset, &run_dir, delta_dir).and_then(|planned| {
+            match plan_ruleset(&self.config.ruleset, &run_dir, &delta_dirs).and_then(|planned| {
                 descriptor_plan(self.config.max_sandbox_connections).map(|plan| (planned, plan))
             }) {
                 Ok(planned) => planned,
                 Err(error) => {
-                    let _ = run_dir.remove();
+                    undo();
                     return Err(error);
                 }
             };
@@ -265,7 +287,7 @@ impl Inner {
         }) {
             Ok(spawned) => spawned,
             Err(error) => {
-                let _ = run_dir.remove();
+                undo();
                 return Err(DriverError::retry_after(
                     "the VMM's spawn",
                     Duration::from_millis(1),
@@ -287,7 +309,7 @@ impl Inner {
             );
             let _ = spawned.process.kill();
             let _ = exit.wait(self.config.timeouts.kill_exit);
-            let _ = run_dir.remove();
+            undo();
             let _ = spawned.leaf.remove();
             return Err(spawn_wait_error(error, &diagnostics));
         }
@@ -297,16 +319,19 @@ impl Inner {
             spawned,
             api: ApiClient::new(socket),
             stocked: false,
+            own_dirs,
         })
     }
 
-    /// Takes a VMM for a VM: a stocked one for a fixed VM where the stock has one, else one
-    /// spawned on the request's path with neither preparation. Either is given what it opens of
-    /// the VM ([`Inner::give_vm`]); a VMM that cannot be is ended.
-    pub(crate) fn take(&self, description: &VmDescription) -> Result<Taken> {
-        let resizable = description.spec().boot.resizable();
+    /// Takes a VMM for a start before its disks are laid out: a stocked one for a fixed VM
+    /// where the stock has one, else one spawned now, either with its own directory in every
+    /// delta root, where the start lays its VM out. None where the node names no delta root.
+    pub(crate) fn take_process(&self, shape: JailShape) -> Result<Option<BackendId>> {
+        if self.config.ruleset.delta_roots.is_empty() {
+            return Ok(None);
+        }
         let mut stocked = None;
-        if !resizable {
+        if !shape.resizable {
             let take = self.pool.lock().take(STOCK_SHAPE, Instant::now());
             if let agentrun_vmm_driver::pool::Take::Slot(taken) = take {
                 // A stocked VMM that died while it waited is ended and the take spawns inline.
@@ -320,13 +345,107 @@ impl Inner {
         }
         let taken = match stocked {
             Some(taken) => taken,
-            None => self.spawn(resizable, delta_dir_of(description).as_deref())?,
+            None => self.spawn(shape.resizable, None)?,
+        };
+        let backend_id = taken.backend_id;
+        self.taken.lock().push(taken);
+        Ok(Some(backend_id))
+    }
+
+    /// Ends a VMM a start took and started no VM in: its directories go.
+    pub(crate) fn give_back_process(&self, backend_id: BackendId) {
+        let taken = {
+            let mut taken = self.taken.lock();
+            taken
+                .iter()
+                .position(|unit| unit.backend_id == backend_id)
+                .map(|at| taken.swap_remove(at))
+        };
+        if let Some(unit) = taken {
+            self.end_units(vec![unit]);
+        }
+    }
+
+    /// Takes the VMM for a VM's start: the one the start took before it laid its disks out
+    /// (`process`), else one spawned now for the VM's chain directory (never a stocked one:
+    /// its ruleset reaches no VM laid out elsewhere). Either is given the VM's chain and the
+    /// nodes of the served devices it stands on ([`Inner::give_vm`]); a VMM that cannot be is
+    /// ended.
+    pub(crate) fn take(
+        &self,
+        description: &VmDescription,
+        process: Option<BackendId>,
+    ) -> Result<Taken> {
+        let taken = match process {
+            Some(backend_id) => self.claim(backend_id, description)?,
+            None => {
+                let mut taken = self.spawn(
+                    description.spec().boot.resizable(),
+                    delta_dir_of(description).as_deref(),
+                )?;
+                // A VM with no writer has no chain directory: its VMM's own directory of the
+                // first root is its delta directory, the VM's from now on.
+                keep_own_dir(&mut taken, 0);
+                taken
+            }
         };
         if let Err(error) = self.give_vm(description, &taken) {
             self.end_units(vec![taken]);
             return Err(error);
         }
         Ok(taken)
+    }
+
+    /// Claims the VMM a start took, whose VM is laid out in one of its own directories: that
+    /// one stays the VM's (the node removes it with the VM), the others go. A VM laid out
+    /// anywhere else is refused, and the VMM ends.
+    fn claim(&self, backend_id: BackendId, description: &VmDescription) -> Result<Taken> {
+        let taken = {
+            let mut taken = self.taken.lock();
+            taken
+                .iter()
+                .position(|unit| unit.backend_id == backend_id)
+                .map(|at| taken.swap_remove(at))
+        };
+        let Some(mut taken) = taken else {
+            return Err(DriverError::failed(
+                "start",
+                Disposition::NotApplied,
+                format!("the start's process {backend_id} was not taken"),
+            ));
+        };
+        let kept = match delta_dir_of(description) {
+            Some(dir) => taken.own_dirs.iter().position(|own| same_dir(own, &dir)),
+            None => (!taken.own_dirs.is_empty()).then_some(0),
+        };
+        let Some(kept) = kept else {
+            self.end_units(vec![taken]);
+            return Err(DriverError::failed(
+                "start",
+                Disposition::NotApplied,
+                format!("the VM is not laid out in a directory of its process {backend_id}"),
+            ));
+        };
+        keep_own_dir(&mut taken, kept);
+        Ok(taken)
+    }
+
+    /// The VM's delta directory: its writers' directory, else the VMM's own directory of a
+    /// delta root where it has one. Its `capture/` is where the VMM makes a capture's files, and
+    /// a restore stages its checkpoint in it.
+    pub(crate) fn vm_delta_dir(
+        &self,
+        backend_id: BackendId,
+        description: &VmDescription,
+    ) -> Option<PathBuf> {
+        delta_dir_of(description).or_else(|| {
+            self.config
+                .ruleset
+                .delta_roots
+                .iter()
+                .map(|root| own_delta_dir(root, backend_id))
+                .find(|dir| dir.is_dir())
+        })
     }
 
     /// Gives the VMM of `taken` what it opens of `description`'s VM, where this process runs as
@@ -341,14 +460,15 @@ impl Inner {
         if !rustix::process::geteuid().is_root() {
             return Ok(());
         }
-        let Some(dir) = delta_dir_of(description) else {
+        let Some(dir) = self.vm_delta_dir(taken.backend_id, description) else {
             return Ok(());
         };
         give_served_devices(&dir, self.config.account.group_gid)
             .map_err(|error| DriverError::io("create", Disposition::NotApplied, error))
     }
 
-    /// Ends units together: every end starts before any wait.
+    /// Ends units together: every end starts before any wait. A unit's own delta directories
+    /// go with it.
     pub(crate) fn end_units(&self, units: Vec<Taken>) {
         for unit in &units {
             let _ = unit.spawned.process.kill();
@@ -363,12 +483,14 @@ impl Inner {
             {
                 let _ = unit.run_dir.remove();
                 let _ = unit.spawned.leaf.remove();
+                remove_own_dirs(&unit.own_dirs);
             }
         }
     }
 
-    /// Ends a VMM a start abandons: `not_applied` where its directory went, `gone` where the
-    /// directory stays, `indeterminate` where the process survives.
+    /// Ends a VMM a start abandons: `not_applied` where its directory went (its own delta
+    /// directories go with it), `gone` where the directory stays, `indeterminate` where the
+    /// process survives.
     pub(crate) fn abandon(
         &self,
         taken: Taken,
@@ -396,6 +518,7 @@ impl Inner {
             Disposition::Indeterminate
         } else if taken.run_dir.remove().is_ok() {
             let _ = taken.spawned.leaf.remove();
+            remove_own_dirs(&taken.own_dirs);
             Disposition::NotApplied
         } else {
             Disposition::Gone
@@ -466,6 +589,7 @@ impl Inner {
             },
             api: vm.api,
             stocked: false,
+            own_dirs: Vec::new(),
         }
     }
 
@@ -634,7 +758,7 @@ impl Inner {
         if description.spec().runtime.boots_kernel() {
             translate::kernel_cmdline(description, request.boot_args, &request.boot_line)?;
         }
-        let mut taken = self.take(description)?;
+        let mut taken = self.take(description, start.process)?;
         let deadline = start.deadline;
         let control = self.config.timeouts.control;
         let result = (|| -> Result<OwnerManifest> {
@@ -989,6 +1113,7 @@ impl Inner {
             run_dir,
             spawned,
             stocked: false,
+            own_dirs: Vec::new(),
         };
         Ok(Self::handle(
             taken,
@@ -1029,6 +1154,15 @@ impl Inner {
             remove_run_dir(&leftover.run_dir).map_err(|error| {
                 DriverError::io("reclaim_pool_leftovers", Disposition::Indeterminate, error)
             })?;
+            // A stocked VMM had its own directory in every delta root; no VM was laid out in it.
+            let own: Vec<PathBuf> = self
+                .config
+                .ruleset
+                .delta_roots
+                .iter()
+                .map(|root| own_delta_dir(root, leftover.backend_id))
+                .collect();
+            remove_own_dirs(&own);
             ended += 1;
         }
         Ok(ended)
@@ -1266,14 +1400,55 @@ fn give_chain(account: &AccountConfig, description: &VmDescription, pid: u32) ->
     Ok(())
 }
 
-/// Makes `capture/` in each delta directory a VMM's ruleset grants, before its spawn names it:
-/// the one directory there the VMM makes a capture's files in, this process's alone. A VM's
-/// chain directory is the node's and is there already.
-pub(crate) fn make_delta_dirs(dirs: &[PathBuf]) -> io::Result<()> {
+/// Makes a VMM's delta directories before its spawn names them: each of its own (`own`) with its
+/// parents, mode `0755` (a VM's chain directory is the node's and is there already), and in each
+/// its `capture/`, this process's alone.
+pub(crate) fn make_delta_dirs(dirs: &[PathBuf], own: bool) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt as _;
     for dir in dirs {
+        if own {
+            fs::DirBuilder::new()
+                .mode(0o755)
+                .recursive(true)
+                .create(dir)?;
+        }
         capture_dir::make(&dir.join(CAPTURE_DIR))?;
     }
     Ok(())
+}
+
+/// Keeps the own directory `kept` of `taken` for its VM, which the node removes with the VM,
+/// and removes the others.
+fn keep_own_dir(taken: &mut Taken, kept: usize) {
+    let others: Vec<PathBuf> = taken
+        .own_dirs
+        .drain(..)
+        .enumerate()
+        .filter_map(|(at, dir)| (at != kept).then_some(dir))
+        .collect();
+    remove_own_dirs(&others);
+}
+
+/// Removes a VMM's own delta directories and what a start laid out in them.
+pub(crate) fn remove_own_dirs(dirs: &[PathBuf]) {
+    for dir in dirs {
+        match fs::remove_dir_all(dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                tracing::warn!(dir = %dir.display(), %error, "a VMM's delta directory was not removed");
+            }
+        }
+    }
+}
+
+/// Whether two paths name one directory.
+fn same_dir(a: &Path, b: &Path) -> bool {
+    a == b
+        || matches!(
+            (fs::canonicalize(a), fs::canonicalize(b)),
+            (Ok(a), Ok(b)) if a == b
+        )
 }
 
 /// `error` and each of its causes, joined by `: `: a cause flattened into a message keeps the
@@ -1717,6 +1892,24 @@ impl Driver for CloudHypervisorDriver {
 
     fn start_pool_refill(&self) -> Result<()> {
         self.inner.start_refill()
+    }
+
+    /// A Cloud Hypervisor VMM takes its TAP queues over its API socket at the start, so a take
+    /// passes none.
+    fn take_process(
+        &self,
+        op: OperationId,
+        shape: JailShape,
+        taps: &[BorrowedFd<'_>],
+        deadline: Instant,
+    ) -> Result<Option<BackendId>> {
+        let _ = (op, taps, deadline);
+        self.inner.take_process(shape)
+    }
+
+    fn give_back_process(&self, op: OperationId, backend_id: BackendId) {
+        let _ = op;
+        self.inner.give_back_process(backend_id);
     }
 }
 

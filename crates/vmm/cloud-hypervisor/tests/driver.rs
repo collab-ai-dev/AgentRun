@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use agentrun_chains::writer::{Writer, WriterOptions, is_sealed};
 use agentrun_cow::delta::ParentKind;
 use agentrun_domain::{SandboxLimits, Size, TokenRate};
-use agentrun_identity::{OperationId, SandboxId};
+use agentrun_identity::{BackendId, OperationId, SandboxId};
 use agentrun_vmm_cloud_hypervisor::features::{BUILD_FEATURES, BinaryVersion, REQUIRED_FEATURES};
 use agentrun_vmm_cloud_hypervisor::host::VmmProcess;
 use agentrun_vmm_cloud_hypervisor::{ChVm, CloudHypervisorConfig, CloudHypervisorDriver, VmPhase};
@@ -30,8 +30,8 @@ use agentrun_vmm_driver::{
 };
 use agentrun_vmm_ir::test_support::{linux_spec, networked_spec, resizable_spec};
 use agentrun_vmm_ir::{
-    FsAttachment, HostPath, KvmAbiClass, OWNER_MANIFEST_FILE, OwnerClaim, OwnerKey, RestoreMode,
-    VmDescription, VmSpec,
+    FsAttachment, HostPath, JailNetwork, JailShape, KvmAbiClass, OWNER_MANIFEST_FILE, OwnerClaim,
+    OwnerKey, RestoreMode, VmDescription, VmSpec,
 };
 use serde_json::{Value, json};
 use support::{FakeHost, Reply};
@@ -133,6 +133,11 @@ impl Node {
         self.path("chain").display().to_string()
     }
 
+    /// The VMM `id`'s own directory of the delta root, made at its spawn.
+    fn own_dir(&self, id: BackendId) -> PathBuf {
+        self.path("delta").join("vms").join(id.to_string())
+    }
+
     fn description(&self, spec: VmSpec) -> VmDescription {
         let mut spec = spec;
         spec.cpu_template = self.driver.templates().pinned;
@@ -146,24 +151,28 @@ impl Node {
     }
 
     fn make_writer(&self) {
-        let chain = self.path("chain");
-        if chain.join("drive-0.cow").exists() {
-            return;
-        }
-        let base = chain.join("drive-0.base");
-        File::create(&base).unwrap().set_len(1 << 30).unwrap();
-        Writer::create(
-            &chain,
-            "drive-0.cow",
-            ParentKind::RawFile,
-            "drive-0.base",
-            1 << 30,
-            WriterOptions {
-                allocate_ahead: 0,
-                ..WriterOptions::default()
-            },
+        make_writer_in(&self.path("chain"));
+    }
+
+    /// Takes a VMM as a start does before it lays its disks out (the stocked one where the stock
+    /// has one), and lays a Linux guest's root writer out in that VMM's own delta directory.
+    fn take_linux(&self) -> (BackendId, VmDescription) {
+        let id = self
+            .driver
+            .take_process(
+                op(),
+                JailShape::new(JailNetwork::Isolated, false),
+                &[],
+                Instant::now() + Duration::from_secs(10),
+            )
+            .unwrap()
+            .expect("a delta root names a VMM's own directory");
+        let chain = self.own_dir(id);
+        make_writer_in(&chain);
+        (
+            id,
+            self.description(linux_spec(&chain.display().to_string()).unwrap()),
         )
-        .unwrap();
     }
 
     fn claim(&self) -> OwnerClaim {
@@ -177,11 +186,23 @@ impl Node {
     }
 
     fn create(&self, description: &VmDescription) -> Result<ChVm, DriverError> {
+        self.create_in(description, None)
+    }
+
+    /// A create in the process a start took.
+    fn create_in(
+        &self,
+        description: &VmDescription,
+        process: Option<BackendId>,
+    ) -> Result<ChVm, DriverError> {
         let claim = self.claim();
         self.driver.create(
             op(),
             CreateRequest {
-                start: start(description, &claim, NetworkAttachment::None),
+                start: StartRequest {
+                    process,
+                    ..start(description, &claim, NetworkAttachment::None)
+                },
                 kernel: None,
                 boot_args: "console=off reboot=k panic=1 root=/dev/vda rw",
                 boot_line: agentrun_vmm_driver::BootLine::default(),
@@ -194,6 +215,28 @@ impl Node {
         fs::create_dir_all(&dir).unwrap();
         dir
     }
+}
+
+/// A sparse root base and its writer in `chain`, once.
+fn make_writer_in(chain: &Path) {
+    if chain.join("drive-0.cow").exists() {
+        return;
+    }
+    fs::create_dir_all(chain).unwrap();
+    let base = chain.join("drive-0.base");
+    File::create(&base).unwrap().set_len(1 << 30).unwrap();
+    Writer::create(
+        chain,
+        "drive-0.cow",
+        ParentKind::RawFile,
+        "drive-0.base",
+        1 << 30,
+        WriterOptions {
+            allocate_ahead: 0,
+            ..WriterOptions::default()
+        },
+    )
+    .unwrap();
 }
 
 fn sandbox() -> SandboxId {
@@ -443,12 +486,13 @@ fn start_failures_carry_their_dispositions() {
     // The leaf's limit cannot be written: the VMM is ended, not_applied.
     let stocked = node.driver.refill_once();
     assert_eq!(stocked, 1);
+    let (id, description) = node.take_linux();
     node.host
         .last()
         .leaf
         .fail_memory_max
         .store(true, Ordering::Release);
-    let error = node.create(&description).unwrap_err();
+    let error = node.create_in(&description, Some(id)).unwrap_err();
     assert_eq!(error.disposition(), Disposition::NotApplied);
     assert!(node.host.last().process.exit().status().is_some());
 }
@@ -456,27 +500,27 @@ fn start_failures_carry_their_dispositions() {
 #[test]
 fn a_create_whose_vmm_survives_its_kill_is_indeterminate() {
     let node = node();
-    let description = node.linux();
     assert_eq!(node.driver.refill_once(), 1);
+    let (id, description) = node.take_linux();
     let unit = node.host.last();
     unit.process
         .api
         .script("vm.boot", Reply::Status(500, "boot".into()));
     unit.process.survives_kill.store(true, Ordering::Release);
-    let error = node.create(&description).unwrap_err();
+    let error = node.create_in(&description, Some(id)).unwrap_err();
     assert_eq!(error.disposition(), Disposition::Indeterminate);
 }
 
 #[test]
 fn an_unanswered_create_is_ended_and_not_applied() {
     let node = node();
-    let description = node.linux();
     assert_eq!(node.driver.refill_once(), 1);
+    let (id, description) = node.take_linux();
     let unit = node.host.last();
     unit.process
         .api
         .script("vm.create", Reply::Hang(Duration::from_millis(600)));
-    let error = node.create(&description).unwrap_err();
+    let error = node.create_in(&description, Some(id)).unwrap_err();
     assert_eq!(error.disposition(), Disposition::NotApplied);
     assert!(error.to_string().contains("create"), "{error}");
     let vms = node.path("sys").join("vms");
@@ -504,9 +548,21 @@ fn a_stocked_vmm_is_prepared_ahead_and_taken_by_a_create() {
         json!({"vcpus": 1, "block": 2, "net": 1, "net_ctl": 1, "vsock": 1, "rng": 1, "balloon": 1})
     );
     assert_eq!(node.driver.stock_ready(), 1);
+    // A create that knows only its chain directory gets a VMM spawned for it: a stocked VMM's
+    // ruleset reaches no directory but its own.
     let spawned = node.host.processes.lock().len();
-    let description = node.linux();
-    let vm = node.create(&description).unwrap();
+    let inline = node.create(&node.linux()).unwrap();
+    assert_ne!(inline.pid(), unit.process.pid);
+    assert_eq!(node.host.processes.lock().len(), spawned + 1);
+    assert_eq!(node.driver.stock_ready(), 1);
+    node.driver.kill(op(), inline).unwrap();
+    // A start that takes its process before it lays its disks out takes the stocked one, whose
+    // own directory, with its `capture/`, the VM is laid out in.
+    let spawned = node.host.processes.lock().len();
+    let (id, description) = node.take_linux();
+    assert_eq!(node.driver.stock_ready(), 0);
+    assert!(node.own_dir(id).join("capture").is_dir());
+    let vm = node.create_in(&description, Some(id)).unwrap();
     assert_eq!(
         vm.pid(),
         unit.process.pid,
@@ -514,7 +570,6 @@ fn a_stocked_vmm_is_prepared_ahead_and_taken_by_a_create() {
     );
     assert_eq!(node.host.processes.lock().len(), spawned);
     assert!(!vm.run_dir().join("pool.json").exists());
-    assert_eq!(node.driver.stock_ready(), 0);
     // The VMM taken from the stock captures as a spawned one does: into its VM's staging
     // directory, its files moved into the checkpoint.
     let capture = snapshot_of(&node, &vm, "stocked", MemoryForm::Image);
@@ -523,12 +578,80 @@ fn a_stocked_vmm_is_prepared_ahead_and_taken_by_a_create() {
     assert!(dir.join("state.json").is_file());
     assert!(capture.files.iter().any(|f| f.name == "memory-ranges"));
     assert_eq!(
-        fs::read_dir(node.path("chain").join("capture"))
+        fs::read_dir(node.own_dir(id).join("capture"))
             .unwrap()
             .count(),
         0
     );
     assert_eq!(vm.phase(), VmPhase::Running);
+    // The directory the VM is laid out in is the VM's: the node removes it with the VM, and
+    // the VMM's end leaves it.
+    node.driver.kill(op(), vm).unwrap();
+    assert!(node.own_dir(id).join("drive-0.cow").is_file());
+}
+
+#[test]
+fn a_taken_vmm_given_back_or_never_claimed_takes_its_own_directories_with_it() {
+    let node = node_with(|config| {
+        config.ruleset.delta_roots = vec![
+            config.ruleset.delta_roots[0].clone(),
+            config.ruleset.delta_roots[0].with_file_name("delta-2"),
+        ]
+    });
+    let shape = JailShape::new(JailNetwork::Isolated, false);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    // A VMM spawned before its VM is known has its own directory in every root.
+    let id = node
+        .driver
+        .take_process(op(), shape, &[], deadline)
+        .unwrap()
+        .unwrap();
+    let own = [
+        node.own_dir(id),
+        node.path("delta-2").join("vms").join(id.to_string()),
+    ];
+    for dir in &own {
+        assert!(dir.join("capture").is_dir(), "{}", dir.display());
+    }
+    node.driver.give_back_process(op(), id);
+    for dir in &own {
+        assert!(!dir.exists(), "{}", dir.display());
+    }
+    // A start that claims it keeps the directory its VM is laid out in, and the others go.
+    let id = node
+        .driver
+        .take_process(op(), shape, &[], deadline)
+        .unwrap()
+        .unwrap();
+    let second = node.path("delta-2").join("vms").join(id.to_string());
+    make_writer_in(&second);
+    let description = node.description(linux_spec(&second.display().to_string()).unwrap());
+    let vm = node.create_in(&description, Some(id)).unwrap();
+    assert!(!node.own_dir(id).exists());
+    assert!(second.join("capture").is_dir());
+    node.driver.kill(op(), vm).unwrap();
+    // A VM laid out anywhere else is refused: the process it took is ended with its
+    // directories.
+    let id = node
+        .driver
+        .take_process(op(), shape, &[], deadline)
+        .unwrap()
+        .unwrap();
+    let error = node.create_in(&node.linux(), Some(id)).unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied);
+    assert!(!node.own_dir(id).exists());
+    // A process no start took is refused.
+    let error = node.create_in(&node.linux(), Some(id)).unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied);
+    // No delta root: no VMM is taken ahead.
+    let rootless = node_with(|config| config.ruleset.delta_roots.clear());
+    assert_eq!(
+        rootless
+            .driver
+            .take_process(op(), shape, &[], deadline)
+            .unwrap(),
+        None
+    );
 }
 
 #[test]
@@ -545,6 +668,13 @@ fn a_restarted_node_ends_the_stock_its_predecessor_left() {
     assert!(unit.process.exit().status().is_some());
     assert_eq!(
         fs::read_dir(node.path("sys").join("vms")).unwrap().count(),
+        0
+    );
+    // Its own delta directory went with it.
+    assert_eq!(
+        fs::read_dir(node.path("delta").join("vms"))
+            .unwrap()
+            .count(),
         0
     );
 }
@@ -1312,12 +1442,12 @@ fn a_failed_restore_is_ended_and_its_staging_removed() {
     let node = node();
     let checkpoint = checkpoint_of(&node);
     assert_eq!(node.driver.refill_once(), 1);
+    let (id, description) = node.take_linux();
     node.host
         .last()
         .process
         .api
         .script("vm.restore", Reply::Status(400, "unknown field".into()));
-    let description = node.linux();
     let claim = node.claim();
     let memory = checkpoint.join("memory-ranges");
     let error = node
@@ -1325,7 +1455,10 @@ fn a_failed_restore_is_ended_and_its_staging_removed() {
         .restore(
             op(),
             RestoreRequest {
-                start: start(&description, &claim, NetworkAttachment::None),
+                start: StartRequest {
+                    process: Some(id),
+                    ..start(&description, &claim, NetworkAttachment::None)
+                },
                 checkpoint: &checkpoint,
                 memory: MemorySource::LocalImage {
                     path: &memory,
@@ -1336,7 +1469,8 @@ fn a_failed_restore_is_ended_and_its_staging_removed() {
         )
         .unwrap_err();
     assert_eq!(error.disposition(), Disposition::NotApplied);
-    assert!(!node.path("chain").join("restore").exists());
+    assert!(!node.own_dir(id).join("restore").exists());
+    assert!(node.host.last().process.exit().status().is_some());
 }
 
 // ---- resize

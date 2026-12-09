@@ -9,6 +9,7 @@ fn inputs() -> RulesetInputs {
         devices: vec!["/dev/kvm".into()],
         run_dir: "/var/lib/agentrun/vms/fc-0000000000000001-1".into(),
         delta_dir: Some("/data0/deltas/vms/fc-0000000000000001-1".into()),
+        other_delta_dirs: Vec::new(),
         capture_dirs: vec!["/data0/deltas/vms/fc-0000000000000001-1/capture".into()],
         display_dir: None,
     }
@@ -144,4 +145,38 @@ fn the_device_nodes_of_the_run_and_delta_directories_take_their_ioctls_and_none_
     // Another VM's delta directory takes no ioctl.
     let other = Path::new("/data0/deltas/vms/fc-0000000000000002-1/drive-2.device");
     assert_eq!(plan.granted(other) & access::IOCTL_DEV, 0);
+}
+
+#[test]
+fn a_vmm_known_before_its_vm_reaches_its_own_directory_of_each_root_and_no_other() {
+    let own = |root: &str| PathBuf::from(format!("/{root}/deltas/vms/ch-0000000000000001-1"));
+    let plan = RulesetPlan::new(
+        6,
+        &RulesetInputs {
+            delta_dir: Some(own("data0")),
+            other_delta_dirs: vec![own("data1")],
+            capture_dirs: vec![own("data0").join("capture"), own("data1").join("capture")],
+            ..inputs()
+        },
+    );
+    for root in ["data0", "data1"] {
+        let dir = own(root);
+        assert_ne!(
+            plan.granted(&dir.join("drive-1.cow")) & access::WRITE_FILE,
+            0
+        );
+        assert_eq!(plan.granted(&dir.join("drive-1.cow")) & access::MAKE_REG, 0);
+        assert_ne!(
+            plan.granted(&dir.join("capture/state.json")) & access::MAKE_REG,
+            0
+        );
+    }
+    // Another VM's directory, and the root's own directories, are out of reach.
+    for other in [
+        "/data0/deltas/vms/ch-0000000000000002-1/drive-1.cow",
+        "/data1/deltas/vms/sandbox.g1/drive-1.cow",
+        "/data0/deltas/holds/snap/snap.d1.cow",
+    ] {
+        assert_eq!(plan.granted(Path::new(other)), 0, "{other}");
+    }
 }

@@ -8,12 +8,11 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+use agentrun_identity::BackendId;
 use agentrun_vmm_driver::Result;
 use agentrun_vmm_driver::jail::capture_dir::CAPTURE_DIR;
 use agentrun_vmm_driver::jail::descriptors::DescriptorPlan;
-use agentrun_vmm_driver::jail::ruleset::{
-    PathRule, RulesetInputs, RulesetPlan, access, handled_fs, negotiate,
-};
+use agentrun_vmm_driver::jail::ruleset::{RulesetInputs, RulesetPlan, negotiate};
 use agentrun_vmm_driver::jail::run_dir::{API_SOCKET, RunDir, VMS_DIR, VSOCK_SOCKET};
 use agentrun_vmm_driver::vmm_log::VMM_LOG_FILE;
 
@@ -79,7 +78,8 @@ pub struct RulesetSettings {
     /// Read only: the guest kernels and firmware, the tools store, the decoded store and the
     /// assembled images of each data directory, the first data directory's scratch bases.
     pub read_only_dirs: Vec<PathBuf>,
-    /// Each data directory's delta root.
+    /// Each data directory's delta root, the first data directory's first: a VMM spawned before
+    /// its VM is known gets its own directory `vms/<backend id>` in each.
     pub delta_roots: Vec<PathBuf>,
     /// A desktop guest's display directory.
     pub display_dir: Option<PathBuf>,
@@ -92,56 +92,53 @@ pub struct PlannedRuleset {
     pub make_dirs: Vec<PathBuf>,
 }
 
-/// Plans one VMM's ruleset. A VM known at the spawn gets its own delta directory, and the VMM
-/// makes a capture's files in its `capture/` (made with it before the spawn); a stocked VMM,
-/// whose VM is not known yet, gets the VM directories of every delta root (`<root>/vms`), the
-/// narrowest grant a ruleset fixed before `exec` can give a VM taken later. The spawn makes the
-/// VMM's own directory, `vmm/`, the only one of the run directory it makes files in.
-pub fn plan_ruleset(
+/// The VMM `backend_id`'s own directory in the delta root `root`: `vms/<backend id>`.
+pub fn own_delta_dir(root: &Path, backend_id: BackendId) -> PathBuf {
+    root.join(VMS_DIR).join(backend_id.to_string())
+}
+
+/// The delta directories of a VMM's spawn: the VM's chain directory `chain_dir` where the spawn
+/// knows its VM, else its own directory in every delta root.
+pub fn delta_dirs(
     settings: &RulesetSettings,
-    run_dir: &RunDir,
-    delta_dir: Option<&Path>,
-) -> Result<PlannedRuleset> {
-    let abi = negotiate(settings.landlock_abi)?;
-    let delta_dirs: Vec<PathBuf> = match delta_dir {
+    backend_id: BackendId,
+    chain_dir: Option<&Path>,
+) -> Vec<PathBuf> {
+    match chain_dir {
         Some(dir) => vec![dir.to_path_buf()],
         None => settings
             .delta_roots
             .iter()
-            .map(|root| root.join(VMS_DIR))
+            .map(|root| own_delta_dir(root, backend_id))
             .collect(),
-    };
+    }
+}
+
+/// Plans one VMM's ruleset over its delta directories `delta_dirs` ([`delta_dirs`], each made
+/// with its `capture/` before the spawn): each is granted as the VM's delta directory, and its
+/// `capture/` lets the VMM make files. No other VM's directory is granted, and never `vms/`
+/// itself. The spawn makes the VMM's own directory, `vmm/`, the only one of the run directory it
+/// makes files in.
+pub fn plan_ruleset(
+    settings: &RulesetSettings,
+    run_dir: &RunDir,
+    delta_dirs: &[PathBuf],
+) -> Result<PlannedRuleset> {
+    let abi = negotiate(settings.landlock_abi)?;
     let inputs = RulesetInputs {
         vmm_binary: settings.vmm_binary.clone(),
         read_only_dirs: settings.read_only_dirs.clone(),
         devices: VMM_DEVICES.iter().map(PathBuf::from).collect(),
         run_dir: run_dir.path().to_path_buf(),
         delta_dir: delta_dirs.first().cloned(),
-        capture_dirs: delta_dir
-            .map(|dir| dir.join(CAPTURE_DIR))
-            .into_iter()
-            .collect(),
+        other_delta_dirs: delta_dirs.iter().skip(1).cloned().collect(),
+        capture_dirs: delta_dirs.iter().map(|dir| dir.join(CAPTURE_DIR)).collect(),
         display_dir: settings.display_dir.clone(),
     };
-    let mut plan = RulesetPlan::new(abi, &inputs);
-    let rights = (access::READ_FILE
-        | access::WRITE_FILE
-        | access::READ_DIR
-        | access::TRUNCATE
-        | access::IOCTL_DEV)
-        & handled_fs(abi);
-    for dir in delta_dirs.iter().skip(1) {
-        plan.rules.push(PathRule {
-            path: dir.clone(),
-            access: rights,
-            directory: true,
-        });
-    }
-    let mut make_dirs = vec![run_dir.vmm_dir()];
-    if delta_dir.is_none() {
-        make_dirs.extend(delta_dirs);
-    }
-    Ok(PlannedRuleset { plan, make_dirs })
+    Ok(PlannedRuleset {
+        plan: RulesetPlan::new(abi, &inputs),
+        make_dirs: vec![run_dir.vmm_dir()],
+    })
 }
 
 /// The descriptor plan of a Cloud Hypervisor spawn: no descriptor is given, so only the limit is

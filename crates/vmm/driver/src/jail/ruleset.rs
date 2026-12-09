@@ -101,6 +101,9 @@ pub struct RulesetInputs {
     /// The VM's delta directory: read and write its own files, and the `ioctl`s of the device
     /// nodes there (each served device's alias, a restore's memory device).
     pub delta_dir: Option<PathBuf>,
+    /// The VMM's directories in the other delta roots, granted as its delta directory: a VMM
+    /// spawned before its VM is known gets `vms/<backend id>` in every root.
+    pub other_delta_dirs: Vec<PathBuf>,
     /// Where the VMM makes a capture's files itself, `capture/` of each of its delta directories:
     /// as its delta directory, and files made there too. The node lends each to the VMM's account
     /// only while a capture's request runs.
@@ -163,7 +166,7 @@ impl RulesetPlan {
             use_rights | MAKE_REG | MAKE_SOCK,
             true,
         );
-        if let Some(delta) = &inputs.delta_dir {
+        for delta in inputs.delta_dir.iter().chain(&inputs.other_delta_dirs) {
             add(delta, use_rights | IOCTL_DEV, true);
         }
         for capture in &inputs.capture_dirs {
