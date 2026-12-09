@@ -6,6 +6,13 @@
 //! them whole, `--skip NAME` leaves one out, `--list` prints the catalog, `--test-threads N`
 //! bounds how many run at once; other flags of the standard harness are accepted and ignored.
 //!
+//! Each worker runs its scenarios in a slot of the host of its own ([`crate::slot`]): the node
+//! names, planes and network accounts no other worker or run uses. The run takes its slots before
+//! the first scenario, one worker per slot it holds (fewer than asked where fewer are free), and
+//! fails once, running no scenario, where it can take none. Over a real backend a scenario that
+//! never answered may still run its nodes under its slot's names: its worker leaves the slot to it
+//! and goes on in another free one, or stops.
+//!
 //! A host that sleeps during a run (a Mac, or the VM a Mac runs) pauses the run and moves its wall
 //! clock on at the wake, so every wall-clock deadline passes at once and every timing is void. A
 //! watcher compares the wall clock with the monotonic clock (which a sleep does not move) every
@@ -251,18 +258,21 @@ fn message(panic: &(dyn std::any::Any + Send)) -> String {
     }
 }
 
-/// Runs one scenario on a thread of its own within its bound. A scenario past its bound is a
-/// failure; its thread is left behind, as a hung run's would be.
-fn run_one(scenario: &Scenario, body: fn() -> Outcome) -> Verdict {
+/// Runs one scenario in slot `slot` on a thread of its own within its bound, and answers whether
+/// it never answered. A scenario past its bound is a failure; its thread is left behind, as a
+/// hung run's would be.
+fn run_one(scenario: &Scenario, body: fn() -> Outcome, slot: u32) -> (Verdict, bool) {
     let started = Instant::now();
     let stepped_before = stepped();
     let (sender, receiver) = mpsc::channel();
     let spawned = std::thread::Builder::new()
         .name(scenario.id.to_owned())
         .spawn(move || {
+            crate::slot::enter(slot);
             let result = std::panic::catch_unwind(body);
             let _ = sender.send(result);
         });
+    let mut hung = false;
     let (status, reason) = match spawned {
         Err(error) => (
             "fail",
@@ -283,16 +293,19 @@ fn run_one(scenario: &Scenario, body: fn() -> Outcome) -> Verdict {
             ),
             Ok(Ok(Err(reason))) => ("fail", reason),
             Ok(Err(panic)) => ("fail", format!("panicked: {}", message(&*panic))),
-            Err(_) => (
-                "fail",
-                format!(
-                    "no answer within {} s (a hung step)",
-                    scenario.bound.as_secs()
-                ),
-            ),
+            Err(_) => {
+                hung = true;
+                (
+                    "fail",
+                    format!(
+                        "no answer within {} s (a hung step)",
+                        scenario.bound.as_secs()
+                    ),
+                )
+            }
         },
     };
-    Verdict {
+    let verdict = Verdict {
         id: scenario.id,
         release: scenario.release,
         title: scenario.title,
@@ -300,7 +313,8 @@ fn run_one(scenario: &Scenario, body: fn() -> Outcome) -> Verdict {
         reason,
         seconds: started.elapsed().as_secs_f64(),
         clock_gap: stepped() - stepped_before,
-    }
+    };
+    (verdict, hung)
 }
 
 fn json_text(text: &str) -> String {
@@ -380,21 +394,38 @@ pub fn main(catalog: Vec<Scenario>) -> ! {
         })
         .unwrap_or(2)
         .max(1);
+    // Every worker's slot is taken before the first scenario: a host that has none to give fails
+    // the run once, with the reason, rather than each scenario on its own.
+    let slots = match crate::slot::claim(threads, true) {
+        Ok(slots) => slots,
+        Err(why) => {
+            println!("\nthe run takes no slot of this host: {why}\n");
+            println!(
+                "test result: FAILED. 0 passed; {} failed; 0 ignored; 0 measured; 0 filtered out\n",
+                chosen.len()
+            );
+            let _ = std::io::stdout().flush();
+            std::process::exit(101);
+        }
+    };
     keep_awake();
     watch_clocks();
     println!("\nrunning {} tests", chosen.len());
     let verdicts: Arc<Mutex<Vec<Verdict>>> = Arc::default();
     let queue: Arc<Mutex<std::collections::VecDeque<Scenario>>> =
         Arc::new(Mutex::new(chosen.into_iter().collect()));
-    let workers: Vec<_> = (0..threads)
-        .map(|_| {
+    let workers: Vec<_> = slots
+        .into_iter()
+        .map(|slot| {
             let queue = Arc::clone(&queue);
             let verdicts = Arc::clone(&verdicts);
             std::thread::spawn(move || {
+                let mut slot = slot;
                 loop {
                     let Some(scenario) = queue.lock().pop_front() else {
                         break;
                     };
+                    let mut hung = false;
                     let verdict = match scenario.kind {
                         Kind::NeedsLinux(reason) => Verdict {
                             id: scenario.id,
@@ -414,7 +445,11 @@ pub fn main(catalog: Vec<Scenario>) -> ! {
                             seconds: 0.0,
                             clock_gap: 0.0,
                         },
-                        Kind::Run(body) => run_one(&scenario, body),
+                        Kind::Run(body) => {
+                            let (verdict, never_answered) = run_one(&scenario, body, slot.index);
+                            hung = never_answered;
+                            verdict
+                        }
                     };
                     let shown = match verdict.status {
                         "pass" => "ok".to_owned(),
@@ -432,12 +467,40 @@ pub fn main(catalog: Vec<Scenario>) -> ! {
                     let _ = writeln!(out, "test {} ... {shown}", verdict.id);
                     drop(out);
                     verdicts.lock().push(verdict);
+                    // A scenario that never answered still holds its nodes, under its slot's
+                    // names: over a real backend its worker goes on in another slot, or stops.
+                    if hung && crate::real::is_real() {
+                        let index = slot.index;
+                        slot.leave();
+                        match crate::slot::claim(1, false) {
+                            Ok(mut more) if !more.is_empty() => slot = more.remove(0),
+                            Ok(_) | Err(_) => {
+                                println!(
+                                    "a worker stops: slot {index} is left to a scenario that never answered, and no other is free"
+                                );
+                                break;
+                            }
+                        }
+                    }
                 }
             })
         })
         .collect();
     for worker in workers {
         let _ = worker.join();
+    }
+    // Scenarios no worker could run: every worker's slot was left to a scenario that never
+    // answered.
+    for scenario in queue.lock().drain(..) {
+        verdicts.lock().push(Verdict {
+            id: scenario.id,
+            release: scenario.release,
+            title: scenario.title,
+            status: "fail",
+            reason: "not run: every worker's slot was left to a scenario that never answered, and no other slot was free".to_owned(),
+            seconds: 0.0,
+            clock_gap: 0.0,
+        });
     }
     let mut verdicts = verdicts.lock().clone();
     verdicts.sort_by_key(|verdict| verdict.id);

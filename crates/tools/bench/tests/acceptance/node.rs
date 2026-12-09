@@ -80,8 +80,24 @@ pub fn short_dir(prefix: &str) -> Result<tempfile::TempDir, String> {
     Ok(dir)
 }
 
-/// Removes every directory of the run that is still there.
+/// A real node that runs: its name, its cgroup and its directory.
+type LiveNode = (String, PathBuf, PathBuf);
+
+/// Every real node not dropped yet: a scenario that never answered still holds its nodes.
+static LIVE: parking_lot::Mutex<Vec<LiveNode>> = parking_lot::Mutex::new(Vec::new());
+
+/// Removes what the run left: over a real backend the processes, VMMs, egress workers and
+/// network names of the nodes a scenario that never answered still holds, which would hold their
+/// slot's names past the run; then every directory of the run that is still there.
 pub fn remove_leftovers() {
+    if crate::real::is_real() {
+        crate::real::kill_children();
+        for (name, cgroup, root) in LIVE.lock().drain(..) {
+            crate::real::remove_group(&cgroup);
+            crate::real::stop_worker_units(&root);
+            crate::real::remove_network_names(&name);
+        }
+    }
     if std::env::var_os("AGENTRUN_ACCEPTANCE_KEEP").is_some() {
         return;
     }
@@ -201,10 +217,10 @@ pub struct Managed {
 }
 
 impl NodeSetup {
-    /// A standalone node.
+    /// A standalone node: `name` (`node-a` to `node-c`) of the scenario's slot.
     pub fn standalone(name: &str) -> NodeSetup {
         NodeSetup {
-            name: name.to_owned(),
+            name: crate::slot::node_name(name),
             cell: None,
             extra: String::new(),
         }
@@ -574,11 +590,14 @@ impl Node {
         }
         let workload = Arc::new(HostWorkload::new(&root.join("guests"), guest_runtime()));
         let host = if crate::real::is_real() {
-            Host::Real(RealHost::new(
+            let host = RealHost::new(
                 &setup.name,
                 &configuration.node.system_dir,
                 &log_path(&root, "debugger"),
-            ))
+            );
+            LIVE.lock()
+                .push((setup.name.clone(), host.cgroup.clone(), root.clone()));
+            Host::Real(host)
         } else {
             let host = SimHost::shared(&configuration.node.system_dir);
             host.run_workload(Arc::clone(&workload) as _);
@@ -901,6 +920,8 @@ impl Drop for Node {
             Host::Real(host) => {
                 host.remove();
                 crate::real::stop_worker_units(&self.root);
+                crate::real::remove_network_names(&self.setup.name);
+                LIVE.lock().retain(|(_, _, root)| *root != self.root);
             }
         }
     }

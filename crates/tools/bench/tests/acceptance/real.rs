@@ -11,6 +11,15 @@
 //! cgroup tree. A scenario that needs the simulated host itself (its faults, the guests' test
 //! double, the engine in process) answers that it runs on the simulated backend only.
 //!
+//! A real run runs as root on a host that runs systemd. Before its first scenario it takes its
+//! workers' slots of the host ([`crate::slot`]): each node of a slot has a plane of its own (its
+//! mark range, its guest /24) and its own network account, `agentrun-net-<node>`, never the
+//! shared `agentrun-net` the host's setup makes, since a node's start refuses a host where
+//! another node's claim names its account or overlaps its range. The run makes the accounts its
+//! slots lack with `systemd-sysusers` (system accounts with no login, which stay on the host), and
+//! fails once, before any scenario, where it cannot. A node's network names (its namespaces, its
+//! uplink, its policy and claim tables) are removed when its scenario ends.
+//!
 //! The run's inputs, each an environment variable:
 //!
 //! - `AGENTRUN_ACCEPTANCE_AGENTRUND`: the daemon's binary (default: `agentrund` beside the test
@@ -28,7 +37,10 @@
 //! - `AGENTRUN_ACCEPTANCE_DAEMON_LOG`: the processes' log filter (default `info`);
 //! - `AGENTRUN_ACCEPTANCE_POOL`: the VMM process pool's depth (default 0: every VMM hosts a VM);
 //! - `AGENTRUN_ACCEPTANCE_MEM_MIB`: the machine's default guest memory (default 512);
-//! - `AGENTRUN_ACCEPTANCE_SNAPSHOT_MODE`: the node file's `snapshot.mode` (default: the backend's).
+//! - `AGENTRUN_ACCEPTANCE_SNAPSHOT_MODE`: the node file's `snapshot.mode` (default: the backend's);
+//! - `AGENTRUN_ACCEPTANCE_SLOT_DIR`: the host-wide directory of the slots' locks (default
+//!   `/run/agentrun-acceptance`);
+//! - `AGENTRUN_ACCEPTANCE_SLOT_WAIT`: the seconds a run waits for a free slot (default 600).
 
 use std::io::{BufRead as _, BufReader};
 use std::os::unix::net::UnixDatagram;
@@ -226,15 +238,20 @@ pub fn kit() -> Result<&'static Kit, String> {
     KIT.get_or_init(read_kit).as_ref().map_err(Clone::clone)
 }
 
+/// The marks of plane `plane`, as a node file names them: 4,096 marks of its own.
+fn plane_marks(plane: u32) -> String {
+    let first = 0x10000 + plane * 0x1000;
+    format!("0x{first:x}-0x{:x}", first + 0xfff)
+}
+
 /// The node file's sections a real backend adds: the backend, its binary, kernel and tools drive,
-/// small stocks, native networking (each node its own transit pool and mark range, by its name),
-/// and the template every scenario boots.
+/// small stocks, native networking (each node its slot's plane: its own transit pool, mark range
+/// and network account), and the template every scenario boots.
 pub fn node_file_sections(template: &str, root: &Path, node: &str) -> Result<String, String> {
-    // A node's mark range and transit pool follow its name: a host keeps a node's mark claim
-    // across its restarts, so another node must never be given the same range.
-    let index = node.bytes().fold(0u32, |hash, byte| {
-        hash.wrapping_mul(31).wrapping_add(u32::from(byte))
-    }) % 200;
+    // A node's mark range and transit pool are its plane's, fixed by its slot and its letter: a
+    // host keeps a node's mark claim across its restarts, so another node must never be given
+    // the same range.
+    let index = crate::slot::plane(node)?;
     let kit = kit()?;
     let backend = backend();
     let section = match backend {
@@ -293,7 +310,7 @@ guest_profile = "ipv4-only"
 ipv4_cidr = "10.{octet}.0.0/24"
 net_uid = {net_uid}
 control_uid = 0
-marks = "0x{first:x}-0x{last:x}"
+marks = "{marks}"
 claim_directory = "/run/agentrun-host"
 policy_directory = "{root}/egress-policies"
 {snapshot}
@@ -309,8 +326,7 @@ remote_rootfs = {{ manifest_path = "{manifest}" }}
         manifest = kit.root_manifest.display(),
         net_uid = net_uid(node)?,
         octet = 40 + index,
-        first = 0x10000 + index * 0x1000,
-        last = 0x10fff + index * 0x1000,
+        marks = plane_marks(index),
         root = root.display(),
         snapshot = match (backend, std::env::var("AGENTRUN_ACCEPTANCE_SNAPSHOT_MODE")) {
             (_, Ok(mode)) => format!("\n[snapshot]\nmode = {mode:?}\n"),
@@ -320,24 +336,230 @@ remote_rootfs = {{ manifest_path = "{manifest}" }}
     ))
 }
 
-/// The network process's account of node `node`: `agentrun-net-<node>` where the host has one
-/// (each node of a host claims an account of its own), else `agentrun-net` as the host's setup
-/// made it.
+/// The network process's account of node `node`: each node of a host claims an account of its
+/// own.
+fn account(node: &str) -> String {
+    format!("agentrun-net-{node}")
+}
+
+/// The UID of account `name` on this host, where it has one.
+fn uid_of(name: &str) -> Option<u32> {
+    let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
+    passwd.lines().find_map(|line| {
+        let mut fields = line.split(':');
+        (fields.next() == Some(name))
+            .then(|| fields.nth(1).and_then(|uid| uid.parse().ok()))
+            .flatten()
+    })
+}
+
+/// The UID of node `node`'s network account, which the run made for its slot.
 pub fn net_uid(node: &str) -> Result<u32, String> {
-    let passwd = std::fs::read_to_string("/etc/passwd").map_err(|e| e.to_string())?;
-    let uid_of = |name: &str| {
-        passwd.lines().find_map(|line| {
-            let mut fields = line.split(':');
-            (fields.next() == Some(name))
-                .then(|| fields.nth(1).and_then(|uid| uid.parse().ok()))
-                .flatten()
+    let name = account(node);
+    uid_of(&name).ok_or_else(|| {
+        format!("the host has no account {name}: the run makes it for the slot it takes")
+    })
+}
+
+/// Makes the network accounts of the nodes of `slots` that the host lacks, with
+/// `systemd-sysusers` over an entry file in `dir`: system accounts with no login, as the host's
+/// setup makes `agentrun-net`. They stay on the host after the run.
+pub fn make_accounts(slots: &[u32], dir: &Path) -> Result<(), String> {
+    let missing: Vec<String> = slots
+        .iter()
+        .flat_map(|slot| crate::slot::names(*slot))
+        .filter(|node| uid_of(&account(node)).is_none())
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let named = missing
+        .iter()
+        .map(|node| account(node))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let entries: String = missing
+        .iter()
+        .map(|node| {
+            format!(
+                "u {} - \"AgentRun acceptance network process {node}\" - -\n",
+                account(node)
+            )
         })
+        .collect();
+    let file = dir.join(format!("accounts-{}.conf", std::process::id()));
+    std::fs::write(&file, entries).map_err(|e| format!("write {}: {e}", file.display()))?;
+    let made = Command::new("systemd-sysusers")
+        .arg(&file)
+        .stdin(Stdio::null())
+        .output();
+    let _ = std::fs::remove_file(&file);
+    let refused = match made {
+        Ok(out) if out.status.success() => None,
+        Ok(out) => Some(format!(
+            "systemd-sysusers answered {}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        )),
+        Err(error) => Some(format!("systemd-sysusers does not run: {error}")),
     };
-    uid_of(&format!("agentrun-net-{node}"))
-        .or_else(|| uid_of("agentrun-net"))
-        .ok_or_else(|| {
-            "the host has no account agentrun-net: run agentrund --setup-host".to_owned()
-        })
+    if let Some(why) = refused {
+        return Err(format!(
+            "the run's nodes need the network accounts {named} (system accounts with no login): {why}"
+        ));
+    }
+    match missing.iter().find(|node| uid_of(&account(node)).is_none()) {
+        Some(node) => Err(format!(
+            "systemd-sysusers made no account {}: make it as a system account with no login",
+            account(node)
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Every `inet` table on the host with its comment, as a node's start reads them.
+pub fn host_tables() -> Result<Vec<(String, Option<String>)>, String> {
+    let out = Command::new("nft")
+        .args(["-j", "list", "tables"])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("run nft: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "nft -j list tables answered {}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    agentrun_daemon::native::parse_tables(&out.stdout).map_err(|e| e.to_string())
+}
+
+/// The claim node `node` makes at its start: its plane's range and its account (an account the
+/// host lacks yet names no UID any claim may hold).
+fn plane_claim(node: &str) -> Result<agentrun_net::Claim, String> {
+    let marks = agentrun_node_config::NativeSettings {
+        marks: Some(plane_marks(crate::slot::plane(node)?)),
+        ..agentrun_node_config::NativeSettings::default()
+    };
+    let (prefix, mask) = marks
+        .mark_range()
+        .ok_or_else(|| format!("the marks of {node} do not read"))?;
+    Ok(agentrun_net::Claim {
+        node: agentrun_identity::NodeId::parse(node).map_err(|e| e.to_string())?,
+        range: agentrun_net::MarkRange::new(prefix, mask).map_err(|e| e.to_string())?,
+        net_uid: uid_of(&account(node)).unwrap_or(u32::MAX),
+    })
+}
+
+/// Why slot `slot` cannot be run where the host's `tables` stand, as each node's own start would
+/// refuse it: a claim of one of its nodes that names another account or range (a table left by a
+/// node of the name under another account), or another node's claim on its ranges or accounts.
+pub fn slot_refusal(slot: u32, tables: &[(String, Option<String>)]) -> Option<String> {
+    let names = |slot: u32| -> Vec<agentrun_net::HostNames> {
+        crate::slot::names(slot)
+            .iter()
+            .filter_map(|node| agentrun_identity::NodeId::parse(node).ok())
+            .map(agentrun_net::HostNames::new)
+            .collect()
+    };
+    let ours = names(slot);
+    let before: Vec<agentrun_net::HostNames> = (0..slot).flat_map(names).collect();
+    // Two nodes whose hub tags agree cannot share a host: a slot whose node's tag is another
+    // node's of its own slot or of a slot before it is never taken.
+    for (at, node) in ours.iter().enumerate() {
+        if let Some(other) = ours[..at]
+            .iter()
+            .chain(&before)
+            .find(|other| other.tag() == node.tag())
+        {
+            return Some(format!("{}'s hub tag is {}'s", node.node(), other.node()));
+        }
+        let policies = tables.iter().map(|(name, _)| name.as_str());
+        if let Some(table) = node.tag_conflict(policies) {
+            return Some(format!(
+                "the policy table {table} of another node derives {}'s hub tag",
+                node.node()
+            ));
+        }
+    }
+    crate::slot::names(slot).into_iter().find_map(|node| {
+        let claim = match plane_claim(&node) {
+            Ok(claim) => claim,
+            Err(why) => return Some(why),
+        };
+        let error = claim
+            .decide(
+                tables
+                    .iter()
+                    .map(|(name, comment)| (name.as_str(), comment.as_deref())),
+            )
+            .err()?;
+        // A table of the node's own name that refuses it was left by an earlier node of the name
+        // under another account or range.
+        let own = agentrun_net::HostNames::new(claim.node.clone()).claim_table();
+        let left = claim
+            .decide(
+                tables
+                    .iter()
+                    .filter(|(name, _)| *name == own)
+                    .map(|(name, comment)| (name.as_str(), comment.as_deref())),
+            )
+            .is_err();
+        let hint = if left {
+            format!("; where no node {node} runs, delete it: nft delete table inet {own}")
+        } else {
+            String::new()
+        };
+        Some(format!("{node} cannot claim its marks: {error}{hint}"))
+    })
+}
+
+/// Removes what node `node`'s native network left on the host once its processes ended: its hub
+/// and VMM namespaces, its uplink, its policy table and its claim table. A node keeps them across
+/// its restarts; a scenario's node ends with its scenario, and the next node of its name starts
+/// clean. A name still there after its removal is said on the standard error.
+pub fn remove_network_names(node: &str) {
+    let Ok(id) = agentrun_identity::NodeId::parse(node) else {
+        return;
+    };
+    let names = agentrun_net::HostNames::new(id);
+    let quiet = |program: &str, args: &[&str]| {
+        Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    };
+    let (hub, isolated) = (names.hub(), names.isolated_namespace());
+    let uplink = names.uplink_root().to_string();
+    let (policy, claim) = (names.policy_table(), names.claim_table());
+    let _ = quiet("ip", &["netns", "delete", &hub]);
+    let _ = quiet("ip", &["netns", "delete", &isolated]);
+    let _ = quiet("ip", &["link", "delete", &uplink]);
+    let _ = quiet("nft", &["delete", "table", "inet", &policy]);
+    let _ = quiet("nft", &["delete", "table", "inet", &claim]);
+    let mut left = Vec::new();
+    for namespace in [&hub, &isolated] {
+        if Path::new("/run/netns").join(namespace).exists() {
+            left.push(format!("namespace {namespace}"));
+        }
+    }
+    if Path::new("/sys/class/net").join(&uplink).exists() {
+        left.push(format!("link {uplink}"));
+    }
+    for table in [&policy, &claim] {
+        if quiet("nft", &["list", "table", "inet", table]) {
+            left.push(format!("table inet {table}"));
+        }
+    }
+    if !left.is_empty() {
+        eprintln!(
+            "the native network of {node} is still on the host after its removal: {}",
+            left.join(", ")
+        );
+    }
 }
 
 /// One process of a node: the daemon's binary in one of its modes, its output in a log of its
@@ -704,13 +926,74 @@ fn signal(pids: &[i32], signal: rustix::process::Signal) {
     }
 }
 
+/// `SIGKILL`s every process this one started that still runs: at the run's end, the processes
+/// of a scenario that never answered, which would hold their slot's names past the run.
+#[cfg(target_os = "linux")]
+pub fn kill_children() {
+    let me = std::process::id();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<i32>().ok())
+        else {
+            continue;
+        };
+        let stat = std::fs::read_to_string(entry.path().join("stat")).unwrap_or_default();
+        // The fields after the command's closing parenthesis: the state, then the parent.
+        let parent = stat
+            .rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().nth(1))
+            .and_then(|field| field.parse::<u32>().ok());
+        if parent == Some(me) {
+            signal(&[pid], rustix::process::Signal::KILL);
+        }
+    }
+}
+
+/// `SIGKILL`s every process this one started that still runs: a real backend runs on Linux
+/// only, so elsewhere there is none to find.
+#[cfg(not(target_os = "linux"))]
+pub fn kill_children() {}
+
+/// The cgroup of the node of `node_id` over `system_dir`.
+pub fn group_of(node_id: &str, system_dir: &Path) -> PathBuf {
+    Path::new("/sys/fs/cgroup").join(agentrun_vmm_driver::jail::cgroup::node_group_name(
+        node_id, system_dir,
+    ))
+}
+
+/// Kills every process of a node's cgroup tree and removes the tree.
+pub fn remove_group(cgroup: &Path) {
+    if !cgroup.exists() {
+        return;
+    }
+    let _ = std::fs::write(cgroup.join("cgroup.kill"), "1");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline && holds_procs(cgroup) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    remove_tree(cgroup);
+}
+
+/// Whether a group or any group under it holds a process.
+fn holds_procs(dir: &Path) -> bool {
+    !procs(dir).is_empty()
+        || std::fs::read_dir(dir).is_ok_and(|entries| {
+            entries
+                .flatten()
+                .any(|entry| entry.path().is_dir() && holds_procs(&entry.path()))
+        })
+}
+
 impl RealHost {
     /// The host of a node of `node_id` over `system_dir`.
     pub fn new(node_id: &str, system_dir: &Path, log: &Path) -> RealHost {
         RealHost {
-            cgroup: Path::new("/sys/fs/cgroup").join(
-                agentrun_vmm_driver::jail::cgroup::node_group_name(node_id, system_dir),
-            ),
+            cgroup: group_of(node_id, system_dir),
             control: AtomicU32::new(0),
             log: log.to_path_buf(),
         }
@@ -789,15 +1072,7 @@ impl RealHost {
 
     /// Kills every process of the node's tree and removes the tree.
     pub fn remove(&self) {
-        if !self.cgroup.exists() {
-            return;
-        }
-        let _ = std::fs::write(self.cgroup.join("cgroup.kill"), "1");
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < deadline && !self.live().is_empty() {
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        remove_tree(&self.cgroup);
+        remove_group(&self.cgroup);
     }
 }
 

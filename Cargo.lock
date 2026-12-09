@@ -112,6 +112,7 @@ dependencies = [
  "agentrun-image-builder",
  "agentrun-internal-api",
  "agentrun-metrics",
+ "agentrun-net",
  "agentrun-node",
  "agentrun-node-config",
  "agentrun-node-store",
