@@ -327,6 +327,39 @@ fn a_full_startup_s_chain_is_filled_whole_then_decoded_and_makes_no_job_after() 
     assert!(!store.join(data(0)).exists());
 }
 
+/// The disk guard gives up the sparse chunk cache's entries under pressure, least recently used
+/// first, and leaves an entry a reader holds; below the watermark it takes none.
+#[test]
+fn the_disk_guard_evicts_the_sparse_chunks_no_reader_holds() {
+    let (node, _) = hydrating_with(&BTreeMap::new(), |settings| {
+        settings.sparse_cache_dir = Some(settings.data_dir.join("sparse-chunks"));
+    });
+    let engine = node.engine();
+    let root = engine.core.settings.sparse_cache_dir.clone().unwrap();
+    let entry = |name: &str| {
+        let dir = root.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("data"), vec![7u8; 64 << 10]).unwrap();
+        fs::write(dir.join("records"), [0u8; 8]).unwrap();
+        fs::write(dir.join("lock"), b"").unwrap();
+        dir
+    };
+    let (old, held, new) = (
+        entry("sha256:old"),
+        entry("sha256:held"),
+        entry("sha256:new"),
+    );
+    let reader = fs::File::open(held.join("lock")).unwrap();
+    reader.try_lock_shared().unwrap();
+    assert_eq!(engine.guard_disk().sparse_evicted, 0);
+    node.disk.set(1 << 30, 0);
+    let report = engine.guard_disk();
+    assert_eq!(report.sparse_evicted, 2, "{report:?}");
+    assert!(report.sparse_evicted_bytes > 0, "{report:?}");
+    assert!(!old.exists() && !new.exists());
+    assert!(held.exists(), "a reader holds it");
+}
+
 #[test]
 fn a_startup_below_full_fills_only_its_head_and_one_built_here_nothing() {
     let pushed = pushed();

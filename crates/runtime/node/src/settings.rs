@@ -201,6 +201,10 @@ pub struct EngineSettings {
     pub rootfs: crate::entry::RootfsSettings,
     /// `capacity.disk.evict_above` and `evict_to`: the disk guard's watermarks.
     pub disk_watermarks: crate::flat::DiskWatermarks,
+    /// The remote process's sparse chunk cache (`remote_block.sparse_cache_dir`, else
+    /// `remote_memory.sparse_cache_dir`, else `<system_dir>/sparse-chunks`), whose entries no
+    /// reader holds the disk guard evicts under pressure; none on a node that keeps no cache.
+    pub sparse_cache_dir: Option<PathBuf>,
 }
 
 /// The diagnostics store and its drain: what the store keeps, how often the guests that asked
@@ -319,6 +323,7 @@ impl EngineSettings {
             startup_build: crate::entry::StartupBuildSettings::default(),
             rootfs: crate::entry::RootfsSettings::default(),
             disk_watermarks: crate::flat::DiskWatermarks::default(),
+            sparse_cache_dir: None,
         }
     }
 

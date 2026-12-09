@@ -60,6 +60,9 @@ pub struct Composition {
     pub hydration_dirs: Vec<PathBuf>,
     /// The artifact root (`artifact_storage.root`), which holds the publication store.
     pub artifact_root: PathBuf,
+    /// The sparse chunk cache's directory, which every broker and fill of the process reads and
+    /// fills.
+    pub sparse_cache_dir: PathBuf,
     /// The node's durable origin, where the node file names one.
     pub origin: Option<OriginConfig>,
     /// The node incarnation the peer endpoint states (`<node>/<instance>`).
@@ -161,6 +164,22 @@ pub fn open_origin(config: &OriginConfig) -> Result<Origin> {
     Origin::open(config, &client).context(OriginSnafu)
 }
 
+/// The sparse chunk cache at `dir`. One that cannot be opened is none: every read still
+/// answers, from its other classes, and the node says so.
+fn open_sparse_cache(dir: &Path) -> Option<Arc<dyn agentrun_remote_reads::ChunkStore>> {
+    match agentrun_remote_reads::SparseCache::new(dir) {
+        Ok(cache) => Some(Arc::new(cache)),
+        Err(error) => {
+            tracing::warn!(
+                dir = %dir.display(),
+                %error,
+                "the sparse chunk cache is not open: every read that misses fetches"
+            );
+            None
+        }
+    }
+}
+
 /// The composed process: its parts, and what the composition decided.
 #[derive(Debug)]
 pub struct Composed {
@@ -193,7 +212,7 @@ pub async fn compose<P: DevicePlane + 'static>(
     let store = PublicationStore::open(&published).context(PublicationSnafu)?;
     let fill_sources = FillSources {
         engine: Arc::clone(&engine),
-        cache: None,
+        cache: open_sparse_cache(&composition.sparse_cache_dir),
         sources,
         peers: None,
     };

@@ -6,7 +6,7 @@ use std::path::Path;
 use agentrun_node_config::NodeConfiguration;
 use tokio_util::sync::CancellationToken;
 
-use super::{hydration_dirs, run, settings, start_time_of};
+use super::{hydration_dirs, run, settings, sparse_cache_dir, start_time_of};
 use crate::start::RunMode;
 use crate::testkit::{node_file, notified, short_dir, wait_for};
 
@@ -38,6 +38,25 @@ fn the_remote_process_reads_its_view_of_the_node_file() {
         hydration_dirs(&configuration, &settings),
         vec![Path::new("/fast/hydrated").to_path_buf()]
     );
+}
+
+/// The sparse chunk cache is the block plane's directory, else the memory plane's, which shares
+/// it, else the system directory's `sparse-chunks`.
+#[test]
+fn the_sparse_cache_directory_is_the_block_plane_s_then_the_memory_plane_s() {
+    let root = Path::new("/srv/n");
+    let mut configuration = configuration(root);
+    assert_eq!(
+        sparse_cache_dir(&configuration),
+        root.join("system/sparse-chunks")
+    );
+    configuration.remote_memory.sparse_cache_dir = Some("/fast/memory-chunks".into());
+    assert_eq!(
+        sparse_cache_dir(&configuration),
+        Path::new("/fast/memory-chunks")
+    );
+    configuration.remote_block.sparse_cache_dir = Some("/fast/chunks".into());
+    assert_eq!(sparse_cache_dir(&configuration), Path::new("/fast/chunks"));
 }
 
 #[test]

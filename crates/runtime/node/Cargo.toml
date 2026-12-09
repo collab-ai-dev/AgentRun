@@ -28,6 +28,7 @@ agentrun-node-channel.workspace = true
 agentrun-node-config.workspace = true
 agentrun-node-store.workspace = true
 agentrun-publication.workspace = true
+agentrun-remote-reads.workspace = true
 agentrun-vmm-driver.workspace = true
 agentrun-vmm-ir.workspace = true
 ahash.workspace = true

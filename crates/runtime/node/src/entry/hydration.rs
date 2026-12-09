@@ -1007,6 +1007,45 @@ impl<D: Driver + 'static> Engine<D> {
         )
     }
 
+    /// The disk guard's step for the sparse chunk cache: where its filesystem is above
+    /// `capacity.disk.evict_above`, the entries no reader holds go, least recently used first,
+    /// until it is back toward `capacity.disk.evict_to`. Answers the entries and bytes evicted.
+    pub(crate) fn guard_sparse(&self) -> (u64, u64) {
+        let core = &self.core;
+        let Some(dir) = &core.settings.sparse_cache_dir else {
+            return (0, 0);
+        };
+        let Some(need) = core
+            .disk
+            .measure(dir)
+            .and_then(|reading| crate::flat::eviction_need(reading, core.settings.disk_watermarks))
+        else {
+            return (0, 0);
+        };
+        match agentrun_remote_reads::evict_oldest(dir, need) {
+            Ok(report) => {
+                if report.evicted > 0 || report.in_use > 0 {
+                    tracing::info!(
+                        evicted = report.evicted,
+                        evicted_bytes = report.evicted_bytes,
+                        in_use = report.in_use,
+                        need,
+                        "the disk guard evicted sparse chunks"
+                    );
+                }
+                (report.evicted, report.evicted_bytes)
+            }
+            Err(error) => {
+                tracing::warn!(
+                    dir = %dir.display(),
+                    %error,
+                    "the sparse chunk cache was not evicted from"
+                );
+                (0, 0)
+            }
+        }
+    }
+
     /// Runs the fill of `job` on a thread of its own.
     fn spawn_fill(&self, job: HydrationJob) {
         let engine = self.clone();

@@ -1052,6 +1052,7 @@ dependencies = [
  "agentrun-node-config",
  "agentrun-node-store",
  "agentrun-publication",
+ "agentrun-remote-reads",
  "agentrun-vmm-driver",
  "agentrun-vmm-ir",
  "ahash",

@@ -10,6 +10,13 @@ fn object(size: u64) -> ObjectRef {
     ObjectRef::new(ObjectName::Content(ObjectDigest::from_bytes([9; 32])), size)
 }
 
+fn object_of(seed: u8, size: u64) -> ObjectRef {
+    ObjectRef::new(
+        ObjectName::Content(ObjectDigest::from_bytes([seed; 32])),
+        size,
+    )
+}
+
 fn pattern(len: usize) -> Vec<u8> {
     (0..len).map(|i| (i % 249) as u8).collect()
 }
@@ -206,4 +213,67 @@ fn records_of_a_run_split_at_chunk_bounds_match_whole_chunks() {
     );
     assert_eq!(whole, split);
     assert_eq!(whole.len(), 3 * 8);
+}
+
+/// An entry stays open while a reader holds it; the last reader to let it go closes it, and an
+/// evictor may take it then.
+#[test]
+fn the_last_holder_to_let_an_entry_go_closes_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = SparseCache::new(dir.path()).unwrap();
+    let o = object(CHUNK);
+    cache.hold(&o.name);
+    cache.hold(&o.name);
+    cache
+        .write_run(&o, 0, &[Bytes::from(pattern(CHUNK as usize))])
+        .unwrap();
+    cache.let_go(&o.name);
+    assert!(!cache.evict(&o.name).unwrap(), "one reader still holds it");
+    cache.let_go(&o.name);
+    assert!(cache.evict(&o.name).unwrap());
+    // A reader that lets go of an entry it never held changes nothing.
+    cache.let_go(&o.name);
+}
+
+/// The guard's pass evicts the least recently used entries first, until it freed what it was
+/// asked, and leaves an entry a reader holds however old.
+#[test]
+fn the_oldest_entries_no_reader_holds_are_evicted_until_enough_is_freed() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = SparseCache::new(dir.path()).unwrap();
+    let objects: Vec<ObjectRef> = (1..=4).map(|seed| object_of(seed, CHUNK)).collect();
+    for (age, o) in objects.iter().enumerate() {
+        cache
+            .write_run(o, 0, &[Bytes::from(pattern(CHUNK as usize))])
+            .unwrap();
+        cache.close(&o.name);
+        let stamp = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000 + age as u64);
+        std::fs::File::open(cache.entry_dir(&o.name).join("lock"))
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
+    }
+    // The oldest is held by a reader of another process (its open stamped it: stamp it oldest).
+    let other = SparseCache::new(dir.path()).unwrap();
+    assert!(other.records(&objects[0], 0..1).unwrap()[0].is_present());
+    std::fs::File::open(cache.entry_dir(&objects[0].name).join("lock"))
+        .unwrap()
+        .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000))
+        .unwrap();
+    std::fs::create_dir_all(dir.path().join(".evicting-left-1")).unwrap();
+    let report = evict_oldest(dir.path(), 1).unwrap();
+    assert_eq!(report.in_use, 1);
+    // The tombstone, then the oldest entry no reader holds.
+    assert_eq!(report.evicted, 2);
+    assert!(report.evicted_bytes >= CHUNK);
+    assert!(cache.entry_dir(&objects[0].name).exists());
+    assert!(!cache.entry_dir(&objects[1].name).exists());
+    assert!(cache.entry_dir(&objects[2].name).exists());
+    let report = evict_oldest(dir.path(), u64::MAX).unwrap();
+    assert_eq!((report.evicted, report.in_use), (2, 1));
+    assert!(cache.entry_dir(&objects[0].name).exists());
+    assert_eq!(
+        evict_oldest(&dir.path().join("absent"), 1).unwrap(),
+        EvictionReport::default()
+    );
 }

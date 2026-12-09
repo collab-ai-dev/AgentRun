@@ -465,7 +465,8 @@ impl<D: Driver + 'static> Engine<D> {
 
     /// One pass of the disk guard: each filesystem above `capacity.disk.evict_above` gives up,
     /// toward `capacity.disk.evict_to`, the hydration store's redundant objects, then idle flat
-    /// memory images, then idle filled parts, then the store's other objects that nothing keeps,
+    /// memory images, then idle filled parts, then the sparse chunk cache's entries no reader
+    /// holds, least recently used first, then the store's other objects that nothing keeps,
     /// then the disks settles laid out of served closures, those a distribution asked last.
     /// The lifecycle sweep runs it.
     pub fn guard_disk(&self) -> crate::flat::DiskGuardReport {
@@ -482,6 +483,7 @@ impl<D: Driver + 'static> Engine<D> {
         } else {
             crate::flat::DiskGuardReport::default()
         };
+        (report.sparse_evicted, report.sparse_evicted_bytes) = self.guard_sparse();
         let ordinary = self.guard_hydration(crate::hydrated::Standing::Ordinary);
         report.hydrated_evicted = redundant.objects + ordinary.objects;
         report.hydrated_evicted_bytes = redundant.bytes.saturating_add(ordinary.bytes);

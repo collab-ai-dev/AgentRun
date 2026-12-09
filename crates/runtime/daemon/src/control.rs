@@ -845,6 +845,8 @@ impl<B: Backend> ControlProcess<B> {
             .first()
             .and_then(|dir| dir.parent())
             .map(|dir| dir.join(agentrun_remote::compose::IMPORTS_DIR));
+        // The disk guard evicts from the sparse chunk cache the remote process reads and fills.
+        settings.sparse_cache_dir = Some(crate::remote::sparse_cache_dir(&configuration));
 
         progress.enter("raise the open-descriptor limit");
         match raise_descriptor_limit(descriptor_need(&configuration, &settings)) {
