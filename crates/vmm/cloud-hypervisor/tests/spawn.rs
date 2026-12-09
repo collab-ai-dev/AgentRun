@@ -269,7 +269,7 @@ fn a_spawned_vmm_runs_jailed_in_its_leaf_and_its_exit_is_seen() {
                 open_dir(&dir.join("capture"));
             }
             readable(&own[0].join("drive-0.cow"));
-            let planned = plan_ruleset(&settings, &run_dir, &own).unwrap();
+            let planned = plan_ruleset(&settings, &run_dir, &own, None).unwrap();
             let target = if of_other { &other } else { &own[0] };
             let command = VmmCommand {
                 binary: binary.clone(),

@@ -78,3 +78,23 @@ fn vm_info_is_read_leniently() {
     assert_eq!(bare.memory_actual_size, None);
     assert!(serde_json::from_value::<VmInfo>(json!({"state": "Sleeping"})).is_err());
 }
+
+#[test]
+fn a_cpu_profile_is_sent_as_the_vmm_names_a_profile_file() {
+    let cpus = |profile: Option<PathBuf>| {
+        serde_json::to_value(CpusConfig {
+            boot_vcpus: 1,
+            max_vcpus: 1,
+            kvm_hyperv: false,
+            max_phys_bits: None,
+            profile,
+            core_scheduling: CoreScheduling::Off,
+        })
+        .unwrap()
+    };
+    assert_eq!(
+        cpus(Some("/p/x.json".into()))["profile"],
+        json!({"File": "/p/x.json"})
+    );
+    assert!(cpus(None).get("profile").is_none());
+}

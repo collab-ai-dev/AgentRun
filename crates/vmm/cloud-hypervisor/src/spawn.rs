@@ -118,16 +118,20 @@ pub fn delta_dirs(
 /// with its `capture/` before the spawn): each is granted as the VM's delta directory, and its
 /// `capture/` lets the VMM make files. No other VM's directory is granted, and never `vms/`
 /// itself. The spawn makes the VMM's own directory, `vmm/`, the only one of the run directory it
-/// makes files in.
+/// makes files in. Where the node applies CPU profiles, their directory `cpu_profile_dir` is read
+/// only, like the guest kernels.
 pub fn plan_ruleset(
     settings: &RulesetSettings,
     run_dir: &RunDir,
     delta_dirs: &[PathBuf],
+    cpu_profile_dir: Option<&Path>,
 ) -> Result<PlannedRuleset> {
     let abi = negotiate(settings.landlock_abi)?;
+    let mut read_only_dirs = settings.read_only_dirs.clone();
+    read_only_dirs.extend(cpu_profile_dir.map(Path::to_path_buf));
     let inputs = RulesetInputs {
         vmm_binary: settings.vmm_binary.clone(),
-        read_only_dirs: settings.read_only_dirs.clone(),
+        read_only_dirs,
         devices: VMM_DEVICES.iter().map(PathBuf::from).collect(),
         run_dir: run_dir.path().to_path_buf(),
         delta_dir: delta_dirs.first().cloned(),

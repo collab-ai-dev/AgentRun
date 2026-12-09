@@ -38,10 +38,36 @@ pub const RESTORE_DIR: &str = "restore";
 /// The checkpoint's own manifest, never staged.
 pub const SANDBOX_MANIFEST_FILE: &str = "sandbox-manifest.json";
 
+/// The CPU profile the VMM runs where none is named: the host's own.
+pub const HOST_PROFILE: &str = "Host";
+
 const OPERATION: &str = "restore";
 
 fn refuse<T>(reason: impl Into<String>) -> Result<T> {
     Err(DriverError::unsupported(OPERATION, reason))
+}
+
+/// The configuration value that names the CPU profile file `path`.
+pub fn profile_value(path: &Path) -> Value {
+    serde_json::json!({ "File": path.display().to_string() })
+}
+
+/// Whether a checkpoint's saved CPU profile names a file. The VMM saves the profile it ran as
+/// `"Host"` (or none at all) where none applied, else as `{"File": <path>}`; any other shape is
+/// one this node cannot rewrite, refused.
+fn saved_profile(profile: Option<&Value>) -> Result<bool> {
+    match profile {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::String(name)) if name == HOST_PROFILE => Ok(false),
+        Some(Value::Object(map))
+            if map.len() == 1 && map.get("File").is_some_and(Value::is_string) =>
+        {
+            Ok(true)
+        }
+        Some(other) => refuse(format!(
+            "the checkpoint's CPU profile {other} is neither \"{HOST_PROFILE}\" nor a file"
+        )),
+    }
 }
 
 fn io_failed(error: io::Error) -> DriverError {
@@ -288,13 +314,10 @@ impl ConfigRewrite {
             return refuse("the checkpoint has no vCPU configuration");
         };
         let cpus = object(cpus, "vCPU configuration")?;
-        let saved_profile = cpus.get("profile").is_some_and(|p| !p.is_null());
+        let saved_profile = saved_profile(cpus.get("profile"))?;
         match (&self.cpu_profile, saved_profile) {
             (Some(profile), true) => {
-                cpus.insert(
-                    "profile".to_string(),
-                    Value::String(profile.display().to_string()),
-                );
+                cpus.insert("profile".to_string(), profile_value(profile));
             }
             (None, false) => {}
             (Some(_), false) => {

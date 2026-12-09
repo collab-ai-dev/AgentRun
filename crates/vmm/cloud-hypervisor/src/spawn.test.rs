@@ -59,7 +59,7 @@ fn a_vmm_spawned_before_its_vm_gets_its_own_directory_of_each_root_and_nothing_e
         ]
     );
     assert_eq!(own[1], own_delta_dir(Path::new("/d2/delta"), id));
-    let stock = plan_ruleset(&settings, &run_dir, &own).unwrap();
+    let stock = plan_ruleset(&settings, &run_dir, &own, None).unwrap();
     for dir in &own {
         let granted = stock.plan.granted(&dir.join("drive-0.cow"));
         assert_ne!(granted & access::WRITE_FILE, 0, "{}", dir.display());
@@ -88,7 +88,7 @@ fn a_vmm_spawned_before_its_vm_gets_its_own_directory_of_each_root_and_nothing_e
     let chain = Path::new("/d1/delta/vms/ch-1");
     let known = delta_dirs(&settings, id, Some(chain));
     assert_eq!(known, vec![chain.to_path_buf()]);
-    let own = plan_ruleset(&settings, &run_dir, &known).unwrap();
+    let own = plan_ruleset(&settings, &run_dir, &known, None).unwrap();
     assert_eq!(own.plan.granted(Path::new("/d2/delta/vms/x")), 0);
     assert_eq!(
         own.plan
@@ -113,6 +113,21 @@ fn a_vmm_spawned_before_its_vm_gets_its_own_directory_of_each_root_and_nothing_e
     );
     assert!(own.plan.granted(Path::new("/dev/urandom")) & access::READ_FILE != 0);
     assert!(own.plan.granted(Path::new("/opt/ch")) & access::EXECUTE != 0);
+    // The CPU profiles, where the node applies them, are read and nothing more; with no profile
+    // directory, none is granted.
+    let profile = Path::new("/srv/profiles/p.json");
+    assert_eq!(own.plan.granted(profile), 0);
+    let profiled = plan_ruleset(
+        &settings,
+        &run_dir,
+        &known,
+        Some(Path::new("/srv/profiles")),
+    )
+    .unwrap();
+    assert_eq!(
+        profiled.plan.granted(profile),
+        access::READ_FILE | access::READ_DIR
+    );
     // A node with no delta root: no delta directory at all.
     let rootless = RulesetSettings {
         delta_roots: Vec::new(),
@@ -123,6 +138,6 @@ fn a_vmm_spawned_before_its_vm_gets_its_own_directory_of_each_root_and_nothing_e
         landlock_abi: 3,
         ..settings
     };
-    assert!(plan_ruleset(&low, &run_dir, &[]).is_err());
+    assert!(plan_ruleset(&low, &run_dir, &[], None).is_err());
     assert_eq!(descriptor_plan(1024).unwrap().nofile, 2048);
 }

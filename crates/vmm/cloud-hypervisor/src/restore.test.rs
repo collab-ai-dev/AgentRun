@@ -82,11 +82,40 @@ fn the_configuration_is_rewritten_for_this_vm() {
 #[test]
 fn a_disagreement_refuses_the_rewrite() {
     let mut profiled = saved();
-    profiled["cpus"]["profile"] = json!("/old/profile.json");
+    profiled["cpus"]["profile"] = json!({"File": "/old/profile.json"});
     assert!(rewrite().apply(&mut profiled).is_err());
+    // The host's own profile, which the VMM saves where none applied, is no profile.
+    let mut host = saved();
+    host["cpus"]["profile"] = json!("Host");
+    rewrite().apply(&mut host).unwrap();
+    assert_eq!(host["cpus"]["profile"], json!("Host"));
+    let mut moved = saved();
+    moved["cpus"]["profile"] = json!({"File": "/old/profile.json"});
+    let mut with_profile = rewrite();
+    with_profile.cpu_profile = Some("/p/x.json".into());
+    with_profile.apply(&mut moved).unwrap();
+    assert_eq!(moved["cpus"]["profile"], json!({"File": "/p/x.json"}));
+    let mut host = saved();
+    host["cpus"]["profile"] = json!("Host");
+    assert!(with_profile.apply(&mut host).is_err());
     let mut with_profile = rewrite();
     with_profile.cpu_profile = Some("/p/x.json".into());
     assert!(with_profile.apply(&mut saved()).is_err());
+    // A profile of any other shape is neither: refused whichever profile this node applies,
+    // never counted as a file to replace.
+    for shape in [
+        json!("Other"),
+        json!({"Tsc": "/old/profile.json"}),
+        json!({"File": 7}),
+        json!({"File": "/a", "Extra": 1}),
+        json!(["/old/profile.json"]),
+    ] {
+        for node in [rewrite(), with_profile.clone()] {
+            let mut odd = saved();
+            odd["cpus"]["profile"] = shape.clone();
+            assert!(node.apply(&mut odd).is_err(), "{shape}");
+        }
+    }
     let mut engine = saved();
     engine["disks"][1]["image_type"] = json!("Raw");
     assert!(rewrite().apply(&mut engine).is_err());

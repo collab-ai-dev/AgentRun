@@ -43,8 +43,12 @@ pub struct CpusConfig {
     pub kvm_hyperv: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_phys_bits: Option<u8>,
-    /// The CPU profile file of the VM's template, where one applies.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// The CPU profile file of the VM's template, where one applies: sent as `{"File": <path>}`;
+    /// none leaves the VMM on the host's own profile.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "profile_file"
+    )]
     pub profile: Option<PathBuf>,
     /// Off: a core-scheduling cookie would keep the node's processes from sharing a core.
     pub core_scheduling: CoreScheduling,
@@ -142,6 +146,17 @@ pub struct FsConfig {
     pub socket: PathBuf,
     pub num_queues: u16,
     pub queue_size: u16,
+}
+
+/// Writes a CPU profile file as the VMM's API names one.
+fn profile_file<S: serde::Serializer>(
+    profile: &Option<PathBuf>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeMap as _;
+    let mut map = serializer.serialize_map(Some(1))?;
+    map.serialize_entry("File", profile)?;
+    map.end()
 }
 
 /// The entropy device.

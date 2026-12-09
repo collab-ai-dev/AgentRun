@@ -261,16 +261,21 @@ impl Inner {
             undo();
             return Err(not_applied(error));
         }
-        let planned =
-            match plan_ruleset(&self.config.ruleset, &run_dir, &delta_dirs).and_then(|planned| {
-                descriptor_plan(self.config.max_sandbox_connections).map(|plan| (planned, plan))
-            }) {
-                Ok(planned) => planned,
-                Err(error) => {
-                    undo();
-                    return Err(error);
-                }
-            };
+        let planned = match plan_ruleset(
+            &self.config.ruleset,
+            &run_dir,
+            &delta_dirs,
+            self.config.cpu_profile_dir.as_deref(),
+        )
+        .and_then(|planned| {
+            descriptor_plan(self.config.max_sandbox_connections).map(|plan| (planned, plan))
+        }) {
+            Ok(planned) => planned,
+            Err(error) => {
+                undo();
+                return Err(error);
+            }
+        };
         let (ruleset, descriptors) = planned;
         let command = VmmCommand::new(&self.config.binary, &run_dir);
         let started = Instant::now();
