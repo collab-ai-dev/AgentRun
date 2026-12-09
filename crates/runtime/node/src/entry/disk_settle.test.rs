@@ -40,6 +40,8 @@ fn served_checkpoint(copies: bool) -> (FakeNode, RemoteCheckpoint, RemoteDisk, V
         grants,
         memory: None,
         disks: Vec::new(),
+        images: Vec::new(),
+        image_reads: None,
     });
     (node, remote, disk, shown, drive)
 }

@@ -1074,6 +1074,8 @@ fn served_layers(
         grants: Vec::new(),
         memory: Some(crate::subsystems::ServedChain { document, manifest }),
         disks: Vec::new(),
+        images: Vec::new(),
+        image_reads: None,
     };
     std::fs::write(
         directory.join(crate::subsystems::SERVED_CLOSURE),

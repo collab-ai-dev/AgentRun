@@ -270,6 +270,8 @@ impl<D: Driver + 'static> Engine<D> {
                 document: ObjectDigest::from_bytes(*seed.identity().as_bytes()),
             }),
             disks,
+            images: Vec::new(),
+            image_reads: None,
         };
         let recorder = SandboxId::build_recorder(
             artifact.tenant(),

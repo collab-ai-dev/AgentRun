@@ -297,6 +297,8 @@ fn published_served(node: &FakeNode) -> (RemoteCheckpoint, RemoteDisk, u32) {
             manifest,
         }),
         disks: Vec::new(),
+        images: Vec::new(),
+        image_reads: None,
     });
     remote.holes = vec![(crate::testing::MEMORY_FILE.to_owned(), 1 << 20)];
     (remote, disk, drive)
@@ -1174,6 +1176,8 @@ fn a_served_record_a_closure_carries_is_dropped_for_the_one_its_root_serves() {
         grants: Vec::new(),
         memory: None,
         disks: Vec::new(),
+        images: Vec::new(),
+        image_reads: None,
     };
     std::fs::write(
         carried.join(crate::subsystems::SERVED_CLOSURE),
@@ -1209,6 +1213,8 @@ fn over_a_served_disk() -> (FakeNode, agentrun_identity::SandboxId, u32, RemoteD
         grants: Vec::new(),
         memory: None,
         disks: Vec::new(),
+        images: Vec::new(),
+        image_reads: None,
     });
     let id = sandbox();
     node.engine()

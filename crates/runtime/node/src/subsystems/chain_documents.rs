@@ -144,6 +144,30 @@ pub fn told(data_dir: &Path, assembly: &[u8; 32]) -> Option<Frozen<DiskChainDocu
     }
 }
 
+/// The document the map of `data_dir` holds whose identity (the SHA-256 of its canonical text)
+/// is `identity`; none where it holds none. Each entry is read: an image's chain is looked up by
+/// identity only when a startup checkpoint is laid out.
+pub fn told_identity(
+    data_dir: &Path,
+    identity: &agentrun_identity::ChainIdentity,
+) -> Option<Frozen<DiskChainDocument>> {
+    let entries = fs::read_dir(data_dir.join(CHAIN_DOCUMENTS)).ok()?;
+    entries.flatten().find_map(|entry| {
+        let name = entry.file_name();
+        let name = name.to_str()?;
+        if name.starts_with('.') || !name.ends_with(".json") {
+            return None;
+        }
+        let bytes = fs::read(entry.path()).ok()?;
+        if ObjectDigest::of_bytes(&bytes).as_bytes() != identity.as_bytes() {
+            return None;
+        }
+        let document = DiskChainDocument::decode(&bytes).ok()?;
+        let assembly = *document.assembly_digest().as_bytes();
+        (entry.path() == entry_path(data_dir, &assembly)).then_some(document)
+    })
+}
+
 #[cfg(test)]
 #[path = "chain_documents.test.rs"]
 mod tests;

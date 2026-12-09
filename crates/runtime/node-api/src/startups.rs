@@ -152,6 +152,9 @@ struct Entry {
     startup: internal::RegisteredStartupRef,
     /// The reference of the template the checkpoint starts.
     template: String,
+    /// The copy at the origin of each object of the template, by object name: what the hot
+    /// jobs of the template's images read its layers by.
+    copies: std::collections::BTreeMap<String, String>,
     level: DistributionLevel,
     /// The settled forms its template asks.
     flat: FlatAsk,
@@ -339,6 +342,12 @@ impl PushedStartups {
                 entries.push(Entry {
                     startup: startup.clone(),
                     template: template.artifact_id.clone(),
+                    copies: template
+                        .copies
+                        .iter()
+                        .flatten()
+                        .map(|copy| (copy.name.clone(), copy.copy.clone()))
+                        .collect(),
                     level,
                     flat,
                     phase,
@@ -491,10 +500,22 @@ fn lay_out<D: Driver + 'static>(
                 format!("the checkpoint was not read: {error}"),
             )
         })?;
-    Ok(engine
+    let mut held = engine
         .lay_out_startup(artifact, entry.level, checkpoint.served.as_ref(), &disks)?
-        .of_template(&entry.template)
-        .with_closure(checkpoint, disks))
+        .of_template(&entry.template);
+    // The images the build recorded the first reads of are warmed by the template's copies of
+    // their layers, read for the checkpoint's own source.
+    let source = checkpoint.served.as_ref().map_or_else(
+        || entry.startup.manifest_digest.clone(),
+        |served| served.source.clone(),
+    );
+    engine.lay_out_startup_images(
+        &mut held,
+        checkpoint.image_reads.as_ref(),
+        &source,
+        &entry.copies,
+    );
+    Ok(held.with_closure(checkpoint, disks))
 }
 
 #[cfg(test)]

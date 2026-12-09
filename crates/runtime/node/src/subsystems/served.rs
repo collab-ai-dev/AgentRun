@@ -4,9 +4,11 @@
 //! are opened at its layout and closed when its VMM exits or its start unwinds; the run holds
 //! them from the moment each open is asked.
 //!
-//! One root backing serves an execution. A run that stands on no served disk maps its overlay
-//! images from a root backing of the images alone: a startup build's recorder maps each image it
-//! records from a recording device of that backing, which reads the image's decoded file.
+//! One root backing serves an execution. A restore maps each overlay image the node does not
+//! hold decoded, whose chain its closure names, from the remote process's shared device of it:
+//! beside the first served disk's device where the run stands on one, else from a root backing
+//! of the images alone. A startup build's recorder maps each image it records from a recording
+//! device of such a backing, which reads the image's decoded file.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -72,6 +74,80 @@ pub(crate) struct ImagesToServe {
     pub lowers: Vec<LowerSpec>,
     /// The image-reads document the closure names, where it names one.
     pub image_reads: Option<ImageReadsRef>,
+}
+
+/// The images of `overlay` a restore of `closure` maps from served devices: each that the decoded
+/// store under `data_dir` does not hold, whose chain the closure names. A pmem image maps a
+/// device only where `served_pmem` (the VMM maps a served device as pmem); a pmem checkpoint whose
+/// image the node does not hold decoded is refused until the decode lands. None where the node
+/// holds every image the closure names decoded.
+pub(crate) fn images_to_serve(
+    closure: &ServedClosure,
+    overlay: Option<&agentrun_vmm_ir::OverlayStack>,
+    data_dir: &std::path::Path,
+    served_pmem: bool,
+) -> Result<Option<ImagesToServe>, BoxError> {
+    let Some(overlay) = overlay else {
+        return Ok(None);
+    };
+    if closure.images.is_empty() {
+        return Ok(None);
+    }
+    let decoded = data_dir.join("decoded");
+    // Each served image by the name the decoded store holds it under.
+    let named: Vec<(
+        std::ffi::OsString,
+        &crate::subsystems::assembly::ServedImage,
+    )> = closure
+        .images
+        .iter()
+        .filter_map(|image| {
+            let document = DiskChainDocument::decode(image.manifest.as_bytes()).ok()?;
+            let path = crate::subsystems::chain_documents::decoded_image(
+                data_dir,
+                document.assembly_digest().as_bytes(),
+            );
+            Some((path.file_name()?.to_os_string(), image))
+        })
+        .collect();
+    let mut places = Vec::new();
+    let mut lowers = Vec::new();
+    for (index, image) in overlay.images.iter().enumerate() {
+        let Some(name) = image.path.as_path().file_name() else {
+            continue;
+        };
+        if decoded.join(name).is_file() {
+            continue;
+        }
+        let Some((_, served)) = named.iter().find(|(held, _)| held.as_os_str() == name) else {
+            continue;
+        };
+        places.push(index);
+        lowers.push(LowerSpec {
+            manifest: served.manifest.clone(),
+            grants: served.grants.clone(),
+            recording: false,
+            decoded: None,
+        });
+    }
+    if places.is_empty() {
+        return Ok(None);
+    }
+    if overlay.transport == agentrun_vmm_ir::OverlayTransport::Pmem && !served_pmem {
+        return Err(BoxError::new(
+            crate::error::EngineError::ArtifactUnavailable {
+                what: "this checkpoint maps its images as pmem devices, which needs them decoded \
+                       on this node, and they are not yet"
+                    .to_owned(),
+                location: snafu::location!(),
+            },
+        ));
+    }
+    Ok(Some(ImagesToServe {
+        places,
+        lowers,
+        image_reads: closure.image_reads.clone(),
+    }))
 }
 
 /// What one run stands on.
@@ -351,10 +427,11 @@ impl ServedRuns {
             .collect()
     }
 
-    /// Opens the root backing of `disk` for the run of `sandbox` at `generation`, binds its
-    /// device into `vm` as the drive's base and answers the base for the drive's writer. The
-    /// descriptor names the assembly of the chain the device serves; a manifest that does not
-    /// decode as a disk chain names its own digest.
+    /// Opens the root backing of `disk` for the run of `sandbox` at `generation`, beside the
+    /// devices of the overlay images `images` names, binds its device into `vm` as the drive's
+    /// base and answers the base for the drive's writer, with each image's device node in the
+    /// order of `images`. The descriptor names the assembly of the chain the device serves; a
+    /// manifest that does not decode as a disk chain names its own digest.
     pub(crate) fn open_disk(
         &self,
         vm: &VmDir,
@@ -362,7 +439,8 @@ impl ServedRuns {
         generation: ExecutionGeneration,
         closure: &ServedClosure,
         disk: &ServedDisk,
-    ) -> Result<String, BoxError> {
+        images: Option<&ImagesToServe>,
+    ) -> Result<(String, Vec<PathBuf>), BoxError> {
         self.hold_from_open(sandbox, generation);
         let served = self.backings.open_root(RootfsBackingSpec {
             version: RecordVersion::CURRENT,
@@ -379,10 +457,13 @@ impl ServedRuns {
             playback_budget_bytes: 0,
             boot_hint: Vec::new(),
             held_base: None,
-            lowers: Vec::new(),
-            image_reads: None,
+            lowers: images
+                .map(|images| images.lowers.clone())
+                .unwrap_or_default(),
+            image_reads: images.and_then(|images| images.image_reads.clone()),
             device_root: None,
         })?;
+        let nodes = served.lowers.clone();
         let content = DiskChainDocument::decode(disk.chain.manifest.as_bytes())
             .map(|document| *document.assembly_digest().as_bytes())
             .unwrap_or(*disk.chain.document.as_bytes());
@@ -404,7 +485,17 @@ impl ServedRuns {
             run.roots.push((disk.drive, backing, served.hold));
             run.closure.get_or_insert_with(|| Arc::new(closure.clone()));
         }
-        bound.map_err(BoxError::new)
+        let base = bound.map_err(BoxError::new)?;
+        if let Some(images) = images
+            && nodes.len() != images.lowers.len()
+        {
+            return Err(BoxError::new(crate::error::EngineError::invalid(format!(
+                "a root backing of {} images presents {} devices",
+                images.lowers.len(),
+                nodes.len()
+            ))));
+        }
+        Ok((base, nodes))
     }
 
     /// The memory device the run of `sandbox` at `generation` maps.
@@ -491,8 +582,11 @@ impl ServedRuns {
             .lock()
             .get(&(sandbox, generation.0))
             .is_some_and(|run| {
+                // The run's guest maps each image device of its images' backing: a backing
+                // that ends fails the guest's reads of them as a root device's end does.
                 run.memory.as_ref().is_some_and(|(_, _, hold)| hold.ended())
                     || run.roots.iter().any(|(_, _, hold)| hold.ended())
+                    || run.images.as_ref().is_some_and(|(_, _, hold)| hold.ended())
             })
     }
 }

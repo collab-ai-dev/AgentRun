@@ -837,6 +837,7 @@ impl<B: Backend> ControlProcess<B> {
             usize::try_from(configuration.hydration.max_fills).unwrap_or(usize::MAX);
         settings.hydration_max_bytes = configuration.hydration.max_bytes;
         settings.hydration_hot_cap_bytes = configuration.hydration.hot_cap_bytes;
+        settings.hydration_hot_image_cap_bytes = configuration.hydration.hot_image_cap_bytes;
         settings.hydration_hot_budget_bytes = configuration.hydration.hot_budget_bytes;
         settings.hydration_hot_idle = std::time::Duration::from_secs(
             u64::from(configuration.hydration.hot_idle_days) * 24 * 60 * 60,
@@ -994,12 +995,24 @@ impl<B: Backend> ControlProcess<B> {
             &settings.system_dir,
             node_identity.process_epoch().to_string(),
         );
+        // A restore maps a pmem image the node does not hold decoded from the remote process's
+        // device of it only where the VMM maps a served device as pmem: a Firecracker node
+        // proves it at its start.
+        settings.served_pmem_images =
+            match agentrun_vmm_driver::Driver::capabilities(&driver).pmem_over_served_device {
+                agentrun_vmm_ir::Support::Yes => true,
+                agentrun_vmm_ir::Support::AfterProof => qualified
+                    .capabilities
+                    .is_enabled(HostCapability::FirecrackerPmemDevice),
+                agentrun_vmm_ir::Support::No => false,
+            };
         let mut local = LocalSettings::new(
             &data_dir,
             settings.system_dir.join("templates"),
             B::MEMORY_FILE,
         );
         local.layered_memory = B::LAYERED_MEMORY;
+        local.served_pmem_images = settings.served_pmem_images;
         let assembly: Arc<dyn StartAssembly> = Arc::new(
             LocalAssembly::open(local)
                 .map_err(|error| DaemonError::component("open the local assembly", error))?

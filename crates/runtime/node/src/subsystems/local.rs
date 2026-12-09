@@ -96,6 +96,10 @@ pub struct LocalSettings {
     /// maps, and a guest that runs on after a capture stands one on what the capture held, so
     /// each later capture is a layer over that memory.
     pub layered_memory: bool,
+    /// The VMM maps a served device as pmem: a restore maps a pmem image the node does not
+    /// hold decoded from the remote process's device of it. Off, such a restore is refused
+    /// until the decode lands; drive images need no such proof.
+    pub served_pmem_images: bool,
 }
 
 impl LocalSettings {
@@ -113,6 +117,7 @@ impl LocalSettings {
             writer: WriterOptions::default(),
             fold: FoldPolicy::default(),
             layered_memory: false,
+            served_pmem_images: false,
         }
     }
 }
@@ -1083,18 +1088,51 @@ impl LocalAssembly {
             Some(_) => agentrun_node_channel::records::backing::Playback::Off,
             None => agentrun_node_channel::records::backing::Playback::default(),
         };
-        let own = ServedClosure::read(checkpoint)?;
-        let served = recording.or(own);
-        let mut spec = self.lay_out_disks(
+        let records = recording.is_some();
+        let served = match recording {
+            Some(closure) => Some(closure),
+            None => ServedClosure::read(checkpoint)?,
+        };
+        // A recorder maps its images as the build did; any other restore maps each image it does
+        // not hold decoded from the device that serves it.
+        let images = match &served {
+            Some(closure) if !records => super::served::images_to_serve(
+                closure,
+                saved.spec().overlay.as_ref(),
+                self.data.path(),
+                self.settings.served_pmem_images,
+            )?,
+            _ => None,
+        };
+        let (mut spec, mut image_nodes) = self.lay_out_disks(
             vm,
             checkpoint,
             saved,
             served
                 .as_ref()
                 .map(|closure| (closure, sandbox, generation)),
+            images.as_ref(),
         )?;
         if let Some(closure) = &served {
             write_served(closure, vm.path())?;
+        }
+        // The images this node does not hold decoded: the devices that serve them, beside the
+        // served disk's where the run stands on one, else of a backing of their own.
+        if let (Some(images), Some(closure)) = (&images, &served) {
+            let nodes = match image_nodes.take() {
+                Some(nodes) => nodes,
+                None => self
+                    .served_runs()?
+                    .open_lowers(sandbox, generation, closure, images)?,
+            };
+            self.map_served_images(vm, images, &nodes, &mut spec)?;
+            tracing::info!(
+                %sandbox,
+                images = spec.overlay.as_ref().map_or(0, |overlay| overlay.images.len()),
+                served = images.places.len(),
+                record = images.image_reads.is_some(),
+                "a restore maps the images this node has not decoded from the devices that serve them"
+            );
         }
         // A recorder maps the images it records from recording devices.
         let images = self.recording_images.lock().get(&sandbox).cloned();
@@ -1259,18 +1297,24 @@ impl LocalAssembly {
     /// Lays out each writable disk of a checkpoint's VM `saved` in `vm`: a new writer over the
     /// disk's sealed chain in the checkpoint's hold, or over a flat closure's image. A disk the
     /// `served` closure names stands on a device of its chain, with the hold above the device
-    /// where the hold keeps a chain over it. Answers the VM naming the new writers.
+    /// where the hold keeps a chain over it; the first such disk's backing serves the overlay
+    /// images `images` names beside it. Answers the VM naming the new writers, and the device
+    /// node of each image `images` names where a disk's backing serves them.
     fn lay_out_disks(
         &self,
         vm: &VmDir,
         checkpoint: &Path,
         saved: &VmDescription,
         served: Option<(&ServedClosure, SandboxId, ExecutionGeneration)>,
-    ) -> Result<VmSpec, BoxError> {
+        images: Option<&super::served::ImagesToServe>,
+    ) -> Result<(VmSpec, Option<Vec<PathBuf>>), BoxError> {
         let name = hold_name(checkpoint)?;
         let slots = saved_slots(saved);
         let hold = Hold::open(&self.root, &name).ok();
         let mut spec = saved.spec().clone();
+        // One root backing serves an execution: the first served disk's carries the images.
+        let mut images = images;
+        let mut image_nodes = None;
         // A layout that opens no served device never reads a disk the checkpoint's served record
         // names: the checkpoint stands only a hole for it.
         let unopened = match served {
@@ -1294,9 +1338,17 @@ impl LocalAssembly {
                     self.data.path(),
                     disk.chain.manifest.as_bytes(),
                 );
-                let base = self
-                    .served_runs()?
-                    .open_disk(vm, sandbox, generation, closure, disk)?;
+                let (base, nodes) = self.served_runs()?.open_disk(
+                    vm,
+                    sandbox,
+                    generation,
+                    closure,
+                    disk,
+                    images.take(),
+                )?;
+                if image_nodes.is_none() && !nodes.is_empty() {
+                    image_nodes = Some(nodes);
+                }
                 // A checkpoint of a run over the device holds the layers the run wrote above it.
                 let head = sealed_name(&name, slot.index, None);
                 // Only a chain a capture held over the device is laid out over it: one a settle laid
@@ -1374,7 +1426,33 @@ impl LocalAssembly {
             .map_err(chain_error("lay out a held chain"))?;
             name_writer(&mut spec, slot, &writer.path)?;
         }
-        Ok(spec)
+        Ok((spec, image_nodes))
+    }
+
+    /// Points each image `images` places in `spec` at an alias in `vm` of the device node that
+    /// serves it, in the order of `nodes`; the VMM's driver makes each alias a node of its device.
+    fn map_served_images(
+        &self,
+        vm: &VmDir,
+        images: &super::served::ImagesToServe,
+        nodes: &[PathBuf],
+        spec: &mut VmSpec,
+    ) -> Result<(), BoxError> {
+        let Some(overlay) = spec.overlay.as_mut() else {
+            return Ok(());
+        };
+        for (index, node) in images.places.iter().zip(nodes) {
+            let path = alias_image(vm, *index, node).map_err(|reason| {
+                boxed(EngineError::ArtifactUnavailable {
+                    what: format!("image {index} is not mapped from its served device: {reason}"),
+                    location: snafu::location!(),
+                })
+            })?;
+            if let Some(file) = overlay.images.get_mut(*index) {
+                file.path = path;
+            }
+        }
+        Ok(())
     }
 
     /// Has the recorder run of `sandbox` at `generation` map `images` from recording devices of
@@ -2755,8 +2833,8 @@ impl StartAssembly for LocalAssembly {
     ) -> Result<VmSpec, BoxError> {
         let vm = self.fresh_run(sandbox, generation, process)?;
         let laid = self
-            .lay_out_disks(&vm, checkpoint, saved, None)
-            .and_then(|spec| {
+            .lay_out_disks(&vm, checkpoint, saved, None, None)
+            .and_then(|(spec, _)| {
                 VmDescription::new(spec.clone()).map_err(|error| invalid(error.to_string()))?;
                 Ok(spec)
             });

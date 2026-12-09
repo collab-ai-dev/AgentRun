@@ -83,6 +83,9 @@ pub struct RemoteCheckpoint {
     pub holes: Vec<(String, u64)>,
     /// The checkpoint's toolkit mounts, export path and exports, as its root carries them.
     pub toolkits: Option<crate::entry::toolkits::ToolkitStart>,
+    /// The image-reads document the root names, with the key of its copy
+    /// (`objects/<name>.<copy>`): the first reads of the template's images a hot node warms.
+    pub image_reads: Option<(agentrun_artifact_format::SizedObject, String)>,
     /// The manifest a peer reads the closure by and every object its root references, which
     /// the node holds once the closure is laid out; none where the root is not read.
     pub holds: Option<(ObjectDigest, Vec<ObjectDigest>)>,
@@ -660,8 +663,11 @@ impl<D: Driver + 'static> Engine<D> {
                         document.virtual_size,
                     ));
                 }
-                let served =
-                    (served.memory.is_some() || !served.disks.is_empty()).then_some(served);
+                // A closure that names only its template's images still serves them.
+                let served = (served.memory.is_some()
+                    || !served.disks.is_empty()
+                    || !served.images.is_empty())
+                .then_some(served);
                 (laid, served)
             }
             _ => (disks.iter().zip(documents).collect::<Vec<_>>(), None),

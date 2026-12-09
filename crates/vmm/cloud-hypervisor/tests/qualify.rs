@@ -11,6 +11,11 @@ use agentrun_vmm_cloud_hypervisor::features::{
     BUILD_FEATURES, BinaryVersion, DESKTOP_FEATURES, REQUIRED_FEATURES,
 };
 
+/// Serialises writing and running each fake binary: a test's fork made while another test's
+/// script is still open for writing inherits that descriptor, and the script's exec then fails
+/// with `ETXTBSY`.
+static SCRIPTS: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
 /// A script at `dir/cloud-hypervisor` that records its arguments and prints `output`.
 fn binary(dir: &tempfile::TempDir, output: &str) -> PathBuf {
     let path = dir.path().join("cloud-hypervisor");
@@ -49,6 +54,7 @@ fn every(desktop: bool) -> Vec<&'static str> {
 
 #[test]
 fn a_build_with_every_feature_is_read_and_qualifies() {
+    let _scripts = SCRIPTS.lock();
     let dir = tempfile::tempdir().unwrap();
     let path = binary(&dir, &listed("55.0.1", &every(true)));
     let version = BinaryVersion::read(&path).unwrap();
@@ -66,6 +72,7 @@ fn a_build_with_every_feature_is_read_and_qualifies() {
 
 #[test]
 fn a_build_lacking_a_feature_or_of_another_line_is_refused() {
+    let _scripts = SCRIPTS.lock();
     let dir = tempfile::tempdir().unwrap();
     let mut features = every(false);
     let dropped = features.pop().unwrap();
@@ -94,6 +101,7 @@ fn a_build_lacking_a_feature_or_of_another_line_is_refused() {
 
 #[test]
 fn a_binary_that_prints_no_version_or_is_missing_is_refused() {
+    let _scripts = SCRIPTS.lock();
     let dir = tempfile::tempdir().unwrap();
     let path = binary(&dir, "usage: cloud-hypervisor [OPTIONS]\n");
     let error = BinaryVersion::read(&path).unwrap_err();

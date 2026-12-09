@@ -3847,6 +3847,7 @@ impl FakeNode {
             served: None,
             holes: Vec::new(),
             toolkits: record.toolkits,
+            image_reads: None,
             holds: Some((
                 agentrun_identity::ObjectDigest::of_bytes(b"remote manifest"),
                 vec![agentrun_identity::ObjectDigest::of_bytes(b"remote object")],
@@ -4061,6 +4062,8 @@ impl FakeNode {
             grants: Vec::new(),
             memory: None,
             disks: Vec::new(),
+            images: Vec::new(),
+            image_reads: None,
         });
         let id = sandbox();
         let document = disk.document.clone();

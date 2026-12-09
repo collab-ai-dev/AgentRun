@@ -117,6 +117,23 @@ pub struct ServedClosure {
     /// Each disk a root backing serves.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disks: Vec<ServedDisk>,
+    /// The overlay images of the template the checkpoint lies over, where a restore maps those
+    /// the node does not hold decoded from the remote process's devices of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ServedImage>,
+    /// The image-reads document of the checkpoint, whose records the image devices play back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_reads: Option<agentrun_node_channel::records::backing::ImageReadsRef>,
+}
+
+/// An overlay image a restore maps from the remote process's shared device of it: the canonical
+/// text of the image's chain document and the copy of each layer it reads.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ServedImage {
+    /// The canonical text of the image's chain document.
+    pub manifest: String,
+    /// The physical copy of each of the chain's layers.
+    pub grants: Vec<agentrun_node_channel::records::backing::Grant>,
 }
 
 /// A chain a backing serves: its document's canonical text and the document's digest.

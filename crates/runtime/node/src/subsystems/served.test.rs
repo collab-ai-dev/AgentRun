@@ -31,6 +31,8 @@ fn closure() -> ServedClosure {
             drive: 1,
             chain: chain("{\"disk\":1}"),
         }],
+        images: Vec::new(),
+        image_reads: None,
     }
 }
 
@@ -39,6 +41,71 @@ fn recording(index: usize) -> crate::subsystems::RecordingImage {
         index,
         manifest: format!("{{\"image\":{index}}}"),
         decoded: std::path::PathBuf::from(format!("/data/decoded/sha256-{index}.img")),
+    }
+}
+
+/// The file the decoded store under `data` holds the image of `manifest` as.
+fn decoded_of(data: &std::path::Path, manifest: &str) -> std::path::PathBuf {
+    let document =
+        agentrun_artifact_format::DiskChainDocument::decode(manifest.as_bytes()).unwrap();
+    crate::subsystems::chain_documents::decoded_image(data, document.assembly_digest().as_bytes())
+}
+
+/// An overlay of `images`, each named where the decoded store under `data` holds it.
+fn overlay_of(
+    data: &std::path::Path,
+    images: &[&str],
+    transport: agentrun_vmm_ir::OverlayTransport,
+) -> agentrun_vmm_ir::OverlayStack {
+    agentrun_vmm_ir::OverlayStack {
+        images: images
+            .iter()
+            .map(|manifest| agentrun_vmm_ir::ImageFile {
+                path: agentrun_vmm_ir::HostPath::from_path(&decoded_of(data, manifest)).unwrap(),
+                digest: ObjectDigest::of_bytes(manifest.as_bytes()),
+                size_bytes: 1 << 30,
+            })
+            .collect(),
+        direct: Vec::new(),
+        transport,
+    }
+}
+
+/// The image of the chain `manifest`, each of its layers read by a copy of its own.
+fn served_image(manifest: &str) -> crate::subsystems::ServedImage {
+    let document =
+        agentrun_artifact_format::DiskChainDocument::decode(manifest.as_bytes()).unwrap();
+    crate::subsystems::ServedImage {
+        manifest: manifest.to_owned(),
+        grants: document
+            .document()
+            .lowers
+            .iter()
+            .map(|layer| agentrun_node_channel::records::backing::Grant {
+                blob: layer.name.to_string(),
+                copy: agentrun_identity::CopyId::new_v7(),
+            })
+            .collect(),
+    }
+}
+
+/// The images at `places` a restore maps from served devices, each a shared image of its own.
+fn to_serve(places: &[usize]) -> super::ImagesToServe {
+    super::ImagesToServe {
+        places: places.to_vec(),
+        lowers: places
+            .iter()
+            .map(|place| agentrun_node_channel::records::backing::LowerSpec {
+                manifest: crate::testing::image_chain(format!("image-{place}").as_bytes()),
+                grants: Vec::new(),
+                recording: false,
+                decoded: None,
+            })
+            .collect(),
+        image_reads: Some(agentrun_node_channel::records::backing::ImageReadsRef {
+            digest: format!("sha256:{}", "cd".repeat(32)),
+            size: 140,
+        }),
     }
 }
 
@@ -64,9 +131,17 @@ fn a_run_opens_its_backings_and_closes_them_when_its_vmm_exits() {
     // The run holds its backings from its layout, before any VMM runs it.
     assert!(runs.holds(sandbox(), generation));
     assert!(!runs.holds(sandbox(), ExecutionGeneration(4)));
-    let base = runs
-        .open_disk(&vm, sandbox(), generation, &closure, &closure.disks[0])
+    let (base, images) = runs
+        .open_disk(
+            &vm,
+            sandbox(),
+            generation,
+            &closure,
+            &closure.disks[0],
+            None,
+        )
         .unwrap();
+    assert!(images.is_empty());
     let descriptor = DeviceDescriptor::decode(&std::fs::read(vm.file(&base)).unwrap()).unwrap();
     assert_eq!(
         descriptor.content,
@@ -236,8 +311,15 @@ fn a_run_lets_its_devices_go_before_it_closes_their_backings() {
     runs.open_memory(sandbox(), generation, &closure, Playback::default(), None)
         .unwrap()
         .unwrap();
-    runs.open_disk(&vm, sandbox(), generation, &closure, &closure.disks[0])
-        .unwrap();
+    runs.open_disk(
+        &vm,
+        sandbox(),
+        generation,
+        &closure,
+        &closure.disks[0],
+        None,
+    )
+    .unwrap();
     assert_eq!(backings.open.load(Ordering::SeqCst), 2);
     let backend = BackendId::new(BackendKind::CloudHypervisor, 1, 2).unwrap();
     runs.launched(sandbox(), generation, backend);
@@ -341,7 +423,14 @@ fn a_run_holds_its_backings_while_their_opens_run() {
     let generation = ExecutionGeneration(1);
     runs.open_memory(sandbox(), generation, &closure, Playback::default(), None)
         .unwrap();
-    let _ = runs.open_disk(&vm, sandbox(), generation, &closure, &closure.disks[0]);
+    let _ = runs.open_disk(
+        &vm,
+        sandbox(),
+        generation,
+        &closure,
+        &closure.disks[0],
+        None,
+    );
     // A recorder's images alone open a root backing of their own, held as well while it opens.
     runs.open_images(sandbox(), ExecutionGeneration(2), &closure, &[recording(0)])
         .unwrap();
@@ -440,8 +529,15 @@ fn a_run_that_stands_on_a_root_device_maps_no_recording_image() {
     let vm = VmDir::at(&vm_dir);
     let generation = ExecutionGeneration(4);
     let closure = closure();
-    runs.open_disk(&vm, sandbox(), generation, &closure, &closure.disks[0])
-        .unwrap();
+    runs.open_disk(
+        &vm,
+        sandbox(),
+        generation,
+        &closure,
+        &closure.disks[0],
+        None,
+    )
+    .unwrap();
     // One root backing serves an execution: the run's disk has it, so no backing of recording
     // images opens beside it, and the run reads no image record.
     assert!(
@@ -464,4 +560,149 @@ fn a_run_that_stands_on_a_root_device_maps_no_recording_image() {
         backings.closed.lock().clone(),
         vec![(BackingKind::Rootfs, 4, Some(1))]
     );
+}
+
+#[test]
+fn a_restore_serves_each_image_it_does_not_hold_decoded_whose_chain_its_closure_names() {
+    use agentrun_vmm_ir::OverlayTransport;
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let (a, b, c) = (
+        crate::testing::image_chain(b"a"),
+        crate::testing::image_chain(b"b"),
+        crate::testing::image_chain(b"c"),
+    );
+    let reads = agentrun_node_channel::records::backing::ImageReadsRef {
+        digest: format!("sha256:{}", "ab".repeat(32)),
+        size: 100,
+    };
+    let mut served = closure();
+    served.images = vec![served_image(&a), served_image(&b)];
+    served.image_reads = Some(reads.clone());
+    // Image `a` is decoded here; `b` is not; `c` is not, and the closure names no chain of it.
+    let held = decoded_of(data, &a);
+    std::fs::create_dir_all(held.parent().unwrap()).unwrap();
+    std::fs::write(&held, b"decoded").unwrap();
+    let overlay = overlay_of(data, &[&a, &b, &c], OverlayTransport::Block);
+    let images = super::images_to_serve(&served, Some(&overlay), data, false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(images.places, vec![1]);
+    assert_eq!(images.lowers.len(), 1);
+    assert_eq!(images.lowers[0].manifest, b);
+    assert_eq!(images.lowers[0].grants, served.images[1].grants);
+    assert!(!images.lowers[0].recording && images.lowers[0].decoded.is_none());
+    assert_eq!(images.image_reads, Some(reads));
+
+    // A pmem image maps a served device only where the VMM maps one as pmem.
+    let pmem = overlay_of(data, &[&a, &b], OverlayTransport::Pmem);
+    assert!(super::images_to_serve(&served, Some(&pmem), data, false).is_err());
+    let images = super::images_to_serve(&served, Some(&pmem), data, true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(images.places, vec![1]);
+
+    // Every image decoded, a closure that names none, or no overlay: nothing is served.
+    let only_held = overlay_of(data, &[&a], OverlayTransport::Pmem);
+    assert_eq!(
+        super::images_to_serve(&served, Some(&only_held), data, false).unwrap(),
+        None
+    );
+    assert_eq!(
+        super::images_to_serve(&closure(), Some(&overlay), data, true).unwrap(),
+        None
+    );
+    assert_eq!(
+        super::images_to_serve(&served, None, data, true).unwrap(),
+        None
+    );
+}
+
+/// One root backing serves an execution: a run that stands on a served disk has the disk's
+/// backing serve its images beside the disk's device; one that stands on none opens a backing
+/// of the images alone. Either is the run's one root backing, closed with it, and either one's
+/// end ends the run.
+#[test]
+fn a_run_s_images_are_served_beside_its_disk_or_by_a_backing_of_their_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let backings = Arc::new(FakeBackings {
+        dir: dir.path().to_path_buf(),
+        ..FakeBackings::default()
+    });
+    let runs = ServedRuns::new(Arc::clone(&backings) as Arc<dyn ServedBackings>);
+    let vm_dir = dir.path().join("vm");
+    std::fs::create_dir(&vm_dir).unwrap();
+    let vm = VmDir::at(&vm_dir);
+    let closure = closure();
+    let images = to_serve(&[0, 2]);
+
+    // Beside the disk: the disk's backing names the images and the document they play back.
+    let generation = ExecutionGeneration(7);
+    let (base, nodes) = runs
+        .open_disk(
+            &vm,
+            sandbox(),
+            generation,
+            &closure,
+            &closure.disks[0],
+            Some(&images),
+        )
+        .unwrap();
+    assert!(vm.file(&base).exists());
+    assert_eq!(
+        nodes,
+        vec![
+            dir.path().join("ublkb1-lower0"),
+            dir.path().join("ublkb1-lower1")
+        ]
+    );
+    let root = backings.roots.lock()[0].clone();
+    assert_eq!(root.manifest, "{\"disk\":1}");
+    assert_eq!(root.lowers, images.lowers);
+    assert_eq!(root.image_reads, images.image_reads);
+    // The run stands on a root device: no backing of its images alone opens beside it.
+    assert!(
+        runs.open_lowers(sandbox(), generation, &closure, &images)
+            .is_err()
+    );
+    assert_eq!(backings.roots.lock().len(), 1);
+    runs.close_run(sandbox(), 7);
+    assert_eq!(
+        backings.closed.lock().clone(),
+        vec![(BackingKind::Rootfs, 7, Some(1))]
+    );
+
+    // No served disk: a backing of the images alone, each a shared image's device.
+    let generation = ExecutionGeneration(8);
+    let mut alone = closure.clone();
+    alone.disks.clear();
+    let nodes = runs
+        .open_lowers(sandbox(), generation, &alone, &images)
+        .unwrap();
+    assert_eq!(nodes.len(), 2);
+    assert!(runs.holds(sandbox(), generation));
+    let root = backings.roots.lock()[1].clone();
+    assert!(root.manifest.is_empty());
+    assert_eq!(root.lowers, images.lowers);
+    assert!(root.lowers.iter().all(|lower| !lower.recording));
+    assert_eq!(root.image_reads, images.image_reads);
+    // One root backing serves an execution: a second is refused.
+    assert!(
+        runs.open_lowers(sandbox(), generation, &alone, &images)
+            .is_err()
+    );
+    // The guest maps the images' devices: their backing's end ends the run.
+    assert!(!runs.ended(sandbox(), generation));
+    backings.ended.store(true, Ordering::Relaxed);
+    assert!(runs.ended(sandbox(), generation));
+    runs.close_run(sandbox(), 8);
+    assert_eq!(
+        backings.closed.lock().clone(),
+        vec![
+            (BackingKind::Rootfs, 7, Some(1)),
+            (BackingKind::Rootfs, 8, Some(2))
+        ]
+    );
+    assert!(!runs.holds(sandbox(), generation));
 }
