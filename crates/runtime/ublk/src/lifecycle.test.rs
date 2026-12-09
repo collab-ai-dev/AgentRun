@@ -275,6 +275,7 @@ fn a_teardown_runs_every_step_in_order() {
     let order = Mutex::new(Vec::new());
     let err = teardown(
         &script,
+        &FakeClock::new(),
         5,
         || {
             order.lock().push("record");
@@ -289,6 +290,32 @@ fn a_teardown_runs_every_step_in_order() {
     assert_eq!(err.errno(), Some(19));
     assert_eq!(*order.lock(), vec!["record", "join"]);
     assert_eq!(script.calls(), vec!["stop 5", "delete 5"]);
+}
+
+#[test]
+fn a_teardown_answers_each_step_s_time() {
+    let script = Script::default();
+    let clock = FakeClock::new();
+    let report = teardown(
+        &script,
+        &clock,
+        5,
+        || Ok(()),
+        || {
+            clock.sleep(Duration::from_millis(30));
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        report,
+        TeardownReport {
+            turn: Duration::ZERO,
+            stop: Duration::ZERO,
+            join: Duration::from_millis(30),
+            delete: Duration::ZERO,
+        }
+    );
 }
 
 #[test]

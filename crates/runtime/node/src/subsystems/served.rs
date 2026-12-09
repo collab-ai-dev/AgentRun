@@ -289,17 +289,22 @@ impl ServedRuns {
         }
     }
 
-    /// Closes every backing of the run of `sandbox` at `execution`.
+    /// Closes every backing of the run of `sandbox` at `execution`. The run's holds go first:
+    /// the remote process deletes a device only once every open of it is closed, and a root
+    /// backing's hold is the node's own open of its device.
     pub(crate) fn close_run(&self, sandbox: SandboxId, execution: u64) {
         let Some(run) = self.runs.lock().remove(&(sandbox, execution)) else {
             return;
         };
-        if let Some((backing, _, _)) = run.memory {
+        let memory = run.memory.map(|(backing, _, _)| backing);
+        // One root backing serves an execution: its disks share its device.
+        let root = run.roots.first().map(|(_, backing, _)| *backing);
+        drop(run.roots);
+        if let Some(backing) = memory {
             self.close(BackingKind::Memory, sandbox, execution, backing);
         }
-        // One root backing serves an execution: its disks share its device.
-        if let Some((_, backing, _)) = run.roots.first() {
-            self.close(BackingKind::Rootfs, sandbox, execution, *backing);
+        if let Some(backing) = root {
+            self.close(BackingKind::Rootfs, sandbox, execution, backing);
         }
     }
 

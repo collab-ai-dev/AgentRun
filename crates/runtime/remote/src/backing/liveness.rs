@@ -26,6 +26,8 @@ pub struct Liveness {
     recorded: u64,
     moved: Notify,
     ended: AtomicBool,
+    /// Wakes the writer out of its interval's wait once the unit ended.
+    ending: Notify,
 }
 
 impl Liveness {
@@ -61,6 +63,7 @@ impl Liveness {
     pub fn end(&self) {
         self.ended.store(true, Ordering::Release);
         self.moved.notify_one();
+        self.ending.notify_one();
     }
 
     fn has_ended(&self) -> bool {
@@ -105,7 +108,10 @@ impl Liveness {
                 }
                 continue;
             }
-            tokio::time::sleep(interval).await;
+            tokio::select! {
+                () = tokio::time::sleep(interval) => {}
+                () = self.ending.notified() => {}
+            }
         }
     }
 }

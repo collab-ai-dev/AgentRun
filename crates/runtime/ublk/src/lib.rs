@@ -51,7 +51,8 @@ pub use features::DeviceCapabilities;
 pub use lifecycle::{
     Clock, ControlCommands, RECOVERY_BUSY_STEP, RECOVERY_BUSY_WAIT, RECOVERY_QUIESCE_STEP,
     RECOVERY_QUIESCE_WAIT, RecoveryReport, START_ENOMEM_RETRIES, START_ENOMEM_STEP, StartReport,
-    SystemClock, add_device, delete_unstarted, recover_device, start_device, teardown,
+    SystemClock, TeardownReport, add_device, delete_unstarted, recover_device, start_device,
+    teardown,
 };
 pub use mark::{
     DeviceMark, MARK_LOCK_ATTEMPTS, MARK_LOCK_GAP, MarkFile, MarkState, MarkView, ObservedDevice,

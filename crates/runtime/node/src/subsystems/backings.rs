@@ -536,11 +536,14 @@ impl ServedBackings for RemoteBackings {
         let device = match incarnation_of(&opened.device) {
             Ok(device) => device,
             Err(error) => {
+                let backing = opened.backing;
+                // The device's delete waits for this open of it.
+                drop(opened);
                 let _ = self.close(
                     BackingKind::Rootfs,
                     spec.sandbox,
                     spec.execution,
-                    Some(opened.backing),
+                    Some(backing),
                 );
                 return Err(error);
             }

@@ -23,6 +23,10 @@ fn device_error(source: agentrun_ublk::UblkError) -> RemoteError {
     }
 }
 
+fn millis(duration: std::time::Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
 /// The ublk devices of one process.
 #[derive(Debug)]
 pub struct UblkPlane {
@@ -257,9 +261,19 @@ impl PlaneDevice for UblkDevice {
         let Some(device) = self.device.take() else {
             return Ok(());
         };
-        device
-            .take_down(self.control.as_ref(), &self.turns, || Ok(()))
-            .map_err(device_error)
+        let dev_id = device.dev_id();
+        let report = device
+            .take_down(self.control.as_ref(), &SystemClock, &self.turns, || Ok(()))
+            .map_err(device_error)?;
+        tracing::debug!(
+            dev_id,
+            turn_ms = millis(report.turn),
+            stop_ms = millis(report.stop),
+            join_ms = millis(report.join),
+            delete_ms = millis(report.delete),
+            "a device is taken down"
+        );
+        Ok(())
     }
 
     fn leave(mut self: Box<Self>) {

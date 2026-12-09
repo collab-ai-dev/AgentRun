@@ -187,6 +187,52 @@ async fn a_close_is_idempotent_and_leaves_a_replacement_alone() {
 }
 
 #[tokio::test]
+async fn a_close_of_a_closing_backing_waits_for_it_and_an_open_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let driver = FakeDriver::new(&dir.path().join("dev"));
+    let backings = table(dir.path(), Arc::clone(&driver), 1);
+    let spec = serde_json::to_vec(&root_spec(dir.path(), 5, "inc-1")).unwrap();
+    let opened = backings.open_rootfs(&spec).await.unwrap();
+    let key = key(BackingKind::Rootfs, 5);
+    // The device's close waits, as a delete waits for an open of the device still held.
+    driver.closes.shut();
+    let first = tokio::spawn({
+        let (backings, key) = (Arc::clone(&backings), key.clone());
+        async move { backings.close(&key, Some(opened.id)).await }
+    });
+    for _ in 0..500 {
+        if driver.log.lock().closing == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        driver.log.lock().closing,
+        1,
+        "the first close reached the device"
+    );
+    let second = tokio::spawn({
+        let (backings, key) = (Arc::clone(&backings), key.clone());
+        async move { backings.close(&key, Some(opened.id)).await }
+    });
+    // An open is still refused at once while the close runs.
+    let (reason, retryable) = backings.open_rootfs(&spec).await.unwrap_err().refusal();
+    assert!(reason.contains("already opening or closing"), "{reason}");
+    assert!(retryable);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !second.is_finished(),
+        "the second close waits for the first"
+    );
+    driver.closes.open();
+    first.await.unwrap().unwrap();
+    second.await.unwrap().unwrap();
+    assert_eq!(driver.log.lock().closed.len(), 1, "the device closed once");
+    assert_eq!(backings.serving(), 0);
+    assert!(!backings.paths().dir(&key).exists());
+}
+
+#[tokio::test]
 async fn a_flush_and_the_expected_vmm_reach_the_backing() {
     let dir = tempfile::tempdir().unwrap();
     let driver = FakeDriver::new(&dir.path().join("dev"));

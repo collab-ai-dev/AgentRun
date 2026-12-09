@@ -1,8 +1,9 @@
 //! The table of backings this process serves: opens, closes, the list, and the reopening of
 //! every backing an earlier process left.
 //!
-//! - A lock for each (kind, sandbox, execution) is tried without waiting; held ("already
-//!   opening or closing"): refused, retryable.
+//! - A lock for each (kind, sandbox, execution): an open tries it without waiting; held
+//!   ("already opening or closing"): refused, retryable. A close waits for it at most 20 s, then
+//!   closes what the open or close that held it left: usually nothing.
 //! - A backing of the same control incarnation already open: refused, not retryable. One of an
 //!   earlier incarnation, or records an ended or unreopenable backing left, is closed first.
 //! - Records are written before the backing answers ready; where the answer cannot be written
@@ -41,6 +42,10 @@ use crate::records::{self, Loaded, RecordDir, RecordVersion, RecordWaker, Record
 
 /// How long a close waits for a backing's tasks before it abandons them.
 pub const CLOSE_WAIT: Duration = Duration::from_secs(10);
+
+/// How long a close waits for an open or a close of its backing in progress: a close's own
+/// waits, for its writer and for its device.
+pub const BUSY_WAIT: Duration = Duration::from_secs(20);
 
 /// A backing's device record.
 pub const DEVICE_RECORD: &str = "device.json";
@@ -129,6 +134,8 @@ pub struct Backings {
     next_id: AtomicU64,
     entries: Mutex<HashMap<BackingKey, Entry>>,
     busy: Mutex<HashSet<BackingKey>>,
+    /// Woken each time a key's lock is let go.
+    released: tokio::sync::Notify,
     block_files: Arc<tokio::sync::Semaphore>,
 }
 
@@ -149,7 +156,12 @@ struct Busy<'a> {
 impl Drop for Busy<'_> {
     fn drop(&mut self) {
         self.table.busy.lock().remove(&self.key);
+        self.table.released.notify_waiters();
     }
+}
+
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
 fn invalid(reason: impl Into<String>) -> RemoteError {
@@ -166,6 +178,7 @@ impl Backings {
             settings,
             entries: Mutex::new(HashMap::new()),
             busy: Mutex::new(HashSet::new()),
+            released: tokio::sync::Notify::new(),
             block_files: Arc::new(tokio::sync::Semaphore::new(BLOCK_FILE_THREADS)),
         })
     }
@@ -210,17 +223,40 @@ impl Backings {
         self.entries.lock().len()
     }
 
-    fn try_busy(&self, key: &BackingKey) -> Result<Busy<'_>> {
-        if !self.busy.lock().insert(key.clone()) {
-            return Err(RemoteError::refused(
-                format!("{key} is already opening or closing"),
-                true,
-            ));
-        }
-        Ok(Busy {
+    fn take_busy(&self, key: &BackingKey) -> Option<Busy<'_>> {
+        self.busy.lock().insert(key.clone()).then(|| Busy {
             table: self,
             key: key.clone(),
         })
+    }
+
+    fn try_busy(&self, key: &BackingKey) -> Result<Busy<'_>> {
+        self.take_busy(key).ok_or_else(|| {
+            RemoteError::refused(format!("{key} is already opening or closing"), true)
+        })
+    }
+
+    /// Takes `key`'s lock once the open or close that holds it lets it go, waiting at most
+    /// [`BUSY_WAIT`].
+    async fn wait_busy(&self, key: &BackingKey) -> Result<Busy<'_>> {
+        let deadline = tokio::time::Instant::now() + BUSY_WAIT;
+        loop {
+            let mut released = std::pin::pin!(self.released.notified());
+            // Registered before the try, so a release between the two is not lost.
+            released.as_mut().enable();
+            if let Some(busy) = self.take_busy(key) {
+                return Ok(busy);
+            }
+            if tokio::time::timeout_at(deadline, released).await.is_err() {
+                return Err(RemoteError::refused(
+                    format!(
+                        "{key} is still opening or closing after {} s",
+                        BUSY_WAIT.as_secs()
+                    ),
+                    true,
+                ));
+            }
+        }
     }
 
     fn mint_id(&self) -> u64 {
@@ -583,9 +619,10 @@ impl Backings {
         }
     }
 
-    /// Closes `key`'s backing, the one named `backing` where given.
+    /// Closes `key`'s backing, the one named `backing` where given. An open or a close of it in
+    /// progress is waited for first, and the close then closes what that left: usually nothing.
     pub async fn close(&self, key: &BackingKey, backing: Option<u64>) -> Result<()> {
-        let _busy = self.try_busy(key)?;
+        let _busy = self.wait_busy(key).await?;
         let current = self.entries.lock().get(key).map(|e| e.id);
         match (current, backing) {
             (Some(id), Some(named)) if id != named => Ok(()),
@@ -603,8 +640,10 @@ impl Backings {
         let Some(mut entry) = self.entries.lock().remove(key) else {
             return Ok(());
         };
+        let begun = tokio::time::Instant::now();
         entry.events.end("closed");
         entry.end_writer().await;
+        let writer = begun.elapsed();
         let served = entry.served.lock().take();
         if let Some(served) = served {
             let closing = self.off_runtime(move || served.close());
@@ -617,10 +656,19 @@ impl Backings {
                 Err(_) => tracing::warn!(%key, "a backing's tasks did not end in 10 s; abandoned"),
             }
         }
+        let device = begun.elapsed().saturating_sub(writer);
         let dir = self.paths.dir(key);
-        tokio::task::spawn_blocking(move || records::remove_dir(&dir))
+        let removed = tokio::task::spawn_blocking(move || records::remove_dir(&dir))
             .await
-            .context(TaskSnafu)?
+            .context(TaskSnafu)?;
+        tracing::debug!(
+            %key,
+            writer_ms = millis(writer),
+            device_ms = millis(device),
+            took_ms = millis(begun.elapsed()),
+            "a backing is closed"
+        );
+        removed
     }
 
     /// Hands `vmm` to the backing.

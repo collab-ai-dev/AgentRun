@@ -56,6 +56,34 @@ async fn the_count_is_written_at_most_once_an_interval_and_once_at_the_end() {
     assert_eq!(load::<Progress>(&path).record().unwrap().count, 8);
 }
 
+#[tokio::test]
+async fn an_end_cuts_the_writer_s_wait_short() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("worker.progress.json");
+    let liveness = Liveness::new();
+    let writer = tokio::spawn(
+        liveness
+            .clone()
+            .write_loop(path.clone(), Duration::from_secs(60)),
+    );
+    liveness.add(1);
+    for _ in 0..100 {
+        if path.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(load::<Progress>(&path).record().unwrap().count, 1);
+    // The writer waits out its interval now; a close's end does not wait for it.
+    liveness.add(3);
+    liveness.end();
+    tokio::time::timeout(Duration::from_secs(5), writer)
+        .await
+        .expect("the writer ends at once")
+        .unwrap();
+    assert_eq!(load::<Progress>(&path).record().unwrap().count, 4);
+}
+
 #[test]
 fn a_replacement_counts_on_from_its_predecessor() {
     let liveness = Liveness::starting_at(41);

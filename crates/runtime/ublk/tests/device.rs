@@ -83,7 +83,9 @@ fn a_device_serves_its_backing_and_goes_away() {
     assert!(read == bytes);
     assert!(!device.failed());
     let dev_id = device.dev_id();
-    device.take_down(&control, &turns, || Ok(())).unwrap();
+    device
+        .take_down(&control, &SystemClock, &turns, || Ok(()))
+        .unwrap();
     assert!(control.info(dev_id).is_err());
 }
 
@@ -229,11 +231,142 @@ fn a_writable_device_carries_a_filesystem() {
         Ok(read)
     })();
     let failed = device.failed();
-    device.take_down(&control, &turns, || Ok(())).unwrap();
+    device
+        .take_down(&control, &SystemClock, &turns, || Ok(()))
+        .unwrap();
     let read = steps.unwrap();
     assert!(read == written, "the file read back differs");
     assert!(!failed);
     // The ext4 superblock's magic, in the backing the device served.
     let magic = &disk_bytes.lock()[1024 + 0x38..1024 + 0x3a];
     assert_eq!(magic, &0xEF53u16.to_le_bytes());
+}
+
+/// A served read-only device taken down after its consumer is gone ends within a close's wait,
+/// and one whose block device an opener still holds waits in `DEL_DEV` until that open closes:
+/// the reason a node lets its own open of a device go before it asks for the device's close.
+/// The consumer is a process that reads through the device and is then killed, as a VMM is.
+/// Needs Linux, the ublk driver and root; the test passes without them, saying so.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_device_whose_consumer_is_gone_is_taken_down_at_once_and_an_open_one_waits() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use agentrun_ublk::{
+        BackendSlot, ControlCommands, ControlThread, DeviceMark, DeviceShape, DeviceTurns,
+        DiskShape, QueueThread, ServedDevice, SourceBacking, SystemClock, add_device,
+    };
+    use agentrun_ublk_sys::abi::{
+        UBLK_F_CMD_IOCTL_ENCODE, UBLK_F_NO_AUTO_PART_SCAN, UBLK_F_USER_COPY,
+    };
+
+    /// How long the remote process waits for a backing's device to close before it gives up.
+    const CLOSE_WAIT: Duration = Duration::from_secs(10);
+
+    if std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/ublk-control")
+        .is_err()
+    {
+        eprintln!("skipped: /dev/ublk-control does not open (the ublk driver and root are needed)");
+        return;
+    }
+    let control = ControlThread::spawn(None).unwrap();
+    let features = control.features().unwrap();
+    if features & UBLK_F_USER_COPY == 0 {
+        eprintln!("skipped: the ublk driver offers no user copy");
+        return;
+    }
+    let caps = agentrun_ublk::DeviceCapabilities {
+        features,
+        worker_recovery: false,
+        user_copy: true,
+        update_size: false,
+        cachestat: false,
+    };
+    let shape = DeviceShape {
+        queues: 2,
+        queue_depth: 16,
+        max_io_bytes: 128 << 10,
+    };
+    let flags =
+        caps.add_flags() & (UBLK_F_USER_COPY | UBLK_F_CMD_IOCTL_ENCODE | UBLK_F_NO_AUTO_PART_SCAN);
+    let bytes: Vec<u8> = (0..4u32 << 20).map(|i| (i % 251) as u8).collect();
+    let disk = DiskShape {
+        device: shape,
+        size: bytes.len() as u64,
+        block_size: 4096,
+        read_only: true,
+        discard: false,
+    };
+    let rings = vec![
+        QueueThread::spawn("ublk-ring-0".to_owned()).unwrap(),
+        QueueThread::spawn("ublk-ring-1".to_owned()).unwrap(),
+    ];
+    let turns = DeviceTurns::new();
+    let bring_up = || {
+        let info = add_device(&control, shape, flags, DeviceMark::mint().unwrap()).unwrap();
+        let backend = Arc::new(BackendSlot::bound(Box::new(SourceBacking::new(
+            bytes.clone(),
+        ))));
+        let (device, _) = ServedDevice::bring_up(
+            &control,
+            &SystemClock,
+            &turns,
+            &rings,
+            &caps,
+            info,
+            disk,
+            backend,
+        )
+        .unwrap();
+        device
+    };
+
+    // A consumer reads through the device, holds it, and is killed.
+    let device = bring_up();
+    let mut consumer = Command::new("sh")
+        .args([
+            "-c",
+            "head -c 1048576 >/dev/null && echo read && exec sleep 60",
+        ])
+        .stdin(std::fs::File::open(device.block_path()).unwrap())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(consumer.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert_eq!(line.trim(), "read", "the consumer read through the device");
+    consumer.kill().unwrap();
+    consumer.wait().unwrap();
+    let dev_id = device.dev_id();
+    let begun = Instant::now();
+    let report = device
+        .take_down(&control, &SystemClock, &turns, || Ok(()))
+        .unwrap();
+    let took = begun.elapsed();
+    eprintln!("a device whose consumer is gone: {report:?}, {took:?}");
+    assert!(took < CLOSE_WAIT, "the take-down took {took:?}: {report:?}");
+    assert!(control.info(dev_id).is_err(), "the device is deleted");
+
+    // An open still held: the delete waits for it, and ends once it closes.
+    let device = bring_up();
+    let dev_id = device.dev_id();
+    let held = std::fs::File::open(device.block_path()).unwrap();
+    let report = std::thread::scope(|scope| {
+        let taking = scope.spawn(|| device.take_down(&control, &SystemClock, &turns, || Ok(())));
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!taking.is_finished(), "the delete waits for the open");
+        drop(held);
+        taking.join().unwrap().unwrap()
+    });
+    eprintln!("a device whose block device was held: {report:?}");
+    assert!(report.delete >= Duration::from_millis(400), "{report:?}");
+    assert!(control.info(dev_id).is_err(), "the device is deleted");
 }

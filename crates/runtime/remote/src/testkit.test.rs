@@ -290,10 +290,38 @@ impl RemoteSource for MemorySource {
 #[derive(Debug, Default)]
 pub(crate) struct DriverLog {
     pub opened: Vec<(u64, Option<u32>)>,
+    /// Closes that began, finished or not.
+    pub closing: u32,
     pub closed: Vec<u32>,
     pub left: Vec<u32>,
     pub vmms: Vec<ExpectedVmm>,
     pub flushed: u32,
+}
+
+/// Holds every close of a fake device while it is shut, as a device's delete waits for an open
+/// of it that is still held.
+#[derive(Debug, Default)]
+pub(crate) struct Gate {
+    shut: Mutex<bool>,
+    changed: parking_lot::Condvar,
+}
+
+impl Gate {
+    pub fn shut(&self) {
+        *self.shut.lock() = true;
+    }
+
+    pub fn open(&self) {
+        *self.shut.lock() = false;
+        self.changed.notify_all();
+    }
+
+    fn pass(&self) {
+        let mut shut = self.shut.lock();
+        while *shut {
+            self.changed.wait(&mut shut);
+        }
+    }
 }
 
 /// A driver whose devices are files in a directory.
@@ -304,6 +332,8 @@ pub(crate) struct FakeDriver {
     pub log: Arc<Mutex<DriverLog>>,
     /// Devices whose takeover fails.
     pub lost: Mutex<Vec<u32>>,
+    /// Every device's close passes it.
+    pub closes: Arc<Gate>,
 }
 
 impl FakeDriver {
@@ -319,6 +349,7 @@ impl FakeDriver {
             next: AtomicU32::new(10),
             log: Arc::new(Mutex::new(DriverLog::default())),
             lost: Mutex::new(Vec::new()),
+            closes: Arc::new(Gate::default()),
         })
     }
 
@@ -358,6 +389,7 @@ impl FakeDriver {
             },
             path,
             log: Arc::clone(&self.log),
+            gate: Arc::clone(&self.closes),
             ctx,
         }))
     }
@@ -392,6 +424,7 @@ struct FakeServed {
     record: DeviceRecord,
     path: PathBuf,
     log: Arc<Mutex<DriverLog>>,
+    gate: Arc<Gate>,
     ctx: OpenContext,
 }
 
@@ -424,6 +457,8 @@ impl ServedBacking for FakeServed {
     }
 
     fn close(self: Box<Self>) -> Result<()> {
+        self.log.lock().closing += 1;
+        self.gate.pass();
         self.log.lock().closed.push(self.record.device_id);
         Ok(())
     }
