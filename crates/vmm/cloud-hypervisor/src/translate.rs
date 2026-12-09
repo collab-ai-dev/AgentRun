@@ -159,6 +159,9 @@ pub fn disk_config(
             ImageType::Raw
         },
         backing_files: cow,
+        // A writable disk gives the host back what its guest discards; a read-only one is
+        // never written.
+        sparse: !slot.read_only,
         guest_block_size: slot.block_size.bytes(),
         guest_optimal_io_size: Some(optimal_io_bytes),
         rate_limiter_config: if slot.rate_limited() {

@@ -945,6 +945,14 @@ impl<B: Backend> ControlProcess<B> {
             crate::native::NativeHost::claim(&configuration, &node_id, settings.native_marks)?;
 
         progress.enter("prepare the VMM driver");
+        if real {
+            // A VMM's ruleset grants a store only where it exists at the VMM's spawn, and a
+            // stocked VMM is spawned before the node first fills one.
+            for dir in crate::backend::vmm_store_dirs(&configuration) {
+                std::fs::create_dir_all(&dir)
+                    .map_err(|error| DaemonError::io("create", &dir, error))?;
+            }
+        }
         let driver = B::compose(&BackendInputs {
             configuration: &configuration,
             owner_key: key.clone(),

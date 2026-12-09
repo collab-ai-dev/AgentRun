@@ -53,6 +53,22 @@ fn a_stocked_vmm_gets_every_delta_roots_vms_and_a_known_vm_its_own() {
     assert!(stock.make_dirs.contains(&"/d2/delta/vms".into()));
     let own = plan_ruleset(&settings, &run_dir, Some(Path::new("/d1/delta/vms/ch-1"))).unwrap();
     assert_eq!(own.plan.granted(Path::new("/d2/delta/vms/x")), 0);
+    // The VMM makes a capture's files in its delta directory's `capture/` alone, and its
+    // sockets and log in its run directory's `vmm/`, the one directory the spawn makes.
+    let made = |path: &str| own.plan.granted(Path::new(path)) & access::MAKE_REG != 0;
+    assert!(made("/d1/delta/vms/ch-1/capture/state.json"));
+    assert!(!made("/d1/delta/vms/ch-1/state.json"));
+    assert_eq!(
+        own.plan.granted(&run_dir.path().join("capture/state.json")) & access::MAKE_REG,
+        0
+    );
+    assert_eq!(own.make_dirs, vec![run_dir.vmm_dir()]);
+    assert!(
+        own.plan
+            .granted(Path::new("/d1/delta/vms/ch-1/drive-2.device"))
+            & access::IOCTL_DEV
+            != 0
+    );
     assert!(own.plan.granted(Path::new("/dev/urandom")) & access::READ_FILE != 0);
     assert!(own.plan.granted(Path::new("/opt/ch")) & access::EXECUTE != 0);
     let low = RulesetSettings {

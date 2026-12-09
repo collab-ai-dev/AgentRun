@@ -570,17 +570,27 @@ impl BackendInputs<'_> {
                 dirs.push(dir.to_path_buf());
             }
         }
-        let data_dirs = self.configuration.node.data_dirs();
-        for dir in &data_dirs {
-            dirs.push(dir.join("tools"));
-            dirs.push(dir.join("decoded"));
-            dirs.push(dir.join("materialized"));
-        }
-        if let Some(first) = data_dirs.first() {
-            dirs.push(first.join("scratch-bases"));
-        }
+        dirs.extend(vmm_store_dirs(self.configuration));
         dirs
     }
+}
+
+/// The stores every VMM may read, whatever it hosts: the tools store, the decoded store and the
+/// assembled images of each data directory, the first one's scratch bases too. The start makes
+/// each one that is missing before any VMM is spawned: a ruleset grants only what exists when
+/// its VMM starts, and the node fills these stores later.
+pub fn vmm_store_dirs(configuration: &NodeConfiguration) -> Vec<PathBuf> {
+    let data_dirs = configuration.node.data_dirs();
+    let mut dirs = Vec::with_capacity(data_dirs.len() * 3 + 1);
+    for dir in &data_dirs {
+        dirs.push(dir.join("tools"));
+        dirs.push(dir.join("decoded"));
+        dirs.push(dir.join("materialized"));
+    }
+    if let Some(first) = data_dirs.first() {
+        dirs.push(first.join("scratch-bases"));
+    }
+    dirs
 }
 
 /// A backend the control process runs: its driver, composed from the node file.

@@ -34,6 +34,9 @@ fn a_linux_guest_translates_its_layout() {
     assert!(config.disks[0].readonly);
     assert_eq!(config.disks[1].path, Path::new("/r/drive-1"));
     assert_eq!(config.disks[1].image_type, ImageType::LocalCow);
+    // A read-only image takes no discard; the writable disk gives back what its guest discards.
+    assert!(!config.disks[0].sparse);
+    assert!(config.disks[1].sparse);
     assert_eq!(config.disks[2].path, Path::new("/c/lower-0.erofs"));
     assert_eq!(config.cpus.max_phys_bits, Some(46));
     assert!(config.balloon.is_some());

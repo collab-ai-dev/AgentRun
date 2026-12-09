@@ -1,7 +1,8 @@
 //! A served read-only device as a drive's base: the device's alias in the VM's directory (a
-//! symbolic link to its block device node) and a device descriptor that binds a writer to that
-//! one incarnation of the device. The descriptor's inode is the VM's lease of the device: the
-//! VM's directory keeps it while the VM lives, and the VMM checks the binding at its open.
+//! symbolic link to its block device node, which a jailed VMM's start makes a node of the same
+//! device in place: the VMM opens no node of `/dev`) and a device descriptor that binds a writer
+//! to that one incarnation of the device. The descriptor's inode is the VM's lease of the device:
+//! the VM's directory keeps it while the VM lives, and the VMM checks the binding at its open.
 
 use std::fs;
 use std::os::fd::AsFd;

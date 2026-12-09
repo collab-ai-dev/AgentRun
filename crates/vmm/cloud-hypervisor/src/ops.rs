@@ -14,6 +14,7 @@ use agentrun_chains::round_owned::ROUND_MEMORY_FILE;
 use agentrun_chains::writer::Writer;
 use agentrun_cow::{DriveUpdate, RunTable};
 use agentrun_error::{BoxError, Disposition};
+use agentrun_vmm_driver::jail::capture_dir::{self, CAPTURE_DIR};
 use agentrun_vmm_driver::jail::cgroup::owed_share;
 use agentrun_vmm_driver::timeouts::RESIZE_POLL;
 use agentrun_vmm_driver::{
@@ -63,15 +64,25 @@ pub struct LocalCowUpdater<'a> {
     api: &'a ApiClient,
     id: String,
     deadline: Instant,
+    /// The VMM's account (user, group), which a new writer is given to before the VMM is
+    /// switched to it; `None` where the VMM runs as this process's own user.
+    owner: Option<(u32, u32)>,
 }
 
 impl<'a> LocalCowUpdater<'a> {
-    /// An updater of the drive `id` of the VMM behind `api`, bounded by `deadline`.
-    pub fn new(api: &'a ApiClient, id: impl Into<String>, deadline: Instant) -> Self {
+    /// An updater of the drive `id` of the VMM behind `api`, bounded by `deadline`, whose VMM
+    /// runs as `owner`.
+    pub fn new(
+        api: &'a ApiClient,
+        id: impl Into<String>,
+        deadline: Instant,
+        owner: Option<(u32, u32)>,
+    ) -> Self {
         LocalCowUpdater {
             api,
             id: id.into(),
             deadline,
+            owner,
         }
     }
 }
@@ -80,7 +91,22 @@ impl DriveUpdater for LocalCowUpdater<'_> {
     fn update(&mut self, update: &DriveUpdate) -> std::result::Result<(), BoxError> {
         let body = match update {
             DriveUpdate::Seal => LocalCowUpdate::seal(&self.id),
-            DriveUpdate::Switch { child } => LocalCowUpdate::switch(&self.id, child),
+            DriveUpdate::Switch { child } => {
+                // The VMM opens its new writer to read and write it, as its own account.
+                if let Some((uid, gid)) = self.owner {
+                    std::os::unix::fs::chown(child, Some(uid), Some(gid)).map_err(|error| {
+                        BoxError::new(DriverError::io(
+                            "vm.local-cow-update",
+                            Disposition::NotApplied,
+                            std::io::Error::new(
+                                error.kind(),
+                                format!("give {}: {error}", child.display()),
+                            ),
+                        ))
+                    })?;
+                }
+                LocalCowUpdate::switch(&self.id, child)
+            }
             DriveUpdate::Unseal => {
                 return Err(BoxError::new(DriverError::unsupported(
                     "vm.local-cow-update",
@@ -136,6 +162,30 @@ fn hold_name(dir: &Path) -> String {
         .unwrap_or_else(|| "capture".to_string())
 }
 
+/// Checks that the checkpoint directory `dir` is on the filesystem of the capture's staging
+/// directory `staging`, so each file the VMM makes moves into it by a rename.
+fn same_filesystem(staging: &Path, dir: &Path, operation: &'static str) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let device = |path: &Path| {
+        fs::metadata(path)
+            .map(|meta| meta.dev())
+            .map_err(|error| DriverError::io(operation, Disposition::NotApplied, error))
+    };
+    if device(staging)? != device(dir)? {
+        return Err(DriverError::failed(
+            operation,
+            Disposition::NotApplied,
+            format!(
+                "the checkpoint directory {} is not on the filesystem of the VM's delta \
+                 directory {}",
+                dir.display(),
+                staging.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn list_files(dir: &Path) -> std::io::Result<Vec<CapturedFile>> {
     let mut files = Vec::new();
     for entry in fs::read_dir(dir)? {
@@ -153,6 +203,15 @@ fn list_files(dir: &Path) -> std::io::Result<Vec<CapturedFile>> {
 }
 
 impl Inner {
+    /// The VMM's account, where this process can give it files (it runs as user 0).
+    fn vmm_owner(&self, vm: &ChVm) -> Result<Option<(u32, u32)>> {
+        if !rustix::process::geteuid().is_root() {
+            return Ok(None);
+        }
+        let account = self.config.account.account(vm.process.pid())?;
+        Ok(Some((account.uid, account.gid)))
+    }
+
     // ---- restore
 
     /// Reads a checkpoint's manifest and checks that this node restores it: its format, its CPU
@@ -323,6 +382,8 @@ impl Inner {
                 memory_state.clone(),
                 start.deadline,
             )?;
+            // Staged in the VM's delta directory, in the checkpoint's shard, so every link stays
+            // on one filesystem; the run directory only where the VM has none.
             let delta_dir =
                 delta_dir_of(&description).unwrap_or_else(|| taken.run_dir.path().to_path_buf());
             let run_dir = taken.run_dir.path().to_path_buf();
@@ -359,7 +420,28 @@ impl Inner {
                     })
                     .collect(),
             };
+            // The VMM, in its own account, reads the checkpoint's files the node holds.
+            let root = rustix::process::geteuid().is_root();
+            let group = root.then_some(self.config.account.group_gid);
+            // A memory device is opened through a node of its own in the staged checkpoint,
+            // where the jail lets the VMM ask its size; the VM's memory is read by this VMM's
+            // own group alone.
+            let staged = match staged {
+                StagedMemory::Linked(device) if chained_device && root => {
+                    let own = self.config.account.account(taken.spawned.process.pid())?;
+                    StagedMemory::Device(device, own.gid)
+                }
+                other => other,
+            };
             let source = staging::stage(request.checkpoint, &delta_dir, staged, &rewrite)?;
+            if let Err(error) = staging::share_staged(&source, staged, group) {
+                staging::unstage(&source);
+                return Err(DriverError::io(
+                    "the staged checkpoint",
+                    Disposition::NotApplied,
+                    error,
+                ));
+            }
             let outcome = (|| -> Result<bool> {
                 let pagemap: Option<OwnedFd> = if private {
                     Some(
@@ -509,6 +591,12 @@ impl Inner {
     /// now holds a zero baseline, the manifest, and the resume where the guest runs on. A
     /// failure after the pause resumes the guest: `still_running`, or `indeterminate` where the
     /// resume fails.
+    ///
+    /// The VMM makes the snapshot's files in `capture/` of the VM's delta directory, lent to its
+    /// account for the `vm.snapshot` alone; the node takes the directory back before it moves
+    /// each file into the checkpoint, and keeps a file only where it is regular, has one link and
+    /// is the VMM's ([`capture_dir::take`]). A VM with no delta directory, or a checkpoint on
+    /// another filesystem than it, is refused before the pause.
     pub(crate) fn capture(
         &self,
         vm: &ChVm,
@@ -537,6 +625,20 @@ impl Inner {
             )
         }
         .map_err(|reason| DriverError::unsupported(operation, reason))?;
+        // The VMM makes the capture's files in its delta directory's `capture/`, on the
+        // checkpoint's filesystem, so each moves into the checkpoint by a rename; both are
+        // checked before the guest stops.
+        let Some(delta_dir) = delta_dir_of(&description) else {
+            return Err(DriverError::failed(
+                operation,
+                Disposition::NotApplied,
+                "the VM has no delta directory for its VMM to make a capture's files in",
+            ));
+        };
+        let staging = delta_dir.join(CAPTURE_DIR);
+        capture_dir::make(&staging)
+            .map_err(|error| DriverError::io(operation, Disposition::NotApplied, error))?;
+        same_filesystem(&staging, request.dir, operation)?;
         let drives = self.chain_drives(vm, &description, operation)?;
         if form == CaptureForm::Resumes {
             for (_, drive) in &drives {
@@ -560,10 +662,35 @@ impl Inner {
             capture::saved_memory_bytes(&description),
         )
         .map_err(|error| DriverError::io(operation, Disposition::NotApplied, error))?;
+        // The staging directory is lent to the VMM's account for this request alone: it makes
+        // the capture's files there (each with `create_new`), and nowhere else.
+        let owner = match self.vmm_owner(vm) {
+            Ok(owner) => owner,
+            Err(error) => {
+                if let Some(target) = target.as_ref().filter(|target| target.own) {
+                    let _ = fs::remove_file(&target.path);
+                }
+                return Err(error);
+            }
+        };
+        let made_by = owner.map_or_else(|| rustix::process::geteuid().as_raw(), |(uid, _)| uid);
+        if let Err(error) = capture_dir::lend(&staging, owner) {
+            if let Some(target) = target.as_ref().filter(|target| target.own) {
+                let _ = fs::remove_file(&target.path);
+            }
+            let _ = capture_dir::take_back(&staging, owner);
+            return Err(DriverError::io(
+                "the capture's staging directory",
+                Disposition::NotApplied,
+                error,
+            ));
+        }
         let discard = |target: &Option<capture::MemoryTarget>| {
             if let Some(target) = target.as_ref().filter(|target| target.own) {
                 let _ = fs::remove_file(&target.path);
             }
+            let _ = capture_dir::take_back(&staging, owner);
+            let _ = capture_dir::clear(&staging);
         };
         let pagemap = if target.is_some() && plan.zero_base() {
             match self.host.open_pagemap(vm.process.pid()) {
@@ -588,13 +715,24 @@ impl Inner {
         let stop = (|| -> Result<Vec<CapturedDisk>> {
             let deadline =
                 Instant::now() + self.config.timeouts.snapshot(description.memory_bytes());
-            let body = capture::snapshot_body(request.dir, plan, target.as_ref());
+            let body = capture::snapshot_body(&staging, plan, target.as_ref());
             let mut lent: Vec<BorrowedFd<'_>> =
                 target.iter().map(|target| target.file.as_fd()).collect();
             lent.extend(pagemap.as_ref().map(OwnedFd::as_fd));
-            vm.api
-                .put(endpoint::SNAPSHOT, &body, &lent, deadline)
+            let snapshot = vm.api.put(endpoint::SNAPSHOT, &body, &lent, deadline);
+            // Taken back before anything moves: what the node checks of a file is what it moves.
+            capture_dir::take_back(&staging, owner)
+                .map_err(|error| DriverError::io(operation, Disposition::StillRunning, error))?;
+            snapshot
                 .map_err(|error| error.into_driver("vm.snapshot", Disposition::StillRunning))?;
+            capture_dir::take(
+                &staging,
+                request.dir,
+                &capture::made_files(target.is_some()),
+                made_by,
+                owner.is_some(),
+            )
+            .map_err(|error| DriverError::io(operation, Disposition::StillRunning, error))?;
             let hold = hold_name(request.dir);
             let mut disks = Vec::with_capacity(drives.len());
             for (slot, drive) in &drives {
@@ -602,6 +740,7 @@ impl Inner {
                     &vm.api,
                     slot.drive_id(),
                     Instant::now() + DRIVE_UPDATE_BOUND + self.config.timeouts.control,
+                    owner,
                 );
                 match form {
                     CaptureForm::Resumes => {
@@ -877,6 +1016,7 @@ impl Inner {
                 .map_err(|error| retag(error, Disposition::NotApplied))?;
         }
         let description = vm.description();
+        let owner = self.vmm_owner(vm)?;
         for (slot, drive) in self.chain_drives(vm, &description, "resume_held")? {
             let writer = drive
                 .writer_name()
@@ -892,6 +1032,7 @@ impl Inner {
                 &vm.api,
                 slot.drive_id(),
                 Instant::now() + DRIVE_UPDATE_BOUND + self.config.timeouts.control,
+                owner,
             );
             if let Err(error) = updater.update(&DriveUpdate::Switch {
                 child: dir.join(&child),
@@ -938,6 +1079,7 @@ impl Inner {
             &vm.api,
             slot.drive_id(),
             Instant::now() + DRIVE_UPDATE_BOUND + self.config.timeouts.control,
+            self.vmm_owner(vm)?,
         );
         let cut = Cut::run(&drive, &sealed, true, &mut updater)
             .map_err(chain_failed("cut_root", Disposition::Indeterminate))?;

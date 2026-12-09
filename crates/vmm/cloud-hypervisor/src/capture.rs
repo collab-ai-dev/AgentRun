@@ -11,6 +11,11 @@
 //!   booted guest, every present page over a zero baseline (a superset of what it wrote).
 //! - Shared memory, which a vhost-user device maps, takes no layer and no zero baseline: such a
 //!   guest writes every page into upstream's memory file, whatever form the node asked.
+//!
+//! The VMM makes each file of its own ([`made_files`]) with `create_new` in `capture/` of the VM's
+//! delta directory, the one place its ruleset lets it make files; the node moves them into the
+//! checkpoint once the request answered. A layer the node makes, it makes in the checkpoint or
+//! the chain directory, and lends by descriptor alone.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
@@ -22,7 +27,8 @@ use agentrun_vmm_driver::MemoryForm;
 use agentrun_vmm_ir::{MemoryState, OwnerManifest, VmDescription, WrittenPages};
 
 use crate::api::model::SnapshotBody;
-use crate::restore::{MEMORY_FILE, file_url};
+use crate::manifest::STATE_FILE;
+use crate::restore::{CONFIG_FILE, MEMORY_FILE, file_url};
 
 /// The writer of a layered guest's next memory layer, in its chain directory.
 pub const MEMORY_WRITER: &str = "memory.cow";
@@ -171,8 +177,19 @@ pub fn open_target(
     }
 }
 
-/// `vm.snapshot`'s body: the destination, and the layer's offset and zero baseline where the
-/// capture lends one.
+/// The files a capture's VMM makes itself, in its delta directory's `capture/`, which move into
+/// the checkpoint once it answers: `config.json`, `state.json`, and upstream's own memory file
+/// where no layer is lent (`lent`).
+pub fn made_files(lent: bool) -> Vec<&'static str> {
+    let mut names = vec![CONFIG_FILE, STATE_FILE];
+    if !lent {
+        names.push(MEMORY_FILE);
+    }
+    names
+}
+
+/// `vm.snapshot`'s body: the destination (the directory the VMM makes the capture's files in),
+/// and the layer's offset and zero baseline where the capture lends one.
 pub fn snapshot_body(dir: &Path, plan: MemoryPlan, target: Option<&MemoryTarget>) -> SnapshotBody {
     SnapshotBody {
         destination_url: file_url(dir),

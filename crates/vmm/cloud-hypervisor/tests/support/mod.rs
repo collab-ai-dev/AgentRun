@@ -69,6 +69,9 @@ pub struct FakeState {
     /// The runs a round's take writes into its set, and the ranges it answers.
     pub round_runs: Vec<(u64, u64)>,
     pub round_ranges: Value,
+    /// A capture leaves a symbolic link (name, target) in place of one of its files, as a
+    /// hostile VMM might.
+    pub snapshot_link: Option<(String, PathBuf)>,
 }
 
 #[derive(Debug)]
@@ -382,6 +385,15 @@ fn answer(endpoint: &str, body: &Value, fds: &[OwnedFd], shared: &Shared) -> (u1
                 }
                 None if !fds.is_empty() => return (400, "a descriptor and no layer".into()),
                 None => fs::write(dir.join("memory-ranges"), vec![0u8; 8192]).unwrap(),
+            }
+            if let Some((name, target)) = state.snapshot_link.take() {
+                fs::remove_file(dir.join(&name)).unwrap();
+                std::os::unix::fs::symlink(target, dir.join(name)).unwrap();
+            }
+            // A VMM makes its files as its own account, the user the node lent the directory to.
+            let owner = fs::metadata(dir).unwrap().uid();
+            for entry in fs::read_dir(dir).unwrap().flatten() {
+                std::os::unix::fs::lchown(entry.path(), Some(owner), None).unwrap();
             }
             ok()
         }

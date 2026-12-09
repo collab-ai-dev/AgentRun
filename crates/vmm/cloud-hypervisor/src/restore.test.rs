@@ -16,6 +16,7 @@ fn disk(id: &str, path: &str, image_type: ImageType) -> DiskConfig {
         queue_size: 128,
         image_type,
         backing_files: image_type == ImageType::LocalCow,
+        sparse: image_type == ImageType::LocalCow,
         guest_block_size: 4096,
         guest_optimal_io_size: Some(524_288),
         rate_limiter_config: None,
@@ -233,4 +234,175 @@ fn a_request_orders_its_descriptors_and_checks_its_options() {
     .map(|n| staged_by_link(n))
     .collect();
     assert_eq!(staged_by, vec![true, false, false, false, false, true]);
+}
+
+/// A checkpoint as a capture leaves it, and the VM's delta directory a restore stages it in.
+fn checkpoint_in(root: &Path) -> (PathBuf, PathBuf) {
+    let checkpoint = root.join("cp");
+    let delta = root.join("vm");
+    fs::create_dir_all(&checkpoint).unwrap();
+    fs::create_dir_all(&delta).unwrap();
+    fs::write(checkpoint.join(CONFIG_FILE), saved().to_string()).unwrap();
+    fs::write(checkpoint.join("state.json"), b"{}").unwrap();
+    fs::write(checkpoint.join(MEMORY_FILE), b"memory").unwrap();
+    fs::write(checkpoint.join(SANDBOX_MANIFEST_FILE), b"{}").unwrap();
+    (checkpoint, delta)
+}
+
+fn mode(path: &Path) -> u32 {
+    fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+#[test]
+fn a_staged_checkpoint_s_files_are_shared_to_read_and_linked_memory_kept_as_it_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let (checkpoint, delta) = checkpoint_in(dir.path());
+    // The node wrote the state; the memory file is sealed.
+    fs::set_permissions(
+        checkpoint.join("state.json"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    fs::set_permissions(
+        checkpoint.join(MEMORY_FILE),
+        fs::Permissions::from_mode(0o400),
+    )
+    .unwrap();
+    // A group this process may give a file to.
+    let group = rustix::process::getegid().as_raw();
+    let staged = stage(&checkpoint, &delta, StagedMemory::Checkpoint, &rewrite()).unwrap();
+    share_staged(&staged, StagedMemory::Checkpoint, Some(group)).unwrap();
+    for name in [CONFIG_FILE, "state.json", MEMORY_FILE] {
+        let path = staged.join(name);
+        assert_eq!(fs::metadata(&path).unwrap().gid(), group, "{name}");
+        assert_eq!(
+            mode(&path) & 0o077,
+            0o040,
+            "{name}: the group reads, no one else"
+        );
+    }
+    assert_eq!(mode(&staged.join("state.json")), 0o640);
+    assert_eq!(
+        mode(&staged.join(MEMORY_FILE)),
+        0o440,
+        "a sealed file keeps no write bit"
+    );
+    // A link is the checkpoint's own file: it is read by the group for good.
+    assert_eq!(mode(&checkpoint.join("state.json")), 0o640);
+    unstage(&staged);
+
+    // A memory file linked from elsewhere keeps its owner and mode.
+    let image = dir.path().join("image");
+    fs::write(&image, b"other").unwrap();
+    fs::set_permissions(&image, fs::Permissions::from_mode(0o600)).unwrap();
+    let staged = stage(
+        &checkpoint,
+        &delta,
+        StagedMemory::Linked(&image),
+        &rewrite(),
+    )
+    .unwrap();
+    share_staged(&staged, StagedMemory::Linked(&image), None).unwrap();
+    assert_eq!(mode(&staged.join(MEMORY_FILE)), 0o600);
+    assert_eq!(mode(&image), 0o600);
+    assert_eq!(mode(&staged.join("state.json")), 0o640);
+    unstage(&staged);
+}
+
+#[test]
+fn a_memory_file_is_no_device() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("image");
+    fs::write(&file, b"memory").unwrap();
+    assert_eq!(device_number(&file).unwrap(), None);
+    assert_eq!(device_number(dir.path()).unwrap(), None);
+    assert!(device_number(&dir.path().join("none")).is_err());
+    // A file is staged by a hard link of it.
+    let (checkpoint, delta) = checkpoint_in(dir.path());
+    let staged = stage(&checkpoint, &delta, StagedMemory::Linked(&file), &rewrite()).unwrap();
+    let ino = |p: &Path| fs::metadata(p).unwrap().ino();
+    assert_eq!(ino(&staged.join(MEMORY_FILE)), ino(&file));
+    unstage(&staged);
+    // It is no device to make a node of: the staging fails whole.
+    let error = stage(
+        &checkpoint,
+        &delta,
+        StagedMemory::Device(&file, 7),
+        &rewrite(),
+    )
+    .unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied);
+    assert!(!delta.join(RESTORE_DIR).exists());
+    assert!(file.exists());
+}
+
+/// A block device node of this host, if it has one.
+#[cfg(target_os = "linux")]
+fn some_block_device() -> Option<PathBuf> {
+    use std::os::unix::fs::FileTypeExt;
+    fs::read_dir("/dev")
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| {
+            fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_block_device())
+        })
+}
+
+/// Linux alone makes block device nodes, and only user 0 may (`mknod`): elsewhere the test
+/// returns at once. A node of `/dev` must be on a filesystem that honours nodes: a temporary
+/// directory on a `nodev` mount answers `EACCES` at the open, never at the make.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_memory_device_is_staged_as_a_node_of_the_vmm_s_own_group_or_a_link() {
+    use std::os::unix::fs::FileTypeExt;
+    if !rustix::process::geteuid().is_root() {
+        return;
+    }
+    let Some(device) = some_block_device() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (checkpoint, delta) = checkpoint_in(dir.path());
+    // A jailed VMM: a node of its own, read by its own group alone.
+    let staged = stage(
+        &checkpoint,
+        &delta,
+        StagedMemory::Device(&device, 4_000_123),
+        &rewrite(),
+    )
+    .unwrap();
+    let node = staged.join(MEMORY_FILE);
+    let meta = fs::symlink_metadata(&node).unwrap();
+    assert!(meta.file_type().is_block_device());
+    assert_eq!(meta.rdev(), fs::metadata(&device).unwrap().rdev());
+    assert_eq!((meta.uid(), meta.gid()), (0, 4_000_123));
+    assert_eq!(meta.permissions().mode() & 0o777, 0o440);
+    share_staged(&staged, StagedMemory::Device(&device, 4_000_123), Some(7)).unwrap();
+    assert_eq!(fs::symlink_metadata(&node).unwrap().gid(), 4_000_123);
+    unstage(&staged);
+    assert!(device.exists());
+    // A VMM of the node's own user: a name of the device.
+    let staged = stage(
+        &checkpoint,
+        &delta,
+        StagedMemory::Linked(&device),
+        &rewrite(),
+    )
+    .unwrap();
+    assert_eq!(fs::read_link(staged.join(MEMORY_FILE)).unwrap(), device);
+    unstage(&staged);
+    // A file is no device to make a node of: the staging fails whole.
+    let file = dir.path().join("file");
+    fs::write(&file, b"").unwrap();
+    assert!(
+        stage(
+            &checkpoint,
+            &delta,
+            StagedMemory::Device(&file, 0),
+            &rewrite()
+        )
+        .is_err()
+    );
+    assert!(!delta.join(RESTORE_DIR).exists());
 }

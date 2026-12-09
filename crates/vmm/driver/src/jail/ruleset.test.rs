@@ -9,6 +9,7 @@ fn inputs() -> RulesetInputs {
         devices: vec!["/dev/kvm".into()],
         run_dir: "/var/lib/agentrun/vms/fc-0000000000000001-1".into(),
         delta_dir: Some("/data0/deltas/vms/fc-0000000000000001-1".into()),
+        capture_dirs: vec!["/data0/deltas/vms/fc-0000000000000001-1/capture".into()],
         display_dir: None,
     }
 }
@@ -52,9 +53,45 @@ fn the_plan_grants_each_path_its_rights_and_nothing_else() {
         plan.granted(&run.join("vmm/api.sock")) & access::MAKE_SOCK,
         0
     );
-    assert_ne!(plan.granted(&run.join("capture/x")) & access::MAKE_REG, 0);
+    // The run directory makes files only in `vmm/`: a capture's are made in the delta directory.
+    assert_eq!(plan.granted(&run.join("capture/x")) & access::MAKE_REG, 0);
     assert_eq!(
         plan.granted(Path::new("/var/lib/agentrun/vms/fc-0000000000000002-1")),
+        0
+    );
+    // The VM's delta directory: its own files, made only in `capture/`, and no socket there.
+    let delta = Path::new("/data0/deltas/vms/fc-0000000000000001-1");
+    let own = plan.granted(&delta.join("drive-0.cow"));
+    assert_ne!(own & access::WRITE_FILE, 0);
+    assert_eq!(own & (access::MAKE_REG | access::MAKE_SOCK), 0);
+    let capture = plan.granted(&delta.join("capture/state.json"));
+    assert_ne!(capture & access::MAKE_REG, 0);
+    assert_ne!(capture & access::WRITE_FILE, 0);
+    assert_eq!(capture & access::MAKE_SOCK, 0);
+    // Nothing lets a VMM remove, rename, link, list beyond its grants or make a directory.
+    for path in [
+        run.to_path_buf(),
+        run.join("vmm"),
+        delta.to_path_buf(),
+        delta.join("capture"),
+    ] {
+        let granted = plan.granted(&path);
+        for right in [
+            access::REMOVE_FILE,
+            access::REMOVE_DIR,
+            access::MAKE_DIR,
+            access::MAKE_SYM,
+            access::MAKE_FIFO,
+            access::REFER,
+        ] {
+            assert_eq!(granted & right, 0, "{} {right:#x}", path.display());
+        }
+    }
+    // No other VM's delta directory.
+    assert_eq!(
+        plan.granted(Path::new(
+            "/data0/deltas/vms/fc-0000000000000002-1/capture/x"
+        )),
         0
     );
     // A file's rule holds only file rights.
@@ -73,22 +110,38 @@ fn an_older_abi_drops_the_rights_it_does_not_know() {
 }
 
 #[test]
-fn the_device_nodes_of_the_run_directory_take_their_ioctls_and_none_is_made() {
-    // The node makes a node of each block device the VMM opens (a memory device among them) in
-    // the run directory; the VMM asks its size there (`BLKGETSIZE64`) but makes none itself.
+fn the_device_nodes_of_the_run_and_delta_directories_take_their_ioctls_and_none_is_made() {
+    // The node makes a node of each block device the VMM opens where the VMM's ruleset reaches
+    // it: a Firecracker restore's memory device in the run directory, each served device's alias
+    // and a Cloud Hypervisor restore's memory device in the delta directory. The VMM asks a
+    // node's size there (`BLKGETSIZE64`) but makes none itself.
     let plan = RulesetPlan::new(6, &inputs());
-    let node = Path::new("/var/lib/agentrun/vms/fc-0000000000000001-1/restore.memory-device");
-    let granted = plan.granted(node);
-    assert_ne!(granted & access::IOCTL_DEV, 0);
-    assert_ne!(granted & access::READ_FILE, 0);
-    for made in ["", "vmm", "capture"] {
-        let dir = Path::new("/var/lib/agentrun/vms/fc-0000000000000001-1").join(made);
+    let run = Path::new("/var/lib/agentrun/vms/fc-0000000000000001-1");
+    let delta = Path::new("/data0/deltas/vms/fc-0000000000000001-1");
+    for node in [
+        run.join("restore.memory-device"),
+        delta.join("drive-2.device"),
+        delta.join("restore/memory-ranges"),
+    ] {
+        let granted = plan.granted(&node);
+        assert_ne!(granted & access::IOCTL_DEV, 0, "{}", node.display());
+        assert_ne!(granted & access::READ_FILE, 0, "{}", node.display());
+    }
+    for dir in [
+        run.to_path_buf(),
+        run.join("vmm"),
+        run.join("capture"),
+        delta.to_path_buf(),
+        delta.join("capture"),
+    ] {
         assert_eq!(
             plan.granted(&dir) & (access::MAKE_BLOCK | access::MAKE_CHAR),
-            0
+            0,
+            "{}",
+            dir.display()
         );
     }
-    // The delta directory holds no device: it takes no ioctl.
-    let delta = Path::new("/data0/deltas/vms/fc-0000000000000001-1/x");
-    assert_eq!(plan.granted(delta) & access::IOCTL_DEV, 0);
+    // Another VM's delta directory takes no ioctl.
+    let other = Path::new("/data0/deltas/vms/fc-0000000000000002-1/drive-2.device");
+    assert_eq!(plan.granted(other) & access::IOCTL_DEV, 0);
 }

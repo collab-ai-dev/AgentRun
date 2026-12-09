@@ -296,11 +296,14 @@ fn a_boot_creates_boots_and_moves_its_sockets() {
     assert_eq!(disks[0]["image_type"], "Raw");
     assert_eq!(disks[0]["num_queues"], 1);
     assert_eq!(disks[0]["queue_size"], 128);
+    // A read-only image takes no discard; a writable disk gives back what its guest discards.
+    assert_eq!(disks[0]["sparse"], false);
     assert_eq!(disks[1]["id"], "d1");
     assert_eq!(disks[1]["image_type"], "LocalCow");
     assert_eq!(disks[1]["readonly"], false);
     assert_eq!(disks[1]["direct"], false);
     assert_eq!(disks[1]["backing_files"], true);
+    assert_eq!(disks[1]["sparse"], true);
     // A writable disk's queues: `disk_queues` (4), at most one per boot vCPU.
     let vcpus = config["cpus"]["boot_vcpus"].as_u64().unwrap();
     assert_eq!(disks[1]["num_queues"], 4.min(vcpus));
@@ -512,6 +515,20 @@ fn a_stocked_vmm_is_prepared_ahead_and_taken_by_a_create() {
     assert_eq!(node.host.processes.lock().len(), spawned);
     assert!(!vm.run_dir().join("pool.json").exists());
     assert_eq!(node.driver.stock_ready(), 0);
+    // The VMM taken from the stock captures as a spawned one does: into its VM's staging
+    // directory, its files moved into the checkpoint.
+    let capture = snapshot_of(&node, &vm, "stocked", MemoryForm::Image);
+    let dir = node.path("checkpoints").join("stocked");
+    assert!(dir.join("config.json").is_file());
+    assert!(dir.join("state.json").is_file());
+    assert!(capture.files.iter().any(|f| f.name == "memory-ranges"));
+    assert_eq!(
+        fs::read_dir(node.path("chain").join("capture"))
+            .unwrap()
+            .count(),
+        0
+    );
+    assert_eq!(vm.phase(), VmPhase::Running);
 }
 
 #[test]
@@ -682,11 +699,17 @@ fn a_snapshot_pauses_captures_cuts_and_resumes() {
             "vm.resume"
         ]
     );
-    // A booted guest's image: a layer at offset 0 over a zero baseline, then the dirty log.
+    // A booted guest's image: a layer at offset 0 over a zero baseline, then the dirty log. The
+    // VMM writes its files where its jail lets it make them, `capture/` of the VM's delta
+    // directory; they move into the checkpoint.
+    let staging = node.path("chain").join("capture");
+    assert!(dir.join("config.json").is_file());
+    assert!(dir.join("state.json").is_file());
+    assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
     assert_eq!(
         body(&api, "vm.snapshot"),
         json!({
-            "destination_url": format!("file://{}", dir.display()),
+            "destination_url": format!("file://{}", staging.display()),
             "memory_layer_offset": 0,
             "memory_zero_base": true,
         })
@@ -772,6 +795,37 @@ fn a_capture_that_fails_after_the_pause_resumes_the_guest() {
     assert_eq!(api.requests().len(), calls);
 }
 
+#[test]
+fn a_capture_refuses_what_its_vmm_left_in_the_staging_directory() {
+    let node = node();
+    let vm = node.create(&node.linux()).unwrap();
+    let api = api(&node, &vm);
+    // The VMM makes a link where its state belongs: the capture fails whole, still running,
+    // and nothing it made stays in the checkpoint or the staging directory.
+    let staging = node.path("chain").join("capture");
+    api.with_state(|state| {
+        state.snapshot_link = Some(("state.json".into(), "/etc/hostname".into()))
+    });
+    let dir = node.capture_dir("linked");
+    let error = node
+        .driver
+        .snapshot(
+            op(),
+            &vm,
+            CaptureRequest {
+                dir: &dir,
+                memory: MemoryForm::Image,
+                deadline: Instant::now() + Duration::from_secs(10),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(error.disposition(), Disposition::StillRunning);
+    assert!(!dir.join("state.json").exists());
+    assert!(!dir.join("config.json").exists());
+    assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
+    assert_eq!(vm.phase(), VmPhase::Running);
+}
+
 /// Stands the writer of the guest's next memory layer in its chain directory, as the node does.
 fn stand_memory_writer(node: &Node, size: u64) -> PathBuf {
     let chain = node.path("chain");
@@ -825,14 +879,17 @@ fn a_later_capture_writes_its_layer_into_the_memory_writer() {
     assert_eq!(capture.memory, MemoryForm::Layered);
     let offset = agentrun_cow::delta::payload_offset(2048 << 20);
     let dir = node.path("checkpoints").join("second");
+    let staging = node.path("chain").join("capture");
     // The dirty log runs: the layer alone is lent, at the writer's payload offset.
     assert_eq!(
         body(&api, "vm.snapshot"),
         json!({
-            "destination_url": format!("file://{}", dir.display()),
+            "destination_url": format!("file://{}", staging.display()),
             "memory_layer_offset": offset,
         })
     );
+    assert!(dir.join("state.json").is_file());
+    assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
     assert_eq!(api.calls("vm.snapshot")[1].fds.len(), 1);
     assert_eq!(
         api.calls("vm.written-pages").len(),

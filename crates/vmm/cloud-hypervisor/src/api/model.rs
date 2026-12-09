@@ -114,6 +114,9 @@ pub struct DiskConfig {
     pub image_type: ImageType,
     #[serde(skip_serializing_if = "is_false")]
     pub backing_files: bool,
+    /// Whether the guest's discards punch holes in the image. Always sent: a read-only raw image
+    /// takes no discard (`false`), and the VMM's probe of it would only warn.
+    pub sparse: bool,
     pub guest_block_size: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub guest_optimal_io_size: Option<u64>,

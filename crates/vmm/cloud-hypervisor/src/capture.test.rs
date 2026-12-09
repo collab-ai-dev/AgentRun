@@ -168,3 +168,37 @@ fn a_layer_is_the_unsealed_writer_at_its_payload_offset() {
     assert!(open_target(plan, &checkpoint, Some(&chain), 1 << 20).is_err());
     assert_eq!(fs::read_dir(&checkpoint).unwrap().count(), 0);
 }
+
+#[test]
+fn the_vmm_makes_its_memory_file_only_where_no_layer_is_lent() {
+    assert_eq!(
+        made_files(false),
+        vec!["config.json", "state.json", "memory-ranges"]
+    );
+    assert_eq!(made_files(true), vec!["config.json", "state.json"]);
+    // The VMM makes them in its staging directory, which the body names; a layer the node made
+    // stays where the node made it and reaches the VMM as a descriptor alone.
+    let dir = tempfile::tempdir().unwrap();
+    let checkpoint = dir.path().join("ckpt");
+    let staging = dir.path().join("chain").join("capture");
+    fs::create_dir_all(&checkpoint).unwrap();
+    fs::create_dir_all(&staging).unwrap();
+    let target = open_target(MemoryPlan::ZeroImage, &checkpoint, None, 1 << 20).unwrap();
+    let body = snapshot_body(&staging, MemoryPlan::ZeroImage, target.as_ref());
+    assert_eq!(
+        body.destination_url,
+        format!("file://{}", staging.display())
+    );
+    assert_eq!(
+        target.as_ref().map(|target| target.path.clone()),
+        Some(checkpoint.join(MEMORY_FILE))
+    );
+    assert!(!made_files(target.is_some()).contains(&MEMORY_FILE));
+    assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
+    let whole = snapshot_body(&staging, MemoryPlan::Whole, None);
+    assert_eq!(
+        whole.destination_url,
+        format!("file://{}", staging.display())
+    );
+    assert!(made_files(false).contains(&MEMORY_FILE));
+}

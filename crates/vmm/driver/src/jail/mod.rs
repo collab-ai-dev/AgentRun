@@ -7,8 +7,10 @@
 //! directory, the account, `execve` with an empty environment).
 
 pub mod account;
+pub mod capture_dir;
 pub mod cgroup;
 pub mod descriptors;
+pub mod device_nodes;
 pub mod priority;
 pub mod ruleset;
 pub mod run_dir;

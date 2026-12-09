@@ -33,6 +33,7 @@ use agentrun_vmm_driver::discovery::{
     write_owner_manifest,
 };
 use agentrun_vmm_driver::jail::cgroup::{ShareSchedule, owed_share};
+use agentrun_vmm_driver::jail::device_nodes::{alias_as_node, served_aliases};
 use agentrun_vmm_driver::jail::priority::Priority;
 use agentrun_vmm_driver::jail::run_dir::{API_SOCKET, VMS_DIR, VSOCK_SOCKET};
 use agentrun_vmm_driver::validate::{check_description, check_restore};
@@ -503,23 +504,12 @@ impl FirecrackerDriver {
                     )));
                 }
             }
-            // A drive standing on a served device opens it through a node in the run directory,
-            // owned by user 0 and readable by the VMMs' group: the VMM opens no node of `/dev`.
-            for alias in crate::device_nodes::served_aliases(&dir) {
-                let Some(name) = alias.file_name() else {
-                    continue;
-                };
-                let node = launched.run_dir.path().join(name);
-                let made = make_device_node(&alias, &node)
-                    .and_then(|()| self.host.share(&node))
-                    .and_then(|()| {
-                        fs::set_permissions(
-                            &node,
-                            std::os::unix::fs::PermissionsExt::from_mode(0o440),
-                        )
-                    })
-                    .and_then(|()| crate::device_nodes::repoint(&alias, &node));
-                if let Err(error) = made {
+            // A drive standing on a served device opens it through its alias, made a node of
+            // the device in place: owned by user 0 and readable by the VMMs' group, in the chain
+            // directory, where the ruleset lets the VMM ask a device's size. The VMM opens no
+            // node of `/dev`.
+            for alias in served_aliases(&dir) {
+                if let Err(error) = alias_as_node(&alias, |node| self.host.share(node)) {
                     return Err(Box::new((
                         parts,
                         FirecrackerError::host(

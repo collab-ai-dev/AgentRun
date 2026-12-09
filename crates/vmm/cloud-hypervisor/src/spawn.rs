@@ -9,6 +9,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use agentrun_vmm_driver::Result;
+use agentrun_vmm_driver::jail::capture_dir::CAPTURE_DIR;
 use agentrun_vmm_driver::jail::descriptors::DescriptorPlan;
 use agentrun_vmm_driver::jail::ruleset::{
     PathRule, RulesetInputs, RulesetPlan, access, handled_fs, negotiate,
@@ -91,9 +92,11 @@ pub struct PlannedRuleset {
     pub make_dirs: Vec<PathBuf>,
 }
 
-/// Plans one VMM's ruleset. A VM known at the spawn gets its own delta directory; a stocked VMM,
+/// Plans one VMM's ruleset. A VM known at the spawn gets its own delta directory, and the VMM
+/// makes a capture's files in its `capture/` (made with it before the spawn); a stocked VMM,
 /// whose VM is not known yet, gets the VM directories of every delta root (`<root>/vms`), the
-/// narrowest grant a ruleset fixed before `exec` can give a VM taken later.
+/// narrowest grant a ruleset fixed before `exec` can give a VM taken later. The spawn makes the
+/// VMM's own directory, `vmm/`, the only one of the run directory it makes files in.
 pub fn plan_ruleset(
     settings: &RulesetSettings,
     run_dir: &RunDir,
@@ -114,10 +117,18 @@ pub fn plan_ruleset(
         devices: VMM_DEVICES.iter().map(PathBuf::from).collect(),
         run_dir: run_dir.path().to_path_buf(),
         delta_dir: delta_dirs.first().cloned(),
+        capture_dirs: delta_dir
+            .map(|dir| dir.join(CAPTURE_DIR))
+            .into_iter()
+            .collect(),
         display_dir: settings.display_dir.clone(),
     };
     let mut plan = RulesetPlan::new(abi, &inputs);
-    let rights = (access::READ_FILE | access::WRITE_FILE | access::READ_DIR | access::TRUNCATE)
+    let rights = (access::READ_FILE
+        | access::WRITE_FILE
+        | access::READ_DIR
+        | access::TRUNCATE
+        | access::IOCTL_DEV)
         & handled_fs(abi);
     for dir in delta_dirs.iter().skip(1) {
         plan.rules.push(PathRule {
@@ -126,8 +137,10 @@ pub fn plan_ruleset(
             directory: true,
         });
     }
-    let mut make_dirs = vec![run_dir.vmm_dir(), run_dir.path().join("capture")];
-    make_dirs.extend(delta_dirs);
+    let mut make_dirs = vec![run_dir.vmm_dir()];
+    if delta_dir.is_none() {
+        make_dirs.extend(delta_dirs);
+    }
     Ok(PlannedRuleset { plan, make_dirs })
 }
 

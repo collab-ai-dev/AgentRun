@@ -6,7 +6,7 @@
 //! | Boot | Raise `memory.max`; a resizable VM's `cpu.max` and `vm.vcpu-cgroup`; the drive links; the owner manifest; `vm.create`; `vm.add-net` for each NIC with its TAP queues; `vm.boot`; the sockets moved |
 //! | Restore | As a boot to the owner manifest; the checkpoint staged; `vm.memory-read-advice` in a burst; `vm.restore` with the NIC queues, the run table, the layers and the pagemap; the sockets moved; `vm.add-fs` for each filesystem. The guest runs at `vm.resume` |
 //! | Pause, resume | `vm.pause` (on failure `vm.info` must read Paused); `vm.resume` |
-//! | Capture | `vm.pause`; `vm.snapshot`; `vm.local-cow-update` per writable drive; `vm.written-pages` where it applies; `vm.resume` unless held |
+//! | Capture | `vm.pause`; `vm.snapshot` into `capture/` of the VM's delta directory, lent to the VMM's account for the request, its files then moved into the checkpoint; `vm.local-cow-update` per writable drive; `vm.written-pages` where it applies; `vm.resume` unless held |
 //! | Resize | `memory.max`, `cpu.max` and the weight; `vm.resize {desired_ram}` and `vm.info` polled; `vm.rate-limit` |
 //! | Devices | `vm.add-fs`; `vm.remove-device` (a 404 counts as done) and `vm.info` polled |
 //! | End | `SIGKILL`; there is no shutdown call |
@@ -28,7 +28,9 @@ use agentrun_vmm_driver::discovery::{
     scan_run_dirs, write_owner_manifest,
 };
 use agentrun_vmm_driver::jail::account::AccountConfig;
+use agentrun_vmm_driver::jail::capture_dir::{self, CAPTURE_DIR};
 use agentrun_vmm_driver::jail::cgroup::{CgroupLeaf, ShareSchedule, owed_share};
+use agentrun_vmm_driver::jail::device_nodes::give_served_devices;
 use agentrun_vmm_driver::jail::priority::{POOL_OOM_SCORE_ADJ, Priority};
 use agentrun_vmm_driver::jail::run_dir::{API_SOCKET, RunDir, VMS_DIR, VSOCK_SOCKET};
 use agentrun_vmm_driver::pool::{POOL_MARKER_FILE, PoolMarker, ProcessPool};
@@ -230,6 +232,13 @@ impl Inner {
         let not_applied =
             |error| DriverError::io("the VMM's spawn", Disposition::NotApplied, error);
         run_dir.create(None).map_err(not_applied)?;
+        // The ruleset grants only what exists at the spawn: the VM's delta directory gets its
+        // `capture/` first.
+        let delta_dirs: Vec<PathBuf> = delta_dir.map(Path::to_path_buf).into_iter().collect();
+        if let Err(error) = make_delta_dirs(&delta_dirs) {
+            let _ = run_dir.remove();
+            return Err(not_applied(error));
+        }
         let planned =
             match plan_ruleset(&self.config.ruleset, &run_dir, delta_dir).and_then(|planned| {
                 descriptor_plan(self.config.max_sandbox_connections).map(|plan| (planned, plan))
@@ -292,27 +301,51 @@ impl Inner {
     }
 
     /// Takes a VMM for a VM: a stocked one for a fixed VM where the stock has one, else one
-    /// spawned on the request's path with neither preparation.
+    /// spawned on the request's path with neither preparation. Either is given what it opens of
+    /// the VM ([`Inner::give_vm`]); a VMM that cannot be is ended.
     pub(crate) fn take(&self, description: &VmDescription) -> Result<Taken> {
         let resizable = description.spec().boot.resizable();
+        let mut stocked = None;
         if !resizable {
             let take = self.pool.lock().take(STOCK_SHAPE, Instant::now());
             if let agentrun_vmm_driver::pool::Take::Slot(taken) = take {
                 // A stocked VMM that died while it waited is ended and the take spawns inline.
                 if taken.spawned.process.exit().status().is_none() {
                     let _ = fs::remove_file(taken.run_dir.pool_marker());
-                    return Ok(taken);
+                    stocked = Some(taken);
+                } else {
+                    self.end_units(vec![taken]);
                 }
-                self.end_units(vec![taken]);
             }
         }
-        let taken = self.spawn(resizable, delta_dir_of(description).as_deref())?;
+        let taken = match stocked {
+            Some(taken) => taken,
+            None => self.spawn(resizable, delta_dir_of(description).as_deref())?,
+        };
+        if let Err(error) = self.give_vm(description, &taken) {
+            self.end_units(vec![taken]);
+            return Err(error);
+        }
+        Ok(taken)
+    }
+
+    /// Gives the VMM of `taken` what it opens of `description`'s VM, where this process runs as
+    /// root: the chain's writers and sealed deltas, and each served device's alias made a node
+    /// of the device, read by every VMM's group.
+    fn give_vm(&self, description: &VmDescription, taken: &Taken) -> Result<()> {
         give_chain(
             &self.config.account,
             description,
             taken.spawned.process.pid(),
         )?;
-        Ok(taken)
+        if !rustix::process::geteuid().is_root() {
+            return Ok(());
+        }
+        let Some(dir) = delta_dir_of(description) else {
+            return Ok(());
+        };
+        give_served_devices(&dir, self.config.account.group_gid)
+            .map_err(|error| DriverError::io("create", Disposition::NotApplied, error))
     }
 
     /// Ends units together: every end starts before any wait.
@@ -370,7 +403,7 @@ impl Inner {
         DriverError::failed(
             operation,
             disposition,
-            format!("the VMM {id} was ended: {cause}"),
+            format!("the VMM {id} was ended: {}", with_causes(&cause)),
         )
     }
 
@@ -1231,6 +1264,29 @@ fn give_chain(account: &AccountConfig, description: &VmDescription, pid: u32) ->
             .map_err(|error| refused("share", file, error))?;
     }
     Ok(())
+}
+
+/// Makes `capture/` in each delta directory a VMM's ruleset grants, before its spawn names it:
+/// the one directory there the VMM makes a capture's files in, this process's alone. A VM's
+/// chain directory is the node's and is there already.
+pub(crate) fn make_delta_dirs(dirs: &[PathBuf]) -> io::Result<()> {
+    for dir in dirs {
+        capture_dir::make(&dir.join(CAPTURE_DIR))?;
+    }
+    Ok(())
+}
+
+/// `error` and each of its causes, joined by `: `: a cause flattened into a message keeps the
+/// reason its own display leaves to its source.
+pub(crate) fn with_causes(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        text.push_str(": ");
+        text.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    text
 }
 
 /// The VM's delta directory, where its root is a local chain: the writer's directory.
