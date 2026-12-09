@@ -69,9 +69,11 @@ pub struct Launched {
     pub pooled: bool,
     /// The OOM score the process runs with now.
     pub oom_score_adj: i32,
-    /// The chain directory its spawn made, `vms/<backend id>` of the delta root, which its
-    /// ruleset grants; none where the start named its own.
-    pub chain_dir: Option<std::path::PathBuf>,
+    /// The directories of its own its spawn made, `vms/<backend id>` of every delta root (the
+    /// first data directory's first), which its ruleset grants as its delta directories; none
+    /// where the spawn named its VM's chain directory. A start keeps the one its VM is laid out
+    /// in, and the others go.
+    pub own_dirs: Vec<std::path::PathBuf>,
 }
 
 impl fmt::Debug for Launched {
@@ -136,8 +138,8 @@ pub trait VmmHost: Send + Sync + fmt::Debug {
     /// that changes no owner does nothing.
     fn give(&self, path: &Path, account: Option<&VmmAccount>) -> io::Result<()>;
 
-    /// Makes a file a restore links into a run directory readable by the VMMs' group; a file
-    /// with no write bit gets none.
+    /// Makes a file a VMM reads but does not own (a restore's linked checkpoint, a sealed delta)
+    /// readable by the VMMs' group; a file with no write bit gets none.
     fn share(&self, path: &Path) -> io::Result<()>;
 
     /// Retires the leaf of a VM that ended; a killed leaf has time to empty.

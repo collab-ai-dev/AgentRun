@@ -111,7 +111,7 @@ impl<D: Driver + 'static> Engine<D> {
             .node()
             .write(WriterUse::StepRecords, |txn| {
                 txn.delete_metadata(&crate::entry::recorder::recorded_key(artifact))?;
-                txn.delete_metadata(&crate::entry::recorder::recorded_disk_key(artifact))?;
+                txn.delete_metadata(&crate::entry::recorder::image_reads_key(artifact))?;
                 txn.delete_artifact(&artifact)
             })
             .context(StoreSnafu)

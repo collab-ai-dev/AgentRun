@@ -184,6 +184,54 @@ fn a_pin_keeps_a_served_device_by_its_descriptor() {
 }
 
 #[test]
+fn a_pin_links_an_alias_that_is_a_node_of_its_device_itself() {
+    let node = node(8);
+    let vm = node.root.vm("served").unwrap();
+    let device = node.run.join("ublkb4");
+    std::fs::write(&device, b"served bytes").unwrap();
+    let descriptor = crate::bind_device(
+        &vm,
+        0,
+        &device,
+        crate::ExpectedDevice {
+            device_number: 0x1_0004,
+            size: 8 * BLOCK,
+            disk_sequence: 4,
+        },
+        [9; 32],
+    )
+    .unwrap();
+    // A jailed VMM's start made the alias a node of the device in place (here a file of its
+    // own stands in for the node, which only user 0 makes).
+    let alias = vm.file(&crate::device_alias(0));
+    let staged = vm.file(".drive-0.device.tmp");
+    std::fs::write(&staged, b"served bytes").unwrap();
+    std::fs::rename(&staged, &alias).unwrap();
+    let pin = Pin::create(&node.root, "cut-node").unwrap();
+    let kept = pin.keep_device(vm.path(), &descriptor).unwrap();
+    assert_eq!(kept, pin.dir().join(crate::device_alias(0)));
+    // The pin links the node itself, never a name in the VM's directory.
+    assert!(
+        !std::fs::symlink_metadata(&kept)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    let ino = |path: &Path| std::fs::symlink_metadata(path).unwrap().ino();
+    assert_eq!(ino(&kept), ino(&alias));
+    assert_eq!(
+        ino(&pin.dir().join(&descriptor)),
+        ino(&vm.file(&descriptor))
+    );
+    // Keeping it again is the same links.
+    assert_eq!(pin.keep_device(vm.path(), &descriptor).unwrap(), kept);
+    assert_eq!(ino(&kept), ino(&alias));
+    // The VM's directory goes with its VMM; the pin still reads the device.
+    std::fs::remove_dir_all(vm.path()).unwrap();
+    assert_eq!(std::fs::read(&kept).unwrap(), b"served bytes");
+}
+
+#[test]
 fn a_hold_deeper_than_a_restore_lays_out_is_refused() {
     let node = node(4);
     let drive = node.drive("vm");

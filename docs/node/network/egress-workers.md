@@ -23,7 +23,10 @@ retryable error before the admission opens its gates.
 - The supervisor keeps `workers.spare_groups` empty groups of the active version prepared, starting them
 one at a time off the create path; 0 (the default) keeps as many as `node.max_concurrent_restores`
 executions fill (21 for 1,024), so a burst of restores up to the node's bound finds its groups ready.
-Each prepared group is an idle process.
+Each prepared group is an idle process. A node is not ready before a group has a place: where no group
+taken back has one, its start prepares one group of the candidate, which makes it active, and leaves
+the other spares to the background; a start whose first group does not start is refused
+([node/control-process.md](../control-process.md#start-order), step 17).
 
 - An execution's place is released when its worker answers the retirement, by the link that reads the
 answer; no periodic pass holds places.
@@ -32,7 +35,8 @@ answer; no periodic pass holds places.
 digest, and snapshots the worker's settings and address-denial files; a **version** is the executable,
 settings and denial contents together. The active version changes only after a candidate prepared
 capacity; old groups keep their executions, accept no new ones, and stop after their last ends. A failed
-candidate is stopped and retried only after the installed executable changes.
+candidate is stopped and retried only after the installed executable changes or the control process
+starts again.
 
 ## Interception
 

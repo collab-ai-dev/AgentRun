@@ -1,6 +1,7 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use agentrun_identity::{BackendId, BackendKind};
+use agentrun_vmm_driver::jail::ruleset::access;
 
 use super::*;
 
@@ -37,7 +38,7 @@ fn the_command_makes_its_socket_and_log_in_vmm() {
 }
 
 #[test]
-fn a_stocked_vmm_gets_every_delta_roots_vms_and_a_known_vm_its_own() {
+fn a_vmm_spawned_before_its_vm_gets_its_own_directory_of_each_root_and_nothing_else() {
     let run_dir = run_dir();
     let settings = RulesetSettings {
         landlock_abi: 6,
@@ -46,19 +47,97 @@ fn a_stocked_vmm_gets_every_delta_roots_vms_and_a_known_vm_its_own() {
         delta_roots: vec!["/d1/delta".into(), "/d2/delta".into()],
         display_dir: None,
     };
-    let stock = plan_ruleset(&settings, &run_dir, None).unwrap();
-    assert!(stock.plan.granted(Path::new("/d1/delta/vms/x/drive-0.cow")) & access::WRITE_FILE != 0);
-    assert!(stock.plan.granted(Path::new("/d2/delta/vms/x")) & access::WRITE_FILE != 0);
-    assert_eq!(stock.plan.granted(Path::new("/d1/delta/holds/h")), 0);
-    assert!(stock.make_dirs.contains(&"/d2/delta/vms".into()));
-    let own = plan_ruleset(&settings, &run_dir, Some(Path::new("/d1/delta/vms/ch-1"))).unwrap();
+    let id = BackendId::new(BackendKind::CloudHypervisor, 0xab, 3).unwrap();
+    // A VMM spawned before its VM is known: `vms/<backend id>` of every delta root, the first
+    // root's first.
+    let own = delta_dirs(&settings, id, None);
+    assert_eq!(
+        own,
+        vec![
+            PathBuf::from("/d1/delta/vms").join(id.to_string()),
+            PathBuf::from("/d2/delta/vms").join(id.to_string()),
+        ]
+    );
+    assert_eq!(own[1], own_delta_dir(Path::new("/d2/delta"), id));
+    let stock = plan_ruleset(&settings, &run_dir, &own, None).unwrap();
+    for dir in &own {
+        let granted = stock.plan.granted(&dir.join("drive-0.cow"));
+        assert_ne!(granted & access::WRITE_FILE, 0, "{}", dir.display());
+        assert_ne!(granted & access::IOCTL_DEV, 0, "{}", dir.display());
+        assert_eq!(granted & access::MAKE_REG, 0, "{}", dir.display());
+        assert_ne!(
+            stock.plan.granted(&dir.join("capture/state.json")) & access::MAKE_REG,
+            0,
+            "{}",
+            dir.display()
+        );
+    }
+    // Nothing else of a delta root: neither `vms/` itself, another VM's directory, nor `holds/`.
+    for other in [
+        "/d1/delta/vms",
+        "/d1/delta/vms/ch-00000000000000ab-4/drive-0.cow",
+        "/d2/delta/vms/sandbox.g1/drive-0.cow",
+        "/d1/delta/holds/h",
+    ] {
+        assert_eq!(stock.plan.granted(Path::new(other)), 0, "{other}");
+    }
+    // The own directories are made before the spawn, with their `capture/`: the host makes only
+    // the run directory's `vmm/`.
+    assert_eq!(stock.make_dirs, vec![run_dir.vmm_dir()]);
+    // A VMM spawned for its VM gets that VM's chain directory alone.
+    let chain = Path::new("/d1/delta/vms/ch-1");
+    let known = delta_dirs(&settings, id, Some(chain));
+    assert_eq!(known, vec![chain.to_path_buf()]);
+    let own = plan_ruleset(&settings, &run_dir, &known, None).unwrap();
     assert_eq!(own.plan.granted(Path::new("/d2/delta/vms/x")), 0);
+    assert_eq!(
+        own.plan
+            .granted(&PathBuf::from("/d2/delta/vms").join(id.to_string())),
+        0
+    );
+    // The VMM makes a capture's files in its delta directory's `capture/` alone, and its
+    // sockets and log in its run directory's `vmm/`, the one directory the spawn makes.
+    let made = |path: &str| own.plan.granted(Path::new(path)) & access::MAKE_REG != 0;
+    assert!(made("/d1/delta/vms/ch-1/capture/state.json"));
+    assert!(!made("/d1/delta/vms/ch-1/state.json"));
+    assert_eq!(
+        own.plan.granted(&run_dir.path().join("capture/state.json")) & access::MAKE_REG,
+        0
+    );
+    assert_eq!(own.make_dirs, vec![run_dir.vmm_dir()]);
+    assert!(
+        own.plan
+            .granted(Path::new("/d1/delta/vms/ch-1/drive-2.device"))
+            & access::IOCTL_DEV
+            != 0
+    );
     assert!(own.plan.granted(Path::new("/dev/urandom")) & access::READ_FILE != 0);
     assert!(own.plan.granted(Path::new("/opt/ch")) & access::EXECUTE != 0);
+    // The CPU profiles, where the node applies them, are read and nothing more; with no profile
+    // directory, none is granted.
+    let profile = Path::new("/srv/profiles/p.json");
+    assert_eq!(own.plan.granted(profile), 0);
+    let profiled = plan_ruleset(
+        &settings,
+        &run_dir,
+        &known,
+        Some(Path::new("/srv/profiles")),
+    )
+    .unwrap();
+    assert_eq!(
+        profiled.plan.granted(profile),
+        access::READ_FILE | access::READ_DIR
+    );
+    // A node with no delta root: no delta directory at all.
+    let rootless = RulesetSettings {
+        delta_roots: Vec::new(),
+        ..settings.clone()
+    };
+    assert!(delta_dirs(&rootless, id, None).is_empty());
     let low = RulesetSettings {
         landlock_abi: 3,
         ..settings
     };
-    assert!(plan_ruleset(&low, &run_dir, None).is_err());
+    assert!(plan_ruleset(&low, &run_dir, &[], None).is_err());
     assert_eq!(descriptor_plan(1024).unwrap().nofile, 2048);
 }

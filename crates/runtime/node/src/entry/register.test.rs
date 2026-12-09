@@ -687,6 +687,15 @@ fn a_node_file_that_names_no_command_line_boots_the_quiet_default() {
         assert_eq!(base.boot_args, super::DEFAULT_BOOT_ARGS);
         assert!(base.boot_args.split(' ').any(|word| word == "console=off"));
         assert!(base.boot_args.split(' ').any(|word| word == "quiet"));
+        // Each driver renders the guest's root itself, so the default names none.
+        assert!(
+            !base
+                .boot_args
+                .split(' ')
+                .any(|word| word.starts_with("root=") || word == "ro" || word == "rw"),
+            "{}",
+            base.boot_args
+        );
     }
 }
 

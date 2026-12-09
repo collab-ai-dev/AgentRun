@@ -120,7 +120,8 @@ writer writes a run in pieces of at most 256 KiB, so a read of the same entry th
 holds back waits for one piece at most. **Many processes share the directory**: an open entry holds a shared `flock` on
 `lock` (tried without waiting; finding it held exclusively is a miss, not a wait) and stamps its modification time at
 open and at close, which is the order eviction follows; after locking, the opener checks that the inode it locked is still
-the path's. The evictor takes only exclusive locks it gets without waiting, renames the entry to a tombstone
+the path's. A broker holds the entry of each object it reads from its first read until the broker goes (its backing closes,
+its fill ends); the last broker of the process to let an entry go closes it, so the disk guard may take it. The evictor takes only exclusive locks it gets without waiting, renames the entry to a tombstone
 (`.evicting-<name>-<suffix>`) and then removes it, so an opener that raced it finds nothing rather than half an entry;
 later passes remove leftover tombstones. An open is tried 3 times; an absent entry is remembered for 500 ms; a cache I/O
 failure is a counted miss. A cache write reserves nothing: one that meets a full disk
@@ -460,14 +461,14 @@ none. Evidence (sandbox-lab): in a burst of 1,000 restores of distinct checkpoin
 
 ## The record of first reads
 
-A startup checkpoint carries the order its first restore read its pages and blocks in, so that a later start
-or a hot fill fetches them in that order:
+A startup checkpoint carries the order its first restore read its pages in, and, where its build mapped them from
+served devices, its images' blocks, so that a later start or a hot fill fetches them in that order:
 
 | Chain | Recorded by | Format and bound | A start (playback) | A hot fill |
 |---|---|---|---|---|
 | A startup checkpoint's memory chain | The build's one recording restore over its memory device, until the guest's reads settle (growth of at most 1/64 over 2 s; at most 30 s) | The pages in first-read order in the manifest's prefetch list, at most 16,384 extents | The memory device's playback warms the plan, cut at `remote_memory.playback_budget_mib` (1 GiB) | Cut at `hydration.hot_cap_bytes` (32 MiB) |
-| A startup checkpoint's disk chain | The served disk of the build's boot (a disk base's read record) | Blocks of the writable disk in order, at most 4,096 ranges | The disk device's playback within its byte budget | Cut at `hydration.hot_cap_bytes` |
-| An overlay root's images | Nothing | The image's own hint (its filesystem metadata) | That hint | Nothing |
+| A startup checkpoint's disk chain | Nothing: its writable disk carries no recorded order | No prefetch list, except over a build whose boot stood on a served root: the blocks that boot read, as any cut over a served disk ([node/disks/chains.md](../node/disks/chains.md)) | That list, where there is one | That list, where there is one |
+| An overlay root's images | The build's recording restore, where the build node's VMM maps a served device as a pmem device: each image mapped from a recording device of the remote process, read until the memory's reads settle | The image's blocks in first-read order in the build's image-reads document, at most 16,384 runs an image ([artifacts/formats.md](formats.md#image-reads-document)); elsewhere none, and the image's own hint (its filesystem metadata) stands | A start over a served image device plays back that image's record, else the image's own hint | A `hot` node that does not hold the image decoded warms its record, cut at `hydration.hot_image_cap_bytes` (256 MiB) |
 
 Both readers resolve a page to its rank in its generation's packed pages, in frames of 64 KiB, and a block to its
 layer's blocks of 16 KiB. They widen each extent to whole chunks, sort the extents by offset in each object, and
@@ -475,8 +476,26 @@ join two only where they touch or overlap, up to 4 MiB; no gap is joined. Each j
 placed where its earliest read stood. Evidence (sandbox-lab): historical measurement M-304: the AIO template's
 record is 217 to 245 runs of one object (54.9 to 56.5 MiB); a playback makes 193 to 245 requests where 14 would
 carry it, and holding the whole record saved nothing at a 1 ms origin and 3.2 s of 15.0 s at 30 ms, so no record is
-coalesced further. No build records an overlay root's images' first reads: a first start across nodes fetches each
-of their reads from the origin as the guest faults ([decisions/open-questions.md](../decisions/open-questions.md#first-reads-of-overlay-images)).
+coalesced further.
+
+**A build records its overlay images' first reads where its VMM maps a served device as a pmem device**
+([decisions/open-questions.md](../decisions/open-questions.md#first-reads-of-overlay-images)). The recorder's restore then asks the
+remote process for one backing of the images alone, each image a recording device read from the decoded image the build node holds
+(the recording costs no fetch), and the VMM maps each device where the image's file stood. The recorder's closure must serve no disk
+(its one root backing serves the images); a backing that cannot be opened records no image and costs the memory's record nothing. Each device keeps the read record any served disk keeps;
+the settle samples the images' records with the memory's, and each image's record is published once the guest's reads settle. The
+build writes the images it read into one image-reads document, which its root names; an image it read nothing of is left out, and a
+build that read no image names none. A node whose VMM maps images as drives (Cloud Hypervisor, and Firecracker where its pmem-DAX start
+proof failed) records none, and those images keep their own hint: a first start across nodes fetches each of their reads from the
+origin as the guest faults. A record that cannot be read costs only that image's warm or playback: a hot fill makes no job of it, and a
+start plays the image's own hint.
+
+**A startup checkpoint's writable disk carries no recorded order.** The recorder restores the checkpoint over its own
+disks and records only its memory. The overlay's writable disk holds the upper and work directories and next to nothing
+else: a restored guest finds what it read of it in the captured page cache, and reads its files from the images. Evidence:
+on bare-metal x86_64 KVM, Firecracker and Cloud Hypervisor alike, a recorder's restore over that drive served whole read
+none of its blocks, while its memory record held 21 to 22 runs of about 19,000 pages
+([decisions/open-questions-node.md](../decisions/open-questions-node.md)).
 
 ### Playback
 

@@ -242,7 +242,8 @@ past that) and lays out a restore's closure beside it, as tasks that hold no wor
 
 A **wait ticket** reserves nothing. Tickets queue by scheduling class (the resource digest), ordered by (arrival,
 operation); after every turn the actor promotes the earliest head that fits (or that warm stock of its key serves),
-reserves the room in the ledger, and broadcasts a **ready offer** with a fence and a TTL of 2 s ± 200 ms on the node's
+reserves the room in the ledger (what the create will be charged: guest, overhead, disk, and the network slot when the
+ticket's resources ask for one), and broadcasts a **ready offer** with a fence and a TTL of 2 s ± 200 ms on the node's
 monotonic clock. No offer is reserved while no scheduler subscribes. The actor ticks every 100 ms: a rising drain fence
 evicts every ticket and offer; tickets expire at `min(not_after, now + 30 s)`; while the host's ublk room is low, the
 memory device leaves the backends the tick reads. [contracts/placement.md](../contracts/placement.md) holds the messages.
@@ -267,7 +268,10 @@ A refusal travels as a reply, never as a transport status, so a scheduler can te
 | `offer_invalid_or_expired` | Offer | None |
 
 The phases are `direct_create` (a `TryCreate`), `ticket_admission` (a wait ticket) and `create_with_offer`; a code illegal in its phase is replaced by
-`invalid_request`, which fails the create.
+`invalid_request`, which fails the create, and the refusal's detail names the code it replaced. A create with an offer that
+the node refuses for room answers `node_fault`: the offer promised that room (invariant 3), so the refusal is a fault of
+the node, not of the request. A scheduler reads a create's later settlement, and the answer to a query about it, in the
+phase the create was sent in.
 
 One function classes every error before admission (verdict, fault, busy, capacity, request at fault, cancelled, expired,
 warm ceiling, snapshot not ready); an origin error names the one origin the node reads. A refusal from the runtime adapter

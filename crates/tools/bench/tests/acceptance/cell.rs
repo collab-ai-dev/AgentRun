@@ -257,10 +257,10 @@ impl Default for CellSetup {
 }
 
 fn node_name(index: usize) -> String {
-    format!(
+    crate::slot::node_name(&format!(
         "node-{}",
         char::from(b'a' + u8::try_from(index).unwrap_or(0))
-    )
+    ))
 }
 
 fn instance_of(index: usize) -> String {

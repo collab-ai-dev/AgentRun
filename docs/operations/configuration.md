@@ -34,7 +34,8 @@ directory, every per-VM socket path under the system directory within the `sun_p
 node unless its runtime profile accepts it, and only with `snapshot.mode` `full` or `anon`;
 `lifecycle.max_create_budget_secs`, `lifecycle.create_operation_lifetime_secs` and `lifecycle.publication_deadline_secs` 1 to
 86,400; `reclaim.steps` naming neither `fstrim` nor `stop_reclaim`, the startup steps not `fstrim`; `reclaim.trim_budget_ms` 1 to
-2,000 (1,000); and the `[machine]` bounds. A check validates every shipped configuration
+2,000 (1,000); `cpu.templates` at most 32 distinct absolute files, refused on the simulated backend and, on
+Firecracker, without `vmm.firecracker.cpu_template_helper`; and the `[machine]` bounds. A check validates every shipped configuration
 against its binary ([operations/units-and-manifests.md](units-and-manifests.md)).
 
 ## The node file
@@ -48,6 +49,7 @@ against its binary ([operations/units-and-manifests.md](units-and-manifests.md))
 | `capacity` | Overcommit, reserves, volumes, watermarks, overhead, components | [node/admission-and-capacity.md](../node/admission-and-capacity.md#settings) |
 | `lifecycle`, `classes`, `warm`, `hydration`, `publication`, `snapshot` | Lifecycle timers and retention, classes, warm ceiling and probe, fills, publication turns, encode threads | [lifecycle/README.md](../lifecycle/README.md), [node/warm-stock.md](../node/warm-stock.md#settings), [node/remote-process.md](../node/remote-process.md) |
 | `vmm` (`firecracker`, `cloud_hv`, tools images, `virtiofsd`) | Backends, binaries, kernels and their attestations, boot arguments, kernel features (`cpu_mitigations`, applying to guests outside the sentry only, `lockup_detector`, `selinux`, `debugfs`, `pv_spinlocks`; each off unless `true`), capabilities, tools images, each backend's `guest_disk_read_ahead_kib` (1,024; [vmm/firecracker.md](../vmm/firecracker.md#guest-disk-read-ahead)). No setting puts a guest in the sentry: only a template's start does | [vmm/README.md](../vmm/README.md), [guest/boot-contract.md](../guest/boot-contract.md) |
+| `cpu` | `templates`: the CPU template catalog, files in the CPU template helper's format (none: the node derives its one template from its host and applies none). `agentrund --check` and the control process's start read every file; one that cannot be read or parsed refuses, named | [vmm/jail.md](../vmm/jail.md#cpu-templates) |
 | `remote`, `remote_block`, `remote_memory`, `remote_read`, `pool.ublk` (with `pool.ublk.disk`, `pool.ublk.memory`; `[pool.device]` is refused) | The remote process, ublk devices, peers, reads | [node/remote-process.md](../node/remote-process.md), [node/ublk-devices.md](../node/ublk-devices.md), [artifacts/remote-reads.md](../artifacts/remote-reads.md#settings) |
 | `network` (`native`, `ingress`, `audit`, `probes`), `pool.slot` | Networking | [Network](#network) |
 | `mounts` | Credentials directory, live mount providers | [node/mounts.md](../node/mounts.md#settings) |
@@ -66,6 +68,7 @@ Keys whose owning page gives the behavior but not the key, with their defaults:
 | `vmm.backend` | — (`firecracker`, `cloud-hv`, `simulated`, `auto`) | The VMM backend | [vmm/README.md](../vmm/README.md) |
 | `vmm.cloud_hv.binary`, `kernel`; `vmm.firecracker.binary`, `kernel` | — | VMM binary (content-addressed path) and guest kernel; a restart applies a new kernel to new cold boots only | [vmm/README.md](../vmm/README.md) |
 | `vmm.firecracker.cpu_template_helper` | unset | `cpu-template-helper` of the same release; a node with a `[cpu]` catalog and no helper is refused at start | [vmm/jail.md](../vmm/jail.md) |
+| `cpu.templates` | `[]` | The catalog's files, absolute, at most 32 (as many as a registration states qualified); order means nothing. A Cloud Hypervisor node writes each qualified template's profile in `<node.run_dir>/cpu-profiles/` | [vmm/jail.md](../vmm/jail.md#cpu-templates) |
 | `vmm.firecracker.runtime.platform.{os,architecture}`, `runtime.boot.kind` | Linux | The one guest runtime a node boots (an Android node sets `os = "android"` and an Android kernel; placement sends it Android templates only) | [guest/linux-agent.md](../guest/linux-agent.md) |
 | `snapshot.disk_object_compression` | `lz4` (`lz4`, `none`) | Disk-layer encoding when an operation names none; resolved at admission and recorded | [artifacts/formats.md](../artifacts/formats.md), [artifacts/encode.md](../artifacts/encode.md) |
 | `template.artifacts.<name>` | — | Node-configured template: `backend` (concrete), `remote_rootfs.manifest_path` (absolute; content read once at registration), `mounts`, `start` (public start shape, `readiness {period_ms 200, timeout_secs 60, probe}`) | [control-plane/templates.md](../control-plane/templates.md) |
@@ -85,6 +88,7 @@ Keys whose owning page gives the behavior but not the key, with their defaults:
 | `hydration.automatic` | true | Fill each running guest's chains; off, they are left to their origins | same |
 | `hydration.max_fills` | 8 | Fills at once | same |
 | `hydration.hot_cap_bytes` | 32 MiB | The most bytes one hot fill warms of a chain's plan | same |
+| `hydration.hot_image_cap_bytes` | 256 MiB | The most bytes one hot fill warms of an overlay image's recorded first reads | [node/remote-process.md](../node/remote-process.md#hot-data) |
 | `hydration.hot_budget_bytes` | 10 GiB | The bytes the hot entries may hold in the sparse cache | same |
 | `hydration.hot_idle_days` | 10 | Days a hot entry stays while its template does not start | same |
 

@@ -490,8 +490,16 @@ impl RangeBroker {
 }
 
 impl BrokerInner {
+    /// The object's entry: the first makes the broker a holder of the object's cache entry, which
+    /// it lets go when it is dropped.
     pub(crate) fn entry(&self, name: &ObjectName) -> Arc<ObjectEntry> {
         let mut objects = self.objects.lock();
+        if let Some(entry) = objects.get(name) {
+            return Arc::clone(entry);
+        }
+        if let Some(cache) = &self.cache {
+            cache.hold(name);
+        }
         Arc::clone(objects.entry(*name).or_default())
     }
 
@@ -1033,6 +1041,19 @@ impl BrokerInner {
             window,
         });
         entry.trigger_armed.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Drop for BrokerInner {
+    /// The broker's reads end: it lets go of every cache entry it held, so the node's eviction
+    /// may take those no other broker reads.
+    fn drop(&mut self) {
+        let Some(cache) = &self.cache else {
+            return;
+        };
+        for name in self.objects.get_mut().keys() {
+            cache.let_go(name);
+        }
     }
 }
 

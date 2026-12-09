@@ -6,7 +6,7 @@
 
 use std::fs::{self, File};
 use std::io::{IoSlice, IoSliceMut};
-use std::os::unix::fs::{FileExt, PermissionsExt};
+use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 
 use agentrun_chains::capture::{capture_running, ensure_parent_index};
@@ -342,13 +342,17 @@ impl Model {
 
     /// A capture whose fold fails (the merging directory refuses new files): the capture fails
     /// before its checkpoint is published, its hold goes, and the guest stays on its new writer.
+    /// The directory is moved aside and a file takes its place, so no fold can be written there
+    /// whatever the test's privileges (a mode that refuses writes does not bind root).
     fn capture_with_failing_fold(&mut self) {
         self.queues();
         let name = self.name("ck");
         let owner = self.checkpoints.join(&name);
         fs::create_dir(&owner).unwrap();
         let merging = self.root.merging();
-        fs::set_permissions(&merging, fs::Permissions::from_mode(0o500)).unwrap();
+        let aside = merging.with_file_name("merging.aside");
+        fs::rename(&merging, &aside).unwrap();
+        fs::write(&merging, b"").unwrap();
         let queues = self.queues.as_mut().unwrap();
         let result = capture_running(
             &self.root,
@@ -359,7 +363,8 @@ impl Model {
             self.policy,
             self.rebase,
         );
-        fs::set_permissions(&merging, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_file(&merging).unwrap();
+        fs::rename(&aside, &merging).unwrap();
         match result {
             Ok(done) => {
                 assert!(done.folds.is_empty());
@@ -564,27 +569,7 @@ fn a_long_run_reaches_the_depth_limit_and_keeps_the_model() {
     model.check_all();
 }
 
-/// A scratch directory on a filesystem that maps a file's extents: the first of the temporary
-/// directory, `/var/tmp` and the test binary's own directory where `FileMapping::check_dir`
-/// answers (tmpfs, a common `TMPDIR`, refuses `FS_IOC_FIEMAP`). Where none does, the test fails,
-/// naming each refusal: what it checks cannot run there either.
+/// A scratch directory on a filesystem that maps a file's extents.
 fn extent_dir() -> tempfile::TempDir {
-    let mut candidates = vec![std::env::temp_dir(), std::path::PathBuf::from("/var/tmp")];
-    if let Some(dir) = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf))
-    {
-        candidates.push(dir);
-    }
-    let mut refusals = Vec::new();
-    for candidate in candidates {
-        match agentrun_block_sys::FileMapping::check_dir(&candidate) {
-            Ok(()) => return tempfile::tempdir_in(&candidate).unwrap(),
-            Err(error) => refusals.push(format!("{}: {error}", candidate.display())),
-        }
-    }
-    panic!(
-        "no scratch directory here maps extents: {}",
-        refusals.join("; ")
-    );
+    tempfile::tempdir_in(agentrun_block_sys::test_support::extent_scratch_root().unwrap()).unwrap()
 }

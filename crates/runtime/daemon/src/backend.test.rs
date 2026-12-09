@@ -18,7 +18,7 @@ use tracing_subscriber::fmt::MakeWriter;
 use super::{
     BackendInputs, BackendKind, HostFacts, choose, cloud_hypervisor_config, cpu_identity,
     decided_capabilities, firecracker_config, group_id, kvm_abi, landlock_abi, probe_account,
-    probe_context, start_proof_answers,
+    probe_context, start_proof_answers, vmm_store_dirs,
 };
 
 fn configured(backend: Configured) -> NodeConfiguration {
@@ -440,6 +440,48 @@ fn the_cloud_hypervisor_driver_is_composed_from_the_node_file_and_the_host() {
             config.ruleset.read_only_dirs
         );
     }
+    // A VMM spawned before its VM is known gets its own directory in each data directory's
+    // delta root: a node with no data directory keeps its deltas in its system directory.
+    assert_eq!(
+        config.ruleset.delta_roots,
+        vec![configuration.node.system_dir.join("deltas")]
+    );
+    let mut split = configuration.clone();
+    split.node.data_dirs = vec!["/data0".into(), "/data1".into()];
+    let split_config = cloud_hypervisor_config(&BackendInputs {
+        configuration: &split,
+        owner_key: OwnerKey::from_bytes([7; 32]),
+        runtime: runtime.handle().clone(),
+        capabilities: &capabilities,
+        host: Some(&host),
+        netns: "/run/netns/ariso-abc".into(),
+    })
+    .unwrap();
+    assert_eq!(
+        split_config.ruleset.delta_roots,
+        vec![
+            PathBuf::from("/data0/deltas"),
+            PathBuf::from("/data1/deltas")
+        ]
+    );
+    // A node with no CPU template catalog applies no profile; one with a catalog writes its
+    // profiles in its run directory.
+    assert_eq!(config.cpu_profile_dir, None);
+    let mut cataloged = configuration.clone();
+    cataloged.cpu.templates = vec!["/etc/agentrun/cpu/baseline.json".into()];
+    let cataloged_config = cloud_hypervisor_config(&BackendInputs {
+        configuration: &cataloged,
+        owner_key: OwnerKey::from_bytes([7; 32]),
+        runtime: runtime.handle().clone(),
+        capabilities: &capabilities,
+        host: Some(&host),
+        netns: "/run/netns/ariso-abc".into(),
+    })
+    .unwrap();
+    assert_eq!(
+        cataloged_config.cpu_profile_dir,
+        Some(configuration.node.run_dir.join("cpu-profiles"))
+    );
 
     // A binary the process did not qualify is refused.
     let unqualified = decided(&[HostCapability::Landlock]);
@@ -448,6 +490,56 @@ fn the_cloud_hypervisor_driver_is_composed_from_the_node_file_and_the_host() {
         ..inputs
     };
     assert!(cloud_hypervisor_config(&inputs).is_err());
+}
+
+#[test]
+fn every_vmm_reads_each_data_directorys_stores_and_the_first_ones_scratch_bases() {
+    let mut configuration = configured(Configured::CloudHv);
+    configuration.node.data_dirs = vec!["/data0".into(), "/data1".into()];
+    configuration.vmm.tools_drive = Some("/opt/tools/tools.erofs".into());
+    let stores = vmm_store_dirs(&configuration);
+    let expected: Vec<PathBuf> = [
+        "/data0/tools",
+        "/data0/decoded",
+        "/data0/materialized",
+        "/data1/tools",
+        "/data1/decoded",
+        "/data1/materialized",
+        "/data0/scratch-bases",
+    ]
+    .into_iter()
+    .map(PathBuf::from)
+    .collect();
+    assert_eq!(stores, expected);
+    // A VMM's ruleset reads each of them, beside its kernel's and its tools drives' directories.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let capabilities = decided(&[]);
+    let inputs = BackendInputs {
+        configuration: &configuration,
+        owner_key: OwnerKey::from_bytes([7; 32]),
+        runtime: runtime.handle().clone(),
+        capabilities: &capabilities,
+        host: None,
+        netns: "/run/netns/ariso-abc".into(),
+    };
+    let read = inputs.read_only_dirs(Some(Path::new("/opt/ch/vmlinux")));
+    assert_eq!(read[0], Path::new("/opt/ch"));
+    assert!(read.contains(&PathBuf::from("/opt/tools")));
+    assert_eq!(read[read.len() - stores.len()..], stores[..]);
+    // A node with no data directory keeps its stores in its system directory.
+    let lone = configured(Configured::CloudHv);
+    let system = lone.node.system_dir.clone();
+    assert_eq!(
+        vmm_store_dirs(&lone),
+        vec![
+            system.join("tools"),
+            system.join("decoded"),
+            system.join("materialized"),
+            system.join("scratch-bases"),
+        ]
+    );
 }
 
 #[test]

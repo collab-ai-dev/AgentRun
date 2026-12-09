@@ -8,6 +8,17 @@
 //! a pull that did not land by its deadline answers `node_busy` too. An origin that is not the
 //! node's own answers `node_infeasible` before any place is taken; an object that cannot be
 //! fetched answers `node_fault`. A held template starts no pull.
+//!
+//! A restore of a checkpoint over a registered template the node does not hold need not wait for
+//! the template's pull: where the node serves remote roots and its VMM can map each image as the
+//! checkpoint does, the node holds the template's tools image, maps each image it does not hold
+//! decoded from the remote process's device of it, and pulls the template on a thread of its own,
+//! one per template. Later starts map the decoded files.
+//!
+//! A template pushed at `head` or `hot` is held at its head where such a restore would not wait
+//! for its pull: the node is told each image's chain and holds the tools files it pins, and its
+//! record is kept apart from the templates held whole, so no start resolves it; nothing is
+//! decoded. Its record goes once the template is pulled whole, or once no push names it.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -24,7 +35,7 @@ use agentrun_launch::{Refusal, RefusalCode, RefusalSubject};
 use agentrun_layer_codec::{ChainReader, ReadScratch};
 use agentrun_publication::store::FileSource;
 use agentrun_vmm_driver::Driver;
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use parking_lot::{Condvar, Mutex};
 
 use crate::engine::Engine;
@@ -108,6 +119,9 @@ impl Flight {
 pub(crate) struct Pulls {
     places: Mutex<AHashMap<String, usize>>,
     flights: Mutex<AHashMap<String, Arc<Flight>>>,
+    /// The templates a thread pulls in the background, by reference: a restore that maps a
+    /// template's images from served devices does not wait for its pull.
+    background: Mutex<AHashSet<String>>,
 }
 
 impl Pulls {
@@ -326,6 +340,212 @@ impl<D: Driver + 'static> Engine<D> {
         self.pull_template(pull, deadline)
     }
 
+    /// Readies a restore of a checkpoint over the registered template of `pull`, which the node
+    /// does not hold, to map the template's images from the remote process's devices of them,
+    /// within `budget`: holds the tools files the template pins, and names each image's chain
+    /// and the copies its layers are read by in the closure `served`, so the restore maps each
+    /// image it does not hold decoded from the device that serves it. The caller pulls the
+    /// template in the background; later starts map its decoded files. Answers false, holding
+    /// nothing, where the restore waits for the pull instead: the node serves no roots, the start
+    /// allows no served root, the closure is served by no backing, the node maps its images as
+    /// pmem and its VMM maps no served device as pmem, or an image's chain does not decode or
+    /// names a layer of no known copy.
+    pub fn serve_images_for_restore(
+        &self,
+        pull: &TemplatePull,
+        served: Option<&mut crate::subsystems::ServedClosure>,
+        options: &StartOptions,
+        budget: std::time::Duration,
+    ) -> Result<bool> {
+        let core = &self.core;
+        core.check_alive()?;
+        let Some(served) = served else {
+            return Ok(false);
+        };
+        if core
+            .assembly
+            .resolve_template(&pull.template.reference)
+            .is_ok()
+        {
+            return Ok(false);
+        }
+        if !options.roots.served {
+            return Ok(false);
+        }
+        let Some(images) = self.served_images_of(pull) else {
+            return Ok(false);
+        };
+        if core.gate.in_inventory() {
+            return Err(EngineError::recovering("its inventory"));
+        }
+        let deadline_ms = u64::try_from(core.now_ms())
+            .unwrap_or(0)
+            .saturating_add(u64::try_from(budget.as_millis()).unwrap_or(u64::MAX));
+        hold_pool(
+            core.remote.as_ref(),
+            &core.settings.data_dir,
+            &pull.origin,
+            &pull.pool,
+            deadline_ms,
+        )?;
+        // The node is told each image's chain, whose layers the origin holds: a capture over an
+        // image references them, as it does once the pull decodes it.
+        for document in &pull.images {
+            chain_documents::record_or_warn(&core.settings.data_dir, document);
+        }
+        served.images = images;
+        Ok(true)
+    }
+
+    /// The images of the registered template of `pull` as a restore maps them from the remote
+    /// process's devices: none where it would wait for the pull instead, as
+    /// [`Engine::serve_images_for_restore`] says (the start's allowed roots aside).
+    fn served_images_of(&self, pull: &TemplatePull) -> Option<Vec<crate::subsystems::ServedImage>> {
+        let core = &self.core;
+        if pull.images.is_empty()
+            || !core.assembly.serves_remote()
+            || (core.settings.lower_dax && !core.settings.served_pmem_images)
+        {
+            return None;
+        }
+        if let Some(origin) = &core.settings.durable_origin
+            && *origin != pull.origin
+        {
+            return None;
+        }
+        pull.images
+            .iter()
+            .map(|document| served_image(document, &pull.copies))
+            .collect()
+    }
+
+    /// Holds the registered template of `pull` at its head, within `budget`, where a restore of
+    /// its checkpoints maps its images from the remote process's devices: the tools files it
+    /// pins, each image's chain told to the node, and its record held apart from the templates
+    /// the node holds whole, naming what the head jobs of its images read (by `source`, the
+    /// template's manifest digest, under the copies its push names). Nothing is decoded: a
+    /// restore maps the images from the devices that serve them and pulls the template in the
+    /// background, and a boot pulls it whole. Answers true where the node holds the template
+    /// whole already; false, holding nothing, where a restore would wait for the pull instead
+    /// ([`Engine::serve_images_for_restore`]).
+    pub fn hold_template_head(
+        &self,
+        pull: &TemplatePull,
+        source: &str,
+        budget: std::time::Duration,
+    ) -> Result<bool> {
+        let core = &self.core;
+        core.check_alive()?;
+        if core
+            .assembly
+            .resolve_template(&pull.template.reference)
+            .is_ok()
+        {
+            return Ok(true);
+        }
+        if self.served_images_of(pull).is_none() {
+            return Ok(false);
+        }
+        if core.gate.in_inventory() {
+            return Err(EngineError::recovering("its inventory"));
+        }
+        let deadline_ms = u64::try_from(core.now_ms())
+            .unwrap_or(0)
+            .saturating_add(u64::try_from(budget.as_millis()).unwrap_or(u64::MAX));
+        // The chains first: a startup checkpoint's lay-out finds its image records' chains.
+        let mut images = Vec::with_capacity(pull.images.len());
+        for document in &pull.images {
+            let assembly = chain_documents::record(&core.settings.data_dir, document)?;
+            images.push(chain_documents::assembly_text(&assembly));
+        }
+        hold_pool(
+            core.remote.as_ref(),
+            &core.settings.data_dir,
+            &pull.origin,
+            &pull.pool,
+            deadline_ms,
+        )?;
+        core.assembly
+            .install_template_head(
+                &pull.template,
+                crate::subsystems::TemplateHead {
+                    source: source.to_owned(),
+                    images,
+                    copies: pull.copies.clone(),
+                },
+            )
+            .map_err(|error| {
+                fault(
+                    &pull.origin,
+                    format!("the template's head is not held: {error}"),
+                )
+            })?;
+        Ok(true)
+    }
+
+    /// Whether the node holds the template `reference` at its head, or whole.
+    pub fn holds_template_head(&self, reference: &str) -> bool {
+        self.core.assembly.holds_template_head(reference) || self.holds_template(reference)
+    }
+
+    /// Lets go of the head records of the templates `kept` does not keep; answers how many went.
+    pub fn let_go_template_heads(&self, kept: &dyn Fn(&str) -> bool) -> usize {
+        let assembly = &self.core.assembly;
+        let mut gone = 0;
+        for head in assembly.template_heads() {
+            let reference = &head.template.reference;
+            if kept(reference) {
+                continue;
+            }
+            match assembly.let_go_template_head(reference) {
+                Ok(true) => {
+                    gone += 1;
+                    tracing::info!(template = %reference, "a template no longer pushed is no longer held at its head");
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(template = %reference, %error, "a template's head record was not let go");
+                }
+            }
+        }
+        gone
+    }
+
+    /// Pulls the template of `pull` on a thread of its own within `budget`, where no thread
+    /// pulls it in the background already: a restore that maps the template's images from served
+    /// devices does not wait for it, and later starts map its decoded files. A pull a start
+    /// leads is joined; one that fails is logged, and the template's next start pulls it.
+    pub fn pull_in_background(&self, pull: TemplatePull, budget: std::time::Duration) {
+        let template = pull.template.reference.clone();
+        if !self.core.pulls.background.lock().insert(template.clone()) {
+            return;
+        }
+        let engine = self.clone();
+        let named = template.clone();
+        let spawned = std::thread::Builder::new()
+            .name("template-pull".into())
+            .spawn(move || {
+                let started = Instant::now();
+                match engine.pull_for_restore(&pull, budget) {
+                    Ok(()) => tracing::info!(
+                        template = %named,
+                        took_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                        "a template a restore maps from served devices is pulled in the background"
+                    ),
+                    Err(error) => tracing::warn!(
+                        template = %named,
+                        %error,
+                        "a template a restore maps from served devices was not pulled: its next start pulls it"
+                    ),
+                }
+                engine.core.pulls.background.lock().remove(&named);
+            });
+        if let Err(error) = spawned {
+            self.core.pulls.background.lock().remove(&template);
+            tracing::warn!(%template, %error, "no thread pulls a template in the background");
+        }
+    }
+
     /// Pulls the template, or joins its pull in flight, until `deadline`.
     fn pull_template(&self, pull: &TemplatePull, deadline: Instant) -> Result<()> {
         let core = &self.core;
@@ -509,6 +729,61 @@ pub fn hold_registered_files(
         deadline_unix_ms,
     )
     .map(drop)
+}
+
+/// The image whose chain document is `document`, served by its layers' copies in `copies`;
+/// none where the chain does not decode or a layer has no known copy.
+fn served_image(
+    document: &[u8],
+    copies: &BTreeMap<String, String>,
+) -> Option<crate::subsystems::ServedImage> {
+    let manifest = String::from_utf8(document.to_vec()).ok()?;
+    let chain = DiskChainDocument::decode(document).ok()?.into_parts().0;
+    let grants = chain
+        .lowers
+        .iter()
+        .map(|layer| {
+            let blob = layer.name.to_string();
+            let copy = agentrun_identity::CopyId::parse(copies.get(&blob)?).ok()?;
+            Some(agentrun_node_channel::records::backing::Grant { blob, copy })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(crate::subsystems::ServedImage { manifest, grants })
+}
+
+/// Holds each file of the tools pool `pool` names under `data`, fetched from `origin` through
+/// `remote` before `deadline_ms`; a file held already is not fetched again.
+fn hold_pool(
+    remote: &dyn crate::subsystems::RemoteStore,
+    data: &Path,
+    origin: &str,
+    pool: &[PoolPin],
+    deadline_ms: u64,
+) -> Result<()> {
+    if pool
+        .iter()
+        .all(|pin| fs::metadata(pin.path(data)).is_ok_and(|meta| meta.len() == pin.size))
+    {
+        return Ok(());
+    }
+    let staging = data.join("decoded").join(format!(
+        ".pool.{}.{}.tmp",
+        std::process::id(),
+        PULLS.fetch_add(1, Ordering::Relaxed)
+    ));
+    prepare_staging(&staging)?;
+    let fetch = |fetched: &[RemoteFile]| {
+        remote
+            .fetch(fetched, &staging, deadline_ms, None)
+            .map_err(|error| fault(origin, format!("the template's tools: {error}")))
+    };
+    let held = pool.iter().enumerate().try_for_each(|(index, pin)| {
+        pool_file(pin, data, &staging, index, &fetch)
+            .map(drop)
+            .map_err(|error| fault(origin, error.to_string()))
+    });
+    let _ = fs::remove_dir_all(&staging);
+    held
 }
 
 /// The key an object of a template is fetched by: its copy at the origin, else its name.

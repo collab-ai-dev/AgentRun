@@ -4,7 +4,6 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use agentrun_capability::{HostCapabilities, HostCapability};
-use agentrun_vmm_driver::cpu_template::CpuTemplate;
 use agentrun_vmm_driver::jail::account::AccountConfig;
 use agentrun_vmm_driver::jail::cgroup::{CgroupTree, MemoryOverhead};
 use agentrun_vmm_driver::jail::empty_namespace_name;
@@ -57,11 +56,15 @@ pub struct CloudHypervisorConfig {
     pub kvm_abi: KvmAbiClass,
     /// The host's CPU identity, which names the derived CPU template.
     pub host_cpu_identity: Vec<u8>,
-    /// The host's CPU as a template (its KVM's supported CPUID and feature MSRs), where read.
-    pub host_cpu: Option<CpuTemplate>,
-    /// The directory of the CPU profile files, each named by its template's digest.
+    /// What the host's KVM offers a guest, where a test states it: by default a catalog is
+    /// qualified on what `/dev/kvm` answers at the node's start.
+    pub host_cpu: Option<crate::cpu_profile::HostCpu>,
+    /// The directory of the CPU profile files, each named by its template's digest: set on a
+    /// node with a catalog (`<node.run_dir>/cpu-profiles`), and made before any VMM is spawned.
     pub cpu_profile_dir: Option<PathBuf>,
-    /// What the node's start-up proofs proved.
+    /// What each VM is checked against until the node's start-up proofs answer
+    /// (`CloudHypervisorDriver::set_proofs`), which then replace it: by default nothing is
+    /// proved, so a VM that needs a proved feature is refused.
     pub proofs: HostProofs,
     /// `KVM_CAP_TSC_CONTROL`: a macOS guest needs it.
     pub tsc_control: bool,

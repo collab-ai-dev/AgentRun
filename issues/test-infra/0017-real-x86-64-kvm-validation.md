@@ -61,6 +61,24 @@ Firecracker on the nested aarch64 host, R1: 30 pass, 1 fail, 2 needs-linux, 1 si
 2. Run the sentry's gate in full on the switcher kernel and record its numbers on the gate page.
 3. Record each result in this issue and open bugs for failures.
 
+## x86_64 KVM run (2026-12-08)
+
+A bare-metal x86_64 KVM host (Ubuntu 26.04, kernel 7.0, 240 CPUs, `kvm_intel`), at `b6f9ce9` plus the
+working tree of issues 0053 to 0070.
+
+| Row | Result |
+|---|---|
+| VMM: both series on x86_64 | The `upstream-tests` gate passes: Firecracker 102 tests (31 ignored); Cloud Hypervisor 123 (41 ignored) after issue 0054. The binary tests pass: Firecracker 6 of 6, Cloud Hypervisor 4 of 4 |
+| Devices: MSI/MSI-X | Cloud Hypervisor's binary tests and every acceptance guest run with MSI-X on (no `pci=nomsi`) |
+| Devices: overlay images as DAX pmem | The pmem device proof holds; R1 passes on Firecracker with the lowers as pmem |
+| Mobility: `r3.migration.running` | Passes on Firecracker. Fails on Cloud Hypervisor: no diff over the rounds (issue 0068) |
+| Memory: Cloud Hypervisor's startup shed | `r1.startup.shed` passes on Firecracker (114 MiB of data without the steps, 53 MiB with them). Fails on Cloud Hypervisor: its image writes zero pages (issue 0070) |
+| Acceptance, Firecracker | 65 passed, 14 failed, 44 ignored; 11 failures were the harness (issue 0061, fixed in the working tree), 3 are issue 0062 |
+| Acceptance, Cloud Hypervisor | 54 passed, 18 failed, 51 ignored after issues 0063 to 0066; the failures are issues 0062, 0067, 0068, 0069, 0070 |
+
+Not run in this pass: the sentry rows, Windows and macOS guests, PVM, `r1.burst.1000` and density,
+and the publication of a device-served root (issue 0012).
+
 ## Acceptance criteria
 
 - [ ] Every row of the table has a run on real hardware with its result linked here.

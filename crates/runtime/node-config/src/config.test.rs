@@ -302,6 +302,56 @@ fn cloud_hypervisor_runs_only_full_or_anon_and_applies_no_rate() {
 }
 
 #[test]
+fn a_cpu_catalog_needs_a_backend_that_applies_it() {
+    let catalog = vec![
+        PathBuf::from("/etc/agentrun/cpu/baseline.json"),
+        PathBuf::from("/etc/agentrun/cpu/hide-rdseed.json"),
+    ];
+    // The simulated backend applies no template.
+    let mut c = standalone();
+    assert!(!c.cpu.has_catalog());
+    c.cpu.templates = catalog.clone();
+    assert_eq!(violations(&c), ["cpu.templates"]);
+    assert_eq!(c.control().cpu.templates, catalog);
+
+    // Firecracker reads the host through its CPU template helper.
+    let mut c = standalone();
+    c.vmm.backend = Some(Backend::Firecracker);
+    c.vmm.firecracker.binary = Some("/opt/agentrun/firecracker".into());
+    c.vmm.firecracker.kernel = Some("/opt/agentrun/vmlinux".into());
+    c.network.native.enabled = true;
+    c.network.native.net_uid = Some(990);
+    c.network.native.control_uid = Some(0);
+    c.network.native.marks = Some("0x10000-0x1ffff".into());
+    c.network.native.claim_directory = Some("/run/agentrun-host".into());
+    assert!(violations(&c).is_empty(), "{:?}", violations(&c));
+    c.cpu.templates = catalog.clone();
+    assert_eq!(violations(&c), ["vmm.firecracker.cpu_template_helper"]);
+    c.vmm.firecracker.cpu_template_helper = Some("/opt/agentrun/bin/cpu-template-helper".into());
+    assert!(violations(&c).is_empty(), "{:?}", violations(&c));
+
+    // Cloud Hypervisor reads its own KVM.
+    let mut c = standalone();
+    c.vmm.backend = Some(Backend::CloudHv);
+    c.vmm.cloud_hv.binary = Some("/opt/agentrun/cloud-hypervisor".into());
+    c.vmm.cloud_hv.kernel = Some("/opt/agentrun/vmlinux".into());
+    c.snapshot.mode = SnapshotMode::Full;
+    c.cpu.templates = catalog;
+    assert!(violations(&c).is_empty(), "{:?}", violations(&c));
+
+    // The file's own bounds hold on any backend; an unknown key of the section is refused.
+    c.cpu.templates = vec!["cpu/relative.json".into()];
+    assert_eq!(violations(&c), ["cpu.templates"]);
+    let text = format!("{STANDALONE}\n[cpu]\nprofiles = []\n");
+    assert!(matches!(
+        NodeConfiguration::parse(&text).unwrap_err(),
+        NodeConfigError::Parse { .. }
+    ));
+    let text = format!("{STANDALONE}\n[cpu]\ntemplates = []\n");
+    assert!(!NodeConfiguration::parse(&text).unwrap().cpu.has_catalog());
+}
+
+#[test]
 fn native_slots_pooled_jails_and_the_uplink_fit_the_transit_pool() {
     let mut c = standalone();
     c.network.native.enabled = true;

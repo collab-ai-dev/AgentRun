@@ -7,9 +7,22 @@
 //!
 //! What a scenario reaches of a process in process on the simulated backend it reaches here from
 //! outside: a crash is a `SIGKILL`; a kill point is a debugger's breakpoint on the kill point's
-//! function, at which the debugger kills the process; the VMMs are the processes of the node's
-//! cgroup tree. A scenario that needs the simulated host itself (its faults, the guests' test
-//! double, the engine in process) answers that it runs on the simulated backend only.
+//! function, at which the debugger kills the process (a point the process reaches while it
+//! starts, its adoption, is armed before it runs: the process is started stopped, before its
+//! `exec`); the VMMs are the processes of the node's cgroup tree. A hold that lets an operation
+//! go on is a signal, never a debugger's: a restart's adoption is held by the node's VMMs stopped
+//! (`SIGSTOP`) and continued (`SIGCONT`). A scenario that needs the simulated host itself (its
+//! faults, the guests' test double, the engine in process) answers that it runs on the simulated
+//! backend only.
+//!
+//! A real run runs as root on a host that runs systemd. Before its first scenario it takes its
+//! workers' slots of the host ([`crate::slot`]): each node of a slot has a plane of its own (its
+//! mark range, its guest /24) and its own network account, `agentrun-net-<node>`, never the
+//! shared `agentrun-net` the host's setup makes, since a node's start refuses a host where
+//! another node's claim names its account or overlaps its range. The run makes the accounts its
+//! slots lack with `systemd-sysusers` (system accounts with no login, which stay on the host), and
+//! fails once, before any scenario, where it cannot. A node's network names (its namespaces, its
+//! uplink, its policy and claim tables) are removed when its scenario ends.
 //!
 //! The run's inputs, each an environment variable:
 //!
@@ -28,13 +41,20 @@
 //! - `AGENTRUN_ACCEPTANCE_DAEMON_LOG`: the processes' log filter (default `info`);
 //! - `AGENTRUN_ACCEPTANCE_POOL`: the VMM process pool's depth (default 0: every VMM hosts a VM);
 //! - `AGENTRUN_ACCEPTANCE_MEM_MIB`: the machine's default guest memory (default 512);
-//! - `AGENTRUN_ACCEPTANCE_SNAPSHOT_MODE`: the node file's `snapshot.mode` (default: the backend's).
+//! - `AGENTRUN_ACCEPTANCE_SNAPSHOT_MODE`: the node file's `snapshot.mode` (default: the backend's);
+//! - `AGENTRUN_ACCEPTANCE_CPU_TEMPLATES`: `<file>[,<file>...]`, the CPU template catalog every
+//!   node file names in `[cpu] templates` (default: none, each node derives its template from its
+//!   host); a Firecracker run also names its helper, as
+//!   `AGENTRUN_ACCEPTANCE_VMM_EXTRA="cpu_template_helper = \"<path>\""`;
+//! - `AGENTRUN_ACCEPTANCE_SLOT_DIR`: the host-wide directory of the slots' locks (default
+//!   `/run/agentrun-acceptance`);
+//! - `AGENTRUN_ACCEPTANCE_SLOT_WAIT`: the seconds a run waits for a free slot (default 600).
 
 use std::io::{BufRead as _, BufReader};
 use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -226,15 +246,20 @@ pub fn kit() -> Result<&'static Kit, String> {
     KIT.get_or_init(read_kit).as_ref().map_err(Clone::clone)
 }
 
+/// The marks of plane `plane`, as a node file names them: 4,096 marks of its own.
+fn plane_marks(plane: u32) -> String {
+    let first = 0x10000 + plane * 0x1000;
+    format!("0x{first:x}-0x{:x}", first + 0xfff)
+}
+
 /// The node file's sections a real backend adds: the backend, its binary, kernel and tools drive,
-/// small stocks, native networking (each node its own transit pool and mark range, by its name),
-/// and the template every scenario boots.
+/// small stocks, native networking (each node its slot's plane: its own transit pool, mark range
+/// and network account), and the template every scenario boots.
 pub fn node_file_sections(template: &str, root: &Path, node: &str) -> Result<String, String> {
-    // A node's mark range and transit pool follow its name: a host keeps a node's mark claim
-    // across its restarts, so another node must never be given the same range.
-    let index = node.bytes().fold(0u32, |hash, byte| {
-        hash.wrapping_mul(31).wrapping_add(u32::from(byte))
-    }) % 200;
+    // A node's mark range and transit pool are its plane's, fixed by its slot and its letter: a
+    // host keeps a node's mark claim across its restarts, so another node must never be given
+    // the same range.
+    let index = crate::slot::plane(node)?;
     let kit = kit()?;
     let backend = backend();
     let section = match backend {
@@ -293,10 +318,10 @@ guest_profile = "ipv4-only"
 ipv4_cidr = "10.{octet}.0.0/24"
 net_uid = {net_uid}
 control_uid = 0
-marks = "0x{first:x}-0x{last:x}"
+marks = "{marks}"
 claim_directory = "/run/agentrun-host"
 policy_directory = "{root}/egress-policies"
-{snapshot}
+{snapshot}{cpu}
 [template.artifacts.{template}]
 backend = "{backend}"
 remote_rootfs = {{ manifest_path = "{manifest}" }}
@@ -309,35 +334,269 @@ remote_rootfs = {{ manifest_path = "{manifest}" }}
         manifest = kit.root_manifest.display(),
         net_uid = net_uid(node)?,
         octet = 40 + index,
-        first = 0x10000 + index * 0x1000,
-        last = 0x10fff + index * 0x1000,
+        marks = plane_marks(index),
         root = root.display(),
         snapshot = match (backend, std::env::var("AGENTRUN_ACCEPTANCE_SNAPSHOT_MODE")) {
             (_, Ok(mode)) => format!("\n[snapshot]\nmode = {mode:?}\n"),
             (Backend::CloudHypervisor, _) => "\n[snapshot]\nmode = \"full\"\n".to_owned(),
             _ => String::new(),
         },
+        cpu = cpu_section(),
     ))
 }
 
-/// The network process's account of node `node`: `agentrun-net-<node>` where the host has one
-/// (each node of a host claims an account of its own), else `agentrun-net` as the host's setup
-/// made it.
+/// The node file's `[cpu]` section of a run that gives every node a CPU template catalog
+/// (`AGENTRUN_ACCEPTANCE_CPU_TEMPLATES`); none otherwise.
+fn cpu_section() -> String {
+    match std::env::var("AGENTRUN_ACCEPTANCE_CPU_TEMPLATES") {
+        Ok(files) if !files.trim().is_empty() => {
+            let files: Vec<String> = files
+                .split(',')
+                .map(str::trim)
+                .filter(|file| !file.is_empty())
+                .map(|file| format!("{file:?}"))
+                .collect();
+            format!("\n[cpu]\ntemplates = [{}]\n", files.join(", "))
+        }
+        _ => String::new(),
+    }
+}
+
+/// The network process's account of node `node`: each node of a host claims an account of its
+/// own.
+fn account(node: &str) -> String {
+    format!("agentrun-net-{node}")
+}
+
+/// The UID of account `name` on this host, where it has one.
+fn uid_of(name: &str) -> Option<u32> {
+    let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
+    passwd.lines().find_map(|line| {
+        let mut fields = line.split(':');
+        (fields.next() == Some(name))
+            .then(|| fields.nth(1).and_then(|uid| uid.parse().ok()))
+            .flatten()
+    })
+}
+
+/// The UID of node `node`'s network account, which the run made for its slot.
 pub fn net_uid(node: &str) -> Result<u32, String> {
-    let passwd = std::fs::read_to_string("/etc/passwd").map_err(|e| e.to_string())?;
-    let uid_of = |name: &str| {
-        passwd.lines().find_map(|line| {
-            let mut fields = line.split(':');
-            (fields.next() == Some(name))
-                .then(|| fields.nth(1).and_then(|uid| uid.parse().ok()))
-                .flatten()
+    let name = account(node);
+    uid_of(&name).ok_or_else(|| {
+        format!("the host has no account {name}: the run makes it for the slot it takes")
+    })
+}
+
+/// Makes the network accounts of the nodes of `slots` that the host lacks, with
+/// `systemd-sysusers` over an entry file in `dir`: system accounts with no login, as the host's
+/// setup makes `agentrun-net`. They stay on the host after the run.
+pub fn make_accounts(slots: &[u32], dir: &Path) -> Result<(), String> {
+    let missing: Vec<String> = slots
+        .iter()
+        .flat_map(|slot| crate::slot::names(*slot))
+        .filter(|node| uid_of(&account(node)).is_none())
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let named = missing
+        .iter()
+        .map(|node| account(node))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let entries: String = missing
+        .iter()
+        .map(|node| {
+            format!(
+                "u {} - \"AgentRun acceptance network process {node}\" - -\n",
+                account(node)
+            )
         })
+        .collect();
+    let file = dir.join(format!("accounts-{}.conf", std::process::id()));
+    std::fs::write(&file, entries).map_err(|e| format!("write {}: {e}", file.display()))?;
+    let made = Command::new("systemd-sysusers")
+        .arg(&file)
+        .stdin(Stdio::null())
+        .output();
+    let _ = std::fs::remove_file(&file);
+    let refused = match made {
+        Ok(out) if out.status.success() => None,
+        Ok(out) => Some(format!(
+            "systemd-sysusers answered {}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        )),
+        Err(error) => Some(format!("systemd-sysusers does not run: {error}")),
     };
-    uid_of(&format!("agentrun-net-{node}"))
-        .or_else(|| uid_of("agentrun-net"))
-        .ok_or_else(|| {
-            "the host has no account agentrun-net: run agentrund --setup-host".to_owned()
-        })
+    if let Some(why) = refused {
+        return Err(format!(
+            "the run's nodes need the network accounts {named} (system accounts with no login): {why}"
+        ));
+    }
+    match missing.iter().find(|node| uid_of(&account(node)).is_none()) {
+        Some(node) => Err(format!(
+            "systemd-sysusers made no account {}: make it as a system account with no login",
+            account(node)
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Every `inet` table on the host with its comment, as a node's start reads them.
+pub fn host_tables() -> Result<Vec<(String, Option<String>)>, String> {
+    let out = Command::new("nft")
+        .args(["-j", "list", "tables"])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("run nft: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "nft -j list tables answered {}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    agentrun_daemon::native::parse_tables(&out.stdout).map_err(|e| e.to_string())
+}
+
+/// The claim node `node` makes at its start: its plane's range and its account (an account the
+/// host lacks yet names no UID any claim may hold).
+fn plane_claim(node: &str) -> Result<agentrun_net::Claim, String> {
+    let marks = agentrun_node_config::NativeSettings {
+        marks: Some(plane_marks(crate::slot::plane(node)?)),
+        ..agentrun_node_config::NativeSettings::default()
+    };
+    let (prefix, mask) = marks
+        .mark_range()
+        .ok_or_else(|| format!("the marks of {node} do not read"))?;
+    Ok(agentrun_net::Claim {
+        node: agentrun_identity::NodeId::parse(node).map_err(|e| e.to_string())?,
+        range: agentrun_net::MarkRange::new(prefix, mask).map_err(|e| e.to_string())?,
+        net_uid: uid_of(&account(node)).unwrap_or(u32::MAX),
+    })
+}
+
+/// Why slot `slot` cannot be run where the host's `tables` stand, as each node's own start would
+/// refuse it: a claim of one of its nodes that names another account or range (a table left by a
+/// node of the name under another account), or another node's claim on its ranges or accounts.
+pub fn slot_refusal(slot: u32, tables: &[(String, Option<String>)]) -> Option<String> {
+    let names = |slot: u32| -> Vec<agentrun_net::HostNames> {
+        crate::slot::names(slot)
+            .iter()
+            .filter_map(|node| agentrun_identity::NodeId::parse(node).ok())
+            .map(agentrun_net::HostNames::new)
+            .collect()
+    };
+    let ours = names(slot);
+    let before: Vec<agentrun_net::HostNames> = (0..slot).flat_map(names).collect();
+    // Two nodes whose hub tags agree cannot share a host: a slot whose node's tag is another
+    // node's of its own slot or of a slot before it is never taken.
+    for (at, node) in ours.iter().enumerate() {
+        if let Some(other) = ours[..at]
+            .iter()
+            .chain(&before)
+            .find(|other| other.tag() == node.tag())
+        {
+            return Some(format!("{}'s hub tag is {}'s", node.node(), other.node()));
+        }
+        let policies = tables.iter().map(|(name, _)| name.as_str());
+        if let Some(table) = node.tag_conflict(policies) {
+            return Some(format!(
+                "the policy table {table} of another node derives {}'s hub tag",
+                node.node()
+            ));
+        }
+    }
+    crate::slot::names(slot).into_iter().find_map(|node| {
+        let claim = match plane_claim(&node) {
+            Ok(claim) => claim,
+            Err(why) => return Some(why),
+        };
+        let error = claim
+            .decide(
+                tables
+                    .iter()
+                    .map(|(name, comment)| (name.as_str(), comment.as_deref())),
+            )
+            .err()?;
+        // A table of the node's own name that refuses it was left by an earlier node of the name
+        // under another account or range.
+        let own = agentrun_net::HostNames::new(claim.node.clone()).claim_table();
+        let left = claim
+            .decide(
+                tables
+                    .iter()
+                    .filter(|(name, _)| *name == own)
+                    .map(|(name, comment)| (name.as_str(), comment.as_deref())),
+            )
+            .is_err();
+        let hint = if left {
+            format!("; where no node {node} runs, delete it: nft delete table inet {own}")
+        } else {
+            String::new()
+        };
+        Some(format!("{node} cannot claim its marks: {error}{hint}"))
+    })
+}
+
+/// Removes what node `node`'s native network left on the host once its processes ended: its hub
+/// and VMM namespaces, its uplink, its policy table and its claim table. A node keeps them across
+/// its restarts; a scenario's node ends with its scenario, and the next node of its name starts
+/// clean. A name still there after its removal is said on the standard error.
+pub fn remove_network_names(node: &str) {
+    let Ok(id) = agentrun_identity::NodeId::parse(node) else {
+        return;
+    };
+    let names = agentrun_net::HostNames::new(id);
+    let quiet = |program: &str, args: &[&str]| {
+        Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    };
+    let (hub, isolated) = (names.hub(), names.isolated_namespace());
+    let uplink = names.uplink_root().to_string();
+    let (policy, claim) = (names.policy_table(), names.claim_table());
+    let _ = quiet("ip", &["netns", "delete", &hub]);
+    let _ = quiet("ip", &["netns", "delete", &isolated]);
+    let _ = quiet("ip", &["link", "delete", &uplink]);
+    let _ = quiet("nft", &["delete", "table", "inet", &policy]);
+    let _ = quiet("nft", &["delete", "table", "inet", &claim]);
+    let mut left = Vec::new();
+    for namespace in [&hub, &isolated] {
+        if Path::new("/run/netns").join(namespace).exists() {
+            left.push(format!("namespace {namespace}"));
+        }
+    }
+    if Path::new("/sys/class/net").join(&uplink).exists() {
+        left.push(format!("link {uplink}"));
+    }
+    for table in [&policy, &claim] {
+        if quiet("nft", &["list", "table", "inet", table]) {
+            left.push(format!("table inet {table}"));
+        }
+    }
+    if !left.is_empty() {
+        eprintln!(
+            "the native network of {node} is still on the host after its removal: {}",
+            left.join(", ")
+        );
+    }
+}
+
+/// How a node's process is started.
+#[derive(Clone, Copy, Debug)]
+enum Launch {
+    /// As root, as the control and remote processes' units start them.
+    Root,
+    /// As root, stopped before its `exec` until a debugger continues it.
+    Stopped,
+    /// As the network account of this UID.
+    Net(u32),
 }
 
 /// One process of a node: the daemon's binary in one of its modes, its output in a log of its
@@ -353,20 +612,27 @@ impl Proc {
     /// Starts `agentrund` with `args`, its log appended to `log`, the service manager's socket at
     /// `notify` where one is given.
     pub fn spawn(args: &[&str], log: &Path, notify: Option<&Path>) -> Result<Proc, String> {
-        Proc::spawn_as(args, log, notify, None)
+        Proc::spawn_as(args, log, notify, Launch::Root)
+    }
+
+    /// Starts `agentrund` with `args` as [`Proc::spawn`] does, through a shell that stops itself
+    /// (`SIGSTOP`) before it replaces itself with the daemon: a debugger attaches to the stopped
+    /// process before the daemon runs, and continues it.
+    pub fn spawn_stopped(args: &[&str], log: &Path, notify: Option<&Path>) -> Result<Proc, String> {
+        Proc::spawn_as(args, log, notify, Launch::Stopped)
     }
 
     /// The network process, run as its unit runs it: the network account, with
     /// `CAP_NET_BIND_SERVICE` and `CAP_DAC_OVERRIDE` its only capabilities.
     pub fn spawn_net(args: &[&str], log: &Path, uid: u32) -> Result<Proc, String> {
-        Proc::spawn_as(args, log, None, Some(uid))
+        Proc::spawn_as(args, log, None, Launch::Net(uid))
     }
 
     fn spawn_as(
         args: &[&str],
         log: &Path,
         notify: Option<&Path>,
-        net_account: Option<u32>,
+        launch: Launch,
     ) -> Result<Proc, String> {
         let kit = kit()?;
         let file = std::fs::OpenOptions::new()
@@ -375,22 +641,29 @@ impl Proc {
             .open(log)
             .map_err(|e| format!("{}: {e}", log.display()))?;
         let err = file.try_clone().map_err(|e| e.to_string())?;
-        let mut command = if let Some(uid) = net_account {
-            let uid = uid.to_string();
-            let mut command = Command::new("setpriv");
-            command.args([
-                &format!("--reuid={uid}"),
-                &format!("--regid={uid}"),
-                "--clear-groups",
-                "--inh-caps=-all,+net_bind_service,+dac_override",
-                "--ambient-caps=-all,+net_bind_service,+dac_override",
-                "--bounding-set=-all,+net_bind_service,+dac_override",
-                "--",
-            ]);
-            command.arg(&kit.agentrund);
-            command
-        } else {
-            Command::new(&kit.agentrund)
+        let mut command = match launch {
+            Launch::Net(uid) => {
+                let uid = uid.to_string();
+                let mut command = Command::new("setpriv");
+                command.args([
+                    &format!("--reuid={uid}"),
+                    &format!("--regid={uid}"),
+                    "--clear-groups",
+                    "--inh-caps=-all,+net_bind_service,+dac_override",
+                    "--ambient-caps=-all,+net_bind_service,+dac_override",
+                    "--bounding-set=-all,+net_bind_service,+dac_override",
+                    "--",
+                ]);
+                command.arg(&kit.agentrund);
+                command
+            }
+            Launch::Stopped => {
+                let mut command = Command::new("bash");
+                command.args(["-c", r#"kill -STOP "$$"; exec "$@""#, "_"]);
+                command.arg(&kit.agentrund);
+                command
+            }
+            Launch::Root => Command::new(&kit.agentrund),
         };
         command
             .args(args)
@@ -531,8 +804,16 @@ pub fn kill_point_of(call: &str, entry: bool) -> Option<&'static str> {
         ("snapshot", false) => "S2",
         ("kill", true) => "K1",
         ("restore", true) => "RS2",
+        // A restart's adoption of a discovered VMM, in its inventory.
+        ("adopt", true) => "AD1",
         _ => return None,
     })
+}
+
+/// Whether a control process reaches kill point `name` while it starts: it is armed before the
+/// process runs.
+pub fn reached_at_start(name: &str) -> bool {
+    name == "AD1"
 }
 
 #[derive(Debug, Default)]
@@ -542,35 +823,81 @@ struct Held {
     ended: bool,
 }
 
-/// A kill point armed in a running control process: a debugger attached to it, a breakpoint on
-/// the kill point's function; when a thread reaches it the debugger kills the process there, as a
-/// `SIGKILL` at that boundary would.
-#[derive(Debug)]
+/// A kill point's debugger, ended with the last handle of its kill point.
+#[derive(Debug, Default)]
+struct Debugger(Mutex<Option<Child>>);
+
+impl Drop for Debugger {
+    fn drop(&mut self) {
+        if let Some(mut gdb) = self.0.lock().take() {
+            let _ = gdb.kill();
+            let _ = gdb.wait();
+        }
+    }
+}
+
+/// A kill point armed in a control process: a debugger attached to it, a breakpoint on the kill
+/// point's function; when a thread reaches it the debugger kills the process there, as a
+/// `SIGKILL` at that boundary would. Its clones watch one debugger.
+#[derive(Clone, Debug)]
 pub struct KillPoint {
     name: &'static str,
     state: Arc<(Mutex<Held>, Condvar)>,
-    gdb: Mutex<Option<Child>>,
+    gdb: Arc<Debugger>,
 }
 
 impl KillPoint {
-    /// Arms kill point `name` in process `pid`; answers once the breakpoint is set and the
-    /// process runs again.
+    /// Kill point `name`, armed in no process yet.
+    fn new(name: &'static str) -> KillPoint {
+        KillPoint {
+            name,
+            state: Arc::default(),
+            gdb: Arc::default(),
+        }
+    }
+
+    /// Arms kill point `name` in running process `pid`; answers once the breakpoint is set and
+    /// the process runs again.
     pub fn arm(pid: u32, name: &'static str, log: &Path) -> Result<KillPoint, String> {
+        let point = KillPoint::new(name);
+        point.attach(pid, log, false)?;
+        Ok(point)
+    }
+
+    /// Attaches the debugger to process `pid` with the breakpoint set, and lets the process go
+    /// on: a running process with `continue`; a process its launcher stopped before its `exec`
+    /// (`stopped`) with `SIGCONT`, the breakpoint pending until the `exec` loads the daemon.
+    fn attach(&self, pid: u32, log: &Path, stopped: bool) -> Result<(), String> {
+        let name = self.name;
         let symbol = kill_point_symbol(name);
-        let mut child = Command::new("gdb")
+        let mut command = Command::new("gdb");
+        command
             .args(["-nx", "-batch", "-p", &pid.to_string()])
             .args(["-ex", "set pagination off"])
             .args(["-ex", "set confirm off"])
-            .args(["-ex", "handle all nostop noprint pass"])
+            .args(["-ex", "handle all nostop noprint pass"]);
+        if stopped {
+            // The launcher's own stop is not passed on: the process would stop again.
+            command
+                .args(["-ex", "handle SIGSTOP nostop noprint nopass"])
+                .args(["-ex", "set breakpoint pending on"]);
+        }
+        let mut child = command
             .args(["-ex", &format!("break {symbol}")])
-            .args(["-ex", "continue"])
+            .args([
+                "-ex",
+                if stopped {
+                    "signal SIGCONT"
+                } else {
+                    "continue"
+                },
+            ])
             .args(["-ex", "kill"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("start gdb: {e}"))?;
-        let state: Arc<(Mutex<Held>, Condvar)> = Arc::default();
         let log = log.to_path_buf();
         for stream in [
             child
@@ -585,7 +912,7 @@ impl KillPoint {
         .into_iter()
         .flatten()
         {
-            let state = Arc::clone(&state);
+            let state = Arc::clone(&self.state);
             let log = log.clone();
             std::thread::spawn(move || {
                 let mut out = std::fs::OpenOptions::new()
@@ -601,9 +928,13 @@ impl KillPoint {
                     }
                     let (held, changed) = &*state;
                     let mut held = held.lock();
-                    // gdb prints the breakpoint's address once it is set, then continues the
-                    // process (a batch run does not say `Continuing.`).
-                    if line.starts_with("Breakpoint 1 at") || line.starts_with("Continuing.") {
+                    // gdb prints the breakpoint's address once it is set (or that it is pending
+                    // until the daemon's binary loads), then continues the process (a batch run
+                    // does not always say `Continuing.`).
+                    if line.starts_with("Breakpoint 1 at")
+                        || (line.starts_with("Breakpoint 1 (") && line.contains("pending"))
+                        || line.starts_with("Continuing")
+                    {
                         held.armed = true;
                     }
                     if line.contains("Breakpoint 1,") || line.contains("hit Breakpoint 1") {
@@ -616,13 +947,9 @@ impl KillPoint {
                 changed.notify_all();
             });
         }
-        let point = KillPoint {
-            name,
-            state,
-            gdb: Mutex::new(Some(child)),
-        };
+        *self.gdb.0.lock() = Some(child);
         let armed = {
-            let (held, changed) = &*point.state;
+            let (held, changed) = &*self.state;
             let deadline = Instant::now() + Duration::from_secs(120);
             let mut guard = held.lock();
             while !guard.armed && !guard.ended {
@@ -635,7 +962,7 @@ impl KillPoint {
         if armed {
             // The `continue` follows the set at once.
             std::thread::sleep(Duration::from_millis(300));
-            Ok(point)
+            Ok(())
         } else {
             Err(format!(
                 "the debugger did not arm {name} ({symbol}) in process {pid}"
@@ -668,12 +995,44 @@ impl KillPoint {
     }
 }
 
-impl Drop for KillPoint {
-    fn drop(&mut self) {
-        if let Some(mut gdb) = self.gdb.lock().take() {
-            let _ = gdb.kill();
-            let _ = gdb.wait();
+/// A restart's adoption held: the node's VMMs stopped (`SIGSTOP`), so a restarted control
+/// process's adoption waits on each one's API socket until the release continues them
+/// (`SIGCONT`). An adoption waits one control request (2 s on Firecracker, 10 s on Cloud
+/// Hypervisor) before it refuses the VMM, so a hold is released at once once its probe answered.
+#[derive(Debug)]
+pub struct VmmHold {
+    leaves: Vec<PathBuf>,
+    api: std::net::SocketAddr,
+    released: AtomicBool,
+}
+
+impl VmmHold {
+    /// Waits until the restarted control process listens: it takes inventory, which ends only
+    /// once its adoption of the held VMMs answered.
+    pub fn wait_held(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if std::net::TcpStream::connect_timeout(&self.api, Duration::from_millis(200)).is_ok() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
         }
+        false
+    }
+
+    /// Continues the held VMMs.
+    pub fn release(&self) {
+        if !self.released.swap(true, Ordering::SeqCst) {
+            for leaf in &self.leaves {
+                signal(&procs(leaf), rustix::process::Signal::CONT);
+            }
+        }
+    }
+}
+
+impl Drop for VmmHold {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
@@ -686,6 +1045,10 @@ pub struct RealHost {
     pub control: AtomicU32,
     /// Where the debugger's output goes.
     pub log: PathBuf,
+    /// The node's control API.
+    pub api: std::net::SocketAddr,
+    /// The kill point the next control process this host starts arms before it runs.
+    at_start: Mutex<Option<KillPoint>>,
 }
 
 fn procs(dir: &Path) -> Vec<i32> {
@@ -704,15 +1067,83 @@ fn signal(pids: &[i32], signal: rustix::process::Signal) {
     }
 }
 
+/// `SIGKILL`s every process this one started that still runs: at the run's end, the processes
+/// of a scenario that never answered, which would hold their slot's names past the run.
+#[cfg(target_os = "linux")]
+pub fn kill_children() {
+    let me = std::process::id();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<i32>().ok())
+        else {
+            continue;
+        };
+        let stat = std::fs::read_to_string(entry.path().join("stat")).unwrap_or_default();
+        // The fields after the command's closing parenthesis: the state, then the parent.
+        let parent = stat
+            .rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().nth(1))
+            .and_then(|field| field.parse::<u32>().ok());
+        if parent == Some(me) {
+            signal(&[pid], rustix::process::Signal::KILL);
+        }
+    }
+}
+
+/// `SIGKILL`s every process this one started that still runs: a real backend runs on Linux
+/// only, so elsewhere there is none to find.
+#[cfg(not(target_os = "linux"))]
+pub fn kill_children() {}
+
+/// The cgroup of the node of `node_id` over `system_dir`.
+pub fn group_of(node_id: &str, system_dir: &Path) -> PathBuf {
+    Path::new("/sys/fs/cgroup").join(agentrun_vmm_driver::jail::cgroup::node_group_name(
+        node_id, system_dir,
+    ))
+}
+
+/// Kills every process of a node's cgroup tree and removes the tree.
+pub fn remove_group(cgroup: &Path) {
+    if !cgroup.exists() {
+        return;
+    }
+    let _ = std::fs::write(cgroup.join("cgroup.kill"), "1");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline && holds_procs(cgroup) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    remove_tree(cgroup);
+}
+
+/// Whether a group or any group under it holds a process.
+fn holds_procs(dir: &Path) -> bool {
+    !procs(dir).is_empty()
+        || std::fs::read_dir(dir).is_ok_and(|entries| {
+            entries
+                .flatten()
+                .any(|entry| entry.path().is_dir() && holds_procs(&entry.path()))
+        })
+}
+
 impl RealHost {
-    /// The host of a node of `node_id` over `system_dir`.
-    pub fn new(node_id: &str, system_dir: &Path, log: &Path) -> RealHost {
+    /// The host of a node of `node_id` over `system_dir`, its control API at `api`.
+    pub fn new(
+        node_id: &str,
+        system_dir: &Path,
+        log: &Path,
+        api: std::net::SocketAddr,
+    ) -> RealHost {
         RealHost {
-            cgroup: Path::new("/sys/fs/cgroup").join(
-                agentrun_vmm_driver::jail::cgroup::node_group_name(node_id, system_dir),
-            ),
+            cgroup: group_of(node_id, system_dir),
             control: AtomicU32::new(0),
             log: log.to_path_buf(),
+            api,
+            at_start: Mutex::new(None),
         }
     }
 
@@ -787,17 +1218,54 @@ impl RealHost {
         }
     }
 
+    /// Kill point `name`, to be armed in the next control process this host starts, before it
+    /// runs: a point the process reaches while it starts.
+    pub fn kill_point_at_start(&self, name: &'static str) -> KillPoint {
+        let point = KillPoint::new(name);
+        *self.at_start.lock() = Some(point.clone());
+        point
+    }
+
+    /// The kill point the next start arms, taken by that start.
+    pub fn take_kill_point_at_start(&self) -> Option<KillPoint> {
+        self.at_start.lock().take()
+    }
+
+    /// Arms `point` in control process `pid`, which its launcher stopped before its `exec`, and
+    /// lets it run.
+    pub fn arm_at_start(&self, point: &KillPoint, pid: u32) -> Result<(), String> {
+        let status = Path::new("/proc").join(pid.to_string()).join("status");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !std::fs::read_to_string(&status).is_ok_and(|text| text.contains("\nState:\tT")) {
+            if Instant::now() > deadline {
+                return Err(format!("the launcher {pid} did not stop before its exec"));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        point.attach(pid, &self.log, true)
+    }
+
+    /// Holds a restart's adoption: every VMM of the node stopped until the hold's release.
+    pub fn hold_vmms(&self) -> VmmHold {
+        let leaves: Vec<PathBuf> = self
+            .leaves()
+            .into_iter()
+            .map(|(_, path)| path)
+            .filter(|path| !procs(path).is_empty())
+            .collect();
+        for leaf in &leaves {
+            signal(&procs(leaf), rustix::process::Signal::STOP);
+        }
+        VmmHold {
+            leaves,
+            api: self.api,
+            released: AtomicBool::new(false),
+        }
+    }
+
     /// Kills every process of the node's tree and removes the tree.
     pub fn remove(&self) {
-        if !self.cgroup.exists() {
-            return;
-        }
-        let _ = std::fs::write(self.cgroup.join("cgroup.kill"), "1");
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < deadline && !self.live().is_empty() {
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        remove_tree(&self.cgroup);
+        remove_group(&self.cgroup);
     }
 }
 

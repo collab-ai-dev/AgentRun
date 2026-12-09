@@ -43,8 +43,12 @@ pub struct CpusConfig {
     pub kvm_hyperv: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_phys_bits: Option<u8>,
-    /// The CPU profile file of the VM's template, where one applies.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// The CPU profile file of the VM's template, where one applies: sent as `{"File": <path>}`;
+    /// none leaves the VMM on the host's own profile.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "profile_file"
+    )]
     pub profile: Option<PathBuf>,
     /// Off: a core-scheduling cookie would keep the node's processes from sharing a core.
     pub core_scheduling: CoreScheduling,
@@ -114,6 +118,9 @@ pub struct DiskConfig {
     pub image_type: ImageType,
     #[serde(skip_serializing_if = "is_false")]
     pub backing_files: bool,
+    /// Whether the guest's discards punch holes in the image. Always sent: a read-only raw image
+    /// takes no discard (`false`), and the VMM's probe of it would only warn.
+    pub sparse: bool,
     pub guest_block_size: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub guest_optimal_io_size: Option<u64>,
@@ -139,6 +146,17 @@ pub struct FsConfig {
     pub socket: PathBuf,
     pub num_queues: u16,
     pub queue_size: u16,
+}
+
+/// Writes a CPU profile file as the VMM's API names one.
+fn profile_file<S: serde::Serializer>(
+    profile: &Option<PathBuf>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeMap as _;
+    let mut map = serializer.serialize_map(Some(1))?;
+    map.serialize_entry("File", profile)?;
+    map.end()
 }
 
 /// The entropy device.
@@ -287,6 +305,10 @@ pub struct SnapshotBody {
     pub memory_layer_offset: Option<u64>,
     #[serde(skip_serializing_if = "is_false")]
     pub memory_zero_base: bool,
+    /// The layer is a new image whose holes read as zero: a page that reads as zero stays a
+    /// hole. Only with `memory_zero_base` at offset 0.
+    #[serde(skip_serializing_if = "is_false")]
+    pub memory_skip_zero: bool,
 }
 
 /// `vm.local-cow-update`'s body: exactly one verb.

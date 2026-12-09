@@ -55,6 +55,11 @@ pub(crate) fn ticket_request<D: Driver + 'static>(
     let resources = shape(ticket.resource_request.as_ref()).ok_or_else(|| {
         invalid("a ticket asks for one sandbox, whole vCPUs and memory and disk in MiB")
     })?;
+    // The room the create will be charged, which its redemption must equal: a networked
+    // create's row holds a network slot, and only a node with a native network gives its row
+    // a network.
+    let native_network = shared.settings.native_network
+        && super::network_slots(ticket.resource_request.as_ref()) > 0;
     let charge = shared
         .engine
         .settings()
@@ -64,7 +69,7 @@ pub(crate) fn ticket_request<D: Driver + 'static>(
             memory_mib: resources.mem_mib,
             disk_mib: resources.disk_mib,
             scratch_mib: 0,
-            native_network: false,
+            native_network,
         })
         .map_err(|error| invalid(&error.to_string()))?;
     Ok(TicketRequest {

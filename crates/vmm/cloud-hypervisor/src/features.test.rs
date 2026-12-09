@@ -43,15 +43,26 @@ fn a_missing_feature_or_another_line_is_refused() {
 }
 
 #[test]
+fn a_binary_that_cannot_leave_zero_pages_as_holes_is_refused() {
+    let text = listed(&[]).replace(", \"memory_skip_zero\"", "");
+    assert!(!text.contains("memory_skip_zero"));
+    let version = BinaryVersion::parse(&text).unwrap();
+    assert_eq!(version.missing(REQUIRED_FEATURES), vec!["memory_skip_zero"]);
+    let error = version.check(false).unwrap_err();
+    assert!(error.to_string().contains("memory_skip_zero"), "{error}");
+}
+
+#[test]
 fn the_probe_lists_the_change_features() {
     assert_eq!(probe_features(false).len(), REQUIRED_FEATURES.len());
     assert_eq!(
         probe_features(true).len(),
         REQUIRED_FEATURES.len() + DESKTOP_FEATURES.len()
     );
-    assert!(
-        probe_features(false)
-            .iter()
-            .any(|f| f == "local_cow_update")
-    );
+    for feature in ["local_cow_update", "memory_skip_zero"] {
+        assert!(
+            probe_features(false).iter().any(|f| f == feature),
+            "{feature}"
+        );
+    }
 }

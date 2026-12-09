@@ -481,6 +481,7 @@ pub fn build_root(
             size: t.size,
         }),
         toolkits,
+        image_reads: encoded.image_reads.as_ref().map(StoredObject::sized),
         bundle: Vec::new(),
         copies,
     };

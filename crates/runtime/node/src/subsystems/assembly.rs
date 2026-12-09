@@ -117,6 +117,23 @@ pub struct ServedClosure {
     /// Each disk a root backing serves.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disks: Vec<ServedDisk>,
+    /// The overlay images of the template the checkpoint lies over, where a restore maps those
+    /// the node does not hold decoded from the remote process's devices of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ServedImage>,
+    /// The image-reads document of the checkpoint, whose records the image devices play back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_reads: Option<agentrun_node_channel::records::backing::ImageReadsRef>,
+}
+
+/// An overlay image a restore maps from the remote process's shared device of it: the canonical
+/// text of the image's chain document and the copy of each layer it reads.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ServedImage {
+    /// The canonical text of the image's chain document.
+    pub manifest: String,
+    /// The physical copy of each of the chain's layers.
+    pub grants: Vec<agentrun_node_channel::records::backing::Grant>,
 }
 
 /// A chain a backing serves: its document's canonical text and the document's digest.
@@ -139,6 +156,18 @@ pub struct RunningClosure {
     pub memory: bool,
     /// The drives whose root devices the run stands on.
     pub drives: Vec<u32>,
+}
+
+/// An overlay image a startup build's recorder maps from a recording device of its own, which
+/// reads the image's decoded file and records the blocks the restored guest reads first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordingImage {
+    /// The image's place among the overlay's images.
+    pub index: usize,
+    /// The canonical text of the image's chain document.
+    pub manifest: String,
+    /// The image's decoded flat file on this node.
+    pub decoded: PathBuf,
 }
 
 /// A disk of a published closure a root backing serves.
@@ -346,6 +375,11 @@ pub trait StartAssembly: Send + Sync {
     /// build's checkpoint over the chain the build encoded, so the device records its reads.
     fn record_over(&self, _sandbox: SandboxId, _closure: Option<ServedClosure>) {}
 
+    /// Has each restore of the recorder `sandbox` map `images` from recording devices of one
+    /// root backing of their own, each reading the image's decoded file; none forgets them. A
+    /// restore that cannot open them maps the files and records none of them.
+    fn record_images(&self, _sandbox: SandboxId, _images: Option<Vec<RecordingImage>>) {}
+
     /// The read record of the memory device the run of `sandbox` at `generation` stands on, as
     /// its backing publishes it now: the image's pages the guests read first, in order. None
     /// where the run stands on no memory device or the device keeps no record.
@@ -357,15 +391,21 @@ pub trait StartAssembly: Send + Sync {
         Ok(None)
     }
 
-    /// The read record of the root device the run of `sandbox` at `generation` stands on, as
-    /// its backing publishes it now: the disk's blocks the guest read first, in order. None
-    /// where the run stands on no root device or the device keeps no record.
-    fn disk_reads(
+    /// The read records of the recording image devices the run of `sandbox` at `generation`
+    /// maps, as their backing publishes them now: each image's place among the overlay's, and
+    /// its record (none where its device keeps none). Empty where the run maps none.
+    fn image_reads(
         &self,
         _sandbox: SandboxId,
         _generation: ExecutionGeneration,
-    ) -> Result<Option<agentrun_node_channel::records::backing::DiskReadRecord>, BoxError> {
-        Ok(None)
+    ) -> Result<
+        Vec<(
+            usize,
+            Option<agentrun_node_channel::records::backing::DiskReadRecord>,
+        )>,
+        BoxError,
+    > {
+        Ok(Vec::new())
     }
 
     /// Releases what a seal retained for the checkpoint in `directory`, whose files go.
@@ -384,6 +424,35 @@ pub trait StartAssembly: Send + Sync {
             what: "a pulled template on a node that holds no template".to_owned(),
             location: snafu::location!(),
         }))
+    }
+
+    /// Holds `template` at its head: its record kept apart from the templates held whole, so
+    /// no start resolves it, beside `head`, what the head jobs of its images read; read again
+    /// after a restart. Holding the template whole lets the head record go.
+    fn install_template_head(
+        &self,
+        _template: &ResolvedTemplate,
+        _head: super::local::TemplateHead,
+    ) -> Result<(), BoxError> {
+        Err(BoxError::new(crate::error::EngineError::Unsupported {
+            what: "a template held at its head on a node that holds no template".to_owned(),
+            location: snafu::location!(),
+        }))
+    }
+
+    /// The templates held at their head.
+    fn template_heads(&self) -> Vec<super::local::TemplateHeadRecord> {
+        Vec::new()
+    }
+
+    /// Whether the template `reference` is held at its head.
+    fn holds_template_head(&self, _reference: &str) -> bool {
+        false
+    }
+
+    /// Lets go of the head record of the template `reference`; answers whether there was one.
+    fn let_go_template_head(&self, _reference: &str) -> Result<bool, BoxError> {
+        Ok(false)
     }
 
     /// Lays out `disk` of the published closure in `checkpoint`, where it is not laid out yet:

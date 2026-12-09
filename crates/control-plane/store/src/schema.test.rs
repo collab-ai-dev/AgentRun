@@ -4,10 +4,16 @@ use super::*;
 
 /// The digest of every layout number ever declared. A number is never used twice: a change of a
 /// table or an index moves [`LAYOUT`] to a new number and appends its digest here.
-const LAYOUTS: &[(i64, &str)] = &[(
-    1,
-    "0bbab764c2115c7ce348397996ade2056d8b317a5114bddadb51306826f1ea6b",
-)];
+const LAYOUTS: &[(i64, &str)] = &[
+    (
+        1,
+        "0bbab764c2115c7ce348397996ade2056d8b317a5114bddadb51306826f1ea6b",
+    ),
+    (
+        2,
+        "34de255290068b69616fb50c4431e30cd3917f1cfb6ab31a5de134d3058cbce8",
+    ),
+];
 
 fn digest() -> String {
     hex::encode(Sha256::digest(canonical_text().as_bytes()))
@@ -85,6 +91,24 @@ fn every_key_index_and_reference_names_declared_columns() {
                 def.name, target.name
             );
         }
+        for check in def.checks {
+            let Check::FlagWhere { flag, column, .. } = check;
+            let typed = |name: &str, ty: ColumnType| {
+                def.columns
+                    .iter()
+                    .any(|c| c.name == name && c.ty == ty && !(ty == ColumnType::Int && c.nullable))
+            };
+            assert!(
+                typed(flag, ColumnType::Int),
+                "{}: check flag {flag}",
+                def.name
+            );
+            assert!(
+                typed(column, ColumnType::Text),
+                "{}: check column {column}",
+                def.name
+            );
+        }
         let mut columns: Vec<_> = def.columns.iter().map(|c| c.name).collect();
         columns.sort_unstable();
         columns.dedup();
@@ -99,6 +123,22 @@ fn every_key_index_and_reference_names_declared_columns() {
     unique.sort_unstable();
     unique.dedup();
     assert_eq!(unique.len(), names.len(), "two tables share a name");
+}
+
+/// A check's condition holds a flag of 0 everywhere, a flag of 1 only beside a named value, and
+/// never beside a null: the same text renders in both backends.
+#[test]
+fn a_check_names_its_values_and_refuses_a_null() {
+    let check = Check::FlagWhere {
+        flag: "flat_disk",
+        column: "distribution_level",
+        values: &["disk", "full"],
+    };
+    assert_eq!(
+        check.condition(),
+        "flat_disk = 0 OR (flat_disk = 1 AND distribution_level IS NOT NULL AND \
+         distribution_level IN ('disk', 'full'))"
+    );
 }
 
 #[test]

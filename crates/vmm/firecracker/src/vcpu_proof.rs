@@ -110,7 +110,7 @@ impl FirecrackerDriver {
         let _ = launched.process.kill();
         let _ = launched.process.exit().wait(self.config.timeouts.kill_exit);
         let _ = launched.run_dir.remove();
-        if let Some(dir) = &launched.chain_dir {
+        for dir in &launched.own_dirs {
             crate::host::remove_chain_dir(dir);
         }
         self.host.retire(launched.leaf.clone(), true);
@@ -148,7 +148,7 @@ impl FirecrackerDriver {
             ApiCall::BootSource(BootSource {
                 kernel_image_path: kernel.to_string_lossy().into_owned(),
                 // No console, and a kernel that stops at its missing root without rebooting.
-                boot_args: "console=off panic=0".to_owned(),
+                boot_args: crate::proofs::PROBE_BOOT_ARGS.to_owned(),
             }),
             ApiCall::InstanceStart,
         ];

@@ -21,6 +21,8 @@ mod device;
 mod error;
 mod extents;
 mod mapping;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 
 pub use copy::{CopyReport, ExtentCopy};
 pub use device::{BlockIdentity, DeviceSize, ExpectedDevice};

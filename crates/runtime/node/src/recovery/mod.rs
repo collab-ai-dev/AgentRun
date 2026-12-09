@@ -353,6 +353,7 @@ impl<D: Driver + 'static> Engine<D> {
     /// Adopts a discovered VMM at the claim's generation; none where the driver refuses.
     fn adopt(&self, vm: &DiscoveredVm, generation: u64) -> Option<LiveVm<D::Vm>> {
         let claim = &vm.manifest.owner_lease;
+        crate::kp::kp_ad1(&claim.sandbox_id);
         let expect = AdoptionExpectation {
             sandbox_id: claim.sandbox_id,
             tenant: claim.tenant,
@@ -1262,3 +1263,7 @@ fn captured_on_disk<D: Driver + 'static>(
         directory: directory.to_path_buf(),
     })
 }
+
+#[cfg(test)]
+#[path = "mod.test.rs"]
+mod tests;

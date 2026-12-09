@@ -619,6 +619,131 @@ fn a_checkpoint_of_memory_layers_is_encoded_here_as_one_generation_over_its_line
     assert_eq!(named.as_str(), Some(chain.to_string().as_str()));
 }
 
+/// The first value named `key` in a step, not null.
+fn named(value: &serde_json::Value, key: &str) -> Option<serde_json::Value> {
+    match value {
+        serde_json::Value::Object(map) => map
+            .get(key)
+            .filter(|found| !found.is_null())
+            .cloned()
+            .or_else(|| map.values().find_map(|value| named(value, key))),
+        serde_json::Value::Array(items) => items.iter().find_map(|value| named(value, key)),
+        _ => None,
+    }
+}
+
+#[test]
+fn a_startup_build_s_image_reads_document_is_named_by_the_row_of_its_publication() {
+    use agentrun_artifact_format::{Extent, ImageReads, ImageRecord, ObjectName};
+
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let source = node.create();
+    let snapshot = || {
+        engine
+            .snapshot(
+                source,
+                SnapshotRequest {
+                    mutation: mutation(),
+                    hook_timeout_ms: None,
+                },
+            )
+            .unwrap()
+            .artifact_id
+    };
+    // A checkpoint whose build recorded no image: its row names no document.
+    let unrecorded = snapshot();
+    engine
+        .ensure_publication(order(unrecorded, OperationId::new_create()))
+        .unwrap();
+    engine.turn_publication(unrecorded).unwrap();
+    let steps = node.publisher.state.lock().steps.clone();
+    assert!(!steps.is_empty());
+    assert!(
+        steps
+            .iter()
+            .all(|step| named(step, "image_reads").is_none())
+    );
+
+    // The build's recorder wrote a document into the publication store and named it in the
+    // node's store.
+    let artifact = snapshot();
+    let frozen = ImageReads {
+        images: vec![ImageRecord {
+            image: agentrun_identity::ChainIdentity::from_bytes([4; 32]),
+            reads: vec![Extent {
+                offset: 0,
+                length: 8192,
+            }],
+        }],
+    }
+    .freeze()
+    .unwrap();
+    let name = ObjectName::Content(frozen.digest());
+    let size = frozen.bytes().len() as u64;
+    let store = crate::entry::maintenance::publication_store(&node.settings).unwrap();
+    store.write_object(&name, frozen.bytes()).unwrap();
+    engine
+        .store()
+        .node()
+        .write(agentrun_node_store::WriterUse::Metadata, |txn| {
+            txn.put_metadata(
+                &crate::entry::recorder::image_reads_key(artifact),
+                &crate::entry::recorder::image_reads_text(&name, size),
+            )
+        })
+        .unwrap();
+    node.publisher.state.lock().steps.clear();
+    engine
+        .ensure_publication(order(artifact, OperationId::new_create()))
+        .unwrap();
+    engine.turn_publication(artifact).unwrap();
+    let steps = node.publisher.state.lock().steps.clone();
+    let row = steps
+        .iter()
+        .find_map(|step| named(step, "image_reads"))
+        .expect("the row names the document");
+    assert_eq!(row["name"], name.to_string(), "{row}");
+    assert_eq!(row["size"], size);
+    assert_eq!(
+        row["media_type"],
+        crate::entry::recorder::IMAGE_READS_MEDIA_TYPE
+    );
+
+    // A row the order carries keeps the document it names.
+    let carried = snapshot();
+    engine
+        .store()
+        .node()
+        .write(agentrun_node_store::WriterUse::Metadata, |txn| {
+            txn.put_metadata(
+                &crate::entry::recorder::image_reads_key(carried),
+                &crate::entry::recorder::image_reads_text(&name, size),
+            )
+        })
+        .unwrap();
+    let other = agentrun_publication::store::StoredObject {
+        name: ObjectName::Content(agentrun_identity::ObjectDigest::of_bytes(b"another")),
+        size: 7,
+        media_type: crate::entry::recorder::IMAGE_READS_MEDIA_TYPE.to_owned(),
+    };
+    let mut ordered = order(carried, OperationId::new_create());
+    let checkpoint = crate::entry::create::load_checkpoint(&engine.core, &carried).unwrap();
+    let mut row = super::closure_row(&engine.core, &checkpoint).unwrap();
+    assert_eq!(row.image_reads, None);
+    row.image_reads = Some(other.clone());
+    ordered.encode.artifact = Some(row);
+    node.publisher.state.lock().steps.clear();
+    engine.ensure_publication(ordered).unwrap();
+    engine.turn_publication(carried).unwrap();
+    let steps = node.publisher.state.lock().steps.clone();
+    let kept = steps
+        .iter()
+        .find_map(|step| named(step, "image_reads"))
+        .expect("the row keeps its document");
+    assert_eq!(kept["name"], other.name.to_string(), "{kept}");
+}
+
 /// The memory chain an artifact row of a step names, wherever the step's JSON holds it.
 fn memory_chain(value: &serde_json::Value) -> Option<serde_json::Value> {
     match value {
@@ -949,6 +1074,8 @@ fn served_layers(
         grants: Vec::new(),
         memory: Some(crate::subsystems::ServedChain { document, manifest }),
         disks: Vec::new(),
+        images: Vec::new(),
+        image_reads: None,
     };
     std::fs::write(
         directory.join(crate::subsystems::SERVED_CLOSURE),
@@ -1040,120 +1167,6 @@ fn memory_over_a_served_chain_no_plan_extends_is_refused_never_sent_as_its_hole(
         "{error:?}"
     );
     assert!(node.publisher.state.lock().steps.is_empty());
-}
-
-/// A local node over a sparse ext4 base of the disk's size, and its snapshot.
-fn snapshot_over_ext4(dir: &std::path::Path) -> (FakeNode, ArtifactId) {
-    let base = dir.join("base.ext4");
-    let file = std::fs::File::create(&base).unwrap();
-    file.set_len(1_024 << 20).unwrap();
-    let mut superblock = [0u8; 1024];
-    superblock[0x18] = 2;
-    superblock[0x38..0x3a].copy_from_slice(&0xEF53u16.to_le_bytes());
-    std::os::unix::fs::FileExt::write_all_at(&file, &superblock, 1024).unwrap();
-    let node = local_node_over(Some(&base));
-    let artifact = snapshot(&node);
-    (node, artifact)
-}
-
-/// Encodes the drive the publication would plan of `artifact` into the node's store, its first
-/// reads `recorded`, and names it as the recorder's chain of the drive. Answers the chain.
-fn record_disk(
-    node: &FakeNode,
-    artifact: ArtifactId,
-    recorded: &[[u64; 2]],
-) -> agentrun_identity::ChainIdentity {
-    let engine = node.engine();
-    let checkpoint = crate::entry::create::load_checkpoint(&engine.core, &artifact).unwrap();
-    let directory = std::path::Path::new(&checkpoint.directory);
-    let (drive, local) = super::local_drive(&engine.core, &checkpoint, |file| {
-        std::fs::metadata(directory.join(file))
-            .ok()
-            .map(|meta| meta.len())
-    })
-    .expect("a drive the publication plans");
-    let agentrun_publication::DiskBase::Image(base) = &local.base else {
-        panic!("a drive over its image");
-    };
-    let store = crate::entry::maintenance::publication_store(&node.settings).unwrap();
-    let stop = agentrun_publication::Stop::new();
-    let encoded = agentrun_publication::disk::DiskEncoder {
-        store: &store,
-        compression: local.compression,
-        tenant: artifact.tenant(),
-        producer: "agentrun-test 1",
-        stop: &stop,
-    }
-    .local_named(
-        agentrun_publication::disk::LocalBase::Image(base),
-        &local.deltas,
-        true,
-    )
-    .unwrap();
-    let recorded: Vec<agentrun_artifact_format::Extent> = recorded
-        .iter()
-        .map(|&[offset, length]| agentrun_artifact_format::Extent { offset, length })
-        .collect();
-    let chain =
-        agentrun_publication::disk::with_prefetch(&store, encoded.document.identity(), &recorded)
-            .unwrap()
-            .document
-            .identity();
-    engine
-        .store()
-        .node()
-        .write(agentrun_node_store::WriterUse::Metadata, |txn| {
-            txn.put_metadata(
-                &crate::entry::recorder::recorded_disk_key(artifact),
-                &format!("{drive} {chain}"),
-            )
-        })
-        .unwrap();
-    chain
-}
-
-#[test]
-fn a_drive_whose_first_reads_the_recorder_kept_is_published_as_its_sealed_chain() {
-    let dir = tempfile::tempdir().unwrap();
-    let (node, artifact) = snapshot_over_ext4(dir.path());
-    let chain = record_disk(&node, artifact, &[[8192, 4096], [0, 4096]]);
-    let engine = node.engine();
-    engine
-        .ensure_publication(order(artifact, OperationId::new_create()))
-        .unwrap();
-    engine.turn_publication(artifact).unwrap();
-    let steps = node.publisher.state.lock().steps.clone();
-    let plan = steps.iter().find_map(disk_plan).expect("a disk plan");
-    assert_eq!(plan["sealed"]["chain"], chain.to_string(), "{plan}");
-    let file = plan["sealed"]["file"].as_str().unwrap();
-    assert!(
-        file.starts_with("drive-") && file.ends_with(".img"),
-        "{plan}"
-    );
-}
-
-#[test]
-fn a_recorded_drive_chain_the_store_no_longer_holds_is_encoded_again() {
-    let dir = tempfile::tempdir().unwrap();
-    let (node, artifact) = snapshot_over_ext4(dir.path());
-    let chain = record_disk(&node, artifact, &[[0, 4096]]);
-    // Its document is gone from the store.
-    let store = crate::entry::maintenance::publication_store(&node.settings).unwrap();
-    std::fs::remove_file(
-        store.object_path(&agentrun_artifact_format::ObjectName::Content(
-            agentrun_identity::ObjectDigest::from_bytes(*chain.as_bytes()),
-        )),
-    )
-    .unwrap();
-    let engine = node.engine();
-    engine
-        .ensure_publication(order(artifact, OperationId::new_create()))
-        .unwrap();
-    engine.turn_publication(artifact).unwrap();
-    let steps = node.publisher.state.lock().steps.clone();
-    let plan = steps.iter().find_map(disk_plan).expect("a disk plan");
-    assert!(plan["local"].is_object(), "{plan}");
-    assert!(plan["local"].get("recorded").is_none(), "{plan}");
 }
 
 #[test]

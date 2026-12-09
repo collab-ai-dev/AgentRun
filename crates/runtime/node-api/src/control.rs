@@ -486,16 +486,28 @@ pub(crate) fn start_workload<D: Driver + 'static>(
                     what: "a published snapshot",
                 })?;
             // The checkpoint lies over its template's images and tools image: a node that does
-            // not hold the template pulls it next, within the start's budget.
+            // not hold the template holds its tools image and maps each image from the device
+            // that serves it while the template's pull runs in the background, where it serves
+            // the images; otherwise it pulls the template first, within the start's budget.
             let mut create = create;
+            let mut remote = remote;
             if let Some(template) = template {
                 let reference = template.artifact_id.clone();
                 let left = create.budget.saturating_sub(started.elapsed());
                 if let Some(pull) =
                     registered_pull(engine, resolver, &template, &reference, left, None)?
                 {
-                    engine
-                        .pull_for_restore(&pull, create.budget.saturating_sub(started.elapsed()))?;
+                    let left = create.budget.saturating_sub(started.elapsed());
+                    if engine.serve_images_for_restore(
+                        &pull,
+                        remote.served.as_mut(),
+                        &options,
+                        left,
+                    )? {
+                        engine.pull_in_background(pull, crate::distribution::PULL_BUDGET);
+                    } else {
+                        engine.pull_for_restore(&pull, left)?;
+                    }
                     create.budget = create.budget.saturating_sub(started.elapsed());
                     if create.budget.is_zero() {
                         return Err(NodeApiError::from(
@@ -2428,7 +2440,8 @@ async fn template_targets<D: Driver + 'static>(
             &templates,
             &node_class(&shared),
         );
-        // A node with a durable origin and a remote disk plane pulls its targets ahead.
+        // A node with a durable origin and a remote disk plane holds its targets ahead: at
+        // their head or whole, as their level asks.
         if let Some(resolver) = &shared.settings.resolver
             && !shared.settings.origins.is_empty()
             && shared
@@ -2436,8 +2449,11 @@ async fn template_targets<D: Driver + 'static>(
                 .root_realizations
                 .contains(&internal::RootfsRealization::Served)
         {
-            let puller =
-                crate::distribution::EnginePuller::new(shared.engine.clone(), Arc::clone(resolver));
+            let puller = crate::distribution::EnginePuller::new(
+                shared.engine.clone(),
+                Arc::clone(resolver),
+                Some(Arc::clone(&shared.startups)),
+            );
             shared.templates.push(Arc::new(puller), &templates);
         }
         Ok(json(StatusCode::OK, &answer))

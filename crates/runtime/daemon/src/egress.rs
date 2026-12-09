@@ -9,12 +9,13 @@
 //! supervisor ([`agentrun_node::egress::EgressSupervisor`]) starts its groups through
 //! [`UnitLauncher`], which renders each group's unit and starts it with [`SystemdRun`];
 //! [`retain`] keeps the installed executable once by its digest and snapshots the worker's
-//! settings as a version.
+//! settings as a version; [`first_group`] gives a starting node a place for a networked create
+//! before it is ready.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agentrun_egress::{
     AuditLog, Denials, HubBinder, Resolver, Worker, WorkerIdentity, WorkerSettings, version_digest,
@@ -626,15 +627,12 @@ pub fn retain(
     Ok(agentrun_node::egress::WorkerVersion { version, binary })
 }
 
-/// The supervisor of a node with native networking: its groups taken back, the installed
-/// executable `source` retained and offered as a version.
-pub fn supervisor(
+fn new_supervisor(
     configuration: &NodeConfiguration,
-    source: &Path,
     launcher: Arc<dyn agentrun_node::egress::WorkerLauncher>,
 ) -> agentrun_node::egress::EgressSupervisor {
     let workers = &configuration.network.native.workers;
-    let supervisor = agentrun_node::egress::EgressSupervisor::new(
+    agentrun_node::egress::EgressSupervisor::new(
         workers_dir(&configuration.node.system_dir),
         agentrun_node::egress::SupervisorSettings {
             max_executions: usize::try_from(workers.max_executions).unwrap_or(usize::MAX),
@@ -645,14 +643,79 @@ pub fn supervisor(
             .unwrap_or(usize::MAX),
         },
         launcher,
-    );
+    )
+}
+
+/// What a start did to have a place for a networked create before the node is ready.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FirstGroup {
+    /// The groups an earlier process recorded, taken back.
+    pub taken: usize,
+    /// Whether a group was started; else a version taken back had a place.
+    pub started: bool,
+    /// How long retaining the installed executable took.
+    pub retained: Duration,
+    /// How long the whole preparation took.
+    pub took: Duration,
+}
+
+/// The supervisor of a node with native networking, ready for a networked create before the
+/// node is: its groups taken back, the installed executable `source` retained and offered, and,
+/// where no version taken back has a place, one group of the candidate started, which makes the
+/// candidate active. The other spare groups are left to the background, off the start's path.
+///
+/// Refused where no version takes an execution after that (the group did not start, the
+/// executable was not retained, or the process bound is reached): such a node would take
+/// networked creates it can only fail. A failed candidate is remembered by this process only,
+/// so the start the service manager makes next offers it again; a node that holds networked
+/// sandboxes took their groups back and never waits here.
+pub fn first_group(
+    configuration: &NodeConfiguration,
+    source: &Path,
+    launcher: Arc<dyn agentrun_node::egress::WorkerLauncher>,
+) -> Result<(agentrun_node::egress::EgressSupervisor, FirstGroup)> {
+    let began = Instant::now();
+    let supervisor = new_supervisor(configuration, launcher);
     let taken = supervisor.recover();
-    tracing::info!(taken, "the egress worker groups are taken back");
-    match retain(configuration, source) {
-        Ok(version) => supervisor.offer_version(version),
-        Err(error) => tracing::warn!(%error, "the worker executable is not retained"),
+    let not_retained = match retain(configuration, source) {
+        Ok(version) => {
+            supervisor.offer_version(version);
+            None
+        }
+        Err(error) => Some(error),
+    };
+    let retained = began.elapsed();
+    let started = if supervisor.has_place() {
+        false
+    } else {
+        supervisor
+            .prepare()
+            .map_err(|error| DaemonError::component("start the first egress worker group", error))?
+    };
+    if !supervisor.has_place() {
+        return Err(not_retained.unwrap_or_else(|| {
+            DaemonError::refused(
+                "no egress worker group can take an execution: network.native.workers.max_processes is reached",
+            )
+        }));
     }
-    supervisor
+    if let Some(error) = not_retained {
+        tracing::warn!(%error, "the worker executable is not retained: the groups taken back serve");
+    }
+    let first = FirstGroup {
+        taken,
+        started,
+        retained,
+        took: began.elapsed(),
+    };
+    tracing::info!(
+        taken,
+        started,
+        retain_ms = u64::try_from(first.retained.as_millis()).unwrap_or(u64::MAX),
+        took_ms = u64::try_from(first.took.as_millis()).unwrap_or(u64::MAX),
+        "an egress worker group takes executions"
+    );
+    Ok((supervisor, first))
 }
 
 #[cfg(test)]

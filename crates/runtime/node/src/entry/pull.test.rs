@@ -9,7 +9,7 @@ use agentrun_node_store::NodeState;
 
 use super::TemplateDisk;
 use crate::EngineError;
-use crate::subsystems::{RemoteFile, StartAssembly};
+use crate::subsystems::{RemoteFile, StartAssembly, chain_documents};
 use crate::testing::{FakeNode, sandbox};
 
 const PULLED: &str = "t0a1b2c3/pulled:1";
@@ -359,5 +359,340 @@ fn a_restore_s_template_of_another_origin_is_infeasible() {
             RefusalCode::NodeInfeasible,
             Some(RefusalSubject::Origin("origin-2".to_owned()))
         )
+    );
+}
+
+/// A template a restore stands on whose image's chain is `image`, pinning the tools image
+/// `tools` the fake origin holds: answers the pull and the image's one layer.
+fn served_pull(
+    node: &FakeNode,
+    image: &str,
+    tools: &[u8],
+) -> (
+    crate::TemplatePull,
+    crate::entry::registered::PoolPin,
+    String,
+) {
+    let path = node.dir.path().join("origin-tools");
+    std::fs::write(&path, tools).unwrap();
+    let pin = crate::entry::registered::PoolPin {
+        digest: agentrun_identity::ObjectDigest::of_bytes(tools),
+        size: u64::try_from(tools.len()).unwrap(),
+        copy: None,
+    };
+    node.remote.objects.lock().insert(pin.key(), path);
+    let layer = agentrun_artifact_format::DiskChainDocument::decode(image.as_bytes())
+        .unwrap()
+        .lowers[0]
+        .name
+        .to_string();
+    let mut pull = node.template_pull(PULLED, ORIGIN, TemplateDisk::Holes);
+    pull.images = vec![image.as_bytes().to_vec()];
+    pull.pool = vec![pin.clone()];
+    (pull, pin, layer)
+}
+
+fn empty_closure() -> crate::subsystems::ServedClosure {
+    crate::subsystems::ServedClosure {
+        source: "sha256:source".to_owned(),
+        artifact: None,
+        grants: Vec::new(),
+        memory: None,
+        disks: Vec::new(),
+        images: Vec::new(),
+        image_reads: None,
+    }
+}
+
+/// A restore over a template the node does not hold, which can map the template's images from
+/// the remote process's devices, holds the template's tools image alone ahead of its start: it
+/// names each image's chain and the copy of each layer in its closure, and the node is told the
+/// chain, but no layer is fetched nor any image decoded. A second restore fetches nothing.
+#[test]
+fn a_restore_that_serves_its_template_s_images_holds_the_tools_image_alone() {
+    let node = FakeNode::served();
+    let image = crate::testing::image_chain(b"image");
+    let (mut pull, pin, layer) = served_pull(&node, &image, b"tools image");
+    let copy = agentrun_identity::CopyId::new_v7();
+    pull.copies.insert(layer.clone(), copy.to_string());
+    let engine = node.engine();
+    let mut served = empty_closure();
+    assert!(
+        engine
+            .serve_images_for_restore(
+                &pull,
+                Some(&mut served),
+                &crate::StartOptions::default(),
+                Duration::from_secs(5),
+            )
+            .unwrap()
+    );
+    assert_eq!(
+        served.images,
+        vec![crate::subsystems::ServedImage {
+            manifest: image.clone(),
+            grants: vec![agentrun_node_channel::records::backing::Grant { blob: layer, copy }],
+        }]
+    );
+    // The tools image alone is fetched, into the pool.
+    let data = node.settings.data_dir.clone();
+    assert_eq!(node.remote.fetches.load(Ordering::SeqCst), 1);
+    assert_eq!(std::fs::read(pin.path(&data)).unwrap(), b"tools image");
+    // The node is told the image's chain, and neither decodes it nor holds the template.
+    let document = agentrun_artifact_format::DiskChainDocument::decode(image.as_bytes()).unwrap();
+    let assembly = *document.assembly_digest().as_bytes();
+    assert!(crate::subsystems::chain_documents::told(&data, &assembly).is_some());
+    assert!(!crate::subsystems::chain_documents::decoded_image(&data, &assembly).exists());
+    assert!(!engine.holds_template(PULLED));
+    let leftovers: Vec<_> = std::fs::read_dir(data.join("decoded"))
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name())
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+    // A second restore holds the tools image already: nothing is fetched again.
+    let mut again = empty_closure();
+    assert!(
+        engine
+            .serve_images_for_restore(
+                &pull,
+                Some(&mut again),
+                &crate::StartOptions::default(),
+                Duration::from_secs(5),
+            )
+            .unwrap()
+    );
+    assert_eq!(again.images, served.images);
+    assert_eq!(node.remote.fetches.load(Ordering::SeqCst), 1);
+}
+
+/// A restore that cannot map its template's images from served devices waits for the pull and
+/// holds nothing ahead of it: a start that allows no served root, a node that serves no roots, a
+/// pmem node whose VMM maps no served device as pmem, or a layer of no known copy.
+#[test]
+fn a_restore_that_cannot_serve_its_template_s_images_holds_nothing_ahead_of_the_pull() {
+    let image = crate::testing::image_chain(b"image");
+    let answer = |node: &FakeNode, copied: bool, options: crate::StartOptions| {
+        let (mut pull, _, layer) = served_pull(node, &image, b"tools image");
+        if copied {
+            pull.copies
+                .insert(layer, agentrun_identity::CopyId::new_v7().to_string());
+        }
+        let mut served = empty_closure();
+        let answer = node
+            .engine()
+            .serve_images_for_restore(&pull, Some(&mut served), &options, Duration::from_secs(5))
+            .unwrap();
+        assert!(served.images.is_empty());
+        assert_eq!(node.remote.fetches.load(Ordering::SeqCst), 0);
+        answer
+    };
+    let assembled = crate::StartOptions {
+        roots: crate::RootSet {
+            served: false,
+            assembled: true,
+        },
+        ..crate::StartOptions::default()
+    };
+    assert!(!answer(&FakeNode::served(), true, assembled));
+    assert!(!answer(
+        &FakeNode::local(),
+        true,
+        crate::StartOptions::default()
+    ));
+    assert!(!answer(
+        &FakeNode::served(),
+        false,
+        crate::StartOptions::default()
+    ));
+    let pmem = FakeNode::served_with(|settings| settings.lower_dax = true);
+    assert!(!answer(&pmem, true, crate::StartOptions::default()));
+    let proved = FakeNode::served_with(|settings| {
+        settings.lower_dax = true;
+        settings.served_pmem_images = true;
+    });
+    let (mut pull, _, layer) = served_pull(&proved, &image, b"tools image");
+    pull.copies
+        .insert(layer, agentrun_identity::CopyId::new_v7().to_string());
+    assert!(
+        proved
+            .engine()
+            .serve_images_for_restore(
+                &pull,
+                Some(&mut empty_closure()),
+                &crate::StartOptions::default(),
+                Duration::from_secs(5),
+            )
+            .unwrap()
+    );
+    // No closure served by a backing: the checkpoint is laid out from local files.
+    assert!(
+        !FakeNode::served()
+            .engine()
+            .serve_images_for_restore(
+                &pull,
+                None,
+                &crate::StartOptions::default(),
+                Duration::from_secs(5),
+            )
+            .unwrap()
+    );
+}
+
+/// A template a restore maps from served devices is pulled on a thread of its own, once while
+/// its pull runs: the node holds it once the pull lands, and the next restore pulls nothing.
+#[test]
+fn a_template_pulled_in_the_background_is_held_once_its_pull_lands() {
+    let node = FakeNode::served();
+    let (disk, _) = node.publish_chain(1 << 30, 1, false);
+    let pull = node.template_pull(
+        PULLED,
+        ORIGIN,
+        TemplateDisk::Chain {
+            document: disk.document,
+        },
+    );
+    *node.remote.delay.lock() = Duration::from_millis(200);
+    let engine = node.engine();
+    engine.pull_in_background(pull.clone(), Duration::from_secs(10));
+    // A second restore while the pull runs starts no other.
+    assert!(engine.core.pulls.background.lock().contains(PULLED));
+    engine.pull_in_background(pull.clone(), Duration::from_secs(10));
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    while !engine.core.pulls.background.lock().is_empty() {
+        assert!(
+            std::time::Instant::now() < until,
+            "the background pull did not land"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(engine.holds_template(PULLED));
+    assert_eq!(node.remote.fetches.load(Ordering::SeqCst), 1);
+    // The template is held: a restore over it pulls nothing and maps its decoded files.
+    let mut served = empty_closure();
+    assert!(
+        !engine
+            .serve_images_for_restore(
+                &pull,
+                Some(&mut served),
+                &crate::StartOptions::default(),
+                Duration::from_secs(5),
+            )
+            .unwrap()
+    );
+    engine
+        .pull_for_restore(&pull, Duration::from_secs(5))
+        .unwrap();
+    assert_eq!(node.remote.fetches.load(Ordering::SeqCst), 1);
+}
+
+/// A template held at its head holds its record apart from the templates the node holds whole,
+/// the tools files it pins and its images' chains, and decodes nothing: no start resolves it.
+/// Pulled whole, it is no longer held at its head; let go, it is held no more; a restart reads
+/// the record again.
+#[test]
+fn a_template_held_at_its_head_holds_its_record_tools_and_chains_and_decodes_nothing() {
+    let node = FakeNode::served();
+    let image = crate::testing::image_chain(b"image");
+    let (mut pull, pin, layer) = served_pull(&node, &image, b"tools image");
+    pull.copies
+        .insert(layer, agentrun_identity::CopyId::new_v7().to_string());
+    let engine = node.engine();
+    assert!(
+        engine
+            .hold_template_head(&pull, "sha256:manifest", Duration::from_secs(5))
+            .unwrap()
+    );
+    assert!(engine.holds_template_head(PULLED));
+    assert!(!engine.holds_template(PULLED), "no start resolves it");
+    assert!(pin.path(node.dir.path()).exists());
+    assert_eq!(
+        node.remote.fetches.load(Ordering::SeqCst),
+        1,
+        "the tools image alone"
+    );
+    let document = agentrun_artifact_format::DiskChainDocument::decode(image.as_bytes()).unwrap();
+    let assembly = *document.assembly_digest().as_bytes();
+    assert!(chain_documents::told(node.dir.path(), &assembly).is_some());
+    assert!(!chain_documents::decoded_image(node.dir.path(), &assembly).exists());
+    let local = node.local.as_ref().unwrap();
+    let heads = local.template_heads();
+    assert_eq!(heads.len(), 1);
+    assert_eq!(heads[0].template.reference, PULLED);
+    assert_eq!(heads[0].head.source, "sha256:manifest");
+    assert_eq!(
+        heads[0].head.images,
+        vec![chain_documents::assembly_text(&assembly)]
+    );
+    // A restart reads the record again.
+    let reopened = crate::subsystems::LocalAssembly::open(crate::subsystems::LocalSettings::new(
+        node.dir.path(),
+        node.dir.path().join("templates"),
+        crate::testing::MEMORY_FILE,
+    ))
+    .unwrap();
+    assert_eq!(reopened.template_heads(), heads);
+    // Pulled whole, it is held whole only.
+    local.install_pulled(&pull.template, None).unwrap();
+    assert!(engine.holds_template(PULLED));
+    assert!(local.template_heads().is_empty());
+    assert!(
+        engine.holds_template_head(PULLED),
+        "held whole is held at its head too"
+    );
+    // A template the push no longer names is let go.
+    let other = node.engine();
+    let mut second = pull.clone();
+    second.template.reference = "t0a1b2c3/second:1".to_owned();
+    assert!(
+        other
+            .hold_template_head(&second, "sha256:manifest", Duration::from_secs(5))
+            .unwrap()
+    );
+    assert_eq!(
+        engine.let_go_template_heads(&|reference| reference == PULLED),
+        1
+    );
+    assert!(!engine.holds_template_head("t0a1b2c3/second:1"));
+}
+
+/// A template a restore would wait for the pull of is not held at its head: the node holds
+/// nothing of it, and the caller pulls it whole.
+#[test]
+fn a_template_whose_images_a_restore_cannot_serve_is_not_held_at_its_head() {
+    let image = crate::testing::image_chain(b"image");
+    let answer = |node: &FakeNode, copied: bool, images: bool| {
+        let (mut pull, _, layer) = served_pull(node, &image, b"tools image");
+        if copied {
+            pull.copies
+                .insert(layer, agentrun_identity::CopyId::new_v7().to_string());
+        }
+        if !images {
+            pull.images.clear();
+        }
+        let held = node
+            .engine()
+            .hold_template_head(&pull, "sha256:manifest", Duration::from_secs(5))
+            .unwrap();
+        assert!(!node.engine().holds_template_head(PULLED));
+        assert_eq!(node.remote.fetches.load(Ordering::SeqCst), 0);
+        held
+    };
+    assert!(
+        !answer(&FakeNode::local(), true, true),
+        "a node that serves no roots"
+    );
+    assert!(
+        !answer(&FakeNode::served(), false, true),
+        "a layer of no known copy"
+    );
+    assert!(
+        !answer(&FakeNode::served(), true, false),
+        "a template with no image"
+    );
+    let pmem = FakeNode::served_with(|settings| settings.lower_dax = true);
+    assert!(
+        !answer(&pmem, true, true),
+        "pmem images no served device maps"
     );
 }

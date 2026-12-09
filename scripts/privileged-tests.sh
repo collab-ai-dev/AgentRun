@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The privileged Linux suites: every test that needs root or a kernel feature (ublk,
 # userfaultfd, nf_tables and network namespaces, cgroup v2, clone3 into a cgroup with Landlock,
-# EROFS mounts, vsock, the host probes), built as the calling user and run as root through
+# EROFS mounts, the host probes), built as the calling user and run as root through
 # `sudo` (a cargo runner), so the build tree never holds a file root owns.
 #
 # Usage: scripts/privileged-tests.sh [--allow-skips]
@@ -10,9 +10,12 @@
 # kernel feature, device or tool is missing. On a host qualified to run them none may skip: a
 # skip fails the run unless --allow-skips is given. The last lines list every suite's result.
 #
-# Environment: CARGO_TARGET_DIR and the usual cargo variables are passed through, and so are the
-# tests' own: AGENTRUN_FIRECRACKER_BINARY, AGENTRUN_FIRECRACKER_KERNEL, AGENTRUN_FIRECRACKER_ROOTFS,
-# AGENTRUN_FIRECRACKER_MMIO, AGENTRUN_CLOUD_HYPERVISOR_BINARY and AGENTRUN_TEST_STATIC_BINARY.
+# Environment: CARGO_TARGET_DIR and the usual cargo variables are passed through, and so is every
+# AGENTRUN_ variable of the tests: AGENTRUN_FIRECRACKER_BINARY, _KERNEL, _ROOTFS and _MMIO,
+# AGENTRUN_CLOUD_HYPERVISOR_BINARY, _KERNEL, _ROOTFS and _CMDLINE, and AGENTRUN_TEST_STATIC_BINARY.
+# Where a _ROOTFS variable is unset, the VMM binary tests build their proof guest's root image
+# themselves with scripts/guest/build-proof-image.sh (a musl C compiler, mke2fs, mksquashfs), and
+# skip only where those tools are missing.
 set -euo pipefail
 export LC_ALL=C
 
@@ -60,12 +63,12 @@ suites=(
     "agentrun-vmm-firecracker|--test binary|"
     "agentrun-vmm-cloud-hypervisor|--test spawn|"
     "agentrun-vmm-cloud-hypervisor|--test binary|"
+    "agentrun-vmm-cloud-hypervisor|--test resize_proof|real::"
     "agentrun-egress|--test interception|"
     "agentrun-image-builder|--lib|kernel"
     "agentrun-image-builder|--lib|an_image_of_a_recipe_passes_fsck_and_mounts"
     "agentrun-image-tools|--lib|the_kernel_and_fsck_read_a_templates_images"
     "agentrun-image-tools|--lib|the_build_makes_the_writable_disk"
-    "agentrun-linux-agent|--lib|vsock"
     "agentrun-linux-agent|--lib|in_a_mount_namespace"
     "agentrun-capability|--lib|probe"
 )

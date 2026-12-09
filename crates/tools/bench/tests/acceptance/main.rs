@@ -23,6 +23,7 @@ mod raw;
 mod real;
 mod rest;
 mod runner;
+mod slot;
 mod steps;
 
 /// With `AGENTRUN_ACCEPTANCE_LOG` set (an env filter such as `info`), every process's log goes

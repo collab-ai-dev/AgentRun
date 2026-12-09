@@ -14,6 +14,7 @@
 
 mod capacity;
 mod config;
+mod cpu;
 mod error;
 mod lifecycle;
 mod network;
@@ -32,6 +33,7 @@ pub use config::{
     ControlSection, DEFAULT_PATH, DevProfile, NetSection, NodeConfiguration, RemoteSection,
     SUN_PATH_MAX, StandaloneTenant, TokenSource, VM_SOCKET_SUFFIX_MAX,
 };
+pub use cpu::{CPU_TEMPLATES_MAX, CpuTemplateSettings};
 pub use error::{NodeConfigError, Result, Violation, Violations};
 pub use lifecycle::{
     BEST_EFFORT_RECLAIM_MIN_AGE_MS, ClassLimits, ClassSettings, ClassesSettings, Compression,

@@ -77,7 +77,15 @@ fn the_control_process_takes_inventory_after_it_serves_and_probes_before_its_dri
     assert!(at("prepare the VMM driver") < at("build the engine and the mount plane"));
     assert!(at("bind the control listener and send READY=1") < at("take inventory"));
     assert!(at("take inventory") < at("start the background loops"));
-    assert_eq!(order.len(), 27);
+    // A networked create finds an egress worker group from the moment the node is ready.
+    assert!(
+        at("build the engine and the mount plane") < at("prepare the first egress worker group")
+    );
+    assert!(
+        at("prepare the first egress worker group")
+            < at("bind the control listener and send READY=1")
+    );
+    assert_eq!(order.len(), 28);
 }
 
 #[test]

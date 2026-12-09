@@ -110,6 +110,11 @@ pub(crate) struct VmInner {
     pub process: Arc<dyn VmmProcess>,
     pub memory_max: Option<File>,
     pub account: Option<VmmAccount>,
+    /// The VM's delta directory, which its VMM's ruleset grants: its writers' chain directory,
+    /// else the VMM's own directory its start kept. A capture lends the VMM its outputs in its
+    /// `capture/`, and a restore links its checkpoint's files into it, on the checkpoint's
+    /// filesystem. `None` for an adopted VM with no writer.
+    pub delta_dir: Option<PathBuf>,
     pub api: Mutex<ApiClient>,
     pub state: Mutex<VmState>,
     /// Whether the run directory went and the leaf was retired.

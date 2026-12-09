@@ -38,13 +38,6 @@ fn content_key(text: &str) -> String {
     hex::encode(Sha256::digest(text.as_bytes()))
 }
 
-/// What a name row holds besides its level.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct NameBody {
-    flat_disk: bool,
-    flat_memory: bool,
-}
-
 /// What a version row holds.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct VersionBody {
@@ -185,13 +178,12 @@ fn complete(tx: &mut dyn Tx, v: &Version) -> Result<StoreTemplateRecord> {
         &[Value::text(&owner), Value::text(&name)],
         Lock::None,
     )? {
-        let body: NameBody = from_json("template name", row.text("body")?)?;
         record.distribution = row
             .opt_text("distribution_level")?
             .map(level_of)
             .transpose()?;
-        record.flat_disk = body.flat_disk;
-        record.flat_memory = body.flat_memory;
+        record.flat_disk = row.int("flat_disk")? != 0;
+        record.flat_memory = row.int("flat_memory")? != 0;
     }
     let startups = tx.select(
         &Select::from(Table::TemplateStartups)
@@ -649,7 +641,8 @@ pub fn register(tx: &mut dyn Tx, request: &StoreTemplateRegistration) -> Result<
                 name_key[0].clone(),
                 name_key[1].clone(),
                 Value::opt_text(level),
-                Value::text(to_json("template name", &NameBody::default())?),
+                Value::Int(0),
+                Value::Int(0),
             ],
         )?)?;
     }
@@ -993,7 +986,8 @@ pub fn distributed(tx: &mut dyn Tx) -> Result<StoreDistributedTemplates> {
     for row in &rows {
         let owner = row.text("owner")?.to_owned();
         let name = row.text("name")?.to_owned();
-        let body: NameBody = from_json("template name", row.text("body")?)?;
+        let flat_disk = row.int("flat_disk")? != 0;
+        let flat_memory = row.int("flat_memory")? != 0;
         let Some(level) = row
             .opt_text("distribution_level")?
             .map(level_of)
@@ -1035,8 +1029,8 @@ pub fn distributed(tx: &mut dyn Tx) -> Result<StoreDistributedTemplates> {
             backend: record.backend,
             startups,
             level,
-            flat_disk: body.flat_disk,
-            flat_memory: body.flat_memory,
+            flat_disk,
+            flat_memory,
             tools: record.tools.as_ref().map(|t| t.image.clone()),
             kernel: record.tools.as_ref().and_then(|t| t.kernel.clone()),
             durable_location: record.durable_location.clone(),
@@ -1047,13 +1041,34 @@ pub fn distributed(tx: &mut dyn Tx) -> Result<StoreDistributedTemplates> {
     Ok(StoreDistributedTemplates { templates: out })
 }
 
-/// Asks nodes to hold a name's latest version at a level, or stops asking.
+/// Asks nodes to hold a name's latest version at a level, or stops asking. A settled form is
+/// refused at a level that does not hold what it is made from: a laid-out disk below `disk`,
+/// flat memory below `full`.
 pub fn distribute(
     tx: &mut dyn Tx,
     owner: &str,
     name: &str,
     request: &StoreTemplateDistribution,
 ) -> Result<StoreTemplateRecord> {
+    if request.flat_disk
+        && !matches!(
+            request.distribution,
+            Some(DistributionLevel::Disk | DistributionLevel::Full)
+        )
+    {
+        return refuse(
+            Refusal::InvalidRequest,
+            "a laid-out disk is asked only at the disk and full levels, which hold every layer it \
+             is laid out from",
+        );
+    }
+    if request.flat_memory && !matches!(request.distribution, Some(DistributionLevel::Full)) {
+        return refuse(
+            Refusal::InvalidRequest,
+            "flat memory is asked only at the full level, which holds every generation of the \
+             memory a flat image is decoded from",
+        );
+    }
     if request.reader != owner {
         return refuse(Refusal::NotFound, format!("no template {owner}/{name}"));
     }
@@ -1076,11 +1091,8 @@ pub fn distribute(
     } else {
         row.set("distribution_level", Value::Null)?;
     }
-    let body = NameBody {
-        flat_disk: request.flat_disk,
-        flat_memory: request.flat_memory,
-    };
-    row.set("body", to_json("template name", &body)?)?;
+    row.set("flat_disk", Value::Int(i64::from(request.flat_disk)))?;
+    row.set("flat_memory", Value::Int(i64::from(request.flat_memory)))?;
     tx.update(&row)?;
     mark(tx, owner, name)?;
     read(tx, Some(owner), owner, name, None)

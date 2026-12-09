@@ -199,7 +199,9 @@ impl Pin {
 
     /// Keeps the served device a chain in `from` stands on for the pin: a link of its
     /// descriptor `descriptor` (the lease the serving process keeps the device by) and, under
-    /// the alias the descriptor names, a symlink to the same device node. Answers the alias in
+    /// the alias the descriptor names, the same device: a link of the alias where it is a node
+    /// of the device (which a jailed VMM's start makes it), else a symlink to the node it links.
+    /// Either way the pin names nothing that goes with the VM's directory. Answers the alias in
     /// the pin, which reads as the device.
     pub fn keep_device(&self, from: &Path, descriptor: &str) -> Result<PathBuf> {
         check_name(descriptor)?;
@@ -210,16 +212,30 @@ impl Pin {
         })?;
         let alias = DeviceDescriptor::decode(&bytes).context(FormatSnafu)?.name;
         let named = from.join(&alias);
-        let node = from.join(fs::read_link(&named).context(IoSnafu {
-            op: "read a served device's alias",
-            path: &named,
-        })?);
+        let linked = fs::symlink_metadata(&named)
+            .context(IoSnafu {
+                op: "read a served device's alias",
+                path: &named,
+            })?
+            .file_type()
+            .is_symlink();
+        let node = if linked {
+            Some(from.join(fs::read_link(&named).context(IoSnafu {
+                op: "read a served device's alias",
+                path: &named,
+            })?))
+        } else {
+            None
+        };
         link_once(&path, &self.dir.join(descriptor))?;
         let kept = self.dir.join(&alias);
-        std::os::unix::fs::symlink(&node, &kept).context(IoSnafu {
-            op: "name a pinned device",
-            path: &kept,
-        })?;
+        match node {
+            Some(node) => std::os::unix::fs::symlink(&node, &kept).context(IoSnafu {
+                op: "name a pinned device",
+                path: &kept,
+            })?,
+            None => link_once(&named, &kept)?,
+        }
         Ok(kept)
     }
 

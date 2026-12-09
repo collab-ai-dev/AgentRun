@@ -20,7 +20,8 @@ impl<D: Driver + 'static> Engine<D> {
     /// through ended, or stopped answering while its remote process served. A `running` row
     /// of that run ends with `backing_lost`; the keeper takes the VM's handle before the kill,
     /// so its exit is not a death. Answers whether a run ended; a row that moved on, or names
-    /// another run, is left as it is.
+    /// another run, is left as it is. A run whose row does not run yet (a start or a restore
+    /// holds its lock) is left at once, not waited for: a later pass judges it once it runs.
     pub fn end_lost_backing(
         &self,
         sandbox: SandboxId,
@@ -28,11 +29,17 @@ impl<D: Driver + 'static> Engine<D> {
     ) -> crate::error::Result<bool> {
         let core = &self.core;
         core.check_alive()?;
+        let runs = |entry: &agentrun_node_store::SandboxEntry| {
+            entry.state == NodeState::Running && entry.record.execution_generation.0 == execution
+        };
+        if !core.row(&sandbox).is_some_and(|entry| runs(&entry)) {
+            return Ok(false);
+        }
         let _lock = core.lock(sandbox, Access::Recovery)?;
         let Some(entry) = core.row(&sandbox) else {
             return Ok(false);
         };
-        if entry.state != NodeState::Running || entry.record.execution_generation.0 != execution {
+        if !runs(&entry) {
             return Ok(false);
         }
         tracing::warn!(%sandbox, execution, "a backing was lost; its run ends");

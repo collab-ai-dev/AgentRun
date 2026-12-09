@@ -40,3 +40,4 @@ virtio-devices input::tests --features kvm
 virtio-devices seccomp_filters::input --features kvm
 vmm config::input --features kvm
 vmm vm_config::input --features kvm
+vmm memory_manager::capture::zero_pages --features kvm

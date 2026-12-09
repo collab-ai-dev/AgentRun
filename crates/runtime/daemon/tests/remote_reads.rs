@@ -520,6 +520,7 @@ fn a_cold_restore_stands_on_the_remote_process_devices() {
             boot_hint: Vec::new(),
             held_base: None,
             lowers: Vec::new(),
+            image_reads: None,
             device_root: None,
         })
         .unwrap();

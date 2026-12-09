@@ -9,8 +9,8 @@ use agentrun_artifact_format::ObjectName;
 use agentrun_identity::{ArtifactId, CopyId, SandboxId};
 
 use super::*;
-use crate::entry::holding::StartupHolding;
-use crate::subsystems::{ServedChain, TemplateHooks};
+use crate::entry::holding::{RootShape, StartupHolding};
+use crate::subsystems::{ServedChain, StartAssembly, TemplateHooks};
 use crate::testing::{FakeNode, memory_chain, tenant};
 
 /// A pushed chain: built on a node of its own, whose publication store's objects are what the
@@ -59,6 +59,8 @@ fn pushed_with(fills: &[u8]) -> Pushed {
                 document: ObjectDigest::from_bytes(*chain.as_bytes()),
             }),
             disks: Vec::new(),
+            images: Vec::new(),
+            image_reads: None,
         },
         objects,
     }
@@ -327,6 +329,39 @@ fn a_full_startup_s_chain_is_filled_whole_then_decoded_and_makes_no_job_after() 
     assert!(!store.join(data(0)).exists());
 }
 
+/// The disk guard gives up the sparse chunk cache's entries under pressure, least recently used
+/// first, and leaves an entry a reader holds; below the watermark it takes none.
+#[test]
+fn the_disk_guard_evicts_the_sparse_chunks_no_reader_holds() {
+    let (node, _) = hydrating_with(&BTreeMap::new(), |settings| {
+        settings.sparse_cache_dir = Some(settings.data_dir.join("sparse-chunks"));
+    });
+    let engine = node.engine();
+    let root = engine.core.settings.sparse_cache_dir.clone().unwrap();
+    let entry = |name: &str| {
+        let dir = root.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("data"), vec![7u8; 64 << 10]).unwrap();
+        fs::write(dir.join("records"), [0u8; 8]).unwrap();
+        fs::write(dir.join("lock"), b"").unwrap();
+        dir
+    };
+    let (old, held, new) = (
+        entry("sha256:old"),
+        entry("sha256:held"),
+        entry("sha256:new"),
+    );
+    let reader = fs::File::open(held.join("lock")).unwrap();
+    reader.try_lock_shared().unwrap();
+    assert_eq!(engine.guard_disk().sparse_evicted, 0);
+    node.disk.set(1 << 30, 0);
+    let report = engine.guard_disk();
+    assert_eq!(report.sparse_evicted, 2, "{report:?}");
+    assert!(report.sparse_evicted_bytes > 0, "{report:?}");
+    assert!(!old.exists() && !new.exists());
+    assert!(held.exists(), "a reader holds it");
+}
+
 #[test]
 fn a_startup_below_full_fills_only_its_head_and_one_built_here_nothing() {
     let pushed = pushed();
@@ -584,6 +619,8 @@ fn a_running_guest_s_served_disk_chain_is_filled_in_chain_order_for_its_tenant()
             .collect(),
         memory: None,
         disks: Vec::new(),
+        images: Vec::new(),
+        image_reads: None,
     });
     let id = crate::testing::sandbox();
     engine
@@ -1107,8 +1144,10 @@ fn a_job_that_waited_keeps_its_place_ahead_of_one_derived_before_it() {
     // A third checkpoint now derives ahead of the others; the first's whole job waited, so it
     // goes first, and the third's waits behind the second's.
     engine.hold_startups(vec![lay(&third), lay(&first), lay(&second)]);
+    *node.remote.fill_paused.lock() = true;
     let report = engine.hydrate();
     assert_eq!((report.complete, report.started, report.waiting), (3, 1, 2));
+    node.remote.release_fills();
     settled(engine);
     let keys: Vec<String> = node
         .remote
@@ -1241,4 +1280,498 @@ fn a_flat_disk_asked_of_a_checkpoint_with_a_disk_chain_is_not_settled() {
     held.flat.disk = false;
     engine.hold_startups(vec![held.clone()]);
     assert_eq!(engine.ready_startups(), vec![held.artifact]);
+}
+
+/// A hot node lays out the images a startup build recorded the first reads of: each image it was
+/// told the chain of and does not hold decoded makes a hot job of its own, warmed at the recorded
+/// reads and cut at the image cap, its layers read by the copies the template's push names.
+#[test]
+fn a_hot_checkpoint_s_recorded_images_are_warmed_unless_decoded_here() {
+    let pushed = pushed();
+    let (node, _) = hydrating_with(&pushed.objects, |settings| {
+        settings.hydration_hot_cap_bytes = 1 << 20;
+        settings.hydration_hot_image_cap_bytes = 2 << 20;
+        settings.hydration_hot_budget_bytes = 1 << 30;
+    });
+    let engine = node.engine();
+    let data_dir = node.settings.data_dir.clone();
+    // The template's image, as its pull told the node: a disk chain whose layers the origin holds.
+    let (drive, size) = node.template_drive();
+    let (image, _) = node.publish_chain(size, drive, false);
+    crate::subsystems::chain_documents::record(&data_dir, &image.document).unwrap();
+    let frozen = agentrun_artifact_format::DiskChainDocument::decode(&image.document).unwrap();
+    let identity = frozen.identity();
+    let copies: BTreeMap<String, String> = frozen
+        .document()
+        .lowers
+        .iter()
+        .map(|layer| (layer.name.to_string(), CopyId::new_v7().to_string()))
+        .collect();
+    let reads = vec![
+        agentrun_artifact_format::Extent {
+            offset: 8192,
+            length: 4096,
+        },
+        agentrun_artifact_format::Extent {
+            offset: 0,
+            length: 4096,
+        },
+    ];
+    let document = agentrun_artifact_format::ImageReads {
+        images: vec![
+            agentrun_artifact_format::ImageRecord {
+                image: identity,
+                reads: reads.clone(),
+            },
+            // An image the node was never told the chain of.
+            agentrun_artifact_format::ImageRecord {
+                image: ChainIdentity::from_bytes([9; 32]),
+                reads: reads.clone(),
+            },
+        ],
+    }
+    .freeze()
+    .unwrap();
+    let named = agentrun_artifact_format::SizedObject {
+        name: ObjectName::Content(document.digest()),
+        size: document.bytes().len() as u64,
+    };
+    publication_store(&node.settings)
+        .unwrap()
+        .write_object(&named.name, document.bytes())
+        .unwrap();
+    let mut held = engine
+        .lay_out_startup(
+            artifact(),
+            DistributionLevel::Hot,
+            Some(&pushed.served),
+            &[],
+        )
+        .unwrap();
+    let laid = engine.lay_out_startup_images(
+        &mut held,
+        Some(&(named, format!("objects/{}", named.name))),
+        &pushed.served.source,
+        &copies,
+    );
+    assert_eq!(
+        laid,
+        LaidImages {
+            warmed: 1,
+            decoded: 0,
+            unknown: 1,
+            unfit: 0,
+        }
+    );
+    let key = format!(
+        "hot-image-{}",
+        ObjectDigest::from_bytes(*identity.as_bytes())
+    );
+    assert!(key.starts_with("hot-image-sha256:"));
+    let jobs = derive(
+        &engine.core,
+        &Vec::new(),
+        &Vec::new(),
+        &[held.clone()],
+        tenant(),
+    );
+    let (_, job) = jobs.iter().find(|(_, job)| job.key == key).unwrap();
+    assert_eq!(job.kind, JobKind::Rootfs);
+    match job.hot.as_ref().unwrap() {
+        HotJob::Disk {
+            hint,
+            cap_bytes,
+            grants,
+            manifest,
+            ..
+        } => {
+            assert_eq!(
+                hint,
+                &vec![
+                    LogicalExtent {
+                        offset: 8192,
+                        length: 4096
+                    },
+                    LogicalExtent {
+                        offset: 0,
+                        length: 4096
+                    },
+                ]
+            );
+            assert_eq!(*cap_bytes, 2 << 20);
+            assert_eq!(grants.len(), frozen.document().lowers.len());
+            assert_eq!(manifest.as_bytes(), image.document.as_slice());
+        }
+        HotJob::Memory { .. } => panic!("an image's job warms a disk chain"),
+    }
+    // Its first pass warms it into the ledger of hot entries.
+    engine.hold_startups(vec![held.clone()]);
+    let until = Instant::now() + Duration::from_secs(10);
+    while !engine
+        .core
+        .hydration
+        .state
+        .lock()
+        .hot
+        .entries()
+        .iter()
+        .any(|entry| entry.key == key)
+    {
+        assert!(Instant::now() < until, "the image's hot job did not fill");
+        engine.hydrate();
+        settled(engine);
+    }
+    // Once the node holds the image decoded, its starts read the file: no job.
+    let decoded = crate::subsystems::chain_documents::decoded_image(
+        &data_dir,
+        frozen.document().assembly_digest().as_bytes(),
+    );
+    fs::create_dir_all(decoded.parent().unwrap()).unwrap();
+    fs::write(&decoded, b"").unwrap();
+    let jobs = derive(&engine.core, &Vec::new(), &Vec::new(), &[held], tenant());
+    assert!(!jobs.iter().any(|(_, job)| job.key == key));
+    // A second lay-out finds the image decoded: it keeps the image's hot chain, which makes no
+    // job while the file is there and makes one again once it goes.
+    let mut again = engine
+        .lay_out_startup(
+            artifact(),
+            DistributionLevel::Hot,
+            Some(&pushed.served),
+            &[],
+        )
+        .unwrap();
+    let laid = engine.lay_out_startup_images(
+        &mut again,
+        Some(&(named, format!("objects/{}", named.name))),
+        &pushed.served.source,
+        &copies,
+    );
+    assert_eq!((laid.warmed, laid.decoded), (0, 1));
+    assert!(again.hot.iter().any(|chain| chain.key == key));
+    let jobs = derive(
+        &engine.core,
+        &Vec::new(),
+        &Vec::new(),
+        &[again.clone()],
+        tenant(),
+    );
+    assert!(!jobs.iter().any(|(_, job)| job.key == key));
+    fs::remove_file(&decoded).unwrap();
+    let jobs = derive(&engine.core, &Vec::new(), &Vec::new(), &[again], tenant());
+    assert!(jobs.iter().any(|(_, job)| job.key == key));
+}
+
+/// An image-reads document that is not read (none named, one the origin lacks, one the store
+/// holds other bytes under the name of, one not named by its content, or one that does not
+/// decode) lays out no image: the checkpoint keeps its own hot chains. One fetched from the
+/// origin by the key of its copy is stored and laid out; an image of a chain the node was never
+/// told is counted unknown.
+#[test]
+fn an_image_reads_document_that_is_not_read_lays_out_no_image() {
+    let pushed = pushed();
+    let (node, _) = hydrating(&pushed.objects);
+    let engine = node.engine();
+    let mut held = engine
+        .lay_out_startup(
+            artifact(),
+            DistributionLevel::Hot,
+            Some(&pushed.served),
+            &[],
+        )
+        .unwrap();
+    let before = held.hot.clone();
+    let source = pushed.served.source.clone();
+    let copies = BTreeMap::new();
+    let none = LaidImages::default();
+    let document_of = |offset: u64| {
+        agentrun_artifact_format::ImageReads {
+            images: vec![agentrun_artifact_format::ImageRecord {
+                image: ChainIdentity::from_bytes([9; 32]),
+                reads: vec![agentrun_artifact_format::Extent {
+                    offset,
+                    length: 4096,
+                }],
+            }],
+        }
+        .freeze()
+        .unwrap()
+    };
+    let named_of = |document: &agentrun_artifact_format::Frozen<
+        agentrun_artifact_format::ImageReads,
+    >| agentrun_artifact_format::SizedObject {
+        name: ObjectName::Content(document.digest()),
+        size: document.bytes().len() as u64,
+    };
+    let key_of = |named: &agentrun_artifact_format::SizedObject| format!("objects/{}", named.name);
+    // No document named.
+    assert_eq!(
+        engine.lay_out_startup_images(&mut held, None, &source, &copies),
+        none
+    );
+    // A document the origin does not hold: its fetch fails, and nothing is left staged.
+    let missing = named_of(&document_of(0));
+    assert_eq!(
+        engine.lay_out_startup_images(
+            &mut held,
+            Some(&(missing, key_of(&missing))),
+            &source,
+            &copies
+        ),
+        none
+    );
+    assert_eq!(node.remote.fetches.load(Ordering::SeqCst), 1);
+    let staged: Vec<_> = fs::read_dir(node.settings.data_dir.join("decoded"))
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.file_name())
+                .filter(|name| name.to_string_lossy().starts_with(".image-reads."))
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(staged.is_empty(), "{staged:?}");
+    // Other bytes under the document's name: read from the store, and refused.
+    let store = publication_store(&node.settings).unwrap();
+    let other = named_of(&document_of(4096));
+    store.write_object(&other.name, b"other bytes").unwrap();
+    assert_eq!(
+        engine.lay_out_startup_images(&mut held, Some(&(other, key_of(&other))), &source, &copies),
+        none
+    );
+    // A document not named by its content.
+    let assigned = agentrun_artifact_format::SizedObject {
+        name: ObjectName::Assigned(agentrun_identity::AssignedName::new_v7(tenant())),
+        size: 100,
+    };
+    assert_eq!(
+        engine.lay_out_startup_images(
+            &mut held,
+            Some(&(assigned, key_of(&assigned))),
+            &source,
+            &copies
+        ),
+        none
+    );
+    // Bytes named by their content that are no image-reads document.
+    let garbage = b"not an image-reads document";
+    let undecoded = agentrun_artifact_format::SizedObject {
+        name: ObjectName::Content(ObjectDigest::of_bytes(garbage)),
+        size: garbage.len() as u64,
+    };
+    store.write_object(&undecoded.name, garbage).unwrap();
+    assert_eq!(
+        engine.lay_out_startup_images(
+            &mut held,
+            Some(&(undecoded, key_of(&undecoded))),
+            &source,
+            &copies
+        ),
+        none
+    );
+    assert_eq!(held.hot, before);
+    assert_eq!(node.remote.fetches.load(Ordering::SeqCst), 1);
+
+    // A document the origin holds under the key of its copy: fetched, stored, and laid out.
+    let fetched = document_of(8192);
+    let named = named_of(&fetched);
+    let at_origin = node.dir.path().join("origin-image-reads");
+    fs::write(&at_origin, fetched.bytes()).unwrap();
+    let key = format!("objects/{}.{}", named.name, CopyId::new_v7());
+    node.remote.objects.lock().insert(key.clone(), at_origin);
+    assert_eq!(
+        engine.lay_out_startup_images(&mut held, Some(&(named, key)), &source, &copies),
+        LaidImages {
+            unknown: 1,
+            ..LaidImages::default()
+        }
+    );
+    assert_eq!(
+        fs::read(store.object_path(&named.name)).unwrap(),
+        fetched.bytes()
+    );
+    assert_eq!(held.hot, before);
+}
+
+/// A template held at its head makes the head job of each image the node does not hold decoded:
+/// the bootstrap extents of an image's layer, an overlay metadata image's layers whole; an image
+/// whose chain the node was not told makes none. A finished head job states the image's head
+/// held.
+#[test]
+fn a_template_held_at_its_head_warms_each_image_s_head_and_states_it_held() {
+    let lower = crate::testing::image_chain(b"lower");
+    let metadata = crate::testing::image_chain_of(
+        b"metadata",
+        agentrun_artifact_format::RootRole::OverlayMetadata {
+            layers: vec![
+                agentrun_identity::ContentDigest::of_bytes(b"base"),
+                agentrun_identity::ContentDigest::of_bytes(b"top"),
+            ],
+        },
+    );
+    let untold = crate::testing::image_chain(b"untold");
+    let parts = |text: &str| {
+        let frozen = DiskChainDocument::decode(text.as_bytes()).unwrap();
+        let assembly = *frozen.assembly_digest().as_bytes();
+        (assembly, frozen.document().lowers[0].name.to_string())
+    };
+    let (lower_assembly, lower_layer) = parts(&lower);
+    let (metadata_assembly, metadata_layer) = parts(&metadata);
+    let (untold_assembly, untold_layer) = parts(&untold);
+    let origin = BTreeMap::from([
+        (lower_layer.clone(), vec![1u8; 64]),
+        (metadata_layer.clone(), vec![2u8; 64]),
+    ]);
+    let node = serving(&origin, true);
+    let engine = node.engine();
+    let mut pull = node.template_pull("t0a1b2c3/held:1", "origin-1", crate::TemplateDisk::Holes);
+    pull.images = vec![lower.clone().into_bytes(), metadata.clone().into_bytes()];
+    for layer in [&lower_layer, &metadata_layer, &untold_layer] {
+        pull.copies.insert(
+            layer.clone(),
+            agentrun_identity::CopyId::new_v7().to_string(),
+        );
+    }
+    assert!(
+        engine
+            .hold_template_head(&pull, "sha256:manifest", Duration::from_secs(5))
+            .unwrap()
+    );
+    // The head names an image whose chain the node was not told.
+    let mut heads = node.local.as_ref().unwrap().template_heads();
+    heads[0]
+        .head
+        .images
+        .push(crate::subsystems::chain_documents::assembly_text(
+            &untold_assembly,
+        ));
+    let jobs = template_head_jobs(
+        &engine.core.settings.data_dir,
+        &heads,
+        crate::entry::startup::node_tenant().unwrap(),
+    );
+    let keys: Vec<&str> = jobs.iter().map(|(_, job)| job.key.as_str()).collect();
+    assert_eq!(
+        keys,
+        vec![
+            image_head_key(&lower_assembly).as_str(),
+            image_head_key(&metadata_assembly).as_str()
+        ]
+    );
+    let (_, head) = &jobs[0];
+    assert_eq!(head.objects.len(), 1);
+    assert_eq!(head.objects[0].source, "sha256:manifest");
+    assert_eq!(
+        head.objects[0].extents,
+        vec![LogicalExtent {
+            offset: 0,
+            length: 4
+        }]
+    );
+    let (_, whole) = &jobs[1];
+    assert!(
+        whole.objects[0].extents.is_empty(),
+        "the metadata image whole"
+    );
+    // The pass fills both; the warmed head is held.
+    let shape = RootShape {
+        images: vec![crate::entry::holding::RootImage::of(
+            lower_assembly,
+            Some(
+                DiskChainDocument::decode(lower.as_bytes())
+                    .unwrap()
+                    .document(),
+            ),
+        )],
+    };
+    assert!(!engine.root_holding(&shape).head);
+    assert_eq!(engine.hydrate().started, 2);
+    settled(engine);
+    assert!(engine.image_head_held(&lower_assembly));
+    let holding = engine.root_holding(&shape);
+    assert!(
+        holding.head && !holding.realized && !holding.encoded,
+        "{holding:?}"
+    );
+    // An image held decoded makes no head job.
+    let decoded = crate::subsystems::chain_documents::decoded_image(
+        &engine.core.settings.data_dir,
+        &lower_assembly,
+    );
+    fs::create_dir_all(decoded.parent().unwrap()).unwrap();
+    fs::write(&decoded, b"").unwrap();
+    let jobs = template_head_jobs(
+        &engine.core.settings.data_dir,
+        &heads,
+        crate::entry::startup::node_tenant().unwrap(),
+    );
+    assert_eq!(jobs.len(), 1);
+}
+
+/// A checkpoint whose image record names an image the node was not told the chain of when it
+/// was laid out keeps what lays the records out again: once a pull or a head hold of its
+/// template tells the node the chain, the image's hot chain is made, and nothing is pending.
+#[test]
+fn image_records_laid_out_before_the_template_s_chains_are_told_are_laid_out_again() {
+    let pushed = pushed();
+    let (node, _) = hydrating(&pushed.objects);
+    let engine = node.engine();
+    let data_dir = node.settings.data_dir.clone();
+    let (drive, size) = node.template_drive();
+    let (image, _) = node.publish_chain(size, drive, false);
+    let frozen = agentrun_artifact_format::DiskChainDocument::decode(&image.document).unwrap();
+    let copies: BTreeMap<String, String> = frozen
+        .document()
+        .lowers
+        .iter()
+        .map(|layer| (layer.name.to_string(), CopyId::new_v7().to_string()))
+        .collect();
+    let document = agentrun_artifact_format::ImageReads {
+        images: vec![agentrun_artifact_format::ImageRecord {
+            image: frozen.identity(),
+            reads: vec![agentrun_artifact_format::Extent {
+                offset: 0,
+                length: 4096,
+            }],
+        }],
+    }
+    .freeze()
+    .unwrap();
+    let named = agentrun_artifact_format::SizedObject {
+        name: ObjectName::Content(document.digest()),
+        size: document.bytes().len() as u64,
+    };
+    publication_store(&node.settings)
+        .unwrap()
+        .write_object(&named.name, document.bytes())
+        .unwrap();
+    let mut held = engine
+        .lay_out_startup(
+            artifact(),
+            DistributionLevel::Hot,
+            Some(&pushed.served),
+            &[],
+        )
+        .unwrap();
+    let laid = engine.lay_out_startup_images(
+        &mut held,
+        Some(&(named, format!("objects/{}", named.name))),
+        &pushed.served.source,
+        &copies,
+    );
+    assert_eq!(laid.unknown, 1);
+    assert!(held.images_pending());
+    let key = format!(
+        "hot-image-{}",
+        ObjectDigest::from_bytes(*frozen.identity().as_bytes())
+    );
+    assert!(!held.hot.iter().any(|chain| chain.key == key));
+    // Nothing told yet: nothing changes.
+    assert!(!engine.relay_startup_images(&mut held));
+    assert!(held.images_pending());
+    // Told the chain, the record makes the image's hot chain.
+    crate::subsystems::chain_documents::record(&data_dir, &image.document).unwrap();
+    assert!(engine.relay_startup_images(&mut held));
+    assert!(held.hot.iter().any(|chain| chain.key == key));
+    assert!(!held.images_pending());
+    assert!(!engine.relay_startup_images(&mut held));
 }

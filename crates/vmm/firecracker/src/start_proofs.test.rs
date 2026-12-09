@@ -207,7 +207,7 @@ fn an_answer_that_held_is_kept_for_the_same_files_and_proved_again_for_others() 
         &KeptProof {
             key: key.clone(),
             proved: true,
-            found: "two harvests read back".into(),
+            found: "a harvest read back".into(),
         },
     )
     .unwrap();
@@ -216,7 +216,7 @@ fn an_answer_that_held_is_kept_for_the_same_files_and_proved_again_for_others() 
         answers,
         vec![(
             C::FirecrackerRounds,
-            ProbeOutcome::present("kept: two harvests read back")
+            ProbeOutcome::present("kept: a harvest read back")
         )]
     );
     // A kept failure is not taken: the proof runs again.

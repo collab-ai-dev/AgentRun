@@ -6,7 +6,7 @@
 //! text for every layout number ever used, so the change fails until [`LAYOUT`] moves to a new number.
 
 /// The layout number this build declares. A number is never used twice.
-pub const LAYOUT: i64 = 1;
+pub const LAYOUT: i64 = 2;
 
 /// A column's type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +52,38 @@ pub struct ForeignKey {
     pub table: Table,
 }
 
+/// A rule each row of a table keeps beyond its columns' types: both backends declare it, so a
+/// row that breaks it is refused by the database itself.
+#[derive(Debug)]
+pub enum Check {
+    /// The integer column `flag` is 0, or 1 where the text column `column` holds one of `values`
+    /// (never where it is null).
+    FlagWhere {
+        flag: &'static str,
+        column: &'static str,
+        values: &'static [&'static str],
+    },
+}
+
+impl Check {
+    /// The check's condition, one text for both backends.
+    pub fn condition(&self) -> String {
+        match self {
+            Check::FlagWhere {
+                flag,
+                column,
+                values,
+            } => {
+                let values: Vec<String> = values.iter().map(|value| format!("'{value}'")).collect();
+                format!(
+                    "{flag} = 0 OR ({flag} = 1 AND {column} IS NOT NULL AND {column} IN ({}))",
+                    values.join(", ")
+                )
+            }
+        }
+    }
+}
+
 /// One table.
 #[derive(Debug)]
 pub struct TableDef {
@@ -60,6 +92,7 @@ pub struct TableDef {
     pub key: &'static [&'static str],
     pub indexes: &'static [Index],
     pub foreign_keys: &'static [ForeignKey],
+    pub checks: &'static [Check],
     /// Only the SQLite backend declares it (the stamp counter).
     pub sqlite_only: bool,
 }
@@ -169,6 +202,7 @@ tables! {
         key: &["layout"],
         indexes: &[],
         foreign_keys: &[],
+        checks: &[],
         sqlite_only: false,
     };
     Stamps => TableDef {
@@ -177,6 +211,7 @@ tables! {
         key: &["name"],
         indexes: &[],
         foreign_keys: &[],
+        checks: &[],
         sqlite_only: true,
     };
     Tenants => TableDef {
@@ -185,6 +220,7 @@ tables! {
         key: &["tenant_id"],
         indexes: &[unique("tenants_name", &["name"]), index("tenants_policy_stamp", &["policy_stamp"])],
         foreign_keys: &[],
+        checks: &[],
         sqlite_only: false,
     };
     TenantPolicies => TableDef {
@@ -193,6 +229,7 @@ tables! {
         key: &["tenant_id"],
         indexes: &[],
         foreign_keys: &[ForeignKey { columns: &["tenant_id"], table: Table::Tenants }],
+        checks: &[],
         sqlite_only: false,
     };
     WarmProfiles => TableDef {
@@ -209,6 +246,7 @@ tables! {
         key: &["tenant_id", "profile_id"],
         indexes: &[unique("warm_profiles_source", &["tenant_id", "source_text"])],
         foreign_keys: &[ForeignKey { columns: &["tenant_id"], table: Table::Tenants }],
+        checks: &[],
         sqlite_only: false,
     };
     Nodes => TableDef {
@@ -227,6 +265,7 @@ tables! {
         key: &["node_id", "instance_uid"],
         indexes: &[index("nodes_stamp", &["stamp"])],
         foreign_keys: &[],
+        checks: &[],
         sqlite_only: false,
     };
     NodeTags => TableDef {
@@ -235,6 +274,7 @@ tables! {
         key: &["tag"],
         indexes: &[unique("node_tags_node", &["node_id"])],
         foreign_keys: &[],
+        checks: &[],
         sqlite_only: false,
     };
     Tenures => TableDef {
@@ -249,6 +289,7 @@ tables! {
         key: &["name"],
         indexes: &[],
         foreign_keys: &[],
+        checks: &[],
         sqlite_only: false,
     };
     Operations => TableDef {
@@ -278,6 +319,7 @@ tables! {
             index("operations_ended", &["ended_at"]),
         ],
         foreign_keys: &[],
+        checks: &[],
         sqlite_only: false,
     };
     Anchors => TableDef {
@@ -307,6 +349,7 @@ tables! {
             index("anchors_tenant_state", &["tenant_id", "state", "sandbox_id"]),
         ],
         foreign_keys: &[],
+        checks: &[],
         sqlite_only: false,
     };
     ArchiveAttempts => TableDef {
@@ -323,6 +366,7 @@ tables! {
         key: &["attempt_id"],
         indexes: &[index("archive_attempts_deadline", &["commit_not_after"])],
         foreign_keys: &[],
+        checks: &[],
         sqlite_only: false,
     };
     ArchiveObjects => TableDef {
@@ -337,6 +381,7 @@ tables! {
         key: &["artifact_id", "object_digest"],
         indexes: &[index("archive_objects_indexed", &["indexed_at"])],
         foreign_keys: &[],
+        checks: &[],
         sqlite_only: false,
     };
     Handoffs => TableDef {
@@ -345,6 +390,7 @@ tables! {
         key: &["sandbox_id"],
         indexes: &[index("handoffs_operation", &["operation_id"])],
         foreign_keys: &[],
+        checks: &[],
         sqlite_only: false,
     };
     Evacuations => TableDef {
@@ -359,6 +405,7 @@ tables! {
         key: &["node_id"],
         indexes: &[index("evacuations_state", &["state", "node_id"])],
         foreign_keys: &[],
+        checks: &[],
         sqlite_only: false,
     };
     NodeNotices => TableDef {
@@ -375,6 +422,7 @@ tables! {
         key: &["kind", "subject", "node_id"],
         indexes: &[unique("node_notices_id", &["notice_id"])],
         foreign_keys: &[],
+        checks: &[],
         sqlite_only: false,
     };
     Artifacts => TableDef {
@@ -400,6 +448,7 @@ tables! {
             index("artifacts_state", &["state", "deleted_at"]),
         ],
         foreign_keys: &[ForeignKey { columns: &["parent_id"], table: Table::Artifacts }],
+        checks: &[],
         sqlite_only: false,
     };
     ArtifactContents => TableDef {
@@ -408,6 +457,7 @@ tables! {
         key: &["artifact_id"],
         indexes: &[],
         foreign_keys: &[ForeignKey { columns: &["artifact_id"], table: Table::Artifacts }],
+        checks: &[],
         sqlite_only: false,
     };
     ArtifactRefs => TableDef {
@@ -416,6 +466,7 @@ tables! {
         key: &["artifact_id", "holder"],
         indexes: &[index("artifact_refs_holder", &["holder"])],
         foreign_keys: &[ForeignKey { columns: &["artifact_id"], table: Table::Artifacts }],
+        checks: &[],
         sqlite_only: false,
     };
     ArtifactGrants => TableDef {
@@ -424,6 +475,7 @@ tables! {
         key: &["artifact_id", "grantee"],
         indexes: &[index("artifact_grants_grantee", &["grantee"])],
         foreign_keys: &[ForeignKey { columns: &["artifact_id"], table: Table::Artifacts }],
+        checks: &[],
         sqlite_only: false,
     };
     ArtifactBlobs => TableDef {
@@ -432,6 +484,7 @@ tables! {
         key: &["digest", "artifact_id"],
         indexes: &[index("artifact_blobs_artifact", &["artifact_id"])],
         foreign_keys: &[ForeignKey { columns: &["artifact_id"], table: Table::Artifacts }],
+        checks: &[],
         sqlite_only: false,
     };
     ArtifactCopies => TableDef {
@@ -446,6 +499,7 @@ tables! {
         key: &["origin", "copy_key"],
         indexes: &[index("artifact_copies_object", &["object"])],
         foreign_keys: &[],
+        checks: &[],
         sqlite_only: false,
     };
     Condemnations => TableDef {
@@ -460,11 +514,18 @@ tables! {
         key: &["origin", "condemnation_id"],
         indexes: &[index("condemnations_state", &["state", "origin"])],
         foreign_keys: &[],
+        checks: &[],
         sqlite_only: false,
     };
     TemplateNames => TableDef {
         name: "template_names",
-        columns: &[text("owner"), text("name"), text_null("distribution_level"), text("body")],
+        columns: &[
+            text("owner"),
+            text("name"),
+            text_null("distribution_level"),
+            int("flat_disk"),
+            int("flat_memory"),
+        ],
         key: &["owner", "name"],
         indexes: &[partial(
             "template_names_distributed",
@@ -472,6 +533,20 @@ tables! {
             Partial::NotNull("distribution_level"),
         )],
         foreign_keys: &[],
+        // A settled form only at a level that holds what it is made from: a laid-out disk at
+        // `disk` and `full`, flat memory at `full`.
+        checks: &[
+            Check::FlagWhere {
+                flag: "flat_disk",
+                column: "distribution_level",
+                values: &["disk", "full"],
+            },
+            Check::FlagWhere {
+                flag: "flat_memory",
+                column: "distribution_level",
+                values: &["full"],
+            },
+        ],
         sqlite_only: false,
     };
     Templates => TableDef {
@@ -488,6 +563,7 @@ tables! {
         key: &["owner", "name", "version"],
         indexes: &[index("templates_artifact", &["artifact_id"])],
         foreign_keys: &[],
+        checks: &[],
         sqlite_only: false,
     };
     TemplateStartups => TableDef {
@@ -505,6 +581,7 @@ tables! {
         key: &["owner", "name", "version", "node_class"],
         indexes: &[],
         foreign_keys: &[],
+        checks: &[],
         sqlite_only: false,
     };
     TemplateCatalogMarks => TableDef {
@@ -513,6 +590,7 @@ tables! {
         key: &["owner", "name"],
         indexes: &[index("template_catalog_marks_stamp", &["stamp"])],
         foreign_keys: &[],
+        checks: &[],
         sqlite_only: false,
     };
     ToolkitHosts => TableDef {
@@ -521,6 +599,7 @@ tables! {
         key: &["host"],
         indexes: &[],
         foreign_keys: &[],
+        checks: &[],
         sqlite_only: false,
     };
     ToolsReleases => TableDef {
@@ -535,6 +614,7 @@ tables! {
         key: &["release"],
         indexes: &[],
         foreign_keys: &[],
+        checks: &[],
         sqlite_only: false,
     };
     NetworkPolicyContents => TableDef {
@@ -543,6 +623,7 @@ tables! {
         key: &["tenant_id", "digest"],
         indexes: &[],
         foreign_keys: &[],
+        checks: &[],
         sqlite_only: false,
     };
     NetworkPolicyVersions => TableDef {
@@ -558,6 +639,7 @@ tables! {
         key: &["tenant_id", "policy_id", "version"],
         indexes: &[],
         foreign_keys: &[],
+        checks: &[],
         sqlite_only: false,
     };
     NetworkPolicyChanges => TableDef {
@@ -571,6 +653,7 @@ tables! {
         key: &["tenant_id", "revision"],
         indexes: &[],
         foreign_keys: &[],
+        checks: &[],
         sqlite_only: false,
     };
     TenantNetworkCatalogs => TableDef {
@@ -579,6 +662,7 @@ tables! {
         key: &["tenant_id"],
         indexes: &[],
         foreign_keys: &[],
+        checks: &[],
         sqlite_only: false,
     };
 }
@@ -614,6 +698,9 @@ pub fn canonical_text() -> String {
                 f.columns.join(","),
                 f.table.def().name
             ));
+        }
+        for c in def.checks {
+            out.push_str(&format!("  check {}\n", c.condition()));
         }
     }
     out

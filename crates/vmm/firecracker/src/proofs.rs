@@ -277,7 +277,7 @@ pub(crate) fn probe_guest_calls(
             boot_args: if tools.is_some() {
                 hotplug_boot_args()
             } else {
-                "console=off panic=0".to_owned()
+                PROBE_BOOT_ARGS.to_owned()
             },
         }),
     ];
@@ -312,6 +312,12 @@ pub(crate) fn boot_probe_guest(
     }
     Ok(())
 }
+
+/// The command line every proof guest starts from: no console, and a kernel that stops at a
+/// panic without rebooting. `i8042.dumbkbd` skips the AT keyboard probe, which holds an x86_64
+/// guest's boot idle for about half a second: a proof that harvests the pages its guest wrote in
+/// that window would find none.
+pub const PROBE_BOOT_ARGS: &str = "console=off panic=0 i8042.dumbkbd";
 
 /// The memory device proof's guest: one vCPU and 128 MiB, which its snapshot's memory file holds.
 pub(crate) const DEVICE_PROOF_MEM_MIB: u64 = 128;
@@ -372,7 +378,7 @@ fn snapshot_then_load(
             }),
             ApiCall::BootSource(BootSource {
                 kernel_image_path: kernel.display().to_string(),
-                boot_args: "console=off panic=0".to_owned(),
+                boot_args: PROBE_BOOT_ARGS.to_owned(),
             }),
             ApiCall::Vsock(Vsock {
                 guest_cid: DEVICE_PROOF_CID,
@@ -636,9 +642,10 @@ const HOTPLUG_BOOT_BOUND: Duration = Duration::from_secs(10);
 /// shell as its init, which waits on the kernel's log forever (spinning where it cannot open it),
 /// so the guest's virtio-mem driver keeps running; plugged memory goes online movable.
 pub fn hotplug_boot_args() -> String {
-    "console=off panic=0 root=/dev/vda ro rootfstype=erofs memhp_default_state=online_movable \
-     init=/agentrun/bin/sh -- -c \"while read x; do :; done </dev/kmsg; while :; do :; done\""
-        .to_owned()
+    format!(
+        "{PROBE_BOOT_ARGS} root=/dev/vda ro rootfstype=erofs memhp_default_state=online_movable \
+         init=/agentrun/bin/sh -- -c \"while read x; do :; done </dev/kmsg; while :; do :; done\""
+    )
 }
 
 /// The verdict of the hotplug proofs from the plugged size after the plug and after the unplug:

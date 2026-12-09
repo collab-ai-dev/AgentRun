@@ -5,7 +5,10 @@
 //! in the VM's delta directory (one already there refuses the restore), hard-links every file of
 //! the checkpoint into it except the manifest, `config.json` and the drive files (never a copy: a
 //! memory file can be gigabytes), rewrites `config.json` for this VM, and names `restore/` in
-//! `source_url`.
+//! `source_url`. The VMM, in its own account, reads each staged file of the checkpoint by its
+//! group ([`share_staged`]). A memory device is named by a node the node makes there for a jailed
+//! VMM, read by that VMM's own group alone, or else by a symbolic link: a hard link of a node of
+//! `/dev` would cross filesystems.
 //!
 //! Every option of the request is in force only while that request runs, and `resume` is always
 //! false: the guest runs only at the node's `vm.resume`.
@@ -13,10 +16,12 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::fd::BorrowedFd;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use agentrun_block_sys::DataExtents;
 use agentrun_error::Disposition;
+use agentrun_vmm_driver::jail::device_nodes::make_device_node;
 use agentrun_vmm_driver::{DriverError, Result};
 use serde_json::{Map, Value};
 
@@ -33,10 +38,36 @@ pub const RESTORE_DIR: &str = "restore";
 /// The checkpoint's own manifest, never staged.
 pub const SANDBOX_MANIFEST_FILE: &str = "sandbox-manifest.json";
 
+/// The CPU profile the VMM runs where none is named: the host's own.
+pub const HOST_PROFILE: &str = "Host";
+
 const OPERATION: &str = "restore";
 
 fn refuse<T>(reason: impl Into<String>) -> Result<T> {
     Err(DriverError::unsupported(OPERATION, reason))
+}
+
+/// The configuration value that names the CPU profile file `path`.
+pub fn profile_value(path: &Path) -> Value {
+    serde_json::json!({ "File": path.display().to_string() })
+}
+
+/// Whether a checkpoint's saved CPU profile names a file. The VMM saves the profile it ran as
+/// `"Host"` (or none at all) where none applied, else as `{"File": <path>}`; any other shape is
+/// one this node cannot rewrite, refused.
+fn saved_profile(profile: Option<&Value>) -> Result<bool> {
+    match profile {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::String(name)) if name == HOST_PROFILE => Ok(false),
+        Some(Value::Object(map))
+            if map.len() == 1 && map.get("File").is_some_and(Value::is_string) =>
+        {
+            Ok(true)
+        }
+        Some(other) => refuse(format!(
+            "the checkpoint's CPU profile {other} is neither \"{HOST_PROFILE}\" nor a file"
+        )),
+    }
 }
 
 fn io_failed(error: io::Error) -> DriverError {
@@ -283,13 +314,10 @@ impl ConfigRewrite {
             return refuse("the checkpoint has no vCPU configuration");
         };
         let cpus = object(cpus, "vCPU configuration")?;
-        let saved_profile = cpus.get("profile").is_some_and(|p| !p.is_null());
+        let saved_profile = saved_profile(cpus.get("profile"))?;
         match (&self.cpu_profile, saved_profile) {
             (Some(profile), true) => {
-                cpus.insert(
-                    "profile".to_string(),
-                    Value::String(profile.display().to_string()),
-                );
+                cpus.insert("profile".to_string(), profile_value(profile));
             }
             (None, false) => {}
             (Some(_), false) => {
@@ -391,9 +419,34 @@ impl ConfigRewrite {
 pub enum StagedMemory<'a> {
     /// The checkpoint's own memory file.
     Checkpoint,
-    /// Another file (a local image, a layered memory's base) or a memory device's node, linked
-    /// read-only as `memory-ranges`.
+    /// Another file (a local image, a layered memory's base), linked read-only as
+    /// `memory-ranges`; a memory device's node is named there by a symbolic link.
     Linked(&'a Path),
+    /// A memory device, made a node of its own as `memory-ranges` (where the jail lets the VMM
+    /// ask its size), readable by the restoring VMM's own group alone (`0440`, user 0's).
+    Device(&'a Path, u32),
+}
+
+/// Lets the restoring VMM read each file of the staged checkpoint `dir` that came from the
+/// checkpoint: every VMM's `group` (where one is given) reads it, and its owner writes it only
+/// where it wrote it before, so a sealed file keeps no write bit. A memory file linked from
+/// elsewhere keeps its own owner and mode.
+pub fn share_staged(dir: &Path, memory: StagedMemory<'_>, group: Option<u32>) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file()
+            || (entry.file_name() == MEMORY_FILE && memory != StagedMemory::Checkpoint)
+        {
+            continue;
+        }
+        let path = entry.path();
+        if let Some(gid) = group {
+            std::os::unix::fs::lchown(&path, None, Some(gid))?;
+        }
+        let owner_writes = entry.metadata()?.permissions().mode() & 0o200;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o440 | owner_writes))?;
+    }
+    Ok(())
 }
 
 /// Stages `checkpoint` for this VM in `<delta_dir>/restore/` and answers its path. A staging that
@@ -449,8 +502,27 @@ fn stage_into(
         }
         link(&entry.path(), &dir.join(text))?;
     }
-    if let StagedMemory::Linked(path) = memory {
-        link(path, &dir.join(MEMORY_FILE))?;
+    let to = dir.join(MEMORY_FILE);
+    match memory {
+        StagedMemory::Checkpoint => {}
+        StagedMemory::Linked(path) => match device_number(path).map_err(io_failed)? {
+            // A device node is named, not linked: a hard link of a node of `/dev` would cross
+            // filesystems, and a node of the VM's own a jailed VMM is given instead.
+            Some(_) => std::os::unix::fs::symlink(path, &to).map_err(io_failed)?,
+            None => link(path, &to)?,
+        },
+        StagedMemory::Device(device, group) => {
+            make_device_node(device, &to, Some(group)).map_err(|error| {
+                DriverError::io(
+                    OPERATION,
+                    Disposition::NotApplied,
+                    io::Error::new(
+                        error.kind(),
+                        format!("the memory device's node in the staged checkpoint: {error}"),
+                    ),
+                )
+            })?;
+        }
     }
     let bytes = serde_json::to_vec(&config)
         .map_err(|error| DriverError::unsupported(OPERATION, error.to_string()))?;
@@ -471,6 +543,13 @@ fn link(from: &Path, to: &Path) -> Result<()> {
             ),
         )
     })
+}
+
+/// The device number of `path` where it is a block device.
+fn device_number(path: &Path) -> io::Result<Option<u64>> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let meta = fs::metadata(path)?;
+    Ok(meta.file_type().is_block_device().then(|| meta.rdev()))
 }
 
 /// Writes `bytes` to a temporary name beside `path` and renames it in place. No sync: the file

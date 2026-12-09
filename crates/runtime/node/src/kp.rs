@@ -8,7 +8,7 @@
 //! crate's own tests: there, a test arms a hook of its thread that ends the operation where it
 //! stands, as a `SIGKILL` would, by unwinding with [`Crash`] and running no further step.
 
-use agentrun_identity::OperationId;
+use agentrun_identity::{OperationId, SandboxId};
 
 /// Where an operation stands when a kill point is reached.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -126,6 +126,15 @@ kill_points! {
     kp_e3 => "E3";
     /// Memory encode, the sandbox projection installed, before the row is finished.
     kp_e4 => "E4";
+}
+
+/// Restart, inventory: a discovered VMM of `sandbox` before the driver adopts it. Adoption is no
+/// operation of its own: a test's hook sees it under a fresh operation ID.
+#[inline(never)]
+pub(crate) fn kp_ad1(sandbox: &SandboxId) {
+    std::hint::black_box(sandbox);
+    #[cfg(test)]
+    reached(Point::Named("AD1"), &OperationId::new_create());
 }
 
 /// Just before a commit of a step of `operation`.

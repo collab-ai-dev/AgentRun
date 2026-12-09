@@ -7,6 +7,7 @@
 mod support;
 
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -113,6 +114,14 @@ fn node_with(features: NodeFeatures) -> Node {
 }
 
 fn node_timed(features: NodeFeatures, timeouts: Timeouts) -> Node {
+    node_configured(features, |settings, _| settings.timeouts = timeouts)
+}
+
+/// A node whose driver's settings `change` edits, given the node's directory.
+fn node_configured(
+    features: NodeFeatures,
+    change: impl FnOnce(&mut FirecrackerConfig, &Path),
+) -> Node {
     let dir = tempfile::Builder::new()
         .prefix("f")
         .tempdir_in("/tmp")
@@ -121,7 +130,7 @@ fn node_timed(features: NodeFeatures, timeouts: Timeouts) -> Node {
     let key = OwnerKey::from_bytes([9; 32]);
     let host = FakeHost::new(dir.path());
     let mut settings = config(dir.path(), &host, &key, &rt, features);
-    settings.timeouts = timeouts;
+    change(&mut settings, dir.path());
     let driver = FirecrackerDriver::new(settings, host.clone()).unwrap();
     // A drive chain: a raw base and the root's first writer over it.
     let data = DataDirectory::open(&dir.path().join("data")).unwrap();
@@ -601,17 +610,20 @@ fn a_snapshot_pauses_writes_a_diff_cuts_each_disk_and_resumes() {
     assert_eq!(create["mem_file_direct"], true);
     // A diff's hole means the page beneath: every page it names is written.
     assert!(create.get("mem_file_skip_zero").is_none());
-    assert!(
-        create["snapshot_path"]
-            .as_str()
-            .unwrap()
-            .ends_with("/snapshot.vmstate")
+    // The VMM writes the outputs through `capture/` of the VM's delta directory, on the
+    // checkpoint's filesystem, never through the run directory.
+    let staging = fs::canonicalize(&node.writer)
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("capture");
+    assert_eq!(
+        create["snapshot_path"],
+        staging.join(STATE_FILE).to_string_lossy().as_ref()
     );
-    assert!(
-        create["snapshot_path"]
-            .as_str()
-            .unwrap()
-            .starts_with("capture.")
+    assert_eq!(
+        create["mem_file_path"],
+        staging.join(MEMORY_FILE).to_string_lossy().as_ref()
     );
     // The cut: the writer sealed under the capture's name, the guest on a new writer.
     let child = requests[2].body["path_on_host"].as_str().unwrap();
@@ -656,16 +668,58 @@ fn a_snapshot_pauses_writes_a_diff_cuts_each_disk_and_resumes() {
     assert_eq!(manifest.state_size, "fake vm state".len() as u64);
     assert_eq!(manifest.template, "t0a1b2c3/base:1");
     assert_eq!(fs::metadata(dir.join(MEMORY_FILE)).unwrap().len(), 2 << 30);
-    // No capture directory stays in the run directory.
+    // The links went once the request answered; the checkpoint holds each file alone.
+    assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
+    assert_eq!(fs::metadata(dir.join(STATE_FILE)).unwrap().nlink(), 1);
+    assert_eq!(fs::metadata(dir.join(MEMORY_FILE)).unwrap().nlink(), 1);
     assert!(
         !fs::read_dir(vm.run_dir())
             .unwrap()
             .flatten()
-            .any(|e| e.file_name().to_string_lossy().starts_with("capture."))
+            .any(|e| e.file_name().to_string_lossy().starts_with("capture"))
     );
     let described = node.driver.describe_snapshot(&dir).unwrap().unwrap();
     assert_eq!(described.memory_bytes, 2 << 30);
     node.driver.validate_snapshot(&dir).unwrap();
+}
+
+#[test]
+fn a_capture_into_a_checkpoint_on_another_filesystem_is_refused_before_the_pause() {
+    let node = node();
+    let chain = fs::canonicalize(&node.writer)
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let device = |path: &Path| fs::metadata(path).map(|meta| meta.dev()).ok();
+    // A directory on another filesystem than the VM's delta directory, where the host has one
+    // (the build's temporary directory, or `/dev/shm`); none on a host of one filesystem.
+    let Some(apart) = [
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")),
+        PathBuf::from("/dev/shm"),
+    ]
+    .into_iter()
+    .find(|dir| device(dir).is_some() && device(dir) != device(&chain)) else {
+        return;
+    };
+    let apart = tempfile::tempdir_in(apart).unwrap();
+    let vm = node.create(&node.description()).unwrap();
+    let vmm = node.vmm(&vm);
+    vmm.clear();
+    let error = node
+        .driver
+        .snapshot(op(), &vm, capture(apart.path(), MemoryForm::Diff))
+        .unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied);
+    assert!(
+        error.to_string().contains("not on the filesystem"),
+        "{error}"
+    );
+    // Nothing stopped and nothing was written.
+    assert!(vmm.lines().is_empty(), "{:?}", vmm.lines());
+    assert_eq!(fs::read_dir(apart.path()).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(chain.join("capture")).unwrap().count(), 0);
+    assert_eq!(vm.phase(), Phase::Running);
 }
 
 #[test]
@@ -963,11 +1017,23 @@ fn a_restore_links_its_files_loads_and_runs_after_reconnect() {
             .any(|path| fs::canonicalize(path).ok() == fs::canonicalize(&node.writer).ok()),
         "the writer was shared: {shared:?}"
     );
+    // The checkpoint's files are linked into the VM's delta directory, on their filesystem.
     let load = &vmm.requests()[0].body;
-    assert_eq!(load["snapshot_path"], "restore.vmstate");
+    let delta = fs::canonicalize(&node.writer)
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    assert_eq!(
+        load["snapshot_path"],
+        delta.join("restore.vmstate").to_string_lossy().as_ref()
+    );
     assert_eq!(
         load["mem_backend"],
-        serde_json::json!({"backend_type": "File", "backend_path": "restore.memory"})
+        serde_json::json!({
+            "backend_type": "File",
+            "backend_path": delta.join("restore.memory").to_string_lossy(),
+        })
     );
     assert_eq!(load["resume_vm"], false);
     assert_eq!(load["huge_pages"], "None");
@@ -975,7 +1041,11 @@ fn a_restore_links_its_files_loads_and_runs_after_reconnect() {
     assert_eq!(load["vsock_override"]["uds_path"], "vmm/vsock.sock");
     assert!(load["mem_runs"].is_array(), "{load}");
     assert_eq!(vm.phase(), Phase::Restored);
+    assert!(!delta.join("restore.vmstate").exists());
+    assert!(!delta.join("restore.memory").exists());
+    // Nothing was linked into the run directory.
     assert!(!vm.run_dir().join("restore.vmstate").exists());
+    assert!(!vm.run_dir().join("restore.memory").exists());
     assert_eq!(node.driver.unanswered_restores(), 1);
     node.driver.reconnect_io(op(), &vm).unwrap();
     node.driver.resume_restored(op(), &vm).unwrap();
@@ -1645,4 +1715,106 @@ fn a_seal_the_vmm_refuses_runs_the_guest_again_not_applied() {
     node.driver
         .checkpoint_held(op(), &vm, capture(&again, MemoryForm::Diff))
         .unwrap();
+}
+
+// ---- CPU templates
+
+/// A bitmap of 32 bits with `value` at `bit` and every other bit unspecified.
+fn one_bit(bit: u32, value: char) -> String {
+    (0..32u32)
+        .rev()
+        .map(|b| if b == bit { value } else { 'x' })
+        .collect()
+}
+
+#[test]
+fn a_catalog_qualified_through_the_helper_boots_under_its_file() {
+    // A stand-in helper whose dump is a host with RDSEED (`cpuid(0x7,0,ebx)` bit 18).
+    let dump = format!(
+        r#"{{"cpuid_modifiers":[{{"leaf":"0x7","subleaf":"0x0","flags":1,"modifiers":[{{"register":"ebx","bitmap":"0b{:032b}"}}]}}]}}"#,
+        1u32 << 18
+    );
+    let node = node_configured(features(), |settings, dir| {
+        use std::os::unix::fs::PermissionsExt;
+        let helper = dir.join("cpu-template-helper");
+        fs::write(
+            &helper,
+            format!("#!/bin/sh\nprintf '%s' '{dump}' > \"$4\"\n"),
+        )
+        .unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+        settings.template_helper = Some(helper);
+    });
+    let hide = format!(
+        r#"{{"cpuid_modifiers": [{{"leaf": "0x7", "subleaf": "0x0", "flags": 1,
+            "modifiers": [{{"register": "ebx", "bitmap": "0b{}"}}]}}]}}"#,
+        one_bit(18, '0')
+    );
+    let catalog = agentrun_vmm_driver::cpu_template::CpuTemplateCatalog::read(&[
+        agentrun_vmm_driver::cpu_template::CatalogFile {
+            name: "hide-rdseed.json".into(),
+            bytes: hide.clone().into_bytes(),
+        },
+    ])
+    .unwrap();
+    let set = node.driver.cpu_templates(Some(&catalog)).unwrap();
+    assert!(!set.derived);
+    assert_eq!(set.pinned, catalog.entries()[0].digest());
+
+    let mut spec = node.description().spec().clone();
+    spec.cpu_template = set.pinned;
+    let vm = node.create(&VmDescription::new(spec).unwrap()).unwrap();
+    let requests = node.vmm(&vm).requests();
+    let config = requests
+        .iter()
+        .find(|request| request.line() == "PUT /cpu-config")
+        .expect("the create sends the pinned template");
+    // The catalog's file as the operator wrote it.
+    assert_eq!(
+        config.body,
+        serde_json::from_str::<serde_json::Value>(&hide).unwrap()
+    );
+
+    // A catalog the host does not present refuses, naming the file.
+    let needs = agentrun_vmm_driver::cpu_template::CpuTemplateCatalog::read(&[
+        agentrun_vmm_driver::cpu_template::CatalogFile {
+            name: "needs-adx.json".into(),
+            bytes: format!(
+                r#"{{"cpuid_modifiers": [{{"leaf": "0x7", "subleaf": "0x0", "flags": 1,
+                    "modifiers": [{{"register": "ebx", "bitmap": "0b{}"}}]}}]}}"#,
+                one_bit(19, '1')
+            )
+            .into_bytes(),
+        },
+    ])
+    .unwrap();
+    let error = node
+        .driver
+        .cpu_templates(Some(&needs))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("needs-adx.json"), "{error}");
+}
+
+#[test]
+fn a_catalog_with_no_helper_is_refused() {
+    let node = node();
+    let catalog = agentrun_vmm_driver::cpu_template::CpuTemplateCatalog::read(&[
+        agentrun_vmm_driver::cpu_template::CatalogFile {
+            name: "hide-rdseed.json".into(),
+            bytes: format!(
+                r#"{{"cpuid_modifiers": [{{"leaf": "0x7", "subleaf": "0x0", "flags": 1,
+                    "modifiers": [{{"register": "ebx", "bitmap": "0b{}"}}]}}]}}"#,
+                one_bit(18, '0')
+            )
+            .into_bytes(),
+        },
+    ])
+    .unwrap();
+    let error = node.driver.cpu_templates(Some(&catalog)).unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied);
+    let error = error.to_string();
+    assert!(error.contains("no CPU template helper"), "{error}");
+    // The node stays on the template derived from its host.
+    assert!(node.driver.cpu_templates(None).unwrap().derived);
 }

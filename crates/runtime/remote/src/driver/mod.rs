@@ -11,7 +11,14 @@
 //! root device keeps one of its disk's blocks, in units of the disk's logical block and at least
 //! 4 KiB, which its flush publishes as `worker.reads`, at most a disk chain's prefetch bound of
 //! runs.
+//!
+//! A root backing serves each of its lower images as a read-only device of its own beside the
+//! root device ([`images`]): the node's shared device of the image, or one of the backing's own
+//! where it records the guest's first reads of the image or reads the image's decoded file. A
+//! backing of the images alone (an empty manifest) presents no root device: its first image
+//! stands in its place.
 
+pub mod images;
 pub mod playback;
 pub mod shared;
 #[cfg(target_os = "linux")]
@@ -193,14 +200,21 @@ struct DiskReads {
     records: RecordDir,
 }
 
+/// The shared image devices a node serves at once, where its settings name no other bound
+/// (`remote_block.lower_device.max_devices`).
+pub const MAX_IMAGE_DEVICES: usize = 256;
+
 /// How the driver shapes its devices.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DriverSettings {
-    /// A root backing's device (`remote_block.device`).
+    /// A root backing's device (`remote_block.device`), and each of its images'.
     pub disk: DeviceShape,
     /// A background read of an object a peer is known to hold leads with the peer
     /// (`remote_read.background_peer_first`).
     pub background_peer_first: bool,
+    /// The shared image devices the node serves at once
+    /// (`remote_block.lower_device.max_devices`).
+    pub max_image_devices: usize,
 }
 
 impl Default for DriverSettings {
@@ -208,6 +222,7 @@ impl Default for DriverSettings {
         DriverSettings {
             disk: DeviceShape::DEFAULT,
             background_peer_first: false,
+            max_image_devices: MAX_IMAGE_DEVICES,
         }
     }
 }
@@ -220,6 +235,8 @@ pub struct DeviceDriver<P> {
     settings: DriverSettings,
     runtime: Handle,
     shared: Arc<shared::SharedDevices>,
+    /// The node's shared image devices, keyed by [`images::image_key`].
+    images: Arc<shared::SharedDevices>,
     peers: Option<Arc<crate::peer::PeerClient>>,
     /// The node's prefault reads in flight (`remote.prefault_threads_node`).
     prefault: Arc<agentrun_pager::FairPermits>,
@@ -254,6 +271,21 @@ pub(crate) fn granted(object: ObjectRef, copies: &[(ObjectName, CopyId)]) -> Obj
     }
 }
 
+/// Whether `lower` is served by the node's shared device of its image: it records nothing and
+/// names no decoded file.
+fn shares(lower: &crate::records::backing::LowerSpec) -> bool {
+    !lower.recording && lower.decoded.is_none()
+}
+
+/// The chain document of an image, from its canonical text.
+fn image_document(manifest: &str) -> Result<agentrun_artifact_format::DiskChainDocument> {
+    agentrun_artifact_format::DiskChainDocument::decode(manifest.as_bytes())
+        .map(|document| document.into_parts().0)
+        .map_err(|error| {
+            RemoteError::refused(format!("an image's chain does not decode: {error}"), false)
+        })
+}
+
 impl<P: DevicePlane> DeviceDriver<P> {
     /// A driver bringing devices up on `plane`, reading through `sources` and the complete
     /// stores `complete`; brokers run on `runtime`.
@@ -271,6 +303,7 @@ impl<P: DevicePlane> DeviceDriver<P> {
             settings,
             runtime,
             shared: Arc::new(shared::SharedDevices::default()),
+            images: Arc::new(shared::SharedDevices::default()),
             peers: None,
             prefault: agentrun_pager::FairPermits::new(agentrun_pager::NODE_PREFAULT_READS),
         }
@@ -291,6 +324,11 @@ impl<P: DevicePlane> DeviceDriver<P> {
     /// The shared memory devices.
     pub fn shared(&self) -> &Arc<shared::SharedDevices> {
         &self.shared
+    }
+
+    /// The shared image devices.
+    pub fn image_devices(&self) -> &Arc<shared::SharedDevices> {
+        &self.images
     }
 
     /// A broker of one backing's chain: its holders found by `source` (the manifest digest a
@@ -348,13 +386,14 @@ impl<P: DevicePlane> DeviceDriver<P> {
     }
 
     /// Serves `backing` as a root device of `shape`, recording its reads in units of
-    /// `block_bytes`.
+    /// `block_bytes`, beside the images `lowers` serve.
     fn serve(
         &self,
         backing: Box<dyn BlockBacking>,
         shape: DeviceShape,
         block_bytes: u64,
         ctx: OpenContext,
+        lowers: images::Lowers,
     ) -> Result<Box<dyn ServedBacking>> {
         let record = Arc::new(ReadRecord::new(backing.size().div_ceil(block_bytes)));
         let recorded: Box<dyn BlockBacking> = Box::new(RecordedDisk {
@@ -362,7 +401,15 @@ impl<P: DevicePlane> DeviceDriver<P> {
             reads: Arc::clone(&record),
             block_bytes,
         });
-        let (device, device_record) = self.bring(recorded, shape, &ctx)?;
+        let (device, device_record) = match self.bring(recorded, shape, &ctx) {
+            Ok(brought) => brought,
+            Err(error) => {
+                if let Err(down) = lowers.take_down() {
+                    tracing::warn!(backing = ctx.backing, %down, "an image device was not taken down");
+                }
+                return Err(error);
+            }
+        };
         Ok(Box::new(DeviceBacking {
             device: Some(device),
             record: device_record,
@@ -373,7 +420,300 @@ impl<P: DevicePlane> DeviceDriver<P> {
                 block_bytes,
                 records: ctx.records,
             }),
+            lowers: Some(lowers),
         }))
+    }
+
+    /// Serves each lower image `spec` names, in attach order, reading through `broker`: a shared
+    /// image joins or founds the node's device of its image, any other gets a device of its own.
+    /// A replacement takes each back by the record `ctx` names for it. Starts the playback of the
+    /// devices this open founded that record nothing. A device that fails takes those before it
+    /// down; an open that would found more shared devices than the node serves at once is
+    /// refused, retryable, before it joins any.
+    fn serve_lowers(
+        &self,
+        spec: &RootfsBackingSpec,
+        broker: &RangeBroker,
+        ctx: &OpenContext,
+    ) -> Result<images::Lowers> {
+        let mut lowers = images::Lowers {
+            devices: Vec::with_capacity(spec.lowers.len()),
+            records: ctx.records.clone(),
+        };
+        if spec.lowers.is_empty() {
+            return Ok(lowers);
+        }
+        let resumed = ctx.resume.is_some();
+        if resumed {
+            if spec.lowers.iter().any(|lower| lower.recording) {
+                return Err(RemoteError::refused(
+                    "a recording image device is not taken back",
+                    false,
+                ));
+            }
+            if ctx.lowers.len() != spec.lowers.len() {
+                return Err(RemoteError::refused(
+                    format!(
+                        "a root backing of {} images keeps the records of {} devices",
+                        spec.lowers.len(),
+                        ctx.lowers.len()
+                    ),
+                    false,
+                ));
+            }
+        } else {
+            self.admit_images(spec)?;
+        }
+        for (index, lower) in spec.lowers.iter().enumerate() {
+            match self.serve_lower(spec, lower, broker, ctx, ctx.lowers.get(index)) {
+                Ok(device) => lowers.devices.push(device),
+                Err(error) => {
+                    if let Err(down) = lowers.take_down() {
+                        tracing::warn!(backing = ctx.backing, %down, "an image device was not taken down");
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        let mut played = Vec::new();
+        for (index, lower) in lowers.devices.iter().enumerate() {
+            if !lower.plays {
+                continue;
+            }
+            match lower.device.open_block() {
+                Ok(block) => played.push(images::Played {
+                    index,
+                    image: lower.image,
+                    document: lower.document.clone(),
+                    device: std::fs::File::from(block),
+                }),
+                Err(error) => {
+                    tracing::warn!(backing = ctx.backing, image = index, %error, "an image device is not played back");
+                }
+            }
+        }
+        images::start_playback(
+            ctx.backing,
+            broker.clone(),
+            spec.image_reads.clone(),
+            spec.lowers
+                .iter()
+                .flat_map(|lower| copies(&lower.grants))
+                .chain(copies(&spec.grants))
+                .collect(),
+            played,
+            self.settings.disk,
+            Arc::clone(&self.prefault),
+        );
+        Ok(lowers)
+    }
+
+    /// Refuses, retryable, an open whose shared images would found more devices than the node
+    /// serves at once: the images no presented device serves, each counted once.
+    fn admit_images(&self, spec: &RootfsBackingSpec) -> Result<()> {
+        let mut founding: Vec<String> = spec
+            .lowers
+            .iter()
+            .filter(|lower| shares(lower))
+            .map(|lower| images::image_key(&lower.manifest, spec.read_admission.as_ref()))
+            .filter(|key| self.images.presented(key).is_none())
+            .collect();
+        founding.sort();
+        founding.dedup();
+        let standing = self.images.standing().len();
+        let bound = self.settings.max_image_devices;
+        if !founding.is_empty() && standing + founding.len() > bound {
+            return Err(RemoteError::refused(
+                format!(
+                    "this node serves {standing} shared image devices of the {bound} it may, and this disk needs {} more",
+                    founding.len()
+                ),
+                true,
+            ));
+        }
+        Ok(())
+    }
+
+    /// Serves one lower image as a read-only device: the node's shared device of the image where
+    /// it shares one, else a device of its own reading its decoded file where the spec names one,
+    /// else its chain; recording its reads where the spec asks. A replacement takes the device
+    /// `resume` names back.
+    fn serve_lower(
+        &self,
+        spec: &RootfsBackingSpec,
+        lower: &crate::records::backing::LowerSpec,
+        broker: &RangeBroker,
+        ctx: &OpenContext,
+        resume: Option<&DeviceRecord>,
+    ) -> Result<images::LowerDevice> {
+        let image = agentrun_identity::ChainIdentity::of_bytes(lower.manifest.as_bytes());
+        if shares(lower) {
+            return self.join_image(spec, lower, broker, ctx, resume, image);
+        }
+        let copies = copies(&lower.grants);
+        // A decoded image is read whole from its file: its chain's layers are never opened.
+        let (document, backing): (_, Box<dyn BlockBacking>) = match &lower.decoded {
+            Some(path) => {
+                let document = image_document(&lower.manifest)?;
+                let held = images::HeldImage::open(path, document.virtual_size)?;
+                (document, Box::new(held))
+            }
+            None => {
+                let (document, reader) = open_disk(&lower.manifest, |object| {
+                    broker.byte_source(granted(object, &copies), ReadKind::Guest)
+                })?;
+                (document, Box::new(ChainBacking::new(reader)))
+            }
+        };
+        let block_bytes = read_block_bytes(document.logical_block_size);
+        let size = backing.size();
+        let reads = lower.recording.then(|| images::ImageRecordOf {
+            record: Arc::new(ReadRecord::new(size.div_ceil(block_bytes))),
+            block_bytes,
+        });
+        let backing: Box<dyn BlockBacking> = match &reads {
+            Some(reads) => Box::new(RecordedDisk {
+                inner: backing,
+                reads: Arc::clone(&reads.record),
+                block_bytes,
+            }),
+            None => backing,
+        };
+        let (device, record) = self.bring_image(backing, ctx, resume)?;
+        let plays = reads.is_none() && resume.is_none();
+        Ok(images::LowerDevice {
+            device: images::ImageDevice::Own(device),
+            record,
+            image,
+            document,
+            reads,
+            plays,
+        })
+    }
+
+    /// Joins the node's shared device of the image `lower` names, or founds it under this open's
+    /// grants and tenant; a replacement joins the device `resume` names, or takes it back.
+    fn join_image(
+        &self,
+        spec: &RootfsBackingSpec,
+        lower: &crate::records::backing::LowerSpec,
+        broker: &RangeBroker,
+        ctx: &OpenContext,
+        resume: Option<&DeviceRecord>,
+        image: agentrun_identity::ChainIdentity,
+    ) -> Result<images::LowerDevice> {
+        let key = images::image_key(&lower.manifest, spec.read_admission.as_ref());
+        let member = shared::Member {
+            backing: ctx.backing,
+            records: ctx.records.clone(),
+            events: ctx.events.clone(),
+            liveness: Arc::clone(&ctx.liveness),
+        };
+        let mut founded = None;
+        let membership = self.images.found_or_join(
+            &key,
+            member,
+            resume.map(|record| record.device_id),
+            || {
+                let copies = copies(&lower.grants);
+                let (document, reader) = open_disk(&lower.manifest, |object| {
+                    broker.byte_source(granted(object, &copies), ReadKind::Guest)
+                })?;
+                let (device, record) =
+                    self.bring_image(Box::new(ChainBacking::new(reader)), ctx, resume)?;
+                founded = Some(document);
+                Ok(shared::Founded {
+                    device,
+                    record,
+                    reads: None,
+                    part_map: None,
+                })
+            },
+        )?;
+        let record = match membership.device() {
+            Some(device) => device.record,
+            None => {
+                let _ = membership.close();
+                return Err(RemoteError::refused(
+                    "a shared image device presents nothing",
+                    true,
+                ));
+            }
+        };
+        let plays = founded.is_some() && resume.is_none();
+        let document = match founded {
+            Some(document) => document,
+            None => match image_document(&lower.manifest) {
+                Ok(document) => document,
+                Err(error) => {
+                    let _ = membership.close();
+                    return Err(error);
+                }
+            },
+        };
+        tracing::debug!(
+            backing = ctx.backing,
+            key,
+            device = record.device_id,
+            founded = plays,
+            "an image is served by the node's shared device of it"
+        );
+        Ok(images::LowerDevice {
+            device: images::ImageDevice::Shared(membership),
+            record,
+            image,
+            document,
+            reads: None,
+            plays,
+        })
+    }
+
+    /// Brings an image's device serving `backing` up in the disk's shape, or takes the one
+    /// `resume` names back.
+    fn bring_image(
+        &self,
+        backing: Box<dyn BlockBacking>,
+        ctx: &OpenContext,
+        resume: Option<&DeviceRecord>,
+    ) -> Result<(Box<dyn PlaneDevice>, DeviceRecord)> {
+        let size = backing.size();
+        let counted: Box<dyn BlockBacking> = Box::new(Counted {
+            inner: backing,
+            liveness: Arc::clone(&ctx.liveness),
+            backing: ctx.backing,
+            failed: std::sync::atomic::AtomicU64::new(0),
+        });
+        match resume {
+            Some(record) => {
+                if record.size != size {
+                    return Err(RemoteError::refused(
+                        format!(
+                            "image device {} serves {} bytes, not the {size} its chain holds",
+                            record.device_id, record.size
+                        ),
+                        false,
+                    ));
+                }
+                let device = self.plane.recover(record, counted)?;
+                Ok((device, record.clone()))
+            }
+            None => {
+                let shape = self.settings.disk;
+                let device = self.plane.bring_up(shape, size, counted)?;
+                let record = DeviceRecord {
+                    version: RecordVersion::CURRENT,
+                    device_id: device.dev_id(),
+                    shape: DeviceShapeRecord {
+                        queues: shape.queues,
+                        queue_depth: shape.queue_depth,
+                        max_io_bytes: shape.max_io_bytes,
+                    },
+                    size,
+                    mark: self.plane.mark(),
+                };
+                Ok((device, record))
+            }
+        }
     }
 
     /// Brings a device of `shape` serving `backing` up, or takes the one `ctx` resumes back.
@@ -499,9 +839,9 @@ impl<P: DevicePlane> BackingDriver for DeviceDriver<P> {
         spec: &RootfsBackingSpec,
         ctx: OpenContext,
     ) -> Result<Box<dyn ServedBacking>> {
-        if !spec.lowers.is_empty() {
+        if spec.manifest.is_empty() && spec.lowers.is_empty() {
             return Err(RemoteError::refused(
-                "an overlay root's lower images are not served by this remote process",
+                "a root backing of no disk and no image",
                 false,
             ));
         }
@@ -511,15 +851,44 @@ impl<P: DevicePlane> BackingDriver for DeviceDriver<P> {
             Some(&spec.tenant_id),
             spec.artifact,
         )?;
+        let lowers = self.serve_lowers(spec, &broker, &ctx)?;
+        // A backing of the images alone presents no root device: its first image stands in its
+        // place, which its owner names and its answer's descriptor opens.
+        if spec.manifest.is_empty() {
+            let record = match lowers.devices.first() {
+                Some(first) => first.record.clone(),
+                None => {
+                    return Err(RemoteError::refused("a root backing of no image", false));
+                }
+            };
+            return Ok(Box::new(DeviceBacking {
+                device: None,
+                record,
+                events: ctx.events,
+                liveness: ctx.liveness,
+                reads: None,
+                lowers: Some(lowers),
+            }));
+        }
         let copies = copies(&spec.grants);
-        let (document, reader) = open_disk(&spec.manifest, |object| {
+        let opened = open_disk(&spec.manifest, |object| {
             broker.byte_source(granted(object, &copies), ReadKind::Guest)
-        })?;
+        });
+        let (document, reader) = match opened {
+            Ok(opened) => opened,
+            Err(error) => {
+                if let Err(down) = lowers.take_down() {
+                    tracing::warn!(backing = ctx.backing, %down, "an image device was not taken down");
+                }
+                return Err(error);
+            }
+        };
         self.serve(
             Box::new(ChainBacking::new(reader)),
             self.settings.disk,
             read_block_bytes(document.logical_block_size),
             ctx,
+            lowers,
         )
     }
 
@@ -529,6 +898,7 @@ impl<P: DevicePlane> BackingDriver for DeviceDriver<P> {
 
     fn check_devices(&self) {
         self.shared.check();
+        self.images.check();
     }
 }
 
@@ -661,35 +1031,71 @@ fn part_map(part: &agentrun_pager::GenerationChain) -> Result<agentrun_cow::Owne
     Ok(map)
 }
 
-/// A backing served by one device.
+/// A backing served by one device, and by one more for each of its lower images.
 #[derive(Debug)]
 pub struct DeviceBacking {
     device: Option<Box<dyn PlaneDevice>>,
+    /// The root device's record, or the first image's where it serves the images alone.
     record: DeviceRecord,
     events: BackingEvents,
     liveness: Arc<Liveness>,
     /// The record of its reads, where it keeps one.
     reads: Option<DiskReads>,
+    /// Its lower images' devices.
+    lowers: Option<images::Lowers>,
+}
+
+impl DeviceBacking {
+    /// Its first image's device, where it presents no root device.
+    fn first_image(&self) -> Option<&images::ImageDevice> {
+        self.lowers
+            .as_ref()
+            .and_then(|lowers| lowers.devices.first())
+            .map(|lower| &lower.device)
+    }
 }
 
 impl ServedBacking for DeviceBacking {
     fn device(&self) -> Option<PresentedDevice> {
-        let device = self.device.as_ref()?;
-        if device.failed() {
+        let block_device = match &self.device {
+            Some(device) => device.block_path(),
+            None => self.first_image()?.block_path(),
+        };
+        let failed = self.device.as_ref().is_some_and(|device| device.failed())
+            || self
+                .lowers
+                .as_ref()
+                .is_some_and(|lowers| lowers.devices.iter().any(|lower| lower.device.failed()));
+        if failed {
             self.events.end("the device failed");
         }
         Some(PresentedDevice {
             record: self.record.clone(),
-            block_device: device.block_path(),
+            block_device,
             part_map: None,
             base_device: None,
         })
     }
 
+    fn lowers(&self) -> Vec<(u32, PathBuf)> {
+        self.lowers
+            .as_ref()
+            .map(images::presented)
+            .unwrap_or_default()
+    }
+
+    fn lower_records(&self) -> Vec<DeviceRecord> {
+        self.lowers
+            .as_ref()
+            .map(images::records)
+            .unwrap_or_default()
+    }
+
     fn descriptor(&self) -> Result<Option<OwnedFd>> {
-        match &self.device {
-            Some(device) => device.open_block().map(Some),
-            None => Ok(None),
+        match (&self.device, self.first_image()) {
+            (Some(device), _) => device.open_block().map(Some),
+            (None, Some(image)) => image.open_block().map(Some),
+            (None, None) => Ok(None),
         }
     }
 
@@ -697,8 +1103,11 @@ impl ServedBacking for DeviceBacking {
         Ok(())
     }
 
-    /// Publishes the device's read record as `worker.reads`.
+    /// Publishes the device's read record as `worker.reads`, and each recording image's.
     fn flush_reads(&self) -> Result<()> {
+        if let Some(lowers) = &self.lowers {
+            lowers.flush()?;
+        }
         let Some(reads) = &self.reads else {
             return Ok(());
         };
@@ -718,25 +1127,40 @@ impl ServedBacking for DeviceBacking {
     }
 
     fn in_flight(&self) -> u64 {
+        let lowers = self.lowers.as_ref().map_or(0, |lowers| {
+            lowers
+                .devices
+                .iter()
+                .map(|lower| lower.device.in_flight())
+                .sum()
+        });
         let Some(device) = &self.device else {
-            return 0;
+            return lowers;
         };
         if device.failed() {
             self.events.end("the device failed");
         }
-        device.in_flight()
+        device.in_flight() + lowers
     }
 
     fn close(mut self: Box<Self>) -> Result<()> {
         self.liveness.end();
-        match self.device.take() {
+        let lowers = match self.lowers.take() {
+            Some(lowers) => lowers.take_down(),
+            None => Ok(()),
+        };
+        let root = match self.device.take() {
             Some(device) => device.take_down(),
             None => Ok(()),
-        }
+        };
+        root.and(lowers)
     }
 
     fn leave(mut self: Box<Self>) {
         self.liveness.end();
+        if let Some(lowers) = self.lowers.take() {
+            lowers.leave();
+        }
         if let Some(device) = self.device.take() {
             device.leave();
         }

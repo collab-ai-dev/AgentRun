@@ -187,6 +187,140 @@ async fn a_close_is_idempotent_and_leaves_a_replacement_alone() {
 }
 
 #[tokio::test]
+async fn a_close_of_a_closing_backing_waits_for_it_and_an_open_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let driver = FakeDriver::new(&dir.path().join("dev"));
+    let backings = table(dir.path(), Arc::clone(&driver), 1);
+    let spec = serde_json::to_vec(&root_spec(dir.path(), 5, "inc-1")).unwrap();
+    let opened = backings.open_rootfs(&spec).await.unwrap();
+    let key = key(BackingKind::Rootfs, 5);
+    // The device's close waits, as a delete waits for an open of the device still held.
+    driver.closes.shut();
+    let first = tokio::spawn({
+        let (backings, key) = (Arc::clone(&backings), key.clone());
+        async move { backings.close(&key, Some(opened.id)).await }
+    });
+    for _ in 0..500 {
+        if driver.log.lock().closing == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        driver.log.lock().closing,
+        1,
+        "the first close reached the device"
+    );
+    let second = tokio::spawn({
+        let (backings, key) = (Arc::clone(&backings), key.clone());
+        async move { backings.close(&key, Some(opened.id)).await }
+    });
+    // An open is still refused at once while the close runs.
+    let (reason, retryable) = backings.open_rootfs(&spec).await.unwrap_err().refusal();
+    assert!(reason.contains("already opening or closing"), "{reason}");
+    assert!(retryable);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !second.is_finished(),
+        "the second close waits for the first"
+    );
+    driver.closes.open();
+    first.await.unwrap().unwrap();
+    second.await.unwrap().unwrap();
+    assert_eq!(driver.log.lock().closed.len(), 1, "the device closed once");
+    assert_eq!(backings.serving(), 0);
+    assert!(!backings.paths().dir(&key).exists());
+}
+
+/// A backing whose open runs has written its records and is not served yet: it is listed, not
+/// ended, so a keeper never ends the run that waits on it. Records no open or served backing
+/// stands behind are ended.
+#[tokio::test]
+async fn a_backing_whose_open_runs_is_listed_but_not_ended() {
+    let dir = tempfile::tempdir().unwrap();
+    let driver = FakeDriver::new(&dir.path().join("dev"));
+    let backings = table(dir.path(), Arc::clone(&driver), 1);
+    let spec = serde_json::to_vec(&root_spec(dir.path(), 5, "inc-1")).unwrap();
+    let key = key(BackingKind::Rootfs, 5);
+    driver.opens.shut();
+    let opening = tokio::spawn({
+        let backings = Arc::clone(&backings);
+        async move { backings.open_rootfs(&spec).await }
+    });
+    let mut listed = Vec::new();
+    for _ in 0..500 {
+        listed = backings.list();
+        if !listed.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(listed.len(), 1, "the open wrote its records");
+    assert!(!listed[0].ended, "a backing whose open runs has not ended");
+    assert_eq!(backings.serving(), 0);
+    driver.opens.open();
+    let opened = opening.await.unwrap().unwrap();
+    let listed = backings.list();
+    assert_eq!(listed[0].backing, opened.id);
+    assert!(!listed[0].ended);
+    // Records whose backing this process does not serve, with no open of the key, ended.
+    let left = backings.paths().dir(&key);
+    let other = backings.paths().dir(&BackingKey {
+        execution: 6,
+        ..key.clone()
+    });
+    std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+    copy_dir(&left, &other);
+    let listed = backings.list();
+    assert_eq!(listed.len(), 2);
+    assert!(
+        listed
+            .iter()
+            .any(|summary| summary.execution == 6 && summary.ended)
+    );
+}
+
+/// A memory backing writes its owner record only once its device is open: while that open runs
+/// only its specification is on disk, and it is listed with no backing yet, not ended.
+#[tokio::test]
+async fn a_memory_backing_whose_open_runs_is_listed_but_not_ended() {
+    let dir = tempfile::tempdir().unwrap();
+    let driver = FakeDriver::new(&dir.path().join("dev"));
+    let backings = table(dir.path(), Arc::clone(&driver), 1);
+    let spec = serde_json::to_vec(&memory_spec(dir.path(), 5, "inc-1")).unwrap();
+    driver.opens.shut();
+    let opening = tokio::spawn({
+        let backings = Arc::clone(&backings);
+        async move { backings.open_memory(&spec).await }
+    });
+    let mut listed = Vec::new();
+    for _ in 0..500 {
+        listed = backings.list();
+        if !listed.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(listed.len(), 1, "the open wrote its specification");
+    assert_eq!(listed[0].backing, 0, "no owner record yet");
+    assert!(!listed[0].ended, "a backing whose open runs has not ended");
+    driver.opens.open();
+    let opened = opening.await.unwrap().unwrap();
+    let listed = backings.list();
+    assert_eq!(listed[0].backing, opened.id);
+    assert!(!listed[0].ended);
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap().flatten() {
+        if entry.file_type().unwrap().is_file() {
+            std::fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_flush_and_the_expected_vmm_reach_the_backing() {
     let dir = tempfile::tempdir().unwrap();
     let driver = FakeDriver::new(&dir.path().join("dev"));
@@ -388,5 +522,67 @@ fn a_part_device_s_descriptor_names_its_part_over_the_base_and_holds_its_map() {
     assert_eq!(
         agentrun_cow::file::load_sealed_map(&file, &io, &header).unwrap(),
         map
+    );
+}
+
+#[tokio::test]
+async fn a_root_backing_keeps_its_image_devices_records_and_a_replacement_takes_them_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let driver = FakeDriver::new(&dir.path().join("dev"));
+    let first = table(dir.path(), Arc::clone(&driver), 1);
+    let lower = crate::records::backing::LowerSpec {
+        manifest: "image".to_owned(),
+        grants: Vec::new(),
+        recording: false,
+        decoded: None,
+    };
+    let mut spec = root_spec(dir.path(), 6, "inc-1");
+    spec.lowers = vec![lower.clone(), lower];
+    first
+        .open_rootfs(&serde_json::to_vec(&spec).unwrap())
+        .await
+        .unwrap();
+    let records_dir = first.paths().dir(&key(BackingKind::Rootfs, 6));
+    let kept = records::load::<crate::records::backing::LowerDeviceRecords>(
+        &records_dir.join(crate::records::backing::ROOT_LOWERS),
+    )
+    .record()
+    .unwrap();
+    let owner = records::load::<RootfsBackingOwner>(&records_dir.join("owner.json"))
+        .record()
+        .unwrap();
+    let ids: Vec<u32> = kept.devices.iter().map(|device| device.device_id).collect();
+    assert_eq!(
+        ids, owner.lower_devices,
+        "one record for each image, in order"
+    );
+    assert_eq!(ids.len(), 2);
+    assert_eq!(
+        owner.lower_bases,
+        ids.iter()
+            .map(|id| std::path::PathBuf::from(format!("/dev/ublkb{id}")))
+            .collect::<Vec<_>>(),
+        "the owner names each image's block device"
+    );
+    first.leave_all().await;
+
+    let second = table(dir.path(), Arc::clone(&driver), 2);
+    let recovered = second.recover().await;
+    assert_eq!(recovered.reopened.len(), 1, "{recovered:?}");
+    let resumed = driver.log.lock().lowers_resumed.clone();
+    assert_eq!(resumed.len(), 1);
+    assert_eq!(resumed[0].1, ids, "each image is taken back by its record");
+
+    // A root backing of no image keeps no such record.
+    second
+        .open_rootfs(&serde_json::to_vec(&root_spec(dir.path(), 7, "inc-1")).unwrap())
+        .await
+        .unwrap();
+    assert!(
+        !second
+            .paths()
+            .dir(&key(BackingKind::Rootfs, 7))
+            .join(crate::records::backing::ROOT_LOWERS)
+            .exists()
     );
 }

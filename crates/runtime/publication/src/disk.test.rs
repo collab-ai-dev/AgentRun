@@ -478,16 +478,21 @@ fn a_recorded_read_replaces_the_bases_hint_and_none_keeps_it() {
     let flat = encoder(&store, Compression::Lz4, &stop)
         .flat(&checkpoint.base, None)
         .unwrap();
-    let hinted = with_prefetch(&store, flat.document.identity(), &[extent(0, 4096)]).unwrap();
-    assert_eq!(hinted.document.prefetch, vec![extent(0, 4096)]);
+    // A base whose document names a hint of its own.
+    let hinted = DiskChainDocument {
+        prefetch: vec![extent(0, 4096)],
+        ..flat.document.document().clone()
+    }
+    .freeze()
+    .unwrap();
     let kept = encoder(&store, Compression::Lz4, &stop)
-        .local(LocalBase::Chain(&hinted.document), &checkpoint.deltas)
+        .local(LocalBase::Chain(&hinted), &checkpoint.deltas)
         .unwrap();
     assert_eq!(kept.document.prefetch, vec![extent(0, 4096)]);
     let recorded = [extent(8192, 4096), extent(0, 4096)];
     let replaced = encoder(&store, Compression::Lz4, &stop)
         .local_recorded(
-            LocalBase::Chain(&hinted.document),
+            LocalBase::Chain(&hinted),
             &checkpoint.deltas,
             false,
             Some(&recorded),
@@ -505,32 +510,4 @@ fn a_recorded_read_replaces_the_bases_hint_and_none_keeps_it() {
         )
         .unwrap();
     assert_eq!(over_image.document.prefetch, recorded.to_vec());
-}
-
-#[test]
-fn a_sealed_chain_is_taken_as_the_store_holds_it_and_a_missing_layer_refuses_it() {
-    let root = tempfile::tempdir().unwrap();
-    let checkpoint = Checkpoint::new(root.path());
-    let store = PublicationStore::open(&root.path().join("published")).unwrap();
-    let stop = Stop::new();
-    let disk = encoder(&store, Compression::Lz4, &stop)
-        .local_named(LocalBase::Image(&checkpoint.base), &checkpoint.deltas, true)
-        .unwrap();
-    let recorded = with_prefetch(&store, disk.document.identity(), &[extent(4096, 8192)]).unwrap();
-    assert_ne!(recorded.document.identity(), disk.document.identity());
-    assert_eq!(recorded.document.lowers, disk.document.lowers);
-    assert_eq!(recorded.layers, disk.layers);
-    let sealed = sealed_chain(&store, recorded.document.identity()).unwrap();
-    assert_eq!(sealed.document.bytes(), recorded.document.bytes());
-    assert_eq!(sealed.document_object, recorded.document_object);
-    assert_eq!(sealed.layers, disk.layers);
-    assert_eq!(
-        read_disk(sealed.document.document(), &from_store(&store)),
-        checkpoint.disk_bytes()
-    );
-    // A chain the store does not hold, or one a layer of which is gone.
-    let unknown = agentrun_identity::ChainIdentity::from_bytes([9; 32]);
-    assert!(sealed_chain(&store, unknown).is_err());
-    fs::remove_file(store.object_path(&disk.layers[1].name)).unwrap();
-    assert!(sealed_chain(&store, recorded.document.identity()).is_err());
 }

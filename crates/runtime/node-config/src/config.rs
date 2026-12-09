@@ -9,6 +9,7 @@ use serde::Deserialize;
 use snafu::ResultExt;
 
 use crate::capacity::{CapacitySettings, DiagnosticsSettings, MachineSettings};
+use crate::cpu::CpuTemplateSettings;
 use crate::error::{InvalidSnafu, ParseSnafu, Result};
 use crate::lifecycle::{
     ClassesSettings, HydrationSettings, LifecycleSettings, LocalCowSettings, PublicationSettings,
@@ -78,6 +79,8 @@ pub struct NodeConfiguration {
     pub local_cow: LocalCowSettings,
     /// `[vmm]`.
     pub vmm: VmmSettings,
+    /// `[cpu]`: the CPU template catalog.
+    pub cpu: CpuTemplateSettings,
     /// `[remote]`.
     pub remote: RemoteSettings,
     /// `[remote_block]`.
@@ -124,6 +127,7 @@ impl Default for NodeConfiguration {
             reclaim: ReclaimSettings::default(),
             local_cow: LocalCowSettings::default(),
             vmm: VmmSettings::default(),
+            cpu: CpuTemplateSettings::default(),
             remote: RemoteSettings::default(),
             remote_block: RemoteBlockSettings::default(),
             remote_memory: RemoteMemorySettings::default(),
@@ -184,6 +188,7 @@ impl NodeConfiguration {
         self.reclaim.check(&mut check);
         self.local_cow.check(&mut check);
         self.vmm.check(&mut check);
+        self.cpu.check(&mut check);
         self.remote.check(&mut check);
         self.remote_block.check(&mut check);
         self.remote_memory.check(&mut check);
@@ -397,6 +402,25 @@ impl NodeConfiguration {
             }
             Some(Backend::Simulated | Backend::Auto) | None => {}
         }
+        // A catalog needs a backend that applies it: Firecracker reads the host through its
+        // CPU template helper.
+        if self.cpu.has_catalog() {
+            match self.vmm.backend {
+                Some(Backend::Simulated) => check.fail(
+                    "cpu.templates",
+                    "the simulated backend applies no CPU template",
+                ),
+                Some(Backend::Firecracker)
+                    if self.vmm.firecracker.cpu_template_helper.is_none() =>
+                {
+                    check.fail(
+                        "vmm.firecracker.cpu_template_helper",
+                        "required where cpu.templates names a catalog",
+                    );
+                }
+                _ => {}
+            }
+        }
     }
 
     fn check_directories(&self, check: &mut Check) {
@@ -541,6 +565,7 @@ impl NodeConfiguration {
             reclaim: &self.reclaim,
             local_cow: &self.local_cow,
             vmm: &self.vmm,
+            cpu: &self.cpu,
             pool: &self.pool,
             network: &self.network,
             mounts: &self.mounts,
@@ -619,6 +644,8 @@ pub struct ControlSection<'a> {
     pub local_cow: &'a LocalCowSettings,
     /// `[vmm]`.
     pub vmm: &'a VmmSettings,
+    /// `[cpu]`: the CPU template catalog.
+    pub cpu: &'a CpuTemplateSettings,
     /// `[pool]`.
     pub pool: &'a PoolSettings,
     /// `[network]`: native networking's policy and slots.

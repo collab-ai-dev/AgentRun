@@ -1,8 +1,9 @@
 //! The table of backings this process serves: opens, closes, the list, and the reopening of
 //! every backing an earlier process left.
 //!
-//! - A lock for each (kind, sandbox, execution) is tried without waiting; held ("already
-//!   opening or closing"): refused, retryable.
+//! - A lock for each (kind, sandbox, execution): an open tries it without waiting; held
+//!   ("already opening or closing"): refused, retryable. A close waits for it at most 20 s, then
+//!   closes what the open or close that held it left: usually nothing.
 //! - A backing of the same control incarnation already open: refused, not retryable. One of an
 //!   earlier incarnation, or records an ended or unreopenable backing left, is closed first.
 //! - Records are written before the backing answers ready; where the answer cannot be written
@@ -11,7 +12,8 @@
 //!   the backing's tasks, then abandons them.
 //! - At a start, every backing with records is reopened: memory backings first, then root
 //!   backings. A device that cannot be taken back ends its backing. A record that cannot be read
-//!   stays; a directory that holds a specification and no device record is removed.
+//!   stays; a directory that holds a specification and no device record is removed. A root
+//!   backing's lower images are taken back by the device records `worker.lowers.json` keeps.
 
 use std::collections::{HashMap, HashSet};
 use std::os::fd::OwnedFd;
@@ -32,15 +34,19 @@ use super::{
 use crate::clock::unix_millis;
 use crate::error::{IoSnafu, RemoteError, Result, TaskSnafu};
 use crate::records::backing::{
-    DeviceRecord, MEMORY_ARMED, MEMORY_DEVICE, MEMORY_ERROR, MEMORY_OWNER, MEMORY_PROGRESS,
-    MEMORY_SPEC, MemoryBackingOwner, MemoryBackingSpec, PART_DESCRIPTOR, PresentedMemoryDevice,
-    Progress, ROOT_BACKING, ROOT_ERROR, ROOT_OWNER, ROOT_PROGRESS, ROOT_SPEC, RootfsBacking,
-    RootfsBackingOwner, RootfsBackingSpec, TakeOver,
+    DeviceRecord, LowerDeviceRecords, MEMORY_ARMED, MEMORY_DEVICE, MEMORY_ERROR, MEMORY_OWNER,
+    MEMORY_PROGRESS, MEMORY_SPEC, MemoryBackingOwner, MemoryBackingSpec, PART_DESCRIPTOR,
+    PresentedMemoryDevice, Progress, ROOT_BACKING, ROOT_ERROR, ROOT_LOWERS, ROOT_OWNER,
+    ROOT_PROGRESS, ROOT_SPEC, RootfsBacking, RootfsBackingOwner, RootfsBackingSpec, TakeOver,
 };
 use crate::records::{self, Loaded, RecordDir, RecordVersion, RecordWaker, RecordWakes};
 
 /// How long a close waits for a backing's tasks before it abandons them.
 pub const CLOSE_WAIT: Duration = Duration::from_secs(10);
+
+/// How long a close waits for an open or a close of its backing in progress: a close's own
+/// waits, for its writer and for its device.
+pub const BUSY_WAIT: Duration = Duration::from_secs(20);
 
 /// A backing's device record.
 pub const DEVICE_RECORD: &str = "device.json";
@@ -129,6 +135,8 @@ pub struct Backings {
     next_id: AtomicU64,
     entries: Mutex<HashMap<BackingKey, Entry>>,
     busy: Mutex<HashSet<BackingKey>>,
+    /// Woken each time a key's lock is let go.
+    released: tokio::sync::Notify,
     block_files: Arc<tokio::sync::Semaphore>,
 }
 
@@ -149,7 +157,12 @@ struct Busy<'a> {
 impl Drop for Busy<'_> {
     fn drop(&mut self) {
         self.table.busy.lock().remove(&self.key);
+        self.table.released.notify_waiters();
     }
+}
+
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
 fn invalid(reason: impl Into<String>) -> RemoteError {
@@ -166,6 +179,7 @@ impl Backings {
             settings,
             entries: Mutex::new(HashMap::new()),
             busy: Mutex::new(HashSet::new()),
+            released: tokio::sync::Notify::new(),
             block_files: Arc::new(tokio::sync::Semaphore::new(BLOCK_FILE_THREADS)),
         })
     }
@@ -210,17 +224,40 @@ impl Backings {
         self.entries.lock().len()
     }
 
-    fn try_busy(&self, key: &BackingKey) -> Result<Busy<'_>> {
-        if !self.busy.lock().insert(key.clone()) {
-            return Err(RemoteError::refused(
-                format!("{key} is already opening or closing"),
-                true,
-            ));
-        }
-        Ok(Busy {
+    fn take_busy(&self, key: &BackingKey) -> Option<Busy<'_>> {
+        self.busy.lock().insert(key.clone()).then(|| Busy {
             table: self,
             key: key.clone(),
         })
+    }
+
+    fn try_busy(&self, key: &BackingKey) -> Result<Busy<'_>> {
+        self.take_busy(key).ok_or_else(|| {
+            RemoteError::refused(format!("{key} is already opening or closing"), true)
+        })
+    }
+
+    /// Takes `key`'s lock once the open or close that holds it lets it go, waiting at most
+    /// [`BUSY_WAIT`].
+    async fn wait_busy(&self, key: &BackingKey) -> Result<Busy<'_>> {
+        let deadline = tokio::time::Instant::now() + BUSY_WAIT;
+        loop {
+            let mut released = std::pin::pin!(self.released.notified());
+            // Registered before the try, so a release between the two is not lost.
+            released.as_mut().enable();
+            if let Some(busy) = self.take_busy(key) {
+                return Ok(busy);
+            }
+            if tokio::time::timeout_at(deadline, released).await.is_err() {
+                return Err(RemoteError::refused(
+                    format!(
+                        "{key} is still opening or closing after {} s",
+                        BUSY_WAIT.as_secs()
+                    ),
+                    true,
+                ));
+            }
+        }
     }
 
     fn mint_id(&self) -> u64 {
@@ -287,6 +324,7 @@ impl Backings {
                         liveness,
                         events,
                         resume: None,
+                        lowers: Vec::new(),
                     },
                 )?;
                 match this.write_memory_records(&records, &spec, id, served.as_ref()) {
@@ -374,6 +412,7 @@ impl Backings {
                         liveness,
                         events,
                         resume: None,
+                        lowers: Vec::new(),
                     },
                 )?;
                 let written = this
@@ -511,6 +550,17 @@ impl Backings {
             .device()
             .ok_or_else(|| RemoteError::refused("a root backing presents no device", true))?;
         records.write(DEVICE_RECORD, &device.record)?;
+        // Each lower image's device, which a replacement joins or takes back.
+        let lowers = served.lowers();
+        if !lowers.is_empty() {
+            records.write(
+                ROOT_LOWERS,
+                &LowerDeviceRecords {
+                    version: RecordVersion::CURRENT,
+                    devices: served.lower_records(),
+                },
+            )?;
+        }
         let owner = RootfsBackingOwner {
             version: RecordVersion::CURRENT,
             backing: id,
@@ -523,8 +573,8 @@ impl Backings {
             device_id: device.record.device_id,
             block_device: device.block_device.clone(),
             base: device.block_device,
-            lower_bases: Vec::new(),
-            lower_devices: Vec::new(),
+            lower_bases: lowers.iter().map(|(_, path)| path.clone()).collect(),
+            lower_devices: lowers.iter().map(|(id, _)| *id).collect(),
         };
         let name = spec.owner_path.file_name().map_or_else(
             || ROOT_OWNER.to_string(),
@@ -583,9 +633,10 @@ impl Backings {
         }
     }
 
-    /// Closes `key`'s backing, the one named `backing` where given.
+    /// Closes `key`'s backing, the one named `backing` where given. An open or a close of it in
+    /// progress is waited for first, and the close then closes what that left: usually nothing.
     pub async fn close(&self, key: &BackingKey, backing: Option<u64>) -> Result<()> {
-        let _busy = self.try_busy(key)?;
+        let _busy = self.wait_busy(key).await?;
         let current = self.entries.lock().get(key).map(|e| e.id);
         match (current, backing) {
             (Some(id), Some(named)) if id != named => Ok(()),
@@ -603,8 +654,10 @@ impl Backings {
         let Some(mut entry) = self.entries.lock().remove(key) else {
             return Ok(());
         };
+        let begun = tokio::time::Instant::now();
         entry.events.end("closed");
         entry.end_writer().await;
+        let writer = begun.elapsed();
         let served = entry.served.lock().take();
         if let Some(served) = served {
             let closing = self.off_runtime(move || served.close());
@@ -617,10 +670,19 @@ impl Backings {
                 Err(_) => tracing::warn!(%key, "a backing's tasks did not end in 10 s; abandoned"),
             }
         }
+        let device = begun.elapsed().saturating_sub(writer);
         let dir = self.paths.dir(key);
-        tokio::task::spawn_blocking(move || records::remove_dir(&dir))
+        let removed = tokio::task::spawn_blocking(move || records::remove_dir(&dir))
             .await
-            .context(TaskSnafu)?
+            .context(TaskSnafu)?;
+        tracing::debug!(
+            %key,
+            writer_ms = millis(writer),
+            device_ms = millis(device),
+            took_ms = millis(begun.elapsed()),
+            "a backing is closed"
+        );
+        removed
     }
 
     /// Hands `vmm` to the backing.
@@ -669,15 +731,11 @@ impl Backings {
             .sum()
     }
 
-    /// Every backing with records, as `List` answers it.
+    /// Every backing with records, as `List` answers it. A backing whose records name no backing
+    /// this process serves ended, unless an open or a close of its key runs: an open writes its
+    /// records before it serves, and a backing whose open runs has not ended.
     pub fn list(&self) -> Vec<wire::BackingSummary> {
         let mut out = Vec::new();
-        let live: HashMap<BackingKey, (u64, bool)> = self
-            .entries
-            .lock()
-            .iter()
-            .map(|(k, e)| (k.clone(), (e.id, e.events.ended().is_some())))
-            .collect();
         for kind in [BackingKind::Memory, BackingKind::Rootfs] {
             for (key, dir) in self.record_dirs(kind) {
                 let summary = match kind {
@@ -687,10 +745,7 @@ impl Backings {
                 let Some((incarnation, id, ended)) = summary else {
                     continue;
                 };
-                let ended = match live.get(&key) {
-                    Some((live_id, live_ended)) if *live_id == id => *live_ended,
-                    _ => true,
-                } || ended;
+                let ended = ended || self.ended_since(&key, id);
                 out.push(wire::BackingSummary {
                     kind: match kind {
                         BackingKind::Memory => wire::BackingKind::Memory,
@@ -705,6 +760,20 @@ impl Backings {
             }
         }
         out
+    }
+
+    /// Whether backing `id` of `key`, whose records were read, ended. The key's lock is looked
+    /// at before the served backings: an open serves its backing before it lets the lock go, so
+    /// an open that runs is never missed by both looks. Records that name no backing yet (0)
+    /// ended unless an open of the key runs: no served backing has that number.
+    fn ended_since(&self, key: &BackingKey, id: u64) -> bool {
+        if self.busy.lock().contains(key) {
+            return false;
+        }
+        match self.entries.lock().get(key) {
+            Some(entry) if entry.id == id => entry.events.ended().is_some(),
+            _ => true,
+        }
     }
 
     fn record_dirs(&self, kind: BackingKind) -> Vec<(BackingKey, PathBuf)> {
@@ -820,6 +889,7 @@ impl Backings {
                 liveness: Arc::clone(&liveness),
                 events: events.clone(),
                 resume: device,
+                lowers: Vec::new(),
             },
         );
         let served = match served {
@@ -882,6 +952,16 @@ impl Backings {
         if owner.ended {
             return Reopen::Left;
         }
+        // Each lower image's device, which the replacement joins or takes back.
+        let lowers = if spec.lowers.is_empty() {
+            Vec::new()
+        } else {
+            match records::load::<LowerDeviceRecords>(&dir.join(ROOT_LOWERS)) {
+                Loaded::Record(lowers) => lowers.devices,
+                Loaded::Absent => Vec::new(),
+                Loaded::OtherMajor(_) | Loaded::Unreadable(_) => return Reopen::Left,
+            }
+        };
         let progress = dir.join(ROOT_PROGRESS);
         let (records, liveness, events, waker) = self.reopen_parts(dir, &progress);
         let id = owner.backing;
@@ -894,6 +974,7 @@ impl Backings {
                 liveness: Arc::clone(&liveness),
                 events: events.clone(),
                 resume: Some(device),
+                lowers,
             },
         );
         let served = match served {
@@ -1009,19 +1090,22 @@ fn remove(dir: &Path) -> Reopen {
     }
 }
 
+/// A memory backing's records: the incarnation, the backing and whether its record says it
+/// ended. A specification with no owner yet names no backing (0), which the list judges.
 fn summarize_memory(dir: &Path) -> Option<(String, u64, bool)> {
     let spec = records::load::<MemoryBackingSpec>(&dir.join(MEMORY_SPEC)).record()?;
     match records::load::<MemoryBackingOwner>(&dir.join(MEMORY_OWNER)).record() {
         Some(owner) => Some((owner.incarnation, owner.backing, owner.ended)),
-        None => Some((spec.incarnation, 0, true)),
+        None => Some((spec.incarnation, 0, false)),
     }
 }
 
+/// A root backing's records, as [`summarize_memory`] answers them.
 fn summarize_root(dir: &Path) -> Option<(String, u64, bool)> {
     let spec = records::load::<RootfsBackingSpec>(&dir.join(ROOT_SPEC)).record()?;
     match records::load::<RootfsBacking>(&dir.join(ROOT_BACKING)).record() {
         Some(backing) => Some((backing.incarnation, backing.backing, backing.ended)),
-        None => Some((spec.incarnation, 0, true)),
+        None => Some((spec.incarnation, 0, false)),
     }
 }
 

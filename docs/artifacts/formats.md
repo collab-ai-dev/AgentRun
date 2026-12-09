@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Status | Normative. Proposed target design; no implementation exists. |
-| Scope | Every portable object format: disk layers (OverlayBD Native v1 with ZFile), the disk chain document and its assembly digest, filesystem profiles and root roles, memory chains and generations, the publication root, the publication chunk and the sparse chunk record, integrity, chain identity, and their vectors |
+| Scope | Every portable object format: disk layers (OverlayBD Native v1 with ZFile), the disk chain document and its assembly digest, filesystem profiles and root roles, memory chains and generations, the image-reads document, the publication root, the publication chunk and the sparse chunk record, integrity, chain identity, and their vectors |
 | Owner area | artifacts |
 | Depends on | [artifacts/README.md](README.md), [contracts/identity.md](../contracts/identity.md), [contracts/README.md](../contracts/README.md#shared-encodings) |
 
@@ -17,6 +17,7 @@
 | Memory chain document | Major 2 | SHA-256 of its canonical JSON | `vectors/artifacts/memory-manifest.*` |
 | Generation bitmap | With CRC32C | The generation's object name | `vectors/artifacts/bitmap.*` |
 | Artifact manifest | 1 | SHA-256 of its canonical JSON ([artifacts/README.md](README.md#the-manifest-and-content-identity)) | `vectors/artifacts/manifest.*` |
+| Image-reads document | Major 1 | SHA-256 of its canonical JSON | `vectors/artifacts/image-reads.*` |
 | Publication root | 4 | SHA-256 of its stored bytes | `vectors/artifacts/root.*` |
 | Sparse chunk record | 8 bytes | None | `vectors/artifacts/chunk-record.*` |
 
@@ -298,6 +299,32 @@ A reader checks the CRC32C before it reads a bit: a bitmap has an assigned name,
 the bytes against, and damage that kept the count of set bits would move every later page. A count
 that differs from `owned_pages` or `zero_pages` refuses the generation.
 
+## Image-reads document
+
+A startup checkpoint's build may record which blocks of each overlay image its recorder read first
+([artifacts/remote-reads.md](remote-reads.md#the-record-of-first-reads)). It stores them as one content-named object its root
+names (`image_reads`), compact JSON in this key order:
+
+| # | Key | Type | Rule |
+|---|---|---|---|
+| 1 | `major` | u16 | 1; a reader refuses another before it reads the other keys |
+| 2 | `images` | array, 1 to 5 | `{image, reads}`, each image once, in the order the root's role names them |
+
+| Key | Type | Rule |
+|---|---|---|
+| `image` | 64 lowercase hex | The identity of the image's disk chain document: the `chain` blob of the image's manifest |
+| `reads` | array, 1 to 16,384 | `{offset, length}` in bytes of the image's disk, in first-read order: each a non-empty run of whole 4 KiB blocks, none overlapping another |
+
+An image the recorder read nothing of is left out, and a build that read nothing of any image stores no document. Every key is required and
+unknown keys are refused. A reader that holds the image's chain document also refuses a run that ends past the image's virtual size or is not
+whole blocks of its logical block size; it drops that image's record and keeps the others.
+
+| Limit | Value |
+|---|---|
+| Encoded size | 8 MiB (any document within the other limits fits) |
+| Images | 5 (four layers and an image of metadata) |
+| Runs per image | 16,384 |
+
 ## Publication root
 
 A publication in a durable origin is its objects and one **root** that names them. The root is stored
@@ -318,8 +345,9 @@ objects that `bundle` names, in that order. The body holds no newline.
 | 10 | `rootfs_base` | `{layers, image: {digest, size}}`: how many base layers assemble to a flat image, and that image; or `null` |
 | 11 | `tools` | `{digest, size}` of the tools drive the guest booted from, or `null` |
 | 12 | `toolkits` | The checkpoint's toolkit mounts, export path and exports; the key is left out when there are none |
-| 13 | `bundle` | `[{digest, size}]`: the objects whose bytes follow the body, in order, copies of objects the publication also stores on their own |
-| 14 | `copies` | `[{name, copy}]`, sorted by name, each name once: for every object the root references (the chain documents and objects, the base image, the tools drive, the closure's files), the physical copy on the root's origin that the publication stored or reused. A reader makes an object's key `objects/<name>.<copy>` from it and never asks the store ([artifacts/publication.md](publication.md#object-keys-and-copies)). A name in a document the root references and missing here, a name twice, or a copy that is not a lowercase UUIDv7 text refuses the root |
+| 13 | `image_reads` | `{digest, size}` of the build's [image-reads document](#image-reads-document); the key is left out when the build recorded none. A reader that does not know the key refuses the root |
+| 14 | `bundle` | `[{digest, size}]`: the objects whose bytes follow the body, in order, copies of objects the publication also stores on their own |
+| 15 | `copies` | `[{name, copy}]`, sorted by name, each name once: for every object the root references (the chain documents and objects, the base image, the tools drive, the image-reads document, the closure's files), the physical copy on the root's origin that the publication stored or reused. A reader makes an object's key `objects/<name>.<copy>` from it and never asks the store ([artifacts/publication.md](publication.md#object-keys-and-copies)). A name in a document the root references and missing here, a name twice, or a copy that is not a lowercase UUIDv7 text refuses the root |
 
 The body is compact JSON in this key order; the stored root is the body, one newline (`0x0A`), then the bundle's bytes, and its name is the SHA-256 of
 the whole stored bytes.
@@ -329,7 +357,8 @@ after the body and takes each carried object as the bytes the body names; it rea
 name without hashing it. A publication fills the bundle with what a restore reads before its guest
 runs, each group whole or not at all, in this order, while the root fits: the disk chain document; the
 memory chain document; the manifest; the closure's other files; every bitmap and frame index of the
-memory chain. It leaves out a group whose objects it does not hold all of.
+memory chain. It leaves out a group whose objects it does not hold all of. The image-reads document is never bundled: no restore reads
+it before its guest runs.
 
 ## Publication chunk and sparse chunk record
 

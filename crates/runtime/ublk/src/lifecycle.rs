@@ -225,22 +225,49 @@ pub fn recover_device(
     })
 }
 
+/// What a teardown took, step by step.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TeardownReport {
+    /// The wait for a stop's turn.
+    pub turn: Duration,
+    /// `STOP_DEV`.
+    pub stop: Duration,
+    /// The queues' joins.
+    pub join: Duration,
+    /// `DEL_DEV`, which waits for every open of the block device to close.
+    pub delete: Duration,
+}
+
 /// Takes a device down: its record goes first (the kernel gives a freed ID to the next device it
 /// adds, so a crash between the two leaks an unnamed device and never takes another tenant's),
 /// then `STOP_DEV` while every queue still serves (the kernel completes the requests in flight
 /// before it aborts the fetches), then the queues are joined, then `DEL_DEV`. Every step runs
-/// even when an earlier one failed; the first failure is answered.
+/// even when an earlier one failed; the first failure is answered. Answers each step's time.
 pub fn teardown(
     control: &dyn ControlCommands,
+    clock: &dyn Clock,
     dev_id: u32,
     remove_record: impl FnOnce() -> Result<()>,
     join_queues: impl FnOnce() -> Result<()>,
-) -> Result<()> {
+) -> Result<TeardownReport> {
     let record = remove_record();
+    let begun = clock.now();
     let stop = command("STOP_DEV", dev_id, control.stop(dev_id));
+    let stopped = clock.now();
     let join = join_queues();
+    let joined = clock.now();
     let delete = command("DEL_DEV", dev_id, control.delete(dev_id));
-    record.and(stop).and(join).and(delete)
+    let deleted = clock.now();
+    record
+        .and(stop)
+        .and(join)
+        .and(delete)
+        .map(|()| TeardownReport {
+            turn: Duration::ZERO,
+            stop: stopped.saturating_duration_since(begun),
+            join: joined.saturating_duration_since(stopped),
+            delete: deleted.saturating_duration_since(joined),
+        })
 }
 
 /// Deletes an added device that never started (a stocked device, a sweep's): its record first,

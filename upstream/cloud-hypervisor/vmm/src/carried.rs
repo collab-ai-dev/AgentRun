@@ -58,6 +58,8 @@ const FEATURES: &[&str] = &[
     "display_framebuffer",
     // Virtio-input tablets and mice fed from host datagram sockets.
     "virtio_input",
+    // A capture into a new image leaves zero pages holes (`memory_skip_zero`).
+    "memory_skip_zero",
 ];
 
 /// The feature strings of the carried changes.

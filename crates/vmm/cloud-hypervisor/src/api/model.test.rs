@@ -46,6 +46,34 @@ fn bodies_name_only_what_the_node_sets() {
         serde_json::to_value(ResizeBody::default()).unwrap(),
         json!({})
     );
+    // A whole capture names its destination alone; a layer its offset; a new image over a zero
+    // baseline asks for its zero pages to stay holes.
+    let snapshot = |offset: Option<u64>, zero_base: bool, skip_zero: bool| {
+        serde_json::to_value(SnapshotBody {
+            destination_url: "file:///s".into(),
+            memory_layer_offset: offset,
+            memory_zero_base: zero_base,
+            memory_skip_zero: skip_zero,
+        })
+        .unwrap()
+    };
+    assert_eq!(
+        snapshot(None, false, false),
+        json!({"destination_url": "file:///s"})
+    );
+    assert_eq!(
+        snapshot(Some(4096), false, false),
+        json!({"destination_url": "file:///s", "memory_layer_offset": 4096})
+    );
+    assert_eq!(
+        snapshot(Some(0), true, true),
+        json!({
+            "destination_url": "file:///s",
+            "memory_layer_offset": 0,
+            "memory_zero_base": true,
+            "memory_skip_zero": true,
+        })
+    );
 }
 
 #[test]
@@ -77,4 +105,24 @@ fn vm_info_is_read_leniently() {
     let bare: VmInfo = serde_json::from_value(json!({"state": "Paused"})).unwrap();
     assert_eq!(bare.memory_actual_size, None);
     assert!(serde_json::from_value::<VmInfo>(json!({"state": "Sleeping"})).is_err());
+}
+
+#[test]
+fn a_cpu_profile_is_sent_as_the_vmm_names_a_profile_file() {
+    let cpus = |profile: Option<PathBuf>| {
+        serde_json::to_value(CpusConfig {
+            boot_vcpus: 1,
+            max_vcpus: 1,
+            kvm_hyperv: false,
+            max_phys_bits: None,
+            profile,
+            core_scheduling: CoreScheduling::Off,
+        })
+        .unwrap()
+    };
+    assert_eq!(
+        cpus(Some("/p/x.json".into()))["profile"],
+        json!({"File": "/p/x.json"})
+    );
+    assert!(cpus(None).get("profile").is_none());
 }

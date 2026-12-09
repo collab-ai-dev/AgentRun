@@ -17,7 +17,8 @@ use snafu::ResultExt;
 use crate::error::{IoSnafu, NodeMissingSnafu, Result, SettingsSnafu};
 use crate::features::DeviceCapabilities;
 use crate::lifecycle::{
-    Clock, ControlCommands, RecoveryReport, StartReport, recover_device, start_device, teardown,
+    Clock, ControlCommands, RecoveryReport, StartReport, TeardownReport, recover_device,
+    start_device, teardown,
 };
 use crate::request::BackendSlot;
 use crate::shape::{DiskShape, SECTOR};
@@ -154,7 +155,7 @@ impl ServedDevice {
         match started {
             Ok(report) => Ok((device, report)),
             Err(error) => {
-                let _ = device.take_down_now(control, || Ok(()));
+                let _ = device.take_down_now(control, clock, || Ok(()));
                 Err(error)
             }
         }
@@ -304,22 +305,28 @@ impl ServedDevice {
     }
 
     /// Takes the device down on a stop's turn: `remove_record` first, then the stop while every
-    /// queue still serves, the queues joined, the delete; every step runs.
+    /// queue still serves, the queues joined, the delete; every step runs. Answers each step's
+    /// time, the turn's wait among them.
     pub fn take_down(
         self,
         control: &dyn ControlCommands,
+        clock: &dyn Clock,
         turns: &Arc<DeviceTurns>,
         remove_record: impl FnOnce() -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<TeardownReport> {
+        let asked = clock.now();
         let _turn = turns.stop_turn(TURN_WAIT);
-        self.take_down_now(control, remove_record)
+        let turn = clock.now().saturating_duration_since(asked);
+        self.take_down_now(control, clock, remove_record)
+            .map(|report| TeardownReport { turn, ..report })
     }
 
     fn take_down_now(
         self,
         control: &dyn ControlCommands,
+        clock: &dyn Clock,
         remove_record: impl FnOnce() -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<TeardownReport> {
         let ServedDevice {
             info,
             char_device,
@@ -335,7 +342,7 @@ impl ServedDevice {
             drop(char_device);
             Ok(())
         };
-        teardown(control, info.dev_id, remove_record, join)
+        teardown(control, clock, info.dev_id, remove_record, join)
     }
 }
 

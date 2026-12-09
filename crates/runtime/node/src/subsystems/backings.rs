@@ -6,7 +6,8 @@
 //! the control process waits on. The connection closing is the first sign the backing ended;
 //! the control process closing its end ends nothing. A root's open hands the block device's
 //! descriptor over with its answer; a memory open answers its owner record, and the device it
-//! presents is in its records' directory.
+//! presents is in its records' directory. A root backing may also serve an overlay's lower
+//! images, beside its disk or alone, each from a device of its own that its owner record names.
 //!
 //! A start asks for backings through [`ServedBackings`]: [`RemoteBackings`] over the remote
 //! channel fills in what the remote process requires of the node (the records' paths under the
@@ -353,6 +354,8 @@ pub struct ServedRoot {
     pub node: PathBuf,
     /// The incarnation the node opened.
     pub device: DeviceIncarnation,
+    /// Each lower image's device node, in the order the spec names the lowers.
+    pub lowers: Vec<PathBuf>,
     /// What the run keeps open.
     pub hold: Box<dyn BackingHold>,
 }
@@ -417,6 +420,19 @@ pub trait ServedBackings: Send + Sync + std::fmt::Debug {
     ) -> Result<Option<DiskReadRecord>, BoxError> {
         let _ = (sandbox, execution);
         Ok(None)
+    }
+
+    /// Has one execution's root backing publish the read records of its `lowers` recording
+    /// lower images now, and reads them, in attach order; none for an image whose device keeps
+    /// none.
+    fn lower_reads(
+        &self,
+        sandbox: SandboxId,
+        execution: u64,
+        lowers: usize,
+    ) -> Result<Vec<Option<DiskReadRecord>>, BoxError> {
+        let _ = (sandbox, execution);
+        Ok(vec![None; lowers])
     }
 }
 
@@ -536,11 +552,14 @@ impl ServedBackings for RemoteBackings {
         let device = match incarnation_of(&opened.device) {
             Ok(device) => device,
             Err(error) => {
+                let backing = opened.backing;
+                // The device's delete waits for this open of it.
+                drop(opened);
                 let _ = self.close(
                     BackingKind::Rootfs,
                     spec.sandbox,
                     spec.execution,
-                    Some(opened.backing),
+                    Some(backing),
                 );
                 return Err(error);
             }
@@ -549,6 +568,8 @@ impl ServedBackings for RemoteBackings {
             backing: opened.backing,
             node: opened.owner.block_device.clone(),
             device,
+            // Each lower image's device, in the order of the spec's lowers.
+            lowers: opened.owner.lower_bases.clone(),
             hold: Box::new(RemoteHold {
                 connection: opened.connection,
                 _device: Some(opened.device),
@@ -647,6 +668,37 @@ impl ServedBackings for RemoteBackings {
         execution: u64,
     ) -> Result<Option<DiskReadRecord>, BoxError> {
         self.flushed(BackingKind::Rootfs, sandbox, execution, ROOT_READS)
+    }
+
+    fn lower_reads(
+        &self,
+        sandbox: SandboxId,
+        execution: u64,
+        lowers: usize,
+    ) -> Result<Vec<Option<DiskReadRecord>>, BoxError> {
+        let mut out = Vec::with_capacity(lowers);
+        for index in 0..lowers {
+            // One flush publishes every image's record: the first read asks it.
+            let read = if index == 0 {
+                self.flushed(
+                    BackingKind::Rootfs,
+                    sandbox,
+                    execution,
+                    &agentrun_node_channel::records::backing::lower_reads(index),
+                )?
+            } else {
+                let path = records_dir(&self.system_dir, BackingKind::Rootfs, sandbox, execution)
+                    .join(agentrun_node_channel::records::backing::lower_reads(index));
+                match std::fs::symlink_metadata(&path) {
+                    Ok(_) => {
+                        Some(read_record(&path, "a backing's read record").map_err(BoxError::new)?)
+                    }
+                    Err(_) => None,
+                }
+            };
+            out.push(read);
+        }
+        Ok(out)
     }
 }
 

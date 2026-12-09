@@ -248,6 +248,10 @@ pub struct ArtifactRow {
     /// The checkpoint's toolkit mounts, export path and exports, as compact JSON.
     #[serde(default)]
     pub toolkits: Option<String>,
+    /// The image-reads document the checkpoint's startup build wrote into the node's
+    /// publication store, which the root names.
+    #[serde(default)]
+    pub image_reads: Option<crate::store::StoredObject>,
 }
 
 impl ArtifactRow {
@@ -364,14 +368,6 @@ pub enum DiskPlan {
     Local(LocalDisk),
     /// The deltas a cut sealed, over the chain whose layers it references.
     Cut(CutDisk),
-    /// A chain the control process encoded into the publication store: its layers held whole,
-    /// its document taken as it is.
-    Sealed {
-        /// The closure file the chain stands for.
-        file: String,
-        /// The chain.
-        chain: ChainIdentity,
-    },
 }
 
 /// A flat image of the closure.

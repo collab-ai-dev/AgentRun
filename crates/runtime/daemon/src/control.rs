@@ -33,6 +33,7 @@ use agentrun_node_config::{Listen, MemoryProtection, NodeConfiguration, TokenSou
 use agentrun_node_store::{NodeStore, RowObserver, StoreConfig, StoreIdentity};
 use agentrun_ticket::{IssuerKey, KeyId, TicketIssuer};
 use agentrun_tls::{HopIdentity, HopListener, IdentityFiles, ListenerMode, ListenerSettings};
+use agentrun_vmm_driver::cpu_template::{CatalogFile, CpuTemplateCatalog};
 use snafu::IntoError as _;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -65,6 +66,7 @@ pub const START_ORDER: &[Step] = &[
     not_composed("load the range identity, claim the hydration directory"),
     step("build the engine and the mount plane"),
     not_composed("build the ticket signer and the tenant state"),
+    step("prepare the first egress worker group"),
     step("bind the control listener and send READY=1"),
     step("serve"),
     step("take inventory"),
@@ -91,6 +93,30 @@ pub fn load(path: &Path) -> Result<NodeConfiguration> {
         .validate()
         .map_err(|e| config(BoxError::new(e)))?;
     Ok(configuration)
+}
+
+/// Reads the node's CPU template catalog (`cpu.templates`): each file in the CPU template
+/// helper's format. A file that cannot be read, or holds no valid template, refuses the start
+/// and is named. None where the node names no catalog.
+pub fn cpu_catalog(configuration: &NodeConfiguration) -> Result<Option<CpuTemplateCatalog>> {
+    let paths = &configuration.cpu.templates;
+    if paths.is_empty() {
+        return Ok(None);
+    }
+    let files = paths
+        .iter()
+        .map(|path| {
+            std::fs::read(path)
+                .map(|bytes| CatalogFile {
+                    name: path.display().to_string(),
+                    bytes,
+                })
+                .map_err(|error| DaemonError::io("read the CPU template", path, error))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    CpuTemplateCatalog::read(&files)
+        .map(Some)
+        .map_err(boxed("read cpu.templates"))
 }
 
 /// `agentrund --doctor`: every probe run once, one line per feature (or JSON); answers the
@@ -788,6 +814,8 @@ impl<B: Backend> ControlProcess<B> {
         configuration
             .validate()
             .map_err(boxed("validate the configuration"))?;
+        // The catalog is read once, here: the engine's driver qualifies it.
+        let cpu_catalog = cpu_catalog(&configuration)?;
         // An egress worker's executable is settled before anything starts: a node that cannot
         // name it refuses to start.
         let worker_source = if configuration.network.native.enabled {
@@ -836,6 +864,7 @@ impl<B: Backend> ControlProcess<B> {
             usize::try_from(configuration.hydration.max_fills).unwrap_or(usize::MAX);
         settings.hydration_max_bytes = configuration.hydration.max_bytes;
         settings.hydration_hot_cap_bytes = configuration.hydration.hot_cap_bytes;
+        settings.hydration_hot_image_cap_bytes = configuration.hydration.hot_image_cap_bytes;
         settings.hydration_hot_budget_bytes = configuration.hydration.hot_budget_bytes;
         settings.hydration_hot_idle = std::time::Duration::from_secs(
             u64::from(configuration.hydration.hot_idle_days) * 24 * 60 * 60,
@@ -845,6 +874,8 @@ impl<B: Backend> ControlProcess<B> {
             .first()
             .and_then(|dir| dir.parent())
             .map(|dir| dir.join(agentrun_remote::compose::IMPORTS_DIR));
+        // The disk guard evicts from the sparse chunk cache the remote process reads and fills.
+        settings.sparse_cache_dir = Some(crate::remote::sparse_cache_dir(&configuration));
 
         progress.enter("raise the open-descriptor limit");
         match raise_descriptor_limit(descriptor_need(&configuration, &settings)) {
@@ -902,6 +933,18 @@ impl<B: Backend> ControlProcess<B> {
         })
         .await
         .map_err(|error| DaemonError::refused(format!("the store's opening ended: {error}")))??;
+        // The first egress worker group is prepared while the start goes on: retaining the
+        // executable and starting the group overlap the steps up to the one that waits for it.
+        let first_group = worker_source.map(|source| {
+            let configuration = configuration.clone();
+            tokio::task::spawn_blocking(move || {
+                let launcher = crate::egress::UnitLauncher::new(
+                    configuration.clone(),
+                    crate::egress::SystemdRun,
+                );
+                crate::egress::first_group(&configuration, &source, Arc::new(launcher))
+            })
+        });
 
         progress.enter("probe the host capabilities");
         let qualified = {
@@ -943,6 +986,14 @@ impl<B: Backend> ControlProcess<B> {
             crate::native::NativeHost::claim(&configuration, &node_id, settings.native_marks)?;
 
         progress.enter("prepare the VMM driver");
+        if real {
+            // A VMM's ruleset grants a store only where it exists at the VMM's spawn, and a
+            // stocked VMM is spawned before the node first fills one.
+            for dir in crate::backend::vmm_store_dirs(&configuration) {
+                std::fs::create_dir_all(&dir)
+                    .map_err(|error| DaemonError::io("create", &dir, error))?;
+            }
+        }
         let driver = B::compose(&BackendInputs {
             configuration: &configuration,
             owner_key: key.clone(),
@@ -951,8 +1002,9 @@ impl<B: Backend> ControlProcess<B> {
             host: qualified.host.as_ref(),
             netns: qualified.netns.clone(),
         })?;
-        // The proofs that boot a VM (Firecracker's): each answers before the node serves.
-        if B::KIND == BackendKind::Firecracker {
+        // The proofs that boot a VM (Firecracker's and Cloud Hypervisor's): each answers
+        // before the node serves.
+        if B::KIND != BackendKind::Simulated {
             tokio::task::block_in_place(|| driver.run_start_proofs(&configuration));
         }
 
@@ -970,12 +1022,24 @@ impl<B: Backend> ControlProcess<B> {
             &settings.system_dir,
             node_identity.process_epoch().to_string(),
         );
+        // A restore maps a pmem image the node does not hold decoded from the remote process's
+        // device of it only where the VMM maps a served device as pmem: a Firecracker node
+        // proves it at its start.
+        settings.served_pmem_images =
+            match agentrun_vmm_driver::Driver::capabilities(&driver).pmem_over_served_device {
+                agentrun_vmm_ir::Support::Yes => true,
+                agentrun_vmm_ir::Support::AfterProof => qualified
+                    .capabilities
+                    .is_enabled(HostCapability::FirecrackerPmemDevice),
+                agentrun_vmm_ir::Support::No => false,
+            };
         let mut local = LocalSettings::new(
             &data_dir,
             settings.system_dir.join("templates"),
             B::MEMORY_FILE,
         );
         local.layered_memory = B::LAYERED_MEMORY;
+        local.served_pmem_images = settings.served_pmem_images;
         let assembly: Arc<dyn StartAssembly> = Arc::new(
             LocalAssembly::open(local)
                 .map_err(|error| DaemonError::component("open the local assembly", error))?
@@ -1056,6 +1120,7 @@ impl<B: Backend> ControlProcess<B> {
         let disk = driver.disk_meter();
         let mut parts = EngineParts::new(settings, store, driver, node_identity, guest, assembly);
         parts.disk = disk;
+        parts.cpu_catalog = cpu_catalog;
         // The host's memory as it stands now: the first admission reads no placeholder.
         if let Some(reading) = std::fs::read_to_string("/proc/meminfo")
             .ok()
@@ -1089,6 +1154,31 @@ impl<B: Backend> ControlProcess<B> {
                 move || engine.is_alive()
             }))
             .map_err(|_| DaemonError::refused("the watchdog's verdict was set twice"))?;
+
+        progress.enter("prepare the first egress worker group");
+        // A node takes no networked create before an egress worker group of its active version
+        // has a place: the supervisor is attached with one, before the node is ready.
+        let egress = match first_group {
+            Some(preparing) => {
+                let waited = std::time::Instant::now();
+                let (supervisor, _) = preparing.await.map_err(|error| {
+                    DaemonError::refused(format!(
+                        "the first egress worker group's preparation ended: {error}"
+                    ))
+                })??;
+                tracing::info!(
+                    waited_ms = u64::try_from(waited.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    "the start waited for the first egress worker group"
+                );
+                Some(Arc::new(supervisor))
+            }
+            None => None,
+        };
+        if let (Some(native), Some(supervisor)) = (&native, &egress) {
+            native.attach_supervisor(Arc::clone(supervisor));
+            // The group's feed is dialled now, not at the next maintenance pass.
+            native.feeds().maintain();
+        }
 
         progress.enter("bind the control listener and send READY=1");
         let mut api_settings = NodeApiSettings {
@@ -1249,19 +1339,9 @@ impl<B: Backend> ControlProcess<B> {
             engine.clone(),
             draining.clone(),
         ));
-        let egress = worker_source.map(|source| {
-            let launcher =
-                crate::egress::UnitLauncher::new(configuration.clone(), crate::egress::SystemdRun);
-            let supervisor = Arc::new(crate::egress::supervisor(
-                &configuration,
-                &source,
-                Arc::new(launcher),
-            ));
-            tokio::spawn(prepare_workers(Arc::clone(&supervisor), draining.clone()));
-            supervisor
-        });
-        if let (Some(native), Some(supervisor)) = (&native, &egress) {
-            native.attach_supervisor(Arc::clone(supervisor));
+        // The other spare groups, and a version offered later, are prepared off the start's path.
+        if let Some(supervisor) = &egress {
+            tokio::spawn(prepare_workers(Arc::clone(supervisor), draining.clone()));
         }
         Ok(ControlProcess {
             engine,

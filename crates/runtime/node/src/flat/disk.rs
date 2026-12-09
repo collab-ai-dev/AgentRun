@@ -86,6 +86,11 @@ pub struct DiskGuardReport {
     pub parts_evicted: usize,
     /// Their bytes.
     pub parts_evicted_bytes: u64,
+    /// Entries of the sparse chunk cache no reader held, evicted after the images and parts and
+    /// before the hydration store's other objects.
+    pub sparse_evicted: u64,
+    /// Their bytes on disk.
+    pub sparse_evicted_bytes: u64,
     /// Objects of the hydration store evicted: redundant ones before the images, others after.
     pub hydrated_evicted: usize,
     /// Their bytes.

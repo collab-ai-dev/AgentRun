@@ -280,6 +280,7 @@ fn a_restore_sends_its_requests_up_to_the_load() {
         pagemap: true,
         layers: Some(2),
         advice: Some(ReadAdvice::Random),
+        state: format!("/data/deltas/vms/vm1/{RESTORE_STATE}"),
         memory: LoadMemory::File {
             path: "/base".into(),
             runs: Some(vec![[0, 4096]]),
@@ -299,7 +300,9 @@ fn a_restore_sends_its_requests_up_to_the_load() {
     let ApiCall::SnapshotLoad(load) = calls.last().unwrap() else {
         panic!()
     };
-    assert_eq!(load.snapshot_path, RESTORE_STATE);
+    // The state file by its whole path, linked into the VM's delta directory: never a name the
+    // VMM resolves against its run directory.
+    assert_eq!(load.snapshot_path, "/data/deltas/vms/vm1/restore.vmstate");
     assert!(!load.resume_vm);
     assert_eq!(load.huge_pages, HugePages::None);
     assert_eq!(load.vsock_override.uds_path, VSOCK_MADE_AT);

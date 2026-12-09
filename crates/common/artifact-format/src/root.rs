@@ -335,6 +335,9 @@ pub struct PublicationRoot {
     pub tools: Option<SizedObject>,
     /// The checkpoint's toolkit mounts, export path and exports; left out when there are none.
     pub toolkits: Option<RawJson>,
+    /// The image-reads document of the checkpoint's overlay images, content-named and never
+    /// bundled; left out when there is none.
+    pub image_reads: Option<SizedObject>,
     /// The objects whose bytes follow the body, in order.
     pub bundle: Vec<SizedObject>,
     /// The physical copy of every object the root references, sorted by name, each name once.
@@ -403,6 +406,9 @@ impl PublicationRoot {
         if let Some(tools) = &self.tools {
             out.push(tools.name);
         }
+        if let Some(image_reads) = &self.image_reads {
+            out.push(image_reads.name);
+        }
         out
     }
 
@@ -437,6 +443,24 @@ impl PublicationRoot {
                 "a publication root",
                 "toolkits written although there are none",
             );
+        }
+        if let Some(image_reads) = &self.image_reads {
+            if image_reads.name.content().is_none() {
+                return invalid(
+                    "a publication root",
+                    "an image-reads document not named by its content",
+                );
+            }
+            if self
+                .bundle
+                .iter()
+                .any(|object| object.name == image_reads.name)
+            {
+                return invalid(
+                    "a publication root",
+                    "an image-reads document in the bundle",
+                );
+            }
         }
         if self
             .copies
@@ -502,6 +526,10 @@ impl PublicationRoot {
         if let Some(toolkits) = &self.toolkits {
             w.key("toolkits");
             w.raw(toolkits.as_str());
+        }
+        if let Some(image_reads) = &self.image_reads {
+            w.key("image_reads");
+            image_reads.write(w);
         }
         w.key("bundle");
         write_sized_list(w, &self.bundle);
@@ -620,6 +648,11 @@ impl PublicationRoot {
         } else {
             None
         };
+        let image_reads = if r.optional_key(&mut m, "image_reads")? {
+            Some(SizedObject::read(&mut r)?)
+        } else {
+            None
+        };
         r.key(&mut m, "bundle")?;
         let bundle = read_sized_list(&mut r)?;
         r.key(&mut m, "copies")?;
@@ -664,6 +697,7 @@ impl PublicationRoot {
             rootfs_base,
             tools,
             toolkits,
+            image_reads,
             bundle,
             copies,
         };

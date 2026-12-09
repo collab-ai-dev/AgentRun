@@ -15,7 +15,7 @@ use parking_lot::Mutex;
 use tokio::runtime::Handle;
 
 use super::{DeviceDriver, DevicePlane, DriverSettings, PlaneDevice};
-use crate::backing::{BackingDriver, BackingEvents, Liveness, OpenContext};
+use crate::backing::{BackingDriver, BackingEvents, Liveness, OpenContext, ServedBacking};
 use crate::error::{RemoteError, Result};
 use crate::fill::FillSources;
 use crate::records::backing::{DevicePart, MemoryDeviceSpec};
@@ -211,6 +211,7 @@ fn member(
         liveness: Liveness::new(),
         events,
         resume,
+        lowers: Vec::new(),
     }
 }
 
@@ -218,6 +219,14 @@ fn member(
 type Served = Arc<Mutex<HashMap<u32, Arc<dyn BlockBacking>>>>;
 
 fn driver(dir: &std::path::Path, kernel: Arc<Kernel>) -> (DeviceDriver<Plane>, Served) {
+    driver_with(dir, kernel, DriverSettings::default())
+}
+
+fn driver_with(
+    dir: &std::path::Path,
+    kernel: Arc<Kernel>,
+    settings: DriverSettings,
+) -> (DeviceDriver<Plane>, Served) {
     let served = Arc::new(Mutex::new(HashMap::new()));
     let plane = Plane {
         kernel,
@@ -234,10 +243,61 @@ fn driver(dir: &std::path::Path, kernel: Arc<Kernel>) -> (DeviceDriver<Plane>, S
             peers: None,
         },
         vec![dir.join("store")],
-        DriverSettings::default(),
+        settings,
         Handle::current(),
     );
     (driver, served)
+}
+
+/// Writes the layers of the disk chain `objects` into the store of `dir`.
+fn store_layers(
+    dir: &std::path::Path,
+    objects: &[(agentrun_artifact_format::ObjectName, Vec<u8>)],
+) {
+    let store = dir.join("store");
+    std::fs::create_dir_all(&store).unwrap();
+    for (name, bytes) in objects {
+        std::fs::write(store.join(name.to_string()), bytes).unwrap();
+    }
+}
+
+fn lower(
+    manifest: &str,
+    recording: bool,
+    decoded: Option<PathBuf>,
+) -> crate::records::backing::LowerSpec {
+    crate::records::backing::LowerSpec {
+        manifest: manifest.to_owned(),
+        grants: Vec::new(),
+        recording,
+        decoded,
+    }
+}
+
+/// A backing of the images `lowers` alone, of execution `backing`, recording into `dir`.
+fn images_spec(
+    dir: &std::path::Path,
+    lowers: Vec<crate::records::backing::LowerSpec>,
+) -> crate::records::backing::RootfsBackingSpec {
+    let mut spec = crate::testkit::root_spec(dir, 1, "i");
+    spec.manifest = String::new();
+    spec.lowers = lowers;
+    spec
+}
+
+/// Opens `spec` on `driver` as backing `backing`, its records under `dir/<backing>`.
+fn open_images(
+    driver: &Arc<DeviceDriver<Plane>>,
+    dir: &std::path::Path,
+    spec: &crate::records::backing::RootfsBackingSpec,
+    backing: u64,
+) -> (Result<Box<dyn ServedBacking>>, BackingEvents) {
+    let records = dir.join(format!("member-{backing}"));
+    std::fs::create_dir_all(&records).unwrap();
+    let ctx = member(&records, None, backing);
+    let events = ctx.events.clone();
+    let (driver, spec) = (Arc::clone(driver), spec.clone());
+    (off_runtime(move || driver.open_rootfs(&spec, ctx)), events)
 }
 
 fn off_runtime<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
@@ -613,9 +673,10 @@ async fn a_replacement_takes_a_quiesced_device_back() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_pager_or_an_overlay_root_is_refused() {
+async fn a_pager_or_an_image_that_does_not_decode_is_refused() {
     let dir = tempfile::tempdir().unwrap();
-    let (driver, _) = driver(dir.path(), Arc::new(Kernel::default()));
+    let kernel = Arc::new(Kernel::default());
+    let (driver, _) = driver(dir.path(), Arc::clone(&kernel));
     let driver = Arc::new(driver);
     let mut spec = memory_spec(dir.path(), 1, "i");
     spec.device = None;
@@ -624,16 +685,553 @@ async fn a_pager_or_an_overlay_root_is_refused() {
         off_runtime(move || driver.open_memory(&spec, ctx))
     };
     assert!(refused.is_err());
-    let mut root = crate::testkit::root_spec(dir.path(), 1, "i");
-    root.lowers = vec![crate::records::backing::LowerSpec {
-        manifest: "{}".into(),
-        grants: Vec::new(),
-    }];
-    let refused = {
+    let open = |root: crate::records::backing::RootfsBackingSpec| {
         let (driver, ctx) = (Arc::clone(&driver), context(dir.path(), None));
         off_runtime(move || driver.open_rootfs(&root, ctx))
     };
+    // An image whose chain does not decode, shared or read from its decoded file.
+    let decoded = dir.path().join("decoded.img");
+    std::fs::write(&decoded, vec![0u8; 4096]).unwrap();
+    let mut root = crate::testkit::root_spec(dir.path(), 1, "i");
+    root.lowers = vec![lower("{}", false, None)];
+    assert!(open(root.clone()).is_err());
+    root.lowers = vec![lower("{}", false, Some(decoded.clone()))];
+    let refused = open(root).unwrap_err();
+    assert!(!refused.refusal().1, "{refused}");
+    assert!(
+        refused
+            .to_string()
+            .contains("an image's chain does not decode"),
+        "{refused}"
+    );
+    // A decoded file of another size than its chain's disk.
+    let (text, _) = crate::testkit::disk_chain(4 << 20, &[]);
+    let refused = open(images_spec(
+        dir.path(),
+        vec![lower(&text, false, Some(decoded))],
+    ))
+    .unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains("holds 4096 bytes, not the 4194304 its chain holds"),
+        "{refused}"
+    );
+    // A backing of no disk and no image.
+    let refused = open(images_spec(dir.path(), Vec::new())).unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains("a root backing of no disk and no image"),
+        "{refused}"
+    );
+    assert!(kernel.devices.lock().is_empty(), "no device was left up");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backing_of_recording_images_alone_records_each_image_and_a_flush_publishes_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let (chained, objects) = crate::testkit::disk_chain(4 << 20, &[]);
+    store_layers(dir.path(), &objects);
+    let (flat, _) = crate::testkit::disk_chain(2 << 20, &[]);
+    let decoded = dir.path().join("decoded.img");
+    let mut image = vec![0u8; 2 << 20];
+    image[16384..20480].fill(0x44);
+    std::fs::write(&decoded, &image).unwrap();
+    let (driver, served) = driver(dir.path(), Arc::new(Kernel::default()));
+    let mut spec = crate::testkit::root_spec(dir.path(), 1, "i");
+    spec.manifest = String::new();
+    spec.lowers = vec![
+        lower(&chained, true, None),
+        lower(&flat, true, Some(decoded)),
+    ];
+    let records = dir.path().join("root");
+    std::fs::create_dir_all(&records).unwrap();
+    let ctx = context(&records, None);
+    let backing = off_runtime(move || driver.open_rootfs(&spec, ctx)).unwrap();
+    let lowers = backing.lowers();
+    assert_eq!(lowers.len(), 2);
+    // The first image stands where a root device would: its owner names it.
+    let device = backing.device().unwrap();
+    assert_eq!(device.record.device_id, lowers[0].0);
+    assert_eq!(device.block_device, lowers[0].1);
+    assert!(backing.descriptor().unwrap().is_some());
+    let first = served.lock().get(&lowers[0].0).cloned().unwrap();
+    let second = served.lock().get(&lowers[1].0).cloned().unwrap();
+    let mut buf = vec![0u8; 8192];
+    first.read_at(1 << 20, &mut buf).unwrap();
+    assert!(
+        buf.iter().all(|byte| *byte == 0x22),
+        "the chain's base block"
+    );
+    first.read_at(0, &mut buf[..4096]).unwrap();
+    // The decoded image is read in place of its chain.
+    second.read_at(16384, &mut buf[..4096]).unwrap();
+    assert!(
+        buf[..4096].iter().all(|byte| *byte == 0x44),
+        "the decoded file's block"
+    );
+    backing.flush_reads().unwrap();
+    let read = |index: usize| -> crate::records::backing::DiskReadRecord {
+        let path = records.join(crate::records::backing::lower_reads(index));
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap()
+    };
+    assert_eq!(read(0).runs, vec![[256, 2], [0, 1]]);
+    assert_eq!(read(0).block_bytes, 4096);
+    assert_eq!(read(1).runs, vec![[4, 1]]);
+    // A backing of images alone keeps no root record.
+    assert!(!records.join(crate::records::backing::ROOT_READS).exists());
+    backing.close().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_root_backing_serves_its_images_beside_its_disk_and_takes_every_device_down() {
+    let dir = tempfile::tempdir().unwrap();
+    let (disk, objects) = crate::testkit::disk_chain(4 << 20, &[]);
+    store_layers(dir.path(), &objects);
+    let (image, objects) = crate::testkit::disk_chain(2 << 20, &[]);
+    store_layers(dir.path(), &objects);
+    let kernel = Arc::new(Kernel::default());
+    let (driver, served) = driver(dir.path(), Arc::clone(&kernel));
+    let driver = Arc::new(driver);
+    let mut spec = crate::testkit::root_spec(dir.path(), 1, "i");
+    spec.manifest = disk;
+    spec.lowers = vec![lower(&image, false, None)];
+    let records = dir.path().join("root");
+    std::fs::create_dir_all(&records).unwrap();
+    let backing = {
+        let (driver, spec, ctx) = (Arc::clone(&driver), spec.clone(), context(&records, None));
+        off_runtime(move || driver.open_rootfs(&spec, ctx))
+    }
+    .unwrap();
+    let device = backing.device().unwrap();
+    let lowers = backing.lowers();
+    assert_eq!(lowers.len(), 1);
+    assert_ne!(
+        device.record.device_id, lowers[0].0,
+        "the root has its own device"
+    );
+    assert_eq!(device.record.size, 4 << 20);
+    assert_eq!(backing.lower_records()[0].size, 2 << 20);
+    assert_eq!(kernel.devices.lock().len(), 2);
+    let image_device = served.lock().get(&lowers[0].0).cloned().unwrap();
+    let mut buf = vec![0u8; 4096];
+    image_device.read_at(0, &mut buf).unwrap();
+    assert!(
+        buf.iter().all(|byte| *byte == 0x11),
+        "the image's base block"
+    );
+    backing.flush_reads().unwrap();
+    assert!(records.join(crate::records::backing::ROOT_READS).exists());
+    assert!(
+        !records
+            .join(crate::records::backing::lower_reads(0))
+            .exists(),
+        "a shared image records nothing"
+    );
+    backing.close().unwrap();
+    assert!(
+        kernel.devices.lock().is_empty(),
+        "a close takes every device down"
+    );
+    assert!(driver.image_devices().standing().is_empty());
+    // A root whose chain does not open takes the images it served down.
+    spec.manifest = "{}".into();
+    let refused = {
+        let ctx = context(&records, None);
+        let driver = Arc::clone(&driver);
+        off_runtime(move || driver.open_rootfs(&spec, ctx))
+    };
     assert!(refused.is_err());
+    assert!(kernel.devices.lock().is_empty());
+    assert!(driver.image_devices().standing().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn executions_over_one_image_share_its_device_until_the_last_leaves() {
+    let dir = tempfile::tempdir().unwrap();
+    let (image, objects) = crate::testkit::disk_chain(4 << 20, &[]);
+    store_layers(dir.path(), &objects);
+    let kernel = Arc::new(Kernel::default());
+    let (driver, _) = driver(dir.path(), Arc::clone(&kernel));
+    let driver = Arc::new(driver);
+    let spec = images_spec(dir.path(), vec![lower(&image, false, None)]);
+    let (first, _) = open_images(&driver, dir.path(), &spec, 1);
+    let (second, _) = open_images(&driver, dir.path(), &spec, 2);
+    let (first, second) = (first.unwrap(), second.unwrap());
+    assert_eq!(
+        first.lowers(),
+        second.lowers(),
+        "the second joins the first's device"
+    );
+    assert_eq!(kernel.devices.lock().len(), 1);
+    let standing = driver.image_devices().standing();
+    assert_eq!(standing.len(), 1);
+    assert_eq!(standing[0].members(), vec![1, 2]);
+    assert!(driver.shared().standing().is_empty(), "no memory device");
+    first.close().unwrap();
+    assert_eq!(kernel.devices.lock().len(), 1, "a member remains");
+    second.close().unwrap();
+    assert!(
+        kernel.devices.lock().is_empty(),
+        "the last member's leave deletes it"
+    );
+    assert!(driver.image_devices().standing().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recording_or_decoded_image_gets_a_device_of_its_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let (image, objects) = crate::testkit::disk_chain(4 << 20, &[]);
+    store_layers(dir.path(), &objects);
+    let decoded = dir.path().join("decoded.img");
+    std::fs::write(&decoded, vec![0u8; 4 << 20]).unwrap();
+    let kernel = Arc::new(Kernel::default());
+    let (driver, _) = driver(dir.path(), Arc::clone(&kernel));
+    let driver = Arc::new(driver);
+    let shared = images_spec(dir.path(), vec![lower(&image, false, None)]);
+    let recording = images_spec(dir.path(), vec![lower(&image, true, None)]);
+    let held = images_spec(dir.path(), vec![lower(&image, false, Some(decoded))]);
+    let (first, _) = open_images(&driver, dir.path(), &shared, 1);
+    let (second, _) = open_images(&driver, dir.path(), &recording, 2);
+    let (third, _) = open_images(&driver, dir.path(), &held, 3);
+    let (first, second, third) = (first.unwrap(), second.unwrap(), third.unwrap());
+    let devices: std::collections::HashSet<u32> = [&first, &second, &third]
+        .iter()
+        .map(|backing| backing.lowers()[0].0)
+        .collect();
+    assert_eq!(devices.len(), 3, "each its own device");
+    assert_eq!(kernel.devices.lock().len(), 3);
+    let standing = driver.image_devices().standing();
+    assert_eq!(
+        standing.len(),
+        1,
+        "only the shared image's device is the node's"
+    );
+    assert_eq!(standing[0].members(), vec![1]);
+    for backing in [first, second, third] {
+        backing.close().unwrap();
+    }
+    assert!(kernel.devices.lock().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_read_admission_is_another_device() {
+    let dir = tempfile::tempdir().unwrap();
+    let (image, objects) = crate::testkit::disk_chain(4 << 20, &[]);
+    store_layers(dir.path(), &objects);
+    let kernel = Arc::new(Kernel::default());
+    let (driver, _) = driver(dir.path(), Arc::clone(&kernel));
+    let driver = Arc::new(driver);
+    let mut one = images_spec(dir.path(), vec![lower(&image, false, None)]);
+    one.read_admission = Some(serde_json::json!({"origins": ["origin-a"]}));
+    let mut other = one.clone();
+    other.read_admission = Some(serde_json::json!({"origins": ["origin-b"]}));
+    let (first, _) = open_images(&driver, dir.path(), &one, 1);
+    let (second, _) = open_images(&driver, dir.path(), &other, 2);
+    let (first, second) = (first.unwrap(), second.unwrap());
+    assert_ne!(first.lowers()[0].0, second.lowers()[0].0);
+    assert_eq!(driver.image_devices().standing().len(), 2);
+    // Another grant of the same image under the same admission joins it.
+    let mut granted = one.clone();
+    granted.lowers[0].grants = vec![crate::records::backing::Grant {
+        blob: "rootfs/image".into(),
+        copy: crate::testkit::copy(),
+    }];
+    let (third, _) = open_images(&driver, dir.path(), &granted, 3);
+    let third = third.unwrap();
+    assert_eq!(third.lowers(), first.lowers());
+    for backing in [first, second, third] {
+        backing.close().unwrap();
+    }
+    assert!(kernel.devices.lock().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_past_the_shared_image_device_bound_is_refused_before_it_joins_any() {
+    let dir = tempfile::tempdir().unwrap();
+    let (first_image, objects) = crate::testkit::disk_chain(4 << 20, &[]);
+    store_layers(dir.path(), &objects);
+    let (second_image, objects) = crate::testkit::disk_chain(2 << 20, &[]);
+    store_layers(dir.path(), &objects);
+    let kernel = Arc::new(Kernel::default());
+    let (driver, _) = driver_with(
+        dir.path(),
+        Arc::clone(&kernel),
+        DriverSettings {
+            max_image_devices: 1,
+            ..DriverSettings::default()
+        },
+    );
+    let driver = Arc::new(driver);
+    let one = images_spec(dir.path(), vec![lower(&first_image, false, None)]);
+    let (first, _) = open_images(&driver, dir.path(), &one, 1);
+    let first = first.unwrap();
+    let both = images_spec(
+        dir.path(),
+        vec![
+            lower(&first_image, false, None),
+            lower(&second_image, false, None),
+        ],
+    );
+    let (refused, _) = open_images(&driver, dir.path(), &both, 2);
+    let refused = refused.unwrap_err();
+    assert!(refused.refusal().1, "{refused}");
+    assert!(
+        refused
+            .to_string()
+            .contains("serves 1 shared image devices of the 1"),
+        "{refused}"
+    );
+    assert_eq!(kernel.devices.lock().len(), 1, "nothing was joined");
+    assert_eq!(driver.image_devices().standing()[0].members(), vec![1]);
+    // An open of the image a device serves already joins it, whatever the bound.
+    let (joined, _) = open_images(&driver, dir.path(), &one, 3);
+    let joined = joined.unwrap();
+    assert_eq!(joined.lowers(), first.lowers());
+    // A recording image's own device is not a shared one, and the bound leaves it be.
+    let recording = images_spec(dir.path(), vec![lower(&second_image, true, None)]);
+    let (own, _) = open_images(&driver, dir.path(), &recording, 4);
+    let own = own.unwrap();
+    for backing in [first, joined, own] {
+        backing.close().unwrap();
+    }
+    assert!(kernel.devices.lock().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_open_that_founds_an_image_device_plays_it_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let (text, objects) = crate::testkit::disk_chain(4 << 20, &[(0, 4096)]);
+    store_layers(dir.path(), &objects);
+    let decoded = dir.path().join("decoded.img");
+    std::fs::write(&decoded, vec![0u8; 4 << 20]).unwrap();
+    let (driver, _) = driver(dir.path(), Arc::new(Kernel::default()));
+    let driver = Arc::new(driver);
+    let serve = |spec: crate::records::backing::RootfsBackingSpec, backing: u64| {
+        let driver = Arc::clone(&driver);
+        let records = dir.path().join(format!("member-{backing}"));
+        std::fs::create_dir_all(&records).unwrap();
+        off_runtime(move || {
+            let broker = driver
+                .broker_for(agentrun_remote_reads::BrokerKind::Disk, None, None, None)
+                .unwrap();
+            let ctx = member(&records, None, backing);
+            let lowers = driver.serve_lowers(&spec, &broker, &ctx).unwrap();
+            let plays: Vec<bool> = lowers.devices.iter().map(|lower| lower.plays).collect();
+            (plays, lowers)
+        })
+    };
+    let (founder, founded) = serve(
+        images_spec(
+            dir.path(),
+            vec![
+                lower(&text, false, None),
+                lower(&text, true, None),
+                lower(&text, false, Some(decoded)),
+            ],
+        ),
+        1,
+    );
+    assert_eq!(
+        founder,
+        vec![true, false, true],
+        "the founder plays its shared and its own image back, never a recording one"
+    );
+    let (joiner, joined) = serve(images_spec(dir.path(), vec![lower(&text, false, None)]), 2);
+    assert_eq!(joiner, vec![false], "a joining open plays nothing");
+    joined.take_down().unwrap();
+    founded.take_down().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replacement_takes_a_shared_image_device_back_and_another_member_joins_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (text, objects) = crate::testkit::disk_chain(4 << 20, &[(0, 4096)]);
+    store_layers(dir.path(), &objects);
+    let kernel = Arc::new(Kernel::default());
+    let (driver, _) = driver(dir.path(), Arc::clone(&kernel));
+    let driver = Arc::new(driver);
+    let spec = images_spec(dir.path(), vec![lower(&text, false, None)]);
+    let (first, _) = open_images(&driver, dir.path(), &spec, 1);
+    let (second, _) = open_images(&driver, dir.path(), &spec, 2);
+    let (first, second) = (first.unwrap(), second.unwrap());
+    let record = first.lower_records()[0].clone();
+    assert_eq!(second.lower_records(), vec![record.clone()]);
+    first.leave();
+    second.leave();
+    assert_eq!(kernel.devices.lock().len(), 1, "a leave keeps the device");
+    // The process died: the kernel holds the device's requests for a replacement.
+    kernel.set_state(record.device_id, UBLK_S_DEV_QUIESCED);
+    let (replacement, _) = self::driver(dir.path(), Arc::clone(&kernel));
+    let replacement = Arc::new(replacement);
+    let reopen = |backing: u64| {
+        let replacement = Arc::clone(&replacement);
+        let (spec, record) = (spec.clone(), record.clone());
+        let records = dir.path().join(format!("member-{backing}"));
+        off_runtime(move || {
+            let broker = replacement
+                .broker_for(agentrun_remote_reads::BrokerKind::Disk, None, None, None)
+                .unwrap();
+            // A backing of the images alone names its first image's device as its own.
+            let mut ctx = member(&records, Some(record.clone()), backing);
+            ctx.lowers = vec![record];
+            let lowers = replacement.serve_lowers(&spec, &broker, &ctx).unwrap();
+            let plays: Vec<bool> = lowers.devices.iter().map(|lower| lower.plays).collect();
+            (plays, lowers)
+        })
+    };
+    let (taken_plays, taken) = reopen(1);
+    assert_eq!(taken.devices[0].record, record, "the device is taken back");
+    assert_eq!(
+        kernel.devices.lock().get(&record.device_id).unwrap().state,
+        UBLK_S_DEV_LIVE
+    );
+    let (joined_plays, joined) = reopen(2);
+    assert_eq!(
+        joined.devices[0].record, record,
+        "the second member joins it"
+    );
+    assert_eq!(
+        (taken_plays, joined_plays),
+        (vec![false], vec![false]),
+        "a device taken back plays nothing"
+    );
+    assert_eq!(
+        replacement.image_devices().standing()[0].members(),
+        vec![1, 2]
+    );
+    taken.take_down().unwrap();
+    assert_eq!(kernel.devices.lock().len(), 1, "a member remains");
+    joined.take_down().unwrap();
+    assert!(kernel.devices.lock().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replacement_takes_no_recording_image_device_back_nor_one_it_keeps_no_record_of() {
+    let dir = tempfile::tempdir().unwrap();
+    let (text, objects) = crate::testkit::disk_chain(4 << 20, &[]);
+    store_layers(dir.path(), &objects);
+    let kernel = Arc::new(Kernel::default());
+    let (driver, _) = driver(dir.path(), Arc::clone(&kernel));
+    let driver = Arc::new(driver);
+    let record = crate::records::backing::DeviceRecord {
+        version: crate::records::RecordVersion::CURRENT,
+        device_id: 9,
+        shape: crate::records::backing::DeviceShapeRecord {
+            queues: 1,
+            queue_depth: 64,
+            max_io_bytes: 256 << 10,
+        },
+        size: 4 << 20,
+        mark: 5,
+    };
+    let reopen = |spec: crate::records::backing::RootfsBackingSpec, lowers: usize| {
+        let driver = Arc::clone(&driver);
+        let record = record.clone();
+        let records = dir.path().join("member");
+        std::fs::create_dir_all(&records).unwrap();
+        off_runtime(move || {
+            let mut ctx = member(&records, Some(record.clone()), 1);
+            ctx.lowers = vec![record; lowers];
+            driver.open_rootfs(&spec, ctx)
+        })
+    };
+    let refused = reopen(images_spec(dir.path(), vec![lower(&text, true, None)]), 1).unwrap_err();
+    assert!(!refused.refusal().1, "{refused}");
+    assert!(
+        refused
+            .to_string()
+            .contains("a recording image device is not taken back"),
+        "{refused}"
+    );
+    let refused = reopen(images_spec(dir.path(), vec![lower(&text, false, None)]), 0).unwrap_err();
+    assert!(!refused.refusal().1, "{refused}");
+    assert!(
+        refused
+            .to_string()
+            .contains("a root backing of 1 images keeps the records of 0 devices"),
+        "{refused}"
+    );
+    assert!(kernel.devices.lock().is_empty(), "nothing was taken back");
+    assert!(driver.image_devices().standing().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_image_plays_back_its_record_in_the_document_the_spec_names_else_its_own_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let (text, objects) = crate::testkit::disk_chain(4 << 20, &[(0, 4096)]);
+    store_layers(dir.path(), &objects);
+    let document = agentrun_artifact_format::DiskChainDocument::decode(text.as_bytes())
+        .unwrap()
+        .into_parts()
+        .0;
+    let image = agentrun_identity::ChainIdentity::of_bytes(text.as_bytes());
+    let reads = agentrun_artifact_format::ImageReads {
+        images: vec![agentrun_artifact_format::ImageRecord {
+            image,
+            reads: vec![agentrun_artifact_format::Extent {
+                offset: 1 << 20,
+                length: 8192,
+            }],
+        }],
+    }
+    .freeze()
+    .unwrap();
+    let name = agentrun_artifact_format::ObjectName::Content(reads.digest());
+    std::fs::write(
+        dir.path().join("store").join(name.to_string()),
+        reads.bytes(),
+    )
+    .unwrap();
+    let (driver, _) = driver(dir.path(), Arc::new(Kernel::default()));
+    let named = crate::records::backing::ImageReadsRef {
+        digest: name.to_string(),
+        size: reads.bytes().len() as u64,
+    };
+    let read = {
+        let named = named.clone();
+        off_runtime(move || {
+            let broker = driver
+                .broker_for(agentrun_remote_reads::BrokerKind::Disk, None, None, None)
+                .unwrap();
+            super::images::read_document(&broker, &named, &[])
+        })
+    }
+    .unwrap();
+    assert_eq!(read, reads.bytes());
+    let (order, plan) = super::images::plan_of(1, Some(&read), image, &document);
+    assert_eq!(order, "recorded");
+    assert_eq!(plan, vec![(1 << 20)..((1 << 20) + 8192)]);
+    // A document that names no record of the image, or none at all, leaves its own list.
+    let other = agentrun_identity::ChainIdentity::of_bytes(b"another image");
+    let (order, plan) = super::images::plan_of(1, Some(&read), other, &document);
+    assert_eq!(order, "prefetch");
+    assert_eq!((plan.len(), plan.first()), (1, Some(&(0..4096))));
+    let (order, plan) = super::images::plan_of(1, None, image, &document);
+    assert_eq!(order, "prefetch");
+    assert_eq!((plan.len(), plan.first()), (1, Some(&(0..4096))));
+    // A document too large or not named by its content is never read.
+    let too_large = crate::records::backing::ImageReadsRef {
+        digest: named.digest.clone(),
+        size: (agentrun_artifact_format::MAX_IMAGE_READS_BYTES as u64) + 1,
+    };
+    let (driver, _) = self::driver(dir.path(), Arc::new(Kernel::default()));
+    let refused = off_runtime(move || {
+        let broker = driver
+            .broker_for(agentrun_remote_reads::BrokerKind::Disk, None, None, None)
+            .unwrap();
+        let unnamed = crate::records::backing::ImageReadsRef {
+            digest: "uuid7:t0a1b2c3-01a22be779c07d9d9d9d9d9d9d9d9d9d".to_owned(),
+            size: 11,
+        };
+        (
+            super::images::read_document(&broker, &too_large, &[]),
+            super::images::read_document(&broker, &unnamed, &[]),
+        )
+    });
+    assert!(refused.0.is_err());
+    assert!(refused.1.is_err());
 }
 
 #[tokio::test(flavor = "multi_thread")]

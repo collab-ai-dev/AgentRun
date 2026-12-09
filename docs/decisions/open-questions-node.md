@@ -607,22 +607,24 @@ most 4 builds at once (a fifth is refused `capacity_unavailable`, retryable), an
   aarch64 KVM, a 512 MiB envd guest): the record settled at 249 to 256 runs of about 5,700 pages (22 MiB) in 9 to 18 s.
 - **The disk's record of first reads.** Built. A served root's device records the blocks its guest reads, in first-read order,
   each block once, in the disk's logical blocks (never below 4 KiB), at most 4,096 ranges; a flush of the root kind publishes it
-  beside the memory device's record. **Reading taken** on where the record comes from: the design names the served disk of the
-  build's boot, which a build over a DAX-mapped lower serves only with `remote_block.serve_overlay_startup_builds`, off by
-  default. The record is taken instead from the recorder's restore, which every recorded build runs: the checkpoint's first
-  drive whose hold keeps its chain over the base the checkpoint keeps is encoded as the publication would encode it (the base
-  and each sealed delta a layer, named by content) and served to the recorder whole, with no hold above the device, so the
-  device sees every block the restored guest reads. A restore's reads are what a later start of the checkpoint reads; a boot's
-  include its kernel's and its startup commands', which the captured page cache then holds. When the memory's record settles,
-  the root's record is read: its blocks become the prefetch list of a document of their own over the same layers, which the node
-  keeps by the artifact (`recorded-disk:<artifact>`, the drive and the chain) and the publication takes as the drive's sealed
-  chain where the store holds it whole, else it encodes the drive again with no list. A drive the build served already (a
-  build over a served root, or with the setting on) stays served with its hold above it, and the build's capture carries the
-  boot's record. **Reading taken** on a cut: the seal of a capture of a run over exactly one served drive flushes the root's
-  record and keeps it in the checkpoint's hold beside the deltas (`drive-<i>.reads.json`); the publication's plan over the served
-  chain names it, and the encode writes it as the manifest's prefetch, widened to whole logical blocks, clipped to the disk, at
-  most 4,096 ranges, in place of the parent's hint. A run over no served drive or more than one, a flush that fails, or a record
-  of no block keeps the parent's hint.
+  beside the memory device's record. **Reading taken** on a startup checkpoint: its writable disk carries no recorded order. The
+  recorder restores the checkpoint over the checkpoint's own disks, as any restore does, and nothing records them; the
+  publication encodes a drive the build kept locally with no prefetch list, so a hot fill of its disk chain has nothing to warm.
+  The overlay's writable disk holds the upper and work directories and next to nothing else: the restored guest finds what it
+  read of it in the captured page cache, and reads its files from the root's images (mapped directly, or attached as drives of
+  their own). Measured on bare-metal x86_64 KVM, Firecracker and Cloud Hypervisor alike: a recorder's restore over the drive
+  served whole, with no hold above the device, read none of its blocks, while its memory record held 21 to 22 runs of about
+  19,000 pages; on nested aarch64 KVM it read 42 ranges, metadata of an upper whose two layers held 16,896 bytes. Serving the
+  drive cost every recorded build an encode of the drive and one more device for a record empty by construction. A reclaim step
+  that drops the guest's caches before the capture would make the drive record something, but every restore would then read it
+  back. A build that booted over a served root (the node held no realization of the template's disk, or
+  `remote_block.serve_overlay_startup_builds` is on) keeps its served drive with its hold above it, and its capture carries the
+  boot's record as any cut does (below). Nothing records the images' first reads
+  ([open-questions.md](open-questions.md#first-reads-of-overlay-images)). **Reading taken** on a cut: the seal of a capture of a
+  run over exactly one served drive flushes the root's record and keeps it in the checkpoint's hold beside the deltas
+  (`drive-<i>.reads.json`); the publication's plan over the served chain names it, and the encode writes it as the manifest's
+  prefetch, widened to whole logical blocks, clipped to the disk, at most 4,096 ranges, in place of the parent's hint. A run
+  over no served drive or more than one, a flush that fails, or a record of no block keeps the parent's hint.
 - **The settling loop.** Built. A background pass, after each pass of the loop that builds flat memory images (every 5 s),
   lays out the served disks of fetched closures once every layer of the disk is whole in a store of the node (the
   publication stores and the hydration store's directories). It puts the layers above the base image into one sealed delta
@@ -981,7 +983,14 @@ checkpoint) on a node that lacks the checkpoint resolves the publication, then p
 reference the start carries, as a boot does (its images decoded, the tools image it pins pooled), within the start's budget.
 The restore points each overlay image at this node's decoded store by name and the tools drive at this node's pool by digest,
 where the node holds a file of that size; a file it does not hold is left as named. The root's `tools` stays unfilled: the
-version pins the tools image the guest booted from.
+version pins the tools image the guest booted from. Taken whole, this reading put a full pull and decode of every image on
+the restore's path, which [node/disks/roots.md](../node/disks/roots.md#lower-images) keeps off it: a restore of a published
+snapshot maps an image the node has not decoded from the remote process's shared read-only device of that image. **Reading
+narrowed**: where the node serves roots, the start allows `served` and the VMM maps the node's image transport over a served
+device, the restore holds only the tools image the template pins before it starts, names each image's chain and the copies
+of its layers in the closure it stands on, and the template's pull runs in the background (within a background pull's
+budget, joined by any other start of the template); later starts map the decoded files. Elsewhere the pull lands first, as
+read above.
 
 ## Found while reading a guest's reclaim on real Firecracker
 
@@ -1095,9 +1104,16 @@ remote process's return. Instead, it looks at a wanted target again each second,
 failed one at its retry, at most 5 minutes after the failure.
 
 The pass derives "each held template target" a head job or its whole images, but "a template whose images are all decoded here
-makes no job". **Reading taken**: a pull on this node decodes the template's disk chain and every image it names into the
-decoded store, so every held target's images are decoded here and no held target makes a job. The owner's pulls are what
-hold a pushed template ahead of its creates.
+makes no job". **Reading taken**: a `disk` or `full` target is pulled whole, so its images are decoded here and it makes no
+job. A `head` or `hot` target is held at its head: its images' chains told, its tools files held, its record kept apart where
+no start resolves it, nothing decoded; it makes its head job, and a restore of its checkpoints maps the images from served
+devices and pulls it whole in the background. Where such a restore would wait for the pull, the target is pulled whole ahead
+of its creates. A boot of a template held at its head pulls it whole first: the levels say what a node holds ahead of its
+starts ([control-plane/templates.md](../control-plane/templates.md#distribution)), and only `disk` and `full` name the disk
+whole. Holding whole a `head` or `hot` template with no startup checkpoint of the node's class, so that its boots need not
+wait, would hold every template whole on every node: a first registration pushes `hot` before any checkpoint exists, and
+nothing gives a whole hold back. An earlier reading pulled every target whole, which held every pushed template's images
+decoded on every node whatever its level asked.
 
 ### What a hot fill warms, and how the ledger measures its entries
 

@@ -92,3 +92,87 @@ fn a_halted_engine_refuses_every_call() {
     assert!(engine.get(crate::testing::sandbox()).is_err());
     assert_eq!(engine.phase(), Phase::Stopping);
 }
+
+/// A catalog of one file, `name`, whose template states `cpuid(0x7,0,ebx)` bit `bit` as `value`.
+fn catalog(name: &str, bit: u32, value: char) -> CpuTemplateCatalog {
+    let bitmap: String = (0..32u32)
+        .rev()
+        .map(|b| if b == bit { value } else { 'x' })
+        .collect();
+    CpuTemplateCatalog::read(&[agentrun_vmm_driver::cpu_template::CatalogFile {
+        name: name.to_string(),
+        bytes: format!(
+            r#"{{"cpuid_modifiers":[{{"leaf":"0x7","subleaf":"0x0","flags":1,
+                "modifiers":[{{"register":"ebx","bitmap":"0b{bitmap}"}}]}}]}}"#
+        )
+        .into_bytes(),
+    }])
+    .unwrap()
+}
+
+#[test]
+fn a_catalog_reaches_the_driver_and_a_create_pins_its_template() {
+    let mut node = FakeNode::new();
+    assert!(node.engine().cpu_templates().derived);
+    let catalog = catalog("hide-rdseed.json", 18, '0');
+    let digest = catalog.entries()[0].digest();
+    node.cpu_catalog = Some(catalog);
+    node.restart();
+    let engine = node.engine();
+    assert!(!engine.cpu_templates().derived);
+    assert_eq!(engine.cpu_templates().pinned, digest);
+    assert_eq!(engine.cpu_templates().qualified, [digest]);
+    // The fake driver refuses a create of any template but the one it pinned.
+    node.create();
+    assert_eq!(engine.launches_admitted(), 1);
+}
+
+#[test]
+fn a_catalog_the_driver_refuses_fails_the_start_naming_its_template() {
+    let node = FakeNode::new();
+    let other = tempfile::tempdir().unwrap();
+    let store = Engine::<crate::testing::FakeDriver>::open_store(
+        StoreConfig::new(other.path()),
+        node.identity.clone(),
+        &node.settings,
+    )
+    .unwrap();
+    let key = load_or_create_owner_key(other.path()).unwrap();
+    let identity = NodeIdentity::establish(
+        &store,
+        agentrun_identity::NodeId::parse("node2").unwrap(),
+        node.identity.instance,
+        key.clone(),
+    )
+    .unwrap();
+    let driver = crate::testing::FakeDriver::new(node.host.clone(), key, other.path());
+    let mut parts = EngineParts::new(
+        node.settings.clone(),
+        store,
+        driver,
+        identity,
+        Arc::clone(&node.guest) as Arc<dyn GuestAgent>,
+        Arc::clone(&node.assembly) as Arc<dyn StartAssembly>,
+    );
+    // The fake host has RDSEED and nothing else: a template that needs ADX is not presented.
+    let refused = catalog("needs-adx.json", 19, '1');
+    let digest = refused.entries()[0].digest();
+    parts.cpu_catalog = Some(refused);
+    let error = Engine::new(parts).unwrap_err();
+    let crate::error::EngineError::Driver {
+        operation, source, ..
+    } = &error
+    else {
+        panic!("not the driver's refusal: {error:?}");
+    };
+    assert_eq!(*operation, "name its CPU templates");
+    let reason = source.to_string();
+    assert!(
+        reason.contains("needs-adx.json") && reason.contains(&digest.to_string()),
+        "{reason}"
+    );
+    assert!(
+        reason.contains("the host lacks bits 0x80000 of cpuid(0x7,0,ebx)"),
+        "{reason}"
+    );
+}

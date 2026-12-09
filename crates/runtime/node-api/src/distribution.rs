@@ -1,17 +1,24 @@
-//! The distribution owner of pushed templates: each template target a cell pushes is pulled
-//! ahead of any create of it, on a node with a durable origin and a remote disk plane.
+//! The distribution owner of pushed templates: each template target a cell pushes is held ahead
+//! of any create of it, on a node with a durable origin and a remote disk plane. A target pushed
+//! at `disk` or `full` is pulled whole; one at `head` or `hot` is held at its head (its images'
+//! chains told, its tools files held, nothing decoded), or pulled whole where a restore of it
+//! would wait for the pull anyway.
 //!
 //! A target is *wanted*, *pulling*, *held* or *failed* with a time it is retried. A target named
 //! again with the same content (its artifact, manifest and origin) keeps its state and failure
-//! count, so a level change starts no pull; one that leaves the push is forgotten. Each wake
-//! reads *held* from the node's templates, never from memory: a held target given back is
-//! *wanted* again, and one that becomes held wakes the hydration pass. It turns a failed target
-//! whose retry time passed *wanted*, and starts pulls of wanted targets, in push order, while
-//! fewer than 8 pull. Each pull runs on a thread of its own through the same flight a create of
-//! the template joins. A pull ends *held*, *busy* (every pull place taken: *wanted* again) or
-//! *failed*, retried 5 s later, doubling to 5 minutes. An accepted push and an owner's pull's end
-//! wake the owner; besides the earliest retry, a wanted target is looked at again after 1 s,
-//! since the place that was taken may be a create's, whose end does not wake the owner.
+//! count, so a level change starts no pull of its own; one that leaves the push is forgotten,
+//! and each push lets go of the head records of the templates it no longer names. Each wake
+//! reads *held* from the node's templates at the target's level, never from memory: at `head`
+//! or `hot` a head record or a whole hold, at `disk` or `full` a whole hold only, so a target
+//! raised to `disk` or `full` is *wanted* again. A held target given back is *wanted* again, and
+//! one that becomes held lays out again the image records its startup checkpoints could not lay
+//! out and wakes the hydration pass. It turns a failed target whose retry time passed *wanted*,
+//! and starts pulls of wanted targets, in push order, while fewer than 8 pull. Each pull runs on
+//! a thread of its own through the same flight a create of the template joins. A pull ends
+//! *held*, *busy* (every pull place taken: *wanted* again) or *failed*, retried 5 s later,
+//! doubling to 5 minutes. An accepted push and an owner's pull's end wake the owner; besides the
+//! earliest retry, a wanted target is looked at again after 1 s, since the place that was taken
+//! may be a create's, whose end does not wake the owner.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -24,6 +31,7 @@ use parking_lot::{Condvar, Mutex};
 
 use crate::error::NodeApiError;
 use crate::resolve::ArtifactResolver;
+use crate::startups::PushedStartups;
 
 /// The most pulls the owner runs at once.
 pub const MAX_PULLS: usize = 8;
@@ -71,12 +79,26 @@ pub enum PullEnd {
 pub trait Puller: Send + Sync {
     /// Whether the node still runs.
     fn alive(&self) -> bool;
-    /// Whether the node holds the template `reference`.
-    fn holds(&self, reference: &str) -> bool;
+    /// Whether the node holds `template` as its level asks: at its head or whole at `head` and
+    /// `hot`, whole at `disk` and `full`.
+    fn holds(&self, template: &internal::RegisteredTemplateRef) -> bool;
     /// Pulls `template`, or joins its pull in flight.
     fn pull(&self, template: &internal::RegisteredTemplateRef) -> PullEnd;
     /// A target became held.
     fn became_held(&self);
+    /// A push named `templates`: the node lets go of what it holds at their head of the
+    /// templates it does not name.
+    fn let_go_heads(&self, _templates: &[internal::RegisteredTemplateRef]) {}
+}
+
+/// Whether `template` is held at its head, where the node's restores map its images from served
+/// devices: pushed at `head` or `hot`. A boot of it pulls it whole, as a boot of a template the
+/// push does not name does; `disk` and `full` hold it whole ahead of its creates.
+pub(crate) fn at_head(template: &internal::RegisteredTemplateRef) -> bool {
+    matches!(
+        template.level,
+        internal::DistributionLevel::Head | internal::DistributionLevel::Hot
+    )
 }
 
 #[derive(Clone, Debug)]
@@ -177,6 +199,7 @@ impl PushedTemplates {
         templates: &[internal::RegisteredTemplateRef],
     ) {
         let start = self.apply(templates);
+        puller.let_go_heads(templates);
         self.wake_owner();
         if start {
             let owner = Arc::clone(self);
@@ -240,7 +263,7 @@ impl PushedTemplates {
             if entry.phase == TargetPhase::Pulling {
                 continue;
             }
-            let held = puller.holds(&entry.template.artifact_id);
+            let held = puller.holds(&entry.template);
             entry.phase = match std::mem::replace(&mut entry.phase, TargetPhase::Wanted) {
                 _ if held => {
                     step.became_held |= entry.phase != TargetPhase::Held;
@@ -356,6 +379,7 @@ impl PushedTemplates {
                     ),
                     end => tracing::info!(
                         template = %template.artifact_id,
+                        level = ?template.level,
                         ?end,
                         took_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
                         "a pushed template's pull ended"
@@ -388,12 +412,33 @@ fn backoff(failures: u32) -> Duration {
 pub struct EnginePuller<D: Driver + 'static> {
     engine: Engine<D>,
     resolver: Arc<dyn ArtifactResolver>,
+    /// The pushed startup checkpoints, whose image records a template that became held lets
+    /// the node lay out again.
+    startups: Option<Arc<PushedStartups>>,
 }
 
 impl<D: Driver + 'static> EnginePuller<D> {
-    /// The pulls of `engine`, resolved by `resolver`.
-    pub fn new(engine: Engine<D>, resolver: Arc<dyn ArtifactResolver>) -> Self {
-        EnginePuller { engine, resolver }
+    /// The pulls of `engine`, resolved by `resolver`; a target that becomes held lays out again
+    /// the image records of `startups`.
+    pub fn new(
+        engine: Engine<D>,
+        resolver: Arc<dyn ArtifactResolver>,
+        startups: Option<Arc<PushedStartups>>,
+    ) -> Self {
+        EnginePuller {
+            engine,
+            resolver,
+            startups,
+        }
+    }
+
+    /// Whether the node holds `template` as its level asks.
+    fn held(&self, template: &internal::RegisteredTemplateRef) -> bool {
+        if at_head(template) {
+            self.engine.holds_template_head(&template.artifact_id)
+        } else {
+            self.engine.holds_template(&template.artifact_id)
+        }
     }
 }
 
@@ -402,11 +447,12 @@ impl<D: Driver + 'static> Puller for EnginePuller<D> {
         self.engine.is_alive()
     }
 
-    fn holds(&self, reference: &str) -> bool {
-        self.engine.holds_template(reference)
+    fn holds(&self, template: &internal::RegisteredTemplateRef) -> bool {
+        self.held(template)
     }
 
     fn pull(&self, template: &internal::RegisteredTemplateRef) -> PullEnd {
+        let at_head = at_head(template);
         let pulled = crate::control::registered_pull(
             &self.engine,
             Some(self.resolver.as_ref()),
@@ -417,13 +463,26 @@ impl<D: Driver + 'static> Puller for EnginePuller<D> {
         )
         .and_then(|pull| match pull {
             None => Ok(()),
-            Some(pull) => self
-                .engine
-                .pull_for_restore(&pull, PULL_BUDGET)
-                .map_err(NodeApiError::from),
+            Some(pull) => {
+                // Held at its head where a restore maps its images; otherwise pulled whole.
+                let head = at_head
+                    && self.engine.hold_template_head(
+                        &pull,
+                        &template.manifest_digest,
+                        PULL_BUDGET,
+                    )?;
+                if head {
+                    tracing::info!(template = %template.artifact_id, "a pushed template is held at its head");
+                    Ok(())
+                } else {
+                    self.engine
+                        .pull_for_restore(&pull, PULL_BUDGET)
+                        .map_err(NodeApiError::from)
+                }
+            }
         });
         match pulled {
-            Ok(()) if self.engine.holds_template(&template.artifact_id) => PullEnd::Held,
+            Ok(()) if self.held(template) => PullEnd::Held,
             Ok(()) => {
                 PullEnd::Failed("the pull ended and the node does not hold the template".to_owned())
             }
@@ -442,7 +501,20 @@ impl<D: Driver + 'static> Puller for EnginePuller<D> {
     }
 
     fn became_held(&self) {
+        // A held target told the node its images' chains: the image records that named one it
+        // did not know are laid out again.
+        if let Some(startups) = &self.startups {
+            startups.relay_images(&self.engine);
+        }
         self.engine.wake_hydration();
+    }
+
+    fn let_go_heads(&self, templates: &[internal::RegisteredTemplateRef]) {
+        self.engine.let_go_template_heads(&|reference| {
+            templates
+                .iter()
+                .any(|template| template.artifact_id == reference)
+        });
     }
 }
 

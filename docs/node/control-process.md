@@ -119,30 +119,41 @@ filesystem. Prepare the VMM drivers and CPU templates.
 
 16. Build the ticket signer (standalone only) and the tenant state.
 
-17. Bind the control listener and send `READY=1`.
+17. Wait for the first egress worker group (native networking only). Right after the store opens, a
+blocking thread takes the recorded groups back, retains the installed executable and offers it as the
+candidate version ([node/network/egress-workers.md](network/egress-workers.md#groups-and-versions)).
+Where no group taken back has a place, it starts one group of the candidate, which makes the candidate
+active. The thread runs beside steps 8 to 16. This step waits for it, then attaches the supervisor to
+the native network and dials the group's feed, so no networked create is admitted before a group has a
+place. A start whose first group does not start, or that has no executable to retain and no group taken
+back, is refused, and the service manager starts the node again. A node that holds networked
+sandboxes took their groups back, so it neither waits nor refuses here. The other spare groups are
+prepared in the background (step 27).
 
-18. Serve. Every route but health answers `503` until inventory ends.
+18. Bind the control listener and send `READY=1`.
 
-19. Take inventory on a blocking thread ([node/restart-and-adoption.md](restart-and-adoption.md#inventory)).
+19. Serve. Every route but health answers `503` until inventory ends.
 
-20. Close native admissions that no surviving sandbox owns.
+20. Take inventory on a blocking thread ([node/restart-and-adoption.md](restart-and-adoption.md#inventory)).
 
-21. Start the link to the network process.
+21. Close native admissions that no surviving sandbox owns.
 
-22. Reconcile mount sessions, each within 30 s. Until a pass reads the whole ledger, a create or
+22. Start the link to the network process.
+
+23. Reconcile mount sessions, each within 30 s. Until a pass reads the whole ledger, a create or
 restore that declares a device mount is refused, retryable.
 
-23. Start the pool refill; retire the node's marks if they are nearly spent.
+24. Start the pool refill; retire the node's marks if they are nearly spent.
 
-24. Begin the settling phase of recovery; prepare templates in the background.
+25. Begin the settling phase of recovery; prepare templates in the background.
 
-25. Start the control-plane client, the network policy maintenance loop, the prepare stage of placed
+26. Start the control-plane client, the network policy maintenance loop, the prepare stage of placed
 creates, the template distribution owner, the toolkit push owner, the placement actor and the
 fact listener.
 
-26. Start the background loops.
+27. Start the background loops, among them the preparation of the egress worker groups' spares.
 
-27. On stop: wait for the background lane, write the exit snapshot of the metrics, close the fact
+28. On stop: wait for the background lane, write the exit snapshot of the metrics, close the fact
 listener and the network probes.
 
 ### Warm-up run

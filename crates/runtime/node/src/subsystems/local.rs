@@ -2,7 +2,10 @@
 //!
 //! - **Templates** are held as records ([`TemplateRecord`]) in the template directory, one file
 //!   each, read once and kept in memory: the template's VM, its writable disk's base image
-//!   (holes of the disk's size where it names none), its kernel, hooks and wire.
+//!   (holes of the disk's size where it names none), its kernel, hooks and wire. A template held
+//!   at its head keeps its record ([`TemplateHeadRecord`]) apart, in `template-heads/` beside the
+//!   template directory, with what its head jobs read; no start resolves it, and holding the
+//!   template whole lets it go.
 //! - **A boot** lays out one chain directory for the run, `vms/<sandbox>.g<generation>/` of the
 //!   delta root: each writable disk gets a writer `drive-<i>.cow` over the disk's base, named
 //!   `drive-<i>.base` by a symlink, and the drive's symlink `d<i>` names the writer. The VM the
@@ -25,6 +28,9 @@
 //!   `vms/<backend id>` (its spawn made it, and its ruleset grants it), and names it
 //!   `vms/<sandbox>.g<generation>` by a link. The release after the VMM's exit (and after a
 //!   restart) removes both names.
+//! - **A startup build's recorder** maps each overlay image it records through
+//!   `image-<i>.device` in its run's directory: an alias of a recording device of one root
+//!   backing of the images alone, which reads the image's decoded file.
 //! - **A launch's VMM** whose start took no process is named `vms/<backend id>`, a symlink to its
 //!   run's chain directory, so the release finds what to remove. A start unwound before any VM
 //!   removes its directory at once; a checkpoint's removal releases its hold.
@@ -64,8 +70,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::EngineError;
 use crate::subsystems::assembly::{
-    LaidOutRestore, LayeredMemory, PublishedDisk, ResolvedTemplate, RestoreMemory, SERVED_CLOSURE,
-    ServedChain, ServedClosure, StartAssembly, TemplateHooks,
+    LaidOutRestore, LayeredMemory, PublishedDisk, RecordingImage, ResolvedTemplate, RestoreMemory,
+    SERVED_CLOSURE, ServedChain, ServedClosure, StartAssembly, TemplateHooks,
 };
 use crate::subsystems::backings::ServedBackings;
 use crate::subsystems::runs;
@@ -93,6 +99,10 @@ pub struct LocalSettings {
     /// maps, and a guest that runs on after a capture stands one on what the capture held, so
     /// each later capture is a layer over that memory.
     pub layered_memory: bool,
+    /// The VMM maps a served device as pmem: a restore maps a pmem image the node does not
+    /// hold decoded from the remote process's device of it. Off, such a restore is refused
+    /// until the decode lands; drive images need no such proof.
+    pub served_pmem_images: bool,
 }
 
 impl LocalSettings {
@@ -110,6 +120,7 @@ impl LocalSettings {
             writer: WriterOptions::default(),
             fold: FoldPolicy::default(),
             layered_memory: false,
+            served_pmem_images: false,
         }
     }
 }
@@ -166,6 +177,54 @@ impl TemplateRecord {
             network_adapter_profile_version: self.network_adapter_profile_version,
         }
     }
+
+    /// The record a pull of `template` installs, its writable disk over `disk_base` (holes
+    /// where none).
+    fn pulled(template: &ResolvedTemplate, disk_base: Option<&Path>) -> Self {
+        TemplateRecord {
+            reference: template.reference.clone(),
+            identity: template.identity.clone(),
+            spec: template.spec.clone(),
+            disk_mib: template.disk_mib,
+            disk_base: disk_base.map(Path::to_path_buf),
+            kernel: template.kernel.clone(),
+            boot_args: template.boot_args.clone(),
+            before_checkpoint: template.hooks.before_checkpoint,
+            after_restore: template.hooks.after_restore,
+            agent_wire: template.agent_wire,
+            network_adapter_profile_version: template.network_adapter_profile_version,
+        }
+    }
+}
+
+/// The directory a node holds the templates it holds at their head in: beside its template
+/// records' `templates_dir`.
+pub fn template_heads_dir(templates_dir: &Path) -> PathBuf {
+    templates_dir.with_file_name("template-heads")
+}
+
+/// What the head jobs of a template held at its head read: its images, under the template's
+/// manifest digest, by the copies its push names.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TemplateHead {
+    /// The template's manifest digest: what its head jobs read under.
+    pub source: String,
+    /// Each image's assembly (`sha256:` and 64 hex digits), in root order.
+    pub images: Vec<String>,
+    /// The copy at the origin of each object, by object name.
+    pub copies: std::collections::BTreeMap<String, String>,
+}
+
+/// A template held at its head: the record a whole pull would install (with no disk base), and
+/// what its head jobs read. No start resolves it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TemplateHeadRecord {
+    /// The template.
+    pub template: TemplateRecord,
+    /// What its head jobs read.
+    pub head: TemplateHead,
 }
 
 /// What a seal retained of one drive, as the row records it.
@@ -210,6 +269,10 @@ pub struct LocalAssembly {
     base_data: BaseDataCache,
     /// The closures recorders restore over, by recorder.
     recording: Mutex<AHashMap<SandboxId, ServedClosure>>,
+    /// The images recorders map from recording devices, by recorder.
+    recording_images: Mutex<AHashMap<SandboxId, Vec<RecordingImage>>>,
+    /// The templates held at their head, by reference: read from their directory at first use.
+    heads: Mutex<Option<std::collections::BTreeMap<String, TemplateHeadRecord>>>,
 }
 
 /// A base file's identity and the memory's size: device, inode, length, change time (seconds
@@ -644,6 +707,38 @@ fn record_name(reference: &str) -> String {
     name
 }
 
+/// The head records under `dir`, by reference: a file that does not read, or whose record names
+/// another reference than its name, is left out with a warning.
+fn read_heads(dir: &Path) -> std::collections::BTreeMap<String, TemplateHeadRecord> {
+    let mut heads = std::collections::BTreeMap::new();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return heads;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') || !name.ends_with(".json") {
+            continue;
+        }
+        match fs::read(entry.path())
+            .map_err(|error| error.to_string())
+            .and_then(|bytes| {
+                serde_json::from_slice::<TemplateHeadRecord>(&bytes)
+                    .map_err(|error| error.to_string())
+            }) {
+            Ok(head) if record_name(&head.template.reference) == name => {
+                heads.insert(head.template.reference.clone(), head);
+            }
+            Ok(_) => {
+                tracing::warn!(record = %name, "a template's head record names another reference");
+            }
+            Err(error) => {
+                tracing::warn!(record = %name, %error, "a template's head record does not read");
+            }
+        }
+    }
+    heads
+}
+
 /// A delta drive of a VM: the slot's index, the writer it names, and whether the root is it.
 struct DeltaSlot {
     index: u32,
@@ -803,6 +898,8 @@ impl LocalAssembly {
             served: None,
             base_data: BaseDataCache::default(),
             recording: Mutex::new(AHashMap::new()),
+            recording_images: Mutex::new(AHashMap::new()),
+            heads: Mutex::new(None),
         })
     }
 
@@ -861,10 +958,40 @@ impl LocalAssembly {
         })?;
         fs::write(&staged, bytes).map_err(io_error("write a template record", &staged))?;
         fs::rename(&staged, &path).map_err(io_error("place a template record", &path))?;
+        // Held whole, a template is no longer held at its head.
+        self.forget_head(&record.reference)?;
         if let Ok(mut templates) = self.templates.write() {
             templates.insert(record.reference.clone(), Arc::new(record));
         }
         Ok(())
+    }
+
+    /// The directory of the templates held at their head.
+    fn heads_dir(&self) -> PathBuf {
+        template_heads_dir(&self.settings.templates_dir)
+    }
+
+    /// Runs `with` over the templates held at their head, read from their directory at first
+    /// use; a record that does not read is left out with a warning.
+    fn with_heads<T>(
+        &self,
+        with: impl FnOnce(&mut std::collections::BTreeMap<String, TemplateHeadRecord>) -> T,
+    ) -> T {
+        let mut heads = self.heads.lock();
+        let heads = heads.get_or_insert_with(|| read_heads(&self.heads_dir()));
+        with(heads)
+    }
+
+    /// Lets the head record of `reference` go, where the node holds one.
+    fn forget_head(&self, reference: &str) -> Result<bool, BoxError> {
+        let path = self.heads_dir().join(record_name(reference));
+        let removed = match fs::remove_file(&path) {
+            Ok(()) => true,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(error) => return Err(io_error("remove a template's head record", &path)(error)),
+        };
+        let kept = self.with_heads(|heads| heads.remove(reference).is_some());
+        Ok(removed || kept)
     }
 
     /// The template `reference` holds: kept, else read from its record.
@@ -1077,31 +1204,56 @@ impl LocalAssembly {
             Some(_) => agentrun_node_channel::records::backing::Playback::Off,
             None => agentrun_node_channel::records::backing::Playback::default(),
         };
-        let own = ServedClosure::read(checkpoint)?;
-        // A disk a recorder's closure serves that the checkpoint's own does not is the
-        // checkpoint's whole held chain: no hold lies over its device.
-        let whole: Vec<u32> = recording
-            .as_ref()
-            .map(|closure| {
-                closure
-                    .disks
-                    .iter()
-                    .map(|disk| disk.drive)
-                    .filter(|drive| own.as_ref().is_none_or(|own| own.disk(*drive).is_none()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let served = recording.or(own);
-        let spec = self.lay_out_disks(
+        let records = recording.is_some();
+        let served = match recording {
+            Some(closure) => Some(closure),
+            None => ServedClosure::read(checkpoint)?,
+        };
+        // A recorder maps its images as the build did; any other restore maps each image it does
+        // not hold decoded from the device that serves it.
+        let images = match &served {
+            Some(closure) if !records => super::served::images_to_serve(
+                closure,
+                saved.spec().overlay.as_ref(),
+                self.data.path(),
+                self.settings.served_pmem_images,
+            )?,
+            _ => None,
+        };
+        let (mut spec, mut image_nodes) = self.lay_out_disks(
             vm,
             checkpoint,
             saved,
             served
                 .as_ref()
-                .map(|closure| (closure, sandbox, generation, whole.as_slice())),
+                .map(|closure| (closure, sandbox, generation)),
+            images.as_ref(),
         )?;
         if let Some(closure) = &served {
             write_served(closure, vm.path())?;
+        }
+        // The images this node does not hold decoded: the devices that serve them, beside the
+        // served disk's where the run stands on one, else of a backing of their own.
+        if let (Some(images), Some(closure)) = (&images, &served) {
+            let nodes = match image_nodes.take() {
+                Some(nodes) => nodes,
+                None => self
+                    .served_runs()?
+                    .open_lowers(sandbox, generation, closure, images)?,
+            };
+            self.map_served_images(vm, images, &nodes, &mut spec)?;
+            tracing::info!(
+                %sandbox,
+                images = spec.overlay.as_ref().map_or(0, |overlay| overlay.images.len()),
+                served = images.places.len(),
+                record = images.image_reads.is_some(),
+                "a restore maps the images this node has not decoded from the devices that serve them"
+            );
+        }
+        // A recorder maps the images it records from recording devices.
+        let images = self.recording_images.lock().get(&sandbox).cloned();
+        if let (Some(images), Some(closure)) = (images, &served) {
+            self.map_recording_images(vm, sandbox, generation, closure, &images, &mut spec);
         }
         let name = hold_name(checkpoint)?;
         let hold = Hold::open(&self.root, &name).ok();
@@ -1260,20 +1412,25 @@ impl LocalAssembly {
 
     /// Lays out each writable disk of a checkpoint's VM `saved` in `vm`: a new writer over the
     /// disk's sealed chain in the checkpoint's hold, or over a flat closure's image. A disk the
-    /// `served` closure names stands on a device of its chain, with the hold above the device;
-    /// a drive `served` lists as whole (a recorder's, whose device serves the whole held chain)
-    /// has no hold above it. Answers the VM naming the new writers.
+    /// `served` closure names stands on a device of its chain, with the hold above the device
+    /// where the hold keeps a chain over it; the first such disk's backing serves the overlay
+    /// images `images` names beside it. Answers the VM naming the new writers, and the device
+    /// node of each image `images` names where a disk's backing serves them.
     fn lay_out_disks(
         &self,
         vm: &VmDir,
         checkpoint: &Path,
         saved: &VmDescription,
-        served: Option<(&ServedClosure, SandboxId, ExecutionGeneration, &[u32])>,
-    ) -> Result<VmSpec, BoxError> {
+        served: Option<(&ServedClosure, SandboxId, ExecutionGeneration)>,
+        images: Option<&super::served::ImagesToServe>,
+    ) -> Result<(VmSpec, Option<Vec<PathBuf>>), BoxError> {
         let name = hold_name(checkpoint)?;
         let slots = saved_slots(saved);
         let hold = Hold::open(&self.root, &name).ok();
         let mut spec = saved.spec().clone();
+        // One root backing serves an execution: the first served disk's carries the images.
+        let mut images = images;
+        let mut image_nodes = None;
         // A layout that opens no served device never reads a disk the checkpoint's served record
         // names: the checkpoint stands only a hole for it.
         let unopened = match served {
@@ -1288,7 +1445,7 @@ impl LocalAssembly {
                 .find(|drive| u32::try_from(drive.index).ok() == Some(slot.index))
                 .map_or(0, |drive| drive.size_bytes);
             // A disk a backing serves: a writer of its own over the served device.
-            if let Some((closure, sandbox, generation, whole)) = served
+            if let Some((closure, sandbox, generation)) = served
                 && let Some(disk) = closure.disk(slot.index)
             {
                 // The node is told the chain the device serves: a capture over the device
@@ -1297,22 +1454,26 @@ impl LocalAssembly {
                     self.data.path(),
                     disk.chain.manifest.as_bytes(),
                 );
-                let base = self
-                    .served_runs()?
-                    .open_disk(vm, sandbox, generation, closure, disk)?;
+                let (base, nodes) = self.served_runs()?.open_disk(
+                    vm,
+                    sandbox,
+                    generation,
+                    closure,
+                    disk,
+                    images.take(),
+                )?;
+                if image_nodes.is_none() && !nodes.is_empty() {
+                    image_nodes = Some(nodes);
+                }
                 // A checkpoint of a run over the device holds the layers the run wrote above it.
                 let head = sealed_name(&name, slot.index, None);
-                // A device that serves the whole held chain stands for the hold too. Only a
-                // chain a capture held over the device is laid out over it: one a settle laid
+                // Only a chain a capture held over the device is laid out over it: one a settle laid
                 // out of the disk's layers stands on its image, and a start that read the served
                 // record before the settle rewrote it opens the device bare.
-                let writer = match hold
-                    .as_ref()
-                    .filter(|_| !whole.contains(&slot.index))
-                    .filter(|hold| {
-                        hold.chain(&head)
-                            .is_ok_and(|chain| chain.base().0 == ParentKind::DeviceDescriptor)
-                    }) {
+                let writer = match hold.as_ref().filter(|hold| {
+                    hold.chain(&head)
+                        .is_ok_and(|chain| chain.base().0 == ParentKind::DeviceDescriptor)
+                }) {
                     Some(hold) => lay_out(
                         hold,
                         &head,
@@ -1381,7 +1542,71 @@ impl LocalAssembly {
             .map_err(chain_error("lay out a held chain"))?;
             name_writer(&mut spec, slot, &writer.path)?;
         }
-        Ok(spec)
+        Ok((spec, image_nodes))
+    }
+
+    /// Points each image `images` places in `spec` at an alias in `vm` of the device node that
+    /// serves it, in the order of `nodes`; the VMM's driver makes each alias a node of its device.
+    fn map_served_images(
+        &self,
+        vm: &VmDir,
+        images: &super::served::ImagesToServe,
+        nodes: &[PathBuf],
+        spec: &mut VmSpec,
+    ) -> Result<(), BoxError> {
+        let Some(overlay) = spec.overlay.as_mut() else {
+            return Ok(());
+        };
+        for (index, node) in images.places.iter().zip(nodes) {
+            let path = alias_image(vm, *index, node).map_err(|reason| {
+                boxed(EngineError::ArtifactUnavailable {
+                    what: format!("image {index} is not mapped from its served device: {reason}"),
+                    location: snafu::location!(),
+                })
+            })?;
+            if let Some(file) = overlay.images.get_mut(*index) {
+                file.path = path;
+            }
+        }
+        Ok(())
+    }
+
+    /// Has the recorder run of `sandbox` at `generation` map `images` from recording devices of
+    /// one root backing of their own: each image's path in `spec` becomes an alias in `vm` of its
+    /// device's node, which the VMM's driver makes a node of the device. A backing that does not
+    /// open leaves every image on its file, and the recording records none of them.
+    fn map_recording_images(
+        &self,
+        vm: &VmDir,
+        sandbox: SandboxId,
+        generation: ExecutionGeneration,
+        closure: &ServedClosure,
+        images: &[RecordingImage],
+        spec: &mut VmSpec,
+    ) {
+        let Some(overlay) = spec.overlay.as_mut() else {
+            return;
+        };
+        let nodes = match self
+            .served_runs()
+            .and_then(|runs| runs.open_images(sandbox, generation, closure, images))
+        {
+            Ok(nodes) => nodes,
+            Err(error) => {
+                tracing::warn!(%sandbox, %error, "a recorder's images are not served: it maps their files and records none of them");
+                return;
+            }
+        };
+        for (image, node) in images.iter().zip(&nodes) {
+            let pointed = alias_image(vm, image.index, node);
+            match (pointed, overlay.images.get_mut(image.index)) {
+                (Ok(path), Some(file)) => file.path = path,
+                (Ok(_), None) => {}
+                (Err(reason), _) => {
+                    tracing::warn!(%sandbox, image = image.index, %reason, "a recorder maps an image's file: its reads are not recorded");
+                }
+            }
+        }
     }
 
     /// Stands a memory writer on the served memory device at `node`, which serves `chain`, in
@@ -2658,6 +2883,19 @@ fn link_file(from: &Path, to: &Path) -> Result<(), BoxError> {
     }
 }
 
+/// Makes `image-<index>.device` in `vm` an alias of the device node `node` and answers it: a run
+/// maps an image a device serves through it, which the VMM's driver makes a node of the device.
+fn alias_image(vm: &VmDir, index: usize, node: &Path) -> Result<HostPath, String> {
+    let alias = vm.file(&format!("image-{index}.device"));
+    match fs::remove_file(&alias) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.to_string()),
+    }
+    .and_then(|()| symlink(node, &alias).map_err(|error| error.to_string()))
+    .and_then(|()| HostPath::from_path(&alias).map_err(|error| error.to_string()))
+}
+
 impl StartAssembly for LocalAssembly {
     fn resolve_template(&self, reference: &str) -> Result<ResolvedTemplate, BoxError> {
         Ok(self.template(reference)?.resolved())
@@ -2711,8 +2949,8 @@ impl StartAssembly for LocalAssembly {
     ) -> Result<VmSpec, BoxError> {
         let vm = self.fresh_run(sandbox, generation, process)?;
         let laid = self
-            .lay_out_disks(&vm, checkpoint, saved, None)
-            .and_then(|spec| {
+            .lay_out_disks(&vm, checkpoint, saved, None, None)
+            .and_then(|(spec, _)| {
                 VmDescription::new(spec.clone()).map_err(|error| invalid(error.to_string()))?;
                 Ok(spec)
             });
@@ -2883,6 +3121,18 @@ impl StartAssembly for LocalAssembly {
         }
     }
 
+    fn record_images(&self, sandbox: SandboxId, images: Option<Vec<RecordingImage>>) {
+        let mut recording = self.recording_images.lock();
+        match images {
+            Some(images) => {
+                recording.insert(sandbox, images);
+            }
+            None => {
+                recording.remove(&sandbox);
+            }
+        }
+    }
+
     fn memory_reads(
         &self,
         sandbox: SandboxId,
@@ -2894,14 +3144,20 @@ impl StartAssembly for LocalAssembly {
         }
     }
 
-    fn disk_reads(
+    fn image_reads(
         &self,
         sandbox: SandboxId,
         generation: ExecutionGeneration,
-    ) -> Result<Option<agentrun_node_channel::records::backing::DiskReadRecord>, BoxError> {
+    ) -> Result<
+        Vec<(
+            usize,
+            Option<agentrun_node_channel::records::backing::DiskReadRecord>,
+        )>,
+        BoxError,
+    > {
         match &self.served {
-            Some(served) => served.disk_reads(sandbox, generation),
-            None => Ok(None),
+            Some(served) => served.image_reads(sandbox, generation),
+            None => Ok(Vec::new()),
         }
     }
 
@@ -2964,19 +3220,48 @@ impl StartAssembly for LocalAssembly {
         template: &ResolvedTemplate,
         disk_base: Option<&Path>,
     ) -> Result<(), BoxError> {
-        self.install_template(TemplateRecord {
-            reference: template.reference.clone(),
-            identity: template.identity.clone(),
-            spec: template.spec.clone(),
-            disk_mib: template.disk_mib,
-            disk_base: disk_base.map(Path::to_path_buf),
-            kernel: template.kernel.clone(),
-            boot_args: template.boot_args.clone(),
-            before_checkpoint: template.hooks.before_checkpoint,
-            after_restore: template.hooks.after_restore,
-            agent_wire: template.agent_wire,
-            network_adapter_profile_version: template.network_adapter_profile_version,
-        })
+        self.install_template(TemplateRecord::pulled(template, disk_base))
+    }
+
+    fn install_template_head(
+        &self,
+        template: &ResolvedTemplate,
+        head: TemplateHead,
+    ) -> Result<(), BoxError> {
+        let record = TemplateHeadRecord {
+            template: TemplateRecord::pulled(template, None),
+            head,
+        };
+        VmDescription::new(record.template.spec.clone())
+            .map_err(|error| invalid(error.to_string()))?;
+        let dir = self.heads_dir();
+        fs::create_dir_all(&dir).map_err(io_error("create the template heads directory", &dir))?;
+        let name = record_name(&template.reference);
+        let path = dir.join(&name);
+        let staged = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+        let bytes = serde_json::to_vec_pretty(&record).map_err(|error| {
+            boxed(EngineError::Record {
+                what: "a template's head record",
+                error,
+                location: snafu::location!(),
+            })
+        })?;
+        fs::write(&staged, bytes).map_err(io_error("write a template's head record", &staged))?;
+        fs::rename(&staged, &path).map_err(io_error("place a template's head record", &path))?;
+        self.with_heads(|heads| heads.insert(template.reference.clone(), record));
+        Ok(())
+    }
+
+    fn template_heads(&self) -> Vec<TemplateHeadRecord> {
+        self.with_heads(|heads| heads.values().cloned().collect())
+    }
+
+    fn holds_template_head(&self, reference: &str) -> bool {
+        self.with_heads(|heads| heads.contains_key(reference))
+    }
+
+    fn let_go_template_head(&self, reference: &str) -> Result<bool, BoxError> {
+        self.forget_head(reference)
     }
 }
 

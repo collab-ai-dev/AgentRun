@@ -30,6 +30,23 @@ pub enum RejectionPhase {
     CreateWithOffer,
 }
 
+impl RejectionPhase {
+    /// The phase's text.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            RejectionPhase::DirectCreate => "direct_create",
+            RejectionPhase::TicketAdmission => "ticket_admission",
+            RejectionPhase::CreateWithOffer => "create_with_offer",
+        }
+    }
+}
+
+impl fmt::Display for RejectionPhase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Why a node refused a create or a ticket. A refusal travels as a reply, never as a transport
 /// status, so a scheduler tells it from an unknown outcome.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

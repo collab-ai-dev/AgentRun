@@ -20,6 +20,7 @@ use agentrun_chains::{Cut, Drive, DriveUpdater, VmDir, Writer, ensure_parent_ind
 use agentrun_cow::{DirtySet, DirtySlot, DriveUpdate};
 use agentrun_error::{BoxError, Disposition};
 use agentrun_identity::OperationId;
+use agentrun_vmm_driver::jail::capture_dir::{self, CAPTURE_DIR};
 use agentrun_vmm_driver::jail::cgroup::owed_weight;
 use agentrun_vmm_driver::timeouts::RESIZE_POLL;
 use agentrun_vmm_driver::{
@@ -206,6 +207,40 @@ fn chain_error(
     )
 }
 
+/// The directory a capture into `checkpoint` lends the VMM its outputs in: `capture/` of the
+/// VM's delta directory `delta_dir`, made where it is not, on the checkpoint's filesystem so
+/// each output links in. Refused (`not_applied`) where the VM has no delta directory or the
+/// checkpoint is on another filesystem: the VMM's ruleset reaches no other directory.
+pub(crate) fn staging_dir(
+    delta_dir: Option<&Path>,
+    checkpoint: &Path,
+    operation: &'static str,
+) -> Result<PathBuf> {
+    let Some(delta_dir) = delta_dir else {
+        return Err(DriverError::failed(
+            operation,
+            Disposition::NotApplied,
+            "the VM has no delta directory to lend a capture's files in",
+        ));
+    };
+    let staging = delta_dir.join(CAPTURE_DIR);
+    let same = capture_dir::make(&staging)
+        .and_then(|()| capture_dir::same_filesystem(&staging, checkpoint))
+        .map_err(|error| DriverError::io(operation, Disposition::NotApplied, error))?;
+    if !same {
+        return Err(DriverError::failed(
+            operation,
+            Disposition::NotApplied,
+            format!(
+                "the checkpoint directory {} is not on the filesystem of the VM's delta directory {}",
+                checkpoint.display(),
+                delta_dir.display()
+            ),
+        ));
+    }
+    Ok(staging)
+}
+
 fn create_empty(path: &Path, size: u64) -> io::Result<File> {
     let file = OpenOptions::new()
         .write(true)
@@ -225,19 +260,13 @@ impl FirecrackerDriver {
         state: &VmState,
         request: &CaptureRequest<'_>,
         memory: MemoryForm,
-        run_capture_dir: &Path,
+        staging: &Path,
         image: u64,
         operation: &'static str,
     ) -> Result<MemoryTarget> {
         let own = |form| MemoryTarget {
             file: request.dir.join(MEMORY_FILE),
-            vmm_path: format!(
-                "{}/{MEMORY_FILE}",
-                run_capture_dir
-                    .file_name()
-                    .map(|n| n.to_string_lossy())
-                    .unwrap_or_default()
-            ),
+            vmm_path: staging.join(MEMORY_FILE).to_string_lossy().into_owned(),
             offset: None,
             direct: self.config.capture_writes == CaptureWrites::Direct,
             own: true,
@@ -356,16 +385,15 @@ impl FirecrackerDriver {
                 ));
             }
         };
+        // Where the VMM reaches the files it writes, refused before anything changes where the
+        // checkpoint is on another filesystem.
+        let staging = staging_dir(inner.delta_dir.as_deref(), request.dir, operation)?;
         if state.rounds.unsettled {
             self.settle_rounds(inner, &mut state, operation)?;
         }
         let description = state.manifest.spec.clone();
         let image = image_bytes(&description);
         let name = op.to_string();
-        let run_capture_dir = inner
-            .run_dir
-            .capture_dir(&name)
-            .map_err(|error| DriverError::unsupported(operation, error.to_string()))?;
         // A held capture taken after rounds is the rest of them: a diff in its own file of the
         // pages written since the last round, whatever form the node asked, whole only over the
         // rounds' chain.
@@ -374,12 +402,15 @@ impl FirecrackerDriver {
         } else {
             request.memory
         };
-        let target =
-            self.memory_target(&state, request, memory, &run_capture_dir, image, operation)?;
+        let target = self.memory_target(&state, request, memory, &staging, image, operation)?;
         // The rounds the capture stands on: the stop's own harvest is not one of them.
         let rounds_taken = state.rounds.taken;
-        // The files the VMM writes: made empty for its account, linked into a directory of its
-        // run directory for the request.
+        // The files the VMM writes: made empty in the checkpoint for its account, and linked
+        // into `capture/` of the VM's delta directory, lent to that account for the request.
+        let owner = inner
+            .account
+            .as_ref()
+            .map(|account| (account.uid, account.gid));
         let state_file = request.dir.join(STATE_FILE);
         let prepared = (|| -> std::result::Result<(), FirecrackerError> {
             create_empty(&state_file, 0)
@@ -396,27 +427,33 @@ impl FirecrackerDriver {
             self.host
                 .give(&target.file, inner.account.as_ref())
                 .map_err(|e| FirecrackerError::host("give the memory file", e))?;
-            fs::create_dir(&run_capture_dir)
-                .map_err(|e| FirecrackerError::host("make the capture directory", e))?;
-            link(&state_file, &run_capture_dir.join(STATE_FILE))?;
+            capture_dir::lend(&staging, owner)
+                .map_err(|e| FirecrackerError::host("lend the capture directory", e))?;
+            link(&state_file, &staging.join(STATE_FILE))?;
             if target.own {
-                link(&target.file, &run_capture_dir.join(MEMORY_FILE))?;
+                link(&target.file, &staging.join(MEMORY_FILE))?;
             }
             Ok(())
         })();
-        let cleanup = |dir: &Path| {
-            let _ = fs::remove_dir_all(dir);
+        // Once the request answered: `capture/` is user 0's again, then its links go; the
+        // checkpoint keeps the files.
+        let cleanup = || {
+            let taken =
+                capture_dir::take_back(&staging, owner).and_then(|()| capture_dir::clear(&staging));
+            if let Err(error) = taken {
+                tracing::warn!(backend_id = %inner.backend_id, dir = %staging.display(), %error, "the capture directory was not taken back");
+            }
             if !target.own {
                 let _ = self.host.give(&target.file, None);
             }
         };
         if let Err(error) = prepared {
-            cleanup(&run_capture_dir);
+            cleanup();
             let _ = delete_checkpoint(request.dir);
             return Err(backend(operation, Disposition::NotApplied, error));
         }
         let fail_before_pause = |error: DriverError| {
-            cleanup(&run_capture_dir);
+            cleanup();
             let _ = delete_checkpoint(request.dir);
             error
         };
@@ -453,7 +490,7 @@ impl FirecrackerDriver {
         };
         if was_running && let Err(error) = self.pause(inner, operation) {
             restore_limit(self, &state);
-            cleanup(&run_capture_dir);
+            cleanup();
             let _ = delete_checkpoint(request.dir);
             return Err(error);
         }
@@ -463,7 +500,7 @@ impl FirecrackerDriver {
             && let Err(error) = self.harvest_into(inner, &mut state, &target, image)
         {
             restore_limit(self, &state);
-            cleanup(&run_capture_dir);
+            cleanup();
             let _ = delete_checkpoint(request.dir);
             return Err(self.after_failed_capture(
                 inner,
@@ -475,13 +512,7 @@ impl FirecrackerDriver {
         }
         let create = ApiCall::SnapshotCreate(SnapshotCreate {
             snapshot_type: SnapshotType::Diff,
-            snapshot_path: format!(
-                "{}/{STATE_FILE}",
-                run_capture_dir
-                    .file_name()
-                    .map(|n| n.to_string_lossy())
-                    .unwrap_or_default()
-            ),
+            snapshot_path: staging.join(STATE_FILE).to_string_lossy().into_owned(),
             mem_file_path: target.vmm_path.clone(),
             sync_snapshot_files: false,
             mem_file_offset: target.offset,
@@ -495,7 +526,7 @@ impl FirecrackerDriver {
             .call(&create, &[], self.config.timeouts.snapshot(image))
         {
             restore_limit(self, &state);
-            cleanup(&run_capture_dir);
+            cleanup();
             let _ = delete_checkpoint(request.dir);
             return Err(self.after_failed_capture(
                 inner,
@@ -505,7 +536,7 @@ impl FirecrackerDriver {
                 Disposition::StillRunning,
             ));
         }
-        cleanup(&run_capture_dir);
+        cleanup();
         let _ = self.host.give(&state_file, None);
         let _ = self.host.give(&target.file, None);
         let discarded = self.given_back(inner, &state, &target, image);
@@ -1380,11 +1411,14 @@ fn link(from: &Path, to: &Path) -> std::result::Result<(), FirecrackerError> {
     fs::hard_link(from, to).map_err(|error| {
         if error.raw_os_error() == Some(18) {
             FirecrackerError::refused(format!(
-                "{} is not on the filesystem of the run directory; keep the checkpoints on the data directory's filesystem",
+                "{} is not on the filesystem of the VM's delta directory",
                 from.display()
             ))
         } else {
-            FirecrackerError::host(format!("link {} as {}", from.display(), to.display()), error)
+            FirecrackerError::host(
+                format!("link {} as {}", from.display(), to.display()),
+                error,
+            )
         }
     })
 }

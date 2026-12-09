@@ -53,6 +53,8 @@ pub struct FakeState {
     pub state: String,
     /// A capture installed a zero baseline.
     pub zero_base: bool,
+    /// A capture into a new image left its zero pages holes.
+    pub skipped_zero: bool,
     /// The VM was restored copy-on-write.
     pub copy_on_write: bool,
     pub config: Value,
@@ -69,6 +71,11 @@ pub struct FakeState {
     /// The runs a round's take writes into its set, and the ranges it answers.
     pub round_runs: Vec<(u64, u64)>,
     pub round_ranges: Value,
+    /// The bytes of each set given back, in order.
+    pub given_back: Vec<Vec<u8>>,
+    /// A capture leaves a symbolic link (name, target) in place of one of its files, as a
+    /// hostile VMM might.
+    pub snapshot_link: Option<(String, PathBuf)>,
 }
 
 #[derive(Debug)]
@@ -368,6 +375,7 @@ fn answer(endpoint: &str, body: &Value, fds: &[OwnedFd], shared: &Shared) -> (u1
                 "snapshot_data": null,
             });
             fs::write(dir.join("state.json"), vm.to_string()).unwrap();
+            let skip_zero = body["memory_skip_zero"] == true;
             match body["memory_layer_offset"].as_u64() {
                 // A layer lent: one page written at the offset, no memory file of its own.
                 Some(offset) => {
@@ -375,13 +383,27 @@ fn answer(endpoint: &str, body: &Value, fds: &[OwnedFd], shared: &Shared) -> (u1
                     if fds.len() != 1 + usize::from(zero_base) {
                         return (400, format!("{} descriptors lent", fds.len()));
                     }
+                    if skip_zero && (!zero_base || offset != 0) {
+                        return (400, "memory_skip_zero needs a zero baseline at 0".into());
+                    }
+                    state.skipped_zero |= skip_zero;
                     let layer = File::from(fds[0].try_clone().unwrap());
                     std::os::unix::fs::FileExt::write_all_at(&layer, &[0xA5; 4096], offset)
                         .unwrap();
                     state.zero_base |= zero_base;
                 }
+                None if skip_zero => return (400, "memory_skip_zero and no layer".into()),
                 None if !fds.is_empty() => return (400, "a descriptor and no layer".into()),
                 None => fs::write(dir.join("memory-ranges"), vec![0u8; 8192]).unwrap(),
+            }
+            if let Some((name, target)) = state.snapshot_link.take() {
+                fs::remove_file(dir.join(&name)).unwrap();
+                std::os::unix::fs::symlink(target, dir.join(name)).unwrap();
+            }
+            // A VMM makes its files as its own account, the user the node lent the directory to.
+            let owner = fs::metadata(dir).unwrap().uid();
+            for entry in fs::read_dir(dir).unwrap().flatten() {
+                std::os::unix::fs::lchown(entry.path(), Some(owner), None).unwrap();
             }
             ok()
         }
@@ -415,6 +437,12 @@ fn answer(endpoint: &str, body: &Value, fds: &[OwnedFd], shared: &Shared) -> (u1
                 }
                 (200, state.round_ranges.to_string())
             } else {
+                // A give back ORs the set's pages into the dirty log: what it lent is recorded.
+                let mut set = File::from(fds[0].try_clone().unwrap());
+                let mut bytes = Vec::new();
+                std::io::Seek::rewind(&mut set).unwrap();
+                set.read_to_end(&mut bytes).unwrap();
+                state.given_back.push(bytes);
                 ok()
             }
         }

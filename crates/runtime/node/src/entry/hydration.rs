@@ -13,9 +13,17 @@
 //! sparse cache), at `disk` and `full` also the whole chain, keyed as a running disk's job is. At
 //! `hot` its hot jobs follow every disk job: its memory chain's playback plan (`hot-memory-<chain>`)
 //! and each disk chain's read record (`hot-rootfs-<document>`), each cut at
-//! `hydration.hot_cap_bytes` and warmed into the sparse cache, held in the ledger of hot entries
-//! (`hot`). A finished head job counts as held for 15 minutes, a hot job for an hour. A memory
-//! chain decoded here as a flat image makes no job, nor does a checkpoint the node built.
+//! `hydration.hot_cap_bytes`, and each overlay image's recorded first reads
+//! (`hot-image-<chain>`, the image's chain identity), cut at `hydration.hot_image_cap_bytes`,
+//! warmed into the sparse cache, held in the ledger of hot entries (`hot`). Between the disk and
+//! the hot jobs, each image of a template held at its head whose chain the node was told makes
+//! its head job (`image-head-<assembly>`), read under the template's manifest digest by the
+//! copies its push names: the bootstrap extents its document does not carry, warmed into the
+//! sparse cache, or the layers whole for an image of an overlay's metadata. A checkpoint whose
+//! image records named a chain the node was not told keeps them, and lays them out again once a
+//! template becomes held. A finished head job counts as held for 15 minutes, a hot job for an
+//! hour. A memory chain decoded here as a flat image makes no job, nor does an image decoded
+//! here, nor a checkpoint the node built.
 //!
 //! A pass derives the jobs again, running chains first, cancels the fills of jobs no longer
 //! derived, and walks the queue: the jobs that waited at the last pass in their places, less
@@ -38,7 +46,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agentrun_artifact_format::{
-    ChainObject, DiskChainDocument, GenerationData, MemoryChainDocument, ObjectName,
+    ChainObject, DiskChainDocument, GenerationData, MemoryChainDocument, ObjectName, RootRole,
 };
 use agentrun_identity::{ArtifactId, ChainIdentity, ObjectDigest, SandboxId, TenantId};
 use agentrun_node_channel::records::RecordVersion;
@@ -109,6 +117,18 @@ pub struct HeldStartup {
     starts: Vec<String>,
     /// What fetches its closure for a settle of its disks, where it has disk chains.
     closure: Option<Arc<crate::entry::disk_settle::KnownClosure>>,
+    /// What lays its image records out again, where one named an image whose chain the node
+    /// was not told, or whose layers the push names no copy of, when they were laid out.
+    images_pending: Option<Arc<PendingImages>>,
+}
+
+/// What lays out the image records of a held checkpoint again: the document with the key of its
+/// copy, what its images' layers are read by, and their copies.
+#[derive(Debug, PartialEq, Eq)]
+struct PendingImages {
+    named: (agentrun_artifact_format::SizedObject, String),
+    source: String,
+    copies: std::collections::BTreeMap<String, String>,
 }
 
 /// A chain a held checkpoint's hot job warms.
@@ -119,6 +139,22 @@ struct HotChain {
     document: ObjectDigest,
     kind: JobKind,
     job: HotJob,
+    /// The assembly of the overlay image the job warms, where it warms one: no job is derived
+    /// while the node holds the image decoded.
+    image: Option<[u8; 32]>,
+}
+
+/// What a lay-out of a pushed startup checkpoint's image reads made of its images.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LaidImages {
+    /// Images warmed: a hot job of each.
+    pub warmed: usize,
+    /// Images the node holds decoded: their hot chain makes no job while the file is there.
+    pub decoded: usize,
+    /// Images whose chain the node was never told, or a layer of which has no known copy.
+    pub unknown: usize,
+    /// Images whose record does not fit their chain.
+    pub unfit: usize,
 }
 
 /// A disk chain a held checkpoint's jobs fill.
@@ -153,6 +189,7 @@ impl HeldStartup {
             disks: Vec::new(),
             hot: Vec::new(),
             closure: None,
+            images_pending: None,
         }
     }
 
@@ -189,6 +226,13 @@ impl HeldStartup {
     /// The memory chain its jobs fill, where any.
     pub fn memory_chain(&self) -> Option<ChainIdentity> {
         self.memory.as_ref().map(|held| held.chain)
+    }
+
+    /// Whether one of its image records names an image whose chain the node was not told, or
+    /// whose layers the push names no copy of, when it was laid out:
+    /// [`Engine::relay_startup_images`] lays them out again.
+    pub fn images_pending(&self) -> bool {
+        self.images_pending.is_some()
     }
 
     /// Whether each flat form its ask names is settled; `decoded` answers whether its memory
@@ -424,6 +468,7 @@ impl<D: Driver + 'static> Engine<D> {
                     grants: served.grants.clone(),
                     cap_bytes: 0,
                 },
+                image: None,
             });
         }
         let disks = match served {
@@ -447,6 +492,7 @@ impl<D: Driver + 'static> Engine<D> {
                             hint: Vec::new(),
                             cap_bytes: 0,
                         },
+                        image: None,
                     });
                 }
                 chains
@@ -467,7 +513,209 @@ impl<D: Driver + 'static> Engine<D> {
             disks,
             hot,
             closure: None,
+            images_pending: None,
         })
+    }
+
+    /// Lays out the overlay images the image-reads document `named` (with the key of its copy)
+    /// records the first reads of, for the held checkpoint `held` read for `source`: the document
+    /// is fetched into the publication store, and each image the node was told the chain of makes
+    /// a hot chain of its records, its layers read by `copies` (the template's, by object name),
+    /// whose job each pass derives while the node does not hold the image decoded. A document
+    /// that is not read or does not decode lays out no image; the checkpoint is held all the
+    /// same. Where an image's chain was not told, or the push names no copy of its layers, the
+    /// checkpoint keeps what lays its records out again ([`Engine::relay_startup_images`]).
+    pub fn lay_out_startup_images(
+        &self,
+        held: &mut HeldStartup,
+        named: Option<&(agentrun_artifact_format::SizedObject, String)>,
+        source: &str,
+        copies: &std::collections::BTreeMap<String, String>,
+    ) -> LaidImages {
+        let Some((object, key)) = named else {
+            return LaidImages::default();
+        };
+        let laid = self.lay_out_named_images(held, object, key, source, copies);
+        held.images_pending = (laid.unknown > 0).then(|| {
+            Arc::new(PendingImages {
+                named: (*object, key.clone()),
+                source: source.to_owned(),
+                copies: copies.clone(),
+            })
+        });
+        laid
+    }
+
+    /// Lays out again the image records of `held`, where its lay-out found an image whose chain
+    /// the node was not told: a pull or a head hold of its template that told the node the chain
+    /// since makes the image's hot chain. Answers whether the checkpoint changed.
+    pub fn relay_startup_images(&self, held: &mut HeldStartup) -> bool {
+        let Some(pending) = held.images_pending.clone() else {
+            return false;
+        };
+        let before = (held.hot.len(), held.images_pending.is_some());
+        self.lay_out_startup_images(held, Some(&pending.named), &pending.source, &pending.copies);
+        (held.hot.len(), held.images_pending.is_some()) != before
+    }
+
+    /// [`Engine::lay_out_startup_images`] of the document `object`, its copy's key `key`.
+    fn lay_out_named_images(
+        &self,
+        held: &mut HeldStartup,
+        object: &agentrun_artifact_format::SizedObject,
+        key: &str,
+        source: &str,
+        copies: &std::collections::BTreeMap<String, String>,
+    ) -> LaidImages {
+        let mut laid = LaidImages::default();
+        let document = match self.image_reads_document(object, key) {
+            Ok(document) => document,
+            Err(reason) => {
+                tracing::warn!(artifact = %held.artifact, document = %object.name, %reason, "a pushed startup checkpoint's image reads are not read: it warms no image");
+                return laid;
+            }
+        };
+        let data_dir = &self.core.settings.data_dir;
+        for record in &document.images {
+            let Some(chain) =
+                crate::subsystems::chain_documents::told_identity(data_dir, &record.image)
+            else {
+                laid.unknown += 1;
+                continue;
+            };
+            let assembly = *chain.document().assembly_digest().as_bytes();
+            // An image held decoded keeps its entry: each pass derives its job only while the
+            // node does not hold the decoded file, so a file that goes is warmed again.
+            let decoded =
+                crate::subsystems::chain_documents::decoded_image(data_dir, &assembly).is_file();
+            let Some(reads) = document.reads_of(record.image, chain.document()) else {
+                laid.unfit += 1;
+                continue;
+            };
+            let grants: Option<Vec<Grant>> = chain
+                .document()
+                .lowers
+                .iter()
+                .map(|layer| {
+                    let name = layer.name.to_string();
+                    let copy = copies.get(&name)?;
+                    Some(Grant {
+                        copy: agentrun_identity::CopyId::parse(copy).ok()?,
+                        blob: name,
+                    })
+                })
+                .collect();
+            let (Some(grants), Ok(manifest)) = (grants, String::from_utf8(chain.bytes().to_vec()))
+            else {
+                laid.unknown += 1;
+                continue;
+            };
+            let identity = ObjectDigest::from_bytes(*record.image.as_bytes());
+            let key = format!("hot-image-{identity}");
+            if held.hot.iter().any(|chain| chain.key == key) {
+                continue;
+            }
+            held.hot.push(HotChain {
+                key,
+                document: identity,
+                kind: JobKind::Rootfs,
+                job: HotJob::Disk {
+                    source: source.to_owned(),
+                    manifest,
+                    grants,
+                    hint: reads
+                        .iter()
+                        .map(|extent| LogicalExtent {
+                            offset: extent.offset,
+                            length: extent.length,
+                        })
+                        .collect(),
+                    cap_bytes: 0,
+                },
+                image: Some(assembly),
+            });
+            if decoded {
+                laid.decoded += 1;
+            } else {
+                laid.warmed += 1;
+            }
+        }
+        tracing::info!(
+            artifact = %held.artifact,
+            document = %object.name,
+            images = document.images.len(),
+            warmed = laid.warmed,
+            decoded = laid.decoded,
+            unknown = laid.unknown,
+            unfit = laid.unfit,
+            "a pushed startup checkpoint's image reads are laid out"
+        );
+        laid
+    }
+
+    /// The image-reads document `object`, from the publication store, else fetched by `key`
+    /// into it; checked against its name.
+    fn image_reads_document(
+        &self,
+        object: &agentrun_artifact_format::SizedObject,
+        key: &str,
+    ) -> std::result::Result<agentrun_artifact_format::ImageReads, String> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static FETCHES: AtomicU64 = AtomicU64::new(0);
+        let core = &self.core;
+        let ObjectName::Content(digest) = object.name else {
+            return Err("the document is not named by its content".to_owned());
+        };
+        if object.size > agentrun_artifact_format::MAX_IMAGE_READS_BYTES as u64 {
+            return Err(format!("the document is {} bytes", object.size));
+        }
+        let store = publication_store(&core.settings).map_err(|error| error.to_string())?;
+        let bytes = match std::fs::read(store.object_path(&object.name)) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                let staging = core.settings.data_dir.join("decoded").join(format!(
+                    ".image-reads.{}.{}.tmp",
+                    std::process::id(),
+                    FETCHES.fetch_add(1, Ordering::Relaxed)
+                ));
+                let deadline = u64::try_from(core.now_ms()).unwrap_or(0) + 60_000;
+                let fetched = std::fs::create_dir_all(&staging)
+                    .map_err(|error| error.to_string())
+                    .and_then(|()| {
+                        core.remote
+                            .fetch(
+                                &[crate::subsystems::RemoteFile {
+                                    digest: key.to_owned(),
+                                    size: object.size,
+                                    name: "image-reads".to_owned(),
+                                }],
+                                &staging,
+                                deadline,
+                                None,
+                            )
+                            .map_err(|error| error.to_string())
+                    })
+                    .and_then(|_| {
+                        std::fs::read(staging.join("image-reads"))
+                            .map_err(|error| error.to_string())
+                    });
+                let _ = std::fs::remove_dir_all(&staging);
+                let bytes = fetched?;
+                if ObjectDigest::of_bytes(&bytes) != digest {
+                    return Err("the fetched document is not the one the root names".to_owned());
+                }
+                store
+                    .write_object(&object.name, &bytes)
+                    .map_err(|error| error.to_string())?;
+                bytes
+            }
+        };
+        if ObjectDigest::of_bytes(&bytes) != digest {
+            return Err("the stored document is not the one the root names".to_owned());
+        }
+        agentrun_artifact_format::ImageReads::decode(&bytes)
+            .map(|frozen| frozen.into_parts().0)
+            .map_err(|error| error.to_string())
     }
 
     /// The startup checkpoints laid out here, replacing the set before; wakes the hydration
@@ -509,17 +757,33 @@ impl<D: Driver + 'static> Engine<D> {
                     .is_some_and(|memory| decoded_here(core, memory))
             })
             .collect();
+        // The hot chains of images the node holds decoded make no job: their starts read the
+        // files. Found before the state is locked.
+        let images_decoded: Vec<Vec<bool>> = held
+            .iter()
+            .map(|startup| {
+                startup
+                    .hot
+                    .iter()
+                    .map(|chain| image_decoded(core, chain))
+                    .collect()
+            })
+            .collect();
         let state = core.hydration.state.lock();
         held.iter()
             .zip(decoded)
-            .map(|(startup, decoded)| {
+            .zip(images_decoded)
+            .map(|((startup, decoded), images_decoded)| {
                 let warmed = match startup.level {
                     DistributionLevel::Head | DistributionLevel::Disk => false,
                     DistributionLevel::Hot => startup
                         .hot
                         .iter()
-                        .filter(|chain| !(decoded && chain.kind == JobKind::Memory))
-                        .all(|chain| {
+                        .zip(&images_decoded)
+                        .filter(|(chain, image_decoded)| {
+                            !(decoded && chain.kind == JobKind::Memory || **image_decoded)
+                        })
+                        .all(|(chain, _)| {
                             state
                                 .hot
                                 .entries()
@@ -1007,6 +1271,45 @@ impl<D: Driver + 'static> Engine<D> {
         )
     }
 
+    /// The disk guard's step for the sparse chunk cache: where its filesystem is above
+    /// `capacity.disk.evict_above`, the entries no reader holds go, least recently used first,
+    /// until it is back toward `capacity.disk.evict_to`. Answers the entries and bytes evicted.
+    pub(crate) fn guard_sparse(&self) -> (u64, u64) {
+        let core = &self.core;
+        let Some(dir) = &core.settings.sparse_cache_dir else {
+            return (0, 0);
+        };
+        let Some(need) = core
+            .disk
+            .measure(dir)
+            .and_then(|reading| crate::flat::eviction_need(reading, core.settings.disk_watermarks))
+        else {
+            return (0, 0);
+        };
+        match agentrun_remote_reads::evict_oldest(dir, need) {
+            Ok(report) => {
+                if report.evicted > 0 || report.in_use > 0 {
+                    tracing::info!(
+                        evicted = report.evicted,
+                        evicted_bytes = report.evicted_bytes,
+                        in_use = report.in_use,
+                        need,
+                        "the disk guard evicted sparse chunks"
+                    );
+                }
+                (report.evicted, report.evicted_bytes)
+            }
+            Err(error) => {
+                tracing::warn!(
+                    dir = %dir.display(),
+                    %error,
+                    "the sparse chunk cache was not evicted from"
+                );
+                (0, 0)
+            }
+        }
+    }
+
     /// Runs the fill of `job` on a thread of its own.
     fn spawn_fill(&self, job: HydrationJob) {
         let engine = self.clone();
@@ -1131,6 +1434,19 @@ impl<D: Driver + 'static> Engine<D> {
         hydration.wake();
     }
 
+    /// Whether the head job of the overlay image of `assembly`, of a template held at its head,
+    /// finished within the span a head job counts as held.
+    pub(crate) fn image_head_held(&self, assembly: &[u8; 32]) -> bool {
+        let key = image_head_key(assembly);
+        self.core
+            .hydration
+            .state
+            .lock()
+            .ranged
+            .get(&key)
+            .is_some_and(|until| *until > Instant::now())
+    }
+
     /// Wakes the next hydration pass.
     pub fn wake_hydration(&self) {
         self.core.hydration.wake();
@@ -1145,8 +1461,9 @@ impl<D: Driver + 'static> Engine<D> {
 
 /// The jobs, each once by key with the document of the chain it fills: each running memory
 /// chain's whole job and each running disk chain's job, read for its run's tenant, then the held
-/// checkpoints' head and whole-chain jobs in the set's order, then their hot jobs, read for the
-/// node's own `tenant` and for the checkpoint each fills.
+/// checkpoints' head and whole-chain jobs in the set's order, then the head jobs of the images
+/// of the templates held at their head, then the checkpoints' hot jobs, read for the node's own
+/// `tenant` (and for the checkpoint each fills).
 fn derive<D: Driver + 'static>(
     core: &Core<D>,
     running: &Running<HeldChain>,
@@ -1260,6 +1577,14 @@ fn derive<D: Driver + 'static>(
             }
         }
     }
+    // Then the head jobs of the templates held at their head.
+    for (document, job) in template_head_jobs(
+        &core.settings.data_dir,
+        &core.assembly.template_heads(),
+        tenant,
+    ) {
+        push_job(document, job);
+    }
     // Then the hot jobs of the checkpoints held `hot`; a memory chain decoded here plays back
     // from its flat image and makes none.
     for startup in held
@@ -1271,13 +1596,17 @@ fn derive<D: Driver + 'static>(
             .as_ref()
             .is_some_and(|memory| decoded_here(core, memory));
         for chain in &startup.hot {
-            if decoded && chain.kind == JobKind::Memory {
+            if decoded && chain.kind == JobKind::Memory || image_decoded(core, chain) {
                 continue;
             }
             let mut job = chain.job.clone();
             match &mut job {
                 HotJob::Disk { cap_bytes, .. } | HotJob::Memory { cap_bytes, .. } => {
-                    *cap_bytes = core.settings.hydration_hot_cap_bytes;
+                    *cap_bytes = if chain.image.is_some() {
+                        core.settings.hydration_hot_image_cap_bytes
+                    } else {
+                        core.settings.hydration_hot_cap_bytes
+                    };
                 }
             }
             push_job(
@@ -1295,6 +1624,14 @@ fn derive<D: Driver + 'static>(
         }
     }
     jobs
+}
+
+/// Whether `chain` warms an overlay image the node holds decoded: its starts read the file.
+fn image_decoded<D: Driver + 'static>(core: &Core<D>, chain: &HotChain) -> bool {
+    chain.image.is_some_and(|assembly| {
+        crate::subsystems::chain_documents::decoded_image(&core.settings.data_dir, &assembly)
+            .is_file()
+    })
 }
 
 /// The chains running guests read, each with its run's sandbox.
@@ -1454,15 +1791,33 @@ fn disk_objects(closure: &ServedClosure, disk: &ServedDisk) -> Result<(HeldDisk,
             disk.drive
         ))
     })?;
-    let document = frozen.document();
+    let (objects, head) = layer_objects(
+        frozen.document(),
+        &closure.source,
+        &closure.grants,
+        &format_args!("drive {}", disk.drive),
+    )?;
+    Ok((
+        HeldDisk {
+            document: disk.chain.document,
+            objects,
+        },
+        head,
+    ))
+}
+
+/// The objects of the disk chain `document` (of `what`) read by `source` under the copies
+/// `grants` names: its layers in chain order, and the bootstrap extents it does not carry inline,
+/// by object in the order the document first names them.
+fn layer_objects(
+    document: &DiskChainDocument,
+    source: &str,
+    grants: &[Grant],
+    what: &dyn std::fmt::Display,
+) -> Result<(Vec<JobObject>, Vec<JobObject>)> {
     let mut objects: Vec<JobObject> = Vec::new();
     for layer in &document.lowers {
-        let object = job_object(
-            &layer.name,
-            layer.encoded_size,
-            &closure.source,
-            &closure.grants,
-        )?;
+        let object = job_object(&layer.name, layer.encoded_size, source, grants)?;
         if !objects.iter().any(|known| known.digest == object.digest) {
             objects.push(object);
         }
@@ -1487,8 +1842,7 @@ fn disk_objects(closure: &ServedClosure, disk: &ServedDisk) -> Result<(HeldDisk,
             .find(|object| object.blob == name)
             .ok_or_else(|| {
                 EngineError::invalid(format!(
-                    "the disk chain of drive {} bootstraps from {name}, which is none of its layers",
-                    disk.drive
+                    "the disk chain of {what} bootstraps from {name}, which is none of its layers"
                 ))
             })?;
         head.push(JobObject {
@@ -1496,13 +1850,83 @@ fn disk_objects(closure: &ServedClosure, disk: &ServedDisk) -> Result<(HeldDisk,
             ..whole.clone()
         });
     }
-    Ok((
-        HeldDisk {
-            document: disk.chain.document,
-            objects,
-        },
-        head,
-    ))
+    Ok((objects, head))
+}
+
+/// The key of the head job of the overlay image of `assembly`, of a template held at its head.
+pub(crate) fn image_head_key(assembly: &[u8; 32]) -> String {
+    format!("image-head-{}", ObjectDigest::from_bytes(*assembly))
+}
+
+/// The head jobs of the templates `heads` the node holds at their head, read for `tenant`: each
+/// image the node does not hold decoded warms the bootstrap extents its document does not carry
+/// inline; an image of the overlay's metadata, which every lookup of the root reads, is held
+/// whole. An image whose chain the node was not told, or whose objects the push names no copy
+/// of, makes none.
+fn template_head_jobs(
+    data_dir: &std::path::Path,
+    heads: &[crate::subsystems::TemplateHeadRecord],
+    tenant: TenantId,
+) -> Vec<(ObjectDigest, HydrationJob)> {
+    use crate::subsystems::chain_documents;
+    let mut jobs = Vec::new();
+    for held in heads {
+        let artifact = ArtifactId::parse(&held.template.reference).ok();
+        let grants: Vec<Grant> = held
+            .head
+            .copies
+            .iter()
+            .filter_map(|(blob, copy)| {
+                Some(Grant {
+                    blob: blob.clone(),
+                    copy: agentrun_identity::CopyId::parse(copy).ok()?,
+                })
+            })
+            .collect();
+        for text in &held.head.images {
+            let Some(assembly) = chain_documents::assembly_bytes(text) else {
+                continue;
+            };
+            if chain_documents::decoded_image(data_dir, &assembly).is_file() {
+                continue;
+            }
+            let Some(chain) = chain_documents::told(data_dir, &assembly) else {
+                continue;
+            };
+            let document = chain.document();
+            let objects = match layer_objects(
+                document,
+                &held.head.source,
+                &grants,
+                &format_args!("image {text}"),
+            ) {
+                Ok((whole, _)) if matches!(document.root, RootRole::OverlayMetadata { .. }) => {
+                    whole
+                }
+                Ok((_, head)) => head,
+                Err(error) => {
+                    tracing::debug!(template = %held.template.reference, image = %text, %error, "an image of a template held at its head makes no head job");
+                    continue;
+                }
+            };
+            if objects.is_empty() {
+                continue;
+            }
+            jobs.push((
+                ObjectDigest::of_bytes(chain.bytes()),
+                HydrationJob {
+                    version: RecordVersion::CURRENT,
+                    key: image_head_key(&assembly),
+                    kind: JobKind::Rootfs,
+                    tenant_id: tenant,
+                    artifact,
+                    objects,
+                    hot: None,
+                },
+            ));
+        }
+    }
+    jobs
 }
 
 impl HeldChain {

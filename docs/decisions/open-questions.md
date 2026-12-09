@@ -143,8 +143,14 @@ window around itself into the device's page cache. The node sets read-ahead only
 
 ### First reads of overlay images
 
-No build records an overlay root's images' first reads, so a first start across nodes fetches each of their reads from the origin as the guest faults. **Settled**: the
-image's own hint. **Options not taken**: a recording of the images' reads in the build; a hint from a first start on the build node; nothing (the images are often decoded locally).
+A build that recorded no overlay root's images' first reads left a first start across nodes to fetch each of their reads from the origin as the guest faulted, and
+the image's own hint (its filesystem's metadata) names none of the files a start opens. Reopened on 2026-12-08 and **settled**, as sandbox-lab: **the build records
+them**. Where the build node's VMM maps a served device as a pmem device, the recorder maps each image from a recording device of the remote process, and the build
+publishes each recorded image's first reads in an image-reads document its root names ([artifacts/formats.md](../artifacts/formats.md#image-reads-document)); a `hot`
+node that does not hold an image decoded warms that image's record, cut at `hydration.hot_image_cap_bytes`, and a start over a served image device plays it back
+([artifacts/remote-reads.md](../artifacts/remote-reads.md#the-record-of-first-reads)). A node whose VMM maps images as drives, or decides no DAX, records none; its
+images keep their own hint. **Options not taken**: the image's own hint alone; a hint from a first start on the build node (a second start to pay for, and a hint
+that comes after the build's root); nothing (the images are often decoded locally; a node that has not yet decoded them reads them from the origin).
 
 ### A memory device's window cost
 

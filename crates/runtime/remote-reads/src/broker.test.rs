@@ -1008,3 +1008,38 @@ async fn under_every_fault_kind_every_read_answers_its_bytes() {
     );
     assert_eq!(s.blocked_guests, 0);
 }
+
+/// A broker holds the cache entry of each object it read until it is dropped: another broker over
+/// the same cache keeps the entry open after the first goes, and once both went the node's
+/// eviction may take it.
+#[tokio::test]
+async fn a_dropped_broker_lets_go_of_the_cache_entries_it_read() {
+    let o = object(1, 16 * K);
+    let data = pattern(16 * K as usize, 1);
+    let fake = Arc::new(Fake::new(&[(o, &data)]));
+    let rig = single(BrokerKind::Disk, &fake);
+    read(&rig.broker, &o, 0, 100, ReadKind::Guest)
+        .await
+        .unwrap();
+    settle(&rig.broker, &o).await;
+    let second = RangeBroker::new(
+        Arc::clone(&rig.engine),
+        BrokerConfig {
+            settings: BrokerSettings::default(),
+            complete: Vec::new(),
+            cache: Some(Arc::clone(&rig.cache) as Arc<dyn ChunkStore>),
+            sources: vec![Arc::clone(&fake) as Arc<dyn RemoteSource>],
+            peers: None,
+        },
+        Handle::current(),
+    )
+    .unwrap();
+    let got = read(&second, &o, 0, 100, ReadKind::Guest).await.unwrap();
+    assert_eq!(got, &data[..100]);
+    assert_eq!(fake.requests().len(), 1, "the second read the cache");
+    let Rig { broker, cache, .. } = rig;
+    drop(broker);
+    assert!(!cache.evict(&o.name).unwrap(), "the second broker holds it");
+    drop(second);
+    assert!(cache.evict(&o.name).unwrap());
+}

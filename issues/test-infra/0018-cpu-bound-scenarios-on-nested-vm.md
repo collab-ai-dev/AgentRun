@@ -81,6 +81,14 @@ r1.burst.simulated-50 pass 20.65            (AGENTRUN_ACCEPTANCE_BURST=6)
 
 On macOS, on the simulated backend, both still pass.
 
+## x86_64 bare-metal run (2026-12-08)
+
+On a bare-metal x86_64 KVM host with 240 CPUs, both scenarios pass on Firecracker in a full
+acceptance run (`--test-threads 1`): `r1.burst.simulated-50` serves its whole burst, and
+`r2.replica-loss` answers every create usable. On Cloud Hypervisor `r2.replica-loss` failed for a
+different reason, a node that refuses networked creates before its first egress group (issue
+0069), not CPU.
+
 ## Proposed next steps
 
 1. Run both scenarios on a bare-metal host (issue 0017).
@@ -90,7 +98,7 @@ On macOS, on the simulated backend, both still pass.
 
 ## Acceptance criteria
 
-- [ ] Both scenarios pass on a release-class host, or bugs are opened for their failures.
+- [x] Both scenarios pass on a release-class host, or bugs are opened for their failures.
 - [x] On an undersized host the harness reports them as not runnable, with the reason.
 
 ## References

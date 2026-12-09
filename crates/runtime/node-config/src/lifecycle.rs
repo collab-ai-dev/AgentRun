@@ -321,6 +321,8 @@ pub struct HydrationSettings {
     pub max_fills: u32,
     /// The most bytes one hot fill warms of its chain's plan.
     pub hot_cap_bytes: u64,
+    /// The most bytes one hot fill warms of an overlay image's recorded first reads.
+    pub hot_image_cap_bytes: u64,
     /// The bytes the ledger of hot entries may hold in the sparse cache.
     pub hot_budget_bytes: u64,
     /// The days a hot entry stays while nothing of its template starts.
@@ -335,6 +337,7 @@ impl Default for HydrationSettings {
             automatic: true,
             max_fills: 8,
             hot_cap_bytes: 32 << 20,
+            hot_image_cap_bytes: 256 << 20,
             hot_budget_bytes: 10 << 30,
             hot_idle_days: 10,
         }
@@ -348,6 +351,11 @@ impl HydrationSettings {
         }
         check.at_least("hydration.max_fills", self.max_fills, 1);
         check.at_least("hydration.hot_cap_bytes", self.hot_cap_bytes, 4096);
+        check.at_least(
+            "hydration.hot_image_cap_bytes",
+            self.hot_image_cap_bytes,
+            4096,
+        );
         check.at_least("hydration.hot_idle_days", self.hot_idle_days, 1);
     }
 }

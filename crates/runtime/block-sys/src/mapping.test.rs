@@ -4,29 +4,9 @@ use std::os::unix::fs::FileExt;
 
 use super::*;
 
-/// A scratch directory on a filesystem that maps a file's extents: the first of the temporary
-/// directory, `/var/tmp` and the test binary's own directory where [`FileMapping::check_dir`]
-/// answers (tmpfs, a common `TMPDIR`, refuses `FS_IOC_FIEMAP`). Where none does, the test fails,
-/// naming each refusal: what it checks cannot run there either.
+/// A scratch directory on a filesystem that maps a file's extents.
 fn extent_dir() -> tempfile::TempDir {
-    let mut candidates = vec![std::env::temp_dir(), std::path::PathBuf::from("/var/tmp")];
-    if let Some(dir) = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf))
-    {
-        candidates.push(dir);
-    }
-    let mut refusals = Vec::new();
-    for candidate in candidates {
-        match FileMapping::check_dir(&candidate) {
-            Ok(()) => return tempfile::tempdir_in(&candidate).unwrap(),
-            Err(error) => refusals.push(format!("{}: {error}", candidate.display())),
-        }
-    }
-    panic!(
-        "no scratch directory here maps extents: {}",
-        refusals.join("; ")
-    );
+    tempfile::tempdir_in(crate::test_support::extent_scratch_root().unwrap()).unwrap()
 }
 
 fn extent(logical: u64, length: u64, unwritten: bool) -> Extent {

@@ -143,6 +143,8 @@ fn served(node: &FakeNode, origin: &Path) -> (ServedClosure, PublicationStore) {
                 manifest: disk,
             },
         }],
+        images: Vec::new(),
+        image_reads: None,
     };
     let store = crate::entry::maintenance::publication_store(&node.settings).unwrap();
     (closure, store)

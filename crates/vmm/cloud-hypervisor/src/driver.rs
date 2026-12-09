@@ -6,8 +6,10 @@
 //! | Boot | Raise `memory.max`; a resizable VM's `cpu.max` and `vm.vcpu-cgroup`; the drive links; the owner manifest; `vm.create`; `vm.add-net` for each NIC with its TAP queues; `vm.boot`; the sockets moved |
 //! | Restore | As a boot to the owner manifest; the checkpoint staged; `vm.memory-read-advice` in a burst; `vm.restore` with the NIC queues, the run table, the layers and the pagemap; the sockets moved; `vm.add-fs` for each filesystem. The guest runs at `vm.resume` |
 //! | Pause, resume | `vm.pause` (on failure `vm.info` must read Paused); `vm.resume` |
-//! | Capture | `vm.pause`; `vm.snapshot`; `vm.local-cow-update` per writable drive; `vm.written-pages` where it applies; `vm.resume` unless held |
+//! | Capture | `vm.pause`; `vm.snapshot` into `capture/` of the VM's delta directory, lent to the VMM's account for the request, its files then moved into the checkpoint; `vm.local-cow-update` per writable drive; `vm.written-pages` where it applies; `vm.resume` unless held |
+//! | Rounds | `vm.memory-round {take}` (the first with the pagemap of a cold guest) into a new set of the VM's journal, each run then copied out of the VMM's memory; a held capture after rounds takes the last set into its diff before `vm.snapshot` at offset 0; `vm.memory-round {give_back}` for each held set |
 //! | Resize | `memory.max`, `cpu.max` and the weight; `vm.resize {desired_ram}` and `vm.info` polled; `vm.rate-limit` |
+//! | Resize proofs (node start) | vCPU: no call. Memory, in a VMM spawned as a fixed VM's: `vm.create` (no disk), `vm.boot`, `vm.resize` up one step and `vm.info` polled, `vm.resize` back and `vm.info` polled; `SIGKILL` |
 //! | Devices | `vm.add-fs`; `vm.remove-device` (a 404 counts as done) and `vm.info` polled |
 //! | End | `SIGKILL`; there is no shutdown call |
 
@@ -28,7 +30,9 @@ use agentrun_vmm_driver::discovery::{
     scan_run_dirs, write_owner_manifest,
 };
 use agentrun_vmm_driver::jail::account::AccountConfig;
+use agentrun_vmm_driver::jail::capture_dir::{self, CAPTURE_DIR};
 use agentrun_vmm_driver::jail::cgroup::{CgroupLeaf, ShareSchedule, owed_share};
+use agentrun_vmm_driver::jail::device_nodes::give_served_devices;
 use agentrun_vmm_driver::jail::priority::{POOL_OOM_SCORE_ADJ, Priority};
 use agentrun_vmm_driver::jail::run_dir::{API_SOCKET, RunDir, VMS_DIR, VSOCK_SOCKET};
 use agentrun_vmm_driver::pool::{POOL_MARKER_FILE, PoolMarker, ProcessPool};
@@ -59,8 +63,8 @@ use crate::config::CloudHypervisorConfig;
 use crate::error::ChError;
 use crate::host::{ChHost, LeafControl, SpawnRequest, Spawned};
 use crate::spawn::{
-    POINTER_SOCKET, VmmCommand, descriptor_plan, plan_ruleset, staged_api_socket,
-    staged_pointer_socket, staged_vsock_socket,
+    POINTER_SOCKET, VmmCommand, delta_dirs, descriptor_plan, own_delta_dir, plan_ruleset,
+    staged_api_socket, staged_pointer_socket, staged_vsock_socket,
 };
 use crate::translate::{self, DesktopDevices, Translation};
 use crate::vm::{ChVm, VmPhase, VmRecord};
@@ -81,6 +85,9 @@ pub(crate) struct Taken {
     pub(crate) api: ApiClient,
     /// Whether the VMM came from the stock, prepared ahead.
     pub(crate) stocked: bool,
+    /// The delta directories its spawn made of its own (`vms/<backend id>` of each delta root),
+    /// which go with it until a start claims it and keeps the one its VM is laid out in.
+    pub(crate) own_dirs: Vec<PathBuf>,
 }
 
 /// What the driver shares with its background threads.
@@ -98,9 +105,14 @@ pub(crate) struct Inner {
     pub(crate) shares: Mutex<ShareSchedule<BackendId>>,
     pub(crate) leaves: Mutex<Vec<(BackendId, Arc<dyn LeafControl>)>>,
     pub(crate) pool: Mutex<ProcessPool<Taken>>,
+    /// The VMMs starts took before laying their disks out, until each start's create or restore
+    /// claims its own.
+    pub(crate) taken: Mutex<Vec<Taken>>,
     pub(crate) refilling: AtomicBool,
     pub(crate) stopping: AtomicBool,
     pub(crate) survivors: FailureTracker,
+    /// What the node's start-up proofs proved: the settings' until they answer.
+    pub(crate) proofs: RwLock<agentrun_vmm_ir::HostProofs>,
 }
 
 /// The Cloud Hypervisor driver.
@@ -117,6 +129,17 @@ impl CloudHypervisorDriver {
     /// a binary that lacks a required feature is refused.
     pub fn new(config: CloudHypervisorConfig, host: Arc<dyn ChHost>) -> Result<Self> {
         config.check()?;
+        // The profile directory exists before any VMM is spawned: a ruleset grants only what
+        // exists at its spawn, and a stocked VMM may restore under a profile written after it.
+        if let Some(dir) = &config.cpu_profile_dir {
+            crate::cpu_profile::prepare_directory(dir).map_err(|error| {
+                DriverError::io(
+                    "make the CPU profile directory",
+                    Disposition::NotApplied,
+                    error,
+                )
+            })?;
+        }
         let format_key =
             RestoreFormatKey::cloud_hypervisor(config.kvm_abi, config.binary_version.line)
                 .map_err(|error| {
@@ -135,6 +158,7 @@ impl CloudHypervisorDriver {
         let templates = derived_set(&config.host_cpu_identity);
         Ok(CloudHypervisorDriver {
             inner: Arc::new(Inner {
+                proofs: RwLock::new(config.proofs),
                 advice: ReadAdvice::new(config.burst_restores_at),
                 read_ahead: agentrun_vmm_driver::read_ahead::ReadAhead::new(
                     config.burst_restores_at,
@@ -148,6 +172,7 @@ impl CloudHypervisorDriver {
                 shares: Mutex::new(ShareSchedule::default()),
                 leaves: Mutex::new(Vec::new()),
                 pool: Mutex::new(pool),
+                taken: Mutex::new(Vec::new()),
                 refilling: AtomicBool::new(false),
                 stopping: AtomicBool::new(false),
                 survivors: FailureTracker::new(
@@ -174,10 +199,12 @@ impl CloudHypervisorDriver {
         self.inner.housekeep(now);
     }
 
-    /// Stops the background refill, and ends every stocked VMM.
+    /// Stops the background refill, and ends every stocked VMM and every VMM a start took and
+    /// has not claimed.
     pub fn shutdown(&self) {
         self.inner.stopping.store(true, Ordering::Release);
-        let drained = self.inner.pool.lock().drain();
+        let mut drained = self.inner.pool.lock().drain();
+        drained.append(&mut self.inner.taken.lock());
         self.inner.end_units(drained);
     }
 
@@ -221,25 +248,50 @@ impl Inner {
 
     // ---- the spawn
 
-    /// Spawns a VMM and waits for its API socket. A failure ends what it spawned and removes its
-    /// directory: `not_applied`, retryable after the time waited.
-    pub(crate) fn spawn(&self, resizable: bool, delta_dir: Option<&Path>) -> Result<Taken> {
+    /// Spawns a VMM and waits for its API socket. Its delta directories are the VM's chain
+    /// directory `chain_dir` where the spawn knows its VM, else its own in every delta root, made
+    /// here; each gets its `capture/`. A failure ends what it spawned and removes its
+    /// directories: `not_applied`, retryable after the time waited.
+    pub(crate) fn spawn(&self, resizable: bool, chain_dir: Option<&Path>) -> Result<Taken> {
         let backend_id = self.mint()?;
         let run_dir = self.run_dir(backend_id);
         let leaf = self.leaf(backend_id);
         let not_applied =
             |error| DriverError::io("the VMM's spawn", Disposition::NotApplied, error);
-        run_dir.create(None).map_err(not_applied)?;
-        let planned =
-            match plan_ruleset(&self.config.ruleset, &run_dir, delta_dir).and_then(|planned| {
-                descriptor_plan(self.config.max_sandbox_connections).map(|plan| (planned, plan))
-            }) {
-                Ok(planned) => planned,
-                Err(error) => {
-                    let _ = run_dir.remove();
-                    return Err(error);
-                }
-            };
+        let delta_dirs = delta_dirs(&self.config.ruleset, backend_id, chain_dir);
+        let own_dirs = if chain_dir.is_some() {
+            Vec::new()
+        } else {
+            delta_dirs.clone()
+        };
+        let undo = || {
+            let _ = run_dir.remove();
+            remove_own_dirs(&own_dirs);
+        };
+        // The ruleset grants only what exists at the spawn: the run directory, and each delta
+        // directory with its `capture/`, are made first.
+        if let Err(error) = run_dir
+            .create(None)
+            .and_then(|()| make_delta_dirs(&delta_dirs, chain_dir.is_none()))
+        {
+            undo();
+            return Err(not_applied(error));
+        }
+        let planned = match plan_ruleset(
+            &self.config.ruleset,
+            &run_dir,
+            &delta_dirs,
+            self.config.cpu_profile_dir.as_deref(),
+        )
+        .and_then(|planned| {
+            descriptor_plan(self.config.max_sandbox_connections).map(|plan| (planned, plan))
+        }) {
+            Ok(planned) => planned,
+            Err(error) => {
+                undo();
+                return Err(error);
+            }
+        };
         let (ruleset, descriptors) = planned;
         let command = VmmCommand::new(&self.config.binary, &run_dir);
         let started = Instant::now();
@@ -256,7 +308,7 @@ impl Inner {
         }) {
             Ok(spawned) => spawned,
             Err(error) => {
-                let _ = run_dir.remove();
+                undo();
                 return Err(DriverError::retry_after(
                     "the VMM's spawn",
                     Duration::from_millis(1),
@@ -278,7 +330,7 @@ impl Inner {
             );
             let _ = spawned.process.kill();
             let _ = exit.wait(self.config.timeouts.kill_exit);
-            let _ = run_dir.remove();
+            undo();
             let _ = spawned.leaf.remove();
             return Err(spawn_wait_error(error, &diagnostics));
         }
@@ -288,34 +340,156 @@ impl Inner {
             spawned,
             api: ApiClient::new(socket),
             stocked: false,
+            own_dirs,
         })
     }
 
-    /// Takes a VMM for a VM: a stocked one for a fixed VM where the stock has one, else one
-    /// spawned on the request's path with neither preparation.
-    pub(crate) fn take(&self, description: &VmDescription) -> Result<Taken> {
-        let resizable = description.spec().boot.resizable();
-        if !resizable {
+    /// Takes a VMM for a start before its disks are laid out: a stocked one for a fixed VM
+    /// where the stock has one, else one spawned now, either with its own directory in every
+    /// delta root, where the start lays its VM out. None where the node names no delta root.
+    pub(crate) fn take_process(&self, shape: JailShape) -> Result<Option<BackendId>> {
+        if self.config.ruleset.delta_roots.is_empty() {
+            return Ok(None);
+        }
+        let mut stocked = None;
+        if !shape.resizable {
             let take = self.pool.lock().take(STOCK_SHAPE, Instant::now());
             if let agentrun_vmm_driver::pool::Take::Slot(taken) = take {
                 // A stocked VMM that died while it waited is ended and the take spawns inline.
                 if taken.spawned.process.exit().status().is_none() {
                     let _ = fs::remove_file(taken.run_dir.pool_marker());
-                    return Ok(taken);
+                    stocked = Some(taken);
+                } else {
+                    self.end_units(vec![taken]);
                 }
-                self.end_units(vec![taken]);
             }
         }
-        let taken = self.spawn(resizable, delta_dir_of(description).as_deref())?;
+        let taken = match stocked {
+            Some(taken) => taken,
+            None => self.spawn(shape.resizable, None)?,
+        };
+        let backend_id = taken.backend_id;
+        self.taken.lock().push(taken);
+        Ok(Some(backend_id))
+    }
+
+    /// Ends a VMM a start took and started no VM in: its directories go.
+    pub(crate) fn give_back_process(&self, backend_id: BackendId) {
+        let taken = {
+            let mut taken = self.taken.lock();
+            taken
+                .iter()
+                .position(|unit| unit.backend_id == backend_id)
+                .map(|at| taken.swap_remove(at))
+        };
+        if let Some(unit) = taken {
+            self.end_units(vec![unit]);
+        }
+    }
+
+    /// Takes the VMM for a VM's start: the one the start took before it laid its disks out
+    /// (`process`), else one spawned now for the VM's chain directory (never a stocked one:
+    /// its ruleset reaches no VM laid out elsewhere). Either is given the VM's chain and the
+    /// nodes of the served devices it stands on ([`Inner::give_vm`]); a VMM that cannot be is
+    /// ended.
+    pub(crate) fn take(
+        &self,
+        description: &VmDescription,
+        process: Option<BackendId>,
+    ) -> Result<Taken> {
+        let taken = match process {
+            Some(backend_id) => self.claim(backend_id, description)?,
+            None => {
+                let mut taken = self.spawn(
+                    description.spec().boot.resizable(),
+                    delta_dir_of(description).as_deref(),
+                )?;
+                // A VM with no writer has no chain directory: its VMM's own directory of the
+                // first root is its delta directory, the VM's from now on.
+                keep_own_dir(&mut taken, 0);
+                taken
+            }
+        };
+        if let Err(error) = self.give_vm(description, &taken) {
+            self.end_units(vec![taken]);
+            return Err(error);
+        }
+        Ok(taken)
+    }
+
+    /// Claims the VMM a start took, whose VM is laid out in one of its own directories: that
+    /// one stays the VM's (the node removes it with the VM), the others go. A VM laid out
+    /// anywhere else is refused, and the VMM ends.
+    fn claim(&self, backend_id: BackendId, description: &VmDescription) -> Result<Taken> {
+        let taken = {
+            let mut taken = self.taken.lock();
+            taken
+                .iter()
+                .position(|unit| unit.backend_id == backend_id)
+                .map(|at| taken.swap_remove(at))
+        };
+        let Some(mut taken) = taken else {
+            return Err(DriverError::failed(
+                "start",
+                Disposition::NotApplied,
+                format!("the start's process {backend_id} was not taken"),
+            ));
+        };
+        let kept = match delta_dir_of(description) {
+            Some(dir) => taken.own_dirs.iter().position(|own| same_dir(own, &dir)),
+            None => (!taken.own_dirs.is_empty()).then_some(0),
+        };
+        let Some(kept) = kept else {
+            self.end_units(vec![taken]);
+            return Err(DriverError::failed(
+                "start",
+                Disposition::NotApplied,
+                format!("the VM is not laid out in a directory of its process {backend_id}"),
+            ));
+        };
+        keep_own_dir(&mut taken, kept);
+        Ok(taken)
+    }
+
+    /// The VM's delta directory: its writers' directory, else the VMM's own directory of a
+    /// delta root where it has one. Its `capture/` is where the VMM makes a capture's files, and
+    /// a restore stages its checkpoint in it.
+    pub(crate) fn vm_delta_dir(
+        &self,
+        backend_id: BackendId,
+        description: &VmDescription,
+    ) -> Option<PathBuf> {
+        delta_dir_of(description).or_else(|| {
+            self.config
+                .ruleset
+                .delta_roots
+                .iter()
+                .map(|root| own_delta_dir(root, backend_id))
+                .find(|dir| dir.is_dir())
+        })
+    }
+
+    /// Gives the VMM of `taken` what it opens of `description`'s VM, where this process runs as
+    /// root: the chain's writers and sealed deltas, and each served device's alias made a node
+    /// of the device, read by every VMM's group.
+    fn give_vm(&self, description: &VmDescription, taken: &Taken) -> Result<()> {
         give_chain(
             &self.config.account,
             description,
             taken.spawned.process.pid(),
         )?;
-        Ok(taken)
+        if !rustix::process::geteuid().is_root() {
+            return Ok(());
+        }
+        let Some(dir) = self.vm_delta_dir(taken.backend_id, description) else {
+            return Ok(());
+        };
+        give_served_devices(&dir, self.config.account.group_gid)
+            .map_err(|error| DriverError::io("create", Disposition::NotApplied, error))
     }
 
-    /// Ends units together: every end starts before any wait.
+    /// Ends units together: every end starts before any wait. A unit's own delta directories
+    /// go with it.
     pub(crate) fn end_units(&self, units: Vec<Taken>) {
         for unit in &units {
             let _ = unit.spawned.process.kill();
@@ -330,12 +504,14 @@ impl Inner {
             {
                 let _ = unit.run_dir.remove();
                 let _ = unit.spawned.leaf.remove();
+                remove_own_dirs(&unit.own_dirs);
             }
         }
     }
 
-    /// Ends a VMM a start abandons: `not_applied` where its directory went, `gone` where the
-    /// directory stays, `indeterminate` where the process survives.
+    /// Ends a VMM a start abandons: `not_applied` where its directory went (its own delta
+    /// directories go with it), `gone` where the directory stays, `indeterminate` where the
+    /// process survives.
     pub(crate) fn abandon(
         &self,
         taken: Taken,
@@ -363,6 +539,7 @@ impl Inner {
             Disposition::Indeterminate
         } else if taken.run_dir.remove().is_ok() {
             let _ = taken.spawned.leaf.remove();
+            remove_own_dirs(&taken.own_dirs);
             Disposition::NotApplied
         } else {
             Disposition::Gone
@@ -370,7 +547,7 @@ impl Inner {
         DriverError::failed(
             operation,
             disposition,
-            format!("the VMM {id} was ended: {cause}"),
+            format!("the VMM {id} was ended: {}", with_causes(&cause)),
         )
     }
 
@@ -378,7 +555,7 @@ impl Inner {
 
     /// What every start checks before anything exists.
     pub(crate) fn preflight(&self, start: &StartRequest<'_>) -> Result<()> {
-        check_description(start.description, &self.matrix, &self.config.proofs)?;
+        check_description(start.description, &self.matrix, &self.proofs())?;
         start.network.check(start.description)?;
         self.templates()
             .check(&start.description.spec().cpu_template)?;
@@ -399,15 +576,47 @@ impl Inner {
         if templates.derived {
             return None;
         }
-        let digest = description.spec().cpu_template.to_string();
-        let name = digest
-            .strip_prefix("sha256:")
-            .unwrap_or(&digest)
-            .to_string();
         self.config
             .cpu_profile_dir
             .as_ref()
-            .map(|dir| dir.join(format!("{name}.json")))
+            .map(|dir| crate::cpu_profile::profile_file(dir, &description.spec().cpu_template))
+    }
+
+    /// Qualifies a catalog on what the host's KVM offers, and writes the profile file of each
+    /// template it qualifies.
+    fn qualify_profiles(&self, catalog: &CpuTemplateCatalog) -> Result<CpuTemplateSet> {
+        let refuse = |reason: String| DriverError::CpuTemplate {
+            reason,
+            location: snafu::location!(),
+        };
+        let Some(dir) = self.config.cpu_profile_dir.as_deref() else {
+            return Err(refuse(
+                "a catalog is configured and no CPU profile directory".to_string(),
+            ));
+        };
+        let host = match &self.config.host_cpu {
+            Some(host) => host.clone(),
+            None => crate::cpu_profile::HostCpu::read().map_err(|error| {
+                refuse(format!(
+                    "/dev/kvm does not say what this host offers: {error}"
+                ))
+            })?,
+        };
+        let set = qualify(catalog, Some(&host.template()))?;
+        let written =
+            crate::cpu_profile::write_profiles(dir, &host, catalog, &set).map_err(|error| {
+                DriverError::io("write the CPU profiles", Disposition::NotApplied, error)
+            })?;
+        for (digest, file) in set.qualified.iter().zip(&written) {
+            tracing::info!(
+                template = %digest,
+                name = catalog.name(digest).unwrap_or_default(),
+                pinned = *digest == set.pinned,
+                profile = %file.display(),
+                "CPU template qualified"
+            );
+        }
+        Ok(set)
     }
 
     /// A macOS guest's framebuffer file.
@@ -433,6 +642,7 @@ impl Inner {
             },
             api: vm.api,
             stocked: false,
+            own_dirs: Vec::new(),
         }
     }
 
@@ -601,7 +811,7 @@ impl Inner {
         if description.spec().runtime.boots_kernel() {
             translate::kernel_cmdline(description, request.boot_args, &request.boot_line)?;
         }
-        let mut taken = self.take(description)?;
+        let mut taken = self.take(description, start.process)?;
         let deadline = start.deadline;
         let control = self.config.timeouts.control;
         let result = (|| -> Result<OwnerManifest> {
@@ -942,6 +1152,31 @@ impl Inner {
                 location: snafu::location!(),
             })?;
         let run_dir = self.run_dir(found.backend_id);
+        // The sets its journal holds, not given back: a journal that cannot be read is one that
+        // cannot be given back, never an empty one.
+        let sets = crate::rounds::read_journal(run_dir.path())
+            .map_err(|error| DriverError::io("adopt", Disposition::NotApplied, error))?;
+        // The VMM answers, and says where its guest stands: a process that holds its claim and
+        // not its API, or a VM that is not running or paused, is not adopted.
+        let api = ApiClient::new(run_dir.api_socket());
+        let refused = |reason: String| DriverError::AdoptionRefused {
+            backend_id: found.backend_id.to_string(),
+            reason,
+            location: snafu::location!(),
+        };
+        let phase = match api.get::<VmInfo>(
+            endpoint::INFO,
+            Instant::now() + self.config.timeouts.control,
+        ) {
+            Ok(info) if info.state == VmState::Running => VmPhase::Running,
+            Ok(info) if info.state == VmState::Paused => VmPhase::Suspended,
+            Ok(info) => return Err(refused(format!("the VMM reports {:?}", info.state))),
+            Err(error) => {
+                return Err(refused(format!(
+                    "the VMM does not answer `vm.info`: {error}"
+                )));
+            }
+        };
         let spec = found.manifest.spec.spec();
         self.shares.lock().adopted(
             found.backend_id,
@@ -952,17 +1187,15 @@ impl Inner {
             .push((found.backend_id, Arc::clone(&spawned.leaf)));
         let taken = Taken {
             backend_id: found.backend_id,
-            api: ApiClient::new(run_dir.api_socket()),
+            api,
             run_dir,
             spawned,
             stocked: false,
+            own_dirs: Vec::new(),
         };
-        Ok(Self::handle(
-            taken,
-            found.manifest.clone(),
-            VmPhase::Running,
-            false,
-        ))
+        let vm = Self::handle(taken, found.manifest.clone(), phase, false);
+        vm.record.lock().rounds = crate::rounds::MemoryRounds::of_journal(sets);
+        Ok(vm)
     }
 
     fn reclaim_pool_leftovers(&self) -> Result<usize> {
@@ -996,6 +1229,15 @@ impl Inner {
             remove_run_dir(&leftover.run_dir).map_err(|error| {
                 DriverError::io("reclaim_pool_leftovers", Disposition::Indeterminate, error)
             })?;
+            // A stocked VMM had its own directory in every delta root; no VM was laid out in it.
+            let own: Vec<PathBuf> = self
+                .config
+                .ruleset
+                .delta_roots
+                .iter()
+                .map(|root| own_delta_dir(root, leftover.backend_id))
+                .collect();
+            remove_own_dirs(&own);
             ended += 1;
         }
         Ok(ended)
@@ -1233,6 +1475,70 @@ fn give_chain(account: &AccountConfig, description: &VmDescription, pid: u32) ->
     Ok(())
 }
 
+/// Makes a VMM's delta directories before its spawn names them: each of its own (`own`) with its
+/// parents, mode `0755` (a VM's chain directory is the node's and is there already), and in each
+/// its `capture/`, this process's alone.
+pub(crate) fn make_delta_dirs(dirs: &[PathBuf], own: bool) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    for dir in dirs {
+        if own {
+            fs::DirBuilder::new()
+                .mode(0o755)
+                .recursive(true)
+                .create(dir)?;
+        }
+        capture_dir::make(&dir.join(CAPTURE_DIR))?;
+    }
+    Ok(())
+}
+
+/// Keeps the own directory `kept` of `taken` for its VM, which the node removes with the VM,
+/// and removes the others.
+fn keep_own_dir(taken: &mut Taken, kept: usize) {
+    let others: Vec<PathBuf> = taken
+        .own_dirs
+        .drain(..)
+        .enumerate()
+        .filter_map(|(at, dir)| (at != kept).then_some(dir))
+        .collect();
+    remove_own_dirs(&others);
+}
+
+/// Removes a VMM's own delta directories and what a start laid out in them.
+pub(crate) fn remove_own_dirs(dirs: &[PathBuf]) {
+    for dir in dirs {
+        match fs::remove_dir_all(dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                tracing::warn!(dir = %dir.display(), %error, "a VMM's delta directory was not removed");
+            }
+        }
+    }
+}
+
+/// Whether two paths name one directory.
+fn same_dir(a: &Path, b: &Path) -> bool {
+    a == b
+        || matches!(
+            (fs::canonicalize(a), fs::canonicalize(b)),
+            (Ok(a), Ok(b)) if a == b
+        )
+}
+
+/// `error` and each of its causes, joined by `: `: a cause flattened into a message keeps the
+/// reason its own display leaves to its source.
+pub(crate) fn with_causes(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        text.push_str(": ");
+        text.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    text
+}
+
 /// The VM's delta directory, where its root is a local chain: the writer's directory.
 pub(crate) fn delta_dir_of(description: &VmDescription) -> Option<PathBuf> {
     translate::writable_drives(description)
@@ -1264,16 +1570,7 @@ impl Driver for CloudHypervisorDriver {
     fn cpu_templates(&self, catalog: Option<&CpuTemplateCatalog>) -> Result<CpuTemplateSet> {
         let set = match catalog {
             None => derived_set(&self.inner.config.host_cpu_identity),
-            Some(catalog) => {
-                let set = qualify(catalog, self.inner.config.host_cpu.as_ref())?;
-                if self.inner.config.cpu_profile_dir.is_none() {
-                    return Err(DriverError::CpuTemplate {
-                        reason: "a catalog is configured and no CPU profile directory".to_string(),
-                        location: snafu::location!(),
-                    });
-                }
-                set
-            }
+            Some(catalog) => self.inner.qualify_profiles(catalog)?,
         };
         match self.inner.templates.write() {
             Ok(mut current) => *current = set.clone(),
@@ -1369,7 +1666,7 @@ impl Driver for CloudHypervisorDriver {
             &request.memory,
             request.mode,
             &self.inner.matrix,
-            &self.inner.config.proofs,
+            &self.inner.proofs(),
         )?;
         let result = self.inner.restore(request);
         log_outcome("restore", op, &result);
@@ -1547,6 +1844,16 @@ impl Driver for CloudHypervisorDriver {
         )
     }
 
+    /// The diff of a held capture taken after rounds: only the pages written since their last
+    /// set, whole only over their chain.
+    fn memory_diff_layout(&self, dir: &Path) -> Result<Option<MemoryImageLayout>> {
+        Ok(
+            crate::manifest::SandboxManifest::read(dir)?.and_then(|manifest| {
+                crate::manifest::memory_layout_of(&manifest, dir, MemoryForm::Diff)
+            }),
+        )
+    }
+
     fn describe_snapshot(&self, dir: &Path) -> Result<Option<SnapshotDescription>> {
         Ok(
             crate::manifest::SandboxManifest::read(dir)?.map(|manifest| SnapshotDescription {
@@ -1632,9 +1939,14 @@ impl Driver for CloudHypervisorDriver {
         self.inner.resize(vm, request)
     }
 
+    /// A guest takes rounds where its pages stand on a baseline the dirty log runs from: its
+    /// boot's private memory (a zero baseline) or a copy-on-write source. Shared memory, or a
+    /// guest restored by a copy, is captured whole and takes none.
     fn takes_rounds(&self, vm: &ChVm) -> bool {
-        let _ = vm;
-        true
+        let record = vm.record.lock();
+        !crate::capture::shared_memory(&record.manifest.spec)
+            && (crate::capture::booted_cold(&record.manifest)
+                || record.manifest.written_pages.is_some())
     }
 
     fn take_round(&self, op: OperationId, vm: &ChVm, request: RoundRequest<'_>) -> Result<Round> {
@@ -1661,6 +1973,24 @@ impl Driver for CloudHypervisorDriver {
 
     fn start_pool_refill(&self) -> Result<()> {
         self.inner.start_refill()
+    }
+
+    /// A Cloud Hypervisor VMM takes its TAP queues over its API socket at the start, so a take
+    /// passes none.
+    fn take_process(
+        &self,
+        op: OperationId,
+        shape: JailShape,
+        taps: &[BorrowedFd<'_>],
+        deadline: Instant,
+    ) -> Result<Option<BackendId>> {
+        let _ = (op, taps, deadline);
+        self.inner.take_process(shape)
+    }
+
+    fn give_back_process(&self, op: OperationId, backend_id: BackendId) {
+        let _ = op;
+        self.inner.give_back_process(backend_id);
     }
 }
 

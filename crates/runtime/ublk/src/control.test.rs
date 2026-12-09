@@ -241,7 +241,7 @@ fn a_device_goes_round_add_params_start_stop_delete_as_the_driver_takes_it() {
     client.update_size(0, 4096).unwrap();
     assert_eq!(client.params(0).unwrap().basic.dev_sectors, 4096);
 
-    teardown(&client, 0, || Ok(()), || Ok(())).unwrap();
+    teardown(&client, &clock(), 0, || Ok(()), || Ok(())).unwrap();
     assert_eq!(client.call_state(0), None);
     delete_unstarted(&client, 1, || Ok(())).unwrap();
     let ops = client.call_ops();
@@ -493,7 +493,7 @@ fn the_control_thread_carries_each_command_and_its_answer() {
         assert_eq!(caller.join().unwrap(), 4242);
     }
     assert_eq!(thread.info(99), Err(ENODEV));
-    teardown(thread.as_ref(), info.dev_id, || Ok(()), || Ok(())).unwrap();
+    teardown(thread.as_ref(), &clock(), info.dev_id, || Ok(()), || Ok(())).unwrap();
     assert_eq!(driver.state(info.dev_id), None);
 }
 

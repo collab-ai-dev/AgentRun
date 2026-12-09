@@ -22,7 +22,7 @@ use agentrun_chains::DiskChain;
 use agentrun_cow::PositionalIo;
 use agentrun_cow::delta::{BLOCK, DeltaHeader, Ownership, OwnershipMap, ParentKind};
 use agentrun_cow::file::{check_length, load_sealed_map, read_header};
-use agentrun_identity::{AssignedName, ChainIdentity, ObjectDigest, TenantId};
+use agentrun_identity::{AssignedName, ObjectDigest, TenantId};
 use agentrun_layer_codec::{
     ChainReader, LSMT_SLOT, LayerEncoder, LayerSummary, OpenLayer, ReadScratch, SECTOR, TAR_BLOCK,
     Window, ZFile, ZFileEncoder, tar_headers, tar_trailer,
@@ -32,8 +32,8 @@ use sha2::{Digest, Sha256};
 use snafu::ResultExt;
 
 use crate::error::{
-    ChainSnafu, DeltaSnafu, ExtentsSnafu, FormatSnafu, GoneSnafu, IoSnafu, LayerSnafu, Result,
-    TooLargeSnafu, VerifySnafu, refused,
+    ChainSnafu, DeltaSnafu, ExtentsSnafu, FormatSnafu, IoSnafu, LayerSnafu, Result, TooLargeSnafu,
+    VerifySnafu, refused,
 };
 use crate::metrics::METRICS;
 use crate::record::Compression;
@@ -962,101 +962,6 @@ pub fn recorded_prefetch(document: &DiskChainDocument, recorded: &[Extent]) -> V
         })
         .take(MAX_DISK_PREFETCH)
         .collect()
-}
-
-/// The stored document of the disk chain `chain`, checked against its identity.
-fn stored_document(
-    store: &PublicationStore,
-    chain: ChainIdentity,
-) -> Result<Frozen<DiskChainDocument>> {
-    let name = ObjectName::Content(ObjectDigest::from_bytes(*chain.as_bytes()));
-    let path = store.object_path(&name);
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return GoneSnafu {
-                what: format!("the disk chain {chain}"),
-            }
-            .fail();
-        }
-        Err(error) => {
-            return Err(error).context(IoSnafu {
-                op: "read",
-                path: &path,
-            });
-        }
-    };
-    let document = DiskChainDocument::decode(&bytes).context(FormatSnafu {
-        what: "a stored disk chain document",
-    })?;
-    if document.identity() != chain {
-        return VerifySnafu {
-            what: format!("the stored document of {chain}"),
-        }
-        .fail();
-    }
-    Ok(document)
-}
-
-/// The chain the node encoded into the store as `chain`, every layer of it held at its size: a
-/// publication takes it as the disk's chain, encoding nothing again.
-pub fn sealed_chain(store: &PublicationStore, chain: ChainIdentity) -> Result<EncodedDisk> {
-    let document = stored_document(store, chain)?;
-    held_whole(store, document)
-}
-
-/// The chain of `chain`'s layers whose document names `recorded` as its prefetch list, as
-/// [`recorded_prefetch`] normalizes it: a document of its own, stored beside `chain`'s, over
-/// the same layers.
-pub fn with_prefetch(
-    store: &PublicationStore,
-    chain: ChainIdentity,
-    recorded: &[Extent],
-) -> Result<EncodedDisk> {
-    let stored = stored_document(store, chain)?;
-    let document = DiskChainDocument {
-        prefetch: recorded_prefetch(stored.document(), recorded),
-        ..stored.document().clone()
-    }
-    .freeze()
-    .context(FormatSnafu {
-        what: "a disk chain document with its recorded first reads",
-    })?;
-    let name = ObjectName::Content(ObjectDigest::from_bytes(*document.identity().as_bytes()));
-    store.write_object(&name, document.bytes())?;
-    held_whole(store, document)
-}
-
-/// `document` as an encoded chain whose every layer the store holds at its size.
-fn held_whole(
-    store: &PublicationStore,
-    document: Frozen<DiskChainDocument>,
-) -> Result<EncodedDisk> {
-    let layers: Vec<StoredObject> = document
-        .lowers
-        .iter()
-        .map(|layer| StoredObject {
-            name: layer.name,
-            size: layer.encoded_size,
-            media_type: layer.media_type.clone(),
-        })
-        .collect();
-    if let Some(missing) = layers.iter().find(|o| !store.holds(&o.name, o.size)) {
-        return GoneSnafu {
-            what: format!("{} of the sealed disk chain", missing.name),
-        }
-        .fail();
-    }
-    let document_object = StoredObject {
-        name: ObjectName::Content(ObjectDigest::from_bytes(*document.identity().as_bytes())),
-        size: document.bytes().len() as u64,
-        media_type: DISK_CHAIN_MEDIA_TYPE.to_owned(),
-    };
-    Ok(EncodedDisk {
-        document,
-        document_object,
-        layers,
-    })
 }
 
 /// Reads and checks the chain document at `path`.

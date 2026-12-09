@@ -1161,7 +1161,8 @@ impl Resources {
 }
 
 /// Whether a distribution at `level` asks a flat disk: as `asked` says where it says, else at
-/// the levels that hold the disk whole (`disk` and `full`).
+/// the levels that hold the disk whole (`disk` and `full`). A form asked at a level that cannot
+/// hold it is passed on as asked, for the store to refuse.
 fn asked_flat_disk(level: Option<&internal::DistributionLevel>, asked: Option<bool>) -> bool {
     asked.unwrap_or(matches!(
         level,

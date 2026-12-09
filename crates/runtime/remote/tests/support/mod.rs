@@ -284,7 +284,7 @@ impl Client {
         .unwrap()
         .unwrap()?;
         let answer = wire::Answer::decode(frame.as_slice()).unwrap();
-        assert_eq!(answer.version, Some(wire::Version { major: 1, minor: 0 }));
+        assert_eq!(answer.version, Some(wire::Version { major: 1, minor: 1 }));
         answer.answer
     }
 
@@ -364,6 +364,7 @@ pub fn root_spec(system: &Path, execution: u64, incarnation: &str) -> RootfsBack
         boot_hint: Vec::new(),
         held_base: None,
         lowers: Vec::new(),
+        image_reads: None,
         device_root: None,
     }
 }

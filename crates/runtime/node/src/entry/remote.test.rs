@@ -297,6 +297,8 @@ fn published_served(node: &FakeNode) -> (RemoteCheckpoint, RemoteDisk, u32) {
             manifest,
         }),
         disks: Vec::new(),
+        images: Vec::new(),
+        image_reads: None,
     });
     remote.holes = vec![(crate::testing::MEMORY_FILE.to_owned(), 1 << 20)];
     (remote, disk, drive)
@@ -1118,6 +1120,32 @@ fn a_lost_backing_ends_its_run_and_only_its_run() {
     assert!(!node.engine().end_lost_backing(id, generation).unwrap());
 }
 
+/// A verdict on a run whose row does not run waits on no lock: a start or a restore holds its
+/// sandbox's lock while its row does not run yet, and a later pass judges the run once it runs.
+#[test]
+fn a_lost_backing_of_a_run_that_does_not_run_waits_on_no_lock() {
+    let node = FakeNode::served();
+    let id = sandbox();
+    let _held = node
+        .engine()
+        .core
+        .lock(id, crate::engine::Access::Recovery)
+        .unwrap();
+    let engine = node.engine().clone();
+    let (sent, answered) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sent.send(
+            engine
+                .end_lost_backing(id, 1)
+                .map_err(|error| error.to_string()),
+        );
+    });
+    let answer = answered
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("the verdict waits on no lock");
+    assert!(!answer.unwrap());
+}
+
 #[test]
 fn an_object_the_root_grants_a_copy_is_fetched_by_that_copy() {
     let digest = agentrun_identity::ObjectDigest::of_bytes(b"a layer");
@@ -1148,6 +1176,8 @@ fn a_served_record_a_closure_carries_is_dropped_for_the_one_its_root_serves() {
         grants: Vec::new(),
         memory: None,
         disks: Vec::new(),
+        images: Vec::new(),
+        image_reads: None,
     };
     std::fs::write(
         carried.join(crate::subsystems::SERVED_CLOSURE),
@@ -1183,6 +1213,8 @@ fn over_a_served_disk() -> (FakeNode, agentrun_identity::SandboxId, u32, RemoteD
         grants: Vec::new(),
         memory: None,
         disks: Vec::new(),
+        images: Vec::new(),
+        image_reads: None,
     });
     let id = sandbox();
     node.engine()

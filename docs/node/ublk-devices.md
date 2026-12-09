@@ -198,6 +198,11 @@ would hold its turn without end.
 A close of a memory backing is the one case a caller waits for: it answers once its device is gone,
 within its grace.
 
+**Every open goes before a close.** `DEL_DEV` waits for every open of the block device, so a close asked while one is held
+waits out its grace and leaves the device behind it. A run's VMM is gone before its backings close, and the control process
+closes its own descriptor of a root device before it asks. Each teardown logs its steps' times (the turn, `STOP_DEV`, the
+queues' joins, `DEL_DEV`) at debug.
+
 **A device's record goes before the device.** The kernel gives a freed ublk ID to the next device it adds, so on every way a
 device stops (a close, a failure, an aborted or panicking backing task, a failed step after the start) the record naming its ID
 is removed **first**, on the thread that stops it, and only then come `STOP_DEV` and `DEL_DEV`: a crash between the two leaks an

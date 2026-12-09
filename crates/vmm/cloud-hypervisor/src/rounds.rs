@@ -11,9 +11,18 @@
 //! so a file offset falls in exactly one range. Once a set is written it is the only record of
 //! what the round took: the node gives it back (`{"verb": "give_back"}`, the set lent again) on a
 //! later failure.
+//!
+//! Every set lives in the VM's journal, `<run dir>/rounds/NNNNNNNN.set` (the directory `0700`,
+//! each set made new, `0600`), never in a round's own directory: the node removes those once a
+//! handoff's held capture stands, and a rollback, a failed stop or an adoption must still find
+//! every set to give it back. A journal that cannot be read is never an empty one.
 
-use std::path::PathBuf;
+use std::fs::{self, File};
+use std::io;
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
 
+use agentrun_block_sys::DataExtents;
 use agentrun_vmm_driver::{DriverError, Result};
 
 use crate::api::model::SavedRange;
@@ -137,14 +146,107 @@ pub fn pages(runs: &[SetRun]) -> u64 {
     runs.iter().map(|run| run.length.div_ceil(PAGE_BYTES)).sum()
 }
 
+/// The set of the data runs of `file`, each widened to whole pages: what a capture wrote into
+/// it. A filesystem that shows no holes names the whole file, a superset.
+pub fn runs_of_file(file: &File, operation: &'static str) -> Result<Vec<SetRun>> {
+    let size = file
+        .metadata()
+        .map_err(|error| {
+            DriverError::io(operation, agentrun_error::Disposition::NotApplied, error)
+        })?
+        .len();
+    let found = DataExtents::collect(file, 0..size).map_err(|error| {
+        crate::error::backend_error(operation, agentrun_error::Disposition::NotApplied, error)
+    })?;
+    let pages_end = size.div_ceil(PAGE_BYTES).saturating_mul(PAGE_BYTES);
+    let mut runs: Vec<SetRun> = Vec::with_capacity(found.len());
+    for run in found {
+        let start = run.start - run.start % PAGE_BYTES;
+        let end = run
+            .end
+            .div_ceil(PAGE_BYTES)
+            .saturating_mul(PAGE_BYTES)
+            .min(pages_end);
+        if end <= start {
+            continue;
+        }
+        match runs.last_mut() {
+            Some(last) if start <= last.offset + last.length => {
+                last.length = end.max(last.offset + last.length) - last.offset;
+            }
+            _ => runs.push(SetRun {
+                offset: start,
+                length: end - start,
+            }),
+        }
+    }
+    Ok(runs)
+}
+
+/// The journal of sets, in a VM's run directory.
+pub const JOURNAL_DIR: &str = "rounds";
+
+/// The journal of the run directory `run_dir`, made where it is missing.
+pub fn journal(run_dir: &Path) -> io::Result<PathBuf> {
+    let dir = run_dir.join(JOURNAL_DIR);
+    match fs::DirBuilder::new().mode(0o700).create(&dir) {
+        Ok(()) => Ok(dir),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(dir),
+        Err(error) => Err(error),
+    }
+}
+
+/// The sets in the journal of `run_dir`, oldest first: what an adoption finds.
+pub fn read_journal(run_dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let listing = match fs::read_dir(run_dir.join(JOURNAL_DIR)) {
+        Ok(listing) => listing,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut sets: Vec<(u32, PathBuf)> = Vec::new();
+    for entry in listing {
+        let path = entry?.path();
+        if let Some(number) = set_number(&path) {
+            sets.push((number, path));
+        }
+    }
+    sets.sort();
+    Ok(sets.into_iter().map(|(_, path)| path).collect())
+}
+
+/// The number a set's name in the journal carries.
+fn set_number(path: &Path) -> Option<u32> {
+    path.file_name()?
+        .to_str()?
+        .strip_suffix(".set")?
+        .parse()
+        .ok()
+}
+
 /// What a VM's rounds hold: how many it took, and each set the VMM wrote and has not taken back.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MemoryRounds {
     taken: u32,
     held: Vec<PathBuf>,
+    /// The number of the journal's newest set name.
+    named: u32,
 }
 
 impl MemoryRounds {
+    /// The rounds of a journal holding `sets`, oldest first: each a round not given back.
+    pub fn of_journal(sets: Vec<PathBuf>) -> Self {
+        let named = sets
+            .iter()
+            .filter_map(|path| set_number(path))
+            .max()
+            .unwrap_or(0);
+        MemoryRounds {
+            taken: u32::try_from(sets.len()).unwrap_or(u32::MAX),
+            held: sets,
+            named,
+        }
+    }
+
     /// The rounds taken so far.
     pub fn taken(&self) -> u32 {
         self.taken
@@ -155,11 +257,23 @@ impl MemoryRounds {
         self.taken == 0
     }
 
+    /// The name of the next set in a journal: never one named before.
+    pub fn next_set_name(&mut self) -> String {
+        self.named = self.named.saturating_add(1);
+        set_name(self.named)
+    }
+
     /// Records a round whose set the VMM wrote.
     pub fn took(&mut self, set: PathBuf) -> u32 {
         self.taken = self.taken.saturating_add(1);
         self.held.push(set);
         self.taken
+    }
+
+    /// Records a set that is no round, given back with the rounds: the pages a capture's own diff
+    /// took out of the dirty log.
+    pub fn hold(&mut self, set: PathBuf) {
+        self.held.push(set);
     }
 
     /// The sets the VMM must take back, oldest first.
@@ -178,9 +292,9 @@ impl MemoryRounds {
     }
 }
 
-/// The set file of round `number` in a round's directory.
+/// The name of set `number` in the journal.
 pub fn set_name(number: u32) -> String {
-    format!("round-{number}.set")
+    format!("{number:08}.set")
 }
 
 #[cfg(test)]

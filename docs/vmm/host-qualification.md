@@ -65,7 +65,9 @@ unimplemented when a template names it.
 | `firecracker_pmem_device` | control | optional (`pmem_device`, `auto`) | A guest runs from a read-only pmem device over a loop device, mounted with DAX | No served image is a pmem device |
 | `firecracker_vcpu_resize` | control | optional (`vcpu_resize`, `auto`) | The vCPU cgroup proof | No resizable sandbox starts |
 | `firecracker_memory_hotplug`, `firecracker_memory_unplug` | control | optional (`auto`) | One VM plugs and unplugs one 128 MiB step within 5 s | No sandbox whose memory grows, or shrinks, starts |
-| `firecracker_rounds` | control | optional (`rounds`, `auto`) | Two harvests on a probe VM | A running migration stops its guest once, with no rounds |
+| `cloud_hypervisor_vcpu_resize` | control | optional (`auto`) | No VM: the qualified binary lists `vcpu_cgroup`, the host kernel is Linux 6.0 or later (the self-move of [Other kernel interfaces](#other-kernel-interfaces)), and a scratch leaf under the node's `vms/` group takes a threaded `vcpus` child with the `cpu` controller, as a resizable VM's leaf does, and is removed. A vCPU thread whose move fails stops before its first guest instruction and fails its boot, restore or resize ([vmm/cloud-hypervisor.md](cloud-hypervisor.md#vcpu-cgroup)), so no VM proves more | No resizable sandbox starts |
+| `cloud_hypervisor_memory_hotplug`, `cloud_hypervisor_memory_unplug` | control | optional (`auto`) | One VM of one vCPU and 128 MiB with a 128 MiB virtio-mem region, no disk, booted on `vmm.cloud_hv.kernel` with movable memory, in a VMM spawned as a fixed VM's is: `vm.resize` up one step at once, `vm.info` polled until it is plugged (within the guest's boot, 10 s, and 5 s), then down again within 5 s. A plug that fails offers neither; an unplug that fails offers the grow alone; the node logs that the guest kernel needs `CONFIG_VIRTIO_MEM`, or `CONFIG_MEMORY_HOTREMOVE`. The answer of a guest that booted, in a VMM that lasted the proof, is kept per binary and kernel in the system directory's `proofs/` (any other failure is proved again at the next start); the proof runs at start so a VM whose memory would resize is refused at its create, not at its first resize's deadline | No sandbox whose memory grows, or shrinks, starts |
+| `firecracker_rounds` | control | optional (`rounds`, `auto`) | One harvest on a probe VM | A running migration stops its guest once, with no rounds |
 | `firecracker_pagemap` | control | optional (`written_pages`, `auto`) | The rounds proof with pagemap, and a paused VM's start of the dirty log; Linux 6.7 | VMs restored from a file run on the dirty log |
 | `firecracker_read_advice` | control | optional (`burst_restores_at` 0 is off) | A VMM keeps advice for a load | Every restore reads around its faults |
 | `landlock` | control | **required** | The kernel's Landlock ABI is 4 or later; each VMM is restricted at `min(kernel ABI, 6)` | The host fails qualification `host.landlock` and the node does not start ([D-18](../decisions/register.md#deviations-from-sandbox-lab)) |
@@ -101,7 +103,7 @@ kernel limits the configuration needs: `vm.max_map_count` (1,048,576), `fs.nr_op
 |---|---|---|
 | `io_uring` | The local delta engine, async drives, ublk | Newer than 5.10.51 for Firecracker's async engine; the engine needs ring restrictions |
 | `PAGEMAP_SCAN` | First captures | Linux 6.7 |
-| `cgroup.threads` self-move by writing `0` | vCPU cgroups | Linux 6.0 |
+| `cgroup.threads` self-move by writing `0` | vCPU cgroups | Linux 6.0; a Cloud Hypervisor node checks the release for `cloud_hypervisor_vcpu_resize` |
 | `openat2(RESOLVE_BENEATH \| RESOLVE_NO_SYMLINKS)` | Safe path resolution of every tenant-named path under a node directory ([security/isolation.md](../security/isolation.md#safe-path-resolution)) |  |
 | `pidfd_open`, `pidfd_getfd`, `clone3(CLONE_INTO_CGROUP)` | Spawn, watch, adoption | Linux 5.7; required |
 | `close_range(CLOSE_RANGE_UNSHARE)` | Spawn | Linux 5.9; required |

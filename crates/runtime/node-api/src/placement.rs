@@ -261,13 +261,25 @@ fn subject(subject: &RefusalSubject) -> wire::RejectionSubject {
 }
 
 /// The wire rejection of a refusal in `phase`; a code illegal in its phase is read as
-/// `invalid_request`.
+/// `invalid_request`. A create with an offer refused for room answers `node_fault`: the offer
+/// promised that room, so the refusal is the node's fault, not the request's.
 pub(crate) fn rejection(
     operation: &str,
     refusal: &Refusal,
     phase: RefusalPhase,
 ) -> wire::Rejection {
-    let refusal = refusal.clone().in_phase(phase);
+    let refusal = if refusal.code() == RefusalCode::CapacityUnavailable
+        && phase == RefusalPhase::CreateWithOffer
+    {
+        tracing::warn!(%operation, %refusal, "a create with a live offer was refused for room");
+        Refusal::new(
+            RefusalCode::NodeFault,
+            format!("a live offer's room was refused: {}", refusal.detail()),
+        )
+    } else {
+        refusal.clone()
+    }
+    .in_phase(phase);
     wire::Rejection {
         operation_id: operation.to_owned(),
         code: rejection_code(refusal.code()) as i32,
@@ -496,6 +508,16 @@ impl<D: Driver + 'static> std::fmt::Debug for PlacementServer<D> {
     }
 }
 
+/// The native network slots a placed create asks for.
+fn network_slots(vector: Option<&facts::ResourceVector>) -> u64 {
+    vector
+        .into_iter()
+        .flat_map(|vector| vector.entries.iter())
+        .filter(|entry| entry.name == "native_network_slots")
+        .map(|entry| entry.quantity)
+        .sum()
+}
+
 /// The resources a placed create asks for, by the catalog: one sandbox, whole vCPUs, MiB.
 fn shape(vector: Option<&facts::ResourceVector>) -> Option<internal::ResourceRequest> {
     let vector = vector?;
@@ -558,15 +580,16 @@ impl<D: Driver + 'static> PlacementServer<D> {
             .map_err(|error| Status::failed_precondition(error.to_string()))
     }
 
-    /// Checks a direct create before it is queued: answers its refusal, or the engine's create.
+    /// Checks a create before it is queued, as a direct create, answering its refusal in
+    /// `phase` (a create with an offer's own): its refusal, or the engine's create.
     async fn check_create(
         &self,
         request: &wire::TryCreateRequest,
         operation: OperationId,
+        phase: RefusalPhase,
     ) -> Result<WorkloadStart, wire::CreateReply> {
         let shared = &self.shared;
         let op = request.operation_id.as_str();
-        let phase = RefusalPhase::DirectCreate;
         let refuse =
             |code: RefusalCode, detail: &str| rejected(op, Refusal::new(code, detail), phase);
         if request.not_after_unix_ms != 0 && now_ms() > request.not_after_unix_ms {
@@ -919,7 +942,10 @@ impl<D: Driver + 'static> NodePlacement for PlacementServer<D> {
         }
         // A refusal before the queue keeps no record: the next delivery is judged again. The
         // ends of queued creates are kept.
-        let start = match self.check_create(&request, operation).await {
+        let start = match self
+            .check_create(&request, operation, RefusalPhase::DirectCreate)
+            .await
+        {
             Ok(start) => start,
             Err(reply) => return Ok(Response::new(reply)),
         };
@@ -1035,7 +1061,10 @@ impl<D: Driver + 'static> NodePlacement for PlacementServer<D> {
             scheduler_instance_id: request.scheduler_instance_id.clone(),
             budget_ms: request.budget_ms,
         };
-        let start = match self.check_create(&direct, operation).await {
+        let start = match self
+            .check_create(&direct, operation, RefusalPhase::CreateWithOffer)
+            .await
+        {
             Ok(start) => start,
             Err(reply) => {
                 self.shared.actor.create_ended(&operation);

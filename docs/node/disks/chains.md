@@ -58,6 +58,8 @@ Names in a VM's directory:
 | `<checkpoint>.d<i>.cow` | A sealed delta, under the name its child names it by |
 | `<name>.index` | The chain index of the sealed delta `<name>` |
 | `drive-<i>.fold.<name>` | A fold that a hold made of `<name>` and the deltas below it, which the VM's next capture links in their place |
+| `capture/` | Where a VMM reaches a capture's files: a Cloud Hypervisor VMM makes them there, a Firecracker VMM writes the ones the node linked in; user 0's (`0700`) but while a capture's request runs ([vmm/jail.md](../../vmm/jail.md#run-directory)) |
+| `restore.vmstate`, `restore.memory` | A Firecracker restore's links of its checkpoint's state file and of a memory image that is not layered, only while `PUT /snapshot/load` runs |
 
 ## Seal of a paused disk
 

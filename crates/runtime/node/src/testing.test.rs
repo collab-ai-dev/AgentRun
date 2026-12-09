@@ -50,34 +50,13 @@ use crate::{
 };
 
 /// A scratch directory on a filesystem that maps a file's extents: on Linux a local assembly reads
-/// a payload's written allocation by them. The first of the temporary directory, `/var/tmp` and
-/// the test binary's own directory where `FileMapping::check_dir` answers (tmpfs, a common
-/// `TMPDIR`, refuses `FS_IOC_FIEMAP`). Where none does, the test fails, naming each refusal, since
-/// the engine cannot run there either.
+/// a payload's written allocation by them.
 pub fn extent_dir(prefix: &str) -> tempfile::TempDir {
-    let mut candidates = vec![std::env::temp_dir(), PathBuf::from("/var/tmp")];
-    if let Some(dir) = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(Path::to_path_buf))
-    {
-        candidates.push(dir);
-    }
-    let mut refusals = Vec::new();
-    for candidate in candidates {
-        match agentrun_block_sys::FileMapping::check_dir(&candidate) {
-            Ok(()) => {
-                return tempfile::Builder::new()
-                    .prefix(prefix)
-                    .tempdir_in(&candidate)
-                    .unwrap();
-            }
-            Err(error) => refusals.push(format!("{}: {error}", candidate.display())),
-        }
-    }
-    panic!(
-        "no scratch directory here maps extents: {}",
-        refusals.join("; ")
-    );
+    let root = agentrun_block_sys::test_support::extent_scratch_root().unwrap();
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir_in(root)
+        .unwrap()
 }
 
 /// The template every test boots.
@@ -445,7 +424,7 @@ pub struct FakeDriver {
     system_dir: PathBuf,
     matrix: CapabilityMatrix,
     format_key: RestoreFormatKey,
-    templates: CpuTemplateSet,
+    templates: Mutex<CpuTemplateSet>,
     start: u64,
     sequence: AtomicU64,
 }
@@ -465,7 +444,7 @@ impl FakeDriver {
             system_dir: system_dir.to_path_buf(),
             matrix,
             format_key: RestoreFormatKey::simulated().unwrap(),
-            templates: derived_set(b"fake"),
+            templates: Mutex::new(derived_set(b"fake")),
             start: u64::from_be_bytes(Uuid::now_v7().as_bytes()[8..].try_into().unwrap()),
             sequence: AtomicU64::new(1),
         }
@@ -653,11 +632,28 @@ impl Driver for FakeDriver {
         self.format_key.clone()
     }
 
+    /// A catalog is qualified on a host that has RDSEED (`cpuid(0x7,0,ebx)` bit 18) and nothing
+    /// else.
     fn cpu_templates(
         &self,
-        _catalog: Option<&CpuTemplateCatalog>,
+        catalog: Option<&CpuTemplateCatalog>,
     ) -> agentrun_vmm_driver::Result<CpuTemplateSet> {
-        Ok(self.templates.clone())
+        let set = match catalog {
+            None => derived_set(b"fake"),
+            Some(catalog) => {
+                let host = agentrun_vmm_driver::cpu_template::CpuTemplate::new().with_cpuid_value(
+                    agentrun_vmm_driver::cpu_template::CpuidKey::new(
+                        7,
+                        0,
+                        agentrun_vmm_driver::cpu_template::Register::Ebx,
+                    ),
+                    1 << 18,
+                );
+                agentrun_vmm_driver::cpu_template::qualify(catalog, Some(&host))?
+            }
+        };
+        *self.templates.lock() = set.clone();
+        Ok(set)
     }
 
     fn vm_shape(&self, vm: &FakeVm) -> VmShape {
@@ -707,7 +703,7 @@ impl Driver for FakeDriver {
     ) -> agentrun_vmm_driver::Result<FakeVm> {
         self.call("create");
         self.host.state.lock().boot_lines.push(request.boot_line);
-        if request.start.description.spec().cpu_template != self.templates.pinned {
+        if request.start.description.spec().cpu_template != self.templates.lock().pinned {
             return Err(DriverError::unsupported("create", "another CPU template"));
         }
         let vm = self.spawn(
@@ -2537,6 +2533,8 @@ pub struct FakeNode {
     pub backings: Arc<FakeBackings>,
     /// The fake measurement of the node's filesystems: none measured until a test sets one.
     pub disk: Arc<FakeDisk>,
+    /// The node's CPU template catalog, where a test sets one.
+    pub cpu_catalog: Option<CpuTemplateCatalog>,
 }
 
 /// One reading every filesystem gives, where a test set it.
@@ -2591,6 +2589,8 @@ pub struct FakeBackings {
     pub root_reads: Mutex<Option<agentrun_node_channel::records::backing::DiskReadRecord>>,
     /// Every flush of a root device's record: the sandbox and the execution.
     pub root_flushes: Mutex<Vec<(SandboxId, u64)>>,
+    /// The read record each lower image's device publishes, where a test set one.
+    pub lower_reads: Mutex<Vec<Option<agentrun_node_channel::records::backing::DiskReadRecord>>>,
     /// The store a part's device reads its chain's objects from.
     pub objects: PathBuf,
 }
@@ -2621,6 +2621,14 @@ impl crate::subsystems::ServedBackings for FakeBackings {
         let size = agentrun_artifact_format::DiskChainDocument::decode(spec.manifest.as_bytes())
             .map(|document| document.virtual_size)
             .unwrap_or(1 << 20);
+        // Each lower image's device, a file of its own.
+        let lowers = (0..spec.lowers.len())
+            .map(|index| {
+                let lower = self.dir.join(format!("ublkb{backing}-lower{index}"));
+                fs::write(&lower, b"").unwrap();
+                lower
+            })
+            .collect();
         self.roots.lock().push(spec);
         Ok(crate::subsystems::ServedRoot {
             backing,
@@ -2630,6 +2638,7 @@ impl crate::subsystems::ServedBackings for FakeBackings {
                 size,
                 disk_sequence: 7,
             },
+            lowers,
             hold: Box::new(FakeHold(Arc::clone(&self.ended))),
         })
     }
@@ -2680,6 +2689,87 @@ impl crate::subsystems::ServedBackings for FakeBackings {
         self.root_flushes.lock().push((sandbox, execution));
         Ok(self.root_reads.lock().clone())
     }
+
+    fn lower_reads(
+        &self,
+        sandbox: SandboxId,
+        execution: u64,
+        lowers: usize,
+    ) -> Result<Vec<Option<agentrun_node_channel::records::backing::DiskReadRecord>>, BoxError>
+    {
+        self.root_flushes.lock().push((sandbox, execution));
+        let mut reads = self.lower_reads.lock().clone();
+        reads.resize(lowers, None);
+        Ok(reads)
+    }
+}
+
+/// The canonical text of an image's chain of one layer named by `seed`.
+pub fn image_chain(seed: &[u8]) -> String {
+    image_chain_of(seed, agentrun_artifact_format::RootRole::Disk)
+}
+
+/// [`image_chain`] of the role `root`.
+pub fn image_chain_of(seed: &[u8], root: agentrun_artifact_format::RootRole) -> String {
+    use agentrun_artifact_format::{
+        BootstrapExtent, DiskChainDocument, DiskLayer, Extent, FilesystemProfile, ObjectName,
+    };
+    let layer = DiskLayer {
+        media_type: "application/vnd.oci.image.layer.v1.tar".into(),
+        name: ObjectName::Content(agentrun_identity::ObjectDigest::of_bytes(seed)),
+        encoded_size: 1 << 22,
+        payload: Extent {
+            offset: 512,
+            length: (1 << 22) - 1024,
+        },
+        layer_size: 1 << 30,
+        index: Extent {
+            offset: 4096,
+            length: 16 * 256,
+        },
+        index_entries: 256,
+    };
+    let bytes = DiskChainDocument {
+        minimum_reader_major: 2,
+        subject: agentrun_identity::ObjectDigest::of_bytes(seed),
+        logical_block_size: 4096,
+        virtual_size: 1 << 30,
+        // An overlay's images are EROFS; the metadata image has a device of each layer.
+        filesystem: match &root {
+            agentrun_artifact_format::RootRole::OverlayMetadata { layers } => {
+                FilesystemProfile::Erofs {
+                    block_size: 4096,
+                    inline_data: false,
+                    incompat_features: 0,
+                    extra_devices: u16::try_from(layers.len()).unwrap(),
+                }
+            }
+            _ => FilesystemProfile::Ext4 {
+                block_size: 4096,
+                incompat_features: 0x2c2,
+                ro_compat_features: 0x46b,
+            },
+        },
+        root,
+        bootstrap: vec![BootstrapExtent {
+            object: layer.name,
+            extent: Extent {
+                offset: 0,
+                length: 4,
+            },
+            bytes: None,
+        }],
+        lowers: vec![layer],
+        writable_upper_alignment: 4096,
+        max_layer_depth: 16,
+        producer: "test".into(),
+        prefetch: Vec::new(),
+    }
+    .freeze()
+    .unwrap()
+    .bytes()
+    .to_vec();
+    String::from_utf8(bytes).unwrap()
 }
 
 /// Presents `part` of the memory chain `manifest` as the remote process does: its descriptor at
@@ -3541,12 +3631,9 @@ impl FakeNode {
         served: bool,
         layered: bool,
     ) -> FakeNode {
-        // A local assembly reads a payload's written allocation by its extents.
-        let dir = if local {
-            extent_dir("n")
-        } else {
-            tempfile::Builder::new().prefix("n").tempdir().unwrap()
-        };
+        // A local assembly reads a payload's written allocation by its extents, and so does the
+        // cut of any node's root drive.
+        let dir = extent_dir("n");
         let devices = dir.path().join("devices");
         fs::create_dir_all(&devices).unwrap();
         let backings = Arc::new(FakeBackings {
@@ -3629,6 +3716,7 @@ impl FakeNode {
             clock: ManualClock::new(START_MS),
             settings,
             engine: None,
+            cpu_catalog: None,
             dir,
         };
         node.boot();
@@ -3679,6 +3767,7 @@ impl FakeNode {
         if let Some(mounts) = &self.mounts {
             parts.mounts = Arc::clone(mounts);
         }
+        parts.cpu_catalog = self.cpu_catalog.clone();
         Engine::new(parts).unwrap()
     }
 
@@ -3779,6 +3868,7 @@ impl FakeNode {
             served: None,
             holes: Vec::new(),
             toolkits: record.toolkits,
+            image_reads: None,
             holds: Some((
                 agentrun_identity::ObjectDigest::of_bytes(b"remote manifest"),
                 vec![agentrun_identity::ObjectDigest::of_bytes(b"remote object")],
@@ -3993,6 +4083,8 @@ impl FakeNode {
             grants: Vec::new(),
             memory: None,
             disks: Vec::new(),
+            images: Vec::new(),
+            image_reads: None,
         });
         let id = sandbox();
         let document = disk.document.clone();

@@ -160,6 +160,21 @@ impl Guard {
     }
 }
 
+/// The resident pages of a process, the second field of its `/proc/<pid>/statm`. The kernel (6.16
+/// and later) sums its per-CPU counters for this file, as for `status`, where `/proc/<pid>/stat`
+/// reads them unsummed: short by up to a batch of pages a CPU. The diagnostics recorder's rows
+/// read it too.
+pub(crate) fn statm_resident_pages(statm: &[u8]) -> Option<u64> {
+    statm.split(|b| *b == b' ').nth(1).and_then(|field| {
+        field
+            .iter()
+            .take_while(|b| b.is_ascii_digit())
+            .try_fold(0u64, |n, d| {
+                n.checked_mul(10)?.checked_add(u64::from(d - b'0'))
+            })
+    })
+}
+
 /// The guard's reads and writes of its cgroup's files and of `/proc`: plain descriptor calls,
 /// so they build and are tested over any directory tree.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -280,17 +295,7 @@ mod files {
     pub(super) fn candidate(proc_dir: &OwnedFd, pid: u32) -> Option<Candidate> {
         let mut statm = [0u8; 128];
         let length = read_small(proc_dir, pid, b"statm", &mut statm)?;
-        let resident = statm[..length]
-            .split(|b| *b == b' ')
-            .nth(1)
-            .and_then(|field| {
-                field
-                    .iter()
-                    .take_while(|b| b.is_ascii_digit())
-                    .try_fold(0u64, |n, d| {
-                        n.checked_mul(10)?.checked_add(u64::from(d - b'0'))
-                    })
-            })?;
+        let resident = super::statm_resident_pages(&statm[..length])?;
         let mut adj = [0u8; 16];
         let length = read_small(proc_dir, pid, b"oom_score_adj", &mut adj)?;
         let text = std::str::from_utf8(&adj[..length]).ok()?;

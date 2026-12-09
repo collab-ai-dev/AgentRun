@@ -722,6 +722,97 @@ async fn a_ticket_is_offered_and_its_create_redeems_the_offer() {
     );
 }
 
+/// A networked create's ticket reserves the room its create will be charged, network slot
+/// included, so the create that redeems the ticket's offer is not refused as invalid.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_networked_create_redeems_the_offer_its_ticket_held_and_is_not_refused_as_invalid() {
+    a_networked_create_redeems_its_offer(true).await;
+}
+
+/// A node with no native network gives the create's row no network: its offer holds no network
+/// slot either, whatever the ticket asks.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_with_no_native_network_offers_a_networked_ticket_no_network_slot() {
+    a_networked_create_redeems_its_offer(false).await;
+}
+
+async fn a_networked_create_redeems_its_offer(native_network: bool) {
+    let node = TestNode::build(
+        |settings, api| {
+            settings.ceiling =
+                agentrun_launch::Charge::new(64, 1_000_000, 10_000_000, 100_000_000, 8);
+            settings.max_network_slots = 8;
+            api.native_network = native_network;
+        },
+        true,
+    );
+    let replica = scheduler();
+    let mut channel = Channel::open(&node, hello(&node, &replica, 1))
+        .await
+        .unwrap();
+    let operation = OperationId::from_uuid(Uuid::now_v7());
+    // A networked create asks for a network slot, which its row will hold.
+    let mut networked = resources();
+    networked.entries.insert(
+        2,
+        facts::ResourceEntry {
+            name: "native_network_slots".to_owned(),
+            quantity: 1,
+        },
+    );
+    channel
+        .send(wire::scheduler_frame::Payload::EnqueueTicket(
+            wire::WaitTicket {
+                ticket_id: Uuid::now_v7().to_string(),
+                operation_id: operation.to_string(),
+                node_id: "node1".to_owned(),
+                instance_uid: node.instance().to_string(),
+                scheduler_instance_id: replica.clone(),
+                resource_request: Some(networked.clone()),
+                generation: 1,
+                tenant_id: tenant().to_string(),
+                ..wire::WaitTicket::default()
+            },
+        ))
+        .await;
+    let wire::node_frame::Payload::TicketAck(_) = channel.event().await else {
+        panic!("a ticket is acknowledged");
+    };
+    let wire::node_frame::Payload::ReadyOffer(offer) = channel.event().await else {
+        panic!("a ticket that fits is offered");
+    };
+    let accepted = client(&node)
+        .create_with_offer(authorized(wire::CreateWithOfferRequest {
+            version: Some(V1),
+            offer: Some(offer),
+            resource_request: Some(networked),
+            workload: workload(),
+            scheduler_instance_id: replica.clone(),
+            budget_ms: 5_000,
+            ..wire::CreateWithOfferRequest::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(
+        matches!(
+            accepted.outcome,
+            Some(wire::create_reply::Outcome::Creating(_))
+        ),
+        "{accepted:?}"
+    );
+    let wire::node_frame::Payload::CreateSettled(settled) = channel.event().await else {
+        panic!("the create is settled to its replica");
+    };
+    // The offer's room is the create's charge, network slot included: the redemption takes it.
+    assert!(
+        matches!(settled.outcome, Some(wire::create_reply::Outcome::Ready(_))),
+        "{settled:?}"
+    );
+    let view = node.api.engine().ledger_view();
+    assert!(view.offered.is_zero(), "the offer's room became the charge");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cancelled_ticket_ends_and_its_offer_s_room_goes_back() {
     let node = TestNode::new();

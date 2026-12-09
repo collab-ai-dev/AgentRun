@@ -63,6 +63,9 @@ pub struct EngineSettings {
     pub hydration_max_bytes: u64,
     /// The most bytes one hot fill warms of its chain's plan (`hydration.hot_cap_bytes`).
     pub hydration_hot_cap_bytes: u64,
+    /// The most bytes one hot fill warms of an overlay image's recorded first reads
+    /// (`hydration.hot_image_cap_bytes`).
+    pub hydration_hot_image_cap_bytes: u64,
     /// The bytes the hot entries may hold in the sparse cache (`hydration.hot_budget_bytes`).
     pub hydration_hot_budget_bytes: u64,
     /// How long a hot entry stays while nothing of its template starts
@@ -184,6 +187,11 @@ pub struct EngineSettings {
     /// DAX (`remote_block.lower_dax` as the node decided it at start), rather than as read-only
     /// drives. Every template the node lays out holds each of its images decoded.
     pub lower_dax: bool,
+    /// Whether the VMM maps a served device as pmem (Firecracker with its pmem device proof):
+    /// a restore maps a pmem image the node does not hold decoded from the remote process's
+    /// device of it, and a start over a template the node does not hold need not wait for its
+    /// pull.
+    pub served_pmem_images: bool,
     /// `[classes]`: each class's reclaim age, which a cold boot's line carries and a restored
     /// best-effort guest's hello.
     pub classes: agentrun_node_config::ClassesSettings,
@@ -201,6 +209,10 @@ pub struct EngineSettings {
     pub rootfs: crate::entry::RootfsSettings,
     /// `capacity.disk.evict_above` and `evict_to`: the disk guard's watermarks.
     pub disk_watermarks: crate::flat::DiskWatermarks,
+    /// The remote process's sparse chunk cache (`remote_block.sparse_cache_dir`, else
+    /// `remote_memory.sparse_cache_dir`, else `<system_dir>/sparse-chunks`), whose entries no
+    /// reader holds the disk guard evicts under pressure; none on a node that keeps no cache.
+    pub sparse_cache_dir: Option<PathBuf>,
 }
 
 /// The diagnostics store and its drain: what the store keeps, how often the guests that asked
@@ -253,6 +265,7 @@ impl EngineSettings {
             hydration_max_fills: 8,
             hydration_max_bytes: 0,
             hydration_hot_cap_bytes: 32 << 20,
+            hydration_hot_image_cap_bytes: 256 << 20,
             hydration_hot_budget_bytes: 10 << 30,
             hydration_hot_idle: Duration::from_secs(10 * 24 * 60 * 60),
             managed: false,
@@ -312,6 +325,7 @@ impl EngineSettings {
             guest: None,
             guest_base: None,
             lower_dax: false,
+            served_pmem_images: false,
             classes: agentrun_node_config::ClassesSettings::default(),
             artifact_root: None,
             diagnostics: DiagnosticsSettings::default(),
@@ -319,6 +333,7 @@ impl EngineSettings {
             startup_build: crate::entry::StartupBuildSettings::default(),
             rootfs: crate::entry::RootfsSettings::default(),
             disk_watermarks: crate::flat::DiskWatermarks::default(),
+            sparse_cache_dir: None,
         }
     }
 

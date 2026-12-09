@@ -16,13 +16,14 @@ use agentrun_capability::{
 };
 use agentrun_node::flat::{DiskMeter, DiskReading};
 use agentrun_node_config::{Backend as Configured, Choice, GuestProfile, NodeConfiguration};
-use agentrun_vmm_cloud_hypervisor::CloudHypervisorDriver;
 use agentrun_vmm_cloud_hypervisor::features::BinaryVersion;
+use agentrun_vmm_cloud_hypervisor::{CloudHypervisorDriver, MemoryAnswer};
 use agentrun_vmm_driver::Driver;
 use agentrun_vmm_driver::jail::account::AccountConfig;
 use agentrun_vmm_driver::jail::cgroup::{CgroupTree, MemoryOverhead};
 use agentrun_vmm_driver::jail::ruleset::RulesetInputs;
 use agentrun_vmm_driver::pool::PoolConfig;
+use agentrun_vmm_driver::proofs::cloud_hypervisor_proofs;
 use agentrun_vmm_driver::timeouts::Timeouts;
 use agentrun_vmm_firecracker::FirecrackerDriver;
 use agentrun_vmm_firecracker::config::{
@@ -485,12 +486,14 @@ impl BackendInputs<'_> {
             .ok_or_else(|| DaemonError::refused("a real backend needs the host's facts"))
     }
 
-    fn first_data_dir(&self) -> PathBuf {
-        let node = &self.configuration.node;
-        node.data_dirs()
+    /// Each data directory's delta root, the first data directory's first.
+    fn delta_roots(&self) -> Vec<PathBuf> {
+        self.configuration
+            .node
+            .data_dirs()
             .into_iter()
-            .next()
-            .unwrap_or_else(|| node.system_dir.clone())
+            .map(|dir| dir.join("deltas"))
+            .collect()
     }
 
     fn account(&self, kind: BackendKind, host: &HostFacts) -> AccountConfig {
@@ -570,17 +573,27 @@ impl BackendInputs<'_> {
                 dirs.push(dir.to_path_buf());
             }
         }
-        let data_dirs = self.configuration.node.data_dirs();
-        for dir in &data_dirs {
-            dirs.push(dir.join("tools"));
-            dirs.push(dir.join("decoded"));
-            dirs.push(dir.join("materialized"));
-        }
-        if let Some(first) = data_dirs.first() {
-            dirs.push(first.join("scratch-bases"));
-        }
+        dirs.extend(vmm_store_dirs(self.configuration));
         dirs
     }
+}
+
+/// The stores every VMM may read, whatever it hosts: the tools store, the decoded store and the
+/// assembled images of each data directory, the first one's scratch bases too. The start makes
+/// each one that is missing before any VMM is spawned: a ruleset grants only what exists when
+/// its VMM starts, and the node fills these stores later.
+pub fn vmm_store_dirs(configuration: &NodeConfiguration) -> Vec<PathBuf> {
+    let data_dirs = configuration.node.data_dirs();
+    let mut dirs = Vec::with_capacity(data_dirs.len() * 3 + 1);
+    for dir in &data_dirs {
+        dirs.push(dir.join("tools"));
+        dirs.push(dir.join("decoded"));
+        dirs.push(dir.join("materialized"));
+    }
+    if let Some(first) = data_dirs.first() {
+        dirs.push(first.join("scratch-bases"));
+    }
+    dirs
 }
 
 /// A backend the control process runs: its driver, composed from the node file.
@@ -675,7 +688,6 @@ pub fn firecracker_config(
         HostPath::from_path(&inputs.netns).map_err(boxed("name the VMMs' network namespace"))?;
     let disk_queues = u16::try_from(settings.disk_queues)
         .map_err(|_| DaemonError::refused("vmm.firecracker.disk_queues is too large"))?;
-    let data_dir = inputs.first_data_dir();
     let node = &configuration.node;
     let host_config = NodeHostConfig {
         system_dir: node.system_dir.clone(),
@@ -689,7 +701,9 @@ pub fn firecracker_config(
             devices: vec![PathBuf::from("/dev/kvm")],
             ..RulesetInputs::default()
         },
-        delta_vms: Some(data_dir.join("deltas").join("vms")),
+        // A VMM spawned before its VM is known gets its own directory in each, and a start lays
+        // its VM out in one of them.
+        delta_roots: inputs.delta_roots(),
         netns: inputs.netns.clone(),
         max_sandbox_connections: u64::from(configuration.network.ingress.max_sandbox_connections),
         direct_io: features.direct_io_block_devices,
@@ -940,7 +954,20 @@ pub fn cloud_hypervisor_config(
     }
     config.kernel.clone_from(&settings.kernel);
     config.ruleset.read_only_dirs = inputs.read_only_dirs(settings.kernel.as_deref());
+    // A VMM spawned before its VM is known gets its own directory in each delta root, and a
+    // start lays its VM out in one of them.
+    config.ruleset.delta_roots = inputs.delta_roots();
     config.host_cpu_identity.clone_from(&host.cpu_identity);
+    // A node with a catalog writes its CPU profiles in a directory of its run directory, which
+    // a host reset clears with the KVM they were rendered against.
+    if configuration.cpu.has_catalog() {
+        config.cpu_profile_dir = Some(
+            configuration
+                .node
+                .run_dir
+                .join(agentrun_vmm_cloud_hypervisor::cpu_profile::PROFILE_DIR),
+        );
+    }
     config.netns_path.clone_from(&inputs.netns);
     config.disk_queues = settings.disk_queues;
     config.guest_disk_read_ahead_kib = settings.guest_disk_read_ahead_kib;
@@ -967,6 +994,93 @@ impl Backend for CloudHypervisorDriver {
         CloudHypervisorDriver::new(config, host)
             .map_err(boxed("compose the Cloud Hypervisor driver"))
     }
+
+    /// The vCPU resize's facts, found with no VM, and the memory resize proof, which boots one
+    /// on the node's kernel; each VM is checked against what they proved from then on.
+    fn run_start_proofs(&self, configuration: &NodeConfiguration) {
+        let decided = |capability: &str, enabled: bool, found: &str| {
+            tracing::info!(
+                process = "control",
+                capability,
+                choice = "auto",
+                enabled,
+                found,
+                "capability decided"
+            );
+        };
+        let memory = match self.config().kernel.as_deref() {
+            Some(kernel) => cloud_hypervisor_memory_proof(self, kernel, configuration),
+            None => MemoryAnswer::failed("no proof ran: vmm.cloud_hv.kernel names no kernel"),
+        };
+        let facts = self.resize_facts(&memory);
+        match facts.vcpu_resize() {
+            Ok(found) => decided(CLOUD_HYPERVISOR_VCPU_RESIZE, true, &found),
+            Err(why) => decided(CLOUD_HYPERVISOR_VCPU_RESIZE, false, &why),
+        }
+        decided(CLOUD_HYPERVISOR_MEMORY_HOTPLUG, memory.grow, &memory.found);
+        decided(
+            CLOUD_HYPERVISOR_MEMORY_UNPLUG,
+            memory.grow && memory.shrink,
+            &memory.found,
+        );
+        if let Some(hint) = memory.hint() {
+            tracing::warn!(found = %memory.found, "{hint}");
+        }
+        self.set_proofs(cloud_hypervisor_proofs(&facts));
+    }
+}
+
+/// The names a Cloud Hypervisor node logs its resize proofs' decisions under.
+const CLOUD_HYPERVISOR_VCPU_RESIZE: &str = "cloud_hypervisor_vcpu_resize";
+const CLOUD_HYPERVISOR_MEMORY_HOTPLUG: &str = "cloud_hypervisor_memory_hotplug";
+const CLOUD_HYPERVISOR_MEMORY_UNPLUG: &str = "cloud_hypervisor_memory_unplug";
+
+/// The memory resize proof's answer on Cloud Hypervisor, kept per binary and kernel in the
+/// system directory as Firecracker's memory proofs' are: a kept answer for the same files is
+/// taken as found, any other runs the proof, and an answer its guest booted for is kept.
+fn cloud_hypervisor_memory_proof(
+    driver: &CloudHypervisorDriver,
+    kernel: &Path,
+    configuration: &NodeConfiguration,
+) -> MemoryAnswer {
+    use agentrun_vmm_firecracker::proofs::{KeptProof, keep_answer, kept_answer, proof_key};
+    let file = configuration
+        .node
+        .system_dir
+        .join("proofs")
+        .join("cloud-hypervisor-memory-resize.json");
+    let key = match proof_key(&driver.config().binary, kernel) {
+        Ok(key) => key,
+        Err(error) => {
+            return MemoryAnswer::failed(format!("the binary or kernel is unreadable: {error}"));
+        }
+    };
+    // A kept answer records the unplug as `found`'s first word: `shrink` or `grow`.
+    if let Some(kept) = kept_answer(&file, &key) {
+        let found = kept
+            .found
+            .split_once(": ")
+            .map_or(kept.found.as_str(), |(_, found)| found);
+        return MemoryAnswer {
+            grow: kept.proved,
+            shrink: kept.proved && kept.found.starts_with("shrink:"),
+            found: format!("kept: {found}"),
+            booted: true,
+        };
+    }
+    let answer = driver.prove_memory_resize(kernel);
+    if answer.booted {
+        let word = if answer.shrink { "shrink" } else { "grow" };
+        let kept = KeptProof {
+            key,
+            proved: answer.grow,
+            found: format!("{word}: {}", answer.found),
+        };
+        if let Err(error) = keep_answer(&file, &kept) {
+            tracing::warn!(%error, "the memory resize proof's answer is not kept");
+        }
+    }
+    answer
 }
 
 #[cfg(target_os = "linux")]

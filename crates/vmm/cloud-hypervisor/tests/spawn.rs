@@ -230,6 +230,85 @@ fn a_spawned_vmm_runs_jailed_in_its_leaf_and_its_exit_is_seen() {
     }
     assert!(!leaf.path().exists());
 
+    // A VMM spawned before its VM is known (a stocked one) reaches its own directory of each
+    // delta root and no other VM's: busybox's `cat`, under the ruleset the driver plans for it,
+    // reads a file of its own directory and is refused one of another VM's directory, though
+    // the mode lets every user read either.
+    {
+        use agentrun_vmm_cloud_hypervisor::spawn::{RulesetSettings, delta_dirs, plan_ruleset};
+        use agentrun_vmm_driver::ExitStatus;
+        let root = system.path().join("deltas");
+        let settings = RulesetSettings {
+            landlock_abi: landlock_abi().unwrap(),
+            vmm_binary: binary.clone(),
+            read_only_dirs: Vec::new(),
+            delta_roots: vec![root.clone()],
+            display_dir: None,
+        };
+        let open_dir = |dir: &Path| {
+            fs::create_dir_all(dir).unwrap();
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let readable = |file: &Path| {
+            fs::write(file, b"a delta").unwrap();
+            fs::set_permissions(file, fs::Permissions::from_mode(0o444)).unwrap();
+        };
+        open_dir(&root);
+        open_dir(&root.join("vms"));
+        let other = root.join("vms").join("sandbox.g1");
+        open_dir(&other);
+        readable(&other.join("drive-0.cow"));
+        let cat = |sequence: u64, of_other: bool| -> ExitStatus {
+            let backend_id =
+                BackendId::new(BackendKind::CloudHypervisor, 0x5eed, sequence).unwrap();
+            let run_dir = RunDir::new(system.path(), backend_id);
+            run_dir.create(None).unwrap();
+            let own = delta_dirs(&settings, backend_id, None);
+            for dir in &own {
+                open_dir(dir);
+                open_dir(&dir.join("capture"));
+            }
+            readable(&own[0].join("drive-0.cow"));
+            let planned = plan_ruleset(&settings, &run_dir, &own, None).unwrap();
+            let target = if of_other { &other } else { &own[0] };
+            let command = VmmCommand {
+                binary: binary.clone(),
+                args: vec![
+                    OsString::from("cat"),
+                    target.join("drive-0.cow").into_os_string(),
+                ],
+                cwd: run_dir.path().to_path_buf(),
+            };
+            let leaf = tree.leaf(backend_id);
+            let spawned = host
+                .spawn(&SpawnRequest {
+                    backend_id,
+                    run_dir: &run_dir,
+                    leaf: &leaf,
+                    resizable: false,
+                    command: &command,
+                    ruleset: &planned.plan,
+                    make_dirs: &planned.make_dirs,
+                    account,
+                    nofile: 2048,
+                })
+                .unwrap();
+            let status = spawned
+                .process
+                .exit()
+                .wait(Duration::from_secs(10))
+                .expect("cat exits");
+            let until = std::time::Instant::now() + Duration::from_secs(5);
+            while spawned.leaf.remove().is_err() {
+                assert!(std::time::Instant::now() < until, "the leaf never emptied");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            status
+        };
+        assert_eq!(cat(3, false), ExitStatus::Exited(0), "its own delta");
+        assert_ne!(cat(4, true), ExitStatus::Exited(0), "another VM's delta");
+    }
+
     // The Cloud Hypervisor binary itself, where one is named: spawned as the node spawns it,
     // under its jail, it answers a ping on its API socket in `vmm/`.
     let Some(vmm) = std::env::var_os("AGENTRUN_CLOUD_HYPERVISOR_BINARY").map(PathBuf::from) else {

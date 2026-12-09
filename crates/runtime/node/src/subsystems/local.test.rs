@@ -317,6 +317,8 @@ fn a_checkpoint_of_a_run_over_a_served_closure_names_the_closure_and_copies_no_d
         grants: Vec::new(),
         memory: None,
         disks: Vec::new(),
+        images: Vec::new(),
+        image_reads: None,
     };
     super::write_served(&closure, &run).unwrap();
     std::os::unix::fs::symlink("/dev/null", run.join(agentrun_chains::device_alias(drive)))
@@ -1516,4 +1518,345 @@ fn a_start_that_took_its_process_lays_out_into_the_process_directory() {
     assert!(
         fs::symlink_metadata(fixture.assembly.run_dir(sandbox, ExecutionGeneration(2))).is_err()
     );
+}
+
+/// A startup build's recorder maps each image it records through `image-<i>.device` in its
+/// run's directory, an alias of a recording device of one root backing of the images alone; a
+/// backing that does not open leaves every image on its file.
+#[test]
+fn a_recorder_maps_its_recorded_images_through_aliases_of_their_devices() {
+    use std::sync::Arc;
+
+    let Fixture { dir, assembly } = fixture();
+    let devices = dir.path().join("devices");
+    fs::create_dir_all(&devices).unwrap();
+    let backings = Arc::new(crate::testing::FakeBackings {
+        dir: devices.clone(),
+        ..crate::testing::FakeBackings::default()
+    });
+    let fixture = Fixture {
+        assembly: assembly
+            .with_backings(Arc::clone(&backings) as Arc<dyn crate::subsystems::ServedBackings>),
+        dir,
+    };
+    let sandbox = sandbox();
+    let spec = fixture.boot(sandbox, 1);
+    fixture
+        .assembly
+        .launched(sandbox, ExecutionGeneration(1), backend(1));
+    let capture = fixture.capture("cp-recorded", &spec, CaptureForm::Ends);
+    fixture.assembly.seal(sandbox, &capture).unwrap();
+    fixture.assembly.release(sandbox, backend(1)).unwrap();
+    let saved = VmDescription::new(spec.clone()).unwrap();
+    let files: Vec<PathBuf> = spec
+        .overlay
+        .as_ref()
+        .unwrap()
+        .images
+        .iter()
+        .map(|image| image.path.as_path().to_path_buf())
+        .collect();
+
+    // The recorder restores over a closure of its own, and records the second image.
+    let closure = crate::subsystems::ServedClosure {
+        source: "sha256:source".to_owned(),
+        artifact: None,
+        grants: Vec::new(),
+        memory: None,
+        disks: Vec::new(),
+        images: Vec::new(),
+        image_reads: None,
+    };
+    let decoded = fixture
+        .dir
+        .path()
+        .join("data")
+        .join("decoded")
+        .join("sha256-1.img");
+    let manifest = crate::testing::image_chain(b"lower-1");
+    fixture.assembly.record_over(sandbox, Some(closure.clone()));
+    fixture.assembly.record_images(
+        sandbox,
+        Some(vec![crate::subsystems::RecordingImage {
+            index: 1,
+            manifest: manifest.clone(),
+            decoded: decoded.clone(),
+        }]),
+    );
+    let generation = ExecutionGeneration(2);
+    let laid = fixture
+        .assembly
+        .lay_out_restore(
+            sandbox,
+            generation,
+            &capture.dir,
+            &saved,
+            None,
+            crate::flat::PlannedMemory::default(),
+        )
+        .unwrap();
+    let run = fixture.assembly.run_dir(sandbox, generation);
+    let overlay = laid.spec.overlay.as_ref().unwrap();
+    // The recorded image maps through an alias of its device; the other keeps its file.
+    let alias = run.join("image-1.device");
+    assert_eq!(overlay.images[1].path.as_path(), alias);
+    assert_eq!(
+        fs::read_link(&alias).unwrap(),
+        devices.join("ublkb1-lower0")
+    );
+    assert_eq!(overlay.images[0].path.as_path(), files[0]);
+    // One root backing of the images alone, each a recording device over its decoded file.
+    let root = backings.roots.lock()[0].clone();
+    assert!(root.manifest.is_empty());
+    assert_eq!(root.lowers.len(), 1);
+    assert!(root.lowers[0].recording);
+    assert_eq!(root.lowers[0].decoded.as_deref(), Some(decoded.as_path()));
+    assert_eq!(root.lowers[0].manifest, manifest);
+    // The settle reads each image's record at its place among the overlay's.
+    let record = agentrun_node_channel::records::backing::DiskReadRecord {
+        version: agentrun_node_channel::records::RecordVersion::CURRENT,
+        reads: 2,
+        full: false,
+        block_bytes: 4096,
+        runs: vec![[0, 2]],
+    };
+    *backings.lower_reads.lock() = vec![Some(record.clone())];
+    assert_eq!(
+        fixture.assembly.image_reads(sandbox, generation).unwrap(),
+        vec![(1, Some(record))]
+    );
+    // The run's end closes the images' backing as its root backing.
+    fixture.assembly.unwind(sandbox, generation).unwrap();
+    assert_eq!(
+        backings.closed.lock().clone(),
+        vec![(crate::subsystems::BackingKind::Rootfs, 2, Some(1))]
+    );
+
+    // A backing that does not open leaves every image on its file: the restore goes on.
+    backings
+        .refuse
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let laid = fixture
+        .assembly
+        .lay_out_restore(
+            sandbox,
+            ExecutionGeneration(3),
+            &capture.dir,
+            &saved,
+            None,
+            crate::flat::PlannedMemory::default(),
+        )
+        .unwrap();
+    let overlay = laid.spec.overlay.as_ref().unwrap();
+    assert_eq!(overlay.images[1].path.as_path(), files[1]);
+    assert!(
+        fixture
+            .assembly
+            .image_reads(sandbox, ExecutionGeneration(3))
+            .unwrap()
+            .is_empty()
+    );
+    fixture
+        .assembly
+        .unwind(sandbox, ExecutionGeneration(3))
+        .unwrap();
+
+    // Once the recording forgets its images, a restore maps none of them from a device.
+    backings
+        .refuse
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    fixture.assembly.record_images(sandbox, None);
+    let laid = fixture
+        .assembly
+        .lay_out_restore(
+            sandbox,
+            ExecutionGeneration(4),
+            &capture.dir,
+            &saved,
+            None,
+            crate::flat::PlannedMemory::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        laid.spec.overlay.as_ref().unwrap().images[1].path.as_path(),
+        files[1]
+    );
+    assert_eq!(backings.roots.lock().len(), 1);
+    fixture.assembly.record_over(sandbox, None);
+}
+
+/// A restore of a checkpoint whose closure names its template's images maps each image the node
+/// does not hold decoded through `image-<i>.device` in its run's directory, an alias of the
+/// remote process's shared device of it, from one root backing of the images alone where the run
+/// stands on no served disk; an image held decoded keeps its file. A pmem checkpoint on a node
+/// whose VMM maps no served device as pmem waits for the decode instead.
+#[test]
+fn a_restore_maps_each_image_it_has_not_decoded_from_the_device_that_serves_it() {
+    use std::sync::Arc;
+
+    let Fixture { dir, assembly } = fixture();
+    let devices = dir.path().join("devices");
+    fs::create_dir_all(&devices).unwrap();
+    let backings = Arc::new(crate::testing::FakeBackings {
+        dir: devices.clone(),
+        ..crate::testing::FakeBackings::default()
+    });
+    let fixture = Fixture {
+        assembly: assembly
+            .with_backings(Arc::clone(&backings) as Arc<dyn crate::subsystems::ServedBackings>),
+        dir,
+    };
+    let sandbox = sandbox();
+    let spec = fixture.boot(sandbox, 1);
+    fixture
+        .assembly
+        .launched(sandbox, ExecutionGeneration(1), backend(1));
+    let capture = fixture.capture("cp-served-images", &spec, CaptureForm::Ends);
+    fixture.assembly.seal(sandbox, &capture).unwrap();
+    fixture.assembly.release(sandbox, backend(1)).unwrap();
+
+    // The checkpoint's VM names its images where the decoded store holds them; the node holds
+    // the first decoded, not the second.
+    let data = fixture.dir.path().join("data");
+    let chains = [
+        crate::testing::image_chain(b"lower-0"),
+        crate::testing::image_chain(b"lower-1"),
+    ];
+    let decoded: Vec<PathBuf> = chains
+        .iter()
+        .map(|manifest| {
+            let document =
+                agentrun_artifact_format::DiskChainDocument::decode(manifest.as_bytes()).unwrap();
+            crate::subsystems::chain_documents::decoded_image(
+                &data,
+                document.assembly_digest().as_bytes(),
+            )
+        })
+        .collect();
+    fs::create_dir_all(decoded[0].parent().unwrap()).unwrap();
+    fs::write(&decoded[0], b"decoded").unwrap();
+    let mut over = spec.clone();
+    for (image, path) in over
+        .overlay
+        .as_mut()
+        .unwrap()
+        .images
+        .iter_mut()
+        .zip(&decoded)
+    {
+        image.path = agentrun_vmm_ir::HostPath::from_path(path).unwrap();
+    }
+    let saved = VmDescription::new(over.clone()).unwrap();
+    let reads = agentrun_node_channel::records::backing::ImageReadsRef {
+        digest: format!("sha256:{}", "ef".repeat(32)),
+        size: 140,
+    };
+    let images: Vec<crate::subsystems::ServedImage> = chains
+        .iter()
+        .map(|manifest| crate::subsystems::ServedImage {
+            manifest: manifest.clone(),
+            grants: Vec::new(),
+        })
+        .collect();
+    let closure = crate::subsystems::ServedClosure {
+        source: "sha256:source".to_owned(),
+        artifact: None,
+        grants: Vec::new(),
+        memory: None,
+        disks: Vec::new(),
+        images,
+        image_reads: Some(reads.clone()),
+    };
+    fs::write(
+        capture.dir.join(crate::subsystems::SERVED_CLOSURE),
+        serde_json::to_vec(&closure).unwrap(),
+    )
+    .unwrap();
+
+    let generation = ExecutionGeneration(2);
+    let laid = fixture
+        .assembly
+        .lay_out_restore(
+            sandbox,
+            generation,
+            &capture.dir,
+            &saved,
+            None,
+            crate::flat::PlannedMemory::default(),
+        )
+        .unwrap();
+    let run = fixture.assembly.run_dir(sandbox, generation);
+    let overlay = laid.spec.overlay.as_ref().unwrap();
+    // The image not decoded here maps through an alias of its served device; the other keeps
+    // its decoded file.
+    let alias = run.join("image-1.device");
+    assert_eq!(overlay.images[1].path.as_path(), alias);
+    assert_eq!(
+        fs::read_link(&alias).unwrap(),
+        devices.join("ublkb1-lower0")
+    );
+    assert_eq!(overlay.images[0].path.as_path(), decoded[0]);
+    // One root backing of the images alone, a shared image's device that plays back the
+    // checkpoint's record.
+    let root = backings.roots.lock()[0].clone();
+    assert!(root.manifest.is_empty());
+    assert_eq!(root.lowers.len(), 1);
+    assert_eq!(root.lowers[0].manifest, chains[1]);
+    assert!(!root.lowers[0].recording);
+    assert!(root.lowers[0].decoded.is_none());
+    assert_eq!(root.image_reads, Some(reads));
+    // The run's served record names the images; its end closes their backing as its root
+    // backing.
+    assert_eq!(
+        crate::subsystems::ServedClosure::read(&run)
+            .unwrap()
+            .unwrap()
+            .images
+            .len(),
+        2
+    );
+    fixture.assembly.unwind(sandbox, generation).unwrap();
+    assert_eq!(
+        backings.closed.lock().clone(),
+        vec![(crate::subsystems::BackingKind::Rootfs, 2, Some(1))]
+    );
+
+    // A pmem checkpoint needs the image decoded where the VMM maps no served device as pmem:
+    // the restore is refused, and opens nothing.
+    over.overlay.as_mut().unwrap().transport = agentrun_vmm_ir::OverlayTransport::Pmem;
+    let pmem = VmDescription::new(over).unwrap();
+    let refused = fixture
+        .assembly
+        .lay_out_restore(
+            sandbox,
+            ExecutionGeneration(3),
+            &capture.dir,
+            &pmem,
+            None,
+            crate::flat::PlannedMemory::default(),
+        )
+        .unwrap_err();
+    assert!(refused.to_string().contains("pmem"), "{refused}");
+    assert_eq!(backings.roots.lock().len(), 1);
+
+    // Once the node holds every image decoded, the restore maps the files: no backing opens.
+    fs::write(&decoded[1], b"decoded").unwrap();
+    let laid = fixture
+        .assembly
+        .lay_out_restore(
+            sandbox,
+            ExecutionGeneration(4),
+            &capture.dir,
+            &saved,
+            None,
+            crate::flat::PlannedMemory::default(),
+        )
+        .unwrap();
+    let overlay = laid.spec.overlay.as_ref().unwrap();
+    assert_eq!(overlay.images[1].path.as_path(), decoded[1]);
+    assert_eq!(backings.roots.lock().len(), 1);
+    fixture
+        .assembly
+        .unwind(sandbox, ExecutionGeneration(4))
+        .unwrap();
 }

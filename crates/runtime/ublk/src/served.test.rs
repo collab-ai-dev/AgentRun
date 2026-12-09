@@ -229,7 +229,7 @@ fn a_device_is_brought_up_served_resized_and_taken_down() {
     let removed = Arc::new(AtomicBool::new(false));
     let record = Arc::clone(&removed);
     device
-        .take_down(&host.control, &DeviceTurns::new(), move || {
+        .take_down(&host.control, &clock(), &DeviceTurns::new(), move || {
             record.store(true, Ordering::SeqCst);
             Ok(())
         })
@@ -323,7 +323,7 @@ fn a_new_process_takes_a_quiesced_device_back() {
         usize::from(shape.queues) * usize::from(shape.queue_depth)
     );
     device
-        .take_down(control, &DeviceTurns::new(), || Ok(()))
+        .take_down(control, &clock(), &DeviceTurns::new(), || Ok(()))
         .unwrap();
 }
 

@@ -113,6 +113,9 @@ pub struct EncodedPublication {
     /// The checkpoint's toolkits, as compact JSON.
     #[serde(default)]
     pub toolkits: Option<String>,
+    /// The image-reads document the root names: never bundled, its copy bound like any object's.
+    #[serde(default)]
+    pub image_reads: Option<StoredObject>,
     /// The manifest's blobs as objects, in the manifest's order.
     pub blobs: Vec<StoredObject>,
     /// The checkpoint manifest's canonical object.
@@ -144,7 +147,7 @@ impl EncodedPublication {
     }
 
     /// Every object the publication stores, each once: the blobs, each chain's document and
-    /// objects, and the tools drive.
+    /// objects, the tools drive and the image-reads document.
     pub fn objects(&self) -> Vec<StoredObject> {
         let mut out: Vec<StoredObject> = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
@@ -163,6 +166,9 @@ impl EncodedPublication {
         }
         if let Some(tools) = &self.tools {
             push(&tools_object(tools));
+        }
+        if let Some(image_reads) = &self.image_reads {
+            push(image_reads);
         }
         out
     }
@@ -244,7 +250,6 @@ fn check_plans<'a>(order: &'a EncodeOrder, row: &'a ArtifactRow) -> Result<Chain
         Some(DiskPlan::Flat(flat)) => Some(flat.blob.as_str()),
         Some(DiskPlan::Local(local)) => Some(local.file.as_str()),
         Some(DiskPlan::Cut(cut)) => Some(cut.file.as_str()),
-        Some(DiskPlan::Sealed { file, .. }) => Some(file.as_str()),
     };
     if let Some(disk) = disk {
         in_layout(disk, "a disk file")?;
@@ -335,7 +340,6 @@ pub fn encode(
             let base = read_document(&cut.referenced)?;
             Some(encoder.local(LocalBase::Chain(&base), &cut.checkpoints)?)
         }
-        Some(DiskPlan::Sealed { chain, .. }) => Some(crate::disk::sealed_chain(store, *chain)?),
     };
     if let (Some(disk), Some(file)) = (&disk, chained.disk)
         && disk.document.virtual_size != entry_size(file)
@@ -415,6 +419,11 @@ pub fn encode(
         rootfs_chain: disk.as_ref().map(EncodedChain::of_disk),
         tools: order.tools.clone(),
         toolkits: row.toolkits.clone(),
+        // A document the store no longer holds (or one no root may name, not named by its
+        // content) costs the root its images' records, nothing else.
+        image_reads: row.image_reads.clone().filter(|object| {
+            object.name.content().is_some() && store.holds(&object.name, object.size)
+        }),
         blobs: objects,
         manifest_object,
     };

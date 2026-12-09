@@ -1,5 +1,5 @@
 //! A startup build's recorder: the order a first restore of the build's checkpoint reads its
-//! memory and its disk in, which the checkpoint's chains carry as their prefetch lists.
+//! memory in, which the checkpoint's memory chain carries as its prefetch list.
 //!
 //! - **Where.** Only a node whose remote process serves memory devices records, and only a
 //!   checkpoint whose memory is one image. The build encodes the image into a seed chain in the
@@ -14,25 +14,31 @@
 //! - **The order.** The record's runs become the prefetch list of a chain document of their own
 //!   over the seed's objects, which the publication takes as the checkpoint's sealed chain. A
 //!   recording that fails costs the checkpoint its order and nothing else.
-//! - **The disk.** The checkpoint's first drive whose hold keeps its chain over the base the
-//!   checkpoint keeps is encoded as the publication would encode it (the base and each sealed
-//!   delta a layer, named by content) and served to the recorder by a root device, with no hold
-//!   above it, so the device sees every block the guest reads. Once the memory's record settles,
-//!   the device's record is read: its blocks, in first-read order, at most 4,096 ranges, become
-//!   the prefetch list of a document over the same layers, which the publication takes as the
-//!   drive's sealed chain. A drive that does not encode, or a record of no block, leaves the
-//!   drive to the publication's own encode, with no list.
+//! - **The disk.** The recorder restores over the checkpoint's own disks: the ones its closure
+//!   serves, with their holds above, else its local chains. Its writable disk keeps no record: a
+//!   restored guest reads nothing of it, since what the build's guest read of it is in the page
+//!   cache its memory holds.
+//! - **The images.** Where the node maps overlay images as pmem, its VMM maps a served device as
+//!   pmem, the checkpoint maps its images as pmem and the recorder's closure serves no disk, the
+//!   recorder maps each image the node holds decoded from a recording device of one root backing
+//!   of the images alone, which reads the decoded file. The settle counts the images' blocks with
+//!   the memory's pages; the images read become one image-reads document in the publication
+//!   store, which the node names under [`image_reads_key`]. A failure to record them costs the
+//!   checkpoint its images' records only.
 
 use std::collections::VecDeque;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use agentrun_artifact_format::PageRun;
+use agentrun_artifact_format::{
+    Extent, ImageReads, ImageRecord, MAX_IMAGE_READS, MAX_IMAGE_READS_IMAGES, ObjectName, PageRun,
+};
 use agentrun_domain::{SandboxClass, SandboxLimits};
 use agentrun_identity::{
     ArtifactId, ChainIdentity, ExecutionGeneration, ObjectDigest, OperationId, SandboxId,
     SemanticDigest,
 };
+use agentrun_node_channel::records::backing::DiskReadRecord;
 use agentrun_node_store::WriterUse;
 use agentrun_publication::Stop;
 use agentrun_publication::memory::{SeedInput, encode_seed, with_prefetch};
@@ -44,8 +50,7 @@ use crate::entry::admit::NetworkBinding;
 use crate::entry::create::load_checkpoint;
 use crate::entry::{CreateRequest, StartOptions, StartSource};
 use crate::error::{EngineError, Result, StoreSnafu};
-use crate::subsystems::{ServedChain, ServedClosure, ServedDisk};
-use agentrun_node_channel::records::backing::DiskReadRecord;
+use crate::subsystems::{RecordingImage, ServedChain, ServedClosure};
 
 /// How often the node reads a recorder's record.
 pub const SAMPLE: Duration = Duration::from_millis(250);
@@ -61,17 +66,72 @@ pub(crate) fn recorded_key(artifact: ArtifactId) -> String {
     format!("recorded-chain:{artifact}")
 }
 
-/// The metadata key of the disk chain whose prefetch list is the first reads the recorder of
-/// `artifact` made of its drive; its value is `<drive> <chain>`.
-pub(crate) fn recorded_disk_key(artifact: ArtifactId) -> String {
-    format!("recorded-disk:{artifact}")
+/// The metadata key of the image-reads document the startup build of `artifact` wrote.
+pub(crate) fn image_reads_key(artifact: ArtifactId) -> String {
+    format!("image-reads:{artifact}")
 }
 
-/// The drive and the chain a [`recorded_disk_key`] value names.
-pub(crate) fn parse_recorded_disk(text: &str) -> Option<(u32, ChainIdentity)> {
-    let (drive, chain) = text.split_once(' ')?;
-    Some((drive.parse().ok()?, ChainIdentity::parse(chain).ok()?))
+/// The media type an image-reads document is stored under.
+pub(crate) const IMAGE_READS_MEDIA_TYPE: &str = "application/json";
+
+/// The text the node's store keeps of an image-reads document: its object name and its size.
+pub(crate) fn image_reads_text(name: &ObjectName, size: u64) -> String {
+    format!("{name} {size}")
 }
+
+/// The object name and size [`image_reads_text`] wrote; none for another text.
+pub(crate) fn parse_image_reads(text: &str) -> Option<(ObjectName, u64)> {
+    let (name, size) = text.split_once(' ')?;
+    let name = ObjectName::parse(name).ok()?;
+    name.content()?;
+    Some((name, size.parse().ok()?))
+}
+
+/// An image a recorder records: what the restore maps, and the identity of its chain.
+#[derive(Clone, Debug)]
+pub(crate) struct ImageToRecord {
+    pub image: RecordingImage,
+    pub chain: ChainIdentity,
+}
+
+/// The image-reads document of the records `read` of `images`, each a recorder's record of the
+/// image at its place: none where no image was read.
+pub(crate) fn image_reads_of(
+    images: &[ImageToRecord],
+    read: &[(usize, Option<DiskReadRecord>)],
+) -> Option<ImageReads> {
+    let records: Vec<ImageRecord> = images
+        .iter()
+        .filter_map(|image| {
+            let (_, record) = read.iter().find(|(place, _)| *place == image.image.index)?;
+            let reads: Vec<Extent> = record
+                .as_ref()?
+                .extents()
+                .into_iter()
+                .take(MAX_IMAGE_READS)
+                .map(|(offset, length)| Extent { offset, length })
+                .collect();
+            (!reads.is_empty()).then_some(ImageRecord {
+                image: image.chain,
+                reads,
+            })
+        })
+        .take(MAX_IMAGE_READS_IMAGES)
+        .collect();
+    (!records.is_empty()).then_some(ImageReads { images: records })
+}
+
+/// The blocks `read` holds in all: what the settle counts of the images.
+fn image_blocks(read: &[(usize, Option<DiskReadRecord>)]) -> u64 {
+    read.iter()
+        .filter_map(|(_, record)| record.as_ref())
+        .flat_map(|record| record.runs.iter().map(|[_, blocks]| *blocks))
+        .sum()
+}
+
+/// What a settled recording read: the memory's runs, and each recorded image's record at its
+/// place among the overlay's images.
+type Settled = (Vec<PageRun>, Vec<(usize, Option<DiskReadRecord>)>);
 
 /// A record's growth, read by read: whether it settled.
 #[derive(Debug, Default)]
@@ -110,16 +170,6 @@ struct Recorded {
     chain: ChainIdentity,
     runs: usize,
     pages: u64,
-    /// The disk chain and its ranges, where the drive's reads were recorded.
-    disk: Option<(ChainIdentity, usize)>,
-}
-
-/// What a recorder's restore read: its memory's runs, and the first reads its root device
-/// recorded, where it stood on one.
-#[derive(Debug)]
-struct Reads {
-    memory: Vec<PageRun>,
-    disk: Option<DiskReadRecord>,
 }
 
 impl<D: Driver + 'static> Engine<D> {
@@ -139,8 +189,6 @@ impl<D: Driver + 'static> Engine<D> {
                 chain = %recorded.chain,
                 runs = recorded.runs,
                 pages = recorded.pages,
-                disk_chain = recorded.disk.map(|(chain, _)| chain.to_string()),
-                disk_ranges = recorded.disk.map_or(0, |(_, ranges)| ranges),
                 took_ms = started.elapsed().as_millis() as u64,
                 "a startup checkpoint's first reads are recorded"
             ),
@@ -206,22 +254,13 @@ impl<D: Driver + 'static> Engine<D> {
         .map_err(|error| unavailable(format!("the seed of {artifact}: {error}")))?;
         let manifest = String::from_utf8(seed.document.bytes().to_vec())
             .map_err(|error| unavailable(format!("the seed's document: {error}")))?;
-        // A checkpoint whose disks a closure serves keeps them served, with their holds above:
-        // the seal of its capture kept their first reads. One that stands on local chains has
-        // its drive encoded and served whole, to record its first reads here.
+        // A checkpoint whose disks a closure serves keeps them served, with their holds above;
+        // one that stands on local chains restores over them. No disk is recorded.
         let own = ServedClosure::read(directory)
             .map_err(|error| unavailable(format!("the checkpoint's served closure: {error}")))?;
-        let drive = match &own {
-            Some(own) if !own.disks.is_empty() => None,
-            _ => self.served_drive(&store, &checkpoint, artifact, &producer),
-        };
-        let (source, closure_artifact, grants, mut disks) = own
+        let (source, closure_artifact, grants, disks) = own
             .map(|own| (own.source, own.artifact, own.grants, own.disks))
             .unwrap_or_default();
-        disks.extend(drive.iter().map(|(drive, served)| ServedDisk {
-            drive: *drive,
-            chain: served.clone(),
-        }));
         let closure = ServedClosure {
             source,
             artifact: closure_artifact,
@@ -231,6 +270,8 @@ impl<D: Driver + 'static> Engine<D> {
                 document: ObjectDigest::from_bytes(*seed.identity().as_bytes()),
             }),
             disks,
+            images: Vec::new(),
+            image_reads: None,
         };
         let recorder = SandboxId::build_recorder(
             artifact.tenant(),
@@ -238,19 +279,33 @@ impl<D: Driver + 'static> Engine<D> {
             core.identity.instance(),
             core.identity.node_tag(),
         );
+        // One root backing serves an execution: a recorder over a served disk maps its images
+        // as the build did.
+        let images = if closure.disks.is_empty() {
+            self.images_to_record(directory)
+        } else {
+            tracing::info!(%artifact, "a startup build records no image: its recorder's closure serves a disk");
+            Vec::new()
+        };
+        if !images.is_empty() {
+            core.assembly.record_images(
+                recorder,
+                Some(images.iter().map(|image| image.image.clone()).collect()),
+            );
+        }
         core.assembly.record_over(recorder, Some(closure));
         let recorded = self.run_recorder(recorder, artifact, operation, &checkpoint, network);
         core.assembly.record_over(recorder, None);
-        let Reads { memory: runs, disk } = recorded?;
+        core.assembly.record_images(recorder, None);
+        let (runs, read) = recorded?;
+        // The images' records are kept whatever the memory's: a failure of either costs the
+        // checkpoint that record only.
+        if !images.is_empty() {
+            self.keep_image_reads(artifact, &store, &images, &read);
+        }
         if runs.is_empty() {
             return Err(unavailable("the recorder read no page".to_owned()));
         }
-        let disk = match (drive, disk) {
-            (Some((drive, served)), Some(record)) if !record.runs.is_empty() => {
-                self.keep_disk_order(&store, artifact, drive, &served, &record)
-            }
-            _ => None,
-        };
         let pages = runs.iter().map(|run| run.pages).sum();
         let count = runs.len();
         let chain = with_prefetch(&store, seed.identity(), runs)
@@ -266,96 +321,7 @@ impl<D: Driver + 'static> Engine<D> {
             chain,
             runs: count,
             pages,
-            disk,
         }))
-    }
-
-    /// The checkpoint's first drive whose hold keeps its chain over the base it keeps, encoded
-    /// into `store` as the publication would encode it, for a root device to serve; none where
-    /// no drive is planned or its encode fails, which is logged.
-    fn served_drive(
-        &self,
-        store: &agentrun_publication::store::PublicationStore,
-        checkpoint: &crate::engine::CheckpointRecord,
-        artifact: ArtifactId,
-        producer: &str,
-    ) -> Option<(u32, ServedChain)> {
-        let directory = Path::new(&checkpoint.directory);
-        let (drive, local) = crate::entry::publish::local_drive(&self.core, checkpoint, |file| {
-            std::fs::metadata(directory.join(file))
-                .ok()
-                .map(|meta| meta.len())
-        })?;
-        let agentrun_publication::DiskBase::Image(base) = &local.base else {
-            return None;
-        };
-        let stop = Stop::new();
-        let encoder = agentrun_publication::disk::DiskEncoder {
-            store,
-            compression: local.compression,
-            tenant: artifact.tenant(),
-            producer,
-            stop: &stop,
-        };
-        let encoded = match encoder.local_named(
-            agentrun_publication::disk::LocalBase::Image(base),
-            &local.deltas,
-            local.content_names,
-        ) {
-            Ok(encoded) => encoded,
-            Err(error) => {
-                tracing::warn!(%artifact, drive, %error, "a startup checkpoint's drive is not recorded");
-                return None;
-            }
-        };
-        let manifest = String::from_utf8(encoded.document.bytes().to_vec()).ok()?;
-        Some((
-            drive,
-            ServedChain {
-                manifest,
-                document: ObjectDigest::from_bytes(*encoded.document.identity().as_bytes()),
-            },
-        ))
-    }
-
-    /// Writes the chain of `served`'s layers whose prefetch list is `record`, and names it as
-    /// the recorded chain of `artifact`'s drive `drive`: its identity and ranges. A failure is
-    /// logged and costs the drive its list.
-    fn keep_disk_order(
-        &self,
-        store: &agentrun_publication::store::PublicationStore,
-        artifact: ArtifactId,
-        drive: u32,
-        served: &ServedChain,
-        record: &DiskReadRecord,
-    ) -> Option<(ChainIdentity, usize)> {
-        let recorded: Vec<agentrun_artifact_format::Extent> = record
-            .extents()
-            .into_iter()
-            .map(|(offset, length)| agentrun_artifact_format::Extent { offset, length })
-            .collect();
-        let chain = ChainIdentity::from_bytes(*served.document.as_bytes());
-        let kept = agentrun_publication::disk::with_prefetch(store, chain, &recorded)
-            .map_err(|error| error.to_string())
-            .and_then(|encoded| {
-                let chain = encoded.document.identity();
-                let ranges = encoded.document.prefetch.len();
-                self.core
-                    .store
-                    .node()
-                    .write(WriterUse::Metadata, |txn| {
-                        txn.put_metadata(&recorded_disk_key(artifact), &format!("{drive} {chain}"))
-                    })
-                    .map(|_| (chain, ranges))
-                    .map_err(|error| error.to_string())
-            });
-        match kept {
-            Ok(kept) => Some(kept),
-            Err(error) => {
-                tracing::warn!(%artifact, drive, %error, "a startup checkpoint's disk order is not kept");
-                None
-            }
-        }
     }
 
     /// Runs the recorder `recorder` over `checkpoint` under `network` until its record settles,
@@ -367,7 +333,7 @@ impl<D: Driver + 'static> Engine<D> {
         operation: OperationId,
         checkpoint: &crate::engine::CheckpointRecord,
         network: Option<NetworkBinding>,
-    ) -> Result<Reads> {
+    ) -> Result<Settled> {
         let core = &self.core;
         let request = CreateRequest {
             sandbox_id: recorder,
@@ -405,10 +371,132 @@ impl<D: Driver + 'static> Engine<D> {
         settled
     }
 
-    /// Reads the record of the recorder `recorder`'s memory device until it settles: its runs,
-    /// and the record its root device kept by then, where it stands on one. A disk record that
-    /// does not read is logged and left out.
-    fn settle_record(&self, recorder: SandboxId, generation: ExecutionGeneration) -> Result<Reads> {
+    /// The overlay images a recorder of the checkpoint in `directory` maps from recording
+    /// devices: each image the checkpoint maps as pmem that the node holds decoded, with its
+    /// chain document; none where the node's VMM maps no served device as pmem.
+    fn images_to_record(&self, directory: &Path) -> Vec<ImageToRecord> {
+        let core = &self.core;
+        let facts = self.startup_image_facts();
+        if !facts.pmem {
+            tracing::info!(
+                "a startup build records no image: this node maps its images as drives, whose reads the guest's page cache holds"
+            );
+            return Vec::new();
+        }
+        if !facts.pmem_over_served_device {
+            tracing::info!(
+                "a startup build records no image: this node's VMM maps no served device as pmem"
+            );
+            return Vec::new();
+        }
+        let Some(description) = crate::restore::describe(core, directory) else {
+            return Vec::new();
+        };
+        let Some(overlay) = &description.spec().overlay else {
+            return Vec::new();
+        };
+        if overlay.transport != agentrun_vmm_ir::OverlayTransport::Pmem {
+            tracing::info!("a startup build records no image: its checkpoint maps them as drives");
+            return Vec::new();
+        }
+        let data_dir = &core.settings.data_dir;
+        let mut images = Vec::new();
+        for (index, file) in overlay.images.iter().enumerate() {
+            let named = file.path.as_path();
+            // Each node decodes an image under its own data directory by the same name.
+            let decoded = named
+                .file_name()
+                .map(|name| data_dir.join("decoded").join(name))
+                .filter(|path| path.is_file())
+                .unwrap_or_else(|| named.to_path_buf());
+            let chain = crate::subsystems::chain_documents::decoded_assembly(&decoded)
+                .and_then(|assembly| crate::subsystems::chain_documents::told(data_dir, &assembly));
+            let (Some(chain), true) = (chain, decoded.is_file()) else {
+                tracing::info!(image = index, path = %decoded.display(), "a startup build records no read of an image it holds no decoded chain of");
+                continue;
+            };
+            let Ok(manifest) = String::from_utf8(chain.bytes().to_vec()) else {
+                continue;
+            };
+            images.push(ImageToRecord {
+                image: RecordingImage {
+                    index,
+                    manifest,
+                    decoded,
+                },
+                chain: chain.identity(),
+            });
+        }
+        images
+    }
+
+    /// Writes the image-reads document of what the recorder read of `images` into `store`, and
+    /// names it in the node's store for the publication of `artifact`. A failure costs the
+    /// checkpoint its images' records only.
+    fn keep_image_reads(
+        &self,
+        artifact: ArtifactId,
+        store: &agentrun_publication::store::PublicationStore,
+        images: &[ImageToRecord],
+        read: &[(usize, Option<DiskReadRecord>)],
+    ) {
+        let Some(document) = image_reads_of(images, read) else {
+            // Each image's record as the settle read it: its runs, or none where its device kept
+            // no record.
+            let records: Vec<(usize, Option<usize>)> = read
+                .iter()
+                .map(|(index, record)| (*index, record.as_ref().map(|record| record.runs.len())))
+                .collect();
+            tracing::info!(%artifact, images = images.len(), ?records, "a startup build's recorder read nothing of its images: no image-reads document");
+            return;
+        };
+        let counts: Vec<usize> = document
+            .images
+            .iter()
+            .map(|image| image.reads.len())
+            .collect();
+        let kept = document
+            .freeze()
+            .map_err(|error| error.to_string())
+            .and_then(|frozen| {
+                let name = ObjectName::Content(frozen.digest());
+                store
+                    .write_object(&name, frozen.bytes())
+                    .map_err(|error| error.to_string())?;
+                let size = frozen.bytes().len() as u64;
+                self.core
+                    .store
+                    .node()
+                    .write(WriterUse::Metadata, |txn| {
+                        txn.put_metadata(&image_reads_key(artifact), &image_reads_text(&name, size))
+                    })
+                    .map_err(|error| error.to_string())?;
+                Ok((name, size))
+            });
+        match kept {
+            Ok((name, size)) => tracing::info!(
+                %artifact,
+                document = %name,
+                bytes = size,
+                images = counts.len(),
+                runs = ?counts,
+                "a startup checkpoint's image reads are recorded"
+            ),
+            Err(reason) => tracing::warn!(
+                %artifact,
+                %reason,
+                "a startup build's image reads are not kept: its checkpoint names none"
+            ),
+        }
+    }
+
+    /// Reads the records of the recorder `recorder`'s memory device and recording image devices
+    /// until they settle together: the memory's runs and each image's record.
+    fn settle_record(
+        &self,
+        recorder: SandboxId,
+        generation: ExecutionGeneration,
+    ) -> Result<Settled> {
         let core = &self.core;
         let restored = Instant::now();
         let mut settling = Settling::default();
@@ -418,26 +506,25 @@ impl<D: Driver + 'static> Engine<D> {
                 .memory_reads(recorder, generation)
                 .map_err(|error| unavailable(format!("the recorder's read record: {error}")))?
                 .ok_or_else(|| unavailable("the recorder's device keeps no record".to_owned()))?;
-            let pages = record.runs.iter().map(|[_, pages]| *pages).sum();
-            if settling.sample(restored.elapsed(), pages) {
-                let disk = match core.assembly.disk_reads(recorder, generation) {
-                    Ok(disk) => disk,
-                    Err(error) => {
-                        tracing::warn!(%recorder, %error, "the recorder's disk record does not read");
-                        None
-                    }
-                };
-                return Ok(Reads {
-                    memory: record
-                        .runs
-                        .iter()
-                        .map(|[first_page, pages]| PageRun {
-                            first_page: *first_page,
-                            pages: *pages,
-                        })
-                        .collect(),
-                    disk,
+            // An image record that cannot be read costs the images only.
+            let images = core
+                .assembly
+                .image_reads(recorder, generation)
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%recorder, %error, "a recorder's image records are not read");
+                    Vec::new()
                 });
+            let pages: u64 = record.runs.iter().map(|[_, pages]| *pages).sum();
+            if settling.sample(restored.elapsed(), pages + image_blocks(&images)) {
+                let runs = record
+                    .runs
+                    .iter()
+                    .map(|[first_page, pages]| PageRun {
+                        first_page: *first_page,
+                        pages: *pages,
+                    })
+                    .collect();
+                return Ok((runs, images));
             }
             core.check_alive()?;
             std::thread::sleep(SAMPLE);

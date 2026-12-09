@@ -31,7 +31,7 @@ use agentrun_node_store::{
     Begun, NodeState, NodeStore, OperationDraft, PreparedOperation, PreparedRow, RowDraft,
     SandboxEntry, ShardTxn, WriterUse,
 };
-use agentrun_vmm_driver::cpu_template::CpuTemplateSet;
+use agentrun_vmm_driver::cpu_template::{CpuTemplateCatalog, CpuTemplateSet};
 use agentrun_vmm_driver::jail::run_dir::RunDir;
 use agentrun_vmm_driver::{Driver, Vm};
 use ahash::{AHashMap, AHashSet};
@@ -150,6 +150,9 @@ pub struct EngineParts<D: Driver> {
     pub memory: MemoryReading,
     /// The disk guard's measurement of the filesystems that hold node data.
     pub disk: Arc<dyn crate::flat::DiskMeter>,
+    /// The node's CPU template catalog (`cpu.templates`), read and checked; none derives the
+    /// node's one template from its host.
+    pub cpu_catalog: Option<CpuTemplateCatalog>,
 }
 
 impl<D: Driver> EngineParts<D> {
@@ -183,6 +186,7 @@ impl<D: Driver> EngineParts<D> {
                 stall_centipercent: 0,
             },
             disk: Arc::new(crate::flat::Unmeasured),
+            cpu_catalog: None,
         }
     }
 }
@@ -330,18 +334,23 @@ impl<D: Driver + 'static> Engine<D> {
             archives,
             memory,
             disk,
+            cpu_catalog,
         } = parts;
         if store.ledger().with_book(|_: &mut EngineBook| ()).is_none() {
             return Err(EngineError::invalid(
                 "the node store was not opened with the engine's book",
             ));
         }
-        let cpu_templates = driver.cpu_templates(None).map_err(|source| {
-            crate::error::DriverSnafu {
-                operation: "name its CPU templates",
-            }
-            .into_error(source)
-        })?;
+        // The driver qualifies the catalog once, here: one it refuses fails the start. Nothing
+        // asks it again, as a second answer could move the node off the template its VMs run.
+        let cpu_templates = driver
+            .cpu_templates(cpu_catalog.as_ref())
+            .map_err(|source| {
+                crate::error::DriverSnafu {
+                    operation: "name its CPU templates",
+                }
+                .into_error(source)
+            })?;
         let kills_dir = settings.unrecorded_kills_dir();
         let (unrecorded, entries) = UnrecordedKills::open(&kills_dir).context(IoSnafu {
             what: "open the unrecorded kills",
@@ -465,7 +474,8 @@ impl<D: Driver + 'static> Engine<D> {
 
     /// One pass of the disk guard: each filesystem above `capacity.disk.evict_above` gives up,
     /// toward `capacity.disk.evict_to`, the hydration store's redundant objects, then idle flat
-    /// memory images, then idle filled parts, then the store's other objects that nothing keeps,
+    /// memory images, then idle filled parts, then the sparse chunk cache's entries no reader
+    /// holds, least recently used first, then the store's other objects that nothing keeps,
     /// then the disks settles laid out of served closures, those a distribution asked last.
     /// The lifecycle sweep runs it.
     pub fn guard_disk(&self) -> crate::flat::DiskGuardReport {
@@ -482,6 +492,7 @@ impl<D: Driver + 'static> Engine<D> {
         } else {
             crate::flat::DiskGuardReport::default()
         };
+        (report.sparse_evicted, report.sparse_evicted_bytes) = self.guard_sparse();
         let ordinary = self.guard_hydration(crate::hydrated::Standing::Ordinary);
         report.hydrated_evicted = redundant.objects + ordinary.objects;
         report.hydrated_evicted_bytes = redundant.bytes.saturating_add(ordinary.bytes);
@@ -500,6 +511,11 @@ impl<D: Driver + 'static> Engine<D> {
     /// The VMM driver.
     pub fn driver(&self) -> &D {
         &self.core.driver
+    }
+
+    /// The CPU templates the node runs under: the one a create pins and every one it qualified.
+    pub fn cpu_templates(&self) -> &CpuTemplateSet {
+        &self.core.cpu_templates
     }
 
     /// The node's identity.

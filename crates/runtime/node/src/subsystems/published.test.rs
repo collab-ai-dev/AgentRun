@@ -129,6 +129,7 @@ fn root_of(
         rootfs_base: None,
         tools: None,
         toolkits: None,
+        image_reads: None,
         bundle,
         copies,
     };

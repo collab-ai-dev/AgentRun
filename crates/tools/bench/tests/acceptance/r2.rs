@@ -68,13 +68,10 @@ fn lifecycle_cell() -> Result<Cell, String> {
 }
 
 fn e2b_sdk() -> Outcome {
-    let python = std::env::var("AGENTRUN_E2B_SDK_PYTHON").ok().or_else(|| {
-        let home = std::env::var("HOME").ok()?;
-        let cached = format!("{home}/.cache/agentrun/e2b-sdk/2.26.0/venv/bin/python");
-        std::path::Path::new(&cached).exists().then_some(cached)
-    });
-    let Some(python) = python else {
-        return Err("the pinned E2B SDK is not installed: set AGENTRUN_E2B_SDK_PYTHON (the verification script's e2b-conformance gate builds it)".to_owned());
+    // The verification script builds the pinned SDK's environment and names its interpreter.
+    let Some(python) = std::env::var_os("AGENTRUN_E2B_SDK_PYTHON").filter(|path| !path.is_empty())
+    else {
+        return Err("no pinned E2B SDK: set AGENTRUN_E2B_SDK_PYTHON to its environment's interpreter (the verification script's tests and e2b-conformance gates build it and set it)".to_owned());
     };
     let cell = cell(1, 1)?;
     // The facade starts only a registered template whose start runs the SDK daemon, on the
@@ -202,7 +199,8 @@ fn fetched_closures(root: &std::path::Path) -> Vec<(std::path::PathBuf, Option<S
 /// disk by default: on real hardware the node that did not build its startup checkpoint lays it
 /// out, fills its memory chain whole into its hydration store and decodes it, fills its disk
 /// chain whole, fetches the closure and lays the disk out of it, then reports the checkpoint
-/// ready, and pulls the template ahead;
+/// ready, and pulls the template whole ahead (its first registration pushed it `hot`, held at
+/// its head; raised to `full`, it is wanted again);
 /// with the builder drained, a startup restore lands there over the laid-out disk, no root
 /// served, and reads the decoded image's first reads ahead.
 fn startup_distributed() -> Outcome {
@@ -309,12 +307,18 @@ fn startup_distributed() -> Outcome {
             scraped.status
         );
         eprintln!("its metrics: filled bytes {filled:?}, ready checkpoints {ready:?}");
-        // The distribution owner pulled the pushed template ahead of any create of it.
+        // The distribution owner pulled the pushed template whole ahead of any create of it: its
+        // first registration pushed it `hot`, which holds it at its head, and the `full` push
+        // made it wanted again.
         let pulled = || lines("a pushed template's pull ended");
         crate::node::until(
-            "the node that did not build the checkpoint pulls the pushed template",
+            "the node that did not build the checkpoint pulls the pushed template whole",
             Duration::from_secs(120),
-            || pulled().iter().any(|line| line.contains("end=Held")),
+            || {
+                pulled()
+                    .iter()
+                    .any(|line| line.contains("level=Full") && line.contains("end=Held"))
+            },
         )
         .map_err(|error| {
             format!(
@@ -382,10 +386,11 @@ fn startup_distributed() -> Outcome {
 }
 
 /// A template distributed `hot` on a cell of two nodes: on real hardware the node that did not
-/// build its startup checkpoint lays it out and warms its memory chain's playback plan into the
-/// sparse cache, cut at `hydration.hot_cap_bytes`, and warms its disk chain's recorded first
-/// reads; its metrics count the hot entries; with the builder drained, a startup restore lands
-/// there.
+/// build its startup checkpoint holds the template at its head, decoding nothing, lays the
+/// checkpoint out and warms its memory chain's playback plan into the sparse cache, cut at
+/// `hydration.hot_cap_bytes`; its metrics count the hot entries; with the builder drained, a
+/// startup restore lands there, maps the template's images from served devices and pulls the
+/// template in the background.
 fn startup_hot() -> Outcome {
     let cell = cell(2, 1)?;
     let (client, template) = prepare_startup(&cell)?;
@@ -408,6 +413,23 @@ fn startup_hot() -> Outcome {
             .ok_or("no node logged the build's recorded reads")?;
         let other = &cell.nodes[1 - built];
         let lines = |what: &str| other.log_lines("control", what);
+        // The distribution owner holds the pushed template at its head: nothing is decoded.
+        crate::node::until(
+            "the node that did not build the checkpoint holds the pushed template at its head",
+            Duration::from_secs(120),
+            || !lines("a pushed template is held at its head").is_empty(),
+        )
+        .map_err(|error| {
+            format!(
+                "{error}; its pulls: {:?} {:?}",
+                lines("a pushed template's pull ended"),
+                lines("a pushed template's pull failed")
+            )
+        })?;
+        eprintln!(
+            "its template pulls: {:?}",
+            lines("a pushed template's pull ended")
+        );
         let warmed = |prefix: &str| {
             lines("a hot fill ended").into_iter().any(|line| {
                 line.contains(&format!("key=\"{prefix}-sha256:"))
@@ -415,12 +437,13 @@ fn startup_hot() -> Outcome {
                     && !line.contains("fetched_bytes=0 ")
             })
         };
-        // The disk chain's prefetch list is the blocks the build's recorder read first: its hot
-        // fill warms them, as the memory chain's warms its recorded order.
+        // The memory chain's prefetch list is the pages the build's recorder read first: its hot
+        // fill warms them. A startup checkpoint's writable disk carries no recorded order, so
+        // nothing is asked of its disk chain's hot fill.
         crate::node::until(
-            "the node that did not build the checkpoint warms its memory and disk chains hot",
+            "the node that did not build the checkpoint warms its memory chain's recorded order hot",
             Duration::from_secs(240),
-            || warmed("hot-memory") && warmed("hot-rootfs"),
+            || warmed("hot-memory"),
         )
         .map_err(|error| {
             format!(
@@ -521,8 +544,32 @@ fn startup_hot() -> Outcome {
         Ok::<_, String>(())
     })?;
     if let Some(restorer) = restorer {
-        let prefaults = cell.nodes[restorer].log_lines("remote", "a memory device's prefault");
+        let node = &cell.nodes[restorer];
+        let prefaults = node.log_lines("remote", "a memory device's prefault");
         eprintln!("the restore's prefaults: {prefaults:?}");
+        // The template held at its head: the restore mapped its images from served devices and
+        // pulls it whole in the background.
+        let background = || {
+            node.log_lines(
+                "control",
+                "a template a restore maps from served devices is pulled in the background",
+            )
+        };
+        crate::node::until(
+            "the restore's template is pulled in the background",
+            Duration::from_secs(120),
+            || !background().is_empty(),
+        )
+        .map_err(|error| {
+            format!(
+                "{error}; its background pulls: {:?}",
+                node.log_lines(
+                    "control",
+                    "a template a restore maps from served devices was not pulled"
+                )
+            )
+        })?;
+        eprintln!("its background pulls: {:?}", background());
     }
     Ok(())
 }
@@ -639,24 +686,47 @@ fn discovery_peer() -> Outcome {
         .position(|node| node.control_log_holds("a startup checkpoint's first reads are recorded"))
         .ok_or("no node logged the build's recorded reads")?;
     let (builder, reader) = (&cell.nodes[built], &cell.nodes[1 - built]);
-    // Hot first: the reader's first reads of the checkpoint find no holder, read the origin and
-    // post an interest, which the cell answers with the builder.
+    // Hot first: the reader's hot fill warms the memory chain's recorded order from the origin.
+    // Its first read of the checkpoint finds no holder and posts an interest, which the cell
+    // answers with the builder.
     distribute("hot")?;
-    let hinted = || reader.log_lines("remote", "the range hints are applied");
+    let hot = || reader.log_lines("control", "a hot fill ended");
+    crate::node::until(
+        "the reader warms the checkpoint's memory chain's recorded order hot",
+        Duration::from_secs(240),
+        || {
+            hot().iter().any(|line| {
+                line.contains("key=\"hot-memory-sha256:")
+                    && !line.contains("ranges=0")
+                    && !line.contains("fetched_bytes=0 ")
+            })
+        },
+    )
+    .map_err(|error| format!("{error}; its hot fills: {:?}", hot()))?;
+    // The holder the reader is hinted is the builder's endpoint.
+    let endpoint = std::fs::read_to_string(builder.root.join("run/remote.peer-endpoint.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|record| record["endpoint"].as_str().map(str::to_owned))
+        .ok_or("the builder states no peer endpoint")?;
+    let hints = || std::fs::read_to_string(reader.root.join("run/remote.range-hints.json")).ok();
     crate::node::until(
         "the reader is hinted the builder for the checkpoint it reads",
         Duration::from_secs(240),
-        || !hinted().is_empty(),
+        || hints().is_some_and(|hints| hints.contains(&endpoint)),
     )
     .map_err(|error| {
         format!(
-            "{error}; its hot fills: {:?}; its interests: {:?}; the builder's inventory: {:?}",
-            reader.log_lines("control", "a hot fill ended"),
+            "{error}; the builder {endpoint}; its hints: {:?}; its interests: {:?}; the builder's inventory: {:?}",
+            hints(),
             std::fs::read_to_string(reader.root.join("run/remote.range-interests.json")).ok(),
             std::fs::read_to_string(builder.root.join("run/remote.provider-inventory.json")).ok(),
         )
     })?;
-    eprintln!("the reader's hints: {:?}", hinted());
+    eprintln!(
+        "the reader's hints: {:?}",
+        reader.log_lines("remote", "the range hints are applied")
+    );
     // Full: the reader fills the memory chain whole, reading the builder before the origin.
     distribute("full")?;
     let fills = || reader.log_lines("control", "a hydration fill ended");
@@ -680,18 +750,6 @@ fn discovery_peer() -> Outcome {
     )
     .map_err(|error| format!("{error}; the reader's fills: {:?}", fills()))?;
     eprintln!("the builder served: {:?}", served());
-    // The holder the reader was hinted is the builder's endpoint.
-    let endpoint = std::fs::read_to_string(builder.root.join("run/remote.peer-endpoint.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-        .and_then(|record| record["endpoint"].as_str().map(str::to_owned))
-        .ok_or("the builder states no peer endpoint")?;
-    let hints = std::fs::read_to_string(reader.root.join("run/remote.range-hints.json"))
-        .map_err(|error| format!("the reader's hints: {error}"))?;
-    ensure!(
-        hints.contains(&endpoint),
-        "the reader's hints name another holder than the builder {endpoint}: {hints}"
-    );
     Ok(())
 }
 
@@ -744,27 +802,29 @@ fn startup_recorded_over(
     client: &agentrun_sdk::Client,
     template: &agentrun_sdk::TemplateName,
 ) -> Outcome {
-    let mut recorded = Vec::new();
-    for document in memory_chains(&cell.root.join("origin").join("objects"))? {
-        let runs = document.prefetch.len();
+    let memories = memory_chains(&cell.root.join("origin").join("objects"))?;
+    for (identity, document) in &memories {
         let pages: u64 = document.prefetch.iter().map(|run| run.pages).sum();
         eprintln!(
-            "a published memory chain of {} pages names {runs} prefetch runs of {pages} pages",
-            document.total_pages()
+            "a published memory chain {identity} of {} pages names {} prefetch runs of {pages} pages",
+            document.total_pages(),
+            document.prefetch.len()
         );
-        recorded.push((runs, pages));
     }
     ensure!(
-        !recorded.is_empty(),
+        !memories.is_empty(),
         "the publication holds no memory chain"
     );
     // The simulated backend serves no memory device: no recorder runs there.
     ensure!(
-        !crate::real::is_real() || recorded.iter().any(|(runs, _)| *runs > 0),
-        "no published memory chain names a recorded order: {recorded:?}"
+        !crate::real::is_real()
+            || memories
+                .iter()
+                .any(|(_, document)| !document.prefetch.is_empty()),
+        "no published memory chain names a recorded order"
     );
-    let disks = disk_chains(&cell.root.join("origin").join("objects"))?;
-    for (identity, document) in &disks {
+    // A startup checkpoint's writable disk carries no recorded order: its disk chain names none.
+    for (identity, document) in disk_chains(&cell.root.join("origin").join("objects"))? {
         let bytes: u64 = document.prefetch.iter().map(|extent| extent.length).sum();
         eprintln!(
             "a published disk chain {identity} of {} bytes over {} layers names {} prefetch ranges of {bytes} bytes",
@@ -781,26 +841,26 @@ fn startup_recorded_over(
                 node.control_log_holds("a startup checkpoint's first reads are recorded")
             })
             .ok_or("no node logged the build's recorded reads")?;
-        // The recorder's root device recorded the blocks its restore read first: the disk chain
-        // it named is published, its prefetch list those blocks.
+        // The recorder's memory device recorded the pages its restore read first: the chain it
+        // named is published, its prefetch list those pages.
         let lines = cell.nodes[built]
             .log_lines("control", "a startup checkpoint's first reads are recorded");
         let named = lines
             .iter()
             .find_map(|line| {
-                let (_, rest) = line.split_once("disk_chain=\"")?;
-                rest.split_once('"').map(|(chain, _)| chain.to_owned())
+                let (_, rest) = line.split_once(" chain=")?;
+                rest.split_whitespace().next().map(str::to_owned)
             })
-            .ok_or_else(|| format!("the recorder named no disk chain: {lines:?}"))?;
-        let (_, published) = disks
+            .ok_or_else(|| format!("the recorder named no memory chain: {lines:?}"))?;
+        let (_, published) = memories
             .iter()
             .find(|(identity, _)| *identity == named)
-            .ok_or_else(|| format!("the recorder's disk chain {named} is not published"))?;
+            .ok_or_else(|| format!("the recorder's memory chain {named} is not published"))?;
+        let pages: u64 = published.prefetch.iter().map(|run| run.pages).sum();
         ensure!(
-            !published.prefetch.is_empty() && published.lowers.len() > 1,
-            "the recorder's disk chain {named} names {} prefetch ranges over {} layers",
-            published.prefetch.len(),
-            published.lowers.len()
+            !published.prefetch.is_empty() && pages > 0,
+            "the recorder's memory chain {named} names {} prefetch runs of {pages} pages",
+            published.prefetch.len()
         );
         let name = &cell.nodes[built].setup.name;
         let answer = crate::rest::evacuate(cell, name, 30)?;
@@ -856,14 +916,14 @@ fn startup_recorded_over(
     })
 }
 
-/// The memory chain documents among the objects under `dir`.
+/// The memory chain documents among the objects under `dir`, each with its identity.
 fn memory_chains(
     dir: &std::path::Path,
-) -> Result<Vec<agentrun_artifact_format::MemoryChainDocument>, String> {
+) -> Result<Vec<(String, agentrun_artifact_format::MemoryChainDocument)>, String> {
     chain_documents(dir, |bytes| {
         agentrun_artifact_format::MemoryChainDocument::decode(bytes)
             .ok()
-            .map(|document| document.document().clone())
+            .map(|document| (document.identity().to_string(), document.document().clone()))
     })
 }
 

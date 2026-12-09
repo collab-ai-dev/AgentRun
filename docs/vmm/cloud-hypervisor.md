@@ -45,18 +45,19 @@ no thread.
 
 | Required features | Desktop features (macOS) |
 |---|---|
-| `mapped_memory_chain`, `direct_memory_snapshot`, `memory_layers`, `written_pages_from_dirty_log`, `cold_memory_layers`, `net_tx_rate_limit`, `vcpu_cgroup`, `virtio_mem_whole_region`, `rate_limit_update`, `tap_mac_refused`, `memory_read_advice`, `restore_memory_runs`, `restore_owned_net_queues`, `restore_clock_continues`, `vm_ahead`, `threads_ahead`, `restore_irq_routes_at_once`, `memory_rounds`, `cold_memory_rounds` (the local COW engine is a build feature, `local-cow`, not a listed string) | `pci_bar_window_move`, `pci_bar_window_restore`, `display_framebuffer`, `virtio_input` |
+| `mapped_memory_chain`, `direct_memory_snapshot`, `memory_layers`, `written_pages_from_dirty_log`, `cold_memory_layers`, `net_tx_rate_limit`, `vcpu_cgroup`, `virtio_mem_whole_region`, `rate_limit_update`, `tap_mac_refused`, `memory_read_advice`, `restore_memory_runs`, `restore_owned_net_queues`, `restore_clock_continues`, `vm_ahead`, `threads_ahead`, `restore_irq_routes_at_once`, `memory_rounds`, `cold_memory_rounds`, `memory_skip_zero` (the local COW engine is a build feature, `local-cow`, not a listed string) | `pci_bar_window_move`, `pci_bar_window_restore`, `display_framebuffer`, `virtio_input` |
 
 ## The calls the node makes
 
 | Operation | Calls, in order |
 |---|---|
-| Stock | Spawn; wait for the API socket (15 s); `PUT vmm.create-vm-ahead {nested: false, smt: false}`; `PUT vmm.threads-ahead {vcpus: 1, block: 1 or 2, net: 1, net_ctl: 1, vsock: 1, rng: 1, balloon: 1 where one is wanted}` |
+| Stock | Spawn, with its own `vms/<backend id>` and its `capture/` in every delta root ([vmm/jail.md](jail.md#filesystem-ruleset)); wait for the API socket (15 s); `PUT vmm.create-vm-ahead {nested: false, smt: false}`; `PUT vmm.threads-ahead {vcpus: 1, block: 1 or 2, net: 1, net_ctl: 1, vsock: 1, rng: 1, balloon: 1 where one is wanted}` |
 | Boot | Raise `memory.max`; for a resizable VM write the `vcpus/` child's `cpu.max`, then `PUT vm.vcpu-cgroup` with its descriptor; lay out the root, tools and drives; `PUT vm.create` (`cpus` with the CPU profile file where a template applies, `kvm_hyperv` for Windows, `max_phys_bits`; `memory`; `payload`; `serial {mode: Null}`, `console {mode: Off}`; `vsock {cid: 3}`; `balloon {size: 0, deflate_on_oom: true, free_page_reporting: true}` where the launch has one and reporting is on; display and input for a desktop; `disks`: the root, the tools at its slot, the lowers and data disks, writable ones with `num_queues` and `queue_size: 128` and the optimal I/O size; `pmem`; `fs`); for each NIC `PUT vm.add-net` with its queue descriptor; `PUT vm.boot`; move the vsock and pointer sockets and remove the staging directory |
 | Restore | Raise `memory.max`; `PUT vm.vcpu-cgroup`; lay out the disks; stage `restore/` ([Restore request](#restore-request)) and make it readable by the VMMs' group; lay out the memory layers; in a burst `PUT vm.memory-read-advice {advice: random}`; `PUT vm.restore` ([Restore request](#restore-request); descriptors: the NIC queues, the run table, the layers newest first, the pagemap last; timeout the larger of 10 s and the memory at 64 MiB/s); move the sockets and redraw a desktop; `PUT vm.add-fs` for each filesystem mount. The guest runs at `PUT vm.resume` |
 | Pause, resume | `PUT vm.pause` (on failure `vm.info` must read Paused); `PUT vm.resume` |
-| Snapshot | `PUT vm.pause`; `PUT vm.snapshot {destination_url, memory_layer_offset?, memory_zero_base?}` with the layer's (and the pagemap's) descriptors; `PUT vm.local-cow-update` (seal or switch); `PUT vm.written-pages {source: dirty_log}` where it applies; `PUT vm.resume` (the rest is built after). Rounds use `PUT vm.memory-round` |
+| Snapshot | `PUT vm.pause`; `PUT vm.snapshot {destination_url, memory_layer_offset?, memory_zero_base?, memory_skip_zero?}` (`memory_skip_zero` only for an image) with the layer's (and the pagemap's) descriptors; `PUT vm.local-cow-update` (seal or switch); `PUT vm.written-pages {source: dirty_log}` where it applies; `PUT vm.resume` (the rest is built after). Rounds use `PUT vm.memory-round` |
 | Resize | `PUT vm.resize {desired_ram}` (boot memory plus the plugged size, in bytes), skipped where `vm.info` already asks for it; poll `GET vm.info`; `PUT vm.rate-limit {id (root, data disk or NIC), rate_limiter_config or {}}` |
+| Resize proofs (node start) | vCPU resize: no call (the binary's `vcpu_cgroup`, Linux 6.0, and a scratch leaf with a threaded `vcpus` child, [vmm/host-qualification.md](host-qualification.md#feature-matrix)). Memory: in a VMM spawned as a fixed VM's, `PUT vm.create` (1 vCPU, 128 MiB, `hotplug_method: VirtioMem`, `hotplug_size` 128 MiB, no disk, `memhp_default_state=online_movable`, a root the kernel waits for); `PUT vm.boot`; `PUT vm.resize {desired_ram: 256 MiB}` and `GET vm.info` polled every 5 ms until `memory_actual_size` holds the step (10 s for the boot and 5 s); `PUT vm.resize {desired_ram: 128 MiB}` and `vm.info` polled within 5 s; `SIGKILL` |
 | Hot-plug | `PUT vm.add-fs` (sockets lent); `PUT vm.remove-device {id}` (a `404` counts as done), then poll until the device is gone, within the API readiness bound |
 | Reconnect I/O | `GET vmm.ping` |
 | End | `SIGKILL`; there is no shutdown call |
@@ -88,12 +89,22 @@ drive files. It never copies: a memory file can be gigabytes. A file that cannot
 
 3. It rewrites `config.json` for this VM: `fs` becomes empty; `vsock.socket` becomes this VMM's own directory plus the vsock
 socket's name; a desktop guest's framebuffer and pointer sockets move the same way; `cpus.profile` becomes this node's
-profile file, and a checkpoint and a node that disagree on having a profile refuse the restore; the tools drive's path
+profile file, and a checkpoint and a node that disagree on having a profile refuse the restore (the VMM saves `"Host"`, or
+no profile, where none applied, else `{"File": <path>}`; any other shape refuses); the tools drive's path
 moves to the slot of the guest's boot; the root disk's path, `image_type`, `direct` and `backing_files` follow this node's
 layout of the chain, after the saved engine is checked; each data drive moves the same way; and the disk limit of the
 root and of each writable disk, and the egress limit of each NIC, are written whole.
 
 4. It writes the file atomically and sends `vm.restore` with `source_url` naming `restore/`.
+
+**Capture staging.** Upstream makes each file of a snapshot (`config.json`, `state.json`, and `memory-ranges` where no
+layer is lent) with `create_new`, so the node can neither make it first nor link one in. The VMM makes them in `capture/`
+of the VM's delta directory, the one directory its ruleset lets it make files in, on the checkpoint's filesystem: a
+checkpoint on another filesystem, or a checkpoint directory no hold name derives from, refuses the capture before the
+pause. The node lends `capture/`, emptied, to the VMM's account for the `vm.snapshot` alone and takes it back to user 0
+before it moves anything; each file then moves into the checkpoint by a rename and only where it is regular, has one link
+and is the VMM account's, else the capture fails and what moved is removed; each moved file becomes user 0's and anything
+else the VMM made there is removed ([vmm/jail.md](jail.md#run-directory)).
 
 Descriptor order: each NIC's queue, then the run table, then the N layers newest first, then the pagemap. The VMM answers 400
 to a request that names an option with `resume: true` or with a mode its row refuses
@@ -115,7 +126,7 @@ TAP the jail reuses for the next guest.
 
 | Item | Specification |
 |---|---|
-| API | `DiskConfig.image_type: "LocalCow"`; the disk config the node sends: `{"id": "rootfs", "path": ..., "readonly": false, "direct": false, "guest_block_size": 4096, "image_type": "LocalCow", "backing_files": true}`. `readonly`, `direct=true` and disabled `io_uring` are refused: the delta's header chooses direct I/O. |
+| API | `DiskConfig.image_type: "LocalCow"`; the disk config the node sends: `{"id": "rootfs", "path": ..., "readonly": false, "direct": false, "guest_block_size": 4096, "image_type": "LocalCow", "backing_files": true, "sparse": true}`. `readonly`, `direct=true` and disabled `io_uring` are refused: the delta's header chooses direct I/O. A read-only raw image is sent with `"sparse": false`: it takes no discard, and the VMM's probe of it would only warn. |
 | Queues | One engine per queue over one shared image; ring depth 1 to 128; 128 pending slots per queue (a full set answers `WouldBlock`); requests above 64 MiB refused; a read marks its guest ranges dirty |
 | Submission | Every drain of a virtqueue ends with a dispatch of the engine, even after an error, so accepted requests progress and data, flush and zero requests are admitted in guest order |
 | Engine failure | A ring completion error sets a failed flag and fabricates no completion (the kernel may still hold the buffers); the next pause's metadata sync fails "Local COW I/O failed", so the pause fails ([Pause failure](#pause-failure)) |
@@ -138,9 +149,9 @@ The running cut keeps upstream's pause bounds: it waits up to 30 s for the drain
 | A confined restore's pagemap | `PUT vm.restore` takes `pagemap: true` (requires `memory_restore_mode: CopyOnWrite`, `resume: false`) and the VMM's `/proc/<pid>/pagemap` as the **last** descriptor, opened by the node with `CAP_SYS_ADMIN` lowered. The VMM validates it on the VMM thread: map one anonymous page; its entry must have neither `PRESENT` (bit 63) nor `SWAPPED` (bit 62); write `0xA5`; its entry's `PRESENT |
 | `PAGEMAP_SCAN` | The pagemap's private ranges come from `PAGEMAP_SCAN` (Linux 6.7), else from reading entries 131072 at a time; found ranges join over gaps of at most 8 pages, **none** when the memory is chained |
 | Dirty log after a capture | `PUT vm.written-pages {"source": "dirty_log"}` with no descriptor: the VM must be paused and stays paused; shared memory and a VM with no copy-on-write or zero source are refused; all or nothing; from then on a layer capture takes each slot's KVM log ORed with the region bitmap taken and cleared atomically; pages outside the restore's saved ranges fail the capture ("the guest wrote pages outside the memory its restore saved"); any failure gives every taken page back |
-| Cold private guest | `vm.snapshot` with `memory_layer_offset` and `memory_zero_base: true` lends two descriptors, the layer then the VMM's pagemap: the VMM installs a zero baseline over its private anonymous RAM and captures present and swapped pages but the zero page into the layer; the node then starts the dirty log |
+| Cold private guest | `vm.snapshot` with `memory_layer_offset` and `memory_zero_base: true` lends two descriptors, the layer then the VMM's pagemap: the VMM installs a zero baseline over its private anonymous RAM and captures present and swapped pages but the zero page into the layer; the node then starts the dirty log. With `memory_skip_zero: true` (only with `memory_zero_base` at `memory_layer_offset` 0, else 400) the node asserts the layer is a new image whose holes read as zero; it sends it for an image only, never for a layer, whose hole means the page beneath. The capture then fails before it installs the baseline if the file holds data where the memory goes or cannot tell its holes (`SEEK_DATA`); it reads each page it would write once, in memory, up to its first byte that is not zero, and leaves a page that reads as zero a hole, such as one the guest wrote zeros to (a page the guest never touched maps the host's zero page on that read and allocates nothing); it writes each run of the other pages as before: direct, page-aligned, at most 16 MiB a write |
 | Never clone | A whole capture of a guest restored copy-on-write writes all guest memory; no `FICLONERANGE`, no clone of the restore source; the seccomp rule for it is removed |
-| Features | `cold_memory_layers`, `written_pages_from_dirty_log` |
+| Features | `cold_memory_layers`, `written_pages_from_dirty_log`, `memory_skip_zero` |
 
 ## Memory device restore
 
@@ -148,7 +159,7 @@ The running cut keeps upstream's pause bounds: it waits up to 30 s for the drain
 |---|---|
 | API | `vm.restore` takes `memory_chained: true` (requires `pagemap: true`) |
 | Behavior | The memory file is sized with the block device size query, not `fstat`; a chained pagemap joins no gap between private pages, so a capture never faults remote pages while the guest is paused |
-| Staging | The node stages the memory device read-only as `memory-ranges` in the VM's directory |
+| Staging | The node stages the memory device read-only as `memory-ranges` in `restore/`: where it runs as user 0, a node of the device, user 0's and readable by the restoring VMM's own group alone (`0440`), where the ruleset lets the VMM ask its size; else a symbolic link to the device |
 | Feature | `mapped_memory_chain` |
 
 ## Bounded direct memory writes
@@ -179,6 +190,11 @@ The running cut keeps upstream's pause bounds: it waits up to 30 s for the drain
 | Take | Start the dirty log on the first round; take and clear the log and the device bitmaps; on the first round add the pagemap's private ranges; fail if logged bytes fall outside the saved ranges; sort and merge runs; write the set |
 | Set format | Pairs of (u64 LE offset in the memory file, u64 LE length) |
 | Copy | The VMM copies no page; the node reads them from the VMM with `process_vm_readv` at `host + offset` |
+| Journal | The node makes each set in the VM's journal, `<run dir>/rounds/NNNNNNNN.set` (`0700`, the node's alone; the VMM writes only the descriptor it is lent), so the sets outlive the rounds' own directories and an adoption finds them; a journal an adoption cannot read refuses it |
+| Who takes rounds | A guest whose dirty log runs from a baseline: its boot's private memory (a zero baseline) or a copy-on-write source. Shared memory, or a guest restored by a copy, is captured whole and takes none |
+| The stop after rounds | A held capture while sets are held is the rest of them, whatever form the node asked ([node/memory/capture.md](../node/memory/capture.md#the-stop-after-rounds)): before the pause the node makes `memory-ranges` in the checkpoint new and sparse at the saved memory's size; with the guest paused it takes the last set (`{"verb": "take"}`) and copies its pages into that file at their offsets through the page cache (the saved ranges must equal the file's size), then `vm.snapshot {memory_layer_offset: 0}` lends the file with no baseline and no `memory_skip_zero`, so the VMM adds only the pages its log took after the set. The manifest says form `diff` and the rounds taken before the stop; the node writes no owned runs beside the file, so the encode reads its data runs, the VMM's pages among them |
+| Rollback | `resume_held` of a diff, with the guest still paused, writes the file's data runs (whole pages) into the journal as one more set and gives every held set back; a VM that cannot take them back does not run, and its checkpoint restores it. A failed capture after rounds gives the rounds back the same way (the diff's runs first where the snapshot was asked): no capture stands on them |
+| Restore | A checkpoint whose memory is a diff restores only over its rounds' chain: a restore that maps the checkpoint's own file (an image of it, or the base of layers) is refused before a VMM is taken |
 | Failure | A failure before the set is written gives the pages back; once written, the set is the only record, and the node must give it back on a later failure |
 | Features | `memory_rounds`, `cold_memory_rounds` |
 
@@ -188,6 +204,7 @@ The running cut keeps upstream's pause bounds: it waits up to 30 s for the drain
 |---|---|
 | API | `PUT vm.vcpu-cgroup` with no body and exactly one descriptor: `cgroup.threads` of a threaded cgroup, open for writing; handled on the HTTP thread with no VM; a second loan answers 400 |
 | Behavior | Each vCPU thread, after `sched_setaffinity` and before its seccomp filter and its first `KVM_RUN`, writes `0` to the descriptor. A failed move stops that vCPU before any guest instruction; the node treats the VM as failed and ends it. |
+| Proof | None with a VM: a node offers resizable VMs where the binary lists the feature, the host kernel moves a thread by writing `0` (Linux 6.0), and a leaf of its tree takes a threaded child with the `cpu` controller ([vmm/host-qualification.md](host-qualification.md#feature-matrix)). A host where the move still fails fails that VM's boot, restore or resize, not the node |
 | Feature | `vcpu_cgroup` |
 
 ## Rate limits

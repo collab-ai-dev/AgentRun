@@ -60,6 +60,7 @@ fn root_spec(system: &Path) -> RootfsBackingSpec {
         boot_hint: Vec::new(),
         held_base: None,
         lowers: Vec::new(),
+        image_reads: None,
         device_root: None,
     }
 }

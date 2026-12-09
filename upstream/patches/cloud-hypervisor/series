@@ -33,3 +33,5 @@
 0032-virtio-devices-vsock-config-reads-and-RX-buffers-as-.patch
 0033-vmm-a-bochs-display-compatible-framebuffer-that-the-.patch
 0034-vmm-virtio-input-tablets-and-mice-fed-from-host-data.patch
+0035-vmm-a-capture-into-a-new-image-leaves-zero-pages-as-.patch
+0036-vmm-a-local-COW-disk-s-backing-files-draw-no-warning.patch

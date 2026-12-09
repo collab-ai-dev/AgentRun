@@ -84,6 +84,17 @@ pub fn hydration_dirs(
     }
 }
 
+/// The sparse chunk cache's directory: `remote_block.sparse_cache_dir`, else
+/// `remote_memory.sparse_cache_dir`, which shares it, else `<system_dir>/sparse-chunks`.
+pub fn sparse_cache_dir(configuration: &NodeConfiguration) -> PathBuf {
+    configuration
+        .remote_block
+        .sparse_cache_dir
+        .clone()
+        .or_else(|| configuration.remote_memory.sparse_cache_dir.clone())
+        .unwrap_or_else(|| configuration.node.system_dir.join("sparse-chunks"))
+}
+
 /// The process's start time in clock ticks since boot, field 22 of a `/proc/<pid>/stat` text.
 pub fn start_time_of(stat: &str) -> Option<u64> {
     // The command name may hold spaces and parentheses: fields count from its last `)`.
@@ -266,6 +277,7 @@ pub fn composition(
         start_time,
         hydration_dirs: hydration_dirs(configuration, settings),
         artifact_root: configuration.artifact_root(),
+        sparse_cache_dir: sparse_cache_dir(configuration),
         origin: configuration
             .artifact_storage
             .origin

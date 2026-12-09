@@ -535,9 +535,20 @@ impl PublishedReader {
                         .collect(),
                     memory: served_memory,
                     disks: Vec::new(),
+                    // The template's images are named where the start learns the template.
+                    images: Vec::new(),
+                    image_reads: root.image_reads.map(|object| {
+                        agentrun_node_channel::records::backing::ImageReadsRef {
+                            digest: object.name.to_string(),
+                            size: object.size,
+                        }
+                    }),
                 }),
                 holes,
                 toolkits,
+                image_reads: root
+                    .image_reads
+                    .map(|object| (object, object_key(root, object.name))),
                 holds: Some((
                     ObjectDigest::from_bytes(*asked.manifest.as_bytes()),
                     root.referenced()

@@ -249,7 +249,10 @@ process with a KVM VM exits only once the kernel has torn the VM down, and proce
 `discover` lists the backend's run directories under `vms/`, skips pool stock (a `pool.json` with no
 `owner.json`), and reports each VM whose owner claim matches its process (pid, start ticks, network
 namespace inode) and each live API socket with no valid claim, for quarantine. `adopt` checks the
-claim, the I/O engine and the tracking mode again, and opens a pidfd. A restarted node takes a copy of
+claim, the I/O engine and the tracking mode again, and opens a pidfd. It then asks the VMM where its
+VM stands, within one control request (Firecracker's instance state, Cloud Hypervisor's `vm.info`):
+a running VM is adopted running, a paused one suspended; a VMM that does not answer, or a VM in any
+other state, is refused. A restarted node takes a copy of
 each TAP queue back from the running VMM with `pidfd_getfd`. A node's start removes the run directory
 of each VM whose VMM is gone and retires its empty cgroup leaf.
 

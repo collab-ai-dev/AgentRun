@@ -1,8 +1,9 @@
 //! The restore, the captures, the rounds and the resize of a Cloud Hypervisor VM.
 
 use std::fs::{self, File, OpenOptions};
+use std::io::Write;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -14,6 +15,7 @@ use agentrun_chains::round_owned::ROUND_MEMORY_FILE;
 use agentrun_chains::writer::Writer;
 use agentrun_cow::{DriveUpdate, RunTable};
 use agentrun_error::{BoxError, Disposition};
+use agentrun_vmm_driver::jail::capture_dir::{self, CAPTURE_DIR};
 use agentrun_vmm_driver::jail::cgroup::owed_share;
 use agentrun_vmm_driver::timeouts::RESIZE_POLL;
 use agentrun_vmm_driver::{
@@ -33,7 +35,7 @@ use crate::api::model::{
     RateLimitBody, ReadAdvice, ResizeBody, RoundVerb, SavedRange, WrittenPagesBody,
     WrittenPagesSource,
 };
-use crate::capture;
+use crate::capture::{self, MemoryPlan};
 use crate::driver::{Inner, delta_dir_of};
 use crate::error::backend_error;
 use crate::manifest::{
@@ -63,15 +65,25 @@ pub struct LocalCowUpdater<'a> {
     api: &'a ApiClient,
     id: String,
     deadline: Instant,
+    /// The VMM's account (user, group), which a new writer is given to before the VMM is
+    /// switched to it; `None` where the VMM runs as this process's own user.
+    owner: Option<(u32, u32)>,
 }
 
 impl<'a> LocalCowUpdater<'a> {
-    /// An updater of the drive `id` of the VMM behind `api`, bounded by `deadline`.
-    pub fn new(api: &'a ApiClient, id: impl Into<String>, deadline: Instant) -> Self {
+    /// An updater of the drive `id` of the VMM behind `api`, bounded by `deadline`, whose VMM
+    /// runs as `owner`.
+    pub fn new(
+        api: &'a ApiClient,
+        id: impl Into<String>,
+        deadline: Instant,
+        owner: Option<(u32, u32)>,
+    ) -> Self {
         LocalCowUpdater {
             api,
             id: id.into(),
             deadline,
+            owner,
         }
     }
 }
@@ -80,7 +92,22 @@ impl DriveUpdater for LocalCowUpdater<'_> {
     fn update(&mut self, update: &DriveUpdate) -> std::result::Result<(), BoxError> {
         let body = match update {
             DriveUpdate::Seal => LocalCowUpdate::seal(&self.id),
-            DriveUpdate::Switch { child } => LocalCowUpdate::switch(&self.id, child),
+            DriveUpdate::Switch { child } => {
+                // The VMM opens its new writer to read and write it, as its own account.
+                if let Some((uid, gid)) = self.owner {
+                    std::os::unix::fs::chown(child, Some(uid), Some(gid)).map_err(|error| {
+                        BoxError::new(DriverError::io(
+                            "vm.local-cow-update",
+                            Disposition::NotApplied,
+                            std::io::Error::new(
+                                error.kind(),
+                                format!("give {}: {error}", child.display()),
+                            ),
+                        ))
+                    })?;
+                }
+                LocalCowUpdate::switch(&self.id, child)
+            }
             DriveUpdate::Unseal => {
                 return Err(BoxError::new(DriverError::unsupported(
                     "vm.local-cow-update",
@@ -122,18 +149,49 @@ fn chain_failed(
     move |error| backend_error(operation, disposition, error)
 }
 
-/// The memory a checkpoint's manifest records: its form, and the node-local writer a layer
-/// was written into.
+/// The memory a checkpoint's manifest records: its form, the node-local writer a layer was
+/// written into, and the rounds a diff stands on.
 struct Memory {
     form: MemoryForm,
     node_local: Option<String>,
+    rounds: u32,
 }
 
-fn hold_name(dir: &Path) -> String {
-    dir.file_name()
-        .map(|name| name.to_string_lossy().into_owned())
+/// One set the VMM wrote into the journal: the round's number, the saved ranges it answered,
+/// and the set's runs.
+struct TakenSet {
+    number: u32,
+    ranges: Vec<SavedRange>,
+    runs: Vec<rounds::SetRun>,
+}
+
+impl TakenSet {
+    /// The bytes of the image the saved ranges lay out end to end.
+    fn image_bytes(&self) -> u64 {
+        self.ranges
+            .iter()
+            .map(|range| range.length)
+            .fold(0u64, u64::saturating_add)
+    }
+}
+
+/// The hold a capture into `dir` seals into: the checkpoint's own name, also where `dir` is the
+/// node's staging directory for it, so the node's hold finds the drives this capture cut. A
+/// directory no hold name derives from is refused before anything stops: a capture sealed
+/// under another name would be one no hold finds.
+fn hold_name(dir: &Path, operation: &'static str) -> Result<String> {
+    agentrun_chains::names::hold_of_checkpoint(dir)
         .filter(|name| !name.is_empty() && !name.starts_with('.'))
-        .unwrap_or_else(|| "capture".to_string())
+        .ok_or_else(|| {
+            DriverError::failed(
+                operation,
+                Disposition::NotApplied,
+                format!(
+                    "no hold name derives from the checkpoint directory {}",
+                    dir.display()
+                ),
+            )
+        })
 }
 
 fn list_files(dir: &Path) -> std::io::Result<Vec<CapturedFile>> {
@@ -153,6 +211,15 @@ fn list_files(dir: &Path) -> std::io::Result<Vec<CapturedFile>> {
 }
 
 impl Inner {
+    /// The VMM's account, where this process can give it files (it runs as user 0).
+    fn vmm_owner(&self, vm: &ChVm) -> Result<Option<(u32, u32)>> {
+        if !rustix::process::geteuid().is_root() {
+            return Ok(None);
+        }
+        let account = self.config.account.account(vm.process.pid())?;
+        Ok(Some((account.uid, account.gid)))
+    }
+
     // ---- restore
 
     /// Reads a checkpoint's manifest and checks that this node restores it: its format, its CPU
@@ -179,6 +246,17 @@ impl Inner {
         let asked = start.description;
         check_start(self, start)?;
         let manifest = self.validate_snapshot(request.checkpoint)?;
+        // A diff holds only the pages written since its rounds' last set: it restores only over
+        // their chain, never as an image or a base of its own. Refused before any VMM is taken.
+        if MemoryForm::from(manifest.memory_form) == MemoryForm::Diff
+            && diff_as_base(request.checkpoint, &request.memory)
+        {
+            return Err(DriverError::unsupported(
+                "restore",
+                "a memory diff restores only over the chain of its rounds: its own file \
+                 would answer zeros for every page it does not hold",
+            ));
+        }
         let saved = &manifest.spec;
         if let Some(axis) = manifest
             .shape
@@ -314,7 +392,7 @@ impl Inner {
             _ => (None, Vec::new()),
         };
         let burst = self.advice.begin(local_files);
-        let mut taken = self.take(&description)?;
+        let mut taken = self.take(&description, start.process)?;
         let result = (|| -> Result<PreparedRestore> {
             let owner = self.prepare(
                 &taken,
@@ -323,8 +401,11 @@ impl Inner {
                 memory_state.clone(),
                 start.deadline,
             )?;
-            let delta_dir =
-                delta_dir_of(&description).unwrap_or_else(|| taken.run_dir.path().to_path_buf());
+            // Staged in the VM's delta directory, in the checkpoint's shard, so every link stays
+            // on one filesystem; the run directory only where the VM has none.
+            let delta_dir = self
+                .vm_delta_dir(taken.backend_id, &description)
+                .unwrap_or_else(|| taken.run_dir.path().to_path_buf());
             let run_dir = taken.run_dir.path().to_path_buf();
             let layout = description.layout();
             let rewrite = ConfigRewrite {
@@ -359,7 +440,28 @@ impl Inner {
                     })
                     .collect(),
             };
+            // The VMM, in its own account, reads the checkpoint's files the node holds.
+            let root = rustix::process::geteuid().is_root();
+            let group = root.then_some(self.config.account.group_gid);
+            // A memory device is opened through a node of its own in the staged checkpoint,
+            // where the jail lets the VMM ask its size; the VM's memory is read by this VMM's
+            // own group alone.
+            let staged = match staged {
+                StagedMemory::Linked(device) if chained_device && root => {
+                    let own = self.config.account.account(taken.spawned.process.pid())?;
+                    StagedMemory::Device(device, own.gid)
+                }
+                other => other,
+            };
             let source = staging::stage(request.checkpoint, &delta_dir, staged, &rewrite)?;
+            if let Err(error) = staging::share_staged(&source, staged, group) {
+                staging::unstage(&source);
+                return Err(DriverError::io(
+                    "the staged checkpoint",
+                    Disposition::NotApplied,
+                    error,
+                ));
+            }
             let outcome = (|| -> Result<bool> {
                 let pagemap: Option<OwnedFd> = if private {
                     Some(
@@ -504,11 +606,19 @@ impl Inner {
     }
 
     /// A capture: the pause, the snapshot (into upstream's memory file, an image over a zero
-    /// baseline, or the guest's memory writer: [`crate::capture`]), each writable drive sealed
-    /// (or cut where the guest runs on), the dirty log started where the VM ran on pagemap or
-    /// now holds a zero baseline, the manifest, and the resume where the guest runs on. A
-    /// failure after the pause resumes the guest: `still_running`, or `indeterminate` where the
-    /// resume fails.
+    /// baseline, the guest's memory writer, or the diff of the rest of a handoff's rounds:
+    /// [`crate::capture`]), each writable drive sealed (or cut where the guest runs on), the
+    /// dirty log started where the VM ran on pagemap or now holds a zero baseline, the manifest,
+    /// and the resume where the guest runs on. A failure after the pause resumes the guest:
+    /// `still_running`, or `indeterminate` where the resume fails. A failed capture after rounds
+    /// gives the rounds back: no capture stands on them.
+    ///
+    /// The VMM makes the snapshot's files in `capture/` of the VM's delta directory, lent to its
+    /// account for the `vm.snapshot` alone; the node takes the directory back before it moves
+    /// each file into the checkpoint, and keeps a file only where it is regular, has one link and
+    /// is the VMM's ([`capture_dir::take`]). A VM with no delta directory, a checkpoint on
+    /// another filesystem than it, or a checkpoint directory no hold name derives from, is
+    /// refused before the pause.
     pub(crate) fn capture(
         &self,
         vm: &ChVm,
@@ -527,16 +637,77 @@ impl Inner {
             }
         }
         let description = vm.description();
-        let plan = {
+        // A held capture while rounds are held is the rest of them; the rounds it stands on are
+        // those taken before it, not the set it takes itself.
+        let (plan, rounds) = {
             let record = vm.record.lock();
-            capture::plan(
+            let held = record.rounds.held().len();
+            let after_rounds = form == CaptureForm::Held && held > 0;
+            let plan = capture::plan(
                 request.memory,
                 capture::booted_cold(&record.manifest),
                 capture::shared_memory(&description),
                 record.manifest.written_pages,
-            )
+                after_rounds,
+            );
+            (plan, u32::try_from(held).unwrap_or(u32::MAX))
+        };
+        let plan = plan.map_err(|reason| DriverError::unsupported(operation, reason))?;
+        let rounds = if plan == MemoryPlan::RestOfRounds {
+            rounds
+        } else {
+            0
+        };
+        let captured = self.capture_planned(vm, request, form, description, plan, rounds);
+        if plan == MemoryPlan::RestOfRounds
+            && let Err(error) = &captured
+            && error.disposition() != Disposition::Gone
+            && let Err(given) = self.give_back_rounds(vm)
+        {
+            tracing::warn!(%error, %given, "a failed capture after rounds did not give them back; the next capture does");
         }
-        .map_err(|reason| DriverError::unsupported(operation, reason))?;
+        captured
+    }
+
+    /// The capture of [`Inner::capture`] once its memory is planned (`plan`), over the `rounds`
+    /// a diff stands on.
+    fn capture_planned(
+        &self,
+        vm: &ChVm,
+        request: &CaptureRequest<'_>,
+        form: CaptureForm,
+        description: VmDescription,
+        plan: MemoryPlan,
+        rounds: u32,
+    ) -> Result<Capture> {
+        let operation = form.operation();
+        let hold = hold_name(request.dir, operation)?;
+        // The VMM makes the capture's files in its delta directory's `capture/`, on the
+        // checkpoint's filesystem, so each moves into the checkpoint by a rename; both are
+        // checked before the guest stops.
+        let Some(delta_dir) = self.vm_delta_dir(vm.backend_id, &description) else {
+            return Err(DriverError::failed(
+                operation,
+                Disposition::NotApplied,
+                "the VM has no delta directory for its VMM to make a capture's files in",
+            ));
+        };
+        let staging = delta_dir.join(CAPTURE_DIR);
+        let same = capture_dir::make(&staging)
+            .and_then(|()| capture_dir::same_filesystem(&staging, request.dir))
+            .map_err(|error| DriverError::io(operation, Disposition::NotApplied, error))?;
+        if !same {
+            return Err(DriverError::failed(
+                operation,
+                Disposition::NotApplied,
+                format!(
+                    "the checkpoint directory {} is not on the filesystem of the VM's delta \
+                     directory {}",
+                    request.dir.display(),
+                    delta_dir.display()
+                ),
+            ));
+        }
         let drives = self.chain_drives(vm, &description, operation)?;
         if form == CaptureForm::Resumes {
             for (_, drive) in &drives {
@@ -560,10 +731,35 @@ impl Inner {
             capture::saved_memory_bytes(&description),
         )
         .map_err(|error| DriverError::io(operation, Disposition::NotApplied, error))?;
+        // The staging directory is lent to the VMM's account for this request alone: it makes
+        // the capture's files there (each with `create_new`), and nowhere else.
+        let owner = match self.vmm_owner(vm) {
+            Ok(owner) => owner,
+            Err(error) => {
+                if let Some(target) = target.as_ref().filter(|target| target.own) {
+                    let _ = fs::remove_file(&target.path);
+                }
+                return Err(error);
+            }
+        };
+        let made_by = owner.map_or_else(|| rustix::process::geteuid().as_raw(), |(uid, _)| uid);
+        if let Err(error) = capture_dir::lend(&staging, owner) {
+            if let Some(target) = target.as_ref().filter(|target| target.own) {
+                let _ = fs::remove_file(&target.path);
+            }
+            let _ = capture_dir::take_back(&staging, owner);
+            return Err(DriverError::io(
+                "the capture's staging directory",
+                Disposition::NotApplied,
+                error,
+            ));
+        }
         let discard = |target: &Option<capture::MemoryTarget>| {
             if let Some(target) = target.as_ref().filter(|target| target.own) {
                 let _ = fs::remove_file(&target.path);
             }
+            let _ = capture_dir::take_back(&staging, owner);
+            let _ = capture_dir::clear(&staging);
         };
         let pagemap = if target.is_some() && plan.zero_base() {
             match self.host.open_pagemap(vm.process.pid()) {
@@ -585,23 +781,56 @@ impl Inner {
             discard(&target);
             return Err(error);
         }
+        // The snapshot was asked: a diff may hold pages the VMM took out of its dirty log.
+        let mut asked = false;
         let stop = (|| -> Result<Vec<CapturedDisk>> {
             let deadline =
                 Instant::now() + self.config.timeouts.snapshot(description.memory_bytes());
-            let body = capture::snapshot_body(request.dir, plan, target.as_ref());
+            // The rest of the rounds: the last set, taken with the guest stopped, into the
+            // diff through the page cache, as every round's copy; the VMM's snapshot then adds
+            // only what its log took after that set.
+            if plan == MemoryPlan::RestOfRounds {
+                let Some(diff) = target.as_ref() else {
+                    return Err(DriverError::failed(
+                        operation,
+                        Disposition::StillRunning,
+                        "the rest of the rounds has no diff to write",
+                    ));
+                };
+                self.take_last_set(
+                    vm,
+                    &diff.file,
+                    capture::saved_memory_bytes(&description),
+                    deadline,
+                    operation,
+                )?;
+            }
+            let body = capture::snapshot_body(&staging, plan, target.as_ref());
             let mut lent: Vec<BorrowedFd<'_>> =
                 target.iter().map(|target| target.file.as_fd()).collect();
             lent.extend(pagemap.as_ref().map(OwnedFd::as_fd));
-            vm.api
-                .put(endpoint::SNAPSHOT, &body, &lent, deadline)
+            asked = true;
+            let snapshot = vm.api.put(endpoint::SNAPSHOT, &body, &lent, deadline);
+            // Taken back before anything moves: what the node checks of a file is what it moves.
+            capture_dir::take_back(&staging, owner)
+                .map_err(|error| DriverError::io(operation, Disposition::StillRunning, error))?;
+            snapshot
                 .map_err(|error| error.into_driver("vm.snapshot", Disposition::StillRunning))?;
-            let hold = hold_name(request.dir);
+            capture_dir::take(
+                &staging,
+                request.dir,
+                &capture::made_files(target.is_some()),
+                made_by,
+                owner.is_some(),
+            )
+            .map_err(|error| DriverError::io(operation, Disposition::StillRunning, error))?;
             let mut disks = Vec::with_capacity(drives.len());
             for (slot, drive) in &drives {
                 let mut updater = LocalCowUpdater::new(
                     &vm.api,
                     slot.drive_id(),
                     Instant::now() + DRIVE_UPDATE_BOUND + self.config.timeouts.control,
+                    owner,
                 );
                 match form {
                     CaptureForm::Resumes => {
@@ -633,6 +862,7 @@ impl Inner {
                     .as_ref()
                     .filter(|target| !target.own)
                     .map(|target| target.path.to_string_lossy().into_owned()),
+                rounds,
             };
             self.write_sandbox_manifest(vm, &description, request, form, &drives, &memory)?;
             Ok(disks)
@@ -641,6 +871,15 @@ impl Inner {
         let disks = match stop {
             Ok(disks) => disks,
             Err(error) => {
+                // The pages the snapshot may have taken out of the dirty log go back with the
+                // rounds before the diff that holds them goes.
+                if plan == MemoryPlan::RestOfRounds
+                    && asked
+                    && let Some(diff) = target.as_ref()
+                    && let Err(held) = self.hold_diff(vm, &diff.path, operation)
+                {
+                    tracing::warn!(%held, "a failed capture's diff could not be held for its give back");
+                }
                 discard(&target);
                 if was_suspended {
                     return Err(error);
@@ -724,6 +963,8 @@ impl Inner {
         drives: &[(DriveSlot, Drive)],
         memory: &Memory,
     ) -> Result<()> {
+        // Derived before the capture stopped anything, so it answers here.
+        let hold = hold_name(request.dir, form.operation())?;
         let owner = vm.manifest();
         let spec = description.spec();
         let mut writable_disks = Vec::new();
@@ -731,7 +972,7 @@ impl Inner {
         let mut scratch = Vec::new();
         for (slot, drive) in drives {
             let name = if form == CaptureForm::Resumes {
-                sealed_name(&hold_name(request.dir), drive.index(), None)
+                sealed_name(&hold, drive.index(), None)
             } else {
                 drive.writer_name().unwrap_or_default()
             };
@@ -783,12 +1024,12 @@ impl Inner {
             format_key: self.format_key.clone(),
             template: owner.template.clone(),
             agent_version: spec.tools.agent_wire.to_string(),
-            snapshot_dir: hold_name(request.dir),
+            snapshot_dir: hold,
             shape: CompatibilityShape::of(description),
             rootfs_backing,
             writable_disks,
             scratch,
-            rounds: vm.record.lock().rounds.taken(),
+            rounds: memory.rounds,
             memory_form: MemoryFormText::from(memory.form),
             node_local: memory.node_local.clone(),
             remote_base: false,
@@ -861,9 +1102,13 @@ impl Inner {
         }
     }
 
-    /// Runs a held VM again: gives back its rounds, moves each drive the capture sealed to a new
-    /// child over its sealed writer (the VMM unseals no writer), unpauses, and removes the
-    /// checkpoint. A VM that cannot take its pages back answers `not_applied` and does not run.
+    /// Runs a held VM again: gives back every round's set and the pages a held capture after
+    /// rounds took into its diff (its data runs, as one more set), while the guest is stopped
+    /// (the checkpoint removed below holds them, so a guest run again without them would have
+    /// its next capture miss them); moves each drive the capture sealed to a new child over its
+    /// sealed writer (the VMM unseals no writer), unpauses, and removes the checkpoint. A VM
+    /// that cannot take its pages back answers `not_applied` and does not run: its checkpoint,
+    /// which holds them all, restores it.
     pub(crate) fn resume_held(&self, vm: &ChVm, capture: &Capture) -> Result<()> {
         if vm.phase() != VmPhase::Held {
             return Err(DriverError::failed(
@@ -872,11 +1117,19 @@ impl Inner {
                 format!("the VM is {:?}", vm.phase()),
             ));
         }
+        if capture.memory == MemoryForm::Diff {
+            self.hold_diff(
+                vm,
+                &capture.dir.join(crate::restore::MEMORY_FILE),
+                "resume_held",
+            )?;
+        }
         if !vm.record.lock().rounds.held().is_empty() {
             self.give_back_rounds(vm)
                 .map_err(|error| retag(error, Disposition::NotApplied))?;
         }
         let description = vm.description();
+        let owner = self.vmm_owner(vm)?;
         for (slot, drive) in self.chain_drives(vm, &description, "resume_held")? {
             let writer = drive
                 .writer_name()
@@ -892,6 +1145,7 @@ impl Inner {
                 &vm.api,
                 slot.drive_id(),
                 Instant::now() + DRIVE_UPDATE_BOUND + self.config.timeouts.control,
+                owner,
             );
             if let Err(error) = updater.update(&DriveUpdate::Switch {
                 child: dir.join(&child),
@@ -938,6 +1192,7 @@ impl Inner {
             &vm.api,
             slot.drive_id(),
             Instant::now() + DRIVE_UPDATE_BOUND + self.config.timeouts.control,
+            self.vmm_owner(vm)?,
         );
         let cut = Cut::run(&drive, &sealed, true, &mut updater)
             .map_err(chain_failed("cut_root", Disposition::Indeterminate))?;
@@ -962,41 +1217,10 @@ impl Inner {
 
     // ---- rounds
 
-    /// Takes one round: the VMM writes the set and answers its saved ranges; the node copies each
-    /// run from the VMM's memory into the round directory's memory file at its offset.
+    /// Takes one round: the VMM writes the set into the journal and answers its saved ranges;
+    /// the node copies each run from the VMM's memory into the round directory's memory file at
+    /// its offset.
     pub(crate) fn take_round(&self, vm: &ChVm, request: &RoundRequest<'_>) -> Result<Round> {
-        let (number, first, booted_cold, written) = {
-            let record = vm.record.lock();
-            (
-                record.rounds.taken() + 1,
-                record.rounds.first(),
-                capture::booted_cold(&record.manifest),
-                record.manifest.written_pages,
-            )
-        };
-        // The VMM moves to the dirty log at its first round; the record commits first. A cold
-        // guest whose log runs already holds its zero baseline and lends no pagemap.
-        let cold = first && booted_cold && written != Some(WrittenPages::DirtyLog);
-        if cold || written == Some(WrittenPages::Pagemap) {
-            self.write_manifest(vm, |m| m.written_pages = Some(WrittenPages::DirtyLog))
-                .map_err(|error| retag(error, Disposition::NotApplied))?;
-        }
-        let set_path = request.dir.join(rounds::set_name(number));
-        let set = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&set_path)
-            .map_err(|error| DriverError::io("take_round", Disposition::NotApplied, error))?;
-        let pagemap = if cold {
-            Some(self.host.open_pagemap(vm.process.pid()).map_err(|error| {
-                DriverError::io("the VMM's pagemap", Disposition::NotApplied, error)
-            })?)
-        } else {
-            None
-        };
-        let mut fds = vec![set.as_fd()];
-        fds.extend(pagemap.as_ref().map(OwnedFd::as_fd));
         let deadline = Instant::now()
             + self
                 .config
@@ -1008,6 +1232,69 @@ impl Inner {
                         .saturating_duration_since(Instant::now())
                         .max(self.config.timeouts.control),
                 );
+        let set = self.take_set(vm, deadline, "take_round")?;
+        // The node encodes the round from its file, the image's length (the saved ranges end
+        // to end), each copied page at its offset.
+        let memory = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(request.dir.join(ROUND_MEMORY_FILE))
+            .and_then(|memory| memory.set_len(set.image_bytes()).map(|()| memory))
+            .map_err(|error| DriverError::io("take_round", Disposition::Indeterminate, error))?;
+        let owned = self.copy_set(vm, &set, &memory, "take_round")?;
+        // What the copy wrote, so the encode needs no filesystem that shows holes.
+        owned
+            .write(request.dir)
+            .map_err(|error| DriverError::io("take_round", Disposition::Indeterminate, error))?;
+        Ok(Round {
+            number: set.number,
+            pages: rounds::pages(&set.runs),
+        })
+    }
+
+    /// Takes one set: the VMM moves to the dirty log at its first round (the record commits
+    /// first; a cold guest whose log does not run yet lends its pagemap for its zero baseline),
+    /// writes the runs written since the last set into a new set of the journal, which the VM's
+    /// rounds hold from then on, and answers its saved ranges.
+    fn take_set(&self, vm: &ChVm, deadline: Instant, operation: &'static str) -> Result<TakenSet> {
+        let (number, first, booted_cold, written, name) = {
+            let mut record = vm.record.lock();
+            let booted_cold = capture::booted_cold(&record.manifest);
+            (
+                record.rounds.taken() + 1,
+                record.rounds.first(),
+                booted_cold,
+                record.manifest.written_pages,
+                record.rounds.next_set_name(),
+            )
+        };
+        // A cold guest whose log runs already holds its zero baseline and lends no pagemap.
+        let cold = first && booted_cold && written != Some(WrittenPages::DirtyLog);
+        if cold || written == Some(WrittenPages::Pagemap) {
+            self.write_manifest(vm, |m| m.written_pages = Some(WrittenPages::DirtyLog))
+                .map_err(|error| retag(error, Disposition::NotApplied))?;
+        }
+        let set_path = rounds::journal(vm.run_dir.path())
+            .map(|journal| journal.join(&name))
+            .map_err(|error| DriverError::io(operation, Disposition::NotApplied, error))?;
+        let set = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&set_path)
+            .map_err(|error| DriverError::io(operation, Disposition::NotApplied, error))?;
+        let pagemap = if cold {
+            Some(self.host.open_pagemap(vm.process.pid()).map_err(|error| {
+                let _ = fs::remove_file(&set_path);
+                DriverError::io("the VMM's pagemap", Disposition::NotApplied, error)
+            })?)
+        } else {
+            None
+        };
+        let mut fds = vec![set.as_fd()];
+        fds.extend(pagemap.as_ref().map(OwnedFd::as_fd));
         let body = MemoryRoundBody {
             verb: RoundVerb::Take,
             memory_zero_base: cold,
@@ -1028,27 +1315,30 @@ impl Inner {
                     } else {
                         let _ = fs::remove_file(&set_path);
                     }
-                    return Err(self.failed_call(vm, "take_round", error));
+                    return Err(self.failed_call(vm, operation, error));
                 }
             };
         vm.record.lock().rounds.took(set_path.clone());
         let bytes = fs::read(&set_path)
-            .map_err(|error| DriverError::io("take_round", Disposition::Indeterminate, error))?;
+            .map_err(|error| DriverError::io(operation, Disposition::Indeterminate, error))?;
         let runs = rounds::decode_set(&bytes)?;
-        let pieces = rounds::plan_copy(&ranges, &runs)?;
-        // The node encodes the round from its file, the image's length (the saved ranges end
-        // to end), each copied page at its offset.
-        let image = ranges
-            .iter()
-            .map(|range| range.length)
-            .fold(0u64, u64::saturating_add);
-        let memory = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(request.dir.join(ROUND_MEMORY_FILE))
-            .and_then(|memory| memory.set_len(image).map(|()| memory))
-            .map_err(|error| DriverError::io("take_round", Disposition::Indeterminate, error))?;
+        Ok(TakenSet {
+            number,
+            ranges,
+            runs,
+        })
+    }
+
+    /// Copies a set's runs from the VMM's memory into `into` at their offsets; answers the runs
+    /// it wrote.
+    fn copy_set(
+        &self,
+        vm: &ChVm,
+        set: &TakenSet,
+        into: &File,
+        operation: &'static str,
+    ) -> Result<agentrun_chains::round_owned::OwnedRuns> {
+        let pieces = rounds::plan_copy(&set.ranges, &set.runs)?;
         let mut buf = vec![0u8; ROUND_COPY_CHUNK];
         let mut owned = agentrun_chains::round_owned::OwnedRuns::new();
         for piece in pieces {
@@ -1060,21 +1350,63 @@ impl Inner {
                 let chunk = &mut buf[..len];
                 self.host
                     .read_process_memory(vm.process.pid(), piece.host + done, chunk)
-                    .and_then(|()| memory.write_all_at(chunk, piece.offset + done))
+                    .and_then(|()| into.write_all_at(chunk, piece.offset + done))
                     .map_err(|error| {
-                        DriverError::io("take_round", Disposition::Indeterminate, error)
+                        DriverError::io(operation, Disposition::Indeterminate, error)
                     })?;
                 done += len as u64;
             }
         }
-        // What the copy wrote, so the encode needs no filesystem that shows holes.
-        owned
-            .write(request.dir)
-            .map_err(|error| DriverError::io("take_round", Disposition::Indeterminate, error))?;
-        Ok(Round {
-            number,
-            pages: rounds::pages(&runs),
-        })
+        Ok(owned)
+    }
+
+    /// The last set of a handoff's rounds, taken with the guest stopped into the diff `into` of
+    /// `bytes` (the saved ranges end to end), through the page cache, as every round's copy.
+    fn take_last_set(
+        &self,
+        vm: &ChVm,
+        into: &File,
+        bytes: u64,
+        deadline: Instant,
+        operation: &'static str,
+    ) -> Result<()> {
+        let set = self.take_set(vm, deadline, operation)?;
+        if set.image_bytes() != bytes {
+            return Err(DriverError::failed(
+                operation,
+                Disposition::StillRunning,
+                format!(
+                    "the rounds' saved ranges hold {} bytes and the capture's memory {bytes}",
+                    set.image_bytes()
+                ),
+            ));
+        }
+        self.copy_set(vm, &set, into, operation).map(drop)
+    }
+
+    /// Holds the data runs of a capture's diff at `path` as one more set of the journal, given
+    /// back with the rounds: the pages the capture took out of the dirty log, the last set's and
+    /// the VMM's own.
+    fn hold_diff(&self, vm: &ChVm, path: &Path, operation: &'static str) -> Result<()> {
+        let file = File::open(path)
+            .map_err(|error| DriverError::io(operation, Disposition::NotApplied, error))?;
+        let runs = rounds::runs_of_file(&file, operation)?;
+        let name = vm.record.lock().rounds.next_set_name();
+        let set_path = rounds::journal(vm.run_dir.path())
+            .map(|journal| journal.join(name))
+            .map_err(|error| DriverError::io(operation, Disposition::NotApplied, error))?;
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&set_path)
+            .and_then(|mut set| set.write_all(&rounds::encode_set(&runs)))
+            .map_err(|error| {
+                let _ = fs::remove_file(&set_path);
+                DriverError::io(operation, Disposition::NotApplied, error)
+            })?;
+        vm.record.lock().rounds.hold(set_path);
+        Ok(())
     }
 
     /// Gives every held set back, oldest first; a failure keeps the sets not given back.
@@ -1340,6 +1672,23 @@ pub(crate) fn retag(error: DriverError, disposition: Disposition) -> DriverError
 
 fn check_start(inner: &Inner, start: &agentrun_vmm_driver::StartRequest<'_>) -> Result<()> {
     inner.preflight(start)
+}
+
+/// Whether a restore of the checkpoint `dir` maps its own memory file as the base of `memory`:
+/// an image of it, or the base layers lie over. A device, or another file (an image of the
+/// whole chain), is not.
+fn diff_as_base(dir: &Path, memory: &MemorySource<'_>) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let base = match memory {
+        MemorySource::LocalImage { path, .. } => *path,
+        MemorySource::Layers { base, .. } => *base,
+        MemorySource::Device { .. } | MemorySource::Pager { .. } => return false,
+    };
+    let identity = |path: &Path| fs::metadata(path).ok().map(|meta| (meta.dev(), meta.ino()));
+    match identity(&dir.join(crate::restore::MEMORY_FILE)) {
+        Some(own) => identity(base) == Some(own),
+        None => false,
+    }
 }
 
 /// What a restore's steps before its answer leave.

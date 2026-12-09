@@ -72,7 +72,7 @@ pub enum HostCapability {
     FirecrackerMemoryHotplug,
     /// A VM unplugs a 128 MiB memory step.
     FirecrackerMemoryUnplug,
-    /// Two harvests of written pages on a probe VM.
+    /// One harvest of written pages on a probe VM.
     FirecrackerRounds,
     /// The rounds proof with `PAGEMAP_SCAN`, and a paused VM's start of the dirty log.
     FirecrackerPagemap,
@@ -459,7 +459,7 @@ impl HostCapability {
                 CONTROL,
                 auto("rounds"),
                 None,
-                "two harvests on a probe VM",
+                "one harvest on a probe VM",
                 "a running migration stops its guest once, with no rounds",
                 Proof,
             ),

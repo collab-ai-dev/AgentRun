@@ -172,12 +172,20 @@ passes; one a previous control process left goes with its root's `merging/` at t
 
 ### Lower images
 
-A checkpoint that recorded its lowers as pmem restores on a node that does not hold a lower
-decoded: the node maps the served read-only device of that image as the pmem backing, and asks for
-the decode in the background. The VMM sizes a pmem backing by seeking to its end, so a block device
-serves as well as a file ([vmm/firecracker.md](../../vmm/firecracker.md#pmem-size)). A lower read
-that fails, or passes `remote_read.guest_read_deadline_secs`, ends the VM; a pause waits up to that
-deadline. A node that holds neither the decode nor the objects reads them through the device.
+A checkpoint restores on a node that does not hold a lower decoded: the node maps the served
+read-only device of that image, which every guest of the image on the node shares
+([contracts/node-channels.md](../../contracts/node-channels.md#records-carried-as-json)), in the transport the
+checkpoint recorded, and asks for the decode in the background. A pmem lower maps the device as the
+pmem backing only where the VMM maps a served device as pmem (proved at its start); elsewhere a
+pmem checkpoint is refused, retryable, until the decode lands. A drive lower maps the device as the
+drive. A restore of a published checkpoint over a template the node does not hold fetches only the
+tools image it pins before the restore, where the node serves roots, the start allows `served` and
+its VMM maps the node's transport over a served device; the template's pull runs in the background
+and later starts map its decoded files. Otherwise the pull lands first, within the start's budget.
+The VMM sizes a pmem backing by seeking to its end, so a block device serves as well as a file
+([vmm/firecracker.md](../../vmm/firecracker.md#pmem-size)). A lower read that fails, or passes
+`remote_read.guest_read_deadline_secs`, ends the VM; a pause waits up to that deadline. A node that
+holds neither the decode nor the objects reads them through the device.
 
 A startup build whose guest maps its images directly boots them as pmem devices or fails: over the
 serving devices where its VMM maps a served device as pmem, otherwise over the images it fills and

@@ -112,6 +112,7 @@ dependencies = [
  "agentrun-image-builder",
  "agentrun-internal-api",
  "agentrun-metrics",
+ "agentrun-net",
  "agentrun-node",
  "agentrun-node-config",
  "agentrun-node-store",
@@ -451,6 +452,7 @@ dependencies = [
  "tokio-stream",
  "tonic",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -1052,6 +1054,7 @@ dependencies = [
  "agentrun-node-config",
  "agentrun-node-store",
  "agentrun-publication",
+ "agentrun-remote-reads",
  "agentrun-vmm-driver",
  "agentrun-vmm-ir",
  "ahash",

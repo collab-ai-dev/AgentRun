@@ -6,6 +6,7 @@
 mod support;
 
 use std::fs::{self, File};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -13,7 +14,7 @@ use std::time::{Duration, Instant};
 use agentrun_chains::writer::{Writer, WriterOptions, is_sealed};
 use agentrun_cow::delta::ParentKind;
 use agentrun_domain::{SandboxLimits, Size, TokenRate};
-use agentrun_identity::{OperationId, SandboxId};
+use agentrun_identity::{BackendId, OperationId, SandboxId};
 use agentrun_vmm_cloud_hypervisor::features::{BUILD_FEATURES, BinaryVersion, REQUIRED_FEATURES};
 use agentrun_vmm_cloud_hypervisor::host::VmmProcess;
 use agentrun_vmm_cloud_hypervisor::{ChVm, CloudHypervisorConfig, CloudHypervisorDriver, VmPhase};
@@ -30,8 +31,8 @@ use agentrun_vmm_driver::{
 };
 use agentrun_vmm_ir::test_support::{linux_spec, networked_spec, resizable_spec};
 use agentrun_vmm_ir::{
-    FsAttachment, HostPath, KvmAbiClass, OWNER_MANIFEST_FILE, OwnerClaim, OwnerKey, RestoreMode,
-    VmDescription, VmSpec,
+    FsAttachment, HostPath, JailNetwork, JailShape, KvmAbiClass, OWNER_MANIFEST_FILE, OwnerClaim,
+    OwnerKey, RestoreMode, VmDescription, VmSpec,
 };
 use serde_json::{Value, json};
 use support::{FakeHost, Reply};
@@ -133,6 +134,11 @@ impl Node {
         self.path("chain").display().to_string()
     }
 
+    /// The VMM `id`'s own directory of the delta root, made at its spawn.
+    fn own_dir(&self, id: BackendId) -> PathBuf {
+        self.path("delta").join("vms").join(id.to_string())
+    }
+
     fn description(&self, spec: VmSpec) -> VmDescription {
         let mut spec = spec;
         spec.cpu_template = self.driver.templates().pinned;
@@ -146,24 +152,28 @@ impl Node {
     }
 
     fn make_writer(&self) {
-        let chain = self.path("chain");
-        if chain.join("drive-0.cow").exists() {
-            return;
-        }
-        let base = chain.join("drive-0.base");
-        File::create(&base).unwrap().set_len(1 << 30).unwrap();
-        Writer::create(
-            &chain,
-            "drive-0.cow",
-            ParentKind::RawFile,
-            "drive-0.base",
-            1 << 30,
-            WriterOptions {
-                allocate_ahead: 0,
-                ..WriterOptions::default()
-            },
+        make_writer_in(&self.path("chain"));
+    }
+
+    /// Takes a VMM as a start does before it lays its disks out (the stocked one where the stock
+    /// has one), and lays a Linux guest's root writer out in that VMM's own delta directory.
+    fn take_linux(&self) -> (BackendId, VmDescription) {
+        let id = self
+            .driver
+            .take_process(
+                op(),
+                JailShape::new(JailNetwork::Isolated, false),
+                &[],
+                Instant::now() + Duration::from_secs(10),
+            )
+            .unwrap()
+            .expect("a delta root names a VMM's own directory");
+        let chain = self.own_dir(id);
+        make_writer_in(&chain);
+        (
+            id,
+            self.description(linux_spec(&chain.display().to_string()).unwrap()),
         )
-        .unwrap();
     }
 
     fn claim(&self) -> OwnerClaim {
@@ -177,11 +187,23 @@ impl Node {
     }
 
     fn create(&self, description: &VmDescription) -> Result<ChVm, DriverError> {
+        self.create_in(description, None)
+    }
+
+    /// A create in the process a start took.
+    fn create_in(
+        &self,
+        description: &VmDescription,
+        process: Option<BackendId>,
+    ) -> Result<ChVm, DriverError> {
         let claim = self.claim();
         self.driver.create(
             op(),
             CreateRequest {
-                start: start(description, &claim, NetworkAttachment::None),
+                start: StartRequest {
+                    process,
+                    ..start(description, &claim, NetworkAttachment::None)
+                },
                 kernel: None,
                 boot_args: "console=off reboot=k panic=1 root=/dev/vda rw",
                 boot_line: agentrun_vmm_driver::BootLine::default(),
@@ -194,6 +216,28 @@ impl Node {
         fs::create_dir_all(&dir).unwrap();
         dir
     }
+}
+
+/// A sparse root base and its writer in `chain`, once.
+fn make_writer_in(chain: &Path) {
+    if chain.join("drive-0.cow").exists() {
+        return;
+    }
+    fs::create_dir_all(chain).unwrap();
+    let base = chain.join("drive-0.base");
+    File::create(&base).unwrap().set_len(1 << 30).unwrap();
+    Writer::create(
+        chain,
+        "drive-0.cow",
+        ParentKind::RawFile,
+        "drive-0.base",
+        1 << 30,
+        WriterOptions {
+            allocate_ahead: 0,
+            ..WriterOptions::default()
+        },
+    )
+    .unwrap();
 }
 
 fn sandbox() -> SandboxId {
@@ -261,7 +305,7 @@ fn a_boot_creates_boots_and_moves_its_sockets() {
     assert_eq!(config["rng"]["src"], "/dev/urandom");
     let cmdline = config["payload"]["cmdline"].as_str().unwrap();
     assert!(
-        cmdline.starts_with("console=off reboot=k panic=1 root=/dev/vda rw "),
+        cmdline.starts_with("console=off reboot=k panic=1 root=/dev/vda ro init=/agentrun/init "),
         "{cmdline}"
     );
     assert!(
@@ -296,11 +340,14 @@ fn a_boot_creates_boots_and_moves_its_sockets() {
     assert_eq!(disks[0]["image_type"], "Raw");
     assert_eq!(disks[0]["num_queues"], 1);
     assert_eq!(disks[0]["queue_size"], 128);
+    // A read-only image takes no discard; a writable disk gives back what its guest discards.
+    assert_eq!(disks[0]["sparse"], false);
     assert_eq!(disks[1]["id"], "d1");
     assert_eq!(disks[1]["image_type"], "LocalCow");
     assert_eq!(disks[1]["readonly"], false);
     assert_eq!(disks[1]["direct"], false);
     assert_eq!(disks[1]["backing_files"], true);
+    assert_eq!(disks[1]["sparse"], true);
     // A writable disk's queues: `disk_queues` (4), at most one per boot vCPU.
     let vcpus = config["cpus"]["boot_vcpus"].as_u64().unwrap();
     assert_eq!(disks[1]["num_queues"], 4.min(vcpus));
@@ -414,6 +461,10 @@ fn a_resizable_vm_is_refused_on_a_host_that_proved_no_vcpu_cgroup() {
     let error = node.create(&description).unwrap_err();
     assert_eq!(error.disposition(), Disposition::NotApplied);
     assert!(node.host.processes.lock().is_empty(), "nothing was spawned");
+    // Once the start-up proofs prove it, the same VM starts: the proofs are read at each start.
+    node.driver.set_proofs(agentrun_vmm_ir::HostProofs::ALL);
+    let vm = node.create(&description).unwrap();
+    assert_eq!(api(&node, &vm).endpoints()[0], "vm.vcpu-cgroup");
 }
 
 #[test]
@@ -440,12 +491,13 @@ fn start_failures_carry_their_dispositions() {
     // The leaf's limit cannot be written: the VMM is ended, not_applied.
     let stocked = node.driver.refill_once();
     assert_eq!(stocked, 1);
+    let (id, description) = node.take_linux();
     node.host
         .last()
         .leaf
         .fail_memory_max
         .store(true, Ordering::Release);
-    let error = node.create(&description).unwrap_err();
+    let error = node.create_in(&description, Some(id)).unwrap_err();
     assert_eq!(error.disposition(), Disposition::NotApplied);
     assert!(node.host.last().process.exit().status().is_some());
 }
@@ -453,27 +505,27 @@ fn start_failures_carry_their_dispositions() {
 #[test]
 fn a_create_whose_vmm_survives_its_kill_is_indeterminate() {
     let node = node();
-    let description = node.linux();
     assert_eq!(node.driver.refill_once(), 1);
+    let (id, description) = node.take_linux();
     let unit = node.host.last();
     unit.process
         .api
         .script("vm.boot", Reply::Status(500, "boot".into()));
     unit.process.survives_kill.store(true, Ordering::Release);
-    let error = node.create(&description).unwrap_err();
+    let error = node.create_in(&description, Some(id)).unwrap_err();
     assert_eq!(error.disposition(), Disposition::Indeterminate);
 }
 
 #[test]
 fn an_unanswered_create_is_ended_and_not_applied() {
     let node = node();
-    let description = node.linux();
     assert_eq!(node.driver.refill_once(), 1);
+    let (id, description) = node.take_linux();
     let unit = node.host.last();
     unit.process
         .api
         .script("vm.create", Reply::Hang(Duration::from_millis(600)));
-    let error = node.create(&description).unwrap_err();
+    let error = node.create_in(&description, Some(id)).unwrap_err();
     assert_eq!(error.disposition(), Disposition::NotApplied);
     assert!(error.to_string().contains("create"), "{error}");
     let vms = node.path("sys").join("vms");
@@ -501,9 +553,21 @@ fn a_stocked_vmm_is_prepared_ahead_and_taken_by_a_create() {
         json!({"vcpus": 1, "block": 2, "net": 1, "net_ctl": 1, "vsock": 1, "rng": 1, "balloon": 1})
     );
     assert_eq!(node.driver.stock_ready(), 1);
+    // A create that knows only its chain directory gets a VMM spawned for it: a stocked VMM's
+    // ruleset reaches no directory but its own.
     let spawned = node.host.processes.lock().len();
-    let description = node.linux();
-    let vm = node.create(&description).unwrap();
+    let inline = node.create(&node.linux()).unwrap();
+    assert_ne!(inline.pid(), unit.process.pid);
+    assert_eq!(node.host.processes.lock().len(), spawned + 1);
+    assert_eq!(node.driver.stock_ready(), 1);
+    node.driver.kill(op(), inline).unwrap();
+    // A start that takes its process before it lays its disks out takes the stocked one, whose
+    // own directory, with its `capture/`, the VM is laid out in.
+    let spawned = node.host.processes.lock().len();
+    let (id, description) = node.take_linux();
+    assert_eq!(node.driver.stock_ready(), 0);
+    assert!(node.own_dir(id).join("capture").is_dir());
+    let vm = node.create_in(&description, Some(id)).unwrap();
     assert_eq!(
         vm.pid(),
         unit.process.pid,
@@ -511,7 +575,88 @@ fn a_stocked_vmm_is_prepared_ahead_and_taken_by_a_create() {
     );
     assert_eq!(node.host.processes.lock().len(), spawned);
     assert!(!vm.run_dir().join("pool.json").exists());
-    assert_eq!(node.driver.stock_ready(), 0);
+    // The VMM taken from the stock captures as a spawned one does: into its VM's staging
+    // directory, its files moved into the checkpoint.
+    let capture = snapshot_of(&node, &vm, "stocked", MemoryForm::Image);
+    let dir = node.path("checkpoints").join("stocked");
+    assert!(dir.join("config.json").is_file());
+    assert!(dir.join("state.json").is_file());
+    assert!(capture.files.iter().any(|f| f.name == "memory-ranges"));
+    assert_eq!(
+        fs::read_dir(node.own_dir(id).join("capture"))
+            .unwrap()
+            .count(),
+        0
+    );
+    assert_eq!(vm.phase(), VmPhase::Running);
+    // The directory the VM is laid out in is the VM's: the node removes it with the VM, and
+    // the VMM's end leaves it.
+    node.driver.kill(op(), vm).unwrap();
+    assert!(node.own_dir(id).join("drive-0.cow").is_file());
+}
+
+#[test]
+fn a_taken_vmm_given_back_or_never_claimed_takes_its_own_directories_with_it() {
+    let node = node_with(|config| {
+        config.ruleset.delta_roots = vec![
+            config.ruleset.delta_roots[0].clone(),
+            config.ruleset.delta_roots[0].with_file_name("delta-2"),
+        ]
+    });
+    let shape = JailShape::new(JailNetwork::Isolated, false);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    // A VMM spawned before its VM is known has its own directory in every root.
+    let id = node
+        .driver
+        .take_process(op(), shape, &[], deadline)
+        .unwrap()
+        .unwrap();
+    let own = [
+        node.own_dir(id),
+        node.path("delta-2").join("vms").join(id.to_string()),
+    ];
+    for dir in &own {
+        assert!(dir.join("capture").is_dir(), "{}", dir.display());
+    }
+    node.driver.give_back_process(op(), id);
+    for dir in &own {
+        assert!(!dir.exists(), "{}", dir.display());
+    }
+    // A start that claims it keeps the directory its VM is laid out in, and the others go.
+    let id = node
+        .driver
+        .take_process(op(), shape, &[], deadline)
+        .unwrap()
+        .unwrap();
+    let second = node.path("delta-2").join("vms").join(id.to_string());
+    make_writer_in(&second);
+    let description = node.description(linux_spec(&second.display().to_string()).unwrap());
+    let vm = node.create_in(&description, Some(id)).unwrap();
+    assert!(!node.own_dir(id).exists());
+    assert!(second.join("capture").is_dir());
+    node.driver.kill(op(), vm).unwrap();
+    // A VM laid out anywhere else is refused: the process it took is ended with its
+    // directories.
+    let id = node
+        .driver
+        .take_process(op(), shape, &[], deadline)
+        .unwrap()
+        .unwrap();
+    let error = node.create_in(&node.linux(), Some(id)).unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied);
+    assert!(!node.own_dir(id).exists());
+    // A process no start took is refused.
+    let error = node.create_in(&node.linux(), Some(id)).unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied);
+    // No delta root: no VMM is taken ahead.
+    let rootless = node_with(|config| config.ruleset.delta_roots.clear());
+    assert_eq!(
+        rootless
+            .driver
+            .take_process(op(), shape, &[], deadline)
+            .unwrap(),
+        None
+    );
 }
 
 #[test]
@@ -528,6 +673,13 @@ fn a_restarted_node_ends_the_stock_its_predecessor_left() {
     assert!(unit.process.exit().status().is_some());
     assert_eq!(
         fs::read_dir(node.path("sys").join("vms")).unwrap().count(),
+        0
+    );
+    // Its own delta directory went with it.
+    assert_eq!(
+        fs::read_dir(node.path("delta").join("vms"))
+            .unwrap()
+            .count(),
         0
     );
 }
@@ -682,16 +834,27 @@ fn a_snapshot_pauses_captures_cuts_and_resumes() {
             "vm.resume"
         ]
     );
-    // A booted guest's image: a layer at offset 0 over a zero baseline, then the dirty log.
+    // A booted guest's image: a layer at offset 0 over a zero baseline, then the dirty log. The
+    // VMM writes its files where its jail lets it make them, `capture/` of the VM's delta
+    // directory; they move into the checkpoint.
+    let staging = node.path("chain").join("capture");
+    assert!(dir.join("config.json").is_file());
+    assert!(dir.join("state.json").is_file());
+    assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
     assert_eq!(
         body(&api, "vm.snapshot"),
         json!({
-            "destination_url": format!("file://{}", dir.display()),
+            "destination_url": format!("file://{}", staging.display()),
             "memory_layer_offset": 0,
             "memory_zero_base": true,
+            "memory_skip_zero": true,
         })
     );
     assert_eq!(api.calls("vm.snapshot")[0].fds.len(), 2);
+    assert!(
+        api.with_state(|s| s.skipped_zero),
+        "a new image leaves its zero pages holes"
+    );
     assert_eq!(
         body(&api, "vm.written-pages"),
         json!({"source": "dirty_log"})
@@ -772,6 +935,75 @@ fn a_capture_that_fails_after_the_pause_resumes_the_guest() {
     assert_eq!(api.requests().len(), calls);
 }
 
+#[test]
+fn a_capture_refuses_what_its_vmm_left_in_the_staging_directory() {
+    let node = node();
+    let vm = node.create(&node.linux()).unwrap();
+    let api = api(&node, &vm);
+    // The VMM makes a link where its state belongs: the capture fails whole, still running,
+    // and nothing it made stays in the checkpoint or the staging directory.
+    let staging = node.path("chain").join("capture");
+    api.with_state(|state| {
+        state.snapshot_link = Some(("state.json".into(), "/etc/hostname".into()))
+    });
+    let dir = node.capture_dir("linked");
+    let error = node
+        .driver
+        .snapshot(
+            op(),
+            &vm,
+            CaptureRequest {
+                dir: &dir,
+                memory: MemoryForm::Image,
+                deadline: Instant::now() + Duration::from_secs(10),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(error.disposition(), Disposition::StillRunning);
+    assert!(!dir.join("state.json").exists());
+    assert!(!dir.join("config.json").exists());
+    assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
+    assert_eq!(vm.phase(), VmPhase::Running);
+}
+
+#[test]
+fn a_capture_into_a_staging_directory_seals_under_its_checkpoint_s_name() {
+    let node = node();
+    let vm = node.create(&node.linux()).unwrap();
+    let dir = node.capture_dir(".snap.tmp");
+    snapshot_of(&node, &vm, ".snap.tmp", MemoryForm::Image);
+    assert!(node.path("chain").join("snap.d0.cow").exists());
+    assert!(!node.path("chain").join("capture.d0.cow").exists());
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.join("sandbox-manifest.json")).unwrap()).unwrap();
+    assert_eq!(manifest["snapshot_dir"], "snap");
+    // A directory no hold name derives from is refused before the guest stops: nothing is
+    // sealed under a name no hold finds.
+    let api = api(&node, &vm);
+    let before = api.endpoints().len();
+    let odd = node.capture_dir(".odd");
+    let error = node
+        .driver
+        .snapshot(
+            op(),
+            &vm,
+            CaptureRequest {
+                dir: &odd,
+                memory: MemoryForm::Image,
+                deadline: Instant::now() + Duration::from_secs(10),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied);
+    assert_eq!(
+        api.endpoints().len(),
+        before,
+        "nothing was asked of the VMM"
+    );
+    assert!(!node.path("chain").join("capture.d0.cow").exists());
+    assert_eq!(fs::read_dir(&odd).unwrap().count(), 0);
+}
+
 /// Stands the writer of the guest's next memory layer in its chain directory, as the node does.
 fn stand_memory_writer(node: &Node, size: u64) -> PathBuf {
     let chain = node.path("chain");
@@ -825,14 +1057,17 @@ fn a_later_capture_writes_its_layer_into_the_memory_writer() {
     assert_eq!(capture.memory, MemoryForm::Layered);
     let offset = agentrun_cow::delta::payload_offset(2048 << 20);
     let dir = node.path("checkpoints").join("second");
+    let staging = node.path("chain").join("capture");
     // The dirty log runs: the layer alone is lent, at the writer's payload offset.
     assert_eq!(
         body(&api, "vm.snapshot"),
         json!({
-            "destination_url": format!("file://{}", dir.display()),
+            "destination_url": format!("file://{}", staging.display()),
             "memory_layer_offset": offset,
         })
     );
+    assert!(dir.join("state.json").is_file());
+    assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
     assert_eq!(api.calls("vm.snapshot")[1].fds.len(), 1);
     assert_eq!(
         api.calls("vm.written-pages").len(),
@@ -868,6 +1103,10 @@ fn a_layer_of_a_guest_whose_log_did_not_start_is_taken_over_zero() {
     assert_eq!(capture.memory, MemoryForm::Layered);
     let snapshot = api.calls("vm.snapshot").remove(1);
     assert_eq!(snapshot.body["memory_zero_base"], true);
+    assert!(
+        snapshot.body.get("memory_skip_zero").is_none(),
+        "a layer's hole is the page beneath"
+    );
     assert_eq!(snapshot.fds.len(), 2, "the layer, then the pagemap");
     assert_eq!(
         vm.manifest().written_pages,
@@ -1255,12 +1494,12 @@ fn a_failed_restore_is_ended_and_its_staging_removed() {
     let node = node();
     let checkpoint = checkpoint_of(&node);
     assert_eq!(node.driver.refill_once(), 1);
+    let (id, description) = node.take_linux();
     node.host
         .last()
         .process
         .api
         .script("vm.restore", Reply::Status(400, "unknown field".into()));
-    let description = node.linux();
     let claim = node.claim();
     let memory = checkpoint.join("memory-ranges");
     let error = node
@@ -1268,7 +1507,10 @@ fn a_failed_restore_is_ended_and_its_staging_removed() {
         .restore(
             op(),
             RestoreRequest {
-                start: start(&description, &claim, NetworkAttachment::None),
+                start: StartRequest {
+                    process: Some(id),
+                    ..start(&description, &claim, NetworkAttachment::None)
+                },
                 checkpoint: &checkpoint,
                 memory: MemorySource::LocalImage {
                     path: &memory,
@@ -1279,7 +1521,8 @@ fn a_failed_restore_is_ended_and_its_staging_removed() {
         )
         .unwrap_err();
     assert_eq!(error.disposition(), Disposition::NotApplied);
-    assert!(!node.path("chain").join("restore").exists());
+    assert!(!node.own_dir(id).join("restore").exists());
+    assert!(node.host.last().process.exit().status().is_some());
 }
 
 // ---- resize
@@ -1602,17 +1845,381 @@ fn a_round_copies_the_set_from_the_vmm_and_gives_it_back() {
     let expected = 0xA5u8 ^ (((0x9000_0000u64 + 4096) as usize) as u8 & 0x0f);
     assert_eq!(memory[12288], expected);
     assert_eq!(vm.rounds().held().len(), 1);
-    let set = support::identity_of(&dir.join("round-1.set"));
+    // The set lives in the VM's journal, which outlives the round's own directory.
+    let journal = vm.run_dir().join("rounds");
+    let set_path = journal.join("00000001.set");
+    assert_eq!(vm.rounds().held(), std::slice::from_ref(&set_path));
+    assert_eq!(
+        fs::metadata(&journal).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::metadata(&set_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(
+        fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .all(|entry| !entry.file_name().to_string_lossy().ends_with(".set")),
+        "no set in the round's directory"
+    );
+    let set = support::identity_of(&set_path);
     node.driver.give_back_rounds(op(), &vm).unwrap();
     let give = api.calls("vm.memory-round").remove(1);
     assert_eq!(give.body, json!({"verb": "give_back"}));
     assert_eq!(give.fds, vec![set]);
-    assert!(!dir.join("round-1.set").exists());
+    assert_eq!(
+        api.with_state(|s| s.given_back.clone())
+            .iter()
+            .map(|set| runs_of(set))
+            .collect::<Vec<_>>(),
+        vec![vec![(0, 8192), (12288, 4096)]]
+    );
+    assert!(!set_path.exists());
     assert!(vm.rounds().held().is_empty());
     assert!(node.driver.takes_rounds(&vm));
 }
 
+/// The saved ranges of the 2 GiB guest's snapshot, as a round answers them.
+fn whole_ranges() -> Value {
+    json!([{"gpa": 0, "length": 2048u64 << 20, "host": 0x7000_0000u64}])
+}
+
+/// A running guest that took one round over its zero baseline, whose set held `0..8192`; the
+/// round's directory.
+fn after_one_round(node: &Node, vm: &ChVm) -> PathBuf {
+    let api = api(node, vm);
+    api.with_state(|s| {
+        s.round_runs = vec![(0, 8192)];
+        s.round_ranges = whole_ranges();
+    });
+    let dir = node.capture_dir(".held.rounds/0001");
+    node.driver
+        .take_round(
+            op(),
+            vm,
+            RoundRequest {
+                dir: &dir,
+                deadline: Instant::now() + Duration::from_secs(5),
+            },
+        )
+        .unwrap();
+    dir
+}
+
+fn held_capture(node: &Node, vm: &ChVm, dir: &Path) -> agentrun_vmm_driver::Capture {
+    node.driver
+        .checkpoint_held(
+            op(),
+            vm,
+            CaptureRequest {
+                dir,
+                memory: MemoryForm::Image,
+                deadline: Instant::now() + Duration::from_secs(10),
+            },
+        )
+        .unwrap()
+}
+
+fn page_of(path: &Path, offset: u64) -> Vec<u8> {
+    let mut page = vec![0u8; 4096];
+    std::os::unix::fs::FileExt::read_exact_at(&File::open(path).unwrap(), &mut page, offset)
+        .unwrap();
+    page
+}
+
+/// The runs of a set's bytes, `(offset, length)`.
+fn runs_of(set: &[u8]) -> Vec<(u64, u64)> {
+    set.chunks_exact(16)
+        .map(|pair| {
+            let word = |bytes: &[u8]| u64::from_le_bytes(bytes.try_into().unwrap());
+            (word(&pair[..8]), word(&pair[8..]))
+        })
+        .collect()
+}
+
+fn covers(runs: &[(u64, u64)], page: u64) -> bool {
+    runs.iter()
+        .any(|(offset, length)| *offset <= page && page + 4096 <= offset + length)
+}
+
+#[test]
+fn a_held_capture_after_rounds_is_their_rest_in_a_diff_over_them() {
+    let node = node();
+    let vm = node.create(&node.linux()).unwrap();
+    let api = api(&node, &vm);
+    let round_dir = after_one_round(&node, &vm);
+    // With the guest stopped the last set holds the page at 16384; the VMM's own capture adds
+    // the page at 0, which its log took after that set.
+    api.with_state(|s| s.round_runs = vec![(16384, 4096)]);
+    let before = api.endpoints().len();
+    let dir = node.capture_dir("held");
+    let capture = held_capture(&node, &vm, &dir);
+    assert_eq!(
+        api.endpoints()[before..],
+        [
+            "vm.pause",
+            "vm.memory-round",
+            "vm.snapshot",
+            "vm.local-cow-update"
+        ]
+    );
+    let take = api.calls("vm.memory-round").remove(1);
+    assert_eq!(
+        take.body,
+        json!({"verb": "take"}),
+        "the log runs: no pagemap"
+    );
+    assert_eq!(take.fds.len(), 1);
+    // The diff is lent at offset 0 with no baseline: the VMM adds only what it logged.
+    let diff = dir.join("memory-ranges");
+    let snapshot = api.calls("vm.snapshot").remove(0);
+    assert_eq!(
+        snapshot.body,
+        json!({
+            "destination_url": format!("file://{}", node.path("chain").join("capture").display()),
+            "memory_layer_offset": 0,
+        })
+    );
+    assert_eq!(snapshot.fds, vec![support::identity_of(&diff)]);
+    assert!(api.calls("vm.written-pages").is_empty());
+    assert_eq!(capture.memory, MemoryForm::Diff);
+    assert_eq!(vm.phase(), VmPhase::Held);
+    // The file holds the last set's pages and the VMM's, each at its image offset, and nothing
+    // of the rounds before.
+    assert_eq!(fs::metadata(&diff).unwrap().len(), 2048 << 20);
+    let expected = 0xA5u8 ^ (((0x7000_0000u64 + 16384) as usize) as u8 & 0x0f);
+    assert_eq!(page_of(&diff, 16384)[0], expected);
+    assert_eq!(page_of(&diff, 0), vec![0xA5; 4096]);
+    assert_eq!(page_of(&diff, 8192), vec![0; 4096]);
+    // No owned runs name only the set: the encode reads the file's data runs, the VMM's pages
+    // among them.
+    assert!(!dir.join("round.owned").exists());
+    assert!(round_dir.join("round.owned").exists());
+    // The manifest says diff over the one round taken before the stop.
+    let manifest: Value =
+        serde_json::from_slice(&fs::read(dir.join("sandbox-manifest.json")).unwrap()).unwrap();
+    assert_eq!(manifest["memory_form"], "diff");
+    assert_eq!(manifest["rounds"], 1);
+    let layout = node.driver.memory_diff_layout(&dir).unwrap().unwrap();
+    assert_eq!(layout.image, "memory-ranges");
+    assert_eq!(layout.state, "state.json");
+    assert_eq!(layout.regions, vec![(0, 2048 << 20)]);
+    assert!(node.driver.memory_image(&dir).unwrap().is_none());
+    assert!(node.driver.memory_layers_layout(&dir).unwrap().is_none());
+    // The rounds' sets and the last one stay in the journal for a rollback; the node removes
+    // the rounds' own directory.
+    assert_eq!(vm.rounds().held().len(), 2);
+    fs::remove_dir_all(&round_dir).unwrap();
+
+    // A rollback gives back every round's set and the diff's data runs as one more, while the
+    // guest is stopped, and runs it.
+    node.driver.resume_held(op(), &vm, &capture).unwrap();
+    let given = api.with_state(|s| s.given_back.clone());
+    assert_eq!(given.len(), 3);
+    assert_eq!(runs_of(&given[0]), vec![(0, 8192)]);
+    assert_eq!(runs_of(&given[1]), vec![(16384, 4096)]);
+    let diff_runs = runs_of(&given[2]);
+    assert!(
+        covers(&diff_runs, 0) && covers(&diff_runs, 16384),
+        "{diff_runs:?}"
+    );
+    assert!(vm.rounds().held().is_empty());
+    assert_eq!(
+        fs::read_dir(vm.run_dir().join("rounds")).unwrap().count(),
+        0
+    );
+    assert_eq!(api.endpoints().last().unwrap(), "vm.resume");
+    assert_eq!(vm.phase(), VmPhase::Running);
+    assert!(!dir.exists());
+
+    // A capture after the rollback holds no rounds: its memory is what the node asked.
+    let after = snapshot_of(&node, &vm, "after", MemoryForm::Image);
+    assert_eq!(after.memory, MemoryForm::Image);
+}
+
+#[test]
+fn a_failed_capture_after_rounds_gives_them_back_and_leaves_no_diff() {
+    let node = node();
+    let vm = node.create(&node.linux()).unwrap();
+    let api = api(&node, &vm);
+    after_one_round(&node, &vm);
+    api.with_state(|s| s.round_runs = vec![(16384, 4096)]);
+    // The answer is lost: the VMM may have taken pages out of its log into the diff.
+    api.script("vm.snapshot", Reply::Status(500, "disk full".into()));
+    let dir = node.capture_dir("held");
+    let error = node
+        .driver
+        .checkpoint_held(
+            op(),
+            &vm,
+            CaptureRequest {
+                dir: &dir,
+                memory: MemoryForm::Image,
+                deadline: Instant::now() + Duration::from_secs(10),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(error.disposition(), Disposition::StillRunning);
+    assert_eq!(vm.phase(), VmPhase::Running);
+    assert!(!dir.join("memory-ranges").exists());
+    // No capture stands on the rounds: the diff's pages, the round's set and the last set went
+    // back, the guest's next rounds start over the same chain.
+    let given = api.with_state(|s| s.given_back.clone());
+    assert_eq!(given.len(), 3);
+    assert_eq!(runs_of(&given[0]), vec![(0, 8192)]);
+    assert_eq!(runs_of(&given[1]), vec![(16384, 4096)]);
+    assert!(covers(&runs_of(&given[2]), 16384));
+    assert!(vm.rounds().held().is_empty());
+
+    // A last set the VMM refuses fails the stop before the snapshot is asked.
+    after_one_round(&node, &vm);
+    api.script("vm.memory-round", Reply::Status(400, "refused".into()));
+    let before = api.calls("vm.snapshot").len();
+    let error = node
+        .driver
+        .checkpoint_held(
+            op(),
+            &vm,
+            CaptureRequest {
+                dir: &dir,
+                memory: MemoryForm::Image,
+                deadline: Instant::now() + Duration::from_secs(10),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(error.disposition(), Disposition::StillRunning);
+    assert_eq!(api.calls("vm.snapshot").len(), before);
+    assert!(vm.rounds().held().is_empty());
+    assert_eq!(api.endpoints().last().unwrap(), "vm.memory-round");
+}
+
+#[test]
+fn a_restore_refuses_a_diff_over_no_chain() {
+    let node = node();
+    let vm = node.create(&node.linux()).unwrap();
+    after_one_round(&node, &vm);
+    let dir = node.capture_dir("held");
+    held_capture(&node, &vm, &dir);
+    node.driver.kill(op(), vm).unwrap();
+    let description = node.linux();
+    let claim = node.claim();
+    let diff = dir.join("memory-ranges");
+    let linked = node.path("linked-diff");
+    fs::hard_link(&diff, &linked).unwrap();
+    for memory in [
+        MemorySource::LocalImage {
+            path: &diff,
+            lineage: &[],
+        },
+        MemorySource::LocalImage {
+            path: &linked,
+            lineage: &[],
+        },
+        MemorySource::Layers {
+            base: &linked,
+            layers: &[],
+            runs: None,
+        },
+    ] {
+        let spawned = node.host.processes.lock().len();
+        let error = node
+            .driver
+            .restore(
+                op(),
+                RestoreRequest {
+                    start: start(&description, &claim, NetworkAttachment::None),
+                    checkpoint: &dir,
+                    memory,
+                    mode: RestoreMode::Mmap,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(error.disposition(), Disposition::NotApplied);
+        assert!(matches!(error, DriverError::Unsupported { .. }), "{error}");
+        assert_eq!(
+            node.host.processes.lock().len(),
+            spawned,
+            "refused before any VMM is taken"
+        );
+    }
+    // An image of the whole chain restores it.
+    let flat = node.path("flat");
+    File::create(&flat).unwrap().set_len(2048 << 20).unwrap();
+    node.driver
+        .restore(
+            op(),
+            RestoreRequest {
+                start: start(&description, &claim, NetworkAttachment::None),
+                checkpoint: &dir,
+                memory: MemorySource::LocalImage {
+                    path: &flat,
+                    lineage: &[],
+                },
+                mode: RestoreMode::Mmap,
+            },
+        )
+        .unwrap();
+}
+
+#[test]
+fn a_guest_with_no_baseline_takes_no_rounds() {
+    let node = node();
+    // A guest booted with private memory runs over a zero baseline: its dirty log has a base.
+    let cold = node.create(&node.linux()).unwrap();
+    assert!(node.driver.takes_rounds(&cold));
+    node.driver.kill(op(), cold).unwrap();
+    // Shared memory, which a vhost-user device maps, is captured whole.
+    let mut spec = linux_spec(&node.chain_dir()).unwrap();
+    spec.filesystems = vec![FsAttachment {
+        tag: "work".to_string(),
+        socket: HostPath::from_path(&node.path("work.sock")).unwrap(),
+        num_queues: 1,
+        queue_size: 1024,
+    }];
+    let shared = node.create(&node.description(spec)).unwrap();
+    assert!(!node.driver.takes_rounds(&shared));
+    node.driver.kill(op(), shared).unwrap();
+    // A guest restored copy-on-write stands on its checkpoint's pages and takes rounds; one
+    // restored by a copy has no baseline its written pages are found over.
+    let checkpoint = checkpoint_of(&node);
+    let memory = checkpoint.join("memory-ranges");
+    let description = node.linux();
+    let claim = node.claim();
+    for (mode, takes) in [(RestoreMode::Mmap, true), (RestoreMode::Copy, false)] {
+        let vm = node
+            .driver
+            .restore(
+                op(),
+                RestoreRequest {
+                    start: start(&description, &claim, NetworkAttachment::None),
+                    checkpoint: &checkpoint,
+                    memory: MemorySource::LocalImage {
+                        path: &memory,
+                        lineage: &[],
+                    },
+                    mode,
+                },
+            )
+            .unwrap();
+        assert_eq!(node.driver.takes_rounds(&vm), takes, "{mode:?}");
+        node.driver.kill(op(), vm).unwrap();
+    }
+}
+
 // ---- discovery and adoption
+
+fn adoption_expectation() -> AdoptionExpectation {
+    AdoptionExpectation {
+        sandbox_id: sandbox(),
+        tenant: Some(sandbox().tenant()),
+        generation: GENERATION,
+        io_engine: None,
+        track_dirty_pages: None,
+        vmm_uid: None,
+    }
+}
 
 #[test]
 fn a_restarted_node_discovers_and_adopts_its_vm() {
@@ -1626,14 +2233,7 @@ fn a_restarted_node_discovers_and_adopts_its_vm() {
     let found = restarted.discover().unwrap();
     assert_eq!(found.owned.len(), 1);
     assert_eq!(found.owned[0].backend_id, vm.backend_id());
-    let expect = AdoptionExpectation {
-        sandbox_id: sandbox(),
-        tenant: Some(sandbox().tenant()),
-        generation: GENERATION,
-        io_engine: None,
-        track_dirty_pages: None,
-        vmm_uid: None,
-    };
+    let expect = adoption_expectation();
     let adopted = restarted.adopt(&found.owned[0], &expect).unwrap();
     assert_eq!(adopted.pid(), vm.pid());
     restarted.reconnect_io(op(), &adopted).unwrap();
@@ -1651,6 +2251,113 @@ fn a_restarted_node_discovers_and_adopts_its_vm() {
         ..expect
     };
     assert!(restarted.adopt(&found.owned[0], &stale).is_err());
+}
+
+#[test]
+fn an_adopted_vm_stands_where_its_vmm_says() {
+    let node = node();
+    let vm = node.create(&node.linux()).unwrap();
+    node.driver.suspend(op(), &vm).unwrap();
+    let restarted = CloudHypervisorDriver::new(
+        config(node.dir.path(), &node.key),
+        std::sync::Arc::new(node.host.clone()),
+    )
+    .unwrap();
+    let found = restarted.discover().unwrap();
+    let adopted = restarted
+        .adopt(&found.owned[0], &adoption_expectation())
+        .unwrap();
+    // A VM paused when its node stopped is adopted paused, not running.
+    assert_eq!(adopted.phase(), VmPhase::Suspended);
+    assert!(!api(&node, &vm).calls("vm.info").is_empty());
+}
+
+#[test]
+fn an_adopted_vm_finds_the_sets_its_journal_holds() {
+    let node = node();
+    let vm = node.create(&node.linux()).unwrap();
+    let api = api(&node, &vm);
+    after_one_round(&node, &vm);
+    let journal = vm.run_dir().join("rounds");
+    let first = journal.join("00000001.set");
+    let restarted = CloudHypervisorDriver::new(
+        config(node.dir.path(), &node.key),
+        std::sync::Arc::new(node.host.clone()),
+    )
+    .unwrap();
+    let found = restarted.discover().unwrap();
+    let adopted = restarted
+        .adopt(&found.owned[0], &adoption_expectation())
+        .unwrap();
+    // Every set the journal holds is a round not given back.
+    assert_eq!(adopted.rounds().held(), std::slice::from_ref(&first));
+    assert_eq!(adopted.rounds().taken(), 1);
+    // Its next set takes a name no set had.
+    api.with_state(|s| s.round_runs = vec![(16384, 4096)]);
+    let dir = node.capture_dir(".held.rounds/0002");
+    let round = restarted
+        .take_round(
+            op(),
+            &adopted,
+            RoundRequest {
+                dir: &dir,
+                deadline: Instant::now() + Duration::from_secs(5),
+            },
+        )
+        .unwrap();
+    assert_eq!(round.number, 2);
+    assert_eq!(
+        adopted.rounds().held(),
+        [first.clone(), journal.join("00000002.set")]
+    );
+    // A give back returns both, oldest first, and empties the journal.
+    restarted.give_back_rounds(op(), &adopted).unwrap();
+    let given = api.with_state(|s| s.given_back.clone());
+    assert_eq!(runs_of(&given[0]), vec![(0, 8192)]);
+    assert_eq!(runs_of(&given[1]), vec![(16384, 4096)]);
+    assert_eq!(fs::read_dir(&journal).unwrap().count(), 0);
+    assert!(adopted.rounds().held().is_empty());
+
+    // A journal that cannot be read is never an empty one: the adoption is refused before the
+    // VMM is asked anything.
+    fs::remove_dir(&journal).unwrap();
+    fs::write(&journal, b"not a journal").unwrap();
+    let asked = api.calls("vm.info").len();
+    let error = restarted
+        .adopt(&found.owned[0], &adoption_expectation())
+        .unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied);
+    assert_eq!(api.calls("vm.info").len(), asked);
+}
+
+#[test]
+fn a_vmm_that_does_not_answer_or_whose_vm_is_not_live_is_not_adopted() {
+    let node = node();
+    let vm = node.create(&node.linux()).unwrap();
+    let restarted = CloudHypervisorDriver::new(
+        config(node.dir.path(), &node.key),
+        std::sync::Arc::new(node.host.clone()),
+    )
+    .unwrap();
+    let found = restarted.discover().unwrap();
+    // A VM that is neither running nor paused.
+    api(&node, &vm).with_state(|state| state.state = "Shutdown".to_string());
+    let error = restarted
+        .adopt(&found.owned[0], &adoption_expectation())
+        .unwrap_err();
+    assert!(
+        matches!(&error, DriverError::AdoptionRefused { reason, .. } if reason.contains("Shutdown")),
+        "{error}"
+    );
+    // A VMM whose process lives and whose API does not answer.
+    api(&node, &vm).stop();
+    let error = restarted
+        .adopt(&found.owned[0], &adoption_expectation())
+        .unwrap_err();
+    assert!(
+        matches!(&error, DriverError::AdoptionRefused { reason, .. } if reason.contains("vm.info")),
+        "{error}"
+    );
 }
 
 // ---- the node class
@@ -1684,4 +2391,143 @@ fn the_format_key_names_the_release_line_and_the_capabilities_the_host() {
     assert!(catalog_refused.is_err());
     let set = node.driver.cpu_templates(None).unwrap();
     assert!(set.derived);
+}
+
+// ---- CPU templates
+
+/// A host that has RDSEED (`cpuid(0x7,0,ebx)` bit 18).
+fn rdseed_host() -> agentrun_vmm_cloud_hypervisor::cpu_profile::HostCpu {
+    use agentrun_vmm_cloud_hypervisor::cpu_profile::{CpuidEntry, HostCpu};
+    HostCpu {
+        cpuid: vec![CpuidEntry {
+            function: 7,
+            index: 0,
+            eax: 0,
+            ebx: 1 << 18,
+            ecx: 0,
+            edx: 0,
+        }],
+        msr_index: vec![0x10],
+        feature_msrs: Vec::new(),
+    }
+}
+
+fn catalog_file(
+    name: &str,
+    bit: u32,
+    value: char,
+) -> agentrun_vmm_driver::cpu_template::CatalogFile {
+    let bitmap: String = (0..32u32)
+        .rev()
+        .map(|b| if b == bit { value } else { 'x' })
+        .collect();
+    agentrun_vmm_driver::cpu_template::CatalogFile {
+        name: name.to_string(),
+        bytes: format!(
+            r#"{{"cpuid_modifiers":[{{"leaf":"0x7","subleaf":"0x0","flags":1,
+                "modifiers":[{{"register":"ebx","bitmap":"0b{bitmap}"}}]}}]}}"#
+        )
+        .into_bytes(),
+    }
+}
+
+#[test]
+fn a_catalog_writes_each_qualified_profile_and_a_create_names_its_file() {
+    let node = node_with(|config| {
+        config.host_cpu = Some(rdseed_host());
+        config.cpu_profile_dir = Some(config.system_dir.join("cpu-profiles"));
+    });
+    let dir = node.driver.config().cpu_profile_dir.clone().unwrap();
+    assert!(dir.is_dir(), "the driver makes its profile directory");
+    let catalog = agentrun_vmm_driver::cpu_template::CpuTemplateCatalog::read(&[catalog_file(
+        "hide-rdseed.json",
+        18,
+        '0',
+    )])
+    .unwrap();
+    let set = node.driver.cpu_templates(Some(&catalog)).unwrap();
+    assert!(!set.derived);
+    assert_eq!(node.driver.templates(), set);
+    let file = agentrun_vmm_cloud_hypervisor::cpu_profile::profile_file(&dir, &set.pinned);
+    let profile: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    assert_eq!(
+        profile["cpuid"]["adjustments"][0][1],
+        serde_json::json!({"replacements": "0x0", "mask": "0xfffbdfbf"})
+    );
+    assert_eq!(
+        fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o444
+    );
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+
+    let description = node.linux();
+    assert_eq!(description.spec().cpu_template, set.pinned);
+    let vm = node.create(&description).unwrap();
+    let config = body(&api(&node, &vm), "vm.create");
+    assert_eq!(
+        config["cpus"]["profile"],
+        serde_json::json!({"File": file.to_str().unwrap()})
+    );
+}
+
+#[test]
+fn a_catalog_the_host_does_not_present_refuses_naming_its_templates() {
+    let node = node_with(|config| {
+        config.host_cpu = Some(rdseed_host());
+        config.cpu_profile_dir = Some(config.system_dir.join("cpu-profiles"));
+    });
+    let dir = node.driver.config().cpu_profile_dir.clone().unwrap();
+    let catalog = agentrun_vmm_driver::cpu_template::CpuTemplateCatalog::read(&[catalog_file(
+        "needs-adx.json",
+        19,
+        '1',
+    )])
+    .unwrap();
+    let error = node.driver.cpu_templates(Some(&catalog)).unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied);
+    let error = error.to_string();
+    assert!(
+        error.contains("the host presents no template of the catalog: needs-adx.json"),
+        "{error}"
+    );
+    assert!(
+        error.contains("bits 0x80000 of cpuid(0x7,0,ebx)"),
+        "{error}"
+    );
+    // Nothing was written and the node keeps the template it had.
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+    assert!(node.driver.templates().derived);
+
+    // A catalog needs the directory its profiles are written in.
+    let bare = node_with(|config| config.host_cpu = Some(rdseed_host()));
+    let error = bare
+        .driver
+        .cpu_templates(Some(&catalog))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("no CPU profile directory"), "{error}");
+}
+
+/// Off x86_64 Linux a driver has no KVM to ask what its host offers.
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+#[test]
+fn a_catalog_is_refused_where_kvm_cannot_be_asked() {
+    let node = node_with(|config| {
+        config.cpu_profile_dir = Some(config.system_dir.join("cpu-profiles"));
+    });
+    let catalog = agentrun_vmm_driver::cpu_template::CpuTemplateCatalog::read(&[catalog_file(
+        "hide-rdseed.json",
+        18,
+        '0',
+    )])
+    .unwrap();
+    let error = node
+        .driver
+        .cpu_templates(Some(&catalog))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("/dev/kvm does not say what this host offers"),
+        "{error}"
+    );
 }

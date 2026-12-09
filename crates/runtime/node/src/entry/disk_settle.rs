@@ -439,6 +439,8 @@ impl<D: Driver + 'static> Engine<D> {
             grants: served.grants.clone(),
             memory: None,
             disks: Vec::new(),
+            images: Vec::new(),
+            image_reads: None,
         });
         for disk in served
             .disks
@@ -596,6 +598,8 @@ impl<D: Driver + 'static> Engine<D> {
             grants: settled.grants.clone(),
             memory: None,
             disks: Vec::new(),
+            images: Vec::new(),
+            image_reads: None,
         });
         let mut sizes = Vec::with_capacity(settled.disks.len());
         for disk in &settled.disks {

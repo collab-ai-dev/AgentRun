@@ -49,8 +49,13 @@ marked `#[inline(never)]`, whose body does nothing with its argument but keep it
 once at the boundary. It exists in every build and costs one call; it has no behavior, so no hook is compiled into a
 release.
 
-2. The harness starts the process under `gdb --batch` (or attaches to its pid) with a breakpoint on the function's Rust path
-(`<crate>::kp::kp_<group><n>`); at the stop it sends `SIGKILL` to the inferior, or holds it for a stall, as the row says.
+2. The harness attaches `gdb --batch` to the process's pid with a breakpoint on the function's Rust path
+(`<crate>::kp::kp_<group><n>`); at the stop it sends `SIGKILL` to the inferior. A boundary the process reaches while it starts
+(the restart's adoption, AD1) needs the debugger in place before the process runs: the harness starts it through a shell that
+stops itself and then replaces itself with the process (`bash -c 'kill -STOP "$$"; exec "$@"'`), attaches with the breakpoint
+pending, and continues it with `SIGCONT`; the breakpoint resolves at the `exec`. A stall is never a debugger's hold: it is the
+Signal means, `SIGSTOP` of the whole process and `SIGCONT` within the bound of whatever waits on it (an adoption waits on a
+VMM's API socket for one control request, 2 s on Firecracker and 10 s on Cloud Hypervisor, before it refuses the VMM).
 
 3. A boundary that several operations reach at once is conditioned on the operation ID the test started, read from the
 function's argument.
@@ -139,6 +144,7 @@ Processes: `CP` control process, `EW` egress worker, `RP` remote process, `NP` n
 | K2 | store | `killing` write refused | — | The VM is stopped anyway; recorded under `unrecorded-kills/`; the sweep records it | Read-only remount of the shard filesystem |
 | K3 | API | Node killed, tombstone not written, tenancy above 0 | tombstone | The client's retry replays the kill; the tombstone is written by its operation | `SIGKILL` the replica |
 | K4 | VMM | Kill cannot stop the VM | — | `running` for a healthy run, else `quarantined` | `dm-delay` holds the VMM in I/O past the 2 s exit bound |
+| AD1 | CP | Restart, inventory step 4, a discovered VMM before the driver adopts it | adoption | The next restart takes inventory again from the same evidence: the VMM is adopted where its claim verifies, the row stays `running` with its execution, and the guest serves (`restart-and-adoption.md#inventory`) | BP at the adoption's entry, in a control process started stopped |
 | N1 | EW (the execution's egress worker) | Create step 11, admission queued for the worker | `Admitted` | The create goes on to `running`; the restarted worker receives the state and the `Admit` again; the guest's egress works once it does; nothing unwinds (`create.md#node-side-create-by-boot`) | `SIGKILL` the worker at `Admit` |
 | N2 | NP | Serving | — | Its connections end; ingress and user-space egress refuse retryably until the node is stated again; kernel policy holds | `SIGKILL` |
 | N3 | egress worker | Mid-flow | — | That group's flows end; other groups continue | `SIGKILL` one group |

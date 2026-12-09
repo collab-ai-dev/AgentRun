@@ -30,3 +30,23 @@ fn a_chain_s_writers_go_to_the_vmm_and_its_sealed_deltas_to_every_vmm_s_group() 
     assert_eq!(writers, vec![chain.join("drive-0.cow")]);
     assert_eq!(sealed, vec![chain.join("cp-1.d0.cow")]);
 }
+
+#[test]
+fn an_ended_start_names_its_cause_s_own_reason() {
+    // A host call's error leaves its reason to its source: the message keeps it.
+    let cause = DriverError::io(
+        "the staged checkpoint",
+        Disposition::NotApplied,
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "state.json: Permission denied",
+        ),
+    );
+    assert_eq!(
+        with_causes(&cause),
+        "the staged checkpoint failed (not_applied): state.json: Permission denied"
+    );
+    // An error with no source is its own message.
+    let alone = DriverError::failed("restore", Disposition::NotApplied, "no memory");
+    assert_eq!(with_causes(&alone), alone.to_string());
+}

@@ -266,3 +266,16 @@ fn a_first_round_lies_over_a_held_chain_of_another_checkpoint() {
         "the round owns only the page it copied"
     );
 }
+
+#[test]
+fn the_start_probes_the_snapshots_directory_or_where_the_first_capture_makes_it() {
+    let root = tempfile::tempdir().unwrap();
+    let snapshots = root.path().join("system").join("snapshots");
+    assert_eq!(
+        super::holes_probe_dir(&snapshots),
+        root.path(),
+        "a node that captured nothing yet has no snapshots directory"
+    );
+    fs::create_dir_all(&snapshots).unwrap();
+    assert_eq!(super::holes_probe_dir(&snapshots), snapshots.as_path());
+}

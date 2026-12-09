@@ -298,3 +298,220 @@ fn a_node_with_no_catalog_derives_its_template_from_the_host() {
     );
     assert_ne!(set.pinned, derived_set(b"AuthenticAMD").pinned);
 }
+
+/// A file of the helper's format whose template states `cpuid(0x1,0,ecx)` as `bits`.
+fn ecx_file(name: &str, bits: &str) -> CatalogFile {
+    CatalogFile {
+        name: name.to_string(),
+        bytes: format!(
+            r#"{{"cpuid_modifiers": [{{"leaf": "0x1", "subleaf": "0x0", "flags": 0,
+                "modifiers": [{{"register": "ecx", "bitmap": "0b{bits}"}}]}}]}}"#
+        )
+        .into_bytes(),
+    }
+}
+
+#[test]
+fn a_catalog_read_from_files_names_each_and_keeps_its_body() {
+    let baseline = ecx_file("/etc/agentrun/cpu/baseline.json", &at(&[0], '1'));
+    let more = ecx_file("/etc/agentrun/cpu/more.json", &at(&[0, 1], '1'));
+    let catalog = CpuTemplateCatalog::read(&[baseline.clone(), more.clone()]).unwrap();
+    assert!(!catalog.is_empty());
+    assert!(CpuTemplateCatalog::default().is_empty());
+    assert_eq!(catalog.entries().len(), 2);
+    for (entry, file) in catalog.entries().iter().zip([&baseline, &more]) {
+        let digest = entry.digest();
+        assert_eq!(catalog.template(&digest), Some(entry));
+        assert_eq!(catalog.name(&digest), Some(file.name.as_str()));
+        // The body is the file as written, not one rebuilt from the template.
+        let written: Value = serde_json::from_slice(&file.bytes).unwrap();
+        assert_eq!(catalog.body(&digest), Some(&written));
+    }
+    let unknown = ObjectDigest::from_bytes([0; 32]);
+    assert_eq!(catalog.template(&unknown), None);
+    assert_eq!(catalog.name(&unknown), None);
+    assert_eq!(catalog.body(&unknown), None);
+
+    // A file that does not parse, or holds no valid template, is named.
+    let bad = CatalogFile {
+        name: "/etc/agentrun/cpu/bad.json".into(),
+        bytes: br#"{"vcpu_features": []}"#.to_vec(),
+    };
+    let error = CpuTemplateCatalog::read(&[baseline.clone(), bad])
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("/etc/agentrun/cpu/bad.json: an unknown template member"),
+        "{error}"
+    );
+    let partial = CatalogFile {
+        name: "partial.json".into(),
+        bytes: format!(
+            r#"{{"cpuid_modifiers": [{{"leaf": "0x0", "subleaf": "0x0", "flags": 0,
+                "modifiers": [{{"register": "eax", "bitmap": "0b{}"}}]}}]}}"#,
+            at(&[0], '1')
+        )
+        .into_bytes(),
+    };
+    let error = CpuTemplateCatalog::read(&[partial])
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("partial.json: cpuid(0x0,0,eax) is partly specified"),
+        "{error}"
+    );
+    // Two files of one template name the second.
+    let again = ecx_file("again.json", &at(&[0], '1'));
+    let error = CpuTemplateCatalog::read(&[baseline, again])
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("again.json: the digest sha256:") && error.contains("in the catalog twice"),
+        "{error}"
+    );
+
+    // Files given by their bytes alone are named by their place.
+    let first = ecx_file("", &at(&[0], '1')).bytes;
+    let catalog = CpuTemplateCatalog::parse(&[&first]).unwrap();
+    let digest = catalog.entries()[0].digest();
+    assert_eq!(catalog.name(&digest), Some("#1"));
+    assert!(catalog.body(&digest).is_some());
+    let error = CpuTemplateCatalog::parse(&[&first, b"not json"])
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("#2: a template that is not JSON"), "{error}");
+    // Templates given as built are named by their place and have no body.
+    let catalog = CpuTemplateCatalog::new(vec![CpuTemplate::new().with_capability("171")]).unwrap();
+    let digest = catalog.entries()[0].digest();
+    assert_eq!(catalog.name(&digest), Some("#1"));
+    assert_eq!(catalog.body(&digest), None);
+}
+
+#[test]
+fn a_refused_catalog_names_each_template_and_why() {
+    // Each reason reads as the operator acts on it.
+    for (exclusion, text) in [
+        (
+            Exclusion::OutsidePolicy {
+                register: "cpuid(0x80000002,0,eax)".into(),
+            },
+            "cpuid(0x80000002,0,eax) is outside the field policy",
+        ),
+        (
+            Exclusion::HostLacks {
+                register: "cpuid(0x80000001,0,edx)".into(),
+            },
+            "the host lacks cpuid(0x80000001,0,edx)",
+        ),
+        (
+            Exclusion::Above {
+                register: "cpuid(0x0,0,eax)".into(),
+                template: 0x17,
+                host: 0x16,
+            },
+            "cpuid(0x0,0,eax) 0x17 is above the host's 0x16",
+        ),
+        (
+            Exclusion::Differs {
+                register: "cpuid(0x0,0,ebx)".into(),
+            },
+            "cpuid(0x0,0,ebx) differs from the host's",
+        ),
+        (
+            Exclusion::MissingBits {
+                register: "cpuid(0x7,0,ebx)".into(),
+                bits: 0x8_0000,
+            },
+            "the host lacks bits 0x80000 of cpuid(0x7,0,ebx)",
+        ),
+        (
+            Exclusion::Capability { name: "200".into() },
+            "the host lacks KVM capability 200",
+        ),
+    ] {
+        assert_eq!(exclusion.to_string(), text);
+    }
+
+    // None presented: each template's file, digest and at most four reasons, then how many more.
+    let caps = CatalogFile {
+        name: "caps.json".into(),
+        bytes: br#"{"kvm_capabilities": ["200", "201", "202", "203", "204"]}"#.to_vec(),
+    };
+    let bits = ecx_file("bits.json", &at(&[2], '1'));
+    let catalog = CpuTemplateCatalog::read(&[caps, bits]).unwrap();
+    let [caps_digest, bits_digest] = [0, 1].map(|place| catalog.entries()[place].digest());
+    let error = qualify(&catalog, Some(&host())).unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied);
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "CPU templates: the host presents no template of the catalog: \
+             caps.json ({caps_digest}): the host lacks KVM capability 200, the host lacks KVM \
+             capability 201, the host lacks KVM capability 202, the host lacks KVM capability \
+             203, 1 more; bits.json ({bits_digest}): the host lacks bits 0x4 of cpuid(0x1,0,ecx)"
+        )
+    );
+
+    // Two maximal templates: both are named.
+    let large = ecx_file("large.json", &at(&[0, 1], '1'));
+    let sideways = ecx_file("sideways.json", &at(&[3], '1'));
+    let small = ecx_file("small.json", &at(&[0], '1'));
+    let ambiguous = CpuTemplateCatalog::read(&[small, large, sideways]).unwrap();
+    let error = qualify(&ambiguous, Some(&host())).unwrap_err().to_string();
+    assert!(
+        error.contains(
+            "2 maximal templates (large.json, sideways.json): a create could pin none of them"
+        ),
+        "{error}"
+    );
+
+    // An empty catalog, and a host that cannot be read.
+    let error = qualify(&CpuTemplateCatalog::default(), Some(&host()))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("the catalog holds no template"), "{error}");
+    let error = qualify(&ambiguous, None).unwrap_err().to_string();
+    assert!(
+        error.contains("the host CPU cannot be read and a catalog is configured"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_host_value_is_wholly_specified() {
+    let rdseed = CpuidKey::new(7, 0, Register::Ebx);
+    let host = CpuTemplate::new()
+        .with_cpuid_value(rdseed, 1 << 18)
+        .with_msr_value(MSR_ARCH_CAPABILITIES, 0xff);
+    let ebx = host.cpuid()[&rdseed];
+    assert!(ebx.is_full());
+    assert_eq!((ebx.width(), ebx.value()), (32, 1 << 18));
+    let arch = host.msrs()[&MSR_ARCH_CAPABILITIES];
+    assert!(arch.is_full());
+    assert_eq!((arch.width(), arch.value()), (64, 0xff));
+
+    // The inverted bits the renderer reuses are the ones normalization forces.
+    assert_eq!(cpuid_inverted(rdseed), (1 << 6) | (1 << 13));
+    assert_eq!(cpuid_inverted(CpuidKey::new(7, 0, Register::Ecx)), 0);
+    assert_eq!(msr_inverted(MSR_ARCH_CAPABILITIES), (1 << 2) | (1 << 19));
+    assert_eq!(msr_inverted(0x10b), 0);
+
+    // Such a host presents a template that hides RDSEED (its forced bits are exempt), and one
+    // that needs it; not one that needs ADX (bit 19).
+    let one = |bit: u32, c: char| {
+        let mut template = CpuTemplate::new()
+            .with_cpuid(rdseed, bits32(&at(&[bit], c)))
+            .unwrap();
+        template.normalize();
+        template
+    };
+    assert!(host.presents(&one(18, '0')));
+    assert!(host.presents(&one(18, '1')));
+    assert_eq!(
+        host.exclusions(&one(19, '1')),
+        [Exclusion::MissingBits {
+            register: "cpuid(0x7,0,ebx)".into(),
+            bits: 1 << 19
+        }]
+    );
+}

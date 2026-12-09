@@ -36,8 +36,9 @@ fn main() -> ExitCode {
     match run(command) {
         Ok(code) => code,
         Err(error) => {
-            eprintln!("agentrund: {error}");
-            tracing::debug!("{error:?}");
+            // The message names only the outermost step (a component's failure is shown as the
+            // step it broke); the virtual stack below it carries the cause.
+            eprintln!("agentrund: {error}\n{error:?}");
             ExitCode::FAILURE
         }
     }
@@ -62,7 +63,8 @@ fn run(command: Command) -> Result<ExitCode, DaemonError> {
             })
         }
         Command::Check { config } => {
-            control::load(&config)?;
+            let configuration = control::load(&config)?;
+            control::cpu_catalog(&configuration)?;
             println!("{}: valid", config.display());
             Ok(ExitCode::SUCCESS)
         }

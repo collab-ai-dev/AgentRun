@@ -69,16 +69,34 @@ ruleset uses the kernel's ABI up to 6 (from ABI 6, abstract Unix sockets and sig
 |---|---|
 | The VMM binary | Execute |
 | The guest kernels, the tools store, the decoded store and the assembled images of each data directory, and the first data directory's scratch bases | Read |
+| The CPU profile directory (Cloud Hypervisor, on a node with a catalog) | Read |
 | `/dev/kvm`; `/dev/urandom` (Cloud Hypervisor); `/dev/userfaultfd` where the node pages guests | Open |
-| The VM's run directory | Read, write; make files only in `vmm/` and `capture/` |
-| The VM's delta directory | Read and write its own files |
+| The VM's run directory | Read, write, the `ioctl`s of the device nodes there; make files only in `vmm/` |
+| The VM's delta directory | Read and write its own files, the `ioctl`s of the device nodes there; make files only in its `capture/`, and only Cloud Hypervisor. `capture/` is lent to the VMM's account only while a capture's request runs |
 | A desktop guest's display directory (Cloud Hypervisor) | Read and write |
 
 The ruleset reaches no `/proc`: a pagemap is passed as a descriptor the node opened. A VMM opens what it
-restores (its memory base, the state it loads, a disk's base) and what a capture writes through hard links in
-its `vms/<id>` of its shard's delta root; its control directory in the system directory keeps its sockets and
-logs. A file is made readable by `account_group` the first time a VM uses it; the ruleset, not
-the mode, decides what a VMM reaches.
+restores (its memory base, the state it loads, a disk's base) and what a capture writes in its `vms/<id>` of
+its shard's delta root, through hard links or made there ([Run directory](#run-directory)), so neither crosses
+filesystems where the system directory and the data directories are apart; its control directory in the system
+directory keeps its sockets and logs. A file is made readable by `account_group` the first time a VM uses it; the ruleset, not
+the mode, decides what a VMM reaches. A rule names only a path that exists when its VMM is spawned, so
+the start makes each store of the Read row that is missing before it spawns any VMM: a stocked VMM is
+spawned before the node first fills a store, and could not read one made after it.
+
+The ruleset is fixed before `exec`, so it names each delta directory exactly. A VMM spawned for its VM
+gets that VM's chain directory. A VMM spawned before its VM is known (the stock, or a start that takes its
+process before it lays its disks out) gets `vms/<backend id>` of every delta root, made at its spawn,
+user 0's and `0755`, each with its `capture/`; the start lays its VM out in one of them and the others go
+when it takes the process. A start that knows only its chain directory never takes a stocked VMM: no
+ruleset grants `vms/` itself, so none reaches another VM's files.
+
+The VMM opens a block device only through a node the node made where its ruleset grants `ioctl`s (it asks
+the device's size and identity by `ioctl`, and makes no node itself): each served device's alias in the
+chain directory becomes a node of the device in place, user 0's and readable by `account_group` (`0440`),
+when the VM is given to its VMM; a Cloud Hypervisor restore's memory device is a node of its own as
+`restore/memory-ranges`, readable by the restoring VMM's own group alone; a Firecracker restore's memory
+device is a node in the run directory. A data directory must therefore not be mounted `nodev`.
 
 ## Descriptors
 
@@ -95,8 +113,10 @@ limit is never inherited from the control process (whose limit of 1,048,576 woul
 |---|---|---|
 | `vms/<id>/` | user 0, `0711` | The VM's sockets (moved there by the node), `owner.json`, drive symlinks, device nodes, `vmm.log` |
 | `vms/<id>/vmm/` | The VMM's account | Where the VMM makes its API socket and log at start; the node moves each into `vms/<id>` before the guest runs, checks it, and removes `vmm/` |
-| `vms/<id>/capture.<name>` | The VMM's account, per request | Pause outputs: made empty in a staging directory the VMM cannot reach and hard-linked in for the request; each goes back to user 0 when the request answers |
-| Device nodes | user 0, readable by the VMM's group | A node of each block device it opens (an immutable root base, a shared lower, a memory device) |
+| `vms/<id>/restore.memory-device` | user 0, readable by the VMM's group | Firecracker: a node of the memory device a restore maps |
+| `<delta directory>/capture/` | user 0, `0700`; the VMM's account while a capture's request runs | A capture's outputs. The directory is in the checkpoint's shard, so nothing a capture writes crosses filesystems; a checkpoint on another filesystem refuses the capture before the pause. **Cloud Hypervisor** (`config.json`, `state.json`, and `memory-ranges` where no layer is lent): the VMM makes each itself with `create_new`, so the node can neither make it first nor link one in, and each moves into the checkpoint by a rename. The node takes the directory back to user 0 before it moves anything; a file moves only where it is regular, has one link and is the VMM account's, else the capture fails; each moved file becomes user 0's, and anything else is removed. **Firecracker** (the state file, and the memory file where no layer is lent): the node makes each empty in the checkpoint, gives it to the VMM's account and hard-links it in; the VMM opens each by that name and makes nothing there. When the request answers, the node takes the directory back to user 0, removes the links and gives each file back to user 0 |
+| `<delta directory>/restore.vmstate`, `restore.memory` | The checkpoint's, readable by `account_group` | Firecracker: the checkpoint's state file, and a memory image that is not layered, hard-linked in for `PUT /snapshot/load` (in the checkpoint's shard, so no link crosses filesystems) and removed when it answers |
+| `<delta directory>/<alias>` | user 0, `0440`, `account_group` | A node of each served device a chain stands on (an immutable root base, a shared lower, a memory device), made in place of the alias the layout links |
 
 ## Cgroups
 
@@ -219,17 +239,36 @@ it: the guest sees the host CPU.
 
 2. A node with a catalog asks its driver once, at start. The Firecracker driver reads the host with
 Firecracker's CPU template helper (`template dump`); the Cloud Hypervisor driver asks `/dev/kvm` for
-its supported CPUID and feature MSRs. A catalog file is in the helper's format on either backend.
+its supported CPUID (`KVM_GET_SUPPORTED_CPUID`), the MSRs it saves for a vCPU
+(`KVM_GET_MSR_INDEX_LIST`) and its feature MSRs with their values (`KVM_GET_MSR_FEATURE_INDEX_LIST`,
+`KVM_GET_MSRS`); off x86_64 Linux it refuses the catalog. A catalog file is in the helper's format on
+either backend. The control process reads the files once, before it composes its driver, and
+`agentrund --check` reads them too: a file that cannot be read or parsed refuses, naming it.
 
 3. The node qualifies every template the host presents. A create pins the one that contains all the
-others; none, or two maximal ones, refuses the start.
+others; none, or two maximal ones, refuses the start, naming each template's file, its digest and
+why the host does not present it. The node states the set it qualified at its start; nothing asks
+the driver again.
 
-4. Firecracker gets the pinned body with `PUT /cpu-config` before every cold boot, and the driver
-refuses a digest it did not qualify.
+4. Firecracker gets the pinned body with `PUT /cpu-config` before every cold boot, the catalog
+file's body as it was written, and the driver refuses a digest it did not qualify.
 
 5. Cloud Hypervisor gets each qualified template as a CPU profile file named by its digest, named as
 the create's `cpus.profile`; a profile names every register of the host's KVM. A snapshot and a
 node that disagree on whether the guest has a profile refuse the restore.
+
+**Cloud Hypervisor profile files.** The VMM builds a guest's CPUID from its KVM's supported CPUID and
+clears every register no adjustment of the profile names, so the node renders each qualified template
+against what its own KVM reported, and a profile is this node's alone (a restore names the file of the
+node it runs on). Each register of the supported CPUID gets one adjustment `(host & mask) |
+replacements`: a register the template constrains keeps the host's bits where the template has `x` and
+takes the template's elsewhere; every other register is kept whole (`mask` all ones). An inverted bit
+the template states as 1 and the host lacks reads as 0: the VMM refuses a bit its host lacks. An MSR the
+template constrains is adjusted the same way, and every MSR of the index list and of the feature list is
+required. The files are in `<node.run_dir>/cpu-profiles/` (user 0's, `0755`), each
+`<hex of the digest>.json` (`0444`), written by a rename at every start; a file of a template no longer
+qualified is removed. The driver makes the directory before it spawns any VMM, as a ruleset names only
+what exists at its spawn.
 
 A CPU template is named by the SHA-256 of its canonical body. A checkpoint restores only on a node that
 qualified its CPU template.

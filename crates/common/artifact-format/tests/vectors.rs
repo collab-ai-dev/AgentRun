@@ -6,8 +6,8 @@ use std::path::PathBuf;
 
 use agentrun_artifact_format::json::Reader;
 use agentrun_artifact_format::{
-    ChunkRecord, DiskChainDocument, FormatError, GenerationBitmap, Manifest, MemoryChainDocument,
-    ObjectName, PublicationRoot, root_name,
+    ChunkRecord, DiskChainDocument, FormatError, GenerationBitmap, ImageReads, Manifest,
+    MemoryChainDocument, ObjectName, PublicationRoot, root_name,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -205,6 +205,49 @@ fn memory_manifests() {
     );
 }
 
+#[test]
+fn image_reads_documents() {
+    let frozen = check_valid_document(
+        "image-reads",
+        ImageReads::decode,
+        |d| d.digest().to_string(),
+        |d| d.document().clone().freeze().unwrap().bytes().to_vec(),
+    );
+    assert_eq!(frozen.bytes().len(), 353);
+    // The vector's second image is the disk chain of the block manifest vector: its record
+    // fits that disk, so the reader keeps each of its runs.
+    let vector = value("image-reads.valid.json");
+    let reads_of = &vector["reads_of"];
+    let chain = value("block-manifest.valid.json");
+    let chain = DiskChainDocument::decode(chain["encoding"].as_str().unwrap().as_bytes()).unwrap();
+    assert_eq!(
+        chain.identity().to_string(),
+        format!("sha256:{}", reads_of["image"].as_str().unwrap())
+    );
+    assert_eq!(
+        chain.virtual_size,
+        reads_of["virtual_size"].as_u64().unwrap()
+    );
+    let image = chain.identity();
+    let document = chain.document();
+    assert_eq!(
+        frozen.reads_of(image, document).map(<[_]>::len),
+        Some(reads_of["reads"].as_u64().unwrap() as usize)
+    );
+    // A record that ends past its image's disk is dropped whole, never cut.
+    let mut smaller = document.clone();
+    smaller.virtual_size = 512 << 20;
+    assert_eq!(frozen.reads_of(image, &smaller), None);
+    // An image the document names no record of has none.
+    assert_eq!(
+        frozen.reads_of(
+            agentrun_identity::ChainIdentity::of_bytes(b"other"),
+            document
+        ),
+        None
+    );
+}
+
 fn decode_root(stored: &[u8]) -> Value {
     match PublicationRoot::decode(stored) {
         Err(error) => json!({"refused": error.refusal().as_str()}),
@@ -218,11 +261,19 @@ fn decode_root(stored: &[u8]) -> Value {
                     ObjectName::Assigned(_) => false,
                 })
                 .collect();
-            json!({
+            let mut out = json!({
                 "name": hex::encode(root_name(stored).as_bytes()),
                 "artifact_id": decoded.root().artifact_id.to_string(),
                 "bundle_matches": matches,
-            })
+            });
+            if let Some(image_reads) = &decoded.root().image_reads {
+                let digest = match image_reads.name {
+                    ObjectName::Content(digest) => hex::encode(digest.as_bytes()),
+                    ObjectName::Assigned(_) => image_reads.name.to_string(),
+                };
+                out["image_reads"] = json!({"digest": digest, "size": image_reads.size});
+            }
+            out
         }
     }
 }
@@ -234,6 +285,8 @@ fn roots() {
         "root.invalid-bundle",
         "root.invalid-version",
         "root.invalid-copies",
+        "root.valid-image-reads",
+        "root.invalid-image-reads-copy",
     ] {
         let stored = bytes(&format!("{stem}.bin"));
         assert_eq!(
@@ -246,8 +299,10 @@ fn roots() {
 
 #[test]
 fn a_valid_root_re_encodes_to_its_bytes() {
-    let stored = bytes("root.valid.bin");
-    let decoded = PublicationRoot::decode(&stored).unwrap();
-    let carried: Vec<&[u8]> = decoded.carried().map(|(_, bytes)| bytes).collect();
-    assert_eq!(decoded.root().encode(&carried).unwrap(), stored);
+    for stem in ["root.valid", "root.valid-image-reads"] {
+        let stored = bytes(&format!("{stem}.bin"));
+        let decoded = PublicationRoot::decode(&stored).unwrap();
+        let carried: Vec<&[u8]> = decoded.carried().map(|(_, bytes)| bytes).collect();
+        assert_eq!(decoded.root().encode(&carried).unwrap(), stored, "{stem}");
+    }
 }

@@ -290,10 +290,40 @@ impl RemoteSource for MemorySource {
 #[derive(Debug, Default)]
 pub(crate) struct DriverLog {
     pub opened: Vec<(u64, Option<u32>)>,
+    /// Closes that began, finished or not.
+    pub closing: u32,
     pub closed: Vec<u32>,
     pub left: Vec<u32>,
     pub vmms: Vec<ExpectedVmm>,
     pub flushed: u32,
+    /// Each reopen of a root backing, with the image devices its context named.
+    pub lowers_resumed: Vec<(u64, Vec<u32>)>,
+}
+
+/// Holds every close (or open) of a fake device while it is shut, as a device's delete waits for
+/// an open of it that is still held.
+#[derive(Debug, Default)]
+pub(crate) struct Gate {
+    shut: Mutex<bool>,
+    changed: parking_lot::Condvar,
+}
+
+impl Gate {
+    pub fn shut(&self) {
+        *self.shut.lock() = true;
+    }
+
+    pub fn open(&self) {
+        *self.shut.lock() = false;
+        self.changed.notify_all();
+    }
+
+    fn pass(&self) {
+        let mut shut = self.shut.lock();
+        while *shut {
+            self.changed.wait(&mut shut);
+        }
+    }
 }
 
 /// A driver whose devices are files in a directory.
@@ -304,6 +334,10 @@ pub(crate) struct FakeDriver {
     pub log: Arc<Mutex<DriverLog>>,
     /// Devices whose takeover fails.
     pub lost: Mutex<Vec<u32>>,
+    /// Every device's close passes it.
+    pub closes: Arc<Gate>,
+    /// Every open passes it.
+    pub opens: Arc<Gate>,
 }
 
 impl FakeDriver {
@@ -319,10 +353,15 @@ impl FakeDriver {
             next: AtomicU32::new(10),
             log: Arc::new(Mutex::new(DriverLog::default())),
             lost: Mutex::new(Vec::new()),
+            closes: Arc::new(Gate::default()),
+            opens: Arc::new(Gate::default()),
         })
     }
 
-    fn open(&self, ctx: OpenContext) -> Result<Box<dyn ServedBacking>> {
+    /// Opens a backing of `images` lower images: each a device of its own, or the one the
+    /// context names for a reopen.
+    fn open_with(&self, ctx: OpenContext, images: usize) -> Result<Box<dyn ServedBacking>> {
+        self.opens.pass();
         let device_id = match &ctx.resume {
             Some(record) => {
                 if self.lost.lock().contains(&record.device_id) {
@@ -343,8 +382,30 @@ impl FakeDriver {
             .lock()
             .opened
             .push((ctx.backing, ctx.resume.as_ref().map(|r| r.device_id)));
+        let lowers: Vec<DeviceRecord> = if ctx.resume.is_some() {
+            self.log.lock().lowers_resumed.push((
+                ctx.backing,
+                ctx.lowers.iter().map(|record| record.device_id).collect(),
+            ));
+            ctx.lowers.clone()
+        } else {
+            (0..images)
+                .map(|_| DeviceRecord {
+                    version: RecordVersion::CURRENT,
+                    device_id: self.next.fetch_add(1, Ordering::Relaxed),
+                    shape: DeviceShapeRecord {
+                        queues: 1,
+                        queue_depth: 64,
+                        max_io_bytes: 256 << 10,
+                    },
+                    size: 2 << 20,
+                    mark: 7,
+                })
+                .collect()
+        };
         ctx.liveness.add(1);
         Ok(Box::new(FakeServed {
+            lowers,
             record: DeviceRecord {
                 version: RecordVersion::CURRENT,
                 device_id,
@@ -358,6 +419,7 @@ impl FakeDriver {
             },
             path,
             log: Arc::clone(&self.log),
+            gate: Arc::clone(&self.closes),
             ctx,
         }))
     }
@@ -372,7 +434,7 @@ impl BackingDriver for FakeDriver {
         if spec.manifest == "refuse" {
             return Err(RemoteError::refused("the chain is refused", false));
         }
-        self.open(ctx)
+        self.open_with(ctx, 0)
     }
 
     fn open_rootfs(
@@ -383,15 +445,18 @@ impl BackingDriver for FakeDriver {
         if spec.manifest == "refuse" {
             return Err(RemoteError::refused("the chain is refused", false));
         }
-        self.open(ctx)
+        self.open_with(ctx, spec.lowers.len())
     }
 }
 
 #[derive(Debug)]
 struct FakeServed {
+    /// Its lower images' devices.
+    lowers: Vec<DeviceRecord>,
     record: DeviceRecord,
     path: PathBuf,
     log: Arc<Mutex<DriverLog>>,
+    gate: Arc<Gate>,
     ctx: OpenContext,
 }
 
@@ -423,7 +488,25 @@ impl ServedBacking for FakeServed {
         Ok(())
     }
 
+    fn lowers(&self) -> Vec<(u32, PathBuf)> {
+        self.lowers
+            .iter()
+            .map(|record| {
+                (
+                    record.device_id,
+                    PathBuf::from(format!("/dev/ublkb{}", record.device_id)),
+                )
+            })
+            .collect()
+    }
+
+    fn lower_records(&self) -> Vec<DeviceRecord> {
+        self.lowers.clone()
+    }
+
     fn close(self: Box<Self>) -> Result<()> {
+        self.log.lock().closing += 1;
+        self.gate.pass();
         self.log.lock().closed.push(self.record.device_id);
         Ok(())
     }
@@ -493,6 +576,7 @@ pub(crate) fn root_spec(system_dir: &Path, execution: u64, incarnation: &str) ->
         boot_hint: Vec::new(),
         held_base: None,
         lowers: Vec::new(),
+        image_reads: None,
         device_root: None,
     }
 }

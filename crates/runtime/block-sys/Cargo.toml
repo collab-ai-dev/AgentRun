@@ -7,6 +7,11 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# The scratch directory of a test whose files must map their extents, for the tests of the crates
+# above this one.
+test-support = []
+
 [dependencies]
 agentrun-error.workspace = true
 rustix.workspace = true

@@ -23,7 +23,7 @@ use agentrun_vmm_simulated::{SimBackend, SimHost};
 use tokio_util::sync::CancellationToken;
 
 use crate::guest::HostWorkload;
-use crate::real::{KillPoint, Notify, Proc, RealHost, SIM_ONLY};
+use crate::real::{KillPoint, Notify, Proc, RealHost, SIM_ONLY, VmmHold};
 use crate::runner::Outcome;
 
 /// The tenant every scenario's sandboxes belong to.
@@ -80,8 +80,24 @@ pub fn short_dir(prefix: &str) -> Result<tempfile::TempDir, String> {
     Ok(dir)
 }
 
-/// Removes every directory of the run that is still there.
+/// A real node that runs: its name, its cgroup and its directory.
+type LiveNode = (String, PathBuf, PathBuf);
+
+/// Every real node not dropped yet: a scenario that never answered still holds its nodes.
+static LIVE: parking_lot::Mutex<Vec<LiveNode>> = parking_lot::Mutex::new(Vec::new());
+
+/// Removes what the run left: over a real backend the processes, VMMs, egress workers and
+/// network names of the nodes a scenario that never answered still holds, which would hold their
+/// slot's names past the run; then every directory of the run that is still there.
 pub fn remove_leftovers() {
+    if crate::real::is_real() {
+        crate::real::kill_children();
+        for (name, cgroup, root) in LIVE.lock().drain(..) {
+            crate::real::remove_group(&cgroup);
+            crate::real::stop_worker_units(&root);
+            crate::real::remove_network_names(&name);
+        }
+    }
     if std::env::var_os("AGENTRUN_ACCEPTANCE_KEEP").is_some() {
         return;
     }
@@ -201,10 +217,10 @@ pub struct Managed {
 }
 
 impl NodeSetup {
-    /// A standalone node.
+    /// A standalone node: `name` (`node-a` to `node-c`) of the scenario's slot.
     pub fn standalone(name: &str) -> NodeSetup {
         NodeSetup {
-            name: name.to_owned(),
+            name: crate::slot::node_name(name),
             cell: None,
             extra: String::new(),
         }
@@ -218,12 +234,14 @@ pub enum Host {
     Real(RealHost),
 }
 
-/// Where an operation is stopped: the simulated host's breakpoint at a driver call, or a kill
-/// point armed in a real control process.
+/// Where an operation is stopped: the simulated host's breakpoint at a driver call, a kill point
+/// armed in a real control process, or a real restart's adoption held by its VMMs stopped.
 #[derive(Debug)]
 pub enum Breakpoint {
     Sim(agentrun_vmm_simulated::Breakpoint),
     Real(KillPoint),
+    /// A restart's adoption held: the node's VMMs stopped until the release.
+    Stopped(VmmHold),
     /// A kill point that could not be armed, and why.
     Missing(&'static str, String),
 }
@@ -234,15 +252,18 @@ impl Breakpoint {
         match self {
             Breakpoint::Sim(breakpoint) => breakpoint.call(),
             Breakpoint::Real(point) => point.name(),
+            Breakpoint::Stopped(_) => "adopt",
             Breakpoint::Missing(call, _) => call,
         }
     }
 
-    /// Waits until an operation stands there (over a real backend: died there).
+    /// Waits until an operation stands there (over a real backend: died there; for a held
+    /// adoption: the restarted control process listens, in its inventory).
     pub fn wait_held(&self, timeout: Duration) -> bool {
         match self {
             Breakpoint::Sim(breakpoint) => breakpoint.wait_held(timeout),
             Breakpoint::Real(point) => point.wait_held(timeout),
+            Breakpoint::Stopped(hold) => hold.wait_held(timeout),
             Breakpoint::Missing(call, why) => {
                 eprintln!("the kill point at {call} is not armed: {why}");
                 false
@@ -252,8 +273,10 @@ impl Breakpoint {
 
     /// Lets a held operation go on.
     pub fn release(&self) {
-        if let Breakpoint::Sim(breakpoint) = self {
-            breakpoint.release();
+        match self {
+            Breakpoint::Sim(breakpoint) => breakpoint.release(),
+            Breakpoint::Stopped(hold) => hold.release(),
+            Breakpoint::Real(_) | Breakpoint::Missing(..) => {}
         }
     }
 }
@@ -277,7 +300,9 @@ impl Host {
         }
     }
 
-    /// Stops operations at `call`'s `edge`; over a real backend, at the kill point there.
+    /// Stops operations at `call`'s `edge`; over a real backend, at the kill point there: armed
+    /// in the running control process, or, for a point a control process reaches while it starts
+    /// (the adoption), in the next one this host starts.
     pub fn break_at(
         &self,
         call: &'static str,
@@ -286,13 +311,37 @@ impl Host {
     ) -> Breakpoint {
         match self {
             Host::Sim(host) => Breakpoint::Sim(host.break_at(call, edge, vm)),
-            Host::Real(_) => {
+            Host::Real(host) => {
                 let entry = edge == agentrun_vmm_simulated::Edge::Entry;
                 match crate::real::kill_point_of(call, entry) {
+                    Some(name) if crate::real::reached_at_start(name) => {
+                        Breakpoint::Real(host.kill_point_at_start(name))
+                    }
                     Some(name) => self.kill_point(name),
                     None => Breakpoint::Missing(call, format!("no kill point at {call}")),
                 }
             }
+        }
+    }
+
+    /// Stops operations at `call`'s `edge` to let them go on later: the simulated host's
+    /// breakpoint. Over a real backend a hold is a signal, never a debugger's: the next restart's
+    /// adoption (`adopt` at its entry) is held by the node's VMMs stopped; any other hold is
+    /// refused there.
+    pub fn hold_at(
+        &self,
+        call: &'static str,
+        edge: agentrun_vmm_simulated::Edge,
+        vm: Option<agentrun_identity::BackendId>,
+    ) -> Result<Breakpoint, String> {
+        match self {
+            Host::Sim(host) => Ok(Breakpoint::Sim(host.break_at(call, edge, vm))),
+            Host::Real(host) if call == "adopt" && edge == agentrun_vmm_simulated::Edge::Entry => {
+                Ok(Breakpoint::Stopped(host.hold_vmms()))
+            }
+            Host::Real(_) => Err(format!(
+                "{SIM_ONLY}the scenario holds an operation at {call} and lets it go on; a real backend holds only a restart's adoption, by its VMMs stopped"
+            )),
         }
     }
 
@@ -574,11 +623,15 @@ impl Node {
         }
         let workload = Arc::new(HostWorkload::new(&root.join("guests"), guest_runtime()));
         let host = if crate::real::is_real() {
-            Host::Real(RealHost::new(
+            let host = RealHost::new(
                 &setup.name,
                 &configuration.node.system_dir,
                 &log_path(&root, "debugger"),
-            ))
+                SocketAddr::from(([127, 0, 0, 1], api)),
+            );
+            LIVE.lock()
+                .push((setup.name.clone(), host.cgroup.clone(), root.clone()));
+            Host::Real(host)
         } else {
             let host = SimHost::shared(&configuration.node.system_dir);
             host.run_workload(Arc::clone(&workload) as _);
@@ -746,14 +799,25 @@ impl Node {
     pub fn start_control(&mut self) -> Outcome {
         if let Host::Real(host) = &self.host {
             let notify = Notify::bind(&self.root.join("notify.sock"))?;
-            let mut process = Proc::spawn(
-                &["--config", &self.node_file()],
-                &log_path(&self.root, "control"),
-                Some(&notify.path),
-            )?;
-            let served = notify.wait("STATUS=serving", &mut process, Duration::from_secs(180));
+            let file = self.node_file();
+            let args = ["--config", file.as_str()];
+            let log = log_path(&self.root, "control");
+            // A kill point the process reaches while it starts is armed before it runs.
+            let at_start = host.take_kill_point_at_start();
+            let mut process = match &at_start {
+                Some(_) => Proc::spawn_stopped(&args, &log, Some(&notify.path))?,
+                None => Proc::spawn(&args, &log, Some(&notify.path))?,
+            };
             host.control
                 .store(process.pid(), std::sync::atomic::Ordering::SeqCst);
+            if let Some(point) = &at_start
+                && let Err(why) = host.arm_at_start(point, process.pid())
+            {
+                process.kill();
+                host.control.store(0, std::sync::atomic::Ordering::SeqCst);
+                return Err(format!("the control process did not start: {why}"));
+            }
+            let served = notify.wait("STATUS=serving", &mut process, Duration::from_secs(180));
             self.control = Some(Control::Real(process));
             return served.map_err(|e| format!("the control process did not serve: {e}"));
         }
@@ -771,6 +835,50 @@ impl Node {
             .map_err(|_| "the control process's recovery did not end within 60 s".to_owned())?;
         self.control = Some(Control::Sim(process));
         Ok(())
+    }
+
+    /// Starts a control process that dies at `point` while it starts (a kill point or a
+    /// breakpoint of its inventory), as a `SIGKILL` there ends it; answers once it died there.
+    /// Over the simulated backend the process's start stays held at the breakpoint and never
+    /// runs again, as a killed process's thread; its engine halts and its listeners close.
+    pub fn start_killed_at(&mut self, point: &Breakpoint) -> Outcome {
+        if matches!(self.host, Host::Real(_)) {
+            let started = self.start_control();
+            // The start has ended either way: a process the debugger killed said so first.
+            let held = point.wait_held(Duration::from_secs(5));
+            self.crash();
+            return match (held, started) {
+                (true, _) => Ok(()),
+                (false, Ok(())) => Err(format!(
+                    "the restart served without reaching {}",
+                    point.call()
+                )),
+                (false, Err(why)) => Err(why),
+            };
+        }
+        let configuration = self.configuration.clone();
+        let process = self
+            .runtime
+            .block_on(async move {
+                ControlProcess::<SimBackend>::start(configuration, Arc::new(Manager::none())).await
+            })
+            .map_err(|e| format!("the control process did not start: {e}"))?;
+        let held = point.wait_held(Duration::from_secs(30));
+        process.engine().halt();
+        let api = process.control_addr();
+        // The stop closes the listeners, then waits for the start, which a held breakpoint
+        // never lets end: the listeners' close is what is waited for.
+        let stopping = self.runtime.spawn(process.stop());
+        until(
+            "the dead control process's listener closes",
+            Duration::from_secs(10),
+            || stopping.is_finished() || std::net::TcpStream::connect(api).is_err(),
+        )?;
+        if held {
+            Ok(())
+        } else {
+            Err(format!("the restart never reached {}", point.call()))
+        }
     }
 
     /// A real node's control process's log so far; empty where it has none.
@@ -901,6 +1009,8 @@ impl Drop for Node {
             Host::Real(host) => {
                 host.remove();
                 crate::real::stop_worker_units(&self.root);
+                crate::real::remove_network_names(&self.setup.name);
+                LIVE.lock().retain(|(_, _, root)| *root != self.root);
             }
         }
     }

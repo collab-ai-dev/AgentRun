@@ -44,6 +44,7 @@ agentrun-guest-wire.workspace = true
 agentrun-identity.workspace = true
 agentrun-internal-api.workspace = true
 agentrun-metrics.workspace = true
+agentrun-net.workspace = true
 agentrun-node.workspace = true
 agentrun-node-config.workspace = true
 agentrun-node-store = { workspace = true, features = ["test-support"] }

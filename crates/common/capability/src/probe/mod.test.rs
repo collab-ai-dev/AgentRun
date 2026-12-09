@@ -80,7 +80,7 @@ fn the_context_defaults_name_the_usual_binaries() {
     assert_eq!(context.cgroup_root, PathBuf::from("/sys/fs/cgroup"));
     assert!(context.ipv4 && context.ipv6);
     let prober = HostProber::new(context.clone())
-        .with_proof(C::FirecrackerRounds, ProbeOutcome::present("two harvests"));
+        .with_proof(C::FirecrackerRounds, ProbeOutcome::present("one harvest"));
     assert_eq!(prober.context(), &context);
     assert!(format!("{prober:?}").contains("FirecrackerRounds"));
 }
@@ -89,7 +89,7 @@ fn the_context_defaults_name_the_usual_binaries() {
 #[test]
 fn off_linux_every_probe_answers_not_linux() {
     let prober = HostProber::new(ProbeContext::default())
-        .with_proof(C::FirecrackerRounds, ProbeOutcome::present("two harvests"));
+        .with_proof(C::FirecrackerRounds, ProbeOutcome::present("one harvest"));
     for &capability in HostCapability::ALL {
         assert_eq!(
             prober.probe(capability),
@@ -116,7 +116,7 @@ fn off_linux_every_probe_answers_not_linux() {
 fn a_precondition_is_the_kernel_part_alone() {
     let prober = HostProber::new(ProbeContext::default())
         .with_proof(C::FirecrackerRounds, ProbeOutcome::absent("no harvest"))
-        .with_proof(C::FirecrackerPagemap, ProbeOutcome::present("two harvests"));
+        .with_proof(C::FirecrackerPagemap, ProbeOutcome::present("one harvest"));
     assert_eq!(
         prober.precondition(C::FirecrackerRounds),
         ProbeOutcome::present("no kernel precondition")
@@ -126,5 +126,5 @@ fn a_precondition_is_the_kernel_part_alone() {
         pagemap.found.to_ascii_lowercase().contains("pagemap"),
         "{pagemap}"
     );
-    assert!(!pagemap.found.contains("two harvests"), "{pagemap}");
+    assert!(!pagemap.found.contains("one harvest"), "{pagemap}");
 }

@@ -10,6 +10,7 @@
 use std::path::PathBuf;
 
 use crate::error::{DriverError, Result};
+use crate::jail::run_dir::VMM_SUBDIR;
 
 /// The lowest Landlock ABI a host may run VMMs on.
 pub const MIN_LANDLOCK_ABI: u32 = 4;
@@ -95,10 +96,22 @@ pub struct RulesetInputs {
     /// the node pages guests.
     pub devices: Vec<PathBuf>,
     /// The VM's run directory: read and write, the `ioctl`s of the device nodes the node makes in
-    /// it, files made only in `vmm/` and `capture/`.
+    /// it, files made only in `vmm/`.
     pub run_dir: PathBuf,
-    /// The VM's delta directory: read and write its own files.
+    /// The VM's delta directory, on the checkpoint's filesystem: read and write its own files
+    /// (a capture's outputs the node links into its `capture/`, a restore's checkpoint files
+    /// linked in), and the `ioctl`s of the device nodes there (each served device's alias, a
+    /// restore's memory device). It makes no file there.
     pub delta_dir: Option<PathBuf>,
+    /// The VMM's directories in the other delta roots, granted as its delta directory: a VMM
+    /// spawned before its VM is known gets `vms/<backend id>` in every root.
+    pub other_delta_dirs: Vec<PathBuf>,
+    /// Where the VMM makes a capture's files itself, `capture/` of each of its delta directories:
+    /// as its delta directory, and files made there too. The node lends each to the VMM's account
+    /// only while a capture's request runs. Cloud Hypervisor's alone: a Firecracker VMM opens
+    /// the outputs the node links in, which its delta directory's grant covers, and leaves this
+    /// empty.
+    pub capture_dirs: Vec<PathBuf>,
     /// A desktop guest's display directory (Cloud Hypervisor): read and write.
     pub display_dir: Option<PathBuf>,
 }
@@ -146,20 +159,22 @@ impl RulesetPlan {
         for device in &inputs.devices {
             add(device, READ_FILE | WRITE_FILE | IOCTL_DEV, false);
         }
-        let run_dir_rights = READ_FILE | WRITE_FILE | READ_DIR | TRUNCATE;
-        // The node makes a node of each block device the VMM opens (an immutable root base, a
-        // shared lower, a memory device) in the run directory, where the VMM asks its size and
-        // identity by `ioctl`; the VMM itself makes no device node anywhere.
-        add(&inputs.run_dir, run_dir_rights | IOCTL_DEV, true);
-        for made in ["vmm", "capture"] {
-            add(
-                &inputs.run_dir.join(made),
-                run_dir_rights | MAKE_REG | MAKE_SOCK,
-                true,
-            );
+        let use_rights = READ_FILE | WRITE_FILE | READ_DIR | TRUNCATE;
+        // The node makes a node of each block device the VMM opens where its ruleset reaches it
+        // (a Firecracker restore's memory device in the run directory; each served device's
+        // alias, and a Cloud Hypervisor restore's memory device, in the delta directory), and the
+        // VMM asks its size and identity by `ioctl`; the VMM itself makes no device node anywhere.
+        add(&inputs.run_dir, use_rights | IOCTL_DEV, true);
+        add(
+            &inputs.run_dir.join(VMM_SUBDIR),
+            use_rights | MAKE_REG | MAKE_SOCK,
+            true,
+        );
+        for delta in inputs.delta_dir.iter().chain(&inputs.other_delta_dirs) {
+            add(delta, use_rights | IOCTL_DEV, true);
         }
-        if let Some(delta) = &inputs.delta_dir {
-            add(delta, READ_FILE | WRITE_FILE | READ_DIR | TRUNCATE, true);
+        for capture in &inputs.capture_dirs {
+            add(capture, use_rights | IOCTL_DEV | MAKE_REG, true);
         }
         if let Some(display) = &inputs.display_dir {
             add(display, READ_FILE | WRITE_FILE | READ_DIR | TRUNCATE, true);

@@ -121,7 +121,8 @@ A call whose thread panicked answers `503`, retryable: it may have panicked afte
 
 All `*_at` columns are integer Unix milliseconds of the store's clock. `stamp` columns are the
 stamp of the transaction that last changed the row ([Stamps](#stamps-the-horizon-and-feeds)). `body`
-columns hold JSON with every field present.
+columns hold JSON with every field present. A rule a table names as a check is declared by each backend as a `CHECK`
+constraint, so the database refuses a row that breaks it, whatever wrote the row.
 
 ### Tenants and policies
 
@@ -181,7 +182,7 @@ columns hold JSON with every field present.
 
 | Table | Columns | Writer |
 |---|---|---|
-| `template_names` | PK (`owner`, `name`), `distribution_level`, `hold_laid_out` | API server |
+| `template_names` | PK (`owner`, `name`), `distribution_level`, `flat_disk`, `flat_memory` (0 or 1; checked: `flat_disk` 1 only at `disk` and `full`, `flat_memory` 1 only at `full`) | API server |
 | `templates` | PK (`owner`, `name`, `version`), `artifact_id`, `tools_release`, `body` (start, application, envd, mount slots) | API server; the row stays after its artifact is deleted, so a number is never reused |
 | `template_startups` | PK (`owner`, `name`, `version`, `node_class`), `artifact_id`, `state`, `made_by` (`boot` or `source_capture`) | Admin worker |
 | `template_catalog_marks` | PK (`owner`, `name`), `stamp` | Every write that changes a catalog entry |

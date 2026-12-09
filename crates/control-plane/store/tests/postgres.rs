@@ -9,8 +9,9 @@ mod support;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use agentrun_cp_store::backend::postgres::{PostgresDatabase, PostgresSettings, Transport};
-use agentrun_cp_store::backend::{Access, Database, Lock, Tx};
+use agentrun_cp_store::backend::{Access, Database, Lock, Row, Tx, Value};
 use agentrun_cp_store::logic::{anchors, archives, nodes, operations};
+use agentrun_cp_store::schema::Table;
 use agentrun_cp_store::{CallBounds, Refusal, Store, StoreError};
 use agentrun_internal_api::boundary;
 use agentrun_internal_api::models::{
@@ -90,6 +91,70 @@ fn the_layout_is_declared_once_and_held_on_reopen() {
         replicas: 1,
     });
     assert!(again.is_ok(), "{again:?}");
+}
+
+/// PostgreSQL itself refuses a template name's settled form at a level that cannot hold it,
+/// whatever wrote the row, and keeps nothing of the transaction: the same checks as on SQLite.
+#[test]
+fn a_row_that_breaks_a_check_is_refused_as_on_sqlite() {
+    let Some((store, _)) = store("checks") else {
+        return;
+    };
+    let name = |name: &str, level: Option<&str>, disk: i64, memory: i64| {
+        Row::new(
+            Table::TemplateNames,
+            vec![
+                Value::text("t0a1b2c3"),
+                Value::text(name),
+                Value::opt_text(level),
+                Value::Int(disk),
+                Value::Int(memory),
+            ],
+        )
+        .unwrap()
+    };
+    let kept = [
+        (Some("disk"), 1, 0),
+        (Some("full"), 1, 1),
+        (Some("hot"), 0, 0),
+        (None, 0, 0),
+    ];
+    for (i, (level, disk, memory)) in kept.into_iter().enumerate() {
+        let row = name(&format!("kept-{i}"), level, disk, memory);
+        write(&store, move |tx| tx.insert(&row)).unwrap();
+    }
+    let refused = [
+        (Some("hot"), 1, 0),
+        (Some("head"), 1, 0),
+        (None, 1, 0),
+        (Some("disk"), 0, 1),
+        (None, 0, 1),
+        (Some("full"), 2, 0),
+    ];
+    for (level, disk, memory) in refused {
+        let first = name("first", Some("full"), 0, 0);
+        let row = name("refused", level, disk, memory);
+        let error = write(&store, move |tx| {
+            tx.insert(&first)?;
+            tx.insert(&row)
+        })
+        .unwrap_err();
+        assert!(
+            matches!(&error, StoreError::Backend { reason, .. } if reason.contains("check constraint")),
+            "{level:?} {disk} {memory}: {error:?}"
+        );
+    }
+    // An update that breaks the check is refused as well.
+    let row = name("kept-2", Some("hot"), 1, 0);
+    let error = write(&store, move |tx| tx.update(&row)).unwrap_err();
+    assert!(
+        matches!(&error, StoreError::Backend { reason, .. } if reason.contains("check constraint")),
+        "{error:?}"
+    );
+    assert_eq!(
+        read(&store, |tx| tx.count(Table::TemplateNames, &[])).unwrap(),
+        kept.len() as i64
+    );
 }
 
 #[test]

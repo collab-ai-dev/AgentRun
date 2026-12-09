@@ -74,7 +74,7 @@ workers and left 745 and 45 admitted creates settled to nobody; at the bound abo
 | `CreateWithOfferRequest` | The same identity fields, the offer's ID and fence, and the workload |
 | `TakeWarmRequest` | `operation_id`, `node_id`, `instance_uid`, `take` (the encoded take), `sandbox_id` (an offered sandbox, or empty) |
 | `CreateReply` | `operation_id` and one outcome: `creating` or `ready` (`CreateAccepted`: the node's operation ID, the sandbox ID and the encoded record), `rejected` (`Rejection`), `indeterminate`, `failed` (`CreateFailed`: class and node error code), `no_warm` |
-| `Rejection` | `code`, `phase`, `detail` (for logs), optional `subject` with the holdings revision, `retry_after_ms` for busy |
+| `Rejection` | `code`, `phase`, `detail` (for logs, and for the caller's message when the rejection fails the create), optional `subject` with the holdings revision, `retry_after_ms` for busy |
 | `PlacementConstraints` | Pin, CPU templates, a template (a filter only against a node that has published its holdings and lacks it), origins, restore formats, remote memory backends, root realizations, a memory image, agent wire major, required capabilities, `virt`, mount demands per provider, a registered template (rank only: a node that lacks it pulls it) and a memory base (rank only) |
 | `ResourceMeaning` | A resource name and its descriptor digest |
 
@@ -106,7 +106,7 @@ A create that a node restart ended is `host_fault` when no VM of it was recorded
 ([lifecycle/create.md](../lifecycle/create.md#dedup-across-a-restart)). The scheduler retries the first and fails the second.
 
 `RejectionCode` with its legal phases (`direct_create`, `ticket_admission`, `create_with_offer`) is the table of
-[node/admission-and-capacity.md](../node/admission-and-capacity.md#typed-refusals); a code illegal in its phase is replaced by `invalid_request`. `TicketTerminated`
+[node/admission-and-capacity.md](../node/admission-and-capacity.md#typed-refusals); a code illegal in its phase is replaced by `invalid_request`, whose detail names the code it replaced. `TicketTerminated`
 reasons: `cancelled`, `ticket_expired`, `generation_superseded`, `node_draining`.
 
 ## Rules

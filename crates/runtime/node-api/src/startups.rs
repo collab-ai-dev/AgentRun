@@ -18,7 +18,10 @@
 //! the objects its jobs fill; the disk is left served, and the engine's settle lays it out once
 //! its layers are held. A failure or a panic returns the checkpoint to *wanted*, due 30 s later.
 //! Each change of the held set is handed to the engine, with the flat forms each template asks,
-//! which wakes its hydration pass; the engine finds which held checkpoints are *ready*.
+//! which wakes its hydration pass; the engine finds which held checkpoints are *ready*. A held
+//! checkpoint whose image records named an image whose chain the node was not told (its
+//! template not yet pulled nor held at its head) keeps them, and lays them out again each time
+//! a pushed template becomes held.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -152,6 +155,9 @@ struct Entry {
     startup: internal::RegisteredStartupRef,
     /// The reference of the template the checkpoint starts.
     template: String,
+    /// The copy at the origin of each object of the template, by object name: what the hot
+    /// jobs of the template's images read its layers by.
+    copies: std::collections::BTreeMap<String, String>,
     level: DistributionLevel,
     /// The settled forms its template asks.
     flat: FlatAsk,
@@ -288,6 +294,51 @@ impl PushedStartups {
         }
     }
 
+    /// Lays out again the image records of each held checkpoint whose lay-out named an image the
+    /// node was not told the chain of, and hands the engine the held set where one changed: a
+    /// template that became held told the node its images' chains.
+    pub fn relay_images<D: Driver + 'static>(&self, engine: &Engine<D>) {
+        let pending: Vec<HeldStartup> = self
+            .state
+            .lock()
+            .entries
+            .iter()
+            .filter_map(|entry| match &entry.phase {
+                StartupPhase::Held(held) if held.images_pending() => Some(held.clone()),
+                _ => None,
+            })
+            .collect();
+        let relaid: Vec<HeldStartup> = pending
+            .into_iter()
+            .filter_map(|mut held| engine.relay_startup_images(&mut held).then_some(held))
+            .collect();
+        if relaid.is_empty() {
+            return;
+        }
+        let held = {
+            let mut state = self.state.lock();
+            for mut held in relaid {
+                // A checkpoint a push moved on meanwhile keeps where it stands.
+                if let Some(StartupPhase::Held(current)) = state
+                    .entries
+                    .iter_mut()
+                    .map(|entry| &mut entry.phase)
+                    .find(|phase| match phase {
+                        StartupPhase::Held(current) => current.artifact == held.artifact,
+                        _ => false,
+                    })
+                    && current.images_pending()
+                {
+                    held.level = current.level;
+                    held.flat = current.flat;
+                    *current = held;
+                }
+            }
+            state.held()
+        };
+        engine.hold_startups(held);
+    }
+
     /// The state half of [`PushedStartups::push`] at `now`: answers the held set, and whether
     /// the lay-out thread is to start.
     fn apply(
@@ -339,6 +390,12 @@ impl PushedStartups {
                 entries.push(Entry {
                     startup: startup.clone(),
                     template: template.artifact_id.clone(),
+                    copies: template
+                        .copies
+                        .iter()
+                        .flatten()
+                        .map(|copy| (copy.name.clone(), copy.copy.clone()))
+                        .collect(),
                     level,
                     flat,
                     phase,
@@ -491,10 +548,22 @@ fn lay_out<D: Driver + 'static>(
                 format!("the checkpoint was not read: {error}"),
             )
         })?;
-    Ok(engine
+    let mut held = engine
         .lay_out_startup(artifact, entry.level, checkpoint.served.as_ref(), &disks)?
-        .of_template(&entry.template)
-        .with_closure(checkpoint, disks))
+        .of_template(&entry.template);
+    // The images the build recorded the first reads of are warmed by the template's copies of
+    // their layers, read for the checkpoint's own source.
+    let source = checkpoint.served.as_ref().map_or_else(
+        || entry.startup.manifest_digest.clone(),
+        |served| served.source.clone(),
+    );
+    engine.lay_out_startup_images(
+        &mut held,
+        checkpoint.image_reads.as_ref(),
+        &source,
+        &entry.copies,
+    );
+    Ok(held.with_closure(checkpoint, disks))
 }
 
 #[cfg(test)]

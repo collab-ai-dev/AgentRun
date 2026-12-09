@@ -130,7 +130,7 @@ A node offers resizable VMs only after its start-up proofs pass:
 
 | Proof | What it checks | On failure |
 |---|---|---|
-| vCPU cgroup proof | A VM of 2 vCPUs in a resizable process capped at one has both vCPU threads in its `vcpus` child and no other VMM thread there; a kernel worker that KVM starts from a vCPU thread (`PF_USER_WORKER`) may share it | The node runs no resizable VM and keeps no resizable stock |
+| vCPU cgroup proof | Firecracker: a VM of 2 vCPUs in a resizable process capped at one has both vCPU threads in its `vcpus` child and no other VMM thread there; a kernel worker that KVM starts from a vCPU thread (`PF_USER_WORKER`) may share it. Cloud Hypervisor: no VM; the binary lists `vcpu_cgroup`, the host kernel is Linux 6.0 or later, and a scratch leaf takes a threaded `vcpus` child with the `cpu` controller ([vmm/host-qualification.md](../vmm/host-qualification.md#feature-matrix)) | The node runs no resizable VM and keeps no resizable stock |
 | Memory resize proof | A 128 MiB VM onlining movable memory plugs one 128 MiB step and gives it back within 5 s | The node starts no VM whose memory grows, or none whose memory shrinks |
 
 A resizable VM takes only a resizable pooled process, and a fixed VM only a fixed one

@@ -180,3 +180,24 @@ fn a_restart_takes_every_recorded_group_back_under_its_version() {
     assert_eq!(again.prepare_all(), 0, "the spares are there already");
     assert!(again.assign(execution(1)).is_ok());
 }
+
+#[test]
+fn a_place_exists_only_in_a_prepared_group_of_the_active_version_with_room() {
+    let dir = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
+    let launches = Arc::new(Launches::default());
+    let supervisor = supervisor(dir.path(), &launches, 1);
+    assert!(!supervisor.has_place(), "no version is active");
+    supervisor.offer_version(version(1));
+    assert!(!supervisor.has_place(), "a candidate takes no execution");
+    assert!(matches!(supervisor.prepare(), Ok(true)));
+    assert!(supervisor.has_place());
+    for generation in [1, 2] {
+        assert!(supervisor.assign(execution(generation)).is_ok());
+    }
+    assert!(!supervisor.has_place(), "the one group is full");
+    let group = supervisor.groups()[0].0;
+    supervisor.release(&execution(1));
+    assert!(supervisor.has_place());
+    supervisor.mark_unhealthy(&group);
+    assert!(!supervisor.has_place(), "an unhealthy group takes nothing");
+}

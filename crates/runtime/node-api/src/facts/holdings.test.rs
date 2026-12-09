@@ -309,3 +309,59 @@ fn a_root_s_shape_is_read_until_every_chain_is_told_and_then_kept() {
     readiness(&source, &mut known, None, &none);
     assert_eq!(source.shape_reads.load(Ordering::Relaxed), 4);
 }
+
+/// A template held at its head is stated from its head record; one the node holds whole states
+/// its own record, whatever its head record says.
+#[test]
+fn a_template_held_at_its_head_is_stated_and_one_held_whole_states_its_own_record() {
+    let source = Source::default();
+    let dir = tempfile::tempdir().unwrap();
+    let templates = dir.path().join("templates");
+    let heads = agentrun_node::subsystems::template_heads_dir(&templates);
+    std::fs::create_dir_all(&templates).unwrap();
+    std::fs::create_dir_all(&heads).unwrap();
+    let head_record = |reference: &str, root: &str| {
+        serde_json::to_vec(&agentrun_node::subsystems::TemplateHeadRecord {
+            template: template(reference, Some(serde_json::json!({ "root": root }))),
+            head: agentrun_node::subsystems::TemplateHead {
+                source: "sha256:manifest".to_owned(),
+                images: Vec::new(),
+                copies: BTreeMap::new(),
+            },
+        })
+        .unwrap()
+    };
+    std::fs::write(
+        heads.join("head.json"),
+        head_record("t0a1b2c3/head@1", "sha256:bb"),
+    )
+    .unwrap();
+    std::fs::write(
+        heads.join("both.json"),
+        head_record("t0a1b2c3/both@1", "sha256:cc"),
+    )
+    .unwrap();
+    std::fs::write(
+        templates.join("both.json"),
+        record(
+            "t0a1b2c3/both@1",
+            Some(serde_json::json!({ "root": "sha256:dd" })),
+        ),
+    )
+    .unwrap();
+    let held = TemplateHoldings::new(&templates).read(&source, &nothing_pushed);
+    assert_eq!(held.templates.len(), 2, "{held:?}");
+    let digest = |root: &str| {
+        digest_of("a template identity", &serde_json::json!({ "root": root }))
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(
+        held.templates["t0a1b2c3/head@1"].identity_digest,
+        digest("sha256:bb")
+    );
+    assert_eq!(
+        held.templates["t0a1b2c3/both@1"].identity_digest,
+        digest("sha256:dd")
+    );
+}

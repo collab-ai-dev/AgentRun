@@ -1,0 +1,44 @@
+{
+  "document": {
+    "major": 1,
+    "images": [
+      {
+        "image": "2f795246934d952647733366777b712c7f8a0fa61d4639a407f0091687709d1f",
+        "reads": [
+          {
+            "offset": 0,
+            "length": 8192
+          },
+          {
+            "offset": 1048576,
+            "length": 4096
+          }
+        ]
+      },
+      {
+        "image": "fd94c0739fc48fd9ccf1abbddaf101246f7d3d1965ffb17aca87b4a75cfd5dab",
+        "reads": [
+          {
+            "offset": 65536,
+            "length": 16384
+          },
+          {
+            "offset": 0,
+            "length": 4096
+          },
+          {
+            "offset": 536870912,
+            "length": 1048576
+          }
+        ]
+      }
+    ]
+  },
+  "encoding": "{\"major\":1,\"images\":[{\"image\":\"2f795246934d952647733366777b712c7f8a0fa61d4639a407f0091687709d1f\",\"reads\":[{\"offset\":0,\"length\":8192},{\"offset\":1048576,\"length\":4096}]},{\"image\":\"fd94c0739fc48fd9ccf1abbddaf101246f7d3d1965ffb17aca87b4a75cfd5dab\",\"reads\":[{\"offset\":65536,\"length\":16384},{\"offset\":0,\"length\":4096},{\"offset\":536870912,\"length\":1048576}]}]}",
+  "digest": "sha256:a590e43913b252570a9428fd2b7e68e9195e6a6281d860f535d032d3d86651df",
+  "reads_of": {
+    "image": "fd94c0739fc48fd9ccf1abbddaf101246f7d3d1965ffb17aca87b4a75cfd5dab",
+    "virtual_size": 1073741824,
+    "reads": 3
+  }
+}

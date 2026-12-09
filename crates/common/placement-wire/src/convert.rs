@@ -322,14 +322,25 @@ fn subject(wire: Option<&wire::RejectionSubject>) -> Option<Subject> {
 }
 
 /// A rejection as read where it arrived: in `phase`. A code that is unknown, unspecified, or
-/// illegal in its phase is read as `invalid_request`; a rejection that names another phase than
-/// the one it arrived in is read in the phase it arrived in.
+/// illegal in its phase is read as `invalid_request`, and its detail then names the code it was;
+/// a rejection that names another phase than the one it arrived in is read in the phase it
+/// arrived in.
 pub fn rejection(wire: &wire::Rejection, phase: RejectionPhase) -> NodeRejection {
-    let code = rejection_code(wire.code).unwrap_or(RejectionCode::InvalidRequest);
+    let (code, detail) = match rejection_code(wire.code) {
+        Some(code) if code.legal_in(phase) => (code, wire.detail.clone()),
+        Some(code) => (
+            RejectionCode::InvalidRequest,
+            format!("{code} is not legal in {phase}: {}", wire.detail),
+        ),
+        None => (
+            RejectionCode::InvalidRequest,
+            format!("an unknown code {}: {}", wire.code, wire.detail),
+        ),
+    };
     NodeRejection {
-        code: code.in_phase(phase),
+        code,
         phase,
-        detail: wire.detail.clone(),
+        detail,
         subject: subject(wire.subject.as_ref()),
         holdings_revision: wire.holdings_revision,
         retry_after_ms: wire.retry_after_ms,

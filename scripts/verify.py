@@ -837,8 +837,55 @@ def gate_musl():
         run(["cargo", "clippy", "--locked", "--target", target] + args + ["--", "-D", "warnings"], env=env)
 
 
+def filesystem_type(path):
+    """The type of the filesystem `path` is on (`ext4`, `tmpfs`, `apfs`): the mount with the
+    longest mount point above it, the last mounted where two share one; `unknown` where no mount
+    table reads."""
+    path = os.path.realpath(path)
+    mounts = []
+    try:
+        if sys.platform == "linux":
+            with open("/proc/self/mountinfo", encoding="utf-8", errors="replace") as handle:
+                for line in handle:
+                    fields, _, rest = line.partition(" - ")
+                    point = fields.split()[4].replace("\\040", " ")
+                    mounts.append((point, rest.split()[0]))
+        else:
+            out = subprocess.run(["mount"], stdout=subprocess.PIPE, text=True, check=True).stdout
+            for line in out.splitlines():
+                found = re.match(r".* on (.+) \(([^,)]+)", line)
+                if found:
+                    mounts.append((found.group(1), found.group(2)))
+    except (OSError, IndexError, subprocess.CalledProcessError):
+        return "unknown"
+    best = ("", "unknown")
+    for point, kind in mounts:
+        inside = path == point or path.startswith(point.rstrip("/") + "/")
+        if inside and len(point) >= len(best[0]):
+            best = (point, kind)
+    return best[1]
+
+
+def scratch_filesystem():
+    """Where the tests' scratch files go and its filesystem: a tmpfs one maps no extents, and the
+    tests that need them make their scratch directories elsewhere."""
+    import tempfile
+
+    scratch = tempfile.gettempdir()
+    return f"TMPDIR {scratch} is on {filesystem_type(scratch)}"
+
+
 def gate_tests():
-    out = run(["cargo", "test", "--workspace", "--locked"], capture=True)
+    print(f"  {scratch_filesystem()}", flush=True)
+    # The acceptance scenario of the pinned E2B SDK runs the environment the conformance gate
+    # runs: built once, and named to the tests.
+    python = e2b_sdk_python()
+    print(f"  AGENTRUN_E2B_SDK_PYTHON={python}", flush=True)
+    out = run(
+        ["cargo", "test", "--workspace", "--locked"],
+        capture=True,
+        env=dict(ENV, AGENTRUN_E2B_SDK_PYTHON=python),
+    )
     print("\n".join(line for line in out.splitlines() if line.startswith("test result:")))
     passed = sum(int(m) for m in re.findall(r"test result: ok\. (\d+) passed", out))
     if passed == 0:
@@ -879,6 +926,47 @@ def free_port():
 STORE_NOT_RUN = "names no PostgreSQL database"
 
 
+def postgres_account():
+    """The account the PostgreSQL run takes: the caller's own, unless it is root, which initdb and
+    the server refuse; then the unprivileged account AGENTRUN_TEST_POSTGRES_ACCOUNT names (default
+    `postgres`, the account a distribution's package makes)."""
+    if os.geteuid() != 0:
+        return None
+    import pwd
+    from shutil import which
+
+    name = os.environ.get("AGENTRUN_TEST_POSTGRES_ACCOUNT", "postgres")
+    try:
+        account = pwd.getpwnam(name)
+    except KeyError:
+        raise GateFailure(f"run as root, the PostgreSQL run needs an unprivileged account: {name} does not exist (AGENTRUN_TEST_POSTGRES_ACCOUNT names another)")
+    if account.pw_uid == 0:
+        raise GateFailure(f"run as root, the PostgreSQL run needs an unprivileged account: {name} is root")
+    if not which("runuser"):
+        raise GateFailure("run as root, the PostgreSQL run takes an unprivileged account with runuser, which is not installed")
+    return account
+
+
+def as_account(account, cmd):
+    """`cmd` run as `account`, or as the caller where it is None."""
+    return cmd if account is None else ["runuser", "-u", account.pw_name, "--", *cmd]
+
+
+def store_test_binaries(output):
+    """The test executables a `cargo test --no-run --message-format=json` built."""
+    binaries = []
+    for line in output.splitlines():
+        if not line.startswith("{"):
+            continue
+        try:
+            message = json.loads(line)
+        except ValueError:
+            continue
+        if message.get("reason") == "compiler-artifact" and message.get("executable") and message.get("profile", {}).get("test"):
+            binaries.append(message["executable"])
+    return binaries
+
+
 def store_postgres_problems(output):
     """The PostgreSQL run fails where a test reports that it did not reach the database, or none ran."""
     bad = []
@@ -896,29 +984,60 @@ def gate_store_postgres():
 
     prove(store_postgres_problems, ("test result: ok. 0 passed; 0 failed\n",), "store on PostgreSQL")
     prove(store_postgres_problems, (f"x: not run: AGENTRUN_TEST_POSTGRES_URL {STORE_NOT_RUN}\ntest result: ok. 1 passed\n",), "store on PostgreSQL")
+    built = '{"reason":"compiler-artifact","executable":"/t/routes-1","profile":{"test":true}}\n{"reason":"compiler-artifact","executable":"/t/agentrund","profile":{"test":false}}\n   Compiling x\n'
+    if store_test_binaries(built) != ["/t/routes-1"]:
+        raise GateFailure("the store's test executables are not read from cargo's messages")
     tools = postgres_tools()
+    account = postgres_account()
     scratch = tempfile.mkdtemp(prefix="agentrun-store-postgres-")
     data = os.path.join(scratch, "data")
     port = free_port()
+    if account is not None:
+        # The account owns the scratch directory: the cluster, its log and the tests' own
+        # temporary files are its.
+        os.chown(scratch, account.pw_uid, account.pw_gid)
     try:
-        run([os.path.join(tools, "initdb"), "-D", data, "-U", "agentrun", "--auth=trust", "-E", "UTF8", "--locale=C", "--no-sync"], capture=True)
+        run(as_account(account, [os.path.join(tools, "initdb"), "-D", data, "-U", "agentrun", "--auth=trust", "-E", "UTF8", "--locale=C", "--no-sync"]), capture=True)
         options = f"-p {port} -k '' -c listen_addresses=127.0.0.1 -c max_connections=500 -c fsync=off -c synchronous_commit=off -c full_page_writes=off"
-        run([os.path.join(tools, "pg_ctl"), "-D", data, "-l", os.path.join(scratch, "server.log"), "-o", options, "-w", "start"], capture=True)
+        run(as_account(account, [os.path.join(tools, "pg_ctl"), "-D", data, "-l", os.path.join(scratch, "server.log"), "-o", options, "-w", "start"]), capture=True)
         try:
-            env = dict(ENV, AGENTRUN_TEST_POSTGRES_URL=f"postgresql://agentrun@127.0.0.1:{port}/postgres")
-            # The TLS transport's test starts a server of its own, with TLS, from the same install.
-            env["AGENTRUN_TEST_POSTGRES_BIN"] = tools
+            variables = {
+                "AGENTRUN_TEST_POSTGRES_URL": f"postgresql://agentrun@127.0.0.1:{port}/postgres",
+                # The TLS transport's test starts a server of its own, with TLS, from the same install.
+                "AGENTRUN_TEST_POSTGRES_BIN": tools,
+            }
             # Every test of the store, each harness in a schema of its own, one test at a time: on
             # PostgreSQL a reader's horizon is one below its snapshot's xmin, which any transaction
             # of the cluster holds back, so a test that reads its own write must not share the
             # cluster with another test's open transaction.
-            out = run(
-                ["cargo", "test", "--locked", "-p", "agentrun-cp-store", "--tests", "--", "--nocapture", "--test-threads=1"],
-                capture=True,
-                env=env,
-            )
+            arguments = ["--nocapture", "--test-threads=1"]
+            if account is None:
+                out = run(
+                    ["cargo", "test", "--locked", "-p", "agentrun-cp-store", "--tests", "--", *arguments],
+                    capture=True,
+                    env=dict(ENV, **variables),
+                )
+            else:
+                # Built by the caller, run by the account, which reaches neither the toolchain nor
+                # the target directory: each test executable is copied where it can read it.
+                built = run(["cargo", "test", "--locked", "-p", "agentrun-cp-store", "--tests", "--no-run", "--message-format=json"], capture=True)
+                binaries = store_test_binaries(built)
+                if not binaries:
+                    raise GateFailure("cargo built no test executable of the store")
+                tests = os.path.join(scratch, "tests")
+                temporary = os.path.join(scratch, "tmp")
+                os.mkdir(tests, 0o755)
+                os.mkdir(temporary, 0o700)
+                os.chown(temporary, account.pw_uid, account.pw_gid)
+                variables["TMPDIR"] = temporary
+                setting = [f"{name}={value}" for name, value in variables.items()]
+                out = ""
+                for binary in binaries:
+                    copy = shutil.copy(binary, tests)
+                    os.chmod(copy, 0o755)
+                    out += run(as_account(account, ["env", *setting, copy, *arguments]), cwd=scratch, capture=True)
         finally:
-            subprocess.run([os.path.join(tools, "pg_ctl"), "-D", data, "-m", "fast", "-w", "stop"], env=ENV, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(as_account(account, [os.path.join(tools, "pg_ctl"), "-D", data, "-m", "fast", "-w", "stop"]), env=ENV, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
     print("\n".join(line for line in out.splitlines() if line.startswith("test result:")))

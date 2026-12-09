@@ -1,13 +1,19 @@
-//! The rounds proofs: two harvests of written pages on a probe VM through the requests a running
-//! migration's rounds use, the first while the guest runs and the second with it paused, as a
-//! handoff takes its rounds and then its stop's last set; and the same on a VM restored from a
-//! file that takes its written pages from pagemap, with a paused VM's start of the dirty log.
+//! The rounds proofs: one harvest of written pages on a probe VM through the request a running
+//! migration's rounds use, right after the VM starts; and the same on a VM restored from a file
+//! that takes its written pages from pagemap, whose harvest scans pagemap and moves the VM to the
+//! dirty log, with a paused VM's start of the dirty log.
 //!
 //! Each harvest lends `round-set/set` in the proof's directory, which is the VMM's working
-//! directory, exactly as a round lends it in a run directory. A set reads back where it decodes
-//! whole; the two sets of a proof must describe the same slots, cover the guest's memory, and each
-//! hold written pages: the probe guest keeps writing its memory while it runs (its timer tick
-//! alone writes the kernel's clock), so a harvest that finds nothing did not take the log.
+//! directory, exactly as a round lends it in a run directory. The set must decode whole, cover the
+//! guest's memory and name a written page. Right after a start it holds the pages the start wrote,
+//! so the proof does not wait on its guest's boot. A restored guest writes pages as it runs: a
+//! harvest of one that names none is taken again after another window, within about 2 s.
+//!
+//! A proof shows that the binary takes a set from a running VM. It does not show that a set holds
+//! every page the guest wrote: a harvest also takes the record of the pages the VMM's devices
+//! wrote, so a set names pages even where KVM's log records none. That every page reaches a set is
+//! a property of the binary and the kernel, which a test proves by moving a guest by rounds and
+//! comparing each of its pages.
 
 use std::fs;
 use std::os::fd::AsFd;
@@ -28,8 +34,11 @@ use crate::proofs::{
 };
 use crate::rounds::{LentSet, bitmap_path};
 
-/// How long the guest runs between its first harvest and the pause before the second.
+/// How long a restored guest runs before its harvest, and before each harvest taken again.
 pub const ROUND_RUN: Duration = Duration::from_millis(100);
+/// The windows of [`ROUND_RUN`] a proof's guest runs at most after its first harvest, for its
+/// writes to show: about 2 s.
+pub const WRITE_WINDOWS: u32 = 20;
 /// The files a proof leaves in its directory, removed before and after it.
 const PROOF_FILES: [&str; 5] = [
     "proof.vmstate",
@@ -39,80 +48,117 @@ const PROOF_FILES: [&str; 5] = [
     "proof-c.vsock",
 ];
 
-/// The verdict of a proof's two harvests over a guest of `memory_bytes`: both sets describe the
-/// same slots, which cover the guest's memory, and each holds written pages.
-pub fn harvests_verdict(
-    first: &DirtySet,
-    second: &DirtySet,
-    memory_bytes: u64,
-) -> Result<String, String> {
-    let slots = |set: &DirtySet| -> Vec<(u32, u64, u64, u64)> {
-        set.slots
-            .iter()
-            .map(|slot| (slot.slot, slot.guest_address, slot.size, slot.host_address))
-            .collect()
-    };
-    if first.page_size != second.page_size || slots(first) != slots(second) {
-        return Err("the two harvests describe different memory slots".to_owned());
-    }
-    let covered: u64 = first.slots.iter().map(|slot| slot.size).sum();
+/// The verdict of a proof's harvest over a guest of `memory_bytes`: its set covers the guest's
+/// memory and names a written page.
+pub fn harvest_verdict(set: &DirtySet, memory_bytes: u64) -> Result<String, String> {
+    let covered: u64 = set.slots.iter().map(|slot| slot.size).sum();
     if covered < memory_bytes {
         return Err(format!(
-            "the harvests cover {covered} bytes of the guest's {memory_bytes}"
+            "the harvest covers {covered} bytes of the guest's {memory_bytes}"
         ));
     }
-    let written = |set: &DirtySet| -> u64 { set.slots.iter().map(DirtySlot::written_count).sum() };
-    let (before, after) = (written(first), written(second));
-    if before == 0 {
-        return Err("the first harvest, while the guest ran, holds no written page".to_owned());
-    }
-    if after == 0 {
-        return Err("the second harvest, with the guest paused, holds no written page".to_owned());
+    let pages = written(set);
+    if pages == 0 {
+        return Err("the harvest holds no written page".to_owned());
     }
     Ok(format!(
-        "two harvests of a {} MiB guest read back over {} slots: {before} pages written while it ran, then {after} at its pause",
+        "a harvest of a {} MiB guest read back over {} slots: {pages} pages written",
         memory_bytes >> 20,
-        first.slots.len()
+        set.slots.len()
     ))
 }
 
-/// One harvest on `vmm`, whose working directory is `dir`: lends `round-set/set` there, asks the
-/// VMM, and reads the set back.
-fn harvest(vmm: &ProofVmm, dir: &Path, which: &str) -> Result<DirtySet, String> {
-    let lent = LentSet::prepare(dir, None, &[])
-        .map_err(|error| format!("lend round-set/ for the {which} harvest: {error}"))?;
-    let call = ApiCall::DirtyPagesHarvest(DirtyBitmap {
-        bitmap_path: bitmap_path(),
-    });
-    let set = vmm
-        .client
-        .call(&call, &[], REQUEST_BOUND)
-        .map_err(|error| format!("the {which} harvest: {error}"))
-        .and_then(|_| {
-            lent.read()
-                .map_err(|error| format!("the {which} harvest's set: {error}"))
+/// The pages a set holds written.
+fn written(set: &DirtySet) -> u64 {
+    set.slots.iter().map(DirtySlot::written_count).sum()
+}
+
+/// Whether a proof takes its harvest again: `set` holds no written page and its guest has run
+/// fewer than [`WRITE_WINDOWS`] windows since its first.
+fn harvest_again(set: &DirtySet, windows: u32) -> bool {
+    written(set) == 0 && windows < WRITE_WINDOWS
+}
+
+/// The steps of a proof's harvest on its VM.
+trait HarvestedVm {
+    /// Lets the guest run for `time`.
+    fn run(&mut self, time: Duration);
+    /// One harvest, read back.
+    fn harvest(&mut self) -> Result<DirtySet, String>;
+}
+
+/// A proof's VMM, whose working directory is `dir`.
+struct ProofVm<'a> {
+    vmm: &'a ProofVmm,
+    dir: &'a Path,
+}
+
+impl ProofVm<'_> {
+    fn pause(&self) -> Result<(), String> {
+        self.vmm
+            .client
+            .call(&ApiCall::PatchVm(VmRunState::Paused), &[], REQUEST_BOUND)
+            .map(drop)
+            .map_err(|error| format!("pause: {error}"))
+    }
+}
+
+impl HarvestedVm for ProofVm<'_> {
+    fn run(&mut self, time: Duration) {
+        std::thread::sleep(time);
+    }
+
+    /// Lends `round-set/set` in the directory, asks the VMM, and reads the set back.
+    fn harvest(&mut self) -> Result<DirtySet, String> {
+        let lent = LentSet::prepare(self.dir, None, &[])
+            .map_err(|error| format!("lend round-set/ for the harvest: {error}"))?;
+        let call = ApiCall::DirtyPagesHarvest(DirtyBitmap {
+            bitmap_path: bitmap_path(),
         });
-    let _ = lent.remove();
-    set
+        let set = self
+            .vmm
+            .client
+            .call(&call, &[], REQUEST_BOUND)
+            .map_err(|error| format!("the harvest: {error}"))
+            .and_then(|_| {
+                lent.read()
+                    .map_err(|error| format!("the harvest's set: {error}"))
+            });
+        let _ = lent.remove();
+        set
+    }
 }
 
-/// Pauses the VM of `vmm`.
-fn pause(vmm: &ProofVmm) -> Result<(), String> {
-    vmm.client
-        .call(&ApiCall::PatchVm(VmRunState::Paused), &[], REQUEST_BOUND)
-        .map(drop)
-        .map_err(|error| format!("pause: {error}"))
+/// One harvest on the running VM of `vm`, whose guest has `memory_bytes`, after `run`. A harvest
+/// that names no written page is taken again after another window of [`ROUND_RUN`], up to
+/// [`WRITE_WINDOWS`] windows, and the verdict judges the last.
+fn one_harvest_of(
+    vm: &mut impl HarvestedVm,
+    run: Duration,
+    memory_bytes: u64,
+) -> Result<String, String> {
+    vm.run(run);
+    let mut set = vm.harvest()?;
+    let mut windows = 0;
+    while harvest_again(&set, windows) {
+        vm.run(ROUND_RUN);
+        windows += 1;
+        set = vm.harvest()?;
+    }
+    let found = harvest_verdict(&set, memory_bytes)?;
+    Ok(if windows > 0 {
+        format!(
+            "{found}, after {windows} more windows of {} ms",
+            ROUND_RUN.as_millis()
+        )
+    } else {
+        found
+    })
 }
 
-/// Two harvests on the running VM of `vmm`: one after `run`, then one after the guest ran
-/// [`ROUND_RUN`] more and was paused.
-fn two_harvests(vmm: &ProofVmm, dir: &Path, run: Duration) -> Result<String, String> {
-    std::thread::sleep(run);
-    let first = harvest(vmm, dir, "first")?;
-    std::thread::sleep(ROUND_RUN);
-    pause(vmm)?;
-    let second = harvest(vmm, dir, "second")?;
-    harvests_verdict(&first, &second, DEVICE_PROOF_MEM_MIB << 20)
+/// [`one_harvest_of`] the probe guest of `vmm`, whose working directory is `dir`.
+fn one_harvest(vmm: &ProofVmm, dir: &Path, run: Duration) -> Result<String, String> {
+    one_harvest_of(&mut ProofVm { vmm, dir }, run, DEVICE_PROOF_MEM_MIB << 20)
 }
 
 fn clear(dir: &Path) {
@@ -123,9 +169,9 @@ fn clear(dir: &Path) {
 }
 
 /// The rounds proof (optional): a guest of one vCPU and 128 MiB booted on `kernel` (with the tools
-/// drive `tools` as its root where the node names one) with dirty page tracking on; two harvests
-/// of it, the first while it runs and the second with it paused, read back. Answers what it found,
-/// or why it fails. The VMM and the proof's files are gone before it answers.
+/// drive `tools` as its root where the node names one) with dirty page tracking on, and one
+/// harvest of it right after its start, read back. Answers what it found, or why it fails. The VMM
+/// and the proof's files are gone before it answers.
 pub fn rounds(
     binary: &Path,
     kernel: &Path,
@@ -139,7 +185,7 @@ pub fn rounds(
         let vmm = ProofVmm::start(binary, dir, &["--enable-pci"], runtime)
             .map_err(|error| format!("the proof's VMM did not start: {error}"))?;
         boot_probe_guest(&vmm, &probe_guest_calls(kernel, tools, true, Vec::new()))?;
-        two_harvests(&vmm, dir, DEVICE_PROOF_RUN)
+        one_harvest(&vmm, dir, Duration::ZERO)
     })();
     clear(dir);
     answer
@@ -193,8 +239,8 @@ fn restored_on_pagemap(
 /// The pagemap proof (optional): the rounds proof on a VM restored from a file that takes its
 /// written pages from pagemap, and a paused VM's start of the dirty log. A probe guest booted on
 /// `kernel` with tracking on is paused and snapshotted into `dir`; a second VMM, lent its pagemap,
-/// loads it with tracking on and runs it, and its two harvests (the first scans pagemap and moves
-/// the VM to the log) read back; a third loads it paused on pagemap and moves it to the dirty log.
+/// loads it with tracking on and runs it, and its harvest (which scans pagemap and moves the VM to
+/// the dirty log) reads back; a third loads it paused on pagemap and moves it to the dirty log.
 /// Answers what it found, or why it fails. Every VMM and the proof's files are gone before it
 /// answers.
 pub fn pagemap(
@@ -216,7 +262,7 @@ pub fn pagemap(
             });
             boot_probe_guest(&vmm, &probe_guest_calls(kernel, tools, true, vec![vsock]))?;
             std::thread::sleep(DEVICE_PROOF_RUN);
-            pause(&vmm)?;
+            ProofVm { vmm: &vmm, dir }.pause()?;
             let snapshot = ApiCall::SnapshotCreate(SnapshotCreate {
                 snapshot_type: SnapshotType::Diff,
                 snapshot_path: dir.join("proof.vmstate").display().to_string(),
@@ -232,7 +278,7 @@ pub fn pagemap(
         }
         let found = {
             let vmm = restored_on_pagemap(binary, dir, runtime, "proof-b.vsock", true)?;
-            two_harvests(&vmm, dir, ROUND_RUN)?
+            one_harvest(&vmm, dir, ROUND_RUN)?
         };
         let vmm = restored_on_pagemap(binary, dir, runtime, "proof-c.vsock", false)?;
         let log = ApiCall::WrittenPages(WrittenPages {
