@@ -107,8 +107,14 @@ pub enum Reason {
         /// The node's code.
         code: NodeErrorCode,
     },
-    /// A node refused it for good.
-    Rejected(RejectionCode),
+    /// It was refused for good: by a node, or by the engine for a request no node runs.
+    Rejected {
+        /// The code, as read in the phase it arrived in.
+        code: RejectionCode,
+        /// What the refusal says: the node's detail, which names a code its phase rewrote, or
+        /// why the engine refused the request.
+        detail: String,
+    },
     /// Its deadline passed.
     DeadlineExceeded,
     /// The caller let it go.
@@ -150,6 +156,14 @@ impl From<Reason> for Unplaceable {
 }
 
 impl Reason {
+    /// The engine's own refusal of a request no node runs, for `detail`.
+    pub fn rejected(detail: impl Into<String>) -> Self {
+        Reason::Rejected {
+            code: RejectionCode::InvalidRequest,
+            detail: detail.into(),
+        }
+    }
+
     /// The public answer of the reason.
     pub fn public_answer(&self) -> PublicAnswer {
         let internal = |code: InternalCode| {
@@ -177,7 +191,7 @@ impl Reason {
                 ..
             } => PublicCode::CreateOutcomeAmbiguous.answer(),
             Reason::Failed { code, .. } => internal(node_internal(*code)),
-            Reason::Rejected(_) => PublicCode::InvalidRequest.answer(),
+            Reason::Rejected { .. } => PublicCode::InvalidRequest.answer(),
             Reason::Duplicate => PublicCode::IdempotencyConflict.answer(),
         }
     }
@@ -405,13 +419,22 @@ struct Attempt {
     passed_over: bool,
     /// Its ready sandbox was reported a stray.
     strayed: bool,
+    /// The phase its node answers it in, then and later: the create's settlement and the
+    /// answer to a query about it are read in it.
+    phase: RejectionPhase,
 }
 
 impl Attempt {
-    fn new(node: NodeKey, generation: AdmissionGeneration, sandbox: Option<SandboxId>) -> Self {
+    fn new(
+        node: NodeKey,
+        generation: AdmissionGeneration,
+        sandbox: Option<SandboxId>,
+        phase: RejectionPhase,
+    ) -> Self {
         Attempt {
             node,
             generation,
+            phase,
             knowledge: AttemptKnowledge::Sent,
             sandbox,
             creating: false,
@@ -703,8 +726,13 @@ impl PlacementEngine {
         if self.operations.contains_key(&request.operation) {
             return Err(Reason::Duplicate);
         }
-        if request.request.is_zero() || now > request.not_after {
-            return Err(Reason::Rejected(RejectionCode::InvalidRequest));
+        if request.request.is_zero() {
+            return Err(Reason::rejected("the create asks for no resource"));
+        }
+        if now > request.not_after {
+            return Err(Reason::rejected(
+                "the create's deadline passed before it was queued",
+            ));
         }
         let tenant = request.tenant;
         let terms = self.fair.terms(tenant);
@@ -718,8 +746,13 @@ impl PlacementEngine {
         if terms.standing(load) == agentrun_scheduling::TenantStanding::AtRunningLimit {
             return Err(Reason::QuotaExceeded);
         }
-        let Ok(constraints) = request.constraints.clone().normalize() else {
-            return Err(Reason::Rejected(RejectionCode::InvalidRequest));
+        let constraints = match request.constraints.clone().normalize() {
+            Ok(constraints) => constraints,
+            Err(error) => {
+                return Err(Reason::rejected(format!(
+                    "the placement constraints: {error}"
+                )));
+            }
         };
         let shape = shape_digest(&request.request, &request.meanings, &constraints);
         let workload = workload_digest(&request.workload);
@@ -801,6 +834,28 @@ impl PlacementEngine {
             reason,
             attempts: op.ledger(),
         });
+        // Each create's end, where the cell reads it: which node, or why none, after how many
+        // attempts.
+        let attempts = op.attempts.len();
+        match &outcome {
+            Ok(placed) => {
+                tracing::info!(%operation, node = %placed.node, attempts, "a create is placed");
+            }
+            Err(why) => {
+                let last = why
+                    .attempts
+                    .last()
+                    .map(ToString::to_string)
+                    .unwrap_or_default();
+                tracing::info!(
+                    %operation,
+                    reason = ?why.reason,
+                    node = %last,
+                    attempts,
+                    "a create is not placed"
+                );
+            }
+        }
         self.effects.push(Effect::Settle { operation, outcome });
     }
 
@@ -1106,7 +1161,14 @@ impl PlacementEngine {
                         refusals,
                     } => {
                         self.ticket_refusals(operation, &refusals, ctx, now);
-                        self.offered(operation, &offer.node, offer.warm_sandbox, ctx.view, now);
+                        self.offered(
+                            operation,
+                            &offer.node,
+                            offer.warm_sandbox,
+                            RejectionPhase::CreateWithOffer,
+                            ctx.view,
+                            now,
+                        );
                         self.apply_call(
                             operation,
                             &offer.node,
@@ -1122,7 +1184,14 @@ impl PlacementEngine {
                         refusals,
                     } => {
                         self.ticket_refusals(operation, &refusals, ctx, now);
-                        self.offered(operation, &node, None, ctx.view, now);
+                        self.offered(
+                            operation,
+                            &node,
+                            None,
+                            RejectionPhase::TicketAdmission,
+                            ctx.view,
+                            now,
+                        );
                         self.apply_call(
                             operation,
                             &node,
@@ -1185,6 +1254,7 @@ impl PlacementEngine {
         operation: OperationId,
         node: &NodeKey,
         warm_sandbox: Option<SandboxId>,
+        phase: RejectionPhase,
         view: &NodeView,
         now: UnixMs,
     ) {
@@ -1198,7 +1268,7 @@ impl PlacementEngine {
                 .map_or(AdmissionGeneration::FIRST, AdmissionGrant::generation);
             let sandbox = warm_sandbox.or_else(|| attempt_sandbox(view, &op.request, node));
             op.attempts
-                .push(Attempt::new(node.clone(), generation, sandbox));
+                .push(Attempt::new(node.clone(), generation, sandbox, phase));
             PLACEMENT_METRICS
                 .step_seconds
                 .with(Step::Sent)
@@ -1223,6 +1293,20 @@ impl PlacementEngine {
             },
             CallOutcome::Unknown(_) => self.unknown(operation, node, ctx, now),
         }
+    }
+
+    /// The phase the latest attempt of `operation` at `node` is answered in; a direct create's
+    /// where the engine knows no attempt there.
+    fn attempt_phase(&self, operation: OperationId, node: &NodeKey) -> RejectionPhase {
+        self.operations
+            .get(&operation)
+            .and_then(|op| {
+                op.attempts
+                    .iter()
+                    .rev()
+                    .find(|attempt| attempt.node == *node)
+            })
+            .map_or(RejectionPhase::DirectCreate, |attempt| attempt.phase)
     }
 
     fn set_knowledge(
@@ -1429,7 +1513,11 @@ impl PlacementEngine {
                     RejectionCode::InvalidRequest
                     | RejectionCode::DuplicateConflict
                     | RejectionCode::SenderMismatch => {
-                        self.fail(operation, Reason::Rejected(refusal.code), true, now);
+                        let why = Reason::Rejected {
+                            code: refusal.code,
+                            detail: refusal.detail,
+                        };
+                        self.fail(operation, why, true, now);
                     }
                     RejectionCode::RequestDeadlineExceeded => {
                         self.fail(operation, Reason::DeadlineExceeded, true, now);
@@ -1577,8 +1665,8 @@ impl PlacementEngine {
                 let Ok(operation) = convert::reply_operation(&reply) else {
                     return;
                 };
-                let Ok(reply) = convert::reply(&reply, operation, RejectionPhase::DirectCreate)
-                else {
+                let phase = self.attempt_phase(operation, &node);
+                let Ok(reply) = convert::reply(&reply, operation, phase) else {
                     return;
                 };
                 if matches!(reply, NodeReply::Creating(_)) {
@@ -1592,7 +1680,8 @@ impl PlacementEngine {
                 answer,
             } => match answer {
                 Ok(Some(reply)) => {
-                    match convert::reply(&reply, operation, RejectionPhase::DirectCreate) {
+                    let phase = self.attempt_phase(operation, &node);
+                    match convert::reply(&reply, operation, phase) {
                         Ok(NodeReply::Indeterminate) => {
                             self.query_later(operation, &node, now, false)
                         }
@@ -2305,8 +2394,12 @@ impl PlacementEngine {
         op.dispatch = Some(dispatch);
         op.tried.insert(node.clone());
         let sandbox = attempt_sandbox(ctx.view, &op.request, &node);
-        op.attempts
-            .push(Attempt::new(node.clone(), grant.generation(), sandbox));
+        op.attempts.push(Attempt::new(
+            node.clone(),
+            grant.generation(),
+            sandbox,
+            RejectionPhase::DirectCreate,
+        ));
         PLACEMENT_METRICS
             .step_seconds
             .with(Step::Sent)

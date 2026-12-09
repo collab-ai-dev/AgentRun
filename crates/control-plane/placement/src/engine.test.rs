@@ -112,12 +112,22 @@ fn accepted(op: OperationId, ready: bool, revision: u64) -> wire::CreateReply {
 }
 
 fn rejected(op: OperationId, code: RejectionCode) -> wire::CreateReply {
+    rejected_in(op, code, RejectionPhase::DirectCreate, "")
+}
+
+fn rejected_in(
+    op: OperationId,
+    code: RejectionCode,
+    phase: RejectionPhase,
+    detail: &str,
+) -> wire::CreateReply {
     wire::CreateReply {
         operation_id: op.to_string(),
         outcome: Some(wire::create_reply::Outcome::Rejected(wire::Rejection {
             operation_id: op.to_string(),
             code: convert::wire_rejection_code(code),
-            phase: convert::wire_phase(RejectionPhase::DirectCreate),
+            phase: convert::wire_phase(phase),
+            detail: detail.to_owned(),
             ..wire::Rejection::default()
         })),
     }
@@ -132,6 +142,38 @@ fn failed(op: OperationId, class: wire::FailureClass) -> wire::CreateReply {
             phase: 0,
             detail: String::new(),
         })),
+    }
+}
+
+/// A node's failure after admission with `code`, of class `class`.
+fn failed_with(
+    op: OperationId,
+    class: wire::FailureClass,
+    code: wire::NodeErrorCode,
+) -> wire::CreateReply {
+    wire::CreateReply {
+        operation_id: op.to_string(),
+        outcome: Some(wire::create_reply::Outcome::Failed(wire::CreateFailed {
+            class: class as i32,
+            code: code as i32,
+            phase: 0,
+            detail: "no egress worker version is active".to_owned(),
+        })),
+    }
+}
+
+/// What a subscriber wrote.
+#[derive(Clone, Default)]
+struct Captured(Arc<parking_lot::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 
@@ -263,16 +305,150 @@ fn a_final_refusal_fails_the_create() {
             op,
             dispatch,
             node,
-            rejected(op, RejectionCode::InvalidRequest),
+            rejected_in(
+                op,
+                RejectionCode::InvalidRequest,
+                RejectionPhase::DirectCreate,
+                "a workload is 1 byte to 64 KiB",
+            ),
         ),
         20,
     );
+    // The create fails with the node's code and its detail, which the caller reads.
     assert_eq!(
         refused(&effects),
-        Some(Err(&Reason::Rejected(RejectionCode::InvalidRequest)))
+        Some(Err(&Reason::Rejected {
+            code: RejectionCode::InvalidRequest,
+            detail: "a workload is 1 byte to 64 KiB".to_owned(),
+        }))
     );
     assert_eq!(harness.engine.state(op), Some(OperationState::Failed));
     assert!(!harness.engine.fairness().holds(op));
+}
+
+#[test]
+fn a_direct_create_s_settlement_names_the_code_its_phase_rewrote() {
+    let mut harness = Harness::new(2);
+    harness.engine.submit(request(1, 64), UnixMs(0)).unwrap();
+    let (op, dispatch, node, _) = try_create(&harness.round(10));
+    harness.result(
+        answered(op, dispatch, node.clone(), accepted(op, false, 1)),
+        20,
+    );
+    let reply = rejected_in(
+        op,
+        RejectionCode::OfferInvalidOrExpired,
+        RejectionPhase::CreateWithOffer,
+        "no live offer for the operation",
+    );
+    let effects = harness.event(NodeEvent::Settled { node, reply }, 30);
+    let Some(Err(Reason::Rejected { code, detail })) = refused(&effects) else {
+        panic!("not rejected: {effects:?}");
+    };
+    assert_eq!(*code, RejectionCode::InvalidRequest);
+    assert!(
+        detail.starts_with("offer_invalid_or_expired is not legal in direct_create"),
+        "{detail}"
+    );
+}
+
+#[test]
+fn creates_a_lone_node_fails_for_want_of_its_network_end_unplaced_host_faults_never_invalid() {
+    let mut harness = Harness::new(1);
+    for n in 1..=3 {
+        harness.engine.submit(request(n, 64), UnixMs(0)).unwrap();
+    }
+    let mut ended = Vec::new();
+    for now in [10, 30, 50, 70] {
+        harness.beat(now);
+        let effects = harness.round(now);
+        ended.extend(
+            effects
+                .iter()
+                .filter_map(|effect| match effect {
+                    Effect::Settle { outcome, .. } => Some(outcome.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+        );
+        let creates: Vec<_> = effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::TryCreate {
+                    operation,
+                    dispatch,
+                    node,
+                    ..
+                } => Some((*operation, *dispatch, node.clone())),
+                _ => None,
+            })
+            .collect();
+        for (op, dispatch, node) in creates {
+            // The node took the create and settles it later, failed for want of its network.
+            harness.result(
+                answered(op, dispatch, node.clone(), accepted(op, false, 1)),
+                now + 1,
+            );
+            let reply = failed_with(
+                op,
+                wire::FailureClass::HostFault,
+                wire::NodeErrorCode::NetworkUnavailable,
+            );
+            let effects = harness.event(NodeEvent::Settled { node, reply }, now + 2);
+            ended.extend(effects.into_iter().filter_map(|effect| match effect {
+                Effect::Settle { outcome, .. } => Some(outcome),
+                _ => None,
+            }));
+        }
+    }
+    assert_eq!(ended.len(), 3, "{ended:?}");
+    for outcome in &ended {
+        let Err(why) = outcome else {
+            panic!("placed: {outcome:?}");
+        };
+        assert_eq!(why.reason, Reason::Unplaced(Unplaced::HostFaults));
+        assert_eq!(
+            why.public_answer(),
+            PublicCode::CapacityUnavailable.answer()
+        );
+    }
+}
+
+#[test]
+fn each_create_s_end_is_logged_with_its_reason_its_node_and_its_attempts() {
+    // The process's subscriber: a subscriber of this thread alone misses a log site another
+    // test's thread met first. Its operations are this test's own.
+    let captured = Captured::default();
+    let writer = captured.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .with_ansi(false)
+        .finish();
+    tracing::subscriber::set_global_default(subscriber).unwrap();
+    tracing::callsite::rebuild_interest_cache();
+    let (placed, refused) = (operation(201), operation(202));
+    let mut harness = Harness::new(2);
+    harness.engine.submit(request(201, 64), UnixMs(0)).unwrap();
+    let (op, dispatch, node, _) = try_create(&harness.round(10));
+    harness.result(answered(op, dispatch, node, accepted(op, true, 1)), 20);
+    harness.engine.submit(request(202, 64), UnixMs(30)).unwrap();
+    let (op, dispatch, node, _) = try_create(&harness.round(40));
+    let reply = rejected(op, RejectionCode::InvalidRequest);
+    harness.result(answered(op, dispatch, node, reply), 50);
+    let text = String::from_utf8(captured.0.lock().clone()).unwrap();
+    let line = |operation: OperationId| {
+        text.lines()
+            .find(|line| line.contains(&format!("operation={operation}")))
+            .unwrap_or_else(|| panic!("no line of {operation} in {text}"))
+            .to_owned()
+    };
+    let placed = line(placed);
+    assert!(placed.contains("a create is placed"), "{placed}");
+    assert!(placed.contains("node=node-") && placed.contains("attempts=1"));
+    let refused = line(refused);
+    assert!(refused.contains("a create is not placed"), "{refused}");
+    assert!(refused.contains("Rejected") && refused.contains("attempts=1"));
+    assert!(refused.contains("node=node-"), "{refused}");
 }
 
 #[test]
@@ -931,6 +1107,43 @@ fn a_caller_that_leaves_during_a_redeem_is_answered_with_the_redeems_node() {
     assert_eq!(refused(&effects), Some(Err(&Reason::Cancelled)));
     assert_eq!(ledger(&effects), vec![node.clone()]);
     assert!(cancels(&harness.round(30), &node));
+}
+
+#[test]
+fn an_offered_create_s_settlement_is_read_in_the_offer_s_phase() {
+    let mut harness = Harness::new(4);
+    let (dispatch, node, offer) = ticketed(&mut harness);
+    let op = operation(1);
+    harness.result(
+        DispatchResult::Tickets {
+            operation: op,
+            dispatch,
+            outcome: TicketsOutcome::Redeemed {
+                offer: Box::new(offer),
+                outcome: CallOutcome::Answered(accepted(op, false, 3)),
+                refusals: Vec::new(),
+            },
+        },
+        20,
+    );
+    assert_eq!(harness.engine.state(op), Some(OperationState::Committing));
+    // The offer was gone by the time the create was admitted: legal in a create with an offer,
+    // so the create goes on elsewhere, not failed as a request no node runs.
+    let reply = rejected_in(
+        op,
+        RejectionCode::OfferInvalidOrExpired,
+        RejectionPhase::CreateWithOffer,
+        "no live offer for the operation",
+    );
+    let effects = harness.event(
+        NodeEvent::Settled {
+            node: node.clone(),
+            reply,
+        },
+        30,
+    );
+    assert!(settled(&effects).is_none(), "{effects:?}");
+    assert_eq!(harness.engine.state(op), Some(OperationState::Queued));
 }
 
 #[test]

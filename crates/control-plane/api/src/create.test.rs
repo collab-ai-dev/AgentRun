@@ -65,9 +65,20 @@ fn every_unplaced_create_has_its_public_answer() {
         code(Reason::Unplaced(Unplaced::SnapshotNotReady)).0,
         PublicCode::SnapshotNotReady
     );
+    let rejected = Reason::Rejected {
+        code: RejectionCode::InvalidRequest,
+        detail: "offer_invalid_or_expired is not legal in direct_create: gone".to_owned(),
+    };
+    assert_eq!(code(rejected.clone()).0, PublicCode::InvalidRequest);
+    // The 400 names the code and the node's detail.
     assert_eq!(
-        code(Reason::Rejected(RejectionCode::InvalidRequest)).0,
-        PublicCode::InvalidRequest
+        refusal(&rejected).to_string(),
+        "the create was refused: invalid_request: \
+         offer_invalid_or_expired is not legal in direct_create: gone"
+    );
+    assert_eq!(
+        refusal(&Reason::rejected("")).to_string(),
+        "the create was refused: invalid_request"
     );
 }
 

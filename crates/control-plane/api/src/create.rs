@@ -1650,7 +1650,12 @@ pub fn refusal(why: &Reason) -> ApiError {
             "the guest did not become ready",
         ),
         Reason::Unsupported => unsupported("no node of this cell can ever take the create"),
-        Reason::Rejected(code) => invalid(format!("a node refused the create: {code:?}")),
+        Reason::Rejected { code, detail } if detail.is_empty() => {
+            invalid(format!("the create was refused: {code}"))
+        }
+        Reason::Rejected { code, detail } => {
+            invalid(format!("the create was refused: {code}: {detail}"))
+        }
         other => ApiError::answer(other.public_answer(), describe(other)),
     }
 }

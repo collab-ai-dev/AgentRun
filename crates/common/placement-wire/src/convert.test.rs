@@ -112,24 +112,27 @@ fn a_code_illegal_in_its_phase_reads_as_invalid_request() {
     let wire = wire::Rejection {
         code: wire_rejection_code(RejectionCode::CapacityUnavailable),
         phase: wire_phase(RejectionPhase::TicketAdmission),
+        detail: "the ledger is full".to_owned(),
         ..wire::Rejection::default()
     };
+    let illegal = rejection(&wire, RejectionPhase::TicketAdmission);
+    assert_eq!(illegal.code, RejectionCode::InvalidRequest);
+    // The detail names the code the phase replaced, and keeps the node's own.
     assert_eq!(
-        rejection(&wire, RejectionPhase::TicketAdmission).code,
-        RejectionCode::InvalidRequest
+        illegal.detail,
+        "capacity_unavailable is not legal in ticket_admission: the ledger is full"
     );
-    assert_eq!(
-        rejection(&wire, RejectionPhase::DirectCreate).code,
-        RejectionCode::CapacityUnavailable
-    );
+    let legal = rejection(&wire, RejectionPhase::DirectCreate);
+    assert_eq!(legal.code, RejectionCode::CapacityUnavailable);
+    assert_eq!(legal.detail, "the ledger is full");
     let unknown = wire::Rejection {
         code: 99,
+        detail: "what".to_owned(),
         ..wire::Rejection::default()
     };
-    assert_eq!(
-        rejection(&unknown, RejectionPhase::DirectCreate).code,
-        RejectionCode::InvalidRequest
-    );
+    let read = rejection(&unknown, RejectionPhase::DirectCreate);
+    assert_eq!(read.code, RejectionCode::InvalidRequest);
+    assert_eq!(read.detail, "an unknown code 99: what");
     let with_subject = wire::Rejection {
         code: wire_rejection_code(RejectionCode::NodeInfeasible),
         subject: Some(wire::RejectionSubject {

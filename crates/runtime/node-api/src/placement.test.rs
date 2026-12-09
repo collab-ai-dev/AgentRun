@@ -175,6 +175,26 @@ fn a_code_illegal_in_its_phase_is_read_as_invalid_request() {
     );
     let illegal = rejection("op", &offer, RefusalPhase::DirectCreate);
     assert_eq!(illegal.code, wire::RejectionCode::InvalidRequest as i32);
+    assert!(
+        illegal
+            .detail
+            .starts_with("offer_invalid_or_expired is not legal in direct_create"),
+        "{}",
+        illegal.detail
+    );
+    // A live offer's create refused for room is the node's fault, not the request's.
+    let room = Refusal::capacity("the ledger is full");
+    let faulted = rejection("op", &room, RefusalPhase::CreateWithOffer);
+    assert_eq!(faulted.code, wire::RejectionCode::NodeFault as i32);
+    assert!(
+        faulted.detail.contains("the ledger is full"),
+        "{}",
+        faulted.detail
+    );
+    assert_eq!(
+        rejection("op", &room, RefusalPhase::DirectCreate).code,
+        wire::RejectionCode::CapacityUnavailable as i32
+    );
     let subject = Refusal::new(RefusalCode::NodeInfeasible, "x")
         .with_subject(RefusalSubject::Template("t".to_owned()));
     let named = rejection("op", &subject, RefusalPhase::TicketAdmission);
