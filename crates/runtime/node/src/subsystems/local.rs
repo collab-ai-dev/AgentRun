@@ -1078,19 +1078,6 @@ impl LocalAssembly {
             None => agentrun_node_channel::records::backing::Playback::default(),
         };
         let own = ServedClosure::read(checkpoint)?;
-        // A disk a recorder's closure serves that the checkpoint's own does not is the
-        // checkpoint's whole held chain: no hold lies over its device.
-        let whole: Vec<u32> = recording
-            .as_ref()
-            .map(|closure| {
-                closure
-                    .disks
-                    .iter()
-                    .map(|disk| disk.drive)
-                    .filter(|drive| own.as_ref().is_none_or(|own| own.disk(*drive).is_none()))
-                    .collect()
-            })
-            .unwrap_or_default();
         let served = recording.or(own);
         let spec = self.lay_out_disks(
             vm,
@@ -1098,7 +1085,7 @@ impl LocalAssembly {
             saved,
             served
                 .as_ref()
-                .map(|closure| (closure, sandbox, generation, whole.as_slice())),
+                .map(|closure| (closure, sandbox, generation)),
         )?;
         if let Some(closure) = &served {
             write_served(closure, vm.path())?;
@@ -1260,15 +1247,14 @@ impl LocalAssembly {
 
     /// Lays out each writable disk of a checkpoint's VM `saved` in `vm`: a new writer over the
     /// disk's sealed chain in the checkpoint's hold, or over a flat closure's image. A disk the
-    /// `served` closure names stands on a device of its chain, with the hold above the device;
-    /// a drive `served` lists as whole (a recorder's, whose device serves the whole held chain)
-    /// has no hold above it. Answers the VM naming the new writers.
+    /// `served` closure names stands on a device of its chain, with the hold above the device
+    /// where the hold keeps a chain over it. Answers the VM naming the new writers.
     fn lay_out_disks(
         &self,
         vm: &VmDir,
         checkpoint: &Path,
         saved: &VmDescription,
-        served: Option<(&ServedClosure, SandboxId, ExecutionGeneration, &[u32])>,
+        served: Option<(&ServedClosure, SandboxId, ExecutionGeneration)>,
     ) -> Result<VmSpec, BoxError> {
         let name = hold_name(checkpoint)?;
         let slots = saved_slots(saved);
@@ -1288,7 +1274,7 @@ impl LocalAssembly {
                 .find(|drive| u32::try_from(drive.index).ok() == Some(slot.index))
                 .map_or(0, |drive| drive.size_bytes);
             // A disk a backing serves: a writer of its own over the served device.
-            if let Some((closure, sandbox, generation, whole)) = served
+            if let Some((closure, sandbox, generation)) = served
                 && let Some(disk) = closure.disk(slot.index)
             {
                 // The node is told the chain the device serves: a capture over the device
@@ -1302,17 +1288,13 @@ impl LocalAssembly {
                     .open_disk(vm, sandbox, generation, closure, disk)?;
                 // A checkpoint of a run over the device holds the layers the run wrote above it.
                 let head = sealed_name(&name, slot.index, None);
-                // A device that serves the whole held chain stands for the hold too. Only a
-                // chain a capture held over the device is laid out over it: one a settle laid
+                // Only a chain a capture held over the device is laid out over it: one a settle laid
                 // out of the disk's layers stands on its image, and a start that read the served
                 // record before the settle rewrote it opens the device bare.
-                let writer = match hold
-                    .as_ref()
-                    .filter(|_| !whole.contains(&slot.index))
-                    .filter(|hold| {
-                        hold.chain(&head)
-                            .is_ok_and(|chain| chain.base().0 == ParentKind::DeviceDescriptor)
-                    }) {
+                let writer = match hold.as_ref().filter(|hold| {
+                    hold.chain(&head)
+                        .is_ok_and(|chain| chain.base().0 == ParentKind::DeviceDescriptor)
+                }) {
                     Some(hold) => lay_out(
                         hold,
                         &head,
@@ -2890,17 +2872,6 @@ impl StartAssembly for LocalAssembly {
     ) -> Result<Option<agentrun_node_channel::records::backing::MemoryReadRecord>, BoxError> {
         match &self.served {
             Some(served) => served.memory_reads(sandbox, generation),
-            None => Ok(None),
-        }
-    }
-
-    fn disk_reads(
-        &self,
-        sandbox: SandboxId,
-        generation: ExecutionGeneration,
-    ) -> Result<Option<agentrun_node_channel::records::backing::DiskReadRecord>, BoxError> {
-        match &self.served {
-            Some(served) => served.disk_reads(sandbox, generation),
             None => Ok(None),
         }
     }

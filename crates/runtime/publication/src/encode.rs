@@ -244,7 +244,6 @@ fn check_plans<'a>(order: &'a EncodeOrder, row: &'a ArtifactRow) -> Result<Chain
         Some(DiskPlan::Flat(flat)) => Some(flat.blob.as_str()),
         Some(DiskPlan::Local(local)) => Some(local.file.as_str()),
         Some(DiskPlan::Cut(cut)) => Some(cut.file.as_str()),
-        Some(DiskPlan::Sealed { file, .. }) => Some(file.as_str()),
     };
     if let Some(disk) = disk {
         in_layout(disk, "a disk file")?;
@@ -335,7 +334,6 @@ pub fn encode(
             let base = read_document(&cut.referenced)?;
             Some(encoder.local(LocalBase::Chain(&base), &cut.checkpoints)?)
         }
-        Some(DiskPlan::Sealed { chain, .. }) => Some(crate::disk::sealed_chain(store, *chain)?),
     };
     if let (Some(disk), Some(file)) = (&disk, chained.disk)
         && disk.document.virtual_size != entry_size(file)

@@ -364,14 +364,6 @@ pub enum DiskPlan {
     Local(LocalDisk),
     /// The deltas a cut sealed, over the chain whose layers it references.
     Cut(CutDisk),
-    /// A chain the control process encoded into the publication store: its layers held whole,
-    /// its document taken as it is.
-    Sealed {
-        /// The closure file the chain stands for.
-        file: String,
-        /// The chain.
-        chain: ChainIdentity,
-    },
 }
 
 /// A flat image of the closure.
