@@ -1843,6 +1843,17 @@ fn a_round_copies_the_set_from_the_vmm_and_gives_it_back() {
 
 // ---- discovery and adoption
 
+fn adoption_expectation() -> AdoptionExpectation {
+    AdoptionExpectation {
+        sandbox_id: sandbox(),
+        tenant: Some(sandbox().tenant()),
+        generation: GENERATION,
+        io_engine: None,
+        track_dirty_pages: None,
+        vmm_uid: None,
+    }
+}
+
 #[test]
 fn a_restarted_node_discovers_and_adopts_its_vm() {
     let node = node();
@@ -1855,14 +1866,7 @@ fn a_restarted_node_discovers_and_adopts_its_vm() {
     let found = restarted.discover().unwrap();
     assert_eq!(found.owned.len(), 1);
     assert_eq!(found.owned[0].backend_id, vm.backend_id());
-    let expect = AdoptionExpectation {
-        sandbox_id: sandbox(),
-        tenant: Some(sandbox().tenant()),
-        generation: GENERATION,
-        io_engine: None,
-        track_dirty_pages: None,
-        vmm_uid: None,
-    };
+    let expect = adoption_expectation();
     let adopted = restarted.adopt(&found.owned[0], &expect).unwrap();
     assert_eq!(adopted.pid(), vm.pid());
     restarted.reconnect_io(op(), &adopted).unwrap();
@@ -1880,6 +1884,55 @@ fn a_restarted_node_discovers_and_adopts_its_vm() {
         ..expect
     };
     assert!(restarted.adopt(&found.owned[0], &stale).is_err());
+}
+
+#[test]
+fn an_adopted_vm_stands_where_its_vmm_says() {
+    let node = node();
+    let vm = node.create(&node.linux()).unwrap();
+    node.driver.suspend(op(), &vm).unwrap();
+    let restarted = CloudHypervisorDriver::new(
+        config(node.dir.path(), &node.key),
+        std::sync::Arc::new(node.host.clone()),
+    )
+    .unwrap();
+    let found = restarted.discover().unwrap();
+    let adopted = restarted
+        .adopt(&found.owned[0], &adoption_expectation())
+        .unwrap();
+    // A VM paused when its node stopped is adopted paused, not running.
+    assert_eq!(adopted.phase(), VmPhase::Suspended);
+    assert!(!api(&node, &vm).calls("vm.info").is_empty());
+}
+
+#[test]
+fn a_vmm_that_does_not_answer_or_whose_vm_is_not_live_is_not_adopted() {
+    let node = node();
+    let vm = node.create(&node.linux()).unwrap();
+    let restarted = CloudHypervisorDriver::new(
+        config(node.dir.path(), &node.key),
+        std::sync::Arc::new(node.host.clone()),
+    )
+    .unwrap();
+    let found = restarted.discover().unwrap();
+    // A VM that is neither running nor paused.
+    api(&node, &vm).with_state(|state| state.state = "Shutdown".to_string());
+    let error = restarted
+        .adopt(&found.owned[0], &adoption_expectation())
+        .unwrap_err();
+    assert!(
+        matches!(&error, DriverError::AdoptionRefused { reason, .. } if reason.contains("Shutdown")),
+        "{error}"
+    );
+    // A VMM whose process lives and whose API does not answer.
+    api(&node, &vm).stop();
+    let error = restarted
+        .adopt(&found.owned[0], &adoption_expectation())
+        .unwrap_err();
+    assert!(
+        matches!(&error, DriverError::AdoptionRefused { reason, .. } if reason.contains("vm.info")),
+        "{error}"
+    );
 }
 
 // ---- the node class

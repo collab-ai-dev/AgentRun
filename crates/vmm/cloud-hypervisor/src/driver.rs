@@ -1104,6 +1104,27 @@ impl Inner {
                 location: snafu::location!(),
             })?;
         let run_dir = self.run_dir(found.backend_id);
+        // The VMM answers, and says where its guest stands: a process that holds its claim and
+        // not its API, or a VM that is not running or paused, is not adopted.
+        let api = ApiClient::new(run_dir.api_socket());
+        let refused = |reason: String| DriverError::AdoptionRefused {
+            backend_id: found.backend_id.to_string(),
+            reason,
+            location: snafu::location!(),
+        };
+        let phase = match api.get::<VmInfo>(
+            endpoint::INFO,
+            Instant::now() + self.config.timeouts.control,
+        ) {
+            Ok(info) if info.state == VmState::Running => VmPhase::Running,
+            Ok(info) if info.state == VmState::Paused => VmPhase::Suspended,
+            Ok(info) => return Err(refused(format!("the VMM reports {:?}", info.state))),
+            Err(error) => {
+                return Err(refused(format!(
+                    "the VMM does not answer `vm.info`: {error}"
+                )));
+            }
+        };
         let spec = found.manifest.spec.spec();
         self.shares.lock().adopted(
             found.backend_id,
@@ -1114,18 +1135,13 @@ impl Inner {
             .push((found.backend_id, Arc::clone(&spawned.leaf)));
         let taken = Taken {
             backend_id: found.backend_id,
-            api: ApiClient::new(run_dir.api_socket()),
+            api,
             run_dir,
             spawned,
             stocked: false,
             own_dirs: Vec::new(),
         };
-        Ok(Self::handle(
-            taken,
-            found.manifest.clone(),
-            VmPhase::Running,
-            false,
-        ))
+        Ok(Self::handle(taken, found.manifest.clone(), phase, false))
     }
 
     fn reclaim_pool_leftovers(&self) -> Result<usize> {
