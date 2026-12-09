@@ -144,7 +144,8 @@ pub struct GuestBase {
 
 /// The base command line of a guest whose node file names none: no console (a serial console's
 /// every byte is a VM exit), a reboot that ends the VMM, no keyboard probe, no timer check, no
-/// RAID autodetection, no audit, and a quiet boot.
+/// RAID autodetection, no audit, and a quiet boot. It names no root on either backend: each
+/// driver renders the tools drive as the guest's read-only root.
 pub const DEFAULT_BOOT_ARGS: &str = "console=off reboot=k panic=1 i8042.dumbkbd no_timer_check noreplace-smp raid=noautodetect audit=0 quiet";
 
 impl GuestBase {

@@ -92,14 +92,51 @@ fn the_command_line_is_bounded_and_ordered() {
     let line = kernel_cmdline(&description, "console=off", &BootLine::default()).unwrap();
     assert_eq!(
         line,
-        "console=off maxcpus=2 memhp_default_state=online_movable init=/agentrun/init \
-         agentrun_root=block:/dev/vdb agentrun_disk_atime=noatime agentrun_lower=/dev/vdc \
+        "console=off maxcpus=2 memhp_default_state=online_movable root=/dev/vda ro \
+         init=/agentrun/init agentrun_root=block:/dev/vdb agentrun_disk_atime=noatime agentrun_lower=/dev/vdc \
          agentrun_lower_devices=/dev/vdd agentrun_reclaim_min_age_ms=30000 \
          page_reporting.page_reporting_order=6 mitigations=off nowatchdog selinux=0 debugfs=off \
          nopvspin"
     );
     let long = "x".repeat(MAX_CMDLINE_BYTES);
     assert!(kernel_cmdline(&description, &long, &BootLine::default()).is_err());
+}
+
+#[test]
+fn the_driver_renders_the_root_and_drops_any_the_base_names() {
+    let description = VmDescription::new(linux_spec("/c").unwrap()).unwrap();
+    // The default base names no root: the tools drive, the first, is the read-only root.
+    let line = kernel_cmdline(
+        &description,
+        "console=off reboot=k panic=1 quiet",
+        &BootLine::default(),
+    )
+    .unwrap();
+    assert!(
+        line.starts_with(
+            "console=off reboot=k panic=1 quiet root=/dev/vda ro init=/agentrun/init "
+        ),
+        "{line}"
+    );
+    // A base written for an earlier node names a root of its own: dropped, not refused.
+    let line = kernel_cmdline(
+        &description,
+        "console=off panic=1 root=/dev/vdb rw rootflags=data=ordered ro rootwait",
+        &BootLine::default(),
+    )
+    .unwrap();
+    let words: Vec<&str> = line.split(' ').collect();
+    assert_eq!(
+        words[..5],
+        ["console=off", "panic=1", "rootwait", "root=/dev/vda", "ro"]
+    );
+    assert_eq!(words.iter().filter(|w| w.starts_with("root=")).count(), 1);
+    assert!(
+        !words
+            .iter()
+            .any(|w| *w == "rw" || w.starts_with("rootflags="))
+    );
+    assert_eq!(words.iter().filter(|w| **w == "ro").count(), 1);
 }
 
 #[test]

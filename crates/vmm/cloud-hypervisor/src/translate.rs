@@ -199,13 +199,25 @@ pub fn nic_configs(description: &VmDescription) -> Vec<(NetConfig, usize)> {
         .collect()
 }
 
-/// The kernel command line of a kernel-booted guest: the node's base, then what the boot shape
-/// and the device layout fix, in the order the init reads them, then the node's own words of
-/// `line` (reclaim, page reporting, the kernel features it turns off).
+/// Whether `word` of a base command line names the guest's root, which the driver renders: a
+/// `root=`, a `rootflags=`, `ro` or `rw`.
+fn names_root(word: &str) -> bool {
+    word.starts_with("root=") || word.starts_with("rootflags=") || word == "ro" || word == "rw"
+}
+
+/// The kernel command line of a kernel-booted guest: the node's base without the words that
+/// name the root, then what the boot shape and the device layout fix, in the order the init
+/// reads them (the tools drive as the read-only root, as Firecracker appends it, before the
+/// init), then the node's own words of `line` (reclaim, page reporting, the kernel features it
+/// turns off).
 pub fn kernel_cmdline(description: &VmDescription, base: &str, line: &BootLine) -> Result<String> {
     let spec = description.spec();
     let layout = description.layout();
-    let mut args: Vec<String> = base.split_ascii_whitespace().map(str::to_string).collect();
+    let mut args: Vec<String> = base
+        .split_ascii_whitespace()
+        .filter(|word| !names_root(word))
+        .map(str::to_string)
+        .collect();
     if spec.boot.resizable() {
         args.push(format!("maxcpus={}", spec.size.vcpus()));
     }
@@ -216,6 +228,10 @@ pub fn kernel_cmdline(description: &VmDescription, base: &str, line: &BootLine) 
             "online"
         };
         args.push(format!("memhp_default_state={state}"));
+    }
+    if let Some(tools) = layout.drive(DriveRole::Tools) {
+        args.push(format!("root={}", tools.guest_path()));
+        args.push("ro".to_string());
     }
     args.push("init=/agentrun/init".to_string());
     if let Some(root) = root_argument(description, &layout) {

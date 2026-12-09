@@ -304,7 +304,7 @@ fn a_boot_creates_boots_and_moves_its_sockets() {
     assert_eq!(config["rng"]["src"], "/dev/urandom");
     let cmdline = config["payload"]["cmdline"].as_str().unwrap();
     assert!(
-        cmdline.starts_with("console=off reboot=k panic=1 root=/dev/vda rw "),
+        cmdline.starts_with("console=off reboot=k panic=1 root=/dev/vda ro init=/agentrun/init "),
         "{cmdline}"
     );
     assert!(
