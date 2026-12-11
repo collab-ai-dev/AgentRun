@@ -1,0 +1,127 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use agentrun_domain::SandboxClass;
+use agentrun_error::ErrorExt as _;
+use agentrun_launch::PressureLevel;
+use agentrun_node_store::NodeState;
+
+use crate::testing::{FakeNode, mutation, sandbox};
+use crate::{EngineError, PauseRequest, SnapshotRequest};
+
+const SIZE: u64 = 1_000_000;
+
+fn pause() -> PauseRequest {
+    PauseRequest {
+        mutation: mutation(),
+        filesystem_only: false,
+        drop_page_cache: false,
+        hook_timeout_ms: None,
+        archived: false,
+    }
+}
+
+/// The disk reads `used` of a million bytes; a sweep takes the reading.
+fn read(node: &FakeNode, used: u64) -> PressureLevel {
+    node.disk.set(SIZE, SIZE - used);
+    node.engine().sweep();
+    node.engine().core.pressure.lock().disk_level()
+}
+
+fn disk_full(result: Result<impl std::fmt::Debug, EngineError>) {
+    let error = result.unwrap_err();
+    assert!(matches!(error, EngineError::DiskFull { .. }), "{error:?}");
+    assert!(error.is_retryable());
+    assert_eq!(
+        error.status_code(),
+        agentrun_error::StatusCode::Internal(agentrun_error::InternalCode::DiskFull)
+    );
+}
+
+#[test]
+fn the_disk_reading_sets_the_pressure_and_critical_refuses_what_adds_bytes() {
+    let node = FakeNode::new();
+    let running = node.create();
+    let paused = node.create();
+    node.engine().pause(paused, pause()).unwrap();
+
+    assert_eq!(read(&node, 970_000), PressureLevel::Critical);
+    disk_full(node.engine().create(node.boot_request(sandbox())));
+    disk_full(node.engine().pause(running, pause()));
+    disk_full(node.engine().resume(paused, mutation()));
+    disk_full(node.engine().snapshot(
+        running,
+        SnapshotRequest {
+            mutation: mutation(),
+            hook_timeout_ms: None,
+        },
+    ));
+    assert_eq!(
+        node.engine().get(running).unwrap().state(),
+        NodeState::Running
+    );
+    assert_eq!(
+        node.engine().get(paused).unwrap().state(),
+        NodeState::Paused
+    );
+
+    // High: a best-effort start is refused, the default class admitted.
+    assert_eq!(read(&node, 915_000), PressureLevel::High);
+    let mut best_effort = node.boot_request(sandbox());
+    best_effort.class = SandboxClass::BestEffort;
+    assert!(node.engine().create(best_effort.clone()).is_err());
+    node.engine().create(node.boot_request(sandbox())).unwrap();
+
+    // Elevated: best effort is admitted.
+    assert_eq!(read(&node, 865_000), PressureLevel::Elevated);
+    best_effort.sandbox_id = sandbox();
+    node.engine().create(best_effort).unwrap();
+
+    // A level falls only once the reading is 0.02 below its threshold.
+    assert_eq!(read(&node, 840_000), PressureLevel::Elevated);
+    assert_eq!(read(&node, 500_000), PressureLevel::Normal);
+    node.engine().resume(paused, mutation()).unwrap();
+    assert_eq!(
+        node.engine().get(paused).unwrap().state(),
+        NodeState::Running
+    );
+}
+
+#[test]
+fn a_node_of_several_data_directories_refuses_root_full_what_its_full_first_shard_must_hold() {
+    let node = FakeNode::local_with(|settings| {
+        settings.data_dirs = vec![
+            settings.data_dir.clone(),
+            settings.data_dir.join("second-data"),
+        ];
+    });
+    let first = node.settings.data_dir.clone();
+    let second = first.join("second-data");
+    // Every boot stands on the first data directory's base: its run is there.
+    let running = node.create();
+    node.disk.set_at(&first, 980_000);
+    node.disk.set_at(&second, 500_000);
+
+    for result in [
+        node.engine()
+            .create(node.boot_request(sandbox()))
+            .map(|_| ()),
+        node.engine().pause(running, pause()).map(|_| ()),
+    ] {
+        let error = result.unwrap_err();
+        assert!(matches!(error, EngineError::RootFull { .. }), "{error:?}");
+        assert!(error.to_string().contains("98.0 %"), "{error}");
+        assert!(error.is_retryable());
+    }
+
+    node.disk.set_at(&first, 500_000);
+    node.engine().create(node.boot_request(sandbox())).unwrap();
+    node.engine().pause(running, pause()).unwrap();
+}
+
+#[test]
+fn a_node_of_one_data_directory_is_never_refused_root_full() {
+    let node = FakeNode::new();
+    node.disk.set(SIZE, SIZE - 970_000);
+    // Not swept: the pressure is not read, and the one directory is never judged alone.
+    node.engine().create(node.boot_request(sandbox())).unwrap();
+}

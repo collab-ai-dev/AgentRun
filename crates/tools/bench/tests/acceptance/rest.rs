@@ -63,11 +63,11 @@ fn r3() -> Vec<Scenario> {
             host_loss,
         )
         .within(Duration::from_secs(300)),
-        Scenario::linux(
+        Scenario::after(
             "r3.cloud-hypervisor-pvm",
             "R3",
             "The R1 scenarios each backend admits on Cloud Hypervisor and PVM",
-            "the backends are real VMMs under KVM (and PVM's guest kernel); the simulated backend is neither",
+            cloud_hypervisor_pvm,
         ),
     ]
 }
@@ -109,12 +109,13 @@ fn named() -> Vec<Scenario> {
             "A filesystem-only pause archived through the cell, and its archived resume a cold boot",
             archived_filesystem_pause,
         ),
-        Scenario::linux(
+        Scenario::run(
             "named.guest-self-check",
             "R1",
             "A guest writer's acknowledged values survive pauses, forks and handoffs (V22)",
-            "the check reads a real guest's disk blocks and memory pages with direct I/O; the simulated backend has no guest memory or disk content",
-        ),
+            crate::selfcheck::guest_self_check,
+        )
+        .within(Duration::from_secs(1800)),
         Scenario::run(
             "named.rounds-differential",
             "R1",
@@ -142,12 +143,13 @@ fn named() -> Vec<Scenario> {
             "A live network policy update on a node with no native network is refused before any side effect; the binding stands",
             live_policy_update_refused,
         ),
-        Scenario::linux(
+        Scenario::run(
             "named.live-policy-update",
             "R1",
             "A live network policy update moves a running sandbox's egress to another policy without ending its flows",
-            "the update stages and commits nf_tables elements and transfers an egress worker's served admission; the simulated backend runs no native network",
-        ),
+            crate::isolation::live_policy_update,
+        )
+        .within(Duration::from_secs(300)),
         Scenario::run(
             "named.contract-descriptions",
             "R1",
@@ -201,42 +203,47 @@ fn vectors() -> Vec<Scenario> {
             "Source loss between selection and retention: retryable `artifact_unavailable`",
             v04,
         ),
-        Scenario::linux(
+        Scenario::run(
             "v05.partial-writes",
             "R1",
             "Partial writes, explicit zeros and interrupted seals of the COW disk",
-            "the writes and the crash come from a guest through the VMM's virtio-blk device into the COW engine, and (e) needs a full filesystem under the payload write",
-        ),
-        Scenario::linux(
+            crate::partial::partial_writes,
+        )
+        .within(Duration::from_secs(900)),
+        Scenario::run(
             "v06.dirty-record",
             "R1",
             "Concurrent producers on a dirty record",
-            "the dirty record is the VMM's, marked by a 4-queue drive of a running guest",
-        ),
+            crate::dirty::dirty_record,
+        )
+        .within(Duration::from_secs(900)),
         Scenario::run(
             "v07.reconcile-twice",
             "R1",
             "A reconcile called twice in one process keeps one catalog",
             v07,
         ),
-        Scenario::linux(
+        Scenario::run(
             "v08.relief-across-filesystems",
             "R1",
             "Relief and placement across several filesystems",
-            "three separate ext4 filesystems, one filled to 0.96; the harness shares the Mac's one disk",
-        ),
-        Scenario::linux(
+            crate::pressure::relief_across_filesystems,
+        )
+        .within(Duration::from_secs(900)),
+        Scenario::run(
             "v09.late-harvest",
             "R1",
             "A late harvest answer after a timeout",
-            "dirty-page rounds are Firecracker's, stopped with SIGSTOP in its harvest",
-        ),
-        Scenario::linux(
+            crate::dirty::late_harvest,
+        )
+        .within(Duration::from_secs(900)),
+        Scenario::run(
             "v10a.flush-memory-fails",
             "R1",
             "A pause of a device-served guest whose FlushMemory fails seals without a read record",
-            "a device-served guest reads its memory through the remote process's ublk device",
-        ),
+            crate::readrecord::flush_memory_fails,
+        )
+        .within(Duration::from_secs(900)),
         Scenario::run(
             "v10b.after-restore-hook-fails",
             "R1",
@@ -323,96 +330,110 @@ fn vectors() -> Vec<Scenario> {
 
 fn further() -> Vec<Scenario> {
     vec![
-        Scenario::linux(
+        Scenario::run(
             "further.01-disk-pressure-bands",
             "R1",
             "Disk pressure bands with ballast",
-            "the watermarks are fractions of a filesystem of its own filled with ballast (a loop device); the harness shares the Mac's one disk",
-        ),
-        Scenario::linux(
+            crate::pressure::disk_pressure_bands,
+        )
+        .within(Duration::from_secs(900)),
+        Scenario::run(
             "further.02-service-classes",
             "R1",
             "Service classes: OOM scores, cpu.weight, cpu.idle, DAMON",
-            "cgroup v2, OOM scores and DAMON are Linux kernel interfaces of real VMM processes",
-        ),
-        Scenario::linux(
+            crate::further::service_classes,
+        )
+        .within(Duration::from_secs(1200)),
+        Scenario::run(
             "further.03-guest-health",
             "R1",
             "Guest health and diagnostics",
-            "the agent's cgroup, OOM kills and the guard thread are inside a real Linux guest",
-        ),
-        Scenario::linux(
+            crate::health::guest_health,
+        )
+        .within(Duration::from_secs(1200)),
+        Scenario::run(
             "further.04-capture-trims",
             "R1",
             "Capture trims",
-            "trims give back a real guest's freed memory and disk blocks",
-        ),
-        Scenario::linux(
+            crate::trims::capture_trims,
+        )
+        .within(Duration::from_secs(1200)),
+        Scenario::run(
             "further.05-hydration",
             "R2",
             "Hydration survives restarts and origin loss",
-            "fills are served through the remote process's ublk devices",
-        ),
-        Scenario::linux(
+            crate::r2::hydration_survives,
+        )
+        .within(Duration::from_secs(1200)),
+        Scenario::run(
             "further.06-mark-epoch-retirement",
             "R1",
             "Mark epoch retirement",
-            "marks are nf_tables and socket marks of the native network",
-        ),
-        Scenario::linux(
+            crate::epoch::mark_epoch_retirement,
+        )
+        .within(Duration::from_secs(1500)),
+        Scenario::run(
             "further.07-paged-checkpoints",
             "R2",
             "Paged checkpoints and chains",
-            "paged restores are served by userfaultfd pagers and ublk devices",
-        ),
-        Scenario::linux(
+            crate::paged::paged_checkpoints,
+        )
+        .within(Duration::from_secs(1800)),
+        Scenario::run(
             "further.08-scratch-disks",
             "R1",
             "Scratch disks",
-            "the base is an ext4 image mounted by a real guest",
-        ),
-        Scenario::linux(
+            crate::further::scratch_disks,
+        )
+        .within(Duration::from_secs(900)),
+        Scenario::run(
             "further.09-startup-hinting",
             "R2",
             "Startup hinting run",
-            "the hinting run records a real guest's first reads and free page hints",
-        ),
-        Scenario::linux(
+            crate::further::startup_hinting,
+        )
+        .within(Duration::from_secs(900)),
+        Scenario::run(
             "further.10-live-mounts",
             "R2",
             "Live mounts",
-            "NFSv3 from the gateway and rclone, mounted inside a real guest",
-        ),
-        Scenario::linux(
+            crate::livemounts::live_mounts,
+        )
+        .within(Duration::from_secs(900)),
+        Scenario::run(
             "further.11-overlay-templates",
             "R2",
             "Overlay templates and published layers",
-            "EROFS overlays are mounted by the guest kernel, and a publication from a sandbox cuts the guest's real ext4 disk with its filesystems frozen and builds the next version's writable disk with `mkfs.ext4` from a tar stream (e2fsprogs 1.47.1 or later): the simulated backend keeps no guest disk and macOS has no `mkfs.ext4`",
-        ),
-        Scenario::linux(
+            crate::overlays::overlay_templates,
+        )
+        .within(Duration::from_secs(2400)),
+        Scenario::run(
             "further.12-oci-images",
             "R2",
             "OCI and application images boot with their entrypoint",
-            "the entrypoint runs in a real guest booted from the converted image",
-        ),
+            crate::appimages::oci_images,
+        )
+        .within(Duration::from_secs(2400)),
         Scenario::run(
             "further.13-template-registration",
             "R2",
             "Template registration and hot distribution",
             template_registration,
         ),
-        Scenario::linux(
+        Scenario::run(
             "further.14-stopped-remote-process",
             "R2",
             "A stopped remote process",
-            "creates wait on the remote process's devices, Linux only",
-        ),
-        Scenario::linux(
+            crate::stopped::stopped_remote_process,
+        )
+        .within(Duration::from_secs(1200)),
+        Scenario::run(
             "further.15-virtio-fs",
             "R2",
             "The virtio-fs lifecycle without DAX",
-            "vhost-user-fs and virtiofsd under a real VMM",
-        ),
+            crate::virtiofs::virtio_fs,
+        )
+        .within(Duration::from_secs(900)),
         Scenario::run(
             "further.16-closure-export-import",
             "R2",
@@ -467,7 +488,7 @@ pub(crate) fn evacuate(
 }
 
 /// The node of the cell that runs a VMM, by index.
-fn busy_node(cell: &Cell) -> Option<usize> {
+pub(crate) fn busy_node(cell: &Cell) -> Option<usize> {
     cell.nodes.iter().position(|node| node.live_vmms() > 0)
 }
 
@@ -613,7 +634,7 @@ fn rounds_differential() -> Outcome {
     let cell = cell(2, 1)?;
     let client = cell.client(0)?;
     let id = cell.block_on(async { id_of(&create_running(&client).await?) })?;
-    differential(&cell, &client, &id)
+    differential(&cell, &client, &id).map(drop)
 }
 
 fn rounds_differential_restored() -> Outcome {
@@ -647,7 +668,7 @@ fn rounds_differential_restored() -> Outcome {
     crate::node::until("the snapshot's source ends", SETTLE, || {
         cell.live_vmms() == 1
     })?;
-    differential(&cell, &client, &id)
+    differential(&cell, &client, &id).map(drop)
 }
 
 /// The rounds differential of a guest restored on the node that took and published its
@@ -719,7 +740,7 @@ fn rounds_differential_restored_here() -> Outcome {
         "the restore was placed on {}, not on the node that published the snapshot",
         other.setup.name
     );
-    differential(&cell, &client, &id)
+    differential(&cell, &client, &id).map(drop)
 }
 
 /// The lines of the guest's log so far.
@@ -778,7 +799,7 @@ fn rounds_logged(log: &str, from: usize, id: &agentrun_sdk::SandboxId) -> Option
 }
 
 /// A log line without its terminal colour sequences.
-fn strip_colour(line: &str) -> String {
+pub(crate) fn strip_colour(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut chars = line.chars();
     while let Some(c) = chars.next() {
@@ -837,11 +858,32 @@ fn diff_file(name: &str, bytes: &[u8], last: &[Option<u64>]) -> Result<(), Strin
 
 /// The rounds differential of a running sandbox `id`: its writer runs while an evacuation moves
 /// it with rounds, then the target's memory and disk files equal what the guest's log says.
+/// The rounds differential of a move the cell's evacuation of the source starts: the rounds it
+/// took, which must be some.
 fn differential(
     cell: &Cell,
     client: &agentrun_sdk::Client,
     id: &agentrun_sdk::SandboxId,
-) -> Outcome {
+) -> Result<u64, String> {
+    let rounds = differential_moved(cell, client, id, |cell, source| {
+        evacuate(cell, &cell.nodes[source].setup.name, 120)
+    })?;
+    rounds.ok_or_else(|| {
+        "memory and disk equal the guest's log, but the source logged no rounds of the sandbox's handoff"
+            .to_owned()
+    })
+}
+
+/// The rounds differential of a move `start` starts off source node `source`: a writer logs
+/// each page it writes to memory and disk while the move's rounds harvest, and once moved both
+/// files must equal its log. The data is checked first; answers the rounds the source logged,
+/// none where it logged none.
+pub(crate) fn differential_moved(
+    cell: &Cell,
+    client: &agentrun_sdk::Client,
+    id: &agentrun_sdk::SandboxId,
+    start: impl FnOnce(&Cell, usize) -> Result<crate::raw::Answer, String>,
+) -> Result<Option<u64>, String> {
     cell.block_on(async {
         let agent = client.agent(id).await.ctx("connect to the guest agent")?;
         agent
@@ -858,10 +900,10 @@ fn differential(
     })?;
     let source = busy_node(cell).ok_or("no node runs the sandbox")?;
     let from = cell.nodes[source].control_log().len();
-    let answer = evacuate(cell, &cell.nodes[source].setup.name, 120)?;
+    let answer = start(cell, source)?;
     ensure!(
         answer.status < 300,
-        "the evacuation is refused: {} {}",
+        "the move is refused: {} {}",
         answer.status,
         answer.body
     );
@@ -964,12 +1006,11 @@ fn differential(
         diff_file("memory", &memory, &last_memory)?;
         diff_file("disk", &disk, &last_disk)?;
         // The data is checked first: a move without rounds must keep it too.
-        let rounds = rounds.ok_or(format!(
-            "memory and disk equal the guest's log after {steps} steps, but the source logged no rounds of the sandbox's handoff"
-        ))?;
-        ensure!(rounds >= 1, "the handoff took {rounds} rounds");
-        println!("  {steps} steps, {rounds} rounds; memory and disk equal the guest's log");
-        Ok(())
+        if let Some(rounds) = rounds {
+            ensure!(rounds >= 1, "the handoff took {rounds} rounds");
+        }
+        println!("  {steps} steps, {rounds:?} rounds; memory and disk equal the guest's log");
+        Ok(rounds)
     })
 }
 
@@ -1085,11 +1126,48 @@ async fn replica_of(cell: &Cell, id: &agentrun_sdk::SandboxId) -> Option<serde_j
     (!replica.is_null()).then_some(replica)
 }
 
+/// The R3 roll-up over a Cloud Hypervisor run: every R1 scenario of the catalog ran in it and
+/// passed or was not admitted. Its PVM part needs PVM's guest kernel, which no run has.
+fn cloud_hypervisor_pvm(run: &crate::runner::Run<'_>) -> crate::runner::Summary {
+    if crate::real::backend() != crate::real::Backend::CloudHypervisor {
+        return Err(format!(
+            "{}a Cloud Hypervisor run's R1 verdicts",
+            crate::real::OTHER_BACKEND
+        ));
+    }
+    let mut failed = Vec::new();
+    let mut unbuilt = Vec::new();
+    let mut unselected = Vec::new();
+    let mut admitted = 0;
+    for (id, _) in run.catalog.iter().filter(|(_, release)| *release == "R1") {
+        match run.verdict(id) {
+            None => unselected.push(*id),
+            Some(verdict) if verdict.status == "pass" => admitted += 1,
+            Some(verdict) if verdict.status == "unbuilt" => unbuilt.push(*id),
+            Some(verdict) if crate::runner::NOT_ADMITTED.contains(&verdict.status) => {}
+            Some(_) => failed.push(*id),
+        }
+    }
+    if failed.is_empty() && unbuilt.is_empty() && unselected.is_empty() {
+        Ok(format!(
+            "{admitted} R1 scenarios pass on Cloud Hypervisor; the PVM part is not run"
+        ))
+    } else {
+        Err(format!(
+            "R1 on Cloud Hypervisor: failed {failed:?}; no real body {unbuilt:?}; not selected {unselected:?}"
+        ))
+    }
+}
+
 fn live_policy_update_refused() -> Outcome {
-    crate::real::needs_sim(
-        "the scenario needs a node with no native network; every real node runs one",
+    crate::real::refused_on(
+        &[crate::real::Backend::Firecracker],
+        "Firecracker refuses a node with no native network",
     )?;
-    let mut node = Node::standalone("node-a")?;
+    let mut setup = crate::node::NodeSetup::standalone("node-a");
+    setup.extra = "[network.native]\nenabled = false\n".to_owned();
+    let mut node = Node::new(setup)?;
+    node.start()?;
     let client = node.client()?;
     let id = node.block_on(async {
         let created = client
@@ -1257,7 +1335,7 @@ fn object_of(key: &str) -> String {
 }
 
 /// A snapshot of `id` through the cell, answered once published: its artifact.
-async fn published_snapshot(
+pub(crate) async fn published_snapshot(
     client: &agentrun_sdk::Client,
     id: &agentrun_sdk::SandboxId,
 ) -> Result<String, String> {
@@ -1641,8 +1719,11 @@ fn v01_managed() -> Outcome {
     let held = cell.nodes[0].host.break_at("create", Edge::Entry, None);
     let interrupted = agentrun_identity::OperationId::new_create();
     let first = cell.block_on(client.try_create(try_create(&cell, 0, interrupted)?));
+    // A real backend's kill point comes after the `creating` commit, before the answer: a
+    // create with no answer stands as well as one answered `creating`.
     ensure!(
-        matches!(&first, CallOutcome::Answered(reply) if outcome_name(reply) == "creating"),
+        matches!(&first, CallOutcome::Answered(reply) if outcome_name(reply) == "creating")
+            || (crate::real::is_real() && matches!(&first, CallOutcome::Unknown(_))),
         "(f) the create answers {first:?}"
     );
     ensure!(
@@ -1709,15 +1790,12 @@ async fn placement_client(
 > {
     use agentrun_cp_placement::client::{NodeClient, NodeDialer, NodeTarget, TlsDialer};
     let node = &cell.nodes[at];
-    let engine = node.control()?.engine().clone();
-    let key = agentrun_scheduling::NodeKey::new(
-        engine.identity().node_id().clone(),
-        engine.identity().instance(),
-    );
+    let key = node_key(cell, at)?;
     let fact = node
-        .control()?
-        .fact_addr()
-        .ok_or("the node serves no facts")?;
+        .configuration
+        .node
+        .fact_listen
+        .ok_or("the node file names no fact listener")?;
     let identity = cell.identity("api-0")?;
     let dialer = TlsDialer::new(agentrun_tls::PooledConnector::new(
         identity,
@@ -1740,14 +1818,34 @@ async fn placement_client(
     .ctx("a placement client")
 }
 
+/// Node `at`'s key as its own node file names it: the setup's name and `node.instance_uid`.
+fn node_key(cell: &Cell, at: usize) -> Result<agentrun_scheduling::NodeKey, String> {
+    let node = &cell.nodes[at];
+    let node_id = agentrun_identity::NodeId::parse(&node.setup.name).ctx("the node's ID")?;
+    let instance = node
+        .configuration
+        .node
+        .instance_uid
+        .as_deref()
+        .ok_or("the node file names no instance")?;
+    let instance = agentrun_identity::InstanceId::parse(instance).ctx("the node's instance")?;
+    Ok(agentrun_scheduling::NodeKey::new(node_id, instance))
+}
+
+/// Whether node `at` runs a native network: its creates with a network and the offers whose
+/// ticket asks are charged a network slot.
+fn native_network(cell: &Cell, at: usize) -> bool {
+    cell.nodes[at].configuration.network.native.enabled
+}
+
 /// A direct create of the test template, as an API server builds it.
-fn try_create(
+pub(crate) fn try_create(
     cell: &Cell,
     at: usize,
     operation: agentrun_identity::OperationId,
 ) -> Result<agentrun_placement_wire::placement::v1::TryCreateRequest, String> {
     use agentrun_fact_wire::node::v1 as facts;
-    let engine = cell.nodes[at].control()?.engine().clone();
+    let key = node_key(cell, at)?;
     let tenant = cell.tenant.ok_or("no tenant")?;
     let workload = json!({
         "tenant_id": tenant.as_str(),
@@ -1764,29 +1862,21 @@ fn try_create(
         "labels": {},
         "class": "latency_sensitive",
         "limits": {"disk": null, "egress": null},
+        // The realizations an API server asks by default.
         "remote_memory": ["device"],
-        "rootfs": ["assembled"],
+        "rootfs": ["served", "assembled"],
         "archive_target": "none"
     });
-    let entry = |name: &str, quantity: u64| facts::ResourceEntry {
-        name: name.to_owned(),
-        quantity,
-    };
     Ok(agentrun_placement_wire::placement::v1::TryCreateRequest {
         version: None,
         operation_id: operation.to_string(),
-        node_id: engine.identity().node_id().to_string(),
-        instance_uid: engine.identity().instance().to_string(),
+        node_id: key.node_id.to_string(),
+        instance_uid: key.incarnation.to_string(),
         generation: 1,
         not_after_unix_ms: 0,
         domain_id: "default".to_owned(),
         resource_request: Some(facts::ResourceVector {
-            entries: vec![
-                entry("disk", 1_024 << 20),
-                entry("memory", 512 << 20),
-                entry("sandbox", 1),
-                entry("vcpu", 1_000),
-            ],
+            entries: shape(native_network(cell, at)),
         }),
         // Canonical JSON: the map's keys are sorted, nothing insignificant is written.
         workload: serde_json::to_vec(&workload).ctx("the workload")?,
@@ -1815,6 +1905,7 @@ fn v03() -> Outcome {
         nodes: 1,
         replicas: 1,
         admin: false,
+        node: crate::hooks::node_lines()?,
         ..CellSetup::default()
     })?;
     let tenant = cell.tenant.ok_or("no tenant")?;
@@ -1860,36 +1951,43 @@ fn v03() -> Outcome {
         "(a) the cancelled create started a VM"
     );
     // (b) A cancel while the create stands at `creating`: it ends, and its VM is killed.
-    let held = cell.nodes[0].host.break_at("create", Edge::Entry, None);
-    let middle = agentrun_identity::OperationId::new_create();
-    let first = cell.block_on(client.try_create(try_create(&cell, 0, middle)?));
-    ensure!(
-        matches!(&first, CallOutcome::Answered(reply) if outcome_name(reply) == "creating"),
-        "(b) the create answers {first:?}"
-    );
-    ensure!(
-        held.wait_held(SETTLE),
-        "(b) the create never reached the driver"
-    );
-    let cancelled = cell.block_on(async {
-        let cancelling = client.cancel_create(middle, tenant);
-        tokio::pin!(cancelling);
-        // The create stands at the driver while the cancel is recorded; then it goes on.
-        let early_answer = tokio::time::timeout(Duration::from_millis(500), &mut cancelling).await;
-        held.release();
-        match early_answer {
-            Ok(answer) => answer,
-            Err(_) => cancelling.await,
-        }
-    });
-    let cancelled = cancelled.ctx("(b) the cancel")?;
-    ensure!(
-        matches!(cancelled, CancelAnswer::Ended),
-        "(b) the cancel answers {cancelled:?}"
-    );
-    crate::node::until("(b) the cancelled create's VM is killed", SETTLE, || {
-        cell.live_vmms() == 0
-    })?;
+    // A real backend holds no create at its driver call: there the hooked template's readiness
+    // holds it.
+    if crate::real::is_real() {
+        crate::hooks::v03_at_creating(&cell, &client, tenant.as_str())?;
+    } else {
+        let held = cell.nodes[0].host.break_at("create", Edge::Entry, None);
+        let middle = agentrun_identity::OperationId::new_create();
+        let first = cell.block_on(client.try_create(try_create(&cell, 0, middle)?));
+        ensure!(
+            matches!(&first, CallOutcome::Answered(reply) if outcome_name(reply) == "creating"),
+            "(b) the create answers {first:?}"
+        );
+        ensure!(
+            held.wait_held(SETTLE),
+            "(b) the create never reached the driver"
+        );
+        let cancelled = cell.block_on(async {
+            let cancelling = client.cancel_create(middle, tenant);
+            tokio::pin!(cancelling);
+            // The create stands at the driver while the cancel is recorded; then it goes on.
+            let early_answer =
+                tokio::time::timeout(Duration::from_millis(500), &mut cancelling).await;
+            held.release();
+            match early_answer {
+                Ok(answer) => answer,
+                Err(_) => cancelling.await,
+            }
+        });
+        let cancelled = cancelled.ctx("(b) the cancel")?;
+        ensure!(
+            matches!(cancelled, CancelAnswer::Ended),
+            "(b) the cancel answers {cancelled:?}"
+        );
+        crate::node::until("(b) the cancelled create's VM is killed", SETTLE, || {
+            cell.live_vmms() == 0
+        })?;
+    }
     // (c) A cancel after the create is ready is too late: the sandbox stays.
     let late = agentrun_identity::OperationId::new_create();
     cell.block_on(client.try_create(try_create(&cell, 0, late)?));
@@ -1982,6 +2080,9 @@ fn row_state(cell: &Cell, at: usize, id: agentrun_identity::SandboxId) -> String
 /// cancelled at its node, and the API server kills the sandbox it took. (e) It leaves after the
 /// take's answer: the sandbox is the caller's, and nothing ends it.
 fn v03_take() -> Outcome {
+    if crate::real::is_real() {
+        return crate::hooks::v03_take();
+    }
     let cell = Cell::new(&CellSetup {
         nodes: 1,
         replicas: 1,
@@ -2104,7 +2205,9 @@ fn v03_take() -> Outcome {
 }
 
 fn v10b() -> Outcome {
-    crate::real::needs_sim("the scenario fails a hook through the simulated guest's workload")?;
+    if crate::real::is_real() {
+        return crate::hooks::v10b();
+    }
     let node = Node::standalone("node-a")?;
     let client = node.client()?;
     node.workload
@@ -2228,6 +2331,9 @@ fn names_under(root: &std::path::Path) -> Result<Vec<String>, String> {
 /// (the lower ID) offered and I2 removed with its directory, whatever the listing order, and
 /// I3 kept as its own chain's entry.
 fn v07() -> Outcome {
+    crate::real::needs_sim(
+        "the scenario writes flat images under the node and reads its flat memory catalog in process; a real node's catalog is in its control process",
+    )?;
     let mut node = Node::new(crate::node::NodeSetup::standalone("node-a"))?;
     let root = flat_root(&node);
     let (i1, i2, i3) = (vector_image(1), vector_image(2), vector_image(3));
@@ -2517,6 +2623,9 @@ fn resume_aside(
 /// only once the VMM that mapped it is gone. The lease and the eviction never both succeed.
 fn v04() -> Outcome {
     use agentrun_vmm_simulated::SIM_DISK_BYTES;
+    crate::real::needs_sim(
+        "the scenario fills the simulated host's disk to a set fraction and reads the flat memory catalog in process",
+    )?;
     let node = Node::standalone("node-a")?;
     let client = node.client()?;
     let host = node.host.sim()?;
@@ -2642,7 +2751,7 @@ fn v04() -> Outcome {
 /// ends, its VMM gone.
 fn v10c() -> Outcome {
     crate::real::needs_sim(
-        "the scenario refuses the node database's writes while a capture is held; a real node's database has no fault device under it",
+        "the scenario holds a snapshot's capture at its return while the node database refuses writes; a real node's write lock is a BEGIN IMMEDIATE transaction on its WAL-mode database, which a test can take, but no hold of a real capture at its return exists",
     )?;
     let node = Node::standalone("node-a")?;
     let client = node.client()?;
@@ -2736,6 +2845,9 @@ fn v10c() -> Outcome {
 /// C: C is repaired to A and the repairs rise by one.
 fn v11() -> Outcome {
     use agentrun_publication::selected::Settled;
+    crate::real::needs_sim(
+        "the scenario fails an artifact install and settles the selected result through the engine in process",
+    )?;
 
     let node = Node::standalone("node-a")?;
     let client = node.client()?;
@@ -3239,6 +3351,35 @@ struct PlacementChannel {
     scheduler: String,
     node_id: String,
     instance_uid: String,
+    /// The frames other than facts read while watching the facts, in order, for the next event.
+    pending:
+        std::collections::VecDeque<agentrun_placement_wire::placement::v1::node_frame::Payload>,
+    /// The node's last inventory on the channel.
+    inventory: Option<agentrun_fact_wire::node::v1::NodeInventory>,
+    /// The last totals its state reports carried.
+    totals: Option<agentrun_fact_wire::node::v1::StateTotals>,
+    /// Whether the node charges a ticket's offer a network slot.
+    native: bool,
+}
+
+/// The test template's shape as a ticket or a create asks for it; a network slot on a node
+/// with a native network.
+fn shape(native: bool) -> Vec<agentrun_fact_wire::node::v1::ResourceEntry> {
+    let entry = |name: &str, quantity: u64| agentrun_fact_wire::node::v1::ResourceEntry {
+        name: name.to_owned(),
+        quantity,
+    };
+    // Names sorted by byte value.
+    let mut entries = vec![
+        entry("disk", 1_024 << 20),
+        entry("memory", 512 << 20),
+        entry("sandbox", 1),
+        entry("vcpu", 1_000),
+    ];
+    if native {
+        entries.insert(2, entry("native_network_slots", 1));
+    }
+    entries
 }
 
 impl PlacementChannel {
@@ -3247,9 +3388,9 @@ impl PlacementChannel {
         use agentrun_fact_wire::node::v1::StateSection;
         use agentrun_placement_wire::placement::v1 as wire;
         let client = placement_client(cell, at).await?;
-        let engine = cell.nodes[at].control()?.engine().clone();
-        let node_id = engine.identity().node_id().to_string();
-        let instance_uid = engine.identity().instance().to_string();
+        let key = node_key(cell, at)?;
+        let node_id = key.node_id.to_string();
+        let instance_uid = key.incarnation.to_string();
         let scheduler = agentrun_identity::SchedulerInstanceId::new_v7().to_string();
         let (frames, receiver) = tokio::sync::mpsc::channel(64);
         let hello = wire::Hello {
@@ -3280,6 +3421,10 @@ impl PlacementChannel {
             scheduler,
             node_id,
             instance_uid,
+            pending: std::collections::VecDeque::new(),
+            inventory: None,
+            totals: None,
+            native: native_network(cell, at),
         };
         match channel.event().await? {
             wire::node_frame::Payload::HelloAck(_) => Ok(channel),
@@ -3305,17 +3450,149 @@ impl PlacementChannel {
     async fn event(
         &mut self,
     ) -> Result<agentrun_placement_wire::placement::v1::node_frame::Payload, String> {
-        use agentrun_placement_wire::placement::v1::node_frame::Payload;
+        self.event_within(Duration::from_secs(10)).await
+    }
+
+    /// The next frame that is not a fact, within `bound`; the facts on the way are kept.
+    async fn event_within(
+        &mut self,
+        bound: Duration,
+    ) -> Result<agentrun_placement_wire::placement::v1::node_frame::Payload, String> {
+        if let Some(kept) = self.pending.pop_front() {
+            return Ok(kept);
+        }
+        let deadline = tokio::time::Instant::now() + bound;
         loop {
-            let frame = tokio::time::timeout(Duration::from_secs(10), self.replies.message())
-                .await
-                .map_err(|_| "no frame of the node within 10 s".to_owned())?
-                .ctx("the placement channel")?
-                .ok_or("the placement channel ended")?;
-            match frame.payload {
-                Some(Payload::Inventory(_) | Payload::State(_) | Payload::CompressedFact(_))
-                | None => {}
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match self.next_frame(left).await? {
                 Some(other) => return Ok(other),
+                None if tokio::time::Instant::now() >= deadline => {
+                    return Err(format!("no frame of the node within {} s", bound.as_secs()));
+                }
+                None => {}
+            }
+        }
+    }
+
+    /// Reads one frame within `bound`: a fact is kept and answers `None`, as does no frame;
+    /// another frame is answered.
+    async fn next_frame(
+        &mut self,
+        bound: Duration,
+    ) -> Result<Option<agentrun_placement_wire::placement::v1::node_frame::Payload>, String> {
+        use agentrun_fact_wire::FactPayload;
+        use agentrun_placement_wire::placement::v1::node_frame::Payload;
+        let Ok(frame) = tokio::time::timeout(bound, self.replies.message()).await else {
+            return Ok(None);
+        };
+        let frame = frame
+            .ctx("the placement channel")?
+            .ok_or("the placement channel ended")?;
+        match frame.payload {
+            Some(Payload::Inventory(inventory)) => self.inventory = Some(inventory),
+            Some(Payload::State(report)) => self.keep_state(report),
+            Some(Payload::CompressedFact(compressed)) => {
+                match agentrun_fact_wire::inflate(&compressed).ctx("a compressed fact")? {
+                    FactPayload::Inventory(inventory) => self.inventory = Some(*inventory),
+                    FactPayload::State(report) => self.keep_state(*report),
+                    _ => {}
+                }
+            }
+            None => {}
+            Some(other) => return Ok(Some(other)),
+        }
+        Ok(None)
+    }
+
+    fn keep_state(&mut self, report: agentrun_fact_wire::node::v1::StateReport) {
+        if let Some(totals) = report.totals {
+            self.totals = Some(totals);
+        }
+    }
+
+    /// The node's live offers, and whether committed plus offered fits its allocatable
+    /// quantities, by its last totals against its inventory's catalog.
+    fn offers_now(&self) -> Result<(usize, bool), String> {
+        let inventory = self
+            .inventory
+            .as_ref()
+            .ok_or("no inventory on the channel")?;
+        let totals = self
+            .totals
+            .as_ref()
+            .ok_or("no state totals on the channel")?;
+        let catalog = inventory
+            .catalog
+            .as_ref()
+            .ok_or("the inventory has no catalog")?;
+        let allocatable = inventory
+            .allocatable
+            .as_ref()
+            .map(|vector| vector.entries.as_slice())
+            .unwrap_or_default();
+        let held = |vector: &Option<agentrun_fact_wire::node::v1::OccupancyVector>,
+                    ordinal: u32| {
+            vector.as_ref().map_or(0, |vector| {
+                vector
+                    .entries
+                    .iter()
+                    .filter(|entry| entry.catalog_ordinal == ordinal)
+                    .map(|entry| entry.quantity)
+                    .sum::<u64>()
+            })
+        };
+        let fits = catalog
+            .descriptors
+            .iter()
+            .enumerate()
+            .all(|(ordinal, descriptor)| {
+                let ordinal = u32::try_from(ordinal).unwrap_or(u32::MAX);
+                let ceiling = allocatable
+                    .iter()
+                    .find(|entry| entry.name == descriptor.name)
+                    .map_or(0, |entry| entry.quantity);
+                held(&totals.committed, ordinal).saturating_add(held(&totals.offered, ordinal))
+                    <= ceiling
+            });
+        Ok((totals.live_offers as usize, fits))
+    }
+
+    /// The live offers once they read `want`, watching the state reports up to 5 s; what they
+    /// read at the bound otherwise. Frames other than facts are kept for the next event.
+    async fn offers(&mut self, want: (usize, bool)) -> Result<(usize, bool), String> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(now) = self.offers_now()
+                && now == want
+            {
+                return Ok(now);
+            }
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                return self.offers_now();
+            }
+            if let Some(other) = self.next_frame(left).await? {
+                self.pending.push_back(other);
+            }
+        }
+    }
+
+    /// Every reading of the live offers the state reports give over `window`, the first the
+    /// current one.
+    async fn watch_offers(&mut self, window: Duration) -> Result<Vec<(usize, bool)>, String> {
+        let mut seen = vec![self.offers_now()?];
+        let deadline = tokio::time::Instant::now() + window;
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                return Ok(seen);
+            }
+            if let Some(other) = self.next_frame(left).await? {
+                self.pending.push_back(other);
+            }
+            let now = self.offers_now()?;
+            if seen.last() != Some(&now) {
+                seen.push(now);
             }
         }
     }
@@ -3328,10 +3605,6 @@ impl PlacementChannel {
         tenant: agentrun_identity::TenantId,
     ) -> agentrun_placement_wire::placement::v1::WaitTicket {
         use agentrun_fact_wire::node::v1 as facts;
-        let entry = |name: &str, quantity: u64| facts::ResourceEntry {
-            name: name.to_owned(),
-            quantity,
-        };
         agentrun_placement_wire::placement::v1::WaitTicket {
             ticket_id: agentrun_identity::Uuid::now_v7().to_string(),
             operation_id: operation.to_string(),
@@ -3339,12 +3612,7 @@ impl PlacementChannel {
             instance_uid: self.instance_uid.clone(),
             scheduler_instance_id: self.scheduler.clone(),
             resource_request: Some(facts::ResourceVector {
-                entries: vec![
-                    entry("disk", 1_024 << 20),
-                    entry("memory", 512 << 20),
-                    entry("sandbox", 1),
-                    entry("vcpu", 1_000),
-                ],
+                entries: shape(self.native),
             }),
             generation,
             domain_id: "default".to_owned(),
@@ -3352,16 +3620,6 @@ impl PlacementChannel {
             ..Default::default()
         }
     }
-}
-
-/// The node's live offers and whether committed plus offered fits its ceiling.
-fn offers_of(node: &Node) -> Result<(usize, bool), String> {
-    let view = node.control()?.engine().ledger_view();
-    let fits = view
-        .committed
-        .checked_add(&view.offered)
-        .is_some_and(|used| used.fits_within(&view.ceiling));
-    Ok((view.offers, fits))
 }
 
 /// V14: an old offer's late decline after its replacement frees nothing, and the new offer is
@@ -3377,7 +3635,6 @@ fn v14() -> Outcome {
         ..CellSetup::default()
     })?;
     let tenant = cell.tenant.ok_or("no tenant")?;
-    let node = &cell.nodes[0];
     cell.block_on(async {
         let mut channel = PlacementChannel::open(&cell, 0).await?;
         let operation = agentrun_identity::OperationId::new_create();
@@ -3394,7 +3651,8 @@ fn v14() -> Outcome {
             "o1's TTL is {} ms",
             o1.remaining_ttl_ms
         );
-        ensure!(offers_of(node)? == (1, true), "o1: {:?}", offers_of(node)?);
+        let o1_offers = channel.offers((1, true)).await?;
+        ensure!(o1_offers == (1, true), "o1: {o1_offers:?}");
         // o1 expires unredeemed: its room goes back once and its ticket waits again, then is
         // offered anew (o2). A ticket of the operation sent again is answered as queued.
         let o2 = loop {
@@ -3411,7 +3669,7 @@ fn v14() -> Outcome {
             o2.operation_id == o1.operation_id,
             "o2 names another operation"
         );
-        let (offers, fits) = offers_of(node)?;
+        let (offers, fits) = channel.offers((1, true)).await?;
         ensure!(
             offers == 1 && fits,
             "after o2 the node holds {offers} offers (fits: {fits})"
@@ -3423,11 +3681,11 @@ fn v14() -> Outcome {
                 offer_id: o1.offer_id.clone(),
             }))
             .await?;
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        let (offers, fits) = offers_of(node)?;
+        // The steady check watches the state reports for 300 ms, within o2's 2 s life.
+        let seen = channel.watch_offers(Duration::from_millis(300)).await?;
         ensure!(
-            offers == 1 && fits,
-            "the late decline of o1 left {offers} offers (fits: {fits})"
+            seen.iter().all(|now| *now == (1, true)),
+            "the late decline of o1 moved the offers: {seen:?}"
         );
         // o2 is redeemed and never refused for the room it protects.
         let client = placement_client(&cell, 0).await?;
@@ -3458,7 +3716,9 @@ fn v14() -> Outcome {
             "the redeem of o2 answers {reply:?}"
         );
         let settled = loop {
-            if let Node::CreateSettled(settled) = channel.event().await? {
+            if let Node::CreateSettled(settled) =
+                channel.event_within(Duration::from_secs(40)).await?
+            {
                 break settled;
             }
         };
@@ -3466,7 +3726,7 @@ fn v14() -> Outcome {
             matches!(settled.outcome, Some(wire::create_reply::Outcome::Ready(_))),
             "the redeemed create settles {settled:?}"
         );
-        let (offers, fits) = offers_of(node)?;
+        let (offers, fits) = channel.offers((0, true)).await?;
         ensure!(
             offers == 0 && fits,
             "after the redeem {offers} offers stay (fits: {fits})"
@@ -3508,11 +3768,8 @@ fn v14() -> Outcome {
                 other => return Err(format!("the replacement answers {other:?}")),
             }
         }
-        ensure!(
-            offers_of(node)? == (1, true),
-            "after the replacement: {:?}",
-            offers_of(node)?
-        );
+        let after = channel.offers((1, true)).await?;
+        ensure!(after == (1, true), "after the replacement: {after:?}");
         // A late decline of the old offer leaves generation 2's ticket and offer.
         channel
             .send(Send::DeclineOffer(wire::OfferDisposition {
@@ -3520,11 +3777,10 @@ fn v14() -> Outcome {
                 offer_id: old.offer_id.clone(),
             }))
             .await?;
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        let seen = channel.watch_offers(Duration::from_millis(300)).await?;
         ensure!(
-            offers_of(node)? == (1, true),
-            "the old offer's late decline: {:?}",
-            offers_of(node)?
+            seen.iter().all(|now| *now == (1, true)),
+            "the old offer's late decline moved the offers: {seen:?}"
         );
         // A redeem of the old offer is refused; a replay of generation 1 is stale.
         let refused = client
@@ -3556,11 +3812,8 @@ fn v14() -> Outcome {
             ),
             other => return Err(format!("a replay of generation 1 answers {other:?}")),
         }
-        ensure!(
-            offers_of(node)? == (1, true),
-            "after the stale replay: {:?}",
-            offers_of(node)?
-        );
+        let after = channel.offers((1, true)).await?;
+        ensure!(after == (1, true), "after the stale replay: {after:?}");
         Ok(())
     })
 }
@@ -3703,16 +3956,12 @@ fn v17() -> Outcome {
     })?;
     // `tc` cuts the node from its cell; its own sweep pauses the sandbox at the deadline.
     cell.links[0].cut();
-    let engine = cell.nodes[0].control()?.engine().clone();
     crate::node::until(
         "the node pauses the sandbox at its deadline",
         SETTLE,
-        || {
-            engine
-                .get(id)
-                .is_ok_and(|view| view.state().short_name() == "paused")
-        },
-    )?;
+        || node_state(&cell, &id) == "paused_local_ready",
+    )
+    .map_err(|why| format!("{why}: the node holds it `{}`", node_state(&cell, &id)))?;
     let during = cell.block_on(client.get_sandbox(&id));
     match &during {
         Err(error) if crate::steps::code_of(error) == "owner_unavailable" => {}
@@ -3746,6 +3995,11 @@ fn v17() -> Outcome {
 }
 
 fn v18() -> Outcome {
+    // Decided before any node runs: the late target execution is the simulated host's injected
+    // spawn failure.
+    crate::real::needs_sim(
+        "the late target execution is a spawn failure the simulated host injects",
+    )?;
     let cell = Cell::new(&CellSetup {
         nodes: 3,
         replicas: 1,
@@ -3884,16 +4138,17 @@ fn linked_cell() -> Result<Cell, String> {
     })
 }
 
-/// The node state of `id` on node 0.
+/// The state of `id`'s row on node 0, read on the node's own control listener (which the cell's
+/// cut links do not cross): `none` where it answers no record.
 fn node_state(cell: &Cell, id: &agentrun_sdk::SandboxId) -> String {
-    cell.nodes[0]
-        .control()
-        .ok()
-        .and_then(|control| control.engine().get(*id).ok())
-        .map_or_else(
-            || "none".to_owned(),
-            |view| view.state().short_name().to_owned(),
-        )
+    let Some(tenant) = cell.tenant else {
+        return "no tenant".to_owned();
+    };
+    match cell.nodes[0].sandbox_record(&id.to_string(), tenant.as_str()) {
+        Ok(Some(record)) => record["state"].as_str().unwrap_or("unnamed").to_owned(),
+        Ok(None) => "none".to_owned(),
+        Err(error) => format!("unreadable: {error}"),
+    }
 }
 
 /// Creates a sandbox and pauses it archived; answers once the node holds its archive at the
@@ -3927,7 +4182,6 @@ fn archive_until_committing(cell: &Cell) -> Result<agentrun_sdk::SandboxId, Stri
 }
 
 fn v23() -> Outcome {
-    crate::real::needs_sim("the scenario reads the node's engine in process")?;
     let cell = linked_cell()?;
     let client = cell.client(0)?;
     let id = archive_until_committing(&cell)?;
@@ -3972,8 +4226,9 @@ fn v23() -> Outcome {
     link.drop_answers(false);
     // The commit sent again is a replay: `committed`, and the anchor is not written again.
     crate::node::until("the node ends its row", SETTLE, || {
-        node_state(&cell, &id) == "ended"
-    })?;
+        node_state(&cell, &id) == "terminal_local"
+    })
+    .map_err(|why| format!("{why}: the node holds it `{}`", node_state(&cell, &id)))?;
     let after = cell.anchor(&id.to_string())?;
     ensure!(
         after == anchor,
@@ -4016,7 +4271,6 @@ fn v23() -> Outcome {
 }
 
 fn v24() -> Outcome {
-    crate::real::needs_sim("the scenario reads the node's engine in process")?;
     v24_committed()?;
     v24_not_committed()
 }

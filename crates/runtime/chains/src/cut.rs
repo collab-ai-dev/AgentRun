@@ -146,6 +146,20 @@ impl Drive {
         make_read_only(&path)?;
         Ok(writer)
     }
+
+    /// Seals the writer of a paused disk whose VMM is gone, the node in its place: a writer the
+    /// VMM sealed is left as it is; one it left unsealed is sealed under its lock (its map
+    /// rebuilt from its allocation and recorded zeros, which a seal may write again). Either is
+    /// given mode 0440. Never called while a VMM may still hold the writer.
+    pub fn seal_unheld(&self) -> Result<String> {
+        let writer = self.writer_name()?;
+        let path = self.vm.file(&writer);
+        if !is_sealed(&path)? {
+            crate::writer::seal(&path)?;
+        }
+        make_read_only(&path)?;
+        Ok(writer)
+    }
 }
 
 /// The names of a cut in flight. The node keeps them until the cut ends, so that after a crash

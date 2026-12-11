@@ -89,6 +89,9 @@ pub struct UsageView {
     pub memory_bytes: u64,
     /// The guest's counters, where its agent answered.
     pub guest: Option<GuestMetrics>,
+    /// Since when the node's periodic check finds the agent not answering, Unix ms; none while
+    /// it answers.
+    pub agent_unresponsive_since_ms: Option<i64>,
 }
 
 /// One export as the row keeps it.
@@ -187,6 +190,11 @@ impl<D: Driver + 'static> Engine<D> {
                 memory_bytes: 0,
             });
         let guest = guest_metrics(core, &entry);
+        let agent_unresponsive_since_ms = core
+            .probes
+            .lock()
+            .get(&sandbox)
+            .and_then(|probe| probe.unresponsive_since_ms);
         Ok(UsageView {
             sandbox_id: sandbox,
             execution_id,
@@ -194,6 +202,7 @@ impl<D: Driver + 'static> Engine<D> {
             cpu_usec: host.cpu_usec,
             memory_bytes: host.memory_bytes,
             guest,
+            agent_unresponsive_since_ms,
         })
     }
 

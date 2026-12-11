@@ -10,6 +10,7 @@
 //! | The leaf's `memory.max` cannot be written, or a request fails during a boot or a load | the process is killed and its run directory removed: `not_applied`; `gone` if the directory stays; `indeterminate` if the process survives |
 //! | A pause request fails | `GET /` reads the state: paused is done, running is `still_running`, anything else `indeterminate` |
 //! | A snapshot fails after the pause | the VM is resumed: `still_running`; `indeterminate` if the resume fails |
+//! | A pause's disk seal fails because the VMM died | none: the node seals each writer left itself and the capture stands |
 //! | A kill whose process survives `SIGKILL` for 2 s | `still_running`; the handle comes back |
 //! | `SIGKILL` cannot be sent on a checkpoint | the VMM is moved off each writer the snapshot sealed: `still_running`; `indeterminate` where a move fails |
 //! | A resize refused before the cap moves | `not_applied`; after it moved, `indeterminate` |
@@ -28,6 +29,7 @@ use agentrun_identity::{BackendId, ObjectDigest, OperationId};
 use agentrun_vmm_driver::cpu_template::{
     CpuTemplate, CpuTemplateCatalog, CpuTemplateSet, derived_set, qualify,
 };
+use agentrun_vmm_driver::data_runs::DataRunCache;
 use agentrun_vmm_driver::discovery::{
     AdoptionExpectation, DiscoveredVm, Discovery, check_adoption, classify, scan_run_dirs,
     write_owner_manifest,
@@ -42,7 +44,7 @@ use agentrun_vmm_driver::{
     BalloonRequest, Capture, CaptureForm, CaptureRequest, Checkpointed, CreateRequest, Driver,
     DriverError, Ended, ExitStatus, ExitWatch, HandleBack, MemorySource, MetricSample, ProbeLine,
     ProbeReport, ResizeRequest, Resized, RestoreRequest, Result, RootCut, Round, RoundRequest,
-    ShedRequest, SnapshotDescription, StartRequest, VmShape, VmUsage,
+    ShedRequest, SnapshotDescription, StartRequest, StartStep, StepLaps, VmShape, VmUsage,
 };
 use agentrun_vmm_ir::{
     CapabilityMatrix, HostPath, HostProofs, MemoryState, OwnerManifest, RestoreFormatKey,
@@ -53,7 +55,6 @@ use parking_lot::Mutex;
 use crate::api::model::{InstanceInfo, ReadAdvice, VmRunState};
 use crate::api::{ApiCall, ApiClient};
 use crate::config::FirecrackerConfig;
-use crate::data_runs::DataRunCache;
 use crate::error::FirecrackerError;
 use crate::layers::MemoryLayer;
 use crate::manifest::CheckpointManifest;
@@ -173,6 +174,11 @@ pub(crate) fn host_error(
 
 /// The chain directory of a VM's writable disks: the directory of the first writable drive
 /// whose file is a delta writer.
+/// The data extents of a load's base file, for the driver crate's cache of data runs.
+pub(crate) fn find_extents(file: &std::fs::File, size: u64) -> Option<Vec<std::ops::Range<u64>>> {
+    agentrun_block_sys::DataExtents::collect(file, 0..size).ok()
+}
+
 pub(crate) fn chain_dir(description: &VmDescription) -> Option<PathBuf> {
     description
         .layout()
@@ -205,7 +211,7 @@ impl FirecrackerDriver {
             templates: RwLock::new(derived_set(&config.host_cpu_identity)),
             template_bodies: RwLock::new(HashMap::new()),
             format_key,
-            data_runs: DataRunCache::new(),
+            data_runs: DataRunCache::new(find_extents),
             unanswered: AtomicU32::new(0),
             read_ahead: agentrun_vmm_driver::read_ahead::ReadAhead::new(config.burst_restores_at),
             slow: SlowSteps::new(),
@@ -805,6 +811,7 @@ impl FirecrackerDriver {
 
     fn boot(&self, op: OperationId, request: &CreateRequest<'_>) -> Result<FirecrackerVm> {
         let start = &request.start;
+        let mut laps = StepLaps::start(start.steps);
         self.preflight(start)?;
         let Some(kernel) = request.kernel else {
             return Err(DriverError::unsupported(
@@ -835,6 +842,7 @@ impl FirecrackerDriver {
                 )
             }
         };
+        laps.lap(StartStep::Prepare);
         let launched = self.start_process(start, &description)?;
         let inner = self
             .claim(
@@ -846,6 +854,7 @@ impl FirecrackerDriver {
                 false,
             )
             .map_err(|failed| self.abandon(&failed.0, "create", failed.1))?;
+        laps.lap(StartStep::Claim);
         let calls = plan::boot_calls(
             BootInputs {
                 description: &description,
@@ -870,12 +879,14 @@ impl FirecrackerDriver {
                 .map_err(|error| self.abandon(&Self::parts(&inner), "create", error))?;
         }
         inner.state.lock().phase = Phase::Running;
+        laps.lap(StartStep::Configure);
         tracing::debug!(backend_id = %inner.backend_id, %op, "booted");
         Ok(FirecrackerVm { inner })
     }
 
     fn load(&self, op: OperationId, request: &RestoreRequest<'_>) -> Result<FirecrackerVm> {
         let start = &request.start;
+        let mut laps = StepLaps::start(start.steps);
         self.preflight(start)?;
         check_restore(&request.memory, request.mode, &self.matrix, &self.proofs())?;
         let saved = CheckpointManifest::read(request.checkpoint)
@@ -1010,6 +1021,7 @@ impl FirecrackerDriver {
             && self.config.burst_restores_at > 0
             && self.unanswered.load(Ordering::Relaxed) >= self.config.burst_restores_at)
             .then_some(ReadAdvice::Random);
+        laps.lap(StartStep::Prepare);
         let launched = self.start_process(start, &description)?;
         let inner = self
             .claim(
@@ -1021,6 +1033,7 @@ impl FirecrackerDriver {
                 layered,
             )
             .map_err(|failed| self.abandon(&failed.0, "restore", failed.1))?;
+        laps.lap(StartStep::Claim);
         let parts = Self::parts(&inner);
         let fail = |error: FirecrackerError| self.abandon(&parts, "restore", error);
         // The checkpoint's files are linked into the VM's delta directory, which the restore
@@ -1122,6 +1135,7 @@ impl FirecrackerDriver {
             track_dirty_pages: self.tracking(layered),
         });
         let load_bound = self.config.timeouts.snapshot(description.memory_bytes());
+        laps.lap(StartStep::Stage);
         let mut result = Ok(());
         for call in &calls {
             let (fds, bound): (Vec<BorrowedFd<'_>>, Duration) = match call {
@@ -1152,6 +1166,7 @@ impl FirecrackerDriver {
                 break;
             }
         }
+        laps.lap(StartStep::Load);
         unlink();
         drop(lent);
         drop(pagemap_fd);
@@ -1168,6 +1183,7 @@ impl FirecrackerDriver {
             state.advised_random = advice.is_some();
         }
         self.unanswered.fetch_add(1, Ordering::Relaxed);
+        laps.lap(StartStep::Settle);
         tracing::debug!(backend_id = %inner.backend_id, %op, "restored");
         Ok(FirecrackerVm { inner })
     }
@@ -1435,6 +1451,10 @@ impl Driver for FirecrackerDriver {
             });
         }
         ProbeReport { lines }
+    }
+
+    fn vm_description(&self, vm: &FirecrackerVm) -> Option<VmDescription> {
+        Some(vm.inner.description())
     }
 
     fn vm_shape(&self, vm: &FirecrackerVm) -> VmShape {
@@ -2058,6 +2078,14 @@ impl Driver for FirecrackerDriver {
         if let Some(unit) = unit {
             self.end_unused(unit);
         }
+    }
+
+    fn begin_hot_work(&self) {
+        self.host.begin_hot_work();
+    }
+
+    fn end_hot_work(&self) {
+        self.host.end_hot_work();
     }
 
     fn start_pool_refill(&self) -> Result<()> {

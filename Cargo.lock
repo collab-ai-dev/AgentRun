@@ -112,6 +112,7 @@ dependencies = [
  "agentrun-image-builder",
  "agentrun-internal-api",
  "agentrun-metrics",
+ "agentrun-mount-server",
  "agentrun-net",
  "agentrun-node",
  "agentrun-node-config",
@@ -139,9 +140,12 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "snafu",
+ "socket2",
+ "tar",
  "tempfile",
  "tokio",
  "tokio-util",
+ "toml",
  "tonic",
  "tracing-subscriber",
 ]
@@ -153,9 +157,13 @@ dependencies = [
  "agentrun-allocator",
  "agentrun-error",
  "clap",
+ "parking_lot",
+ "rustix",
  "serde",
  "serde_json",
  "snafu",
+ "socket2",
+ "tempfile",
 ]
 
 [[package]]
@@ -699,6 +707,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "nix",
  "parking_lot",
  "rustix",
  "serde",
@@ -1055,6 +1064,7 @@ dependencies = [
  "agentrun-node-store",
  "agentrun-publication",
  "agentrun-remote-reads",
+ "agentrun-telemetry",
  "agentrun-vmm-driver",
  "agentrun-vmm-ir",
  "ahash",
@@ -1068,6 +1078,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -1606,6 +1617,7 @@ dependencies = [
  "serde_json",
  "snafu",
  "tempfile",
+ "tokio",
  "tracing",
 ]
 
@@ -1617,7 +1629,9 @@ dependencies = [
  "agentrun-domain",
  "agentrun-error",
  "agentrun-identity",
+ "agentrun-metrics",
  "agentrun-vmm-ir",
+ "ahash",
  "hex",
  "parking_lot",
  "rustix",
@@ -1644,7 +1658,6 @@ dependencies = [
  "agentrun-telemetry",
  "agentrun-vmm-driver",
  "agentrun-vmm-ir",
- "ahash",
  "bytes",
  "http",
  "http-body-util",
@@ -3618,6 +3631,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
+name = "memoffset"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
+dependencies = [
+ "autocfg",
+]
+
+[[package]]
 name = "mime"
 version = "0.3.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3651,6 +3673,19 @@ name = "multiversion_no_op"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
+
+[[package]]
+name = "nix"
+version = "0.30.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "74523f3a35e05aba87a1d978330aef40f67b0304ac79c1c00b294c9830543db6"
+dependencies = [
+ "bitflags",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
+ "memoffset",
+]
 
 [[package]]
 name = "nohash-hasher"

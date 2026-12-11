@@ -1946,7 +1946,7 @@ components:
           type: array
           maxItems: 16
           items: {$ref: "#/components/schemas/MountDeclaration"}
-        live_fs: {$ref: "#/components/schemas/LiveFs", description: Named exactly when `mounts` is.}
+        live_fs: {$ref: "#/components/schemas/LiveFs", description: "Named exactly when `mounts` names a mount of a provider (`source.kind` `provider`)."}
         toolkits:
           type: array
           maxItems: 8

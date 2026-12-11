@@ -29,6 +29,7 @@ agentrun-node-config.workspace = true
 agentrun-node-store.workspace = true
 agentrun-publication.workspace = true
 agentrun-remote-reads.workspace = true
+agentrun-telemetry.workspace = true
 agentrun-vmm-driver.workspace = true
 agentrun-vmm-ir.workspace = true
 ahash.workspace = true
@@ -47,6 +48,8 @@ agentrun-block-sys = { workspace = true, features = ["test-support"] }
 agentrun-image-builder.workspace = true
 agentrun-vmm-ir = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
+# The perf lines' tests capture the timeline's line with a formatter of their own.
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true

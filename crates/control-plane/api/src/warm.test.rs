@@ -1,7 +1,7 @@
 use agentrun_domain::{SandboxClass, SandboxLimits, Size, WarmScope};
 use agentrun_internal_api::models as internal;
 
-use super::{frozen_of, local_key, set_warm};
+use super::{frozen_of, local_key, set_warm, stock_carries, stock_held};
 
 fn spec(key: &str) -> internal::NodeWarmSpec {
     internal::NodeWarmSpec {
@@ -71,4 +71,59 @@ fn only_a_boot_builds_stock() {
             export_path: None,
         });
     assert!(set_warm(&mut restore, spec("local:base")).is_err());
+}
+
+#[test]
+fn only_a_no_warm_naming_stock_held_is_asked_again() {
+    let answer = |outcome, code: Option<internal::InternalErrorCode>| internal::NodeTakeResponse {
+        outcome,
+        sandbox: None,
+        error: code.map(|code| internal::InternalError {
+            code,
+            message: "held".to_owned(),
+            retryable: true,
+            request_id: agentrun_identity::Uuid::now_v7(),
+        }),
+    };
+    assert!(stock_held(&answer(
+        internal::NodeTakeOutcome::NoWarm,
+        Some(internal::InternalErrorCode::StockHeld)
+    )));
+    assert!(!stock_held(&answer(
+        internal::NodeTakeOutcome::NoWarm,
+        None
+    )));
+    assert!(!stock_held(&answer(
+        internal::NodeTakeOutcome::NoWarm,
+        Some(internal::InternalErrorCode::NoWarm)
+    )));
+    assert!(!stock_held(&answer(
+        internal::NodeTakeOutcome::Rejected,
+        Some(internal::InternalErrorCode::StockHeld)
+    )));
+}
+
+#[test]
+fn a_create_of_providers_volumes_alone_takes_stock() {
+    let mount = |kind: &str| -> agentrun_api::models::MountDeclaration {
+        let source = match kind {
+            "provider" => serde_json::json!({"kind": "provider", "provider": "fs", "volume": "v1",
+                "access": "exclusive"}),
+            _ => serde_json::json!({"kind": "ephemeral", "size_bytes": 67_108_864, "fs": "ext4"}),
+        };
+        serde_json::from_value(serde_json::json!({
+            "name": kind, "guest_path": format!("/{kind}"), "source": source,
+            "snapshot_policy": "excluded"
+        }))
+        .unwrap()
+    };
+    assert!(stock_carries(None));
+    assert!(stock_carries(Some(&[])));
+    assert!(stock_carries(Some(&[mount("provider")])));
+    // Stock is built with no mount, and a device mount joins a boot alone.
+    assert!(!stock_carries(Some(&[mount("ephemeral")])));
+    assert!(!stock_carries(Some(&[
+        mount("provider"),
+        mount("ephemeral")
+    ])));
 }

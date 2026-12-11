@@ -637,11 +637,7 @@ fn disk_plan<D: Driver + 'static>(
 ) -> Option<agentrun_publication::DiskPlan> {
     let held: crate::subsystems::HeldChains =
         serde_json::from_value(checkpoint.disk_chain.clone()?).ok()?;
-    let holds = agentrun_chains::DataDirectory::open(&core.settings.data_dir)
-        .and_then(|data| data.delta_root())
-        .ok()?
-        .holds()
-        .join(&held.hold);
+    let holds = core.hold_root(&held.hold).holds().join(&held.hold);
     let directory = std::path::Path::new(&checkpoint.directory);
     let mut drives = held.drives.clone();
     drives.sort_by_key(|drive| drive.drive);
@@ -741,11 +737,7 @@ fn served_disk_plan<D: Driver + 'static>(
             checkpoint.directory, drive.drive
         )));
     }
-    let holds = agentrun_chains::DataDirectory::open(&core.settings.data_dir)
-        .and_then(|data| data.delta_root())
-        .map_err(|error| unavailable(format!("the delta root: {error}")))?
-        .holds()
-        .join(&chains.hold);
+    let holds = core.hold_root(&chains.hold).holds().join(&chains.hold);
     let chain = agentrun_chains::DiskChain::from_head(&holds, &drive.head).map_err(|error| {
         unavailable(format!("the held chain of drive {}: {error}", drive.drive))
     })?;
@@ -827,11 +819,7 @@ fn served_memory_plan<D: Driver + 'static>(
         .map_err(|error| unavailable(format!("the memory layout of {artifact}: {error}")))?
         .ok_or_else(|| unavailable(format!("{artifact} states no layout of its memory layers")))?;
     let base = directory.join(crate::subsystems::MEMORY_BASE);
-    let holds = agentrun_chains::DataDirectory::open(&core.settings.data_dir)
-        .and_then(|data| data.delta_root())
-        .map_err(|error| unavailable(format!("the delta root: {error}")))?
-        .holds()
-        .join(&chains.hold);
+    let holds = core.hold_root(&chains.hold).holds().join(&chains.hold);
     let regions: Vec<agentrun_artifact_format::Region> = layout
         .regions
         .iter()
@@ -867,7 +855,16 @@ fn served_memory_plan<D: Driver + 'static>(
             "the memory layers of {artifact} over the served chain {parent}: {error}"
         ))
     })?;
-    let chain = encoded.identity();
+    let mut chain = encoded.identity();
+    // The device's first reads, kept at the seal, are the chain's prefetch list.
+    if let Some(prefetch) = kept_memory_reads(&holds.join(crate::subsystems::MEMORY_READS)) {
+        match agentrun_publication::memory::with_prefetch(&store, chain, prefetch) {
+            Ok(recorded) => chain = recorded.identity(),
+            Err(error) => {
+                tracing::warn!(%artifact, %error, "a kept memory read record is not the chain's prefetch list");
+            }
+        }
+    }
     tracing::info!(%artifact, %parent, %chain, "a checkpoint's memory layers are encoded over the chain its device served");
     Ok(Some((
         agentrun_publication::MemoryPlan::Sealed {
@@ -876,6 +873,32 @@ fn served_memory_plan<D: Driver + 'static>(
         },
         chain,
     )))
+}
+
+/// The page runs of the memory read record kept at `path`, at most the prefetch list's bound;
+/// none where no record is kept, or it is empty or does not read.
+pub(crate) fn kept_memory_reads(
+    path: &std::path::Path,
+) -> Option<Vec<agentrun_artifact_format::PageRun>> {
+    let bytes = std::fs::read(path).ok()?;
+    let record: agentrun_node_channel::records::backing::MemoryReadRecord =
+        match serde_json::from_slice(&bytes) {
+            Ok(record) => record,
+            Err(error) => {
+                tracing::warn!(path = %path.display(), %error, "a kept memory read record does not read");
+                return None;
+            }
+        };
+    let runs: Vec<agentrun_artifact_format::PageRun> = record
+        .runs
+        .iter()
+        .take(agentrun_artifact_format::MAX_MEMORY_PREFETCH)
+        .map(|[first_page, pages]| agentrun_artifact_format::PageRun {
+            first_page: *first_page,
+            pages: *pages,
+        })
+        .collect();
+    (!runs.is_empty()).then_some(runs)
 }
 
 /// The memory's encode plan of a checkpoint whose memory its hold keeps as layers over a base:

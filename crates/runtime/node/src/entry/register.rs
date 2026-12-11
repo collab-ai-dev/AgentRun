@@ -340,6 +340,24 @@ pub fn application_of(
         .map_err(|error| invalid(format!("a start's application: {error}")))
 }
 
+/// Which hooks a template's start declares, as the node's record of the template holds them:
+/// each point the start names a hook at; none without a start.
+pub fn declared_hooks(start: Option<&serde_json::Value>) -> Result<TemplateHooks> {
+    let Some(start) = start else {
+        return Ok(TemplateHooks::default());
+    };
+    let hooks = hooks_of(start)?.and_then(|hooks| serde_json::to_value(hooks).ok());
+    let declared = |point: &str| {
+        hooks
+            .as_ref()
+            .is_some_and(|hooks| hooks.get(point).is_some_and(|hook| !hook.is_null()))
+    };
+    Ok(TemplateHooks {
+        before_checkpoint: declared("before_checkpoint"),
+        after_restore: declared("after_restore"),
+    })
+}
+
 /// The hooks a template's start declares, as the agent takes them: with the start's user,
 /// directory and environment; none for a start that declares no hook.
 pub fn hooks_of(
@@ -1137,7 +1155,7 @@ impl<D: Driver + 'static> Engine<D> {
             disk_mib: upper.size.div_ceil(1 << 20),
             kernel: kit.kernel.clone(),
             boot_args,
-            hooks: TemplateHooks::default(),
+            hooks: declared_hooks(registration.start.as_ref())?,
             agent_wire: kit.tools.agent_wire.major,
             network_adapter_profile_version: kit.network_adapter_profile_version,
         };

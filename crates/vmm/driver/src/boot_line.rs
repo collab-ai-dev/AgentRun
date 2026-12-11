@@ -1,11 +1,15 @@
 //! The words a cold boot's kernel command line takes from the node after the device layout's:
-//! the guest's DAMON reclaim with its class's age (a guest whose memory grows takes the age its
-//! agent's reclaim runs with instead), free page reporting's order, and the kernel features the
-//! node turns off, in that order. Each word is left out where the node's base names its
-//! parameter; a guest that boots firmware takes none.
+//! the guest's native network link (`agentrun_net_v1_*`, for a VM with a NIC on a node with a
+//! native network), the guest's DAMON reclaim with its class's age (a guest whose memory grows
+//! takes the age its agent's reclaim runs with instead), free page reporting's order, and the
+//! kernel features the node turns off, in that order. Each word but the network's is left out
+//! where the node's base names its parameter; a guest that boots firmware takes none.
 //!
 //! A parameter is named as the kernel matches it: the part before its `=`, with `-` and `_` the
 //! same character.
+
+use std::fmt;
+use std::net::IpAddr;
 
 use agentrun_vmm_ir::{GuestArch, GuestOs, GuestRuntime, VmDescription};
 
@@ -178,6 +182,58 @@ impl KernelFeatures {
     }
 }
 
+/// One address family of a guest's link: the guest's address and prefix, and its gateway.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GuestFamily {
+    pub address: IpAddr,
+    pub prefix: u8,
+    pub gateway: IpAddr,
+}
+
+impl fmt::Display for GuestFamily {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{},{}", self.address, self.prefix, self.gateway)
+    }
+}
+
+/// The guest link of a node's native network: the same on every slot and node, so a checkpoint
+/// stays valid wherever it is restored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GuestNetwork {
+    /// The link's MTU.
+    pub mtu: u32,
+    /// The gateway's MAC, which the guest holds as a permanent neighbour.
+    pub gateway_mac: [u8; 6],
+    pub ipv4: Option<GuestFamily>,
+    pub ipv6: Option<GuestFamily>,
+    /// The guest's resolver.
+    pub dns: Option<IpAddr>,
+}
+
+impl GuestNetwork {
+    /// The link's words, in order: `agentrun_net_v1_mtu=`, `_gateway_mac=` (lowercase hex),
+    /// `_ipv4=`, `_ipv6=`, `_dns=`.
+    pub fn words(&self) -> Vec<String> {
+        let mut words = vec![
+            format!("agentrun_net_v1_mtu={}", self.mtu),
+            format!(
+                "agentrun_net_v1_gateway_mac={}",
+                self.gateway_mac.map(|b| format!("{b:02x}")).join(":")
+            ),
+        ];
+        if let Some(v4) = &self.ipv4 {
+            words.push(format!("agentrun_net_v1_ipv4={v4}"));
+        }
+        if let Some(v6) = &self.ipv6 {
+            words.push(format!("agentrun_net_v1_ipv6={v6}"));
+        }
+        if let Some(dns) = self.dns {
+            words.push(format!("agentrun_net_v1_dns={dns}"));
+        }
+        words
+    }
+}
+
 /// What a cold boot's line takes from the node besides its base and its device layout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct BootLine {
@@ -185,6 +241,8 @@ pub struct BootLine {
     pub reclaim_min_age_ms: u64,
     /// The node's kernel features.
     pub kernel_features: KernelFeatures,
+    /// The guest link of the node's native network; none on a node with no native network.
+    pub network: Option<GuestNetwork>,
 }
 
 impl Default for BootLine {
@@ -192,6 +250,7 @@ impl Default for BootLine {
         BootLine {
             reclaim_min_age_ms: DEFAULT_RECLAIM_MIN_AGE_MS,
             kernel_features: KernelFeatures::default(),
+            network: None,
         }
     }
 }
@@ -224,17 +283,23 @@ pub fn monitored_range(architecture: GuestArch, memory_bytes: u64) -> (u64, u64)
     }
 }
 
-/// The words the node adds to a cold boot's line after the device layout's, in order: DAMON
+/// The words the node adds to a cold boot's line after the device layout's, in order: the guest
+/// link of the node's network (for a VM with a NIC, where the line names a network), DAMON
 /// reclaim (`agentrun_reclaim_min_age_ms` for a guest whose memory grows), the page reporting
 /// order, then each kernel feature the node turns off (`mitigations=off` for a guest outside the
-/// sentry only). Each is left out where `base` names its parameter, the monitored range's two
-/// ends together; a guest that boots firmware takes none.
+/// sentry only). Each but the link's is left out where `base` names its parameter, the
+/// monitored range's two ends together; a guest that boots firmware takes none.
 pub fn node_words(description: &VmDescription, base: &str, line: &BootLine) -> Vec<String> {
     let spec = description.spec();
     if !spec.runtime.boots_kernel() {
         return Vec::new();
     }
     let mut words = Vec::new();
+    if let Some(network) = &line.network
+        && !spec.nics.is_empty()
+    {
+        words.extend(network.words());
+    }
     if spec.boot.mem_max_mib().is_some() {
         words.push(format!(
             "agentrun_reclaim_min_age_ms={}",

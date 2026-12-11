@@ -31,7 +31,7 @@ use agentrun_vmm_firecracker::config::{
 };
 use agentrun_vmm_firecracker::host::{NodeHost, NodeHostConfig};
 use agentrun_vmm_firecracker::start_proofs::{self, ProofInputs, START_PROOFS};
-use agentrun_vmm_ir::{HostPath, KvmAbiClass, OwnerKey};
+use agentrun_vmm_ir::{HostPath, JailNetwork, JailShape, KvmAbiClass, OwnerKey};
 use agentrun_vmm_simulated::{SimBackend, SimConfig, SimHost};
 
 use crate::error::{DaemonError, Result, boxed};
@@ -618,6 +618,11 @@ pub trait Backend: Driver + Sized + 'static {
     fn disk_meter(&self) -> Arc<dyn DiskMeter> {
         Arc::new(Statvfs)
     }
+
+    /// The backend's own metric families, which the control process serves beside its own.
+    fn metric_collections() -> &'static [&'static dyn agentrun_metrics::Collection] {
+        &[]
+    }
 }
 
 /// The measurement of a host's filesystem: one `statvfs`, counting as available only what an
@@ -669,6 +674,13 @@ impl Backend for SimBackend {
     }
 }
 
+/// The shapes a Firecracker node stocks: a pooled process serves only a start that lends no TAP
+/// queue and has no chain directory of its own, so only the isolated shapes.
+pub const FIRECRACKER_STOCK: [JailShape; 2] = [
+    JailShape::new(JailNetwork::Isolated, false),
+    JailShape::new(JailNetwork::Isolated, true),
+];
+
 /// The Firecracker driver's settings of the node file and the host.
 pub fn firecracker_config(
     inputs: &BackendInputs<'_>,
@@ -708,7 +720,7 @@ pub fn firecracker_config(
         max_sandbox_connections: u64::from(configuration.network.ingress.max_sandbox_connections),
         direct_io: features.direct_io_block_devices,
         pool: inputs.pool(),
-        stock: Vec::new(),
+        stock: FIRECRACKER_STOCK.to_vec(),
         spawn_threads: configuration.node.lanes.starts.max(1) as usize,
         api_ready: Timeouts::FIRECRACKER.api_ready,
         change_owners: host.root,
@@ -743,6 +755,14 @@ impl Backend for FirecrackerDriver {
     const KIND: BackendKind = BackendKind::Firecracker;
     const MEMORY_FILE: &'static str = agentrun_vmm_firecracker::manifest::MEMORY_FILE;
     const LAYERED_MEMORY: bool = true;
+
+    fn metric_collections() -> &'static [&'static dyn agentrun_metrics::Collection] {
+        static COLLECTIONS: [&dyn agentrun_metrics::Collection; 2] = [
+            &agentrun_vmm_driver::pool_metrics::METRICS,
+            &agentrun_vmm_firecracker::slow_steps::METRICS,
+        ];
+        &COLLECTIONS
+    }
 
     fn compose(inputs: &BackendInputs<'_>) -> Result<Self> {
         let (config, host_config) = firecracker_config(inputs)?;
@@ -987,10 +1007,18 @@ impl Backend for CloudHypervisorDriver {
     const MEMORY_FILE: &'static str = agentrun_vmm_cloud_hypervisor::restore::MEMORY_FILE;
     const LAYERED_MEMORY: bool = true;
 
+    fn metric_collections() -> &'static [&'static dyn agentrun_metrics::Collection] {
+        static COLLECTIONS: [&dyn agentrun_metrics::Collection; 2] = [
+            &agentrun_vmm_driver::pool_metrics::METRICS,
+            &agentrun_vmm_cloud_hypervisor::advice::METRICS,
+        ];
+        &COLLECTIONS
+    }
+
     fn compose(inputs: &BackendInputs<'_>) -> Result<Self> {
         let config = cloud_hypervisor_config(inputs)?;
         inputs.make_cgroups(Self::KIND)?;
-        let host = cloud_hypervisor_host(&inputs.netns)?;
+        let host = cloud_hypervisor_host(&inputs.netns, &inputs.runtime)?;
         CloudHypervisorDriver::new(config, host)
             .map_err(boxed("compose the Cloud Hypervisor driver"))
     }
@@ -1086,8 +1114,9 @@ fn cloud_hypervisor_memory_proof(
 #[cfg(target_os = "linux")]
 fn cloud_hypervisor_host(
     netns: &Path,
+    runtime: &tokio::runtime::Handle,
 ) -> Result<Arc<dyn agentrun_vmm_cloud_hypervisor::host::ChHost>> {
-    let host = agentrun_vmm_cloud_hypervisor::linux::LinuxHost::new(netns)
+    let host = agentrun_vmm_cloud_hypervisor::linux::LinuxHost::new(netns, runtime.clone())
         .map_err(|error| DaemonError::io("open the VMMs' namespace", netns, error))?;
     Ok(Arc::new(host))
 }
@@ -1095,6 +1124,7 @@ fn cloud_hypervisor_host(
 #[cfg(not(target_os = "linux"))]
 fn cloud_hypervisor_host(
     _netns: &Path,
+    _runtime: &tokio::runtime::Handle,
 ) -> Result<Arc<dyn agentrun_vmm_cloud_hypervisor::host::ChHost>> {
     Err(crate::error::UnsupportedSnafu {
         what: "Cloud Hypervisor",

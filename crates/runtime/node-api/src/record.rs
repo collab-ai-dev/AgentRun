@@ -285,7 +285,7 @@ pub(crate) fn node_record(
         checkpoint_artifact_id: view.checkpoint().map(|id| id.to_string()),
         memory_base: None,
         application_start: None,
-        warm_key: None,
+        warm_key: view.warm_key(),
         end_reason: record.end_reason.as_deref().and_then(spelled),
         ended_here: record.ended_here,
         archive_in_flight: None,

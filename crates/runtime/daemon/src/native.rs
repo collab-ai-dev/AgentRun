@@ -38,14 +38,14 @@ use agentrun_error::BoxError;
 use agentrun_identity::{ExecutionId, NodeId, OperationId, SandboxId, SemanticDigest, Uuid};
 use agentrun_net::nft::model::Transaction;
 use agentrun_net::{
-    AdmissionMark, Binding, FragmentLimits, GuestLink, HostNames, HubLimits, HubPlan, HubSettings,
-    HubTables, Ipam, IpamSettings, MarkRange, PolicyTable, PolicyTableSettings, SlotGeneration,
-    StockSettings, SweepPass, TrustedDirect, host_gate,
+    AdmissionMark, Binding, FragmentLimits, GATEWAY_MAC, GUEST_MAC, GuestLink, HostNames,
+    HubLimits, HubPlan, HubSettings, HubTables, Ipam, IpamSettings, MarkRange, PolicyTable,
+    PolicyTableSettings, SlotGeneration, StockSettings, SweepPass, TrustedDirect, host_gate,
 };
 use agentrun_network_policy::{CanonicalPolicy, Cidr, PolicyDigest};
 use agentrun_node::egress::{EgressSupervisor, ExecutionKey};
 use agentrun_node::subsystems::{
-    EgressAdmission, LentNetwork, NetPlane, NetworkPlane, PolicyEvidence, PolicyStep,
+    EgressAdmission, LentNetwork, NativeGuest, NetPlane, NetworkPlane, PolicyEvidence, PolicyStep,
     PolicyTransfer,
 };
 use agentrun_node_channel::net::v1 as wire;
@@ -333,6 +333,38 @@ impl NativeSettings {
     }
 }
 
+impl NativeSettings {
+    /// What a VM of this network is given: the guest's MAC with one queue pair, and the guest
+    /// link of the plan (a /30 and a /126) with the gateway of the first family present, IPv4
+    /// first, as its resolver: the hub sends a guest's port 53 to its listeners whatever address
+    /// it asks.
+    pub fn native_guest(&self) -> Result<NativeGuest> {
+        let mac = agentrun_vmm_ir::MacAddress::new(GUEST_MAC)
+            .map_err(|error| invalid("network.native", error))?;
+        let family = |link: &GuestLink, prefix: u8| agentrun_vmm_driver::GuestFamily {
+            address: link.guest,
+            prefix,
+            gateway: link.gateway,
+        };
+        let ipv4 = self.plan.ipv4.as_ref().map(|link| family(link, 30));
+        let ipv6 = self.plan.ipv6.as_ref().map(|link| family(link, 126));
+        let dns = ipv4.or(ipv6).map(|family| family.gateway);
+        Ok(NativeGuest {
+            nic: agentrun_vmm_ir::Nic {
+                mac,
+                queue_pairs: 1,
+            },
+            network: agentrun_vmm_driver::GuestNetwork {
+                mtu: self.plan.mtu,
+                gateway_mac: GATEWAY_MAC,
+                ipv4,
+                ipv6,
+                dns,
+            },
+        })
+    }
+}
+
 /// The digest of what a slot's build depends on: the node's tag, the MTU, the guest links and
 /// the transit pools. A recorded slot of another digest is destroyed, not taken over.
 pub fn plan_digest(plan: &HubPlan) -> String {
@@ -406,6 +438,27 @@ impl NativeHost {
     /// The digest of the node's deny set, which every effective digest names.
     pub fn deny_set_digest(&self) -> [u8; 32] {
         self.settings.policy.deny.digest()
+    }
+
+    /// The node's check of a network's DNS servers: none inside its deny set (judged under the
+    /// well-known NAT64 prefix), none an address the node holds.
+    pub fn server_check(&self) -> Result<agentrun_node::policies::ServerCheck> {
+        let nat64 =
+            agentrun_network_policy::Cidr::parse(agentrun_network_policy::Nat64Prefix::WELL_KNOWN)
+                .and_then(agentrun_network_policy::Nat64Prefix::new)
+                .map_err(|error| DaemonError::refused(format!("the NAT64 prefix: {error}")))?;
+        let denials =
+            agentrun_egress::Denials::new((*self.settings.policy.deny).clone(), vec![nat64]);
+        Ok(agentrun_node::policies::ServerCheck(Arc::new(
+            move |servers: &[std::net::SocketAddr]| {
+                agentrun_egress::servers::check_servers(
+                    servers,
+                    &denials,
+                    agentrun_egress::sys::node_holds,
+                )
+                .map_err(|(server, refusal)| format!("{server}: {}", refusal.as_str()))
+            },
+        )))
     }
 }
 
@@ -542,6 +595,8 @@ pub struct NativeNetwork {
     stopping: Arc<AtomicBool>,
     threads: Mutex<Vec<JoinHandle<()>>>,
     refill_workers: usize,
+    /// The NIC and guest link of this network's VMs.
+    guest: NativeGuest,
 }
 
 impl std::fmt::Debug for NativeNetwork {
@@ -569,6 +624,7 @@ impl NativeNetwork {
         run_dir: &Path,
     ) -> Result<Arc<NativeNetwork>> {
         let NativeHost { settings, kernel } = host;
+        let guest = settings.native_guest()?;
         let tables = HubTables::new(settings.hub.clone());
         let ipam = Ipam::new(&settings.ipam).map_err(|error| {
             DaemonError::component("hold the transit pools", BoxError::new(error))
@@ -631,6 +687,7 @@ impl NativeNetwork {
             stopping: Arc::new(AtomicBool::new(false)),
             threads: Mutex::new(Vec::new()),
             refill_workers,
+            guest,
         }))
     }
 
@@ -792,25 +849,32 @@ impl NativeNetwork {
                 .slot_bound(sandbox, &claimed.tap, &claimed.generation);
         }
         if let Some(digest) = digest {
-            self.bind(sandbox, &claimed, digest);
+            self.bind(sandbox, &claimed, digest)?;
         }
         Ok(claimed)
     }
 
     /// Binds the run's slot generation to `digest` in the policy table and the hub's
-    /// interception set; a digest no source resolves leaves the slot denied.
-    fn bind(&self, sandbox: SandboxId, claimed: &Claimed, digest: &str) {
+    /// interception set. A digest no source resolves, or a kernel that refuses the binding,
+    /// fails the bind and leaves the slot denied.
+    fn bind(
+        &self,
+        sandbox: SandboxId,
+        claimed: &Claimed,
+        digest: &str,
+    ) -> std::result::Result<(), BoxError> {
         let wanted = Bound {
             generation: claimed.generation,
             digest: digest.to_owned(),
         };
         if self.bound.lock().get(&sandbox) == Some(&wanted) {
-            return;
+            return Ok(());
         }
         self.unbind(sandbox);
         let Some(policy) = self.policies.resolve(digest) else {
-            tracing::warn!(%sandbox, digest, "no content resolves the policy: the slot stays denied");
-            return;
+            return Err(BoxError::new(DaemonError::refused(format!(
+                "no content resolves the policy {digest}: the slot stays denied"
+            ))));
         };
         let binding = policy.binding(claimed.generation);
         let mut table = self.policy.lock();
@@ -823,20 +887,23 @@ impl NativeNetwork {
             None => self.kernel.root(&plan.full, "a binding"),
         };
         if let Err(error) = applied {
-            tracing::warn!(%sandbox, %error, "a policy bind was refused: the slot stays denied");
-            return;
+            return Err(component("bind a policy: the slot stays denied")(error));
         }
         table.bound(&binding);
         drop(table);
+        // Recorded before the interception, so a refused interception's unbind releases the
+        // policy table's elements too.
+        self.bound.lock().insert(sandbox, wanted);
         if let Err(error) = self.kernel.hub(
             &self
                 .tables
                 .bind(claimed.generation.mark(), policy.inspected),
             "a binding's interception",
         ) {
-            tracing::warn!(%sandbox, %error, "a binding's interception element was refused");
+            self.unbind(sandbox);
+            return Err(component("intercept a binding")(error));
         }
-        self.bound.lock().insert(sandbox, wanted);
+        Ok(())
     }
 
     /// Removes the run's binding: its elements in the policy table, then its interception.
@@ -1142,6 +1209,32 @@ impl NativeNetwork {
 }
 
 impl NetworkPlane for NativeNetwork {
+    fn native_guest(&self) -> Option<NativeGuest> {
+        Some(self.guest.clone())
+    }
+
+    fn retiring_admissions(&self, epoch: u64) -> usize {
+        self.net
+            .retiring()
+            .iter()
+            .filter(|(retiring, _)| *retiring == epoch)
+            .count()
+    }
+
+    fn prove_epoch_retired(
+        &self,
+        range: MarkRange,
+    ) -> std::result::Result<agentrun_net::EpochProof, BoxError> {
+        if range != self.marks {
+            return Err(BoxError::new(DaemonError::refused(format!(
+                "the mark range {:#010x}/{:#010x} is not this network's",
+                range.prefix(),
+                range.mask()
+            ))));
+        }
+        self.kernel.epoch_sockets(range)
+    }
+
     fn transfers_policy(&self) -> bool {
         true
     }

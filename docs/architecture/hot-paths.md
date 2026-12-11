@@ -69,7 +69,7 @@ and lost, so that nobody tries it again without new evidence.
 | Cloud Hypervisor's merged receive buffers and offloads | [vmm/cloud-hypervisor.md](../vmm/cloud-hypervisor.md) | M-93 |
 | A pool's `SIGKILL` sent to every VMM before any is reaped | [vmm/README.md](../vmm/README.md#process-pool) | M-306 |
 | The spawn's descriptor table shared, then a low block unshared with `close_range`; `RLIMIT_NOFILE` 2,048 a VMM | [vmm/jail.md](../vmm/jail.md#spawn) | goal |
-| Pool refills paced: one build while hot work runs and for 100 ms after | [vmm/README.md](../vmm/README.md#process-pool) | goal |
+| Pool refills paced: one build while hot work that shares a lock runs and for 100 ms after; an empty Cloud Hypervisor stock builds on the CPUs hot work leaves | [vmm/README.md](../vmm/README.md#process-pool) | goal |
 | Cloud Hypervisor built without the time zone database | [implementation/build.md](../implementation/build.md) | goal |
 | The spawn waits on the child's pidfd and an idle inotify instance kept for it, with diagnostics taken before a kill | [vmm/README.md](../vmm/README.md) | M-310 |
 | A child created inside its cgroup leaf (`CLONE_INTO_CGROUP`); the descriptor table shared, with only a low block unshared | [vmm/jail.md](../vmm/jail.md) | M-51 |

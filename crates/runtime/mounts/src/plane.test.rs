@@ -785,3 +785,54 @@ fn a_capture_reads_each_live_mounts_locality_from_its_provider() {
         Verdict::AllowedOnceUnheld
     );
 }
+
+#[test]
+fn an_exporter_whose_daemon_ended_is_started_again_before_a_run_attaches_its_device() {
+    let fixture = Fixture::new(CapabilityMatrix::cloud_hypervisor(), 4);
+    reconciled(&fixture);
+    let shared = tempfile::tempdir().unwrap();
+    let mounts = [host_directory(
+        "data",
+        "/data",
+        shared.path().to_str().unwrap(),
+        MountAccess::ReadOnly,
+    )];
+    let admitted = fixture
+        .plane
+        .admit(&admission(sandbox(), &[], &mounts))
+        .unwrap();
+    fixture.plane.prepare(sandbox(), &admitted.set).unwrap();
+    fixture
+        .plane
+        .acquire(sandbox(), OperationId::new_create())
+        .unwrap();
+    fixture.plane.arm(sandbox(), generation()).unwrap();
+
+    // A daemon that serves starts nothing.
+    assert_eq!(fixture.plane.rebind_filesystems(sandbox()).unwrap(), 0);
+    assert_eq!(fixture.exporter.reacquires.load(Ordering::SeqCst), 0);
+
+    // The device detached and the daemon ended with its one connection.
+    fixture.exporter.ended.store(true, Ordering::SeqCst);
+    assert_eq!(fixture.plane.rebind_filesystems(sandbox()).unwrap(), 1);
+    assert_eq!(fixture.exporter.reacquires.load(Ordering::SeqCst), 1);
+    let exporter = fixture
+        .ledger
+        .sessions()
+        .unwrap()
+        .into_iter()
+        .find(|s| s.id.kind() == agentrun_identity::MountSessionKind::Exporter)
+        .unwrap();
+    assert_eq!(exporter.phase, crate::session::SessionPhase::Ready);
+    assert_eq!(
+        exporter.endpoint,
+        Some(crate::session::Endpoint::Socket {
+            path: fixture.exporter.socket.clone()
+        }),
+        "the daemon serves the same socket"
+    );
+    // Started once: a second call finds it serving.
+    assert_eq!(fixture.plane.rebind_filesystems(sandbox()).unwrap(), 0);
+    // A sandbox with no filesystem starts nothing.
+    assert_eq!(fixture.plane.rebind_filesystems(sibling()).unwrap(), 0);
+}

@@ -150,4 +150,10 @@ pub trait VmmHost: Send + Sync + fmt::Debug {
 
     /// Starts the stock's background refill.
     fn start_refill(&self) -> Result<(), DriverError>;
+
+    /// Marks the start of hot work the stock's refill yields to.
+    fn begin_hot_work(&self) {}
+
+    /// Marks the end of hot work begun with [`VmmHost::begin_hot_work`].
+    fn end_hot_work(&self) {}
 }

@@ -59,12 +59,16 @@ fn a_rescue_raises_half_the_reserve_a_step_and_never_into_the_kernels_floor() {
 fn the_limit_is_lowered_once_the_workload_lets_go() {
     let mut guard = Guard::new(448 * MIB, 512 * MIB, false);
     guard.look(&reading(MIB, 0), at(0), true);
+    assert!(!guard.looks_again());
     guard.rescue();
+    // A rescue holds the limit up: the guard looks again with no event.
+    assert!(guard.looks_again());
     assert_eq!(
         guard.look(&reading(100 * MIB, 0), at(1000), true),
         Decision::Lower(448 * MIB)
     );
     assert!(!guard.rescued());
+    assert!(!guard.looks_again());
 }
 
 #[test]

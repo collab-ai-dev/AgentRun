@@ -189,6 +189,9 @@ io-uring = "0.7"
 windows-sys = { version = "0.61", default-features = false }
 # The egress worker's safe socket options rustix lacks: SO_MARK, IP_TRANSPARENT, SO_ORIGINAL_DST.
 socket2 = { version = "0.6", features = ["all"] }
+# The egress worker's receive of a guest datagram's original destination (IP_RECVORIGDSTADDR's
+# control message), which neither rustix nor socket2 wraps.
+nix = { version = "0.30", default-features = false, features = ["socket", "uio", "net"] }
 
 # ---- concurrency: the lock and hashing rules
 parking_lot = "0.12"

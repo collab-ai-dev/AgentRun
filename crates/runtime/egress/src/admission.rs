@@ -188,6 +188,9 @@ pub struct Admission {
     pub exports: Option<Arc<ExportService>>,
     /// The bound of the execution's export reads.
     pub export_reads: Arc<tokio::sync::Semaphore>,
+    /// The admission a live update replaced this one with: the listeners bound for this one
+    /// serve each new flow under the latest.
+    pub successor: std::sync::OnceLock<Arc<Admission>>,
 }
 
 /// Why an `Admit` is refused before anything is bound.
@@ -268,7 +271,19 @@ impl Admission {
             export_guests,
             exports: None,
             export_reads: Arc::new(tokio::sync::Semaphore::new(READS_PER_EXECUTION)),
+            successor: std::sync::OnceLock::new(),
         })
+    }
+
+    /// The admission that serves now in place of `admission`: the last of its successors, or
+    /// itself where no live update replaced it.
+    pub fn current(admission: &Arc<Admission>) -> Arc<Admission> {
+        let mut current = Arc::clone(admission);
+        while let Some(next) = current.successor.get() {
+            let next = Arc::clone(next);
+            current = next;
+        }
+        current
     }
 
     /// Whether `destination` is where the guest reaches the export server.

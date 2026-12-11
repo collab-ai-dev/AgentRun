@@ -72,7 +72,9 @@ pub(crate) fn usage_status(view: &UsageView) -> internal::SandboxUsage {
         network: None,
         guest: view.guest.as_ref().and_then(guest_usage),
         envd: None,
-        agent_unresponsive_since_ms: None,
+        agent_unresponsive_since_ms: view
+            .agent_unresponsive_since_ms
+            .and_then(|ms| u64::try_from(ms).ok()),
     }
 }
 

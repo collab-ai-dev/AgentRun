@@ -93,6 +93,8 @@ pub struct StartRequest<'a> {
     /// The process the start took before its disks were laid out
     /// ([`Driver::take_process`]); none spawns one now.
     pub process: Option<BackendId>,
+    /// Where the driver adds the time of each of its steps; none times no step.
+    pub steps: Option<&'a crate::StartSteps>,
 }
 
 /// A cold boot.
@@ -734,6 +736,13 @@ pub trait Driver: Send + Sync {
     fn start_pool_refill(&self) -> Result<()> {
         unsupported("start_pool_refill")
     }
+
+    /// Marks the start of hot work (a create, a resume) the pool's refill yields to. Each begin
+    /// is ended by exactly one [`Driver::end_hot_work`].
+    fn begin_hot_work(&self) {}
+
+    /// Marks the end of hot work begun with [`Driver::begin_hot_work`].
+    fn end_hot_work(&self) {}
 
     /// Takes a VMM process for a start before its disks are laid out: a stocked process of
     /// `shape` where the pool holds one and the start lends no TAP queue, else one spawned now

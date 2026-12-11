@@ -26,14 +26,18 @@ pub(crate) struct Captured {
     pub directory: PathBuf,
 }
 
-/// The final and the staging directory of a capture of `backend` under `operation`.
+/// The final and the staging directory of a capture of `backend` (the run of `sandbox` at
+/// `generation`) under `operation`, in the run's shard: the VMM's capture and the checkpoint
+/// share its filesystem.
 pub(crate) fn capture_dirs<D: Driver + 'static>(
     core: &Core<D>,
+    sandbox: SandboxId,
+    generation: agentrun_identity::ExecutionGeneration,
     backend: BackendId,
     operation: OperationId,
 ) -> (PathBuf, PathBuf) {
     let name = format!("{backend}-{operation}");
-    let root = core.settings.snapshots_dir();
+    let root = core.snapshots_dir_of(sandbox, generation);
     (root.join(&name), root.join(format!(".{name}.tmp")))
 }
 
@@ -228,3 +232,67 @@ pub(crate) fn remove_checkpoint<D: Driver + 'static>(
         _ => Ok(()),
     }
 }
+
+/// Has the running guest of `sandbox` trim its disks before a capture of `operation`, so the
+/// blocks it deleted are in no checkpoint, seal or publication: one `fstrim` within the startup
+/// build's trim budget. A trim never fails its capture: one that did not run, or was not
+/// answered, is counted and logged.
+pub(crate) fn trim_before_capture<D: Driver + 'static>(
+    core: &Core<D>,
+    sandbox: SandboxId,
+    operation: OperationId,
+) {
+    use agentrun_guest_wire::operations::{ReclaimResult, ReclaimStep};
+
+    use crate::metrics::{METRICS, PHASES, PhaseLabel};
+    let Some(entry) = core.row(&sandbox) else {
+        return;
+    };
+    if entry.state != agentrun_node_store::NodeState::Running {
+        return;
+    }
+    let Some((backend, generation)) = core.live.filed(&sandbox) else {
+        return;
+    };
+    let Some(target) = core.target(&entry, backend, generation) else {
+        return;
+    };
+    let plan = &core.settings.startup_build;
+    let request = crate::entry::startup::trim_request(generation.0, plan);
+    let started = std::time::Instant::now();
+    let answered = core.guest.reclaim(
+        &target,
+        &format!("{operation}:capture-trim"),
+        &request,
+        crate::entry::startup::reclaim_bound(plan.trim_budget, 1),
+    );
+    PHASES.observe(PhaseLabel::CaptureTrim, started.elapsed());
+    match answered {
+        Ok(outcomes) => match outcomes
+            .iter()
+            .find(|done| done.step == ReclaimStep::Fstrim)
+        {
+            Some(done) => {
+                METRICS
+                    .capture_trim_bytes_total
+                    .add(done.bytes.unwrap_or(0));
+                if done.outcome != ReclaimResult::Ran {
+                    METRICS.capture_trims_unfinished_total.inc();
+                    tracing::info!(%sandbox, outcome = ?done.outcome, "a capture's trim did not run to its end");
+                }
+            }
+            None => {
+                METRICS.capture_trims_failed_total.inc();
+                tracing::info!(%sandbox, "a capture's trim answered no fstrim");
+            }
+        },
+        Err(error) => {
+            METRICS.capture_trims_failed_total.inc();
+            tracing::info!(%sandbox, %error, "a capture's trim was not answered");
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "capture.test.rs"]
+mod tests;

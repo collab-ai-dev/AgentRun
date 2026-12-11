@@ -18,12 +18,13 @@ use agentrun_identity::{
 };
 use agentrun_vmm_driver::{
     Driver, EndpointKind, EndpointOwner, MemorySource, NetworkAttachment, RestoreRequest,
-    StartRequest, Vm,
+    StartRequest, StartSteps, Vm,
 };
 use agentrun_vmm_ir::VmDescription;
 
 use crate::engine::{Core, LiveVm, StartGuard, random_bytes};
 use crate::error::{EngineError, GuestNotReadySnafu};
+use crate::metrics::{PhaseLabel, Timeline, record_ready, record_steps};
 use crate::subsystems::{
     CancelFlag, GuestError, GuestTarget, HookOutcome, HookPoint, RestoreHello,
 };
@@ -44,8 +45,12 @@ pub(crate) struct RestoreInput<'a> {
     /// Run the guest's `after_restore` hook once it answered.
     pub after_restore: bool,
     /// The class of the sandbox the restore starts, none for the class its checkpoint
-    /// describes: a best-effort guest takes its class's reclaim age in its hello.
+    /// describes: the VMM runs at its priority, and a best-effort guest takes its class's
+    /// reclaim age in its hello.
     pub class: Option<SandboxClass>,
+    /// The sandbox's limits, none for the checkpoint's: the VMM's limiters are written before
+    /// its vCPUs run.
+    pub limits: Option<agentrun_domain::SandboxLimits>,
     /// The remote part of the checkpoint's chain the restore maps from a part device, over the
     /// device of the generations below it that the part's device presents: a chain over a
     /// template pushed here.
@@ -110,6 +115,7 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
     core: &Arc<Core<D>>,
     input: &RestoreInput<'_>,
     guard: StartGuard<'_, D>,
+    timeline: &mut Timeline<'_>,
 ) -> Result<LiveVm<D::Vm>, RestoreFailure<D::Vm>> {
     let not_started = RestoreFailure::NotStarted;
     let saved = describe(core, input.checkpoint).ok_or_else(|| {
@@ -124,6 +130,20 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
             source: error,
             location: snafu::location!(),
         }));
+    }
+    timeline.lap(PhaseLabel::Validate);
+    // A filesystem's daemon serves one connection: one the earlier run's device ended starts
+    // again before the restore adds the device.
+    if !saved.spec().filesystems.is_empty() {
+        core.mounts
+            .rebind_filesystems(input.sandbox)
+            .map_err(|error| {
+                not_started(Core::<D>::subsystem(
+                    "mount plane",
+                    "start a filesystem's daemon again",
+                    error,
+                ))
+            })?;
     }
     // A NIC takes its slot's TAP queue and the hub, lent for the start; the start takes its VMM
     // process with them, then lays its disks out in that process's chain directory.
@@ -149,6 +169,7 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
             }));
         }
     };
+    timeline.lap(PhaseLabel::Network);
     let process = crate::entry::admit::TakenProcess::take(
         &core.driver,
         input.operation,
@@ -157,6 +178,7 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
         input.deadline,
     )
     .map_err(not_started)?;
+    timeline.lap(PhaseLabel::VmmProcess);
     let laid = core
         .assembly
         .lay_out_restore(
@@ -179,6 +201,13 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
         })?;
     let mut spec = laid.spec;
     spec.cpu_template = core.cpu_templates.pinned;
+    // The restore runs at the sandbox's class and limits, not the checkpoint's.
+    if let Some(class) = input.class {
+        spec.priority = class;
+    }
+    if let Some(limits) = input.limits {
+        spec.limits = limits;
+    }
     crate::entry::registered::localize_overlay(spec.overlay.as_mut(), &core.settings.data_dir);
     crate::entry::registered::localize_tools(&mut spec.tools, &core.settings.data_dir);
     let description = VmDescription::new(spec)
@@ -194,6 +223,7 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
         RestoreFailure::NotStarted(error)
     };
     let seed = seed(core).map_err(unwind)?;
+    timeline.lap(PhaseLabel::RootfsDeviceOrder);
     let layered = core.assembly.memory_layers(input.sandbox, input.generation);
     // A part the run maps from its device until a filled copy is held: its chain is wanted by
     // the build, which fills the copy the next restore maps.
@@ -257,6 +287,8 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
         core.driver
             .read_ahead(&mapped.image, &mapped.read_ahead_runs());
     }
+    timeline.lap(PhaseLabel::MemoryServingStart);
+    let steps = StartSteps::new();
     let started = core.driver.restore(
         input.operation,
         RestoreRequest {
@@ -269,12 +301,15 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
                 devices: Vec::new(),
                 deadline: input.deadline,
                 process: process.id(),
+                steps: Some(&steps),
             },
             checkpoint: input.checkpoint,
             memory,
             mode: laid.mode,
         },
     );
+    timeline.lap(PhaseLabel::Restore);
+    record_steps(timeline, &steps);
     let vm = match started {
         Ok(vm) => vm,
         Err(error) => {
@@ -300,10 +335,15 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
         generation: input.generation,
         vm,
     };
-    let woken = core
-        .driver
-        .reconnect_io(input.operation, &live.vm)
-        .and_then(|()| core.driver.resume_restored(input.operation, &live.vm));
+    let reconnect = timeline.begin(PhaseLabel::CreateIoReconnect);
+    let reconnected = core.driver.reconnect_io(input.operation, &live.vm);
+    timeline.end_nested(reconnect);
+    let woken = reconnected.and_then(|()| {
+        let resume = timeline.begin(PhaseLabel::CreateGuestResume);
+        let resumed = core.driver.resume_restored(input.operation, &live.vm);
+        timeline.end_nested(resume);
+        resumed
+    });
     if let Err(error) = woken {
         let error = EngineError::Driver {
             operation: "resume a restored VM",
@@ -313,7 +353,10 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
         return Err(end_after_failure(core, input.operation, live, error));
     }
     // The restored run takes the network and the data plane a capture held, as a boot does.
-    if let Err(error) = core.network.hand_over(input.sandbox) {
+    let activate = timeline.begin(PhaseLabel::CreateNetworkActivate);
+    let handed = core.network.hand_over(input.sandbox);
+    timeline.end_nested(activate);
+    if let Err(error) = handed {
         let error = Core::<D>::subsystem("network", "hand the network over", error);
         return Err(end_after_failure(core, input.operation, live, error));
     }
@@ -335,12 +378,21 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
         seed: &seed,
         reclaim_min_age_ms: core.settings.restored_reclaim_age(class),
     };
-    if let Err(error) = core
-        .guest
-        .wait_ready(&target, Some(hello), input.deadline, input.cancel)
-    {
-        let error = guest_failure(input.sandbox, error);
-        return Err(end_after_failure(core, input.operation, live, error));
+    timeline.lap(PhaseLabel::CreateResume);
+    let ready = core.guest.wait_ready_timed(
+        &target,
+        Some(hello),
+        &crate::subsystems::ready_expectation(&description, core.driver.capabilities().backend),
+        input.deadline,
+        input.cancel,
+    );
+    let waited = timeline.lap(PhaseLabel::Readiness);
+    match ready {
+        Ok((_, parts)) => record_ready(timeline, waited, &parts),
+        Err(error) => {
+            let error = guest_failure(input.sandbox, error);
+            return Err(end_after_failure(core, input.operation, live, error));
+        }
     }
     core.driver.guest_answered(&live.vm);
     if input.after_restore {

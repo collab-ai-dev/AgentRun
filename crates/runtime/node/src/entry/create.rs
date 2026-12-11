@@ -24,7 +24,7 @@ use agentrun_node_store::{
 };
 use agentrun_vmm_driver::validate::check_description;
 use agentrun_vmm_driver::{
-    CreateRequest as DriverCreate, Driver, NetworkAttachment, StartRequest, Vm,
+    CreateRequest as DriverCreate, Driver, NetworkAttachment, StartRequest, StartSteps, Vm,
 };
 use agentrun_vmm_ir::{HostProofs, VmDescription};
 use snafu::ResultExt;
@@ -43,6 +43,7 @@ use crate::entry::{
 };
 use crate::error::{AmbiguousSnafu, EngineError, Result, StaleInstanceSnafu, StoreSnafu};
 use crate::kp;
+use crate::metrics::{OperationLabel, PhaseLabel, Timeline, record_ready, record_steps};
 use crate::restore::{RestoreFailure, RestoreInput, guest_failure, restore_vm};
 use crate::subsystems::{GuestTarget, MountRefusal, MountedLive, ResolvedTemplate};
 
@@ -128,6 +129,21 @@ impl<D: Driver + 'static> Engine<D> {
     ) -> Result<CreateOutcome> {
         let core = &self.core;
         core.check_alive()?;
+        // The timeline starts before every refusal: refusals, replays and failures are
+        // operations too.
+        let span = tracing::debug_span!(
+            target: "perf",
+            "create",
+            sandbox = %request.sandbox_id,
+            attempts = tracing::field::Empty
+        );
+        let _span = span.enter();
+        let mut timeline = crate::metrics::timeline(match &request.source {
+            StartSource::Template { .. } => OperationLabel::VmmCreate,
+            StartSource::Checkpoint { .. } | StartSource::Startup { .. } => {
+                OperationLabel::SandboxRestore
+            }
+        });
         let received = Instant::now();
         if let Some(target) = request.target_instance
             && target != core.identity.instance()
@@ -167,34 +183,31 @@ impl<D: Driver + 'static> Engine<D> {
         let _lock = core.lock(sandbox, Access::Mutate)?;
         // While a create runs, hydration passes gather the sandboxes that start.
         let _running = core.hydration.create_running();
+        // A create is hot work the pool's refill yields to; a build of stock is not.
+        let _hot = warm
+            .is_none()
+            .then(|| crate::entry::HotWork::begin(&core.driver));
         if let Some(outcome) = self.dedup(request, options)? {
             return Ok(outcome);
         }
         let _activity = core.store.activity().begin();
+        let started = Started {
+            attempt: &attempt,
+            received,
+            warm,
+            offer,
+            options,
+        };
         let created = match &request.source {
             StartSource::Template { reference } => {
-                self.create_boot(request, reference, &attempt, received, warm, offer, options)
+                self.create_boot(request, reference, &started, &mut timeline)
             }
-            StartSource::Checkpoint { artifact_id } => self.create_restore(
-                request,
-                *artifact_id,
-                &attempt,
-                received,
-                warm,
-                offer,
-                options,
-            ),
+            StartSource::Checkpoint { artifact_id } => {
+                self.create_restore(request, *artifact_id, &started, &mut timeline)
+            }
             StartSource::Startup { template } => {
                 self.startup_artifact(template).and_then(|artifact_id| {
-                    self.create_restore(
-                        request,
-                        artifact_id,
-                        &attempt,
-                        received,
-                        warm,
-                        offer,
-                        options,
-                    )
+                    self.create_restore(request, artifact_id, &started, &mut timeline)
                 })
             }
         };
@@ -318,6 +331,7 @@ impl<D: Driver + 'static> Engine<D> {
         mounted: &MountedLive,
         warm: Option<&WarmSpec>,
         deadline: Instant,
+        timeline: &mut Timeline<'_>,
     ) -> std::result::Result<LiveVm<D::Vm>, StartFailed<D::Vm>> {
         let core = &self.core;
         let sandbox = admitted.entry.sandbox_id;
@@ -325,7 +339,9 @@ impl<D: Driver + 'static> Engine<D> {
         let table = options.toolkits.table();
         if let Some(binding) = &options.network
             && warm.is_none_or(|warm| warm.network_open)
-            && let Err(error) = open_admission(
+        {
+            let admit = timeline.begin(PhaseLabel::NetworkAdmit);
+            let opened = open_admission(
                 core,
                 &admitted.operation,
                 sandbox,
@@ -333,9 +349,11 @@ impl<D: Driver + 'static> Engine<D> {
                 binding,
                 &mounted.forwards,
                 table.as_deref(),
-            )
-        {
-            return Err(self.end_failed(admitted, live, error));
+            );
+            timeline.end_nested(admit);
+            if let Err(error) = opened {
+                return Err(self.end_failed(admitted, live, error));
+            }
         }
         // At the readiness barrier, each live filesystem by its tag.
         if !mounted.guest_filesystems.is_empty() {
@@ -631,17 +649,20 @@ impl<D: Driver + 'static> Engine<D> {
         ))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn create_boot(
         &self,
         request: &CreateRequest,
         reference: &str,
-        attempt: &AttemptGuard,
-        received: Instant,
-        warm: Option<&WarmSpec>,
-        offer: Option<OperationId>,
-        options: &StartOptions,
+        started: &Started<'_>,
+        timeline: &mut Timeline<'_>,
     ) -> Result<CreateOutcome> {
+        let Started {
+            attempt,
+            received,
+            warm,
+            offer,
+            options,
+        } = *started;
         let core = &self.core;
         let sandbox = request.sandbox_id;
         let operation = request
@@ -668,6 +689,19 @@ impl<D: Driver + 'static> Engine<D> {
             ));
         }
         let size = request.size.unwrap_or(template.spec.size);
+        // The class's ceilings fill the rates the create left out, and refuse one above them;
+        // the row records the result, so a pause and a resume keep it.
+        let limited;
+        let request = match class_limits(core, request, size.vcpus())? {
+            Some(limits) => {
+                limited = CreateRequest {
+                    limits,
+                    ..request.clone()
+                };
+                &limited
+            }
+            None => request,
+        };
         let boot = BootShape::at_create(size, request.vcpus_resize, request.mem_resize)
             .map_err(|error| EngineError::invalid(error.to_string()))?;
         let disk_mib = SandboxDemand::root_disk_mib(template.disk_mib, request.disk_mib)
@@ -678,6 +712,10 @@ impl<D: Driver + 'static> Engine<D> {
         spec.cpu_template = core.cpu_templates.pinned;
         spec.limits = request.limits;
         spec.priority = request.class;
+        // A start that binds a network on a node with a native one boots with its NIC; warm
+        // stock built under its network with egress withheld takes it too.
+        spec.nics =
+            crate::entry::admit::guest_nics(core.network.as_ref(), options.network.as_ref());
         let preflight = VmDescription::new(spec.clone())
             .map_err(|error| EngineError::invalid(error.to_string()))?;
         check_description(&preflight, core.driver.capabilities(), &HostProofs::ALL).map_err(
@@ -729,6 +767,7 @@ impl<D: Driver + 'static> Engine<D> {
             )
         });
         let _building = self.reserve_warm(request, &record, warm)?;
+        core.admit_disk("a create")?;
         let mut guard = StartGuard::new(core);
         guard.hold_lease(
             core.plan_launch_of(PlanStart::Boot, size.mem_mib(), options.network.is_some())
@@ -747,7 +786,9 @@ impl<D: Driver + 'static> Engine<D> {
             updated_at_ms: now,
             record,
         };
+        timeline.lap(PhaseLabel::Preflight);
         let admitted = self.admit(request, draft, operation, offer, options)?;
+        timeline.lap(PhaseLabel::CreatingCommit);
         kp::kp_cr2(&operation);
         let generation = admitted.entry.record.execution_generation;
         let mut mounted = match self.set_up_mounts(&admitted) {
@@ -757,6 +798,7 @@ impl<D: Driver + 'static> Engine<D> {
                 return Err(error);
             }
         };
+        timeline.lap(PhaseLabel::Mount);
         // The scratch disks' drives join the specification after the template's data disks, and
         // the live filesystems' devices after the template's.
         let template_disks = spec.data_disks.len();
@@ -787,6 +829,7 @@ impl<D: Driver + 'static> Engine<D> {
                 });
             }
         };
+        timeline.lap(PhaseLabel::Network);
         let process = match TakenProcess::take(
             &core.driver,
             operation,
@@ -800,6 +843,7 @@ impl<D: Driver + 'static> Engine<D> {
                 return Err(error);
             }
         };
+        timeline.lap(PhaseLabel::VmmProcess);
         let laid = match core
             .assembly
             .lay_out_boot(sandbox, generation, &template, spec, process.id())
@@ -813,6 +857,7 @@ impl<D: Driver + 'static> Engine<D> {
                 return Err(error);
             }
         };
+        timeline.lap(PhaseLabel::RootfsDeviceOrder);
         mounted.blocks = scratch_mounts(&laid, template_disks, &mounted.scratch, generation.0);
         let claim = match core
             .identity
@@ -825,6 +870,7 @@ impl<D: Driver + 'static> Engine<D> {
             }
         };
         let vmm_at = Instant::now();
+        let steps = StartSteps::new();
         let created = core.driver.create(
             operation,
             DriverCreate {
@@ -837,12 +883,15 @@ impl<D: Driver + 'static> Engine<D> {
                     devices: Vec::new(),
                     deadline: attempt.deadline(),
                     process: process.id(),
+                    steps: Some(&steps),
                 },
                 kernel: template.kernel.as_ref(),
                 boot_args: &template.boot_args,
-                boot_line: core.settings.boot_line(laid.spec().priority),
+                boot_line: core.boot_line(laid.spec().priority),
             },
         );
+        timeline.lap(PhaseLabel::Boot);
+        record_steps(timeline, &steps);
         let vm = match created {
             Ok(vm) => vm,
             Err(error) => {
@@ -888,31 +937,41 @@ impl<D: Driver + 'static> Engine<D> {
             vm,
         };
         let guest_at = Instant::now();
-        let started = self.finish_start(&admitted, live, attempt, None, warm, &mounted);
-        let live = match started {
+        let expected =
+            crate::subsystems::ready_expectation(&laid, core.driver.capabilities().backend);
+        let finished = self.finish_start(
+            &admitted, live, started, None, &expected, &mounted, timeline,
+        );
+        let live = match finished {
             Ok(live) => live,
             Err(failure) => return Err(self.fail_start(&admitted, failure)?),
         };
+        timeline.lap(PhaseLabel::CreateGuestSetup);
         let timing = TimingSection {
             admit_ms: millis(admitted.admitted_at.saturating_duration_since(received)),
             vmm_ms: millis(guest_at.saturating_duration_since(vmm_at)),
             guest_ms: millis(guest_at.elapsed()),
             total_ms: millis(received.elapsed()),
         };
-        self.commit_ready(&admitted, live, ServedFrom::Template, timing, warm)
+        let outcome = self.commit_ready(&admitted, live, ServedFrom::Template, timing, warm);
+        timeline.lap(last_commit(warm));
+        outcome
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn create_restore(
         &self,
         request: &CreateRequest,
         artifact_id: ArtifactId,
-        attempt: &AttemptGuard,
-        received: Instant,
-        warm: Option<&WarmSpec>,
-        offer: Option<OperationId>,
-        options: &StartOptions,
+        started: &Started<'_>,
+        timeline: &mut Timeline<'_>,
     ) -> Result<CreateOutcome> {
+        let Started {
+            attempt,
+            received,
+            warm,
+            offer,
+            options,
+        } = *started;
         let core = &self.core;
         let sandbox = request.sandbox_id;
         let operation = request
@@ -925,6 +984,17 @@ impl<D: Driver + 'static> Engine<D> {
         }
         .map_err(EngineError::refused)?;
         let checkpoint = load_checkpoint(core, &artifact_id)?;
+        let limited;
+        let request = match class_limits(core, request, checkpoint.size.vcpus())? {
+            Some(limits) => {
+                limited = CreateRequest {
+                    limits,
+                    ..request.clone()
+                };
+                &limited
+            }
+            None => request,
+        };
         // A create from a checkpoint takes the checkpoint's toolkit mounts, export path and
         // exports at their indexes; a restore of a specification names the same itself.
         let taken;
@@ -939,6 +1009,23 @@ impl<D: Driver + 'static> Engine<D> {
             _ => options,
         };
         let directory = std::path::PathBuf::from(&checkpoint.directory);
+        // A restore of a closure the remote process serves is refused at once while its
+        // backings are withdrawn: placement chooses another node rather than wait on it.
+        if crate::entry::remote::is_fetched_closure(&directory)
+            && directory.join(crate::subsystems::SERVED_CLOSURE).exists()
+            && let Some(reason) = core.assembly.remote_withdrawn()
+        {
+            tracing::info!(
+                sandbox = %request.sandbox_id,
+                artifact_id = %artifact_id,
+                %reason,
+                "a restore of a served closure is refused: the remote process's backings are withdrawn"
+            );
+            return Err(EngineError::refused(Refusal::new(
+                RefusalCode::NodeFault,
+                format!("the remote process's backings are withdrawn: {reason}"),
+            )));
+        }
         // A published closure the remote process serves is the chain its record names. A
         // checkpoint captured over such a closure carries the record too, but its memory is its
         // own: its chain is not the closure's.
@@ -1062,6 +1149,7 @@ impl<D: Driver + 'static> Engine<D> {
         // A build of stock restored from a checkpoint owes its `after_restore` hook to the take.
         record.after_restore_owed = warm.is_some() && checkpoint.after_restore;
         let _building = self.reserve_warm(request, &record, warm)?;
+        core.admit_disk("a create")?;
         let mut guard = StartGuard::new(core);
         if let Some(offer) = &flat {
             let (lease, image) = core.lease_flat(offer)?;
@@ -1088,7 +1176,9 @@ impl<D: Driver + 'static> Engine<D> {
             updated_at_ms: now,
             record,
         };
+        timeline.lap(PhaseLabel::Preflight);
         let admitted = self.admit(request, draft, operation, offer, options)?;
+        timeline.lap(PhaseLabel::CreatingCommit);
         kp::kp_cr2(&operation);
         let mut mounted = match self.set_up_mounts(&admitted) {
             Ok(mounted) => mounted,
@@ -1097,6 +1187,7 @@ impl<D: Driver + 'static> Engine<D> {
                 return Err(error);
             }
         };
+        timeline.lap(PhaseLabel::Mount);
         let entry = &admitted.entry;
         let execution = entry
             .record
@@ -1117,6 +1208,7 @@ impl<D: Driver + 'static> Engine<D> {
             cancel: attempt.cancel_flag(),
             after_restore: checkpoint.after_restore && warm.is_none(),
             class: Some(request.class),
+            limits: Some(request.limits),
             part: template_part,
         };
         // A checkpoint of the disks alone is booted, not restored: its boot record comes with it.
@@ -1130,13 +1222,15 @@ impl<D: Driver + 'static> Engine<D> {
                     execution,
                     deadline: attempt.deadline(),
                 };
-                crate::entry::disk_pause::cold_boot_vm(core, &boot, guard).map(|booted| {
+                let booted = crate::entry::disk_pause::cold_boot_vm(core, &boot, guard);
+                timeline.lap(PhaseLabel::Boot);
+                booted.map(|booted| {
                     *admitted.environment.lock() = booted.environment;
                     *admitted.boot.lock() = Some(disks.boot.clone().unwrap_or_default());
                     booted.live
                 })
             }
-            None => restore_vm(core, &input, guard),
+            None => restore_vm(core, &input, guard, timeline),
         };
         let live = match restored {
             Ok(live) => live,
@@ -1162,7 +1256,15 @@ impl<D: Driver + 'static> Engine<D> {
             entry.record.execution_generation.0,
         );
         let guest_at = Instant::now();
-        let live = match self.bind_start(&admitted, live, &mounted, warm, attempt.deadline()) {
+        let bound = self.bind_start(
+            &admitted,
+            live,
+            &mounted,
+            warm,
+            attempt.deadline(),
+            timeline,
+        );
+        let live = match bound {
             Ok(live) => live,
             Err(failure) => return Err(self.fail_start(&admitted, failure)?),
         };
@@ -1174,13 +1276,16 @@ impl<D: Driver + 'static> Engine<D> {
             Ok(live) => live,
             Err(failure) => return Err(self.fail_start(&admitted, failure)?),
         };
+        timeline.lap(PhaseLabel::CreateGuestSetup);
         let timing = TimingSection {
             admit_ms: millis(admitted.admitted_at.saturating_duration_since(received)),
             vmm_ms: millis(guest_at.saturating_duration_since(vmm_at)),
             guest_ms: 0,
             total_ms: millis(received.elapsed()),
         };
-        self.commit_ready(&admitted, live, ServedFrom::Snapshot, timing, warm)
+        let outcome = self.commit_ready(&admitted, live, ServedFrom::Snapshot, timing, warm);
+        timeline.lap(last_commit(warm));
+        outcome
     }
 
     /// Step 8 for warm stock: no stock is built at elevated host pressure, and a build reserves
@@ -1376,19 +1481,25 @@ impl<D: Driver + 'static> Engine<D> {
 
     /// Steps 15 to 19 of a boot: the network to the VM, the guest's answer, the attempt checked
     /// once more.
-    #[allow(clippy::result_large_err)]
+    #[allow(clippy::result_large_err, clippy::too_many_arguments)]
     fn finish_start(
         &self,
         admitted: &Admitted<'_>,
         live: LiveVm<D::Vm>,
-        attempt: &AttemptGuard,
+        started: &Started<'_>,
         seed: Option<crate::subsystems::RestoreHello<'_>>,
-        warm: Option<&WarmSpec>,
+        expected: &agentrun_guest_wire::ReadyExpectation,
         mounted: &MountedLive,
+        timeline: &mut Timeline<'_>,
     ) -> std::result::Result<LiveVm<D::Vm>, StartFailed<D::Vm>> {
         let core = &self.core;
+        let attempt = started.attempt;
+        let warm = started.warm;
         let sandbox = admitted.entry.sandbox_id;
-        if let Err(error) = core.network.hand_over(sandbox) {
+        let activate = timeline.begin(PhaseLabel::CreateNetworkActivate);
+        let handed = core.network.hand_over(sandbox);
+        timeline.end_nested(activate);
+        if let Err(error) = handed {
             let error = Core::<D>::subsystem("network", "hand the network over", error);
             return Err(self.end_failed(admitted, live, error));
         }
@@ -1399,18 +1510,27 @@ impl<D: Driver + 'static> Engine<D> {
                 EngineError::invalid("a started row names no execution"),
             ));
         };
-        if let Err(error) =
-            core.guest
-                .wait_ready(&target, seed, attempt.deadline(), attempt.cancel_flag())
-        {
-            let error = match (attempt.check(), error) {
-                (Err(attempt_error), _) => attempt_error,
-                (Ok(()), error) => guest_failure(sandbox, error),
-            };
-            return Err(self.end_failed(admitted, live, error));
+        timeline.lap(PhaseLabel::CreateResume);
+        let ready = core.guest.wait_ready_timed(
+            &target,
+            seed,
+            expected,
+            attempt.deadline(),
+            attempt.cancel_flag(),
+        );
+        let waited = timeline.lap(PhaseLabel::Readiness);
+        match ready {
+            Ok((_, parts)) => record_ready(timeline, waited, &parts),
+            Err(error) => {
+                let error = match (attempt.check(), error) {
+                    (Err(attempt_error), _) => attempt_error,
+                    (Ok(()), error) => guest_failure(sandbox, error),
+                };
+                return Err(self.end_failed(admitted, live, error));
+            }
         }
         core.driver.guest_answered(&live.vm);
-        let live = self.bind_start(admitted, live, mounted, warm, attempt.deadline())?;
+        let live = self.bind_start(admitted, live, mounted, warm, attempt.deadline(), timeline)?;
         let live = self.warm_ready(admitted, live, warm)?;
         self.check_attempt(admitted, live, attempt)
     }
@@ -1633,7 +1753,8 @@ impl<D: Driver + 'static> Engine<D> {
         let operation = admitted.operation;
         let backend = live.backend_id;
         let generation = live.generation;
-        let (directory, staging) = crate::entry::capture::capture_dirs(core, backend, operation);
+        let (directory, staging) =
+            crate::entry::capture::capture_dirs(core, sandbox, generation, backend, operation);
         if let Err(error) = crate::entry::capture::prepare_staging(&staging) {
             let failure = self.end_failed(admitted, live, error);
             return Err(self.fail_start(admitted, failure)?);
@@ -1750,6 +1871,100 @@ struct TemplateFacts {
     agent_wire: u32,
     /// The tools image a boot runs, by digest: a sandbox runs one for its life.
     tools_image: Option<String>,
+}
+
+/// The limits a create runs under where its class sets ceilings: the create's own rates, each
+/// rate it left out filled from the ceiling (per vCPU), and a refusal of a rate above one. None
+/// where the class sets no rate (a managed node refuses class rates), so the create keeps its
+/// own.
+fn class_limits<D: Driver + 'static>(
+    core: &Core<D>,
+    request: &CreateRequest,
+    vcpus: u32,
+) -> Result<Option<SandboxLimits>> {
+    let ceiling = &core.settings.classes.of(request.class).limits;
+    if !ceiling.sets_a_rate() {
+        return Ok(None);
+    }
+    capped_limits(ceiling, vcpus, &request.limits)
+        .map(Some)
+        .map_err(EngineError::invalid)
+}
+
+/// The limits of a create that asked `asked` under the class ceiling `ceiling`, at `vcpus`: each
+/// cap is the ceiling's rate times the vCPUs (at least one); an asked rate above its cap is
+/// refused; each rate left out takes its cap. An asked rate keeps its bucket; a filled one takes
+/// the ceiling's.
+pub(crate) fn capped_limits(
+    ceiling: &agentrun_node_config::ClassLimits,
+    vcpus: u32,
+    asked: &SandboxLimits,
+) -> std::result::Result<SandboxLimits, String> {
+    const MIB: u64 = 1 << 20;
+    /// Bytes a second of one Mbit/s.
+    const MBIT: u64 = 125_000;
+    let per = u64::from(vcpus.max(1));
+    let rate = |what: &str,
+                asked: Option<agentrun_domain::TokenRate>,
+                bytes_cap: Option<u64>,
+                ops_cap: Option<u64>|
+     -> std::result::Result<Option<agentrun_domain::TokenRate>, String> {
+        let asked_bytes = asked.and_then(|rate| rate.bytes_per_sec());
+        let asked_ops = asked.and_then(|rate| rate.operations_per_sec());
+        let above = |value: Option<u64>, cap: Option<u64>| matches!((value, cap), (Some(value), Some(cap)) if value > cap);
+        if above(asked_bytes, bytes_cap) || above(asked_ops, ops_cap) {
+            return Err(format!(
+                "limits.{what} is above the class's ceiling for {vcpus} vCPUs"
+            ));
+        }
+        let bytes = asked_bytes.or(bytes_cap);
+        let ops = asked_ops.or(ops_cap);
+        if bytes.is_none() && ops.is_none() {
+            return Ok(None);
+        }
+        let burst = asked.map_or(ceiling.burst_secs, |rate| rate.burst_secs());
+        agentrun_domain::TokenRate::new(bytes, ops, burst)
+            .map(Some)
+            .map_err(|error| format!("limits.{what}: {error}"))
+    };
+    let disk = rate(
+        "disk",
+        asked.disk(),
+        ceiling
+            .disk_mib_per_sec
+            .map(|mib| mib.saturating_mul(MIB).saturating_mul(per)),
+        ceiling.disk_iops.map(|iops| iops.saturating_mul(per)),
+    )?;
+    let egress = rate(
+        "egress",
+        asked.egress(),
+        ceiling
+            .egress_mbit_per_sec
+            .map(|mbit| mbit.saturating_mul(MBIT).saturating_mul(per)),
+        ceiling
+            .egress_packets_per_sec
+            .map(|packets| packets.saturating_mul(per)),
+    )?;
+    Ok(SandboxLimits::new(disk, egress))
+}
+
+/// What a create's start carries beside its request.
+#[derive(Clone, Copy)]
+struct Started<'a> {
+    attempt: &'a AttemptGuard,
+    received: Instant,
+    warm: Option<&'a WarmSpec>,
+    offer: Option<OperationId>,
+    options: &'a StartOptions,
+}
+
+/// The last phase of a create: the capture of a frozen warm build, else the `running` commit.
+fn last_commit(warm: Option<&WarmSpec>) -> PhaseLabel {
+    if warm.is_some_and(|warm| warm.frozen) {
+        PhaseLabel::Capture
+    } else {
+        PhaseLabel::RunningCommit
+    }
 }
 
 fn template_facts(template: &ResolvedTemplate) -> TemplateFacts {

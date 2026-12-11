@@ -8,6 +8,9 @@
 //! the other restores of that file wait; restores of other files do not wait. A file with more than
 //! 1,024 runs after the join is told none, and its VMM seeks its holes. At most 4,096 files are
 //! kept; a new file past that bound clears the cache.
+//!
+//! The cache does not seek a file itself: each backend hands it the finder of a file's data
+//! extents ([`FindExtents`]), so the driver crate links no block-device crate.
 
 use std::fs::{File, Metadata};
 use std::ops::Range;
@@ -15,7 +18,6 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::Path;
 use std::sync::Arc;
 
-use agentrun_block_sys::DataExtents;
 use ahash::AHashMap;
 use parking_lot::Mutex;
 
@@ -25,6 +27,10 @@ pub const JOIN_GAP: u64 = 2 << 20;
 pub const MAX_RUNS: usize = 1024;
 /// The most files the cache keeps.
 pub const MAX_FILES: usize = 4096;
+
+/// Finds the data extents of an open file of the given size, in order; none where it cannot be
+/// sought.
+pub type FindExtents = fn(&File, u64) -> Option<Vec<Range<u64>>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Key {
@@ -58,15 +64,19 @@ struct Slot {
 }
 
 /// The cache of base files' data runs.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct DataRunCache {
     files: Mutex<AHashMap<Key, Arc<Mutex<Slot>>>>,
+    find: FindExtents,
 }
 
 impl DataRunCache {
-    /// An empty cache.
-    pub fn new() -> Self {
-        DataRunCache::default()
+    /// An empty cache that seeks a file's extents with `find`.
+    pub fn new(find: FindExtents) -> Self {
+        DataRunCache {
+            files: Mutex::new(AHashMap::new()),
+            find,
+        }
     }
 
     /// The data runs a load names for the file at `path`, `[offset, length]` in order: none for a
@@ -101,7 +111,7 @@ impl DataRunCache {
             return None;
         }
         let stamp = Stamp::of(&opened);
-        let extents = DataExtents::collect(&file, 0..stamp.size).ok()?;
+        let extents = (self.find)(&file, stamp.size)?;
         let runs = join(&extents).map(Arc::new);
         slot.found = Some((stamp, runs.clone()));
         runs

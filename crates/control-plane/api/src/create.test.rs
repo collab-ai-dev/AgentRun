@@ -484,3 +484,137 @@ fn a_create_s_toolkit_mounts_are_the_caller_s_ready_toolkits_in_order() {
         .collect();
     assert!(toolkit_mounts(tenant, &nine, Some(&toolkits)).is_err());
 }
+
+fn configured_boot() -> Start {
+    Start {
+        start: internal::NodeStart::NodeBootConfigured(internal::NodeBootConfigured {
+            kind: internal::node_boot_configured::Kind::BootConfigured,
+            template_ref: "base".to_owned(),
+            application: None,
+            mounts: None,
+            live_fs: None,
+            toolkit_mounts: None,
+            export_path: None,
+            warm: None,
+            vcpus_max: None,
+            mem_resize: None,
+        }),
+        vcpus: 1,
+        mem_mib: 512,
+        disk_mib: 1_024,
+        served_from: public::ServedFrom::Template,
+        constraints: PlacementConstraints::default(),
+    }
+}
+
+fn create_with(mounts: serde_json::Value, live_fs: bool) -> public::CreateSandboxRequest {
+    let mut request = serde_json::json!({
+        "source": {"kind": "boot", "template": "base"},
+        "mounts": mounts,
+    });
+    if live_fs {
+        request["live_fs"] = serde_json::json!({"delivery": "nfs", "capture": "detach_on_pause"});
+    }
+    serde_json::from_value(request).unwrap()
+}
+
+#[test]
+fn a_create_names_live_fs_exactly_when_it_names_a_provider_s_mount() {
+    let scratch = serde_json::json!({
+        "name": "data",
+        "guest_path": "/data",
+        "source": {"kind": "ephemeral", "size_bytes": 67_108_864, "fs": "ext4"},
+        "snapshot_policy": "excluded"
+    });
+    let volume = serde_json::json!({
+        "name": "vol",
+        "guest_path": "/vol",
+        "source": {"kind": "provider", "provider": "fs", "volume": "v1", "access": "exclusive"},
+        "snapshot_policy": "excluded"
+    });
+
+    // A scratch disk alone: no policy, no placement constraint.
+    let mut start = configured_boot();
+    bind_mounts(
+        &mut start,
+        &create_with(serde_json::json!([scratch.clone()]), false),
+    )
+    .unwrap();
+    let internal::NodeStart::NodeBootConfigured(boot) = &start.start else {
+        panic!("not a boot");
+    };
+    assert!(boot.live_fs.is_none());
+    assert_eq!(boot.mounts.as_ref().map(Vec::len), Some(1));
+    assert!(start.constraints.mounts.is_empty());
+
+    // A scratch disk beside a provider's volume, with its policy: one placement constraint.
+    let mut start = configured_boot();
+    bind_mounts(
+        &mut start,
+        &create_with(serde_json::json!([scratch.clone(), volume.clone()]), true),
+    )
+    .unwrap();
+    assert_eq!(start.constraints.mounts.len(), 1);
+
+    // A scratch disk with a policy, and a volume without one, are invalid.
+    for (mounts, live_fs) in [
+        (serde_json::json!([scratch]), true),
+        (serde_json::json!([volume]), false),
+    ] {
+        let error = bind_mounts(&mut configured_boot(), &create_with(mounts, live_fs)).unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                ApiError::Refused { answer, .. } if answer.code == PublicCode::InvalidRequest
+            ),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn a_take_of_stock_carries_the_boot_s_mounts_and_their_policy() {
+    let volume = serde_json::json!({
+        "name": "vol",
+        "guest_path": "/vol",
+        "source": {"kind": "provider", "provider": "fs", "volume": "v1", "access": "exclusive"},
+        "snapshot_policy": "excluded"
+    });
+    let scratch = serde_json::json!({
+        "name": "data",
+        "guest_path": "/data",
+        "source": {"kind": "ephemeral", "size_bytes": 67_108_864, "fs": "ext4"},
+        "snapshot_policy": "excluded"
+    });
+    let request = create_with(serde_json::json!([volume]), true);
+    // A create of providers' volumes alone may take stock; one with a scratch disk boots.
+    assert!(warm::stock_carries(request.mounts.as_deref()));
+    assert!(warm::stock_carries(None));
+    assert!(!warm::stock_carries(
+        create_with(serde_json::json!([scratch, volume]), true)
+            .mounts
+            .as_deref()
+    ));
+
+    let mut start = configured_boot();
+    bind_mounts(&mut start, &request).unwrap();
+    let (mounts, live_fs) = live_mounts_of(&start.start);
+    assert_eq!(mounts.as_ref().map(Vec::len), Some(1));
+    assert_eq!(mounts.unwrap()[0].name, "vol");
+    assert!(
+        live_fs.is_some(),
+        "the take carries the policy the create named"
+    );
+    // A restore's start carries none.
+    let restore = internal::NodeStart::NodeRestoreStartupLocal(internal::NodeRestoreStartupLocal {
+        kind: internal::node_restore_startup_local::Kind::RestoreStartupLocal,
+        template_ref: "base".to_owned(),
+        application: None,
+        warm: None,
+        mounts: None,
+        live_fs: None,
+        toolkit_mounts: None,
+        export_path: None,
+    });
+    assert_eq!(live_mounts_of(&restore), (None, None));
+}

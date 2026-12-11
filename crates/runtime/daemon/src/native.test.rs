@@ -237,12 +237,48 @@ fn a_policy_no_source_resolves_leaves_the_slot_denied() {
     let node = node(Arc::new(NoPolicies), 0, true);
     let first = admission(0x8000_0001, 1);
     node.native.assign(&first).unwrap();
-    node.native.admit(&first).unwrap();
+    // The open fails: no admission stands over a slot that denies everything.
+    let error = node.native.admit(&first).unwrap_err();
+    assert!(
+        format!("{error:?}").contains("no content resolves"),
+        "{error:?}"
+    );
     let state = node.kernel.state.lock();
     assert!(!state.root.contains(&"a binding"));
     assert!(!state.hub.contains(&"a binding's interception"));
-    // The gates open: the kernel still drops what no dispatch element admits.
-    assert!(state.hub.contains(&"an admission's hub gates"));
+    assert!(!state.hub.contains(&"an admission's hub gates"));
+}
+
+#[test]
+fn a_refused_bind_or_gate_fails_the_open_and_a_refused_cut_fails_the_retirement() {
+    // A refused binding.
+    let node = node(Arc::new(OnePolicy), 0, true);
+    node.native.lend(sandbox(), 2, 1).unwrap();
+    let first = admission(0x8000_0001, 2);
+    node.native.assign(&first).unwrap();
+    node.kernel.state.lock().fail_root = Some("a binding");
+    assert!(node.native.admit(&first).is_err());
+    assert!(open_marks(&node).is_empty());
+    // A refused interception releases the binding's elements.
+    node.kernel.state.lock().fail_root = None;
+    node.kernel.state.lock().fail_hub = Some("a binding's interception");
+    assert!(node.native.admit(&first).is_err());
+    assert!(
+        node.kernel
+            .state
+            .lock()
+            .root
+            .contains(&"a binding's release")
+    );
+    // A refused gate.
+    node.kernel.state.lock().fail_hub = Some("an admission's hub gates");
+    assert!(node.native.admit(&first).is_err());
+    node.kernel.state.lock().fail_hub = None;
+    node.native.admit(&first).unwrap();
+    assert_eq!(open_marks(&node), vec![0x8000_0001]);
+    // A refused cut fails the retirement.
+    node.kernel.state.lock().fail_hub = Some("an admission's hub gates");
+    assert!(node.native.retire(sandbox(), 1, 0x8000_0001).is_err());
 }
 
 #[test]
@@ -511,4 +547,23 @@ fn a_worker_step_with_no_connected_feed_fails_and_a_close_cuts_both_marks() {
     );
     // Both admissions are retiring until their worker confirms.
     assert!(node.net.admissions().is_empty());
+}
+
+#[test]
+fn a_vm_of_the_native_network_takes_the_guest_mac_and_the_fixed_guest_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = settings(dir.path(), 0, 0, 0);
+    let guest = settings.native_guest().unwrap();
+    assert_eq!(guest.nic.mac.octets(), agentrun_net::GUEST_MAC);
+    assert_eq!(guest.nic.queue_pairs, 1);
+    assert_eq!(guest.network.gateway_mac, agentrun_net::GATEWAY_MAC);
+    assert_eq!(guest.network.mtu, settings.plan.mtu);
+    let v4 = guest.network.ipv4.unwrap();
+    assert_eq!(v4.address.to_string(), "169.254.0.21");
+    assert_eq!(v4.prefix, 30);
+    assert_eq!(v4.gateway.to_string(), "169.254.0.22");
+    assert_eq!(guest.network.dns, Some(v4.gateway));
+    if let Some(v6) = guest.network.ipv6 {
+        assert_eq!(v6.prefix, 126);
+    }
 }

@@ -35,24 +35,25 @@ use rustix::process::{Gid, Pid, PidfdFlags, Signal, Uid};
 
 use crate::host::{ChHost, LeafControl, SpawnRequest, Spawned, VmmProcess};
 
-/// The stack of a thread that waits on one VMM's exit.
-const WATCHER_STACK: usize = 64 << 10;
-
 /// The Linux host.
 #[derive(Debug)]
 pub struct LinuxHost {
     /// The node's empty network namespace, bound under `/run/netns`.
     netns: OwnedFd,
     view: ProcFs,
+    /// The node's runtime, where a task waits on each VMM's exit and runs its callbacks.
+    runtime: tokio::runtime::Handle,
 }
 
 impl LinuxHost {
-    /// The host whose VMMs run in the namespace bound at `netns_path`.
-    pub fn new(netns_path: &Path) -> io::Result<Self> {
+    /// The host whose VMMs run in the namespace bound at `netns_path`, their exits watched on
+    /// `runtime`.
+    pub fn new(netns_path: &Path, runtime: tokio::runtime::Handle) -> io::Result<Self> {
         let netns = File::open(netns_path)?.into();
         Ok(LinuxHost {
             netns,
             view: ProcFs,
+            runtime,
         })
     }
 }
@@ -78,8 +79,13 @@ impl std::fmt::Debug for LinuxProcess {
 
 impl LinuxProcess {
     /// Binds a process by pid: a pidfd, then the start ticks read again, so the pidfd names the
-    /// process the ticks name.
-    fn bind(pid: u32, start_ticks: Option<u64>, child: bool) -> io::Result<Arc<Self>> {
+    /// process the ticks name; a task on `runtime` waits on its exit.
+    pub(crate) fn bind(
+        pid: u32,
+        start_ticks: Option<u64>,
+        child: bool,
+        runtime: &tokio::runtime::Handle,
+    ) -> io::Result<Arc<Self>> {
         let raw = i32::try_from(pid).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
         let Some(process) = Pid::from_raw(raw) else {
             return Err(io::ErrorKind::InvalidInput.into());
@@ -104,27 +110,14 @@ impl LinuxProcess {
             watch,
             killed: Mutex::new(false),
         });
-        let watched = Arc::clone(&process);
-        std::thread::Builder::new()
-            .name(format!("ch-exit-{pid}"))
-            .stack_size(WATCHER_STACK)
-            .spawn(move || watched.wait_exit(child))?;
+        watch_exit(&process, child, runtime)?;
         Ok(process)
     }
 
-    fn wait_exit(&self, child: bool) {
-        loop {
-            let mut fds = [rustix::event::PollFd::new(
-                &self.pidfd,
-                rustix::event::PollFlags::IN,
-            )];
-            match rustix::event::poll(&mut fds, None) {
-                Ok(_) => break,
-                Err(rustix::io::Errno::INTR) => continue,
-                Err(_) => break,
-            }
-        }
-        let status = if child {
+    /// The status of the exited process: reaped through its pidfd where it is a child of this
+    /// process; an adopted VMM is `KILLED` where it was killed, else `Exited(-1)`.
+    fn reaped(&self, child: bool) -> ExitStatus {
+        if child {
             match rustix::process::waitid(
                 rustix::process::WaitId::PidFd(self.pidfd.as_fd()),
                 rustix::process::WaitIdOptions::EXITED,
@@ -140,9 +133,41 @@ impl LinuxProcess {
             ExitStatus::KILLED
         } else {
             ExitStatus::Exited(-1)
-        };
-        self.exit.fire(status);
+        }
     }
+}
+
+/// Waits on the process's exit with a task on `runtime`: the reap runs on a blocking thread, and
+/// the exit's callbacks on the task, with a runtime worker's stack. No thread waits per VMM.
+fn watch_exit(
+    process: &Arc<LinuxProcess>,
+    child: bool,
+    runtime: &tokio::runtime::Handle,
+) -> io::Result<()> {
+    use tokio::io::Interest;
+    use tokio::io::unix::AsyncFd;
+    let fd = process.pidfd.try_clone()?;
+    // A bind may run on a thread of no runtime, as a refill's.
+    let _guard = runtime.enter();
+    #[allow(unsafe_code)]
+    // SAFETY: `fd` is an `OwnedFd` the `AsyncFd` takes ownership of: it stays open and names the
+    // same pidfd until the `AsyncFd` drops it, and `as_raw_fd` always answers that number.
+    let fd = unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE) }?;
+    let watched = Arc::clone(process);
+    runtime.spawn(async move {
+        // Only a reactor shutting down fails the wait: the node stops, so nothing fires and a
+        // process that may still run is not reaped.
+        if fd.readable().await.is_err() {
+            return;
+        }
+        drop(fd);
+        let reaping = Arc::clone(&watched);
+        let status = tokio::task::spawn_blocking(move || reaping.reaped(child))
+            .await
+            .unwrap_or(ExitStatus::KILLED);
+        watched.exit.fire(status);
+    });
+    Ok(())
 }
 
 impl VmmProcess for LinuxProcess {
@@ -498,7 +523,7 @@ impl ChHost for LinuxHost {
             let pid = child.id();
             // The watcher reaps the child through its pidfd; the handle is not waited on.
             drop(child);
-            let process = LinuxProcess::bind(pid, None, true)?;
+            let process = LinuxProcess::bind(pid, None, true, &self.runtime)?;
             Ok(Spawned {
                 process,
                 leaf: leaf as Arc<dyn LeafControl>,
@@ -511,7 +536,7 @@ impl ChHost for LinuxHost {
     }
 
     fn adopt(&self, leaf: &CgroupLeaf, pid: u32, start_ticks: u64) -> io::Result<Spawned> {
-        let process = LinuxProcess::bind(pid, Some(start_ticks), false)?;
+        let process = LinuxProcess::bind(pid, Some(start_ticks), false, &self.runtime)?;
         let resizable = leaf.vcpus().exists();
         Ok(Spawned {
             process,

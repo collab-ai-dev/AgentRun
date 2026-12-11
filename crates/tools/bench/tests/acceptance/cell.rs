@@ -62,7 +62,7 @@ pub const OPERATOR_TOKEN: &str = "cell-operator-token-0123456789";
 /// The warm controller's bearer on the API servers (the admin worker's).
 const WARM_TOKEN: &str = "warm-controller-token-0123456789";
 /// The migrator's bearer on the API servers (the admin worker's).
-const MIGRATOR_TOKEN: &str = "migrator-token-0123456789";
+pub(crate) const MIGRATOR_TOKEN: &str = "migrator-token-0123456789";
 const TICKET_SEED: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
 
 /// A CA and the identities it issues.
@@ -490,11 +490,42 @@ impl Cell {
     /// is the kit's published root and the tools image the kit's tools drive, which must carry
     /// the SDK daemon; the release names the daemon version the drive attests.
     pub fn register_envd_template(&self, name: &str, envd_version: &str) -> Outcome {
+        self.register_root(name, None, envd_version, None)
+    }
+
+    /// Publishes the overlay root whose upper manifest is `manifest` (in a complete-local
+    /// origin's directory) as template `name` of the tenant `acme`, starting with `start` where
+    /// given, and registers it beside the tools release [`Cell::register_envd_template`] stages.
+    pub fn register_root_template(
+        &self,
+        name: &str,
+        manifest: &Path,
+        start: Option<serde_json::Value>,
+    ) -> Outcome {
+        self.register_root(name, Some(manifest), "0.2.0", start)
+    }
+
+    fn register_root(
+        &self,
+        name: &str,
+        manifest: Option<&Path>,
+        envd_version: &str,
+        start: Option<serde_json::Value>,
+    ) -> Outcome {
         let tenant = self.tenant.ok_or("the cell names no tenant `acme`")?;
         let objects = self.root.join("origin").join("objects");
         std::fs::create_dir_all(&objects).ctx("the origin's objects")?;
         let (root, tools) = if crate::real::is_real() {
-            (self.upload_kit_root(&objects)?, upload_kit_tools(&objects)?)
+            let kit = crate::real::kit()?;
+            (
+                upload_root(manifest.unwrap_or(&kit.root_manifest), &objects)?,
+                upload_kit_tools(&objects)?,
+            )
+        } else if let Some(manifest) = manifest {
+            (
+                upload_root(manifest, &objects)?,
+                upload_stand_in_tools(&objects, envd_version)?,
+            )
         } else {
             (
                 self.upload_stand_in_root(name, tenant, &objects)?,
@@ -546,7 +577,9 @@ impl Cell {
                 answer.body
             );
         }
-        let start = if crate::real::is_real() {
+        let start = if let Some(start) = start {
+            start
+        } else if crate::real::is_real() {
             // The application idles; the guest's agent runs the readiness command.
             json!({
                 "argv": ["/bin/sleep", "86400"],
@@ -688,14 +721,15 @@ impl Cell {
             virtual_size: 8 * MIB,
         })
     }
+}
 
-    /// Uploads the kit's published root into `objects`, as an operator's publication does: the
-    /// objects of each image under it, then the upper's, each under a copy of its own.
-    fn upload_kit_root(&self, objects: &Path) -> Result<PublishedRoot, String> {
+/// Uploads the overlay root whose upper manifest is `manifest` into `objects`: the upper, its
+/// disk chain document, and the layers and metadata image the document names, each object
+/// under a copy of its own.
+fn upload_root(manifest: &Path, objects: &Path) -> Result<PublishedRoot, String> {
+    {
         use agentrun_artifact_format::{DiskChainDocument, Manifest, ObjectName, RootRole};
-        let kit = crate::real::kit()?;
-        let dir = kit
-            .root_manifest
+        let dir = manifest
             .parent()
             .ok_or("the root manifest is in no directory")?;
         let read_manifest = |path: &Path| {
@@ -710,7 +744,7 @@ impl Cell {
                 .map(|blob| ObjectName::Content(blob.digest).to_string())
                 .ok_or_else(|| format!("{} names no disk chain document", manifest.digest()))
         };
-        let upper = read_manifest(&kit.root_manifest)?;
+        let upper = read_manifest(manifest)?;
         let chain = chain_of(&upper)?;
         let document = DiskChainDocument::decode(
             &std::fs::read(dir.join(&chain)).ctx("read the root's disk chain document")?,
@@ -755,7 +789,9 @@ impl Cell {
             virtual_size: document.virtual_size,
         })
     }
+}
 
+impl Cell {
     /// The identity the cell's CA issued to `name`.
     pub fn identity(&self, name: &str) -> Result<HopIdentity, String> {
         HopIdentity::load(&IdentityFiles {
@@ -1153,6 +1189,17 @@ impl Cell {
         agentrun_sdk::Client::builder(format!("http://{}", self.replicas[index].address))
             .token(token)
             .request_timeout(Duration::from_secs(40))
+            .build()
+            .ctx("a cell client")
+    }
+
+    /// The tenant's client of replica `index` that sends each call once: no retry turns a
+    /// retryable refusal into a later answer.
+    pub fn client_once(&self, index: usize) -> Result<agentrun_sdk::Client, String> {
+        agentrun_sdk::Client::builder(format!("http://{}", self.replicas[index].address))
+            .token(ACME_TOKEN)
+            .request_timeout(Duration::from_secs(40))
+            .retry_policy(agentrun_sdk::RetryPolicy::NONE)
             .build()
             .ctx("a cell client")
     }

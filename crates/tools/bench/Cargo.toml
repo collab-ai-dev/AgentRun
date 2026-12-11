@@ -44,6 +44,8 @@ agentrun-guest-wire.workspace = true
 agentrun-identity.workspace = true
 agentrun-internal-api.workspace = true
 agentrun-metrics.workspace = true
+# The live-mount scenarios' S3 store: the mount server's fake.
+agentrun-mount-server = { workspace = true, features = ["test-support"] }
 agentrun-net.workspace = true
 agentrun-node.workspace = true
 agentrun-node-config.workspace = true
@@ -61,10 +63,17 @@ agentrun-vmm-simulated.workspace = true
 axum.workspace = true
 parking_lot.workspace = true
 rcgen.workspace = true
-rustix = { workspace = true, features = ["process", "pty", "termios"] }
+# `thread`: the isolation witness's servers enter its network namespace.
+rustix = { workspace = true, features = ["process", "pty", "termios", "thread"] }
+# The isolation scenarios' host vsock listener.
+socket2.workspace = true
+# The OCI scenarios' derived image layers.
+tar.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["process", "fs"] }
 tokio-util.workspace = true
+# Scenario node-file lines merge over the harness's own tables.
+toml.workspace = true
 tonic.workspace = true
 tracing-subscriber.workspace = true
 

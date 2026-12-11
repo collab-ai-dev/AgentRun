@@ -7,9 +7,9 @@
 //!   [`limits`] its ceilings as rate limiters, [`memory_layout`] the guest's regions in its file.
 //! - [`FirecrackerDriver`]: every driver operation, each failure with its disposition; captures,
 //!   rounds and resizes run inside the VM's own lock.
-//! - [`rounds`], [`written`], [`layers`], [`data_runs`]: dirty page rounds and their journal, the
-//!   written pages and the ranges a guest gave back, the memory layers a restore lends, the data
-//!   runs a load names.
+//! - [`rounds`], [`written`], [`layers`]: dirty page rounds and their journal, the written pages
+//!   and the ranges a guest gave back, the memory layers a restore lends. The data runs a load
+//!   names are the driver crate's cache, given this crate's finder of a file's extents.
 //! - [`manifest`]: a checkpoint's `manifest.json`.
 //! - [`process`]: the host side the driver asks of ([`process::VmmHost`]); [`host`] is the node's,
 //!   with the stock of pre-spawned processes, and [`spawn`] the spawn plan and its executor
@@ -28,7 +28,6 @@
 pub mod api;
 mod capture;
 pub mod config;
-pub mod data_runs;
 mod driver;
 mod error;
 pub mod hinting;

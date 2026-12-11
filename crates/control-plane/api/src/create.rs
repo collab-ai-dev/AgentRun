@@ -50,7 +50,19 @@ const MOUNTS_MAX: usize = 16;
 
 /// Binds a create's live mounts to its start, and asks placement for a node with room for each
 /// provider's mounts. A start that restores a startup checkpoint takes them as a boot does.
+/// `live_fs` is named exactly when a mount is a provider's: a scratch disk or a filesystem
+/// device alone names none, and only a provider's mounts constrain placement.
 fn bind_mounts(start: &mut Start, request: &public::CreateSandboxRequest) -> Result<()> {
+    let provider = request
+        .mounts
+        .iter()
+        .flatten()
+        .any(|mount| mount.source.kind == public::MountSourceKind::Provider);
+    if provider != request.live_fs.is_some() {
+        return Err(invalid(
+            "a create with a provider's mount names live_fs, and one with none names none",
+        ));
+    }
     let mounts: Option<Vec<internal::NodeMountDeclaration>> = request
         .mounts
         .as_ref()
@@ -192,6 +204,24 @@ pub fn toolkits_of(
             (s.toolkit_mounts.clone(), s.export_path.clone())
         }
         internal::NodeStart::NodeRestoreSnapshotConfigured(_)
+        | internal::NodeStart::NodeRestoreSnapshotRegistered(_) => (None, None),
+    }
+}
+
+/// The mounts and their capture policy a boot `start` carries, which a take of stock carries for
+/// the node to admit and mount; a restore's start carries none.
+pub fn live_mounts_of(
+    start: &internal::NodeStart,
+) -> (
+    Option<Vec<internal::NodeMountDeclaration>>,
+    Option<internal::NodeLiveFs>,
+) {
+    match start {
+        internal::NodeStart::NodeBootConfigured(s) => (s.mounts.clone(), s.live_fs.clone()),
+        internal::NodeStart::NodeBootRegistered(s) => (s.mounts.clone(), s.live_fs.clone()),
+        internal::NodeStart::NodeRestoreStartupLocal(_)
+        | internal::NodeStart::NodeRestoreStartupRegistered(_)
+        | internal::NodeStart::NodeRestoreSnapshotConfigured(_)
         | internal::NodeStart::NodeRestoreSnapshotRegistered(_) => (None, None),
     }
 }

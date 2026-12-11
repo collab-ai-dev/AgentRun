@@ -281,6 +281,39 @@ fn a_profile_refills_its_stock() {
     assert_eq!(engine.refill_warm().len(), 1, "a take is replaced");
 }
 
+/// A profile deleted while its refill builds: the deletion finds no stock to end, so the build
+/// that completes after it is retired by the refill, not left idle with no profile.
+#[test]
+fn stock_whose_profile_went_during_its_build_is_retired() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    engine.set_warm_profiles(vec![profile(&node, 1, 0)]);
+    node.host.inject(crate::testing::FakeFault::GuestSilent);
+    let built = std::thread::scope(|scope| {
+        let refill = scope.spawn(|| engine.refill_warm());
+        // The build waits on its silent guest; the profile goes meanwhile.
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        let backend = loop {
+            if let Some(backend) = node.host.live().first().copied() {
+                break backend;
+            }
+            assert!(
+                std::time::Instant::now() < until,
+                "the build spawned no VMM"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        engine.set_warm_profiles(Vec::new());
+        node.host.set_silent(backend, false);
+        refill.join().unwrap()
+    });
+    assert_eq!(built.len(), 1);
+    let id = *built[0].as_ref().unwrap();
+    assert_eq!(engine.get(id).unwrap().state(), NodeState::Ended);
+    assert!(engine.warm_index().list().is_empty());
+    assert!(engine.refill_warm().is_empty(), "no profile wants stock");
+}
+
 fn profile(node: &FakeNode, count: usize, frozen_count: usize) -> crate::WarmProfile {
     crate::WarmProfile {
         key: KEY.to_owned(),
@@ -620,4 +653,28 @@ fn a_take_that_names_none_of_them_leaves_the_stock_as_built() {
             .iter()
             .any(|(guarded, _)| *guarded == id)
     );
+}
+
+#[test]
+fn a_take_logs_one_line_of_its_phases() {
+    let node = FakeNode::new();
+    build(&node);
+    let line = crate::testing::perf_line("warm_take", || {
+        let _ = node.engine().take(take(KEY));
+    });
+    assert_eq!(
+        crate::testing::perf_parts(&line),
+        ["take_pick", "mount", "create_guest_setup", "running_commit"]
+    );
+}
+
+#[test]
+fn stock_names_its_key_until_it_is_taken() {
+    let node = FakeNode::new();
+    let id = build(&node);
+    let engine = node.engine();
+    assert_eq!(engine.get(id).unwrap().warm_key().as_deref(), Some(KEY));
+    let taken = engine.take(take(KEY)).unwrap();
+    assert_eq!(taken.sandbox.warm_key(), None);
+    assert_eq!(engine.get(id).unwrap().warm_key(), None);
 }

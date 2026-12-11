@@ -23,7 +23,8 @@ use agentrun_metrics::Registry;
 use agentrun_node::egress::EgressSupervisor;
 use agentrun_node::subsystems::{
     ArchiveAuthority, GuestAgent, LinkedGuest, LocalAssembly, LocalSettings, NetPlane, NoLink,
-    PublishedReader, RemoteBackings, RemoteChannel, RemotePublication, RoundEncoder, StartAssembly,
+    PublishedReader, RemoteBackings, RemoteChannel, RemoteHealth, RemotePublication, RoundEncoder,
+    StartAssembly,
 };
 use agentrun_node::{Background, Engine, EngineParts, EngineSettings, NodeIdentity};
 use agentrun_node_api::{
@@ -73,7 +74,7 @@ pub const START_ORDER: &[Step] = &[
     not_composed("close native admissions no surviving sandbox owns"),
     step("start the link to the network process"),
     step("reconcile mount sessions"),
-    not_composed("start the pool refill"),
+    step("start the pool refill"),
     step("begin the settling phase"),
     step("start the control-plane client and the placement owners"),
     step("start the background loops"),
@@ -486,6 +487,17 @@ pub fn mint_dev_ticket_key(configuration: &NodeConfiguration) -> Result<()> {
     Ok(())
 }
 
+/// The program and the toolkits directory of the node's confined work (publications and
+/// toolkit builds): its own binary where it was launched by the absolute path `argv0`, and
+/// `toolkits/` under its artifact root, the configured one or the default.
+pub fn confined_work(
+    configuration: &NodeConfiguration,
+    argv0: Option<PathBuf>,
+) -> Option<(PathBuf, PathBuf)> {
+    let program = argv0.filter(|path| path.is_absolute())?;
+    Some((program, configuration.artifact_root().join("toolkits")))
+}
+
 /// The address the node's data plane is dialed at, as a record names it: the ingress
 /// listener's advertised address, else the listener; none for a Unix listener.
 pub fn data_plane_address(configuration: &NodeConfiguration) -> String {
@@ -516,8 +528,32 @@ fn api_host_facts(real: bool) -> agentrun_node_api::HostFacts {
 /// control listener.
 static REGISTRY: Registry = Registry::new();
 
-fn control_metrics() -> &'static Registry {
+/// Sets the node API's default network from `network.default_policy`: a table that is no
+/// network policy document refuses the start.
+pub fn set_default_network(
+    settings: &mut NodeApiSettings,
+    configuration: &NodeConfiguration,
+) -> Result<()> {
+    let policy = configuration
+        .network
+        .default_policy
+        .as_ref()
+        .map(serde_json::to_value)
+        .transpose()
+        .map_err(|error| {
+            DaemonError::refused(format!("network.default_policy is not a table: {error}"))
+        })?;
+    settings
+        .set_default_network(policy.as_ref())
+        .map_err(|error| DaemonError::refused(error.to_string()))
+}
+
+fn control_metrics<B: Backend>() -> &'static Registry {
     REGISTRY.register_collection(&agentrun_node::METRICS);
+    REGISTRY.register_collection(&agentrun_node::PHASES);
+    for collection in B::metric_collections() {
+        REGISTRY.register_collection(*collection);
+    }
     REGISTRY.register_collection(&agentrun_node_store::METRICS);
     REGISTRY.register_collection(&agentrun_net::NET_METRICS);
     REGISTRY.register_collection(&agentrun_mounts::METRICS);
@@ -832,7 +868,11 @@ impl<B: Backend> ControlProcess<B> {
             .into_iter()
             .next()
             .unwrap_or_else(|| node.system_dir.clone());
-        for dir in [&node.system_dir, &node.run_dir, &data_dir] {
+        let data_dirs = node.data_dirs();
+        for dir in [&node.system_dir, &node.run_dir, &data_dir]
+            .into_iter()
+            .chain(&data_dirs)
+        {
             std::fs::create_dir_all(dir).map_err(|error| DaemonError::io("create", dir, error))?;
         }
         let ceiling = sellable(&configuration, B::KIND, &data_dir)?;
@@ -854,7 +894,9 @@ impl<B: Backend> ControlProcess<B> {
             );
         }
         settings.guest_base = Some(base);
-        settings.artifact_root = configuration.artifact_storage.root.clone();
+        // The configured root, else the default one: the toolkit builds write where the engine
+        // reads toolkit images.
+        settings.artifact_root = Some(configuration.artifact_root());
         settings.durable_origin = crate::cell::origins_of(&configuration).into_iter().next();
         // The remote process keeps its named-peer imports beside its first hydration directory.
         let remote = crate::remote::settings(&configuration);
@@ -1015,10 +1057,16 @@ impl<B: Backend> ControlProcess<B> {
             tokio::runtime::Handle::current(),
             LinkConfig::default(),
         ));
+        // The remote process is judged by its watch's beats: while it is hung or down, the
+        // starts' exchanges with it are refused at once.
+        let remote_socket = node.run_dir.join("remote.sock");
+        let health = RemoteHealth::watch(RemoteChannel::new(&remote_socket)).map_err(|error| {
+            DaemonError::io("start the remote process's watch", &remote_socket, error)
+        })?;
         // A published closure the node does not hold whole stands on the remote process's
         // devices, each backing opened by this control incarnation.
         let backings = RemoteBackings::new(
-            RemoteChannel::new(node.run_dir.join("remote.sock")),
+            RemoteChannel::new(&remote_socket).with_health(Arc::clone(&health)),
             &settings.system_dir,
             node_identity.process_epoch().to_string(),
         );
@@ -1040,6 +1088,7 @@ impl<B: Backend> ControlProcess<B> {
         );
         local.layered_memory = B::LAYERED_MEMORY;
         local.served_pmem_images = settings.served_pmem_images;
+        local.data_dirs = settings.data_dirs.clone();
         let assembly: Arc<dyn StartAssembly> = Arc::new(
             LocalAssembly::open(local)
                 .map_err(|error| DaemonError::component("open the local assembly", error))?
@@ -1048,7 +1097,7 @@ impl<B: Backend> ControlProcess<B> {
         let net = Arc::new(NetPlane::new(&settings.system_dir, Arc::new(NoLink)));
         net.seed(&store.live_rows());
         store.observe(Arc::clone(&net) as Arc<dyn RowObserver>);
-        let remote = RemoteChannel::new(node.run_dir.join("remote.sock"));
+        let remote = RemoteChannel::new(&remote_socket).with_health(Arc::clone(&health));
         let identity_files = configuration.tls.as_ref().map(|tls| IdentityFiles {
             certificate: tls.cert_file.clone(),
             key: tls.key_file.clone(),
@@ -1072,6 +1121,12 @@ impl<B: Backend> ControlProcess<B> {
                 let policies: Arc<dyn crate::native::PolicySource> = match &policies {
                     Some(catalog) => {
                         catalog.set_deny_set(host.deny_set_digest());
+                        match host.server_check() {
+                            Ok(check) => catalog.set_server_check(check),
+                            Err(error) => {
+                                tracing::warn!(%error, "a network's DNS servers are checked only for their form");
+                            }
+                        }
                         Arc::new(crate::native::CatalogPolicies::new(catalog.clone()))
                     }
                     None => Arc::new(crate::native::NoPolicies),
@@ -1197,6 +1252,7 @@ impl<B: Backend> ControlProcess<B> {
             native_network: configuration.network.native.enabled,
             ..NodeApiSettings::default()
         };
+        set_default_network(&mut api_settings, &configuration)?;
         crate::cell::fill_settings(&mut api_settings, &configuration, &mounts, policies.clone());
         let peer_endpoint = api_settings.peer_endpoint.clone();
         if let (Some(catalog), Some(client)) = (&policies, &cell)
@@ -1208,16 +1264,12 @@ impl<B: Backend> ControlProcess<B> {
                 registration,
             )));
         }
-        // Toolkit builds: a node that keeps toolkit images and is launched by absolute path
-        // runs them as confined children of its own binary.
-        if let (Some(root), Some(program)) = (
-            configuration.artifact_storage.root.as_ref(),
-            std::env::args_os()
-                .next()
-                .map(PathBuf::from)
-                .filter(|path| path.is_absolute()),
+        // Publications and toolkit builds: a node launched by absolute path runs them as
+        // confined children of its own binary, under its artifact root.
+        if let Some((program, toolkits)) = confined_work(
+            &configuration,
+            std::env::args_os().next().map(PathBuf::from),
         ) {
-            let toolkits = root.join("toolkits");
             api_settings.publications = Some(agentrun_node_api::publish::Publications::new(
                 Arc::new(crate::publish_tools::DaemonPublishTools {
                     child: crate::toolkit_builds::ChildCommand {
@@ -1262,7 +1314,7 @@ impl<B: Backend> ControlProcess<B> {
         let control = control_listener.local_addr();
         let mut servers = vec![spawn_server(
             control_listener,
-            api.control_router(Some(control_metrics())),
+            api.control_router(Some(control_metrics::<B>())),
             &draining,
             "control",
         )];

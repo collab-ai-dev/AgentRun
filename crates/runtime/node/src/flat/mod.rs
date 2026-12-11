@@ -24,7 +24,9 @@ use std::path::PathBuf;
 pub use build::{BuildEnd, Builds, CORRUPT_RETRY_AFTER, RETRY_AFTER, Wanted};
 pub use catalog::{Evicted, FlatCatalog, FlatLease, ImageView, Installed, Offer, ReconcileReport};
 pub(crate) use disk::eviction_need;
-pub use disk::{DiskGuardReport, DiskMeter, DiskReading, DiskWatermarks, Unmeasured, guard};
+pub use disk::{
+    DiskGuardReport, DiskMeter, DiskReading, DiskRoom, DiskWatermarks, Unmeasured, guard, percent,
+};
 pub use entry::{
     ENTRY_FILE, EntryFile, FlatEntry, GenerationNames, IMAGE_FILE, ImageId, ReadRun, STAGING_DIR,
     read_first_bound, read_first_of,

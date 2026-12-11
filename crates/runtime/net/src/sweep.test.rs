@@ -56,6 +56,7 @@ fn a_pass_owns_its_sockets_zones_and_sources() {
     let port = gens[1].listener_port();
     let socket = |local: &str, port: u16| SockEntry {
         family: Family::V4,
+        protocol: 6,
         state: 6,
         local: ip(local),
         local_port: port,

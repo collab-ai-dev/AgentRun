@@ -68,6 +68,11 @@ impl<D: Driver + 'static> Engine<D> {
         )?;
         let artifact_id = source.artifact_id;
         let operation = request.mutation.operation_id;
+        // Every child runs under its parent's network: its restored NIC is admitted as the
+        // parent's was.
+        let network = core
+            .row_any(&parent)?
+            .and_then(|entry| crate::entry::admit::binding_of(&entry));
         let mut children = Vec::with_capacity(usize::try_from(request.count).unwrap_or(0));
         let mut failure = None;
         for slot in 0..request.count {
@@ -104,6 +109,7 @@ impl<D: Driver + 'static> Engine<D> {
             // A child waits at the restore gate for a place, rather than ending the fork.
             let options = StartOptions {
                 fork_child: true,
+                network: network.clone(),
                 ..StartOptions::default()
             };
             match self.create_with(&create, None, None, &options) {

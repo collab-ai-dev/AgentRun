@@ -610,13 +610,9 @@ impl<D: Driver + 'static> Engine<D> {
         ) else {
             return Err(EngineError::invalid("a cut names no sealed delta"));
         };
-        let data = DataDirectory::open(&core.settings.data_dir).context(ChainSnafu {
-            what: "open the node's data directory",
-        })?;
-        let root = data.delta_root().context(ChainSnafu {
-            what: "open the delta root",
-        })?;
-        let pin = Pin::create(&root, &format!("publish-{operation}")).context(ChainSnafu {
+        // The pin goes to the shard of the cut's chain: its links are of the chain's files.
+        let root = core.root_of_path(dir);
+        let pin = Pin::create(root, &format!("publish-{operation}")).context(ChainSnafu {
             what: "create a publication's pin",
         })?;
         let mut pinned = PinnedCut {
@@ -662,6 +658,15 @@ impl<D: Driver + 'static> Engine<D> {
         };
         pinned.plan.disk.base = match retained {
             Some(file) => {
+                // The base is retained in its own shard's store: linked, never copied.
+                let shard = core
+                    .shards
+                    .of_path(&file)
+                    .and_then(|root| core.shards.data_dir_of(root))
+                    .unwrap_or(&core.settings.data_dir);
+                let data = DataDirectory::open(shard).context(ChainSnafu {
+                    what: "open the base's data directory",
+                })?;
                 pin.retain_base(&data, &file, &base).context(ChainSnafu {
                     what: "retain the cut's base",
                 })?;

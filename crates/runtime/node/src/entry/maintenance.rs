@@ -39,7 +39,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use agentrun_artifact_format::{DiskChainDocument, Frozen, ObjectName};
-use agentrun_chains::{DataDirectory, DiskChain};
+use agentrun_chains::DiskChain;
 use agentrun_error::BoxError;
 use agentrun_identity::{CopyId, ExecutionId, OperationId, SandboxId, TenantId};
 use agentrun_node_store::{BodyCodec, NodeState, RootfsHeadRow, RootfsObjectRow, WriterUse};
@@ -476,12 +476,7 @@ impl<D: Driver + 'static> Engine<D> {
         else {
             return Err(EngineError::invalid("a captured cut names no hold"));
         };
-        let data = DataDirectory::open(&core.settings.data_dir)
-            .map_err(chain_error("open the node's data directory"))?;
-        let root = data
-            .delta_root()
-            .map_err(chain_error("open the delta root"))?;
-        let dir = root.holds().join(hold);
+        let dir = core.hold_root(hold).holds().join(hold);
         let chain =
             DiskChain::from_head(&dir, head).map_err(chain_error("walk a held cut's chain"))?;
         let deltas: Vec<_> = chain.sealed().iter().map(|s| dir.join(&s.name)).collect();

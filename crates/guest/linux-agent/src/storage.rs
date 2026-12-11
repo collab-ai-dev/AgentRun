@@ -93,6 +93,8 @@ pub struct Flags {
     pub noexec: bool,
     /// `MS_SYNCHRONOUS`.
     pub synchronous: bool,
+    /// `MS_NOATIME`; false leaves the kernel's `relatime`.
+    pub noatime: bool,
 }
 
 /// A directory's mode, owner and group.
@@ -183,6 +185,8 @@ pub struct Storage {
     release: Option<Arc<dyn Release>>,
     live: Mutex<HashMap<String, Live>>,
     blocks: Mutex<HashMap<String, Block>>,
+    /// Whether scratch disks mount `noatime`, as the boot says.
+    disk_noatime: bool,
 }
 
 impl std::fmt::Debug for Storage {
@@ -275,6 +279,7 @@ const EMPTY_TMPFS: Flags = Flags {
     nosuid: true,
     noexec: true,
     synchronous: false,
+    noatime: false,
 };
 
 /// Resolves a scratch root's owner against the image's `passwd`: a name, or a decimal uid it
@@ -302,6 +307,12 @@ impl Storage {
             release,
             ..Storage::default()
         }
+    }
+
+    /// Scratch disks mount `noatime` where `noatime`, else with the kernel's `relatime`.
+    pub fn with_disk_noatime(mut self, noatime: bool) -> Self {
+        self.disk_noatime = noatime;
+        self
     }
 
     /// Releases the sentry's copy of the mount at `path` (`what`), where a sentry runs.
@@ -415,6 +426,7 @@ impl Storage {
                 nosuid: true,
                 noexec: false,
                 synchronous: true,
+                noatime: false,
             };
             sys.mount(
                 &nfs_source(server, "/"),
@@ -697,6 +709,7 @@ impl Storage {
             Flags {
                 nodev: true,
                 nosuid: true,
+                noatime: self.disk_noatime,
                 ..Flags::default()
             },
             data,
@@ -756,6 +769,7 @@ impl Storage {
                     nosuid: true,
                     noexec: false,
                     synchronous: false,
+                    noatime: false,
                 };
                 let deadline = std::time::Instant::now() + FILESYSTEM_TAG_WAIT;
                 loop {
@@ -958,6 +972,7 @@ impl MountSys for KernelMounts {
             (flags.nosuid, MountFlags::NOSUID),
             (flags.noexec, MountFlags::NOEXEC),
             (flags.synchronous, MountFlags::SYNCHRONOUS),
+            (flags.noatime, MountFlags::NOATIME),
         ] {
             if on {
                 bits |= bit;

@@ -225,6 +225,8 @@ impl<D: Driver + 'static> Engine<D> {
         }
         let entry = live_row(core, sandbox)?;
         check_accepts(&entry, Command::Resume)?;
+        // A resume is hot work the pool's refill yields to.
+        let _hot = crate::entry::HotWork::begin(&core.driver);
         // The archive is settled first, on the node.
         self.settle_archive_for_resume(&entry)?;
         let entry = live_row(core, sandbox)?;
@@ -268,6 +270,10 @@ impl<D: Driver + 'static> Engine<D> {
             &request,
             Some(mutation.digest),
         )?;
+        if let Err(error) = core.admit_disk("a resume") {
+            refuse_before_commit(core, &operation, &error)?;
+            return Err(error);
+        }
         if cold
             && let Err(error) = crate::entry::disk_pause::DiskCheckpoint::read(&directory)
                 .ok_or_else(|| EngineError::conflict(sandbox, entry.state, "resume"))
@@ -497,11 +503,13 @@ pub(crate) fn restore_own<D: Driver + 'static>(
         deadline: restore.deadline,
         cancel: &cancel,
         after_restore: row.record.after_restore,
-        // A row keeps no class: the sandbox's own checkpoint carries it.
-        class: None,
+        // A row that keeps no class takes its checkpoint's, and its limits.
+        class: row.record.class,
+        limits: row.record.class.map(|_| row.record.limits()),
         part: None,
     };
-    let live = match restore_vm(core, &input, guard) {
+    let mut timeline = crate::metrics::timeline(crate::metrics::OperationLabel::SandboxRestore);
+    let live = match restore_vm(core, &input, guard, &mut timeline) {
         Ok(live) => live,
         Err(failure) => {
             return Err(settle_failed_restore(
@@ -512,7 +520,10 @@ pub(crate) fn restore_own<D: Driver + 'static>(
             )?);
         }
     };
-    commit_restored(core, row, restore.operation, restore.execution, live)
+    timeline.lap(crate::metrics::PhaseLabel::CreateGuestSetup);
+    let committed = commit_restored(core, row, restore.operation, restore.execution, live);
+    timeline.lap(crate::metrics::PhaseLabel::RunningCommit);
+    committed
 }
 
 /// The `running` commit of a restored run, with its new execution, and the handle filed.

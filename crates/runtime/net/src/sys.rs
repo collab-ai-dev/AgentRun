@@ -150,6 +150,11 @@ mod portable {
         UnsupportedSnafu { what: "sysctls" }.fail()
     }
 
+    /// Sweeps an epoch's sockets: this system has no sock_diag.
+    pub fn sweep_epoch_sockets(_marks: Option<(u32, u32)>) -> Result<crate::epoch::Leftover> {
+        UnsupportedSnafu { what: "sock_diag" }.fail()
+    }
+
     /// Dumps a set's elements: this system has no nf_tables.
     pub fn set_elements(
         _table: &crate::nft::model::TableRef,
@@ -401,6 +406,16 @@ mod linux {
     pub fn sweep_hub(pass: &SweepPass) -> Result<()> {
         sweep_hub_sockets(&mut NetlinkQuery::sock_diag()?, pass)?;
         sweep_hub_conntrack(&mut NetlinkQuery::conntrack()?, pass)
+    }
+
+    /// The calling thread's namespace's part of an epoch's proof: its TCP connections of
+    /// `marks` destroyed, then what of them is left.
+    pub fn sweep_epoch_sockets(marks: Option<(u32, u32)>) -> Result<crate::epoch::Leftover> {
+        let mut query = NetlinkQuery::sock_diag()?;
+        crate::epoch::sweep_epoch(&mut crate::epoch::DiagSockets {
+            query: &mut query,
+            marks,
+        })
     }
 
     /// The elements of `set` in `table` of the calling thread's namespace, with their

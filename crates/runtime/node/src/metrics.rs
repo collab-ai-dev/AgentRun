@@ -1,6 +1,17 @@
-//! The engine's metric families. The binary registers [`METRICS`] with its registry.
+//! The engine's metric families. The binary registers [`METRICS`] and [`PHASES`] with its
+//! registry.
+//!
+//! [`PHASES`] times the phases of a create, a restore, a take and a kill: each operation is a
+//! [`Timeline`], each phase a lap of it or a phase nested in one (a driver's steps, the agent's
+//! parts of readiness), and a `perf` line of its parts where `perf=debug` is on.
+
+use std::time::Duration;
 
 use agentrun_metrics::{Collection, Counter, Gauge, Histogram, LabelSet};
+use agentrun_telemetry::{PhaseMetrics, PhaseTimer};
+use agentrun_vmm_driver::{StartStep, StartSteps};
+
+use crate::subsystems::ReadyParts;
 
 /// A lane of the engine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
@@ -109,6 +120,20 @@ pub struct EngineMetrics {
     pub launch_release_waiting: Gauge,
     /// Launches admitted on the launch ledger.
     pub launch_plans: Gauge,
+    /// 1 while the remote process serves, judged by its beats; 0 otherwise.
+    pub remote_up: Gauge,
+    /// The bytes captures' trims had their guests discard.
+    pub capture_trim_bytes_total: Counter,
+    /// Captures' trims the guest did not run to their end (out of budget, unsupported, failed).
+    pub capture_trims_unfinished_total: Counter,
+    /// Captures' trims the guest did not answer.
+    pub capture_trims_failed_total: Counter,
+    /// The disk's pressure: 0 normal, 1 elevated, 2 high, 3 critical.
+    pub disk_pressure: Gauge,
+    /// The disk's reading, in millionths used.
+    pub disk_used_ppm: Gauge,
+    /// The bytes the disk guard evicted, of every kind.
+    pub disk_evicted_bytes_total: Counter,
     /// Leases of flat memory images held by executions that map them.
     pub flat_memory_leases: Gauge,
     /// Decodes of flat memory images running.
@@ -167,3 +192,199 @@ impl std::fmt::Debug for EngineMetrics {
 
 /// The process's engine families.
 pub static METRICS: EngineMetrics = EngineMetrics::new();
+
+/// A phase of an operation the node times.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "phase")]
+pub enum PhaseLabel {
+    /// The driver's create.
+    Boot,
+    /// The driver's restore.
+    Restore,
+    /// The wait for the guest's agent.
+    Readiness,
+    /// A capture (a frozen warm build's last phase).
+    Capture,
+    /// A seal.
+    Seal,
+    /// The start's mounts.
+    Mount,
+    /// The network lent to the start.
+    Network,
+    /// The run's egress admission opened.
+    NetworkAdmit,
+    /// The checks before anything is written.
+    Preflight,
+    /// The row's `creating` commit.
+    CreatingCommit,
+    /// The restore's description checked.
+    Validate,
+    /// The VMM process taken.
+    VmmProcess,
+    /// The row's `running` commit.
+    RunningCommit,
+    /// The resume of a restored guest, after the driver's.
+    CreateResume,
+    /// The memory fence of a resume.
+    CreateMemoryFence,
+    /// The network handed to the started VM.
+    CreateNetworkActivate,
+    /// The restored guest's I/O reconnected.
+    CreateIoReconnect,
+    /// The restored guest resumed.
+    CreateGuestResume,
+    /// The guest's setup after it answered.
+    CreateGuestSetup,
+    /// The disks laid out in their order.
+    RootfsDeviceOrder,
+    /// The memory a restore reads served: its layers and read-ahead.
+    MemoryServingStart,
+    /// The connection to the guest's agent.
+    AgentConnect,
+    /// The handshake with the guest's agent.
+    AgentHandshake,
+    /// The agent's hello, after its accept.
+    AgentMarkHello,
+    /// The agent's ready, after its accept.
+    AgentMarkReady,
+    /// The driver's checks and plans.
+    VmmPrepare,
+    /// The driver's process claim.
+    VmmClaim,
+    /// The driver's staged files.
+    VmmStage,
+    /// The VMM's load.
+    VmmLoad,
+    /// The VMM's configuration and boot calls.
+    VmmConfigure,
+    /// What the driver keeps after the VMM answered.
+    VmmSettle,
+    /// A take's pick of stock.
+    TakePick,
+    /// A kill's `killing` write.
+    KillJournal,
+    /// A kill's end of the VMM.
+    KillVmm,
+    /// A kill's network and mounts released.
+    NetworkRelease,
+    /// A kill's `ended` commit.
+    EndedCommit,
+    /// A route's create from its submission to its lane's start.
+    ApiCreateDispatch,
+    /// A route's create from its entry to its submission.
+    ApiCreateRequest,
+    /// A route's create from its lane's return to its answer.
+    ApiCreateAnswer,
+    /// A placed create's dispatch.
+    PlacedCreateDispatch,
+    /// A placed create's settle.
+    PlacedCreateSettle,
+    /// The wait for the placement actor.
+    PlacementActorWait,
+    /// The placement actor's turn.
+    PlacementActorTurn,
+    /// A capture's trim of the guest's disks, asked before the capture.
+    CaptureTrim,
+}
+
+/// An operation the node times.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "operation")]
+pub enum OperationLabel {
+    /// A create from a template, end to end.
+    VmmCreate,
+    /// A driver restore.
+    VmmRestore,
+    /// A kill.
+    VmmKill,
+    /// A checkpoint.
+    VmmCheckpoint,
+    /// A volume refill.
+    VolumeRefill,
+    /// A native network attach.
+    NativeNetworkAttach,
+    /// A native network release.
+    NativeNetworkRelease,
+    /// A root disk cut.
+    RootfsCut,
+    /// A checkpoint resolved.
+    CheckpointResolve,
+    /// A closure settled.
+    ClosureSettle,
+    /// A create from a checkpoint, a resume, end to end.
+    SandboxRestore,
+    /// A publication's encode.
+    PublicationEncode,
+    /// A take of warm stock.
+    WarmTake,
+}
+
+/// The node's phase and operation families.
+pub type NodePhases = PhaseMetrics<
+    PhaseLabel,
+    { PhaseLabel::CARDINALITY },
+    OperationLabel,
+    { OperationLabel::CARDINALITY },
+>;
+
+/// The timeline of one operation.
+pub type Timeline<'m> = PhaseTimer<
+    'm,
+    PhaseLabel,
+    { PhaseLabel::CARDINALITY },
+    OperationLabel,
+    { OperationLabel::CARDINALITY },
+>;
+
+/// The process's phase families.
+pub static PHASES: NodePhases = NodePhases::new();
+
+/// Starts the timeline of one `operation`.
+pub fn timeline(operation: OperationLabel) -> Timeline<'static> {
+    PHASES.start(operation)
+}
+
+/// The phase a driver's step is recorded as.
+const fn step_phase(step: StartStep) -> PhaseLabel {
+    match step {
+        StartStep::Prepare => PhaseLabel::VmmPrepare,
+        StartStep::Claim => PhaseLabel::VmmClaim,
+        StartStep::Stage => PhaseLabel::VmmStage,
+        StartStep::Load => PhaseLabel::VmmLoad,
+        StartStep::Configure => PhaseLabel::VmmConfigure,
+        StartStep::Settle => PhaseLabel::VmmSettle,
+    }
+}
+
+/// Records each step a driver timed as a phase nested in the `boot` or `restore` lap that holds
+/// it: never attributed.
+pub fn record_steps(timeline: &mut Timeline<'_>, steps: &StartSteps) {
+    for (step, took) in steps.timed() {
+        timeline.record_nested(step_phase(step), took);
+    }
+}
+
+/// Records how a readiness wait of `waited` was spent, nested in its `readiness` lap: the
+/// connection (the wait less the handshake), the handshake, and the agent's marks. A wait with
+/// no attempt records nothing.
+pub fn record_ready(timeline: &mut Timeline<'_>, waited: Duration, parts: &ReadyParts) {
+    if parts.attempts == 0 {
+        return;
+    }
+    timeline.record_nested(
+        PhaseLabel::AgentConnect,
+        waited.saturating_sub(parts.handshake),
+    );
+    timeline.record_nested(PhaseLabel::AgentHandshake, parts.handshake);
+    if let Some(hello) = parts.agent_hello {
+        timeline.record_nested(PhaseLabel::AgentMarkHello, hello);
+    }
+    if let Some(ready) = parts.agent_ready {
+        timeline.record_nested(PhaseLabel::AgentMarkReady, ready);
+    }
+    tracing::Span::current().record("attempts", parts.attempts);
+}
+
+#[cfg(test)]
+#[path = "metrics.test.rs"]
+mod tests;

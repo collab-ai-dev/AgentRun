@@ -328,11 +328,22 @@ impl NodeMounts {
         );
         let mut providers = Providers::new(Arc::new(bases));
         if let Some(virtiofsd) = &configuration.vmm.virtiofsd {
-            providers =
-                providers.with_exporter(Arc::new(agentrun_mounts::exporter::Exporter::new(
-                    virtiofsd.clone(),
-                    exporter_dir(&configuration.node.run_dir),
-                )));
+            let exporter = agentrun_mounts::exporter::Exporter::new(
+                virtiofsd.clone(),
+                exporter_dir(&configuration.node.run_dir),
+            );
+            let bytes = exporter.socket_path_bytes();
+            let most = agentrun_mounts::declaration::MAX_SOCKET_PATH_BYTES;
+            if bytes > most {
+                tracing::warn!(
+                    dir = %exporter.dir().display(),
+                    bytes,
+                    most,
+                    "an exporter's socket path is past what a Unix socket holds: a host directory \
+                     mount is refused on this node; shorten node.run_dir"
+                );
+            }
+            providers = providers.with_exporter(Arc::new(exporter));
         }
         for (name, settings) in &configuration.mounts.providers {
             let name = ProviderName::parse(name).map_err(boxed("read mounts.providers"))?;
@@ -461,16 +472,31 @@ impl NodeMounts {
         false
     }
 
-    /// The engine's recovery with the mount plane's reconciliation in its place: inventory, the
-    /// reconciliation of the mount sessions, then the settling phase within its deadline.
+    /// The engine's recovery with the mount plane's reconciliation in its place: inventory
+    /// (which takes back the stock a previous process left), the reconciliation of the mount
+    /// sessions, the VMM pool's refill, then the settling phase within its deadline.
     pub fn start<D: Driver + 'static>(
         self: &Arc<Self>,
         engine: &Engine<D>,
     ) -> agentrun_node::Result<(InventoryReport, SettleReport)> {
         let inventory = engine.recover()?;
         self.reconcile_at_start(engine);
+        refill_started(engine.driver().start_pool_refill());
         let settled = engine.settle(engine.settings().settle_deadline);
         Ok((inventory, settled))
+    }
+}
+
+/// Whether the VMM pool's refill started: a driver with no pool (`unsupported`) starts none and
+/// says nothing; any other failure is logged, and starts then spawn their VMMs inline.
+pub fn refill_started(started: agentrun_vmm_driver::Result<()>) -> bool {
+    match started {
+        Ok(()) => true,
+        Err(agentrun_vmm_driver::DriverError::Unsupported { .. }) => false,
+        Err(error) => {
+            tracing::warn!(%error, "the VMM pool's refill did not start");
+            false
+        }
     }
 }
 

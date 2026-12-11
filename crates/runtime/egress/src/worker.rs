@@ -458,7 +458,7 @@ impl<B: Binder> Worker<B> {
             return Some("the previous admission is not served here".into());
         };
         let old = &served.admission;
-        let replacement = Admission {
+        let replacement = Arc::new(Admission {
             identity: identity.clone(),
             listeners: old.listeners.clone(),
             forwards: old.forwards.clone(),
@@ -476,13 +476,16 @@ impl<B: Binder> Worker<B> {
             export_guests: old.export_guests.clone(),
             exports: old.exports.clone(),
             export_reads: Arc::clone(&old.export_reads),
-        };
+            successor: std::sync::OnceLock::new(),
+        });
         old.sockets.settle();
         self.exports.write().rekey(&target, next);
+        // The listeners bound for the old admission serve each new flow under its successor.
+        let _ = old.successor.set(Arc::clone(&replacement));
         self.served.insert(
             next.clone(),
             Served {
-                admission: Arc::new(replacement),
+                admission: replacement,
                 _bound: served._bound,
             },
         );

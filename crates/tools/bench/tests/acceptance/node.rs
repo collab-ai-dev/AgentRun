@@ -97,6 +97,8 @@ pub fn remove_leftovers() {
             crate::real::stop_worker_units(&root);
             crate::real::remove_network_names(&name);
         }
+        crate::isolation::remove_witness();
+        crate::fixtures::remove_leftovers();
     }
     if std::env::var_os("AGENTRUN_ACCEPTANCE_KEEP").is_some() {
         return;
@@ -192,7 +194,8 @@ pub struct NodeSetup {
     pub name: String,
     /// The cell it registers with, where it is managed: the API server's address.
     pub cell: Option<String>,
-    /// Text appended to the node file.
+    /// Lines merged over the node file: a table of them sets keys of the harness's table of the
+    /// same name, and adds the table where the harness writes none.
     pub extra: String,
 }
 
@@ -271,6 +274,17 @@ impl Breakpoint {
         }
     }
 
+    /// Takes a real kill point out unreached, answering whether its process runs on clean.
+    pub fn disarm(&self) -> Result<(), String> {
+        match self {
+            Breakpoint::Real(point) => point.disarm(),
+            Breakpoint::Missing(call, why) => {
+                Err(format!("the kill point at {call} is not armed: {why}"))
+            }
+            Breakpoint::Sim(_) | Breakpoint::Stopped(_) => Ok(()),
+        }
+    }
+
     /// Lets a held operation go on.
     pub fn release(&self) {
         match self {
@@ -314,6 +328,12 @@ impl Host {
             Host::Real(host) => {
                 let entry = edge == agentrun_vmm_simulated::Edge::Entry;
                 match crate::real::kill_point_of(call, entry) {
+                    Some(name) if crate::real::kill_points_unarmable().is_some() => {
+                        Breakpoint::Missing(
+                            name,
+                            crate::real::kill_points_unarmable().unwrap_or_default(),
+                        )
+                    }
                     Some(name) if crate::real::reached_at_start(name) => {
                         Breakpoint::Real(host.kill_point_at_start(name))
                     }
@@ -511,10 +531,64 @@ forwarded_metadata_key_file = "{root}/forwarding.key"
 kind = "filesystem"
 id = "origin-a"
 root = "{origin}"
-{extra}"#,
+"#,
         name = setup.name,
-        extra = setup.extra,
     ))
+    .and_then(|base| merge_node_file(&base, &setup.extra))
+}
+
+/// The node file `base` with the lines `extra` merged over it: a table of `extra` is merged into
+/// `base`'s table of the same name, key by key and recursively; any other value, arrays
+/// included, replaces `base`'s.
+pub fn merge_node_file(base: &str, extra: &str) -> Result<String, String> {
+    let mut merged: toml::Table = base
+        .parse()
+        .map_err(|error| format!("the harness's node file does not parse: {error}"))?;
+    let extra: toml::Table = extra
+        .parse()
+        .map_err(|error| format!("a scenario's node file lines do not parse: {error}"))?;
+    merge_table(&mut merged, extra);
+    toml::to_string(&merged).map_err(|error| format!("the merged node file: {error}"))
+}
+
+fn merge_table(base: &mut toml::Table, extra: toml::Table) {
+    for (key, value) in extra {
+        match (base.get_mut(&key), value) {
+            (Some(toml::Value::Table(held)), toml::Value::Table(table)) => {
+                merge_table(held, table);
+            }
+            (_, value) => {
+                base.insert(key, value);
+            }
+        }
+    }
+}
+
+/// A scrape of a node's metrics.
+#[derive(Clone, Debug, Default)]
+pub struct Metrics(pub String);
+
+impl Metrics {
+    /// The value of `series`: a name, or a name with its labels, as the exposition writes them.
+    pub fn value(&self, series: &str) -> Option<f64> {
+        self.0.lines().find_map(|line| {
+            let rest = line.strip_prefix(series)?;
+            let value = rest.strip_prefix([' ', '\t'])?;
+            value.split_whitespace().next()?.parse().ok()
+        })
+    }
+
+    /// The sum of every series of family `name`, whatever its labels.
+    pub fn sum(&self, name: &str) -> f64 {
+        self.0
+            .lines()
+            .filter(|line| {
+                line.strip_prefix(name)
+                    .is_some_and(|rest| rest.starts_with(['{', ' ', '\t']))
+            })
+            .filter_map(|line| line.rsplit_once(' ')?.1.parse::<f64>().ok())
+            .sum()
+    }
 }
 
 /// The template disk's size.
@@ -685,6 +759,23 @@ impl Node {
             self.start_remote()?;
         }
         self.start_control()
+    }
+
+    /// The process ID of the node's remote process, where it is a process of its own.
+    pub fn remote_pid(&self) -> Option<u32> {
+        match &self.remote {
+            Some(Side::Real(process)) => Some(process.pid()),
+            _ => None,
+        }
+    }
+
+    /// Forgets a remote process of its own that ended, so [`Node::start_remote`] starts another.
+    pub fn forget_remote(&mut self) {
+        if let Some(Side::Real(process)) = &mut self.remote
+            && process.ended().is_some()
+        {
+            self.remote = None;
+        }
     }
 
     /// Starts the remote process.
@@ -947,6 +1038,22 @@ impl Node {
         self.start_control()
     }
 
+    /// A graceful stop of the control process (15 s) and its start; the network and remote
+    /// processes and the VMs run on. A `SIGKILL` leaves its guests' slots for the next process
+    /// to restate, which a graceful stop records first.
+    pub fn restart_gracefully(&mut self) -> Outcome {
+        match self.control.take() {
+            Some(Control::Sim(process)) => {
+                let _ = self.runtime.block_on(async {
+                    tokio::time::timeout(Duration::from_secs(10), process.stop()).await
+                });
+            }
+            Some(Control::Real(process)) => process.stop(Duration::from_secs(15)),
+            None => {}
+        }
+        self.start_control()
+    }
+
     /// A graceful stop of every process of the node; its VMs run on.
     pub fn stop(&mut self) {
         match self.control.take() {
@@ -986,7 +1093,54 @@ impl Node {
         self.runtime.block_on(future)
     }
 
-    /// The VMMs the host runs.
+    /// The bearer of the node's internal routes and of its metrics.
+    pub fn control_token(&self) -> Result<String, String> {
+        std::fs::read_to_string(self.root.join("control.token"))
+            .map(|token| token.trim().to_owned())
+            .map_err(|error| format!("the node's control token: {error}"))
+    }
+
+    /// A call of the node's internal route `path` (`/internal/v1/...`).
+    pub fn internal(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&serde_json::Value>,
+    ) -> Result<crate::raw::Answer, String> {
+        let token = self.control_token()?;
+        crate::raw::call(self.api, method, path, &token, &[], body)
+    }
+
+    /// The node's record of sandbox `id` of tenant `tenant`; none where it answers no record.
+    pub fn sandbox_record(
+        &self,
+        id: &str,
+        tenant: &str,
+    ) -> Result<Option<serde_json::Value>, String> {
+        let answer = self.internal(
+            "GET",
+            &format!("/internal/v1/sandboxes/{id}?tenant_id={tenant}"),
+            None,
+        )?;
+        match answer.status {
+            200 => Ok(Some(answer.body)),
+            404 => Ok(None),
+            status => Err(format!(
+                "the node's record of {id}: {status} {}",
+                answer.body
+            )),
+        }
+    }
+
+    /// A scrape of the node's metrics.
+    pub fn metrics(&self) -> Result<Metrics, String> {
+        let answer = self.internal("GET", "/metrics", None)?;
+        if answer.status != 200 {
+            return Err(format!("the node's metrics: {}", answer.status));
+        }
+        Ok(Metrics(answer.body.as_str().unwrap_or_default().to_owned()))
+    }
+
     pub fn live_vmms(&self) -> usize {
         self.host.live().len()
     }

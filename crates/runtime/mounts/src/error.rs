@@ -124,6 +124,18 @@ pub enum MountError {
         location: Location,
     },
 
+    /// A socket's path is past what a Unix socket's address holds.
+    #[snafu(display(
+        "the socket path {path} is {bytes} bytes, past the {most} a Unix socket's address holds"
+    ))]
+    SocketPath {
+        path: String,
+        bytes: usize,
+        most: usize,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     /// A compare-and-set of the ledger was lost, or a row is not where the call expects it.
     #[snafu(display("{what}: {reason}"))]
     Conflict {
@@ -289,9 +301,9 @@ impl ErrorExt for MountError {
                 _ => StatusCode::Internal(InternalCode::BackingFailed),
             },
             // This node cannot serve the mount; another node may.
-            MountError::NoExporter { .. } | MountError::NodeInfeasible { .. } => {
-                StatusCode::Internal(InternalCode::NodeInfeasible)
-            }
+            MountError::NoExporter { .. }
+            | MountError::NodeInfeasible { .. }
+            | MountError::SocketPath { .. } => StatusCode::Internal(InternalCode::NodeInfeasible),
             MountError::Io { .. } => StatusCode::Public(PublicCode::Internal.answer()),
             MountError::Timeout { .. } => StatusCode::Internal(InternalCode::BudgetExhausted),
             MountError::Driver { source, .. } => source.status_code(),

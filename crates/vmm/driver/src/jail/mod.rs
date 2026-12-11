@@ -15,6 +15,7 @@ pub mod priority;
 pub mod ruleset;
 pub mod run_dir;
 pub mod seccomp;
+pub mod sockets;
 
 use std::path::Path;
 

@@ -1860,3 +1860,465 @@ fn a_restore_maps_each_image_it_has_not_decoded_from_the_device_that_serves_it()
         .unwind(sandbox, ExecutionGeneration(4))
         .unwrap();
 }
+
+const DECODED: &str = "t0a1b2c3/decoded:1";
+
+/// An assembly over the data directories `data` and `data-2`, whose room the returned meter
+/// judges: [`TEMPLATE`] boots over holes in `data`, [`DECODED`] over a base decoded in
+/// `data-2`.
+fn sharded() -> (Fixture, std::sync::Arc<crate::testing::FakeDisk>) {
+    let dir = crate::testing::extent_dir("ls");
+    let first = dir.path().join("data");
+    let second = dir.path().join("data-2");
+    let mut settings = LocalSettings::new(&first, dir.path().join("templates"), "memory.img");
+    settings.data_dirs = vec![first, second.clone()];
+    let assembly = LocalAssembly::open(settings).unwrap();
+    let spec = linux_spec(&dir.path().display().to_string()).unwrap();
+    let base = second.join("decoded").join("base.img");
+    fs::create_dir_all(base.parent().unwrap()).unwrap();
+    fs::File::create(&base)
+        .unwrap()
+        .set_len(1_024 << 20)
+        .unwrap();
+    for (reference, disk_base) in [(TEMPLATE, None), (DECODED, Some(base))] {
+        assembly
+            .install_template(TemplateRecord {
+                reference: reference.to_owned(),
+                identity: Some(serde_json::json!({ "root": "sha256:test" })),
+                spec: spec.clone(),
+                disk_mib: 1_024,
+                disk_base,
+                kernel: None,
+                boot_args: "console=off".to_owned(),
+                before_checkpoint: false,
+                after_restore: true,
+                agent_wire: 1,
+                network_adapter_profile_version: 1,
+            })
+            .unwrap();
+    }
+    let disk = std::sync::Arc::new(crate::testing::FakeDisk::default());
+    assembly.judge_room_by(crate::flat::DiskRoom::new(
+        std::sync::Arc::clone(&disk) as std::sync::Arc<dyn crate::flat::DiskMeter>,
+        950_000,
+    ));
+    (Fixture { dir, assembly }, disk)
+}
+
+impl Fixture {
+    fn boot_of(
+        &self,
+        reference: &str,
+        sandbox: SandboxId,
+        generation: u64,
+        process: Option<BackendId>,
+    ) -> Result<VmSpec, agentrun_error::BoxError> {
+        let template = self.assembly.resolve_template(reference).unwrap();
+        self.assembly.lay_out_boot(
+            sandbox,
+            ExecutionGeneration(generation),
+            &template,
+            template.spec.clone(),
+            process,
+        )
+    }
+
+    fn data(&self, shard: &str) -> PathBuf {
+        self.dir.path().join(shard)
+    }
+
+    /// The names under `vms/` of the shard `shard`.
+    fn vms_of(&self, shard: &str) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(self.data(shard).join("deltas").join("vms"))
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+fn engine_error(error: &agentrun_error::BoxError) -> &crate::EngineError {
+    error
+        .inner()
+        .as_any()
+        .downcast_ref::<crate::EngineError>()
+        .unwrap()
+}
+
+#[test]
+fn on_two_data_directories_a_run_goes_to_the_shard_of_what_it_stands_on() {
+    let (fixture, _disk) = sharded();
+    let assembly = &fixture.assembly;
+    let holes = sandbox();
+    fixture.boot_of(TEMPLATE, holes, 1, None).unwrap();
+    assert_eq!(fixture.vms_of("data"), vec![format!("{holes}.g1")]);
+    assert_eq!(
+        assembly.run_data_dir(holes, ExecutionGeneration(1)),
+        Some(fixture.data("data"))
+    );
+
+    // Whatever its key, a boot over a base decoded in `data-2` runs there.
+    let mut decoded = Vec::new();
+    for n in 1..=4 {
+        let id = sandbox();
+        fixture.boot_of(DECODED, id, 1, Some(backend(n))).unwrap();
+        assert_eq!(
+            assembly.run_data_dir(id, ExecutionGeneration(1)),
+            Some(fixture.data("data-2"))
+        );
+        decoded.push((id, n));
+    }
+    let (id, n) = decoded[0];
+    let run = assembly.run_dir(id, ExecutionGeneration(1));
+    assert!(run.starts_with(fixture.data("data-2")));
+    assembly.launched(id, ExecutionGeneration(1), backend(n));
+
+    // Its capture's hold lands in `data-2`, and its restore runs there.
+    let laid_spec = fixture.boot_of(DECODED, id, 2, None).unwrap();
+    let checkpoint = fixture.data("data-2").join("snapshots").join("cp-2");
+    fs::create_dir_all(&checkpoint).unwrap();
+    fs::write(checkpoint.join("memory.img"), b"memory").unwrap();
+    let description = VmDescription::new(laid_spec.clone()).unwrap();
+    let capture = Capture {
+        form: CaptureForm::Ends,
+        dir: checkpoint.clone(),
+        files: Vec::new(),
+        memory: MemoryForm::Image,
+        memory_bytes: description.memory_bytes(),
+        disks: Vec::new(),
+        description: description.clone(),
+        given_back: Vec::new(),
+        drops_scratch: false,
+    };
+    let held: HeldChains =
+        serde_json::from_value(assembly.seal(id, &capture).unwrap().unwrap()).unwrap();
+    assert!(
+        fixture
+            .data("data-2")
+            .join("deltas/holds")
+            .join(&held.hold)
+            .is_dir()
+    );
+    assert!(
+        !fixture
+            .data("data")
+            .join("deltas/holds")
+            .join(&held.hold)
+            .exists()
+    );
+    assembly
+        .lay_out_restore(
+            id,
+            ExecutionGeneration(3),
+            &checkpoint,
+            &description,
+            None,
+            crate::flat::PlannedMemory::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        assembly.run_data_dir(id, ExecutionGeneration(3)),
+        Some(fixture.data("data-2"))
+    );
+
+    // Release, unwind and the checkpoint's release find each shard.
+    assembly.release(id, backend(n)).unwrap();
+    assert!(
+        !fixture
+            .data("data-2")
+            .join("deltas/vms")
+            .join(backend(n).to_string())
+            .exists()
+    );
+    assembly.unwind(id, ExecutionGeneration(3)).unwrap();
+    assert!(assembly.run_data_dir(id, ExecutionGeneration(3)).is_none());
+    assembly.release_checkpoint(&checkpoint).unwrap();
+    assert!(
+        !fixture
+            .data("data-2")
+            .join("deltas/holds")
+            .join(&held.hold)
+            .exists()
+    );
+}
+
+#[test]
+fn a_launch_tied_to_nothing_goes_to_the_shard_its_key_ranks_first_with_room() {
+    let (fixture, disk) = sharded();
+    let assembly = &fixture.assembly;
+    let id = sandbox();
+    let shard_of = |root: &agentrun_chains::DeltaRoot| {
+        assembly.shards().data_dir_of(root).unwrap().to_path_buf()
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    for n in 1..=16 {
+        let key = backend(n).to_string();
+        let first = shard_of(assembly.shards().ranked(key.as_bytes())[0].1);
+        let placed = assembly
+            .place("a boot", &[], id, ExecutionGeneration(1), Some(backend(n)))
+            .unwrap();
+        assert_eq!(shard_of(placed), first);
+        seen.insert(first);
+    }
+    assert_eq!(seen.len(), 2, "16 keys spread over both shards");
+
+    // A full first-ranked shard is passed over; with every shard full, the first ranked.
+    let key = backend(1).to_string();
+    let ranked: Vec<PathBuf> = assembly
+        .shards()
+        .ranked(key.as_bytes())
+        .into_iter()
+        .map(|(dir, _)| dir.to_path_buf())
+        .collect();
+    disk.set_at(&ranked[0], 970_000);
+    let placed = assembly
+        .place("a boot", &[], id, ExecutionGeneration(1), Some(backend(1)))
+        .unwrap();
+    assert_eq!(shard_of(placed), ranked[1]);
+    disk.set_at(&ranked[1], 970_000);
+    let placed = assembly
+        .place("a boot", &[], id, ExecutionGeneration(1), Some(backend(1)))
+        .unwrap();
+    assert_eq!(shard_of(placed), ranked[0]);
+
+    // With no process, the run's name is the key.
+    disk.set_at(&ranked[0], 100_000);
+    disk.set_at(&ranked[1], 100_000);
+    let name = format!("{id}.g7");
+    let first = shard_of(assembly.shards().ranked(name.as_bytes())[0].1);
+    let placed = assembly
+        .place("a boot", &[], id, ExecutionGeneration(7), None)
+        .unwrap();
+    assert_eq!(shard_of(placed), first);
+}
+
+#[test]
+fn a_launch_tied_to_a_shard_with_no_room_is_refused_root_full_and_lays_out_nothing() {
+    use agentrun_error::ErrorExt as _;
+
+    let (fixture, disk) = sharded();
+    disk.set_at(&fixture.data("data-2"), 970_000);
+    let id = sandbox();
+    let error = fixture
+        .boot_of(DECODED, id, 1, Some(backend(1)))
+        .unwrap_err();
+    let refusal = engine_error(&error);
+    assert!(
+        matches!(refusal, crate::EngineError::RootFull { .. }),
+        "{refusal:?}"
+    );
+    assert!(refusal.to_string().contains("97.0 %"), "{refusal}");
+    assert!(error.is_retryable());
+    assert!(
+        fixture
+            .vms_of("data-2")
+            .iter()
+            .all(|name| !name.starts_with(&id.to_string()))
+    );
+
+    disk.set_at(&fixture.data("data-2"), 900_000);
+    fixture.boot_of(DECODED, id, 1, Some(backend(1))).unwrap();
+
+    // A node of one data directory is never refused for its ties.
+    let single = fixture_with_room(990_000);
+    single.boot(sandbox(), 1);
+}
+
+/// [`fixture`] whose one data directory reads `used` millionths full.
+fn fixture_with_room(used: u64) -> Fixture {
+    let fixture = fixture();
+    let disk = std::sync::Arc::new(crate::testing::FakeDisk::default());
+    disk.set_at(fixture.dir.path(), used);
+    fixture.assembly.judge_room_by(crate::flat::DiskRoom::new(
+        disk as std::sync::Arc<dyn crate::flat::DiskMeter>,
+        950_000,
+    ));
+    fixture
+}
+
+#[test]
+fn a_launch_tied_to_two_shards_is_refused_split_roots() {
+    let (fixture, _disk) = sharded();
+    let first = fixture.data("data").join("snapshots").join("cp");
+    let second = fixture.data("data-2").join("decoded").join("base.img");
+    let error = fixture
+        .assembly
+        .place(
+            "a restore",
+            &[
+                agentrun_chains::Tie::File(&first),
+                agentrun_chains::Tie::File(&second),
+            ],
+            sandbox(),
+            ExecutionGeneration(1),
+            None,
+        )
+        .unwrap_err();
+    let refusal = engine_error(&error);
+    assert!(matches!(refusal, crate::EngineError::SplitRoots { .. }));
+    assert!(refusal.to_string().starts_with("split_roots:"), "{refusal}");
+}
+
+/// A node over the data directories `data` and `data-2`, with [`DECODED`] decoded in `data-2`.
+fn sharded_node() -> crate::testing::FakeNode {
+    let node = crate::testing::FakeNode::local_with(|settings| {
+        settings.data_dirs = vec![settings.data_dir.clone(), settings.data_dir.join("data-2")];
+    });
+    let local = node.local.as_ref().unwrap();
+    let base = node.settings.data_dir.join("data-2/decoded/base.img");
+    fs::create_dir_all(base.parent().unwrap()).unwrap();
+    fs::File::create(&base)
+        .unwrap()
+        .set_len(1_024 << 20)
+        .unwrap();
+    let mut record = (*local.template(crate::testing::TEMPLATE).unwrap()).clone();
+    record.reference = DECODED.to_owned();
+    record.disk_base = Some(base);
+    local.install_template(record).unwrap();
+    node
+}
+
+fn decoded_request(node: &crate::testing::FakeNode, id: SandboxId) -> crate::CreateRequest {
+    let mut request = node.boot_request(id);
+    request.source = crate::StartSource::Template {
+        reference: DECODED.to_owned(),
+    };
+    request
+}
+
+#[test]
+fn on_two_data_directories_each_run_and_its_checkpoints_stay_in_the_shard_it_stands_on() {
+    let node = sharded_node();
+    let second = node.settings.data_dir.join("data-2");
+    let id = crate::testing::sandbox();
+    node.engine().create(decoded_request(&node, id)).unwrap();
+    let paused = node.engine().pause(id, pause()).unwrap();
+    let checkpoint = PathBuf::from(&paused.entry().record.snapshot.as_ref().unwrap().directory);
+    assert!(
+        checkpoint.starts_with(second.join("snapshots")),
+        "{}",
+        checkpoint.display()
+    );
+    let hold = checkpoint
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    assert!(second.join("deltas/holds").join(&hold).is_dir());
+
+    node.engine()
+        .resume(id, crate::testing::mutation())
+        .unwrap();
+    let resumed = node.engine().get(id).unwrap();
+    let generation = resumed.entry().record.execution_generation;
+    assert_eq!(
+        node.local.as_ref().unwrap().run_data_dir(id, generation),
+        Some(second)
+    );
+    // A boot over holes stays in the first.
+    let other = node.create();
+    let generation = node
+        .engine()
+        .get(other)
+        .unwrap()
+        .entry()
+        .record
+        .execution_generation;
+    assert_eq!(
+        node.local.as_ref().unwrap().run_data_dir(other, generation),
+        Some(node.settings.data_dir.clone())
+    );
+}
+
+#[test]
+fn on_two_data_directories_a_full_tied_shard_refuses_root_full_with_nothing_laid_out() {
+    let node = sharded_node();
+    let second = node.settings.data_dir.join("data-2");
+    let running = crate::testing::sandbox();
+    node.engine()
+        .create(decoded_request(&node, running))
+        .unwrap();
+    node.disk.set_at(&second, 970_000);
+
+    let refused = crate::testing::sandbox();
+    let error = node
+        .engine()
+        .create(decoded_request(&node, refused))
+        .unwrap_err();
+    assert!(
+        matches!(error, crate::EngineError::RootFull { .. }),
+        "{error:?}"
+    );
+    assert!(
+        fs::read_dir(second.join("deltas/vms"))
+            .unwrap()
+            .flatten()
+            .all(|entry| !entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(&refused.to_string()))
+    );
+    // A capture of the run in the full shard is refused too; one in the first is not.
+    let error = node.engine().pause(running, pause()).unwrap_err();
+    assert!(
+        matches!(error, crate::EngineError::RootFull { .. }),
+        "{error:?}"
+    );
+    let other = node.create();
+    node.engine().pause(other, pause()).unwrap();
+}
+
+#[test]
+fn a_guest_with_a_live_filesystem_restores_its_image_by_a_copy_with_no_layer() {
+    const PAGES: u64 = 16;
+    let fixture = layered_fixture();
+    let sandbox = sandbox();
+    let spec = fixture.boot(sandbox, 1);
+    let capture = fixture.capture("img-1", &spec, CaptureForm::Ends);
+    write_image(&capture, PAGES, &[1, 5]);
+    fixture.assembly.seal(sandbox, &capture).unwrap().unwrap();
+    fixture
+        .assembly
+        .unwind(sandbox, ExecutionGeneration(1))
+        .unwrap();
+
+    // The guest mounts a host directory: its memory is shared, as a vhost-user device maps it.
+    let mut shared = spec.clone();
+    shared.filesystems = vec![agentrun_vmm_ir::FsAttachment {
+        tag: "data".into(),
+        socket: agentrun_vmm_ir::HostPath::new("/run/agentrun/exporter/fs.sock").unwrap(),
+        num_queues: 1,
+        queue_size: 1024,
+    }];
+    let saved = VmDescription::new(shared).unwrap();
+    let laid = fixture
+        .assembly
+        .lay_out_restore(
+            sandbox,
+            ExecutionGeneration(2),
+            &capture.dir,
+            &saved,
+            None,
+            crate::flat::PlannedMemory::default(),
+        )
+        .unwrap();
+    assert_eq!(laid.mode, agentrun_vmm_ir::RestoreMode::Copy);
+    assert!(
+        fixture
+            .assembly
+            .memory_layers(sandbox, ExecutionGeneration(2))
+            .is_none(),
+        "no memory writer stands on the image"
+    );
+    let run = fixture.assembly.run_dir(sandbox, ExecutionGeneration(2));
+    assert!(fs::symlink_metadata(run.join(super::MEMORY_WRITER)).is_err());
+    assert_eq!(
+        fixture
+            .assembly
+            .memory_form(sandbox, ExecutionGeneration(2)),
+        MemoryForm::Image,
+        "its next capture is a whole image"
+    );
+}

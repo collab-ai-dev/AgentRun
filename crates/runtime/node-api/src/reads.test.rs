@@ -69,8 +69,10 @@ fn usage_carries_the_guests_counters_without_its_memory_scope() {
         cpu_usec: 100,
         memory_bytes: 200,
         guest: Some(guest),
+        agent_unresponsive_since_ms: Some(1_700_000_000_000),
     };
     let usage = usage_status(&view);
+    assert_eq!(usage.agent_unresponsive_since_ms, Some(1_700_000_000_000));
     let held = usage.guest.as_ref().unwrap();
     assert_eq!((held.process_count, held.oom_kills), (3, 1));
     assert_eq!(held.recent_oom_kills.len(), 1);
@@ -83,6 +85,24 @@ fn usage_carries_the_guests_counters_without_its_memory_scope() {
         ..view
     });
     assert!(bare.guest.is_none());
+    // An agent that answers is reported answering.
+    let answering = usage_status(&UsageView {
+        agent_unresponsive_since_ms: None,
+        ..bare_view()
+    });
+    assert!(answering.agent_unresponsive_since_ms.is_none());
+}
+
+fn bare_view() -> UsageView {
+    UsageView {
+        sandbox_id: sandbox(),
+        execution_id: ExecutionId::from_uuid(agentrun_identity::Uuid::now_v7()),
+        sampled_at_ms: 9,
+        cpu_usec: 100,
+        memory_bytes: 200,
+        guest: None,
+        agent_unresponsive_since_ms: Some(5),
+    }
 }
 
 #[test]

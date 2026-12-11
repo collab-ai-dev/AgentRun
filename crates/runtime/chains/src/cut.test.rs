@@ -223,3 +223,31 @@ fn a_cut_whose_vmm_died_after_the_seal_stands_and_its_child_attaches() {
     assert!(crate::capture::ensure_parent_index(&drive).unwrap());
     assert_eq!(read_drive(&drive), expected);
 }
+
+#[test]
+fn a_paused_disk_whose_vmm_died_in_its_seal_is_sealed_again_by_the_node() {
+    let node = node(8);
+    let drive = node.drive("vm");
+    let mut updater = EngineUpdater::open(&drive);
+    updater.engine.write(0, &[3; 4096]).unwrap();
+    updater.engine.write(2 * BLOCK, &[4; 4096]).unwrap();
+    updater.engine.discard(2 * BLOCK, BLOCK).unwrap();
+    let before = updater.read_all();
+    // The VMM dies holding its writer unsealed.
+    drop(updater);
+    let path = drive.vm().file("drive-0.cow");
+    assert!(!is_sealed(&path).unwrap());
+    assert_eq!(drive.seal_unheld().unwrap(), "drive-0.cow");
+    assert!(is_sealed(&path).unwrap());
+    let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o440);
+    // A writer already sealed is left as it is.
+    assert_eq!(drive.seal_unheld().unwrap(), "drive-0.cow");
+    // A child over it, with the sealed writer's chain index beside it, reads what the guest
+    // wrote.
+    let sealed = crate::chain::DiskChain::from_head(drive.vm().path(), "drive-0.cow").unwrap();
+    crate::index::ensure_index(&sealed).unwrap();
+    Writer::create_child(drive.vm().path(), "drive-0.1.cow", "drive-0.cow", false).unwrap();
+    drive.point_at("drive-0.1.cow").unwrap();
+    assert_eq!(read_drive(&drive), before);
+}

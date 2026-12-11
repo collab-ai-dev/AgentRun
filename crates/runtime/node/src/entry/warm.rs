@@ -35,6 +35,7 @@ use crate::entry::{
 };
 use crate::error::{EngineError, Result, StaleInstanceSnafu, StoreSnafu};
 use crate::kp;
+use crate::metrics::{OperationLabel, PhaseLabel, Timeline};
 use crate::restore::{RestoreFailure, RestoreInput, describe, guest_failure, restore_vm};
 use crate::subsystems::{CancelFlag, HookOutcome, HookPoint, MountRefusal, MountedLive};
 
@@ -60,6 +61,16 @@ pub(crate) fn is_frozen_stock(entry: &SandboxEntry) -> bool {
         && entry.take_operation_id.is_none()
         && entry.record.snapshot.is_some()
         && warm_section(entry).is_some_and(|warm| warm.frozen)
+}
+
+/// The stock key of a row of stock not yet taken; none for any other row.
+pub(crate) fn stock_key(entry: &SandboxEntry) -> Option<String> {
+    if entry.take_operation_id.is_some() {
+        return None;
+    }
+    warm_section(entry)
+        .map(|warm| warm.key)
+        .filter(|key| !key.is_empty())
 }
 
 /// The `warm` section of a row, where it names one.
@@ -306,6 +317,14 @@ impl<D: Driver + 'static> Engine<D> {
     pub fn take_with(&self, request: TakeRequest, options: StartOptions) -> Result<CreateOutcome> {
         let core = &self.core;
         core.check_alive()?;
+        let span = tracing::debug_span!(
+            target: "perf",
+            "take",
+            operation = %request.operation_id,
+            attempts = tracing::field::Empty
+        );
+        let _span = span.enter();
+        let mut timeline = crate::metrics::timeline(OperationLabel::WarmTake);
         // Step 1: the incarnation.
         if let Some(target) = request.target_instance
             && target != core.identity.instance()
@@ -408,13 +427,14 @@ impl<D: Driver + 'static> Engine<D> {
                 _ => core.stock.remove(&sandbox),
             }
         };
+        timeline.lap(PhaseLabel::TakePick);
         // From here the sandbox is the caller's: a failure destroys it, but for a room or a
         // capacity failure, which gives the stock back.
         let sandbox = entry.sandbox_id;
         let handed = if is_frozen_stock(&entry) {
-            self.thaw_stock(&entry, &request, &options, deadline)
+            self.thaw_stock(&entry, &request, &options, deadline, &mut timeline)
         } else {
-            self.hand_over_stock(&entry, &request, &options, deadline)
+            self.hand_over_stock(&entry, &request, &options, deadline, &mut timeline)
         };
         match handed {
             Ok(outcome) => {
@@ -516,6 +536,7 @@ impl<D: Driver + 'static> Engine<D> {
                     .as_ref()
                     .map(|binding| binding.policy_digest.as_str());
         if !keep {
+            // A cut refused leaves it closing: the open below refuses over it.
             close_admission(core, &operation, sandbox).map_err(destroy)?;
             if let Some(binding) = &options.network {
                 open_admission(
@@ -747,11 +768,16 @@ impl<D: Driver + 'static> Engine<D> {
         request: &TakeRequest,
         options: &StartOptions,
         deadline: Instant,
+        timeline: &mut Timeline<'_>,
     ) -> std::result::Result<CreateOutcome, TakeFailure> {
         let generation = entry.record.execution_generation;
         let mounted = self.take_mounts(entry, request.operation_id, options, generation)?;
+        timeline.lap(PhaseLabel::Mount);
         let bound = self.bind_take(entry, request, options, &mounted, generation, deadline)?;
-        self.commit_take(&bound, request, options, None)
+        timeline.lap(PhaseLabel::CreateGuestSetup);
+        let committed = self.commit_take(&bound, request, options, None);
+        timeline.lap(PhaseLabel::RunningCommit);
+        committed
     }
 
     /// A take of frozen stock: the stock's checkpoint restored under the restore gate, the
@@ -764,6 +790,7 @@ impl<D: Driver + 'static> Engine<D> {
         request: &TakeRequest,
         options: &StartOptions,
         deadline: Instant,
+        timeline: &mut Timeline<'_>,
     ) -> std::result::Result<CreateOutcome, TakeFailure> {
         let core = &self.core;
         let sandbox = entry.sandbox_id;
@@ -800,6 +827,7 @@ impl<D: Driver + 'static> Engine<D> {
             core.reserve_memory(request_class(core, &directory), size.mem_mib())
                 .map_err(|refusal| give_back(EngineError::refused(refusal)))?,
         );
+        timeline.lap(PhaseLabel::Preflight);
         let mut resuming = entry.to_draft();
         resuming.state = NodeState::Resuming;
         resuming.updated_at_ms = core.now_ms();
@@ -817,6 +845,7 @@ impl<D: Driver + 'static> Engine<D> {
             Ok(row) => row,
             Err(refusal) => return Err(give_back(EngineError::refused(refusal))),
         };
+        timeline.lap(PhaseLabel::CreatingCommit);
         kp::kp_ft1(&operation);
         let execution = ExecutionId::of_local_resume(operation);
         let cancel = CancelFlag::new();
@@ -841,9 +870,11 @@ impl<D: Driver + 'static> Engine<D> {
             after_restore: false,
             // Stock is sold as the default class.
             class: Some(SandboxClass::LatencySensitive),
+            // The stock's build limits.
+            limits: Some(resuming.record.limits()),
             part: None,
         };
-        let live = match restore_vm(core, &input, guard) {
+        let live = match restore_vm(core, &input, guard, timeline) {
             Ok(live) => live,
             Err(failure) => {
                 let proven = matches!(failure, RestoreFailure::NotStarted(_));
@@ -860,13 +891,17 @@ impl<D: Driver + 'static> Engine<D> {
         let backend = live.backend_id;
         core.live.file(sandbox, live);
         let mounted = self.take_mounts(&resuming, operation, options, generation)?;
+        timeline.lap(PhaseLabel::Mount);
         let bound = self.bind_take(&resuming, request, options, &mounted, generation, deadline)?;
-        self.commit_take(
+        timeline.lap(PhaseLabel::CreateGuestSetup);
+        let committed = self.commit_take(
             &bound,
             request,
             options,
             Some((&restoring, execution, backend)),
-        )
+        );
+        timeline.lap(PhaseLabel::RunningCommit);
+        committed
     }
 
     /// Ends stock a take, a probe or a kill claimed; a failure leaves it to the sweep.
@@ -1082,7 +1117,14 @@ impl<D: Driver + 'static> Engine<D> {
                     if let Err(error) = &result {
                         self.keep_failure(&profile.key, error);
                     }
-                    let stop = result.is_err();
+                    let stop = result.is_err() || !self.stock_wanted(tenant, key);
+                    if result.is_ok() && stop {
+                        // The profile went while this build ran: its deletion ended only the
+                        // stock it found, so the stock built after it is retired here.
+                        if let Err(error) = self.kill_warm(tenant, sandbox) {
+                            tracing::warn!(%sandbox, %error, "retired stock did not end");
+                        }
+                    }
                     built.push(result);
                     if stop {
                         break;
@@ -1091,6 +1133,14 @@ impl<D: Driver + 'static> Engine<D> {
             }
         }
         built
+    }
+
+    /// Whether a profile of `tenant` still wants stock of `key`.
+    fn stock_wanted(&self, tenant: TenantId, key: &str) -> bool {
+        self.core.warm_profiles.lock().iter().any(|profile| {
+            profile.create.sandbox_id.tenant() == tenant
+                && (profile.key == key || profile.frozen_key == key)
+        })
     }
 
     /// Keeps `error` as the last failure of the profile of running key `key`.

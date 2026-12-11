@@ -148,6 +148,8 @@ impl<D: Driver + 'static> Engine<D> {
         if restated > 0 {
             tracing::info!(restated, "open admissions told to the network plane again");
         }
+        // Once every admission stands as recorded, a spent mark epoch is retired.
+        crate::entry::epoch::retire_at_start(core, crate::entry::epoch::RETIRED_WAIT);
         tracing::info!(?report, "inventory ended");
         Ok(report)
     }
@@ -522,6 +524,7 @@ impl<D: Driver + 'static> Engine<D> {
                             .memory_form(sandbox, ExecutionGeneration(generation)),
                         run.drops_scratch(),
                     )?;
+                    crate::entry::pause::release_servers(core, sandbox);
                     seal_pause(&self.core, entry, &run, &captured, exiting)?;
                     report.sealed += 1;
                     return Ok(());
@@ -1181,7 +1184,14 @@ impl<D: Driver + 'static> Engine<D> {
                                 (
                                     target.sandbox_id,
                                     guest
-                                        .wait_ready(target, None, deadline, &cancel)
+                                        // The node gated this guest when it started it.
+                                        .wait_ready(
+                                            target,
+                                            None,
+                                            &agentrun_guest_wire::ReadyExpectation::default(),
+                                            deadline,
+                                            &cancel,
+                                        )
                                         .map(|_| ()),
                                 )
                             })

@@ -10,11 +10,15 @@ use serde::Deserialize;
 use crate::values::{Check, Listen, Transport, socket_address};
 
 /// The `[network]` section.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct NetworkSettings {
     /// Native networking.
     pub native: NativeSettings,
+    /// The inline policy document of the network a standalone create that names none runs
+    /// under (`[network.default_policy]`), kept as written; none is an empty selection. The
+    /// node refuses to start where it is no policy document.
+    pub default_policy: Option<toml::Table>,
     /// The always-denied destinations.
     pub deny_always_file: Option<PathBuf>,
     /// Internal destinations allowed.
@@ -36,6 +40,7 @@ impl Default for NetworkSettings {
     fn default() -> Self {
         NetworkSettings {
             native: NativeSettings::default(),
+            default_policy: None,
             deny_always_file: None,
             internal_allow_file: None,
             serving_threads: 16,

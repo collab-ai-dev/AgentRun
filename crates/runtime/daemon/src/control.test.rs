@@ -11,8 +11,8 @@ use agentrun_node_config::{DevProfile, MemoryProtection, NodeConfiguration};
 use agentrun_vmm_simulated::SimBackend;
 
 use super::{
-    ControlProcess, cpu_catalog, descriptor_need, host_boot, load, protection_mismatches,
-    read_protection,
+    ControlProcess, confined_work, cpu_catalog, descriptor_need, host_boot, load,
+    protection_mismatches, read_protection,
 };
 use crate::backend::BackendKind;
 use crate::systemd::{Manager, Notifier, NotifyAddress};
@@ -440,4 +440,28 @@ fn the_guest_kit_reads_the_tools_drive_its_attestation_names() {
     // A drive whose bytes are not its attestation's fails the start.
     std::fs::write(&drive, b"other bytes").unwrap();
     assert!(super::guest_kit(&configuration, crate::backend::BackendKind::Simulated).is_err());
+}
+
+#[test]
+fn publications_and_toolkit_builds_run_where_the_node_was_launched_by_absolute_path() {
+    let dir = short_dir("cw");
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, node_file(dir.path())).unwrap();
+    let mut configuration = load(&path).unwrap();
+    let program = std::path::PathBuf::from("/usr/bin/agentrun");
+
+    // The default artifact root.
+    let (binary, toolkits) = confined_work(&configuration, Some(program.clone())).unwrap();
+    assert_eq!(binary, program);
+    assert_eq!(toolkits, configuration.artifact_root().join("toolkits"));
+
+    // A configured one.
+    let root = dir.path().join("artifacts-root");
+    configuration.artifact_storage.root = Some(root.clone());
+    let (_, toolkits) = confined_work(&configuration, Some(program)).unwrap();
+    assert_eq!(toolkits, root.join("toolkits"));
+
+    // A relative program, or none: no confined work.
+    assert!(confined_work(&configuration, Some("agentrun".into())).is_none());
+    assert!(confined_work(&configuration, None).is_none());
 }

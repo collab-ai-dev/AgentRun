@@ -17,9 +17,6 @@ use snafu::ResultExt;
 use crate::engine::{Engine, GateState};
 use crate::error::{IoSnafu, Result, StoreSnafu};
 
-/// The chore threads that take the VMM exits.
-pub const CHORE_THREADS: usize = 2;
-
 /// The host memory sampler's period.
 pub const MEMORY_SAMPLE_PERIOD: Duration = Duration::from_secs(1);
 
@@ -248,12 +245,14 @@ impl<D: Driver + 'static> Engine<D> {
             }
         })?);
 
-        for index in 0..CHORE_THREADS {
+        // The VMM exits are taken by `launch_release_workers` threads: a burst's exits each wait
+        // for the lock of a sandbox whose kill still commits, so two were too few.
+        for index in 0..self.core.settings.launch_release_workers.max(1) {
             threads.push(self.spawn(
                 if index == 0 {
                     "engine-chore-0"
                 } else {
-                    "engine-chore-1"
+                    "engine-chore"
                 },
                 &stopper,
                 |engine, stopper| {

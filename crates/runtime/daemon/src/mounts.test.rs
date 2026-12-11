@@ -355,3 +355,18 @@ fn walk(dir: &std::path::Path) -> Vec<PathBuf> {
     }
     files
 }
+
+#[test]
+fn a_driver_with_no_pool_starts_no_refill_and_a_failed_start_is_only_logged() {
+    use agentrun_vmm_driver::DriverError;
+    assert!(super::refill_started(Ok(())));
+    assert!(!super::refill_started(Err(DriverError::unsupported(
+        "start_pool_refill",
+        "the simulated driver keeps no pool",
+    ))));
+    assert!(!super::refill_started(Err(DriverError::io(
+        "start_pool_refill",
+        agentrun_error::Disposition::NotApplied,
+        std::io::Error::other("no thread"),
+    ))));
+}

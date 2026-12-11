@@ -1,3 +1,7 @@
+use std::os::fd::OwnedFd;
+
+use tokio::io::unix::AsyncFd;
+
 use super::*;
 
 #[test]
@@ -170,4 +174,56 @@ async fn only_the_hosts_connections_are_served_and_a_failed_accept_is_retried() 
     assert_eq!(stranger.read(&mut byte).unwrap(), 0);
     assert!(seen.try_recv().is_err(), "nothing else was served");
     looping.abort();
+}
+
+/// A non-blocking Unix listener on the runtime: a stand-in for vsock that every platform has.
+fn unix_listener(dir: &std::path::Path) -> (AsyncFd<OwnedFd>, std::path::PathBuf) {
+    let path = dir.join("listener.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let fd = OwnedFd::from(listener);
+    (
+        crate::spawn::register(fd, tokio::io::Interest::READABLE).unwrap(),
+        path,
+    )
+}
+
+fn unix_accept(listener: &OwnedFd) -> std::io::Result<OwnedFd> {
+    rustix::net::accept(listener).map_err(Into::into)
+}
+
+#[tokio::test]
+async fn a_poll_shows_whether_a_connection_waits() {
+    let dir = tempfile::tempdir().unwrap();
+    let (listener, path) = unix_listener(dir.path());
+    assert!(!connection_waiting(listener.get_ref()).unwrap());
+    let _client = std::os::unix::net::UnixStream::connect(&path).unwrap();
+    assert!(connection_waiting(listener.get_ref()).unwrap());
+    let _taken = unix_accept(listener.get_ref()).unwrap();
+    assert!(!connection_waiting(listener.get_ref()).unwrap());
+}
+
+#[tokio::test]
+async fn an_empty_listener_is_never_asked_to_accept() {
+    let dir = tempfile::tempdir().unwrap();
+    let (listener, path) = unix_listener(dir.path());
+    let calls = std::sync::atomic::AtomicU32::new(0);
+    let counted = |fd: &OwnedFd| {
+        calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        unix_accept(fd)
+    };
+    let _first = std::os::unix::net::UnixStream::connect(&path).unwrap();
+    let _taken = accept_waiting(&listener, counted).await.unwrap();
+    assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+    // The readiness the first connection set is still held: the wait must not accept.
+    let idle = tokio::time::timeout(
+        Duration::from_millis(50),
+        accept_waiting(&listener, counted),
+    )
+    .await;
+    assert!(idle.is_err());
+    assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+    let _second = std::os::unix::net::UnixStream::connect(&path).unwrap();
+    let _taken = accept_waiting(&listener, counted).await.unwrap();
+    assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 2);
 }

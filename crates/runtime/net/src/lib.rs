@@ -7,6 +7,7 @@ pub mod channel;
 mod conntrack;
 mod deny;
 mod digest;
+mod epoch;
 mod error;
 mod exchange;
 mod hub;
@@ -30,14 +31,16 @@ pub use admission::{
     LinkCounters, NamespaceIdentity, listener_address, same_key,
 };
 pub use conntrack::{
-    CtEntry, DumpPlan, IPCTNL_MSG_CT_DELETE, IPCTNL_MSG_CT_GET, IPCTNL_MSG_CT_NEW, SOCK_DESTROY,
-    SOCK_DIAG_BY_FAMILY, SockEntry, ct_delete_request, ct_dump_request, ipv4_dump_plan,
-    ipv6_dump_plan, parse_ct_entry, parse_sock_entry, sock_destroy_request, sock_dump_request,
+    CtEntry, DumpPlan, IPCTNL_MSG_CT_DELETE, IPCTNL_MSG_CT_GET, IPCTNL_MSG_CT_NEW, IPPROTO_TCP,
+    IPPROTO_UDP, SOCK_DESTROY, SOCK_DIAG_BY_FAMILY, SockEntry, ct_delete_request, ct_dump_request,
+    ipv4_dump_plan, ipv6_dump_plan, parse_ct_entry, parse_sock_entry, parse_sock_entry_of,
+    sock_destroy_request, sock_dump_request, sock_dump_request_of,
 };
 pub use deny::{deny_set_from_files, read_list};
 pub use digest::{
     DnsServers, MAX_DNS_SERVERS, NO_DNS_SERVERS, composition_digest, digest_hex, effective_digest,
 };
+pub use epoch::{DiagSockets, EpochProof, EpochSockets, Leftover, host_marks, sweep_epoch};
 pub use error::{NetError, Result};
 pub use hub::{
     DirectSelector, GATEWAY_MAC, GUEST_MAC, GuestLink, HUB_TABLE, HubLimits, HubSettings,

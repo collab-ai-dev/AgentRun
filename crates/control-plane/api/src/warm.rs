@@ -36,6 +36,22 @@ const TAKE_WAIT_MAX: Duration = Duration::from_secs(3);
 
 /// The nodes a take asks at most.
 const TAKE_ASKS: usize = 3;
+/// The asks of one node whose stock a probe holds, the first included.
+const HELD_ASKS: usize = 3;
+
+/// A take's budget: what is left of its wait, at least 1 ms.
+fn budget_ms(left: Duration) -> u64 {
+    u64::try_from(left.as_millis()).unwrap_or(u64::MAX).max(1)
+}
+
+/// Whether a node answered that a probe holds the stock: asked again at once, it may take it.
+fn stock_held(answer: &internal::NodeTakeResponse) -> bool {
+    answer.outcome == internal::NodeTakeOutcome::NoWarm
+        && answer
+            .error
+            .as_ref()
+            .is_some_and(|error| error.code == internal::InternalErrorCode::StockHeld)
+}
 
 /// The suffix of a bare template's frozen stock key.
 const FROZEN_SUFFIX: &str = ":frozen";
@@ -158,7 +174,7 @@ impl CreateBoundary {
 
     /// The profile of `tenant` whose boot source names the template a create boots, where a
     /// take may serve it: a boot that does not refuse warm delivery, asks no resize, binds no
-    /// live mount and sets no environment without an application restart.
+    /// mount but providers' volumes and sets no environment without an application restart.
     pub(super) fn covering_profile(
         &self,
         tenant: TenantId,
@@ -178,7 +194,7 @@ impl CreateBoundary {
         if boot.vcpus_resize.is_some() || boot.mem_resize.is_some() {
             return None;
         }
-        if request.mounts.as_ref().is_some_and(|m| !m.is_empty())
+        if !stock_carries(request.mounts.as_deref())
             || (request.env.is_some() && request.restart_application != Some(true))
         {
             return None;
@@ -576,11 +592,14 @@ impl CreateBoundary {
             .filter(|held| held.ready > 0 && (held.key == keys.running || held.key == keys.frozen))
             .collect();
         if held.is_empty() {
+            tracing::debug!(running = %keys.running, frozen = %keys.frozen,
+                "a take finds no ready stock of its keys");
             return None;
         }
         held.sort_by_key(|held| (held.key != keys.running, std::cmp::Reverse(held.ready)));
         let deadline = tokio::time::Instant::now() + (wait / 4).min(TAKE_WAIT_MAX);
         let (toolkit_mounts, export_path) = super::toolkits_of(&start.start);
+        let (mounts, live_fs) = super::live_mounts_of(&start.start);
         let view = self.nodes.view();
         for held in held.into_iter().take(TAKE_ASKS) {
             let node = view.get(&held.node.node_id)?.clone();
@@ -588,10 +607,10 @@ impl CreateBoundary {
             if left.is_zero() {
                 return None;
             }
-            let take = internal::NodeTakeRequest {
+            let mut take = internal::NodeTakeRequest {
                 restart_application: request.restart_application,
                 env: request.env.clone(),
-                budget_ms: Some(u64::try_from(left.as_millis()).unwrap_or(u64::MAX).max(1)),
+                budget_ms: Some(budget_ms(left)),
                 request_id: agentrun_telemetry::request_id_or_new().uuid(),
                 expected_instance: internal::NodeInstanceKey {
                     node_id: node.node_id.to_string(),
@@ -616,31 +635,53 @@ impl CreateBoundary {
                 replica_period_secs: workload.replica_period_secs,
                 diagnostics: workload.diagnostics.clone(),
                 memory_guard: workload.memory_guard.clone(),
-                mounts: None,
-                live_fs: None,
+                mounts: mounts.clone(),
+                live_fs: live_fs.clone(),
                 toolkit_mounts: toolkit_mounts.clone(),
                 export_path: export_path.clone(),
             };
-            let Ok(body) = crate::store::encode("warm take", &take) else {
-                return None;
+            // A node whose stock a probe holds is asked again at once, within the take's wait.
+            let mut left = left;
+            let mut asks = 0;
+            let answer = loop {
+                asks += 1;
+                let Ok(body) = crate::store::encode("warm take", &take) else {
+                    return None;
+                };
+                let answer = handed_over(
+                    Arc::clone(&self.nodes),
+                    Arc::clone(&client),
+                    node.clone(),
+                    operation,
+                    body,
+                    left,
+                )
+                .await;
+                let again = deadline.saturating_duration_since(tokio::time::Instant::now());
+                match answer {
+                    Some(answer)
+                        if asks < HELD_ASKS && !again.is_zero() && stock_held(&answer.body) =>
+                    {
+                        left = again;
+                        take.budget_ms = Some(budget_ms(left));
+                        take.request_id = agentrun_identity::Uuid::now_v7();
+                    }
+                    other => break other,
+                }
             };
-            let Some(answer) = handed_over(
-                Arc::clone(&self.nodes),
-                Arc::clone(&client),
-                node.clone(),
-                operation,
-                body,
-                left,
-            )
-            .await
-            else {
+            let Some(answer) = answer else {
+                tracing::debug!(node = %node.node_id, "a take's node did not answer");
                 continue;
             };
+            let outcome = answer.body.outcome;
+            let refused = answer.body.error.clone();
             let Some(record) = answer
                 .body
                 .sandbox
-                .filter(|_| answer.body.outcome == internal::NodeTakeOutcome::Taken)
+                .filter(|_| outcome == internal::NodeTakeOutcome::Taken)
             else {
+                tracing::debug!(node = %node.node_id, ?outcome, error = ?refused,
+                    "a take's node took no stock");
                 continue;
             };
             if record.tenant_id != caller.tenant.as_str() {
@@ -662,6 +703,17 @@ impl CreateBoundary {
         }
         None
     }
+}
+
+/// Whether a take of stock carries `mounts`: stock is built with no mount, and a device mount
+/// joins a boot alone, so only providers' volumes, which the take carries for the node to admit
+/// and mount.
+pub fn stock_carries(mounts: Option<&[public::MountDeclaration]>) -> bool {
+    mounts.is_none_or(|mounts| {
+        mounts
+            .iter()
+            .all(|mount| mount.source.kind == public::MountSourceKind::Provider)
+    })
 }
 
 /// Sends a take to its node on a task of its own, so the take outlives its caller: a take is never

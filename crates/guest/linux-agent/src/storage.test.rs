@@ -378,6 +378,7 @@ fn a_scratch_disk_is_mounted_given_its_root_and_parked_by_a_strict_unmount() {
     assert_eq!(calls.len(), 1);
     assert!(calls[0].starts_with("mount ext4 /dev/vdb /cache"));
     assert!(calls[0].ends_with("noinit_itable"));
+    assert!(calls[0].contains("noatime: false"), "{}", calls[0]);
     assert_eq!(
         sys.attributes.lock().get("/cache"),
         Some(&(Some(0o1777), Some((1000, 1000))))
@@ -766,4 +767,40 @@ fn a_sentry_guests_mounts_land_in_its_tree_whatever_link_the_tenant_made_in_a_mo
         sys.unmount(&format!("{tree_path}/scratch"), false).unwrap();
         sys.unmount(&format!("{tree_path}/data"), true).unwrap();
     });
+}
+
+#[test]
+fn a_scratch_disk_is_mounted_noatime_fresh_and_again_where_the_boot_says_noatime() {
+    let sys = FakeSys::default();
+    let storage = Storage::new(Places::root(), None).with_disk_noatime(true);
+    let request = MountBlockRequest {
+        generation: 1,
+        name: "cache".into(),
+        device: "/dev/vdb".into(),
+        guest_path: "/cache".into(),
+        fs: BlockFilesystem::Ext4,
+        root: None,
+    };
+    storage.mount_block(&sys, &request).unwrap();
+    let calls = sys.calls();
+    assert!(calls[0].starts_with("mount ext4 /dev/vdb /cache"));
+    assert!(calls[0].contains("noatime: true"), "{}", calls[0]);
+    storage
+        .unmount_block(
+            &sys,
+            &UnmountBlockRequest {
+                generation: 1,
+                name: "cache".into(),
+            },
+        )
+        .unwrap();
+    let calls = sys.calls();
+    // The parked placeholder keeps the kernel's default.
+    assert!(calls[2].starts_with("mount tmpfs agentrun-parked /cache"));
+    assert!(calls[2].contains("noatime: false"), "{}", calls[2]);
+    // Mounted again after a capture: still noatime.
+    storage.mount_block(&sys, &request).unwrap();
+    let calls = sys.calls();
+    assert!(calls[1].starts_with("mount ext4 /dev/vdb /cache"));
+    assert!(calls[1].contains("noatime: true"), "{}", calls[1]);
 }

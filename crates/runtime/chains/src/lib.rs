@@ -35,6 +35,7 @@ pub mod names;
 pub mod recovery;
 pub mod root;
 pub mod round_owned;
+pub mod shards;
 pub mod writer;
 
 pub use agentrun_block_sys::ExpectedDevice;
@@ -52,6 +53,7 @@ pub use hold::{HOLD_MOST, Hold, Pin, lay_out};
 pub use index::Owners;
 pub use metrics::{ChainMetrics, METRICS};
 pub use root::{DataDirectory, DeltaRoot, VmDir};
+pub use shards::{Shards, Tie, Unplaced};
 pub use writer::{Writer, WriterOptions};
 
 #[cfg(test)]

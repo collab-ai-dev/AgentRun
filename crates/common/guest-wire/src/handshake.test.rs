@@ -1,4 +1,4 @@
-use crate::operations::{BootMarks, RootfsState, RootfsTransport};
+use crate::operations::{BootMarks, RootfsLowerState, RootfsState, RootfsTransport};
 
 use super::*;
 
@@ -47,4 +47,133 @@ fn ready_must_name_the_seed_it_took() {
     assert!(!ready(None).took_seed_of(&hello));
     assert!(ready(None).took_seed_of(&Hello::fresh()));
     assert_eq!(KEEPALIVE_AFTER, Duration::from_secs(15));
+}
+
+/// A guest on an overlay root over block device `vdb`, its lower `vdc` reading one layer `vdd`.
+fn overlay_ready() -> Ready {
+    let mut ready = ready(None);
+    ready.rootfs = RootfsState {
+        transport: RootfsTransport::Block,
+        device: "vdb".into(),
+        source: "/dev/vdb".into(),
+        filesystem: "ext4".into(),
+        read_only: false,
+        dax: false,
+        lower: Some(RootfsLowerState {
+            device: "vdc".into(),
+            devices: vec!["vdd".into()],
+            filesystem: "erofs".into(),
+            read_only: true,
+            dax: false,
+        }),
+    };
+    ready
+}
+
+fn overlay_expected() -> ReadyExpectation {
+    ReadyExpectation {
+        root: Some(RootExpectation {
+            transport: RootfsTransport::Block,
+            device: Some("vdb".into()),
+            writable: Some(true),
+            dax: false,
+            lower: LowerExpectation::Present {
+                device: "vdc".into(),
+                devices: vec!["vdd".into()],
+                dax: false,
+            },
+        }),
+        generation_device: true,
+    }
+}
+
+#[test]
+fn ready_that_shows_its_specification_passes_and_nothing_expected_passes_anything() {
+    assert_eq!(overlay_ready().refusal(&overlay_expected()), None);
+    let mut anything = overlay_ready();
+    anything.rootfs.transport = RootfsTransport::Unknown;
+    anything.rootfs.lower = None;
+    anything.vm_generation_device = None;
+    assert_eq!(anything.refusal(&ReadyExpectation::default()), None);
+}
+
+/// A change of one field of a ready message.
+type Change = fn(&mut Ready);
+
+#[test]
+fn each_field_of_the_root_that_differs_is_refused_by_name() {
+    let expected = overlay_expected();
+    let cases: [(&str, Change); 9] = [
+        ("transport", |r| {
+            r.rootfs.transport = RootfsTransport::WholeDisk
+        }),
+        ("device", |r| r.rootfs.device = "vda".into()),
+        ("read_only", |r| r.rootfs.read_only = true),
+        ("dax", |r| r.rootfs.dax = true),
+        ("filesystem", |r| {
+            r.rootfs.lower.as_mut().unwrap().filesystem = "ext4".into()
+        }),
+        ("writable", |r| {
+            r.rootfs.lower.as_mut().unwrap().read_only = false
+        }),
+        ("lower's device", |r| {
+            r.rootfs.lower.as_mut().unwrap().device = "vde".into()
+        }),
+        ("layer devices", |r| {
+            r.rootfs.lower.as_mut().unwrap().devices = vec![]
+        }),
+        ("lower's dax", |r| {
+            r.rootfs.lower.as_mut().unwrap().dax = true
+        }),
+    ];
+    for (field, change) in cases {
+        let mut ready = overlay_ready();
+        change(&mut ready);
+        let reason = ready.refusal(&expected).expect(field);
+        assert!(
+            reason.starts_with("the root evidence differs from the specification: "),
+            "{reason}"
+        );
+        assert!(reason.contains(field), "{field}: {reason}");
+    }
+    // The device and the writability are compared only where expected.
+    let mut loose = overlay_expected();
+    let root = loose.root.as_mut().unwrap();
+    root.device = None;
+    root.writable = None;
+    let mut ready = overlay_ready();
+    ready.rootfs.device = "vda".into();
+    ready.rootfs.read_only = true;
+    assert_eq!(ready.refusal(&loose), None);
+}
+
+#[test]
+fn a_lower_the_specification_does_not_attach_is_refused_and_an_unreported_one_is_not_read() {
+    let mut expected = overlay_expected();
+    expected.root.as_mut().unwrap().lower = LowerExpectation::Absent;
+    let reason = overlay_ready().refusal(&expected).unwrap();
+    assert!(reason.contains("lower is vdc"), "{reason}");
+    let mut bare = overlay_ready();
+    bare.rootfs.lower = None;
+    assert_eq!(bare.refusal(&expected), None);
+    // One the specification attaches and the guest does not show.
+    let reason = bare.refusal(&overlay_expected()).unwrap();
+    assert!(reason.contains("no lower under a ext4 root"), "{reason}");
+    // A guest that runs its own root above the overlay: its lower is not read.
+    expected.root.as_mut().unwrap().lower = LowerExpectation::Unreported;
+    assert_eq!(overlay_ready().refusal(&expected), None);
+    assert_eq!(bare.refusal(&expected), None);
+}
+
+#[test]
+fn a_guest_without_a_generation_device_is_refused_where_one_is_required() {
+    for bound in [None, Some(false)] {
+        let mut ready = overlay_ready();
+        ready.vm_generation_device = bound;
+        let reason = ready.refusal(&overlay_expected()).unwrap();
+        assert!(reason.contains("VM generation device"), "{reason}");
+        let mut not_required = overlay_expected();
+        not_required.generation_device = false;
+        assert_eq!(ready.refusal(&not_required), None);
+    }
 }

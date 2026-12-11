@@ -184,6 +184,11 @@ impl ServedRuns {
         self.backings.serves()
     }
 
+    /// Why backings are withdrawn now; none while they are not.
+    pub(crate) fn withdrawn(&self) -> Option<String> {
+        self.backings.withdrawn()
+    }
+
     /// The read record of the memory device the run of `sandbox` at `generation` stands on, as
     /// its backing publishes it now; none where the run stands on no memory device or the
     /// device keeps no record.
@@ -339,6 +344,18 @@ impl ServedRuns {
             ))));
         }
         Ok(nodes)
+    }
+
+    /// The generation of the one run of `sandbox` that stands on a memory device; none where
+    /// none or several do.
+    pub(crate) fn memory_run(&self, sandbox: SandboxId) -> Option<ExecutionGeneration> {
+        let runs = self.runs.lock();
+        let mut standing = runs
+            .iter()
+            .filter(|((of, _), run)| *of == sandbox && run.memory.is_some())
+            .map(|((_, generation), _)| ExecutionGeneration(*generation));
+        let one = standing.next()?;
+        standing.next().is_none().then_some(one)
     }
 
     /// The generation of the one run of `sandbox` that stands on a root device, where one does.

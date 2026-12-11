@@ -60,6 +60,7 @@ fn a_cold_boot_takes_its_class_age_and_the_nodes_kernel_features() {
         BootLine {
             reclaim_min_age_ms: 30_000,
             kernel_features: KernelFeatures::default(),
+            network: None,
         }
     );
     settings.guest_base = Some(

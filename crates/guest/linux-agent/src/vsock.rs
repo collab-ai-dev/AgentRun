@@ -3,7 +3,11 @@
 //! is closed. It accepts only once a poll shows a connection waiting, and retries a failed
 //! accept after a pause from 10 ms to 1 s.
 
+use std::io;
+use std::os::fd::{AsFd, OwnedFd};
 use std::time::Duration;
+
+use tokio::io::unix::AsyncFd;
 
 /// The wire's port.
 pub const AGENT_PORT: u32 = 1024;
@@ -20,6 +24,48 @@ pub fn accept_pause(failures: u32) -> Duration {
 
 #[cfg(target_os = "linux")]
 pub use linux::VsockListener;
+
+/// Whether a connection waits on `listener`: a poll that does not wait. An error or a hang-up
+/// counts as waiting, so the accept reports it.
+pub fn connection_waiting<Fd: AsFd>(listener: &Fd) -> io::Result<bool> {
+    let mut fds = [rustix::event::PollFd::new(
+        listener,
+        rustix::event::PollFlags::IN,
+    )];
+    let zero = rustix::event::Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    rustix::event::poll(&mut fds, Some(&zero))?;
+    Ok(!fds[0].revents().is_empty())
+}
+
+/// Accepts one connection from `listener` with `accept`, calling it only once a poll shows a
+/// connection waiting. The runtime's readiness stays set after an accept takes the last
+/// connection, and a vsock accept with nothing waiting sleeps until the guest's next timer tick
+/// instead of failing at once: an empty listener is never asked.
+pub async fn accept_waiting<T, A>(listener: &AsyncFd<OwnedFd>, mut accept: A) -> io::Result<T>
+where
+    A: FnMut(&OwnedFd) -> io::Result<T>,
+{
+    loop {
+        let mut guard = listener.readable().await?;
+        match connection_waiting(listener.get_ref()) {
+            Ok(true) => {}
+            Ok(false) => {
+                guard.clear_ready();
+                continue;
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+        match accept(listener.get_ref()) {
+            // Another accept took it.
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => guard.clear_ready(),
+            answer => return answer,
+        }
+    }
+}
 
 /// What the accept loop takes connections from: a vsock listener on Linux.
 pub trait Accept: Send + Sync + 'static {
@@ -127,35 +173,33 @@ mod linux {
         }
 
         /// Accepts one connection once a poll shows one waiting: the stream and its peer's CID.
-        #[allow(unsafe_code)]
         pub async fn accept(&self) -> io::Result<(FdStream, u32)> {
-            loop {
-                let mut guard = self.fd.readable().await?;
-                let mut peer = address(0, 0);
-                let mut length = size_of::<libc::sockaddr_vm>() as libc::socklen_t;
-                // SAFETY: `peer` and `length` are valid for writes and sized for a
-                // `sockaddr_vm`; the descriptor answered is owned at once below.
-                let raw = unsafe {
-                    libc::accept4(
-                        self.fd.get_ref().as_raw_fd(),
-                        (&raw mut peer).cast::<libc::sockaddr>(),
-                        &raw mut length,
-                        libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
-                    )
-                };
-                if raw < 0 {
-                    let error = io::Error::last_os_error();
-                    if error.kind() == io::ErrorKind::WouldBlock {
-                        guard.clear_ready();
-                        continue;
-                    }
-                    return Err(error);
-                }
-                // SAFETY: `raw` is a descriptor accept4 opened and nothing else owns.
-                let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-                return Ok((FdStream::new(fd, true)?, peer.svm_cid));
-            }
+            let (fd, cid) = super::accept_waiting(&self.fd, accept_one).await?;
+            Ok((FdStream::new(fd, true)?, cid))
         }
+    }
+
+    /// One non-blocking accept: the connection and its peer's CID.
+    #[allow(unsafe_code)]
+    fn accept_one(listener: &OwnedFd) -> io::Result<(OwnedFd, u32)> {
+        let mut peer = address(0, 0);
+        let mut length = size_of::<libc::sockaddr_vm>() as libc::socklen_t;
+        // SAFETY: `peer` and `length` are valid for writes and sized for a `sockaddr_vm`; the
+        // descriptor answered is owned at once below.
+        let raw = unsafe {
+            libc::accept4(
+                listener.as_raw_fd(),
+                (&raw mut peer).cast::<libc::sockaddr>(),
+                &raw mut length,
+                libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+            )
+        };
+        if raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `raw` is a descriptor accept4 opened and nothing else owns.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        Ok((fd, peer.svm_cid))
     }
 
     impl super::Accept for VsockListener {

@@ -121,6 +121,8 @@ impl<D: Driver + 'static> Engine<D> {
     ) -> Result<SandboxView> {
         let core = &self.core;
         core.check_alive()?;
+        // The guest trims its disks before the lock: the capture holds none of what it deleted.
+        crate::entry::capture::trim_before_capture(core, sandbox, request.mutation.operation_id);
         let _lock = core.lock(sandbox, Access::Mutate)?;
         let mutation = request.mutation;
         if let Some(entry) = core.operation(&sandbox, &mutation.operation_id)? {
@@ -175,6 +177,7 @@ impl<D: Driver + 'static> Engine<D> {
         }
         check_accepts(&entry, Command::Pause)?;
         check_run(&entry, mutation.run)?;
+        core.admit_capture_disk("a pause", sandbox, entry.record.execution_generation)?;
         let mut run = prepare_pause(
             core,
             &entry,
@@ -226,7 +229,13 @@ pub(crate) fn prepare_pause<D: Driver + 'static>(
         )));
     };
     let artifact_id = ArtifactId::archive(sandbox, entry.record.tenancy.0, operation);
-    let (directory, staging) = capture_dirs(core, backend, operation);
+    let (directory, staging) = capture_dirs(
+        core,
+        sandbox,
+        entry.record.execution_generation,
+        backend,
+        operation,
+    );
     let request = OperationRequest::Pause {
         filesystem_only: false,
         drop_page_cache,
@@ -483,7 +492,7 @@ pub(crate) fn run_pause<D: Driver + 'static>(
         )?);
     }
     let prepared = crate::entry::admit::close_admission(core, &operation, sandbox)
-        .and_then(|()| {
+        .and_then(|_| {
             core.network
                 .close_egress(sandbox)
                 .map_err(|error| Core::<D>::subsystem("network", "close egress", error))
@@ -579,10 +588,20 @@ pub(crate) fn run_pause<D: Driver + 'static>(
             )?);
         }
     };
+    release_servers(core, sandbox);
     if let Err(error) = place(&run.staging, &run.directory) {
         return Err(seal_failed(core, &pausing, &checkpointing, error)?);
     }
     seal_pause(core, &pausing, run, &captured, Some(backend))
+}
+
+/// Releases the live mounts' servers of a sandbox whose pause capture stopped its VM; one the
+/// plane could not release is left to reconciliation, and the pause seals all the same.
+pub(crate) fn release_servers<D: Driver + 'static>(core: &Core<D>, sandbox: SandboxId) {
+    if let Err(error) = core.mounts.release_servers(sandbox) {
+        tracing::warn!(%sandbox, %error,
+            "the live mounts' servers of a paused sandbox were not released");
+    }
 }
 
 /// Steps 12 and 14: the seal. The node database records the checkpoint, then the shard commits

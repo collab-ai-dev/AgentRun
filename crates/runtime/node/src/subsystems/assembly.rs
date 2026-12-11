@@ -215,6 +215,19 @@ pub trait StartAssembly: Send + Sync {
     /// Resolves a template reference, from local state, before anything is admitted.
     fn resolve_template(&self, reference: &str) -> Result<ResolvedTemplate, BoxError>;
 
+    /// Judges a data directory's room by `room` where it places a launch among several.
+    fn judge_room_by(&self, _room: crate::flat::DiskRoom) {}
+
+    /// The data directory a run of `sandbox` at `generation` is laid out in, where the
+    /// assembly places runs among several.
+    fn run_data_dir(
+        &self,
+        _sandbox: SandboxId,
+        _generation: ExecutionGeneration,
+    ) -> Option<std::path::PathBuf> {
+        None
+    }
+
     /// Lays out a boot of `template` for one run of `sandbox`: a writable root of its own over
     /// the template's base. `spec` is the template's VM at the run's shape; the answer is the VM
     /// the driver boots. Where the start took its VMM process first, `process` names it, and the
@@ -330,6 +343,12 @@ pub trait StartAssembly: Send + Sync {
     /// process's devices ([`ServedClosure`]), so a fetch lays none of them out.
     fn serves_remote(&self) -> bool {
         false
+    }
+
+    /// Why the remote process's backings are withdrawn now (it is hung or down); none while
+    /// they are not, or where the assembly serves nothing remote.
+    fn remote_withdrawn(&self) -> Option<String> {
+        None
     }
 
     /// Whether the run of `sandbox` at `generation` holds backings of the remote process that

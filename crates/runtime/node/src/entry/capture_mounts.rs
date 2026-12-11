@@ -271,6 +271,10 @@ fn attach_again<D: Driver + 'static>(
     if detached.is_empty() {
         return;
     }
+    // A daemon serves one connection: the detach ended it.
+    if let Err(error) = core.mounts.rebind_filesystems(target.sandbox_id) {
+        tracing::error!(sandbox = %target.sandbox_id, %error, "a live filesystem's daemon was not started again");
+    }
     if let Err(error) = attach(core, target, vm, operation, &detached) {
         tracing::error!(sandbox = %target.sandbox_id, %error, "a live filesystem was not attached and mounted again");
     }

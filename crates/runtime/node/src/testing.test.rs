@@ -144,6 +144,8 @@ struct HostState {
     journals: BTreeMap<BackendId, u32>,
     /// The line each create was given after its layout's words.
     boot_lines: Vec<agentrun_vmm_driver::BootLine>,
+    /// Hot work: begun, ended, and the most at once.
+    hot_work: (u64, u64, u64),
 }
 
 /// The fake host: its VMMs outlive every engine built over it.
@@ -272,6 +274,20 @@ impl FakeHost {
     /// The driver calls so far.
     pub fn calls(&self) -> Vec<&'static str> {
         self.state.lock().calls.clone()
+    }
+
+    /// The description the VM of `backend` started with.
+    pub fn description(&self, backend: BackendId) -> Option<VmDescription> {
+        self.state
+            .lock()
+            .procs
+            .get(&backend)
+            .map(|proc| proc.description.clone())
+    }
+
+    /// Hot work so far: begun, ended, and the most at once.
+    pub fn hot_work(&self) -> (u64, u64, u64) {
+        self.state.lock().hot_work
     }
 
     /// The line each create was given after its layout's words, in order.
@@ -623,6 +639,18 @@ impl FakeDriver {
 
 impl Driver for FakeDriver {
     type Vm = FakeVm;
+
+    fn begin_hot_work(&self) {
+        let mut state = self.host.state.lock();
+        let (begun, ended, most) = state.hot_work;
+        let begun = begun + 1;
+        state.hot_work = (begun, ended, most.max(begun - ended));
+    }
+
+    fn end_hot_work(&self) {
+        let mut state = self.host.state.lock();
+        state.hot_work.1 += 1;
+    }
 
     fn capabilities(&self) -> &CapabilityMatrix {
         &self.matrix
@@ -1482,6 +1510,7 @@ impl GuestAgent for FakeGuest {
         &self,
         target: &GuestTarget,
         restore: Option<RestoreHello<'_>>,
+        _expected: &agentrun_guest_wire::ReadyExpectation,
         deadline: Instant,
         cancel: &CancelFlag,
     ) -> Result<HelloAck, GuestError> {
@@ -2203,6 +2232,14 @@ pub struct FakeNetwork {
     pub exports_added: Mutex<Vec<ExportsAdded>>,
     /// Whether an export table addition is refused.
     pub refuse_exports: std::sync::atomic::AtomicBool,
+    /// Whether the kernel refuses an admission's binding or gates.
+    pub refuse_admit: std::sync::atomic::AtomicBool,
+    /// Whether the kernel refuses an admission's cut.
+    pub refuse_cut: std::sync::atomic::AtomicBool,
+    /// UDP sockets of the retiring epoch their holders keep: each fails the epoch's proof.
+    pub held_sockets: std::sync::atomic::AtomicUsize,
+    /// The epoch proofs taken.
+    pub proofs: std::sync::atomic::AtomicUsize,
 }
 
 impl FakeNetwork {
@@ -2265,6 +2302,11 @@ impl crate::subsystems::NetworkPlane for FakeNetwork {
     }
 
     fn admit(&self, admission: &crate::subsystems::EgressAdmission) -> Result<(), BoxError> {
+        if self.refuse_admit.load(Ordering::SeqCst) {
+            return Err(BoxError::new(crate::error::EngineError::invalid(
+                "the kernel refused the binding",
+            )));
+        }
         self.admitted.lock().push(admission.clone());
         self.open
             .lock()
@@ -2273,7 +2315,36 @@ impl crate::subsystems::NetworkPlane for FakeNetwork {
         Ok(())
     }
 
+    fn prove_epoch_retired(
+        &self,
+        _range: agentrun_net::MarkRange,
+    ) -> Result<agentrun_net::EpochProof, BoxError> {
+        self.proofs.fetch_add(1, Ordering::SeqCst);
+        let held = agentrun_net::SockEntry {
+            family: agentrun_network_policy::Family::V4,
+            protocol: agentrun_net::IPPROTO_UDP,
+            state: 7,
+            local: std::net::IpAddr::from([169, 254, 0, 21]),
+            local_port: 5_353,
+            remote: std::net::IpAddr::from([192, 0, 2, 9]),
+            remote_port: 53,
+            id: [0; 48],
+        };
+        Ok(agentrun_net::EpochProof {
+            host: agentrun_net::Leftover::default(),
+            hub: agentrun_net::Leftover {
+                destroyed: 0,
+                left: vec![held; self.held_sockets.load(Ordering::SeqCst)],
+            },
+        })
+    }
+
     fn retire(&self, _sandbox: SandboxId, epoch: u64, mark: u32) -> Result<(), BoxError> {
+        if self.refuse_cut.load(Ordering::SeqCst) {
+            return Err(BoxError::new(crate::error::EngineError::invalid(
+                "the kernel refused the cut",
+            )));
+        }
         self.retired.lock().push((epoch, mark));
         self.open.lock().remove(&(epoch, mark));
         self.gates.lock().remove(&(epoch, mark));
@@ -2537,20 +2608,40 @@ pub struct FakeNode {
     pub cpu_catalog: Option<CpuTemplateCatalog>,
 }
 
-/// One reading every filesystem gives, where a test set it.
+/// One reading every filesystem gives, where a test set it, and the readings of the
+/// filesystems of given directories (the longest one holding a measured path wins).
 #[derive(Debug, Default)]
-pub struct FakeDisk(pub Mutex<Option<crate::flat::DiskReading>>);
+pub struct FakeDisk(
+    pub Mutex<Option<crate::flat::DiskReading>>,
+    pub Mutex<Vec<(PathBuf, crate::flat::DiskReading)>>,
+);
 
 impl FakeDisk {
     /// Every filesystem reads `size` bytes with `available` of them available.
     pub fn set(&self, size: u64, available: u64) {
         *self.0.lock() = Some(crate::flat::DiskReading { size, available });
     }
+
+    /// The filesystem of `dir` reads `used` of 1,000,000 bytes.
+    pub fn set_at(&self, dir: &std::path::Path, used: u64) {
+        let reading = crate::flat::DiskReading {
+            size: 1_000_000,
+            available: 1_000_000 - used.min(1_000_000),
+        };
+        let mut at = self.1.lock();
+        at.retain(|(of, _)| of != dir);
+        at.push((dir.to_path_buf(), reading));
+    }
 }
 
 impl crate::flat::DiskMeter for FakeDisk {
-    fn measure(&self, _dir: &std::path::Path) -> Option<crate::flat::DiskReading> {
-        *self.0.lock()
+    fn measure(&self, dir: &std::path::Path) -> Option<crate::flat::DiskReading> {
+        let at = self.1.lock();
+        at.iter()
+            .filter(|(of, _)| dir.starts_with(of))
+            .max_by_key(|(of, _)| of.as_os_str().len())
+            .map(|(_, reading)| *reading)
+            .or(*self.0.lock())
     }
 }
 
@@ -2593,6 +2684,14 @@ pub struct FakeBackings {
     pub lower_reads: Mutex<Vec<Option<agentrun_node_channel::records::backing::DiskReadRecord>>>,
     /// The store a part's device reads its chain's objects from.
     pub objects: PathBuf,
+    /// The read record every memory device publishes, where a test set one.
+    pub memory_record: Mutex<Option<agentrun_node_channel::records::backing::MemoryReadRecord>>,
+    /// Every flush of a memory device's record: the sandbox and the execution.
+    pub memory_flushes: Mutex<Vec<(SandboxId, u64)>>,
+    /// Whether a memory device's flush fails.
+    pub fail_memory_flush: std::sync::atomic::AtomicBool,
+    /// Why the backings are withdrawn, where a test withdraws them.
+    pub withdrawn: Mutex<Option<String>>,
 }
 
 impl FakeBackings {
@@ -2613,6 +2712,10 @@ impl FakeBackings {
 }
 
 impl crate::subsystems::ServedBackings for FakeBackings {
+    fn withdrawn(&self) -> Option<String> {
+        self.withdrawn.lock().clone()
+    }
+
     fn open_root(
         &self,
         spec: agentrun_node_channel::records::backing::RootfsBackingSpec,
@@ -2688,6 +2791,23 @@ impl crate::subsystems::ServedBackings for FakeBackings {
     ) -> Result<Option<agentrun_node_channel::records::backing::DiskReadRecord>, BoxError> {
         self.root_flushes.lock().push((sandbox, execution));
         Ok(self.root_reads.lock().clone())
+    }
+
+    fn memory_reads(
+        &self,
+        sandbox: SandboxId,
+        execution: u64,
+    ) -> Result<Option<agentrun_node_channel::records::backing::MemoryReadRecord>, BoxError> {
+        self.memory_flushes.lock().push((sandbox, execution));
+        if self.fail_memory_flush.load(Ordering::SeqCst) {
+            return Err(BoxError::new(crate::EngineError::RemoteRefused {
+                what: "a memory record's flush".to_owned(),
+                reason: "the remote process did not answer".to_owned(),
+                retryable: true,
+                location: snafu::location!(),
+            }));
+        }
+        Ok(self.memory_record.lock().clone())
     }
 
     fn lower_reads(
@@ -3663,6 +3783,7 @@ impl FakeNode {
                 MEMORY_FILE,
             );
             local_settings.layered_memory = layered;
+            local_settings.data_dirs = settings.data_dirs.clone();
             let assembly = crate::subsystems::LocalAssembly::open(local_settings).unwrap();
             assembly
                 .install_template(crate::subsystems::TemplateRecord {
@@ -4488,4 +4609,76 @@ impl crate::subsystems::ArchiveAuthority for FakeArchives {
         self.releases.lock().push((sandbox, tenancy));
         Ok(true)
     }
+}
+
+/// What a perf line's subscriber writes, read back by the test.
+#[derive(Clone, Debug, Default)]
+pub struct PerfCapture(Arc<Mutex<Vec<u8>>>);
+
+/// One write of a [`PerfCapture`].
+pub struct PerfWrite(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for PerfWrite {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for PerfCapture {
+    type Writer = PerfWrite;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        PerfWrite(Arc::clone(&self.0))
+    }
+}
+
+/// The perf line of `operation` that `work` logs with `perf=debug` on. The work runs up to three
+/// times: another test's thread may register the line's callsite first, with no subscriber of
+/// its own interested.
+pub fn perf_line(operation: &str, mut work: impl FnMut()) -> String {
+    let wanted = format!("operation=\"{operation}\"");
+    for _ in 0..3 {
+        let capture = PerfCapture::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter("perf=debug")
+            .with_writer(capture.clone())
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::callsite::rebuild_interest_cache();
+            work();
+        });
+        let text = String::from_utf8_lossy(&capture.0.lock()).into_owned();
+        if let Some(line) = text
+            .lines()
+            .find(|line| line.contains("timed parts") && line.contains(&wanted))
+        {
+            return line.to_owned();
+        }
+    }
+    panic!("no perf line of {operation} was logged");
+}
+
+/// A field of a perf line, `name=value`.
+pub fn perf_field(line: &str, name: &str) -> Option<String> {
+    let start = line.find(&format!(" {name}="))? + name.len() + 2;
+    let rest = &line[start..];
+    let end = rest.find(' ').unwrap_or(rest.len());
+    Some(rest[..end].trim_matches('"').to_owned())
+}
+
+/// The phases of a perf line's parts, in order.
+pub fn perf_parts(line: &str) -> Vec<String> {
+    let Some(start) = line.find(" parts=") else {
+        return Vec::new();
+    };
+    line[start + " parts=".len()..]
+        .split_whitespace()
+        .filter_map(|part| part.split_once('=').map(|(phase, _)| phase.to_owned()))
+        .collect()
 }

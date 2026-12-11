@@ -11,12 +11,12 @@ use std::time::Duration;
 use agentrun_guest_wire::handshake::{ATTEMPT_TIMEOUT, retry_gap};
 use agentrun_guest_wire::operations::RestoreSeed;
 use agentrun_guest_wire::transport::AGENT_PORT;
-use agentrun_guest_wire::{ForwardPrelude, Hello};
+use agentrun_guest_wire::{ForwardPrelude, Hello, ReadyExpectation};
 use tokio::net::UnixStream;
 use tokio::time::Instant;
 
 use crate::dial::VsockTarget;
-use crate::error::{Error, InconclusiveSnafu};
+use crate::error::{Error, InconclusiveSnafu, NotAsSpecifiedSnafu};
 use crate::forward::PortForward;
 use crate::session::{GuestSession, SessionConfig};
 
@@ -55,12 +55,24 @@ pub struct Connected {
 pub struct AgentLink {
     target: VsockTarget,
     config: LinkConfig,
+    /// What the guest's `Ready` must show of it; the default requires nothing.
+    expected: ReadyExpectation,
 }
 
 impl AgentLink {
     /// A link to the guest `target` reaches.
     pub fn new(target: VsockTarget, config: LinkConfig) -> AgentLink {
-        AgentLink { target, config }
+        AgentLink {
+            target,
+            config,
+            expected: ReadyExpectation::default(),
+        }
+    }
+
+    /// The link holding the guest's `Ready` to `expected`: a guest that differs is refused.
+    pub fn expecting(mut self, expected: ReadyExpectation) -> AgentLink {
+        self.expected = expected;
+        self
     }
 
     /// Where the guest is reached.
@@ -81,6 +93,11 @@ impl AgentLink {
         let dialed = Instant::now();
         let session =
             GuestSession::handshake(stream, hello, self.config.session, bound(dialed)).await?;
+        // An answer: a guest that differs from its specification is no guest to retry.
+        if let Some(reason) = session.ready().refusal(&self.expected) {
+            session.close();
+            return NotAsSpecifiedSnafu { reason }.fail();
+        }
         Ok(Connected {
             session,
             connect: dialed - start,
@@ -91,7 +108,8 @@ impl AgentLink {
 
     /// Waits until the agent answers the handshake, retrying on fresh connections with the same
     /// hello until `deadline`. An answer that disqualifies the guest (another wire major, a
-    /// refusal, a seed not taken, a frame the wire refuses) ends the wait at once; a guest that
+    /// refusal, a seed not taken, a `Ready` that differs from its specification, a frame the
+    /// wire refuses) ends the wait at once; a guest that
     /// never answered is [`Error::Inconclusive`].
     pub async fn wait_ready(&self, hello: &Hello, deadline: Instant) -> Result<Connected, Error> {
         let start = Instant::now();

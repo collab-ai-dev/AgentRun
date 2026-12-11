@@ -19,7 +19,6 @@ agentrun-metrics.workspace = true
 agentrun-telemetry.workspace = true
 agentrun-vmm-driver.workspace = true
 agentrun-vmm-ir.workspace = true
-ahash.workspace = true
 bytes.workspace = true
 http.workspace = true
 http-body-util.workspace = true

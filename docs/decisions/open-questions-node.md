@@ -1355,3 +1355,54 @@ and [node/memory/layers.md](../node/memory/layers.md#parts) gives the part a des
   stays until a build fills the copy. A paused guest's part is therefore wanted from the restore it paused after, and
   its next resume maps the copy. The build fills the part over the image of the generations below where one is offered,
   and decodes the whole chain otherwise. A failed build is tried again after 5 minutes.
+
+## Found while creating a scratch disk through the public route
+
+### A create's `live_fs` and its mounts
+
+[contracts/api/sandboxes.md](../contracts/api/sandboxes.md) named `live_fs` exactly when `mounts` is, and
+[node/mounts.md](../node/mounts.md) refuses `live_fs` without a provider's mount, so a create of a scratch disk alone was
+refused both ways. **Reading taken:** the mounts page's rule. `live_fs` is named exactly when some mount's
+`source.kind` is `provider`; a scratch disk or a filesystem device alone names none, as a capture policy means nothing
+for them. The public schema's description, the node's public route and the API server's create check the same rule
+before any side effect, and only a provider's mounts ask placement for room.
+
+## Found while stopping the remote process
+
+### When a silent remote process is hung, and what its withdrawal refuses
+
+The acceptance text bounds a create's wait on a stopped remote process at 8 s, and
+[node/remote-process.md](../node/remote-process.md) calls the process hung after 10 missed beats (5 s). **Reading
+taken:** the 5 s bound is the mechanism, and the 8 s one is the bound by which a create no longer waits. The control
+process watches the remote process; each beat (500 ms) records its phase, its devices and how long its shared state
+left a probe unanswered. The process is hung after 10 missed beats, or once a probe stays unanswered 5 s while beats
+flow with no gap over two beats (the first beats after a stop carry its age, which is no stall); it is down while its
+watch is ended and no dial reaches it. While hung or down, its backings are withdrawn: every exchange of the starts with
+it is refused at once and retryably, and a restore of a held served closure is refused before anything is admitted, so
+placement chooses another node. The watch itself is always dialed. `agentrun_remote_up` is 1 only while it serves.
+
+## Found while mounting a host directory in a jailed Cloud Hypervisor guest
+
+### A filesystem device of a jailed Cloud Hypervisor VMM
+
+[node/mounts.md](../node/mounts.md) exports a host directory through a virtiofsd the node owns, and a Cloud Hypervisor
+VMM runs jailed under an account of its own. Four questions were left open. **Readings taken:**
+
+- **The name.** A daemon's socket, manifest and log are named `exp-<16 hex>` from the first digits of the session's
+  digest. The whole session ID would put the path past the 107 bytes a Unix socket holds. The manifest keeps the whole
+  ID, so files another session holds are never stopped or taken. A socket path past 107 bytes is refused before a
+  daemon starts, as infeasible on this node so that another node may serve it, and the node warns at its start when
+  its run directory makes every such path too long.
+- **Lending.** The device connects by path, so the socket is lent rather than passed as a descriptor. Its group becomes
+  the VMM account's and its mode `0660` for the calls that connect: create and boot, a restore's device adds, and a hot
+  plug. Each socket is given back as it was once the call answers. A node that is not user 0 runs its VMMs as itself
+  and lends nothing.
+- **One connection per daemon.** A virtiofsd serves a single connection and ends with it. Before a restore adds its
+  devices, and before a capture attaches them again, the node starts again each of the sandbox's own exporter daemons
+  that ended, at the same socket. It never does so under a live device, and never for an external socket, which
+  belongs to its owner. The node attaches a device that a restore already added once: the same tag on the same
+  socket adds nothing, and the same tag on another socket is refused.
+- **Memory.** A vhost-user device maps guest memory shared. A guest with a filesystem therefore restores its memory by
+  a copy of an image and never over layers or a memory device, so its captures write memory whole. A copy of the
+  checkpoint's own memory file is staged with its state and shared with the VMMs' group, because a linked image keeps
+  its owner's mode and the jailed VMM could not open it.

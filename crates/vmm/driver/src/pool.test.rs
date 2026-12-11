@@ -306,3 +306,123 @@ fn a_marker_round_trips() {
     let error = spawn_wait_failed(Duration::from_millis(2000), "no socket");
     assert_eq!(error.disposition(), Disposition::NotApplied);
 }
+
+#[test]
+fn workers_that_plan_one_build_each_fill_the_stock_with_nothing_left_in_flight() {
+    let now = Instant::now();
+    let config = small();
+    let mut pool: ProcessPool<u32> = ProcessPool::new(config, &[ISOLATED], now).unwrap();
+    let mut next = 0;
+    loop {
+        // Each worker of the refill reserves one build, builds it and settles it.
+        let reservations: Vec<Reservation> = (0..config.refill_concurrency)
+            .filter_map(|_| pool.plan_build(now))
+            .collect();
+        if reservations.is_empty() {
+            break;
+        }
+        assert!(reservations.len() <= config.refill_concurrency);
+        for reservation in reservations {
+            next += 1;
+            let built = BuildOutcome::Built {
+                slot: next,
+                took: Duration::from_millis(10),
+            };
+            assert!(pool.settle(reservation, built, now).is_none());
+        }
+    }
+    assert_eq!(pool.ready(ISOLATED), config.low_watermark);
+    assert_eq!(pool.building(ISOLATED), 0);
+    // A take reopens the deficit, and the next worker refills it.
+    assert!(matches!(pool.take(ISOLATED, now), Take::Slot(_)));
+    let reservation = pool.plan_build(now).unwrap();
+    assert!(pool.plan_build(now).is_none());
+    let built = BuildOutcome::Built {
+        slot: 99,
+        took: Duration::from_millis(10),
+    };
+    assert!(pool.settle(reservation, built, now).is_none());
+    assert_eq!(pool.ready(ISOLATED), config.low_watermark);
+}
+
+#[test]
+fn a_planned_build_dropped_unsettled_holds_its_place() {
+    let now = Instant::now();
+    let config = small();
+    let mut pool: ProcessPool<u32> = ProcessPool::new(config, &[ISOLATED], now).unwrap();
+    // The old worker: it planned every build it could and built only the first.
+    let mut planned = pool.plan_builds(now);
+    assert_eq!(planned.len(), config.refill_concurrency);
+    let first = planned.remove(0);
+    drop(planned);
+    let built = BuildOutcome::Built {
+        slot: 1,
+        took: Duration::from_millis(10),
+    };
+    assert!(pool.settle(first, built, now).is_none());
+    assert_eq!(pool.building(ISOLATED), config.refill_concurrency - 1);
+    // The dropped three stay in flight and in building: the deficit never reopens, and the
+    // stock stalls short of its target.
+    assert!(pool.plan_build(now).is_none());
+    assert_eq!(pool.ready(ISOLATED), 1);
+    assert_eq!(pool.building(ISOLATED), config.refill_concurrency - 1);
+}
+
+#[test]
+fn a_pool_that_shares_only_cpus_builds_with_the_cpus_hot_work_leaves() {
+    let start = Instant::now();
+    let config = PoolConfig {
+        low_watermark: 64,
+        high_watermark: 128,
+        refill_concurrency: 16,
+        ..PoolConfig::default()
+    };
+    let mut pool: ProcessPool<u32> = ProcessPool::new(config, &[ISOLATED], start).unwrap();
+    pool.pace_hot_work(HotPace::FreeCpus(8));
+    assert_eq!(pool.parallel_builds(start), 16);
+    for _ in 0..3 {
+        pool.begin_hot_work();
+    }
+    assert_eq!(pool.parallel_builds(start), 5);
+    for _ in 0..6 {
+        pool.begin_hot_work();
+    }
+    assert_eq!(pool.parallel_builds(start), 1);
+    for _ in 0..9 {
+        pool.end_hot_work(start);
+    }
+    assert_eq!(pool.parallel_builds(start + Duration::from_millis(50)), 8);
+    assert_eq!(pool.parallel_builds(start + Duration::from_millis(100)), 16);
+    // The default pace holds a pool to one build.
+    let mut one: ProcessPool<u32> = ProcessPool::new(config, &[ISOLATED], start).unwrap();
+    one.begin_hot_work();
+    assert_eq!(one.parallel_builds(start), 1);
+}
+
+#[test]
+fn every_take_is_counted_by_its_outcome() {
+    use crate::pool_metrics::{ClaimOutcome, METRICS};
+    let now = Instant::now();
+    let mut pool: ProcessPool<u32> = ProcessPool::new(small(), &[ISOLATED], now).unwrap();
+    let misses = METRICS.claims(ISOLATED, ClaimOutcome::Miss);
+    assert_eq!(pool.take(ISOLATED, now), Take::Miss);
+    assert!(METRICS.claims(ISOLATED, ClaimOutcome::Miss) > misses);
+    let mut next = 0;
+    fill(&mut pool, now, || {
+        next += 1;
+        next
+    });
+    let hits = METRICS.claims(ISOLATED, ClaimOutcome::Hit);
+    assert!(matches!(pool.take(ISOLATED, now), Take::Slot(_)));
+    assert!(METRICS.claims(ISOLATED, ClaimOutcome::Hit) > hits);
+    // A shape the pool does not stock is a miss of that shape.
+    let unstocked = METRICS.claims(JAILED_RESIZABLE, ClaimOutcome::Miss);
+    assert_eq!(pool.take(JAILED_RESIZABLE, now), Take::Miss);
+    assert!(METRICS.claims(JAILED_RESIZABLE, ClaimOutcome::Miss) > unstocked);
+    // A start the pool cannot serve is counted a miss, and moves no target.
+    let target = pool.target(JAILED);
+    let jailed = METRICS.claims(JAILED, ClaimOutcome::Miss);
+    pool.unserved(JAILED);
+    assert!(METRICS.claims(JAILED, ClaimOutcome::Miss) > jailed);
+    assert_eq!(pool.target(JAILED), target);
+}

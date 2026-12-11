@@ -231,6 +231,8 @@ pub(crate) struct Core<D: Driver> {
     pub(crate) launch_ledger: Mutex<LaunchLedger>,
     pub(crate) host_memory: HostMemoryAdmission,
     pub(crate) pressure: Mutex<HostPressure>,
+    /// The disk's last reading, in millionths used.
+    pub(crate) disk_used_ppm: std::sync::atomic::AtomicU64,
     pub(crate) restore_gate: RestoreGates,
     pub(crate) chores: Chores,
     pub(crate) unrecorded: UnrecordedKills,
@@ -274,6 +276,8 @@ pub(crate) struct Core<D: Driver> {
     pub(crate) round_parts: crate::entry::round_part::RoundParts,
     /// The disk guard's measurement.
     pub(crate) disk: Arc<dyn crate::flat::DiskMeter>,
+    /// The delta roots of the data directories.
+    pub(crate) shards: agentrun_chains::Shards,
     /// The bytes the maintenance jobs hold, and the room they are admitted by.
     pub(crate) ledger: crate::ledger::MaintenanceLedger,
 }
@@ -369,6 +373,9 @@ impl<D: Driver + 'static> Engine<D> {
             .map_err(|error| EngineError::invalid(error.to_string()))?;
         let thresholds = PressureThresholds {
             memory_min_available_mib: settings.host_memory.min_available_mib,
+            disk_evict_above_ppm: settings.disk_watermarks.evict_above_ppm,
+            disk_high_above_ppm: settings.disk_pressure_ppm.0,
+            disk_refuse_above_ppm: settings.disk_pressure_ppm.1,
             ..PressureThresholds::default()
         };
         let mut pressure = HostPressure::new(thresholds)
@@ -395,6 +402,15 @@ impl<D: Driver + 'static> Engine<D> {
         }
         let started_ms = clock.now_ms();
         let lanes = Lanes::new(settings.lanes);
+        let shards = agentrun_chains::Shards::open(&settings.shard_dirs()).context(
+            crate::error::ChainSnafu {
+                what: "open the data directories' delta roots",
+            },
+        )?;
+        assembly.judge_room_by(crate::flat::DiskRoom::new(
+            Arc::clone(&disk),
+            settings.disk_pressure_ppm.1,
+        ));
         let flat = crate::flat::FlatCatalog::open(std::slice::from_ref(&settings.data_dir))?;
         let parts = crate::flat::PartStore::open(&settings.data_dir)?;
         let core = Core {
@@ -410,9 +426,11 @@ impl<D: Driver + 'static> Engine<D> {
                 settings.disk_watermarks,
             ),
             disk,
+            shards,
             launch_ledger: Mutex::new(LaunchLedger::new(facts)),
             host_memory,
             pressure: Mutex::new(pressure),
+            disk_used_ppm: std::sync::atomic::AtomicU64::new(0),
             restore_gate: RestoreGates::new(restore_gate),
             chores: Chores::new(),
             unrecorded,
@@ -500,7 +518,85 @@ impl<D: Driver + 'static> Engine<D> {
         report.laid_evicted = laid.closures;
         report.laid_evicted_bytes = laid.bytes;
         (report.landed_evicted, report.landed_evicted_bytes) = self.guard_landed();
+        let evicted = [
+            report.evicted_bytes,
+            report.parts_evicted_bytes,
+            report.sparse_evicted_bytes,
+            report.hydrated_evicted_bytes,
+            report.laid_evicted_bytes,
+            report.landed_evicted_bytes,
+        ]
+        .into_iter()
+        .fold(0u64, u64::saturating_add);
+        if evicted > 0 {
+            crate::metrics::METRICS
+                .disk_evicted_bytes_total
+                .add(evicted);
+        }
         report
+    }
+
+    /// Reads the disk after the guard's eviction and sets its pressure: the data directories'
+    /// filesystems summed (each counted once), and the system directory's filesystem alone where
+    /// it is none of theirs; the reading is the fuller of the two. Nothing measured keeps the
+    /// level; a change of level is answered and logged.
+    pub fn observe_disk_pressure(&self) -> Option<agentrun_launch::LevelChange> {
+        use std::os::unix::fs::MetadataExt;
+        let core = &self.core;
+        let settings = &core.settings;
+        let dirs = if settings.data_dirs.is_empty() {
+            std::slice::from_ref(&settings.data_dir)
+        } else {
+            settings.data_dirs.as_slice()
+        };
+        let mut devices = Vec::with_capacity(dirs.len());
+        let (mut size, mut available, mut measured) = (0u64, 0u64, false);
+        for dir in dirs {
+            let device = std::fs::metadata(dir).ok().map(|metadata| metadata.dev());
+            if device.is_some_and(|device| devices.contains(&device)) {
+                continue;
+            }
+            if let Some(reading) = core.disk.measure(dir) {
+                size = size.saturating_add(reading.size);
+                available = available.saturating_add(reading.available);
+                measured = true;
+                devices.extend(device);
+            }
+        }
+        let data = measured.then(|| crate::flat::DiskReading { size, available }.used_ppm());
+        let system_device = std::fs::metadata(&settings.system_dir)
+            .ok()
+            .map(|metadata| metadata.dev());
+        let system = if system_device.is_some_and(|device| devices.contains(&device)) {
+            None
+        } else {
+            core.disk
+                .measure(&settings.system_dir)
+                .map(|reading| reading.used_ppm())
+        };
+        let used = data.max(system)?;
+        core.disk_used_ppm
+            .store(used, std::sync::atomic::Ordering::Relaxed);
+        let change = core.pressure.lock().observe_disk(used);
+        let metrics = &crate::metrics::METRICS;
+        metrics
+            .disk_used_ppm
+            .set(i64::try_from(used).unwrap_or(i64::MAX));
+        metrics.disk_pressure.set(match change.after {
+            agentrun_launch::PressureLevel::Normal => 0,
+            agentrun_launch::PressureLevel::Elevated => 1,
+            agentrun_launch::PressureLevel::High => 2,
+            agentrun_launch::PressureLevel::Critical => 3,
+        });
+        if change.before != change.after {
+            tracing::warn!(
+                used_ppm = used,
+                from = agentrun_launch::level_text(change.before),
+                to = agentrun_launch::level_text(change.after),
+                "the node's disk pressure changes"
+            );
+        }
+        Some(change)
     }
 
     /// The node store.
@@ -546,6 +642,12 @@ impl<D: Driver + 'static> Engine<D> {
     /// The phase.
     pub fn phase(&self) -> Phase {
         *self.core.phase.lock()
+    }
+
+    /// Whether the node's traffic is degraded: its mark epoch is retiring, so no admission
+    /// opens until the next begins, or the next has not yet admitted every running guest again.
+    pub fn traffic_degraded(&self) -> bool {
+        self.core.marks.degraded()
     }
 
     /// The ledger's totals.
@@ -679,6 +781,92 @@ impl<D: Driver + 'static> Engine<D> {
 }
 
 impl<D: Driver + 'static> Core<D> {
+    /// Admits `what`, which adds bytes to the node's disk: refused `disk_full` while the disk's
+    /// pressure is critical.
+    pub(crate) fn admit_disk(&self, what: &'static str) -> Result<()> {
+        if self.pressure.lock().disk_level() == agentrun_launch::PressureLevel::Critical {
+            return Err(EngineError::DiskFull {
+                what,
+                used_percent: crate::flat::percent(self.disk_used_ppm.load(Ordering::Relaxed)),
+                refuse_percent: crate::flat::percent(self.settings.disk_pressure_ppm.1),
+                location: snafu::location!(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Admits a capture `what` of the run of `sandbox` at `generation`: [`Core::admit_disk`],
+    /// then, on a node of several data directories, `root_full` where the run's own has no room
+    /// (the summed reading hides one full shard). A start's shard is judged by its placement.
+    pub(crate) fn admit_capture_disk(
+        &self,
+        what: &'static str,
+        sandbox: SandboxId,
+        generation: ExecutionGeneration,
+    ) -> Result<()> {
+        self.admit_disk(what)?;
+        if self.shards.len() < 2 {
+            return Ok(());
+        }
+        let dir = self
+            .assembly
+            .run_data_dir(sandbox, generation)
+            .unwrap_or_else(|| self.settings.data_dir.clone());
+        match crate::flat::DiskRoom::new(Arc::clone(&self.disk), self.settings.disk_pressure_ppm.1)
+            .refusal(what, &dir)
+        {
+            Some(refusal) => Err(refusal),
+            None => Ok(()),
+        }
+    }
+
+    /// The root holding the hold `name`, else the first.
+    pub(crate) fn hold_root(&self, name: &str) -> &agentrun_chains::DeltaRoot {
+        self.shards
+            .of_hold(name)
+            .unwrap_or_else(|| self.shards.first())
+    }
+
+    /// The root of the data directory holding `path`, else the first.
+    pub(crate) fn root_of_path(&self, path: &std::path::Path) -> &agentrun_chains::DeltaRoot {
+        self.shards
+            .of_path(path)
+            .unwrap_or_else(|| self.shards.first())
+    }
+
+    /// The checkpoints' directory of the shard the run of `sandbox` at `generation` is laid out
+    /// in: its captures stay on the filesystem of its chains.
+    pub(crate) fn snapshots_dir_of(
+        &self,
+        sandbox: SandboxId,
+        generation: ExecutionGeneration,
+    ) -> std::path::PathBuf {
+        self.assembly.run_data_dir(sandbox, generation).map_or_else(
+            || self.settings.snapshots_dir(),
+            |dir| dir.join("snapshots"),
+        )
+    }
+
+    /// Every data directory's checkpoints' directory.
+    pub(crate) fn snapshots_dirs(&self) -> Vec<std::path::PathBuf> {
+        self.shards
+            .dirs()
+            .map(|(dir, _)| dir.join("snapshots"))
+            .collect()
+    }
+
+    /// What a cold boot of a sandbox of `class` takes on its line after the layout's words: the
+    /// settings' words and the network plane's guest link (none on a node with no native
+    /// network; a VM with no NIC names none of it).
+    pub(crate) fn boot_line(
+        &self,
+        class: agentrun_domain::SandboxClass,
+    ) -> agentrun_vmm_driver::BootLine {
+        let mut line = self.settings.boot_line(class);
+        line.network = self.network.native_guest().map(|guest| guest.network);
+        line
+    }
+
     /// Now, on the wall clock.
     pub(crate) fn now_ms(&self) -> i64 {
         self.clock.now_ms()
@@ -1380,6 +1568,15 @@ impl<D: Driver + 'static> Core<D> {
         what: &'static str,
         error: agentrun_error::BoxError,
     ) -> EngineError {
+        // A placement refusal of the assembly answers as itself, not as the subsystem's failure.
+        if let Some(refusal) = error
+            .inner()
+            .as_any()
+            .downcast_ref::<EngineError>()
+            .and_then(EngineError::placement_refusal)
+        {
+            return refusal;
+        }
         SubsystemSnafu { subsystem, what }.into_error(error)
     }
 }

@@ -381,8 +381,9 @@ Android); `false` turns them off on Android too, `true` keeps them on Linux. The
 ### The class a restored guest's hello names
 
 [vmm/jail.md](../vmm/jail.md#priority) gives a restored best-effort guest its class's age in its hello. **Reading taken**: a create
-from a checkpoint takes the create's class; a resume of a paused sandbox the class its own checkpoint describes (a row keeps no class);
-a restore of warm stock latency-sensitive, the class stock is sold as. A latency-sensitive guest's hello names no age: it keeps the age
+from a checkpoint takes the create's class; a resume of a paused sandbox the class its row keeps, or where the row keeps none the class
+its own checkpoint describes; a restore of warm stock latency-sensitive, the class stock is sold as. The VMM of each runs at that class's
+priority and under the sandbox's own limits, not the checkpoint's: the restore writes them before its vCPUs run. A latency-sensitive guest's hello names no age: it keeps the age
 its line booted with, which a template's startup build boots at latency-sensitive. A disk-only checkpoint booted cold takes the age of
 the class its description carries, as its jail takes that class's priority.
 
@@ -466,3 +467,18 @@ is not read. Read advice is proved by a VMM that keeps `random` advice asked bef
 and direct I/O by a VMM that holds a 1 MiB loop drive `O_DIRECT`. A proved feature only allows its path. Proving rounds or the
 pagemap does not turn dirty-page tracking on: a node whose snapshot mode loads its VMs untracked (`anon`) takes no rounds and lends
 no pagemap, whatever the proofs found.
+
+## Found while splitting a Cloud Hypervisor VMM's end
+
+### Who ends a stocked Cloud Hypervisor VMM's KVM VM
+
+[vmm/README.md](../vmm/README.md#process-pool) says a process with a KVM VM exits only once the kernel has torn the VM down. A
+Cloud Hypervisor VMM holds its VM's last descriptor, so its last thread ends the VM, and every VM's end on the host takes one RCU
+barrier in turn: under a burst of kills a VMM's exit took 44 ms at the median, and the kill waits for that exit. **Reading taken**: a
+stocked VMM's build copies its VM's descriptor through the VMM's pidfd (`pidfd_getfd`) once the VM is made ahead, and keeps the copy
+only where `/proc/<pid>/fd` names exactly one `anon_inode:kvm-vm` and the copy reads back as one. A VMM not held at its build (spawned
+inline or adopted) is held at its kill, by the same scan, before its `SIGKILL`. The release hands the copy to one of 32 closer threads,
+so no kill and no release waits for the VM's end, and closes that run together share the barrier. A VM that is not found or not copied
+(no ptrace right over the VMM, a kernel before 5.6) ends in the VMM's exit, as before, logged at debug level: a hold never fails a
+build or a kill. The kill still waits for the exit, at most its 2 s bound: the slot, the transit generation and the charge are released
+only at the exit, so a kill that answered at the signal would starve a burst's next creates.

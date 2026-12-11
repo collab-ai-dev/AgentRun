@@ -108,6 +108,8 @@ pub struct HubBinder {
     resolver: Arc<Resolver>,
     audit: Option<Arc<AuditLog>>,
     flows: Arc<AtomicU64>,
+    /// The worker's cooling UDP ports.
+    ports: Arc<crate::udp::PortBook>,
     runtime: tokio::runtime::Handle,
 }
 
@@ -124,6 +126,7 @@ impl HubBinder {
             resolver,
             audit,
             flows: Arc::new(AtomicU64::new(1)),
+            ports: Arc::new(crate::udp::PortBook::default()),
             runtime,
         }
     }
@@ -147,8 +150,36 @@ impl Binder for HubBinder {
     ) -> Result<Bound, String> {
         let hub = hub.ok_or("the admission came without its hub")?;
         check_jail(&hub, jail)?;
+        // The UDP sessions make their reply sockets in the hub.
+        let udp_hub = Arc::new(
+            hub.try_clone()
+                .map_err(|error| format!("cannot hold the hub: {error}"))?,
+        );
         let listeners = sys::bind_in_hub(hub, &admission.listeners, admission.identity.mark)
             .map_err(|error| format!("cannot bind the listeners: {error}"))?;
+        // Each listener joins the admission's live sockets as the node's own: a live update's
+        // prepare retags it with the held flows, and an abandoned transfer restores it; a
+        // listener left on the old mark would answer no guest's SYN.
+        let mut guards = Vec::with_capacity(listeners.tcp.len() + listeners.udp.len());
+        let descriptors = listeners
+            .tcp
+            .iter()
+            .map(|listener| std::os::fd::AsFd::as_fd(listener).try_clone_to_owned())
+            .chain(
+                listeners
+                    .udp
+                    .iter()
+                    .map(|socket| std::os::fd::AsFd::as_fd(socket).try_clone_to_owned()),
+            );
+        for descriptor in descriptors {
+            let descriptor =
+                descriptor.map_err(|error| format!("cannot hold a listener: {error}"))?;
+            let guard = admission
+                .sockets
+                .register(Some(descriptor), admission.cut.child_token());
+            guard.prove(crate::live::Proof::Node, None);
+            guards.push(guard);
+        }
         let mut tasks = Vec::with_capacity(listeners.tcp.len());
         let _guard = self.runtime.enter();
         for listener in listeners.tcp {
@@ -163,22 +194,41 @@ impl Binder for HubBinder {
             };
             tasks.push(self.runtime.spawn(accept_loop(listener, shared)));
         }
-        // The UDP sockets stay bound for the admission's life.
-        Ok(Box::new((Tasks(tasks), listeners.udp)))
+        for socket in listeners.udp {
+            let shared = crate::udp::Shared {
+                admission: Arc::clone(admission),
+                hub: Arc::clone(&udp_hub),
+                settings: Arc::clone(&self.settings),
+                resolver: Arc::clone(&self.resolver),
+                audit: self.audit.clone(),
+                flows: Arc::clone(&self.flows),
+                ports: Arc::clone(&self.ports),
+            };
+            tasks.push(self.runtime.spawn(crate::udp::serve(socket, shared)));
+        }
+        Ok(Box::new((Tasks(tasks), guards)))
     }
 }
 
 async fn accept_loop(listener: tokio::net::TcpListener, shared: Shared) {
-    let admission = shared.admission;
+    // The admission the listener was bound for: its cut ends the loop, and each flow is served
+    // under its latest successor.
+    let bound = shared.admission;
     let upstream = Arc::new(MarkedUpstream);
-    let dns = Arc::new(MarkedDns {
-        mark: admission.identity.mark,
+    let mut dns = Arc::new(MarkedDns {
+        mark: bound.identity.mark,
     });
     loop {
         let accepted = tokio::select! {
             accepted = listener.accept() => accepted,
-            () = admission.cut.cancelled() => return,
+            () = bound.cut.cancelled() => return,
         };
+        let admission = crate::admission::Admission::current(&bound);
+        if dns.mark != admission.identity.mark {
+            dns = Arc::new(MarkedDns {
+                mark: admission.identity.mark,
+            });
+        }
         let stream = match accepted {
             Ok((stream, _)) => stream,
             Err(error) => {

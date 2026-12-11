@@ -359,3 +359,30 @@ fn a_mark_range_is_the_aligned_block_of_admission_marks_that_holds_it() {
     let b = settings.mark_range().unwrap();
     assert_ne!((a.0 ^ b.0) & (a.1 & b.1), 0);
 }
+
+#[test]
+fn the_default_policy_is_an_inline_table_kept_as_written() {
+    let none: NetworkSettings = toml::from_str("").unwrap();
+    assert_eq!(none.default_policy, None);
+    let written: NetworkSettings = toml::from_str(
+        r#"
+        [default_policy]
+        deny = []
+        [default_policy.allow]
+        mode = "rules"
+        [[default_policy.allow.rules]]
+        cidrs = ["203.0.113.0/24"]
+        transport = "tcp"
+        "#,
+    )
+    .unwrap();
+    let policy = written.default_policy.unwrap();
+    assert_eq!(policy["allow"]["mode"].as_str(), Some("rules"));
+    assert_eq!(
+        policy["allow"]["rules"].as_array().unwrap()[0]["cidrs"]
+            .as_array()
+            .unwrap()[0]
+            .as_str(),
+        Some("203.0.113.0/24")
+    );
+}

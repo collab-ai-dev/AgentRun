@@ -47,7 +47,7 @@ mod settings;
 pub mod subsystems;
 
 pub use agentrun_node_store::{DiagnosticsRange, StoredSample, StoredSentry};
-pub use background::{Background, CHORE_THREADS, MEMORY_SAMPLE_PERIOD, parse_meminfo};
+pub use background::{Background, MEMORY_SAMPLE_PERIOD, parse_meminfo};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use engine::{
     Access, AdmissionFence, AttemptGuard, AttemptJoin, Attempts, CHECKPOINT_KIND, CheckpointRecord,
@@ -91,7 +91,10 @@ pub use entry::{HeadStore, MaintenanceReport, RootfsAccepted, RootfsDisposition,
 pub use entry::{RootHolding, RootImage, RootShape, StartupHolding};
 pub use error::{EngineError, RECOVERING_RETRY_AFTER, Result, refusal_code};
 pub use kp::{Crash, Point};
-pub use metrics::{EngineMetrics, METRICS, StartupFillState, TemplateTargetState};
+pub use metrics::{
+    EngineMetrics, METRICS, NodePhases, OperationLabel, PHASES, PhaseLabel, StartupFillState,
+    TemplateTargetState, Timeline, timeline,
+};
 pub use placement::{
     ActorEvent, ActorSettings, OfferClaim, OfferView, PlacementActor, Redeemed, TicketEnd,
     TicketRequest,

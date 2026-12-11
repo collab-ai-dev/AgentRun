@@ -17,9 +17,14 @@
 //!   and the oldest ready units past it are ended.
 //! - Refill is bounded background work: `refill_concurrency` builds at once, split across the
 //!   partitions; one at a time while hot work that shares a host-wide lock runs and for
-//!   `hot_grace` after it; a build four times slower than the fastest halves the parallel builds;
-//!   a failed build backs its partition off, `backoff_min` doubling to `backoff_max`.
-//! - A unit is reserved before it is built and settled once; shutdown drains the pool.
+//!   `hot_grace` after it ([`HotPace::OneBuild`]), or on the CPUs hot work leaves where a build
+//!   shares nothing with hot work but the CPUs ([`HotPace::FreeCpus`]); a build four times slower
+//!   than the fastest halves the parallel builds; a failed build backs its partition off,
+//!   `backoff_min` doubling to `backoff_max`.
+//! - A unit is reserved before it is built and settled once: a reservation dropped unsettled
+//!   holds its place for good. A worker that builds one unit at a time plans one
+//!   ([`ProcessPool::plan_build`]); shutdown drains the pool.
+//! - The pool publishes its partitions and counts its takes in [`crate::pool_metrics::METRICS`].
 
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -29,6 +34,7 @@ use agentrun_vmm_ir::JailShape;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{DriverError, Result};
+use crate::pool_metrics::METRICS;
 
 /// The file that marks a pooled process's run directory.
 pub const POOL_MARKER_FILE: &str = "pool.json";
@@ -176,6 +182,16 @@ impl<S> Partition<S> {
     }
 }
 
+/// How refill paces itself while hot work runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HotPace {
+    /// One build at a time: a build takes host-wide locks hot work also takes.
+    OneBuild,
+    /// The builds the CPUs hot work leaves, one at least: a build shares only the CPUs with hot
+    /// work. The number is the host's CPUs.
+    FreeCpus(usize),
+}
+
 /// The process pool's state.
 #[derive(Debug)]
 pub struct ProcessPool<S> {
@@ -187,6 +203,7 @@ pub struct ProcessPool<S> {
     fastest_build: Option<Duration>,
     hot_work: usize,
     hot_until: Option<Instant>,
+    hot_pace: HotPace,
     draining: bool,
 }
 
@@ -218,7 +235,7 @@ impl<S> ProcessPool<S> {
                 retry_at: None,
             });
         }
-        Ok(ProcessPool {
+        let pool = ProcessPool {
             config,
             partitions,
             in_flight: HashMap::new(),
@@ -227,8 +244,28 @@ impl<S> ProcessPool<S> {
             fastest_build: None,
             hot_work: 0,
             hot_until: None,
+            hot_pace: HotPace::OneBuild,
             draining: false,
-        })
+        };
+        pool.publish();
+        Ok(pool)
+    }
+
+    /// Sets how refill paces itself while hot work runs; [`HotPace::OneBuild`] at the start.
+    pub fn pace_hot_work(&mut self, pace: HotPace) {
+        self.hot_pace = pace;
+    }
+
+    /// Writes every partition's ready units, target and builds to the pool's gauges.
+    fn publish(&self) {
+        for partition in &self.partitions {
+            METRICS.partition(
+                partition.shape,
+                partition.ready.len(),
+                partition.target,
+                partition.building,
+            );
+        }
     }
 
     fn index(&self, shape: JailShape) -> Option<usize> {
@@ -301,20 +338,32 @@ impl<S> ProcessPool<S> {
     /// Takes the oldest ready slot of a shape. A take never waits: one that finds none raises
     /// the target by one, up to the ceiling, and the caller spawns inline. A shape the pool does
     /// not stock is always a miss.
+    /// Every take is counted, a shape the pool does not stock as a miss of that shape.
     pub fn take(&mut self, shape: JailShape, now: Instant) -> Take<S> {
         let Some(index) = self.index(shape) else {
+            METRICS.claim(shape, false);
             return Take::Miss;
         };
         let ceiling = self.ceiling_of(index);
         let partition = &mut self.partitions[index];
         partition.last_claim = now;
-        match partition.ready.pop_front() {
+        let taken = match partition.ready.pop_front() {
             Some(ready) => Take::Slot(ready.slot),
             None => {
                 partition.target = (partition.target + 1).min(ceiling);
                 Take::Miss
             }
-        }
+        };
+        METRICS.claim(shape, matches!(taken, Take::Slot(_)));
+        self.publish();
+        taken
+    }
+
+    /// Counts a start of `shape` the pool cannot serve at all as a miss: its process must be
+    /// spawned with what no stocked one holds. The target does not move, because a deeper stock
+    /// would serve no such start.
+    pub fn unserved(&self, shape: JailShape) {
+        METRICS.claim(shape, false);
     }
 
     /// Marks the start of hot work that shares a host-wide lock with refill.
@@ -322,7 +371,7 @@ impl<S> ProcessPool<S> {
         self.hot_work += 1;
     }
 
-    /// Marks the end of hot work; refill stays at one build for `hot_grace`.
+    /// Marks the end of hot work; refill stays paced for `hot_grace`. Each begin is ended once.
     pub fn end_hot_work(&mut self, now: Instant) {
         self.hot_work = self.hot_work.saturating_sub(1);
         if self.hot_work == 0 {
@@ -330,25 +379,44 @@ impl<S> ProcessPool<S> {
         }
     }
 
-    /// How many builds may run at once now.
+    /// How many builds may run at once now: the parallel bound while no hot work runs and its
+    /// grace is over; otherwise one ([`HotPace::OneBuild`]) or the CPUs hot work leaves, one at
+    /// least and at most the parallel bound ([`HotPace::FreeCpus`]).
     pub fn parallel_builds(&self, now: Instant) -> usize {
-        if self.hot_work > 0 || self.hot_until.is_some_and(|until| now < until) {
-            1
-        } else {
-            self.parallel
+        if self.hot_work == 0 && self.hot_until.is_none_or(|until| now >= until) {
+            return self.parallel;
+        }
+        match self.hot_pace {
+            HotPace::OneBuild => 1,
+            HotPace::FreeCpus(cpus) => cpus
+                .saturating_sub(self.hot_work)
+                .clamp(1, self.parallel.max(1)),
         }
     }
 
     /// Reserves the builds to start now: up to the parallel bound less the builds in flight,
-    /// one partition at a time in turn, each up to its deficit, none while it backs off.
+    /// one partition at a time in turn, each up to its deficit, none while it backs off. Every
+    /// reservation must be settled.
     pub fn plan_builds(&mut self, now: Instant) -> Vec<Reservation> {
+        self.plan(now, usize::MAX)
+    }
+
+    /// Reserves one build to start now, as [`ProcessPool::plan_builds`] would: for a worker that
+    /// builds one unit at a time. A reservation dropped unsettled holds its place, so a worker
+    /// never plans more than it settles.
+    pub fn plan_build(&mut self, now: Instant) -> Option<Reservation> {
+        self.plan(now, 1).pop()
+    }
+
+    fn plan(&mut self, now: Instant, most: usize) -> Vec<Reservation> {
         let mut out = Vec::new();
         if self.draining {
             return out;
         }
         let mut room = self
             .parallel_builds(now)
-            .saturating_sub(self.in_flight.len());
+            .saturating_sub(self.in_flight.len())
+            .min(most);
         while room > 0 {
             let mut reserved = false;
             for partition in &mut self.partitions {
@@ -373,12 +441,26 @@ impl<S> ProcessPool<S> {
                 break;
             }
         }
+        if !out.is_empty() {
+            self.publish();
+        }
         out
     }
 
     /// Settles a reservation once. A built unit joins the ready stock, or comes back to the
     /// caller to end where the pool drains; a failed build backs its partition off.
     pub fn settle(
+        &mut self,
+        reservation: Reservation,
+        outcome: BuildOutcome<S>,
+        now: Instant,
+    ) -> Option<S> {
+        let back = self.settle_unit(reservation, outcome, now);
+        self.publish();
+        back
+    }
+
+    fn settle_unit(
         &mut self,
         reservation: Reservation,
         outcome: BuildOutcome<S>,
@@ -451,6 +533,7 @@ impl<S> ProcessPool<S> {
                 }
             }
         }
+        self.publish();
         surplus
     }
 
@@ -462,6 +545,7 @@ impl<S> ProcessPool<S> {
         for partition in &mut self.partitions {
             out.extend(partition.ready.drain(..).map(|ready| ready.slot));
         }
+        self.publish();
         out
     }
 

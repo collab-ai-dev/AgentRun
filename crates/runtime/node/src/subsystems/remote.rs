@@ -208,6 +208,8 @@ impl RemoteStore for NoRemote {
 #[derive(Clone, Debug)]
 pub struct RemoteChannel {
     socket: PathBuf,
+    /// The judgement of the process by its beats, where the node watches it.
+    health: Option<std::sync::Arc<crate::subsystems::RemoteHealth>>,
 }
 
 fn refused(what: &str, reason: impl Into<String>, retryable: bool) -> EngineError {
@@ -232,7 +234,37 @@ impl RemoteChannel {
     pub fn new(socket: impl Into<PathBuf>) -> Self {
         RemoteChannel {
             socket: socket.into(),
+            health: None,
         }
+    }
+
+    /// The same channel, refusing every exchange at once while `health` judges the process's
+    /// backings withdrawn.
+    #[must_use]
+    pub fn with_health(mut self, health: std::sync::Arc<crate::subsystems::RemoteHealth>) -> Self {
+        self.health = Some(health);
+        self
+    }
+
+    /// The judgement of the process by its beats, where the node watches it.
+    pub fn health(&self) -> Option<&crate::subsystems::RemoteHealth> {
+        self.health.as_deref()
+    }
+
+    /// Admits an exchange `what`: refused, retryably, while the process's backings are
+    /// withdrawn (hung or down), so nothing waits on a process that does not answer.
+    pub(crate) fn admit(&self, what: &str) -> Result<(), EngineError> {
+        if let Some(health) = &self.health {
+            let (judged, reason) = health.judged();
+            if judged.withdrawn() {
+                return Err(refused(
+                    what,
+                    format!("the remote process's backings are withdrawn: {reason}"),
+                    true,
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// The channel's socket.
@@ -241,6 +273,7 @@ impl RemoteChannel {
     }
 
     fn connect(&self, what: &str) -> Result<UnixStream, EngineError> {
+        self.admit(what)?;
         UnixStream::connect(&self.socket)
             .map_err(|error| refused(what, format!("the remote process is down: {error}"), true))
     }
@@ -909,9 +942,16 @@ impl RemoteChannel {
         }
     }
 
-    /// A watch of the remote process: a beat every 500 ms until the watch is dropped.
+    /// A watch of the remote process: a beat every 500 ms until the watch is dropped. A watch
+    /// is what judges the process, so it is dialed whatever the judgement.
     pub fn watch(&self) -> Result<RemoteWatch, EngineError> {
-        let mut stream = self.connect("a watch")?;
+        let mut stream = UnixStream::connect(&self.socket).map_err(|error| {
+            refused(
+                "a watch",
+                format!("the remote process is down: {error}"),
+                true,
+            )
+        })?;
         let frame = encode_frame(&wire::Request {
             version: Some(ContractVersion::REMOTE.into()),
             request: Some(wire::request::Request::Watch(wire::Watch {})),
@@ -927,7 +967,10 @@ impl RemoteChannel {
                 true,
             )
         })?;
-        Ok(RemoteWatch { stream })
+        Ok(RemoteWatch {
+            stream,
+            read: Vec::new(),
+        })
     }
 }
 
@@ -935,20 +978,93 @@ impl RemoteChannel {
 #[derive(Debug)]
 pub struct RemoteWatch {
     stream: UnixStream,
+    /// What was read of frames not yet whole.
+    read: Vec<u8>,
 }
 
 impl RemoteWatch {
     /// The next beat, within `bound`: a remote process that misses it is down.
     pub fn next(&mut self, bound: Duration) -> Result<wire::Status, EngineError> {
-        let answer =
-            RemoteChannel::read_answer(&mut self.stream, "a watch", Instant::now() + bound)?;
-        match answer.answer {
-            Some(wire::answer::Answer::Beat(status)) => Ok(status),
-            Some(wire::answer::Answer::Refused(refusal)) => {
-                Err(refused("a watch", refusal.reason, refusal.retryable))
+        self.beat_within(bound)?
+            .ok_or_else(|| refused("a watch", "the remote process missed its beat", true))
+    }
+
+    /// The next beat read within `bound`, none where none came. A beat cut across reads loses
+    /// nothing: what was read stays for the next call.
+    pub fn beat_within(&mut self, bound: Duration) -> Result<Option<wire::Status>, EngineError> {
+        let until = Instant::now() + bound;
+        loop {
+            if let Some(answer) = self.whole_frame()? {
+                return match answer.answer {
+                    Some(wire::answer::Answer::Beat(status)) => Ok(Some(status)),
+                    Some(wire::answer::Answer::Refused(refusal)) => {
+                        Err(refused("a watch", refusal.reason, refusal.retryable))
+                    }
+                    other => Err(refused("a watch", format!("answered {other:?}"), false)),
+                };
             }
-            other => Err(refused("a watch", format!("answered {other:?}"), false)),
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(None);
+            }
+            let _ = self.stream.set_read_timeout(Some(left));
+            let mut chunk = [0u8; 1024];
+            match self.stream.read(&mut chunk) {
+                Ok(0) => {
+                    return Err(refused(
+                        "a watch",
+                        "the remote process ended the watch",
+                        true,
+                    ));
+                }
+                Ok(read) => self.read.extend_from_slice(&chunk[..read]),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    return Ok(None);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => {
+                    return Err(refused(
+                        "a watch",
+                        format!("the watch failed: {error}"),
+                        true,
+                    ));
+                }
+            }
         }
+    }
+
+    /// The first whole frame read, decoded; none until one is whole.
+    fn whole_frame(&mut self) -> Result<Option<wire::Answer>, EngineError> {
+        let Some(header) = self
+            .read
+            .get(..FRAME_HEADER_BYTES)
+            .and_then(|header| <[u8; FRAME_HEADER_BYTES]>::try_from(header).ok())
+        else {
+            return Ok(None);
+        };
+        let length =
+            frame_length(header).map_err(|error| refused("a watch", error.to_string(), false))?;
+        let end = FRAME_HEADER_BYTES.saturating_add(length);
+        let Some(body) = self.read.get(FRAME_HEADER_BYTES..end) else {
+            return Ok(None);
+        };
+        let answer = wire::Answer::decode(body).map_err(|error| {
+            refused(
+                "a watch",
+                format!("an answer that does not decode: {error}"),
+                false,
+            )
+        })?;
+        self.read.drain(..end);
+        ContractVersion::REMOTE
+            .admit(answer.version.map(ContractVersion::from))
+            .map_err(|error| refused("a watch", error.to_string(), false))?;
+        Ok(Some(answer))
     }
 }
 

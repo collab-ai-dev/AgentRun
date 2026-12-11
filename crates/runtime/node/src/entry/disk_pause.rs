@@ -411,6 +411,7 @@ pub(crate) fn end_keeping_disks<D: Driver + 'static>(
         )?);
     }
     kp::kp_p3(&operation);
+    crate::entry::pause::release_servers(core, target.sandbox_id);
     if let Err(error) = place(&run.staging, &run.directory) {
         return Err(seal_failed(core, pausing, checkpointing, error)?);
     }
@@ -528,6 +529,11 @@ pub(crate) fn cold_boot_vm<D: Driver + 'static>(
     spec.size = row.record.size;
     spec.boot = row.record.boot_shape;
     spec.cpu_template = core.cpu_templates.pinned;
+    // The boot runs at the sandbox's class and limits, where its row keeps them.
+    if let Some(class) = row.record.class {
+        spec.priority = class;
+        spec.limits = row.record.limits();
+    }
     let saved = VmDescription::new(spec)
         .map_err(|error| not_started(EngineError::invalid(error.to_string())))?;
     // A NIC takes its slot's TAP queue and the hub, lent for the start; the start takes its VMM
@@ -596,10 +602,11 @@ pub(crate) fn cold_boot_vm<D: Driver + 'static>(
                 devices: Vec::new(),
                 deadline: boot.deadline,
                 process: process.id(),
+                steps: None,
             },
             kernel: template.kernel.as_ref(),
             boot_args: &template.boot_args,
-            boot_line: core.settings.boot_line(description.spec().priority),
+            boot_line: core.boot_line(description.spec().priority),
         },
     );
     let vm = match created {
@@ -639,7 +646,12 @@ pub(crate) fn cold_boot_vm<D: Driver + 'static>(
         gateway: core.network.gateway(),
     };
     let cancel = CancelFlag::new();
-    if let Err(error) = core.guest.wait_ready(&target, None, boot.deadline, &cancel) {
+    let expected =
+        crate::subsystems::ready_expectation(&description, core.driver.capabilities().backend);
+    if let Err(error) = core
+        .guest
+        .wait_ready(&target, None, &expected, boot.deadline, &cancel)
+    {
         let error = guest_failure(sandbox, error);
         return Err(end_after_failure(core, boot.operation, live, error));
     }

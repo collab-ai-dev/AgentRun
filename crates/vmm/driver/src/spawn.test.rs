@@ -24,7 +24,7 @@ fn a_listening_socket_ends_the_wait() {
             listener.accept().unwrap();
         })
     };
-    let stream = wait_for_api_socket(&path, Instant::now(), Duration::from_secs(5), || None);
+    let stream = wait_for_api_socket(&path, Instant::now(), Duration::from_secs(5), None, || None);
     assert!(stream.is_ok());
     binder.join().unwrap();
 }
@@ -34,7 +34,7 @@ fn an_exit_fails_the_wait_at_once_and_a_timeout_after_the_bound() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("api.sock");
     let started = Instant::now();
-    let error = wait_for_api_socket(&path, started, Duration::from_secs(30), || {
+    let error = wait_for_api_socket(&path, started, Duration::from_secs(30), None, || {
         Some(ExitStatus::Exited(1))
     })
     .unwrap_err();
@@ -44,7 +44,7 @@ fn an_exit_fails_the_wait_at_once_and_a_timeout_after_the_bound() {
 
     let started = Instant::now();
     let error =
-        wait_for_api_socket(&path, started, Duration::from_millis(30), || None).unwrap_err();
+        wait_for_api_socket(&path, started, Duration::from_millis(30), None, || None).unwrap_err();
     assert!(started.elapsed() >= Duration::from_millis(30));
     assert!(
         error.to_string().contains("did not listen within 30 ms"),
@@ -52,6 +52,63 @@ fn an_exit_fails_the_wait_at_once_and_a_timeout_after_the_bound() {
     );
     let waited = agentrun_error::ErrorExt::retry_after(&error).unwrap();
     assert!(waited >= Duration::from_millis(30));
+}
+
+/// Linux only: the exit descriptor and the inotify watch the wait sleeps on exist only there.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_exit_descriptor_and_the_bind_wake_the_wait() {
+    use std::os::fd::AsFd;
+    use std::os::unix::net::UnixStream as Pair;
+
+    // Part 1: a descriptor that turns readable stands in for the pidfd of a process that exits.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("api.sock");
+    let (exit, peer) = Pair::pair().unwrap();
+    let dropper = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(20));
+        drop(peer);
+    });
+    let started = Instant::now();
+    let error = wait_for_api_socket(
+        &path,
+        started,
+        Duration::from_secs(30),
+        Some(exit.as_fd()),
+        || None,
+    )
+    .unwrap_err();
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(
+        error
+            .to_string()
+            .contains("exited before its socket listened"),
+        "{error}"
+    );
+    dropper.join().unwrap();
+
+    // Part 2: with a quiet exit descriptor, a bind wakes the wait.
+    let path = dir.path().join("api-2.sock");
+    let (quiet, _held) = Pair::pair().unwrap();
+    let binder = {
+        let path = path.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            let listener = UnixListener::bind(&path).unwrap();
+            listener.accept().unwrap();
+        })
+    };
+    let started = Instant::now();
+    let stream = wait_for_api_socket(
+        &path,
+        started,
+        Duration::from_secs(30),
+        Some(quiet.as_fd()),
+        || None,
+    );
+    assert!(stream.is_ok());
+    assert!(started.elapsed() < Duration::from_secs(5));
+    binder.join().unwrap();
 }
 
 #[test]

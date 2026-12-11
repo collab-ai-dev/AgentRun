@@ -1,6 +1,7 @@
 //! The memory guard: a thread at nice -20 that waits on `memory.events` of the workload cgroup
 //! `user`, so it does not run until a charge reaches the limit, and then looks at most once a
-//! second. It judges the hard limit with the rules it shares with the sentry:
+//! second; while a rescue holds the limit up it looks once a second without an event, since
+//! letting go of memory raises none. It judges the hard limit with the rules it shares with the sentry:
 //!
 //! | The look finds | The guard |
 //! |---|---|
@@ -157,6 +158,12 @@ impl Guard {
     /// Whether `limit` is a rescue's raise.
     pub fn rescued(&self) -> bool {
         self.limit > self.base
+    }
+
+    /// Whether the guard looks again without an event: a churn count runs, or a rescue holds
+    /// the limit up and waits for the workload to let go.
+    pub fn looks_again(&self) -> bool {
+        self.counting() || self.rescued()
     }
 }
 
@@ -381,7 +388,7 @@ mod linux {
         let mut last_look: Option<Instant> = None;
         loop {
             let timeout = guard
-                .counting()
+                .looks_again()
                 .then(|| Timespec::try_from(LOOK_INTERVAL).ok())
                 .flatten();
             let mut fds = [PollFd::new(&files.events, PollFlags::PRI)];

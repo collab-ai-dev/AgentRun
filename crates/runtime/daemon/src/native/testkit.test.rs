@@ -200,6 +200,13 @@ impl HubKernel for FakeKernel {
         Ok(())
     }
 
+    fn epoch_sockets(
+        &self,
+        _range: agentrun_net::MarkRange,
+    ) -> Result<agentrun_net::EpochProof, BoxError> {
+        Ok(agentrun_net::EpochProof::default())
+    }
+
     fn root_elements(
         &self,
         table: &agentrun_net::nft::model::TableRef,

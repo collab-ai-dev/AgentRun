@@ -103,6 +103,15 @@ pub enum Error {
     },
 
     #[snafu(display(
+        "the agent's Ready does not show the guest its specification lays out: {reason}"
+    ))]
+    NotAsSpecified {
+        reason: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display(
         "the request's deadline passed; it may have taken effect: retry with the same key"
     ))]
     Deadline {
@@ -149,6 +158,7 @@ impl Error {
                 | Error::WireMismatch { .. }
                 | Error::Refused { .. }
                 | Error::SeedNotTaken { .. }
+                | Error::NotAsSpecified { .. }
         )
     }
 }
@@ -162,7 +172,9 @@ impl ErrorExt for Error {
             }
             Error::Deadline { .. } => StatusCode::Internal(InternalCode::RequestDeadlineExceeded),
             Error::Refused { refusal, .. } => StatusCode::Internal(refusal_code(refusal)),
-            Error::ForwardRefused { .. } => StatusCode::Internal(InternalCode::GuestNotReady),
+            Error::ForwardRefused { .. } | Error::NotAsSpecified { .. } => {
+                StatusCode::Internal(InternalCode::GuestNotReady)
+            }
             Error::SeedNotTaken { .. }
             | Error::Inconclusive { .. }
             | Error::VmmRefused { .. }

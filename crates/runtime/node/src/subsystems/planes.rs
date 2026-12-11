@@ -118,6 +118,17 @@ pub struct PolicyEvidence {
     pub digest: String,
 }
 
+/// What a VM of the native network is given: its NIC, and the guest link its cold boot's line
+/// names. Both are the same on every slot and node, so a checkpoint stays valid wherever it is
+/// restored.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeGuest {
+    /// The NIC: the guest's MAC, one queue pair (a slot's TAP has one queue).
+    pub nic: agentrun_vmm_ir::Nic,
+    /// The guest link.
+    pub network: agentrun_vmm_driver::GuestNetwork,
+}
+
 /// The native network as the lifecycle drives it: a slot's egress closes before a capture or a
 /// kill and opens again where the guest runs on; the network is handed to a started VM and
 /// released after its VMM exited.
@@ -131,13 +142,16 @@ pub trait NetworkPlane: Send + Sync {
     /// Releases the sandbox's network after its run ended.
     fn release(&self, sandbox: SandboxId) -> Result<(), BoxError>;
 
-    /// Queues an admission the node recorded open; nothing waits for it to be served.
+    /// Queues an admission the node recorded open; nothing waits for it to be served. Its
+    /// queueing never fails: an error is the kernel's refusal of the admission's binding or
+    /// gates, and the admission does not stand.
     fn admit(&self, _admission: &EgressAdmission) -> Result<(), BoxError> {
         Ok(())
     }
 
     /// Retires the admission of `sandbox` named by `mark` in `epoch`: its gates close and the
-    /// network process is told to stop serving it.
+    /// network process is told to stop serving it. An error is the kernel's refusal of the cut:
+    /// the admission stays closing.
     fn retire(&self, _sandbox: SandboxId, _epoch: u64, _mark: u32) -> Result<(), BoxError> {
         Ok(())
     }
@@ -178,6 +192,27 @@ pub trait NetworkPlane: Send + Sync {
     /// gateway. None on a node with no native network.
     fn gateway(&self) -> Option<std::net::IpAddr> {
         None
+    }
+
+    /// The NIC and guest link of a VM that binds a network. None on a node with no native
+    /// network: its VMs take no NIC.
+    fn native_guest(&self) -> Option<NativeGuest> {
+        None
+    }
+
+    /// The admissions of `epoch` retired and not yet said by the network process to be gone.
+    fn retiring_admissions(&self, _epoch: u64) -> usize {
+        0
+    }
+
+    /// The proof that nothing of the epoch of the node's mark `range` holds a socket: its TCP
+    /// connections cut, then what is left listed. A plane with no sockets of its own proves it
+    /// at once.
+    fn prove_epoch_retired(
+        &self,
+        _range: agentrun_net::MarkRange,
+    ) -> Result<agentrun_net::EpochProof, BoxError> {
+        Ok(agentrun_net::EpochProof::default())
     }
 
     /// Adds `entries` to the export table of the served admission `admission`, its images
@@ -355,6 +390,19 @@ pub trait MountPlane: Send + Sync {
     fn reattach(&self, sandbox: SandboxId) -> Result<(), BoxError>;
     /// Releases the sandbox's mount sessions after its run ended.
     fn release(&self, sandbox: SandboxId) -> Result<(), BoxError>;
+
+    /// Releases the live mounts' servers of a sandbox whose pause capture stopped its VM: each
+    /// server uploads what it holds and stops. The sandbox keeps its count, so a resume here
+    /// still finds room.
+    fn release_servers(&self, _sandbox: SandboxId) -> Result<(), BoxError> {
+        Ok(())
+    }
+
+    /// Starts again the node's daemon of each filesystem of the sandbox whose daemon ended
+    /// (one serves a single connection), before a run adds its devices again.
+    fn rebind_filesystems(&self, _sandbox: SandboxId) -> Result<(), BoxError> {
+        Ok(())
+    }
 
     /// Admits a start's or a take's mounts before anything is written, as what `start` may
     /// carry: each provider is registered and has room, which the sandbox holds until its

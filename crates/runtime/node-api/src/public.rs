@@ -12,7 +12,7 @@
 //! engine does not run yet answers `unsupported_combination`; an unknown action `501`.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agentrun_api::models as public;
 use agentrun_domain::IdempotencyKey;
@@ -23,6 +23,7 @@ use agentrun_node::{
     KillOutcome, LaneKind, LifecyclePolicy, Mutation, PatchRequest, PauseRequest, ResizeRequest,
     ResumeRequest, RollbackRequest, SandboxView, SnapshotRequest, StartSource,
 };
+use agentrun_node::{PHASES, PhaseLabel};
 use agentrun_node_store::NodeState;
 use agentrun_vmm_driver::Driver;
 use axum::Router;
@@ -247,6 +248,7 @@ async fn create_inner<D: Driver + 'static>(
     headers: &HeaderMap,
     body: &[u8],
 ) -> Result<Response> {
+    let entered = Instant::now();
     let tenant = shared.credentials.tenant(headers)?;
     let request: public::CreateSandboxRequest = decode(body, false)?;
     let wait = request
@@ -266,9 +268,13 @@ async fn create_inner<D: Driver + 'static>(
         shared.settings.native(),
     )?;
     let owner = shared.owner.clone();
-    let (mut record, sandbox) = shared
+    let submitted = Instant::now();
+    let request_took = submitted.saturating_duration_since(entered);
+    let (mut record, sandbox, dispatch_took, returned) = shared
         .run(LaneKind::Starts, move |engine| {
+            let dispatch_took = submitted.elapsed();
             let profile = crate::profiles::cover(engine, &mut start);
+            start.default_unbound();
             let taken = match &profile {
                 Some(profile) if start.take_first => {
                     crate::profiles::take_first(engine, &start, profile, wait)
@@ -280,7 +286,8 @@ async fn create_inner<D: Driver + 'static>(
                 None => engine.create_with_options(start.create, start.options)?,
             };
             let sandbox = outcome.sandbox.sandbox_id();
-            Ok((sandbox_answer(engine, &outcome.sandbox, &owner)?, sandbox))
+            let answer = sandbox_answer(engine, &outcome.sandbox, &owner)?;
+            Ok((answer, sandbox, dispatch_took, Instant::now()))
         })
         .await?;
     if let Some(tickets) = &shared.tickets {
@@ -292,6 +299,21 @@ async fn create_inner<D: Driver + 'static>(
     if let Ok(location) = HeaderValue::from_str(&format!("/v1/sandboxes/{sandbox}")) {
         response.headers_mut().insert(LOCATION, location);
     }
+    // The route's stages are phases of their own, outside the create's timeline.
+    let answer_took = returned.elapsed();
+    PHASES.observe(PhaseLabel::ApiCreateRequest, request_took);
+    PHASES.observe(PhaseLabel::ApiCreateDispatch, dispatch_took);
+    PHASES.observe(PhaseLabel::ApiCreateAnswer, answer_took);
+    let micros = |took: Duration| u64::try_from(took.as_micros()).unwrap_or(u64::MAX);
+    tracing::debug!(
+        target: "perf",
+        %sandbox,
+        request_us = micros(request_took),
+        dispatch_us = micros(dispatch_took),
+        answer_us = micros(answer_took),
+        total_us = micros(entered.elapsed()),
+        "the route's create"
+    );
     Ok(response)
 }
 
