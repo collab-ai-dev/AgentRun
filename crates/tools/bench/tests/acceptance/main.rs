@@ -12,19 +12,40 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 #![forbid(unsafe_code)]
 
+mod appimages;
+mod burst;
 mod cell;
 mod cli;
+mod dirty;
+mod epoch;
+mod fixtures;
+mod further;
 mod guest;
+mod health;
+mod hooks;
+mod images;
+mod isolation;
+mod levels;
 mod link;
+mod livemounts;
 mod node;
+mod overlays;
+mod paged;
+mod partial;
+mod pressure;
 mod r1;
 mod r2;
 mod raw;
+mod readrecord;
 mod real;
 mod rest;
 mod runner;
+mod selfcheck;
 mod slot;
 mod steps;
+mod stopped;
+mod trims;
+mod virtiofs;
 
 /// With `AGENTRUN_ACCEPTANCE_LOG` set (an env filter such as `info`), every process's log goes
 /// to the file beside the scoreboard.
@@ -66,6 +87,7 @@ fn main() {
     logs();
     let mut catalog = Vec::new();
     catalog.extend(r1::catalog());
+    catalog.extend(isolation::catalog());
     catalog.extend(r2::catalog());
     catalog.extend(rest::catalog());
     catalog.extend(cli::catalog());

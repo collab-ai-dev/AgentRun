@@ -125,25 +125,35 @@ fn watch_exit(process: &Arc<NodeProcess>, runtime: &Handle) -> io::Result<()> {
         .map_err(io::Error::from)?;
     runtime.spawn(async move {
         let _ = fd.readable().await;
-        let status = rustix::process::waitid(
-            rustix::process::WaitId::PidFd(fd.get_ref().as_fd()),
-            rustix::process::WaitIdOptions::EXITED,
-        )
-        .ok()
-        .flatten()
-        .and_then(|status| {
-            status
-                .exit_status()
-                .map(agentrun_vmm_driver::ExitStatus::Exited)
-                .or_else(|| {
-                    status
-                        .terminating_signal()
-                        .map(agentrun_vmm_driver::ExitStatus::Signaled)
-                })
-        });
+        // The reap is a blocking call even once the pidfd is readable (the kernel's release of
+        // the task): it runs on a blocking thread, never on a runtime worker.
+        let pidfd = fd.into_inner();
+        let status = tokio::task::spawn_blocking(move || reap(pidfd.as_fd()))
+            .await
+            .ok()
+            .flatten();
         watched.fire(status);
     });
     Ok(())
+}
+
+/// Reaps the process of `pidfd`: its status, or none where it is no child of this process (an
+/// adopted VMM) or was reaped already.
+#[cfg(target_os = "linux")]
+fn reap(pidfd: BorrowedFd<'_>) -> Option<agentrun_vmm_driver::ExitStatus> {
+    let status = rustix::process::waitid(
+        rustix::process::WaitId::PidFd(pidfd),
+        rustix::process::WaitIdOptions::EXITED,
+    )
+    .ok()??;
+    status
+        .exit_status()
+        .map(agentrun_vmm_driver::ExitStatus::Exited)
+        .or_else(|| {
+            status
+                .terminating_signal()
+                .map(agentrun_vmm_driver::ExitStatus::Signaled)
+        })
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -410,8 +420,13 @@ impl NodeHost {
             };
         let socket = run_dir.vmm_dir().join(API_SOCKET);
         let watch = process.exit();
-        let waited =
-            wait_for_api_socket(&socket, started, self.config.api_ready, || watch.status());
+        let waited = wait_for_api_socket(
+            &socket,
+            started,
+            self.config.api_ready,
+            process.exit_fd(),
+            || watch.status(),
+        );
         if let Err(error) = waited {
             let diagnostics = SpawnDiagnostics::collect(
                 pid,
@@ -664,15 +679,19 @@ impl VmmHost for NodeHost {
         let stocked = request.tap_queues.is_empty()
             && request.shape.network == JailNetwork::Isolated
             && request.chain_dir.is_none();
-        if stocked
-            && let Take::Slot(mut slot) = self.pool.lock().take(request.shape, Instant::now())
-        {
-            if slot.process.exit().status().is_none() {
-                let _ = fs::remove_file(slot.run_dir.pool_marker());
-                slot.pooled = true;
-                return Ok(slot);
+        if stocked {
+            if let Take::Slot(mut slot) = self.pool.lock().take(request.shape, Instant::now()) {
+                if slot.process.exit().status().is_none() {
+                    let _ = fs::remove_file(slot.run_dir.pool_marker());
+                    slot.pooled = true;
+                    return Ok(slot);
+                }
+                end_units(vec![slot]);
             }
-            end_units(vec![slot]);
+        } else {
+            // A start the stock cannot serve (TAP queues, a jailed shape, a chain directory of
+            // its own) is a miss of its shape all the same.
+            self.pool.lock().unserved(request.shape);
         }
         self.spawn(
             request.shape,
@@ -803,6 +822,14 @@ impl VmmHost for NodeHost {
             ended += 1;
         }
         Ok(ended)
+    }
+
+    fn begin_hot_work(&self) {
+        self.pool.lock().begin_hot_work();
+    }
+
+    fn end_hot_work(&self) {
+        self.pool.lock().end_hot_work(Instant::now());
     }
 
     fn start_refill(&self) -> Result<(), DriverError> {

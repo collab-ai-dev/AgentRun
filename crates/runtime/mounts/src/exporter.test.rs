@@ -120,12 +120,106 @@ fn a_manifest_of_another_session_is_not_the_session_s() {
         socket: exporter.socket(&other.id).unwrap(),
         shared_dir: host(dir.path()),
     };
+    // Two sessions whose names share their first digits: the files are the other's.
     std::fs::write(
-        dir.path().join(format!("{}.json", mine.id)),
+        exporter.file(&mine.id, "json"),
         serde_json::to_vec(&manifest).unwrap(),
     )
     .unwrap();
     assert!(exporter.manifest(&mine.id).is_none());
+    // A stop leaves them, and an acquire is refused.
+    exporter.stop(&mine.id).unwrap();
+    assert!(exporter.file(&mine.id, "json").exists());
+    let error = exporter
+        .start(
+            &mine.id,
+            &host(dir.path()),
+            MountAccess::ReadOnly,
+            CachePreset::SharedConservative,
+            Instant::now() + Duration::from_secs(1),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(error, crate::error::MountError::Conflict { .. }),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn a_daemon_s_files_are_named_by_the_first_digits_of_its_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let exporter = Exporter::new("/nonexistent/virtiofsd".into(), dir.path().to_path_buf());
+    let record = session(
+        dir.path(),
+        MountAccess::ReadOnly,
+        CachePreset::SharedConservative,
+    );
+    let socket = exporter.socket(&record.id).unwrap();
+    let name = socket
+        .as_path()
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let full = record.id.to_string();
+    let (kind, digits) = full.split_once('-').unwrap();
+    assert_eq!(
+        name,
+        format!("{kind}-{}.sock", &digits[..super::NAME_DIGITS])
+    );
+    assert_eq!(name.len(), super::SOCKET_NAME_BYTES);
+    assert_eq!(
+        exporter
+            .file(&record.id, "json")
+            .file_name()
+            .unwrap()
+            .to_string_lossy(),
+        format!("{kind}-{}.json", &digits[..super::NAME_DIGITS])
+    );
+    assert_eq!(
+        exporter.socket_path_bytes(),
+        socket.as_path().as_os_str().len()
+    );
+}
+
+#[test]
+fn a_socket_path_past_a_unix_socket_s_bound_is_refused_before_a_daemon_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    let record = session(
+        dir.path(),
+        MountAccess::ReadOnly,
+        CachePreset::SharedConservative,
+    );
+    let at = |bytes: usize| {
+        // A directory whose daemon socket's path is `bytes` long.
+        let base = dir.path().as_os_str().len() + 1;
+        let pad = bytes - base - 1 - super::SOCKET_NAME_BYTES;
+        Exporter::new(
+            "/nonexistent/virtiofsd".into(),
+            dir.path().join("d".repeat(pad)),
+        )
+    };
+    let fits = at(107);
+    assert_eq!(fits.socket_path_bytes(), 107);
+    assert!(fits.socket(&record.id).is_ok());
+    let past = at(108);
+    let error = past.socket(&record.id).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            crate::error::MountError::SocketPath {
+                bytes: 108,
+                most: 107,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    assert!(
+        agentrun_error::ErrorExt::status_code(&error)
+            == agentrun_error::StatusCode::Internal(agentrun_error::InternalCode::NodeInfeasible)
+    );
+    assert!(!past.dir().exists(), "nothing is created");
 }
 
 #[test]

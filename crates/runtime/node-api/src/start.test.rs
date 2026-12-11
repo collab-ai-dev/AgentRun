@@ -451,15 +451,48 @@ fn a_public_create_binds_its_network_and_mounts_and_tries_warm_stock_first() {
     let mount = json!({
         "name": "data",
         "guest_path": "/data",
-        "source": {"kind": "ephemeral", "size_bytes": 67_108_864},
+        "source": {"kind": "ephemeral", "size_bytes": 67_108_864, "fs": "ext4"},
+        "snapshot_policy": "excluded"
+    });
+    // A scratch disk alone names no capture policy.
+    let scratch =
+        request(json!({"source": {"kind": "boot", "template": "t"}, "mounts": [mount.clone()]}));
+    let live =
+        super::public_live_mounts(scratch.mounts.as_ref(), scratch.live_fs.as_ref()).unwrap();
+    assert_eq!(live.mounts.len(), 1);
+    assert!(live.live_fs.is_none());
+    let policy = json!({"delivery": "nfs", "capture": "detach_on_pause"});
+    let scratch_with_policy = request(json!({
+        "source": {"kind": "boot", "template": "t"},
+        "mounts": [mount.clone()],
+        "live_fs": policy.clone(),
+    }));
+    assert!(matches!(
+        public_start(&scratch_with_policy, sandbox, digest, MAX, false),
+        Err(NodeApiError::Invalid { .. })
+    ));
+    // A provider's volume names one.
+    let volume = json!({
+        "name": "vol",
+        "guest_path": "/vol",
+        "source": {
+            "kind": "provider", "provider": "fs", "volume": "v1", "access": "exclusive"
+        },
         "snapshot_policy": "excluded"
     });
     let unpaired =
-        request(json!({"source": {"kind": "boot", "template": "t"}, "mounts": [mount.clone()]}));
+        request(json!({"source": {"kind": "boot", "template": "t"}, "mounts": [volume.clone()]}));
     assert!(matches!(
         public_start(&unpaired, sandbox, digest, MAX, false),
         Err(NodeApiError::Invalid { .. })
     ));
+    let paired = request(json!({
+        "source": {"kind": "boot", "template": "t"},
+        "mounts": [volume],
+        "live_fs": policy,
+    }));
+    let live = super::public_live_mounts(paired.mounts.as_ref(), paired.live_fs.as_ref()).unwrap();
+    assert_eq!(live.live_fs, Some(LiveFsCapture::DetachOnPause));
 }
 
 #[test]
@@ -490,6 +523,7 @@ fn a_native_start_binds_its_network_in_the_catalog_under_its_effective_digest() 
     let native = Native {
         enabled: true,
         catalog: Some(catalog.clone()),
+        default: None,
     };
     let start = workload_start(
         &workload(|_| {}),
@@ -610,4 +644,69 @@ fn a_restore_s_specification_carries_its_toolkit_mounts_and_exports() {
     );
     assert!(start.check(std::iter::empty()).is_ok());
     assert!(restored_toolkits(None, None, None).is_empty());
+}
+
+#[test]
+fn a_public_create_that_names_no_network_takes_the_node_default() {
+    let catalog = PolicyCatalog::in_memory();
+    let policy = json!({
+        "allow": {"mode": "rules", "rules": [{"transport": "tcp", "cidrs": ["203.0.113.0/24"]}]},
+        "deny": []
+    });
+    let native = Native {
+        enabled: true,
+        catalog: Some(catalog.clone()),
+        default: Some(std::sync::Arc::new(default_network(Some(&policy)).unwrap())),
+    };
+    let unnamed: public::CreateSandboxRequest =
+        serde_json::from_value(json!({"source": {"kind": "boot", "template": "t"}})).unwrap();
+    let mut start = public_start(
+        &unnamed,
+        attempt().sandbox,
+        attempt().digest,
+        MAX,
+        native.clone(),
+    )
+    .unwrap();
+    // Bound only once no covering profile gave one.
+    assert!(start.options.network.is_none());
+    start.default_unbound();
+    let digest = start.options.network.clone().unwrap().policy_digest;
+    let bound = catalog.binding(&digest).unwrap();
+    assert!(bound.inspected, "the default inspects HTTP and TLS names");
+    assert_eq!(bound.restrictions.len(), 1);
+    // A create that names a network keeps its own.
+    let named: public::CreateSandboxRequest = serde_json::from_value(json!({
+        "source": {"kind": "boot", "template": "t"},
+        "network": {
+            "egress_mode": "native",
+            "adapter_profile_version": 1,
+            "inspection": "packet",
+            "policy": {"restrictions": []}
+        }
+    }))
+    .unwrap();
+    let mut own = public_start(&named, attempt().sandbox, attempt().digest, MAX, native).unwrap();
+    let kept = own.options.network.clone();
+    own.default_unbound();
+    assert_eq!(own.options.network, kept);
+    assert_ne!(kept.unwrap().policy_digest, digest);
+    // No policy is an empty selection; a table that is no policy document is refused.
+    let empty = default_network(None).unwrap();
+    assert!(empty.policy.inline.is_none() && empty.policy.restrictions.is_empty());
+    assert_eq!(
+        empty.inspection,
+        public::NetworkInspectionProfile::HttpTlsSni
+    );
+    assert!(default_network(Some(&json!({"rules": []}))).is_err());
+    // A node with no native network has no default.
+    let mut bare = crate::settings::NodeApiSettings::default();
+    bare.set_default_network(Some(&policy)).unwrap();
+    assert!(bare.default_network.is_none());
+    let mut native_node = crate::settings::NodeApiSettings {
+        native_network: true,
+        ..crate::settings::NodeApiSettings::default()
+    };
+    native_node.set_default_network(None).unwrap();
+    assert!(native_node.default_network.is_some());
 }

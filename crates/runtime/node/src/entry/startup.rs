@@ -195,7 +195,7 @@ fn wire_budget(budget: Duration) -> u32 {
 
 /// The bound of a reclaim request of `steps` steps of `budget` each: every step, and one budget
 /// more for the exchange itself.
-fn reclaim_bound(budget: Duration, steps: usize) -> Duration {
+pub(crate) fn reclaim_bound(budget: Duration, steps: usize) -> Duration {
     budget.saturating_mul(u32::try_from(steps).unwrap_or(u32::MAX).saturating_add(1))
 }
 
@@ -432,6 +432,17 @@ impl<D: Driver + 'static> Engine<D> {
     /// settled, trimmed and shed, captured with its `before_checkpoint` hook run, then ended. A build during another build
     /// of the template is refused, retryable; an aborting hook fails the build.
     pub fn build_startup(&self, template: &str, size: Size) -> Result<StartupCheckpoint> {
+        self.build_startup_under(template, size, None)
+    }
+
+    /// Builds the startup checkpoint of `template` at `size`, its build sandbox bound to
+    /// `network` (the node's default network on a node that runs one).
+    pub fn build_startup_under(
+        &self,
+        template: &str,
+        size: Size,
+        network: Option<crate::NetworkBinding>,
+    ) -> Result<StartupCheckpoint> {
         let core = &self.core;
         core.check_alive()?;
         if core.assembly.resolve_template(template).is_err() {
@@ -475,6 +486,7 @@ impl<D: Driver + 'static> Engine<D> {
             request,
             StartOptions {
                 role: Some(SandboxRole::Build),
+                network,
                 ..StartOptions::default()
             },
         )?;

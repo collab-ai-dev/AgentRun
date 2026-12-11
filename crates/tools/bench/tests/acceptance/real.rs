@@ -38,8 +38,11 @@
 //!   `/var/lib/agentrun-acceptance`: a disk, outside the temporary directories a unit makes
 //!   private);
 //! - `AGENTRUN_ACCEPTANCE_LOGS`: where each process's log is kept (default `<dir>/acceptance-logs`);
-//! - `AGENTRUN_ACCEPTANCE_DAEMON_LOG`: the processes' log filter (default `info`);
+//! - `AGENTRUN_ACCEPTANCE_DAEMON_LOG`: the processes' log filter (default [`DAEMON_LOG`]: the
+//!   local storage's debug lines, which name each restore's memory run plan);
 //! - `AGENTRUN_ACCEPTANCE_POOL`: the VMM process pool's depth (default 0: every VMM hosts a VM);
+//! - `AGENTRUN_ACCEPTANCE_READY_LEAVES`, `AGENTRUN_ACCEPTANCE_SLOT_POOL`: the node's ready cgroup
+//!   leaves and slot stock, raised toward a production node's (defaults 8 and 16);
 //! - `AGENTRUN_ACCEPTANCE_MEM_MIB`: the machine's default guest memory (default 512);
 //! - `AGENTRUN_ACCEPTANCE_SNAPSHOT_MODE`: the node file's `snapshot.mode` (default: the backend's);
 //! - `AGENTRUN_ACCEPTANCE_CPU_TEMPLATES`: `<file>[,<file>...]`, the CPU template catalog every
@@ -61,6 +64,10 @@ use std::time::{Duration, Instant};
 use agentrun_identity::BackendId;
 use parking_lot::{Condvar, Mutex};
 
+/// The processes' default log filter: the local storage's debug lines name each restore's memory
+/// run plan, which a scenario reads.
+pub const DAEMON_LOG: &str = "info,agentrun_node::subsystems::local=debug";
+
 /// The prefix of the answer of a scenario that runs on the simulated backend only.
 pub const SIM_ONLY: &str = "simulated backend only: ";
 
@@ -71,6 +78,13 @@ pub const REAL_ONLY: &str = "a real backend only: ";
 /// The prefix of the answer of a scenario a real backend runs only on a host of more logical
 /// CPUs than this one has.
 pub const NEEDS_HOST: &str = "a larger host only: ";
+
+/// The prefix of the answer of a scenario another backend runs: this one has no means for it.
+pub const OTHER_BACKEND: &str = "another backend only: ";
+
+/// The prefix of the answer of a scenario that needs a node built with its kill points' symbols
+/// (a debug or symbol-carrying build): a stripped node has no function to break at.
+pub const NEEDS_KILL_POINTS: &str = "a node built with its kill points' symbols only: ";
 
 /// The backend a run's nodes run over.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,6 +154,15 @@ pub fn needs_sim(why: &str) -> Result<(), String> {
     }
 }
 
+/// Answers a scenario on a backend of `refused` as one another backend runs, saying why.
+pub fn refused_on(refused: &[Backend], why: &str) -> Result<(), String> {
+    if refused.contains(&backend()) {
+        Err(format!("{OTHER_BACKEND}{why}"))
+    } else {
+        Ok(())
+    }
+}
+
 /// Answers a scenario that needs a real backend's guest on the simulated backend, saying why.
 pub fn needs_real(why: &str) -> Result<(), String> {
     if is_real() {
@@ -177,6 +200,10 @@ pub struct Kit {
     pub daemon_log: String,
     pub pool: u32,
     pub mem_mib: u32,
+    /// The node's ready cgroup leaves.
+    pub ready_leaves: u32,
+    /// The node's slot stock.
+    pub slot_pool: u32,
 }
 
 fn path_var(name: &str) -> Result<PathBuf, String> {
@@ -234,9 +261,11 @@ fn read_kit() -> Result<Kit, String> {
         dir,
         logs,
         daemon_log: std::env::var("AGENTRUN_ACCEPTANCE_DAEMON_LOG")
-            .unwrap_or_else(|_| "info".to_owned()),
+            .unwrap_or_else(|_| DAEMON_LOG.to_owned()),
         pool: number("AGENTRUN_ACCEPTANCE_POOL", 0),
         mem_mib: number("AGENTRUN_ACCEPTANCE_MEM_MIB", 512),
+        ready_leaves: number("AGENTRUN_ACCEPTANCE_READY_LEAVES", 8),
+        slot_pool: number("AGENTRUN_ACCEPTANCE_SLOT_POOL", 16),
     })
 }
 
@@ -244,6 +273,12 @@ fn read_kit() -> Result<Kit, String> {
 pub fn kit() -> Result<&'static Kit, String> {
     static KIT: OnceLock<Result<Kit, String>> = OnceLock::new();
     KIT.get_or_init(read_kit).as_ref().map_err(Clone::clone)
+}
+
+/// The transit pool of plane `plane`: a /18 of `10.128.0.0/12`, four to a /16, which holds 8,192
+/// /31 generations, so a pool and its slots never wait on a released generation's reuse delay.
+pub fn plane_transit(plane: u32) -> String {
+    format!("10.{}.{}.0/18", 128 + plane / 4, (plane % 4) * 64)
 }
 
 /// The marks of plane `plane`, as a node file names them: 4,096 marks of its own.
@@ -293,7 +328,7 @@ default_mem_mib = {mem}
 [pool.process]
 low_watermark = {pool}
 high_watermark = {pool}
-ready_leaves = 8
+ready_leaves = {ready_leaves}
 
 [pool.ublk]
 high_watermark = 32
@@ -307,7 +342,7 @@ low_watermark = 0
 
 [pool.slot]
 low_watermark = 0
-high_watermark = 16
+high_watermark = {slot_pool}
 
 [admission]
 max_network_slots = 64
@@ -315,7 +350,7 @@ max_network_slots = 64
 [network.native]
 enabled = true
 guest_profile = "ipv4-only"
-ipv4_cidr = "10.{octet}.0.0/24"
+ipv4_cidr = "{transit}"
 net_uid = {net_uid}
 control_uid = 0
 marks = "{marks}"
@@ -333,7 +368,9 @@ remote_rootfs = {{ manifest_path = "{manifest}" }}
         mem = kit.mem_mib,
         manifest = kit.root_manifest.display(),
         net_uid = net_uid(node)?,
-        octet = 40 + index,
+        transit = plane_transit(index),
+        ready_leaves = kit.ready_leaves,
+        slot_pool = kit.slot_pool,
         marks = plane_marks(index),
         root = root.display(),
         snapshot = match (backend, std::env::var("AGENTRUN_ACCEPTANCE_SNAPSHOT_MODE")) {
@@ -816,23 +853,127 @@ pub fn reached_at_start(name: &str) -> bool {
     name == "AD1"
 }
 
+/// Why no kill point can be armed in the run's nodes, probed once: a node binary stripped of
+/// its symbols has no kill point function to break at. None where the binary carries them, and
+/// on the simulated backend.
+pub fn kill_points_unarmable() -> Option<String> {
+    static PROBED: OnceLock<Option<String>> = OnceLock::new();
+    PROBED
+        .get_or_init(|| {
+            if !is_real() {
+                return None;
+            }
+            let binary = match kit() {
+                Ok(kit) => kit.agentrund.clone(),
+                Err(error) => return Some(format!("{NEEDS_KILL_POINTS}{error}")),
+            };
+            // The mangled path of the kill points' module.
+            const MARK: &[u8] = b"13agentrun_node2kp";
+            match std::fs::read(&binary) {
+                Ok(bytes) if bytes.windows(MARK.len()).any(|w| w == MARK) => None,
+                Ok(_) => Some(format!(
+                    "{NEEDS_KILL_POINTS}{} carries no kill point symbol (a stripped release build)",
+                    binary.display()
+                )),
+                Err(error) => Some(format!(
+                    "{NEEDS_KILL_POINTS}{} is not readable: {error}",
+                    binary.display()
+                )),
+            }
+        })
+        .clone()
+}
+
 #[derive(Debug, Default)]
 struct Held {
     armed: bool,
     held: bool,
     ended: bool,
+    /// The breakpoint's address, as gdb printed it.
+    address: Option<u64>,
 }
 
-/// A kill point's debugger, ended with the last handle of its kill point.
+/// A kill point's debugger, ended with the last handle of its kill point: `SIGTERM`, on which
+/// gdb detaches and takes its breakpoint out, and a `SIGKILL` only after 10 s.
 #[derive(Debug, Default)]
-struct Debugger(Mutex<Option<Child>>);
+struct Debugger {
+    gdb: Mutex<Option<Child>>,
+    /// The process debugged and the breakpoint's address there.
+    target: Mutex<Option<(u32, Arc<HeldSignal>)>>,
+}
+
+/// A kill point's held state and the condition its waiters sleep on.
+type HeldSignal = (Mutex<Held>, Condvar);
+
+impl Debugger {
+    /// Ends the debugger and checks the process it leaves: one that still runs is traced by no
+    /// one and holds no trap at the breakpoint's address.
+    fn end(&self) -> Result<(), String> {
+        let Some(mut gdb) = self.gdb.lock().take() else {
+            return Ok(());
+        };
+        if gdb.try_wait().ok().flatten().is_none() {
+            if let Some(pid) = rustix::process::Pid::from_raw(gdb.id() as i32) {
+                let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+            }
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while gdb.try_wait().ok().flatten().is_none() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if gdb.try_wait().ok().flatten().is_none() {
+                let _ = gdb.kill();
+            }
+        }
+        let _ = gdb.wait();
+        let Some((pid, state)) = self.target.lock().take() else {
+            return Ok(());
+        };
+        let address = state.0.lock().address;
+        left_clean(pid, address)
+    }
+}
 
 impl Drop for Debugger {
     fn drop(&mut self) {
-        if let Some(mut gdb) = self.0.lock().take() {
-            let _ = gdb.kill();
-            let _ = gdb.wait();
+        if let Err(error) = self.end() {
+            eprintln!("a kill point's debugger left its process unclean: {error}");
         }
+    }
+}
+
+/// Whether process `pid`, where it still runs, is traced by no one and holds no trap (`int3`)
+/// at `address`. A zombie or a process gone has no memory to read and passes.
+fn left_clean(pid: u32, address: Option<u64>) -> Result<(), String> {
+    let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {
+        return Ok(());
+    };
+    let field = |name: &str| {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix(name))
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    if field("State:").starts_with('Z') || field("State:").starts_with('X') {
+        return Ok(());
+    }
+    let tracer = field("TracerPid:");
+    if tracer != "0" {
+        return Err(format!("process {pid} is still traced by {tracer}"));
+    }
+    let Some(address) = address else {
+        return Ok(());
+    };
+    let Ok(memory) = std::fs::File::open(format!("/proc/{pid}/mem")) else {
+        return Ok(());
+    };
+    let mut byte = [0u8; 1];
+    match std::os::unix::fs::FileExt::read_at(&memory, &mut byte, address) {
+        Ok(1) if byte[0] == 0xcc => Err(format!(
+            "process {pid} still holds a trap at 0x{address:x}: it dies of SIGTRAP when a thread reaches it"
+        )),
+        _ => Ok(()),
     }
 }
 
@@ -842,7 +983,9 @@ impl Drop for Debugger {
 #[derive(Clone, Debug)]
 pub struct KillPoint {
     name: &'static str,
-    state: Arc<(Mutex<Held>, Condvar)>,
+    /// The function the breakpoint is set on.
+    symbol: String,
+    state: Arc<HeldSignal>,
     gdb: Arc<Debugger>,
 }
 
@@ -851,6 +994,7 @@ impl KillPoint {
     fn new(name: &'static str) -> KillPoint {
         KillPoint {
             name,
+            symbol: kill_point_symbol(name),
             state: Arc::default(),
             gdb: Arc::default(),
         }
@@ -859,9 +1003,33 @@ impl KillPoint {
     /// Arms kill point `name` in running process `pid`; answers once the breakpoint is set and
     /// the process runs again.
     pub fn arm(pid: u32, name: &'static str, log: &Path) -> Result<KillPoint, String> {
+        if let Some(why) = kill_points_unarmable() {
+            return Err(why);
+        }
         let point = KillPoint::new(name);
         point.attach(pid, log, false)?;
         Ok(point)
+    }
+
+    /// Arms a breakpoint named `name` at any function `symbol` of running process `pid` (a
+    /// VMM's or a remote process's, which have no kill point of their own): the process dies
+    /// when a thread reaches it.
+    pub fn arm_at(
+        pid: u32,
+        name: &'static str,
+        symbol: &str,
+        log: &Path,
+    ) -> Result<KillPoint, String> {
+        let mut point = KillPoint::new(name);
+        point.symbol = symbol.to_owned();
+        point.attach(pid, log, false)?;
+        Ok(point)
+    }
+
+    /// Takes the breakpoint out and ends the debugger, answering whether the process it leaves
+    /// runs clean: traced by no one, with no trap left at the point.
+    pub fn disarm(&self) -> Result<(), String> {
+        self.gdb.end()
     }
 
     /// Attaches the debugger to process `pid` with the breakpoint set, and lets the process go
@@ -869,7 +1037,7 @@ impl KillPoint {
     /// (`stopped`) with `SIGCONT`, the breakpoint pending until the `exec` loads the daemon.
     fn attach(&self, pid: u32, log: &Path, stopped: bool) -> Result<(), String> {
         let name = self.name;
-        let symbol = kill_point_symbol(name);
+        let symbol = self.symbol.clone();
         let mut command = Command::new("gdb");
         command
             .args(["-nx", "-batch", "-p", &pid.to_string()])
@@ -931,6 +1099,11 @@ impl KillPoint {
                     // gdb prints the breakpoint's address once it is set (or that it is pending
                     // until the daemon's binary loads), then continues the process (a batch run
                     // does not always say `Continuing.`).
+                    if let Some(rest) = line.strip_prefix("Breakpoint 1 at 0x") {
+                        let hex: String =
+                            rest.chars().take_while(char::is_ascii_hexdigit).collect();
+                        held.address = u64::from_str_radix(&hex, 16).ok();
+                    }
                     if line.starts_with("Breakpoint 1 at")
                         || (line.starts_with("Breakpoint 1 (") && line.contains("pending"))
                         || line.starts_with("Continuing")
@@ -947,7 +1120,8 @@ impl KillPoint {
                 changed.notify_all();
             });
         }
-        *self.gdb.0.lock() = Some(child);
+        *self.gdb.gdb.lock() = Some(child);
+        *self.gdb.target.lock() = Some((pid, Arc::clone(&self.state)));
         let armed = {
             let (held, changed) = &*self.state;
             let deadline = Instant::now() + Duration::from_secs(120);
@@ -1174,8 +1348,14 @@ impl RealHost {
             .collect()
     }
 
-    fn leaf_procs(&self, vmm: BackendId) -> Vec<i32> {
-        procs(&self.cgroup.join("vms").join(vmm.to_string()))
+    /// The VMM's cgroup leaf: `<cgroup>/vms/<backend_id>`.
+    pub fn leaf(&self, vmm: BackendId) -> PathBuf {
+        self.cgroup.join("vms").join(vmm.to_string())
+    }
+
+    /// The processes of the VMM's leaf.
+    pub fn leaf_procs(&self, vmm: BackendId) -> Vec<i32> {
+        procs(&self.leaf(vmm))
     }
 
     /// `SIGSTOP`s the VMM.

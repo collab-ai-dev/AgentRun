@@ -33,12 +33,42 @@ use parking_lot::Mutex;
 /// What a scenario answers: `Err` names the first expectation it found broken.
 pub type Outcome = Result<(), String>;
 
+/// What a roll-up answers: `Ok` passes with a note the scoreboard keeps, `Err` names what broke.
+pub type Summary = Result<String, String>;
+
+/// What a roll-up reads of the run: every other scenario's verdict, and the catalog's IDs and
+/// releases.
+pub struct Run<'a> {
+    pub verdicts: &'a [Verdict],
+    pub catalog: &'a [(&'static str, &'static str)],
+}
+
+impl Run<'_> {
+    /// The verdict of scenario `id`, where it ran in this run.
+    pub fn verdict(&self, id: &str) -> Option<&Verdict> {
+        self.verdicts.iter().find(|verdict| verdict.id == id)
+    }
+}
+
+/// The statuses of a scenario this run did not admit: it reported why, and is no failure.
+pub const NOT_ADMITTED: [&str; 7] = [
+    "needs-linux",
+    "needs-host",
+    "sim-only",
+    "unbuilt",
+    "needs-backend",
+    "needs-symbols",
+    "not-admitted",
+];
+
 /// How a scenario is run.
 pub enum Kind {
     /// Runs on this host.
     Run(fn() -> Outcome),
     /// Needs a Linux/KVM host: what a mock here would not test of ours.
     NeedsLinux(&'static str),
+    /// A roll-up: runs after every other scenario of the run, over their verdicts.
+    After(fn(&Run<'_>) -> Summary),
     /// Runs here once the part of the product it checks is built; the reason names its issue.
     /// Every scenario of the catalog runs today; the kind stays for the next one that cannot.
     #[allow(dead_code)]
@@ -73,6 +103,22 @@ impl Scenario {
             title,
             kind: Kind::Run(body),
             bound: Duration::from_secs(180),
+        }
+    }
+
+    /// A roll-up of other scenarios' verdicts, run after them.
+    pub const fn after(
+        id: &'static str,
+        release: &'static str,
+        title: &'static str,
+        body: fn(&Run<'_>) -> Summary,
+    ) -> Scenario {
+        Scenario {
+            id,
+            release,
+            title,
+            kind: Kind::After(body),
+            bound: Duration::ZERO,
         }
     }
 
@@ -291,6 +337,13 @@ fn run_one(scenario: &Scenario, body: fn() -> Outcome, slot: u32) -> (Verdict, b
                 "needs-host",
                 reason[crate::real::NEEDS_HOST.len()..].to_owned(),
             ),
+            Ok(Ok(Err(reason))) if reason.starts_with(crate::real::OTHER_BACKEND) => (
+                "needs-backend",
+                reason[crate::real::OTHER_BACKEND.len()..].to_owned(),
+            ),
+            Ok(Ok(Err(reason))) if reason.contains(crate::real::NEEDS_KILL_POINTS) => {
+                ("needs-symbols", reason)
+            }
             Ok(Ok(Err(reason))) => ("fail", reason),
             Ok(Err(panic)) => ("fail", format!("panicked: {}", message(&*panic))),
             Err(_) => {
@@ -317,6 +370,29 @@ fn run_one(scenario: &Scenario, body: fn() -> Outcome, slot: u32) -> (Verdict, b
     (verdict, hung)
 }
 
+/// The prefix of a roll-up's answer where none of its parts could run in this run.
+pub const NOT_ADMITTED_PREFIX: &str = "not admitted: ";
+
+fn print_verdict(verdict: &Verdict) {
+    let shown = match verdict.status {
+        "pass" if verdict.reason.is_empty() => "ok".to_owned(),
+        "pass" => format!("ok ({})", verdict.reason),
+        "fail" => "FAILED".to_owned(),
+        "sim-only" => format!("ignored, simulated backend only: {}", verdict.reason),
+        "unbuilt" => format!("ignored, not built yet: {}", verdict.reason),
+        "needs-host" => format!("ignored, needs a larger host: {}", verdict.reason),
+        "needs-backend" => format!("ignored, needs another backend: {}", verdict.reason),
+        "needs-symbols" => format!(
+            "ignored, needs a node built with its kill points' symbols: {}",
+            verdict.reason
+        ),
+        "not-admitted" => format!("ignored, not admitted: {}", verdict.reason),
+        _ => format!("ignored, needs Linux/KVM: {}", verdict.reason),
+    };
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "test {} ... {shown}", verdict.id);
+}
+
 fn json_text(text: &str) -> String {
     serde_json::Value::String(text.to_owned()).to_string()
 }
@@ -339,13 +415,16 @@ fn write_scoreboard(path: &PathBuf, verdicts: &[Verdict], clock_gap: f64) -> std
         clock_gap > 0.0
     ));
     text.push_str(&format!(
-        "  \"counts\": {{\"pass\": {}, \"fail\": {}, \"needs-linux\": {}, \"needs-host\": {}, \"sim-only\": {}, \"unbuilt\": {}}},\n",
+        "  \"counts\": {{\"pass\": {}, \"fail\": {}, \"needs-linux\": {}, \"needs-host\": {}, \"sim-only\": {}, \"unbuilt\": {}, \"needs-backend\": {}, \"needs-symbols\": {}, \"not-admitted\": {}}},\n",
         count("pass"),
         count("fail"),
         count("needs-linux"),
         count("needs-host"),
         count("sim-only"),
-        count("unbuilt")
+        count("unbuilt"),
+        count("needs-backend"),
+        count("needs-symbols"),
+        count("not-admitted")
     ));
     text.push_str("  \"scenarios\": [\n");
     for (at, verdict) in verdicts.iter().enumerate() {
@@ -374,10 +453,15 @@ pub fn main(catalog: Vec<Scenario>) -> ! {
         }
         std::process::exit(0);
     }
-    let chosen: Vec<Scenario> = catalog
+    let listed: Vec<(&'static str, &'static str)> = catalog
+        .iter()
+        .map(|scenario| (scenario.id, scenario.release))
+        .collect();
+    // Roll-ups run last, over the verdicts of every other scenario of the run.
+    let (rollups, chosen): (Vec<Scenario>, Vec<Scenario>) = catalog
         .into_iter()
         .filter(|scenario| selected(&args, scenario.id))
-        .collect();
+        .partition(|scenario| matches!(scenario.kind, Kind::After(_)));
     if args.ignored_only {
         // No scenario is ignored: a check that cannot run is reported, never ignored.
         println!(
@@ -402,7 +486,7 @@ pub fn main(catalog: Vec<Scenario>) -> ! {
             println!("\nthe run takes no slot of this host: {why}\n");
             println!(
                 "test result: FAILED. 0 passed; {} failed; 0 ignored; 0 measured; 0 filtered out\n",
-                chosen.len()
+                chosen.len() + rollups.len()
             );
             let _ = std::io::stdout().flush();
             std::process::exit(101);
@@ -411,7 +495,7 @@ pub fn main(catalog: Vec<Scenario>) -> ! {
     crate::cli::prepare(chosen.iter().map(|scenario| scenario.id));
     keep_awake();
     watch_clocks();
-    println!("\nrunning {} tests", chosen.len());
+    println!("\nrunning {} tests", chosen.len() + rollups.len());
     let verdicts: Arc<Mutex<Vec<Verdict>>> = Arc::default();
     let queue: Arc<Mutex<std::collections::VecDeque<Scenario>>> =
         Arc::new(Mutex::new(chosen.into_iter().collect()));
@@ -462,22 +546,10 @@ pub fn main(catalog: Vec<Scenario>) -> ! {
                             hung = never_answered;
                             verdict
                         }
+                        // Roll-ups were partitioned out before the workers.
+                        Kind::After(_) => continue,
                     };
-                    let shown = match verdict.status {
-                        "pass" => "ok".to_owned(),
-                        "fail" => "FAILED".to_owned(),
-                        "sim-only" => {
-                            format!("ignored, simulated backend only: {}", verdict.reason)
-                        }
-                        "unbuilt" => format!("ignored, not built yet: {}", verdict.reason),
-                        "needs-host" => {
-                            format!("ignored, needs a larger host: {}", verdict.reason)
-                        }
-                        _ => format!("ignored, needs Linux/KVM: {}", verdict.reason),
-                    };
-                    let mut out = std::io::stdout().lock();
-                    let _ = writeln!(out, "test {} ... {shown}", verdict.id);
-                    drop(out);
+                    print_verdict(&verdict);
                     verdicts.lock().push(verdict);
                     // A scenario that never answered still holds its nodes, under its slot's
                     // names: over a real backend its worker goes on in another slot, or stops.
@@ -515,17 +587,45 @@ pub fn main(catalog: Vec<Scenario>) -> ! {
         });
     }
     let mut verdicts = verdicts.lock().clone();
+    for rollup in rollups {
+        let Kind::After(body) = rollup.kind else {
+            continue;
+        };
+        let started = Instant::now();
+        let answer = body(&Run {
+            verdicts: &verdicts,
+            catalog: &listed,
+        });
+        let (status, reason) = match answer {
+            Ok(note) => ("pass", note),
+            Err(reason) if reason.starts_with(crate::real::OTHER_BACKEND) => (
+                "needs-backend",
+                reason[crate::real::OTHER_BACKEND.len()..].to_owned(),
+            ),
+            Err(reason) if reason.starts_with(NOT_ADMITTED_PREFIX) => (
+                "not-admitted",
+                reason[NOT_ADMITTED_PREFIX.len()..].to_owned(),
+            ),
+            Err(reason) => ("fail", reason),
+        };
+        let verdict = Verdict {
+            id: rollup.id,
+            release: rollup.release,
+            title: rollup.title,
+            status,
+            reason,
+            seconds: started.elapsed().as_secs_f64(),
+            clock_gap: 0.0,
+        };
+        print_verdict(&verdict);
+        verdicts.push(verdict);
+    }
     verdicts.sort_by_key(|verdict| verdict.id);
     let failed: Vec<&Verdict> = verdicts.iter().filter(|v| v.status == "fail").collect();
     let passed = verdicts.iter().filter(|v| v.status == "pass").count();
     let linux = verdicts
         .iter()
-        .filter(|v| {
-            matches!(
-                v.status,
-                "needs-linux" | "needs-host" | "sim-only" | "unbuilt"
-            )
-        })
+        .filter(|v| NOT_ADMITTED.contains(&v.status))
         .count();
     if !failed.is_empty() {
         println!("\nfailures:\n");

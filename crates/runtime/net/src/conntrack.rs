@@ -1,6 +1,6 @@
 //! The kernel's connection and socket tables as the sweep reads and cuts them: conntrack dumps
-//! and deletes over ctnetlink, TCP socket dumps and destroys over sock_diag. Encoding and parsing
-//! are pure; only their sockets are Linux's.
+//! and deletes over ctnetlink, TCP and UDP socket dumps (of every socket, or of a mark range) and
+//! destroys over sock_diag. Encoding and parsing are pure; only their sockets are Linux's.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -33,7 +33,12 @@ const CTA_FILTER_FLAG_IP_SRC: u32 = 1 << 0;
 pub const SOCK_DIAG_BY_FAMILY: u16 = 20;
 /// `SOCK_DESTROY`.
 pub const SOCK_DESTROY: u16 = 21;
-const IPPROTO_TCP: u8 = 6;
+/// `IPPROTO_TCP`.
+pub const IPPROTO_TCP: u8 = 6;
+/// `IPPROTO_UDP`.
+pub const IPPROTO_UDP: u8 = 17;
+const INET_DIAG_REQ_BYTECODE: u16 = 1;
+const INET_DIAG_BC_MARK_COND: u8 = 10;
 const INET_DIAG_REQ_LEN: usize = 56;
 const INET_DIAG_MSG_LEN: usize = 72;
 
@@ -177,11 +182,13 @@ pub fn ipv6_dump_plan() -> DumpPlan {
     DumpPlan::Whole
 }
 
-/// A TCP socket as sock_diag gives it.
+/// A TCP or UDP socket as sock_diag gives it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SockEntry {
     /// The family.
     pub family: Family,
+    /// The protocol the dump asked for: [`IPPROTO_TCP`] or [`IPPROTO_UDP`].
+    pub protocol: u8,
     /// The TCP state.
     pub state: u8,
     /// The local address.
@@ -196,10 +203,10 @@ pub struct SockEntry {
     pub id: [u8; 48],
 }
 
-fn diag_request(family: Family, id: &[u8; 48]) -> Vec<u8> {
-    let mut payload = Vec::with_capacity(INET_DIAG_REQ_LEN);
+fn diag_request(family: Family, protocol: u8, id: &[u8; 48]) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(INET_DIAG_REQ_LEN + 16);
     payload.push(family_number(family));
-    payload.push(IPPROTO_TCP);
+    payload.push(protocol);
     payload.push(0);
     payload.push(0);
     payload.extend_from_slice(&u32::MAX.to_ne_bytes());
@@ -209,11 +216,35 @@ fn diag_request(family: Family, id: &[u8; 48]) -> Vec<u8> {
 
 /// A dump of every TCP socket of a family, in any state.
 pub fn sock_dump_request(family: Family, sequence: u32) -> Vec<u8> {
+    sock_dump_request_of(family, IPPROTO_TCP, None, sequence)
+}
+
+/// A dump of the `protocol` sockets of a family, in any state: every one, or with `marks`
+/// `(value, mask)` only those whose mark is `value` under `mask` (the kernel's filter, which
+/// needs `CAP_NET_ADMIN`).
+pub fn sock_dump_request_of(
+    family: Family,
+    protocol: u8,
+    marks: Option<(u32, u32)>,
+    sequence: u32,
+) -> Vec<u8> {
+    let mut payload = diag_request(family, protocol, &[0; 48]);
+    if let Some((value, mask)) = marks {
+        // One condition: on a match, jump past it (the end: kept); else past the end (dropped).
+        const CONDITION: u16 = 12;
+        payload.extend_from_slice(&(4 + CONDITION).to_ne_bytes());
+        payload.extend_from_slice(&INET_DIAG_REQ_BYTECODE.to_ne_bytes());
+        payload.push(INET_DIAG_BC_MARK_COND);
+        payload.push(12);
+        payload.extend_from_slice(&(CONDITION + 4).to_ne_bytes());
+        payload.extend_from_slice(&value.to_ne_bytes());
+        payload.extend_from_slice(&mask.to_ne_bytes());
+    }
     raw_message(
         SOCK_DIAG_BY_FAMILY,
         NLM_F_REQUEST | NLM_F_DUMP,
         sequence,
-        &diag_request(family, &[0; 48]),
+        &payload,
     )
 }
 
@@ -223,12 +254,17 @@ pub fn sock_destroy_request(entry: &SockEntry, sequence: u32) -> Vec<u8> {
         SOCK_DESTROY,
         NLM_F_REQUEST | NLM_F_ACK,
         sequence,
-        &diag_request(entry.family, &entry.id),
+        &diag_request(entry.family, entry.protocol, &entry.id),
     )
 }
 
-/// Parses one dumped socket: the payload after the netlink header.
+/// Parses one dumped TCP socket: the payload after the netlink header.
 pub fn parse_sock_entry(payload: &[u8]) -> Option<SockEntry> {
+    parse_sock_entry_of(IPPROTO_TCP, payload)
+}
+
+/// Parses one dumped socket of a dump of `protocol`.
+pub fn parse_sock_entry_of(protocol: u8, payload: &[u8]) -> Option<SockEntry> {
     if payload.len() < INET_DIAG_MSG_LEN {
         return None;
     }
@@ -247,6 +283,7 @@ pub fn parse_sock_entry(payload: &[u8]) -> Option<SockEntry> {
     };
     Some(SockEntry {
         family,
+        protocol,
         state: payload[1],
         local_port: u16::from_be_bytes([id[0], id[1]]),
         remote_port: u16::from_be_bytes([id[2], id[3]]),

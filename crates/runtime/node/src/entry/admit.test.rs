@@ -262,3 +262,61 @@ fn a_take_under_the_stocks_digest_keeps_its_admission_and_another_opens_a_new_on
     assert_ne!(open[0].mark, marks[1 - index]);
     assert_eq!(open[0].policy_digest, OTHER);
 }
+
+#[test]
+fn a_refused_open_fails_the_create_and_closes_its_admission() {
+    use agentrun_error::ErrorExt as _;
+    let node = FakeNode::new();
+    node.network
+        .refuse_admit
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let id = sandbox();
+    let refused = node
+        .engine()
+        .create_with_options(node.boot_request(id), networked(DIGEST))
+        .unwrap_err();
+    assert_eq!(
+        refused.status_code(),
+        agentrun_error::StatusCode::Internal(agentrun_error::InternalCode::NetworkUnavailable)
+    );
+    assert!(node.network.open_of(id).is_empty());
+    assert_eq!(phase(&node, id), Some(AdmissionPhase::Retired));
+    // The kernel admits again: so does the node.
+    node.network
+        .refuse_admit
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let again = sandbox();
+    node.engine()
+        .create_with_options(node.boot_request(again), networked(DIGEST))
+        .unwrap();
+    assert_eq!(phase(&node, again), Some(AdmissionPhase::Open));
+}
+
+#[test]
+fn a_refused_cut_stays_closing_until_the_next_close_finishes_it() {
+    let node = FakeNode::new();
+    let id = sandbox();
+    node.engine()
+        .create_with_options(node.boot_request(id), networked(DIGEST))
+        .unwrap();
+    node.network
+        .refuse_cut
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    node.engine().pause(id, pause()).unwrap();
+    assert_eq!(phase(&node, id), Some(AdmissionPhase::Closing));
+    // An open meanwhile is refused: the previous admission is still closing.
+    let core = &node.engine().core;
+    let operation = agentrun_identity::OperationId::new_create();
+    let binding = crate::NetworkBinding {
+        policy_digest: DIGEST.to_owned(),
+    };
+    assert!(super::open_admission(core, &operation, id, 1, &binding, &[], None).is_err());
+    assert_eq!(phase(&node, id), Some(AdmissionPhase::Closing));
+    // The next close finishes it.
+    node.network
+        .refuse_cut
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(super::close_admission(core, &operation, id).unwrap());
+    assert_eq!(phase(&node, id), Some(AdmissionPhase::Retired));
+    assert!(node.network.open_of(id).is_empty());
+}

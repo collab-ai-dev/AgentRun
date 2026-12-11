@@ -772,3 +772,36 @@ fn a_live_update_keeps_the_dns_servers_of_the_binding_it_replaces() {
         StatusCode::Internal(InternalCode::NetworkUnavailable)
     );
 }
+
+#[test]
+fn a_dns_server_the_node_refuses_refuses_the_binding_before_anything_is_kept() {
+    let catalog = PolicyCatalog::in_memory();
+    catalog.set_server_check(ServerCheck(Arc::new(
+        |servers: &[SocketAddr]| match servers.iter().find(|server| server.ip().is_loopback()) {
+            Some(server) => Err(format!("{server}: an address of the node")),
+            None => Ok(()),
+        },
+    )));
+    let refused = catalog
+        .bind_inline(
+            None,
+            internal::NetworkInspectionProfile::Packet,
+            Some(&dns(&[("192.0.2.53", None), ("127.0.0.1", Some(5353))])),
+        )
+        .unwrap_err();
+    assert_eq!(
+        refused.status_code(),
+        StatusCode::Internal(InternalCode::Unsupported)
+    );
+    assert_eq!(catalog.binding_count(), 0);
+    assert!(
+        catalog
+            .bind_inline(
+                None,
+                internal::NetworkInspectionProfile::Packet,
+                Some(&dns(&[("192.0.2.53", None)])),
+            )
+            .is_ok()
+    );
+    assert_eq!(catalog.binding_count(), 1);
+}

@@ -1464,11 +1464,20 @@ async fn warm_take_inner<D: Driver + 'static>(shared: &Shared<D>, body: &[u8]) -
                     sandbox: Some(record_of(engine, &outcome.sandbox, &owner)?),
                     error: None,
                 }),
-                Err(agentrun_node::EngineError::NoWarm { .. }) => Ok(internal::NodeTakeResponse {
-                    outcome: internal::NodeTakeOutcome::NoWarm,
-                    sandbox: None,
-                    error: None,
-                }),
+                // Stock held by a probe is named, so the caller asks this node again at once; a
+                // plain `no_warm` carries no error.
+                Err(error @ agentrun_node::EngineError::NoWarm { stock_held, .. }) => {
+                    Ok(internal::NodeTakeResponse {
+                        outcome: internal::NodeTakeOutcome::NoWarm,
+                        sandbox: None,
+                        error: stock_held.then(|| internal::InternalError {
+                            code: internal::InternalErrorCode::StockHeld,
+                            message: error.to_string(),
+                            retryable: true,
+                            request_id: crate::answer::request_id(),
+                        }),
+                    })
+                }
                 Err(error) => Err(error.into()),
             }
         })

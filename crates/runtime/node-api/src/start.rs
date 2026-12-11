@@ -349,6 +349,9 @@ pub(crate) struct Native {
     pub enabled: bool,
     /// The catalog bindings are kept in.
     pub catalog: Option<PolicyCatalog>,
+    /// The network a standalone create that names none runs under; none on a node with no
+    /// native network.
+    pub default: Option<Arc<public::NetworkInput>>,
 }
 
 impl From<bool> for Native {
@@ -356,8 +359,46 @@ impl From<bool> for Native {
         Native {
             enabled,
             catalog: None,
+            default: None,
         }
     }
+}
+
+impl Native {
+    /// The binding of the node's default network, where the node has one.
+    pub(crate) fn default_binding(&self) -> Result<Option<NetworkBinding>> {
+        self.default
+            .as_deref()
+            .map(|network| public_network_binding(network, self))
+            .transpose()
+    }
+}
+
+/// The node's default network: native, the first adapter profile, HTTP and TLS names inspected,
+/// under the node's default policy document inline (`policy`, as written in the node file), or
+/// an empty selection where it names none.
+pub(crate) fn default_network(policy: Option<&serde_json::Value>) -> Result<public::NetworkInput> {
+    let mut selection = public::NetworkPolicySelection::new(Vec::new());
+    if let Some(policy) = policy {
+        let refused = |error: String| {
+            NodeApiError::invalid(format!(
+                "network.default_policy is not a network policy document: {error}"
+            ))
+        };
+        let document: public::NetworkPolicyDocument =
+            serde_json::from_value(policy.clone()).map_err(|error| refused(error.to_string()))?;
+        let checked: internal::NetworkPolicyDocument =
+            same_shape("the default network policy", &document)
+                .map_err(|error| refused(error.to_string()))?;
+        agentrun_node::policies::canonical(&checked).map_err(|error| refused(error.to_string()))?;
+        selection.inline = Some(document);
+    }
+    Ok(public::NetworkInput::new(
+        public::EgressMode::Native,
+        1,
+        public::NetworkInspectionProfile::HttpTlsSni,
+        selection,
+    ))
 }
 
 /// What synchronizes one tenant's policy catalog from the cell, holding the sync gate's place
@@ -828,8 +869,21 @@ pub(crate) struct PublicStart {
     pub(crate) options: StartOptions,
     /// The network the create names; none takes the covering warm profile's.
     pub(crate) network: Option<public::NetworkInput>,
+    /// The binding of the node's default network, for a create that names none and that no
+    /// covering profile gives one.
+    pub(crate) default_network: Option<NetworkBinding>,
     /// A boot that does not refuse warm delivery and asks no resize: a take goes first.
     pub(crate) take_first: bool,
+}
+
+impl PublicStart {
+    /// Binds the node's default network where the create is still bound to none: after the
+    /// covering profile, never before.
+    pub(crate) fn default_unbound(&mut self) {
+        if self.options.network.is_none() {
+            self.options.network = self.default_network.take();
+        }
+    }
 }
 
 /// The burst of a standalone create's rate, in seconds: the node's default class burst.
@@ -900,16 +954,21 @@ pub(crate) fn public_network_binding(
     })
 }
 
-/// The live mounts of a public create: a create with mounts names `live_fs`, one with none
-/// names none.
+/// The live mounts of a public create: a create with a provider's mount names `live_fs`, one
+/// with none names none.
 pub(crate) fn public_live_mounts(
     mounts: Option<&Vec<public::MountDeclaration>>,
     live_fs: Option<&public::LiveFs>,
 ) -> Result<LiveMounts> {
     let mounts = mounts.map(Vec::as_slice).unwrap_or_default();
-    if mounts.is_empty() != live_fs.is_none() {
+    // A capture policy means something for a provider's mount alone: a scratch disk or a
+    // filesystem device names none.
+    let provider = mounts
+        .iter()
+        .any(|mount| mount.source.kind == public::MountSourceKind::Provider);
+    if provider != live_fs.is_some() {
         return Err(NodeApiError::invalid(
-            "a create with mounts names live_fs, and one with none names none",
+            "a create with a provider's mount names live_fs, and one with none names none",
         ));
     }
     if mounts.len() > MAX_MOUNTS {
@@ -962,6 +1021,10 @@ pub(crate) fn public_start(
         .as_ref()
         .map(|network| public_network_binding(network, &native))
         .transpose()?;
+    let default_network = match request.network {
+        Some(_) => None,
+        None => native.default_binding()?,
+    };
     let (source, size, vcpus_resize, mem_resize) = match &request.source {
         public::CreateSource::BootSource(boot) => {
             let size = match (boot.vcpus, boot.mem_mib) {
@@ -1065,6 +1128,7 @@ pub(crate) fn public_start(
             ..StartOptions::default()
         },
         network: request.network.clone(),
+        default_network,
     })
 }
 

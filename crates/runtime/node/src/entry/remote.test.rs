@@ -1415,3 +1415,121 @@ fn a_fetched_closure_s_held_entry_is_learned_again_after_a_restart() {
             .collect::<Vec<_>>()
     );
 }
+
+/// The hold a checkpoint's record names.
+fn hold_of_checkpoint(node: &FakeNode, artifact: ArtifactId) -> Hold {
+    let record = crate::entry::create::load_checkpoint(&node.engine().core, &artifact).unwrap();
+    let held: crate::subsystems::HeldChains =
+        serde_json::from_value(record.disk_chain.unwrap()).unwrap();
+    Hold::open(node.local.as_ref().unwrap().delta_root(), &held.hold).unwrap()
+}
+
+#[test]
+fn a_capture_over_a_memory_device_keeps_its_read_record_and_a_failed_flush_costs_the_hint_only() {
+    let node = FakeNode::served();
+    let (remote, disk, _) = published_served(&node);
+    let id = sandbox();
+    node.engine()
+        .create_from_published(
+            remote_request(&node, id, &remote),
+            remote.clone(),
+            vec![disk],
+        )
+        .unwrap();
+    *node.backings.memory_record.lock() =
+        Some(agentrun_node_channel::records::backing::MemoryReadRecord {
+            version: agentrun_node_channel::records::RecordVersion::CURRENT,
+            reads: 5,
+            full: false,
+            runs: vec![[40, 3], [2, 2]],
+        });
+    let snapshot = || {
+        node.engine()
+            .snapshot(
+                id,
+                crate::SnapshotRequest {
+                    mutation: crate::testing::mutation(),
+                    hook_timeout_ms: None,
+                },
+            )
+            .unwrap()
+            .artifact_id
+    };
+    let first = snapshot();
+    // One flush a snapshot, and the record is kept in the checkpoint's hold.
+    assert_eq!(node.backings.memory_flushes.lock().len(), 1);
+    assert_eq!(node.backings.memory_flushes.lock()[0].0, id);
+    let kept = hold_of_checkpoint(&node, first)
+        .dir()
+        .join(crate::subsystems::MEMORY_READS);
+    let record: agentrun_node_channel::records::backing::MemoryReadRecord =
+        serde_json::from_slice(&std::fs::read(&kept).unwrap()).unwrap();
+    assert_eq!(record.runs, vec![[40, 3], [2, 2]]);
+    let prefetch = crate::entry::publish::kept_memory_reads(&kept).unwrap();
+    assert_eq!(
+        prefetch
+            .iter()
+            .map(|run| (run.first_page, run.pages))
+            .collect::<Vec<_>>(),
+        vec![(40, 3), (2, 2)]
+    );
+
+    // A flush that fails costs the hint only: the capture seals without it.
+    node.backings
+        .fail_memory_flush
+        .store(true, Ordering::SeqCst);
+    let second = snapshot();
+    assert_eq!(node.backings.memory_flushes.lock().len(), 2);
+    assert!(
+        !hold_of_checkpoint(&node, second)
+            .dir()
+            .join(crate::subsystems::MEMORY_READS)
+            .exists()
+    );
+    assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Running);
+}
+
+#[test]
+fn a_held_served_closure_is_refused_at_once_while_its_backings_are_withdrawn() {
+    use agentrun_error::ErrorExt as _;
+
+    let node = FakeNode::served();
+    let (remote, disk, _) = published_served(&node);
+    let first = sandbox();
+    node.engine()
+        .create_from_published(
+            remote_request(&node, first, &remote),
+            remote.clone(),
+            vec![disk.clone()],
+        )
+        .unwrap();
+    let opened = node.backings.memory.lock().len();
+
+    *node.backings.withdrawn.lock() = Some("no beat for 5000 ms, past 10 missed beats".to_owned());
+    let refused = sandbox();
+    let started = std::time::Instant::now();
+    let error = node
+        .engine()
+        .create_from_published(
+            remote_request(&node, refused, &remote),
+            remote.clone(),
+            vec![disk.clone()],
+        )
+        .unwrap_err();
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    assert!(error.to_string().contains("withdrawn"), "{error}");
+    assert!(error.is_retryable());
+    assert_eq!(
+        node.backings.memory.lock().len(),
+        opened,
+        "no backing opened"
+    );
+
+    *node.backings.withdrawn.lock() = None;
+    let again = sandbox();
+    let created = node
+        .engine()
+        .create_from_published(remote_request(&node, again, &remote), remote, vec![disk])
+        .unwrap();
+    assert_eq!(created.sandbox.state(), NodeState::Running);
+}

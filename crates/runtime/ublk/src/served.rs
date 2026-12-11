@@ -175,10 +175,24 @@ impl ServedDevice {
         backend: Arc<BackendSlot>,
     ) -> Result<(Self, RecoveryReport)> {
         caps.check_serves()?;
-        let mut device = ServedDevice::open(nodes, info, disk, backend)?;
         let pid = std::process::id() as i32;
-        let mut arm = || device.arm(rings, false);
-        let report = recover_device(control, clock, info.dev_id, disk.device, pid, &mut arm)?;
+        // The driver refuses START_USER_RECOVERY while any process holds the character device
+        // open, this server included: the device opens once the recovery started, before it
+        // ends, as the kernel's own server does.
+        let mut recovered: Option<ServedDevice> = None;
+        let arm = || -> Result<()> {
+            let mut device = ServedDevice::open(nodes, info, disk, backend)?;
+            device.arm(rings, false)?;
+            recovered = Some(device);
+            Ok(())
+        };
+        let report = recover_device(control, clock, info.dev_id, disk.device, pid, arm)?;
+        let Some(device) = recovered else {
+            return SettingsSnafu {
+                reason: "a recovery answered with no device armed",
+            }
+            .fail();
+        };
         Ok((device, report))
     }
 

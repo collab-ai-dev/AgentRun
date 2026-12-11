@@ -53,7 +53,8 @@ use agentrun_chains::names::{
 use agentrun_chains::writer::{is_sealed, seal, unseal};
 use agentrun_chains::{
     ChainError, DataDirectory, DeltaRoot, DiskChain, Fold, FoldPolicy, FoldWindow, Hold, Rebase,
-    VmDir, WriterOptions, ensure_parent_index, fold::fold_window, fold_apart, lay_out,
+    Shards, Tie, Unplaced, VmDir, WriterOptions, ensure_parent_index, fold::fold_window,
+    fold_apart, lay_out,
 };
 use agentrun_cow::DriveUpdate;
 use agentrun_cow::delta::{MAX_LAYERS, ParentKind, PartKind};
@@ -85,8 +86,12 @@ pub const MEMORY_BASE: &str = "memory.base";
 /// What the local assembly is built with.
 #[derive(Clone, Debug)]
 pub struct LocalSettings {
-    /// The data directory whose delta root holds the chain directories and holds.
+    /// The first data directory: the tools, decoded, parts and flat image stores, and the
+    /// first shard.
     pub data_dir: PathBuf,
+    /// Every data directory of the node, `data_dir` among them: one shard each, whose delta root
+    /// holds the chain directories and holds of what is placed there. Empty: `data_dir` alone.
+    pub data_dirs: Vec<PathBuf>,
     /// The directory of the template records.
     pub templates_dir: PathBuf,
     /// The name of the memory file a checkpoint of the node's backend holds.
@@ -115,6 +120,7 @@ impl LocalSettings {
     ) -> Self {
         LocalSettings {
             data_dir: data_dir.into(),
+            data_dirs: Vec::new(),
             templates_dir: templates_dir.into(),
             memory_file: memory_file.into(),
             writer: WriterOptions::default(),
@@ -122,6 +128,17 @@ impl LocalSettings {
             layered_memory: false,
             served_pmem_images: false,
         }
+    }
+
+    /// The shards' data directories: `data_dir` first, then each other in order, once each.
+    pub fn shard_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs = vec![self.data_dir.clone()];
+        for dir in &self.data_dirs {
+            if !dirs.contains(dir) {
+                dirs.push(dir.clone());
+            }
+        }
+        dirs
     }
 }
 
@@ -250,6 +267,10 @@ pub struct HeldChains {
     pub memory: Option<String>,
 }
 
+/// The name, in a checkpoint's hold, of the first reads the memory device of the run it was
+/// captured from recorded: the published memory chain's prefetch list.
+pub const MEMORY_READS: &str = "memory.reads.json";
+
 /// The name, in a checkpoint's hold, of the first reads the root device of the run it was
 /// captured from recorded of its served drive `drive`: the cut's prefetch list.
 pub fn drive_reads_name(drive: u32) -> String {
@@ -261,7 +282,9 @@ pub fn drive_reads_name(drive: u32) -> String {
 pub struct LocalAssembly {
     settings: LocalSettings,
     data: DataDirectory,
-    root: DeltaRoot,
+    shards: Shards,
+    /// The judge of a shard's room, where the node measures its disks.
+    room: std::sync::RwLock<Option<crate::flat::DiskRoom>>,
     templates: RwLock<AHashMap<String, Arc<TemplateRecord>>>,
     layered: Mutex<AHashMap<(SandboxId, u64), LayeredMemory>>,
     folds: MemoryFolds,
@@ -881,9 +904,8 @@ impl LocalAssembly {
     pub fn open(settings: LocalSettings) -> Result<Self, BoxError> {
         let data = DataDirectory::open(&settings.data_dir)
             .map_err(chain_error("open the data directory"))?;
-        let root = data
-            .delta_root()
-            .map_err(chain_error("open the delta root"))?;
+        let shards = Shards::open(&settings.shard_dirs())
+            .map_err(chain_error("open the data directories' delta roots"))?;
         fs::create_dir_all(&settings.templates_dir).map_err(io_error(
             "create the template directory",
             &settings.templates_dir,
@@ -891,7 +913,8 @@ impl LocalAssembly {
         Ok(LocalAssembly {
             settings,
             data,
-            root,
+            shards,
+            room: std::sync::RwLock::new(None),
             templates: RwLock::new(AHashMap::new()),
             layered: Mutex::new(AHashMap::new()),
             folds: MemoryFolds::default(),
@@ -909,14 +932,86 @@ impl LocalAssembly {
         self
     }
 
-    /// The delta root.
+    /// The first data directory's delta root.
     pub fn delta_root(&self) -> &DeltaRoot {
-        &self.root
+        self.shards.first()
     }
 
-    /// The chain directory of a run of `sandbox` at `generation`.
+    /// The shards.
+    pub fn shards(&self) -> &Shards {
+        &self.shards
+    }
+
+    /// The root holding the chain directory `vms/<id>`, else the first.
+    fn root_of_vm(&self, id: &str) -> &DeltaRoot {
+        self.shards.of_vm(id).unwrap_or_else(|| self.shards.first())
+    }
+
+    /// The root holding the hold `name`, else the first.
+    fn root_of_hold(&self, name: &str) -> &DeltaRoot {
+        self.shards
+            .of_hold(name)
+            .unwrap_or_else(|| self.shards.first())
+    }
+
+    /// The root of the data directory holding `path`, else the first.
+    fn root_of_path(&self, path: &Path) -> &DeltaRoot {
+        self.shards
+            .of_path(path)
+            .unwrap_or_else(|| self.shards.first())
+    }
+
+    /// The hold `name`, in the root that holds it.
+    fn open_hold(&self, name: &str) -> agentrun_chains::Result<Hold> {
+        Hold::open(self.root_of_hold(name), name)
+    }
+
+    /// The chain directory of a run of `sandbox` at `generation`, in the root that holds it.
     pub fn run_dir(&self, sandbox: SandboxId, generation: ExecutionGeneration) -> PathBuf {
-        self.root.vms().join(run_dir_name(sandbox, generation))
+        let name = run_dir_name(sandbox, generation);
+        self.root_of_vm(&name).vms().join(name)
+    }
+
+    /// The root a launch of `what` lays out in: the shard its `ties` stand in, else the one its
+    /// key (its VMM process, else its run's name) ranks first with room. A tied shard with no
+    /// room refuses it `root_full`, ties in two shards `split_roots`, before anything is laid out.
+    fn place(
+        &self,
+        what: &'static str,
+        ties: &[Tie<'_>],
+        sandbox: SandboxId,
+        generation: ExecutionGeneration,
+        process: Option<BackendId>,
+    ) -> Result<&DeltaRoot, BoxError> {
+        let key = process.map_or_else(
+            || run_dir_name(sandbox, generation),
+            |process| process.to_string(),
+        );
+        let room = self.room.read().map_or(None, |room| room.clone());
+        let has_room = |dir: &Path| room.as_ref().is_none_or(|room| room.has_room(dir));
+        match self.shards.for_launch(ties, key.as_bytes(), has_room) {
+            Ok(root) => Ok(root),
+            Err(Unplaced::Full(dir)) => {
+                match room.as_ref().and_then(|room| room.refusal(what, &dir)) {
+                    Some(refusal) => Err(boxed(refusal)),
+                    // Room again since the reading: the tied shard takes it.
+                    None => Ok(self
+                        .shards
+                        .dirs()
+                        .find(|(of, _)| *of == dir)
+                        .map_or_else(|| self.shards.first(), |(_, root)| root)),
+                }
+            }
+            Err(Unplaced::Split(dirs)) => Err(boxed(EngineError::SplitRoots {
+                what,
+                shards: dirs
+                    .iter()
+                    .map(|dir| dir.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                location: snafu::location!(),
+            })),
+        }
     }
 
     /// The served runs; a node with no backings serves no closure.
@@ -1036,8 +1131,10 @@ impl LocalAssembly {
     fn base_of(&self, vm: &VmDir, image: &Path, index: u32) -> Result<PathBuf, BoxError> {
         use std::os::unix::fs::MetadataExt as _;
         let meta = fs::metadata(image).map_err(io_error("read a checkpoint's image", image))?;
-        for store in ["tools", "decoded"] {
-            let Ok(entries) = fs::read_dir(self.data.path().join(store)) else {
+        let stores = std::iter::once(self.data.path().join("tools"))
+            .chain(self.shards.dirs().map(|(dir, _)| dir.join("decoded")));
+        for store in stores {
+            let Ok(entries) = fs::read_dir(store) else {
                 continue;
             };
             for entry in entries.flatten() {
@@ -1084,31 +1181,35 @@ impl LocalAssembly {
     /// what it held, a link alone.
     fn fresh_run(
         &self,
+        root: &DeltaRoot,
         sandbox: SandboxId,
         generation: ExecutionGeneration,
         process: Option<BackendId>,
     ) -> Result<VmDir, BoxError> {
-        let path = self.run_dir(sandbox, generation);
-        match fs::symlink_metadata(&path) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                fs::remove_file(&path).map_err(io_error("remove a stale run name", &path))?;
+        let name = run_dir_name(sandbox, generation);
+        for stale_root in self.shards.roots() {
+            let path = stale_root.vms().join(&name);
+            match fs::symlink_metadata(&path) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    fs::remove_file(&path).map_err(io_error("remove a stale run name", &path))?;
+                }
+                Ok(_) => VmDir::at(&path)
+                    .remove()
+                    .map_err(chain_error("remove a stale chain directory"))?,
+                Err(_) => {}
             }
-            Ok(_) => VmDir::at(&path)
-                .remove()
-                .map_err(chain_error("remove a stale chain directory"))?,
-            Err(_) => {}
         }
         let Some(process) = process else {
-            return self
-                .root
-                .vm(&run_dir_name(sandbox, generation))
+            return root
+                .vm(&name)
                 .map_err(chain_error("create a chain directory"));
         };
         let own = process.to_string();
-        let vm = self
-            .root
+        // The VMM's spawn made its directory in every root: the run takes the placed one's.
+        let vm = root
             .vm(&own)
             .map_err(chain_error("open a VMM process's chain directory"))?;
+        let path = root.vms().join(&name);
         symlink(&own, &path).map_err(io_error("name a run's chain directory", &path))?;
         Ok(vm)
     }
@@ -1256,7 +1357,7 @@ impl LocalAssembly {
             self.map_recording_images(vm, sandbox, generation, closure, &images, &mut spec);
         }
         let name = hold_name(checkpoint)?;
-        let hold = Hold::open(&self.root, &name).ok();
+        let hold = self.open_hold(&name).ok();
         // The remote part the held memory chain holds, where it holds one: the run maps it from
         // its filled copy or its own device, never from the whole chain's.
         let held = hold
@@ -1278,6 +1379,14 @@ impl LocalAssembly {
             _ => None,
         };
         let run = (sandbox, generation, playback);
+        // A guest with a live filesystem maps its memory shared, as a vhost-user device does:
+        // it restores an image by a copy, with no layer over it.
+        let shared = !saved.spec().filesystems.is_empty();
+        let image_mode = if shared {
+            RestoreMode::Copy
+        } else {
+            RestoreMode::Mmap
+        };
         // A flat memory image of the checkpoint's whole chain is its memory: the run links it,
         // so the image's inode stays while the VMM maps it, and stands on it as on an image.
         if let Some(mapped) = memory {
@@ -1317,7 +1426,7 @@ impl LocalAssembly {
                     mode: RestoreMode::Mmap,
                 });
             }
-            let layered = if self.settings.layered_memory {
+            let layered = if self.settings.layered_memory && !shared {
                 Some(self.stand_on_image(vm.path(), &image)?)
             } else {
                 None
@@ -1331,7 +1440,7 @@ impl LocalAssembly {
                     image,
                     lineage: Vec::new(),
                 },
-                mode: RestoreMode::Mmap,
+                mode: image_mode,
             });
         }
         let image = checkpoint.join(&self.settings.memory_file);
@@ -1393,10 +1502,16 @@ impl LocalAssembly {
         if layered.is_none()
             && served.is_none()
             && self.settings.layered_memory
+            && !shared
             && fs::metadata(&image).is_ok_and(|meta| meta.is_file())
         {
             layered = Some(self.stand_on_image(vm.path(), &image)?);
         }
+        let mode = if layered.is_none() {
+            image_mode
+        } else {
+            RestoreMode::Mmap
+        };
         if let Some(layered) = layered {
             self.layered.lock().insert((sandbox, generation.0), layered);
         }
@@ -1406,7 +1521,7 @@ impl LocalAssembly {
                 image,
                 lineage: Vec::new(),
             },
-            mode: RestoreMode::Mmap,
+            mode,
         })
     }
 
@@ -1426,7 +1541,7 @@ impl LocalAssembly {
     ) -> Result<(VmSpec, Option<Vec<PathBuf>>), BoxError> {
         let name = hold_name(checkpoint)?;
         let slots = saved_slots(saved);
-        let hold = Hold::open(&self.root, &name).ok();
+        let hold = self.open_hold(&name).ok();
         let mut spec = saved.spec().clone();
         // One root backing serves an execution: the first served disk's carries the images.
         let mut images = images;
@@ -1696,7 +1811,7 @@ impl LocalAssembly {
         .map_err(chain_error("create a memory writer"))?;
         if local_layers(&chain) >= FOLD_AT {
             self.folds.submit(FoldJob {
-                merging: self.root.merging(),
+                merging: self.root_of_path(vm.path()).merging(),
                 dir: vm.path().to_path_buf(),
                 head: head.to_owned(),
             });
@@ -1720,14 +1835,23 @@ impl LocalAssembly {
         if slots.is_empty() && memory_writer.is_none() {
             return Ok(None);
         }
-        let hold = match Hold::open(&self.root, &name) {
+        // The hold goes to the shard of the run's chains: its links are of their files.
+        let root = self.shards.of_hold(&name).unwrap_or_else(|| {
+            self.root_of_path(
+                slots
+                    .first()
+                    .and_then(|slot| slot.path.parent())
+                    .unwrap_or(&capture.dir),
+            )
+        });
+        let hold = match Hold::open(root, &name) {
             Ok(hold) => hold,
-            Err(_) => Hold::create(&self.root, &name, &capture.dir)
+            Err(_) => Hold::create(root, &name, &capture.dir)
                 .map_err(chain_error("create a checkpoint's hold"))?,
         };
         let result = self.seal_into(&hold, &name, capture, &slots, memory_writer.as_deref());
         if result.is_err() {
-            let _ = Hold::open(&self.root, &name).map(Hold::release);
+            let _ = Hold::open(root, &name).map(Hold::release);
         }
         let held = result?;
         if capture.form.guest_runs_after()
@@ -1770,7 +1894,8 @@ impl LocalAssembly {
                 return;
             }
         };
-        let kept = Hold::open(&self.root, &held.hold)
+        let kept = self
+            .open_hold(&held.hold)
             .map_err(chain_error("open a checkpoint's hold"))
             .and_then(|hold| {
                 write_record(
@@ -1781,6 +1906,47 @@ impl LocalAssembly {
             });
         if let Err(error) = kept {
             tracing::warn!(%sandbox, %error, "a capture over a served disk keeps no read record");
+        }
+    }
+
+    /// Keeps, in the hold of `held`, the first reads the memory device of `sandbox`'s one
+    /// memory-backed run recorded: the prefetch list of the memory chain a publication encodes.
+    /// A run over no memory device, a sandbox with several, or an empty record keeps none; a
+    /// flush that fails is logged, and the capture seals without a record.
+    fn keep_memory_reads(&self, sandbox: SandboxId, held: &HeldChains) {
+        let Some(served) = &self.served else {
+            return;
+        };
+        let Some(generation) = served.memory_run(sandbox) else {
+            return;
+        };
+        let record = match served.memory_reads(sandbox, generation) {
+            Ok(Some(record)) if !record.runs.is_empty() => record,
+            Ok(_) => return,
+            Err(error) => {
+                tracing::warn!(%sandbox, %error, "a capture over a memory device keeps no read record");
+                return;
+            }
+        };
+        let kept = self
+            .open_hold(&held.hold)
+            .map_err(chain_error("open a checkpoint's hold"))
+            .and_then(|hold| {
+                write_record(
+                    &hold.dir().join(MEMORY_READS),
+                    &record,
+                    "a memory device's read record",
+                )
+            });
+        match kept {
+            Ok(()) => tracing::info!(
+                %sandbox,
+                runs = record.runs.len(),
+                "a capture over a memory device keeps its read record"
+            ),
+            Err(error) => {
+                tracing::warn!(%sandbox, %error, "a capture over a memory device keeps no read record");
+            }
         }
     }
 
@@ -1802,8 +1968,9 @@ impl LocalAssembly {
         }
         match (capture.memory, &held.memory) {
             (MemoryForm::Layered, Some(head)) => {
-                let hold =
-                    Hold::open(&self.root, &held.hold).map_err(chain_error("open a hold"))?;
+                let hold = self
+                    .open_hold(&held.hold)
+                    .map_err(chain_error("open a hold"))?;
                 let chain = hold
                     .chain(head)
                     .map_err(chain_error("read a memory chain"))?;
@@ -1857,7 +2024,7 @@ impl LocalAssembly {
         link_base(image, &base)?;
         let head = part.link_name();
         let layer = vm.file(&head);
-        link_file(&part.path, &layer)?;
+        link_part(&part.path, &layer)?;
         let (table, _, chain) =
             runs::of_chain(vm.path(), &head, None).map_err(chain_error("derive a run table"))?;
         let bytes = table.encode().map_err(|error| invalid(error.to_string()))?;
@@ -2114,7 +2281,7 @@ impl LocalAssembly {
             match (&filled, &nodes) {
                 // A filled copy is a part over a file: the base the run stands it on.
                 (Some(copy), _) => {
-                    link_file(copy, &to)?;
+                    link_part(copy, &to)?;
                     layers.push(to);
                 }
                 (None, Some(nodes)) => {
@@ -2147,7 +2314,7 @@ impl LocalAssembly {
         .map_err(chain_error("create a memory writer"))?;
         if local_layers(&chain) >= FOLD_AT {
             self.folds.submit(FoldJob {
-                merging: self.root.merging(),
+                merging: self.root_of_path(vm.path()).merging(),
                 dir: vm.path().to_path_buf(),
                 head: head.to_owned(),
             });
@@ -2264,7 +2431,9 @@ impl LocalAssembly {
         let Some(closure) = ServedClosure::read(&capture.dir)? else {
             return Ok(());
         };
-        let hold = Hold::open(&self.root, &held.hold).map_err(chain_error("open a hold"))?;
+        let hold = self
+            .open_hold(&held.hold)
+            .map_err(chain_error("open a hold"))?;
         let mut holes = Vec::new();
         if closure.memory.is_some()
             && let Some(head) = &held.memory
@@ -2347,7 +2516,8 @@ impl LocalAssembly {
                 (owners, true)
             }
         };
-        let (chain, folds) = fold_and_index(&self.root, hold, head, owners, self.settings.fold)
+        let root = self.root_of_path(hold.dir());
+        let (chain, folds) = fold_and_index(root, hold, head, owners, self.settings.fold)
             .map_err(chain_error("fold a hold"))?;
         if cut {
             Rebase::apply(vm, index, hold, head, &folds)
@@ -2433,7 +2603,12 @@ impl LocalAssembly {
         let local = local_layers(&chain);
         let levels: Vec<u8> = chain.sealed()[..local].iter().map(|s| s.level()).collect();
         for window in self.settings.fold.plan(&levels) {
-            fold_window(&self.root.merging(), hold.dir(), &chain, window)?;
+            fold_window(
+                &self.root_of_path(hold.dir()).merging(),
+                hold.dir(),
+                &chain,
+                window,
+            )?;
             chain = hold.chain(head)?;
         }
         Ok(())
@@ -2595,7 +2770,7 @@ impl LocalAssembly {
         let drive = disk.drive;
         let head = sealed_name(&name, drive, None);
         let named = checkpoint.join(image_name(drive));
-        if let Ok(hold) = Hold::open(&self.root, &name)
+        if let Ok(hold) = self.open_hold(&name)
             && hold.chain(&head).is_ok()
             && fs::metadata(&named).is_ok_and(|meta| meta.is_file())
         {
@@ -2633,7 +2808,12 @@ impl LocalAssembly {
             None => (self.holes(size)?, 0),
         };
         // 2. The delta of the layers above the image, staged in the delta root's `merging/`.
-        let staging = self.root.merging().join(format!(
+        // The import is held in the shard of the closure's directory, staged beside its hold.
+        let root = self
+            .shards
+            .of_hold(&name)
+            .unwrap_or_else(|| self.root_of_path(checkpoint));
+        let staging = root.merging().join(format!(
             ".import.{}.{}.tmp",
             std::process::id(),
             IMPORTS.fetch_add(1, Ordering::Relaxed)
@@ -2646,9 +2826,9 @@ impl LocalAssembly {
                 DiskChain::from_head(&staging, &head).map_err(chain_error("read an import"))?;
             let owners = build_owners(&chain, &staging).map_err(chain_error("index an import"))?;
             // 4. The hold, owned by the closure's directory.
-            let hold = match Hold::open(&self.root, &name) {
+            let hold = match Hold::open(root, &name) {
                 Ok(hold) => hold,
-                Err(_) => Hold::create(&self.root, &name, checkpoint)
+                Err(_) => Hold::create(root, &name, checkpoint)
                     .map_err(chain_error("create a closure's hold"))?,
             };
             let chain = hold
@@ -2759,40 +2939,49 @@ impl LocalAssembly {
     /// directory goes with each run name of `sandbox` that links it.
     fn release_backend(&self, sandbox: SandboxId, backend_id: BackendId) -> Result<(), BoxError> {
         let own = backend_id.to_string();
-        let prefix = format!("{sandbox}.g");
-        if let Ok(entries) = fs::read_dir(self.root.vms()) {
-            for entry in entries.flatten() {
-                let linked = entry.file_name().to_str().is_some_and(|name| {
-                    name.starts_with(&prefix)
-                        && fs::read_link(entry.path()).is_ok_and(|target| target == Path::new(&own))
-                });
-                if linked {
-                    let path = entry.path();
-                    fs::remove_file(&path).map_err(io_error("remove a run's name", &path))?;
-                }
-            }
-        }
-        let named = self.root.vms().join(&own);
-        let meta = match fs::symlink_metadata(&named) {
-            Ok(meta) => meta,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(io_error("read a VM's name", &named)(error)),
-        };
-        if meta.file_type().is_symlink() {
-            if let Ok(target) = fs::read_link(&named) {
-                let target = self.root.vms().join(target);
-                VmDir::at(&target)
-                    .remove()
-                    .map_err(chain_error("remove a run's chain directory"))?;
-            }
-            fs::remove_file(&named).map_err(io_error("remove a VM's name", &named))?;
-        } else {
-            VmDir::at(&named)
-                .remove()
-                .map_err(chain_error("remove a VM's chain directory"))?;
+        for root in self.shards.roots() {
+            release_in(root, sandbox, &own)?;
         }
         Ok(())
     }
+}
+
+/// Removes, in `root`, the chain directory `vms/<own>` names and the name; a process's own
+/// directory goes with each run name of `sandbox` that links it.
+fn release_in(root: &DeltaRoot, sandbox: SandboxId, own: &str) -> Result<(), BoxError> {
+    let prefix = format!("{sandbox}.g");
+    if let Ok(entries) = fs::read_dir(root.vms()) {
+        for entry in entries.flatten() {
+            let linked = entry.file_name().to_str().is_some_and(|name| {
+                name.starts_with(&prefix)
+                    && fs::read_link(entry.path()).is_ok_and(|target| target == Path::new(own))
+            });
+            if linked {
+                let path = entry.path();
+                fs::remove_file(&path).map_err(io_error("remove a run's name", &path))?;
+            }
+        }
+    }
+    let named = root.vms().join(own);
+    let meta = match fs::symlink_metadata(&named) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(io_error("read a VM's name", &named)(error)),
+    };
+    if meta.file_type().is_symlink() {
+        if let Ok(target) = fs::read_link(&named) {
+            let target = root.vms().join(target);
+            VmDir::at(&target)
+                .remove()
+                .map_err(chain_error("remove a run's chain directory"))?;
+        }
+        fs::remove_file(&named).map_err(io_error("remove a VM's name", &named))?;
+    } else {
+        VmDir::at(&named)
+            .remove()
+            .map_err(chain_error("remove a VM's chain directory"))?;
+    }
+    Ok(())
 }
 
 /// The drives of a checkpoint's VM a restore lays out: the writable template disk and scratch
@@ -2874,6 +3063,35 @@ fn replace_link(from: &Path, to: &Path) -> Result<(), BoxError> {
     link_file(from, to)
 }
 
+/// Hard-links the filled memory part `from` as `to`, or copies it where `to` is on another
+/// filesystem: a part is filled in the first data directory, and a run may be in another.
+fn link_part(from: &Path, to: &Path) -> Result<(), BoxError> {
+    if fs::symlink_metadata(to).is_ok() {
+        return Ok(());
+    }
+    agentrun_chains::link_or_copy(from, to)
+        .map(drop)
+        .map_err(chain_error("link a filled part"))
+}
+
+/// The file a boot of `record` over `spec` stands on, which ties it to its shard: the
+/// template's disk base, else the first data directory's base of holes; none for a boot with
+/// no writable template disk.
+fn boot_tie(data: &DataDirectory, record: &TemplateRecord, spec: &VmSpec) -> Option<PathBuf> {
+    let description = VmDescription::new(spec.clone()).ok()?;
+    let writable = description
+        .layout()
+        .drives()
+        .iter()
+        .any(|slot| !slot.read_only && slot.role == DriveRole::TemplateDisk);
+    writable.then(|| {
+        record
+            .disk_base
+            .clone()
+            .unwrap_or_else(|| data.path().join("decoded"))
+    })
+}
+
 /// Hard-links `from` as `to` unless `to` is that file already.
 fn link_file(from: &Path, to: &Path) -> Result<(), BoxError> {
     match fs::hard_link(from, to) {
@@ -2901,6 +3119,17 @@ impl StartAssembly for LocalAssembly {
         Ok(self.template(reference)?.resolved())
     }
 
+    fn judge_room_by(&self, room: crate::flat::DiskRoom) {
+        if let Ok(mut judge) = self.room.write() {
+            *judge = Some(room);
+        }
+    }
+
+    fn run_data_dir(&self, sandbox: SandboxId, generation: ExecutionGeneration) -> Option<PathBuf> {
+        let root = self.shards.of_vm(&run_dir_name(sandbox, generation))?;
+        self.shards.data_dir_of(root).map(Path::to_path_buf)
+    }
+
     fn lay_out_boot(
         &self,
         sandbox: SandboxId,
@@ -2910,7 +3139,10 @@ impl StartAssembly for LocalAssembly {
         process: Option<BackendId>,
     ) -> Result<VmSpec, BoxError> {
         let record = self.template(&template.reference)?;
-        let vm = self.fresh_run(sandbox, generation, process)?;
+        let tie = boot_tie(&self.data, &record, &spec);
+        let ties: Vec<Tie<'_>> = tie.iter().map(|base| Tie::File(base)).collect();
+        let root = self.place("a boot", &ties, sandbox, generation, process)?;
+        let vm = self.fresh_run(root, sandbox, generation, process)?;
         let laid = self.lay_out_boot_in(&vm, &record, spec);
         if laid.is_err() {
             self.discard_run(sandbox, generation, &vm);
@@ -2927,7 +3159,13 @@ impl StartAssembly for LocalAssembly {
         process: Option<BackendId>,
         memory: crate::flat::PlannedMemory<'_>,
     ) -> Result<LaidOutRestore, BoxError> {
-        let vm = self.fresh_run(sandbox, generation, process)?;
+        let name = hold_name(checkpoint)?;
+        let mut ties = vec![Tie::Hold(&name), Tie::File(checkpoint)];
+        if let Some(image) = memory.image {
+            ties.push(Tie::File(&image.image));
+        }
+        let root = self.place("a restore", &ties, sandbox, generation, process)?;
+        let vm = self.fresh_run(root, sandbox, generation, process)?;
         let laid = self.lay_out_restore_in(&vm, sandbox, generation, checkpoint, saved, memory);
         if laid.is_err() {
             self.layered.lock().remove(&(sandbox, generation.0));
@@ -2947,7 +3185,10 @@ impl StartAssembly for LocalAssembly {
         saved: &VmDescription,
         process: Option<BackendId>,
     ) -> Result<VmSpec, BoxError> {
-        let vm = self.fresh_run(sandbox, generation, process)?;
+        let name = hold_name(checkpoint)?;
+        let ties = [Tie::Hold(&name), Tie::File(checkpoint)];
+        let root = self.place("a cold boot", &ties, sandbox, generation, process)?;
+        let vm = self.fresh_run(root, sandbox, generation, process)?;
         let laid = self
             .lay_out_disks(&vm, checkpoint, saved, None, None)
             .and_then(|(spec, _)| {
@@ -2971,6 +3212,7 @@ impl StartAssembly for LocalAssembly {
         };
         self.stand_served_holes(capture, &held)?;
         self.keep_disk_reads(sandbox, capture, &held);
+        self.keep_memory_reads(sandbox, &held);
         serde_json::to_value(&held).map(Some).map_err(|error| {
             boxed(EngineError::Record {
                 what: "a hold's chains",
@@ -2988,10 +3230,12 @@ impl StartAssembly for LocalAssembly {
     }
 
     fn mapped_image(&self, backend_id: BackendId) -> Option<crate::flat::ImageId> {
-        let dir = self.root.vms().join(backend_id.to_string());
-        fs::read_dir(dir).ok()?.find_map(|item| {
-            let name = item.ok()?.file_name();
-            crate::flat::MappedImage::linked(name.to_str()?)
+        let own = backend_id.to_string();
+        self.shards.roots().find_map(|root| {
+            fs::read_dir(root.vms().join(&own)).ok()?.find_map(|item| {
+                let name = item.ok()?.file_name();
+                crate::flat::MappedImage::linked(name.to_str()?)
+            })
         })
     }
 
@@ -3000,10 +3244,10 @@ impl StartAssembly for LocalAssembly {
             served.launched(sandbox, generation, backend_id);
         }
         let target = run_dir_name(sandbox, generation);
-        if fs::symlink_metadata(self.root.vms().join(&target)).is_err() {
+        let Some(root) = self.shards.of_vm(&target) else {
             return;
-        }
-        let named = self.root.vms().join(backend_id.to_string());
+        };
+        let named = root.vms().join(backend_id.to_string());
         if fs::symlink_metadata(&named).is_ok() {
             return;
         }
@@ -3017,11 +3261,13 @@ impl StartAssembly for LocalAssembly {
         if let Some(served) = &self.served {
             served.close_run(sandbox, generation.0);
         }
-        let path = self.run_dir(sandbox, generation);
+        let name = run_dir_name(sandbox, generation);
+        let root = self.root_of_vm(&name);
+        let path = root.vms().join(&name);
         // A run laid out in its process's directory: the link goes, and what it names.
         if let Ok(target) = fs::read_link(&path) {
             fs::remove_file(&path).map_err(io_error("remove an unwound run's name", &path))?;
-            return VmDir::at(&self.root.vms().join(target))
+            return VmDir::at(&root.vms().join(target))
                 .remove()
                 .map_err(chain_error("remove an unwound start's chain directory"));
         }
@@ -3044,7 +3290,7 @@ impl StartAssembly for LocalAssembly {
 
     fn held_memory(&self, checkpoint: &Path) -> Option<LayeredMemory> {
         let name = hold_name(checkpoint).ok()?;
-        let hold = Hold::open(&self.root, &name).ok()?;
+        let hold = self.open_hold(&name).ok()?;
         let head = memory_head(&name);
         let chain = hold.chain(&head).ok()?;
         let base = checkpoint.join(MEMORY_BASE);
@@ -3073,9 +3319,13 @@ impl StartAssembly for LocalAssembly {
         self.served.as_ref().is_some_and(ServedRuns::serves)
     }
 
+    fn remote_withdrawn(&self) -> Option<String> {
+        self.served.as_ref()?.withdrawn()
+    }
+
     fn held_part_over_device(&self, checkpoint: &Path) -> Option<crate::flat::RemotePart> {
         let name = hold_name(checkpoint).ok()?;
-        let hold = Hold::open(&self.root, &name).ok()?;
+        let hold = self.open_hold(&name).ok()?;
         held_part(&hold, &memory_head(&name))
             .filter(|held| held.over_device)
             .map(|held| held.part)
@@ -3169,7 +3419,7 @@ impl StartAssembly for LocalAssembly {
 
     fn release_checkpoint(&self, directory: &Path) -> Result<(), BoxError> {
         let name = hold_name(directory)?;
-        match Hold::open(&self.root, &name) {
+        match self.open_hold(&name) {
             Ok(hold) => hold.release().map_err(chain_error("release a hold")),
             Err(_) => Ok(()),
         }
@@ -3183,7 +3433,7 @@ impl StartAssembly for LocalAssembly {
         use std::os::unix::fs::MetadataExt as _;
         let name = hold_name(checkpoint)?;
         let head = sealed_name(&name, drive, None);
-        let Ok(hold) = Hold::open(&self.root, &name) else {
+        let Ok(hold) = self.open_hold(&name) else {
             return Ok(0);
         };
         let Ok(chain) = hold.chain(&head) else {

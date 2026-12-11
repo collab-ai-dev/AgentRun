@@ -204,7 +204,8 @@ mod linux {
                 sentry
                     .clone()
                     .map(|sentry| Arc::new(sentry) as Arc<dyn crate::storage::Release>),
-            ),
+            )
+            .with_disk_noatime(boot.disk_atime == agentrun_guest_wire::boot::DiskAtime::Noatime),
             places,
             resize: crate::memory::Resize::of_guest(
                 pid1,

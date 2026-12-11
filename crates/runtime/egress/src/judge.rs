@@ -199,6 +199,8 @@ pub enum Denial {
     Capacity,
     /// The request itself (HTTP or TLS checks).
     Protocol(&'static str),
+    /// An address the node holds.
+    NodeAddress,
 }
 
 impl Denial {
@@ -213,6 +215,7 @@ impl Denial {
             Denial::Unrecognized => "unrecognized",
             Denial::Capacity => "capacity",
             Denial::Protocol(reason) => reason,
+            Denial::NodeAddress => "node_address",
         }
     }
 }

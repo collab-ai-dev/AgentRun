@@ -270,3 +270,75 @@ fn a_parameter_matches_its_whole_name() {
     assert!(!names("nowatchdogs", "nowatchdog"));
     assert!(names("nowatchdog", "nowatchdog"));
 }
+
+fn node_network(ipv6: bool) -> GuestNetwork {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    GuestNetwork {
+        mtu: 1500,
+        gateway_mac: [0x02, 0x53, 0x42, 0, 0, 0x01],
+        ipv4: Some(GuestFamily {
+            address: IpAddr::V4(Ipv4Addr::new(169, 254, 0, 21)),
+            prefix: 30,
+            gateway: IpAddr::V4(Ipv4Addr::new(169, 254, 0, 22)),
+        }),
+        ipv6: ipv6.then(|| GuestFamily {
+            address: IpAddr::V6(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 0x15)),
+            prefix: 126,
+            gateway: IpAddr::V6(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 0x16)),
+        }),
+        dns: Some(IpAddr::V4(Ipv4Addr::new(169, 254, 0, 22))),
+    }
+}
+
+#[test]
+fn a_vm_with_a_nic_names_the_node_network_first() {
+    let description = d(agentrun_vmm_ir::test_support::networked_spec(DIR).unwrap());
+    let line = BootLine {
+        network: Some(node_network(true)),
+        ..BootLine::default()
+    };
+    // A base that names a network word does not drop the node's.
+    let words = words(&description, "agentrun_net_v1_mtu=9000", &line);
+    assert_eq!(
+        &words[..6],
+        [
+            "agentrun_net_v1_mtu=1500",
+            "agentrun_net_v1_gateway_mac=02:53:42:00:00:01",
+            "agentrun_net_v1_ipv4=169.254.0.21/30,169.254.0.22",
+            "agentrun_net_v1_ipv6=fd00::15/126,fd00::16",
+            "agentrun_net_v1_dns=169.254.0.22",
+            "damon_reclaim.enabled=Y",
+        ]
+    );
+}
+
+#[test]
+fn a_vm_with_no_nic_or_a_node_with_no_network_names_none() {
+    let bare = d(linux_spec(DIR).unwrap());
+    let line = BootLine {
+        network: Some(node_network(true)),
+        ..BootLine::default()
+    };
+    assert!(!starts(&words(&bare, "", &line), "agentrun_net_v1_"));
+    let networked = d(agentrun_vmm_ir::test_support::networked_spec(DIR).unwrap());
+    assert!(!starts(
+        &words(&networked, "", &BootLine::default()),
+        "agentrun_net_v1_"
+    ));
+}
+
+#[test]
+fn a_single_family_names_its_family_alone() {
+    let networked = d(agentrun_vmm_ir::test_support::networked_spec(DIR).unwrap());
+    let line = BootLine {
+        network: Some(node_network(false)),
+        ..BootLine::default()
+    };
+    let words = words(&networked, "", &line);
+    assert!(has(
+        &words,
+        "agentrun_net_v1_ipv4=169.254.0.21/30,169.254.0.22"
+    ));
+    assert!(!starts(&words, "agentrun_net_v1_ipv6="));
+    assert_eq!(words[4], "damon_reclaim.enabled=Y");
+}

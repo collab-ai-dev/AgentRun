@@ -1,0 +1,221 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::io::{Read, Write};
+use std::os::unix::net::UnixListener;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use agentrun_node_channel::remote::v1 as wire;
+use agentrun_node_channel::{ContractVersion, encode_frame, frame_length};
+use prost::Message;
+
+use super::{BEAT, HUNG_AFTER, Health, RemoteHealth, UNANSWERED_HUNG};
+use crate::subsystems::RemoteChannel;
+
+fn status(serving: bool, devices: bool, unanswered_ms: u64) -> wire::Status {
+    wire::Status {
+        phase: if serving {
+            wire::Phase::Serving as i32
+        } else {
+            wire::Phase::Recovering as i32
+        },
+        devices: devices.then_some(1),
+        unanswered_ms,
+        ..wire::Status::default()
+    }
+}
+
+fn serving() -> wire::Status {
+    status(true, true, 0)
+}
+
+#[test]
+fn a_process_is_judged_by_its_beats_and_hung_after_ten_missed() {
+    let health = RemoteHealth::new();
+    let start = Instant::now();
+    assert_eq!(health.judge(start).0, Health::Unknown);
+    health.dialed(start);
+    assert_eq!(health.judge(start).0, Health::Unknown);
+    health.beat(start, &serving());
+    assert_eq!(health.judge(start).0, Health::Serving);
+    assert!(health.judge(start).0.serves());
+    // Nine missed beats are not hung; ten are.
+    assert_eq!(health.judge(start + BEAT * 9).0, Health::Serving);
+    let (judged, reason) = health.judge(start + HUNG_AFTER);
+    assert_eq!(judged, Health::Hung);
+    assert!(judged.withdrawn());
+    assert!(reason.contains("10 missed beats"), "{reason}");
+    // A dial that reads no beat is hung as long after it.
+    let redialed = start + HUNG_AFTER;
+    health.dialed(redialed);
+    assert_eq!(health.judge(redialed + BEAT).0, Health::Unknown);
+    assert_eq!(health.judge(redialed + HUNG_AFTER).0, Health::Hung);
+}
+
+#[test]
+fn a_recovering_process_serves_nothing_and_a_stalled_one_is_hung() {
+    let health = RemoteHealth::new();
+    let start = Instant::now();
+    health.dialed(start);
+    health.beat(start, &status(false, true, 0));
+    let (judged, reason) = health.judge(start);
+    assert_eq!(
+        (judged, reason.as_str()),
+        (Health::NotServing, "it recovers")
+    );
+    assert!(!judged.withdrawn());
+    health.beat(start, &status(true, false, 0));
+    assert_eq!(health.judge(start).1, "it presents no device");
+
+    // Beats that flow and each carry a probe unanswered past the bound: hung once they have
+    // flowed that long.
+    let health = RemoteHealth::new();
+    health.dialed(start);
+    let stalled = u64::try_from((UNANSWERED_HUNG + Duration::from_secs(12)).as_millis()).unwrap();
+    let mut at = start;
+    for beat in 0..11 {
+        at = start + BEAT * beat;
+        health.beat(at, &status(true, true, stalled));
+    }
+    let (judged, reason) = health.judge(at);
+    assert_eq!(judged, Health::Hung, "{reason}");
+    assert!(reason.contains("unanswered"), "{reason}");
+}
+
+#[test]
+fn the_first_beats_after_a_stop_carry_its_age_and_are_not_a_stall() {
+    let health = RemoteHealth::new();
+    let start = Instant::now();
+    health.dialed(start);
+    health.beat(start, &serving());
+    let resumed = start + Duration::from_secs(12);
+    assert_eq!(health.judge(resumed).0, Health::Hung);
+    health.beat(resumed, &status(true, true, 12_175));
+    assert_eq!(health.judge(resumed).0, Health::Serving);
+    health.beat(resumed + BEAT, &status(true, true, 12_675));
+    assert_eq!(health.judge(resumed + BEAT).0, Health::Serving);
+}
+
+#[test]
+fn an_ended_watch_is_down_until_a_dial_reaches_the_process_again() {
+    let health = RemoteHealth::new();
+    let start = Instant::now();
+    health.dialed(start);
+    health.beat(start, &serving());
+    health.ended();
+    let (judged, reason) = health.judge(start);
+    assert_eq!(judged, Health::Down);
+    assert!(judged.withdrawn());
+    assert!(reason.contains("watch ended"), "{reason}");
+    health.dialed(start + BEAT);
+    assert_eq!(health.judge(start + BEAT).0, Health::Unknown);
+    health.beat(start + BEAT, &serving());
+    assert_eq!(health.judge(start + BEAT).0, Health::Serving);
+}
+
+#[test]
+fn a_channel_that_reads_a_withdrawn_judgement_refuses_at_once() {
+    use agentrun_error::ErrorExt as _;
+
+    let health = Arc::new(RemoteHealth::new());
+    health.ended();
+    let dir = tempfile::Builder::new().prefix("rh").tempdir().unwrap();
+    // No process listens: the refusal comes from the judgement, before any connect.
+    let channel = RemoteChannel::new(dir.path().join("r.sock")).with_health(Arc::clone(&health));
+    let started = Instant::now();
+    let error = channel.hello().unwrap_err();
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(error.to_string().contains("withdrawn"), "{error}");
+    assert!(error.is_retryable());
+    // The watch is dialed whatever the judgement.
+    let error = channel.watch().unwrap_err();
+    assert!(error.to_string().contains("down"), "{error}");
+}
+
+/// A remote process that answers one watch with `beats`, each written in two halves `gap`
+/// apart, then holds the connection open until `hold` ends.
+fn beating_server(
+    socket: PathBuf,
+    beats: Vec<wire::Status>,
+    gap: Duration,
+    hold: Duration,
+) -> std::thread::JoinHandle<()> {
+    let listener = UnixListener::bind(&socket).unwrap();
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut header = [0u8; 4];
+        stream.read_exact(&mut header).unwrap();
+        let mut body = vec![0u8; frame_length(header).unwrap()];
+        stream.read_exact(&mut body).unwrap();
+        let request = wire::Request::decode(body.as_slice()).unwrap();
+        assert!(matches!(
+            request.request,
+            Some(wire::request::Request::Watch(_))
+        ));
+        for beat in beats {
+            let frame = encode_frame(&wire::Answer {
+                version: Some(ContractVersion::REMOTE.into()),
+                answer: Some(wire::answer::Answer::Beat(beat)),
+            })
+            .unwrap();
+            let (first, second) = frame.split_at(frame.len() / 2);
+            stream.write_all(first).unwrap();
+            std::thread::sleep(gap);
+            stream.write_all(second).unwrap();
+        }
+        std::thread::sleep(hold);
+    })
+}
+
+#[test]
+fn a_watch_reads_beats_cut_across_reads_and_answers_none_when_none_comes() {
+    let dir = tempfile::Builder::new().prefix("rh").tempdir().unwrap();
+    let socket = dir.path().join("r.sock");
+    let server = beating_server(
+        socket.clone(),
+        vec![serving(), status(false, true, 7)],
+        Duration::from_millis(30),
+        Duration::from_millis(300),
+    );
+    let mut watch = RemoteChannel::new(&socket).watch().unwrap();
+    let first = watch.beat_within(Duration::from_secs(2)).unwrap().unwrap();
+    assert_eq!(first.phase, wire::Phase::Serving as i32);
+    let second = watch.beat_within(Duration::from_secs(2)).unwrap().unwrap();
+    assert_eq!(second.unanswered_ms, 7);
+    assert!(
+        watch
+            .beat_within(Duration::from_millis(50))
+            .unwrap()
+            .is_none()
+    );
+    server.join().unwrap();
+    // The process ended the watch.
+    assert!(watch.beat_within(Duration::from_secs(1)).is_err());
+}
+
+#[test]
+fn the_watch_thread_judges_a_live_process_and_one_that_is_gone() {
+    let dir = tempfile::Builder::new().prefix("rh").tempdir().unwrap();
+    let socket = dir.path().join("r.sock");
+    let server = beating_server(
+        socket.clone(),
+        vec![serving(), serving(), serving()],
+        Duration::from_millis(5),
+        Duration::from_millis(400),
+    );
+    let health = RemoteHealth::watch(RemoteChannel::new(&socket)).unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    while health.judged().0 != Health::Serving && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(health.judged().0, Health::Serving);
+    server.join().unwrap();
+    // The server is gone and nothing listens: down once the watch ends and no dial reaches it.
+    let until = Instant::now() + Duration::from_secs(5);
+    while health.judged().0 != Health::Down && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(health.judged().0, Health::Down);
+    health.stop();
+}

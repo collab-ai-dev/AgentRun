@@ -8,7 +8,10 @@
 //! - [`validate`]: a VM checked against the backend's capability matrix and the host's proofs
 //!   ([`proofs`] reads them from the node's decided capabilities).
 //! - [`endpoint`]: borrowed endpoints, the only form in which a backend receives a host resource.
-//! - [`pool`]: the process pool's partitions, watermarks and refill.
+//! - [`pool`]: the process pool's partitions, watermarks and refill; [`pool_metrics`] its
+//!   families.
+//! - [`steps`]: the timed steps of a start inside a driver.
+//! - [`data_runs`]: the cache of a base file's data runs, which a restore names to its VMM.
 //! - [`jail`]: the account, ruleset, descriptors, run directory, cgroup leaf, priority and
 //!   seccomp changes that confine one VMM.
 //! - [`cpu_template`]: template content, containment, digest and qualification.
@@ -20,6 +23,7 @@
 
 pub mod boot_line;
 pub mod cpu_template;
+pub mod data_runs;
 pub mod discovery;
 mod driver;
 pub mod endpoint;
@@ -27,15 +31,17 @@ mod error;
 mod exit;
 pub mod jail;
 pub mod pool;
+pub mod pool_metrics;
 pub mod proofs;
 pub mod read_ahead;
 pub mod spawn;
+pub mod steps;
 pub mod timeouts;
 pub mod validate;
 pub mod vmm_log;
 
 pub use agentrun_error::Disposition;
-pub use boot_line::{BootLine, KernelFeatures};
+pub use boot_line::{BootLine, GuestFamily, GuestNetwork, KernelFeatures};
 pub use driver::{
     BalloonRequest, ByteRun, Capture, CaptureForm, CaptureRequest, CapturedDisk, CapturedFile,
     Checkpointed, CreateRequest, DiskFate, Driver, Ended, HandleBack, JailClaim, MemoryForm,
@@ -48,3 +54,4 @@ pub use endpoint::{
 };
 pub use error::{DriverError, Result};
 pub use exit::{ExitSignal, ExitStatus, ExitWatch};
+pub use steps::{StartStep, StartSteps, StepLaps};

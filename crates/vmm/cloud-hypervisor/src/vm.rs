@@ -2,8 +2,11 @@
 //! manifest mirrors.
 
 use std::fmt;
+use std::io;
+use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use agentrun_identity::BackendId;
 use agentrun_vmm_driver::Vm;
@@ -46,6 +49,11 @@ pub struct ChVm {
     pub(crate) leaf: Arc<dyn LeafControl>,
     pub(crate) api: ApiClient,
     pub(crate) record: Mutex<Box<VmRecord>>,
+    /// The VMM was sent its `SIGKILL`.
+    pub(crate) signalled: AtomicBool,
+    /// A copy of the VMM's KVM VM descriptor, closed at the release off the releasing thread,
+    /// so the VMM's exit does not wait for its VM's end.
+    pub(crate) kvm_vm: Mutex<Option<OwnedFd>>,
 }
 
 impl ChVm {
@@ -81,6 +89,38 @@ impl ChVm {
 
     pub(crate) fn set_phase(&self, phase: VmPhase) {
         self.record.lock().phase = phase;
+    }
+
+    /// Whether the VMM was sent its `SIGKILL`.
+    pub(crate) fn signalled(&self) -> bool {
+        self.signalled.load(Ordering::SeqCst)
+    }
+
+    /// Sends the VMM its `SIGKILL`, its KVM VM held first: after the kill its descriptors are
+    /// gone. A VMM already gone is no error.
+    pub(crate) fn signal(&self) -> io::Result<()> {
+        self.hold_vm();
+        self.signalled.store(true, Ordering::SeqCst);
+        self.process.kill()
+    }
+
+    /// Holds a copy of the VMM's KVM VM where none is held and no signal went before: a VMM
+    /// spawned inline or adopted is held at its kill. A VM that cannot be held ends in the
+    /// VMM's exit, as without one.
+    fn hold_vm(&self) {
+        let mut held = self.kvm_vm.lock();
+        if held.is_some() || self.signalled() {
+            return;
+        }
+        let Some(pidfd) = self.process.exit_fd() else {
+            return;
+        };
+        match crate::kvm_vm::take(self.process.pid(), pidfd) {
+            Ok(copy) => *held = copy,
+            Err(error) => {
+                tracing::debug!(backend_id = %self.backend_id, %error, "a VMM's KVM VM is not held at its kill");
+            }
+        }
     }
 }
 

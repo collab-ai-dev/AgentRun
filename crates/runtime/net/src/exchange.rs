@@ -12,8 +12,8 @@ use agentrun_rtnl::{AddressRequest, Datagrams, NetlinkSocket, RouteRequest};
 use snafu::ResultExt;
 
 use crate::conntrack::{
-    CtEntry, DumpPlan, SockEntry, ct_delete_request, ct_dump_request, ipv4_dump_plan,
-    parse_ct_entry, parse_sock_entry, sock_destroy_request, sock_dump_request,
+    CtEntry, DumpPlan, IPPROTO_TCP, SockEntry, ct_delete_request, ct_dump_request, ipv4_dump_plan,
+    parse_ct_entry, parse_sock_entry_of, sock_destroy_request, sock_dump_request_of,
 };
 use crate::error::{ChannelSnafu, KernelSnafu, ReplySnafu, Result, RtnlSnafu, SystemSnafu};
 use crate::joined::{BatchError, BatchSender};
@@ -338,9 +338,20 @@ impl NetlinkQuery {
 
     /// Dumps a family's TCP sockets in any state.
     pub fn tcp_sockets(&mut self, family: Family) -> Result<Vec<SockEntry>> {
+        self.sockets(family, IPPROTO_TCP, None)
+    }
+
+    /// The `protocol` sockets of a family: every one, or with `marks` `(value, mask)` those
+    /// whose mark matches.
+    pub fn sockets(
+        &mut self,
+        family: Family,
+        protocol: u8,
+        marks: Option<(u32, u32)>,
+    ) -> Result<Vec<SockEntry>> {
         self.dump(
-            |sequence| sock_dump_request(family, sequence),
-            parse_sock_entry,
+            |sequence| sock_dump_request_of(family, protocol, marks, sequence),
+            |payload| parse_sock_entry_of(protocol, payload),
         )
     }
 

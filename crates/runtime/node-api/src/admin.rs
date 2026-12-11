@@ -146,7 +146,7 @@ async fn readyz<D: Driver + 'static>(State(shared): State<Arc<Shared<D>>>) -> Re
         &HealthAnswer {
             phase: phase.as_str(),
             fence_reasons: fence_reasons(&shared),
-            traffic_degraded: Some(false),
+            traffic_degraded: Some(shared.engine.traffic_degraded()),
         },
     )
 }
@@ -359,9 +359,12 @@ async fn startup<D: Driver + 'static>(
     };
     let size = agentrun_domain::Size::new(body.vcpus, body.mem_mib)
         .map_err(|error| NodeApiError::invalid(error.to_string()))?;
+    // The startup build boots under the node's default network, so its checkpoint holds a
+    // configured guest link.
+    let network = shared.settings.native().default_binding()?;
     let built = shared
         .run(LaneKind::Mutations, move |engine| {
-            Ok(engine.build_startup(&name, size)?)
+            Ok(engine.build_startup_under(&name, size, network)?)
         })
         .await?;
     Ok(json(

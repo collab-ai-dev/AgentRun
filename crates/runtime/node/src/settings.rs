@@ -209,6 +209,12 @@ pub struct EngineSettings {
     pub rootfs: crate::entry::RootfsSettings,
     /// `capacity.disk.evict_above` and `evict_to`: the disk guard's watermarks.
     pub disk_watermarks: crate::flat::DiskWatermarks,
+    /// `capacity.disk.high_above` and `refuse_above`, in millionths: above the first the disk's
+    /// pressure is high, above the second critical, and what adds bytes is refused `disk_full`.
+    pub disk_pressure_ppm: (u64, u64),
+    /// Every data directory (`node.data_dirs`, else the system directory): the filesystems the
+    /// disk's reading sums.
+    pub data_dirs: Vec<PathBuf>,
     /// The remote process's sparse chunk cache (`remote_block.sparse_cache_dir`, else
     /// `remote_memory.sparse_cache_dir`, else `<system_dir>/sparse-chunks`), whose entries no
     /// reader holds the disk guard evicts under pressure; none on a node that keeps no cache.
@@ -333,6 +339,8 @@ impl EngineSettings {
             startup_build: crate::entry::StartupBuildSettings::default(),
             rootfs: crate::entry::RootfsSettings::default(),
             disk_watermarks: crate::flat::DiskWatermarks::default(),
+            disk_pressure_ppm: (900_000, 950_000),
+            data_dirs: Vec::new(),
             sparse_cache_dir: None,
         }
     }
@@ -381,6 +389,11 @@ impl EngineSettings {
             evict_above_ppm: ppm(capacity.disk.evict_above),
             evict_to_ppm: ppm(capacity.disk.evict_to),
         };
+        settings.disk_pressure_ppm = (
+            ppm(capacity.disk.high_above),
+            ppm(capacity.disk.refuse_above),
+        );
+        settings.data_dirs = node.data_dirs();
         settings.startup_build =
             crate::entry::StartupBuildSettings::from_config(control.template, control.reclaim)?;
         let overhead = Overhead {
@@ -440,9 +453,20 @@ impl EngineSettings {
         Ok(settings)
     }
 
-    /// The directory of the checkpoints.
+    /// The directory of the checkpoints of the first data directory.
     pub fn snapshots_dir(&self) -> PathBuf {
         self.data_dir.join("snapshots")
+    }
+
+    /// The shards' data directories: `data_dir` first, then each other in order, once each.
+    pub fn shard_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs = vec![self.data_dir.clone()];
+        for dir in &self.data_dirs {
+            if !dirs.contains(dir) {
+                dirs.push(dir.clone());
+            }
+        }
+        dirs
     }
 
     /// The directory of the toolkit images: `toolkits/` under the artifact root.
@@ -460,7 +484,7 @@ impl EngineSettings {
 
     /// What a cold boot of a sandbox of `class` takes on its line after the layout's words: the
     /// class's reclaim age and the node's kernel features (none kept where the node has no
-    /// guest base).
+    /// guest base). The guest link is the network plane's, which the engine adds.
     pub fn boot_line(&self, class: SandboxClass) -> BootLine {
         let kernel_features = match (&self.guest_base, &self.guest) {
             (Some(base), _) => base.kernel_features,
@@ -470,6 +494,7 @@ impl EngineSettings {
         BootLine {
             reclaim_min_age_ms: self.classes.of(class).reclaim_min_age_ms,
             kernel_features,
+            network: None,
         }
     }
 

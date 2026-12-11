@@ -843,3 +843,41 @@ fn a_node_that_decided_lower_dax_lays_its_templates_out_as_pmem_and_a_vmm_withou
     );
     assert!(node.assembly.resolve_template("py").is_err());
 }
+
+#[test]
+fn a_registered_template_holds_the_hooks_its_start_declares() {
+    let node = node();
+    let work = node.dir.path().join("work");
+    fs::create_dir_all(&work).unwrap();
+    let manifest = overlay_root(&work, &work.join("origin"), 2, 0x43);
+    let engine = node.engine();
+    let mut hooked = registration(&node, "hooked", manifest.clone());
+    hooked.start.as_mut().unwrap()["hooks"] = serde_json::json!({
+        "before_checkpoint": {
+            "action": {"kind": "exec", "argv": ["srv", "--flush"]},
+            "mode": "sync",
+            "on_failure": "abort",
+            "timeout_ms": 30_000,
+        },
+    });
+    engine.register_template(&hooked).unwrap();
+    assert_eq!(
+        node.assembly.resolve_template("hooked").unwrap().hooks,
+        TemplateHooks {
+            before_checkpoint: true,
+            after_restore: false,
+        }
+    );
+
+    engine
+        .register_template(&registration(&node, "plain", manifest))
+        .unwrap();
+    assert_eq!(
+        node.assembly.resolve_template("plain").unwrap().hooks,
+        TemplateHooks::default()
+    );
+    assert_eq!(
+        super::declared_hooks(None).unwrap(),
+        TemplateHooks::default()
+    );
+}

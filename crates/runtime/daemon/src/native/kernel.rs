@@ -11,7 +11,7 @@ use std::os::fd::OwnedFd;
 
 use agentrun_error::BoxError;
 use agentrun_net::nft::model::{DumpedElement, TableRef, Transaction};
-use agentrun_net::{IfName, SweepPass};
+use agentrun_net::{EpochProof, IfName, MarkRange, SweepPass};
 
 /// A slot's TAP queue: the descriptor that made the TAP, held for the slot's whole life.
 pub trait SlotQueue: Send + Sync + Debug {
@@ -43,6 +43,10 @@ pub trait HubKernel: Send + Sync + Debug {
     /// The elements of `set` in the root namespace's `table`, with their comments: what a
     /// live update's evidence is read back from.
     fn root_elements(&self, table: &TableRef, set: &str) -> Result<Vec<DumpedElement>, BoxError>;
+    /// The proof that nothing of the epoch of `range` is left: in the root namespace and in the
+    /// hub, the TCP connections whose mark lies in `range` destroyed, then every TCP and UDP
+    /// socket of the range still there listed.
+    fn epoch_sockets(&self, range: MarkRange) -> Result<EpochProof, BoxError>;
 }
 
 #[cfg(target_os = "linux")]
@@ -177,6 +181,22 @@ mod linux {
             set: &str,
         ) -> Result<Vec<agentrun_net::nft::model::DumpedElement>, BoxError> {
             agentrun_net::sys::set_elements(table, set).map_err(boxed)
+        }
+
+        fn epoch_sockets(
+            &self,
+            range: agentrun_net::MarkRange,
+        ) -> Result<agentrun_net::EpochProof, BoxError> {
+            // Only sockets marked within the range are the epoch's, in the hub as on the host:
+            // a socket outside it (another range's, a server the node runs) is never cut.
+            let marks = agentrun_net::host_marks(range);
+            let host = agentrun_net::sys::sweep_epoch_sockets(Some(marks)).map_err(boxed)?;
+            let hub = self
+                .threads
+                .run(move || agentrun_net::sys::sweep_epoch_sockets(Some(marks)))
+                .map_err(boxed)?
+                .map_err(boxed)?;
+            Ok(agentrun_net::EpochProof { host, hub })
         }
 
         fn hub_namespace(&self) -> Result<OwnedFd, BoxError> {

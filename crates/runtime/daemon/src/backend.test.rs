@@ -835,3 +835,33 @@ fn each_start_proof_runs_as_its_setting_asks_and_a_failed_one_refuses_what_must_
     assert!(!decided.is_enabled(C::FirecrackerDiscard));
     assert!(!decided.is_enabled(C::FirecrackerReadAdvice));
 }
+
+#[test]
+fn a_firecracker_pool_keeps_the_isolated_shapes_a_start_takes() {
+    use agentrun_vmm_driver::pool::{PoolConfig, ProcessPool};
+    let shapes: Vec<&str> = super::FIRECRACKER_STOCK
+        .iter()
+        .map(|shape| shape.as_str())
+        .collect();
+    assert_eq!(shapes, ["isolated", "isolated_resizable"]);
+    let config = PoolConfig {
+        low_watermark: 4,
+        high_watermark: 8,
+        ..PoolConfig::default()
+    };
+    let now = std::time::Instant::now();
+    let mut pool: ProcessPool<()> =
+        ProcessPool::new(config, &super::FIRECRACKER_STOCK, now).unwrap();
+    for shape in super::FIRECRACKER_STOCK {
+        assert!(pool.target(shape).unwrap_or(0) > 0, "{}", shape.as_str());
+    }
+    let planned = pool.plan_builds(now);
+    assert!(!planned.is_empty());
+    for reservation in planned {
+        let _ = pool.settle(
+            reservation,
+            agentrun_vmm_driver::pool::BuildOutcome::Failed,
+            now,
+        );
+    }
+}

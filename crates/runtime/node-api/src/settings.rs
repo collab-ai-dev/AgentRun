@@ -191,6 +191,9 @@ pub struct NodeApiSettings {
     pub toolkit_builds: Option<Arc<crate::toolkits::ToolkitBuilds>>,
     /// The node's template publications; none refuses a publication as not offered here.
     pub publications: Option<Arc<crate::publish::Publications>>,
+    /// The network a standalone create that names none runs under; none on a node with no
+    /// native network.
+    pub default_network: Option<Arc<agentrun_api::models::NetworkInput>>,
 }
 
 impl NodeApiSettings {
@@ -199,7 +202,21 @@ impl NodeApiSettings {
         crate::start::Native {
             enabled: self.native_network,
             catalog: self.policies.clone(),
+            default: self.default_network.clone(),
         }
+    }
+
+    /// Sets the node's default network from its default policy document (the node file's
+    /// `network.default_policy`, as JSON; none is an empty selection), where the node runs a
+    /// native network. A document that is no policy document is refused.
+    pub fn set_default_network(
+        &mut self,
+        policy: Option<&serde_json::Value>,
+    ) -> crate::error::Result<()> {
+        if self.native_network {
+            self.default_network = Some(Arc::new(crate::start::default_network(policy)?));
+        }
+        Ok(())
     }
 }
 
@@ -231,6 +248,7 @@ impl Default for NodeApiSettings {
             policy_sync: None,
             toolkit_builds: None,
             publications: None,
+            default_network: None,
         }
     }
 }

@@ -426,17 +426,7 @@ impl StartShape {
             });
         };
         crate::entry::register::application_of(start)?;
-        let hooks = crate::entry::register::hooks_of(start)?;
-        let declared = |point: &str| {
-            hooks
-                .as_ref()
-                .and_then(|hooks| serde_json::to_value(hooks).ok())
-                .is_some_and(|hooks| hooks.get(point).is_some_and(|hook| !hook.is_null()))
-        };
-        let hooks = TemplateHooks {
-            before_checkpoint: declared("before_checkpoint"),
-            after_restore: declared("after_restore"),
-        };
+        let hooks = crate::entry::register::declared_hooks(Some(start))?;
         let disk_atime = match start.get("disk_atime").and_then(serde_json::Value::as_str) {
             None => base.disk_atime,
             Some("relatime") => agentrun_vmm_ir::DiskAtime::Relatime,

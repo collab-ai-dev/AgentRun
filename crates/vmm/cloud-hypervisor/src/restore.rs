@@ -104,6 +104,20 @@ impl MemoryRuns {
         Ok(MemoryRuns { runs })
     }
 
+    /// The data runs of the file at `path` as `cache` keeps them, found once per file and
+    /// checked against its size: none where the cache names none (the VMM then seeks the
+    /// file's holes itself).
+    pub fn cached(
+        cache: &agentrun_vmm_driver::data_runs::DataRunCache,
+        path: &std::path::Path,
+    ) -> Result<Option<Self>> {
+        let Some(runs) = cache.runs(path) else {
+            return Ok(None);
+        };
+        let size = std::fs::metadata(path).map_err(io_failed)?.len();
+        MemoryRuns::new(runs.to_vec(), size).map(Some)
+    }
+
     /// The data runs of `file`, found with `SEEK_DATA` and `SEEK_HOLE`.
     pub fn of_file(file: &File) -> Result<Self> {
         let size = file.metadata().map_err(io_failed)?.len();
@@ -250,8 +264,19 @@ pub struct ConfigRewrite {
     pub cpu_profile: Option<PathBuf>,
     /// Every drive of this VM, as this node lays it out.
     pub disks: Vec<DiskConfig>,
-    /// Each NIC's egress limiter, by ID.
-    pub nics: Vec<(String, RateLimiterConfig)>,
+    /// Each NIC of this VM.
+    pub nics: Vec<NicRewrite>,
+}
+
+/// What a restored NIC becomes for this VM.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NicRewrite {
+    /// The NIC's ID.
+    pub id: String,
+    /// Its egress limiter.
+    pub limiter: RateLimiterConfig,
+    /// The TAP queues the restore lends it, each as one descriptor.
+    pub queues: usize,
 }
 
 fn object<'v>(value: &'v mut Value, what: &str) -> Result<&'v mut Map<String, Value>> {
@@ -401,11 +426,18 @@ impl ConfigRewrite {
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string();
-            let Some((_, limiter)) = self.nics.iter().find(|(nic, _)| *nic == id) else {
+            let Some(nic) = self.nics.iter().find(|nic| nic.id == id) else {
                 return refuse(format!("the checkpoint's NIC `{id}` is not this VM's"));
             };
+            // The NIC takes the descriptors the restore lends: one placeholder for each, which
+            // the VMM fills with the lent queues in turn. A TAP named by path would be opened
+            // in the jail, which refuses it.
             entry.remove("tap");
-            entry.remove("fds");
+            entry.insert(
+                "fds".to_string(),
+                Value::Array(vec![Value::from(-1); nic.queues]),
+            );
+            let limiter = &nic.limiter;
             let limited = !limiter.is_empty();
             set_limiter(entry, &Some(*limiter))?;
             entry.insert("tx_rate_limit_only".to_string(), Value::Bool(limited));
@@ -581,6 +613,11 @@ pub fn unstage(dir: &Path) {
     {
         tracing::warn!(dir = %dir.display(), %error, "a staged checkpoint cannot be removed");
     }
+}
+
+/// The data extents of a memory file, for the driver crate's cache of data runs.
+pub(crate) fn find_extents(file: &File, size: u64) -> Option<Vec<std::ops::Range<u64>>> {
+    DataExtents::collect(file, 0..size).ok()
 }
 
 #[cfg(test)]

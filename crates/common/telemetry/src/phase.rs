@@ -86,6 +86,12 @@ impl<P: LabelSet, const NP: usize, O: LabelSet, const NO: usize> PhaseMetrics<P,
         }
     }
 
+    /// Records a phase timed outside any timeline (a route's stages): its histogram alone, with
+    /// no operation and no perf part.
+    pub fn observe(&self, phase: P, took: Duration) {
+        self.phases.with(phase).observe_duration(took);
+    }
+
     /// The phases of `phase` recorded so far.
     pub fn phase_count(&self, phase: P) -> u64 {
         self.phases.count_of(phase)

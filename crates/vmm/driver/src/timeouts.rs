@@ -14,6 +14,10 @@ pub const SNAPSHOT_BYTES_PER_SEC: u64 = 64 << 20;
 /// How long a killed VMM has to exit before a kill answers `still_running`.
 pub const KILL_EXIT_BOUND: Duration = Duration::from_secs(2);
 
+/// How long a pause whose disk seal failed waits for its VMM's exit before it judges the VMM
+/// alive: a VMM that died there leaves its writer for the node to seal.
+pub const SEAL_EXIT_WAIT: Duration = Duration::from_secs(2);
+
 /// How often the driver logs a VMM still alive after a checkpoint's `SIGKILL`.
 pub const CHECKPOINT_SURVIVOR_LOG_EVERY: Duration = Duration::from_secs(30);
 
@@ -23,7 +27,7 @@ pub const RESIZE_POLL: Duration = Duration::from_millis(5);
 /// A backend's request bounds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Timeouts {
-    /// One control request.
+    /// One control request, a dirty-page harvest among them.
     pub control: Duration,
     /// The floor of a snapshot's create or load and of a round's copy.
     pub snapshot_floor: Duration,

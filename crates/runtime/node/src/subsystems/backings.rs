@@ -196,6 +196,7 @@ impl RemoteChannel {
         what: &str,
         request: wire::request::Request,
     ) -> Result<(wire::answer::Answer, FrameReader, UnixStream), EngineError> {
+        self.admit(what)?;
         let mut stream = UnixStream::connect(self.socket())
             .map_err(|error| refused(what, format!("the remote process is down: {error}"), true))?;
         let frame = encode_frame(&wire::Request {
@@ -385,6 +386,12 @@ pub trait ServedBackings: Send + Sync + std::fmt::Debug {
         true
     }
 
+    /// Why backings are withdrawn now (the remote process is hung or down); none while they
+    /// are not.
+    fn withdrawn(&self) -> Option<String> {
+        None
+    }
+
     /// Opens the root backing `spec` names. The paths and the incarnation are filled in here.
     fn open_root(&self, spec: RootfsBackingSpec) -> Result<ServedRoot, BoxError>;
 
@@ -525,7 +532,19 @@ fn incarnation_of(device: &OwnedFd) -> Result<DeviceIncarnation, BoxError> {
 }
 
 impl ServedBackings for RemoteBackings {
+    fn withdrawn(&self) -> Option<String> {
+        let (judged, reason) = self.channel.health()?.judged();
+        judged.withdrawn().then_some(reason)
+    }
+
     fn serves(&self) -> bool {
+        // The beats judge the process once one is read; a hello only before.
+        if let Some(health) = self.channel.health() {
+            let (judged, _) = health.judged();
+            if judged != crate::subsystems::Health::Unknown {
+                return judged.serves();
+            }
+        }
         if let Some((at, serves)) = *self.serves.lock()
             && at.elapsed() < SERVES_KEPT
         {

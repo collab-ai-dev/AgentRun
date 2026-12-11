@@ -34,3 +34,54 @@ async fn a_marked_connect_is_a_kernel_call_on_linux() {
         Err(error) => assert_ne!(error.kind(), io::ErrorKind::Unsupported),
     }
 }
+
+// Linux only: the bind probe answers there; elsewhere every address counts as held.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_kernel_answers_whether_the_node_holds_an_address() {
+    for held in ["127.0.0.1", "0.0.0.0", "127.0.0.2"] {
+        assert!(node_holds(held.parse().unwrap()), "{held}");
+    }
+    assert!(!node_holds("203.0.113.254".parse().unwrap()));
+}
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn every_address_is_held_off_linux() {
+    assert!(node_holds("203.0.113.254".parse().unwrap()));
+    assert!(node_holds("127.0.0.1".parse().unwrap()));
+}
+
+// Linux only: the original destination comes as a control message of Linux's.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_datagram_comes_with_its_sender_and_its_destination() {
+    use std::os::fd::AsFd;
+    let listener = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    nix::sys::socket::setsockopt(&listener, nix::sys::socket::sockopt::Ipv4OrigDstAddr, &true)
+        .unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let to = listener.local_addr().unwrap();
+    let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    sender.send_to(b"ping", to).unwrap();
+    let mut buffer = [0u8; 64];
+    let mut control = datagram_control();
+    let mut datagram = None;
+    for _ in 0..100 {
+        match receive_datagram(listener.as_fd(), &mut buffer, &mut control) {
+            Ok(received) => {
+                datagram = Some(received);
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(error) => panic!("{error}"),
+        }
+    }
+    let datagram = datagram.unwrap();
+    assert_eq!(datagram.length, 4);
+    assert_eq!(&buffer[..4], b"ping");
+    assert_eq!(datagram.peer, sender.local_addr().unwrap());
+    assert_eq!(datagram.destination, to);
+}

@@ -44,6 +44,10 @@ pub struct Agent {
     pub no_ready: AtomicBool,
     /// Names this machine ID in `Ready` instead of the seed's.
     pub wrong_seed: AtomicBool,
+    /// The root `Ready` shows.
+    pub rootfs: Mutex<RootfsState>,
+    /// Whether `Ready` shows a bound VM generation device.
+    pub generation_device: Mutex<Option<bool>>,
     /// Holds the answers of `get_metrics` forever.
     pub hold_metrics: AtomicBool,
     pub hellos: AtomicU32,
@@ -63,6 +67,8 @@ impl Default for Agent {
             silent: AtomicBool::new(false),
             no_ready: AtomicBool::new(false),
             wrong_seed: AtomicBool::new(false),
+            rootfs: Mutex::new(block_root()),
+            generation_device: Mutex::new(Some(true)),
             hold_metrics: AtomicBool::new(false),
             hellos: AtomicU32::new(0),
             keepalives: AtomicU32::new(0),
@@ -75,24 +81,29 @@ impl Default for Agent {
     }
 }
 
-fn ready(restored: Option<String>) -> Ready {
+/// A writable ext4 root on block device `vda`, with no lower.
+pub fn block_root() -> RootfsState {
+    RootfsState {
+        transport: RootfsTransport::Block,
+        device: "vda".into(),
+        source: "/dev/vda".into(),
+        filesystem: "ext4".into(),
+        read_only: false,
+        dax: false,
+        lower: None,
+    }
+}
+
+fn ready(agent: &Agent, restored: Option<String>) -> Ready {
     Ready {
         boot: BootMarks {
             agent_start_uptime_us: 10,
             ready_uptime_us: 20,
         },
-        rootfs: RootfsState {
-            transport: RootfsTransport::Block,
-            device: "vda".into(),
-            source: "/dev/vda".into(),
-            filesystem: "ext4".into(),
-            read_only: false,
-            dax: false,
-            lower: None,
-        },
+        rootfs: agent.rootfs.lock().clone(),
         exchange: None,
         restored,
-        vm_generation_device: Some(true),
+        vm_generation_device: *agent.generation_device.lock(),
         hooks: None,
     }
 }
@@ -291,7 +302,7 @@ impl Agent {
                 });
                 send(out, &ack(spoken));
                 if !self.no_ready.load(Ordering::SeqCst) {
-                    send(out, &GuestFrame::Ready(ready(restored)));
+                    send(out, &GuestFrame::Ready(ready(self, restored)));
                 }
                 state.greeted = true;
                 true

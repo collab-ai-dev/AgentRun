@@ -21,7 +21,7 @@ use agentrun_vmm_driver::timeouts::RESIZE_POLL;
 use agentrun_vmm_driver::{
     Capture, CaptureForm, CaptureRequest, CapturedDisk, CapturedFile, Checkpointed, DriverError,
     HandleBack, MemoryForm, MemorySource, ResizeRequest, Resized, RestoreRequest, Result, RootCut,
-    Round, RoundRequest,
+    Round, RoundRequest, StartStep, StepLaps,
 };
 use agentrun_vmm_ir::{
     DriveRole, DriveSlot, GuestOs, HostPath, MemoryState, RestoreMode, VmDescription, WrittenPages,
@@ -211,6 +211,24 @@ fn list_files(dir: &Path) -> std::io::Result<Vec<CapturedFile>> {
 }
 
 impl Inner {
+    /// Lends the filesystem `sockets` to the account of the VMM `pid` for the calls that
+    /// connect to them (a vhost-user device connects by path); nothing where there are none, or
+    /// where the node runs its VMMs as itself (it is not user 0).
+    pub(crate) fn lend_sockets<'a>(
+        &self,
+        pid: u32,
+        sockets: impl IntoIterator<Item = &'a Path>,
+        operation: &'static str,
+    ) -> Result<agentrun_vmm_driver::jail::sockets::LentSockets> {
+        let sockets: Vec<&Path> = sockets.into_iter().collect();
+        if sockets.is_empty() || !rustix::process::geteuid().is_root() {
+            return Ok(agentrun_vmm_driver::jail::sockets::LentSockets::default());
+        }
+        let gid = self.config.account.account(pid)?.gid;
+        agentrun_vmm_driver::jail::sockets::LentSockets::lend(sockets, Some(gid))
+            .map_err(|error| DriverError::io(operation, Disposition::NotApplied, error))
+    }
+
     /// The VMM's account, where this process can give it files (it runs as user 0).
     fn vmm_owner(&self, vm: &ChVm) -> Result<Option<(u32, u32)>> {
         if !rustix::process::geteuid().is_root() {
@@ -243,6 +261,7 @@ impl Inner {
 
     pub(crate) fn restore(&self, request: RestoreRequest<'_>) -> Result<ChVm> {
         let start = &request.start;
+        let mut laps = StepLaps::start(start.steps);
         let asked = start.description;
         check_start(self, start)?;
         let manifest = self.validate_snapshot(request.checkpoint)?;
@@ -276,7 +295,24 @@ impl Inner {
         let description = asked
             .with_size(saved.spec().size)
             .map_err(|error| DriverError::unsupported("restore", error.to_string()))?;
+        // A guest with a live filesystem maps its memory shared, as a vhost-user device does: it
+        // restores by a copy of an image, whatever was asked, and never over layers or a device.
+        let shared = crate::capture::shared_memory(&description);
+        if shared
+            && matches!(
+                &request.memory,
+                MemorySource::Device { .. } | MemorySource::Layers { .. }
+            )
+            && !matches!(&request.memory, MemorySource::Layers { layers, .. } if layers.is_empty())
+        {
+            return Err(DriverError::unsupported(
+                "restore",
+                "a guest with a live filesystem restores its memory by a copy of an image, never \
+                 over layers or a memory device",
+            ));
+        }
         let mode = match request.mode {
+            _ if shared => MemoryRestoreMode::Copy,
             RestoreMode::Mmap => MemoryRestoreMode::CopyOnWrite,
             RestoreMode::Copy => MemoryRestoreMode::Copy,
             RestoreMode::OnDemand => MemoryRestoreMode::OnDemand,
@@ -286,15 +322,21 @@ impl Inner {
         let (staged, local_files, memory_state, runs, chained_device) = match &request.memory {
             MemorySource::LocalImage { path, .. } => {
                 let runs = if private {
-                    let file = File::open(path).map_err(|error| {
-                        DriverError::io("restore", Disposition::NotApplied, error)
-                    })?;
-                    Some(MemoryRuns::of_file(&file)?)
+                    MemoryRuns::cached(&self.data_runs, path)?
                 } else {
                     None
                 };
+                // A copy of the checkpoint's own memory file is staged with it, shared with the
+                // VMMs' group as its state is: a link keeps its owner's mode, which a jailed VMM
+                // cannot open.
+                let own = mode == MemoryRestoreMode::Copy
+                    && *path == request.checkpoint.join(staging::MEMORY_FILE);
                 (
-                    StagedMemory::Linked(path),
+                    if own {
+                        StagedMemory::Checkpoint
+                    } else {
+                        StagedMemory::Linked(path)
+                    },
                     true,
                     MemoryState::Booted {
                         base: HostPath::from_path(path).ok(),
@@ -329,10 +371,7 @@ impl Inner {
                 // A base with no layer over it (an image a writer stands on) is mapped as an
                 // image is, its holes as anonymous memory.
                 let runs = if private && layers.is_empty() {
-                    let file = File::open(base).map_err(|error| {
-                        DriverError::io("restore", Disposition::NotApplied, error)
-                    })?;
-                    Some(MemoryRuns::of_file(&file)?)
+                    MemoryRuns::cached(&self.data_runs, base)?
                 } else {
                     None
                 };
@@ -392,6 +431,7 @@ impl Inner {
             _ => (None, Vec::new()),
         };
         let burst = self.advice.begin(local_files);
+        laps.lap(StartStep::Prepare);
         let mut taken = self.take(&description, start.process)?;
         let result = (|| -> Result<PreparedRestore> {
             let owner = self.prepare(
@@ -401,6 +441,7 @@ impl Inner {
                 memory_state.clone(),
                 start.deadline,
             )?;
+            laps.lap(StartStep::Claim);
             // Staged in the VM's delta directory, in the checkpoint's shard, so every link stays
             // on one filesystem; the run directory only where the VM has none.
             let delta_dir = self
@@ -432,11 +473,10 @@ impl Inner {
                     .collect(),
                 nics: translate::nic_configs(&description)
                     .into_iter()
-                    .map(|(nic, _)| {
-                        (
-                            nic.id,
-                            translate::limiter(description.spec().limits.egress()),
-                        )
+                    .map(|(nic, queues)| crate::restore::NicRewrite {
+                        id: nic.id,
+                        limiter: translate::limiter(description.spec().limits.egress()),
+                        queues,
                     })
                     .collect(),
             };
@@ -524,15 +564,15 @@ impl Inner {
                 }
                 let deadline =
                     Instant::now() + self.config.timeouts.snapshot(description.memory_bytes());
-                taken
-                    .api
-                    .put(
-                        endpoint::RESTORE,
-                        &restore.body(),
-                        &restore.descriptors(),
-                        deadline,
-                    )
-                    .map_err(|error| error.into_driver("vm.restore", Disposition::NotApplied))?;
+                laps.lap(StartStep::Stage);
+                let loaded = taken.api.put(
+                    endpoint::RESTORE,
+                    &restore.body(),
+                    &restore.descriptors(),
+                    deadline,
+                );
+                laps.lap(StartStep::Load);
+                loaded.map_err(|error| error.into_driver("vm.restore", Disposition::NotApplied))?;
                 Ok(advised)
             })();
             staging::unstage(&source);
@@ -567,12 +607,18 @@ impl Inner {
                 num_queues: fs.num_queues,
                 queue_size: fs.queue_size,
             };
+            // The jailed VMM connects to the socket under its own account.
+            let lent = match self.lend_sockets(vm.process.pid(), [fs.socket.as_path()], "restore") {
+                Ok(lent) => lent,
+                Err(error) => return Err(self.abandon(Inner::taken(vm), "restore", error)),
+            };
             let added = vm.api.put(
                 endpoint::ADD_FS,
                 &body,
                 &[],
                 Instant::now() + self.config.timeouts.control,
             );
+            drop(lent);
             if let Err(error) = added {
                 let error = error.into_driver("vm.add-fs", Disposition::NotApplied);
                 return Err(self.abandon(Inner::taken(vm), "restore", error));
@@ -584,6 +630,7 @@ impl Inner {
                 return Err(self.abandon(Inner::taken(vm), "restore", error));
             }
         }
+        laps.lap(StartStep::Settle);
         Ok(vm)
     }
 
@@ -843,9 +890,29 @@ impl Inner {
                         .map_err(chain_failed(operation, Disposition::StillRunning))?;
                     }
                     CaptureForm::Ends | CaptureForm::Held => {
-                        drive
-                            .seal_in_place(&mut updater)
-                            .map_err(chain_failed(operation, Disposition::StillRunning))?;
+                        match drive.seal_in_place(&mut updater) {
+                            // A pause whose VMM died in its seal: no VMM holds the writer, and
+                            // its snapshot is written, so the node seals the writer and the
+                            // pause stands.
+                            Err(error)
+                                if form == CaptureForm::Ends
+                                    && vm
+                                        .process
+                                        .exit()
+                                        .wait(agentrun_vmm_driver::timeouts::SEAL_EXIT_WAIT)
+                                        .is_some() =>
+                            {
+                                tracing::warn!(
+                                    backend_id = %vm.backend_id,
+                                    drive = slot.index,
+                                    %error,
+                                    "the VMM died in a pause's seal; the node seals the writer itself"
+                                );
+                                drive.seal_unheld()
+                            }
+                            sealed => sealed,
+                        }
+                        .map_err(chain_failed(operation, Disposition::StillRunning))?;
                     }
                 }
                 disks.push(CapturedDisk {
@@ -1055,7 +1122,7 @@ impl Inner {
         let capture = match self.capture(&vm, request, CaptureForm::Ends) {
             Ok(capture) => capture,
             Err(error) if error.disposition() == Disposition::Gone => {
-                self.release(vm.backend_id, &vm.run_dir, &vm.leaf);
+                self.release(&vm);
                 return Err(HandleBack::lost(error));
             }
             Err(error) => return Err(HandleBack::keep(vm, error)),
@@ -1072,7 +1139,7 @@ impl Inner {
         }
         let exit = vm.process.exit();
         if exit.wait(self.config.timeouts.kill_exit).is_some() {
-            self.release(vm.backend_id, &vm.run_dir, &vm.leaf);
+            self.release(&vm);
         } else {
             // The checkpoint stands; the VM's launch stays reserved until the exit fires.
             self.watch_survivor(vm);

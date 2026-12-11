@@ -207,3 +207,16 @@ fn perf_debug_logs_one_line_of_timed_parts() {
     });
     assert!(capture.0.lock().is_empty());
 }
+
+#[test]
+fn an_observed_phase_reaches_its_histogram_alone() {
+    static METRICS: Metrics = Metrics::new();
+    METRICS.observe(Phase::Readiness, Duration::from_micros(250));
+    METRICS.observe(Phase::Readiness, Duration::from_micros(750));
+    assert_eq!(METRICS.phase_count(Phase::Readiness), 2);
+    assert_eq!(METRICS.phase_nanos(Phase::Readiness), 1_000_000);
+    assert_eq!(METRICS.phase_count(Phase::Boot), 0);
+    assert_eq!(METRICS.operation_count(Operation::VmmCreate), 0);
+    assert_eq!(METRICS.operation_count(Operation::VmmRestore), 0);
+    assert_eq!(METRICS.unattributed_nanos(Operation::VmmCreate), 0);
+}

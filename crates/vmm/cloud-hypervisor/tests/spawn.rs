@@ -124,7 +124,12 @@ fn a_spawned_vmm_runs_jailed_in_its_leaf_and_its_exit_is_seen() {
         args: vec![OsString::from("sleep"), OsString::from("60")],
         cwd: run_dir.path().to_path_buf(),
     };
-    let host = LinuxHost::new(&netns).unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let host = LinuxHost::new(&netns, runtime.handle().clone()).unwrap();
     let spawned = host
         .spawn(&SpawnRequest {
             backend_id,

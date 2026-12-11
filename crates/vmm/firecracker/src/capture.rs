@@ -497,7 +497,7 @@ impl FirecrackerDriver {
         // Past the pause: every failure resumes the guest where it ran.
         if form == CaptureForm::Held
             && state.rounds.taken > 0
-            && let Err(error) = self.harvest_into(inner, &mut state, &target, image)
+            && let Err(error) = self.harvest_into(inner, &mut state, &target)
         {
             restore_limit(self, &state);
             cleanup();
@@ -560,7 +560,29 @@ impl FirecrackerDriver {
                     let name = sealed_name(&hold, drive.drive.index(), None);
                     Cut::run(&drive.drive, &name, false, &mut updater).map(|cut| cut.sealed)
                 }
-                CaptureForm::Ends | CaptureForm::Held => drive.drive.seal_in_place(&mut updater),
+                CaptureForm::Ends | CaptureForm::Held => {
+                    match drive.drive.seal_in_place(&mut updater) {
+                        // A pause whose VMM died in its seal: no VMM holds the writer, and its
+                        // snapshot is written, so the node seals the writer and the pause stands.
+                        Err(error)
+                            if form == CaptureForm::Ends
+                                && inner
+                                    .process
+                                    .exit()
+                                    .wait(agentrun_vmm_driver::timeouts::SEAL_EXIT_WAIT)
+                                    .is_some() =>
+                        {
+                            tracing::warn!(
+                                backend_id = %inner.backend_id,
+                                drive = drive.slot.index,
+                                %error,
+                                "the VMM died in a pause's seal; the node seals the writer itself"
+                            );
+                            drive.drive.seal_unheld()
+                        }
+                        sealed => sealed,
+                    }
+                }
             };
             let sealed_name = match result {
                 Ok(name) => name,
@@ -817,11 +839,8 @@ impl FirecrackerDriver {
         inner: &VmInner,
         state: &mut VmState,
         target: &MemoryTarget,
-        image: u64,
     ) -> std::result::Result<DirtySet, FirecrackerError> {
-        let set = self
-            .harvest(inner, state, image)
-            .map_err(|(error, _)| error)?;
+        let set = self.harvest(inner, state).map_err(|(error, _)| error)?;
         let layout = MemoryLayout::of(&state.manifest.spec)
             .ok_or_else(|| FirecrackerError::refused("the guest's memory has no layout"))?;
         let mut runs = page_runs(&set, &layout)?;
@@ -844,13 +863,13 @@ impl FirecrackerDriver {
         Ok(set)
     }
 
-    /// One harvest: lends `round-set/`, asks the VMM, and moves the set into the journal. A
-    /// harvest whose answer never came stays unsettled.
+    /// One harvest: lends `round-set/`, asks the VMM within the control bound (a harvest is
+    /// one bit a page, whatever the memory), and moves the set into the journal. A harvest
+    /// whose answer never came stays unsettled.
     fn harvest(
         &self,
         inner: &VmInner,
         state: &mut VmState,
-        image: u64,
     ) -> std::result::Result<DirtySet, (FirecrackerError, Disposition)> {
         let owner = inner.account.map(|account| (account.uid, account.gid));
         let lent = LentSet::prepare(inner.run_dir.path(), owner, &[]).map_err(|error| {
@@ -862,10 +881,7 @@ impl FirecrackerDriver {
         let call = ApiCall::DirtyPagesHarvest(DirtyBitmap {
             bitmap_path: rounds::bitmap_path(),
         });
-        if let Err(error) = inner
-            .api()
-            .call(&call, &[], self.config.timeouts.snapshot(image))
-        {
+        if let Err(error) = inner.api().call(&call, &[], self.config.timeouts.control) {
             if error.answered() {
                 let _ = lent.remove();
                 return Err((error, Disposition::NotApplied));
@@ -928,7 +944,7 @@ impl FirecrackerDriver {
         let description = state.manifest.spec.clone();
         let image = image_bytes(&description);
         let set = self
-            .harvest(inner, &mut state, image)
+            .harvest(inner, &mut state)
             .map_err(|(error, disposition)| backend(operation, disposition, error))?;
         let number = state.rounds.taken;
         let copied = (|| -> std::result::Result<u64, FirecrackerError> {

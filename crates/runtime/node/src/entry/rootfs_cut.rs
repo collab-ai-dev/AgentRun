@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use agentrun_artifact_format::{DiskChainDocument, Frozen};
-use agentrun_chains::{DataDirectory, DiskChain, Hold, link_or_copy};
+use agentrun_chains::{DiskChain, Hold, link_or_copy};
 use agentrun_cow::delta::{BLOCK, ParentKind};
 use agentrun_cow::{DeviceDescriptor, DeviceRecord};
 use agentrun_identity::{ExecutionId, OperationId, SandboxId};
@@ -406,7 +406,7 @@ fn owned_blocks(path: &Path) -> Result<u64> {
 
 /// The bytes the captured pending cuts of `rows` retain: the allocated blocks of each of their
 /// sealed deltas, each file counted once, bases not counted.
-fn retained_bytes(delta_holds: &Path, rows: &[RootfsRow]) -> u64 {
+fn retained_bytes(shards: &agentrun_chains::Shards, rows: &[RootfsRow]) -> u64 {
     let mut seen = BTreeSet::new();
     let mut bytes = 0u64;
     for row in rows
@@ -416,7 +416,11 @@ fn retained_bytes(delta_holds: &Path, rows: &[RootfsRow]) -> u64 {
         let (Some(hold), Some(head)) = (&row.capture.hold, &row.capture.head) else {
             continue;
         };
-        let dir = delta_holds.join(hold);
+        // Each hold in its own shard; one found in none retains nothing here.
+        let Some(root) = shards.of_hold(hold) else {
+            continue;
+        };
+        let dir = root.holds().join(hold);
         let Ok(chain) = DiskChain::from_head(&dir, head) else {
             continue;
         };
@@ -436,13 +440,8 @@ pub(crate) fn release_hold<D: Driver + 'static>(
     core: &Core<D>,
     operation: OperationId,
 ) -> Result<()> {
-    let data = DataDirectory::open(&core.settings.data_dir).context(ChainSnafu {
-        what: "open the node's data directory",
-    })?;
-    let root = data.delta_root().context(ChainSnafu {
-        what: "open the delta root",
-    })?;
-    if let Ok(hold) = Hold::open(&root, &hold_name(operation)) {
+    let name = hold_name(operation);
+    if let Ok(hold) = Hold::open(core.hold_root(&name), &name) {
         hold.release().context(ChainSnafu {
             what: "release a root-disk checkpoint's hold",
         })?;
@@ -599,13 +598,7 @@ impl<D: Driver + 'static> Engine<D> {
                 pending.len()
             )));
         }
-        let data = DataDirectory::open(&core.settings.data_dir).context(ChainSnafu {
-            what: "open the node's data directory",
-        })?;
-        let root = data.delta_root().context(ChainSnafu {
-            what: "open the delta root",
-        })?;
-        let retained = retained_bytes(&root.holds(), &pending);
+        let retained = retained_bytes(&core.shards, &pending);
         if retained >= settings.max_pending_cut_bytes {
             return Err(capacity(format!(
                 "the unfinished root-disk checkpoints of the sandbox retain {retained} bytes"
@@ -709,12 +702,8 @@ impl<D: Driver + 'static> Engine<D> {
         ) else {
             return Err(EngineError::invalid("a cut names no sealed delta"));
         };
-        let data = DataDirectory::open(&core.settings.data_dir).context(ChainSnafu {
-            what: "open the node's data directory",
-        })?;
-        let root = data.delta_root().context(ChainSnafu {
-            what: "open the delta root",
-        })?;
+        // The hold goes to the shard of the cut's chain: its links are of the chain's files.
+        let root = core.root_of_path(dir);
         let owner = owner_dir(&core.settings.system_dir, operation);
         std::fs::create_dir_all(&owner).map_err(|error| EngineError::Io {
             what: "create a hold's owner",
@@ -722,7 +711,7 @@ impl<D: Driver + 'static> Engine<D> {
             error,
             location: snafu::location!(),
         })?;
-        let hold = Hold::create(&root, &hold_name(operation), &owner).context(ChainSnafu {
+        let hold = Hold::create(root, &hold_name(operation), &owner).context(ChainSnafu {
             what: "create a root-disk checkpoint's hold",
         })?;
         let chain = hold.link_chain(dir, &head).context(ChainSnafu {

@@ -13,6 +13,7 @@ mod assembly;
 mod backings;
 pub(crate) mod chain_documents;
 mod guest;
+mod health;
 mod link;
 mod local;
 mod mounts;
@@ -45,12 +46,13 @@ pub use backings::{
 pub use guest::{
     ApplicationRestart, CancelFlag, CommandEnd, EnvironmentDelivery, EnvironmentMode, GuestAgent,
     GuestApplication, GuestEnvironment, GuestError, GuestTarget, HookOutcome, HookPoint,
-    RestoreHello,
+    ReadyParts, RestoreHello, ready_expectation,
 };
+pub use health::{BEAT, HUNG_AFTER, Health, MISSED_BEATS, RemoteHealth, UNANSWERED_HUNG};
 pub use link::LinkedGuest;
 pub use local::{
-    HeldChains, HeldDrive, LocalAssembly, LocalSettings, MEMORY_BASE, MEMORY_WRITER, TemplateHead,
-    TemplateHeadRecord, TemplateRecord, drive_reads_name, template_heads_dir,
+    HeldChains, HeldDrive, LocalAssembly, LocalSettings, MEMORY_BASE, MEMORY_READS, MEMORY_WRITER,
+    TemplateHead, TemplateHeadRecord, TemplateRecord, drive_reads_name, template_heads_dir,
 };
 pub use mounts::{PlaneMounts, StoreLedger};
 pub use net::{
@@ -60,8 +62,9 @@ pub use net::{
 pub use planes::{
     ArchiveAnswer, ArchiveAttempt, ArchiveAuthority, CaptureUnmounts, EgressAdmission,
     ExportTableEntry, ExportTree, LentNetwork, LiveMounts, MountPlane, MountRefusal, MountedLive,
-    NetworkPlane, NoArchives, NoMounts, NoNetwork, NoPublication, NoSessions, PolicyEvidence,
-    PolicyStep, PolicyTransfer, Publication, ReplicaAnswer, ReplicaRound, SessionActivity,
+    NativeGuest, NetworkPlane, NoArchives, NoMounts, NoNetwork, NoPublication, NoSessions,
+    PolicyEvidence, PolicyStep, PolicyTransfer, Publication, ReplicaAnswer, ReplicaRound,
+    SessionActivity,
 };
 pub use planes::{EncodedRound, HandoffRound, RoundEncode, RoundFetched, StopEncode};
 pub use published::{

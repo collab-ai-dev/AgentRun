@@ -20,6 +20,11 @@ pub struct DiskReading {
     pub available: u64,
 }
 
+/// `ppm` millionths as a percent with one decimal: `97.2`.
+pub fn percent(ppm: u64) -> String {
+    format!("{:.1}", ppm as f64 / 10_000.0)
+}
+
 impl DiskReading {
     /// The bytes in use: all the node cannot write.
     pub fn used(&self) -> u64 {
@@ -41,6 +46,57 @@ impl DiskReading {
 pub trait DiskMeter: Send + Sync {
     /// The reading of the filesystem that holds `dir`; none where it cannot be measured.
     fn measure(&self, dir: &Path) -> Option<DiskReading>;
+}
+
+/// The judge of a data directory's room: its filesystem is no fuller than the refusal
+/// watermark. An unmeasured filesystem has room, so a node whose disks are not measured places
+/// as a node of one data directory does.
+#[derive(Clone)]
+pub struct DiskRoom {
+    meter: std::sync::Arc<dyn DiskMeter>,
+    refuse_above_ppm: u64,
+}
+
+impl std::fmt::Debug for DiskRoom {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DiskRoom")
+            .field("refuse_above_ppm", &self.refuse_above_ppm)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DiskRoom {
+    /// Room judged by `meter` against `refuse_above_ppm`.
+    pub fn new(meter: std::sync::Arc<dyn DiskMeter>, refuse_above_ppm: u64) -> Self {
+        DiskRoom {
+            meter,
+            refuse_above_ppm,
+        }
+    }
+
+    /// The used share of `dir`'s filesystem, in millionths; none where unmeasured.
+    pub fn used_ppm(&self, dir: &Path) -> Option<u64> {
+        self.meter.measure(dir).map(|reading| reading.used_ppm())
+    }
+
+    /// Whether `dir`'s filesystem has room.
+    pub fn has_room(&self, dir: &Path) -> bool {
+        self.used_ppm(dir)
+            .is_none_or(|used| used <= self.refuse_above_ppm)
+    }
+
+    /// The refusal `root_full` of `what`, which `dir` must hold, where its filesystem has no
+    /// room.
+    pub fn refusal(&self, what: &'static str, dir: &Path) -> Option<crate::EngineError> {
+        let used = self.used_ppm(dir)?;
+        (used > self.refuse_above_ppm).then(|| crate::EngineError::RootFull {
+            what,
+            shard: dir.display().to_string(),
+            used_percent: percent(used),
+            refuse_percent: percent(self.refuse_above_ppm),
+            location: snafu::location!(),
+        })
+    }
 }
 
 /// The meter of a node whose disks are not measured: the guard never acts.

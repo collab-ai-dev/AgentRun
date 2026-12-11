@@ -60,3 +60,33 @@ fn a_start_keeps_the_own_directory_its_vm_is_laid_out_in() {
     assert_eq!(kept_own_dir(&own, Some(&dir.path().join("missing"))), None);
     assert_eq!(kept_own_dir(&[], None), None);
 }
+
+// The pidfd, and the reap through it, exist only on Linux.
+#[cfg(target_os = "linux")]
+#[test]
+#[allow(clippy::zombie_processes)]
+fn the_exit_watch_reaps_a_killed_child() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let pidfd = rustix::process::pidfd_open(
+        rustix::process::Pid::from_raw(i32::try_from(pid).unwrap()).unwrap(),
+        rustix::process::PidfdFlags::empty(),
+    )
+    .unwrap();
+    let process = NodeProcess::watch(pid, 0, pidfd, runtime.handle()).unwrap();
+    process.kill().unwrap();
+    assert_eq!(
+        process.exit().wait(Duration::from_secs(10)),
+        Some(agentrun_vmm_driver::ExitStatus::KILLED)
+    );
+    // The reap held no worker: the runtime's one worker runs another task.
+    assert_eq!(runtime.block_on(tokio::spawn(async { 7 })).unwrap(), 7);
+}

@@ -184,21 +184,20 @@ fn engine_profile<D: Driver + 'static>(
         .ok_or_else(|| {
             NodeApiError::not_found(format!("template {} on this node", source.template))
         })?;
-    let network = stored
+    // A profile that names no network builds its stock under the node's default, and keys it
+    // there: its take opens an admission.
+    let named = stored
         .request
         .network
+        .clone()
+        .or_else(|| native.default.as_deref().cloned());
+    let network = named
         .as_ref()
         .map(|network| public_network_binding(network, native))
         .transpose()?;
     let class = SandboxClass::LatencySensitive;
     let limits = SandboxLimits::UNLIMITED;
-    let key = stock_key(
-        &source.template,
-        size,
-        class,
-        &limits,
-        stored.request.network.as_ref(),
-    )?;
+    let key = stock_key(&source.template, size, class, &limits, named.as_ref())?;
     let frozen_count = stored.request.frozen_count.unwrap_or(0);
     let sandbox = SandboxId::from_uuid(tenant, Uuid::now_v7(), engine.identity().node_tag());
     Ok(WarmProfile {

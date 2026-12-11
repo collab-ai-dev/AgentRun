@@ -144,6 +144,8 @@ impl<D: Driver + 'static> Engine<D> {
             report.retired = self.sweep_publication_store();
         }
         report.disk = self.guard_disk();
+        // The reading after eviction sets the disk's pressure.
+        self.observe_disk_pressure();
         // An ended publication's files are reclaimed from half its retention on, so one the
         // owners hold back has the rest of it before retention drops its row.
         let retention_ms =
@@ -588,10 +590,15 @@ impl<D: Driver + 'static> Engine<D> {
     /// commit that records it.
     fn remove_orphans(&self) -> usize {
         let core = &self.core;
-        let root = core.settings.snapshots_dir();
-        let Ok(listing) = fs::read_dir(&root) else {
+        let listing: Vec<_> = core
+            .snapshots_dirs()
+            .iter()
+            .filter_map(|root| fs::read_dir(root).ok())
+            .flatten()
+            .collect();
+        if listing.is_empty() {
             return 0;
-        };
+        }
         let named = core.store.named_checkpoints();
         let artifacts: std::collections::HashSet<String> = core
             .store
@@ -618,7 +625,7 @@ impl<D: Driver + 'static> Engine<D> {
                 .collect();
         let guard = core.settings.orphan_age_guard;
         let mut removed = 0;
-        for item in listing.flatten() {
+        for item in listing.into_iter().flatten() {
             let path = item.path();
             let text = path.display().to_string();
             if named.directories.contains(&text)
@@ -662,3 +669,7 @@ pub(crate) fn backoff(first: Duration, max: Duration, attempt: u32) -> Duration 
     let factor = 1u32.checked_shl(attempt.min(16)).unwrap_or(u32::MAX);
     first.saturating_mul(factor).min(max)
 }
+
+#[cfg(test)]
+#[path = "sweep.test.rs"]
+mod tests;

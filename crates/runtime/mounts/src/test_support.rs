@@ -292,6 +292,9 @@ impl Provider for FakeLive {
 pub(crate) struct FakeExporter {
     pub(crate) socket: HostPath,
     pub(crate) releases: AtomicUsize,
+    /// Whether the daemon ended (a device it served detached): its probe answers it missing.
+    pub(crate) ended: std::sync::atomic::AtomicBool,
+    pub(crate) reacquires: AtomicUsize,
 }
 
 impl Provider for FakeExporter {
@@ -311,11 +314,18 @@ impl Provider for FakeExporter {
     }
 
     fn probe(&self, _: &SessionRecord) -> std::result::Result<Health, BoxError> {
-        Ok(Health::Healthy)
+        if self.ended.load(Ordering::SeqCst) {
+            Ok(Health::Missing)
+        } else {
+            Ok(Health::Healthy)
+        }
     }
 
     fn reacquire(&self, request: &AcquireRequest<'_>) -> std::result::Result<Endpoint, BoxError> {
-        self.acquire(request)
+        let endpoint = self.acquire(request)?;
+        self.reacquires.fetch_add(1, Ordering::SeqCst);
+        self.ended.store(false, Ordering::SeqCst);
+        Ok(endpoint)
     }
 
     fn release(&self, _: &SessionRecord) -> std::result::Result<(), BoxError> {
@@ -350,6 +360,8 @@ impl Fixture {
         let exporter = Arc::new(FakeExporter {
             socket: HostPath::from_path(&dir.path().join("exp.sock")).unwrap(),
             releases: AtomicUsize::new(0),
+            ended: std::sync::atomic::AtomicBool::new(false),
+            reacquires: AtomicUsize::new(0),
         });
         let bases = Arc::new(ScratchBases::new(
             HostPath::from_path(&dir.path().join("scratch-bases")).unwrap(),

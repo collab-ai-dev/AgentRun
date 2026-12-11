@@ -102,6 +102,13 @@ pub enum PolicyError {
         location: Location,
     },
 
+    #[snafu(display("a DNS server the node refuses: {what}"))]
+    RefusedServer {
+        what: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("cannot {what} {}", path.display()))]
     Io {
         what: &'static str,
@@ -144,6 +151,7 @@ impl ErrorExt for PolicyError {
                 StatusCode::Internal(InternalCode::NetworkUnavailable)
             }
             PolicyError::Unbindable { .. } => StatusCode::Internal(InternalCode::InvalidRequest),
+            PolicyError::RefusedServer { .. } => StatusCode::Internal(InternalCode::Unsupported),
             PolicyError::Io { .. } => StatusCode::Internal(InternalCode::StoreFailed),
         }
     }
@@ -346,6 +354,22 @@ struct CatalogInner {
     unpersisted_bindings: Mutex<VecDeque<PolicyDigest>>,
     /// The digest of the node's deny set, which every effective digest names.
     deny_set: Mutex<[u8; 32]>,
+    /// The node's check of a network's DNS servers; none checks only their form.
+    server_check: Mutex<Option<ServerCheck>>,
+}
+
+/// The node's check of a network's DNS servers: against its deny set and the addresses it
+/// holds. An error names the refused server and why.
+#[derive(Clone)]
+pub struct ServerCheck(pub Arc<ServerCheckFn>);
+
+/// The function of a [`ServerCheck`].
+pub type ServerCheckFn = dyn Fn(&[SocketAddr]) -> std::result::Result<(), String> + Send + Sync;
+
+impl std::fmt::Debug for ServerCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ServerCheck")
+    }
 }
 
 /// The node's network policy catalog.
@@ -422,6 +446,7 @@ impl PolicyCatalog {
                 bindings: Mutex::new(AHashMap::new()),
                 unpersisted_bindings: Mutex::new(VecDeque::new()),
                 deny_set: Mutex::new([0; 32]),
+                server_check: Mutex::new(None),
             }),
         }
     }
@@ -430,6 +455,22 @@ impl PolicyCatalog {
     /// names: the node states it once, before it serves.
     pub fn set_deny_set(&self, digest: [u8; 32]) {
         *self.inner.deny_set.lock() = digest;
+    }
+
+    /// States the node's check of a network's DNS servers, which every binding after it runs
+    /// before anything is kept.
+    pub fn set_server_check(&self, check: ServerCheck) {
+        *self.inner.server_check.lock() = Some(check);
+    }
+
+    /// A network's DNS servers, checked by the node's check where it states one.
+    fn servers_of(&self, dns: Option<&internal::NetworkDns>) -> Result<Option<DnsServers>> {
+        let servers = dns_servers(dns)?;
+        let check = self.inner.server_check.lock().clone();
+        if let (Some(servers), Some(check)) = (&servers, check) {
+            (check.0)(servers.servers()).map_err(|what| RefusedServerSnafu { what }.build())?;
+        }
+        Ok(servers)
     }
 
     /// The catalog kept under `dir`, with every scope and content kept there loaded back: a
@@ -948,7 +989,7 @@ impl PolicyCatalog {
         dns: Option<&internal::NetworkDns>,
     ) -> Result<BoundPolicy> {
         let profile = inspection(profile);
-        let dns = dns_servers(dns)?;
+        let dns = self.servers_of(dns)?;
         let dns = dns.as_ref();
         if self.scope(tenant).is_some_and(|scope| scope.revoked) {
             return Err(PolicyError::unavailable(format!(
@@ -1008,7 +1049,7 @@ impl PolicyCatalog {
         dns: Option<&internal::NetworkDns>,
     ) -> Result<BoundPolicy> {
         let profile = inspection(profile);
-        let dns = dns_servers(dns)?;
+        let dns = self.servers_of(dns)?;
         let dns = dns.as_ref();
         let inline = inline
             .map(|document| {

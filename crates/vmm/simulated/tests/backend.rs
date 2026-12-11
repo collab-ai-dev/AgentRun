@@ -103,6 +103,7 @@ fn start<'a>(description: &'a VmDescription, claim: &'a OwnerClaim) -> StartRequ
         devices: Vec::new(),
         deadline: Instant::now() + Duration::from_secs(30),
         process: None,
+        steps: None,
     }
 }
 

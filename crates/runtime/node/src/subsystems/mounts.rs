@@ -223,6 +223,27 @@ fn carries_scratch(start: StartKind) -> bool {
 }
 
 impl MountPlane for PlaneMounts {
+    fn release_servers(&self, sandbox: SandboxId) -> Result<(), BoxError> {
+        let Some(mounted) = self.mounted(&sandbox) else {
+            return Ok(());
+        };
+        // Under detach_on_pause the detach before the capture released them already.
+        if mounted.set.live().next().is_some() {
+            self.plane
+                .release_live(sandbox)
+                .map(drop)
+                .map_err(BoxError::new)?;
+        }
+        Ok(())
+    }
+
+    fn rebind_filesystems(&self, sandbox: SandboxId) -> Result<(), BoxError> {
+        self.plane
+            .rebind_filesystems(sandbox)
+            .map(drop)
+            .map_err(BoxError::new)
+    }
+
     fn capturable(&self, sandbox: SandboxId) -> Result<(), String> {
         let Some(mounted) = self.mounted(&sandbox) else {
             return Ok(());

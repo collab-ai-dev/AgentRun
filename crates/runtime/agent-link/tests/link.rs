@@ -10,8 +10,10 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use agentrun_agent_link::{AgentLink, ByteRelay, Error, LinkConfig, VsockTarget};
+use agentrun_guest_wire::operations::RootfsTransport;
 use agentrun_guest_wire::{
-    ForwardPrelude, ForwardRefusal, GuestWireVersion, Hello, IdempotencyKey, RestoreSeed,
+    ForwardPrelude, ForwardRefusal, GuestWireVersion, Hello, IdempotencyKey, LowerExpectation,
+    ReadyExpectation, RestoreSeed, RootExpectation,
 };
 use support::{Agent, Vmm};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -74,6 +76,82 @@ async fn a_guest_that_never_answers_is_inconclusive_and_one_that_answers_wrong_d
         1,
         "no retry after an answer"
     );
+}
+
+/// What a guest on a writable block root `vda` with no lower shows.
+fn block_guest() -> ReadyExpectation {
+    ReadyExpectation {
+        root: Some(RootExpectation {
+            transport: RootfsTransport::Block,
+            device: Some("vda".into()),
+            writable: Some(true),
+            dax: false,
+            lower: LowerExpectation::Absent,
+        }),
+        generation_device: true,
+    }
+}
+
+#[tokio::test]
+async fn a_guest_that_shows_its_specification_is_ready() {
+    let dir = tempfile::tempdir().unwrap();
+    let vmm = Vmm::start(dir.path(), Arc::new(Agent::default()));
+    let connected = link(&vmm)
+        .expecting(block_guest())
+        .wait_ready(&Hello::fresh(), soon())
+        .await
+        .unwrap();
+    assert_eq!(connected.session.ready().rootfs.device, "vda");
+}
+
+#[tokio::test]
+async fn a_guest_whose_root_differs_from_its_specification_is_refused_naming_the_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = Arc::new(Agent::default());
+    agent.rootfs.lock().device = "vdb".into();
+    let vmm = Vmm::start(dir.path(), agent);
+    let error = link(&vmm)
+        .expecting(block_guest())
+        .wait_ready(&Hello::fresh(), soon())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::NotAsSpecified { .. }), "{error:?}");
+    assert!(error.to_string().contains("device is vdb"), "{error}");
+    assert!(error.disqualifies());
+    assert_eq!(
+        vmm.connects.load(Ordering::SeqCst),
+        1,
+        "an answer is not retried"
+    );
+    // Held to nothing, the same guest is ready.
+    link(&vmm)
+        .wait_ready(&Hello::fresh(), soon())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_guest_without_a_generation_device_is_refused_on_a_boot_and_on_a_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = Arc::new(Agent::default());
+    *agent.generation_device.lock() = None;
+    let vmm = Vmm::start(dir.path(), agent);
+    let link = link(&vmm).expecting(block_guest());
+    let error = link.wait_ready(&Hello::fresh(), soon()).await.unwrap_err();
+    assert!(matches!(error, Error::NotAsSpecified { .. }), "{error:?}");
+    assert!(
+        error.to_string().contains("VM generation device"),
+        "{error}"
+    );
+    let seed = RestoreSeed {
+        machine_id: "4f2c0a9e8b7d4c3a9f1e2d3c4b5a6978".into(),
+        wall_clock_unix_nanos: 1_767_225_600_000_000_000,
+    };
+    let error = link
+        .reconnect_after_restore(seed, None, soon())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::NotAsSpecified { .. }), "{error:?}");
 }
 
 #[tokio::test]

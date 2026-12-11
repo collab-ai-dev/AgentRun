@@ -34,6 +34,11 @@ struct FakeUpstream {
 impl Upstream for FakeUpstream {
     type Stream = DuplexStream;
 
+    fn holds(&self, address: std::net::IpAddr) -> bool {
+        address == std::net::IpAddr::from([192, 0, 2, 64])
+            || address == "2001:db8::64".parse::<std::net::IpAddr>().unwrap()
+    }
+
     async fn connect(&self, destination: SocketAddr, mark: u32) -> io::Result<DuplexStream> {
         self.connects.lock().push((destination, mark));
         let (ours, mut theirs) = duplex(64 * 1024);
@@ -453,4 +458,28 @@ async fn a_forward_proves_the_node_among_the_live_sockets() {
     guest.shutdown().await.unwrap();
     assert!(matches!(flow.await.unwrap(), FlowEnd::Relayed { .. }));
     assert!(admission.sockets.is_empty());
+}
+
+#[tokio::test]
+async fn a_flow_to_an_address_the_node_holds_is_refused_before_any_connect() {
+    for (original, send) in [
+        ("192.0.2.64:22", b"\x00binary".to_vec()),
+        ("192.0.2.64:443", client_hello(Some("allowed.test"), true)),
+        (
+            "192.0.2.64:80",
+            b"GET / HTTP/1.1\r\nhost: allowed.test\r\n\r\n".to_vec(),
+        ),
+        ("[::ffff:192.0.2.64]:22", b"x".to_vec()),
+        ("[64:ff9b::c000:240]:22", b"x".to_vec()),
+        ("[2001:db8::64]:22", b"x".to_vec()),
+    ] {
+        let context = flow_context(Policy::allow_all(), Behavior::Echo, original, 8);
+        let upstream = Arc::clone(&context.upstream);
+        let (end, _) = run(context, &send).await;
+        assert_eq!(end, FlowEnd::Refused(Denial::NodeAddress), "{original}");
+        assert!(upstream.connects.lock().is_empty(), "{original}");
+    }
+    let context = flow_context(Policy::allow_all(), Behavior::Echo, "192.0.2.65:22", 8);
+    let (end, _) = run(context, b"x").await;
+    assert!(matches!(end, FlowEnd::Relayed { .. }), "{end:?}");
 }

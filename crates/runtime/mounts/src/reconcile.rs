@@ -369,6 +369,80 @@ impl MountPlane {
             .map(|row| row.sandbox)
             .collect())
     }
+
+    /// Starts again the node's exporter daemon of each filesystem of `sandbox` whose daemon
+    /// ended, at the same socket, and answers how many it started. A virtiofsd serves one
+    /// connection and ends with it, so a run that adds its devices again (a restore, a capture's
+    /// reattach) meets no daemon otherwise. It runs only while none of the sandbox's devices is
+    /// attached; an external socket's daemon is its owner's and is never started here.
+    pub fn rebind_filesystems(&self, sandbox: SandboxId) -> Result<usize> {
+        let rows = self.ledger.attachments_of(&sandbox).context(LedgerSnafu {
+            verb: "list a sandbox's attachments",
+        })?;
+        let mut seen: HashSet<MountSessionId> = HashSet::new();
+        let mut started = 0;
+        for row in rows
+            .iter()
+            .filter(|row| matches!(row.binding, Some(Binding::Filesystem { .. })))
+        {
+            if !seen.insert(row.session.clone()) {
+                continue;
+            }
+            let lock = self.session_lock(&row.session);
+            let _held = lock.lock();
+            let Some(session) = self.ledger.session(&row.session).context(LedgerSnafu {
+                verb: "read a session",
+            })?
+            else {
+                continue;
+            };
+            if session.phase != SessionPhase::Ready
+                || !matches!(session.identity, SessionIdentity::Exporter { .. })
+            {
+                continue;
+            }
+            let Some(provider) = self.providers.for_identity(&session.identity) else {
+                continue;
+            };
+            let deadline = Instant::now() + self.settings.acquire_budget;
+            let probed = session.clone();
+            let called = Arc::clone(&provider);
+            let health = within(deadline, "a session's probe", move || called.probe(&probed))?
+                .map_err(|error| provider_error(&session.identity, "probe", &error, None))?;
+            if health == Health::Healthy {
+                continue;
+            }
+            let inner = self.inner_endpoint(&session.identity)?;
+            let asked = session.clone();
+            let operation = session.operation;
+            let rebuilt = within(deadline, "a filesystem daemon's start", move || {
+                provider.reacquire(&AcquireRequest {
+                    session: &asked,
+                    operation,
+                    credential: None,
+                    inner: inner.as_ref(),
+                    deadline,
+                })
+            })?;
+            let endpoint = rebuilt
+                .map_err(|error| provider_error(&session.identity, "reacquire", &error, None))?;
+            self.swap_session(SessionPhase::Ready, &session.ready(endpoint.clone()))?;
+            let holders: Vec<AttachmentRecord> = self
+                .ledger
+                .attachments()
+                .context(LedgerSnafu {
+                    verb: "list attachments",
+                })?
+                .into_iter()
+                .filter(|holder| holder.session == session.id)
+                .collect();
+            self.record_endpoint(&holders, &endpoint)?;
+            tracing::info!(%sandbox, session = %session.id,
+                "an exporter's daemon started again for a run's devices");
+            started += 1;
+        }
+        Ok(started)
+    }
 }
 
 #[cfg(test)]

@@ -31,11 +31,24 @@ pub enum ServerRefusal {
     TooMany,
 }
 
-/// Checks a network's servers against the node: none denied, none the node's.
+impl ServerRefusal {
+    /// The refusal's text.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ServerRefusal::Denied => "inside the node's deny set",
+            ServerRefusal::NodeAddress => "an address of the node",
+            ServerRefusal::TooMany => "a fourth server",
+        }
+    }
+}
+
+/// Checks a network's servers against the node: at most three, none denied, none the node
+/// holds (`holds` answers for an address: the server's own, in its canonical form, or the IPv4
+/// address a NAT64 prefix embeds).
 pub fn check_servers(
     servers: &[SocketAddr],
     denials: &Denials,
-    node_addresses: &[IpAddr],
+    holds: impl Fn(IpAddr) -> bool,
 ) -> Result<(), (SocketAddr, ServerRefusal)> {
     if let Some(server) = servers.get(MAX_SERVERS) {
         return Err((*server, ServerRefusal::TooMany));
@@ -45,11 +58,7 @@ pub fn check_servers(
         if denials.denies(address) {
             return Err((*server, ServerRefusal::Denied));
         }
-        let embedded = denials.destination(address).embedded.map(IpAddr::V4);
-        if node_addresses
-            .iter()
-            .any(|node| *node == address || Some(*node) == embedded)
-        {
+        if denials.destination(address).addresses().any(&holds) {
             return Err((*server, ServerRefusal::NodeAddress));
         }
     }

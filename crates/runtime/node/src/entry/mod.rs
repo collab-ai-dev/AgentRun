@@ -16,6 +16,7 @@ pub(crate) mod disk_pause;
 pub(crate) mod disk_settle;
 pub(crate) mod encode;
 pub(crate) mod environment;
+pub(crate) mod epoch;
 mod exports;
 pub(crate) mod flat_build;
 pub(crate) mod fork;
@@ -293,6 +294,26 @@ pub struct CreateRequest {
     pub disk_mib: Option<u64>,
 }
 
+/// Hot work the VMM pool's refill yields to while it runs: begun at [`HotWork::begin`], ended
+/// once when dropped.
+pub(crate) struct HotWork<'a, D: agentrun_vmm_driver::Driver> {
+    driver: &'a D,
+}
+
+impl<'a, D: agentrun_vmm_driver::Driver> HotWork<'a, D> {
+    /// Begins hot work on `driver`.
+    pub(crate) fn begin(driver: &'a D) -> Self {
+        driver.begin_hot_work();
+        HotWork { driver }
+    }
+}
+
+impl<D: agentrun_vmm_driver::Driver> Drop for HotWork<'_, D> {
+    fn drop(&mut self) {
+        self.driver.end_hot_work();
+    }
+}
+
 /// What a start or a take carries beside its request: the live mounts it binds, the network its
 /// egress is admitted under, and the environment a take's application restart delivers.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -525,6 +546,11 @@ impl SandboxView {
     /// The node state.
     pub fn state(&self) -> NodeState {
         self.entry.state
+    }
+
+    /// The stock key of stock not yet taken; none for any other sandbox.
+    pub fn warm_key(&self) -> Option<String> {
+        crate::entry::warm::stock_key(&self.entry)
     }
 
     /// The run's execution.

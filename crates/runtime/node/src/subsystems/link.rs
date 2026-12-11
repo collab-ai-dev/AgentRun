@@ -499,10 +499,23 @@ impl GuestAgent for LinkedGuest {
         &self,
         target: &GuestTarget,
         restore: Option<RestoreHello<'_>>,
+        expected: &agentrun_guest_wire::ReadyExpectation,
         deadline: Instant,
         cancel: &CancelFlag,
     ) -> Result<HelloAck, GuestError> {
-        let link = self.link(target);
+        self.wait_ready_timed(target, restore, expected, deadline, cancel)
+            .map(|(ack, _)| ack)
+    }
+
+    fn wait_ready_timed(
+        &self,
+        target: &GuestTarget,
+        restore: Option<RestoreHello<'_>>,
+        expected: &agentrun_guest_wire::ReadyExpectation,
+        deadline: Instant,
+        cancel: &CancelFlag,
+    ) -> Result<(HelloAck, crate::subsystems::ReadyParts), GuestError> {
+        let link = self.link(target).expecting(expected.clone());
         let hello = hello_of(restore);
         let deadline = tokio::time::Instant::from_std(deadline);
         let cancel = cancel.clone();
@@ -521,8 +534,9 @@ impl GuestAgent for LinkedGuest {
             None => Err(GuestError::Cancelled),
             Some(Ok(connected)) => {
                 let ack = connected.session.hello_ack().clone();
+                let parts = ready_parts(&connected);
                 connected.session.close();
-                Ok(ack)
+                Ok((ack, parts))
             }
             Some(Err(error)) => Err(classify(error)),
         }
@@ -1103,6 +1117,18 @@ fn virtio_fs_mounts(
             read_only: fs.read_only,
         })
         .collect()
+}
+
+/// How the wait that `connected` ended was spent: its handshake on the node's clock, the attempts
+/// it took, and the agent's marks after its accept.
+fn ready_parts(connected: &agentrun_agent_link::Connected) -> crate::subsystems::ReadyParts {
+    let marks = connected.session.ready().exchange;
+    crate::subsystems::ReadyParts {
+        handshake: connected.exchange,
+        attempts: connected.attempts,
+        agent_hello: marks.map(|marks| Duration::from_micros(marks.hello_us)),
+        agent_ready: marks.map(|marks| Duration::from_micros(marks.ready_us)),
+    }
 }
 
 #[cfg(test)]

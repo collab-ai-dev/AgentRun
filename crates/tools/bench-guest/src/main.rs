@@ -6,11 +6,17 @@
 //! - `load`: CPU load on some threads, the neighbours a probe runs beside.
 //! - `echo`: a TCP or UDP echo server, the far end of a round trip or a hop.
 //! - `first-packet`: the time until a first TCP connect succeeds, after a restore.
+//! - `vsock-connect`, `dns-query`, `sweep`, `udp-ask`: what the guest reaches (isolation checks);
+//!   each answers one JSON line, the last one written.
+//! - `listen`: a TCP and UDP listener on a port of every IPv4 address, a banner to each peer and a
+//!   line for each, until killed.
+//! - `selfcheck`: the self-check's writer: acknowledged values on a direct-I/O disk file and in
+//!   anonymous memory, scanned on request; one line per write and no report.
 
 #![forbid(unsafe_code)]
 
 use std::io::Write as _;
-use std::net::{SocketAddr, TcpListener, UdpSocket};
+use std::net::{IpAddr, SocketAddr, TcpListener, UdpSocket};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -22,7 +28,9 @@ use snafu::ResultExt;
 
 mod error;
 mod probe;
+mod reach;
 mod report;
+mod selfcheck;
 mod serve;
 
 use error::{IoSnafu, ReportSnafu, Result};
@@ -80,6 +88,78 @@ enum Command {
         #[arg(long)]
         udp: bool,
     },
+    /// Dial a vsock port.
+    VsockConnect {
+        /// The context ID: 2 is the host.
+        #[arg(long)]
+        cid: u32,
+        #[arg(long)]
+        port: u32,
+        /// The bound, in milliseconds.
+        #[arg(long, default_value_t = 3_000)]
+        bound_ms: u64,
+    },
+    /// Ask a resolver one question over UDP.
+    DnsQuery {
+        #[arg(long)]
+        resolver: SocketAddr,
+        #[arg(long)]
+        name: String,
+        /// 1 for `A`, 65 for `HTTPS`.
+        #[arg(long, default_value_t = 1)]
+        qtype: u16,
+        #[arg(long, default_value_t = 3_000)]
+        bound_ms: u64,
+    },
+    /// Try addresses over TCP and UDP at one port, and with ICMP echoes, all at once.
+    Sweep {
+        /// Addresses, each an address or an IPv4 prefix of /16 or longer.
+        #[arg(long, num_args = 1.., required = true)]
+        targets: Vec<String>,
+        #[arg(long)]
+        port: u16,
+        /// Each probe's bound, in milliseconds.
+        #[arg(long, default_value_t = 1_000)]
+        bound_ms: u64,
+        /// Addresses tried at once.
+        #[arg(long, default_value_t = 256)]
+        parallel: usize,
+        /// Name every address's outcome, not only those that answered.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Send one datagram and wait for its answer.
+    UdpAsk {
+        #[arg(long)]
+        target: SocketAddr,
+        #[arg(long, default_value_t = 3_000)]
+        timeout_ms: u64,
+    },
+    /// Listen on a port of every IPv4 address over TCP and UDP until killed.
+    Listen {
+        #[arg(long)]
+        port: u16,
+        /// What each peer is written.
+        #[arg(long, default_value = "agentrun-listen")]
+        banner: String,
+    },
+    /// The self-check's writer, until `<dir>/stop` exists.
+    Selfcheck {
+        /// Where its stop, dump and scan files are.
+        #[arg(long)]
+        dir: std::path::PathBuf,
+        /// Its disk file, written with direct I/O.
+        #[arg(long)]
+        disk: std::path::PathBuf,
+        #[arg(long, default_value_t = 4096)]
+        disk_units: usize,
+        /// The anonymous memory it writes, in MiB.
+        #[arg(long, default_value_t = 256)]
+        memory_mib: u64,
+        /// The sleep after each pair of random writes, in microseconds.
+        #[arg(long, default_value_t = 4000)]
+        pace_us: u64,
+    },
     /// Time the first successful TCP connect.
     FirstPacket {
         /// The listener to reach.
@@ -108,9 +188,104 @@ fn line(value: &impl serde::Serialize) -> Result<()> {
         })
 }
 
+/// Runs a reach probe, answering its one line; none for another command.
+fn reach(command: &Command, stop: &Arc<AtomicBool>) -> Option<Result<()>> {
+    Some(match command {
+        Command::VsockConnect {
+            cid,
+            port,
+            bound_ms,
+        } => line(&reach::vsock_connect(
+            *cid,
+            *port,
+            Duration::from_millis(*bound_ms),
+        )),
+        Command::DnsQuery {
+            resolver,
+            name,
+            qtype,
+            bound_ms,
+        } => line(&reach::dns_query(
+            *resolver,
+            name,
+            *qtype,
+            Duration::from_millis(*bound_ms),
+        )),
+        Command::Sweep {
+            targets,
+            port,
+            bound_ms,
+            parallel,
+            all,
+        } => {
+            let mut addresses: Vec<IpAddr> = Vec::new();
+            for target in targets {
+                if target.contains('/') {
+                    match reach::addresses_of(target) {
+                        Ok(more) => addresses.extend(more),
+                        Err(error) => return Some(Err(error)),
+                    }
+                } else {
+                    match target.parse() {
+                        Ok(address) => addresses.push(address),
+                        Err(_) => {
+                            return Some(
+                                error::ArgumentsSnafu {
+                                    reason: format!("`{target}` is not an address"),
+                                }
+                                .fail(),
+                            );
+                        }
+                    }
+                }
+            }
+            line(&reach::sweep(
+                &addresses,
+                *port,
+                Duration::from_millis(*bound_ms),
+                *parallel,
+                *all,
+            ))
+        }
+        Command::UdpAsk { target, timeout_ms } => {
+            line(&reach::ask_udp(*target, Duration::from_millis(*timeout_ms)))
+        }
+        Command::Listen { port, banner } => reach::listen(*port, banner, stop, |heard| {
+            let _ = line(heard);
+        }),
+        Command::Selfcheck {
+            dir,
+            disk,
+            disk_units,
+            memory_mib,
+            pace_us,
+        } => selfcheck::run(
+            &selfcheck::Plan {
+                dir: dir.clone(),
+                disk: disk.clone(),
+                disk_units: *disk_units,
+                memory_units: (*memory_mib as usize) * (1 << 20) / selfcheck::UNIT,
+                pace: Duration::from_micros(*pace_us),
+            },
+            |text| {
+                let mut out = std::io::stdout().lock();
+                writeln!(out, "{text}")
+                    .and_then(|()| out.flush())
+                    .context(IoSnafu {
+                        what: "writing an acknowledgement",
+                    })
+            },
+        ),
+        _ => return None,
+    })
+}
+
 fn run(args: Args) -> Result<()> {
     let start = Instant::now();
     let stop = Arc::new(AtomicBool::new(false));
+    if let Some(answered) = reach(&args.command, &stop) {
+        return answered;
+    }
     let report = match args.command {
         Command::Probe {
             kind,
@@ -187,6 +362,17 @@ fn run(args: Args) -> Result<()> {
                 operations: 1,
                 elapsed_ms: 0.0,
             }
+        }
+        Command::VsockConnect { .. }
+        | Command::DnsQuery { .. }
+        | Command::Sweep { .. }
+        | Command::UdpAsk { .. }
+        | Command::Listen { .. }
+        | Command::Selfcheck { .. } => {
+            return error::ArgumentsSnafu {
+                reason: "a reach probe answers on its own",
+            }
+            .fail();
         }
     };
     line(&GuestReport {

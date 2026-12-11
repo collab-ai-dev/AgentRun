@@ -327,6 +327,92 @@ fn a_new_process_takes_a_quiesced_device_back() {
         .unwrap();
 }
 
+/// The driver's rule that a recovery starts only while no process holds the character device:
+/// its node is made only by `START_USER_RECOVERY`, so an open before the recovery finds none.
+struct OpenedAfterStart<'a> {
+    inner: &'a dyn ControlCommands,
+    nodes: &'a FakeNodes,
+}
+
+impl ControlCommands for OpenedAfterStart<'_> {
+    fn features(&self) -> std::result::Result<u64, i32> {
+        self.inner.features()
+    }
+    fn add(&self, info: &UblkDeviceInfo) -> std::result::Result<UblkDeviceInfo, i32> {
+        self.inner.add(info)
+    }
+    fn info(&self, dev_id: u32) -> std::result::Result<UblkDeviceInfo, i32> {
+        self.inner.info(dev_id)
+    }
+    fn set_params(
+        &self,
+        dev_id: u32,
+        params: &agentrun_ublk_sys::UblkParams,
+    ) -> std::result::Result<(), i32> {
+        self.inner.set_params(dev_id, params)
+    }
+    fn params(&self, dev_id: u32) -> std::result::Result<agentrun_ublk_sys::UblkParams, i32> {
+        self.inner.params(dev_id)
+    }
+    fn start(&self, dev_id: u32, pid: i32) -> std::result::Result<(), i32> {
+        self.inner.start(dev_id, pid)
+    }
+    fn stop(&self, dev_id: u32) -> std::result::Result<(), i32> {
+        self.inner.stop(dev_id)
+    }
+    fn delete(&self, dev_id: u32) -> std::result::Result<(), i32> {
+        self.inner.delete(dev_id)
+    }
+    fn start_recovery(&self, dev_id: u32) -> std::result::Result<(), i32> {
+        self.inner.start_recovery(dev_id)?;
+        std::fs::write(self.nodes.char_device(dev_id), b"").unwrap();
+        Ok(())
+    }
+    fn end_recovery(&self, dev_id: u32, pid: i32) -> std::result::Result<(), i32> {
+        self.inner.end_recovery(dev_id, pid)
+    }
+    fn update_size(&self, dev_id: u32, sectors: u64) -> std::result::Result<(), i32> {
+        self.inner.update_size(dev_id, sectors)
+    }
+}
+
+#[test]
+fn a_recovery_opens_the_character_device_only_once_the_driver_started_it() {
+    let host = Host::new();
+    let info = host.add();
+    let control = &host.control;
+    control
+        .set_params(info.dev_id, &disk().parameters())
+        .unwrap();
+    control.start(info.dev_id, 1).unwrap();
+    host.driver.quiesce(info.dev_id);
+    // The dead server's character device is gone until the recovery starts.
+    std::fs::remove_file(host.nodes.char_device(info.dev_id)).unwrap();
+    let opened_after = OpenedAfterStart {
+        inner: control,
+        nodes: &host.nodes,
+    };
+    let (device, report) = ServedDevice::recover_on(
+        Arc::clone(&host.nodes) as Arc<dyn DeviceNodes>,
+        &opened_after,
+        &clock(),
+        &host.rings,
+        &caps(),
+        info,
+        disk(),
+        Arc::new(BackendSlot::bound(Box::new(Memory::new()))),
+    )
+    .unwrap();
+    assert_eq!(report.busy_retries, 0);
+    assert_eq!(
+        host.driver.state(info.dev_id),
+        Some((UBLK_S_DEV_LIVE, pid()))
+    );
+    device
+        .take_down(control, &clock(), &DeviceTurns::new(), || Ok(()))
+        .unwrap();
+}
+
 #[test]
 fn the_kernels_nodes_are_named_by_the_device() {
     assert_eq!(KernelNodes.char_device(3), "/dev/ublkc3");

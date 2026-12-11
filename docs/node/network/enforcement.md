@@ -789,14 +789,17 @@ retirement was left unfinished:
 
 2. Wait up to 30 s for every `Retired`.
 
-3. Destroy marked host sockets and every slot's sockets with `ss -K`, then count again.
+3. In the host namespace and in the hub, destroy over sock_diag the TCP connections whose mark lies in
+   the node's range (the kernel's mark condition, so a socket outside the range is never cut), then list
+   every TCP and UDP socket of the range again. A UDP socket is never destroyed: its holder would send
+   again under its mark, so a socket left holding one keeps the epoch retiring.
 
 4. Start the next epoch only if no socket remains, and give each running guest an admission.
 
 A failure leaves the epoch retiring: every admission stays closed, native creates are refused
 `unavailable`, and the node reports `traffic_degraded`. A thread of its own finishes the retirement while
-the node serves (asked again after 1 s doubling to 60 s), and the running guests get their admissions in
-the next epoch, each under its sandbox's lock. A node that spends its marks while it serves refuses native
+the node serves (asked again after 1 s doubling to 60 s; each pass closes again what an earlier one left
+`closing`), and the running guests get their admissions in the next epoch, each under its sandbox's lock. A node that spends its marks while it serves refuses native
 creates until it restarts: a retirement while serving would close every running guest's admission at once,
 so whether to run one is an open question ([decisions/open-questions.md](../../decisions/open-questions.md#live-epoch-retirement)).
 

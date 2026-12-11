@@ -119,3 +119,32 @@ fn a_dumped_socket_parses_and_its_destroy_carries_its_identity() {
     let dump = sock_dump_request(Family::V6, 1);
     assert_eq!(split(&dump).unwrap()[0].payload[0], 10);
 }
+
+#[test]
+fn a_dump_of_a_mark_range_carries_its_condition() {
+    let dump = sock_dump_request_of(Family::V4, IPPROTO_UDP, Some((0x8001_0000, 0xffff_0000)), 7);
+    let parsed = split(&dump).unwrap();
+    assert_eq!(parsed[0].kind, SOCK_DIAG_BY_FAMILY);
+    let payload = parsed[0].payload;
+    assert_eq!(payload.len(), 56 + 16);
+    assert_eq!(&payload[..2], &[2, 17]);
+    let mut condition = Vec::new();
+    condition.extend_from_slice(&16u16.to_ne_bytes());
+    condition.extend_from_slice(&1u16.to_ne_bytes());
+    condition.extend_from_slice(&[10, 12]);
+    condition.extend_from_slice(&16u16.to_ne_bytes());
+    condition.extend_from_slice(&0x8001_0000u32.to_ne_bytes());
+    condition.extend_from_slice(&0xffff_0000u32.to_ne_bytes());
+    assert_eq!(&payload[56..], &condition[..]);
+    // With no marks, the request is the plain dump of the protocol.
+    let plain = sock_dump_request_of(Family::V4, IPPROTO_TCP, None, 7);
+    assert_eq!(split(&plain).unwrap()[0].payload.len(), 56);
+    assert_eq!(plain, sock_dump_request(Family::V4, 7));
+    // A dumped socket carries the protocol its dump asked for.
+    let mut answer = vec![2u8, 7, 0, 0];
+    answer.extend_from_slice(&[0u8; 68]);
+    assert_eq!(
+        parse_sock_entry_of(IPPROTO_UDP, &answer).unwrap().protocol,
+        IPPROTO_UDP
+    );
+}

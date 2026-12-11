@@ -36,6 +36,7 @@ mod driver;
 mod error;
 pub mod features;
 pub mod host;
+mod kvm_vm;
 #[cfg(target_os = "linux")]
 pub mod linux;
 pub mod manifest;

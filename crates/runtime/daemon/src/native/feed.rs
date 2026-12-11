@@ -180,6 +180,8 @@ pub struct EgressFeeds {
     /// The directory of the toolkit images an export table names.
     images: OnceLock<PathBuf>,
     asks: std::sync::atomic::AtomicU64,
+    /// The feeds themselves, so an admission can dial its group's worker.
+    me: std::sync::Weak<EgressFeeds>,
 }
 
 impl std::fmt::Debug for EgressFeeds {
@@ -202,7 +204,7 @@ impl EgressFeeds {
         policies: Arc<dyn PolicySource>,
         on_retired: OnRetired,
     ) -> Arc<EgressFeeds> {
-        Arc::new(EgressFeeds {
+        Arc::new_cyclic(|me| EgressFeeds {
             run_dir: run_dir.into(),
             supervisor: OnceLock::new(),
             plane,
@@ -213,6 +215,7 @@ impl EgressFeeds {
             connections: std::sync::atomic::AtomicU64::new(1),
             images: OnceLock::new(),
             asks: std::sync::atomic::AtomicU64::new(1),
+            me: me.clone(),
         })
     }
 
@@ -476,6 +479,16 @@ impl EgressFeeds {
         if feed.live().is_some() {
             let frames = self.admit_frames(feed, admit);
             Self::queue(feed, frames);
+            return;
+        }
+        drop(state);
+        // A group prepared since the last maintenance pass has no feed yet: it is dialled now,
+        // and the dial states all of the group's admissions, this one with them. A failed dial
+        // is left to the next pass.
+        if let Some(feeds) = self.me.upgrade()
+            && let Err(error) = feeds.dial(group)
+        {
+            tracing::debug!(%group, %error, "an admission's egress worker is not connected yet");
         }
     }
 

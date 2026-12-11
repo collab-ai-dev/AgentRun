@@ -11,10 +11,16 @@
 //! restore set a later one, writes the machine ID once for each seed, and writes the reclaim age.
 //! `Ready` must name the seed's machine ID; a hello retried on a fresh connection carries the
 //! same seed.
+//!
+//! `Ready` also shows the guest's root and whether its kernel bound a VM generation device; the
+//! host holds them to what the guest's specification lays out ([`ReadyExpectation`]) and refuses
+//! a guest that differs.
 
 use std::time::Duration;
 
-use crate::operations::{Hello, Ready, RestoreSeed};
+use crate::operations::{
+    Hello, Ready, RestoreSeed, RootfsLowerState, RootfsState, RootfsTransport,
+};
 use crate::version::GuestWireVersion;
 
 /// Both ends send `Keepalive` after this much silence.
@@ -68,6 +74,155 @@ impl Ready {
             Some(seed) => self.restored.as_deref() == Some(seed.machine_id.as_str()),
         }
     }
+
+    /// The first way this answer differs from what the guest's specification lays out, or none.
+    pub fn refusal(&self, expected: &ReadyExpectation) -> Option<String> {
+        if let Some(root) = &expected.root
+            && let Some(reason) = root.refusal(&self.rootfs)
+        {
+            return Some(format!(
+                "the root evidence differs from the specification: {reason}"
+            ));
+        }
+        if expected.generation_device && self.vm_generation_device != Some(true) {
+            return Some(
+                "the guest's kernel binds no VM generation device: guests restored from one \
+                 capture would draw the same random numbers"
+                    .to_owned(),
+            );
+        }
+        None
+    }
+}
+
+/// What a guest's `Ready` must show of it, from its specification. The default requires nothing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReadyExpectation {
+    /// The root the guest stands on; none is not compared.
+    pub root: Option<RootExpectation>,
+    /// Whether the guest's kernel must bind a VM generation device.
+    pub generation_device: bool,
+}
+
+/// The root a guest's specification lays out. Devices are named as the guest names them,
+/// without `/dev/`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RootExpectation {
+    pub transport: RootfsTransport,
+    /// The device the root is mounted from; none is not compared.
+    pub device: Option<String>,
+    /// Whether the root is writable; none is not compared.
+    pub writable: Option<bool>,
+    pub dax: bool,
+    pub lower: LowerExpectation,
+}
+
+/// The lower an overlay root stands on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LowerExpectation {
+    /// The specification attaches none.
+    Absent,
+    /// Not compared: the guest runs its own root above it.
+    Unreported,
+    /// The mounted EROFS image and the images it reads its layers from, in order.
+    Present {
+        device: String,
+        devices: Vec<String>,
+        dax: bool,
+    },
+}
+
+impl RootExpectation {
+    /// The first field of `actual` that differs from this, or none.
+    pub fn refusal(&self, actual: &RootfsState) -> Option<String> {
+        if actual.transport != self.transport {
+            return Some(format!(
+                "transport is {}, and the specification lays out {}",
+                actual.transport.as_str(),
+                self.transport.as_str()
+            ));
+        }
+        if let Some(device) = &self.device
+            && actual.device != *device
+        {
+            return Some(format!(
+                "device is {}, and the specification lays out {device}",
+                actual.device
+            ));
+        }
+        if let Some(writable) = self.writable
+            && actual.read_only == writable
+        {
+            return Some(format!(
+                "read_only is {}, and the specification lays out a {} root",
+                actual.read_only,
+                if writable { "writable" } else { "read-only" }
+            ));
+        }
+        if actual.dax != self.dax {
+            return Some(format!(
+                "dax is {}, and the specification lays out {}",
+                actual.dax, self.dax
+            ));
+        }
+        match (&self.lower, &actual.lower) {
+            (LowerExpectation::Unreported, _) | (LowerExpectation::Absent, None) => None,
+            (LowerExpectation::Absent, Some(lower)) => Some(format!(
+                "lower is {}, and the specification attaches none",
+                lower.device
+            )),
+            (LowerExpectation::Present { .. }, None) => {
+                Some(format!("no lower under a {} root", actual.filesystem))
+            }
+            (
+                LowerExpectation::Present {
+                    device,
+                    devices,
+                    dax,
+                },
+                Some(lower),
+            ) => lower_refusal(device, devices, *dax, lower),
+        }
+    }
+}
+
+fn lower_refusal(
+    device: &str,
+    devices: &[String],
+    dax: bool,
+    lower: &RootfsLowerState,
+) -> Option<String> {
+    if lower.filesystem != "erofs" {
+        return Some(format!(
+            "the lower's filesystem is {}, and the specification lays out erofs",
+            lower.filesystem
+        ));
+    }
+    if !lower.read_only {
+        return Some(
+            "the lower is writable, and the specification lays out a read-only one".to_owned(),
+        );
+    }
+    if lower.device != device {
+        return Some(format!(
+            "the lower's device is {}, and the specification lays out {device}",
+            lower.device
+        ));
+    }
+    if lower.devices != devices {
+        return Some(format!(
+            "the lower's layer devices are [{}], and the specification lays out [{}]",
+            lower.devices.join(","),
+            devices.join(",")
+        ));
+    }
+    if lower.dax != dax {
+        return Some(format!(
+            "the lower's dax is {}, and the specification lays out {dax}",
+            lower.dax
+        ));
+    }
+    None
 }
 
 #[cfg(test)]

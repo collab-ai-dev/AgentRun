@@ -241,6 +241,7 @@ fn start<'a>(description: &'a VmDescription, claim: &'a OwnerClaim) -> StartRequ
         devices: Vec::new(),
         deadline: Instant::now() + Duration::from_secs(30),
         process: None,
+        steps: None,
     }
 }
 
@@ -892,6 +893,49 @@ fn a_checkpoint_seals_each_disk_in_place_and_ends_the_vmm() {
 }
 
 #[test]
+fn a_checkpoint_whose_vmm_dies_in_its_seal_is_sealed_by_the_node_and_stands() {
+    let node = node();
+    let vm = node.create(&node.description()).unwrap();
+    let vmm = node.vmm(&vm);
+    let process = node.host.process(vm.pid());
+    vmm.clear();
+    vmm.on(
+        "PATCH /drives/d1",
+        Behavior::Fail(500, "the drive update failed".into()),
+        1,
+    );
+    // The VMM dies as its seal fails, its writer left unsealed.
+    let killer = {
+        let vmm = Arc::clone(&vmm);
+        std::thread::spawn(move || {
+            let until = Instant::now() + Duration::from_secs(10);
+            while !vmm.lines().iter().any(|line| line == "PATCH /drives/d1") {
+                assert!(Instant::now() < until, "the seal was never asked");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            agentrun_vmm_firecracker::process::VmmProcess::kill(process.as_ref()).unwrap();
+        })
+    };
+    let dir = node.checkpoint_dir("ckpt");
+    let done = node
+        .driver
+        .checkpoint(op(), vm, capture(&dir, MemoryForm::Diff))
+        .unwrap();
+    killer.join().unwrap();
+    assert_eq!(done.capture.disks[0].fate, DiskFate::SealedInPlace);
+    assert!(
+        agentrun_chains::writer::is_sealed(&node.writer).unwrap(),
+        "the node sealed the writer"
+    );
+    assert_eq!(fs::metadata(&node.writer).unwrap().mode() & 0o777, 0o440);
+    assert!(CheckpointManifest::read(&dir).unwrap().is_some());
+    assert_eq!(
+        done.exit.wait(Duration::from_secs(2)),
+        Some(ExitStatus::KILLED)
+    );
+}
+
+#[test]
 fn a_held_checkpoint_stays_paused_and_runs_again() {
     let node = node();
     let vm = node.create(&node.description()).unwrap();
@@ -1372,11 +1416,12 @@ fn a_harvest_with_no_answer_is_indeterminate_and_settled_before_the_next_exchang
     let node = node_timed(
         features(),
         Timeouts {
-            snapshot_floor: Duration::from_millis(500),
+            control: Duration::from_millis(500),
+            snapshot_floor: Timeouts::FIRECRACKER.snapshot_floor,
             ..timeouts()
         },
     );
-    // A guest of 32 MiB: its harvest is bounded by the floor.
+    // A harvest is bounded by the control bound, not the snapshot's floor of two minutes.
     let mut spec = linux_spec(node.images().to_str().unwrap()).unwrap();
     spec.boot = agentrun_domain::BootShape::new(2, 32, false, None, false).unwrap();
     spec.size = Size::new(2, 32).unwrap();

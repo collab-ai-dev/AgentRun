@@ -6,8 +6,11 @@
 //! adopts it by its manifest.
 //!
 //! The daemon's socket, manifest and log live in one directory of the run directory, named by the
-//! session: `<session>.sock`, `<session>.json`, `<session>.log`. Nothing connects to the socket
-//! to probe it, since a virtiofsd serves the first frontend that connects.
+//! session's kind and the first [`NAME_DIGITS`] digits of its digest: `exp-<digits>.sock`,
+//! `.json`, `.log`, so the socket's path stays within what a Unix socket's address holds. The
+//! manifest names the whole session: files another session's manifest claims are never its.
+//! Nothing connects to the socket to probe it, since a virtiofsd serves the first frontend that
+//! connects.
 
 use std::fs;
 use std::io;
@@ -24,8 +27,10 @@ use agentrun_vmm_ir::HostPath;
 use serde::{Deserialize, Serialize};
 use snafu::ResultExt;
 
-use crate::declaration::CachePreset;
-use crate::error::{ConflictSnafu, DescriptionSnafu, EndpointSnafu, IoSnafu, Result, TimeoutSnafu};
+use crate::declaration::{CachePreset, MAX_SOCKET_PATH_BYTES};
+use crate::error::{
+    ConflictSnafu, DescriptionSnafu, EndpointSnafu, IoSnafu, Result, SocketPathSnafu, TimeoutSnafu,
+};
 use crate::provider::{AcquireDisposition, AcquireRequest, Health, Provider, wrong_kind};
 use crate::session::{Endpoint, SessionIdentity, SessionRecord, prove_socket};
 
@@ -35,6 +40,22 @@ pub const READY_WITHIN: Duration = Duration::from_secs(10);
 pub const STOP_WITHIN: Duration = Duration::from_secs(2);
 /// How often a wait looks again.
 const POLL: Duration = Duration::from_millis(5);
+/// The digits of a session's digest that name its daemon's files.
+pub const NAME_DIGITS: usize = 16;
+/// The bytes of a daemon socket's name: `exp-`, the digits, `.sock`.
+pub const SOCKET_NAME_BYTES: usize = "exp-".len() + NAME_DIGITS + ".sock".len();
+
+/// The name a session's daemon files take: its kind up to the dash and the first
+/// [`NAME_DIGITS`] digits.
+fn short_name(session: &MountSessionId) -> String {
+    let text = session.to_string();
+    match text.split_once('-') {
+        Some((kind, digits)) => {
+            format!("{kind}-{}", digits.get(..NAME_DIGITS).unwrap_or(digits))
+        }
+        None => text,
+    }
+}
 
 /// What identifies one daemon of the exporter.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -137,22 +158,53 @@ impl Exporter {
     }
 
     fn file(&self, session: &MountSessionId, extension: &str) -> PathBuf {
-        self.dir.join(format!("{session}.{extension}"))
+        self.dir
+            .join(format!("{}.{extension}", short_name(session)))
     }
 
-    /// The socket of a session's daemon.
+    /// The bytes of a daemon socket's path in this exporter's directory.
+    pub fn socket_path_bytes(&self) -> usize {
+        self.dir
+            .as_os_str()
+            .len()
+            .saturating_add(1)
+            .saturating_add(SOCKET_NAME_BYTES)
+    }
+
+    /// The socket of a session's daemon; refused where its path is past what a Unix socket's
+    /// address holds, before anything starts.
     pub fn socket(&self, session: &MountSessionId) -> Result<HostPath> {
-        HostPath::from_path(&self.file(session, "sock")).context(DescriptionSnafu {
+        let path = self.file(session, "sock");
+        let bytes = path.as_os_str().len();
+        if bytes > MAX_SOCKET_PATH_BYTES {
+            return SocketPathSnafu {
+                path: path.display().to_string(),
+                bytes,
+                most: MAX_SOCKET_PATH_BYTES,
+            }
+            .fail();
+        }
+        HostPath::from_path(&path).context(DescriptionSnafu {
             what: "an exporter's socket path",
         })
     }
 
+    /// The manifest written under a session's name, whichever session it names.
+    fn written(&self, session: &MountSessionId) -> Option<ExporterManifest> {
+        let bytes = fs::read(self.file(session, "json")).ok()?;
+        serde_json::from_slice::<ExporterManifest>(&bytes).ok()
+    }
+
     /// The owner manifest of a session's daemon, where one is written.
     pub fn manifest(&self, session: &MountSessionId) -> Option<ExporterManifest> {
-        let bytes = fs::read(self.file(session, "json")).ok()?;
-        serde_json::from_slice::<ExporterManifest>(&bytes)
-            .ok()
+        self.written(session)
             .filter(|manifest| manifest.session == *session)
+    }
+
+    /// Whether another session's manifest claims the files of this session's name.
+    fn taken_by_another(&self, session: &MountSessionId) -> bool {
+        self.written(session)
+            .is_some_and(|manifest| manifest.session != *session)
     }
 
     /// The endpoint of a session's daemon that runs as its manifest says, with its socket bound.
@@ -164,8 +216,12 @@ impl Exporter {
         prove_socket(&manifest.socket).ok()
     }
 
-    /// Stops a session's daemon, where its manifest names one that runs, and removes its files.
+    /// Stops a session's daemon, where its manifest names one that runs, and removes its files;
+    /// files another session claims are left.
     pub fn stop(&self, session: &MountSessionId) -> Result<()> {
+        if self.taken_by_another(session) {
+            return Ok(());
+        }
         if let Some(manifest) = self.manifest(session)
             && runs(manifest.pid, manifest.start_ticks)
         {
@@ -210,6 +266,13 @@ impl Exporter {
     ) -> Result<Endpoint> {
         if let Some(endpoint) = self.adopt(session) {
             return Ok(endpoint);
+        }
+        if self.taken_by_another(session) {
+            return ConflictSnafu {
+                what: session.to_string(),
+                reason: "another session's daemon holds the files of the exporter's name",
+            }
+            .fail();
         }
         self.stop(session)?;
         if !cfg!(target_os = "linux") {
@@ -318,6 +381,8 @@ impl Provider for Exporter {
                 .build(),
             ));
         };
+        // A socket's path past its bound is refused before anything starts.
+        self.socket(&request.session.id).map_err(BoxError::new)?;
         self.start(&request.session.id, path, access, cache, request.deadline)
             .map_err(BoxError::new)
     }

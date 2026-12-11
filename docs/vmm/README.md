@@ -217,7 +217,11 @@ no resizable share. It keeps `pool.process.low_watermark` (1,024) VMMs; a take t
 up to `pool.process.high_watermark` (2,048), and the target falls back to the floor once no take has come for 300 s, the
 oldest ready VMMs past the floor ended. `pool.refill_concurrency` workers build the stock: a build starts the VMM, waits for its
 socket (`vmm.cloud_hv.api_ready_timeout_ms`, 15,000), creates its KVM VM ahead and starts the threads every guest has ahead
-([vmm/cloud-hypervisor.md](cloud-hypervisor.md#vm-ahead)); a failed step ends the VMM, and the pool backs off. A stocked VMM keeps
+([vmm/cloud-hypervisor.md](cloud-hypervisor.md#vm-ahead)); a failed step ends the VMM, and the pool backs off. A stocked VMM's
+build shares no lock with a start, only the CPUs: while creates and restores run, the refill builds on the CPUs they leave (the
+host's CPUs less the hot operations, at least one, at most the parallel builds). The build copies the VM made ahead's descriptor
+through the VMM's pidfd, so the VMM's exit does not wait for the kernel's end of its VM; the release closes the copy on one of 32
+closer threads ([decisions](../decisions/open-questions-vmm-guest.md#who-ends-a-stocked-cloud-hypervisor-vmms-kvm-vm)). A stocked VMM keeps
 the kernel's default OOM score until a VM takes it. A resizable VM's VMM, and a take that finds none, start a VMM on the
 request's path with neither preparation. The node refuses a configuration that names a separate Cloud Hypervisor pool size.
 Cost: an empty VMM with neither holds 2,419 KiB of proportional memory, 4 threads and 25 descriptors (M-316); the VM made ahead

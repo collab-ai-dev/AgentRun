@@ -20,6 +20,7 @@ use crate::engine::{
 use crate::entry::{Mutation, SandboxView, check_run, ended_draft};
 use crate::error::{EngineError, NotFoundSnafu, NotHeldSnafu, Result};
 use crate::kp;
+use crate::metrics::{OperationLabel, PhaseLabel, Timeline};
 
 /// What a kill answered.
 #[derive(Clone, Debug)]
@@ -36,6 +37,7 @@ impl<D: Driver + 'static> Engine<D> {
     pub fn kill(&self, sandbox: SandboxId, mutation: Mutation) -> Result<KillOutcome> {
         let core = &self.core;
         core.check_alive()?;
+        let mut timeline = crate::metrics::timeline(OperationLabel::VmmKill);
         let cancelled = core.attempts.cancel(&sandbox);
         let _lock = core.lock(sandbox, Access::Kill)?;
         if let Some(entry) = core.operation(&sandbox, &mutation.operation_id)? {
@@ -87,18 +89,20 @@ impl<D: Driver + 'static> Engine<D> {
             }
             Err(error) => return Err(error),
         };
+        timeline.lap(PhaseLabel::KillJournal);
         kp::kp_k1(&mutation.operation_id);
         let unfiled = matches!(
             prior,
             NodeState::Quarantined | NodeState::Creating | NodeState::Restoring
         );
-        match end_run(
+        match end_run_timed(
             core,
             &killing,
             &mutation.operation_id,
             Some(&operation),
             None,
             unfiled,
+            Some(&mut timeline),
         ) {
             Ok(ended) => {
                 // A pause's encode ends with the paused state: a later encode writes nothing.
@@ -187,6 +191,25 @@ pub(crate) fn end_run<D: Driver + 'static>(
     reason: Option<&str>,
     unfiled: bool,
 ) -> Result<Arc<SandboxEntry>> {
+    end_run_timed(core, entry, operation_id, operation, reason, unfiled, None)
+}
+
+/// [`end_run`], lapping a kill's phases on `timeline` where given: the VMM's end, the network
+/// and mounts released, the `ended` commit.
+pub(crate) fn end_run_timed<D: Driver + 'static>(
+    core: &Arc<Core<D>>,
+    entry: &Arc<SandboxEntry>,
+    operation_id: &OperationId,
+    operation: Option<&OperationDraft>,
+    reason: Option<&str>,
+    unfiled: bool,
+    mut timeline: Option<&mut Timeline<'_>>,
+) -> Result<Arc<SandboxEntry>> {
+    let mut lap = |phase: PhaseLabel| {
+        if let Some(timeline) = timeline.as_deref_mut() {
+            timeline.lap(phase);
+        }
+    };
     let sandbox = entry.sandbox_id;
     // An ended run is never stock.
     core.stock.remove(&sandbox);
@@ -212,6 +235,7 @@ pub(crate) fn end_run<D: Driver + 'static>(
             }
         }
     }
+    lap(PhaseLabel::KillVmm);
     if let Err(error) = crate::entry::admit::close_admission(core, operation_id, sandbox) {
         tracing::warn!(%sandbox, %error, "the admission of an ended run was not closed");
     }
@@ -221,6 +245,7 @@ pub(crate) fn end_run<D: Driver + 'static>(
     if let Err(error) = core.mounts.release(sandbox) {
         tracing::warn!(%sandbox, %error, "the mounts of an ended run were not released");
     }
+    lap(PhaseLabel::NetworkRelease);
     let now = core.now_ms();
     let draft = ended_draft(entry, reason, true, now)?;
     let records: Vec<OperationDraft> = operation
@@ -240,6 +265,7 @@ pub(crate) fn end_run<D: Driver + 'static>(
             }),
         )?
         .ok_or_else(|| EngineError::invalid("an ended commit wrote no row"))?;
+    lap(PhaseLabel::EndedCommit);
     core.probes.lock().remove(&sandbox);
     core.own_pauses.lock().remove(&sandbox);
     Ok(ended)

@@ -223,13 +223,12 @@ fn an_admission_reaches_its_groups_worker_with_its_policy_and_the_hub_and_its_re
         setup.feeds.assign((4, 0x8000_0001), execution),
         Ok(setup.group)
     );
+    // The admission dials its group's worker itself: no maintenance pass is waited for.
     setup.plane.admit(&admission(0x8000_0001)).unwrap();
-    assert!(binds.0.lock().is_empty());
-    // The maintenance pass dials, states everything and replays the admission.
-    assert_eq!(setup.feeds.maintain(), 1);
     wait("the worker binds the admission", || {
         !binds.0.lock().is_empty()
     });
+    assert_eq!(setup.feeds.maintain(), 0);
     assert_eq!(
         binds.0.lock()[0],
         (true, 0x8000_0001),
@@ -351,7 +350,6 @@ fn a_transfer_waits_for_its_workers_acknowledgement_and_moves_the_execution_s_pl
         generation: 2,
     };
     setup.feeds.assign((4, 0x8000_0001), execution).unwrap();
-    setup.plane.admit(&admission(0x8000_0001)).unwrap();
     // Before the feed is connected, a transfer fails at once.
     let identity = |mark: u32, admission: u64| wire::AdmissionIdentity {
         network_epoch: "e4".into(),
@@ -371,7 +369,9 @@ fn a_transfer_waits_for_its_workers_acknowledgement_and_moves_the_execution_s_pl
         deadline(),
     );
     assert!(not_connected.unwrap_err().contains("not connected"));
-    assert_eq!(setup.feeds.maintain(), 1);
+    // The admission dials its group's feed at once.
+    setup.plane.admit(&admission(0x8000_0001)).unwrap();
+    assert_eq!(setup.feeds.maintain(), 0);
     wait("the worker binds the admission", || {
         !binds.0.lock().is_empty()
     });
@@ -452,7 +452,7 @@ fn an_export_table_reaches_the_worker_after_its_images_and_an_addition_waits_for
     let mut admitted = admission(0x8000_0001);
     admitted.exports = Some(vec![entry(0, ExportTree::Mounts, "0", 0x11)]);
     setup.plane.admit(&admitted).unwrap();
-    assert_eq!(setup.feeds.maintain(), 1);
+    assert_eq!(setup.feeds.maintain(), 0);
     wait("the worker serves the table", || binds.1.lock().is_some());
     let service = binds.1.lock().clone().unwrap();
     let key = agentrun_egress::AdmissionKey {
@@ -495,6 +495,34 @@ fn an_export_table_reaches_the_worker_after_its_images_and_an_addition_waits_for
     // A reconnect restates the table the plane holds: both entries.
     let admit = setup.plane.admit_of(4, 0x8000_0001).unwrap();
     assert_eq!(admit.exports.unwrap().entries.len(), 2);
+    stop.cancel();
+    thread.join().unwrap();
+}
+
+#[test]
+fn an_admission_whose_worker_does_not_listen_yet_is_replayed_by_the_next_pass() {
+    let setup = setup();
+    setup
+        .feeds
+        .assign(
+            (4, 0x8000_0001),
+            ExecutionKey {
+                epoch: 4,
+                sandbox: sandbox(),
+                generation: 2,
+            },
+        )
+        .unwrap();
+    // No worker listens: the admission's dial fails and is left to the next pass.
+    setup.plane.admit(&admission(0x8000_0001)).unwrap();
+    assert!(!setup.feeds.connected(&setup.group));
+    let binds = Binds::default();
+    let (stop, thread) = worker(
+        &management_socket(&setup.run_dir, &setup.group),
+        binds.clone(),
+    );
+    assert_eq!(setup.feeds.maintain(), 1);
+    wait("the admission is replayed", || binds.0.lock().len() == 1);
     stop.cancel();
     thread.join().unwrap();
 }

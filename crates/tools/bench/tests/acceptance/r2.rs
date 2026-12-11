@@ -33,7 +33,8 @@ pub fn catalog() -> Vec<Scenario> {
         Scenario::run("r2.discovery.peer", "R2", "Peer discovery with no seed: the node that built a startup checkpoint states it in its provider inventory, the other node's first reads of it post an interest the cell answers with that node, and its later fills read that node", discovery_peer).within(Duration::from_secs(600)),
         Scenario::run("r2.hydration.running", "R2", "A startup restore on the node that did not build the checkpoint runs over the remote process's devices, and that node fills the running memory and disk chains whole into its hydration store", hydration_running).within(Duration::from_secs(600)),
         Scenario::run("r2.warm-stock.frozen-takes", "R2", "Takes of frozen stock under a burst", warm_frozen),
-        Scenario::linux("r2.warm-stock.live-mounts", "R2", "A take with live mounts", "live mounts are an NFSv3 gateway and rclone mounted inside a real guest; the simulated guest mounts nothing"),
+        Scenario::run("r2.warm-stock.live-mounts", "R2", "A take with live mounts", crate::livemounts::warm_take)
+            .within(Duration::from_secs(300)),
         Scenario::run("r2.cell-lifecycle.boot", "R2", "A create placed on one of three nodes through either of two replicas", cell_boot),
         Scenario::run("r2.cell-lifecycle.exec", "R2", "Exec through the cell's data plane", cell_exec),
         Scenario::run("r2.cell-lifecycle.file-transfer", "R2", "Upload and download through the cell's data plane", cell_files),
@@ -287,24 +288,15 @@ fn startup_distributed() -> Outcome {
         )?;
         eprintln!("its lay-outs of a served disk: {:?}", laid());
         // Its metrics count the fills and the held checkpoint.
-        let token = std::fs::read_to_string(other.root.join("control.token"))
-            .map_err(|error| format!("the node's control token: {error}"))?;
-        let scraped = crate::raw::call(other.api, "GET", "/metrics", token.trim(), &[], None)?;
-        let text = scraped.body.as_str().unwrap_or_default();
-        let value = |series: &str| {
-            text.lines()
-                .find_map(|line| line.strip_prefix(series)?.trim().parse::<f64>().ok())
-        };
+        let metrics = other.metrics()?;
+        let value = |series: &str| metrics.value(series);
         let (filled, ready) = (
             value("agentrun_hydration_filled_bytes_total"),
             value("agentrun_startup_fill_checkpoints{state=\"ready\"}"),
         );
         ensure!(
-            scraped.status == 200
-                && filled.is_some_and(|bytes| bytes > 0.0)
-                && ready.is_some_and(|count| count >= 1.0),
-            "the node's metrics count no fill or no ready checkpoint: {} filled {filled:?} ready {ready:?}",
-            scraped.status
+            filled.is_some_and(|bytes| bytes > 0.0) && ready.is_some_and(|count| count >= 1.0),
+            "the node's metrics count no fill or no ready checkpoint: filled {filled:?} ready {ready:?}"
         );
         eprintln!("its metrics: filled bytes {filled:?}, ready checkpoints {ready:?}");
         // The distribution owner pulled the pushed template whole ahead of any create of it: its
@@ -454,26 +446,18 @@ fn startup_hot() -> Outcome {
             )
         })?;
         eprintln!("its hot fills: {:?}", lines("a hot fill ended"));
-        let token = std::fs::read_to_string(other.root.join("control.token"))
-            .map_err(|error| format!("the node's control token: {error}"))?;
-        let scraped = crate::raw::call(other.api, "GET", "/metrics", token.trim(), &[], None)?;
-        let text = scraped.body.as_str().unwrap_or_default();
-        let value = |series: &str| {
-            text.lines()
-                .find_map(|line| line.strip_prefix(series)?.trim().parse::<f64>().ok())
-        };
+        let metrics = other.metrics()?;
+        let value = |series: &str| metrics.value(series);
         let (entries, held, budget) = (
             value("agentrun_hot_entries"),
             value("agentrun_hot_held_bytes"),
             value("agentrun_hot_budget_bytes"),
         );
         ensure!(
-            scraped.status == 200
-                && entries.is_some_and(|count| count >= 1.0)
+            entries.is_some_and(|count| count >= 1.0)
                 && held.is_some_and(|bytes| bytes > 0.0)
                 && budget.is_some_and(|bytes| bytes > 0.0),
-            "the node's metrics count no hot entry: {} entries {entries:?} held {held:?} budget {budget:?}",
-            scraped.status
+            "the node's metrics count no hot entry: entries {entries:?} held {held:?} budget {budget:?}"
         );
         eprintln!("its hot metrics: entries {entries:?}, held bytes {held:?}, budget {budget:?}");
         // No flat form is heeded at `hot`: the held checkpoint is ready at once.
@@ -710,16 +694,36 @@ fn discovery_peer() -> Outcome {
         .and_then(|record| record["endpoint"].as_str().map(str::to_owned))
         .ok_or("the builder states no peer endpoint")?;
     let hints = || std::fs::read_to_string(reader.root.join("run/remote.range-hints.json")).ok();
+    let interests =
+        || std::fs::read_to_string(reader.root.join("run/remote.range-interests.json")).ok();
+    // Each discovery round answers only the interests posted in it: a root's or a document's
+    // hint may land a round before the memory manifest's. A hinted digest leaves the interests,
+    // so the manifest was hinted once no interest is left that is neither a publication root
+    // nor a blob document.
+    let manifest_pending = || {
+        let Some(record) =
+            interests().and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        else {
+            return true;
+        };
+        record["interests"].as_array().is_none_or(|held| {
+            held.iter().any(|interest| {
+                interest["publication_root"] != json!(true)
+                    && interest["blob_document"] != json!(true)
+            })
+        })
+    };
     crate::node::until(
-        "the reader is hinted the builder for the checkpoint it reads",
+        "the reader is hinted the builder for the checkpoint's memory manifest",
         Duration::from_secs(240),
-        || hints().is_some_and(|hints| hints.contains(&endpoint)),
+        || hints().is_some_and(|hints| hints.contains(&endpoint)) && !manifest_pending(),
     )
     .map_err(|error| {
         format!(
-            "{error}; the builder {endpoint}; its hints: {:?}; its interests: {:?}; the builder's inventory: {:?}",
+            "{error}; the builder {endpoint}; its applied hints: {:?}; its hints: {:?}; its interests: {:?}; the builder's inventory: {:?}",
+            reader.log_lines("remote", "the range hints are applied"),
             hints(),
-            std::fs::read_to_string(reader.root.join("run/remote.range-interests.json")).ok(),
+            interests(),
             std::fs::read_to_string(builder.root.join("run/remote.provider-inventory.json")).ok(),
         )
     })?;
@@ -755,7 +759,7 @@ fn discovery_peer() -> Outcome {
 
 /// Registers the template `base` and prepares its startup checkpoint through the cell; answers a
 /// client of the cell and the template's name.
-fn prepare_startup(
+pub(crate) fn prepare_startup(
     cell: &Cell,
 ) -> Result<(agentrun_sdk::Client, agentrun_sdk::TemplateName), String> {
     cell.register_envd_template("base", "0.2.0")?;
@@ -1633,6 +1637,9 @@ fn encode_crash() -> Outcome {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    crate::real::needs_sim(
+        "the scenario crashes the selected-result protocol at each step through the engine in process; a real node's engine is in its control process",
+    )?;
     let mut node = crate::node::Node::standalone("node-a")?;
     for point in ["E1", "E2", "E3", "E4"] {
         let client = node.client()?;
@@ -1772,4 +1779,171 @@ fn archived_resume_replay() -> Outcome {
             other => Err(format!("another body under the key answered {other:?}")),
         }
     })
+}
+
+/// Kills the remote process of `node` and starts another: the new one takes the devices back.
+fn kill_remote(node: &mut crate::node::Node) -> Outcome {
+    let pid = node
+        .remote_pid()
+        .ok_or("the node runs no remote process of its own")?;
+    let target = rustix::process::Pid::from_raw(pid as i32).ok_or("a remote process of PID 0")?;
+    rustix::process::kill_process(target, rustix::process::Signal::KILL)
+        .map_err(|e| format!("kill the remote process: {e}"))?;
+    crate::node::until(
+        "the killed remote process is gone",
+        Duration::from_secs(30),
+        || {
+            std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .map_or(true, |stat| stat.contains(") Z "))
+        },
+    )?;
+    node.forget_remote();
+    node.stop_remote();
+    node.start_remote()
+}
+
+/// Runs `command` every 500 ms until it answers `want`, up to `bound`.
+async fn answers(
+    client: &agentrun_sdk::Client,
+    id: &agentrun_sdk::SandboxId,
+    command: &str,
+    want: &str,
+    bound: Duration,
+) -> Outcome {
+    let deadline = std::time::Instant::now() + bound;
+    loop {
+        let last = exec(client, id, &["/bin/sh", "-c", command]).await;
+        if matches!(&last, Ok((0, out)) if out.trim() == want) {
+            return Ok(());
+        }
+        ensure!(
+            std::time::Instant::now() < deadline,
+            "`{command}` answered {last:?}, not {want}"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// further.05-hydration: the fills of a node that restores a checkpoint it did not build survive
+/// a remote process kill, and once filled the chains serve the guest without the origin, across
+/// adoptions and a pause.
+pub(crate) fn hydration_survives() -> Outcome {
+    crate::real::needs_real("fills are served through the remote process's ublk devices")?;
+    const BOUND: Duration = Duration::from_secs(120);
+    let mut cell = Cell::new(&CellSetup {
+        nodes: 2,
+        ..CellSetup::default()
+    })?;
+    let (client, template) = prepare_startup(&cell)?;
+    let built = cell
+        .nodes
+        .iter()
+        .position(|node| node.control_log_holds("a startup checkpoint's first reads are recorded"))
+        .ok_or("no node logged the build's recorded reads")?;
+    let name = cell.nodes[built].setup.name.clone();
+    let answer = crate::rest::evacuate(&cell, &name, 30)?;
+    ensure!(
+        answer.status < 300,
+        "the evacuation of {name} is refused: {} {}",
+        answer.status,
+        answer.body
+    );
+    let reader = 1 - built;
+    let id = cell.block_on(async {
+        let request: CreateSandboxRequest = model(json!({"source": {
+            "kind": "restore", "from": {"kind": "startup"}, "template": template.to_string()
+        }}))?;
+        id_of(
+            &client
+                .create_sandbox(&request)
+                .await
+                .ctx("a startup restore")?,
+        )
+    })?;
+    // A kill while the node fills.
+    kill_remote(&mut cell.nodes[reader])?;
+    cell.block_on(answers(&client, &id, "echo served", "served", BOUND))?;
+    let node = &cell.nodes[reader];
+    let fills = || node.log_lines("control", "a hydration fill ended");
+    for prefix in ["key=memory-", "key=rootfs-"] {
+        crate::node::until(
+            &format!("the fills of {prefix} end whole"),
+            Duration::from_secs(240),
+            || {
+                fills().iter().any(|line| {
+                    line.contains(prefix)
+                        && !line.contains("-head-")
+                        && line.contains("unfinished=0")
+                })
+            },
+        )
+        .map_err(|error| format!("{error}; its fills: {:?}", fills()))?;
+    }
+    // Over a filesystem origin a fill takes milliseconds: the kill lands inside one by chance.
+    eprintln!(
+        "the failed fills: {:?}",
+        node.log_lines("control", "a hydration fill failed")
+    );
+    // The origin goes away: the filled chains serve the guest.
+    let origin = cell.root.join("origin");
+    let away = cell.root.join("origin.away");
+    std::fs::rename(&origin, &away).map_err(|e| format!("move the origin away: {e}"))?;
+    let outcome = (|| {
+        cell.block_on(answers(
+            &client,
+            &id,
+            "find /usr /etc -type f 2>/dev/null | head -2000 | xargs cat >/dev/null 2>&1; \
+             mkdir -p /mnt/mem && (mountpoint -q /mnt/mem || mount -t tmpfs -o size=96m tmpfs /mnt/mem) \
+             && dd if=/dev/zero of=/mnt/mem/touch bs=1M count=64 2>/dev/null && echo read",
+            "read",
+            BOUND,
+        ))?;
+        kill_remote(&mut cell.nodes[reader])?;
+        cell.block_on(answers(&client, &id, "echo adopted", "adopted", BOUND))?;
+        let node = &mut cell.nodes[reader];
+        node.crash();
+        kill_remote(node)?;
+        node.start_control()?;
+        cell.block_on(async {
+            crate::steps::until_running(&client, &id, BOUND).await?;
+            answers(&client, &id, "echo adopted-again", "adopted-again", BOUND).await
+        })?;
+        let lost = cell.nodes[reader].log_lines("control", "backing_lost");
+        ensure!(
+            lost.is_empty(),
+            "a guest ended for a lost backing: {lost:?}"
+        );
+        cell.block_on(async {
+            let paused = client
+                .pause_sandbox(&id, &model(json!({}))?)
+                .await
+                .ctx("pause")?;
+            drop(paused);
+            let resumed = client
+                .resume_sandbox(&id, &model(json!({}))?)
+                .await
+                .ctx("resume")?;
+            ensure!(
+                state(&resumed) == "running",
+                "the resume answers `{}`",
+                state(&resumed)
+            );
+            answers(&client, &id, "echo resumed", "resumed", BOUND).await?;
+            client.delete_sandbox(&id).await.ctx("the delete")
+        })
+    })();
+    // A writer may have made the origin again meanwhile.
+    let back = (|| {
+        if origin.exists() {
+            let during = cell.root.join("origin.during");
+            std::fs::rename(&origin, &during)
+                .map_err(|e| format!("move the new origin aside: {e}"))?;
+            let made: Vec<_> = std::fs::read_dir(&during)
+                .map(|dir| dir.flatten().map(|entry| entry.path()).collect())
+                .unwrap_or_default();
+            eprintln!("the origin was made again while away: {made:?}");
+        }
+        std::fs::rename(&away, &origin).map_err(|e| format!("bring the origin back: {e}"))
+    })();
+    outcome.and(back)
 }

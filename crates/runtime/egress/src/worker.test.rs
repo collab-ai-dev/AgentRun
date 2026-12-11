@@ -238,6 +238,8 @@ fn prepared_content_and_a_binding_judge_the_admission_and_a_transfer_replaces_it
             .is_err()
     );
 
+    // The admission its listeners were bound for.
+    let listened = std::sync::Arc::clone(worker.admission(&AdmissionKey::of(&key(5))).unwrap());
     let identity = |mark: u32, digest: &str| wire::AdmissionIdentity {
         network_epoch: "e1".into(),
         sandbox_id: "sbx".into(),
@@ -276,6 +278,15 @@ fn prepared_content_and_a_binding_judge_the_admission_and_a_transfer_replaces_it
     // The served admission is the replacement's: new connections carry its mark, and the
     // previous key still names it.
     assert_eq!(replaced.identity.mark, 6);
+    // The listeners bound for the previous admission serve new flows under the replacement.
+    let current = crate::admission::Admission::current(&listened);
+    assert_eq!(current.identity.mark, 6);
+    assert!(
+        current
+            .judge
+            .by_address(FlowTransport::Tcp(443), "192.0.2.1".parse().unwrap())
+            .is_ok()
+    );
     assert_eq!(worker.served(), 1);
     assert_eq!(
         worker

@@ -246,6 +246,42 @@ pub enum EngineError {
         location: Location,
     },
 
+    #[snafu(display(
+        "{what} is refused: the node's disk is {used_percent} % used, above its refusal \
+         watermark capacity.disk.refuse_above ({refuse_percent} %)"
+    ))]
+    DiskFull {
+        what: &'static str,
+        used_percent: String,
+        refuse_percent: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display(
+        "{what} is refused: its data directory {shard} is on a filesystem {used_percent} % used, \
+         above its refusal watermark capacity.disk.refuse_above ({refuse_percent} %)"
+    ))]
+    RootFull {
+        what: &'static str,
+        shard: String,
+        used_percent: String,
+        refuse_percent: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display(
+        "split_roots: {what} stands on files of two data directories ({shards}), and a VM's \
+         files are in one"
+    ))]
+    SplitRoots {
+        what: &'static str,
+        shards: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("the remote process refused {what}: {reason}"))]
     RemoteRefused {
         what: String,
@@ -286,6 +322,36 @@ pub enum EngineError {
 }
 
 impl EngineError {
+    /// The same refusal again, where this is a placement's (`root_full`, `split_roots`): what a
+    /// boxed refusal of the assembly answers as.
+    pub(crate) fn placement_refusal(&self) -> Option<EngineError> {
+        match self {
+            EngineError::RootFull {
+                what,
+                shard,
+                used_percent,
+                refuse_percent,
+                location,
+            } => Some(EngineError::RootFull {
+                what,
+                shard: shard.clone(),
+                used_percent: used_percent.clone(),
+                refuse_percent: refuse_percent.clone(),
+                location: *location,
+            }),
+            EngineError::SplitRoots {
+                what,
+                shards,
+                location,
+            } => Some(EngineError::SplitRoots {
+                what,
+                shards: shards.clone(),
+                location: *location,
+            }),
+            _ => None,
+        }
+    }
+
     /// The typed refusal this error carries, where it is one.
     pub fn refusal(&self) -> Option<&Refusal> {
         match self {
@@ -419,6 +485,10 @@ impl ErrorExt for EngineError {
                 }
             }
             EngineError::WarmNotReady { .. } => I::WarmNotReady,
+            EngineError::DiskFull { .. } => I::DiskFull,
+            EngineError::RootFull { .. } => I::RootFull,
+            // No wire code names a launch over two data directories: a conflict of its files.
+            EngineError::SplitRoots { .. } => I::Conflict,
             EngineError::RemoteRefused { retryable, .. } => {
                 if *retryable {
                     I::RemoteUnavailable

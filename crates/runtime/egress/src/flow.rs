@@ -11,7 +11,7 @@
 
 use std::future::Future;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -61,6 +61,10 @@ pub trait Upstream: Send + Sync + 'static {
     fn descriptor(_stream: &Self::Stream) -> Option<std::os::fd::OwnedFd> {
         None
     }
+
+    /// Whether the node holds `address`: a flow to it is refused before any connect. A
+    /// question the host cannot answer counts as held.
+    fn holds(&self, address: IpAddr) -> bool;
 }
 
 /// How a flow ended.
@@ -168,7 +172,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Prefixed<S> {
 
 impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
     /// Counts, logs (within the admission's bound) and audits a refusal.
-    fn refused(&self, kind: FlowKind, denial: Denial) -> FlowEnd {
+    pub(crate) fn refused(&self, kind: FlowKind, denial: Denial) -> FlowEnd {
         let decision = if denial == Denial::Capacity {
             FlowDecision::Capacity
         } else {
@@ -203,7 +207,7 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
     }
 
     /// Counts and audits an allowed flow or request.
-    fn allowed(&self, kind: FlowKind, fill: impl FnOnce(&mut AuditRecord)) {
+    pub(crate) fn allowed(&self, kind: FlowKind, fill: impl FnOnce(&mut AuditRecord)) {
         count(kind, FlowDecision::Allowed);
         self.record(AuditEvent::Decision, protocol_of(kind), |record| {
             record.decision = Some(AuditDecision::Allow);
@@ -253,8 +257,18 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
         end
     }
 
-    fn judge(&self) -> &Judge {
+    pub(crate) fn judge(&self) -> &Judge {
         &self.admission.judge
+    }
+
+    /// Whether the node holds the destination `address`: itself in its canonical form (an
+    /// IPv4-mapped address as IPv4), or the IPv4 address a NAT64 prefix embeds.
+    pub(crate) fn node_holds(&self, address: IpAddr) -> bool {
+        self.judge()
+            .denials
+            .destination(address)
+            .addresses()
+            .any(|held| self.upstream.holds(held))
     }
 
     /// Serves one TCP flow of the guest to its end, in the flow place `permit` the accept took
@@ -326,6 +340,11 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
         }
         if let Err(denial) = self.judge().address(original.ip()) {
             return self.refused(FlowKind::Opaque, denial);
+        }
+        // Every connect of a flow dials its original destination, so this covers opaque, HTTP
+        // and TLS flows alike.
+        if self.node_holds(original.ip()) {
+            return self.refused(FlowKind::Opaque, Denial::NodeAddress);
         }
         let transport = FlowTransport::Tcp(original.port());
         let authorized = self.judge().by_address(transport, original.ip());

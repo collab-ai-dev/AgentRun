@@ -42,7 +42,11 @@ fn rewrite() -> ConfigRewrite {
                 ..disk("d1", "/new/drive-1", ImageType::LocalCow)
             },
         ],
-        nics: vec![("net0".into(), RateLimiterConfig::default())],
+        nics: vec![NicRewrite {
+            id: "net0".into(),
+            limiter: RateLimiterConfig::default(),
+            queues: 1,
+        }],
     }
 }
 
@@ -75,8 +79,14 @@ fn the_configuration_is_rewritten_for_this_vm() {
     );
     assert!(config["disks"][0].get("rate_limiter_config").is_none());
     assert!(config["net"][0].get("tap").is_none());
+    assert_eq!(config["net"][0]["fds"], json!([-1]));
     assert!(config["net"][0].get("rate_limiter_config").is_none());
     assert_eq!(config["net"][0]["tx_rate_limit_only"], false);
+    // A saved descriptor is replaced by the placeholder of the one this restore lends.
+    let mut lent = saved();
+    lent["net"][0]["fds"] = json!([41]);
+    rewrite().apply(&mut lent).unwrap();
+    assert_eq!(lent["net"][0]["fds"], json!([-1]));
 }
 
 #[test]
@@ -190,6 +200,31 @@ fn memory_runs_are_checked() {
     file.set_len(1 << 20).unwrap();
     let runs = MemoryRuns::of_file(&file).unwrap();
     assert!(runs.runs().iter().all(|[o, l]| o + l <= 1 << 20));
+}
+
+#[test]
+fn a_memory_file_s_runs_are_found_once_and_checked() {
+    use std::os::unix::fs::FileExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("memory");
+    let file = File::create(&path).unwrap();
+    file.write_all_at(&[7u8; 4096], 0).unwrap();
+    file.set_len(8 << 20).unwrap();
+    let cache = agentrun_vmm_driver::data_runs::DataRunCache::new(find_extents);
+    let runs = MemoryRuns::cached(&cache, &path).unwrap();
+    // A filesystem that maps no extents answers none, and the VMM seeks the holes itself.
+    if let Some(runs) = runs {
+        assert!(runs.runs().iter().all(|[o, l]| o + l <= 8 << 20));
+        assert_eq!(runs.runs()[0][0], 0);
+    }
+    assert_eq!(cache.len(), 1);
+    assert!(MemoryRuns::cached(&cache, &path).is_ok());
+    assert_eq!(cache.len(), 1, "a file is kept once");
+    assert!(
+        MemoryRuns::cached(&cache, &dir.path().join("missing"))
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]

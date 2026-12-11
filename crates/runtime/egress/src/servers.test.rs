@@ -27,25 +27,35 @@ fn budgets_are_the_shorter_of_700_ms_and_a_share_and_the_last_takes_the_rest() {
 #[test]
 fn servers_inside_the_deny_set_or_of_the_node_are_refused() {
     let denials = Denials::of_lists("10.1.0.0/16", "203.0.113.0/24").unwrap();
-    let node = ["10.1.1.1".parse().unwrap()];
+    let node: IpAddr = "10.1.1.1".parse().unwrap();
+    let holds = |address: IpAddr| address == node;
     let ok: SocketAddr = "192.0.2.53:53".parse().unwrap();
-    assert!(check_servers(&[ok], &denials, &node).is_ok());
+    assert!(check_servers(&[ok], &denials, holds).is_ok());
     let denied: SocketAddr = "[64:ff9b::cb00:7101]:53".parse().unwrap();
     assert_eq!(
-        check_servers(&[ok, denied], &denials, &node).unwrap_err().1,
+        check_servers(&[ok, denied], &denials, holds).unwrap_err().1,
         ServerRefusal::Denied
     );
-    let own: SocketAddr = "10.1.1.1:53".parse().unwrap();
+    // The node's address as itself, IPv4-mapped and NAT64-embedded.
+    for own in [
+        "10.1.1.1:53",
+        "[::ffff:10.1.1.1]:53",
+        "[64:ff9b::a01:101]:53",
+    ] {
+        let own: SocketAddr = own.parse().unwrap();
+        assert_eq!(
+            check_servers(&[own], &denials, holds).unwrap_err().1,
+            ServerRefusal::NodeAddress,
+            "{own}"
+        );
+    }
     assert_eq!(
-        check_servers(&[own], &denials, &node).unwrap_err().1,
-        ServerRefusal::NodeAddress
-    );
-    assert_eq!(
-        check_servers(&[ok, ok, ok, ok], &denials, &node)
+        check_servers(&[ok, ok, ok, ok], &denials, holds)
             .unwrap_err()
             .1,
         ServerRefusal::TooMany
     );
+    assert_eq!(ServerRefusal::TooMany.as_str(), "a fourth server");
 }
 
 fn reply(code: u8) -> Vec<u8> {

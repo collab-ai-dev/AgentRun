@@ -262,6 +262,7 @@ fn start<'a>(
         devices: Vec::new(),
         deadline: Instant::now() + Duration::from_secs(10),
         process: None,
+        steps: None,
     }
 }
 
@@ -793,6 +794,53 @@ fn a_kill_releases_the_vm_and_a_survivor_keeps_its_handle() {
 }
 
 #[test]
+fn a_kill_after_end_releases_the_vm_its_signal_ended() {
+    let node = node();
+    let vm = node.create(&node.linux()).unwrap();
+    let run_dir = vm.run_dir().to_path_buf();
+    let known = node.host.process(vm.pid());
+    node.driver.end(op(), &vm).unwrap();
+    assert_eq!(
+        node.driver.wait_ended(&vm, Duration::from_secs(1)),
+        Some(agentrun_vmm_driver::ExitStatus::KILLED)
+    );
+    let ended = node.driver.kill(op(), vm).unwrap();
+    assert_eq!(ended.status, agentrun_vmm_driver::ExitStatus::KILLED);
+    assert!(ended.already_exited);
+    assert!(!run_dir.exists());
+    assert!(known.leaf.removed.load(Ordering::Acquire));
+}
+
+#[test]
+fn hot_work_leaves_the_refill_the_cpus_it_does_not_use() {
+    let node = node_with(|config| {
+        config.pool = PoolConfig {
+            low_watermark: 3,
+            high_watermark: 4,
+            refill_concurrency: 4,
+            hot_grace: Duration::ZERO,
+            ..PoolConfig::default()
+        };
+    });
+    let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    // The stock's floor is 3: the refill builds the CPUs one hot operation leaves, up to it.
+    let beside = cpus.saturating_sub(1).clamp(1, 3);
+    node.driver.begin_hot_work();
+    assert_eq!(node.driver.refill_once(), beside);
+    node.driver.end_hot_work();
+    // The parallel bound adapts to the builds' times, so the rest may take more than one pass.
+    let mut rest = 0;
+    for _ in 0..8 {
+        rest += node.driver.refill_once();
+        if node.driver.stock_ready() == 3 {
+            break;
+        }
+    }
+    assert_eq!(rest, 3 - beside);
+    assert_eq!(node.driver.stock_ready(), 3);
+}
+
+#[test]
 fn end_and_wait_ended_follow_the_exit() {
     let node = node();
     let vm = node.create(&node.linux()).unwrap();
@@ -1197,6 +1245,58 @@ fn a_held_capture_seals_in_place_and_resume_held_runs_it_on_a_child() {
     assert_eq!(api.endpoints().last().unwrap(), "vm.resume");
     assert_eq!(vm.phase(), VmPhase::Running);
     assert!(!dir.exists(), "the checkpoint was removed");
+}
+
+#[test]
+fn a_checkpoint_whose_vmm_dies_in_its_seal_is_sealed_by_the_node_and_stands() {
+    let node = node();
+    let vm = node.create(&node.linux()).unwrap();
+    let api = api(&node, &vm);
+    let known = node.host.process(vm.pid());
+    api.script("vm.local-cow-update", Reply::Close);
+    // The VMM dies as its seal goes unanswered, its writer left unsealed.
+    let killer = {
+        let api = api.clone();
+        std::thread::spawn(move || {
+            let until = Instant::now() + Duration::from_secs(10);
+            while !api
+                .endpoints()
+                .iter()
+                .any(|endpoint| endpoint == "vm.local-cow-update")
+            {
+                assert!(Instant::now() < until, "the seal was never asked");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            known.process.crash();
+        })
+    };
+    let dir = node.capture_dir("died");
+    let checkpointed = node
+        .driver
+        .checkpoint(
+            op(),
+            vm,
+            CaptureRequest {
+                dir: &dir,
+                memory: MemoryForm::Image,
+                deadline: Instant::now() + Duration::from_secs(10),
+            },
+        )
+        .unwrap();
+    killer.join().unwrap();
+    assert_eq!(checkpointed.capture.disks[0].fate, DiskFate::SealedInPlace);
+    let writer = node.path("chain").join("drive-0.cow");
+    assert!(is_sealed(&writer).unwrap(), "the node sealed the writer");
+    assert_eq!(
+        fs::metadata(&writer).unwrap().permissions().mode() & 0o777,
+        0o440
+    );
+    assert!(
+        dir.join(agentrun_vmm_cloud_hypervisor::restore::SANDBOX_MANIFEST_FILE)
+            .exists(),
+        "the checkpoint stands"
+    );
+    assert!(checkpointed.exit.wait(Duration::from_secs(1)).is_some());
 }
 
 #[test]
@@ -1713,6 +1813,100 @@ fn filesystems_attach_and_detach() {
         .attach_fs(op(), &vm, &fs_device, owner.lend(epoch).unwrap())
         .unwrap_err();
     assert_eq!(error.disposition(), Disposition::Indeterminate);
+}
+
+#[test]
+fn a_guest_with_a_filesystem_is_restored_by_a_copy_and_its_device_added_after() {
+    use std::os::unix::fs::PermissionsExt;
+    let node = node();
+    node.make_writer();
+    let work = node.path("work.sock");
+    fs::write(&work, b"").unwrap();
+    let mut spec = linux_spec(&node.chain_dir()).unwrap();
+    spec.filesystems = vec![FsAttachment {
+        tag: "work".to_string(),
+        socket: HostPath::from_path(&work).unwrap(),
+        num_queues: 1,
+        queue_size: 1024,
+    }];
+    let description = node.description(spec);
+    let vm = node.create(&description).unwrap();
+    let dir = node.capture_dir("shared");
+    node.driver
+        .checkpoint(
+            op(),
+            vm,
+            CaptureRequest {
+                dir: &dir,
+                memory: MemoryForm::Image,
+                deadline: Instant::now() + Duration::from_secs(10),
+            },
+        )
+        .unwrap();
+    let memory = dir.join("memory-ranges");
+    let claim = node.claim();
+    // Copy-on-write was asked: a shared memory is restored by a copy all the same.
+    let vm = node
+        .driver
+        .restore(
+            op(),
+            RestoreRequest {
+                start: start(&description, &claim, NetworkAttachment::None),
+                checkpoint: &dir,
+                memory: MemorySource::LocalImage {
+                    path: &memory,
+                    lineage: &[],
+                },
+                mode: RestoreMode::Mmap,
+            },
+        )
+        .unwrap();
+    let api = api(&node, &vm);
+    let restore = api.calls("vm.restore").remove(0);
+    assert_eq!(restore.body["memory_restore_mode"], "Copy");
+    assert!(restore.fds.is_empty(), "no pagemap is lent");
+    let added = api.calls("vm.add-fs");
+    assert_eq!(added.len(), 1);
+    assert_eq!(added[0].body["tag"], "work");
+    // The checkpoint's own memory file was staged and shared with the VMMs' group.
+    let mode = fs::metadata(&memory).unwrap().permissions().mode();
+    assert_ne!(
+        mode & 0o040,
+        0,
+        "the memory file is group-readable: {mode:o}"
+    );
+
+    // The node's attach of the device the restore added adds nothing.
+    let owner = EndpointOwner::from_path("work", EndpointKind::Socket, &work).unwrap();
+    let epoch = agentrun_identity::ProcessEpoch::new_v7();
+    node.driver
+        .attach_fs(
+            op(),
+            &vm,
+            &description.spec().filesystems[0],
+            owner.lend(epoch).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(api.calls("vm.add-fs").len(), 1);
+    // The same tag over another socket is refused.
+    let other = node.path("other.sock");
+    fs::write(&other, b"").unwrap();
+    let owner = EndpointOwner::from_path("other", EndpointKind::Socket, &other).unwrap();
+    let error = node
+        .driver
+        .attach_fs(
+            op(),
+            &vm,
+            &FsAttachment {
+                socket: HostPath::from_path(&other).unwrap(),
+                ..description.spec().filesystems[0].clone()
+            },
+            owner.lend(epoch).unwrap(),
+        )
+        .unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied);
+    assert!(error.to_string().contains("another socket"), "{error}");
+    assert_eq!(api.calls("vm.add-fs").len(), 1);
 }
 
 #[test]

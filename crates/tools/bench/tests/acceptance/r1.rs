@@ -166,6 +166,19 @@ pub fn catalog() -> Vec<Scenario> {
             restart_s2,
         ),
         Scenario::run(
+            "r1.measure.levels",
+            "R1",
+            "The node's latency levels as populations: template, snapshot, exec, warm, burst and density",
+            crate::levels::measure_levels,
+        )
+        .within(Duration::from_secs(3600)),
+        Scenario::run(
+            "r1.restart.unreached-kill-point",
+            "R1",
+            "A kill point taken out or dropped unreached leaves no trap: a snapshot passes both points and the guest serves",
+            restart_unreached_kill_point,
+        ),
+        Scenario::run(
             "r1.restart.k1-kill",
             "R1",
             "KP K1: crash after the `killing` commit; the kill is finished",
@@ -201,12 +214,6 @@ pub fn catalog() -> Vec<Scenario> {
             "A restart of the remote process: guests run on and the node serves",
             restart_remote_process,
         ),
-        Scenario::linux(
-            "r1.isolation",
-            "R1",
-            "A guest reaches no node address, other guest, other agent or host vsock listener; denies hold under DNS rebinding and ECH",
-            "isolation is the KVM boundary, the TAP and nf_tables plane and the egress workers' interception: the simulated backend runs no guest network and no isolation",
-        ),
         Scenario::run(
             "r1.warm-stock.take-burst",
             "R1",
@@ -219,12 +226,13 @@ pub fn catalog() -> Vec<Scenario> {
             "A take while a probe holds every idle stock answers `stock_held`",
             warm_stock_held,
         ),
-        Scenario::linux(
+        Scenario::run(
             "r1.burst.1000",
             "R1",
             "1,000 creates of startup checkpoints on one node of the release's host class",
-            "the pass condition is a count of 2 vCPU / 4 GiB guests on the release's host class within its start bound: a timing and density figure of real KVM guests",
-        ),
+            crate::burst::burst_1000,
+        )
+        .within(Duration::from_secs(3600)),
         Scenario::run(
             "r1.measure.timings",
             "R1",
@@ -1297,6 +1305,30 @@ fn restart_s2() -> Outcome {
     })
 }
 
+fn restart_unreached_kill_point() -> Outcome {
+    crate::real::needs_real(
+        "a kill point is a debugger's breakpoint in a real control process; the simulated host breaks at driver calls",
+    )?;
+    let node = node()?;
+    let client = node.client()?;
+    let id = node.block_on(async { id_of(&create_running(&client).await?) })?;
+    // S1 is armed and taken out; S2 is armed and its last handle dropped. Either way the
+    // debugger detaches and takes its trap out, so the snapshot passes both points.
+    let entry = node.host.break_at("snapshot", Edge::Entry, None);
+    entry.disarm()?;
+    let left = node.host.break_at("snapshot", Edge::Return, None);
+    if let crate::node::Breakpoint::Missing(call, why) = &left {
+        return Err(format!("the kill point at {call} is not armed: {why}"));
+    }
+    drop(left);
+    node.block_on(async {
+        snapshot(&client, &id).await?;
+        let (code, _) = exec(&client, &id, &["/bin/sh", "-c", "true"]).await?;
+        ensure!(code == 0, "the source's exec answered {code}");
+        Ok(())
+    })
+}
+
 fn restart_k1() -> Outcome {
     let (node, _) = restart_mutation(
         |node| node.host.break_at("kill", Edge::Entry, None),
@@ -1524,8 +1556,50 @@ fn warm_take_burst() -> Outcome {
     })
 }
 
+/// The node's warm rows of the tenant, read through its roster query as a cell reads them.
+fn warm_rows(node: &Node) -> Result<Vec<serde_json::Value>, String> {
+    let answer = node.internal(
+        "POST",
+        "/internal/v1/sandboxes/query",
+        Some(&json!({
+            "tenant_id": crate::node::TENANT,
+            "cursor": null,
+            "limit": 100,
+            "states": ["warm"]
+        })),
+    )?;
+    ensure!(
+        answer.status == 200,
+        "the roster query answered {} {}",
+        answer.status,
+        answer.body
+    );
+    Ok(answer.body["sandboxes"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default())
+}
+
+/// The idle stock of `key` the node lists: stock a probe claims is left out.
+fn idle_stock(node: &Node, key: &str) -> Result<usize, String> {
+    let answer = node.internal(
+        "POST",
+        "/internal/v1/warm:list",
+        Some(&json!({"tenant_id": crate::node::TENANT, "key": key})),
+    )?;
+    ensure!(
+        answer.status == 200,
+        "the warm list answered {} {}",
+        answer.status,
+        answer.body
+    );
+    Ok(answer.body["sandboxes"].as_array().map_or(0, Vec::len))
+}
+
+/// A take of stock while probes hold every stock answers `stock_held`. The stock is read, listed
+/// and taken through the node's internal routes, as a cell does, so the scenario runs on every
+/// backend.
 fn warm_stock_held() -> Outcome {
-    crate::real::needs_sim("the scenario takes stock through the engine in process")?;
     let mut setup = crate::node::NodeSetup::standalone("node-a");
     setup.extra.push_str("\n[warm]\nprobe_period_secs = 1\n");
     let mut node = Node::new(setup)?;
@@ -1535,51 +1609,80 @@ fn warm_stock_held() -> Outcome {
         set_profile(&client, 2).await?;
         until_ready(&client, 2).await
     })?;
-    let engine = node.control()?.engine().clone();
-    let stock = engine.warm_index().list();
-    ensure!(stock.len() == 2, "{} stock built, not 2", stock.len());
-    let key = stock[0].key.clone();
-    let tenant = stock[0].tenant;
+    let rows = warm_rows(&node)?;
+    ensure!(
+        rows.len() == 2,
+        "the node holds {} warm rows, not 2",
+        rows.len()
+    );
+    let row = &rows[0];
+    let key = row["warm_key"]
+        .as_str()
+        .ok_or_else(|| format!("the node's warm row names no warm key: {row}"))?
+        .to_owned();
+    let listed = idle_stock(&node, &key)?;
+    ensure!(
+        listed == 2,
+        "the node lists {listed} idle stock of its key, not 2"
+    );
     // Every stock's VMM stops (SIGSTOP): the next probe round claims each and waits for it.
     for vmm in node.host.live() {
         node.host.stop_vmm(vmm);
     }
-    crate::node::until(
+    let claimed = crate::node::until(
         "a probe claims every idle stock",
-        Duration::from_secs(10),
-        || {
-            engine
-                .warm_index()
-                .list()
-                .iter()
-                .all(|view| view.claim.is_some())
-        },
-    )?;
-    let take = agentrun_node::TakeRequest {
-        operation_id: agentrun_identity::OperationId::new_create(),
-        target_instance: None,
-        tenant,
-        key,
-        offered: None,
-        budget: Duration::from_secs(10),
-        lifecycle: agentrun_node::LifecyclePolicy::default(),
-        labels: std::collections::BTreeMap::new(),
-        metadata: std::collections::BTreeMap::new(),
-        restart_application: false,
-    };
-    let answer = engine.take(take);
+        Duration::from_secs(20),
+        || idle_stock(&node, &key).is_ok_and(|idle| idle == 0),
+    );
+    let effective = &row["effective_network"];
+    let network = json!({
+        "egress_mode": effective["egress_mode"],
+        "required_capabilities": effective["required_capabilities"],
+        "adapter_profile_version": effective["adapter_profile_version"],
+        "inspection": effective["inspection"],
+        "policy": effective["policy"],
+    });
+    let operation = serde_json::to_value(agentrun_identity::OperationId::new_create())
+        .ctx("an operation ID")?;
+    // A request ID is a UUID's 32 hex digits, as an operation ID is.
+    let request_id =
+        serde_json::to_value(agentrun_identity::OperationId::new_create()).ctx("a request ID")?;
+    let answer = claimed.and_then(|()| {
+        node.internal(
+            "POST",
+            "/internal/v1/warm:take",
+            Some(&json!({
+                "request_id": request_id,
+                "expected_instance": row["owner"],
+                "operation_id": operation,
+                "tenant_id": crate::node::TENANT,
+                "key": key,
+                "resources": row["resources"],
+                "effective_lifecycle": {},
+                "network": network,
+                "labels": {},
+                "budget_ms": 10_000
+            })),
+        )
+    });
     for vmm in node.host.live() {
         node.host.continue_vmm(vmm);
     }
-    match answer {
-        Err(agentrun_node::EngineError::NoWarm {
-            stock_held: true, ..
-        }) => Ok(()),
-        Err(error) => Err(format!(
-            "a take while probes hold every stock answered {error}"
-        )),
-        Ok(_) => Err("a take while probes hold every stock took one".to_owned()),
-    }
+    let answer = answer?;
+    ensure!(
+        answer.status == 200,
+        "the take answered {} {}",
+        answer.status,
+        answer.body
+    );
+    ensure!(
+        answer.body["outcome"] == json!("no_warm")
+            && answer.body["error"]["code"] == json!("stock_held")
+            && answer.body["error"]["retryable"] == json!(true),
+        "a take while probes hold every stock answered {}",
+        answer.body
+    );
+    Ok(())
 }
 
 async fn futures_join<F: std::future::Future>(futures: impl Iterator<Item = F>) -> Vec<F::Output> {

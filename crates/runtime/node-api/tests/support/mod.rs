@@ -778,6 +778,7 @@ impl GuestAgent for FakeGuest {
         &self,
         target: &GuestTarget,
         restore: Option<RestoreHello<'_>>,
+        _expected: &agentrun_guest_wire::ReadyExpectation,
         deadline: Instant,
         cancel: &CancelFlag,
     ) -> Result<HelloAck, GuestError> {

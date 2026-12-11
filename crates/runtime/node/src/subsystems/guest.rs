@@ -13,7 +13,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use agentrun_error::BoxError;
-use agentrun_guest_wire::{HelloAck, RestoreSeed};
+use agentrun_guest_wire::operations::RootfsTransport;
+use agentrun_guest_wire::{
+    HelloAck, LowerExpectation, ReadyExpectation, RestoreSeed, RootExpectation,
+};
 use agentrun_identity::{BackendId, ExecutionGeneration, ExecutionId, SandboxId, Tenancy};
 use agentrun_mounts::live::GuestLiveMount;
 
@@ -245,17 +248,46 @@ impl fmt::Display for GuestError {
 }
 
 /// The engine's link to guest agents.
+/// How a readiness wait was spent, as the link that waited measured it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReadyParts {
+    /// The opening exchange of the connection that answered, on the node's clock.
+    pub handshake: Duration,
+    /// The connections tried; none where the link timed nothing.
+    pub attempts: u32,
+    /// The agent's hello, after its accept, on the agent's clock.
+    pub agent_hello: Option<Duration>,
+    /// The agent's ready, after its accept, on the agent's clock.
+    pub agent_ready: Option<Duration>,
+}
+
 pub trait GuestAgent: Send + Sync {
     /// Waits until the agent answers the opening exchange bound to `target`, with the restore's
     /// seed and reclaim age where the start restored a checkpoint, before `deadline`, polling
     /// `cancel`.
+    /// A `Ready` that differs from `expected` disqualifies the guest.
     fn wait_ready(
         &self,
         target: &GuestTarget,
         restore: Option<RestoreHello<'_>>,
+        expected: &ReadyExpectation,
         deadline: Instant,
         cancel: &CancelFlag,
     ) -> Result<HelloAck, GuestError>;
+
+    /// [`GuestAgent::wait_ready`], with how the wait was spent. A link that times nothing
+    /// answers no attempt.
+    fn wait_ready_timed(
+        &self,
+        target: &GuestTarget,
+        restore: Option<RestoreHello<'_>>,
+        expected: &ReadyExpectation,
+        deadline: Instant,
+        cancel: &CancelFlag,
+    ) -> Result<(HelloAck, ReadyParts), GuestError> {
+        self.wait_ready(target, restore, expected, deadline, cancel)
+            .map(|ack| (ack, ReadyParts::default()))
+    }
 
     /// One probe: the opening exchange of a connection, bounded by `bound`.
     fn probe(&self, target: &GuestTarget, bound: Duration) -> Result<(), GuestError>;
@@ -641,3 +673,85 @@ pub trait GuestAgent: Send + Sync {
         })
     }
 }
+
+/// What the `Ready` of a guest of `description` must show of it on `backend`: the root its
+/// layout gives, and a bound VM generation device where its kernel has a driver for one. The
+/// simulated backend boots no guest kernel and is held to nothing.
+pub fn ready_expectation(
+    description: &agentrun_vmm_ir::VmDescription,
+    backend: agentrun_vmm_ir::Backend,
+) -> ReadyExpectation {
+    use agentrun_vmm_ir::{Backend, DriveRole, GuestOs, PmemRole, Root, RootLayout};
+    let spec = description.spec();
+    let generation_device = match backend {
+        Backend::Simulated => return ReadyExpectation::default(),
+        Backend::Firecracker => true,
+        // macOS has no driver for one.
+        Backend::CloudHypervisor => matches!(
+            spec.runtime.os,
+            GuestOs::Linux | GuestOs::Android | GuestOs::Windows
+        ),
+    };
+    let layout = description.layout();
+    let root = match spec.root.layout() {
+        RootLayout::WholeDisk => RootExpectation {
+            transport: RootfsTransport::WholeDisk,
+            device: None,
+            writable: Some(true),
+            dax: false,
+            lower: LowerExpectation::Absent,
+        },
+        RootLayout::OverlayUpper => {
+            let (transport, device) = match &spec.root {
+                Root::Block { .. } => (
+                    RootfsTransport::Block,
+                    layout
+                        .drive(DriveRole::TemplateDisk)
+                        .map(agentrun_vmm_ir::DriveSlot::guest_name),
+                ),
+                // The wire has no word for a pmem root.
+                Root::Pmem { .. } => (
+                    RootfsTransport::Unknown,
+                    layout
+                        .pmem()
+                        .iter()
+                        .find(|slot| slot.role == PmemRole::Root)
+                        .map(|slot| format!("pmem{}", slot.index)),
+                ),
+            };
+            // A sentry guest runs on a read-only root of its own, the overlay beneath it.
+            let (writable, lower) = if spec.sentry {
+                (None, LowerExpectation::Unreported)
+            } else {
+                let (devices, dax) = layout.lower_devices();
+                let mut names = devices
+                    .iter()
+                    .map(|path| path.strip_prefix("/dev/").unwrap_or(path).to_owned());
+                let lower = match names.next() {
+                    None => LowerExpectation::Absent,
+                    Some(device) => LowerExpectation::Present {
+                        device,
+                        devices: names.collect(),
+                        dax,
+                    },
+                };
+                (Some(true), lower)
+            };
+            RootExpectation {
+                transport,
+                device,
+                writable,
+                dax: false,
+                lower,
+            }
+        }
+    };
+    ReadyExpectation {
+        root: Some(root),
+        generation_device,
+    }
+}
+
+#[cfg(test)]
+#[path = "guest.test.rs"]
+mod tests;

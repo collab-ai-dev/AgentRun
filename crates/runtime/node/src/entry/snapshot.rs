@@ -72,6 +72,13 @@ impl<D: Driver + 'static> Engine<D> {
         sandbox: SandboxId,
         request: SnapshotRequest,
     ) -> Result<SnapshotOutcome> {
+        self.core.check_alive()?;
+        // The guest trims its disks before the lock: the capture holds none of what it deleted.
+        crate::entry::capture::trim_before_capture(
+            &self.core,
+            sandbox,
+            request.mutation.operation_id,
+        );
         self.snapshot_as(sandbox, request, None, true)
     }
 
@@ -117,6 +124,7 @@ impl<D: Driver + 'static> Engine<D> {
         let entry = live_row(core, sandbox)?;
         check_accepts(&entry, Command::Snapshot)?;
         check_run(&entry, mutation.run)?;
+        core.admit_capture_disk("a snapshot", sandbox, entry.record.execution_generation)?;
         if let Err(reason) = core.mounts.capturable(sandbox) {
             return NotCapturableSnafu { sandbox, reason }.fail();
         }
@@ -149,7 +157,8 @@ impl<D: Driver + 'static> Engine<D> {
                 ArtifactPurpose::ForkSource,
             )
         });
-        let (directory, staging) = capture_dirs(core, backend, mutation.operation_id);
+        let (directory, staging) =
+            capture_dirs(core, sandbox, generation, backend, mutation.operation_id);
         let request = OperationRequest::ForkSource {
             artifact_id,
             directory: directory.display().to_string(),
