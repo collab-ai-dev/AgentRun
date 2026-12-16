@@ -251,7 +251,12 @@ impl StartedAhead {
                 return None;
             }
             state.sizes.insert(shape, size);
-            state.kept.get_mut(&shape)?.pop()?
+            let Some(device) = state.kept.get_mut(&shape).and_then(Vec::pop) else {
+                METRICS.device_ahead_misses_total.inc();
+                return None;
+            };
+            METRICS.device_ahead_devices.dec();
+            device
         };
         self.wake.notify_all();
         let dev_id = device.dev_id();
@@ -260,14 +265,20 @@ impl StartedAhead {
             self.retire(device);
             return None;
         }
-        if device.size() != size
-            && let Err(error) = device.resize(size)
-        {
-            METRICS.device_ahead_resize_failures_total.inc();
-            tracing::warn!(dev_id, size, %error, "a device started ahead cannot be resized; it is stopped");
-            self.retire(device);
-            return None;
+        if device.size() != size {
+            let resizing = Instant::now();
+            let resized = device.resize(size);
+            METRICS
+                .device_ahead_resize_micros_total
+                .add(u64::try_from(resizing.elapsed().as_micros()).unwrap_or(u64::MAX));
+            if let Err(error) = resized {
+                METRICS.device_ahead_resize_failures_total.inc();
+                tracing::warn!(dev_id, size, %error, "a device started ahead cannot be resized; it is stopped");
+                self.retire(device);
+                return None;
+            }
         }
+        METRICS.device_ahead_takes_total.inc();
         Some(device)
     }
 
@@ -282,6 +293,9 @@ impl StartedAhead {
                 .flatten()
                 .collect()
         };
+        METRICS
+            .device_ahead_devices
+            .add(-i64::try_from(devices.len()).unwrap_or(i64::MAX));
         self.wake.notify_all();
         let mut stopped = 0u64;
         let mut devices = devices.into_iter();
@@ -381,12 +395,19 @@ impl StartedAhead {
         if let Some(starting) = state.starting.get_mut(&shape) {
             *starting = starting.saturating_sub(1);
         }
+        match &started {
+            Ok(_) => METRICS.device_ahead_starts_total.inc(),
+            Err(_) => METRICS.device_ahead_start_failures_total.inc(),
+        }
         match started {
             Ok(device) if state.released => {
                 drop(state);
                 self.retire_recorded(device);
             }
-            Ok(device) => state.kept.entry(shape).or_default().push(device),
+            Ok(device) => {
+                state.kept.entry(shape).or_default().push(device);
+                METRICS.device_ahead_devices.inc();
+            }
             Err(error) => {
                 drop(state);
                 tracing::warn!(queues = shape.queues, %error, "a start ahead failed; the next waits 10 s");

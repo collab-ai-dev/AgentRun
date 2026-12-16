@@ -1375,7 +1375,7 @@ async fn a_failed_shared_device_ends_its_members_and_the_next_open_founds_anothe
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_memory_device_is_given_its_read_ahead_as_it_is_presented_and_disks_are_not() {
+async fn a_memory_device_is_given_its_read_ahead_as_it_is_presented_and_disks_and_images_are_not() {
     let dir = tempfile::tempdir().unwrap();
     let chain = memory_chain(32);
     chain.write_to(&dir.path().join("store"));
@@ -1417,11 +1417,18 @@ async fn a_memory_device_is_given_its_read_ahead_as_it_is_presented_and_disks_ar
         off_runtime(move || driver.open_rootfs(&root, ctx))
     }
     .unwrap();
+    // An image's device keeps it too.
+    let (image, image_objects) = crate::testkit::disk_chain(4 << 20, &[]);
+    store_layers(dir.path(), &image_objects);
+    let images = images_spec(dir.path(), vec![lower(&image, false, None)]);
+    let (images, _) = open_images(&driver, dir.path(), &images, 3);
+    let images = images.unwrap();
     assert_eq!(
         given.lock().len(),
         1,
         "only the memory device was given one"
     );
+    images.close().unwrap();
     rootfs.close().unwrap();
     memory.close().unwrap();
 }

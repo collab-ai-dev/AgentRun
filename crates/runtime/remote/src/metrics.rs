@@ -74,6 +74,18 @@ pub struct RemoteMetrics {
     pub device_found_wait_micros_total: Counter,
     /// Foundings that gave their block-file place back for a founding place.
     pub device_found_place_trades_total: Counter,
+    /// Devices kept started ahead of demand now.
+    pub device_ahead_devices: Gauge,
+    /// Devices started ahead.
+    pub device_ahead_starts_total: Counter,
+    /// Starts ahead that failed.
+    pub device_ahead_start_failures_total: Counter,
+    /// Starts that took a device started ahead.
+    pub device_ahead_takes_total: Counter,
+    /// Starts of a kept shape that found no device started ahead.
+    pub device_ahead_misses_total: Counter,
+    /// Microseconds taken devices spent resized to their start's size.
+    pub device_ahead_resize_micros_total: Counter,
     /// Devices started ahead whose resize to a start's size failed: each was stopped, and its
     /// start added its own.
     pub device_ahead_resize_failures_total: Counter,
@@ -81,6 +93,8 @@ pub struct RemoteMetrics {
     pub decoded_cache_capacity_bytes: Gauge,
     /// The bytes it holds.
     pub decoded_cache_held_bytes: Gauge,
+    /// Its term of the node's memory: the bytes it holds with their bookkeeping.
+    pub decoded_cache_bytes: Gauge,
     /// The blocks it holds.
     pub decoded_cache_blocks: Gauge,
     /// Blocks released because no read touched them.

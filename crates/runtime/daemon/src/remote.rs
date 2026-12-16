@@ -404,16 +404,17 @@ pub fn run(
 
     progress.enter("raise the descriptor limit and mark an I/O flusher");
     let descriptors = descriptor_need(configuration.node.max_sandboxes);
-    // The table is sized while the process has one thread: a ring thread that waits for it to
-    // grow holds every queue it serves.
-    if let Err(error) = size_descriptor_table(descriptors) {
-        tracing::warn!(%error, "the descriptor table keeps its size");
-    }
     match raise_descriptor_limit(descriptors) {
         Ok(()) => {}
         // Embedded, the limit is the host's.
         Err(error) if !mode.qualify_host => tracing::warn!(%error, "the limit stays"),
         Err(error) => return Err(boxed("raise the descriptor limit")(error)),
+    }
+    // The table is sized while the process has one thread, and after the limit is raised (a
+    // descriptor at or above the soft limit cannot be made): a ring thread that waits for the
+    // table to grow holds every queue it serves.
+    if let Err(error) = size_descriptor_table(descriptors) {
+        tracing::warn!(%error, "the descriptor table keeps its size");
     }
     match mark_io_flusher() {
         Ok(()) => {}

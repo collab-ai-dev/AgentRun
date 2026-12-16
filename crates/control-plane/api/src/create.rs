@@ -208,8 +208,8 @@ pub fn toolkits_of(
     }
 }
 
-/// The mounts and their capture policy a boot `start` carries, which a take of stock carries for
-/// the node to admit and mount; a restore's start carries none.
+/// The mounts and their capture policy a boot or startup restore `start` carries, which a take of
+/// stock carries for the node to admit and mount; a snapshot restore's start carries none.
 pub fn live_mounts_of(
     start: &internal::NodeStart,
 ) -> (
@@ -219,9 +219,11 @@ pub fn live_mounts_of(
     match start {
         internal::NodeStart::NodeBootConfigured(s) => (s.mounts.clone(), s.live_fs.clone()),
         internal::NodeStart::NodeBootRegistered(s) => (s.mounts.clone(), s.live_fs.clone()),
-        internal::NodeStart::NodeRestoreStartupLocal(_)
-        | internal::NodeStart::NodeRestoreStartupRegistered(_)
-        | internal::NodeStart::NodeRestoreSnapshotConfigured(_)
+        internal::NodeStart::NodeRestoreStartupLocal(s) => (s.mounts.clone(), s.live_fs.clone()),
+        internal::NodeStart::NodeRestoreStartupRegistered(s) => {
+            (s.mounts.clone(), s.live_fs.clone())
+        }
+        internal::NodeStart::NodeRestoreSnapshotConfigured(_)
         | internal::NodeStart::NodeRestoreSnapshotRegistered(_) => (None, None),
     }
 }
@@ -404,6 +406,16 @@ impl CreateBoundary {
         }
         let class = self.class(policy, request.class)?;
         let limits = self.limits(&class, start.vcpus, request.limits.as_ref())?;
+        if let Some(spec) = &mode.warm {
+            self.check_restored_stock(
+                &start.start,
+                spec,
+                &class,
+                &limits,
+                covering.as_ref(),
+                &request,
+            )?;
+        }
         let lifecycle = self.lifecycle(request.lifecycle.as_ref())?;
         let network = self
             .network(caller.tenant, policy, request.network.as_ref())

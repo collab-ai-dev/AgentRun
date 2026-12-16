@@ -349,7 +349,9 @@ The command-line table of [operations/README.md](../operations/README.md#command
 `--warm-up-toolkits`, `toolkit-build`, `layer-encode` and `remote-ask`, and `agentrun-agent` the modes `--env-exec`, `--android-init`,
 `--android-ready` and `--android-exec`; [operations/runbooks.md](../operations/runbooks.md) names `agentrun-remote-image publish-tools`. The
 binaries do not take them yet, and the table's `agentrund` row is cut short inside its `remote-ask` form. **Meanwhile**: the documented-commands
-gate reports each of them; it passes once the binaries take them (or the pages drop them).
+gate reports each of them; it passes once the binaries take them (or the pages drop them). **Resolved**: the binaries take every one of these
+forms (`agentrund` its warm-up flags, `toolkit-build`, `layer-encode` and `remote-ask --socket PATH serving` or `close-backings`; `agentrun-agent`
+its four modes; `agentrun-remote-image publish-tools`), and the `agentrund` row is whole again with both `remote-ask` forms.
 
 ### A standalone node's warm key for a bare template name
 

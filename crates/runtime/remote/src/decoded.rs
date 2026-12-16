@@ -241,6 +241,7 @@ impl DecodedCache {
         metrics
             .decoded_cache_held_bytes
             .set(whole(report.held_bytes));
+        metrics.decoded_cache_bytes.set(whole(report.held_bytes));
         metrics.decoded_cache_blocks.set(whole(report.blocks));
         metrics
             .decoded_cache_idle_released_blocks_total

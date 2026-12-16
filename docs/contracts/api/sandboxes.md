@@ -169,6 +169,8 @@ transitioning sandboxes refuse live updates without waking. A guest profile with
 ## Application
 
 `GET /v1/sandboxes/{id}/application` reads the application's `generation` and its last launch or replacement status (no configuration values).
+A first launch whose check passed reads `ready`: the guest reports its first launch `running`, whose readiness the node owns, and a running
+sandbox's launch passed the node's check before its row ran; a restart's readiness is the guest's own.
 `POST /v1/sandboxes/{id}/application/restart {expected_epoch, expected_revision, expected_generation, timeout_ms?}`, with an idempotency key,
 requires a running sandbox and complete environment delivery, and answers `200` with `ready` or `failed`. An unknown result blocks other
 lifecycle mutations and environment updates until an identical retry fetches it; a kill stays available.

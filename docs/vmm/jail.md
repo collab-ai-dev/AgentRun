@@ -204,9 +204,12 @@ the sandbox's limits that every start carries:
 | Disk | The rate limiter of each writable drive: the root and each writable data disk | Drive configuration | A drive update after the load, before the vCPUs run |
 | Egress | The transmit limiter of each NIC | NIC configuration | A NIC update after the load, before the vCPUs run |
 
-A restore writes every limiter whole; a bucket the sandbox does not have is written empty, so a
-checkpoint's limits never outlive it. Where neither the checkpoint nor the sandbox has a disk or an egress bucket, the restore
-sends no limiter request at all, two VMM API calls fewer before its vCPUs run. A node limits the transmit side of a guest's bandwidth only.
+A restore writes whole each limiter the sandbox has otherwise than the checkpoint; a bucket the sandbox does not have is
+written empty, so a checkpoint's limits never outlive it. Where the checkpoint's bucket is the sandbox's, or neither has a disk
+or an egress bucket, the restore sends no limiter request for it: Firecracker restores a device's limiter with the device, its
+budget as the checkpoint left it, which holds the guest to its rate as a full bucket would after its first burst. A start of a
+template's checkpoint, whose limits are its class's, sends none, two VMM API calls fewer before its vCPUs run. A live change of
+limits writes every limiter either side has. A node limits the transmit side of a guest's bandwidth only.
 
 ## Seccomp
 

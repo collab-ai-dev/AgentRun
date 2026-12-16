@@ -38,7 +38,9 @@ nodes=${#names[@]}
 (( nodes >= 2 )) || acc_die "host loss needs at least two nodes"
 period="${CELL_REPLICA_PERIOD_SECS}"
 [[ "${period}" =~ ^[0-9]+$ ]] && (( period > 0 )) || acc_die "CELL_REPLICA_PERIOD_SECS is no period: ${period}"
-store_token="${CELL_STORE_TOKEN_FILE:-${CELL_STORE_ADMIN_TOKEN_FILE}}"
+# The admin worker's role: the store admits an incarnation's retirement from it alone, and it reads
+# anchors too.
+store_token="${CELL_STORE_ADMIN_TOKEN_FILE}"
 dir="${CELL_REPORT_DIR}/host-loss"
 mkdir -p "${dir}"
 out="${dir}/answer.json"

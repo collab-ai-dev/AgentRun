@@ -40,11 +40,15 @@ processes would serve one address space twice). The kernel drops a record lock a
 process's descriptor table, before any file's release runs.
 
 4. Raise the descriptor limits to what it needs: the lowest 16,384 for block devices, 128 per sandbox
-`max_sandboxes` admits, and 4,096 besides; refuse where the kernel refuses. Mark itself an I/O
-flusher (`PR_SET_IO_FLUSHER`).
+`max_sandboxes` admits, and 4,096 besides; refuse where the kernel refuses. Size its descriptor table for them while it
+still has one thread: a table that grows later stands every thread still for a grace period of the kernel's read-copy-update,
+and a ring thread that waits for its table to grow holds every queue it serves. Mark itself an I/O flusher
+(`PR_SET_IO_FLUSHER`).
 
-5. Build two Tokio runtimes: serving (`remote.serving_threads`, 16) and background
-(`remote.background_threads`, 2, 10 nice values lower).
+5. Build three Tokio runtimes: serving (`remote.serving_threads`, 16), background
+(`remote.background_threads`, 2, 10 nice values lower) and the device reads' (`remote.device_read_threads`, 64, threads
+named `remote-reads`), whose workers run the memory devices' reads that must fetch and which no fill, fetch or publication
+shares.
 
 6. Reserve the lowest free descriptors for block devices (16,384), each naming `/dev/null` until a
 device is put on it with `dup3`, so every descriptor it opens later is above them.
@@ -76,7 +80,8 @@ under a churn of restores (inferred, not reproduced: a later churn showed no sta
 |---|---|---|
 | A ublk queue's ring loop: take requests, copy each read's answer under user copy, commit answers | A ring thread, beside other queues' loops | `remote.device_ring_threads` (64; 0 means 64). Measured (M-298): at 1,000 restores of 128 checkpoints whose parts the node held, the last guest was ready at 502-513 ms with 64 against 564-638 ms with 16, for 48 more threads and no measured resident memory |
 | A queue's reads and their decode (polled once inline on the ring thread within a small budget) | The device I/O pool | `remote.device_io_threads` (64) |
-| Opens and closes of block devices | The block-file pool's 4 threads of their own, beside its chore threads; an idle chore thread ends after 10 s | 4 |
+| A memory device's read the node does not hold every byte of (one it holds is answered on its ring thread): handed off, it waits for room among 256 MiB of such reads' buffers holding no buffer and no thread, makes its buffer only then, fetches and decodes; the ring thread copies the answer out and commits it | A task of the device reads' runtime; only a fetch it joins is the serving runtime's | `remote.device_read_threads` (64) |
+| Opens, closes and takeovers of backings: their records directories and records, their devices, the block devices' descriptors | The block-file pool (threads `remote-block-file-<n>`), made as jobs need them, kept between jobs and ended after 10 s idle. An open, a close or a takeover takes one of 32 places before it is handed a thread and gives it back on that thread as its work ends, not when its answer's task next runs. A founding of a shared device gives its place back for one of 128 founding places where one is free, and keeps it where none is ([Backings and their records](#backings-and-their-records)) | 32 places and 128 founding places: 160 |
 | Device control commands (add, parameters, start, recovery, stop, delete) | One control ring, driven by one thread; the kernel runs its commands on workers of its own | `remote.device_control_workers`: 0 leaves the kernel's bound, the fewer of the ring's depth (4,096) and four for each CPU; set once, before the first command |
 | Closing a queue's ring and unmapping it | One closing thread | 1 |
 | Flights, fetches, read-ahead, HTTP and peer transport | The serving runtime | Its workers |
@@ -97,9 +102,11 @@ the kernel's own bound). **The serving runtime's blocking threads** default to t
 serve, `waiting_read_threads` + 32 guests' cache writes + 16 background cache writes + 4 background cache looks + 32
 whole-file fetches + the peer serves + 32 record jobs + 4 handoff steps, plus 8, and a lower setting is refused: a permit never waits for a thread.
 Peer imports run 2 at once, peer fetches 2. The process's thread bound is the sum of its terms: the serving runtime's
-workers and blocking threads, the background runtime, two threads per ring thread, the device I/O pool, the control-ring
-thread, the closing thread, the control channel's thread and workers, the refill threads (2 + the fewer of the queues and
-`max_vcpus`), `snapshot.encode_threads`, and the prefault and block-file threads above.
+workers and blocking threads, the background runtime, two threads per ring thread, the device I/O pool, the device reads'
+runtime, the control-ring thread, the closing thread, the control channel's thread and workers, the refill threads (2 + the
+fewer of the queues and `max_vcpus`), the threads that keep devices started ahead (one for each of the two kinds and one
+that sweeps a gone process's: 3), `snapshot.encode_threads`, and the prefault and block-file threads above: 718 threads at
+the defaults.
 
 **The ring loop.** A queue goes to the ring thread that holds the fewest queues; the first queue of a device builds every ring
 runtime it needs, and a set of rings that cannot be built whole is not kept. A ring thread polls a read's answer inline for
@@ -146,6 +153,19 @@ read by the remote process at each open.
 
 A backing writes its records before it answers ready and removes them at close. No record is synced.
 Each record names the channel version that wrote it.
+
+**Opens and foundings.** An open, a close and a takeover run on the block-file pool ([Threads](#threads)). An open makes its
+backing's records directory at once on its own thread, clearing and making it again only where an earlier open left one. A
+first open whose shared device another open is founding right now lets its place and its records go, waits for that
+founding's end holding no thread (at most 20 s; a founding still running then refuses the open, retryable), and opens
+again, joining the device by then standing; a reopen waits in place. One founding runs for each device key at a time. A
+memory device's founding reads every generation's owned bitmap, zero bitmap and frame index in one ask, and a disk chain
+opens over its bootstrap held in memory while it opens: the extents its document carries inline, and every other declared
+extent read in one ask. Each first open logs its steps at debug, `a backing's first open ended`: its room (the table's
+checks and an earlier entry's close), its wait for a place, its time from its connection's accept to its start, its work,
+its devices' share of that work, its answer's wait for its task, and its waits for foundings; each founding logs
+`a memory device was founded` or `a disk device was founded`, with its chain's open, its device's bring and whether it
+traded its place.
 
 A run's backings close when its VMM exits or its start unwinds. The control process first lets go of what the run holds,
 its descriptor of the root device among them, and only then asks: the delete of a device waits for every open of it, so a
@@ -223,7 +243,10 @@ entry's data file to staging. The staging name is held under an exclusive lock, 
 answer, and a busy pass fetches nothing. The root is claimed for the host's incarnation, so a file of the right size
 is adopted unread. An interrupted assembly resumes: the staging file is cut back to whole chunks and, in digest mode,
 its prefix hashed again. A digest mismatch discards the file and withdraws its chunks. A publish is tried 4 times; a
-read back is at most 1 MiB. A fill waits at most 60 s for restores still settling the object.
+read back is at most 1 MiB. A fill waits at most 60 s for restores still settling the object: a memory device whose
+prefault reads anything holds its chain's data objects from its founding until the prefault ends, and an image device's
+playback its images' layers until it ends; a pass that holds its staging name, and a warm, first wait for the object to
+settle or for the job's cancel before they fetch anything, and then find in the sparse cache what the restores fetched.
 
 6. It reports each object filled, warmed, held, busy (another job's fill holds it) or failed.
 
@@ -598,6 +621,7 @@ of which a setting bounds:
 | Decoded block cache | `remote.decoded_cache_mib` (128) |
 | Decode buffer pool | 32 MiB: 512 frames of 64 KiB or 2,048 blocks of 16 KiB |
 | Spare user-copy buffers | 64 MiB ([the ring loop](#threads)) |
+| Buffers of memory-device reads that wait | 256 MiB: a read waiting on a fetch makes its buffer only once it has room among them, and a read past them waits for room as a task that holds none |
 | Response pieces | A pool of 256 MiB in pieces of `remote.response_piece_mib` (2); one HTTP response is at most 64 MiB |
 | Document budget | 2 GiB in flight; each document's own length afterward, until its readers release it |
 | Write-behind rooms | 256 MiB guests' runs, 128 MiB background runs |

@@ -17,6 +17,8 @@ fn the_collections_the_process_serves_register_with_no_name_conflict() {
     for family in [
         "agentrun_remote_backings ",
         "agentrun_remote_decoded_cache_capacity_bytes ",
+        "agentrun_remote_device_ahead_devices ",
+        "agentrun_remote_device_ahead_misses_total ",
         "agentrun_remote_ublk_reads_total{",
         "agentrun_remote_fetched_bytes_total{kind=\"rootfs\"}",
         "agentrun_remote_scheduler_startup_floor_holds_total ",

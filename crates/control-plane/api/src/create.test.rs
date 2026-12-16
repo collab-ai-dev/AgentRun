@@ -605,7 +605,7 @@ fn a_take_of_stock_carries_the_boot_s_mounts_and_their_policy() {
         live_fs.is_some(),
         "the take carries the policy the create named"
     );
-    // A restore's start carries none.
+    // A restore that binds no mount carries none.
     let restore = internal::NodeStart::NodeRestoreStartupLocal(internal::NodeRestoreStartupLocal {
         kind: internal::node_restore_startup_local::Kind::RestoreStartupLocal,
         template_ref: "base".to_owned(),

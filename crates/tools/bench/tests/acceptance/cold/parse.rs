@@ -138,8 +138,8 @@ impl Scrape {
 /// The parse's own check: a scrape of each shape the processes serve reads back as written.
 pub fn self_check() -> Result<(), String> {
     let control = Scrape::parse(
-        "# HELP agentrun_restores_refused_total Restores refused.\n\
-         # TYPE agentrun_restores_refused_total counter\n\
+        "# a family's description: the parse skips every comment line\n\
+         #\n\
          agentrun_restores_refused_total{reason=\"gate\"} 2\n\
          agentrun_restores_refused_total{reason=\"slots\"} 3\n\
          agentrun_restores_held_peak 17\n",

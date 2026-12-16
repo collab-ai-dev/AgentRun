@@ -12,7 +12,7 @@
 | Checkpoint | Encoded | Into |
 |---|---|---|
 | A layered checkpoint | By the control process, when it builds the publication's encode order; the chain is named only on that order, never on a row, and the control process keeps it for the publication's retries and encodes it again after its own restart | One generation over the chain of its lineage: each page the newest layer owns as data, and each page a layer owns as zero as given back. The encoder reads each page from the layer that holds it, in place through a read-only mapping of the layer's payload. |
-| A standalone image (a template's base) | At publication, or at a startup build's seal | A seed: one generation whose base owns every page, its objects named by content |
+| A standalone image (a template's base) | At publication, or at a startup build's seal | A seed, its objects named by content. It **starts with the empty generation** of its length: every page owned as zero, one bitmap object serving as both its bitmaps (the same for every chain of that length), and no data. Where the image holds data, one generation over it owns the pages of the image's data extents, each zero page among them as zero. A seed of the empty base itself is the empty generation alone ([node/memory/layers.md](../node/memory/layers.md#the-empty-base)) |
 | The Diff of a running handoff's held capture after rounds | After the stop answered, before a reader needs it | An extension: one more generation over the last round, named by assigned names |
 | A memory round | While the guest runs | One more generation over the round before |
 

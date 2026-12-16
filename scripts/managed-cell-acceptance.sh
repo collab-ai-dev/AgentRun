@@ -1222,7 +1222,7 @@ make_secrets() {
     acc_secret "${secrets}/$(node_stem "$k")-identity-token"
     acc_secret "${secrets}/$(node_stem "$k")-control-token"
   done
-  # One ticket key a signer: the seed the API server signs with, the public key a verifier lists.
+  # One ticket key a signer: <kid>-seed the API server signs with, <kid>-pub a verifier lists.
   acc_ed25519 "${secrets}/ticket-1"
   acc_ed25519 "${secrets}/ticket-2"
   printf 'e2b_%s' "$(openssl rand -hex 32)" > "${secrets}/e2b-key"
@@ -1302,7 +1302,7 @@ node_keys() { # <index> <kids>: the ticket keys a node verifies with, one table 
   local -a kids
   IFS=',' read -r -a kids <<< "$2"
   for kid in "${kids[@]}"; do
-    printf '\n[[auth.ticket_keys]]\nkid = "%s"\npublic_key_file = "%s"\n' "${kid}" "${secrets}/${kid}.pub" >> "${toml}"
+    printf '\n[[auth.ticket_keys]]\nkid = "%s"\npublic_key_file = "%s"\n' "${kid}" "${secrets}/${kid}-pub" >> "${toml}"
   done
 }
 
@@ -1476,7 +1476,7 @@ write_api_config() { # <file> <port> <replica id> <boot snapshot file>
     acc_toml_drop "${f}" redis
   fi
   acc_toml_set "${f}" ticket signing_key_id "$(toml_str "${signer}")"
-  acc_toml_set "${f}" ticket signing_seed_file "$(toml_str "${secrets}/${signer}.seed")"
+  acc_toml_set "${f}" ticket signing_seed_file "$(toml_str "${secrets}/${signer}-seed")"
   acc_toml_set "${f}" data_plane token_file "$(toml_str "${secrets}/data-plane-service-token")"
   acc_toml_set "${f}" warm_controller token_file "$(toml_str "${secrets}/warm-controller-token")"
   acc_toml_set "${f}" metrics_scraper token_file "$(toml_str "${secrets}/metrics-scraper-token")"
@@ -1535,7 +1535,7 @@ write_proxy_config() { # <kids>
   mc_toml_root "${f}" metadata_key_file "$(toml_str "${secrets}/ingress-forwarding-key")"
   IFS=',' read -r -a kids <<< "$1"
   for kid in "${kids[@]}"; do
-    keys+="${sep}{ kid = \"${kid}\", public_key = \"$(tr -d '\n' < "${secrets}/${kid}.pub")\" }"
+    keys+="${sep}{ kid = \"${kid}\", public_key = \"$(tr -d '\n' < "${secrets}/${kid}-pub")\" }"
     sep=", "
   done
   mc_toml_root "${f}" ticket_keys "[${keys}]"
@@ -1781,13 +1781,13 @@ stop_net() { # <index>
   stem="$(node_stem "$1")"
   if [[ "${ACC_NET_UNIT:-0}" == 1 ]]; then acc_stop_net_unit "${stem}-net"; else acc_stop_checked "${stem}-net"; fi
 }
-start_control() { # <index>
-  local k="$1" stem
+start_control() { # <index> [agentrund]
+  local k="$1" agentrund="${2:-${bin}/agentrund}" stem
   stem="$(node_stem "$k")"
   local -a envs
   mapfile -t envs < <(node_env "$k")
   acc_start_node "${stem}" "$(node_log "$k")" env RUST_LOG="${ACC_NODE_RUST_LOG:-agentrun=info,warn}" \
-    "${envs[@]}" "${bin}/agentrund" --config "$(node_toml "$k")"
+    "${envs[@]}" "${agentrund}" --config "$(node_toml "$k")"
   acc_wait_port "$(node_api_port "$k")" "${stem}" 240 \
     || acc_die "${stem} did not listen: $(tail -3 "$(node_log "$k")" | tr '\n' ' ')"
   acc_wait_ready "$(node_api_port "$k")" "${stem}" 240 \
@@ -1851,7 +1851,7 @@ witness_made=0
 write_witness() {
   cat > "${work}/dns_witness.py" <<'PY'
 """The DNS witness: answers every A query with one address over UDP and TCP, logs each query;
-a silent address that answers nothing; TCP loggers that log every line and close."""
+a silent address that answers nothing; TCP loggers that log every line, and how the connection ended."""
 import json, socket, struct, sys, threading, time
 
 v6, v4, silent, port, answer, log, allowed, denied, lines_log = sys.argv[1:10]
@@ -1929,21 +1929,32 @@ def silent_udp():
 
 
 def logger(listen_port):
+    # Each line is logged as it arrives, and the connection is held until its peer ends it, so a
+    # guest can keep one open; its end is logged too (`end`: how it ended), which tells a
+    # connection the network went silent on from one that was closed.
     def handle(conn, family):
+        data, how = b"", "closed"
         try:
-            data = b""
-            conn.settimeout(10)
-            while not data.endswith(b"\n"):
+            peer = "%s:%d" % conn.getpeername()[:2]
+        except OSError:
+            peer = ""
+        try:
+            while True:
                 chunk = conn.recv(4096)
                 if not chunk:
                     break
                 data += chunk
-            with lock:
-                for line in data.decode(errors="replace").splitlines():
-                    lines.write(json.dumps({"port": listen_port, "line": line, "family": family, "at": time.time()}) + "\n")
-        except OSError:
-            pass
+                *complete, data = data.split(b"\n")
+                with lock:
+                    for line in complete:
+                        lines.write(json.dumps({"port": listen_port, "peer": peer, "line": line.decode(errors="replace").rstrip("\r"), "family": family, "at": time.time()}) + "\n")
+        except OSError as error:
+            how = type(error).__name__
         finally:
+            with lock:
+                if data:
+                    lines.write(json.dumps({"port": listen_port, "peer": peer, "line": data.decode(errors="replace"), "family": family, "at": time.time()}) + "\n")
+                lines.write(json.dumps({"port": listen_port, "peer": peer, "end": how, "family": family, "at": time.time()}) + "\n")
             conn.close()
     return handle
 
@@ -2227,19 +2238,19 @@ start_witness
 
 (( redis )) && start_redis
 start_store
-tenant_id="$(acc_register_tenant "${store_url}" "${secrets}/store-admin-token" "${tenant}")"
+tenant_id="$(acc_register_tenant "${store_url}" "${secrets}/store-token" "${tenant}")"
 [[ "${tenant_id}" =~ ^[a-z0-9]+$ ]] || acc_die "the store drew no ID for the tenant ${tenant}: ${tenant_id}"
-again="$(acc_register_tenant "${store_url}" "${secrets}/store-admin-token" "${tenant}")"
+again="$(acc_register_tenant "${store_url}" "${secrets}/store-token" "${tenant}")"
 acc_expect "a tenant registered again answers the same ID" "${tenant_id}" "${again}"
 if (( paused_relief )); then
-  local_tenant_id="$(acc_register_tenant "${store_url}" "${secrets}/store-admin-token" "${local_tenant}")"
+  local_tenant_id="$(acc_register_tenant "${store_url}" "${secrets}/store-token" "${local_tenant}")"
 fi
 if (( toolkits )); then
   status="$(store_call "${secrets}/store-admin-token" PUT /internal/v1/toolkits/hosts "{\"hosts\":[\"${host_v4}\"]}")"
   status_is "the store takes the toolkit source allowlist" '200|204' "${status}"
 fi
 (( live_mounts || s3_origin )) && start_s3
-acc_tools_release "${store_url}" "${secrets}/store-admin-token" "${origin_toml}" "${bin}" cell-tools "${tools}" \
+acc_tools_release "${bin}" "${origin_toml}" "${store_url}" "${secrets}/store-admin-token" cell-tools \
   || acc_die "the tools release cell-tools was not stored, staged and activated"
 start_api 1
 (( api_replicas )) && start_api 2
@@ -2496,7 +2507,7 @@ PY
   else
     acc_fail "no create is placed while a silent node is admitted: $(head -c 300 "${last}")"
   fi
-  status="$(store_call "${secrets}/store-token" DELETE "/internal/v1/registry/nodes/silent-node/incarnations/${uid}")"
+  status="$(store_call "${secrets}/store-admin-token" DELETE "/internal/v1/registry/nodes/silent-node/incarnations/${uid}")"
   status_is "the silent node's incarnation is retired" 200 "${status}"
 }
 
@@ -2523,8 +2534,10 @@ print(json.dumps(r))
 PY
   done
   mc_http "${work}/tag-a.out" POST "${store_url}/internal/v1/registry/nodes" "${secrets}/store-token" "$(cat "${work}/tag-a.json")" > "${work}/tag-a.status" &
+  local pid_a=$!
   mc_http "${work}/tag-b.out" POST "${store_url}/internal/v1/registry/nodes" "${secrets}/store-token" "$(cat "${work}/tag-b.json")" > "${work}/tag-b.status" &
-  wait
+  # The cell's own processes are this shell's children too: only the two posts are waited for.
+  wait "${pid_a}" $!
   sa="$(cat "${work}/tag-a.status")"
   sb="$(cat "${work}/tag-b.status")"
   outcomes="$(for s in "${sa}" "${sb}"; do if [[ "${s}" == 200 ]]; then echo admitted; else echo refused; fi; done | sort | tr '\n' ' ')"
@@ -2544,8 +2557,8 @@ PY
   status="$(store_call "${secrets}/store-token" POST /internal/v1/registry/nodes "$(cat "${work}/tag-c.json")")"
   status_is "a record naming the live node's tag answers 409" 409 "${status}"
   acc_expect "it is coded node_tag_taken" node_tag_taken "$(error_code "${last}")"
-  store_call "${secrets}/store-token" DELETE "/internal/v1/registry/nodes/tag-twice-a/incarnations/${uid_a}" > /dev/null
-  store_call "${secrets}/store-token" DELETE "/internal/v1/registry/nodes/tag-twice-b/incarnations/${uid_b}" > /dev/null
+  store_call "${secrets}/store-admin-token" DELETE "/internal/v1/registry/nodes/tag-twice-a/incarnations/${uid_a}" > /dev/null
+  store_call "${secrets}/store-admin-token" DELETE "/internal/v1/registry/nodes/tag-twice-b/incarnations/${uid_b}" > /dev/null
 }
 
 section_tickets() {
@@ -3768,7 +3781,7 @@ section_deepest_chain() {
 register_pushed() { # <name>: publishes the cell's template image and registers it under the tenant
   local reg="${work}/pushed-registration.json"
   "${bin}/agentrun-remote-image" publish --dir "${ACC_OVERLAY_OBJECTS}" --origin "${origin_toml}" \
-    --manifest "$(jv "${ACC_OVERLAY_OBJECTS}/encode.json" manifest_digest)" --backend "${template_backend}" \
+    --manifest "$(jv "${ACC_OVERLAY_REPORT}" manifest_digest)" --backend "${template_backend}" \
     > "${reg}" 2>> "${report_dir}/remote-image.log" || { acc_fail "agentrun-remote-image publish failed"; return 1; }
   local status
   status="$(api PUT "/v1/templates/${tenant_id}/$1" "$(cat "${reg}")")"
@@ -4002,12 +4015,1233 @@ section_evacuation() {
 }
 
 # ---------------------------------------------------------------------------------------------
-# The sections this tree does not run yet, kept by name so the drill fails by name until they are.
+# --toolkits: publication, mounts, exports, what outlives a pause and a move, and the refusals.
+
+toolkit_state() { api GET "/v1/toolkits/$1" > /dev/null; field state; }
+toolkit_built() { [[ "$(toolkit_state "$1")" != building ]]; }
+
+publish_toolkit() { # <source url> [format]: a toolkit whose files are 1000:1000; prints its ID once ready
+  local url="$1" format="${2:-tar}" status id
+  status="$(api POST /v1/toolkits \
+    "{\"source\":{\"url\":\"${url}\"},\"format\":\"${format}\",\"owner\":{\"uid\":1000,\"gid\":1000}}")"
+  if [[ "${status}" != 202 ]]; then
+    echo "publishing ${url} answered ${status}: $(head -c 300 "${last}")" >> "${report_dir}/toolkits.log"
+    return 1
+  fi
+  id="$(field toolkit.toolkit_id)"
+  mc_until 300 toolkit_built "${id}"
+  if [[ "$(toolkit_state "${id}")" != ready ]]; then
+    echo "${id} (${url}) is $(field state): $(head -c 300 "${last}")" >> "${report_dir}/toolkits.log"
+    return 1
+  fi
+  echo "${id}"
+}
+
+export_toolkit() { # <sandbox> <toolkit> <name>: prints the status; the exports in ${last}
+  api POST "/v1/sandboxes/$1/exports" "{\"toolkit\":\"$2\",\"as\":\"$3\"}"
+}
+
+guest_put() { # <id> <guest path> <local file>: copies a file into the guest
+  guest "$1" "python3 -c 'import base64, sys; open(sys.argv[1], \"wb\").write(base64.b64decode(sys.argv[2]))' '$2' '$(base64 -w0 < "$3")'"
+}
+
+toolkit_mounts() { # <harness id> [skills id]: the create's mounts, the harness rw and the skill ro
+  local out="[{\"toolkit\":\"$1\",\"path\":\"/opt/harness\",\"mode\":\"rw\"}"
+  [[ -n "${2-}" ]] && out+=",{\"toolkit\":\"$2\",\"path\":\"/opt/skills\",\"mode\":\"ro\"}"
+  printf '%s]' "${out}"
+}
+
+write_toolkit_probe() {
+  cat > "${work}/toolkit_probe.sh" <<'SH'
+fs() { awk -v p="$1" '$2 == p { t = $3 " " $4 } END { print t }' /proc/mounts; }
+echo "tree=$(fs /run/agentrun-storage/toolkits)"
+echo "rw=$(fs /opt/harness)"
+echo "ro=$(fs /opt/skills)"
+echo "exports=$(fs /mnt/exports)"
+echo "tool=$(/opt/harness/bin/tool 2>&1)"
+echo "script=$(/opt/skills/skill/run.sh 2>&1)"
+echo "data=$(cat /opt/harness/lib/data.txt 2>&1)"
+echo "foreign=$(find /opt/harness /opt/skills -mindepth 1 \( ! -user 1000 -o ! -group 1000 \) 2>/dev/null | wc -l)"
+if touch /opt/skills/written 2>/dev/null; then echo "ro_write=taken"; else echo "ro_write=refused"; fi
+echo "by_user=$(stat -c %u /opt/harness/by-user 2>/dev/null)"
+echo "listed=$(ls /mnt/exports 2>/dev/null | tr '\n' ' ')"
+SH
+  cat > "${work}/toolkit_holder.py" <<'PY'
+"""Holds three files open and mapped, a working directory and a listing with ten entries read;
+each /tmp/holder-go-<n> asks for a round: the files read again, the listing held or finished."""
+import hashlib, mmap, os, time
+
+paths = ["/opt/harness/big.bin", "/opt/skills/skill/run.sh", "/mnt/exports/model/model.bin"]
+files = [open(p, "rb") for p in paths]
+maps = [mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) for f in files]
+sums = [hashlib.sha256(m[:]).hexdigest() for m in maps]
+os.chdir("/opt/harness/many")
+entries = os.scandir(".")
+listed = [next(entries).name for _ in range(10)]
+out = open("/tmp/holder.out", "a", buffering=1)
+out.write(f"ready listing={len(listed)}\n")
+n = 0
+while True:
+    trigger = f"/tmp/holder-go-{n + 1}"
+    if not os.path.exists(trigger):
+        time.sleep(0.2)
+        continue
+    n += 1
+    try:
+        ok = all(hashlib.sha256(m[:]).hexdigest() == s for m, s in zip(maps, sums))
+        for f, s in zip(files, sums):
+            f.seek(0)
+            ok = ok and hashlib.sha256(f.read()).hexdigest() == s
+        if open(trigger).read().strip() == "finish":
+            listed += [e.name for e in entries]
+        cwd = len(os.listdir("."))
+        out.write(f"round={n} files={'ok' if ok else 'changed'} listing={len(listed)} cwd={cwd}\n")
+    except OSError as error:
+        out.write(f"round={n} error={type(error).__name__}:{error}\n")
+PY
+}
+
+toolkit_probe() { # <id>: the probe's key=value lines
+  guest "$1" "$(cat "${work}/toolkit_probe.sh")" | tr -d '\r'
+}
+kv() { sed -n "s/^$1=//p" <<< "$2" | head -1; } # <key> <probe output>
+like() { # <description> <regex> <actual>
+  if [[ "$3" =~ $2 ]]; then acc_pass "$1 ($3)"; else acc_fail "$1: got ${3:-nothing}"; fi
+}
+holder_has() { [[ -n "$(guest "$1" "grep '$2' /tmp/holder.out" | tr -d '\r')" ]]; } # <id> <pattern>
+
+holder_round() { # <id> <n> <hold|finish>: the holder's line for that round
+  guest "$1" "echo $3 > /tmp/holder-go-$2" > /dev/null
+  mc_until 30 holder_has "$1" "^round=$2 "
+  guest "$1" "grep '^round=$2 ' /tmp/holder.out" | tr -d '\r'
+}
 
 section_toolkits() {
-  acc_unported "the toolkit section" \
-    "the drill's toolkit publication, take and guest measure are not written in this tree yet"
+  acc_note "toolkits"
+  local status harness skills model skilltar id out k t i kit child op restored pair
+  write_toolkit_probe
+
+  acc_note "toolkits: publication"
+  # Every API server reads the allowlist with its catalog, on a period.
+  sleep 6
+  status="$(api POST /v1/toolkits "{\"source\":{\"url\":\"https://127.0.0.1:${toolkit_port}/model.bin\"},\"format\":\"file\"}")"
+  status_is "a source off the operator's allowlist is refused" 400 "${status}"
+  harness="$(publish_toolkit "$(toolkit_url harness.tar.gz)" tar.gz)"
+  skills="$(publish_toolkit "$(toolkit_url skills.zip)" zip)"
+  model="$(publish_toolkit "$(toolkit_url model.bin)" file)"
+  skilltar="$(publish_toolkit "$(toolkit_url skill.tar)" tar)"
+  for pair in "tar.gz:${harness}" "zip:${skills}" "one file:${model}" "tar:${skilltar}"; do
+    if [[ -n "${pair#*:}" ]]; then
+      api GET "/v1/toolkits/${pair#*:}" > /dev/null
+      if [[ "$(field digest)" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+        acc_pass "a ${pair%%:*} toolkit publishes, ready with an image digest ($(field digest))"
+      else
+        acc_fail "the ${pair%%:*} toolkit is ready with no sha256 image digest: $(head -c 300 "${last}")"
+      fi
+    else
+      acc_fail "a ${pair%%:*} toolkit did not publish: $(tail -1 "${report_dir}/toolkits.log" 2>/dev/null)"
+    fi
+  done
+  if [[ -z "${harness}" || -z "${skills}" || -z "${model}" || -z "${skilltar}" ]]; then
+    acc_fail "toolkits: the section needs all four toolkits"
+    return
+  fi
+
+  acc_note "toolkits: a create that mounts two and names an export path"
+  if ! id="$(new_sandbox "$(boot_body "" "" ",\"toolkits\":$(toolkit_mounts "${harness}" "${skills}"),\"exports\":\"/mnt/exports\"")")"; then
+    acc_fail "a create with toolkit mounts was not served: $(head -c 300 "${last}")"
+    return
+  fi
+  out="$(toolkit_probe "${id}")"
+  like "the guest sees the toolkit tree over NFS" '^nfs' "$(kv tree "${out}")"
+  like "the rw mount is an overlay" '^overlay ' "$(kv rw "${out}")"
+  like "the export path holds a read-only tmpfs placeholder" '^tmpfs ro(,|$)' "$(kv exports "${out}")"
+  acc_expect "the guest runs the harness's tool" "harness tool ran" "$(kv tool "${out}")"
+  acc_expect "the guest runs the zip's script, its mode kept" "skill ran" "$(kv script "${out}")"
+  acc_expect "every file is 1000:1000" 0 "$(kv foreign "${out}")"
+  acc_expect "a write to the ro mount fails" refused "$(kv ro_write "${out}")"
+  out="$(guest "${id}" 'echo changed > /opt/harness/lib/data.txt && rm /opt/harness/many/f0.txt && mkdir /opt/harness/made &&
+    [ "$(cat /opt/harness/lib/data.txt)" = changed ] && [ ! -e /opt/harness/many/f0.txt ] && [ -d /opt/harness/made ] && echo taken' | tr -d '\r')"
+  acc_expect "the rw mount takes a change, a deletion and a mkdir" taken "${out}"
+  out="$(guest_as "${id}" 1000 'touch /opt/harness/by-user && stat -c %u /opt/harness/by-user' | tr -d '\r')"
+  acc_expect "uid 1000 creates a file at the rw mount's top" 1000 "${out}"
+
+  acc_note "toolkits: exports"
+  status="$(export_toolkit "${id}" "${model}" model)"
+  status_is "an export of one file answers 200" 200 "${status}"
+  status="$(export_toolkit "${id}" "${skilltar}" skill)"
+  status_is "an export of a tar answers 200" 200 "${status}"
+  local listing again
+  api GET "/v1/sandboxes/${id}/exports" > /dev/null
+  listing="$(jpy "${last}" 'sorted(e["name"] for e in d["exports"])')"
+  acc_expect "the listing shows both" '["model", "skill"]' "${listing}"
+  listing="$(jpy "${last}" 'd["exports"]')"
+  status="$(export_toolkit "${id}" "${model}" model)"
+  again="$(jpy "${last}" 'd["exports"]')"
+  if [[ "${status}" == 200 && "${again}" == "${listing}" ]]; then
+    acc_pass "the same export again answers the same"
+  else
+    acc_fail "the same export again answered ${status}: $(head -c 300 "${last}")"
+  fi
+  status="$(export_toolkit "${id}" "${model}" model-again)"
+  status_is "the same toolkit under another name answers 409" 409 "${status}"
+  out="$(guest "${id}" 'if touch /mnt/exports/model/written 2>/dev/null; then echo taken; else echo refused; fi' | tr -d '\r')"
+  acc_expect "a write to an export fails" refused "${out}"
+
+  acc_note "toolkits: what outlives a pause and a move"
+  guest_put "${id}" /tmp/holder.py "${work}/toolkit_holder.py" > /dev/null
+  guest "${id}" 'rm -f /tmp/holder.out /tmp/holder-go-*; nohup python3 /tmp/holder.py > /tmp/holder.log 2>&1 < /dev/null &' > /dev/null
+  if ! mc_until 30 holder_has "${id}" '^ready'; then
+    acc_fail "the holder did not start: $(guest "${id}" 'cat /tmp/holder.log' | tr '\r\n' '  ')"
+  fi
+  pause "${id}" '{"retention":"node_local"}' > /dev/null
+  wait_state "${id}" paused 60 || acc_fail "the toolkit guest did not pause"
+  resume "${id}" > /dev/null
+  wait_state "${id}" running 60 || acc_fail "the toolkit guest did not resume"
+  acc_expect "after a node-local pause the holder reads everything" "round=1 files=ok listing=10 cwd=299" \
+    "$(holder_round "${id}" 1 hold)"
+  k="$(owner_index "${id}")"; k="${k:-0}"
+  t="$(next_node "${k}")"
+  read -r status _ <<< "$(move "${id}" "${t}")"
+  acc_expect "the toolkit guest moves to another node" completed "${status}"
+  # A call to the target's export server, and through the rw overlay.
+  acc_note "MEASURE toolkits: the first read of an untouched file after the move took $(handoff_touch_ms "${id}" /opt/harness/many/f150.txt) ms"
+  acc_note "MEASURE toolkits: the first read of an untouched export file after the move took $(handoff_touch_ms "${id}" /mnt/exports/skill/d5/f55.bin) ms"
+  # The move falls between the listing's first entries and its last.
+  acc_expect "after the move the holder reads everything and finishes the listing" "round=2 files=ok listing=299 cwd=299" \
+    "$(holder_round "${id}" 2 finish)"
+  acc_expect "the guest's kernel logged no changed file ID or stale handle" 0 \
+    "$(guest "${id}" "dmesg | grep -ciE 'fileid changed|stale file handle'" | tr -d '\r')"
+
+  acc_note "toolkits: the node's egress workers killed"
+  local workers
+  k="$(owner_index "${id}")"; k="${k:-0}"
+  workers="$(ps -eo pid=,args= | grep -F 'agentrund egress' | grep -F "$(node_run "${k}")" | grep -v grep | awk '{ print $1 }' | tr '\n' ' ')"
+  if [[ -n "${workers// /}" ]]; then
+    # shellcheck disable=SC2086
+    kill -KILL ${workers} 2>/dev/null
+    acc_note "SIGKILLed $(node_stem "${k}")'s egress workers: ${workers}"
+  else
+    acc_fail "no egress worker of $(node_stem "${k}") was found to kill"
+  fi
+  sleep 3
+  acc_expect "3 s after the egress workers died the holder reads everything" "round=3 files=ok listing=299 cwd=299" \
+    "$(holder_round "${id}" 3 hold)"
+
+  acc_note "toolkits: a fork's child"
+  status="$(api POST "/v1/sandboxes/${id}:fork" '{"count":1}')"
+  status_is "the fork is accepted" 202 "${status}"
+  op="$(field operation_id)"
+  acc_expect "the fork succeeds" succeeded "$(operation_wait "${op}" 300)"
+  child="$(jv "${last}" result.sandbox_ids.0)"
+  if [[ -n "${child}" ]]; then
+    out="$(guest "${child}" 'echo "data=$(cat /opt/harness/lib/data.txt)"; echo "script=$(/opt/skills/skill/run.sh)"; test -f /mnt/exports/model/model.bin && echo export=read' | tr -d '\r')"
+    acc_expect "the child reads the rw change" changed "$(kv data "${out}")"
+    acc_expect "the child reads the ro mount" "skill ran" "$(kv script "${out}")"
+    acc_expect "the child reads the export" read "$(kv export "${out}")"
+    kill_sandbox "${child}" > /dev/null
+  else
+    acc_fail "the fork's operation names no child: $(head -c 300 "${last}")"
+  fi
+
+  acc_note "toolkits: a pause to the disk alone and a cold boot"
+  status="$(pause "${id}" '{"kind":"filesystem_only","retention":"node_local"}')"
+  status_is "a pause to the disk alone is accepted" '200|202' "${status}"
+  wait_state "${id}" paused 120 || acc_fail "the toolkit guest did not pause to its disk"
+  status="$(resume "${id}")"
+  status_is "the cold boot answers" 200 "${status}"
+  wait_state "${id}" running 120 || acc_fail "the toolkit guest did not boot again"
+  out="$(toolkit_probe "${id}")"
+  like "after a cold boot the toolkit tree is mounted" '^nfs' "$(kv tree "${out}")"
+  like "after a cold boot the rw mount is an overlay" '^overlay ' "$(kv rw "${out}")"
+  acc_expect "after a cold boot the rw change is there" changed "$(kv data "${out}")"
+  acc_expect "after a cold boot the owner's file is there" 1000 "$(kv by_user "${out}")"
+  acc_expect "after a cold boot both exports are there" "model skill " "$(kv listed "${out}")"
+
+  acc_note "toolkits: refusals"
+  status="$(api POST "/v1/sandboxes/${id}:template" "{\"name\":\"toolkit-guest\",\"origin\":\"${origin_id}\"}")"
+  if [[ "${status}" =~ ^4[0-9][0-9]$ ]]; then
+    acc_pass "a template publication of a sandbox with toolkits is refused (${status} $(field code))"
+  elif [[ "${status}" == 202 ]] && [[ "$(operation_wait "$(field operation_id)" 300)" == failed ]]; then
+    acc_pass "a template publication of a sandbox with toolkits fails"
+  else
+    acc_fail "a template publication of a sandbox with toolkits answered ${status}"
+  fi
+  status="$(api DELETE "/v1/toolkits/${skills}")"
+  status_is "a toolkit a running sandbox mounts is deleted" 200 "${status}"
+  acc_expect "the sandbox still reads it" "skill ran" "$(guest "${id}" /opt/skills/skill/run.sh | tr -d '\r')"
+  sleep 6
+  status="$(create "$(boot_body "" "" ",\"toolkits\":[{\"toolkit\":\"${skills}\",\"path\":\"/opt/skills\",\"mode\":\"ro\"}]")")"
+  status_is "six seconds later a create naming it is refused" 404 "${status}"
+  status="$(create "$(boot_body "" "" ",\"toolkits\":[{\"toolkit\":\"${harness}\",\"path\":\"/opt/a\"},{\"toolkit\":\"${harness}\",\"path\":\"/opt/b\"}]")")"
+  status_is "one toolkit mounted twice is refused" 400 "${status}"
+  status="$(create "$(boot_body "" "" ",\"toolkits\":$(toolkit_mounts "${harness}"),\"exports\":\"/opt/harness/exports\"")")"
+  status_is "an export path nested under a mount is refused" 400 "${status}"
+
+  acc_note "toolkits: a restore of the startup snapshot"
+  if restored="$(new_sandbox "$(restore_body ",\"toolkits\":$(toolkit_mounts "${harness}"),\"exports\":\"/mnt/exports\"")")"; then
+    acc_expect "a restore mounts the harness as published" "harness data" \
+      "$(guest "${restored}" 'cat /opt/harness/lib/data.txt' | tr -d '\r')"
+    acc_note "toolkits: the 17th export"
+    # A tenant holds five toolkits, and a deletion keeps the image for the sandbox: each kit is
+    # deleted once exported.
+    for (( i = 0; i <= 16; i++ )); do
+      if ! kit="$(publish_toolkit "$(toolkit_url "kit-${i}.tar")" tar)"; then
+        acc_fail "kit-${i} did not publish: $(tail -1 "${report_dir}/toolkits.log" 2>/dev/null)"
+        break
+      fi
+      status="$(export_toolkit "${restored}" "${kit}" "kit-${i}")"
+      if (( i < 16 )); then
+        [[ "${status}" == 200 ]] || acc_fail "export ${i} answered ${status}: $(head -c 300 "${last}")"
+      else
+        status_is "the 17th export is refused" 409 "${status}"
+      fi
+      api DELETE "/v1/toolkits/${kit}" > /dev/null
+    done
+    acc_expect "the guest lists 16 exports" 16 "$(guest "${restored}" 'ls /mnt/exports | wc -l' | tr -d '\r ')"
+    kill_sandbox "${restored}" > /dev/null
+  else
+    acc_fail "a restore with a toolkit mount was not served: $(head -c 300 "${last}")"
+  fi
+  kill_sandbox "${id}" > /dev/null
+  for kit in "${harness}" "${model}" "${skilltar}"; do api DELETE "/v1/toolkits/${kit}" > /dev/null; done
 }
+
+# ---------------------------------------------------------------------------------------------
+# --toolkit-measure: what toolkits cost, as notes.
+
+bench_population() { # <label> <level> [flags...]: one agentrun-bench population of 20, noted
+  local label="$1" level="$2" out="${report_dir}/bench-${1}.json" status
+  shift 2
+  "${bin}/agentrun-bench" --level "${level}" --endpoint "${api_url}" --token-file "${secrets}/tenant-token" \
+    --template acceptance --vcpus "${default_vcpus}" --mem-mib "${default_mem_mib}" --samples 20 --warmup 2 \
+    --output "${out}" "$@" 2>> "${report_dir}/bench.log"
+  status=$?
+  acc_note "MEASURE toolkit measure: ${label} (exit ${status}): $(python3 - "${out}" <<'PY' 2>/dev/null
+import json, sys
+d = json.load(open(sys.argv[1]))
+print("; ".join("%s p50 %d ms p90 %d ms of %d" % (k, v["p50_us"] // 1000, v["p90_us"] // 1000, v["count"])
+                for k, v in d["populations"].items()))
+PY
+)"
+}
+
+egress_footprint() { # the node's egress workers: count, summed RSS and descriptors
+  local pid rss=0 fds=0 n=0 kb
+  for pid in $(ps -eo pid=,args= | grep -F 'agentrund egress' | grep -F "${mount_dir}" | grep -v grep | awk '{ print $1 }'); do
+    kb="$(awk '/^VmRSS:/ { print $2 }' "/proc/${pid}/status" 2>/dev/null)"
+    rss=$(( rss + ${kb:-0} ))
+    fds=$(( fds + $(find "/proc/${pid}/fd" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l) ))
+    n=$(( n + 1 ))
+  done
+  echo "${n} worker(s), RSS ${rss} kB, ${fds} descriptors"
+}
+
+section_toolkit_measure() {
+  acc_note "the toolkit measure"
+  local skill harness id status began k file ids=() i
+  bench_population take warm
+  bench_population snapshot snapshot
+  acc_unported "the take and snapshot populations with a toolkit mount and an export path" \
+    "agentrun-bench sends each toolkit mount as {name}, which the API refuses (it takes toolkit, path and mode), and reads no --export-path"
+  acc_unported "the node phase of a guest's toolkit mounts" \
+    "agentrund records a guest's toolkit mounts inside create_live_mounts, with no phase of their own"
+  local files=()
+  for (( k = 0; k < nodes; k++ )); do
+    node_up "$k" || continue
+    file="${work}/measure-${k}.prom"
+    node_metrics "$k" "${file}" > /dev/null
+    files+=("${file}")
+  done
+  # The nearest the node records: a guest's live, placeholder and toolkit mounts together.
+  acc_note "MEASURE toolkit measure: create_live_mounts $(python3 - "${files[@]}" <<'PY'
+import re, sys
+total, count = 0.0, 0
+for path in sys.argv[1:]:
+    for line in open(path):
+        m = re.match(r'agentrun_phase_duration_seconds_(sum|count)\{[^}]*phase="create_live_mounts"[^}]*\}\s+(\S+)', line)
+        if m and m.group(1) == "sum":
+            total += float(m.group(2))
+        elif m:
+            count += int(float(m.group(2)))
+print("averages %.1f ms over %d" % (total * 1000 / count, count) if count else "was never recorded")
+PY
+)"
+
+  skill="$(publish_toolkit "$(toolkit_url skill.tar)" tar)" || { acc_fail "the measured toolkit did not publish"; return; }
+  harness="$(publish_toolkit "$(toolkit_url harness.tar.gz)" tar.gz)" || { acc_fail "the exported toolkit did not publish"; return; }
+  if id="$(new_sandbox "$(boot_body "" "" ",\"toolkits\":[{\"toolkit\":\"${skill}\",\"path\":\"/opt/skill\",\"mode\":\"ro\"}],\"exports\":\"/mnt/exports\"")")"; then
+    began="$(acc_now_ms)"
+    status="$(export_toolkit "${id}" "${harness}" harness)"
+    acc_note "MEASURE toolkit measure: an export call answered ${status} in $(( $(acc_now_ms) - began )) ms"
+    began="$(acc_now_ms)"
+    status="$(export_toolkit "${id}" "${harness}" harness)"
+    acc_note "MEASURE toolkit measure: the same export again answered ${status} in $(( $(acc_now_ms) - began )) ms"
+    guest_put "${id}" /root/toolkit-guest-measure.py scripts/toolkit-guest-measure.py > /dev/null
+    guest "${id}" 'python3 /root/toolkit-guest-measure.py --toolkit /opt/skill --export /mnt/exports' | tr -d '\r' \
+      > "${report_dir}/toolkit-guest-measure.json"
+    acc_note "MEASURE toolkit measure: in the guest $(python3 - "${report_dir}/toolkit-guest-measure.json" <<'PY' 2>/dev/null
+import json, sys
+d = json.load(open(sys.argv[1]))
+loads = "; ".join("%s %d files %.3f s" % (l["name"], l["files"], l["secs"]) for l in d["loads"])
+nfs = "; ".join("%s %s x%d rtt %.2f ms exe %.2f ms" % (mount, op, v["count"], v["mean_rtt_ms"], v["mean_execute_ms"])
+                for mount, ops in d["nfs"].items() for op, v in ops.items())
+m = d["mounts"]
+print("%s; NFS %s; mount(2) medians nfs %s ms bind %s ms overlay %s ms" % (loads, nfs, m["nfs_ms"], m["bind_ms"], m["overlay_ms"]))
+PY
+) (toolkit-guest-measure.json)"
+    kill_sandbox "${id}" > /dev/null
+  else
+    acc_fail "the measured guest was not served: $(head -c 300 "${last}")"
+  fi
+
+  acc_note "MEASURE toolkit measure: egress workers with no sandbox of the drill: $(egress_footprint)"
+  for (( i = 0; i < 8; i++ )); do id="$(new_sandbox "$(boot_body)")" && ids+=("${id}"); done
+  acc_note "MEASURE toolkit measure: egress workers with ${#ids[@]} plain sandboxes: $(egress_footprint)"
+  for (( i = 0; i < 8; i++ )); do
+    id="$(new_sandbox "$(boot_body "" "" ",\"toolkits\":[{\"toolkit\":\"${skill}\",\"path\":\"/opt/skill\",\"mode\":\"ro\"}]")")" && ids+=("${id}")
+  done
+  acc_note "MEASURE toolkit measure: egress workers with ${#ids[@]} sandboxes, eight of them mounting: $(egress_footprint)"
+  for id in "${ids[@]}"; do kill_sandbox "${id}" > /dev/null; done
+  for id in "${skill}" "${harness}"; do api DELETE "/v1/toolkits/${id}" > /dev/null; done
+}
+
+# ---------------------------------------------------------------------------------------------
+# Archives, anchors and resends: what the races and the store drill share.
+
+replica_url() { if [[ "$1" == 2 ]]; then echo "${api2_url}"; else echo "${api_url}"; fi; }
+
+life_retried() { # <replica 1|2> <out> <method> <path> [body]: prints the last status
+  # One request, resent under its own key while the answer is 000/502/503/504. A replica that went
+  # away answers nothing, so each resend goes to the other replica when there are two.
+  local replica="$1" out="$2" method="$3" path="$4" body="${5-}" key status deadline
+  key="life-$(acc_now_ms)-${RANDOM}${RANDOM}"
+  deadline=$(( $(acc_now_ms) + ${LIFE_SECS:-180} * 1000 ))
+  while true; do
+    status="$(MC_KEY="${key}" mc_http "${out}" "${method}" "$(replica_url "${replica}")${path}" \
+      "${secrets}/tenant-token" "${body}")"
+    [[ "${status}" =~ ^(000|502|503|504)$ ]] || break
+    (( $(acc_now_ms) >= deadline )) && break
+    (( api_replicas )) && replica=$(( 3 - replica ))
+    sleep 0.5
+  done
+  echo "${status}"
+}
+
+anchor_state_is() { anchor "$1" > /dev/null; [[ "$(jv "${last}" state)" == "$2" ]]; }
+anchor_summary() { # <id>: "<state> <tenancy>"
+  anchor "$1" > /dev/null
+  echo "$(jv "${last}" state) $(jv "${last}" tenancy)"
+}
+running_on_one() { [[ "$(nodes_running "$1")" == 1 ]]; }
+running_on_none() { [[ "$(nodes_running "$1")" == 0 ]]; }
+running_count_is() { [[ "$(running_count)" == "$1" ]]; }
+
+archived_sandbox() { # prints the ID of a fresh sandbox whose archive committed
+  local id
+  id="$(new_sandbox "$(boot_body)")" || return 1
+  pause "${id}" '{"retention":"archived"}' > /dev/null
+  if ! mc_until 120 anchor_state_is "${id}" archived; then
+    echo "the archive of ${id} did not commit" >> "${report_dir}/creates.log"
+    return 1
+  fi
+  echo "${id}"
+}
+
+write_anchor_watcher() {
+  cat > "${work}/anchor_watcher.py" <<'PY'
+"""Polls a sandbox's anchor every 20 ms and SIGKILLs processes the instant it names a node.
+
+Each pair is <node id>=<pid>,<pid>: the processes of the node the anchor names; the node id `*`
+names processes killed whichever node the anchor names."""
+import json, os, signal, sys, time, urllib.request
+
+store, token_file, sandbox, ready = sys.argv[1:5]
+pairs = dict(p.split("=", 1) for p in sys.argv[5:])
+token = open(token_file).read().strip()
+
+
+def read():
+    request = urllib.request.Request(f"{store}/internal/v1/anchors/{sandbox}")
+    request.add_header("Authorization", f"Bearer {token}")
+    try:
+        with urllib.request.urlopen(request, timeout=2) as answer:
+            return json.loads(answer.read())
+    except Exception:
+        return None
+
+
+def named(value):
+    if isinstance(value, dict):
+        for v in value.values():
+            yield from named(v)
+    elif isinstance(value, list):
+        for v in value:
+            yield from named(v)
+    elif isinstance(value, str) and value in pairs:
+        yield value
+
+
+baseline = read()
+open(ready, "w").close()
+deadline = time.time() + 180
+while time.time() < deadline:
+    doc = read()
+    if doc is not None and doc != baseline:
+        nodes = [n for part in ("owner", "pending") for n in named(doc.get(part))]
+        if nodes:
+            victims = pairs.get("*") or pairs[nodes[0]]
+            for pid in victims.split(","):
+                if pid.isdigit():
+                    try:
+                        os.kill(int(pid), signal.SIGKILL)
+                    except OSError:
+                        pass
+            print(f"killed {nodes[0]} {time.time():.3f}", flush=True)
+            sys.exit(0)
+    time.sleep(0.02)
+print("the anchor named no node", flush=True)
+sys.exit(1)
+PY
+}
+
+# ---------------------------------------------------------------------------------------------
+# --lifecycle-drills: races across two replicas and two nodes.
+
+race_kill_at_anchor() { # <label> <node|api-server>: an archived resume whose target is killed
+  local label="$1" what="$2" id k status victim ready watcher pairs=()
+  if ! id="$(archived_sandbox)"; then
+    acc_fail "${label}: no sandbox archived: $(tail -1 "${report_dir}/creates.log" 2>/dev/null)"
+    return
+  fi
+  for (( k = 0; k < nodes; k++ )); do
+    if [[ "${what}" == node ]]; then
+      pairs+=("${node_ids[k]}=$(pid_of "$(node_stem "$k")"),$(pid_of "$(node_stem "$k")-remote")")
+    else
+      pairs+=("${node_ids[k]}=")
+    fi
+  done
+  # The replica the resume goes to first is the one that writes the anchor.
+  [[ "${what}" == node ]] || pairs+=("*=$(pid_of api-server)")
+  write_anchor_watcher
+  ready="${work}/anchor-watcher.ready"
+  rm -f "${ready}"
+  python3 "${work}/anchor_watcher.py" "${store_url}" "${secrets}/store-token" "${id}" "${ready}" "${pairs[@]}" \
+    > "${work}/anchor-watcher.out" 2>> "${report_dir}/anchor-watcher.log" &
+  watcher=$!
+  mc_until_fast 10 test -f "${ready}"
+  status="$(life_retried 1 "${work}/race.json" POST "/v1/sandboxes/${id}:resume" '{}')"
+  if wait "${watcher}"; then
+    victim="$(awk '{ print $2 }' "${work}/anchor-watcher.out")"
+    acc_note "${label}: the ${what} was killed the instant the anchor named ${victim}"
+  else
+    acc_fail "${label}: the anchor named no node while the resume ran"
+  fi
+  status_is "${label}: the retried resume answers 200" 200 "${status}"
+  mc_until 60 running_on_one "${id}"
+  acc_expect "${label}: one node runs it" 1 "$(nodes_running "${id}")"
+  acc_expect "${label}: its anchor is active at tenancy 1" "active 1" "$(anchor_summary "${id}")"
+  if [[ "${what}" == node ]]; then
+    k="$(node_index_of_id "${victim:-}")"
+    if [[ -n "${k}" ]]; then
+      acc_close_backings "$(node_run "$k")"
+      start_remote "$k"
+      start_control "$k"
+    fi
+  else
+    start_api 1
+  fi
+  kill_sandbox "${id}" > /dev/null
+}
+
+section_lifecycle_races() {
+  acc_note "lifecycle races: two replicas, ${nodes} nodes"
+  local id status a b pid_a pid_b before answered resumer creator k
+
+  acc_note "two resumes of one archive, one on each replica at once"
+  if id="$(archived_sandbox)"; then
+    life_retried 1 "${work}/race-1.json" POST "/v1/sandboxes/${id}:resume" '{}' > "${work}/race-1.status" &
+    pid_a=$!
+    life_retried 2 "${work}/race-2.json" POST "/v1/sandboxes/${id}:resume" '{}' > "${work}/race-2.status" &
+    pid_b=$!
+    wait "${pid_a}" "${pid_b}"
+    a="$(cat "${work}/race-1.status")"
+    b="$(cat "${work}/race-2.status")"
+    if [[ "${a}" == 200 || "${b}" == 200 ]]; then
+      acc_pass "one of two resumes at once answers 200 (${a} ${b})"
+    else
+      acc_fail "neither of two resumes at once answered 200 (${a} ${b})"
+    fi
+    mc_until 60 running_on_one "${id}"
+    acc_expect "exactly one node runs it" 1 "$(nodes_running "${id}")"
+    acc_expect "its anchor is active at tenancy 1" "active 1" "$(anchor_summary "${id}")"
+    kill_sandbox "${id}" > /dev/null
+  else
+    acc_fail "two resumes at once: no sandbox archived"
+  fi
+
+  acc_note "an archived pause and a kill right after"
+  if id="$(new_sandbox "$(boot_body)")"; then
+    pause "${id}" '{"retention":"archived"}' > /dev/null
+    status="$(life_retried 1 "${work}/life.json" DELETE "/v1/sandboxes/${id}")"
+    status_is "a kill right after an archived pause answers 200" 200 "${status}"
+    status="$(sandbox_get "${id}")"
+    status_is "the public read of the killed sandbox answers 410" 410 "${status}"
+    status="$(resume "${id}")"
+    status_is "a resume of it answers 410" 410 "${status}"
+    if mc_until 30 running_on_none "${id}"; then acc_pass "nothing runs it"; else acc_fail "$(nodes_running "${id}") node(s) run a killed sandbox"; fi
+  else
+    acc_fail "an archived pause and a kill: the create was not served"
+  fi
+
+  acc_note "a kill while a restore on the other replica is pending"
+  if id="$(archived_sandbox)"; then
+    life_retried 2 "${work}/restore.json" POST "/v1/sandboxes/${id}:resume" '{}' > "${work}/restore.status" &
+    resumer=$!
+    # Well inside the restore, which reads the archive back before the guest runs.
+    sleep 0.2
+    status="$(life_retried 1 "${work}/life.json" DELETE "/v1/sandboxes/${id}")"
+    wait "${resumer}"
+    status_is "a kill while a restore is pending answers 200" 200 "${status}"
+    acc_note "the pending restore answered $(cat "${work}/restore.status")"
+    status="$(sandbox_get "${id}")"
+    status_is "the public read answers 410" 410 "${status}"
+    acc_expect "its anchor is the tombstone" deleted "$(anchor "${id}" > /dev/null; field state)"
+    if mc_until 30 running_on_none "${id}"; then acc_pass "nothing runs it within 30 s"; else acc_fail "$(nodes_running "${id}") node(s) run it 30 s after the kill"; fi
+  else
+    acc_fail "a kill while a restore is pending: no sandbox archived"
+  fi
+
+  race_kill_at_anchor "a resume whose target node is killed" node
+  race_kill_at_anchor "a resume whose API server is killed" api-server
+
+  acc_note "an archived sandbox in the list"
+  if id="$(archived_sandbox)"; then
+    api GET "/v1/sandboxes?limit=1000" > /dev/null
+    # An archived sandbox is paused, marked archived.
+    acc_expect "the list names it paused and archived" "paused true" \
+      "$(jpy "${last}" "[s['state'] + ' ' + str(s.get('archived')).lower() for s in d['sandboxes'] if s['sandbox_id'] == '${id}'][0]")"
+    acc_expect "the list read every anchor" false "$(field anchors_unread)"
+    stop_store
+    status="$(api GET "/v1/sandboxes?limit=1000")"
+    status_is "with the store stopped the list still answers" 200 "${status}"
+    acc_expect "it says it read no anchor" true "$(field anchors_unread)"
+    start_store
+    kill_sandbox "${id}" > /dev/null
+  else
+    acc_fail "an archived sandbox in the list: no sandbox archived"
+  fi
+
+  acc_note "a create whose caller gives up after 0.05 s"
+  before="$(running_count)"
+  status="$(MC_TIMEOUT=0.05 create "$(boot_body)" "${work}/gave-up.json")"
+  answered=0
+  [[ "${status}" == 201 ]] && answered=1
+  # A create is not idempotent: every attempt has an ID of its own, and one whose caller left ends
+  # at its node. Long enough for the create to land and end before the count is believed.
+  sleep 20
+  mc_until 120 running_count_is $(( before + answered ))
+  sleep 10
+  acc_expect "the running count ends at ${before} + ${answered} (the create answered ${status})" \
+    $(( before + answered )) "$(running_count)"
+  (( answered )) && kill_sandbox "$(jv "${work}/gave-up.json" sandbox_id)" > /dev/null
+
+  acc_note "a create across a restart of every node's control process"
+  before="$(running_count)"
+  create "$(boot_body)" "${work}/across.json" > "${work}/across.status" &
+  creator=$!
+  sleep 0.3
+  for (( k = 0; k < nodes; k++ )); do stop_control "$k"; done
+  for (( k = 0; k < nodes; k++ )); do start_control "$k"; done
+  wait "${creator}"
+  status="$(cat "${work}/across.status")"
+  answered=0
+  [[ "${status}" == 201 ]] && answered=1
+  mc_until 120 running_count_is $(( before + answered ))
+  acc_expect "the running count is ${before} + ${answered} (the create answered ${status})" \
+    $(( before + answered )) "$(running_count)"
+  if (( answered )); then
+    id="$(jv "${work}/across.json" sandbox_id)"
+    mc_until 60 running_on_one "${id}"
+    acc_expect "one node runs the answered create" 1 "$(nodes_running "${id}")"
+    kill_sandbox "${id}" > /dev/null
+  fi
+}
+
+# ---------------------------------------------------------------------------------------------
+# --store-drill: the database stops, a store replica dies in a burst, the database fails over.
+
+pg_run() { # <what> <command>: one of the operator's PostgreSQL commands
+  if bash -c "$2" >> "${report_dir}/postgres-commands.log" 2>&1; then
+    acc_note "${1}"
+    return 0
+  fi
+  acc_fail "${1}: the command failed: $(tail -2 "${report_dir}/postgres-commands.log" | tr '\n' ' ')"
+  return 1
+}
+
+store_read_status() { registry_snapshot; }
+store_refuses_retryably() {
+  [[ "$(store_read_status)" == 503 ]] \
+    && [[ "$(jpy "${last}" 'd.get("retryable", (d.get("error") or {}).get("retryable")) if isinstance(d, dict) else None')" == true ]]
+}
+store_reads() { [[ "$(store_read_status)" == 200 ]]; }
+
+start_store_replica() { # <a|b>: one store replica again, behind the TCP proxy
+  local which="$1" port="${store_a_port}" args=()
+  [[ "${which}" == b ]] && port="${store_b_port}"
+  mapfile -t args < <(store_args "${port}")
+  acc_start "store-${which}" "${report_dir}/store-${which}.log" env RUST_LOG=agentrun=info,warn \
+    "${bin}/agentrun-store" "${args[@]}"
+  acc_wait_port "${port}" "store-${which}" 120 || acc_fail "store-${which} did not listen again"
+}
+
+section_store_drill() {
+  acc_note "the store drill: PostgreSQL, two store replicas behind the TCP proxy"
+  local running fresh status ids=() resumes=() kills=() pids=() i id
+
+  acc_note "the database stops"
+  running="$(new_sandbox "$(boot_body)")" || acc_fail "the store drill's first create was not served"
+  if pg_run "the database is stopped" "${pg_stop}"; then
+    if mc_until 60 store_refuses_retryably; then
+      acc_pass "a store read answers a retryable 503"
+    else
+      acc_fail "a store read with the database down answers $(store_read_status): $(head -c 300 "${last}")"
+    fi
+    if [[ -n "${running}" ]]; then
+      acc_expect "a running sandbox runs on" alive "$(guest "${running}" 'echo alive' | tr -d '\r')"
+    fi
+    if fresh="$(new_sandbox "$(boot_body)")"; then
+      acc_pass "a create goes on with the database down"
+      # It never moved, so its node's word ends it.
+      status="$(kill_sandbox "${fresh}")"
+      status_is "a kill of a sandbox that never moved answers 200" 200 "${status}"
+      status="$(sandbox_get "${fresh}")"
+      status_is "it reads 410" 410 "${status}"
+    else
+      acc_fail "no create is served with the database down: $(head -c 300 "${last}")"
+    fi
+  fi
+  pg_run "the database is started" "${pg_start}"
+  if mc_until 120 store_reads; then acc_pass "the store answers within 120 s of the database's start"; else acc_fail "the store does not answer 120 s after the database started"; fi
+  if [[ -n "${running}" ]]; then
+    pause "${running}" '{"retention":"archived"}' > /dev/null
+    if mc_until 120 anchor_state_is "${running}" archived; then acc_pass "an archive commits"; else acc_fail "no archive commits after the database came back"; fi
+    kill_sandbox "${running}" > /dev/null
+  fi
+
+  acc_note "a store replica is killed 0.2 s into a burst of resumes and kills"
+  for (( i = 0; i < 6; i++ )); do
+    id="$(archived_sandbox)" && ids+=("${id}")
+  done
+  if (( ${#ids[@]} == 6 )); then
+    resumes=("${ids[@]:0:3}")
+    kills=("${ids[@]:3:3}")
+    for i in 0 1 2; do
+      life_retried 1 "${work}/burst-resume-${i}.json" POST "/v1/sandboxes/${resumes[i]}:resume" '{}' \
+        > "${work}/burst-resume-${i}.status" &
+      pids+=($!)
+      life_retried 1 "${work}/burst-kill-${i}.json" DELETE "/v1/sandboxes/${kills[i]}" > "${work}/burst-kill-${i}.status" &
+      pids+=($!)
+    done
+    sleep 0.2
+    # The proxy hands each connection to the first replica that accepts: store-a carries the burst.
+    kill -KILL "$(pid_of store-a)" 2>/dev/null
+    wait "${pids[@]}"
+    for i in 0 1 2; do
+      status_is "a resume in the burst answers 200" 200 "$(cat "${work}/burst-resume-${i}.status")"
+      # Applied once: a resume applied twice would have moved it twice.
+      mc_until 60 running_on_one "${resumes[i]}"
+      acc_expect "it is active at tenancy 1" "active 1" "$(anchor_summary "${resumes[i]}")"
+      status_is "a kill in the burst answers 200" 200 "$(cat "${work}/burst-kill-${i}.status")"
+      acc_expect "its anchor is deleted" deleted "$(anchor "${kills[i]}" > /dev/null; field state)"
+    done
+    if store_reads; then acc_pass "the surviving store replica serves"; else acc_fail "the surviving store replica answers $(store_read_status)"; fi
+    for id in "${resumes[@]}"; do kill_sandbox "${id}" > /dev/null; done
+  else
+    acc_fail "the burst: only ${#ids[@]} of 6 sandboxes archived"
+    for id in "${ids[@]}"; do kill_sandbox "${id}" > /dev/null; done
+  fi
+  acc_alive store-a || start_store_replica a
+
+  acc_note "a failover right after a tombstone commits"
+  if [[ -z "${pg_failover}" ]]; then
+    acc_note "SKIP a failover right after a tombstone: no --postgres-failover command"
+    return
+  fi
+  # Only an anchored sandbox leaves a tombstone: one that archived.
+  if id="$(archived_sandbox)"; then
+    status="$(kill_sandbox "${id}")"
+    status_is "the kill answers 200" 200 "${status}"
+    acc_expect "the tombstone committed" deleted "$(anchor "${id}" > /dev/null; field state)"
+    pg_run "the database fails over" "${pg_failover}"
+    if mc_until 120 store_reads; then acc_pass "the store answers within 120 s of the failover"; else acc_fail "the store does not answer 120 s after the failover"; fi
+    acc_expect "the tombstone survives the failover" deleted "$(anchor "${id}" > /dev/null; field state)"
+    status="$(sandbox_get "${id}")"
+    status_is "the sandbox stays 410" 410 "${status}"
+  else
+    acc_fail "the failover: no sandbox archived"
+  fi
+}
+
+# ---------------------------------------------------------------------------------------------
+# --replicas: a second replica on its local bucket and its boot snapshot, bearer rotation,
+# tenants appended, the admin worker across Redis, and a reset from scratch.
+
+api_log_count() { # <replica> <fixed text>: how many lines of the replica's log hold it
+  acc_log_plain "$(api_log "$1")" 2>/dev/null | grep -cF -- "$2"
+}
+start_api_bare() { # <replica>: as start_api, but its readiness is the caller's to judge
+  local replica="$1" name=api-server f="${config_dir}/api-server.toml" port="${api_port}"
+  if [[ "${replica}" == 2 ]]; then name=api-server-2; f="${config_dir}/api-server-2.toml"; port="${api2_port}"; fi
+  acc_start "${name}" "$(api_log "${replica}")" env RUST_LOG=agentrun=info,agentrun_cp_api::migration=debug,warn \
+    "${bin}/agentrun-api-server" --config "${f}"
+  acc_wait_port "${port}" "${name}" 120
+}
+reload_replica() { # <replica> <reloads before>: SIGHUP, then the replica's log says it reloaded
+  local name=api-server
+  [[ "$1" == 2 ]] && name=api-server-2
+  acc_reload "${name}"
+  mc_until 20 eval "(( \$(api_log_count $1 reloaded) > $2 ))"
+}
+tenant_status() { # <replica> <token file>: what the replica answers the bearer on the list
+  mc_http "${work}/tenant-check.json" GET "$(replica_url "$1")/v1/sandboxes?limit=1" "$2"
+}
+create_on() { # <replica> [token file]: one create through a replica; prints the status, the answer in ${last}
+  mc_http "${last}" POST "$(replica_url "$1")/v1/sandboxes" "${2:-${secrets}/tenant-token}" "$(boot_body)"
+}
+admin_reconciles() { # the admin worker's quota reconciles counted since it started
+  mc_http "${work}/admin.prom" GET "http://127.0.0.1:${admin_metrics_port}/metrics" - > /dev/null
+  metric_value "${work}/admin.prom" agentrun_admin_quota_reconciles_total
+}
+reconciled() { local n; n="$(admin_reconciles)"; [[ "${n}" =~ ^[0-9]+$ ]] && (( n > 0 )); }
+quota_used() { redis-cli -p "${redis_port}" HGET "${redis_prefix}:quota:${tenant_id}" used 2>/dev/null | tr -d '\r'; }
+quota_matches_live() { [[ "$(quota_used)" == "$(running_count)" ]]; }
+boot_snapshot_names() { # <file> <tenant name>: the boot snapshot holds the tenant
+  [[ "$(jpy "$1" "any(t.get('name') == '$2' for t in d['tenants'])")" == true ]]
+}
+api_ready() { # <replica>
+  local port="${api_port}"
+  [[ "$1" == 2 ]] && port="${api2_port}"
+  [[ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 "http://127.0.0.1:${port}/readyz" 2>/dev/null)" == 200 ]]
+}
+tenant_status_is() { [[ "$(tenant_status "$1" "$2")" == "$3" ]]; } # <replica> <token file> <status>
+
+section_replicas() {
+  acc_note "replicas: the second replica's local bucket and boot snapshot"
+  local id first_guest="" status reloads_1 reloads_2 old_token extra began k f boot
+  local -a ids=()
+
+  stop_api 2
+  stop_redis
+  # Its readiness is a step of its own: a replica that cannot start without Redis fails it here.
+  start_api_bare 2 && mc_until 120 api_ready 2 || acc_fail "the second replica is not ready with Redis stopped"
+  status="$(create_on 2)"
+  status_is "a replica started with Redis stopped serves a create on its local bucket" 201 "${status}"
+  first_guest="$(field sandbox_id)"
+  [[ -n "${first_guest}" ]] && ids+=("${first_guest}")
+  start_redis
+
+  # The replica writes its boot snapshot every two seconds; one taken before the store stops is
+  # what it boots from.
+  mc_until 30 test -s "${mount_dir}/api-boot-2.json" || acc_fail "the second replica wrote no boot snapshot"
+  stop_api 2
+  stop_store
+  if start_api_bare 2 && mc_until 60 eval "(( \$(api_log_count 2 'the replica boots from its boot snapshot') > 0 ))"; then
+    acc_pass "with the store stopped, the replica boots from its boot snapshot"
+  else
+    acc_fail "the replica logged no boot from its boot snapshot: $(acc_log_plain "$(api_log 2)" | tail -2 | tr '\n' ' ')"
+  fi
+  if mc_until 60 eval "[[ \"\$(create_on 2)\" == 201 ]]"; then
+    id="$(field sandbox_id)"
+    ids+=("${id}")
+    acc_pass "it serves a create, which reads no store"
+    status="$(mc_http "${last}" GET "${api_url}/v1/sandboxes/${id}" "${secrets}/tenant-token")"
+    status_is "the other replica reads that sandbox from its node's facts" 200 "${status}"
+  else
+    acc_fail "the replica booted from its snapshot serves no create: $(head -c 300 "${last}")"
+  fi
+  start_store
+  mc_until 120 api_ready 2 || acc_fail "the second replica is not ready once the store is back"
+
+  acc_note "replicas: a tenant bearer rotated on disk"
+  old_token="${work}/tenant-token.old"
+  cp "${secrets}/tenant-token" "${old_token}"
+  acc_secret "${secrets}/tenant-token"
+  reloads_1="$(api_log_count 1 reloaded)"
+  reloads_2="$(api_log_count 2 reloaded)"
+  check "the first replica reloads on SIGHUP" reload_replica 1 "${reloads_1}"
+  check "the second replica reloads on SIGHUP" reload_replica 2 "${reloads_2}"
+  for k in 1 2; do
+    status_is "replica ${k} refuses the old bearer" 401 "$(tenant_status "${k}" "${old_token}")"
+    status_is "replica ${k} takes the new bearer" 200 "$(tenant_status "${k}" "${secrets}/tenant-token")"
+  done
+
+  acc_note "replicas: a tenant appended to both files"
+  extra="${tenant}-extra"
+  acc_secret "${secrets}/tenant-extra-token"
+  for k in 1 2; do
+    status_is "replica ${k} refuses the tenant before it is in its file" 401 "$(tenant_status "${k}" "${secrets}/tenant-extra-token")"
+  done
+  for f in "${config_dir}/api-server.toml" "${config_dir}/api-server-2.toml"; do
+    printf '\n[[tenants]]\nname = "%s"\nauth_epoch = 1\nrevoked = false\ntoken_file = "%s"\narchive_target = "object_storage"\nmax_running_sandboxes = 16\n' \
+      "${extra}" "${secrets}/tenant-extra-token" >> "${f}"
+    acc_toml_valid "${f}" || acc_fail "${f} does not parse with the appended tenant"
+  done
+  reloads_1="$(api_log_count 1 reloaded)"
+  reloads_2="$(api_log_count 2 reloaded)"
+  check "the first replica reloads with the appended tenant" reload_replica 1 "${reloads_1}"
+  check "the second replica reloads with the appended tenant" reload_replica 2 "${reloads_2}"
+  for k in 1 2; do
+    # The reload registers the tenant with the store; its policy arrives with the next poll.
+    mc_until 30 tenant_status_is "${k}" "${secrets}/tenant-extra-token" 200
+    status_is "replica ${k} serves the appended tenant" 200 "$(tenant_status "${k}" "${secrets}/tenant-extra-token")"
+    status="$(create_on "${k}" "${secrets}/tenant-extra-token")"
+    status_is "replica ${k} places the appended tenant's create" 201 "${status}"
+    id="$(field sandbox_id)"
+    [[ -n "${id}" ]] && mc_http "${work}/extra-kill.json" DELETE "$(replica_url "${k}")/v1/sandboxes/${id}" \
+      "${secrets}/tenant-extra-token" > /dev/null
+  done
+  for k in 1 2; do
+    boot="${mount_dir}/api-boot.json"
+    [[ "${k}" == 2 ]] && boot="${mount_dir}/api-boot-2.json"
+    if mc_until 20 boot_snapshot_names "${boot}" "${extra}"; then
+      acc_pass "replica ${k}'s boot snapshot holds the appended tenant"
+    else
+      acc_fail "replica ${k}'s boot snapshot does not hold ${extra}"
+    fi
+  done
+
+  acc_note "replicas: the admin worker restarted with Redis stopped"
+  stop_admin
+  stop_redis
+  start_admin
+  sleep 10
+  if acc_alive admin; then acc_pass "the admin worker keeps running with Redis stopped"; else acc_fail "the admin worker ended with Redis stopped: $(acc_log_plain "${report_dir}/admin.log" | tail -2 | tr '\n' ' ')"; fi
+  start_redis
+  if mc_until 60 reconciled; then
+    acc_pass "it reconciles quota once Redis returns (agentrun_admin_quota_reconciles_total $(admin_reconciles))"
+  else
+    acc_fail "agentrun_admin_quota_reconciles_total is $(admin_reconciles) a minute after Redis returned"
+  fi
+
+  acc_note "replicas: a reset from scratch"
+  stop_admin
+  stop_api 1
+  stop_api 2
+  redis-cli -p "${redis_port}" FLUSHALL > /dev/null || acc_fail "redis-cli FLUSHALL failed"
+  began="$(acc_now_ms)"
+  start_api 1
+  start_api 2
+  start_admin
+  for k in 1 2; do
+    if mc_until 120 eval "[[ \"\$(create_on ${k})\" == 201 ]]"; then
+      ids+=("$(field sandbox_id)")
+      acc_note "LATENCY replicas reset: a create through replica ${k} $(( $(acc_now_ms) - began )) ms after the reset"
+    else
+      acc_fail "no create through replica ${k} within two minutes of the reset: $(head -c 300 "${last}")"
+    fi
+  done
+  if [[ -n "${first_guest}" ]]; then
+    k="$(owner_index "${first_guest}")"
+    if mc_until 120 eval "upgraded '${k:-0}' '${first_guest}' \"\$(mint_connect '${first_guest}')\""; then
+      acc_note "LATENCY replicas reset: an agent connection to the first guest $(( $(acc_now_ms) - began )) ms after the reset"
+    else
+      acc_fail "no agent connection to the first guest within two minutes of the reset"
+    fi
+  fi
+  if mc_until 120 quota_matches_live; then
+    acc_note "LATENCY replicas reset: the tenant's quota equals its $(running_count) live sandboxes $(( $(acc_now_ms) - began )) ms after the reset"
+  else
+    acc_fail "the tenant's quota reads $(quota_used) against $(running_count) live sandboxes two minutes after the reset"
+  fi
+  for id in "${ids[@]}"; do kill_sandbox "${id}" > /dev/null; done
+}
+
+# ---------------------------------------------------------------------------------------------
+# After --warm: a second tools release, a node joining warmed, and the toolkit measures.
+
+tools_pool() { echo "$(node_data_dir "$1")/tools"; } # <index>: the node's tools images, <hex>.img
+node_up() { [[ -f "$(pid_file_of "$(node_stem "$1")")" ]] && acc_alive "$(node_stem "$1")"; }
+metric_or_zero() { local v; v="$(metric_value "$@")"; echo "${v:-0}"; } # as metric_value, 0 when absent
+
+holding() { # <image>: processes (not agentrund or python) holding an open file equal to the image
+  python3 - "$1" "${mount_dir}" <<'PY'
+import hashlib, os, sys
+image, mount = sys.argv[1], os.path.realpath(sys.argv[2])
+size = os.path.getsize(image)
+
+
+def digest(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+want, known, count = digest(image), {}, 0
+for pid in filter(str.isdigit, os.listdir("/proc")):
+    try:
+        comm = open(f"/proc/{pid}/comm").read().strip()
+        fds = os.listdir(f"/proc/{pid}/fd")
+    except OSError:
+        continue
+    if comm.startswith("agentrund") or comm.startswith("python"):
+        continue
+    for fd in fds:
+        try:
+            target = os.readlink(f"/proc/{pid}/fd/{fd}")
+            if not target.startswith(mount + "/") or not os.path.isfile(target) or os.path.getsize(target) != size:
+                continue
+            if target not in known:
+                known[target] = digest(target)
+        except OSError:
+            continue
+        if known[target] == want:
+            count += 1
+            break
+print(count)
+PY
+}
+
+pool_inodes() { # every live node's tools images, "<path> <inode>" a line
+  local k
+  for (( k = 0; k < nodes; k++ )); do
+    node_up "$k" || continue
+    find "$(tools_pool "$k")" -maxdepth 1 -name '*.img' -printf '%p %i\n' 2>/dev/null
+  done | sort
+}
+
+boot_version() { # <template ref>: a boot of it; prints the sandbox ID once it runs
+  local id
+  id="$(new_sandbox "{\"source\":{\"kind\":\"boot\",\"template\":\"$1\",\"vcpus\":${default_vcpus},\"mem_mib\":${default_mem_mib}}}")" || return 1
+  wait_state "${id}" running 120 || { echo "${id} of $1 did not run" >> "${report_dir}/creates.log"; return 1; }
+  echo "${id}"
+}
+
+section_tools_release() {
+  acc_note "a second tools release"
+  local base copy second sum ref="${tenant_id}/tools-rel" status k id v1="" v2="" before after
+  # The first drive plus 2 MiB of zeros: the same files under another digest.
+  base="$(basename "${tools}")"
+  copy="${work}/second-${base}"
+  cp --reflink=auto "${tools}" "${copy}" && chmod u+w "${copy}" && truncate -s +2M "${copy}"
+  sum="$(sha256sum "${copy}" | cut -d' ' -f1)"
+  sed "s/^tools_sha256=.*/tools_sha256=${sum}/" "${tools}.manifest" > "${copy}.manifest"
+  register_pushed tools-rel || return
+  acc_expect "a version registered before the second release pins the first" cell-tools "$(field tools_release)"
+  v1="$(field version)"
+  acc_stage_tools "${copy}" "${mount_dir}" || { acc_fail "the second tools drive was not staged"; return; }
+  second="${ACC_TOOLS}"
+  acc_tools_release "${bin}" "${origin_toml}" "${store_url}" "${secrets}/store-admin-token" cell-tools-2
+  ACC_TOOLS="${tools}"
+  register_pushed tools-rel || return
+  acc_expect "the same registration again pins the second release" cell-tools-2 "$(field tools_release)"
+  v2="$(field version)"
+  acc_expect "it is the next version" "$(( v1 + 1 ))" "${v2}"
+  acc_unported "every node holds a newly activated tools release by the push" \
+    "agentrund keeps only the templates of a target push and drops its tools images; its pool fills only when a pinned template starts or is pulled"
+
+  if id="$(boot_version "${ref}@${v1}")"; then
+    acc_expect "a boot of version ${v1} runs no guest on the second drive" 0 "$(holding "${second}")"
+    kill_sandbox "${id}" > /dev/null
+  else
+    acc_fail "a boot of ${ref}@${v1} did not run: $(tail -1 "${report_dir}/creates.log")"
+  fi
+  if id="$(boot_version "${ref}@${v2}")"; then
+    acc_expect "a boot of version ${v2} runs one guest on the second drive" 1 "$(holding "${second}")"
+    kill_sandbox "${id}" > /dev/null
+  else
+    acc_fail "a boot of ${ref}@${v2} did not run: $(tail -1 "${report_dir}/creates.log")"
+  fi
+
+  acc_note "every node restarted with the control plane down"
+  before="$(pool_inodes)"
+  stop_admin
+  stop_api 1
+  (( api_replicas )) && stop_api 2
+  stop_store
+  for (( k = 0; k < nodes; k++ )); do
+    node_up "$k" || continue
+    stop_control "$k"
+    start_control "$k"
+  done
+  restart_control_plane
+  if id="$(boot_version "${ref}@${v2}")"; then
+    acc_pass "a boot of version ${v2} runs after the restart"
+    kill_sandbox "${id}" > /dev/null
+  else
+    acc_fail "a boot of version ${v2} did not run after the restart: $(tail -1 "${report_dir}/creates.log")"
+  fi
+  after="$(pool_inodes)"
+  # Nothing fetched again: every image the pool held before keeps its inode.
+  if [[ -z "$(comm -23 <(echo "${before}") <(echo "${after}"))" ]]; then
+    acc_pass "no pool file's inode changed across the restart"
+  else
+    acc_fail "pool files changed across the restart: $(comm -23 <(echo "${before}") <(echo "${after}") | tr '\n' ' ')"
+  fi
+
+  acc_note "the second release retired"
+  for (( k = 0; k < nodes; k++ )); do
+    find "$(tools_pool "$k")" -maxdepth 1 -name '*.img' -exec touch -d '2 hours ago' {} + 2>/dev/null
+  done
+  status="$(api DELETE "/v1/templates/${ref}/distribution")"
+  status_is "the template's distribution is withdrawn" 200 "${status}"
+  status="$(store_call "${secrets}/store-admin-token" POST /internal/v1/tools-releases/cell-tools-2:retire)"
+  status_is "the second release is retired" 200 "${status}"
+  acc_unported "every node evicts a retired release's image within 60 s, and a boot of its version fetches it again" \
+    "agentrund removes no image from its tools pool: nothing evicts an image no release holds"
+  if id="$(boot_version "${ref}@${v2}")"; then
+    acc_pass "a version pinning the retired release still boots"
+    kill_sandbox "${id}" > /dev/null
+  else
+    acc_fail "a version pinning the retired release did not boot: $(tail -1 "${report_dir}/creates.log")"
+  fi
+
+  if [[ -z "${ACC_NODE_MINOR_BIN:-}" ]]; then
+    acc_note "SKIP nodes on a newer agent-wire minor: ACC_NODE_MINOR_BIN names no build"
+    return
+  fi
+  acc_note "every node restarted on a build of a newer agent-wire minor"
+  local paused=""
+  if paused="$(boot_version "${ref}@${v1}")"; then
+    pause "${paused}" '{"retention":"node_local"}' > /dev/null
+    wait_state "${paused}" paused 60 || acc_fail "the first release's guest did not pause"
+  fi
+  for (( k = 0; k < nodes; k++ )); do
+    node_up "$k" || continue
+    stop_control "$k"
+    start_control "$k" "${ACC_NODE_MINOR_BIN}"
+  done
+  if [[ -n "${paused}" ]]; then
+    resume "${paused}" > /dev/null
+    if wait_state "${paused}" running 120 && [[ "$(guest "${paused}" 'echo answered' | tr -d '\r')" == answered ]]; then
+      acc_pass "a newer minor resumes a paused guest of the first release"
+    else
+      acc_fail "a newer minor did not resume the first release's paused guest ($(state_of "${paused}"))"
+    fi
+    kill_sandbox "${paused}" > /dev/null
+  fi
+  if id="$(boot_version "${ref}")" && [[ "$(guest "${id}" 'echo answered' | tr -d '\r')" == answered ]]; then
+    acc_pass "a newer minor boots a guest that answers"
+  else
+    acc_fail "a newer minor booted no guest that answers"
+  fi
+  [[ -n "${id}" ]] && kill_sandbox "${id}" > /dev/null
+  for (( k = 0; k < nodes; k++ )); do
+    node_up "$k" || continue
+    stop_control "$k"
+    start_control "$k"
+  done
+}
+
+join_held() { # <index> <count>: the node holds that many templates at their first push
+  local file="${work}/join.prom"
+  node_metrics "$1" "${file}" > /dev/null
+  [[ "$(metric_value "${file}" agentrun_template_targets 'state="held"')" == "$2" ]]
+}
+
+join_fills() { # <index>: the startup checkpoints the node holds or made ready
+  node_metrics "$1" "${work}/join.prom" > /dev/null
+  echo $(( $(metric_or_zero "${work}/join.prom" agentrun_startup_fill_checkpoints 'state="held"') \
+    + $(metric_or_zero "${work}/join.prom" agentrun_startup_fill_checkpoints 'state="ready"') ))
+}
+join_filled() { (( $(join_fills "$1") >= $2 )); } # <index> <count>
+
+section_join_warmed() {
+  local j=$(( nodes - 1 )) stem toml status toolkit ntemplates ntoolkits report began file held
+  local distributed="${work}/distributed.json" pushed="${work}/pushed.json" kit_image="" kept_before=""
+  stem="$(node_stem "${j}")"
+  toml="$(node_toml "${j}")"
+  acc_note "${stem} joins after the warm drill"
+  # The warm drill's snapshot template goes to full, and a toolkit is pushed.
+  status="$(api PUT "/v1/templates/${tenant_id}/warm-snap/distribution" '{"level":"full"}')"
+  status_is "the warm drill's snapshot template goes to full" 200 "${status}"
+  api GET /v1/toolkits > /dev/null
+  toolkit="$(jpy "${last}" '[t["toolkit_id"] for t in d.get("toolkits", []) if t.get("state") == "ready"][0]')"
+  if [[ -z "${toolkit}" ]]; then
+    toolkit="$(publish_toolkit "$(toolkit_url kit-1.tar)")"
+  fi
+  if [[ -n "${toolkit}" ]]; then
+    status="$(api PUT "/v1/toolkits/${toolkit}/distribution" '{"pushed":true}')"
+    status_is "the toolkit is pushed" 200 "${status}"
+  else
+    acc_fail "no ready toolkit to push"
+  fi
+  status="$(store_call "${secrets}/store-admin-token" GET /internal/v1/templates/distributed)"
+  status_is "the store lists the distributed templates" 200 "${status}"
+  cp "${last}" "${distributed}"
+  status="$(store_call "${secrets}/store-admin-token" GET /internal/v1/toolkits/pushed)"
+  status_is "the store lists the pushed toolkits" 200 "${status}"
+  cp "${last}" "${pushed}"
+  ntemplates="$(jpy "${distributed}" 'len(d["templates"])')"
+  ntoolkits="$(jpy "${pushed}" 'len(d["toolkits"])')"
+  start_remote "${j}"
+  start_net "${j}"
+
+  if (( join_cold )); then
+    began="$(acc_now_ms)"
+    start_control "${j}"
+    live_nodes="${nodes}"
+    if mc_until 600 join_held "${j}" "${ntemplates}"; then
+      acc_note "MEASURE join-cold: ${stem} held its ${ntemplates} template(s) $(( $(acc_now_ms) - began )) ms after it started with no warm-up"
+    else
+      acc_fail "join-cold: ${stem} did not hold its ${ntemplates} template(s) within ten minutes"
+    fi
+    return
+  fi
+
+  report="${work}/warm-up.json"
+  local -a envs
+  mapfile -t envs < <(node_env "${j}")
+  acc_unit_bounds "${ACC_TREE}/deploy/systemd/agentrund.service"
+  began="$(acc_now_ms)"
+  (
+    ulimit -n 1048576
+    exec ${ACC_BOUNDS[@]+"${ACC_BOUNDS[@]}"} env RUST_LOG="${ACC_NODE_RUST_LOG:-agentrun=info,warn}" "${envs[@]}" \
+      "${bin}/agentrund" --config "${toml}" --warm-up-templates "${distributed}" --warm-up-toolkits "${pushed}"
+  ) > "${report}" 2>> "${report_dir}/${stem}-warm-up.log"
+  status=$?
+  acc_note "MEASURE join-warmed: the warm-up took $(( $(acc_now_ms) - began )) ms"
+  acc_expect "the warm-up exits 0" 0 "${status}"
+  acc_expect "its report is complete" true "$(jv "${report}" complete)"
+  acc_expect "it holds every distributed template" "${ntemplates}" \
+    "$(jpy "${report}" 'len([i for i in d["items"] if i["kind"] == "template" and i["state"] == "held"])')"
+  acc_expect "it holds every pushed toolkit" "${ntoolkits}" \
+    "$(jpy "${report}" 'len([i for i in d["items"] if i["kind"] == "toolkit" and i["state"] == "held"])')"
+  local hex
+  hex="$(jpy "${pushed}" 'd["toolkits"][0]["digest"].split(":")[-1]' 2>/dev/null)"
+  [[ -n "${hex}" ]] && kit_image="$(find "${mount_dir}/${stem}" -path '*/toolkits/*' -name "*${hex}*" -type f 2>/dev/null | head -1)"
+  [[ -n "${kit_image}" ]] && kept_before="$(stat -c '%i %Y' "${kit_image}")"
+  start_control "${j}"
+  live_nodes="${nodes}"
+  if mc_until 120 join_held "${j}" "${ntemplates}"; then
+    acc_pass "started for real, ${stem} holds every template at its first push (${ntemplates})"
+  else
+    acc_fail "${stem} holds $(metric_value "${work}/join.prom" agentrun_template_targets 'state="held"') of ${ntemplates} templates"
+  fi
+  file="${work}/join.prom"
+  held="$(jpy "${distributed}" 'len([s for t in d["templates"] if t["level"] == "full" for s in t["startups"]])')"
+  held="${held:-0}"
+  if mc_until 120 join_filled "${j}" "${held}"; then
+    acc_pass "it lays out the startup snapshots (${held} of the templates at full held or ready)"
+  else
+    acc_fail "it laid out $(join_fills "${j}") of ${held} startup snapshots"
+  fi
+  # Two hydration passes.
+  sleep 12
+  node_metrics "${j}" "${file}" > /dev/null
+  acc_expect "it misses no byte after two hydration passes" 0 "$(metric_value "${file}" agentrun_hydration_missing_bytes)"
+  if [[ -n "${kit_image}" ]]; then
+    acc_expect "it kept the toolkit image it warmed up (inode and mtime)" "${kept_before}" "$(stat -c '%i %Y' "${kit_image}" 2>/dev/null)"
+  else
+    acc_fail "the warm-up laid out no toolkit image under ${mount_dir}/${stem}"
+  fi
+}
+
+# ---------------------------------------------------------------------------------------------
+# The modes another drill runs over this cell.
 
 sub_drill() { # <flag> <script> [args...]: a mode another drill runs, over this cell
   local flag="$1" script="$2"
@@ -4022,9 +5256,10 @@ sub_drill() { # <flag> <script> [args...]: a mode another drill runs, over this 
 # The environment a mode's drill reads the cell from, by the names each sub-drill asserts.
 export_cell() {
   local k stems=() endpoints=() names=() uids=() ingresses=() data_dirs=() pid_files=() metrics=()
-  local system_dirs=()
+  local system_dirs=() configs=()
   local control_tokens=() remote_pids=()
-  for (( k = 0; k < nodes; k++ )); do
+  # A node that joins after the warm drill is not the warm drill's to see.
+  for (( k = 0; k < live_nodes; k++ )); do
     local stem
     stem="$(node_stem "$k")"
     stems+=("${stem}")
@@ -4038,6 +5273,7 @@ export_cell() {
     metrics+=("$(node_url "$k")/metrics")
     control_tokens+=("${secrets}/${stem}-control-token")
     remote_pids+=("$(pid_of "${stem}-remote")")
+    configs+=("$(node_toml "$k")")
   done
   # The template image every sub-drill registers for itself.
   if (( warm || fault || burst || e2b )) && [[ -z "${ACC_OVERLAY_OBJECTS:-}" ]]; then
@@ -4045,6 +5281,8 @@ export_cell() {
       || acc_fail "the cell's template image was not encoded for its sub-drill"
   fi
   export CELL_API_ENDPOINT="${api_url}" CELL_TENANT_TOKEN_FILE="${secrets}/tenant-token"
+  # A sub-drill speaks to an API that answers over TLS through the cell's authority.
+  [[ "${api_url}" == https://* ]] && export CELL_CA_FILE="${certs}/ca.crt"
   export CELL_TENANT="${tenant}" CELL_TENANT_ID="${tenant_id}"
   export CELL_BENCH_BIN="${bin}/agentrun-bench" CELL_BENCH_VCPUS="${default_vcpus}" CELL_BENCH_MEM_MIB="${default_mem_mib}"
   export CELL_TEMPLATE=acceptance CELL_REMOTE_IMAGE_BIN="${bin}/agentrun-remote-image"
@@ -4063,11 +5301,43 @@ export_cell() {
   export CELL_REDIS_PORT="${redis_port}" CELL_REDIS_KEY_PREFIX=acc
   export CELL_AGENTRUND_BIN="${bin}/agentrund" CELL_AGENTRUN_BIN="${bin}/agentrun"
   export CELL_REPORT_DIR="${report_dir}" CELL_WORK="${work}"
+  # The warm drill: the nodes' files, the policy inputs, and a shape no node can host.
+  export CELL_NODE_CONFIG="${configs[0]}" CELL_NODE_CONFIGS="${configs[*]}"
+  export CELL_UNHOSTABLE_MEM_MIB=$(( 32 * memtotal_mib )) CELL_API_CONFIG="${config_dir}/api-server.toml"
+  export CELL_POLICY_DIR="${config_dir}/egress-policies" CELL_DENY_ALWAYS="${config_dir}/deny.always"
+  export CELL_POLICY_POLL_SECS=5
+  export AGENTRUN_FIRECRACKER="${firecracker}" AGENTRUN_KERNEL="${kernel}"
+  if (( witness_made )); then
+    export CELL_DNS_WITNESS_V4="${witness_v4}" CELL_DNS_WITNESS_V6="${witness_v6}"
+    export CELL_DNS_WITNESS_PORT="${witness_port}" CELL_DNS_WITNESS_ANSWER="${witness_answer}"
+    export CELL_DNS_WITNESS_LOG="${witness_log}" CELL_DNS_WITNESS_ALLOWED_PORT="${witness_allowed_port}"
+    export CELL_DNS_WITNESS_DENIED_PORT="${witness_denied_port}"
+  fi
+  (( toolkits )) && export CELL_TOOLKIT_SOURCE="$(toolkit_url kit-1.tar)"
+  if (( live_mounts )); then
+    export CELL_LIVEMOUNT_STORE="http://127.0.0.1:${s3_port}" CELL_RCLONE_BIN="$(readlink -f "${rclone}")"
+    # An e2b volume mount names the provider's volume, and its credential by the file the nodes
+    # read it from.
+    export CELL_E2B_VOLUME="s3://livemount" CELL_E2B_VOLUME_QUERY="secret=livemount"
+  fi
+  # The e2b drill.
+  export CELL_E2B_KEY_FILE="${secrets}/e2b-key" CELL_E2B_PATH_PREFIX="${e2b_prefix}" CELL_E2B_DOMAIN="${e2b_domain}"
+  # The pinned SDK's interpreter: the one named, else the environment the verification script
+  # builds, where it builds it.
+  local e2b_python="${AGENTRUN_E2B_PYTHON:-}"
+  if [[ -z "${e2b_python}" ]]; then
+    local sdk_cache="${AGENTRUN_E2B_SDK_CACHE:-${XDG_CACHE_HOME:-${HOME}/.cache}/agentrun/e2b-sdk}"
+    [[ -x "${sdk_cache}/2.26.0/venv/bin/python" ]] && e2b_python="${sdk_cache}/2.26.0/venv/bin/python"
+  fi
+  export CELL_E2B_PYTHON="${e2b_python}" CELL_GUEST_PROFILE="${guest_profile}"
+  export CELL_E2B_REACH_NAME="${CELL_E2B_REACH_NAME:-example.com}"
 }
 
 # ---------------------------------------------------------------------------------------------
 # The run: the other nodes join, the default path, then at most one mode that ends the run.
 
+live_nodes="${nodes}"
+(( join_warmed )) && live_nodes=$(( nodes - 1 ))
 for (( k = 1; k < nodes; k++ )); do
   # Under --join-warmed the last node joins after the warm drill, in its section.
   (( join_warmed && k == nodes - 1 )) && continue
@@ -4105,10 +5375,9 @@ if (( migration )); then
   section_migration
 elif (( warm )); then
   sub_drill --warm scripts/managed-cell-warm-acceptance.sh
-  (( join_warmed )) && start_node $(( nodes - 1 ))
-  acc_unported "the tools-release section after the warm drill" \
-    "the drill's tools-release rotation is not written in this tree yet"
-  (( toolkit_measure )) && acc_unported "the toolkit measure" "scripts/toolkit-guest-measure.py runs inside the toolkit section"
+  section_tools_release
+  (( join_warmed )) && section_join_warmed
+  (( toolkit_measure )) && section_toolkit_measure
 elif (( e2b )); then
   sub_drill --e2b scripts/managed-cell-e2b-acceptance.sh
 elif (( fault )); then
@@ -4118,10 +5387,10 @@ elif (( burst )); then
 elif (( host_loss )); then
   sub_drill --host-loss scripts/replica-acceptance.sh
 elif (( replicas_drill )); then
-  acc_unported "the replicas section" "the drill's approximate-quota and second-replica checks are not written in this tree yet"
+  section_replicas
 elif (( store_drill )); then
-  acc_unported "the store drill" "the drill's database failure section is not written in this tree yet"
+  section_store_drill
 elif (( lifecycle )); then
-  acc_unported "the lifecycle races" "the drill's races across two replicas and two nodes are not written in this tree yet"
+  section_lifecycle_races
 fi
 # The teardown (on EXIT) stops the cell and prints the result.

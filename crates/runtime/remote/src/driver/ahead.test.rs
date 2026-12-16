@@ -248,6 +248,31 @@ fn a_take_resizes_a_kept_device_its_record_first_and_the_next_starts_at_that_siz
 }
 
 #[test]
+fn starts_takes_misses_and_the_resize_time_are_counted() {
+    let node = Node::new();
+    let start = node.turns.begin_start();
+    let ahead = open(&node, 1);
+    let misses = METRICS.device_ahead_misses_total.value();
+    assert!(ahead.ahead.take(MEMORY, 8 << 20).is_none());
+    assert!(
+        METRICS.device_ahead_misses_total.value() > misses,
+        "a take of a kept shape that found none is a miss"
+    );
+    let (starts, takes, resized) = (
+        METRICS.device_ahead_starts_total.value(),
+        METRICS.device_ahead_takes_total.value(),
+        METRICS.device_ahead_resize_micros_total.value(),
+    );
+    drop(start);
+    until("the device is started", || ahead.ahead.kept(MEMORY) == 1);
+    assert!(METRICS.device_ahead_starts_total.value() > starts);
+    assert!(ahead.ahead.take(MEMORY, 8 << 20).is_some());
+    assert!(METRICS.device_ahead_takes_total.value() > takes);
+    assert!(METRICS.device_ahead_resize_micros_total.value() >= resized);
+    ahead.close();
+}
+
+#[test]
 fn a_take_whose_resize_fails_stops_the_device_and_counts_it() {
     let node = Node::new();
     let ahead = open(&node, 1);

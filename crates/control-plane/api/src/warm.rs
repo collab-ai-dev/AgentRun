@@ -3,9 +3,11 @@
 //! idle stock on the nodes that hold it), the counts a profile read answers, and the take-first
 //! create path.
 //!
-//! A registered template's stock is keyed by the domain's warm key (the template's artifact, its
-//! start, the size, the guest network shape, the class and the limits' scope). A bare name a
-//! cell's nodes configure themselves is keyed as a standalone node keys its own stock,
+//! A registered template's stock is keyed by the domain's warm key: a boot's by the template's
+//! artifact, its start, the size, the guest network shape, the class and the limits' scope; a
+//! restore's by the startup checkpoint a startup restore of the template takes under the stock's
+//! guest network shape, that shape, the class and the scope. A bare name a cell's nodes configure
+//! themselves keeps booted stock only, keyed as a standalone node keys its own stock,
 //! `local:{name}:{vcpus}x{mem_mib}:{class}:{scope}`, with frozen stock under `…:frozen`: the
 //! node builds and takes it under the key the cell names, and no node of another cell reads it.
 //!
@@ -228,12 +230,18 @@ pub struct StockCounts {
     pub frozen_creating: u64,
 }
 
-/// Sets the warm specification on a boot's start; any other start builds no stock.
+/// Sets the warm specification on a boot's start or on a registered template's startup restore;
+/// any other start builds no stock.
 pub fn set_warm(start: &mut internal::NodeStart, spec: internal::NodeWarmSpec) -> Result<()> {
     match start {
         internal::NodeStart::NodeBootConfigured(boot) => boot.warm = Some(spec),
         internal::NodeStart::NodeBootRegistered(boot) => boot.warm = Some(spec),
-        _ => return Err(invalid("warm stock is built by a boot")),
+        internal::NodeStart::NodeRestoreStartupRegistered(restore) => restore.warm = Some(spec),
+        _ => {
+            return Err(invalid(
+                "warm stock is built by a boot or a startup restore of a registered template",
+            ));
+        }
     }
     Ok(())
 }
@@ -280,6 +288,78 @@ fn class_of(class: &public::SandboxClass) -> Result<SandboxClass> {
     SandboxClass::parse(&text).map_err(|e| invalid(e.to_string()))
 }
 
+/// The guest network shape of stock run under `network`.
+fn shape_of(network: &public::NetworkInput) -> Result<GuestNetworkShape> {
+    let mode = serde_json::to_value(network.egress_mode)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_default();
+    let egress = agentrun_domain::parse_egress_mode(&mode).map_err(|e| invalid(e.to_string()))?;
+    GuestNetworkShape::new(egress, network.adapter_profile_version)
+        .map_err(|e| invalid(e.to_string()))
+}
+
+/// The keys of stock restored from `checkpoint` under `network`'s shape, at `class`, under
+/// `limits` and the profile's network where it names one.
+fn restore_keys(
+    checkpoint: ArtifactId,
+    class: &public::SandboxClass,
+    limits: &internal::SandboxLimits,
+    profile_network: Option<&public::NetworkInput>,
+    network: &public::NetworkInput,
+) -> Result<StockKeys> {
+    let scope = scope_of(limits, profile_network)?;
+    let class = class_of(class)?;
+    let running = WarmKey::restore(checkpoint, shape_of(network)?, class, scope);
+    let frozen = running.frozen().map_err(|e| invalid(e.to_string()))?;
+    Ok(StockKeys {
+        running: running.as_str().to_owned(),
+        frozen: frozen.as_str().to_owned(),
+    })
+}
+
+/// The keys of the stock a resolved `start` restores, where it restores a registered template's
+/// startup checkpoint: keyed by the checkpoint the start names. None for any other start.
+fn restored_keys(
+    start: &internal::NodeStart,
+    class: &public::SandboxClass,
+    limits: &internal::SandboxLimits,
+    profile_network: Option<&public::NetworkInput>,
+    network: &public::NetworkInput,
+) -> Result<Option<StockKeys>> {
+    let internal::NodeStart::NodeRestoreStartupRegistered(restore) = start else {
+        return Ok(None);
+    };
+    let Some(ready) = &restore.source.ready else {
+        return Ok(None);
+    };
+    let checkpoint = ArtifactId::parse(&ready.artifact_id).map_err(|e| {
+        ApiError::refused(
+            PublicCode::Internal,
+            format!("a startup checkpoint's artifact: {e}"),
+        )
+    })?;
+    restore_keys(checkpoint, class, limits, profile_network, network).map(Some)
+}
+
+/// What a take of `start` adds to its wait: the bound of the synchronous `after_restore` hook its
+/// application declares, which a take of stock restored from a checkpoint runs. Nothing for a
+/// boot.
+fn hook_allowance(start: &internal::NodeStart) -> Duration {
+    let internal::NodeStart::NodeRestoreStartupRegistered(restore) = start else {
+        return Duration::ZERO;
+    };
+    restore
+        .application
+        .as_ref()
+        .and_then(|application| application.hooks.as_ref())
+        .and_then(|hooks| hooks.after_restore.as_ref())
+        .filter(|hook| hook.mode == internal::TemplateHookMode::Sync)
+        .map_or(Duration::ZERO, |hook| {
+            Duration::from_millis(u64::from(hook.timeout_ms))
+        })
+}
+
 impl CreateBoundary {
     /// The boundary reading `parts` for warm stock.
     pub fn with_warm(mut self, parts: WarmParts) -> Self {
@@ -302,9 +382,11 @@ impl CreateBoundary {
             .collect()
     }
 
-    /// The profile of `tenant` whose boot source names the template a create boots, where a
-    /// take may serve it: a boot that does not refuse warm delivery, asks no resize, binds no
-    /// mount but providers' volumes and sets no environment without an application restart.
+    /// The profile of `tenant` whose source is the create's, where a take may serve it: a boot
+    /// that asks no resize is covered by the boot profile of its template, a restore of a
+    /// template's startup checkpoint by the restore profile of its template (a restore of a named
+    /// checkpoint by none), each where the create does not refuse warm delivery, binds no mount
+    /// but providers' volumes and sets no environment without an application restart.
     pub(super) fn covering_profile(
         &self,
         tenant: TenantId,
@@ -318,20 +400,32 @@ impl CreateBoundary {
         {
             return None;
         }
-        let public::CreateSource::BootSource(boot) = &request.source else {
-            return None;
-        };
-        if boot.vcpus_resize.is_some() || boot.mem_resize.is_some() {
-            return None;
+        match &request.source {
+            public::CreateSource::BootSource(boot) => {
+                if boot.vcpus_resize.is_some() || boot.mem_resize.is_some() {
+                    return None;
+                }
+            }
+            public::CreateSource::RestoreSource(restore) => {
+                if !matches!(restore.from, public::RestoreFrom::StartupRestore(_)) {
+                    return None;
+                }
+            }
         }
         if !stock_carries(request.mounts.as_deref())
             || (request.env.is_some() && request.restart_application != Some(true))
         {
             return None;
         }
-        self.profiles(tenant).into_iter().find(|profile| {
-            matches!(&profile.source, internal::WarmSource::BootStart(start) if start.template == boot.template)
-        })
+        let profiles = self.profiles(tenant);
+        match &request.source {
+            public::CreateSource::BootSource(boot) => profiles.into_iter().find(|profile| {
+                matches!(&profile.source, internal::WarmSource::BootStart(start) if start.template == boot.template)
+            }),
+            public::CreateSource::RestoreSource(restore) => profiles.into_iter().find(|profile| {
+                matches!(&profile.source, internal::WarmSource::WarmRestoreStart(start) if start.template == restore.template)
+            }),
+        }
     }
 
     /// The keys a boot of `boot` builds and takes stock under, for `caller`, at `class`, under
@@ -380,14 +474,7 @@ impl CreateBoundary {
                             })
                     })
                     .transpose()?;
-                let mode = serde_json::to_value(network.egress_mode)
-                    .ok()
-                    .and_then(|value| value.as_str().map(str::to_owned))
-                    .unwrap_or_default();
-                let egress = agentrun_domain::parse_egress_mode(&mode)
-                    .map_err(|e| invalid(e.to_string()))?;
-                let shape = GuestNetworkShape::new(egress, network.adapter_profile_version)
-                    .map_err(|e| invalid(e.to_string()))?;
+                let shape = shape_of(network)?;
                 WarmKey::boot(template, start, size, shape, class, scope)
                     .as_str()
                     .to_owned()
@@ -399,14 +486,21 @@ impl CreateBoundary {
         })
     }
 
-    /// The keys of a profile's stock, for `caller` under the tenant's defaults.
+    /// The keys of a profile's stock, for `caller` under the tenant's defaults. A restore's are
+    /// those of the startup checkpoint a startup restore of its template takes now under the
+    /// profile's network, else the default: `snapshot_not_ready` where none is ready,
+    /// `snapshot_not_restorable` where no node restores one, and a refusal for a bare name or a
+    /// version whose checkpoint carries its source's memory.
     pub async fn profile_keys(
         &self,
         caller: &TenantCaller,
         profile: &internal::StoreWarmProfile,
-    ) -> Result<Option<StockKeys>> {
-        let internal::WarmSource::BootStart(start) = &profile.source else {
-            return Ok(None);
+    ) -> Result<StockKeys> {
+        let start = match &profile.source {
+            internal::WarmSource::BootStart(start) => start,
+            internal::WarmSource::WarmRestoreStart(start) => {
+                return self.restore_profile_keys(caller, profile, start).await;
+            }
         };
         let boot: public::BootSource = same_shape("boot", start)?;
         let class = self.class(&caller.policy, None)?;
@@ -429,7 +523,114 @@ impl CreateBoundary {
             &network,
         )
         .await
-        .map(Some)
+    }
+
+    /// The keys of a restore profile's stock: [`Self::profile_keys`] of a restore.
+    async fn restore_profile_keys(
+        &self,
+        caller: &TenantCaller,
+        profile: &internal::StoreWarmProfile,
+        start: &internal::WarmRestoreStart,
+    ) -> Result<StockKeys> {
+        let class = self.class(&caller.policy, None)?;
+        let profile_network: Option<public::NetworkInput> = profile
+            .network
+            .as_ref()
+            .map(|n| same_shape("network", n))
+            .transpose()?;
+        let network = profile_network
+            .clone()
+            .unwrap_or_else(super::default_network);
+        let (checkpoint, vcpus) = self
+            .stock_checkpoint(caller, &start.template, &network)
+            .await?;
+        // A startup restore runs at its checkpoint's size, and its limits are of that size.
+        let limits = self.limits(&class, vcpus, None)?;
+        restore_keys(
+            checkpoint,
+            &class,
+            &limits,
+            profile_network.as_ref(),
+            &network,
+        )
+    }
+
+    /// The startup checkpoint a startup restore of `template` by `caller` takes now under
+    /// `network`'s guest network shape, and its vCPUs: the version and checkpoint a create's
+    /// startup restore picks. A bare name keeps no restored stock, and a version whose checkpoint
+    /// carries its source's memory none at all.
+    async fn stock_checkpoint(
+        &self,
+        caller: &TenantCaller,
+        template: &str,
+        network: &public::NetworkInput,
+    ) -> Result<(ArtifactId, u32)> {
+        let pin = match agentrun_domain::TemplatePin::parse(template)
+            .map_err(|e| invalid(format!("template: {e}")))?
+        {
+            agentrun_domain::TemplatePin::Local(_) => {
+                return Err(super::unsupported(
+                    "warm stock restores a registered template's startup checkpoint, not a bare name's",
+                ));
+            }
+            registered => registered
+                .registered()
+                .map_err(|e| invalid(format!("template: {e}")))?,
+        };
+        let record = self.startup_version(caller.tenant, &pin).await?;
+        if super::carries_source_memory(&record) {
+            return Err(super::unsupported(
+                "a version whose checkpoint carries its source's memory keeps no warm stock",
+            ));
+        }
+        let shape = internal::GuestNetworkShape {
+            egress_mode: same_shape("egress mode", &network.egress_mode)?,
+            adapter_profile_version: network.adapter_profile_version,
+        };
+        let view = self.nodes.view();
+        let nodes: Vec<&crate::nodes::NodeEntry> = view.nodes().map(|n| &**n).collect();
+        let (startup, _) = super::pick_startup(&record, &shape, &nodes)?;
+        let checkpoint = ArtifactId::parse(&startup.artifact_id).map_err(|e| {
+            ApiError::refused(
+                PublicCode::Internal,
+                format!("a startup checkpoint's artifact: {e}"),
+            )
+        })?;
+        Ok((checkpoint, startup.vcpus))
+    }
+
+    /// Refuses a build of restored stock whose start restores another checkpoint than its key
+    /// names: the checkpoint a startup restore takes moves with the cell's nodes and the
+    /// template's versions, so the one the build's start took is checked against its key.
+    pub(super) fn check_restored_stock(
+        &self,
+        start: &internal::NodeStart,
+        spec: &internal::NodeWarmSpec,
+        class: &public::SandboxClass,
+        limits: &internal::SandboxLimits,
+        profile: Option<&internal::StoreWarmProfile>,
+        request: &public::CreateSandboxRequest,
+    ) -> Result<()> {
+        if !matches!(start, internal::NodeStart::NodeRestoreStartupRegistered(_)) {
+            return Ok(());
+        }
+        let profile_network: Option<public::NetworkInput> = profile
+            .and_then(|p| p.network.as_ref())
+            .map(|n| same_shape("network", n))
+            .transpose()?;
+        let network = request
+            .network
+            .clone()
+            .unwrap_or_else(super::default_network);
+        match restored_keys(start, class, limits, profile_network.as_ref(), &network)? {
+            Some(keys) if keys.running != spec.key && keys.frozen != spec.key => {
+                Err(ApiError::refused(
+                    PublicCode::LifecycleConflict,
+                    "the key is not the one the profile's source resolves to now",
+                ))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// The stock of a profile the live nodes last reported.
@@ -438,7 +639,7 @@ impl CreateBoundary {
         caller: &TenantCaller,
         profile: &internal::StoreWarmProfile,
     ) -> StockCounts {
-        let Ok(Some(keys)) = self.profile_keys(caller, profile).await else {
+        let Ok(keys) = self.profile_keys(caller, profile).await else {
             return StockCounts::default();
         };
         let mut counts = StockCounts::default();
@@ -454,19 +655,15 @@ impl CreateBoundary {
         counts
     }
 
-    /// `warm-stock:resolve`: the key a profile's source builds its stock under now.
+    /// `warm-stock:resolve`: the key a profile's source builds its stock under now. A restore
+    /// whose template has no ready startup checkpoint under the profile's network resolves
+    /// `snapshot_not_ready`, one no node restores `snapshot_not_restorable`; any other refusal
+    /// leaves the template unavailable.
     pub async fn resolve_stock(
         &self,
         caller: &TenantCaller,
         source: &internal::WarmSource,
     ) -> Result<internal::WarmResolution> {
-        let internal::WarmSource::BootStart(_) = source else {
-            return Ok(internal::WarmResolution {
-                state: internal::WarmResolutionState::SnapshotNotReady,
-                key: None,
-                message: "no startup checkpoint of the template is ready for this cell".to_owned(),
-            });
-        };
         let profile = self
             .profiles(caller.tenant)
             .into_iter()
@@ -483,18 +680,28 @@ impl CreateBoundary {
                 updated_at: 0,
             });
         match self.profile_keys(caller, &profile).await {
-            Ok(Some(keys)) => Ok(internal::WarmResolution {
+            Ok(keys) => Ok(internal::WarmResolution {
                 state: internal::WarmResolutionState::Ready,
                 key: Some(keys.running),
                 message: String::new(),
             }),
-            Ok(None) => Ok(internal::WarmResolution {
-                state: internal::WarmResolutionState::TemplateUnavailable,
-                key: None,
-                message: "the source is not a boot".to_owned(),
-            }),
             Err(error) => Ok(internal::WarmResolution {
-                state: internal::WarmResolutionState::TemplateUnavailable,
+                state: match source {
+                    internal::WarmSource::BootStart(_) => {
+                        internal::WarmResolutionState::TemplateUnavailable
+                    }
+                    internal::WarmSource::WarmRestoreStart(_) => {
+                        match error.public_code(agentrun_error::OperationKind::Other) {
+                            PublicCode::SnapshotNotReady => {
+                                internal::WarmResolutionState::SnapshotNotReady
+                            }
+                            PublicCode::SnapshotNotRestorable => {
+                                internal::WarmResolutionState::SnapshotNotRestorable
+                            }
+                            _ => internal::WarmResolutionState::TemplateUnavailable,
+                        }
+                    }
+                },
                 key: None,
                 message: error.public_message(agentrun_error::OperationKind::Other),
             }),
@@ -502,7 +709,8 @@ impl CreateBoundary {
     }
 
     /// `warm-stock:create`: one sandbox of stock under `key` (the running key or its frozen
-    /// form), placed as a create of the profile's source under the warm controller's operation.
+    /// form), placed as a create of the profile's source under the warm controller's operation: a
+    /// boot's, or a restore of its template's startup checkpoint.
     pub async fn create_stock(
         &self,
         caller: &TenantCaller,
@@ -510,18 +718,12 @@ impl CreateBoundary {
         source: &internal::WarmSource,
         key: &str,
     ) -> Result<SandboxId> {
-        let internal::WarmSource::BootStart(start) = source else {
-            return Err(ApiError::refused(
-                PublicCode::SnapshotNotReady,
-                "no startup checkpoint of the template is ready for this cell",
-            ));
-        };
         let profile = self
             .profiles(caller.tenant)
             .into_iter()
             .find(|profile| profile.source == *source);
         let keys = match &profile {
-            Some(profile) => self.profile_keys(caller, profile).await?,
+            Some(profile) => Some(self.profile_keys(caller, profile).await?),
             None => None,
         };
         let frozen = keys.as_ref().is_some_and(|keys| keys.frozen == key);
@@ -534,8 +736,21 @@ impl CreateBoundary {
                 "the key is not the one the profile's source resolves to now",
             ));
         }
-        let boot: public::BootSource = same_shape("boot", start)?;
-        let mut request = public::CreateSandboxRequest::new(public::CreateSource::BootSource(boot));
+        let created_from = match source {
+            internal::WarmSource::BootStart(start) => {
+                public::CreateSource::BootSource(same_shape("boot", start)?)
+            }
+            internal::WarmSource::WarmRestoreStart(start) => {
+                public::CreateSource::RestoreSource(public::RestoreSource::new(
+                    public::restore_source::Kind::Restore,
+                    public::RestoreFrom::StartupRestore(public::StartupRestore::new(
+                        public::startup_restore::Kind::Startup,
+                    )),
+                    start.template.clone(),
+                ))
+            }
+        };
+        let mut request = public::CreateSandboxRequest::new(created_from);
         request.network = profile
             .as_ref()
             .and_then(|p| p.network.as_ref())
@@ -679,7 +894,9 @@ impl CreateBoundary {
     }
 
     /// The take of a create its profile covers: answered where a node handed over a sandbox of
-    /// the create's key, none where the create goes on.
+    /// the create's key, none where the create goes on. A startup restore's key is that of the
+    /// checkpoint its resolved start restores, and its take waits longer by the synchronous
+    /// `after_restore` hook the take runs.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn take_first(
         &self,
@@ -692,9 +909,6 @@ impl CreateBoundary {
         wait: Duration,
     ) -> Option<public::Sandbox> {
         let client = self.warm.as_ref()?.client.clone();
-        let public::CreateSource::BootSource(boot) = &request.source else {
-            return None;
-        };
         let class: public::SandboxClass = same_shape("class", &workload.class).ok()?;
         let profile_network: Option<public::NetworkInput> = profile
             .network
@@ -704,17 +918,28 @@ impl CreateBoundary {
             .network
             .clone()
             .unwrap_or_else(super::default_network);
-        let keys = self
-            .stock_keys(
-                caller,
-                boot,
+        let keys = match &request.source {
+            public::CreateSource::BootSource(boot) => self
+                .stock_keys(
+                    caller,
+                    boot,
+                    &class,
+                    &workload.limits,
+                    profile_network.as_ref(),
+                    &network,
+                )
+                .await
+                .ok()?,
+            public::CreateSource::RestoreSource(_) => restored_keys(
+                &start.start,
                 &class,
                 &workload.limits,
                 profile_network.as_ref(),
                 &network,
             )
-            .await
-            .ok()?;
+            .ok()
+            .flatten()?,
+        };
         let mut held: Vec<_> = self
             .placer
             .warm_stock(caller.tenant)
@@ -727,7 +952,11 @@ impl CreateBoundary {
             return None;
         }
         held.sort_by_key(|held| (held.key != keys.running, std::cmp::Reverse(held.ready)));
-        let deadline = tokio::time::Instant::now() + (wait / 4).min(TAKE_WAIT_MAX);
+        let deadline = tokio::time::Instant::now()
+            + (wait / 4)
+                .min(TAKE_WAIT_MAX)
+                .saturating_add(hook_allowance(&start.start))
+                .min(wait);
         let (toolkit_mounts, export_path) = super::toolkits_of(&start.start);
         let (mounts, live_fs) = super::live_mounts_of(&start.start);
         let view = self.nodes.view();
@@ -837,8 +1066,8 @@ impl CreateBoundary {
 }
 
 /// Whether a take of stock carries `mounts`: stock is built with no mount, and a device mount
-/// joins a boot alone, so only providers' volumes, which the take carries for the node to admit
-/// and mount.
+/// joins a boot or a restore alone, so only providers' volumes, which the take carries for the
+/// node to admit and mount.
 pub fn stock_carries(mounts: Option<&[public::MountDeclaration]>) -> bool {
     mounts.is_none_or(|mounts| {
         mounts

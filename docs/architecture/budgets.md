@@ -31,10 +31,11 @@
 The remote process has no memory limit, so its memory is bounded by construction ([node/remote-process.md](../node/remote-process.md#memory-bound)). For a node of 1,000 guests at the defaults,
 the bounded terms are: decoded cache 128 MiB; documents ≤ 2 GiB in flight; write-behind 384 MiB; windows 512 MiB; background requests ≤ 512 MiB; the response piece pool 256 MiB; a provider's
 buffered bytes 256 MiB; demand reads on the wire up to 1,024 first windows of 256 KiB (256 MiB); upload part buffers of 4 objects × 4 parts × 16 MiB (256 MiB) for each publication turn and
-handoff step in flight; device queues about 190 to 270 MiB (1,000 devices at 195 to 275 KiB, M-77); prefault buffers ≤ 40 MiB; decoded frames of 8 × 64 KiB for each open generation; origin sockets of up to
+handoff step in flight; device queues about 190 to 270 MiB (1,000 devices at 195 to 275 KiB, M-77); the buffers of memory-device reads
+waiting on a fetch 256 MiB (a read past them waits for room as a task that holds none); prefault buffers ≤ 40 MiB; decoded frames of 8 × 64 KiB for each open generation; origin sockets of up to
 4 MiB of receive buffer each, which the kernel books twice; and frames and stacks. The devices the process keeps started
 cost the host's kernel, not the process: 128 disk devices and 128 memory devices at about 1.5 MiB each (M-297). The process
-runs 64 ring threads and 64 device I/O pool threads; 64 ring threads cost 48 threads more than 16 and no measured resident
+runs 64 ring threads, 64 device I/O pool threads and the 64 workers of the device reads' runtime; 64 ring threads cost 48 threads more than 16 and no measured resident
 memory (M-298). The page cache of the memory devices it serves is charged to its cgroup too. Their sum is a bound, not a
 working figure: Evidence (sandbox-lab): the process peaked at about 6 GB at 1,000 restores of distinct checkpoints (M-33). `MemoryMin=4G` protects its first 4 GiB; a node sizes
 its reservation for the measured peak, about 6 GiB at 1,000 guests.
