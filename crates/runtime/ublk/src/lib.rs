@@ -38,6 +38,7 @@ mod request;
 mod room;
 mod served;
 mod shape;
+mod spares;
 mod stock;
 mod turns;
 #[cfg(target_os = "linux")]
@@ -60,11 +61,11 @@ pub use mark::{
     take_mark,
 };
 pub use memory::{DeviceState, Leave, MemoryDevice, READ_AHEAD_AGAIN};
-pub use metrics::{METRICS, UblkMetrics};
+pub use metrics::{METRICS, ReadPath, ReadStep, StockShape, ThreadKind, UblkMetrics};
 pub use queue::{QueueState, TagEvent, TagState, command_token, split_token};
 pub use request::{
-    Answer, BackendSlot, BlockBacking, Bound, IoOp, IoRequest, SourceBacking, errno, map_request,
-    serve,
+    Answer, BackendSlot, BlockBacking, Bound, Detached, Handed, IoOp, IoRequest, SourceBacking,
+    detach, errno, is_large_read, large_last, map_request, serve,
 };
 pub use room::{
     CLASS_DIR, HostRoom, LIMIT_PATH, LOW_MARGIN, MIN_RESERVE, RECOUNT_EVERY, count_devices,
@@ -72,8 +73,11 @@ pub use room::{
 };
 pub use served::{DeviceNodes, KernelNodes, QUEUE_JOIN_WAIT, ServedDevice};
 pub use shape::{DeviceSettings, DeviceShape, DiskShape, SECTOR};
+pub use spares::{SPARE_BYTES, SPARES, SpareShard, Spares};
 pub use stock::{DeviceStock, RefillContext, RefillDecision, StockPolicy};
 pub use turns::{DeviceTurns, MAX_STOPS, StartGuard, StopTurn, TURN_WAIT};
 #[cfg(target_os = "linux")]
-pub use uring::{ElevatorOutcome, set_read_ahead, switch_elevator};
-pub use worker::{DeviceHealth, QueueEnd, QueueHandle, QueueRing, QueueSpec, QueueThread};
+pub use uring::{ElevatorOutcome, HeldReadAhead, set_read_ahead, switch_elevator};
+pub use worker::{
+    DeviceHealth, INLINE_BUDGET, QueueEnd, QueueHandle, QueueRing, QueueSpec, QueueThread, ReadPool,
+};

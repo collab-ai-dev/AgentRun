@@ -32,3 +32,6 @@ node_modules/
 # Python bytecode
 __pycache__/
 *.pyc
+
+# A lab host's machine profile (see .env.example).
+/.env

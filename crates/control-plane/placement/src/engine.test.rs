@@ -478,6 +478,32 @@ fn when_every_node_refused_the_create_ends_unplaced() {
     assert_eq!(ledger(&effects), tried);
 }
 
+/// A create both nodes refused with `code`: how it ended.
+fn refused_by_both(code: RejectionCode) -> Option<Reason> {
+    let mut harness = Harness::new(2);
+    harness.engine.submit(request(1, 64), UnixMs(0)).unwrap();
+    for now in [10, 30] {
+        let (op, dispatch, node, _) = try_create(&harness.round(now));
+        harness.result(answered(op, dispatch, node, rejected(op, code)), now + 5);
+    }
+    let effects = harness.round(50);
+    refused(&effects).map(|outcome| outcome.unwrap_err().clone())
+}
+
+#[test]
+fn a_create_every_node_refused_as_busy_ends_with_no_capacity_and_one_refused_as_faulty_host_faults()
+{
+    assert_eq!(
+        refused_by_both(RejectionCode::NodeBusy),
+        Some(Reason::Unplaced(Unplaced::NoCapacity)),
+        "a busy refusal is no fault"
+    );
+    assert_eq!(
+        refused_by_both(RejectionCode::NodeFault),
+        Some(Reason::Unplaced(Unplaced::HostFaults))
+    );
+}
+
 #[test]
 fn a_host_fault_is_retried_once_then_ends_host_faults() {
     let mut harness = Harness::new(3);

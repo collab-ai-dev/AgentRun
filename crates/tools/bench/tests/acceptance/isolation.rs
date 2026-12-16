@@ -3,7 +3,8 @@
 //! passes when every part passed in the run.
 //!
 //! The parts dial a witness: a network namespace beside the host (`ar-witness`) at
-//! `198.51.100.1` and `198.51.100.2`, reached from the host through a veth pair. It writes a
+//! `198.19.0.1` and `198.19.0.2`, reached from the host through a veth pair: a range no suite
+//! of the shared host holds on a host link, and its start refuses an address the host holds. It writes a
 //! banner on 7007 (`witness-banner <its address>`), echoes TCP on 7008 and 7009 and datagrams on
 //! 7010, answers nothing on 7011, and serves DNS on 53 for the `witness.test` names below. Its
 //! servers are threads of this process that entered the namespace. A guest's flow that reads its
@@ -26,12 +27,12 @@ use crate::runner::{Outcome, Run, Scenario, Summary};
 use crate::steps::{Ctx, code_of, id_of, model};
 
 /// The witness's first address, where its banner is read.
-pub const WITNESS: &str = "198.51.100.1";
+pub const WITNESS: &str = "198.19.0.1";
 /// Its second routed address.
-pub const WITNESS_SECOND: &str = "198.51.100.2";
+pub const WITNESS_SECOND: &str = "198.19.0.2";
 /// The host's end of the witness's link.
 #[cfg(target_os = "linux")]
-const WITNESS_HOST: &str = "198.51.100.254";
+const WITNESS_HOST: &str = "198.19.0.254";
 /// The witness's namespace and the host's end of its veth pair.
 const WITNESS_NS: &str = "ar-witness";
 /// The witness's end of the pair, inside its namespace.
@@ -395,9 +396,31 @@ fn start_witness() -> Outcome {
     Err("the witness is a Linux network namespace".to_owned())
 }
 
+/// Refuses a witness whose address the host already holds on a link: a guest's dial of it would
+/// meet the node's refusal of a node address, not the witness.
+#[cfg(target_os = "linux")]
+fn check_witness_addresses() -> Outcome {
+    let listing = std::process::Command::new("ip")
+        .args(["-o", "addr", "show"])
+        .output()
+        .map_err(|error| format!("ip addr show: {error}"))?;
+    let listing = String::from_utf8_lossy(&listing.stdout);
+    for address in [WITNESS, WITNESS_SECOND, WITNESS_HOST] {
+        let held = listing
+            .split_whitespace()
+            .any(|word| word.split('/').next() == Some(address));
+        ensure!(
+            !held,
+            "the host already holds the witness's address {address} on a link"
+        );
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 fn start_witness() -> Outcome {
     remove_witness();
+    check_witness_addresses()?;
     must("ip", &["netns", "add", WITNESS_NS])?;
     must(
         "ip",

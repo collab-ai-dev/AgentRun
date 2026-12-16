@@ -375,9 +375,18 @@ impl Inner {
                 } else {
                     None
                 };
+                // A layered memory with a device under it (a part device over the empty base) is a
+                // device's memory: it takes no advice.
+                let device_under = std::iter::once(*base)
+                    .chain(layers.iter().map(PathBuf::as_path))
+                    .any(|path| {
+                        fs::metadata(path).is_ok_and(|meta| {
+                            std::os::unix::fs::FileTypeExt::is_block_device(&meta.file_type())
+                        })
+                    });
                 (
                     StagedMemory::Linked(base),
-                    true,
+                    !device_under,
                     MemoryState::Layered {
                         base: HostPath::from_path(base).map_err(|error| {
                             DriverError::unsupported("restore", error.to_string())

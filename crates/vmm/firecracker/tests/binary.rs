@@ -127,16 +127,6 @@ mod linux {
         };
     }
 
-    /// The runtime the API client's calls run on. The client blocks on its handle from the test's
-    /// thread, which drives no I/O: a worker thread of the runtime does.
-    fn runtime() -> tokio::runtime::Runtime {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .unwrap()
-    }
-
     fn is_root() -> bool {
         fs::read_to_string("/proc/self/status")
             .unwrap()
@@ -167,8 +157,7 @@ mod linux {
     fn a_load_with_runs_refuses_the_missing_file_not_the_field() {
         let binary = need!(binary());
         let dir = tempfile::tempdir().unwrap();
-        let runtime = runtime();
-        match proofs::memory_runs(&binary, dir.path(), runtime.handle()).unwrap() {
+        match proofs::memory_runs(&binary, dir.path()).unwrap() {
             MemoryRunsAnswer::RefusedTheFile(fault) => {
                 assert!(fault.contains("snapshot"), "{fault}");
             }
@@ -180,8 +169,7 @@ mod linux {
     fn an_async_drive_takes_discard() {
         let binary = need!(binary());
         let dir = tempfile::tempdir().unwrap();
-        let runtime = runtime();
-        assert!(proofs::discard(&binary, dir.path(), runtime.handle()).unwrap());
+        assert!(proofs::discard(&binary, dir.path()).unwrap());
     }
 
     #[test]
@@ -207,8 +195,7 @@ mod linux {
             return;
         }
         let device = PathBuf::from(String::from_utf8(out.stdout).unwrap().trim());
-        let runtime = runtime();
-        let direct = proofs::direct_io(&binary, dir.path(), &device, runtime.handle());
+        let direct = proofs::direct_io(&binary, dir.path(), &device);
         let _ = Command::new("losetup").arg("-d").arg(&device).status();
         assert!(direct.unwrap(), "the loop drive is not open with O_DIRECT");
     }
@@ -231,13 +218,7 @@ mod linux {
     impl Vmm {
         /// Starts the binary with the flags a node starts it with, in `dir`; `cgroup_threads`, a
         /// threaded cgroup's `cgroup.threads`, is lent as descriptor 3 for the vCPU threads.
-        fn start(
-            binary: &Path,
-            dir: &Path,
-            name: &str,
-            cgroup_threads: Option<&Path>,
-            runtime: &tokio::runtime::Runtime,
-        ) -> Vmm {
+        fn start(binary: &Path, dir: &Path, name: &str, cgroup_threads: Option<&Path>) -> Vmm {
             let socket = dir.join(format!("{name}.sock"));
             let log = dir.join(format!("{name}.log"));
             let console = dir.join(format!("{name}.console"));
@@ -281,7 +262,7 @@ mod linux {
             }
             Vmm {
                 child,
-                client: ApiClient::new(socket, runtime.handle().clone()),
+                client: ApiClient::new(socket),
                 log,
                 console,
             }
@@ -444,7 +425,6 @@ mod linux {
         rootfs: &Path,
         dir: &Path,
         cgroup: Option<&VcpuCgroup>,
-        runtime: &tokio::runtime::Runtime,
     ) -> Vmm {
         let topology = Topology {
             physical_block_exp: 0,
@@ -506,7 +486,7 @@ mod linux {
             .unwrap();
         let vmm = {
             let threads = cgroup.map(|c| c.threads.join("cgroup.threads"));
-            let vmm = Vmm::start(binary, dir, "boot", threads.as_deref(), runtime);
+            let vmm = Vmm::start(binary, dir, "boot", threads.as_deref());
             if let Some(cgroup) = cgroup {
                 fs::write(cgroup.domain.join("cgroup.procs"), vmm.pid().to_string()).unwrap();
             }
@@ -551,12 +531,11 @@ mod linux {
         let dir = tempfile::tempdir().unwrap();
         let dir = dir.path();
         let rootfs = need!(proof_root(dir));
-        let runtime = runtime();
         let cgroup = VcpuCgroup::make(&format!("agentrun-binary-test-{}", std::process::id()));
         if cgroup.is_none() {
             eprintln!("the vCPU cgroup is not exercised: it needs root and cgroup v2");
         }
-        let vmm = boot(&binary, &kernel, &rootfs, dir, cgroup.as_ref(), &runtime);
+        let vmm = boot(&binary, &kernel, &rootfs, dir, cgroup.as_ref());
         let info = vmm.await_console(0, "vdb size=", BOOT_WAIT);
         assert!(
             info.contains(&format!("size={}", DATA_SIZE / 512)),
@@ -721,7 +700,7 @@ mod linux {
             &dir.join("data.drive"),
         );
         agentrun_chains::ensure_parent_index(&drive).unwrap();
-        let vmm = Vmm::start(&binary, dir, "restore", None, &runtime);
+        let vmm = Vmm::start(&binary, dir, "restore", None);
         let pagemap = fs::File::open(format!("/proc/{}/pagemap", vmm.pid())).unwrap();
         vmm.call_lending(
             ApiCall::WrittenPages(WrittenPages {
@@ -836,8 +815,7 @@ mod linux {
         let dir = tempfile::tempdir().unwrap();
         let dir = dir.path();
         let rootfs = need!(proof_root(dir));
-        let runtime = runtime();
-        let vmm = boot(&binary, &kernel, &rootfs, dir, None, &runtime);
+        let vmm = boot(&binary, &kernel, &rootfs, dir, None);
         vmm.await_console(0, "tick 2 prev=00000001", BOOT_WAIT);
 
         // The rounds, while the guest runs; the first holds every page written since the boot.
@@ -905,7 +883,7 @@ mod linux {
             &dir.join("data.drive"),
         );
         agentrun_chains::ensure_parent_index(&drive).unwrap();
-        let vmm = Vmm::start(&binary, dir, "moved", None, &runtime);
+        let vmm = Vmm::start(&binary, dir, "moved", None);
         vmm.call(ApiCall::SnapshotLoad(SnapshotLoad {
             snapshot_path: dir.join("moved.vmstate").display().to_string(),
             mem_backend: MemBackend {

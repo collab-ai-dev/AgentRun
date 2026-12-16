@@ -13,12 +13,12 @@
 
 use std::fmt;
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io;
+use std::io::{self, Seek, SeekFrom};
 use std::ops::Range;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use agentrun_artifact_format::{CHUNK_RECORD_BYTES, ChunkRecord, ObjectName};
@@ -53,11 +53,69 @@ pub trait ChunkStore: Send + Sync + fmt::Debug {
     /// Clears the records of chunks `range`.
     fn clear(&self, object: &ObjectRef, range: Range<u64>) -> io::Result<()>;
 
+    /// Whether every chunk of `range` of a self-checked `object` is known present in an entry
+    /// open now: no record is read and nothing is counted. A store that keeps no such knowledge
+    /// answers `false`, and its records are read.
+    fn known_present(&self, object: &ObjectRef, range: Range<u64>) -> bool {
+        let _ = (object, range);
+        false
+    }
+
+    /// Copies `object`'s whole entry into `to` from its start, in the kernel, where every chunk
+    /// of it is present, and checks each chunk of the copy against its record (a self-checked
+    /// object's carry none). A store that keeps no entry it can copy answers `NotWhole`, having
+    /// written nothing; an error may come after some bytes were written.
+    fn copy_whole(&self, object: &ObjectRef, to: &File) -> io::Result<WholeCopy> {
+        let _ = (object, to);
+        Ok(WholeCopy::NotWhole)
+    }
+
     /// A reader of `name` holds its entry until it lets it go.
     fn hold(&self, _name: &ObjectName) {}
 
     /// A reader of `name` lets its entry go: the last one closes it, so an evictor may take it.
     fn let_go(&self, _name: &ObjectName) {}
+}
+
+/// What a whole entry's copy did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WholeCopy {
+    /// The entry lacks a chunk, or there is none: nothing was copied.
+    NotWhole,
+    /// Every byte was copied and each chunk of the copy matched its record.
+    Copied,
+    /// Chunk `chunk` of the copy failed its record: the caller clears it and reads again.
+    Failed { chunk: u64 },
+}
+
+/// The bytes a check of a copy reads back at a time.
+const CHECK_PIECE: usize = 1 << 20;
+
+/// Checks each chunk of `size` bytes of `copy` against `records`.
+fn check_copy(copy: &File, size: u64, records: &[ChunkRecord]) -> io::Result<WholeCopy> {
+    if records
+        .iter()
+        .all(|record| *record == ChunkRecord::FormatChecked)
+    {
+        return Ok(WholeCopy::Copied);
+    }
+    let mut buf = vec![0u8; CHECK_PIECE];
+    let mut at = 0u64;
+    while at < size {
+        let want = (size - at).min(CHECK_PIECE as u64) as usize;
+        let piece = buf.get_mut(..want).unwrap_or_default();
+        copy.read_exact_at(piece, at)?;
+        for (n, chunk) in piece.chunks(CHUNK as usize).enumerate() {
+            let index = at / CHUNK + n as u64;
+            match records.get(index as usize) {
+                Some(ChunkRecord::FormatChecked) => {}
+                Some(ChunkRecord::Checked { crc }) if crc32c::crc32c(chunk) == *crc => {}
+                _ => return Ok(WholeCopy::Failed { chunk: index }),
+            }
+        }
+        at += want as u64;
+    }
+    Ok(WholeCopy::Copied)
 }
 
 /// The records of a run's chunks: CRC32C of each, or `FMTC` for a self-checked format.
@@ -99,6 +157,71 @@ struct Entry {
     data: File,
     records: File,
     lock: File,
+    /// One bit per chunk of a self-checked object known present: set once its records are
+    /// written or read, cleared before they are cleared.
+    present: Presence,
+    /// The entry's writers take turns a piece at a time, as the kernel's inode lock has them,
+    /// sleeping rather than spinning on it; a demand write gets in between two pieces of a
+    /// fill's run.
+    turn: Mutex<()>,
+}
+
+/// A growable bitmap of chunks, read without a write lock.
+#[derive(Debug, Default)]
+struct Presence {
+    words: RwLock<Vec<AtomicU64>>,
+}
+
+impl Presence {
+    fn all(&self, range: Range<u64>) -> bool {
+        if range.is_empty() {
+            return false;
+        }
+        let words = self.words.read().unwrap_or_else(PoisonError::into_inner);
+        range.clone().all(|chunk| {
+            words
+                .get((chunk / 64) as usize)
+                .is_some_and(|w| w.load(Ordering::Acquire) & (1 << (chunk % 64)) != 0)
+        })
+    }
+
+    fn set(&self, range: Range<u64>) {
+        if range.is_empty() {
+            return;
+        }
+        let need = range.end.div_ceil(64) as usize;
+        {
+            let words = self.words.read().unwrap_or_else(PoisonError::into_inner);
+            if words.len() >= need {
+                Presence::mark(&words, range, true);
+                return;
+            }
+        }
+        let mut words = self.words.write().unwrap_or_else(PoisonError::into_inner);
+        if words.len() < need {
+            words.resize_with(need, AtomicU64::default);
+        }
+        Presence::mark(&words, range, true);
+    }
+
+    fn clear(&self, range: Range<u64>) {
+        let words = self.words.read().unwrap_or_else(PoisonError::into_inner);
+        Presence::mark(&words, range, false);
+    }
+
+    fn mark(words: &[AtomicU64], range: Range<u64>, on: bool) {
+        for chunk in range {
+            let Some(word) = words.get((chunk / 64) as usize) else {
+                return;
+            };
+            let bit = 1 << (chunk % 64);
+            if on {
+                word.fetch_or(bit, Ordering::Release);
+            } else {
+                word.fetch_and(!bit, Ordering::Release);
+            }
+        }
+    }
 }
 
 impl fmt::Debug for Entry {
@@ -129,7 +252,8 @@ pub struct CacheCounters {
 #[derive(Debug)]
 pub struct SparseCache {
     root: PathBuf,
-    entries: Mutex<AHashMap<ObjectName, Slot>>,
+    /// Every read takes it shared; only an open, a close or an eviction writes.
+    entries: RwLock<AHashMap<ObjectName, Slot>>,
     /// Concurrent first readers of one entry open it once.
     opening: FlightGroup<(ObjectName, bool), Opened>,
     /// The readers holding each entry: the last to let one go closes it.
@@ -150,7 +274,7 @@ impl SparseCache {
         fs::create_dir_all(root)?;
         let cache = SparseCache {
             root: root.to_path_buf(),
-            entries: Mutex::new(AHashMap::new()),
+            entries: RwLock::new(AHashMap::new()),
             opening: FlightGroup::new(),
             holders: Mutex::new(AHashMap::new()),
             counters: CacheCounters::default(),
@@ -169,9 +293,25 @@ impl SparseCache {
         self.root.join(name.to_string())
     }
 
+    fn read_entries(&self) -> std::sync::RwLockReadGuard<'_, AHashMap<ObjectName, Slot>> {
+        self.entries.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn write_entries(&self) -> std::sync::RwLockWriteGuard<'_, AHashMap<ObjectName, Slot>> {
+        self.entries.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The open entry of `name`, if one is open now: no file is touched.
+    fn open_now(&self, name: &ObjectName) -> Option<Arc<Entry>> {
+        match self.read_entries().get(name) {
+            Some(Slot::Open(entry)) => Some(Arc::clone(entry)),
+            _ => None,
+        }
+    }
+
     fn entry(&self, name: &ObjectName, create: bool) -> io::Result<Option<Arc<Entry>>> {
         {
-            let entries = self.entries.lock();
+            let entries = self.read_entries();
             match entries.get(name) {
                 Some(Slot::Open(entry)) => return Ok(Some(Arc::clone(entry))),
                 Some(Slot::Absent(at)) if !create && at.elapsed() < ABSENT_MEMORY => {
@@ -194,7 +334,7 @@ impl SparseCache {
             match self.open(&dir, create) {
                 Ok(Some(entry)) => {
                     let entry = Arc::new(entry);
-                    let mut entries = self.entries.lock();
+                    let mut entries = self.write_entries();
                     // Another opener of this process may have won: keep one descriptor set.
                     if let Some(Slot::Open(existing)) = entries.get(name) {
                         return Ok(Some(Arc::clone(existing)));
@@ -203,9 +343,13 @@ impl SparseCache {
                     return Ok(Some(entry));
                 }
                 Ok(None) => {
-                    self.entries
-                        .lock()
-                        .insert(*name, Slot::Absent(Instant::now()));
+                    let mut entries = self.write_entries();
+                    // A writer may have made and opened the entry since this open looked: an
+                    // absence never replaces an open entry, or its bytes would read as missing.
+                    if let Some(Slot::Open(existing)) = entries.get(name) {
+                        return Ok(Some(Arc::clone(existing)));
+                    }
+                    entries.insert(*name, Slot::Absent(Instant::now()));
                     return Ok(None);
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
@@ -262,12 +406,14 @@ impl SparseCache {
             data,
             records,
             lock,
+            present: Presence::default(),
+            turn: Mutex::new(()),
         }))
     }
 
     /// Closes `name`'s entry: its descriptors go and its time is stamped.
     pub fn close(&self, name: &ObjectName) {
-        let slot = self.entries.lock().remove(name);
+        let slot = self.write_entries().remove(name);
         if let Some(Slot::Open(entry)) = slot {
             let _ = entry.lock.set_modified(SystemTime::now());
         }
@@ -276,7 +422,7 @@ impl SparseCache {
     /// Evicts `name`'s entry if no process holds it: an exclusive lock taken without waiting, a
     /// rename to a tombstone, then the removal. Answers whether it was evicted.
     pub fn evict(&self, name: &ObjectName) -> io::Result<bool> {
-        if matches!(self.entries.lock().get(name), Some(Slot::Open(_))) {
+        if matches!(self.read_entries().get(name), Some(Slot::Open(_))) {
             return Ok(false);
         }
         let evicted = matches!(
@@ -284,7 +430,7 @@ impl SparseCache {
             Evicted::Removed(_)
         );
         if evicted {
-            self.entries.lock().remove(name);
+            self.write_entries().remove(name);
             self.counters.evicted.fetch_add(1, Ordering::Relaxed);
         }
         Ok(evicted)
@@ -434,7 +580,7 @@ impl ChunkStore for SparseCache {
             }
             filled += n;
         }
-        Ok(raw
+        let records: Vec<ChunkRecord> = raw
             .chunks_exact(CHUNK_RECORD_BYTES)
             .map(|bytes| {
                 let mut record = [0u8; CHUNK_RECORD_BYTES];
@@ -442,7 +588,18 @@ impl ChunkStore for SparseCache {
                 // A record of an unknown kind is not a valid record: the chunk is absent.
                 ChunkRecord::decode(&record).unwrap_or(ChunkRecord::Absent)
             })
-            .collect())
+            .collect();
+        if object.self_checked {
+            let mut chunk = range.start;
+            for present in records.chunk_by(|a, b| a.is_present() == b.is_present()) {
+                let end = chunk + present.len() as u64;
+                if present.first().is_some_and(ChunkRecord::is_present) {
+                    entry.present.set(chunk..end);
+                }
+                chunk = end;
+            }
+        }
+        Ok(records)
     }
 
     fn read(&self, object: &ObjectRef, offset: u64, buf: &mut [u8]) -> io::Result<()> {
@@ -459,15 +616,25 @@ impl ChunkStore for SparseCache {
         let mut offset = first * CHUNK;
         for segment in run {
             for piece in segment.chunks(WRITE_PIECE) {
+                let turn = entry.turn.lock();
                 entry.data.write_all_at(piece, offset)?;
+                drop(turn);
                 offset += piece.len() as u64;
             }
         }
         let records = run_records(object, run);
         let mut at = first * CHUNK_RECORD_BYTES as u64;
         for piece in records.chunks(WRITE_PIECE) {
+            let turn = entry.turn.lock();
             entry.records.write_all_at(piece, at)?;
+            drop(turn);
             at += piece.len() as u64;
+        }
+        if object.self_checked {
+            // Known present only once its records are written.
+            entry
+                .present
+                .set(first..first + (records.len() / CHUNK_RECORD_BYTES) as u64);
         }
         Ok(())
     }
@@ -476,11 +643,47 @@ impl ChunkStore for SparseCache {
         let Some(entry) = self.entry(&object.name, false)? else {
             return Ok(());
         };
+        // No reader takes a chunk as known present once its records start to clear.
+        entry.present.clear(range.clone());
         let zeros =
             vec![0u8; (range.end.saturating_sub(range.start)) as usize * CHUNK_RECORD_BYTES];
         entry
             .records
             .write_all_at(&zeros, range.start * CHUNK_RECORD_BYTES as u64)
+    }
+
+    fn copy_whole(&self, object: &ObjectRef, to: &File) -> io::Result<WholeCopy> {
+        let chunks = object.size.div_ceil(CHUNK);
+        if chunks == 0 {
+            return Ok(WholeCopy::NotWhole);
+        }
+        let Some(entry) = self.entry(&object.name, false)? else {
+            return Ok(WholeCopy::NotWhole);
+        };
+        let records = self.records(object, 0..chunks)?;
+        if !records.iter().all(ChunkRecord::is_present) {
+            return Ok(WholeCopy::NotWhole);
+        }
+        // A handle of its own, so its position is no other reader's; the entry is held open
+        // under its shared lock, so no evictor renames it meanwhile.
+        let data = File::open(entry.dir.join("data"))?;
+        let mut target = to;
+        target.seek(SeekFrom::Start(0))?;
+        let copied = io::copy(&mut io::Read::take(&data, object.size), &mut target)?;
+        if copied != object.size {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "the entry is shorter than its object",
+            ));
+        }
+        check_copy(to, object.size, &records)
+    }
+
+    fn known_present(&self, object: &ObjectRef, range: Range<u64>) -> bool {
+        object.self_checked
+            && self
+                .open_now(&object.name)
+                .is_some_and(|entry| entry.present.all(range))
     }
 
     fn hold(&self, name: &ObjectName) {

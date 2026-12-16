@@ -1,7 +1,7 @@
-//! Shared memory devices: one read-only device for each set of generations, whatever chain,
-//! checkpoint or tenant names them. The first member founds the device (it reads under the
-//! founder's grants and tenant); a later open of the same set joins it; the last member to
-//! leave stops and deletes it.
+//! Shared devices: one read-only memory device for each set of generations, whatever chain,
+//! checkpoint or tenant names them, and likewise one device for each image and each disk base.
+//! The first member founds the device (it reads under the founder's grants and tenant); a later
+//! open of the same key joins it; the last member to leave stops and deletes it.
 //!
 //! A shared device whose queue fails tells its members before it stops: its state moves to
 //! ended, each member's backing ends (its keeper ends the member's VM), no new start joins it,
@@ -9,27 +9,41 @@
 //! delete waits for every open of the block device, which each member's VMM keeps until it is
 //! ended. An end is never turned back.
 //!
+//! A first open asks [`SharedDevices::not_founding`] before it takes a key's founding lock: where
+//! another open founds the key now it is answered [`RemoteError::FoundingElsewhere`], lets its
+//! block-file place go, waits on the founding's end holding no thread, and opens again, joining
+//! the device by then standing. A reopen waits for the lock in place. One open founds a key at a
+//! time; it gives its block-file place back for a founding place where one is free.
+//!
 //! A device of a whole chain keeps one read record. The kernel's page cache answers a member's
 //! read of a page another member read before, so the record is the founder's: its flush
-//! publishes it as `pager.reads`, and another member's publishes nothing.
+//! publishes it, as `pager.reads` for a memory device and as `worker.reads` for a disk base, and
+//! another member's publishes nothing.
 
 use std::collections::HashMap;
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use agentrun_artifact_format::{ChainObject, GenerationData, MemoryChainDocument};
 use agentrun_pager::ReadRecord;
 use agentrun_ublk::{DeviceShape, DeviceState, Leave, MemoryDevice};
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
+use tokio::sync::watch;
 
 use super::PlaneDevice;
-use crate::backing::{BackingEvents, ExpectedVmm, Liveness, PresentedDevice, ServedBacking};
-use crate::error::{RemoteError, Result};
+use crate::backing::{
+    BackingEvents, ExpectedVmm, Liveness, OpenPlace, PresentedDevice, ServedBacking,
+};
+use crate::error::{FoundingElsewhereSnafu, RemoteError, Result};
+use crate::metrics::METRICS;
 use crate::records::RecordDir;
 use crate::records::RecordVersion;
-use crate::records::backing::{DevicePart, DeviceRecord, MEMORY_READS, MemoryReadRecord};
+use crate::records::backing::{
+    DevicePart, DeviceRecord, DiskReadRecord, MEMORY_READS, MemoryReadRecord, ROOT_READS,
+};
 
 /// The reason a member's backing ends when its shared device fails.
 pub const DEVICE_FAILED: &str = "the shared device failed";
@@ -133,6 +147,59 @@ fn key_of(
         .collect()
 }
 
+/// The one read record a shared device keeps, and what its founder's flush publishes it as.
+#[derive(Clone, Debug)]
+pub enum DeviceReads {
+    /// A memory device's guests' first reads, in pages, published as `pager.reads`.
+    Memory(Arc<ReadRecord>),
+    /// A disk base's first reads, in units of `block_bytes`, published as `worker.reads`, at
+    /// most a disk chain's prefetch bound of runs.
+    Disk {
+        /// The record.
+        record: Arc<ReadRecord>,
+        /// Its unit.
+        block_bytes: u64,
+    },
+}
+
+impl DeviceReads {
+    /// Publishes the record into `records`.
+    fn publish(&self, records: &RecordDir) -> Result<()> {
+        match self {
+            DeviceReads::Memory(reads) => {
+                let record = MemoryReadRecord {
+                    version: RecordVersion::CURRENT,
+                    reads: u64::try_from(reads.reads()).unwrap_or(u64::MAX),
+                    full: reads.full(),
+                    runs: reads
+                        .runs()
+                        .iter()
+                        .map(|run| [run.first_page, run.pages])
+                        .collect(),
+                };
+                records.publish(MEMORY_READS, &record)
+            }
+            DeviceReads::Disk {
+                record: reads,
+                block_bytes,
+            } => {
+                let record = DiskReadRecord {
+                    version: RecordVersion::CURRENT,
+                    reads: u64::try_from(reads.reads()).unwrap_or(u64::MAX),
+                    full: reads.full(),
+                    block_bytes: *block_bytes,
+                    runs: reads
+                        .runs_at_most(agentrun_artifact_format::MAX_DISK_PREFETCH)
+                        .iter()
+                        .map(|run| [run.first_page, run.pages])
+                        .collect(),
+                };
+                records.publish(ROOT_READS, &record)
+            }
+        }
+    }
+}
+
 /// A device a founder brought up: the device, its record, and its read record where it keeps one.
 #[derive(Debug)]
 pub struct Founded {
@@ -140,8 +207,8 @@ pub struct Founded {
     pub device: Box<dyn PlaneDevice>,
     /// Its record.
     pub record: DeviceRecord,
-    /// The record of its guests' first reads.
-    pub reads: Option<Arc<ReadRecord>>,
+    /// The record of its first reads.
+    pub reads: Option<DeviceReads>,
     /// A part device's map.
     pub part_map: Option<Arc<agentrun_cow::OwnershipMap>>,
 }
@@ -157,6 +224,47 @@ pub struct Member {
     pub events: BackingEvents,
     /// Its liveness.
     pub liveness: Arc<Liveness>,
+    /// The block-file place its open holds, which a founding trades.
+    pub place: OpenPlace,
+}
+
+/// The longest an open told another founds its device waits for that founding's end.
+pub const FOUNDING_WAIT: Duration = Duration::from_secs(20);
+
+/// The end of a founding another open runs now, which an open told so waits on holding no
+/// thread.
+#[derive(Clone, Debug)]
+pub struct FoundingWait {
+    ended: watch::Receiver<bool>,
+}
+
+impl FoundingWait {
+    /// The wait of a founding whose end `ended` turns true.
+    pub fn new(ended: watch::Receiver<bool>) -> Self {
+        FoundingWait { ended }
+    }
+
+    /// Waits for the founding's end, at most `most`; answers whether it ended.
+    pub async fn wait(mut self, most: Duration) -> bool {
+        matches!(
+            tokio::time::timeout(most, self.ended.wait_for(|ended| *ended)).await,
+            Ok(Ok(_)) | Ok(Err(_))
+        )
+    }
+}
+
+/// A founding of one key in progress: its end is told as it is dropped, founded or not.
+struct FoundingNow<'a> {
+    devices: &'a SharedDevices,
+    key: &'a str,
+    ended: watch::Sender<bool>,
+}
+
+impl Drop for FoundingNow<'_> {
+    fn drop(&mut self) {
+        self.devices.in_progress.lock().remove(self.key);
+        let _ = self.ended.send(true);
+    }
 }
 
 /// One shared device: its state and members, and the device while it stands.
@@ -165,7 +273,7 @@ pub struct SharedDevice {
     key: String,
     record: DeviceRecord,
     block: PathBuf,
-    reads: Option<Arc<ReadRecord>>,
+    reads: Option<DeviceReads>,
     /// A part device's map, which each member's descriptor records.
     part_map: Option<Arc<agentrun_cow::OwnershipMap>>,
     state: Mutex<MemoryDevice<u64>>,
@@ -202,14 +310,36 @@ impl SharedDevice {
     }
 }
 
-/// The process's shared memory devices, by key.
+/// The process's shared devices of one kind, by key.
 #[derive(Debug, Default)]
 pub struct SharedDevices {
     by_key: Mutex<HashMap<String, Arc<SharedDevice>>>,
     founding: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// The keys an open founds now, each with the end its waiters watch.
+    in_progress: Mutex<HashMap<String, watch::Receiver<bool>>>,
 }
 
 impl SharedDevices {
+    /// Answers [`RemoteError::FoundingElsewhere`] where another open founds `key` now: a first
+    /// open asks this before it takes the key's founding lock, and waits holding no thread.
+    pub fn not_founding(&self, key: &str) -> Result<()> {
+        match self.in_progress.lock().get(key) {
+            Some(ended) => FoundingElsewhereSnafu {
+                key: key.to_owned(),
+                wait: FoundingWait {
+                    ended: ended.clone(),
+                },
+            }
+            .fail(),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether an open founds `key` now.
+    pub fn founding(&self, key: &str) -> bool {
+        self.in_progress.lock().contains_key(key)
+    }
+
     /// The shared device of `key` that a start may join now.
     pub fn presented(&self, key: &str) -> Option<Arc<SharedDevice>> {
         self.by_key
@@ -268,7 +398,11 @@ impl SharedDevices {
                 .entry(key.to_owned())
                 .or_insert_with(|| Arc::new(Mutex::new(()))),
         );
+        let asked = Instant::now();
         let _founding = lock.lock();
+        METRICS
+            .device_found_lock_micros_total
+            .add(micros(asked.elapsed()));
         let standing = match resumed {
             Some(dev_id) => self.presented_as(key, dev_id),
             None => self.presented(key),
@@ -278,12 +412,30 @@ impl SharedDevices {
         {
             return Ok(joined);
         }
+        let (ended, watched) = watch::channel(false);
+        self.in_progress.lock().insert(key.to_owned(), watched);
+        let now = FoundingNow {
+            devices: self,
+            key,
+            ended,
+        };
+        // The opens behind this one do not wait out its chain's open and its device's start.
+        if member.place.trade() {
+            METRICS.device_found_place_trades_total.inc();
+        }
+        let began = Instant::now();
+        let founded = found();
+        drop(now);
+        METRICS.device_founds_total.inc();
+        METRICS
+            .device_found_micros_total
+            .add(micros(began.elapsed()));
         let Founded {
             device,
             record,
             reads,
             part_map,
-        } = found()?;
+        } = founded?;
         let block = device.block_path();
         let mut members = HashMap::new();
         members.insert(member.backing, member.events.clone());
@@ -433,8 +585,8 @@ impl ServedBacking for Membership {
         Ok(())
     }
 
-    /// Publishes the device's read record as the founder's `pager.reads`; a member that did not
-    /// found the device, or a device that keeps none, publishes nothing.
+    /// Publishes the device's read record as the founder's; a member that did not found the
+    /// device, or a device that keeps none, publishes nothing.
     fn flush_reads(&self) -> Result<()> {
         let Some(reads) = &self.shared.reads else {
             return Ok(());
@@ -442,17 +594,7 @@ impl ServedBacking for Membership {
         if *self.shared.state.lock().founder() != self.member {
             return Ok(());
         }
-        let record = MemoryReadRecord {
-            version: RecordVersion::CURRENT,
-            reads: u64::try_from(reads.reads()).unwrap_or(u64::MAX),
-            full: reads.full(),
-            runs: reads
-                .runs()
-                .iter()
-                .map(|run| [run.first_page, run.pages])
-                .collect(),
-        };
-        self.records.publish(MEMORY_READS, &record)
+        reads.publish(&self.records)
     }
 
     fn in_flight(&self) -> u64 {
@@ -526,6 +668,10 @@ impl ServedBacking for Paired {
         self.part.leave();
         self.base.leave();
     }
+}
+
+fn micros(duration: Duration) -> u64 {
+    u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
 }
 
 #[cfg(test)]

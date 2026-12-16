@@ -23,16 +23,17 @@ pub const DISK_BYTES: usize = 64 << 20;
 pub const SECTOR_BYTES: usize = 512;
 
 /// The disk GUID of a Windows agent disk.
-pub const DISK_GUID: &str = "4e5b0495-0000-4000-8000-000000000101";
+pub const DISK_GUID: &str = agentrun_guest_wire::attestation::WINDOWS_AGENT_DISK.disk_guid;
 
 /// The partition GUID of a Windows agent disk, which names its volume.
-pub const PARTITION_GUID: &str = "4e5b0495-0000-4000-8000-000000000102";
+pub const PARTITION_GUID: &str =
+    agentrun_guest_wire::attestation::WINDOWS_AGENT_DISK.partition_guid;
 
 /// The GPT type of a basic data partition (`0700`).
 pub const BASIC_DATA_TYPE: &str = "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7";
 
 /// The FAT32 volume's label.
-pub const VOLUME_LABEL: &str = "ARAGENT";
+pub const VOLUME_LABEL: &str = agentrun_guest_wire::attestation::AGENT_DISK_LABEL;
 
 /// The first sector of the partition: 1 MiB in.
 pub const PARTITION_FIRST_LBA: u64 = 2048;

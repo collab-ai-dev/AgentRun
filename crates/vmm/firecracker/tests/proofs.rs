@@ -184,17 +184,8 @@ fn respond(mut stream: &UnixStream, status: u16, fault: Option<String>) {
     stream.write_all(text.as_bytes()).unwrap();
 }
 
-fn runtime() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .enable_all()
-        .build()
-        .unwrap()
-}
-
 #[test]
 fn a_vmm_that_knows_mem_runs_refuses_the_missing_file() {
-    let runtime = runtime();
     let mut vmm = MockVmm::start(
         |_| {
             (
@@ -204,7 +195,7 @@ fn a_vmm_that_knows_mem_runs_refuses_the_missing_file() {
         },
         true,
     );
-    let answer = memory_runs(&vmm.binary, vmm.dir.path(), runtime.handle()).unwrap();
+    let answer = memory_runs(&vmm.binary, vmm.dir.path()).unwrap();
     assert!(
         matches!(answer, MemoryRunsAnswer::RefusedTheFile(_)),
         "{answer:?}"
@@ -227,7 +218,6 @@ fn a_vmm_that_knows_mem_runs_refuses_the_missing_file() {
 
 #[test]
 fn a_vmm_without_mem_runs_refuses_the_field() {
-    let runtime = runtime();
     let vmm = MockVmm::start(
         |_| {
             (
@@ -237,7 +227,7 @@ fn a_vmm_without_mem_runs_refuses_the_field() {
         },
         true,
     );
-    let answer = memory_runs(&vmm.binary, vmm.dir.path(), runtime.handle()).unwrap();
+    let answer = memory_runs(&vmm.binary, vmm.dir.path()).unwrap();
     assert!(
         matches!(answer, MemoryRunsAnswer::RefusedTheField(_)),
         "{answer:?}"
@@ -246,17 +236,15 @@ fn a_vmm_without_mem_runs_refuses_the_field() {
 
 #[test]
 fn a_load_of_a_missing_file_that_succeeds_is_refused() {
-    let runtime = runtime();
     let vmm = MockVmm::start(|_| (204, None), true);
-    assert!(memory_runs(&vmm.binary, vmm.dir.path(), runtime.handle()).is_err());
+    assert!(memory_runs(&vmm.binary, vmm.dir.path()).is_err());
 }
 
 #[test]
 fn a_binary_that_never_listens_fails_the_proof() {
-    let runtime = runtime();
     let vmm = MockVmm::start(|_| (204, None), false);
     let started = Instant::now();
-    let error = memory_runs(&vmm.binary, vmm.dir.path(), runtime.handle()).unwrap_err();
+    let error = memory_runs(&vmm.binary, vmm.dir.path()).unwrap_err();
     assert!(error.to_string().contains("did not listen"), "{error}");
     assert!(
         started.elapsed() < Duration::from_secs(5),
@@ -266,9 +254,8 @@ fn a_binary_that_never_listens_fails_the_proof() {
 
 #[test]
 fn the_discard_proof_offers_an_async_drive_with_discard() {
-    let runtime = runtime();
     let mut vmm = MockVmm::start(|_| (204, None), true);
-    assert!(discard(&vmm.binary, vmm.dir.path(), runtime.handle()).unwrap());
+    assert!(discard(&vmm.binary, vmm.dir.path()).unwrap());
     vmm.join();
     let request = &vmm.requests()[0];
     assert_eq!(request.line, "PUT /drives/proof");
@@ -279,17 +266,16 @@ fn the_discard_proof_offers_an_async_drive_with_discard() {
     assert!(!vmm.dir.path().join("discard.img").exists());
 
     let refused = MockVmm::start(|_| (400, Some("discard is not supported".into())), true);
-    assert!(!discard(&refused.binary, refused.dir.path(), runtime.handle()).unwrap());
+    assert!(!discard(&refused.binary, refused.dir.path()).unwrap());
 }
 
 #[test]
 fn the_direct_io_proof_asks_for_a_read_only_sync_drive() {
-    let runtime = runtime();
     let mut vmm = MockVmm::start(|_| (204, None), true);
     let device = vmm.dir.path().join("loop0");
     std::fs::write(&device, b"").unwrap();
     // The script holds no descriptor of the device: no `O_DIRECT` is found.
-    assert!(!direct_io(&vmm.binary, vmm.dir.path(), &device, runtime.handle()).unwrap());
+    assert!(!direct_io(&vmm.binary, vmm.dir.path(), &device).unwrap());
     vmm.join();
     let request = &vmm.requests()[0];
     assert_eq!(request.line, "PUT /drives/proof");
@@ -301,15 +287,7 @@ fn the_direct_io_proof_asks_for_a_read_only_sync_drive() {
     let refused = MockVmm::start(|_| (400, Some("no such device".into())), true);
     let device = refused.dir.path().join("loop0");
     std::fs::write(&device, b"").unwrap();
-    assert!(
-        direct_io(
-            &refused.binary,
-            refused.dir.path(),
-            &device,
-            runtime.handle()
-        )
-        .is_err()
-    );
+    assert!(direct_io(&refused.binary, refused.dir.path(), &device).is_err());
 }
 
 // ---- the proofs that ask a VMM more than once
@@ -404,19 +382,11 @@ fn lines(requests: &Mutex<Vec<Request>>) -> Vec<String> {
 
 #[test]
 fn the_rounds_proof_harvests_a_tracked_guest_once_right_after_its_start() {
-    let runtime = runtime();
     let dir = tempfile::tempdir().unwrap();
     let requests = serve_fake(dir.path(), true);
     let kernel = dir.path().join("vmlinux");
     let tools = dir.path().join("tools.erofs");
-    let found = rounds(
-        mock_binary(true),
-        &kernel,
-        Some(&tools),
-        dir.path(),
-        runtime.handle(),
-    )
-    .unwrap();
+    let found = rounds(mock_binary(true), &kernel, Some(&tools), dir.path()).unwrap();
     assert!(found.ends_with("2 pages written"), "{found}");
     assert_eq!(
         lines(&requests),
@@ -440,18 +410,10 @@ fn the_rounds_proof_harvests_a_tracked_guest_once_right_after_its_start() {
 
 #[test]
 fn a_rounds_proof_whose_harvest_finds_no_written_page_fails() {
-    let runtime = runtime();
     let dir = tempfile::tempdir().unwrap();
     let requests = serve_fake(dir.path(), false);
     let kernel = dir.path().join("vmlinux");
-    let why = rounds(
-        mock_binary(true),
-        &kernel,
-        None,
-        dir.path(),
-        runtime.handle(),
-    )
-    .unwrap_err();
+    let why = rounds(mock_binary(true), &kernel, None, dir.path()).unwrap_err();
     assert!(why.contains("holds no written page"), "{why}");
     // Without a tools drive the guest boots the bare kernel.
     let requests = requests.lock().clone();
@@ -464,17 +426,10 @@ fn a_rounds_proof_whose_harvest_finds_no_written_page_fails() {
 
 #[test]
 fn the_pagemap_proof_restores_on_pagemap_and_starts_the_dirty_log_paused() {
-    let runtime = runtime();
     let dir = tempfile::tempdir().unwrap();
     let requests = serve_fake(dir.path(), true);
     let kernel = dir.path().join("vmlinux");
-    let answer = pagemap(
-        mock_binary(true),
-        &kernel,
-        None,
-        dir.path(),
-        runtime.handle(),
-    );
+    let answer = pagemap(mock_binary(true), &kernel, None, dir.path());
     let lines = lines(&requests);
     // The first VMM boots a tracked guest with a vsock, pauses it and snapshots it.
     assert_eq!(
@@ -523,38 +478,29 @@ fn the_pagemap_proof_restores_on_pagemap_and_starts_the_dirty_log_paused() {
 
 #[test]
 fn the_read_advice_proof_arms_random_advice_before_any_load() {
-    let runtime = runtime();
     let mut vmm = MockVmm::start(|_| (204, None), true);
-    assert!(read_advice(&vmm.binary, vmm.dir.path(), runtime.handle()).unwrap());
+    assert!(read_advice(&vmm.binary, vmm.dir.path()).unwrap());
     vmm.join();
     let request = &vmm.requests()[0];
     assert_eq!(request.line, "PUT /memory-read-advice");
     assert_eq!(request.body["advice"], "random");
 
     let refused = MockVmm::start(|_| (400, Some("Invalid request method".into())), true);
-    assert!(!read_advice(&refused.binary, refused.dir.path(), runtime.handle()).unwrap());
+    assert!(!read_advice(&refused.binary, refused.dir.path()).unwrap());
 }
 
 /// The pmem proof boots its guest from the tools drive: without one it does not run, and without
 /// a loop device over the drive (off Linux, or without `losetup`) it fails before any VMM.
 #[test]
 fn a_pmem_proof_without_a_tools_drive_or_a_loop_device_fails_before_any_vmm() {
-    let runtime = runtime();
     let dir = tempfile::tempdir().unwrap();
     let kernel = dir.path().join("vmlinux");
     let missing = dir.path().join("no-such-binary");
-    let why = pmem_device(&missing, &kernel, None, dir.path(), runtime.handle()).unwrap_err();
+    let why = pmem_device(&missing, &kernel, None, dir.path()).unwrap_err();
     assert!(why.starts_with("no proof ran:"), "{why}");
     let tools = dir.path().join("tools.erofs");
     std::fs::write(&tools, vec![0; 4096]).unwrap();
-    let why = pmem_device(
-        &missing,
-        &kernel,
-        Some(&tools),
-        dir.path(),
-        runtime.handle(),
-    )
-    .unwrap_err();
+    let why = pmem_device(&missing, &kernel, Some(&tools), dir.path()).unwrap_err();
     assert!(
         why.contains("loop device") || why.contains("losetup") || why.contains("did not start"),
         "{why}"
@@ -563,7 +509,6 @@ fn a_pmem_proof_without_a_tools_drive_or_a_loop_device_fails_before_any_vmm() {
 
 #[test]
 fn the_tap_queue_proof_starts_a_vm_with_a_nic_on_the_queue_it_inherits() {
-    let runtime = runtime();
     let dir = tempfile::tempdir().unwrap();
     let requests = serve_fake(dir.path(), true);
     let kernel = dir.path().join("vmlinux");
@@ -574,7 +519,6 @@ fn the_tap_queue_proof_starts_a_vm_with_a_nic_on_the_queue_it_inherits() {
         None,
         dir.path(),
         std::os::fd::AsFd::as_fd(&queue),
-        runtime.handle(),
     )
     .unwrap();
     assert!(found.contains("TAP queue it inherited"), "{found}");
@@ -603,7 +547,6 @@ fn the_tap_queue_proof_starts_a_vm_with_a_nic_on_the_queue_it_inherits() {
 
 #[test]
 fn without_a_kernel_the_tap_queue_proof_stops_at_the_nic() {
-    let runtime = runtime();
     let dir = tempfile::tempdir().unwrap();
     let requests = serve_fake(dir.path(), true);
     let queue = std::fs::File::create(dir.path().join("queue")).unwrap();
@@ -613,7 +556,6 @@ fn without_a_kernel_the_tap_queue_proof_stops_at_the_nic() {
         None,
         dir.path(),
         std::os::fd::AsFd::as_fd(&queue),
-        runtime.handle(),
     )
     .unwrap();
     assert!(found.contains("no VM starts"), "{found}");
@@ -624,7 +566,6 @@ fn without_a_kernel_the_tap_queue_proof_stops_at_the_nic() {
 fn the_start_proofs_run_together_and_keep_what_held() {
     use agentrun_capability::{HostCapability as C, ProbeOutcome};
     use agentrun_vmm_firecracker::start_proofs::{ProofInputs, prove};
-    let runtime = runtime();
     let dir = tempfile::tempdir().unwrap();
     let proofs = dir.path().join("p");
     // Each proof works in a directory of its own, where its VMM's socket is linked.
@@ -639,7 +580,6 @@ fn the_start_proofs_run_together_and_keep_what_held() {
         kernel: Some(&kernel),
         tools: None,
         dir: &proofs,
-        runtime: runtime.handle(),
         tap_queue: None,
     };
     let wanted = [

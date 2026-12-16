@@ -1,37 +1,39 @@
 //! The Linux host: VMMs spawned under their jail, watched through pidfds, held in cgroup v2
 //! leaves; `/proc` for discovery, pagemaps and rounds.
 //!
-//! A spawn makes the leaf (and a resizable VM's `vcpus` child), opens the leaf's `memory.max`,
-//! `cgroup.threads` and `cgroup.procs`, builds the Landlock ruleset in the control process, and
-//! starts the VMM through a hook that runs in the child before `exec`, making system calls only,
-//! on descriptors and values prepared before the fork:
-//!
-//! 1. it enters the node's empty network namespace and joins its leaf (a write of `0` to the
-//!    leaf's `cgroup.procs`);
-//! 2. it sets `no_new_privs` and restricts itself to its ruleset;
-//! 3. it marks every descriptor above the standard ones close-on-exec, sets its descriptor and
-//!    core limits and its mask;
-//! 4. it gives its `vmm/` directory to its account (base plus its pid), takes the account's groups
-//!    and IDs, and checks that it holds no capability;
-//!
-//! then the VMM is executed with an empty environment in its run directory.
+//! A spawn makes the leaf (and a resizable VM's `vcpus` child) and the directories its ruleset
+//! grants, plans the spawn ([`LinuxHost::plan`]: no descriptor is given, the TAP queues and the
+//! vCPU cgroup descriptor travel over the API socket) and runs it with the spawn every backend
+//! shares: a `clone3` into the leaf whose child takes a descriptor table of its own holding only
+//! the spawn block, so no descriptor of the node (a held VM among them) is ever the VMM's. The
+//! child enters the node's empty network namespace, gives its `vmm/` directory and log to its
+//! account, sets `no_new_privs`, restricts itself to its ruleset, sets its limits and mask, takes
+//! its account (base plus its pid), checks that it holds no capability, and executes the VMM with
+//! an empty environment in its run directory.
 
 use std::ffi::CString;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
-use std::os::unix::process::CommandExt;
-use std::path::Path;
-use std::process::{Command, Stdio};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use agentrun_vmm_driver::discovery::{HostView, ProcFs, parse_start_ticks};
-use agentrun_vmm_driver::jail::account::{AccountConfig, NO_CORE_LIMIT_BYTES};
+use agentrun_vmm_driver::jail::account::{NO_CORE_LIMIT_BYTES, VMM_UMASK};
 use agentrun_vmm_driver::jail::cgroup::{CgroupLeaf, CpuShare, write_memory_max};
-use agentrun_vmm_driver::jail::ruleset::RulesetPlan;
+use agentrun_vmm_driver::jail::descriptors::{DescriptorPlan, SHARED_DEVNULL_FD};
+use agentrun_vmm_driver::jail::run_dir::VMM_SUBDIR;
+use agentrun_vmm_driver::jail::spawn::{self as shared, SpawnBlock, SpawnPlan};
+use agentrun_vmm_driver::vmm_log::VMM_LOG_FILE;
 use agentrun_vmm_driver::{ExitSignal, ExitStatus, ExitWatch, VmUsage};
 use parking_lot::Mutex;
-use rustix::process::{Gid, Pid, PidfdFlags, Signal, Uid};
+use rustix::process::{Pid, PidfdFlags, Signal};
+
+/// The kernel's Landlock ABI.
+pub use agentrun_vmm_driver::jail::spawn::landlock_abi;
+
+/// The program name a VMM runs under.
+pub const PROGRAM: &str = "cloud-hypervisor";
 
 use crate::host::{ChHost, LeafControl, SpawnRequest, Spawned, VmmProcess};
 
@@ -39,7 +41,9 @@ use crate::host::{ChHost, LeafControl, SpawnRequest, Spawned, VmmProcess};
 #[derive(Debug)]
 pub struct LinuxHost {
     /// The node's empty network namespace, bound under `/run/netns`.
-    netns: OwnedFd,
+    netns: PathBuf,
+    /// The spawn block: its shared `/dev/null` is every VMM's standard descriptors' source.
+    _block: SpawnBlock,
     view: ProcFs,
     /// The node's runtime, where a task waits on each VMM's exit and runs its callbacks.
     runtime: tokio::runtime::Handle,
@@ -47,15 +51,54 @@ pub struct LinuxHost {
 
 impl LinuxHost {
     /// The host whose VMMs run in the namespace bound at `netns_path`, their exits watched on
-    /// `runtime`.
+    /// `runtime`. It takes the spawn block the process reserved at its start, else reserves it.
     pub fn new(netns_path: &Path, runtime: tokio::runtime::Handle) -> io::Result<Self> {
-        let netns = File::open(netns_path)?.into();
+        drop(File::open(netns_path)?);
+        let block = SpawnBlock::taken_or_reserved(1)?;
         Ok(LinuxHost {
-            netns,
+            netns: netns_path.to_path_buf(),
+            _block: block,
             view: ProcFs,
             runtime,
         })
     }
+
+    /// The spawn of `request`'s VMM ([`plan_spawn`] in this host's namespace).
+    pub fn plan(&self, request: &SpawnRequest<'_>) -> io::Result<SpawnPlan> {
+        plan_spawn(&self.netns, request)
+    }
+}
+
+/// The spawn of `request`'s VMM in the namespace bound at `netns`: no descriptor given, its
+/// standard descriptors the shared `/dev/null`, its log made in `vmm/` for its account.
+pub fn plan_spawn(netns: &Path, request: &SpawnRequest<'_>) -> io::Result<SpawnPlan> {
+    let text = |arg: &std::ffi::OsStr| {
+        arg.to_str().map(str::to_owned).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "a VMM argument is not UTF-8")
+        })
+    };
+    let mut argv = vec![PROGRAM.to_owned()];
+    for arg in &request.command.args {
+        argv.push(text(arg)?);
+    }
+    let descriptors = DescriptorPlan::with_nofile(&[], request.nofile)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+    Ok(SpawnPlan {
+        binary: request.command.binary.clone(),
+        argv,
+        env: Vec::new(),
+        cwd: request.command.cwd.clone(),
+        cgroup: request.leaf.path().to_path_buf(),
+        netns: netns.to_path_buf(),
+        ruleset: request.ruleset.clone(),
+        account: request.account,
+        umask: VMM_UMASK,
+        core_limit: (!request.account.core_dumps).then_some(NO_CORE_LIMIT_BYTES),
+        descriptors,
+        stdio_from: SHARED_DEVNULL_FD,
+        vmm_dir: VMM_SUBDIR.into(),
+        log: format!("{VMM_SUBDIR}/{VMM_LOG_FILE}"),
+    })
 }
 
 /// A VMM process this host started or bound.
@@ -91,6 +134,17 @@ impl LinuxProcess {
             return Err(io::ErrorKind::InvalidInput.into());
         };
         let pidfd = rustix::process::pidfd_open(process, PidfdFlags::empty())?;
+        LinuxProcess::with_pidfd(pid, pidfd, start_ticks, child, runtime)
+    }
+
+    /// Binds a process through a pidfd that names it (the clone's, for a spawned VMM).
+    fn with_pidfd(
+        pid: u32,
+        pidfd: OwnedFd,
+        start_ticks: Option<u64>,
+        child: bool,
+        runtime: &tokio::runtime::Handle,
+    ) -> io::Result<Arc<Self>> {
         let ticks = fs::read_to_string(format!("/proc/{pid}/stat"))
             .ok()
             .and_then(|stat| parse_start_ticks(&stat))
@@ -284,255 +338,37 @@ impl LeafControl for LinuxLeaf {
     }
 }
 
-// ---- Landlock, built in the control process
-
-const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1;
-const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
-
-#[repr(C)]
-struct RulesetAttr {
-    handled_access_fs: u64,
-    handled_access_net: u64,
-    scoped: u64,
-}
-
-#[repr(C, packed)]
-struct PathBeneathAttr {
-    allowed_access: u64,
-    parent_fd: i32,
-}
-
-/// The size of the ruleset attribute an ABI knows: the network field from ABI 4, the scopes
-/// from ABI 6.
-fn attr_size(abi: u32) -> usize {
-    match abi {
-        0..=3 => 8,
-        4 | 5 => 16,
-        _ => 24,
-    }
-}
-
-fn syscall_result(answer: libc::c_long) -> io::Result<libc::c_long> {
-    if answer < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(answer)
-    }
-}
-
-/// Builds a ruleset descriptor of the plan: every right the ABI knows handled, each rule added
-/// beneath its path (opened `O_PATH`).
-#[allow(unsafe_code)]
-fn build_ruleset(plan: &RulesetPlan) -> io::Result<OwnedFd> {
-    let attr = RulesetAttr {
-        handled_access_fs: plan.handled_fs,
-        handled_access_net: 0,
-        scoped: plan.scoped,
-    };
-    let size = attr_size(plan.abi);
-    // SAFETY: `attr` lives across the call and `size` is at most its size; the kernel reads
-    // `size` bytes of it.
-    let fd = syscall_result(unsafe {
-        libc::syscall(
-            libc::SYS_landlock_create_ruleset,
-            std::ptr::from_ref(&attr),
-            size,
-            0u32,
-        )
-    })?;
-    let fd = i32::try_from(fd).map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
-    // SAFETY: the kernel answered a new descriptor that nothing else owns.
-    let ruleset: OwnedFd = unsafe { std::os::fd::FromRawFd::from_raw_fd(fd) };
-    for rule in &plan.rules {
-        let path = match rustix::fs::open(
-            rule.path.as_path(),
-            rustix::fs::OFlags::PATH | rustix::fs::OFlags::CLOEXEC,
-            rustix::fs::Mode::empty(),
-        ) {
-            Ok(path) => path,
-            Err(rustix::io::Errno::NOENT) => {
-                tracing::warn!(path = %rule.path.display(), "a ruleset grant names no file");
-                continue;
-            }
-            Err(errno) => return Err(errno.into()),
-        };
-        let beneath = PathBeneathAttr {
-            allowed_access: rule.access,
-            parent_fd: path.as_raw_fd(),
-        };
-        // SAFETY: `beneath` and both descriptors live across the call.
-        syscall_result(unsafe {
-            libc::syscall(
-                libc::SYS_landlock_add_rule,
-                ruleset.as_raw_fd(),
-                LANDLOCK_RULE_PATH_BENEATH,
-                std::ptr::from_ref(&beneath),
-                0u32,
-            )
-        })?;
-    }
-    Ok(ruleset)
-}
-
-/// The kernel's Landlock ABI.
-#[allow(unsafe_code)]
-pub fn landlock_abi() -> io::Result<u32> {
-    // SAFETY: the version query reads no attribute (a null pointer and size 0).
-    let abi = syscall_result(unsafe {
-        libc::syscall(
-            libc::SYS_landlock_create_ruleset,
-            std::ptr::null::<libc::c_void>(),
-            0usize,
-            LANDLOCK_CREATE_RULESET_VERSION,
-        )
-    })?;
-    u32::try_from(abi).map_err(|_| io::Error::from(io::ErrorKind::InvalidData))
-}
-
-/// What the child's hook needs, prepared before the fork.
-struct Hook {
-    netns: i32,
-    procs: i32,
-    ruleset: i32,
-    vmm_dir: i32,
-    nofile: u64,
-    core_limit: Option<u64>,
-    account: AccountConfig,
-}
-
-impl Hook {
-    /// Runs in the child between fork and exec: system calls only, no allocation, no lock.
-    #[allow(unsafe_code)]
-    fn run(&self) -> io::Result<()> {
-        // SAFETY: each number is a descriptor the parent opened and keeps open across the spawn;
-        // the borrows end before `exec`.
-        let (netns, procs, vmm_dir) = unsafe {
-            (
-                BorrowedFd::borrow_raw(self.netns),
-                BorrowedFd::borrow_raw(self.procs),
-                BorrowedFd::borrow_raw(self.vmm_dir),
-            )
-        };
-        rustix::thread::move_into_link_name_space(
-            netns,
-            Some(rustix::thread::LinkNameSpaceType::Network),
-        )?;
-        rustix::io::write(procs, b"0")?;
-        rustix::thread::set_no_new_privs(true)?;
-        // SAFETY: the ruleset descriptor is open; the call takes no pointer.
-        syscall_result(unsafe {
-            libc::syscall(libc::SYS_landlock_restrict_self, self.ruleset, 0u32)
-        })?;
-        // SAFETY: marks descriptors close-on-exec; it takes no pointer.
-        syscall_result(unsafe {
-            libc::syscall(
-                libc::SYS_close_range,
-                3u32,
-                u32::MAX,
-                libc::CLOSE_RANGE_CLOEXEC,
-            )
-        })?;
-        let limit = rustix::process::Rlimit {
-            current: Some(self.nofile),
-            maximum: Some(self.nofile),
-        };
-        rustix::process::setrlimit(rustix::process::Resource::Nofile, limit)?;
-        if let Some(core) = self.core_limit {
-            rustix::process::setrlimit(
-                rustix::process::Resource::Core,
-                rustix::process::Rlimit {
-                    current: Some(core),
-                    maximum: Some(core),
-                },
-            )?;
-        }
-        rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
-        let pid = u32::try_from(rustix::process::getpid().as_raw_nonzero().get())
-            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-        // The account is the base plus the pid, computed here without the allocation a refusal
-        // would make: the child of a fork must not allocate.
-        let id = self
-            .account
-            .base
-            .checked_add(pid)
-            .filter(|id| *id != u32::MAX)
-            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
-        let uid = Uid::from_raw(id);
-        let gid = Gid::from_raw(id);
-        rustix::fs::fchown(vmm_dir, Some(uid), Some(gid))?;
-        let groups = [
-            Gid::from_raw(self.account.group_gid),
-            Gid::from_raw(self.account.kvm_gid),
-        ];
-        rustix::thread::set_thread_groups(&groups)?;
-        rustix::thread::set_thread_res_gid(gid, gid, gid)?;
-        rustix::thread::set_thread_res_uid(uid, uid, uid)?;
-        let caps = rustix::thread::capabilities(None)?;
-        if !caps.effective.is_empty() || !caps.permitted.is_empty() || !caps.inheritable.is_empty()
-        {
-            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
-        }
-        Ok(())
-    }
-}
-
-#[allow(unsafe_code)]
-fn install_hook(command: &mut Command, hook: Hook) {
-    // SAFETY: the hook runs in the forked child before exec. It makes system calls only, on
-    // descriptors and values prepared before the fork; it takes no lock and allocates nothing,
-    // so it is async-signal-safe.
-    unsafe {
-        command.pre_exec(move || hook.run());
-    }
-}
-
 impl ChHost for LinuxHost {
     fn spawn(&self, request: &SpawnRequest<'_>) -> io::Result<Spawned> {
-        request.leaf.make(request.resizable)?;
-        let started = (|| -> io::Result<Spawned> {
-            for dir in request.make_dirs {
-                fs::create_dir_all(dir)?;
-            }
-            let leaf = Arc::new(LinuxLeaf::open(request.leaf, request.resizable));
-            let procs = OpenOptions::new()
-                .write(true)
-                .open(request.leaf.path().join("cgroup.procs"))?;
-            let ruleset = build_ruleset(request.ruleset)?;
-            let vmm_dir = File::open(request.run_dir.vmm_dir())?;
-            let mut command = Command::new(&request.command.binary);
-            command
-                .args(&request.command.args)
-                .env_clear()
-                .current_dir(&request.command.cwd)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            install_hook(
-                &mut command,
-                Hook {
-                    netns: self.netns.as_raw_fd(),
-                    procs: procs.as_raw_fd(),
-                    ruleset: ruleset.as_raw_fd(),
-                    vmm_dir: vmm_dir.as_raw_fd(),
-                    nofile: request.nofile,
-                    core_limit: (!request.account.core_dumps).then_some(NO_CORE_LIMIT_BYTES),
-                    account: request.account,
-                },
-            );
-            let child = command.spawn()?;
-            let pid = child.id();
-            // The watcher reaps the child through its pidfd; the handle is not waited on.
-            drop(child);
-            let process = LinuxProcess::bind(pid, None, true, &self.runtime)?;
-            Ok(Spawned {
-                process,
-                leaf: leaf as Arc<dyn LeafControl>,
-            })
-        })();
-        if started.is_err() {
-            let _ = request.leaf.remove();
+        if !request.ready {
+            request.leaf.make(request.resizable)?;
+        } else if request.resizable {
+            request.leaf.make_vcpus()?;
         }
-        started
+        for dir in request.make_dirs {
+            fs::create_dir_all(dir)?;
+        }
+        let leaf = Arc::new(LinuxLeaf::open(request.leaf, request.resizable));
+        let plan = self.plan(request)?;
+        let spawned = shared::execute(&plan)?;
+        // The watcher reaps the child through the clone's pidfd.
+        let process =
+            LinuxProcess::with_pidfd(spawned.pid, spawned.pidfd, None, true, &self.runtime)?;
+        Ok(Spawned {
+            process,
+            leaf: leaf as Arc<dyn LeafControl>,
+        })
+    }
+
+    fn make_leaf(&self, leaf: &CgroupLeaf) -> io::Result<()> {
+        leaf.make(false)
+    }
+
+    fn remove_leaf(&self, leaf: &CgroupLeaf) -> io::Result<()> {
+        match leaf.remove() {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            removed => removed,
+        }
     }
 
     fn adopt(&self, leaf: &CgroupLeaf, pid: u32, start_ticks: u64) -> io::Result<Spawned> {

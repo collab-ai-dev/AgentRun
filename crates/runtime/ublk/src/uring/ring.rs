@@ -9,7 +9,7 @@ use snafu::ResultExt;
 
 use crate::error::{IoSnafu, Result};
 use crate::wake::eventfd;
-use crate::worker::{QueueRing, QueueThread};
+use crate::worker::{QueueRing, QueueThread, ReadPool};
 
 /// Submissions of a ring thread's ring.
 pub const RING_ENTRIES: u32 = 1024;
@@ -58,12 +58,13 @@ impl QueueRing for IoRing {
 }
 
 impl QueueThread {
-    /// Starts a ring thread named `name` over a new ring of its own.
-    pub fn spawn(name: String) -> Result<Self> {
+    /// Starts a ring thread named `name` over a new ring of its own; reads no backing detaches
+    /// go to `pool`.
+    pub fn spawn(name: String, pool: Arc<ReadPool>) -> Result<Self> {
         let ring = IoRing::new(RING_ENTRIES).context(IoSnafu {
             op: "set up a ublk ring",
         })?;
         let wake = Arc::new(eventfd()?);
-        QueueThread::start(ring, Arc::clone(&wake), wake, name)
+        QueueThread::start(ring, Arc::clone(&wake), wake, name, pool)
     }
 }

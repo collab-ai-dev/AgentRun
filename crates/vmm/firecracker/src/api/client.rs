@@ -1,36 +1,41 @@
-//! The API client: HTTP/1.1 over the VMM's Unix socket, one connection a request, with the
+//! The API client: HTTP/1.1 over the VMM's Unix socket, run on the calling thread, with the
 //! descriptors a request lends sent as `SCM_RIGHTS` on its first bytes.
 //!
-//! The driver's calls block (the node runs each on a blocking thread of its runtime); the
-//! client runs each exchange as a task of the node's async runtime and waits for its answer, and
-//! never starts a runtime of its own. A call from the one thread of a current-thread runtime is
-//! refused: that thread alone could run the exchange it would wait for.
+//! The driver's calls block (the node runs each on a blocking thread of its runtime), and each
+//! exchange runs on its calling thread: it connects, sends the request in one `sendmsg` that
+//! carries the lent descriptors (the rest of a long request follows in plain writes), and reads
+//! the answer by its `Content-Length`, or to the close where none is named. A send and each read
+//! wait at most what is left of the call's bound. A call from the one thread of a
+//! current-thread runtime is still refused.
+//!
+//! [`ApiConnection`] keeps its connection across calls, so a restore's calls before its guest
+//! runs share one; a call that fails, or an answer that closes its connection, closes it, and
+//! the next call opens another. [`ApiClient::call`] makes a connection of its own.
 
-use std::io::{self, IoSlice};
+use std::io::{self, IoSlice, Read, Write};
 use std::mem::MaybeUninit;
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::fd::BorrowedFd;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
-use std::task::{Context, Poll, ready};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use http::header::{ACCEPT, CONTENT_TYPE, HOST};
-use http_body_util::{BodyExt, Full};
-use hyper_util::rt::TokioIo;
+use parking_lot::Mutex;
 use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
 use serde::de::DeserializeOwned;
 use snafu::ResultExt;
-use tokio::io::{AsyncRead, AsyncWrite, Interest, ReadBuf};
-use tokio::net::UnixStream;
 use tokio::runtime::{Handle, RuntimeFlavor};
 
 use super::call::ApiCall;
 use super::model::FaultBody;
 use crate::error::{
-    ConnectSnafu, ExchangeSnafu, FirecrackerError, JsonSnafu, NoAnswerSnafu, OnRuntimeThreadSnafu,
-    RequestSnafu, Result,
+    ConnectSnafu, ExchangeSnafu, JsonSnafu, NoAnswerSnafu, OnRuntimeThreadSnafu, Result,
 };
+
+/// The longest answer read: a longer one is no answer.
+const MAX_ANSWER_BYTES: usize = 64 << 20;
+/// The least a send or a read waits, however little of the bound is left.
+const MIN_WAIT: Duration = Duration::from_millis(1);
 
 /// The VMM's answer to a request that succeeded.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,13 +48,12 @@ pub struct Answer {
 #[derive(Clone, Debug)]
 pub struct ApiClient {
     socket: PathBuf,
-    runtime: Handle,
 }
 
 impl ApiClient {
-    /// A client of the socket at `socket`, whose exchanges run on `runtime`.
-    pub fn new(socket: PathBuf, runtime: Handle) -> Self {
-        ApiClient { socket, runtime }
+    /// A client of the socket at `socket`.
+    pub fn new(socket: PathBuf) -> Self {
+        ApiClient { socket }
     }
 
     /// The socket's path.
@@ -59,44 +63,19 @@ impl ApiClient {
 
     /// The same client after the socket moved to `socket`.
     pub fn moved_to(&self, socket: PathBuf) -> Self {
-        ApiClient {
-            socket,
-            runtime: self.runtime.clone(),
-        }
+        ApiClient { socket }
     }
 
-    /// Sends `call`, lending `fds`, and waits at most `bound` for the answer. An answer that is
-    /// not a success is a [`FirecrackerError::Fault`] with its `fault_message`.
+    /// A connection for calls sent one after another, opened by the first.
+    pub fn connection(&self) -> ApiConnection {
+        ApiConnection::new(self.socket.clone())
+    }
+
+    /// Sends `call`, lending `fds`, over a connection of its own and waits at most `bound` for
+    /// the answer. An answer that is not a success is a [`crate::error::FirecrackerError::Fault`] with its
+    /// `fault_message`.
     pub fn call(&self, call: &ApiCall, fds: &[BorrowedFd<'_>], bound: Duration) -> Result<Answer> {
-        if Handle::try_current()
-            .is_ok_and(|current| current.runtime_flavor() == RuntimeFlavor::CurrentThread)
-        {
-            return OnRuntimeThreadSnafu { call: call.name() }.fail();
-        }
-        // The request's own copies close with the request.
-        let owned = fds
-            .iter()
-            .map(|fd| fd.try_clone_to_owned())
-            .collect::<io::Result<Vec<OwnedFd>>>()
-            .map_err(|error| FirecrackerError::host("a lent descriptor cannot be copied", error))?;
-        let name = call.name();
-        let socket = self.socket.clone();
-        let request = call.clone();
-        // The exchange is a task of the runtime; this thread (a blocking thread of the runtime,
-        // or one of its own) waits for its answer.
-        let (answered, answer) = std::sync::mpsc::sync_channel(1);
-        self.runtime.spawn(async move {
-            let exchange = send(&socket, &request, owned);
-            let _ = answered.send(tokio::time::timeout(bound, exchange).await);
-        });
-        match answer.recv() {
-            Ok(Ok(answer)) => answer,
-            Ok(Err(_)) | Err(_) => NoAnswerSnafu {
-                call: name,
-                waited: bound,
-            }
-            .fail(),
-        }
+        self.connection().call(call, fds, bound)
     }
 
     /// Sends `call` and decodes its answer's body.
@@ -108,54 +87,284 @@ impl ApiClient {
     }
 }
 
-/// One exchange: connect, send the request with its descriptors, read the whole answer.
-pub async fn send(socket: &Path, call: &ApiCall, fds: Vec<OwnedFd>) -> Result<Answer> {
-    let name = call.name();
-    let body = call.body().context(JsonSnafu {
-        what: "a request body",
-    })?;
-    let stream = UnixStream::connect(socket).await.context(ConnectSnafu {
-        call: name,
-        path: socket.to_path_buf(),
-    })?;
-    let io = TokioIo::new(FdStream { stream, fds });
-    let (mut sender, connection) = hyper::client::conn::http1::handshake(io)
-        .await
-        .context(ExchangeSnafu { call: name })?;
-    let mut request = http::Request::builder()
-        .method(call.method())
-        .uri(call.path())
-        .header(HOST, "localhost")
-        .header(ACCEPT, "application/json");
-    if body.is_some() {
-        request = request.header(CONTENT_TYPE, "application/json");
+/// Calls sent one after another over one connection, opened by the first.
+#[derive(Debug)]
+pub struct ApiConnection {
+    socket: PathBuf,
+    stream: Mutex<Option<UnixStream>>,
+}
+
+impl ApiConnection {
+    /// A connection to the socket at `socket`, opened by its first call.
+    pub fn new(socket: PathBuf) -> Self {
+        ApiConnection {
+            socket,
+            stream: Mutex::new(None),
+        }
     }
-    let request = request
-        .body(Full::new(Bytes::from(body.unwrap_or_default())))
-        .context(RequestSnafu { call: name })?;
-    let exchange = async move {
-        let response = sender
-            .send_request(request)
-            .await
-            .context(ExchangeSnafu { call: name })?;
-        let status = response.status();
-        let body = response
-            .into_body()
-            .collect()
-            .await
-            .context(ExchangeSnafu { call: name })?
-            .to_bytes();
-        Ok::<_, FirecrackerError>((status, body))
+
+    /// The socket's path.
+    pub fn socket(&self) -> &Path {
+        &self.socket
+    }
+
+    /// Whether a connection is open now.
+    pub fn is_open(&self) -> bool {
+        self.stream.lock().is_some()
+    }
+
+    /// Sends `call`, lending `fds`, over the connection and waits at most `bound` for the
+    /// answer. A kept connection that did not carry the call (the VMM closed it) gives way to
+    /// a connection of the call's own.
+    pub fn call(&self, call: &ApiCall, fds: &[BorrowedFd<'_>], bound: Duration) -> Result<Answer> {
+        let name = call.name();
+        if Handle::try_current()
+            .is_ok_and(|current| current.runtime_flavor() == RuntimeFlavor::CurrentThread)
+        {
+            return OnRuntimeThreadSnafu { call: name }.fail();
+        }
+        let deadline = Instant::now() + bound;
+        let body = call.body().context(JsonSnafu {
+            what: "a request body",
+        })?;
+        let request = request_bytes(call, body.as_deref());
+        let mut kept = self.stream.lock();
+        let (stream, reused) = match kept.take() {
+            Some(stream) => (stream, true),
+            None => (self.connect(name)?, false),
+        };
+        let exchanged = match exchange(&stream, &request, fds, deadline) {
+            Err(Failed::NotSent(_)) if reused => {
+                let fresh = self.connect(name)?;
+                exchange(&fresh, &request, fds, deadline).map(|done| (done, fresh))
+            }
+            other => other.map(|done| (done, stream)),
+        };
+        match exchanged {
+            Ok((read, stream)) => {
+                if read.keep {
+                    *kept = Some(stream);
+                }
+                answer_of(name, read.status, read.body)
+            }
+            Err(Failed::TimedOut) => NoAnswerSnafu {
+                call: name,
+                waited: bound,
+            }
+            .fail(),
+            Err(Failed::NotSent(error) | Failed::Io(error)) => {
+                Err(error).context(ExchangeSnafu { call: name })
+            }
+        }
+    }
+
+    fn connect(&self, name: &'static str) -> Result<UnixStream> {
+        UnixStream::connect(&self.socket).context(ConnectSnafu {
+            call: name,
+            path: self.socket.clone(),
+        })
+    }
+}
+
+/// How an exchange failed.
+#[derive(Debug)]
+enum Failed {
+    /// No byte of the request left: the connection did not carry it.
+    NotSent(io::Error),
+    /// The bound passed.
+    TimedOut,
+    /// The send or the answer failed, or the answer is not HTTP.
+    Io(io::Error),
+}
+
+impl From<io::Error> for Failed {
+    fn from(error: io::Error) -> Self {
+        match error.kind() {
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => Failed::TimedOut,
+            _ => Failed::Io(error),
+        }
+    }
+}
+
+/// An answer read whole.
+#[derive(Debug)]
+struct Received {
+    status: u16,
+    body: Bytes,
+    /// Whether the connection may carry the next call.
+    keep: bool,
+}
+
+/// The request's bytes: its head and its body.
+fn request_bytes(call: &ApiCall, body: Option<&[u8]>) -> Vec<u8> {
+    let mut request = format!(
+        "{} {} HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\n",
+        call.method(),
+        call.path()
+    );
+    if body.is_some() {
+        request.push_str("Content-Type: application/json\r\n");
+    }
+    let body = body.unwrap_or_default();
+    request.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
+    let mut bytes = request.into_bytes();
+    bytes.extend_from_slice(body);
+    bytes
+}
+
+/// What is left of the bound, at least [`MIN_WAIT`].
+fn left(deadline: Instant) -> Duration {
+    deadline
+        .saturating_duration_since(Instant::now())
+        .max(MIN_WAIT)
+}
+
+/// One exchange over `stream`: the request with its descriptors, then the whole answer.
+fn exchange(
+    stream: &UnixStream,
+    request: &[u8],
+    fds: &[BorrowedFd<'_>],
+    deadline: Instant,
+) -> std::result::Result<Received, Failed> {
+    send(stream, request, fds, deadline)?;
+    read_answer(stream, deadline)
+}
+
+fn send(
+    mut stream: &UnixStream,
+    request: &[u8],
+    fds: &[BorrowedFd<'_>],
+    deadline: Instant,
+) -> std::result::Result<(), Failed> {
+    stream.set_write_timeout(Some(left(deadline)))?;
+    let first = if fds.is_empty() {
+        stream.write(request)
+    } else {
+        send_with_fds(stream, request, fds)
     };
-    // The connection ends once the exchange drops its sender, or when the VMM closes it; the
-    // exchange's own result decides.
-    let (answer, _ended) = tokio::join!(exchange, connection);
-    let (status, body) = answer?;
-    if status.is_success() {
-        return Ok(Answer {
-            status: status.as_u16(),
-            body,
-        });
+    let sent = match first {
+        Ok(sent) => sent,
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::NotConnected
+            ) =>
+        {
+            return Err(Failed::NotSent(error));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let mut rest = &request[sent..];
+    while !rest.is_empty() {
+        stream.set_write_timeout(Some(left(deadline)))?;
+        let wrote = stream.write(rest)?;
+        if wrote == 0 {
+            return Err(Failed::Io(io::ErrorKind::WriteZero.into()));
+        }
+        rest = &rest[wrote..];
+    }
+    Ok(())
+}
+
+/// Reads one answer: the head, then the body by its `Content-Length`, or to the close where
+/// none is named.
+fn read_answer(
+    mut stream: &UnixStream,
+    deadline: Instant,
+) -> std::result::Result<Received, Failed> {
+    let not_http = |what: &str| Failed::Io(io::Error::new(io::ErrorKind::InvalidData, what));
+    let mut bytes: Vec<u8> = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 8192];
+    let head_end = loop {
+        if let Some(end) = find(&bytes, b"\r\n\r\n") {
+            break end;
+        }
+        if bytes.len() > MAX_ANSWER_BYTES {
+            return Err(not_http("an answer past the bound"));
+        }
+        stream.set_read_timeout(Some(left(deadline)))?;
+        let got = stream.read(&mut chunk)?;
+        if got == 0 {
+            return Err(not_http("the connection closed before an answer"));
+        }
+        bytes.extend_from_slice(&chunk[..got]);
+    };
+    let head = std::str::from_utf8(&bytes[..head_end]).map_err(|_| not_http("not HTTP"))?;
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next().unwrap_or_default();
+    let mut words = status_line.splitn(3, ' ');
+    let version = words.next().unwrap_or_default();
+    if !version.starts_with("HTTP/1.") {
+        return Err(not_http("not HTTP"));
+    }
+    let status: u16 = words
+        .next()
+        .and_then(|code| code.parse().ok())
+        .ok_or_else(|| not_http("not HTTP"))?;
+    let mut length: Option<usize> = None;
+    let mut close = version == "HTTP/1.0";
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        if name.eq_ignore_ascii_case("content-length") {
+            length = Some(
+                value
+                    .parse()
+                    .map_err(|_| not_http("a bad Content-Length"))?,
+            );
+        } else if name.eq_ignore_ascii_case("connection") {
+            close = value.eq_ignore_ascii_case("close");
+        }
+    }
+    let mut body = bytes.split_off(head_end + 4);
+    // An answer that carries no body by its status names none.
+    let length = if status == 204 || status == 304 || (100..200).contains(&status) {
+        Some(length.unwrap_or(0))
+    } else {
+        length
+    };
+    match length {
+        Some(length) => {
+            if length > MAX_ANSWER_BYTES {
+                return Err(not_http("an answer past the bound"));
+            }
+            while body.len() < length {
+                stream.set_read_timeout(Some(left(deadline)))?;
+                let got = stream.read(&mut chunk)?;
+                if got == 0 {
+                    return Err(not_http("the connection closed before the whole body"));
+                }
+                body.extend_from_slice(&chunk[..got]);
+            }
+            body.truncate(length);
+        }
+        None => loop {
+            if body.len() > MAX_ANSWER_BYTES {
+                return Err(not_http("an answer past the bound"));
+            }
+            stream.set_read_timeout(Some(left(deadline)))?;
+            let got = stream.read(&mut chunk)?;
+            if got == 0 {
+                break;
+            }
+            body.extend_from_slice(&chunk[..got]);
+        },
+    }
+    Ok(Received {
+        status,
+        body: Bytes::from(body),
+        keep: !close && length.is_some(),
+    })
+}
+
+/// A success, or the fault of an error answer.
+fn answer_of(name: &'static str, status: u16, body: Bytes) -> Result<Answer> {
+    if (200..300).contains(&status) {
+        return Ok(Answer { status, body });
     }
     let fault = match serde_json::from_slice::<FaultBody>(&body) {
         Ok(fault) => fault.fault_message,
@@ -163,70 +372,20 @@ pub async fn send(socket: &Path, call: &ApiCall, fds: Vec<OwnedFd>) -> Result<An
     };
     Err(crate::error::FaultSnafu {
         call: name,
-        status: status.as_u16(),
+        status,
         fault,
     }
     .build())
 }
 
-/// A Unix stream whose first write carries the request's descriptors as `SCM_RIGHTS`.
-struct FdStream {
-    stream: UnixStream,
-    fds: Vec<OwnedFd>,
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-impl AsyncRead for FdStream {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().stream).poll_read(cx, buf)
-    }
-}
-
-impl AsyncWrite for FdStream {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        let this = self.get_mut();
-        if this.fds.is_empty() || buf.is_empty() {
-            return Pin::new(&mut this.stream).poll_write(cx, buf);
-        }
-        loop {
-            ready!(this.stream.poll_write_ready(cx))?;
-            let sent = this.stream.try_io(Interest::WRITABLE, || {
-                send_with_fds(&this.stream, buf, &this.fds)
-            });
-            match sent {
-                Ok(written) => {
-                    // The kernel holds its own references now; the request's copies close.
-                    this.fds.clear();
-                    return Poll::Ready(Ok(written));
-                }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
-                Err(error) => return Poll::Ready(Err(error)),
-            }
-        }
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().stream).poll_flush(cx)
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().stream).poll_shutdown(cx)
-    }
-}
-
-fn send_with_fds(stream: &UnixStream, buf: &[u8], fds: &[OwnedFd]) -> io::Result<usize> {
-    let borrowed: Vec<BorrowedFd<'_>> = fds.iter().map(AsFd::as_fd).collect();
-    let mut space =
-        vec![MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(borrowed.len()))];
+fn send_with_fds(stream: &UnixStream, buf: &[u8], fds: &[BorrowedFd<'_>]) -> io::Result<usize> {
+    let mut space = vec![MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(fds.len()))];
     let mut control = SendAncillaryBuffer::new(&mut space);
-    if !control.push(SendAncillaryMessage::ScmRights(&borrowed)) {
+    if !control.push(SendAncillaryMessage::ScmRights(fds)) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "the descriptors do not fit their control message",
@@ -236,7 +395,7 @@ fn send_with_fds(stream: &UnixStream, buf: &[u8], fds: &[OwnedFd]) -> io::Result
         stream,
         &[IoSlice::new(buf)],
         &mut control,
-        SendFlags::empty(),
+        SendFlags::NOSIGNAL,
     )
     .map_err(io::Error::from)
 }

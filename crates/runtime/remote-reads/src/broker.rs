@@ -15,11 +15,12 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::Range;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
-use agentrun_artifact_format::ObjectName;
+use agentrun_artifact_format::{ChunkRecord, ObjectName};
+use agentrun_layer_codec::Encoded;
 use ahash::AHashMap;
 use parking_lot::Mutex;
 use snafu::ResultExt;
@@ -36,6 +37,7 @@ use crate::error::{
 use crate::fetch::{self, FetchJob};
 use crate::flight::{Flight, FlightEnd};
 use crate::local::CompleteObjects;
+use crate::metrics::{EngineMetrics, METRICS, Read, ReadsKind};
 use crate::object::{BrokerKind, CHUNK, ObjectRef, ReadKind};
 use crate::provider::{ProviderChoice, ProviderRecord};
 use crate::scheduler::RequestClass;
@@ -199,9 +201,11 @@ pub struct BrokerConfig {
     pub peers: Option<Arc<dyn PeerSources>>,
 }
 
-/// A broker's counts.
+/// A broker's counts. Each count also goes to the read engine's family of the broker's kind.
 #[derive(Debug, Default)]
 pub struct ReadStats {
+    /// The kind of broker counting, and the families its counts go to.
+    family: Option<(ReadsKind, &'static EngineMetrics)>,
     pub faulted_bytes: AtomicU64,
     pub fetched_bytes: AtomicU64,
     pub local_reads: AtomicU64,
@@ -243,9 +247,68 @@ pub struct ReadStatsSnapshot {
     pub withdrawals: u64,
 }
 
+impl ReadStatsSnapshot {
+    /// The counts of `self` and `other` together.
+    pub fn plus(&self, other: &ReadStatsSnapshot) -> ReadStatsSnapshot {
+        ReadStatsSnapshot {
+            faulted_bytes: self.faulted_bytes + other.faulted_bytes,
+            fetched_bytes: self.fetched_bytes + other.fetched_bytes,
+            local_reads: self.local_reads + other.local_reads,
+            cache_hit_chunks: self.cache_hit_chunks + other.cache_hit_chunks,
+            cache_miss_chunks: self.cache_miss_chunks + other.cache_miss_chunks,
+            cache_corrupt_chunks: self.cache_corrupt_chunks + other.cache_corrupt_chunks,
+            cache_read_errors: self.cache_read_errors + other.cache_read_errors,
+            cache_write_failures: self.cache_write_failures + other.cache_write_failures,
+            cache_writes_skipped: self.cache_writes_skipped + other.cache_writes_skipped,
+            flights: self.flights + other.flights,
+            single_flight_waits: self.single_flight_waits + other.single_flight_waits,
+            source_attempts: self.source_attempts + other.source_attempts,
+            source_retries: self.source_retries + other.source_retries,
+            source_failures: self.source_failures + other.source_failures,
+            hedges: self.hedges + other.hedges,
+            readaheads: self.readaheads + other.readaheads,
+            withdrawals: self.withdrawals + other.withdrawals,
+        }
+    }
+}
+
 impl ReadStats {
-    pub(crate) fn add(counter: &AtomicU64, n: u64) {
-        counter.fetch_add(n, Ordering::Relaxed);
+    /// The counts of a broker of `kind`.
+    fn of(kind: BrokerKind, metrics: &'static EngineMetrics) -> Self {
+        ReadStats {
+            family: Some((ReadsKind::from(kind), metrics)),
+            ..ReadStats::default()
+        }
+    }
+
+    fn counter(&self, read: Read) -> &AtomicU64 {
+        match read {
+            Read::FaultedBytes => &self.faulted_bytes,
+            Read::FetchedBytes => &self.fetched_bytes,
+            Read::LocalReads => &self.local_reads,
+            Read::CacheHitChunks => &self.cache_hit_chunks,
+            Read::CacheMissChunks => &self.cache_miss_chunks,
+            Read::CacheCorruptChunks => &self.cache_corrupt_chunks,
+            Read::CacheReadErrors => &self.cache_read_errors,
+            Read::CacheWriteFailures => &self.cache_write_failures,
+            Read::CacheWritesSkipped => &self.cache_writes_skipped,
+            Read::Flights => &self.flights,
+            Read::SingleFlightWaits => &self.single_flight_waits,
+            Read::SourceAttempts => &self.source_attempts,
+            Read::SourceRetries => &self.source_retries,
+            Read::SourceFailures => &self.source_failures,
+            Read::Hedges => &self.hedges,
+            Read::Readaheads => &self.readaheads,
+            Read::Withdrawals => &self.withdrawals,
+        }
+    }
+
+    /// Adds `n` to the broker's `read` and to its kind's family.
+    pub(crate) fn count(&self, read: Read, n: u64) {
+        self.counter(read).fetch_add(n, Ordering::Relaxed);
+        if let Some((kind, metrics)) = self.family {
+            metrics.add(read, kind, n);
+        }
     }
 
     fn snapshot(&self) -> ReadStatsSnapshot {
@@ -318,7 +381,8 @@ pub(crate) struct BrokerInner {
     pub(crate) cache: Option<Arc<dyn ChunkStore>>,
     sources: Vec<Arc<dyn RemoteSource>>,
     peers: Option<Arc<dyn PeerSources>>,
-    objects: Mutex<AHashMap<ObjectName, Arc<ObjectEntry>>>,
+    /// Every read takes it shared; only the first read of an object writes.
+    objects: RwLock<AHashMap<ObjectName, Arc<ObjectEntry>>>,
     pub(crate) stats: ReadStats,
     pub(crate) runtime: Handle,
 }
@@ -372,8 +436,8 @@ impl RangeBroker {
                 cache: config.cache,
                 sources: config.sources,
                 peers: config.peers,
-                objects: Mutex::new(AHashMap::new()),
-                stats: ReadStats::default(),
+                objects: RwLock::new(AHashMap::new()),
+                stats: ReadStats::of(config.settings.kind, &METRICS),
                 runtime,
             }),
         })
@@ -382,6 +446,15 @@ impl RangeBroker {
     /// The broker's counts.
     pub fn stats(&self) -> ReadStatsSnapshot {
         self.inner.stats.snapshot()
+    }
+
+    /// The same broker, its counts going to `metrics` rather than the process's families.
+    #[cfg(test)]
+    pub(crate) fn counting_into(mut self, metrics: &'static EngineMetrics) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.stats.family = inner.stats.family.map(|(kind, _)| (kind, metrics));
+        }
+        self
     }
 
     /// The engine the broker draws from.
@@ -408,6 +481,29 @@ impl RangeBroker {
         self.inner
             .read_rest(object, offset, buf, kind, &mut lacks)
             .await
+    }
+
+    /// Claims the chunks of `length` bytes at `offset` of `object` the sparse cache lacks, in
+    /// flights of at most the largest request, or joins a flight that holds them; answers once
+    /// they have landed, copying nothing out. Always in the Startup class. A span that reaches
+    /// the object's last chunk is widened back to that chunk's start only, never past the
+    /// object's end. A broker with no sparse cache warms nothing.
+    pub async fn warm(&self, object: &ObjectRef, offset: u64, length: u64) -> Result<()> {
+        self.inner
+            .warm(object, offset, length, ReadKind::Startup { urgent: false })
+            .await
+    }
+
+    /// [`RangeBroker::warm`] in `kind`'s class: a fill gathers the chunks an object's entry
+    /// lacks before it copies the entry whole.
+    pub async fn warm_as(
+        &self,
+        object: &ObjectRef,
+        offset: u64,
+        length: u64,
+        kind: ReadKind,
+    ) -> Result<()> {
+        self.inner.warm(object, offset, length, kind).await
     }
 
     /// The same read from a thread that may block: local classes answer on this thread; a fetch
@@ -456,12 +552,103 @@ impl RangeBroker {
         }
     }
 
+    /// Reads every `(object, offset, length)` of `reads` as one ask: their fetches run together
+    /// on the broker's runtime and this thread waits for the last, so a chain's depth is paid
+    /// once rather than once a read. Answers each read's bytes in the order asked. Blocking, as
+    /// [`RangeBroker::read_blocking`]; on a current-thread runtime's own thread it refuses.
+    pub fn read_all_blocking(
+        &self,
+        reads: &[(ObjectRef, u64, usize)],
+        kind: ReadKind,
+    ) -> Result<Vec<Vec<u8>>> {
+        if reads.is_empty() {
+            return Ok(Vec::new());
+        }
+        let broker = self.clone();
+        let reads = reads.to_vec();
+        let all = async move {
+            let mut set = tokio::task::JoinSet::new();
+            for (index, (object, offset, length)) in reads.iter().copied().enumerate() {
+                let broker = broker.clone();
+                set.spawn(async move {
+                    let mut buf = vec![0u8; length];
+                    broker
+                        .read(&object, offset, &mut buf, kind)
+                        .await
+                        .map(|()| (index, buf))
+                });
+            }
+            let mut answered = vec![Vec::new(); reads.len()];
+            while let Some(joined) = set.join_next().await {
+                let (index, buf) = joined.map_err(|_| RuntimeGoneSnafu.build())??;
+                answered[index] = buf;
+            }
+            Ok(answered)
+        };
+        match Handle::try_current() {
+            Err(_) => self.inner.runtime.block_on(all),
+            Ok(current) if current.runtime_flavor() == RuntimeFlavor::CurrentThread => {
+                OnRuntimeThreadSnafu.fail()
+            }
+            Ok(_) => {
+                let (answered, answer) = std::sync::mpsc::sync_channel(1);
+                self.inner.runtime.spawn(async move {
+                    let _ = answered.send(all.await);
+                });
+                answer.recv().map_err(|_| RuntimeGoneSnafu.build())?
+            }
+        }
+    }
+
+    /// Whether a read of `length` bytes at `offset` of `object` would wait on nothing: a
+    /// complete local object holds it, or every chunk of it is known present or recorded in the
+    /// sparse cache. Reads no byte and counts nothing.
+    pub fn holds(&self, object: &ObjectRef, offset: u64, length: u64) -> bool {
+        self.inner.holds(object, offset, length)
+    }
+
+    /// Fills `buf` only from local classes, probing each once, in order: a complete object, a
+    /// self-checked object's chunks known present, the cache's records. Answers whether it did;
+    /// a chunk that fails its check declines, and the read that may wait clears and fetches it.
+    /// Counts only what it answers.
+    pub fn read_held(
+        &self,
+        object: &ObjectRef,
+        offset: u64,
+        buf: &mut [u8],
+        kind: ReadKind,
+    ) -> Result<bool> {
+        self.inner.read_held(object, offset, buf, kind)
+    }
+
+    /// [`RangeBroker::withdraw`] from a thread that may block.
+    pub fn withdraw_blocking(&self, object: &ObjectRef, offset: u64, length: u64) -> Result<()> {
+        match Handle::try_current() {
+            Err(_) => self
+                .inner
+                .runtime
+                .block_on(self.withdraw(object, offset, length)),
+            Ok(current) if current.runtime_flavor() == RuntimeFlavor::CurrentThread => {
+                OnRuntimeThreadSnafu.fail()
+            }
+            Ok(_) => {
+                let broker = self.clone();
+                let object = *object;
+                let (answered, answer) = std::sync::mpsc::sync_channel(1);
+                self.inner.runtime.spawn(async move {
+                    let _ = answered.send(broker.withdraw(&object, offset, length).await);
+                });
+                answer.recv().unwrap_or_else(|_| RuntimeGoneSnafu.fail())
+            }
+        }
+    }
+
     /// Withdraws chunks whose bytes failed their format's check: a flight whose write has not
     /// begun leaves the table and its run is never written; one whose write runs is waited for;
     /// the chunks are cleared from the cache before and after that wait.
     pub async fn withdraw(&self, object: &ObjectRef, offset: u64, length: u64) -> Result<()> {
         let span = object.chunk_span(offset, length);
-        ReadStats::add(&self.inner.stats.withdrawals, 1);
+        self.inner.stats.count(Read::Withdrawals, 1);
         self.inner.clear_cache(object, span.clone());
         let entry = self.inner.entry(&object.name);
         let mut writing = Vec::new();
@@ -493,7 +680,15 @@ impl BrokerInner {
     /// The object's entry: the first makes the broker a holder of the object's cache entry, which
     /// it lets go when it is dropped.
     pub(crate) fn entry(&self, name: &ObjectName) -> Arc<ObjectEntry> {
-        let mut objects = self.objects.lock();
+        if let Some(entry) = self
+            .objects
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(name)
+        {
+            return Arc::clone(entry);
+        }
+        let mut objects = self.objects.write().unwrap_or_else(PoisonError::into_inner);
         if let Some(entry) = objects.get(name) {
             return Arc::clone(entry);
         }
@@ -507,7 +702,7 @@ impl BrokerInner {
         if let Some(cache) = &self.cache
             && cache.clear(object, span).is_err()
         {
-            ReadStats::add(&self.stats.cache_read_errors, 1);
+            self.stats.count(Read::CacheReadErrors, 1);
         }
     }
 
@@ -535,19 +730,28 @@ impl BrokerInner {
         if length == 0 {
             return Ok(None);
         }
-        ReadStats::add(&self.stats.faulted_bytes, length);
+        self.stats.count(Read::FaultedBytes, length);
         for complete in &self.complete {
-            let found = complete.read(object, offset, buf).context(LocalSnafu {
-                object: object.name.to_string(),
-            })?;
+            let found = complete
+                .read(object, offset, buf)
+                .with_context(|_| LocalSnafu {
+                    object: object.name.to_string(),
+                })?;
             if found {
-                ReadStats::add(&self.stats.local_reads, 1);
+                self.stats.count(Read::LocalReads, 1);
                 return Ok(None);
             }
         }
+        let span = object.chunk_span(offset, length);
+        if self.read_known(object, offset, buf, span.clone()) {
+            if kind.is_guest() {
+                self.check_trigger(object, offset);
+            }
+            return Ok(None);
+        }
         let entry = self.entry(&object.name);
         let mut lacks = Lacks {
-            missing: object.chunk_span(offset, length).collect(),
+            missing: span.collect(),
             repair: Vec::new(),
             released: entry.released.load(Ordering::Acquire),
         };
@@ -561,6 +765,152 @@ impl BrokerInner {
         Ok(Some(lacks))
     }
 
+    /// Reads a self-checked object's bytes whose chunks the cache knows present: one read of
+    /// the extent, no record read, no checksum. Answers whether it did.
+    fn read_known(
+        &self,
+        object: &ObjectRef,
+        offset: u64,
+        buf: &mut [u8],
+        span: Range<u64>,
+    ) -> bool {
+        let Some(cache) = &self.cache else {
+            return false;
+        };
+        if !object.self_checked || !cache.known_present(object, span.clone()) {
+            return false;
+        }
+        if cache.read(object, offset, buf).is_err() {
+            self.stats.count(Read::CacheReadErrors, 1);
+            return false;
+        }
+        self.stats
+            .count(Read::CacheHitChunks, span.end - span.start);
+        true
+    }
+
+    /// Whether every byte of the read is held locally now. Reads no byte, counts nothing.
+    fn holds(&self, object: &ObjectRef, offset: u64, length: u64) -> bool {
+        if offset
+            .checked_add(length)
+            .is_none_or(|end| end > object.size)
+            || length == 0
+        {
+            // Refused or empty: answered at once.
+            return true;
+        }
+        if self.complete.iter().any(|complete| complete.holds(object)) {
+            return true;
+        }
+        let Some(cache) = &self.cache else {
+            return false;
+        };
+        let span = object.chunk_span(offset, length);
+        if object.self_checked && cache.known_present(object, span.clone()) {
+            return true;
+        }
+        cache
+            .records(object, span)
+            .is_ok_and(|records| records.iter().all(ChunkRecord::is_present))
+    }
+
+    /// One walk over the local classes; see [`RangeBroker::read_held`].
+    fn read_held(
+        self: &Arc<Self>,
+        object: &ObjectRef,
+        offset: u64,
+        buf: &mut [u8],
+        kind: ReadKind,
+    ) -> Result<bool> {
+        let length = buf.len() as u64;
+        if offset
+            .checked_add(length)
+            .is_none_or(|end| end > object.size)
+        {
+            return OutOfRangeSnafu {
+                object: object.name.to_string(),
+                offset,
+                length,
+                size: object.size,
+            }
+            .fail();
+        }
+        if length == 0 {
+            return Ok(true);
+        }
+        for complete in &self.complete {
+            let found = complete
+                .read(object, offset, buf)
+                .with_context(|_| LocalSnafu {
+                    object: object.name.to_string(),
+                })?;
+            if found {
+                self.stats.count(Read::FaultedBytes, length);
+                self.stats.count(Read::LocalReads, 1);
+                return Ok(true);
+            }
+        }
+        let span = object.chunk_span(offset, length);
+        let answered = self.read_known(object, offset, buf, span.clone())
+            || self.read_recorded(object, offset, buf, span);
+        if answered {
+            self.stats.count(Read::FaultedBytes, length);
+            if kind.is_guest() {
+                self.check_trigger(object, offset);
+            }
+        }
+        Ok(answered)
+    }
+
+    /// Answers a read whose every chunk the cache records present, checking each; declines,
+    /// clearing nothing, when one is absent or fails its check.
+    fn read_recorded(
+        &self,
+        object: &ObjectRef,
+        offset: u64,
+        buf: &mut [u8],
+        span: Range<u64>,
+    ) -> bool {
+        let Some(cache) = &self.cache else {
+            return false;
+        };
+        let Ok(records) = cache.records(object, span.clone()) else {
+            self.stats.count(Read::CacheReadErrors, 1);
+            return false;
+        };
+        if !records.iter().all(ChunkRecord::is_present) {
+            return false;
+        }
+        if records
+            .iter()
+            .all(|r| matches!(r, ChunkRecord::FormatChecked))
+        {
+            if cache.read(object, offset, buf).is_err() {
+                self.stats.count(Read::CacheReadErrors, 1);
+                return false;
+            }
+        } else {
+            let (run_start, run_len) = object.byte_span(&span);
+            let mut scratch = Encoded::with_len(run_len as usize);
+            if cache.read(object, run_start, &mut scratch).is_err() {
+                self.stats.count(Read::CacheReadErrors, 1);
+                return false;
+            }
+            for (chunk, record) in span.clone().zip(&records) {
+                let (chunk_start, chunk_len) = object.byte_span(&(chunk..chunk + 1));
+                let from = (chunk_start - run_start) as usize;
+                let bytes = &scratch[from..from + chunk_len as usize];
+                if record.check(bytes).is_err() {
+                    return false;
+                }
+            }
+            copy_into(buf, offset, run_start, &scratch);
+        }
+        self.stats
+            .count(Read::CacheHitChunks, span.end - span.start);
+        true
+    }
+
     /// Answers what the sparse cache holds of `lacks.missing`, checking each chunk.
     fn look(&self, object: &ObjectRef, offset: u64, buf: &mut [u8], lacks: &mut Lacks) {
         let Some(cache) = &self.cache else {
@@ -572,7 +922,7 @@ impl BrokerInner {
         let records = match cache.records(object, first..last + 1) {
             Ok(records) => records,
             Err(_) => {
-                ReadStats::add(&self.stats.cache_read_errors, 1);
+                self.stats.count(Read::CacheReadErrors, 1);
                 return;
             }
         };
@@ -581,12 +931,13 @@ impl BrokerInner {
                 .get((chunk - first) as usize)
                 .is_some_and(|r| r.is_present())
         };
+        let read_end = offset + buf.len() as u64;
         let missing = std::mem::take(&mut lacks.missing);
         let mut i = 0;
         while i < missing.len() {
             let chunk = missing[i];
             if !present(chunk) {
-                ReadStats::add(&self.stats.cache_miss_chunks, 1);
+                self.stats.count(Read::CacheMissChunks, 1);
                 lacks.missing.push(chunk);
                 i += 1;
                 continue;
@@ -600,9 +951,26 @@ impl BrokerInner {
             }
             let run = missing[i]..missing[j] + 1;
             let (run_start, run_len) = object.byte_span(&run);
-            let mut scratch = vec![0u8; run_len as usize];
+            let self_checked = run
+                .clone()
+                .all(|c| matches!(records[(c - first) as usize], ChunkRecord::FormatChecked));
+            if self_checked {
+                // The format checks these bytes itself: read straight into the caller's buffer.
+                let lo = run_start.max(offset);
+                let hi = (run_start + run_len).min(read_end);
+                let target = &mut buf[(lo - offset) as usize..(hi - offset) as usize];
+                if cache.read(object, lo, target).is_err() {
+                    self.stats.count(Read::CacheReadErrors, 1);
+                    lacks.missing.extend(run);
+                } else {
+                    self.stats.count(Read::CacheHitChunks, run.end - run.start);
+                }
+                i = j + 1;
+                continue;
+            }
+            let mut scratch = Encoded::with_len(run_len as usize);
             if cache.read(object, run_start, &mut scratch).is_err() {
-                ReadStats::add(&self.stats.cache_read_errors, 1);
+                self.stats.count(Read::CacheReadErrors, 1);
                 lacks.missing.extend(run);
                 i = j + 1;
                 continue;
@@ -614,13 +982,13 @@ impl BrokerInner {
                 let record = records[(chunk - first) as usize];
                 if record.check(bytes).is_err() {
                     // Local disk corruption: the record is cleared and the chunk fetched again.
-                    ReadStats::add(&self.stats.cache_corrupt_chunks, 1);
+                    self.stats.count(Read::CacheCorruptChunks, 1);
                     self.clear_cache(object, chunk..chunk + 1);
                     lacks.missing.push(chunk);
                     lacks.repair.push(chunk);
                     continue;
                 }
-                ReadStats::add(&self.stats.cache_hit_chunks, 1);
+                self.stats.count(Read::CacheHitChunks, 1);
                 copy_into(buf, offset, chunk_start, bytes);
             }
             i = j + 1;
@@ -759,6 +1127,113 @@ impl BrokerInner {
         .fail()
     }
 
+    /// See [`RangeBroker::warm`].
+    async fn warm(
+        self: &Arc<Self>,
+        object: &ObjectRef,
+        offset: u64,
+        length: u64,
+        kind: ReadKind,
+    ) -> Result<()> {
+        let end = offset
+            .checked_add(length)
+            .filter(|&end| end <= object.size)
+            .ok_or_else(|| {
+                OutOfRangeSnafu {
+                    object: object.name.to_string(),
+                    offset,
+                    length,
+                    size: object.size,
+                }
+                .build()
+            })?;
+        if length == 0
+            || self.cache.is_none()
+            || self.complete.iter().any(|complete| complete.holds(object))
+        {
+            return Ok(());
+        }
+        let span = object.chunk_span(offset, length);
+        let (span_start, span_len) = object.byte_span(&span);
+        let span_end = (span_start + span_len).max(end);
+        let entry = self.entry(&object.name);
+        let deadline =
+            Instant::now() + self.settings.background_deadline + self.settings.late_grace;
+        for _ in 0..MAX_LOOKS {
+            let released = entry.released.load(Ordering::Acquire);
+            let missing = self.absent(object, span.clone());
+            if missing.is_empty() {
+                return Ok(());
+            }
+            let lacks = Lacks {
+                missing,
+                repair: Vec::new(),
+                released,
+            };
+            let (joins, claims) = match self.claim(object, &entry, kind, &lacks, span_end) {
+                Claimed::Retry => continue,
+                Claimed::Flights { joins, claims, .. } => (joins, claims),
+            };
+            for (flight, lacks_end, window) in &claims {
+                self.spawn_fetch(object, &entry, flight, kind, *lacks_end, *window);
+            }
+            let mut withdrawn = false;
+            for flight in joins
+                .into_iter()
+                .chain(claims.into_iter().map(|(f, _, _)| f))
+            {
+                match tokio::time::timeout_at(deadline, flight.wait_end()).await {
+                    Err(_) => {
+                        return DeadlineExceededSnafu {
+                            object: object.name.to_string(),
+                            after: deadline.saturating_duration_since(Instant::now()),
+                        }
+                        .fail();
+                    }
+                    Ok(FlightEnd::Complete) => {}
+                    Ok(FlightEnd::Withdrawn) => withdrawn = true,
+                    Ok(FlightEnd::Failed(reason)) => {
+                        return UnavailableSnafu {
+                            object: object.name.to_string(),
+                            reason: reason.to_string(),
+                        }
+                        .fail();
+                    }
+                }
+            }
+            if !withdrawn {
+                return Ok(());
+            }
+        }
+        UnavailableSnafu {
+            object: object.name.to_string(),
+            reason: "its chunks were withdrawn on every look",
+        }
+        .fail()
+    }
+
+    /// The chunks of `span` the sparse cache does not record present; every chunk where its
+    /// records cannot be read. Reads no byte.
+    fn absent(&self, object: &ObjectRef, span: Range<u64>) -> Vec<u64> {
+        let Some(cache) = &self.cache else {
+            return span.collect();
+        };
+        if object.self_checked && cache.known_present(object, span.clone()) {
+            return Vec::new();
+        }
+        match cache.records(object, span.clone()) {
+            Ok(records) => span
+                .zip(records)
+                .filter(|(_, record)| !record.is_present())
+                .map(|(chunk, _)| chunk)
+                .collect(),
+            Err(_) => {
+                self.stats.count(Read::CacheReadErrors, 1);
+                span.collect()
+            }
+        }
+    }
+
     /// Joins the flights that hold `lacks`, and claims runs for the chunks no flight holds.
     fn claim(
         &self,
@@ -856,7 +1331,7 @@ impl BrokerInner {
                 let id = self.engine.next_flight.fetch_add(1, Ordering::Relaxed);
                 let flight = Arc::new(Flight::new(id, piece, start, len, kind.is_guest(), None));
                 flights.insert(piece_start, Arc::clone(&flight));
-                ReadStats::add(&self.stats.flights, 1);
+                self.stats.count(Read::Flights, 1);
                 claims.push((flight, read_end.min(start + len), None));
                 piece_start = piece_end;
             }
@@ -874,7 +1349,8 @@ impl BrokerInner {
         if let Some((flight, _, _)) = claims.last() {
             flight.hold_budget(budget);
         }
-        ReadStats::add(&self.stats.single_flight_waits, joins.len() as u64);
+        self.stats
+            .count(Read::SingleFlightWaits, joins.len() as u64);
         Claimed::Flights {
             joins,
             claims,
@@ -933,8 +1409,8 @@ impl BrokerInner {
             flight
         };
         flight.hold_budget(Some(budget));
-        ReadStats::add(&self.stats.flights, 1);
-        ReadStats::add(&self.stats.readaheads, 1);
+        self.stats.count(Read::Flights, 1);
+        self.stats.count(Read::Readaheads, 1);
         let kind = ReadKind::Startup { urgent: false };
         let lacks_end = flight.start() + flight.len();
         self.spawn_fetch(object, entry, &flight, kind, lacks_end, None);
@@ -1051,7 +1527,11 @@ impl Drop for BrokerInner {
         let Some(cache) = &self.cache else {
             return;
         };
-        for name in self.objects.get_mut().keys() {
+        let objects = self
+            .objects
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        for name in objects.keys() {
             cache.let_go(name);
         }
     }

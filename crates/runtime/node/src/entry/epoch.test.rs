@@ -135,3 +135,25 @@ fn a_restart_that_spends_the_range_retires_it_and_one_with_marks_left_does_not()
     assert_eq!(epoch_of(&narrow, id), vec![2]);
     assert!(!narrow.engine().traffic_degraded());
 }
+
+#[test]
+fn a_socket_that_closes_within_the_proof_s_settle_leaves_no_epoch_retiring() {
+    let mut node = node_with(SEVEN);
+    let kept = spend(&node);
+    node.network.held_sockets.store(1, Ordering::SeqCst);
+    // The holder closes its socket a moment after the cut, well within the settle.
+    let network = std::sync::Arc::clone(&node.network);
+    let closer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        network.held_sockets.store(0, Ordering::SeqCst);
+    });
+    node.restart();
+    closer.join().unwrap();
+    // The start retired the epoch itself: no retry, no degraded traffic.
+    assert!(!node.engine().traffic_degraded());
+    assert!(node.network.proofs.load(Ordering::SeqCst) >= 2);
+    assert!(super::PROOF_SETTLE >= Duration::from_secs(1));
+    for id in &kept {
+        assert_eq!(epoch_of(&node, *id), vec![2], "{id}");
+    }
+}

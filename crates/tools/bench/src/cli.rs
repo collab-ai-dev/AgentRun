@@ -9,7 +9,7 @@ const MAX_SIZE: usize = 64 << 20;
 
 /// Runs AgentRun's benches and prints a JSON report.
 #[derive(Debug, Parser)]
-#[command(name = "agentrun-bench", version)]
+#[command(name = "agentrun-bench-crc", version)]
 pub(crate) struct Args {
     /// A case to run, by its ID; every case when none is named. Repeat for several.
     #[arg(long = "case", value_name = "ID")]

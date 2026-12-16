@@ -1180,6 +1180,102 @@ fn a_restore_writes_the_limiters_before_the_vcpus_run() {
 }
 
 #[test]
+fn a_restores_calls_from_its_load_through_its_resume_share_one_connection() {
+    let node = node();
+    let dir = checkpointed(&node, "one-connection");
+    // Limits the checkpoint does not have, so a limiter is written between the load and the
+    // resume.
+    let mut spec = node.description().into_spec();
+    spec.limits = SandboxLimits::new(Some(TokenRate::new(Some(1 << 20), None, 2).unwrap()), None);
+    let description = VmDescription::new(spec).unwrap();
+    let claim = node.claim();
+    let memory = dir.join(MEMORY_FILE);
+    let vm = node
+        .driver
+        .restore(
+            op(),
+            RestoreRequest {
+                start: start(&description, &claim),
+                checkpoint: &dir,
+                memory: MemorySource::LocalImage {
+                    path: &memory,
+                    lineage: &[],
+                },
+                mode: RestoreMode::Mmap,
+            },
+        )
+        .unwrap();
+    node.driver.reconnect_io(op(), &vm).unwrap();
+    node.driver.resume_restored(op(), &vm).unwrap();
+    let requests = node.vmm(&vm).requests();
+    let lines: Vec<String> = requests.iter().map(|r| r.line()).collect();
+    assert_eq!(
+        lines,
+        ["PUT /snapshot/load", "PATCH /drives/d1", "PATCH /vm"]
+    );
+    let connections: Vec<u64> = requests.iter().map(|r| r.connection).collect();
+    assert!(
+        connections.iter().all(|c| *c == connections[0]),
+        "one accepted connection carried them all: {connections:?}"
+    );
+    // Once the guest runs, a call takes a connection of its own.
+    node.driver.suspend(op(), &vm).unwrap();
+    let pause = node.vmm(&vm).requests().last().unwrap().connection;
+    assert_ne!(pause, connections[0]);
+}
+
+#[test]
+fn a_call_after_a_refused_one_goes_over_the_restores_kept_connection() {
+    let node = node();
+    let dir = checkpointed(&node, "refused-limiter");
+    let mut spec = node.description().into_spec();
+    spec.limits = SandboxLimits::new(Some(TokenRate::new(Some(1 << 20), None, 2).unwrap()), None);
+    let description = VmDescription::new(spec).unwrap();
+    let claim = node.claim();
+    let memory = dir.join(MEMORY_FILE);
+    let vm = node
+        .driver
+        .restore(
+            op(),
+            RestoreRequest {
+                start: start(&description, &claim),
+                checkpoint: &dir,
+                memory: MemorySource::LocalImage {
+                    path: &memory,
+                    lineage: &[],
+                },
+                mode: RestoreMode::Mmap,
+            },
+        )
+        .unwrap();
+    let vmm = node.vmm(&vm);
+    vmm.on("PATCH /drives/d1", Behavior::Fail(400, "not now".into()), 1);
+    let refused = node.driver.reconnect_io(op(), &vm).unwrap_err();
+    assert_eq!(refused.disposition(), Disposition::NotApplied);
+    // The refusal was a whole answer: the connection carries the next calls.
+    node.driver.reconnect_io(op(), &vm).unwrap();
+    node.driver.resume_restored(op(), &vm).unwrap();
+    let requests = vmm.requests();
+    let lines: Vec<String> = requests.iter().map(|r| r.line()).collect();
+    assert_eq!(
+        lines,
+        [
+            "PUT /snapshot/load",
+            "PATCH /drives/d1",
+            "PATCH /drives/d1",
+            "PATCH /vm"
+        ]
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|r| r.connection == requests[0].connection),
+        "{:?}",
+        requests.iter().map(|r| r.connection).collect::<Vec<_>>()
+    );
+}
+
+#[test]
 fn a_failed_load_ends_the_process_not_applied() {
     let node = node();
     let dir = checkpointed(&node, "bad-load");
@@ -1862,4 +1958,44 @@ fn a_catalog_with_no_helper_is_refused() {
     assert!(error.contains("no CPU template helper"), "{error}");
     // The node stays on the template derived from its host.
     assert!(node.driver.cpu_templates(None).unwrap().derived);
+}
+
+#[test]
+fn a_claimed_jailed_process_brings_its_slot_to_the_run_or_gives_it_back() {
+    use agentrun_vmm_ir::{JailNetwork, JailShape};
+    let node = node();
+    let jailed = JailShape::new(JailNetwork::Jailed, false);
+    *node.host.jailed.lock() = vec![7, 8];
+    let offered = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+
+    // The run takes the first process's slot: the process is the start's, its slot the run's.
+    let seen = std::sync::Arc::clone(&offered);
+    let taken = node
+        .driver
+        .claim_pooled(op(), jailed, &move |token| {
+            seen.lock().push(token);
+            true
+        })
+        .unwrap();
+    assert_eq!(*offered.lock(), [7]);
+    node.driver.give_back_process(op(), taken);
+    assert!(
+        node.host.returned.lock().is_empty(),
+        "the run gives its own slot back"
+    );
+
+    // A run that refuses the slot sends the process back, its slot with it.
+    assert!(node.driver.claim_pooled(op(), jailed, &|_| false).is_none());
+    assert_eq!(*node.host.returned.lock(), [8]);
+
+    // None is stocked, and an isolated shape holds no slot.
+    assert!(node.driver.claim_pooled(op(), jailed, &|_| true).is_none());
+    *node.host.jailed.lock() = vec![9];
+    let isolated = JailShape::new(JailNetwork::Isolated, false);
+    assert!(
+        node.driver
+            .claim_pooled(op(), isolated, &|_| true)
+            .is_none()
+    );
+    assert_eq!(*node.host.jailed.lock(), [9]);
 }

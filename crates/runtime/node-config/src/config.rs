@@ -188,6 +188,7 @@ impl NodeConfiguration {
         self.reclaim.check(&mut check);
         self.local_cow.check(&mut check);
         self.vmm.check(&mut check);
+        self.vmm.check_machine(&self.machine, &mut check);
         self.cpu.check(&mut check);
         self.remote.check(&mut check);
         self.remote_block.check(&mut check);

@@ -22,7 +22,8 @@ use snafu::ResultExt;
 
 pub use agentrun_guest_wire::operations::{
     CreateSessionResponse as SessionCreated, ExecAccepted, ExecResult, FileKind,
-    FileStatResponse as FileStat, OutputStream, SessionExitFrame as SessionExit, SessionKind,
+    FileStatResponse as FileStat, HttpLivenessProbe, Liveness, LivenessProbe, OutputStream,
+    RestartPolicy, SessionExitFrame as SessionExit, SessionKind, Supervision, TcpLivenessProbe,
     TransferCommit, TransferResult,
 };
 
@@ -60,6 +61,10 @@ pub struct ExecRequest {
     pub name: Option<String>,
     /// The process's OOM score adjustment, -1000 to 1000.
     pub oom_score_adj: Option<i64>,
+    /// What the agent does with the named execution for as long as the guest runs: it checks
+    /// its liveness and starts it again when it ends, as the restart policy says. A supervision
+    /// needs a name.
+    pub supervision: Option<Supervision>,
 }
 
 impl ExecRequest {
@@ -92,6 +97,14 @@ impl ExecRequest {
                     })
             })
             .transpose()?;
+        // The agent refuses a supervision with no name: it is refused before it is sent.
+        if self.supervision.is_some() && self.name.is_none() {
+            return InvalidArgumentSnafu {
+                what: "supervision",
+                reason: "a supervision needs the execution's name".to_string(),
+            }
+            .fail();
+        }
         Ok(wire::ExecRequest {
             argv: self.argv.clone(),
             cwd: self.cwd.clone(),
@@ -99,7 +112,7 @@ impl ExecRequest {
             run_as: self.run_as.as_ref().map(Into::into),
             confinement: None,
             name: self.name.clone(),
-            supervision: None,
+            supervision: self.supervision.clone(),
             oom_score_adj,
         })
     }

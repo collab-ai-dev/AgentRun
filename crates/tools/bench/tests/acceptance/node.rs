@@ -438,6 +438,8 @@ pub struct Node {
     pub runtime: Runtime,
     pub api: SocketAddr,
     pub data: SocketAddr,
+    /// The remote process's metrics listener: each node has a port of its own.
+    pub remote_metrics: SocketAddr,
     control: Option<Control>,
     net: Option<Side>,
     remote: Option<Side>,
@@ -458,6 +460,7 @@ fn node_file(
     root: &Path,
     api: u16,
     data: u16,
+    remote_metrics: u16,
 ) -> Result<String, String> {
     let ticket_key = managed.map_or_else(
         || format!("{}/system/ticket.pub", root.display()),
@@ -523,6 +526,9 @@ listen = "127.0.0.1:{api}"
 admin_token_file = "{root}/admin.token"
 control_token_file = "{root}/control.token"
 {tenants}
+[remote]
+metrics_listen = "127.0.0.1:{remote_metrics}"
+
 [network.ingress]
 listen = "127.0.0.1:{data}"
 forwarded_metadata_key_file = "{root}/forwarding.key"
@@ -668,7 +674,8 @@ impl Node {
         let root = dir.path().to_path_buf();
         let api = free_port()?;
         let data = free_port()?;
-        let text = node_file(&setup, managed.as_ref(), &root, api, data)?;
+        let remote_metrics = free_port()?;
+        let text = node_file(&setup, managed.as_ref(), &root, api, data, remote_metrics)?;
         std::fs::write(root.join("node.toml"), &text).map_err(|e| e.to_string())?;
         let configuration = NodeConfiguration::parse(&text).map_err(|e| e.to_string())?;
         configuration
@@ -722,6 +729,7 @@ impl Node {
             runtime,
             api: SocketAddr::from(([127, 0, 0, 1], api)),
             data: SocketAddr::from(([127, 0, 0, 1], data)),
+            remote_metrics: SocketAddr::from(([127, 0, 0, 1], remote_metrics)),
             control: None,
             net: None,
             remote: None,
@@ -1056,6 +1064,13 @@ impl Node {
 
     /// A graceful stop of every process of the node; its VMs run on.
     pub fn stop(&mut self) {
+        self.stop_control();
+        self.stop_net();
+        self.stop_remote();
+    }
+
+    /// Stops the control process, leaving the network and remote processes up.
+    fn stop_control(&mut self) {
         match self.control.take() {
             Some(Control::Sim(process)) => {
                 let _ = self.runtime.block_on(async {
@@ -1065,8 +1080,19 @@ impl Node {
             Some(Control::Real(process)) => process.stop(Duration::from_secs(15)),
             None => {}
         }
-        self.stop_net();
-        self.stop_remote();
+    }
+
+    /// Closes every backing of the remote process, then releases its stock, as
+    /// `agentrund remote-ask close-backings` does: a node torn down for good leaves no device on
+    /// the host for a next process that never comes.
+    fn close_backings(&self) {
+        if self.remote.is_none() {
+            return;
+        }
+        let socket = self.configuration.node.run_dir.join("remote.sock");
+        if let Err(reason) = agentrun_daemon::remote::close_backings(&socket) {
+            eprintln!("{}: closing the backings: {reason}", self.setup.name);
+        }
     }
 
     /// The tenant's client of the node's public API.
@@ -1141,6 +1167,37 @@ impl Node {
         Ok(Metrics(answer.body.as_str().unwrap_or_default().to_owned()))
     }
 
+    /// The remote process's scrape, from its own metrics listener.
+    pub fn remote_metrics(&self) -> Result<Metrics, String> {
+        let answer = crate::raw::call_within(
+            self.remote_metrics,
+            "GET",
+            "/metrics",
+            "",
+            &[],
+            None,
+            Duration::from_secs(10),
+        )?;
+        if answer.status != 200 {
+            return Err(format!("the remote process's metrics: {}", answer.status));
+        }
+        Ok(Metrics(answer.body.as_str().unwrap_or_default().to_owned()))
+    }
+
+    /// The control process's scrape and the remote process's, merged: the two processes update
+    /// disjoint families, so the merge is their concatenation. A remote process that serves no
+    /// scrape adds nothing.
+    pub fn merged_metrics(&self) -> Result<Metrics, String> {
+        let mut merged = self.metrics()?;
+        if let Ok(remote) = self.remote_metrics() {
+            if !merged.0.ends_with('\n') {
+                merged.0.push('\n');
+            }
+            merged.0.push_str(&remote.0);
+        }
+        Ok(merged)
+    }
+
     pub fn live_vmms(&self) -> usize {
         self.host.live().len()
     }
@@ -1153,7 +1210,13 @@ impl Drop for Node {
         if let Host::Real(host) = &self.host {
             host.end_vmms(Duration::from_secs(10));
         }
-        self.stop();
+        // Torn down for good: the control process stops, the remote process's backings close
+        // and its stock is released, then the network and remote processes stop. A node stopped
+        // to be started again (`stop`) leaves its devices for its next process.
+        self.stop_control();
+        self.close_backings();
+        self.stop_net();
+        self.stop_remote();
         match &self.host {
             Host::Sim(host) => {
                 for backend in host.live() {

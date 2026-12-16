@@ -49,3 +49,21 @@ fn a_bit_past_the_end_a_bad_crc_or_length_is_refused() {
         Refusal::Length
     );
 }
+
+#[test]
+fn every_page_sets_each_page_and_ranks_as_set_bit_by_bit() {
+    for pages in [1u64, 63, 64, 65, 16 * 64 + 7, 100_000] {
+        let full = GenerationBitmap::every_page(pages);
+        let mut built = GenerationBitmap::new(pages);
+        for page in 0..pages {
+            built.set(page);
+        }
+        assert_eq!(full.encode(), built.encode(), "{pages} pages");
+        assert_eq!(full.count_ones(), pages);
+        assert_eq!(full.rank(pages - 1), built.rank(pages - 1));
+        assert_eq!(
+            GenerationBitmap::decode(&full.encode(), pages).unwrap(),
+            full
+        );
+    }
+}

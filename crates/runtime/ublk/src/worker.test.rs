@@ -13,6 +13,7 @@ use crate::shape::{DeviceShape, SECTOR};
 
 const EIO: i32 = 5;
 const EBADF: i32 = 9;
+const EBUSY: i32 = 16;
 const EINVAL: i32 = 22;
 pub(crate) const WAIT: Duration = Duration::from_secs(10);
 
@@ -32,6 +33,10 @@ pub(crate) struct Driver {
     refuse_push: Option<i32>,
     /// A queue whose descriptors cannot be mapped.
     unmappable: Option<u16>,
+    /// The submissions that fit before the ring is full, if bounded.
+    capacity: Option<usize>,
+    /// Submissions queued since the ring was last entered.
+    pending: usize,
 }
 
 #[derive(Clone, Default)]
@@ -143,7 +148,8 @@ impl QueueRing for FakeRing {
     }
 
     fn room(&mut self) -> usize {
-        64
+        self.fake
+            .with(|d| d.capacity.map_or(64, |c| c.saturating_sub(d.pending)))
     }
 
     fn push_command(
@@ -157,6 +163,10 @@ impl QueueRing for FakeRing {
             if let Some(errno) = d.refuse_push.take() {
                 return Err(io::Error::from_raw_os_error(errno));
             }
+            if d.capacity.is_some_and(|c| d.pending >= c) {
+                return Err(io::Error::from_raw_os_error(EBUSY));
+            }
+            d.pending += 1;
             if op == UBLK_U_IO_COMMIT_AND_FETCH_REQ {
                 d.commits.push((cmd.q_id, cmd.tag, cmd.result));
             }
@@ -166,14 +176,21 @@ impl QueueRing for FakeRing {
     }
 
     fn push_poll(&mut self, _fd: &Arc<OwnedFd>, user_data: u64) -> io::Result<()> {
-        self.fake.with(|d| d.polls.push(user_data));
-        Ok(())
+        self.fake.with(|d| {
+            if d.capacity.is_some_and(|c| d.pending >= c) {
+                return Err(io::Error::from_raw_os_error(EBUSY));
+            }
+            d.pending += 1;
+            d.polls.push(user_data);
+            Ok(())
+        })
     }
 
     fn submit_and_wait(&mut self, want: usize) -> io::Result<usize> {
         let (driver, changed) = &*self.fake.0;
         let deadline = Instant::now() + WAIT;
         let mut held = driver.lock();
+        held.pending = 0;
         loop {
             if held.broken {
                 return Err(io::Error::from_raw_os_error(EBADF));
@@ -220,6 +237,7 @@ pub(crate) fn ring_thread(fake: &Fake) -> QueueThread {
         Arc::new(OwnedFd::from(notify)),
         Arc::new(OwnedFd::from(poll)),
         "ublk-ring-test".into(),
+        ReadPool::start(4).unwrap(),
     )
     .unwrap()
 }
@@ -521,6 +539,390 @@ fn a_queue_whose_descriptors_cannot_be_mapped_is_refused() {
     assert_eq!(thread.queues(), 0);
     // The thread still serves other queues.
     let handle = thread.serve(spec(&device, 0, &backend)).unwrap();
+    fake.abort_all(SHAPE.queue_depth, &[0]);
+    assert_eq!(handle.join(WAIT), Some(QueueEnd::Stopped));
+}
+
+/// A disk in memory whose reads of a gated offset wait until that gate opens; others are
+/// answered at once, on the ring thread where `inline`. Each read notes its offset and thread.
+struct Gated {
+    data: Vec<u8>,
+    gates: Mutex<std::collections::HashMap<u64, bool>>,
+    opened: Condvar,
+    inline: bool,
+    reads: Mutex<Vec<(u64, String)>>,
+    waiting: AtomicUsize,
+}
+
+impl Gated {
+    fn new(gated: &[u64], inline: bool) -> Arc<Self> {
+        Arc::new(Gated {
+            data: (0..SIZE).map(|i| (i % 253) as u8).collect(),
+            gates: Mutex::new(gated.iter().map(|&at| (at, false)).collect()),
+            opened: Condvar::new(),
+            inline,
+            reads: Mutex::new(Vec::new()),
+            waiting: AtomicUsize::new(0),
+        })
+    }
+
+    fn open(&self, at: u64) {
+        self.gates.lock().insert(at, true);
+        self.opened.notify_all();
+    }
+
+    fn note(&self, offset: u64) {
+        let name = std::thread::current().name().unwrap_or("").to_owned();
+        self.reads.lock().push((offset, name));
+    }
+
+    fn bytes(&self, offset: u64, len: usize) -> Vec<u8> {
+        self.data[offset as usize..offset as usize + len].to_vec()
+    }
+}
+
+struct GatedRef(Arc<Gated>);
+
+impl BlockBacking for GatedRef {
+    fn size(&self) -> u64 {
+        SIZE
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::result::Result<(), BoxError> {
+        self.0.note(offset);
+        let mut gates = self.0.gates.lock();
+        if gates.contains_key(&offset) {
+            self.0.waiting.fetch_add(1, Ordering::SeqCst);
+            while gates.get(&offset) == Some(&false) {
+                self.0.opened.wait(&mut gates);
+            }
+        }
+        drop(gates);
+        buf.copy_from_slice(&self.0.data[offset as usize..offset as usize + buf.len()]);
+        Ok(())
+    }
+
+    fn read_now(&self, offset: u64, buf: &mut [u8]) -> std::result::Result<bool, BoxError> {
+        if !self.0.inline || self.0.gates.lock().contains_key(&offset) {
+            return Ok(false);
+        }
+        self.0.note(offset);
+        buf.copy_from_slice(&self.0.data[offset as usize..offset as usize + buf.len()]);
+        Ok(true)
+    }
+}
+
+fn read_back(file: &tempfile::NamedTempFile, q_id: u16, tag: u16, len: usize) -> Vec<u8> {
+    let mut out = vec![0u8; len];
+    file.as_file()
+        .read_exact_at(&mut out, user_copy_offset(q_id, tag))
+        .unwrap();
+    out
+}
+
+#[test]
+fn a_read_that_waits_holds_up_no_other_request_of_its_queue_or_thread() {
+    let fake = Fake::default();
+    let thread = ring_thread(&fake);
+    let (file, device) = char_device();
+    let gated = Gated::new(&[0], true);
+    let backend = Arc::new(BackendSlot::bound(Box::new(GatedRef(Arc::clone(&gated)))));
+    let a = thread.serve(spec(&device, 0, &backend)).unwrap();
+    let b = thread.serve(spec(&device, 1, &backend)).unwrap();
+    fake.request(0, 0, desc(UBLK_IO_OP_READ, 0, 8));
+    fake.request(0, 1, desc(UBLK_IO_OP_READ, 8, 8));
+    fake.request(1, 0, desc(UBLK_IO_OP_READ, 16, 8));
+    assert_eq!(fake.commit(0, 1, 1), 4096);
+    assert_eq!(fake.commit(1, 0, 1), 4096);
+    assert_eq!(read_back(&file, 0, 1, 4096), gated.bytes(4096, 4096));
+    assert_eq!(read_back(&file, 1, 0, 4096), gated.bytes(8192, 4096));
+    // The read that waited is answered once its bytes are there.
+    assert!(a.stalled(Duration::ZERO));
+    gated.open(0);
+    assert_eq!(fake.commit(0, 0, 1), 4096);
+    assert_eq!(read_back(&file, 0, 0, 4096), gated.bytes(0, 4096));
+    fake.abort_all(SHAPE.queue_depth, &[0, 1]);
+    assert_eq!(a.join(WAIT), Some(QueueEnd::Stopped));
+    assert_eq!(b.join(WAIT), Some(QueueEnd::Stopped));
+}
+
+#[test]
+fn a_read_the_backing_holds_is_answered_on_the_ring_thread() {
+    let fake = Fake::default();
+    let thread = ring_thread(&fake);
+    let (_file, device) = char_device();
+    let gated = Gated::new(&[], true);
+    let backend = Arc::new(BackendSlot::bound(Box::new(GatedRef(Arc::clone(&gated)))));
+    let handle = thread.serve(spec(&device, 0, &backend)).unwrap();
+    fake.request(0, 2, desc(UBLK_IO_OP_READ, 24, 8));
+    assert_eq!(fake.commit(0, 2, 1), 4096);
+    assert_eq!(
+        *gated.reads.lock(),
+        vec![(24 * 512, "ublk-ring-test".to_owned())]
+    );
+    fake.abort_all(SHAPE.queue_depth, &[0]);
+    assert_eq!(handle.join(WAIT), Some(QueueEnd::Stopped));
+}
+
+#[test]
+fn reads_that_wait_are_read_at_once_on_the_pool() {
+    let fake = Fake::default();
+    let thread = ring_thread(&fake);
+    let (_file, device) = char_device();
+    let gated = Gated::new(&[0, 4096, 8192], false);
+    let backend = Arc::new(BackendSlot::bound(Box::new(GatedRef(Arc::clone(&gated)))));
+    let handle = thread.serve(spec(&device, 0, &backend)).unwrap();
+    for tag in 0..3u16 {
+        fake.request(0, tag, desc(UBLK_IO_OP_READ, u64::from(tag) * 8, 8));
+    }
+    // All three wait together, each on a pool thread.
+    let deadline = Instant::now() + WAIT;
+    while gated.waiting.load(Ordering::SeqCst) < 3 {
+        assert!(Instant::now() < deadline, "the reads were not read at once");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        gated
+            .reads
+            .lock()
+            .iter()
+            .all(|(_, name)| name.starts_with("ublk-io-"))
+    );
+    for at in [8192, 0, 4096] {
+        gated.open(at);
+    }
+    for tag in 0..3u16 {
+        assert_eq!(fake.commit(0, tag, 1), 4096);
+    }
+    fake.abort_all(SHAPE.queue_depth, &[0]);
+    assert_eq!(handle.join(WAIT), Some(QueueEnd::Stopped));
+}
+
+#[test]
+fn the_stall_mark_follows_the_oldest_held_request() {
+    let fake = Fake::default();
+    let thread = ring_thread(&fake);
+    let (_file, device) = char_device();
+    let gated = Gated::new(&[0, 4096], false);
+    let backend = Arc::new(BackendSlot::bound(Box::new(GatedRef(Arc::clone(&gated)))));
+    let handle = thread.serve(spec(&device, 0, &backend)).unwrap();
+    let stall = Duration::from_millis(400);
+    fake.request(0, 0, desc(UBLK_IO_OP_READ, 0, 8));
+    std::thread::sleep(Duration::from_millis(500));
+    fake.request(0, 1, desc(UBLK_IO_OP_READ, 8, 8));
+    assert!(handle.stalled(stall));
+    // The oldest is answered: the mark moves to the younger request.
+    gated.open(0);
+    assert_eq!(fake.commit(0, 0, 1), 4096);
+    assert!(!handle.stalled(stall), "the mark stayed on the oldest");
+    assert!(handle.stalled(Duration::ZERO));
+    gated.open(4096);
+    assert_eq!(fake.commit(0, 1, 1), 4096);
+    assert!(!handle.stalled(Duration::ZERO));
+    fake.abort_all(SHAPE.queue_depth, &[0]);
+    assert_eq!(handle.join(WAIT), Some(QueueEnd::Stopped));
+}
+
+#[test]
+fn a_pooled_answer_wakes_its_ring_thread_after_a_full_submission_queue() {
+    let fake = Fake::default();
+    // One submission fills the ring.
+    fake.with(|d| d.capacity = Some(1));
+    let thread = ring_thread(&fake);
+    let (_file, device) = char_device();
+    let gated = Gated::new(&[0, 4096], false);
+    let backend = Arc::new(BackendSlot::bound(Box::new(GatedRef(Arc::clone(&gated)))));
+    let handle = thread.serve(spec(&device, 0, &backend)).unwrap();
+    fake.request(0, 0, desc(UBLK_IO_OP_READ, 0, 8));
+    fake.request(0, 1, desc(UBLK_IO_OP_READ, 8, 8));
+    let deadline = Instant::now() + WAIT;
+    while gated.waiting.load(Ordering::SeqCst) < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "the reads never reached the pool"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // The first answer's commit fills the submission queue after the thread took its wake.
+    gated.open(0);
+    assert_eq!(fake.commit(0, 0, 1), 4096);
+    // The second answer must still wake the thread.
+    gated.open(4096);
+    assert_eq!(fake.commit(0, 1, 1), 4096);
+    fake.with(|d| d.capacity = None);
+    fake.abort_all(SHAPE.queue_depth, &[0]);
+    assert_eq!(handle.join(WAIT), Some(QueueEnd::Stopped));
+}
+
+#[test]
+fn a_small_read_that_arrived_behind_large_ones_in_one_batch_is_answered_first() {
+    let fake = Fake::default();
+    let thread = ring_thread(&fake);
+    let (_file, device) = char_device();
+    let gated = Gated::new(&[], true);
+    let backend = Arc::new(BackendSlot::bound(Box::new(GatedRef(Arc::clone(&gated)))));
+    let handle = thread.serve(spec(&device, 0, &backend)).unwrap();
+    fake.wait_for("every fetch", |d| (d.held.len() == 4).then_some(()));
+    // Two large reads (64 KiB, above half the largest transfer) and then a small one, in one
+    // batch.
+    fake.with(|d| {
+        for (tag, desc) in [
+            (0u16, desc(UBLK_IO_OP_READ, 0, 128)),
+            (1, desc(UBLK_IO_OP_READ, 128, 128)),
+            (2, desc(UBLK_IO_OP_READ, 512, 8)),
+        ] {
+            let user_data = d.held.remove(&(0, tag)).unwrap();
+            d.descriptors.insert((0, tag), desc);
+            d.done.push_back(IoCompletion {
+                user_data,
+                result: UBLK_IO_RES_OK,
+            });
+        }
+    });
+    for tag in 0..3 {
+        assert!(fake.commit(0, tag, 1) > 0);
+    }
+    let order: Vec<u64> = gated.reads.lock().iter().map(|(at, _)| *at).collect();
+    assert_eq!(order, vec![512 * 512, 0, 128 * 512]);
+    fake.abort_all(SHAPE.queue_depth, &[0]);
+    assert_eq!(handle.join(WAIT), Some(QueueEnd::Stopped));
+}
+
+/// A backing whose reads that wait are started detached: each waits, holding no thread, until
+/// the test answers it.
+struct Detaching {
+    started: Mutex<Vec<(u64, usize, Option<Detached>)>>,
+    refuse: bool,
+    panic: bool,
+}
+
+struct DetachingRef(Arc<Detaching>);
+
+impl BlockBacking for DetachingRef {
+    fn size(&self) -> u64 {
+        SIZE
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::result::Result<(), BoxError> {
+        buf.fill((offset / 512) as u8);
+        Ok(())
+    }
+
+    fn read_detached(&self, offset: u64, length: usize, done: Detached) -> Handed {
+        assert!(!self.0.panic, "a backing that panics while handing off");
+        if self.0.refuse {
+            return Handed::NotStarted(done);
+        }
+        self.0.started.lock().push((offset, length, Some(done)));
+        Handed::Started
+    }
+}
+
+#[test]
+fn detached_reads_are_answered_when_finished_and_eio_when_dropped() {
+    let fake = Fake::default();
+    let thread = ring_thread(&fake);
+    let (file, device) = char_device();
+    let detaching = Arc::new(Detaching {
+        started: Mutex::new(Vec::new()),
+        refuse: false,
+        panic: false,
+    });
+    let backend = Arc::new(BackendSlot::bound(Box::new(DetachingRef(Arc::clone(
+        &detaching,
+    )))));
+    let spec = spec(&device, 0, &backend);
+    let health = Arc::clone(&spec.health);
+    let handle = thread.serve(spec).unwrap();
+    fake.request(0, 0, desc(UBLK_IO_OP_READ, 8, 8));
+    fake.request(0, 1, desc(UBLK_IO_OP_READ, 16, 8));
+    fake.wait_for("two hand-offs", |_| {
+        (detaching.started.lock().len() == 2).then_some(())
+    });
+    let (first, second) = {
+        let mut started = detaching.started.lock();
+        let second = started[1].2.take().unwrap();
+        let first = started[0].2.take().unwrap();
+        (first, second)
+    };
+    // Answered from another thread, its buffer lent from the ring thread's spares.
+    std::thread::spawn(move || {
+        let mut buf = first.buffer(4096);
+        buf.fill(0xab);
+        first.finish(buf, Ok(()));
+    })
+    .join()
+    .unwrap();
+    assert_eq!(fake.commit(0, 0, 1), 4096);
+    assert_eq!(read_back(&file, 0, 0, 4096), vec![0xab; 4096]);
+    // Dropped unanswered: EIO, and the device has not failed.
+    drop(second);
+    assert_eq!(fake.commit(0, 1, 1), -EIO);
+    assert!(!health.failed());
+    fake.abort_all(SHAPE.queue_depth, &[0]);
+    assert_eq!(handle.join(WAIT), Some(QueueEnd::Stopped));
+}
+
+#[test]
+fn a_hand_off_the_backing_refuses_goes_to_the_pool_and_one_that_panics_answers_eio() {
+    let fake = Fake::default();
+    let thread = ring_thread(&fake);
+    let (file, device) = char_device();
+    let refusing = Arc::new(Detaching {
+        started: Mutex::new(Vec::new()),
+        refuse: true,
+        panic: false,
+    });
+    let backend = Arc::new(BackendSlot::bound(Box::new(DetachingRef(refusing))));
+    let handle = thread.serve(spec(&device, 0, &backend)).unwrap();
+    fake.request(0, 3, desc(UBLK_IO_OP_READ, 40, 8));
+    assert_eq!(fake.commit(0, 3, 1), 4096);
+    assert_eq!(read_back(&file, 0, 3, 4096), vec![40; 4096]);
+
+    let panicking = Arc::new(Detaching {
+        started: Mutex::new(Vec::new()),
+        refuse: false,
+        panic: true,
+    });
+    backend.bind(Box::new(DetachingRef(panicking)));
+    fake.request(0, 2, desc(UBLK_IO_OP_READ, 48, 8));
+    assert_eq!(fake.commit(0, 2, 1), -EIO);
+    fake.abort_all(SHAPE.queue_depth, &[0]);
+    assert_eq!(handle.join(WAIT), Some(QueueEnd::Stopped));
+}
+
+#[test]
+fn a_read_answered_on_the_ring_thread_and_one_handed_to_the_pool_are_counted_by_path_and_step() {
+    let fake = Fake::default();
+    let thread = ring_thread(&fake);
+    let (_file, device) = char_device();
+    // The first page is held; the rest waits and goes to the pool.
+    let gated = Gated::new(&[4096], true);
+    let backend = Arc::new(BackendSlot::bound(Box::new(GatedRef(Arc::clone(&gated)))));
+    let handle = thread.serve(spec(&device, 0, &backend)).unwrap();
+    let before = (
+        METRICS.reads_of(ReadPath::Ring),
+        METRICS.reads_of(ReadPath::RingThenPool),
+        METRICS.steps_of(ReadStep::Ring).0,
+        METRICS.steps_of(ReadStep::Commit).0,
+        METRICS.busy_of(ThreadKind::Ring),
+    );
+    fake.request(0, 0, desc(UBLK_IO_OP_READ, 0, 8));
+    assert_eq!(fake.commit(0, 0, 1), 4096);
+    assert_eq!(METRICS.reads_of(ReadPath::Ring), before.0 + 1);
+    assert!(METRICS.steps_of(ReadStep::Ring).0 > before.2);
+    assert!(METRICS.steps_of(ReadStep::Commit).0 > before.3);
+
+    gated.open(4096);
+    fake.request(0, 1, desc(UBLK_IO_OP_READ, 8, 8));
+    assert_eq!(fake.commit(0, 1, 1), 4096);
+    assert_eq!(METRICS.reads_of(ReadPath::RingThenPool), before.1 + 1);
+    assert!(METRICS.steps_of(ReadStep::Back).0 > 0);
+    assert!(
+        METRICS.busy_of(ThreadKind::Ring) > before.4,
+        "the ring thread's busy time grows while it serves"
+    );
+    assert!(METRICS.busy_of(ThreadKind::Pool) > 0);
     fake.abort_all(SHAPE.queue_depth, &[0]);
     assert_eq!(handle.join(WAIT), Some(QueueEnd::Stopped));
 }

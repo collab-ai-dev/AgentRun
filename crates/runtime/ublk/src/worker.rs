@@ -1,12 +1,21 @@
 //! A ring thread: one `io_uring` that fetches and commits the tags of every queue it holds,
-//! whatever device each belongs to, and serves each request as it arrives. A queue goes to the
-//! ring thread that holds the fewest queues.
+//! whatever device each belongs to. A queue goes to the ring thread that holds the fewest
+//! queues.
+//!
+//! The thread serves every tag of a queue at once. Writes, flushes and discards are served on
+//! it. A read is tried on it first, within [`INLINE_BUDGET`] of such tries a pass, through its
+//! backing's `read_now`; one that would wait, and one the budget left untried, is handed to the
+//! backing as a read that holds no thread (`read_detached`), or, where the backing starts none,
+//! to the device I/O pool ([`ReadPool`]). Either answers through a channel and the ring's wake
+//! descriptor; the thread copies the answer into the request and commits it. A read that waits
+//! holds up no other tag of its queue and no other queue of its thread.
 //!
 //! The thread runs over any [`QueueRing`]: the kernel's ring and mapped descriptors on Linux,
 //! a fake in tests. Request data moves by user copy on the queue's character device.
 
 use std::io;
 use std::os::fd::OwnedFd;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
@@ -14,19 +23,153 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use agentrun_ublk_sys::abi::{
-    UBLK_U_IO_COMMIT_AND_FETCH_REQ, UBLK_U_IO_FETCH_REQ, user_copy_offset,
+    UBLK_IO_RES_OK, UBLK_U_IO_COMMIT_AND_FETCH_REQ, UBLK_U_IO_FETCH_REQ, user_copy_offset,
 };
 use agentrun_ublk_sys::{IoCompletion, UblkIoCommand, UblkIoDescriptor};
 use parking_lot::{Condvar, Mutex};
 use snafu::ResultExt;
 
 use crate::error::{ControlGoneSnafu, IoSnafu, Result};
-use crate::queue::{QueueState, TagEvent, command_token, split_token};
-use crate::request::{Answer, BackendSlot, IoOp, errno, map_request, serve};
+use crate::metrics::{METRICS, ReadPath, ReadStep, ThreadKind};
+use crate::queue::{QueueState, TagEvent, TagState, command_token, split_token};
+use crate::request::{
+    Answer, BackendSlot, Bound, Detached, Handed, IoOp, errno, is_large_read, map_request, serve,
+};
 use crate::shape::DeviceShape;
+use crate::spares::SPARES;
 use crate::wake::{drain, notify};
 
+/// The time a ring thread spends trying reads on itself between two entries of its ring.
+pub const INLINE_BUDGET: Duration = Duration::from_micros(100);
+
+/// The user data of the wake descriptor's poll.
 const WAKE: u64 = u64::MAX;
+
+/// The ring threads this process runs.
+static RING_THREADS: AtomicU64 = AtomicU64::new(0);
+
+/// A read the device I/O pool serves.
+struct PoolJob {
+    bound: Arc<Bound>,
+    offset: u64,
+    length: usize,
+    done: Detached,
+    /// When it was handed to the pool.
+    queued: Instant,
+}
+
+/// The device I/O pool: threads, shared by every ring thread of the process, that serve the
+/// reads no backing detaches, each on a thread that may block.
+#[derive(Debug)]
+pub struct ReadPool {
+    jobs: Mutex<Option<Sender<PoolJob>>>,
+    threads: usize,
+    /// Reads handed to it and not yet taken.
+    queued: Arc<AtomicU64>,
+}
+
+impl ReadPool {
+    /// Starts a pool of `threads` threads (at least one), named `ublk-io-<n>`.
+    pub fn start(threads: usize) -> Result<Arc<Self>> {
+        let threads = threads.max(1);
+        let (tx, rx) = mpsc::channel::<PoolJob>();
+        let rx = Arc::new(Mutex::new(rx));
+        let queued = Arc::new(AtomicU64::new(0));
+        for n in 0..threads {
+            let rx = Arc::clone(&rx);
+            let queued = Arc::clone(&queued);
+            std::thread::Builder::new()
+                .name(format!("ublk-io-{n}"))
+                .spawn(move || pool_thread(&rx, &queued))
+                .context(IoSnafu {
+                    op: "spawn a device I/O thread",
+                })?;
+        }
+        METRICS.threads(ThreadKind::Pool, threads as u64);
+        Ok(Arc::new(ReadPool {
+            jobs: Mutex::new(Some(tx)),
+            threads,
+            queued,
+        }))
+    }
+
+    /// The pool's threads.
+    pub fn threads(&self) -> usize {
+        self.threads
+    }
+
+    /// Hands `job` to the pool; a pool that stopped answers it `EIO` (its channel drops).
+    fn submit(&self, job: PoolJob) {
+        // The count is kept under the pool's lock, as a read is handed and as it is taken.
+        let jobs = self.jobs.lock();
+        if let Some(jobs) = jobs.as_ref() {
+            let queued = self.queued.fetch_add(1, Ordering::Relaxed) + 1;
+            METRICS.pool_queued(queued);
+            if jobs.send(job).is_err() {
+                let left = self
+                    .queued
+                    .fetch_sub(1, Ordering::Relaxed)
+                    .saturating_sub(1);
+                METRICS.pool_queued(left);
+            }
+        }
+    }
+}
+
+impl Drop for ReadPool {
+    /// The pool's threads end once their channel closes.
+    fn drop(&mut self) {
+        self.jobs.lock().take();
+    }
+}
+
+fn pool_thread(jobs: &Mutex<Receiver<PoolJob>>, queued: &AtomicU64) {
+    loop {
+        let job = {
+            // The count is kept under the pool's lock, as a read is handed and as it is taken.
+            let held = jobs.lock();
+            let job = held.recv();
+            if job.is_ok() {
+                let left = queued.fetch_sub(1, Ordering::Relaxed).saturating_sub(1);
+                METRICS.pool_queued(left);
+            }
+            job
+        };
+        let Ok(job) = job else {
+            return;
+        };
+        let PoolJob {
+            bound,
+            offset,
+            length,
+            done,
+            queued: handed,
+        } = job;
+        // Its wait for a place is its pool step.
+        METRICS.pool_wait(handed.elapsed());
+        let began = Instant::now();
+        let mut buf = done.buffer(length);
+        let read = catch_unwind(AssertUnwindSafe(|| {
+            bound.backing().read_at(offset, &mut buf)
+        }));
+        match read {
+            Ok(read) => done.finish(buf, read),
+            Err(_) => done.panicked(),
+        }
+        METRICS.busy(ThreadKind::Pool, began.elapsed());
+    }
+}
+
+/// An answer of a read handed off, on its way back to its ring thread.
+struct Answered {
+    index: usize,
+    generation: u64,
+    tag: u16,
+    buf: Vec<u8>,
+    answer: Answer,
+    /// When it was answered, so its wait for its ring thread is counted.
+    at: Instant,
+}
 
 /// What a ring thread needs of its ring and of its queues' character devices.
 pub trait QueueRing: Send + 'static {
@@ -154,19 +297,26 @@ pub struct QueueThread {
 
 impl QueueThread {
     /// Starts a ring thread named `name` over `ring`: a caller writes `notify` after handing a
-    /// queue over, and the ring polls `poll` (one eventfd serves as both on Linux).
+    /// queue over, and the ring polls `poll` (one eventfd serves as both on Linux). Reads no
+    /// backing detaches go to `pool`.
     pub fn start<R: QueueRing>(
         ring: R,
         notify: Arc<OwnedFd>,
         poll: Arc<OwnedFd>,
         name: String,
+        pool: Arc<ReadPool>,
     ) -> Result<Self> {
         let queues = Arc::new(AtomicUsize::new(0));
         let (tx, rx) = mpsc::channel();
         let thread_queues = Arc::clone(&queues);
+        let notifier = Arc::clone(&notify);
+        METRICS.threads(
+            ThreadKind::Ring,
+            RING_THREADS.fetch_add(1, Ordering::Relaxed) + 1,
+        );
         let thread = std::thread::Builder::new()
             .name(name)
-            .spawn(move || Worker::new(ring, poll, thread_queues).run(rx))
+            .spawn(move || Worker::new(ring, poll, notifier, thread_queues, pool).run(rx))
             .context(IoSnafu {
                 op: "spawn a ublk ring thread",
             })?;
@@ -217,35 +367,68 @@ struct Slot<D> {
     spec: QueueSpec,
     descriptors: D,
     state: QueueState,
+    /// The slot's generation: an answer for an earlier queue in this slot is dropped.
+    generation: u64,
     done: Arc<(Mutex<Option<QueueEnd>>, Condvar)>,
     busy_since: Arc<AtomicU64>,
     failure: Option<i32>,
 }
 
+/// How a request a pass took ended on that pass.
+enum Started {
+    /// Answered: commit this result.
+    Answered(i32),
+    /// Handed off: its answer comes back through the channel.
+    Pending,
+}
+
 struct Worker<R: QueueRing> {
     ring: R,
     wake: Arc<OwnedFd>,
+    notify: Arc<OwnedFd>,
     count: Arc<AtomicUsize>,
     slots: Vec<Option<Slot<R::Descriptors>>>,
     epoch: Instant,
     buffer: Vec<u8>,
+    pool: Arc<ReadPool>,
+    answers: Receiver<Answered>,
+    answer_tx: Sender<Answered>,
+    generations: u64,
+    /// Time spent trying reads on this thread since it last entered its ring.
+    spent: Duration,
+    /// When this thread's last wait ended, while it serves what that wait brought.
+    serving_from: Option<Instant>,
 }
 
 impl<R: QueueRing> Worker<R> {
-    fn new(ring: R, wake: Arc<OwnedFd>, count: Arc<AtomicUsize>) -> Self {
+    fn new(
+        ring: R,
+        wake: Arc<OwnedFd>,
+        notify: Arc<OwnedFd>,
+        count: Arc<AtomicUsize>,
+        pool: Arc<ReadPool>,
+    ) -> Self {
+        let (answer_tx, answers) = mpsc::channel();
         Worker {
             ring,
             wake,
+            notify,
             count,
             slots: Vec::new(),
             epoch: Instant::now(),
             buffer: Vec::new(),
+            pool,
+            answers,
+            answer_tx,
+            generations: 0,
+            spent: Duration::ZERO,
+            serving_from: None,
         }
     }
 
     fn run(mut self, commands: Receiver<Command>) {
         let mut closed = false;
-        let mut polling = self.ring.push_poll(&self.wake, WAKE).is_ok();
+        let mut polling = self.arm_wake();
         let mut completions: Vec<IoCompletion> = Vec::new();
         loop {
             loop {
@@ -260,21 +443,34 @@ impl<R: QueueRing> Worker<R> {
                     }
                 }
             }
+            while let Ok(answered) = self.answers.try_recv() {
+                self.answered(answered);
+            }
             if closed && self.slots.iter().all(Option::is_none) {
                 return;
             }
             if !polling {
-                polling = self.ring.push_poll(&self.wake, WAKE).is_ok();
+                polling = self.arm_wake();
             }
-            if self.ring.submit_and_wait(1).is_err() {
+            // The pass that ends here served whatever the last wait brought.
+            if let Some(from) = self.serving_from.take() {
+                METRICS.busy(ThreadKind::Ring, from.elapsed());
+            }
+            // The budget of reads tried on this thread is charged again from here.
+            self.spent = Duration::ZERO;
+            // A thread with no poll armed never blocks: an answer could wait for ever.
+            let want = usize::from(polling);
+            if self.ring.submit_and_wait(want).is_err() {
                 // A ring that cannot be entered serves nothing again: end every queue.
                 for index in 0..self.slots.len() {
                     self.finish(index, QueueEnd::Failed { errno: errno::EIO });
                 }
                 return;
             }
+            self.serving_from = Some(Instant::now());
             completions.clear();
             self.ring.reap(&mut completions);
+            self.large_reads_last(&mut completions);
             for done in &completions {
                 if done.user_data == WAKE {
                     drain(&self.wake);
@@ -283,6 +479,42 @@ impl<R: QueueRing> Worker<R> {
                 }
                 self.complete(*done);
             }
+        }
+    }
+
+    /// Arms the poll of the wake descriptor, submitting a full submission queue first so the
+    /// poll always finds room; answers whether it is armed.
+    fn arm_wake(&mut self) -> bool {
+        if self.ring.room() == 0 && self.ring.submit_and_wait(0).is_err() {
+            return false;
+        }
+        self.ring.push_poll(&self.wake, WAKE).is_ok()
+    }
+
+    /// Orders a batch so every small read is served before any large one: a guest's fault
+    /// beside a prefault's large reads does not queue behind them.
+    fn large_reads_last(&self, completions: &mut [IoCompletion]) {
+        let large = |done: &IoCompletion| {
+            if done.user_data == WAKE || done.result != UBLK_IO_RES_OK {
+                return false;
+            }
+            let (index, tag) = split_token(done.user_data);
+            self.slots
+                .get(index as usize)
+                .and_then(Option::as_ref)
+                .filter(|slot| slot.state.tag(tag) == Some(TagState::Fetching))
+                .and_then(|slot| R::descriptor(&slot.descriptors, tag))
+                .is_some_and(|desc| {
+                    let max = self
+                        .slots
+                        .get(index as usize)
+                        .and_then(Option::as_ref)
+                        .map_or(u32::MAX, |slot| slot.spec.shape.max_io_bytes);
+                    is_large_read(&desc, max)
+                })
+        };
+        if completions.iter().any(&large) {
+            crate::request::large_last(completions, large);
         }
     }
 
@@ -313,10 +545,12 @@ impl<R: QueueRing> Worker<R> {
         };
         let device = Arc::clone(&spec.device);
         let q_id = spec.q_id;
+        self.generations += 1;
         self.slots[index] = Some(Slot {
             spec,
             descriptors,
             state,
+            generation: self.generations,
             done,
             busy_since,
             failure: None,
@@ -370,28 +604,10 @@ impl<R: QueueRing> Worker<R> {
         };
         match slot.state.complete(tag, done.result, now) {
             TagEvent::Request(tag) => {
-                let since = self.epoch.elapsed().as_nanos().max(1) as u64;
-                slot.busy_since.store(since, Ordering::Release);
-                let result = serve_tag::<R>(slot, tag, &mut self.buffer);
-                slot.busy_since.store(0, Ordering::Release);
-                slot.state.answered(tag);
-                let cmd = UblkIoCommand {
-                    q_id: slot.spec.q_id,
-                    tag,
-                    result,
-                    addr: 0,
-                };
-                let device = Arc::clone(&slot.spec.device);
-                let token = command_token(index as u32, tag);
-                let pushed = self.push(&device, UBLK_U_IO_COMMIT_AND_FETCH_REQ, &cmd, token);
-                if let (Err(e), Some(slot)) =
-                    (pushed, self.slots.get_mut(index).and_then(Option::as_mut))
-                {
-                    // The kernel does not hold the tag: it ends here, and the queue fails.
-                    let errno = e.raw_os_error().unwrap_or(errno::EIO);
-                    slot.state.complete(tag, -errno, now);
-                    slot.failure = Some(errno);
-                    slot.spec.health.fail();
+                self.mark_busy(index);
+                match self.start(index, tag) {
+                    Started::Answered(result) => self.commit(index, tag, result),
+                    Started::Pending => {}
                 }
             }
             TagEvent::Aborted(_) => {}
@@ -400,6 +616,207 @@ impl<R: QueueRing> Worker<R> {
                 slot.spec.health.fail();
             }
         }
+        self.end_if_done(index);
+    }
+
+    /// The queue's stall mark follows its oldest held request.
+    fn mark_busy(&self, index: usize) {
+        let Some(slot) = self.slots.get(index).and_then(Option::as_ref) else {
+            return;
+        };
+        let since = slot.state.oldest_serving().map_or(0, |since| {
+            since
+                .saturating_duration_since(self.epoch)
+                .as_nanos()
+                .max(1) as u64
+        });
+        slot.busy_since.store(since, Ordering::Release);
+    }
+
+    /// Starts serving tag `tag`'s request: answered on this pass, or handed off.
+    fn start(&mut self, index: usize, tag: u16) -> Started {
+        let Some(slot) = self.slots.get(index).and_then(Option::as_ref) else {
+            return Started::Answered(-errno::EIO);
+        };
+        let Some(desc) = R::descriptor(&slot.descriptors, tag) else {
+            return Started::Answered(-errno::EINVAL);
+        };
+        let size = slot.spec.size.load(Ordering::Acquire);
+        let request = match map_request(tag, &desc, size, slot.spec.shape.max_io_bytes) {
+            Ok(request) => request,
+            Err(errno) => return Started::Answered(-errno),
+        };
+        if request.op != IoOp::Read {
+            return Started::Answered(serve_inline(&slot.spec, &request, &mut self.buffer));
+        }
+        let Some(bound) = slot.spec.backend.current() else {
+            return Started::Answered(-errno::EIO);
+        };
+        let length = request.length as usize;
+        let at = user_copy_offset(slot.spec.q_id, tag);
+        let mut tried_here = false;
+        if self.spent < INLINE_BUDGET {
+            let began = Instant::now();
+            if self.buffer.len() < length {
+                self.buffer.resize(length, 0);
+            }
+            let out = self.buffer.get_mut(..length).unwrap_or_default();
+            let tried = catch_unwind(AssertUnwindSafe(|| {
+                bound.backing().read_now(request.offset, out)
+            }));
+            self.spent += began.elapsed();
+            let on_ring = began.elapsed();
+            METRICS.read_step(ReadStep::Ring, on_ring);
+            match tried {
+                Ok(Ok(true)) => {
+                    let data = self.buffer.get(..length).unwrap_or_default();
+                    // The read's counts are added before the commit that answers it.
+                    METRICS.read(ReadPath::Ring);
+                    let commit = Instant::now();
+                    let answer = if copy_out(&slot.spec.device, data, at) {
+                        request.length as i32
+                    } else {
+                        -errno::EIO
+                    };
+                    METRICS.read_step(ReadStep::Commit, commit.elapsed());
+                    return Started::Answered(answer);
+                }
+                Ok(Ok(false)) => tried_here = true,
+                Ok(Err(_)) => return Started::Answered(-errno::EIO),
+                Err(_) => {
+                    slot.spec.health.fail();
+                    return Started::Answered(-errno::EIO);
+                }
+            }
+        }
+        let done = self.answer_channel(index, slot.generation, tag);
+        let handed = catch_unwind(AssertUnwindSafe(|| {
+            bound.backing().read_detached(request.offset, length, done)
+        }));
+        match handed {
+            Ok(Handed::Started) => METRICS.read(if tried_here {
+                ReadPath::RingThenDetached
+            } else {
+                ReadPath::Detached
+            }),
+            Ok(Handed::NotStarted(done)) => {
+                METRICS.read(if tried_here {
+                    ReadPath::RingThenPool
+                } else {
+                    ReadPath::Pool
+                });
+                self.pool.submit(PoolJob {
+                    bound,
+                    offset: request.offset,
+                    length,
+                    done,
+                    queued: Instant::now(),
+                });
+            }
+            // The channel was dropped in the panic: it answered the read EIO.
+            Err(_) => slot.spec.health.fail(),
+        }
+        Started::Pending
+    }
+
+    /// The channel a read handed off answers through: its answer is sent to this thread, whose
+    /// wake descriptor is written.
+    fn answer_channel(&self, index: usize, generation: u64, tag: u16) -> Detached {
+        let tx = self.answer_tx.clone();
+        let notifier = Arc::clone(&self.notify);
+        Detached::answering(move |buf, answer| {
+            let sent = tx.send(Answered {
+                index,
+                generation,
+                tag,
+                buf,
+                answer,
+                at: Instant::now(),
+            });
+            if sent.is_ok() {
+                notify(&notifier);
+            }
+        })
+        .lending(SPARES.here())
+    }
+
+    /// A read handed off came back: its bytes go to the request by user copy, and it commits.
+    fn answered(&mut self, answered: Answered) {
+        let Answered {
+            index,
+            generation,
+            tag,
+            buf,
+            answer,
+            at,
+        } = answered;
+        METRICS.read_step(ReadStep::Back, at.elapsed());
+        let commit = Instant::now();
+        let Some(slot) = self
+            .slots
+            .get(index)
+            .and_then(Option::as_ref)
+            .filter(|slot| slot.generation == generation)
+        else {
+            // The queue is gone, or its slot holds another queue now.
+            SPARES.here().give_back(buf);
+            return;
+        };
+        let result = match answer {
+            Answer::Done { bytes } => {
+                let data = buf.get(..bytes as usize).unwrap_or_default();
+                if copy_out(
+                    &slot.spec.device,
+                    data,
+                    user_copy_offset(slot.spec.q_id, tag),
+                ) {
+                    answer.result()
+                } else {
+                    -errno::EIO
+                }
+            }
+            Answer::Panicked => {
+                slot.spec.health.fail();
+                answer.result()
+            }
+            Answer::Failed { .. } => answer.result(),
+        };
+        SPARES.here().give_back(buf);
+        METRICS.read_step(ReadStep::Commit, commit.elapsed());
+        self.commit(index, tag, result);
+        self.end_if_done(index);
+    }
+
+    /// Commits tag `tag`'s answer with its next fetch.
+    fn commit(&mut self, index: usize, tag: u16, result: i32) {
+        let now = Instant::now();
+        let Some(slot) = self.slots.get_mut(index).and_then(Option::as_mut) else {
+            return;
+        };
+        if !slot.state.answered(tag) {
+            return;
+        }
+        let cmd = UblkIoCommand {
+            q_id: slot.spec.q_id,
+            tag,
+            result,
+            addr: 0,
+        };
+        let device = Arc::clone(&slot.spec.device);
+        // The mark moves before the answer reaches the kernel.
+        self.mark_busy(index);
+        let token = command_token(index as u32, tag);
+        let pushed = self.push(&device, UBLK_U_IO_COMMIT_AND_FETCH_REQ, &cmd, token);
+        if let (Err(e), Some(slot)) = (pushed, self.slots.get_mut(index).and_then(Option::as_mut)) {
+            // The kernel does not hold the tag: it ends here, and the queue fails.
+            let errno = e.raw_os_error().unwrap_or(errno::EIO);
+            slot.state.complete(tag, -errno, now);
+            slot.failure = Some(errno);
+            slot.spec.health.fail();
+        }
+    }
+
+    fn end_if_done(&mut self, index: usize) {
         let ended = self
             .slots
             .get(index)
@@ -426,37 +843,25 @@ impl<R: QueueRing> Worker<R> {
     }
 }
 
-/// Serves tag `tag`'s request: maps its descriptor, moves a write's data in and a read's data
-/// out by user copy, and answers the commit's result.
-fn serve_tag<R: QueueRing>(slot: &Slot<R::Descriptors>, tag: u16, buffer: &mut Vec<u8>) -> i32 {
-    let Some(desc) = R::descriptor(&slot.descriptors, tag) else {
-        return -errno::EINVAL;
-    };
-    let size = slot.spec.size.load(Ordering::Acquire);
-    let request = match map_request(tag, &desc, size, slot.spec.shape.max_io_bytes) {
-        Ok(request) => request,
-        Err(errno) => return -errno,
-    };
+/// Serves a request that is not a read on the ring thread: moves a write's data in by user
+/// copy, and answers the commit's result.
+fn serve_inline(
+    spec: &QueueSpec,
+    request: &crate::request::IoRequest,
+    buffer: &mut Vec<u8>,
+) -> i32 {
     let length = request.length as usize;
-    let at = user_copy_offset(slot.spec.q_id, tag);
+    let at = user_copy_offset(spec.q_id, request.tag);
     if request.op == IoOp::Write {
         buffer.resize(length.max(buffer.len()), 0);
         let data = buffer.get_mut(..length).unwrap_or_default();
-        if !copy_in(&slot.spec.device, data, at) {
+        if !copy_in(&spec.device, data, at) {
             return -errno::EIO;
         }
     }
-    let answer = serve(&slot.spec.backend, &request, buffer);
+    let answer = serve(&spec.backend, request, buffer);
     if answer == Answer::Panicked {
-        slot.spec.health.fail();
-    }
-    if request.op == IoOp::Read
-        && let Answer::Done { bytes } = answer
-    {
-        let data = buffer.get(..bytes as usize).unwrap_or_default();
-        if !copy_out(&slot.spec.device, data, at) {
-            return -errno::EIO;
-        }
+        spec.health.fail();
     }
     answer.result()
 }

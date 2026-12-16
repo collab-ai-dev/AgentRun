@@ -1,0 +1,808 @@
+//! The steps of a cold cell: the producer's checkpoints (create, fill, pause, publish), their
+//! push to the consumer, the burst of restores at the consumer's `:restore` route, the
+//! read-back, and the end of everything the run made.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crate::levels::node::{Node, create_request, http_address};
+use agentrun_identity::{ArtifactId, NodeTag, SandboxId, SemanticDigest, TenantId, Uuid};
+use agentrun_internal_api::models as internal;
+use serde_json::{Value, json};
+use tokio::task::JoinSet;
+
+use crate::origin::args::OriginArgs;
+use crate::origin::error::{self, OriginError, Result, TimeoutSnafu, UsageSnafu};
+use crate::origin::http::{self, Answer, Conn};
+use crate::origin::report::{CheckpointReport, Restore};
+
+/// How long a control exchange outside the burst may take.
+const CONTROL_WITHIN: Duration = Duration::from_secs(120);
+/// How often a wait polls.
+const POLL: Duration = Duration::from_millis(250);
+/// The startups one pushed template holds at most.
+pub const STARTUPS_PER_TARGET: usize = 8;
+/// How long a release still held is asked again.
+const RELEASE_RETRY: Duration = Duration::from_secs(30);
+/// Where a guest's memory fill is written: a tmpfs, so the bytes live in the guest's memory.
+pub const MEMORY_FILL: &str = "/dev/shm/agentrun-fill";
+/// Where a guest's disk fill is written.
+pub const DISK_FILL: &str = "/var/tmp/agentrun-fill";
+const MIB: u64 = 1 << 20;
+
+/// A node the bench drives: its control routes under the control bearer, its public routes
+/// under the tenant's.
+pub struct Endpoint {
+    pub name: &'static str,
+    pub address: SocketAddr,
+    pub control: String,
+    pub node: Option<Node>,
+    pub instance: Option<Uuid>,
+}
+
+impl std::fmt::Debug for Endpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Endpoint")
+            .field("name", &self.name)
+            .field("address", &self.address)
+            .field("instance", &self.instance)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Endpoint {
+    /// The node at `endpoint`.
+    pub fn new(
+        name: &'static str,
+        endpoint: &str,
+        control: String,
+        tenant: Option<&str>,
+        instance: Option<&str>,
+        within: Duration,
+    ) -> Result<Endpoint> {
+        let address = http_address(endpoint).map_err(|source| usage(source.to_string()))?;
+        let node = tenant
+            .map(|token| Node::new(endpoint, token, None, None, within))
+            .transpose()
+            .map_err(|source| usage(source.to_string()))?;
+        let instance = instance
+            .map(|text| {
+                Uuid::parse(text)
+                    .map_err(|error| usage(format!("{name}'s incarnation {text}: {error}")))
+            })
+            .transpose()?;
+        Ok(Endpoint {
+            name,
+            address,
+            control: control.trim().to_owned(),
+            node,
+            instance,
+        })
+    }
+
+    /// The public client: the tenant's bearer is required.
+    pub fn public(&self) -> Result<&Node> {
+        self.node
+            .as_ref()
+            .ok_or_else(|| usage(format!("the {} needs its tenant token", self.name)))
+    }
+
+    /// One control exchange.
+    pub async fn control(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Answer> {
+        http::once(
+            self.address,
+            method,
+            path,
+            Some(&self.control),
+            body,
+            CONTROL_WITHIN,
+        )
+        .await
+        .map_err(|reason| error::node(format!("{method} {path} at the {}", self.name), reason))
+    }
+
+    /// A control exchange that must answer 2xx.
+    pub async fn control_ok(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Value> {
+        let answer = self.control(method, path, body).await?;
+        if !answer.ok() {
+            return Err(error::node(
+                format!("{method} {path} at the {}", self.name),
+                format!("answered {}: {}", answer.status, answer.text()),
+            ));
+        }
+        Ok(answer.json())
+    }
+
+    /// The verb `verb` of `sandbox`.
+    pub async fn verb(&self, sandbox: &str, verb: &str, body: &Value) -> Result<Value> {
+        self.control_ok(
+            "POST",
+            &format!("/internal/v1/sandboxes/{sandbox}:{verb}"),
+            Some(body),
+        )
+        .await
+    }
+
+    /// Its control `/metrics`.
+    pub async fn metrics(&self) -> crate::levels::metrics::Scrape {
+        match self.control("GET", "/metrics", None).await {
+            Ok(answer) if answer.ok() => crate::levels::metrics::parse(&answer.text()),
+            _ => crate::levels::metrics::Scrape::new(),
+        }
+    }
+}
+
+fn usage(message: String) -> OriginError {
+    UsageSnafu { message }.build()
+}
+
+/// A mutation's identity: a fresh operation, its digest and the tenant.
+pub fn mutation(tenant: &str) -> Value {
+    let operation = Uuid::now_v7();
+    json!({
+        "request_id": Uuid::now_v7(),
+        "operation_id": operation,
+        "operation_digest": SemanticDigest::of_bytes(operation.as_bytes()).to_string(),
+        "tenant_id": tenant,
+    })
+}
+
+/// The tenant of a sandbox id.
+pub fn tenant_of(sandbox: &str) -> Result<TenantId> {
+    sandbox
+        .parse::<SandboxId>()
+        .map(|id| id.tenant())
+        .map_err(|error| error::node("a created sandbox's id", error))
+}
+
+/// Waits until `ready` answers `Some`, polling; past `bound` the run aborts.
+pub async fn until<T, F, Fut>(what: &str, bound: Duration, mut ready: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Option<T>>>,
+{
+    let start = Instant::now();
+    loop {
+        if let Some(value) = ready().await? {
+            return Ok(value);
+        }
+        if start.elapsed() > bound {
+            return TimeoutSnafu {
+                what: what.to_owned(),
+                secs: bound.as_secs(),
+            }
+            .fail();
+        }
+        tokio::time::sleep(POLL).await;
+    }
+}
+
+/// Runs `command` by `sh -c`; fails when it exits non-zero.
+pub async fn shell(what: &str, command: &str) -> Result<String> {
+    let output = tokio::process::Command::new("sh")
+        .arg("-c")
+        .arg(command)
+        .output()
+        .await
+        .map_err(|error| error::node(what, error))?;
+    if !output.status.success() {
+        return Err(error::node(
+            what,
+            format!(
+                "`{command}` exited {}: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// The fill commands of a guest: bytes, because the guest's `head` is busybox's and takes no
+/// `M`.
+pub fn fill_commands(memory_mib: u64, disk_mib: u64) -> Vec<Vec<String>> {
+    let mut commands = Vec::new();
+    for (mib, path) in [(memory_mib, MEMORY_FILL), (disk_mib, DISK_FILL)] {
+        if mib > 0 {
+            let sync = if path == DISK_FILL { " && sync" } else { "" };
+            commands.push(vec![
+                "sh".to_owned(),
+                "-c".to_owned(),
+                format!("head -c {} /dev/urandom > {path}{sync}", mib * MIB),
+            ]);
+        }
+    }
+    commands
+}
+
+/// The read-back of a restored guest: its memory fill read whole, and its disk fill too where
+/// asked.
+pub fn read_back_command(disk: bool) -> Vec<String> {
+    let mut script = format!("cat {MEMORY_FILL} > /dev/null");
+    if disk {
+        script.push_str(&format!(" && cat {DISK_FILL} > /dev/null"));
+    }
+    vec!["sh".to_owned(), "-c".to_owned(), script]
+}
+
+/// A checkpoint the producer made and published.
+#[derive(Clone, Debug)]
+pub struct Checkpoint {
+    /// The paused source on the producer.
+    pub source: String,
+    pub tenant: String,
+    pub sealed: internal::SealedArtifactDescriptor,
+    pub published: internal::NodePublicationStatus,
+    pub report: CheckpointReport,
+}
+
+impl Checkpoint {
+    /// The startup a pushed template names it by.
+    pub fn startup(&self) -> Result<internal::RegisteredStartupRef> {
+        let published = &self.published;
+        let missing = |what: &str| {
+            error::node(
+                format!("the publication of {}", self.sealed.artifact_id),
+                format!("answered no {what}"),
+            )
+        };
+        Ok(internal::RegisteredStartupRef {
+            artifact_id: self.sealed.artifact_id.clone(),
+            manifest_digest: published
+                .manifest_digest
+                .clone()
+                .ok_or_else(|| missing("manifest digest"))?,
+            compatibility_fingerprint: self.sealed.compatibility_fingerprint.clone(),
+            cpu_template: self.sealed.cpu_template.clone(),
+            restore_format: self.sealed.restore_format.clone(),
+            agent_wire: self.sealed.agent_wire.clone(),
+            boot_fingerprint: self.sealed.boot_fingerprint.clone(),
+            vcpus: published.vcpus.unwrap_or(0),
+            mem_mib: published.mem_mib.unwrap_or(0),
+            disk_mib: published.disk_mib.unwrap_or(0),
+            ready_revision: 1,
+            object_url: published
+                .durable_location
+                .clone()
+                .ok_or_else(|| missing("durable location"))?,
+            memory_chain: published.memory_chain.clone(),
+            rootfs_chain: published.rootfs_chain.clone(),
+        })
+    }
+
+    /// The descriptor a restore of it names: ready, read from its durable location.
+    pub fn ready(&self, peer: Option<&str>) -> Result<Value> {
+        let startup = self.startup()?;
+        let mut ready = json!({
+            "artifact_id": startup.artifact_id,
+            "kind": "snapshot",
+            "manifest_digest": startup.manifest_digest,
+            "tenant_id": self.tenant,
+            "compatibility_fingerprint": startup.compatibility_fingerprint,
+            "cpu_template": startup.cpu_template,
+            "restore_format": startup.restore_format,
+            "agent_wire": startup.agent_wire,
+            "memory_base": self.sealed.memory_base,
+            "boot_fingerprint": startup.boot_fingerprint,
+            "vcpus": startup.vcpus,
+            "mem_mib": startup.mem_mib,
+            "disk_mib": startup.disk_mib,
+            "ready_revision": startup.ready_revision,
+            "object_url": startup.object_url,
+            "object_access_expires_at": 0,
+            "memory_chain": startup.memory_chain,
+            "rootfs_chain": startup.rootfs_chain,
+        });
+        if let Some(peer) = peer {
+            ready["holders"] = json!([{"endpoint": peer}]);
+        }
+        Ok(ready)
+    }
+}
+
+/// The producer's create source.
+fn producer_source(args: &OriginArgs) -> Value {
+    match args.producer_start.as_str() {
+        "startup" => {
+            json!({"kind": "restore", "from": {"kind": "startup"}, "template": args.template})
+        }
+        _ => {
+            json!({"kind": "boot", "template": args.template, "vcpus": args.vcpus, "mem_mib": args.mem_mib})
+        }
+    }
+}
+
+/// Makes one checkpoint on `producer`: a guest created, filled, paused and published.
+pub async fn make_checkpoint(producer: &Endpoint, args: &OriginArgs) -> Result<Checkpoint> {
+    let public = producer.public()?;
+    let request = create_request(producer_source(args), "never", false, &[])
+        .map_err(|source| usage(source.to_string()))?;
+    let created = public
+        .create(&request)
+        .await
+        .map_err(|source| error::node("a producer create", source))?;
+    let id = created.id.to_string();
+    let tenant = tenant_of(&id)?.to_string();
+    let mut report = CheckpointReport {
+        create_ms: created.span.as_secs_f64() * 1000.0,
+        ..CheckpointReport::default()
+    };
+    let fill_start = Instant::now();
+    if !args.producer_builds_unfilled {
+        for command in fill_commands(args.fill_memory_mib, args.fill_disk_mib) {
+            public
+                .exec(&created.id, &command, None)
+                .await
+                .map_err(|source| error::node("a producer fill", source))?;
+        }
+    }
+    report.fill_ms = fill_start.elapsed().as_secs_f64() * 1000.0;
+    let bound = Duration::from_secs(args.fill_wait_secs);
+    let pause_start = Instant::now();
+    let body = mutation(&tenant);
+    let operation = body["operation_id"].as_str().unwrap_or_default().to_owned();
+    producer
+        .verb(
+            &id,
+            "pause",
+            &json!({"mutation": body, "kind": "memory", "retention": "node_local", "reuse": "many"}),
+        )
+        .await?;
+    let sealed: internal::SealedArtifactDescriptor = until("the pause's seal", bound, || async {
+        let disposition = producer
+            .control_ok(
+                "GET",
+                &format!("/internal/v1/operations/{operation}/disposition"),
+                None,
+            )
+            .await?;
+        let artifact = &disposition["pause_sealed"]["artifact"];
+        if artifact.is_null() {
+            return Ok(None);
+        }
+        serde_json::from_value(artifact.clone())
+            .map(Some)
+            .map_err(|error| error::node("the pause's sealed artifact", error))
+    })
+    .await?;
+    report.pause_ms = pause_start.elapsed().as_secs_f64() * 1000.0;
+    report.artifact_id = sealed.artifact_id.clone();
+    let publish_start = Instant::now();
+    let published = publish(producer, &sealed.artifact_id, args.push_fence, bound).await?;
+    report.publish_ms = publish_start.elapsed().as_secs_f64() * 1000.0;
+    report.manifest_digest = published.manifest_digest.clone();
+    Ok(Checkpoint {
+        source: id,
+        tenant,
+        sealed,
+        published,
+        report,
+    })
+}
+
+/// Publishes `artifact` on `node` and waits until its objects are in the origin.
+pub async fn publish(
+    node: &Endpoint,
+    artifact: &str,
+    fence: u64,
+    bound: Duration,
+) -> Result<internal::NodePublicationStatus> {
+    let path = format!("/internal/v1/artifacts/{artifact}/publication");
+    node.control_ok(
+        "PUT",
+        &path,
+        Some(&json!({"operation_id": Uuid::now_v7(), "fence": fence})),
+    )
+    .await?;
+    until(&format!("the publication of {artifact}"), bound, || async {
+        let status = node.control_ok("GET", &path, None).await?;
+        match status["phase"].as_str() {
+            Some("published") => serde_json::from_value(status)
+                .map(Some)
+                .map_err(|error| error::node("a publication's status", error)),
+            Some(phase @ ("failed" | "cancelled")) => Err(error::node(
+                format!("the publication of {artifact}"),
+                format!("{phase}: {}", status["failure"]),
+            )),
+            _ => Ok(None),
+        }
+    })
+    .await
+}
+
+/// Makes `args.checkpoints` checkpoints, `args.make_concurrency` at once.
+pub async fn make_checkpoints(
+    producer: Arc<Endpoint>,
+    args: Arc<OriginArgs>,
+) -> Result<Vec<Checkpoint>> {
+    let mut made = Vec::new();
+    let mut left = args.checkpoints;
+    while left > 0 {
+        let round = left.min(args.make_concurrency);
+        let mut tasks = JoinSet::new();
+        for _ in 0..round {
+            let producer = producer.clone();
+            let args = args.clone();
+            tasks.spawn(async move { make_checkpoint(&producer, &args).await });
+        }
+        while let Some(joined) = tasks.join_next().await {
+            made.push(joined.map_err(|error| error::node("a checkpoint's task", error))??);
+        }
+        left -= round;
+    }
+    Ok(made)
+}
+
+/// The push of the checkpoints to the consumer: templates of at most eight startups each,
+/// each template a fresh artifact id of the checkpoints' tenant.
+pub fn push_body(args: &OriginArgs, checkpoints: &[Checkpoint]) -> Result<Value> {
+    let mut templates = Vec::new();
+    for chunk in checkpoints.chunks(STARTUPS_PER_TARGET) {
+        let first = &chunk[0];
+        let tenant: TenantId = first
+            .tenant
+            .parse()
+            .map_err(|error| error::node("a checkpoint's tenant", error))?;
+        let startups = chunk
+            .iter()
+            .map(Checkpoint::startup)
+            .collect::<Result<Vec<_>>>()?;
+        templates.push(json!({
+            "runtime": {},
+            "artifact_id": ArtifactId::new_v7(false, tenant).to_string(),
+            "manifest_digest": startups[0].manifest_digest,
+            "origin": args.origin_id.clone().unwrap_or_else(|| "origin".to_owned()),
+            "durable_location": first.published.durable_location,
+            "backend": "firecracker",
+            "startups": startups,
+            "level": args.predistribute,
+            "flat_disk": args.flat_disk,
+            "flat_memory": args.flat_memory,
+        }));
+    }
+    let body = json!({
+        "fence": args.push_fence,
+        "revision": args.push_fence,
+        "templates": templates,
+    });
+    serde_json::from_value::<internal::TemplateTargetPush>(body.clone())
+        .map_err(|error| error::node("the push's shape", error))?;
+    Ok(body)
+}
+
+/// Pushes the checkpoints to the consumer and waits until it holds them ready; answers how long
+/// that took.
+pub async fn push(
+    consumer: &Endpoint,
+    args: &OriginArgs,
+    checkpoints: &[Checkpoint],
+) -> Result<Duration> {
+    let start = Instant::now();
+    let ack = consumer
+        .control_ok(
+            "PUT",
+            "/internal/v1/template-targets",
+            Some(&push_body(args, checkpoints)?),
+        )
+        .await?;
+    if ack["refused"]
+        .as_array()
+        .is_some_and(|refused| !refused.is_empty())
+    {
+        return Err(error::node(
+            "the push",
+            format!("refused: {}", ack["refused"]),
+        ));
+    }
+    let wanted = checkpoints.len() as f64;
+    until(
+        "the consumer to hold the pushed checkpoints ready",
+        Duration::from_secs(args.predistribute_wait_secs),
+        || async {
+            let ready = crate::origin::metrics::ready_checkpoints(&consumer.metrics().await);
+            Ok((ready >= wanted).then_some(()))
+        },
+    )
+    .await?;
+    Ok(start.elapsed())
+}
+
+/// A tag for the sandboxes a burst restores: the consumer checks none, so one is derived from its
+/// incarnation.
+pub fn burst_tag(instance: Uuid) -> Result<NodeTag> {
+    let value = u128::from_be_bytes(*instance.as_bytes()) as u64 % 36u64.pow(8);
+    NodeTag::from_value(value).ok_or_else(|| error::node("a burst's tag", "outside its range"))
+}
+
+/// The body of one restore of `checkpoint` at `instance` (the sandbox is named by its route).
+pub fn restore_body(args: &OriginArgs, checkpoint: &Checkpoint, instance: Uuid) -> Result<Vec<u8>> {
+    let now = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis(),
+    )
+    .unwrap_or(i64::MAX);
+    let lease_until = now + 600_000;
+    let operation = Uuid::now_v7();
+    let startup = checkpoint.startup()?;
+    let mut spec = json!({
+        "template_ref": args.template,
+        "backend": "firecracker",
+        "cpu_template": startup.cpu_template,
+        "resources": {"vcpus": args.vcpus, "mem_mib": args.mem_mib, "disk_mib": startup.disk_mib},
+        "class": "latency_sensitive",
+        "limits": {"disk": null, "egress": null},
+        "labels": {},
+        "effective_lifecycle": {"ttl_secs": 3600, "on_expiry": "kill", "auto_resume": true},
+        "effective_network": {
+            "egress_mode": "native",
+            "policy_digest": SemanticDigest::of_bytes(b"policy").to_string(),
+            "required_capabilities": [],
+            "adapter_profile_version": 1,
+            "inspection": "packet",
+            "policy": {"mandatory_epoch": 0, "restrictions": []},
+            "binding_revision": 1
+        },
+        "created_at": now,
+    });
+    if let Some(vcpus_max) = args.vcpus_max {
+        spec["vcpus_max"] = json!(vcpus_max);
+    }
+    if let (Some(max), Some(mode)) = (args.mem_max_mib, &args.mem_resize_mode) {
+        spec["mem_resize"] = json!({"mode": mode.replace('-', "_"), "max_mib": max});
+    }
+    let body = json!({
+        "request_id": Uuid::now_v7(),
+        "operation_id": operation,
+        "operation_digest": SemanticDigest::of_bytes(operation.as_bytes()).to_string(),
+        "tenant_id": checkpoint.tenant,
+        "tenancy": "1",
+        "instance_uid": instance,
+        "execution_id": Uuid::now_v7(),
+        "resume_mode": "memory_restore",
+        "source": {"kind": "ready", "ready": checkpoint.ready(args.peer_endpoint.as_deref())?},
+        "restore_spec": spec,
+        "remote_memory": if args.remote_memory { json!(["device"]) } else { json!([]) },
+        "rootfs": [args.rootfs],
+        "lease_expires_at": lease_until,
+        "expires_at": lease_until + 3_600_000,
+        "network_authority": {"mandatory_epoch": 0},
+        "archive_target": "none",
+    });
+    serde_json::from_value::<internal::NodeRestoreRequest>(body.clone())
+        .map_err(|error| error::node("a restore's shape", error))?;
+    serde_json::to_vec(&body).map_err(|error| error::node("a restore's body", error))
+}
+
+/// One planned restore: its sandbox and its body.
+#[derive(Debug)]
+pub struct Planned {
+    pub sandbox: String,
+    pub tenant: String,
+    pub body: Vec<u8>,
+}
+
+/// The restores of a burst of `width`, the checkpoints taken in turn.
+pub fn plan(
+    args: &OriginArgs,
+    checkpoints: &[Checkpoint],
+    instance: Uuid,
+    width: usize,
+) -> Result<Vec<Planned>> {
+    let tag = burst_tag(instance)?;
+    (0..width)
+        .map(|n| {
+            let checkpoint = &checkpoints[n % checkpoints.len()];
+            let tenant: TenantId = checkpoint
+                .tenant
+                .parse()
+                .map_err(|error| error::node("a checkpoint's tenant", error))?;
+            let sandbox =
+                SandboxId::new(tenant, u128::from_be_bytes(*Uuid::now_v7().as_bytes()), tag)
+                    .to_string();
+            let body = restore_body(args, checkpoint, instance)?;
+            Ok(Planned {
+                sandbox,
+                tenant: checkpoint.tenant.clone(),
+                body,
+            })
+        })
+        .collect()
+}
+
+/// Sends every planned restore at once over connections opened before (or, with
+/// `in_burst`, inside) the burst; answers each restore in plan order.
+pub async fn burst(
+    consumer: &Endpoint,
+    planned: &[Planned],
+    in_burst: bool,
+) -> Result<Vec<Restore>> {
+    let mut conns = Vec::with_capacity(planned.len());
+    if !in_burst {
+        for _ in planned {
+            conns.push(Some(
+                Conn::open(consumer.address)
+                    .await
+                    .map_err(|error| error::node("a burst's connection", error))?,
+            ));
+        }
+    } else {
+        conns.resize_with(planned.len(), || None);
+    }
+    let gate = Arc::new(tokio::sync::Barrier::new(planned.len() + 1));
+    let mut tasks = JoinSet::new();
+    for (index, (one, conn)) in planned.iter().zip(conns).enumerate() {
+        let gate = gate.clone();
+        let token = consumer.control.clone();
+        let address = consumer.address;
+        let path = format!("/internal/v1/sandboxes/{}:restore", one.sandbox);
+        let body = one.body.clone();
+        tasks.spawn(async move {
+            gate.wait().await;
+            let began = Instant::now();
+            let answered = async {
+                let mut conn = match conn {
+                    Some(conn) => conn,
+                    None => Conn::open(address)
+                        .await
+                        .map_err(|error| format!("connect: {error}"))?,
+                };
+                conn.exchange("POST", &path, Some(&token), Some(&body))
+                    .await
+            }
+            .await;
+            let ended = Instant::now();
+            let restore = match answered {
+                Ok(answer) if answer.ok() => Restore {
+                    began,
+                    ended,
+                    ok: true,
+                    status: answer.status,
+                    reason: None,
+                },
+                Ok(answer) => Restore {
+                    began,
+                    ended,
+                    ok: false,
+                    status: answer.status,
+                    reason: Some(format!("{}: {}", answer.status, answer.text())),
+                },
+                Err(reason) => Restore {
+                    began,
+                    ended,
+                    ok: false,
+                    status: 0,
+                    reason: Some(reason),
+                },
+            };
+            (index, restore)
+        });
+    }
+    gate.wait().await;
+    let mut restores: Vec<Option<Restore>> = vec![None; planned.len()];
+    while let Some(joined) = tasks.join_next().await {
+        let (index, restore) = joined.map_err(|error| error::node("a restore's task", error))?;
+        restores[index] = Some(restore);
+    }
+    Ok(restores.into_iter().flatten().collect())
+}
+
+/// The read-back: every restored guest reads its fill again, all at once. Answers the spans of
+/// the reads that ended and how many failed.
+pub async fn read_back(
+    consumer: &Endpoint,
+    sandboxes: &[String],
+    disk: bool,
+) -> Result<(Vec<Duration>, usize)> {
+    let public = consumer.public()?;
+    let command = read_back_command(disk);
+    let mut tasks = JoinSet::new();
+    for sandbox in sandboxes {
+        let Ok(id) = agentrun_sdk::SandboxId::parse(sandbox) else {
+            continue;
+        };
+        let node = public.clone();
+        let command = command.clone();
+        tasks.spawn(async move { node.exec(&id, &command, None).await });
+    }
+    let mut spans = Vec::new();
+    let mut failed = 0;
+    while let Some(joined) = tasks.join_next().await {
+        match joined {
+            Ok(Ok(span)) => spans.push(span),
+            _ => failed += 1,
+        }
+    }
+    Ok((spans, failed))
+}
+
+/// Kills every sandbox in `sandboxes` on `node`, 64 at once; answers how many kills failed (a
+/// guest whose kill failed is left to the node's own expiry).
+pub async fn kill_all(node: &Arc<Endpoint>, sandboxes: &[(String, String)]) -> usize {
+    let mut failed = 0;
+    for chunk in sandboxes.chunks(64) {
+        let mut kills = JoinSet::new();
+        for (sandbox, tenant) in chunk {
+            let node = node.clone();
+            let (sandbox, tenant) = (sandbox.clone(), tenant.clone());
+            kills.spawn(async move {
+                node.verb(&sandbox, "kill", &json!({"mutation": mutation(&tenant)}))
+                    .await
+                    .is_ok()
+            });
+        }
+        while let Some(joined) = kills.join_next().await {
+            if !joined.unwrap_or(false) {
+                failed += 1;
+            }
+        }
+    }
+    failed
+}
+
+/// Ends each checkpoint's paused source, then releases its artifact; a release still held is
+/// asked again for 30 s.
+pub async fn release(producer: &Endpoint, checkpoints: &[Checkpoint]) -> Vec<String> {
+    let mut problems = Vec::new();
+    for checkpoint in checkpoints {
+        if let Err(error) = producer
+            .verb(
+                &checkpoint.source,
+                "kill",
+                &json!({"mutation": mutation(&checkpoint.tenant)}),
+            )
+            .await
+        {
+            problems.push(format!("the source {}: {error}", checkpoint.source));
+        }
+        let path = format!(
+            "/internal/v1/artifacts/{}:release",
+            checkpoint.sealed.artifact_id
+        );
+        let start = Instant::now();
+        loop {
+            match producer
+                .control(
+                    "POST",
+                    &path,
+                    Some(&json!({"tenant_id": checkpoint.tenant})),
+                )
+                .await
+            {
+                Ok(answer) if answer.ok() => break,
+                Ok(answer) if start.elapsed() < RELEASE_RETRY => {
+                    let _ = answer;
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                Ok(answer) => {
+                    problems.push(format!(
+                        "the release of {}: {}: {}",
+                        checkpoint.sealed.artifact_id,
+                        answer.status,
+                        answer.text()
+                    ));
+                    break;
+                }
+                Err(error) => {
+                    problems.push(format!(
+                        "the release of {}: {error}",
+                        checkpoint.sealed.artifact_id
+                    ));
+                    break;
+                }
+            }
+        }
+    }
+    problems
+}
+
+#[cfg(test)]
+#[path = "steps.test.rs"]
+mod tests;

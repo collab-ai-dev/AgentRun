@@ -70,3 +70,50 @@ fn the_threads_the_peer_limits_and_the_identity_come_from_the_node_file() {
         std::path::PathBuf::from("/etc/agentrun/range.key")
     );
 }
+
+#[test]
+fn the_remote_keys_reach_the_read_engine() {
+    let configuration = NodeConfiguration::default();
+    let defaults = ProcessSettings::from_section(&configuration.remote(), 32);
+    // Floors of 0 are their defaults; the window budget is in MiB.
+    let scheduler = defaults.engine.scheduler;
+    assert_eq!(
+        (
+            scheduler.startup_floor,
+            scheduler.fill_floor,
+            scheduler.publish_floor
+        ),
+        (8, 1, 1)
+    );
+    assert_eq!(scheduler.demand_ceiling, 1_024);
+    assert_eq!(scheduler.background_budget, 128);
+    assert_eq!(defaults.engine.window_budget, 512 << 20);
+    assert!(defaults.floor_follows);
+    assert_eq!(scheduler.floor_rules.window, Duration::from_secs(5));
+    assert_eq!(scheduler.floor_rules.queue_percent, 300);
+
+    let mut configuration = NodeConfiguration::default();
+    configuration.remote.startup_floor = 16;
+    configuration.remote.fill_floor = 2;
+    configuration.remote.background_budget = 64;
+    configuration.remote.demand_ceiling = 256;
+    configuration.remote.window_budget_mib = 128;
+    configuration.remote.startup_floor_follows = false;
+    configuration.remote.floor_window_ms = 2_500;
+    configuration.remote.floor_hold_ms = 1_000;
+    configuration.remote.floor_raise_percent = 150;
+    configuration.remote.floor_cut_percent = 25;
+    let settings = ProcessSettings::from_section(&configuration.remote(), 32);
+    let scheduler = settings.engine.scheduler;
+    assert_eq!((scheduler.startup_floor, scheduler.fill_floor), (16, 2));
+    assert_eq!(
+        (scheduler.background_budget, scheduler.demand_ceiling),
+        (64, 256)
+    );
+    assert_eq!(settings.engine.window_budget, 128 << 20);
+    assert!(!settings.floor_follows);
+    let rules = scheduler.floor_rules;
+    assert_eq!(rules.window, Duration::from_millis(2_500));
+    assert_eq!(rules.hold, Duration::from_secs(1));
+    assert_eq!((rules.raise_percent, rules.cut_percent), (150, 25));
+}

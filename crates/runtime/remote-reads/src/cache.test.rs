@@ -277,3 +277,139 @@ fn the_oldest_entries_no_reader_holds_are_evicted_until_enough_is_freed() {
         EvictionReport::default()
     );
 }
+
+fn self_checked(seed: u8, size: u64) -> ObjectRef {
+    ObjectRef {
+        self_checked: true,
+        ..object_of(seed, size)
+    }
+}
+
+#[test]
+fn a_self_checked_run_written_is_known_present_and_a_checked_one_is_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = SparseCache::new(dir.path()).unwrap();
+    let o = self_checked(40, 8 * CHUNK);
+    assert!(!cache.known_present(&o, 0..1));
+    let run = [Bytes::from(pattern(3 * CHUNK as usize))];
+    cache.write_run(&o, 1, &run).unwrap();
+    assert!(cache.known_present(&o, 1..4));
+    assert!(!cache.known_present(&o, 0..4));
+    assert!(!cache.known_present(&o, 3..5));
+
+    let checked = object_of(41, 8 * CHUNK);
+    cache.write_run(&checked, 1, &run).unwrap();
+    assert!(!cache.known_present(&checked, 1..4));
+}
+
+#[test]
+fn records_read_mark_a_self_checked_entrys_chunks_present() {
+    let dir = tempfile::tempdir().unwrap();
+    let o = self_checked(42, 8 * CHUNK);
+    {
+        let cache = SparseCache::new(dir.path()).unwrap();
+        cache
+            .write_run(&o, 2, &[Bytes::from(pattern(2 * CHUNK as usize))])
+            .unwrap();
+    }
+    // A new process: nothing is known until the records are read.
+    let cache = SparseCache::new(dir.path()).unwrap();
+    assert!(!cache.known_present(&o, 2..4));
+    let records = cache.records(&o, 0..8).unwrap();
+    assert!(records[2].is_present() && records[3].is_present());
+    assert!(cache.known_present(&o, 2..4));
+    assert!(!cache.known_present(&o, 1..4));
+}
+
+#[test]
+fn a_cleared_span_is_no_longer_known_present_before_its_records_clear() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = SparseCache::new(dir.path()).unwrap();
+    let o = self_checked(43, 8 * CHUNK);
+    cache
+        .write_run(&o, 0, &[Bytes::from(pattern(4 * CHUNK as usize))])
+        .unwrap();
+    // A reader took chunks 0..4 as present; a clear of chunk 2 lands before its read.
+    assert!(cache.known_present(&o, 0..4));
+    cache.clear(&o, 2..3).unwrap();
+    assert!(!cache.known_present(&o, 0..4), "the reader declines");
+    assert!(cache.known_present(&o, 0..2));
+    assert!(!cache.records(&o, 2..3).unwrap()[0].is_present());
+    // A closed entry is known nothing about.
+    cache.close(&o.name);
+    assert!(!cache.known_present(&o, 0..2));
+}
+
+#[test]
+fn a_whole_entry_is_copied_and_each_chunk_of_the_copy_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = SparseCache::new(dir.path()).unwrap();
+    let size = 5 * CHUNK + 777;
+    let o = object(size);
+    let bytes = pattern(size as usize);
+    let to = tempfile::tempfile().unwrap();
+    // An entry that lacks a chunk is not copied.
+    cache
+        .write_run(
+            &o,
+            0,
+            &[Bytes::copy_from_slice(&bytes[..3 * CHUNK as usize])],
+        )
+        .unwrap();
+    assert_eq!(cache.copy_whole(&o, &to).unwrap(), WholeCopy::NotWhole);
+    assert_eq!(to.metadata().unwrap().len(), 0, "nothing was written");
+    cache
+        .write_run(
+            &o,
+            3,
+            &[Bytes::copy_from_slice(&bytes[3 * CHUNK as usize..])],
+        )
+        .unwrap();
+    assert_eq!(cache.copy_whole(&o, &to).unwrap(), WholeCopy::Copied);
+    let mut copied = vec![0u8; size as usize];
+    to.read_exact_at(&mut copied, 0).unwrap();
+    assert_eq!(copied, bytes);
+    // A byte of chunk 4 turned in the entry fails that chunk of the copy.
+    let data = OpenOptions::new()
+        .write(true)
+        .open(cache.entry_dir(&o.name).join("data"))
+        .unwrap();
+    data.write_all_at(&[bytes[(4 * CHUNK) as usize] ^ 0xff], 4 * CHUNK)
+        .unwrap();
+    assert_eq!(
+        cache.copy_whole(&o, &to).unwrap(),
+        WholeCopy::Failed { chunk: 4 }
+    );
+    // A self-checked object's copy is not checked by the cache: its format checks it.
+    let s = self_checked(3, 2 * CHUNK);
+    cache
+        .write_run(&s, 0, &[Bytes::from(vec![5u8; 2 * CHUNK as usize])])
+        .unwrap();
+    assert_eq!(cache.copy_whole(&s, &to).unwrap(), WholeCopy::Copied);
+}
+
+#[test]
+fn writers_of_one_entry_take_turns_and_every_byte_lands() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(SparseCache::new(dir.path()).unwrap());
+    let chunks_each = (2 * WRITE_PIECE as u64).div_ceil(CHUNK) + 3;
+    let o = object(4 * chunks_each * CHUNK);
+    let bytes = pattern(o.size as usize);
+    std::thread::scope(|scope| {
+        for writer in 0..4u64 {
+            let (cache, bytes) = (Arc::clone(&cache), &bytes);
+            scope.spawn(move || {
+                let first = writer * chunks_each;
+                let span = (first * CHUNK) as usize..((first + chunks_each) * CHUNK) as usize;
+                cache
+                    .write_run(&o, first, &[Bytes::copy_from_slice(&bytes[span])])
+                    .unwrap();
+            });
+        }
+    });
+    let mut back = vec![0u8; o.size as usize];
+    cache.read(&o, 0, &mut back).unwrap();
+    assert_eq!(back, bytes);
+    let records = cache.records(&o, 0..4 * chunks_each).unwrap();
+    assert!(records.iter().all(ChunkRecord::is_present));
+}

@@ -9,16 +9,20 @@
 
 #![forbid(unsafe_code)]
 
+mod buffers;
 mod chain;
 mod crc;
+mod decoded;
 mod error;
 mod lsmt;
 mod source;
 mod tar;
 mod zfile;
 
+pub use buffers::{BufferPool, DECODE_POOL_BYTES, Decoded, Encoded};
 pub use chain::{ChainReader, OpenLayer};
 pub use crc::{BLOCK_SALT, crc32c_raw};
+pub use decoded::{BlockKey, CHECKSUMMED, DecodedBlocks, KeptBlocks};
 pub use error::{LayerError, Refusal, Result};
 pub use lsmt::{
     FLAG_DATA, FLAG_HEADER, FLAG_SEALED, LSMT_RECORD_SIZE, LSMT_SLOT, LayerEncoder, LayerSummary,

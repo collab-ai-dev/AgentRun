@@ -81,6 +81,9 @@ pub struct SpawnRequest<'a> {
     pub leaf: &'a CgroupLeaf,
     /// The leaf gets its threaded `vcpus` child.
     pub resizable: bool,
+    /// The leaf is a ready one, made plain ahead of the spawn: a resizable VM's spawn adds only
+    /// its `vcpus` child.
+    pub ready: bool,
     pub command: &'a VmmCommand,
     pub ruleset: &'a RulesetPlan,
     /// The directories the ruleset grants that a spawn makes first, so their rules can be added.
@@ -99,9 +102,16 @@ pub struct Spawned {
 
 /// The driver's host.
 pub trait ChHost: Send + Sync + fmt::Debug {
-    /// Makes the leaf and starts the VMM in it; answers once the process exists. A spawn that
-    /// fails ends what it started and removes the leaf.
+    /// Makes the leaf (or a ready leaf's `vcpus` child) and starts the VMM in it; answers once
+    /// the process exists. A spawn that fails ends what it started; its leaf is the caller's to
+    /// retire.
     fn spawn(&self, request: &SpawnRequest<'_>) -> io::Result<Spawned>;
+
+    /// Makes a plain leaf at the start weight: a ready one, for an inline spawn to take.
+    fn make_leaf(&self, leaf: &CgroupLeaf) -> io::Result<()>;
+
+    /// Removes an empty leaf and its `vcpus` child; a leaf already gone is removed.
+    fn remove_leaf(&self, leaf: &CgroupLeaf) -> io::Result<()>;
 
     /// Binds a VMM a previous control process started: a pidfd of the process, checked against
     /// its start ticks, and its leaf.

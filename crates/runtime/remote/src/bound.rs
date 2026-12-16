@@ -16,8 +16,10 @@ pub const RECORD_JOBS: u64 = 32;
 pub const HANDOFF_STEPS: u64 = 4;
 /// Blocking threads beyond the sum of the classes.
 pub const BLOCKING_SPARE: u64 = 8;
-/// The block-file pool's threads.
-pub const BLOCK_FILE_THREADS: u64 = 4;
+/// The block-file pool's threads: one for each of its places, and one for each founding that
+/// traded its place.
+pub const BLOCK_FILE_THREADS: u64 =
+    (crate::backing::BLOCK_FILE_PLACES + crate::backing::FOUNDING_PLACES) as u64;
 /// Prefault threads beyond `remote.prefault_threads_node`.
 pub const PREFAULT_SPARE: u64 = 8;
 
@@ -32,6 +34,8 @@ pub struct BoundSettings {
     pub device_ring_threads: u64,
     /// `remote.device_io_threads`.
     pub device_io_threads: u64,
+    /// `remote.device_read_threads`: the device reads' runtime.
+    pub device_read_threads: u64,
     /// `remote.waiting_read_threads`.
     pub waiting_read_threads: u64,
     /// `remote_block.range_provider.limits.max_requests`: the peer serves.
@@ -67,6 +71,7 @@ impl Default for BoundSettings {
             background_threads: 2,
             device_ring_threads: 64,
             device_io_threads: 64,
+            device_read_threads: 64,
             waiting_read_threads: 64,
             peer_serves: 32,
             blocking_threads: 0,
@@ -126,6 +131,16 @@ impl BoundSettings {
     }
 }
 
+/// The threads that keep devices started ahead: one for each of the two kinds, and one that
+/// sweeps a gone process's devices.
+pub const AHEAD_THREADS: u64 = 3;
+
+/// The device stock's refill threads: one a shape, at most two more shapes than the queues a
+/// device of `device_queues` queues on a guest of `max_vcpus` uses.
+pub fn refill_threads(device_queues: u64, max_vcpus: u64) -> u64 {
+    2 + device_queues.min(max_vcpus)
+}
+
 /// The process's thread bound: the sum of its terms.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ThreadBound {
@@ -145,12 +160,17 @@ impl ThreadBound {
             ("background runtime", settings.background_threads),
             ("ring threads, two each", 2 * rings),
             ("device I/O pool", settings.device_io_threads),
+            ("device reads' runtime", settings.device_read_threads),
             ("control ring", 1),
             ("closing thread", 1),
             ("control channel", 1 + settings.channel_workers),
             (
                 "refill threads",
-                2 + settings.device_queues.min(settings.max_vcpus),
+                refill_threads(settings.device_queues, settings.max_vcpus),
+            ),
+            (
+                "devices started ahead: one a kind and a sweep",
+                AHEAD_THREADS,
             ),
             ("encode threads", settings.encode_threads),
             (
@@ -252,6 +272,7 @@ impl MemoryBound {
             ("decoded block cache", settings.decoded_cache_mib * MIB),
             ("decode buffer pool", 32 * MIB),
             ("spare user-copy buffers", 64 * MIB),
+            ("buffers of memory-device reads that wait", 256 * MIB),
             ("response pieces", 256 * MIB),
             ("documents in flight", 2048 * MIB),
             ("write-behind rooms", 384 * MIB),

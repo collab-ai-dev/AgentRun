@@ -102,6 +102,9 @@ fn runs(node: &Node, id: &str) -> bool {
 }
 
 /// The node record's state of `id`, `gone` where the node holds none.
+/// How long an admitted create may take to write its row and start its VMM.
+const ROW_WRITTEN: Duration = Duration::from_secs(5);
+
 fn record_state(node: &Node, id: &str, tenant: &str) -> String {
     match node.sandbox_record(id, tenant) {
         Ok(Some(record)) => record["state"].as_str().unwrap_or("unnamed").to_owned(),
@@ -216,16 +219,23 @@ pub fn v03_at_creating(
         },
         other => return Err(format!("(b) the hooked create answers {other:?}")),
     };
-    let at = record_state(node, &id, tenant);
+    // The node answers `creating` once it admits the create and writes the row as the create
+    // runs: the row is waited for, as is the VMM the create starts.
+    let mut at = record_state(node, &id, tenant);
+    let deadline = Instant::now() + ROW_WRITTEN;
+    while at == "gone" && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+        at = record_state(node, &id, tenant);
+    }
     ensure!(
         at == "creating",
         "(b) the hooked create's record stands at `{at}`"
     );
-    ensure!(
-        node.live_vmms() == before + 1,
-        "(b) the creating sandbox runs no VMM of its own: {} VMMs, {before} before",
-        node.live_vmms()
-    );
+    crate::node::until(
+        "(b) the creating sandbox runs a VMM of its own",
+        ROW_WRITTEN,
+        || node.live_vmms() == before + 1,
+    )?;
     let cancelled = cell
         .block_on(client.cancel_create(operation, tenant_id))
         .ctx("(b) the cancel")?;

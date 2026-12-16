@@ -170,6 +170,8 @@ async fn set_drain<D: Driver + 'static>(shared: &Shared<D>, hold: bool) -> Resul
             Ok(engine.drain_progress())
         })
         .await?;
+    // The cell places by the drain: it hears of it now, not at the next beat.
+    shared.report_now();
     Ok(json(
         StatusCode::OK,
         &DrainAnswer {

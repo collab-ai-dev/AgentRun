@@ -118,6 +118,7 @@ fn the_memory_proof_plugs_a_step_unplugs_it_and_ends_its_vmm() {
         "{:?}",
         known.leaf.writes.lock()
     );
+    node.driver.leaf_pass();
     assert!(known.leaf.removed.load(Ordering::Acquire));
     let vms = node.dir.path().join("sys").join("vms");
     assert_eq!(fs::read_dir(&vms).unwrap().count(), 0);

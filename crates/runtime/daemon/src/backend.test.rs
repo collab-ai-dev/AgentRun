@@ -11,14 +11,15 @@ use agentrun_capability::{
 };
 use agentrun_node_config::{Backend as Configured, Choice, GuestProfile, NodeConfiguration};
 use agentrun_vmm_firecracker::start_proofs::START_PROOFS;
-use agentrun_vmm_ir::{KvmAbiClass, OwnerKey};
+use agentrun_vmm_ir::{JailShape, KvmAbiClass, OwnerKey};
 use parking_lot::Mutex;
 use tracing_subscriber::fmt::MakeWriter;
 
 use super::{
-    BackendInputs, BackendKind, HostFacts, choose, cloud_hypervisor_config, cpu_identity,
-    decided_capabilities, firecracker_config, group_id, kvm_abi, landlock_abi, probe_account,
-    probe_context, start_proof_answers, vmm_store_dirs,
+    BackendInputs, BackendKind, HostFacts, choose, cloud_hypervisor_config,
+    cloud_hypervisor_proof_answers, cpu_identity, decided_capabilities, firecracker_config,
+    group_id, kvm_abi, landlock_abi, probe_account, probe_context, prove_at_start,
+    start_proof_answers, vmm_store_dirs,
 };
 
 fn configured(backend: Configured) -> NodeConfiguration {
@@ -103,6 +104,45 @@ fn the_probes_read_the_node_file_s_binaries_families_and_paths() {
     assert_eq!(
         probe_context(None),
         agentrun_capability::ProbeContext::default()
+    );
+}
+
+#[test]
+fn the_vmm_paths_are_the_named_backends_or_under_auto_each_present_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let firecracker = fake_binary(dir.path(), "firecracker", "exit 0");
+    let mut configuration = configured(Configured::Firecracker);
+    configuration.vmm.firecracker.binary = Some(firecracker.clone());
+    configuration.vmm.firecracker.kernel = Some("/opt/fc/vmlinux".into());
+    configuration.vmm.cloud_hv.binary = Some("/opt/ch/cloud-hypervisor".into());
+    configuration.vmm.cloud_hv.kernel = Some("/opt/ch/vmlinux".into());
+    let judged = |configuration: &NodeConfiguration| -> Vec<PathBuf> {
+        probe_context(Some(configuration))
+            .vmm_paths
+            .into_iter()
+            .map(|path| path.path)
+            .filter(|path| path.starts_with("/opt") || path.starts_with(dir.path()))
+            .collect()
+    };
+    // A Firecracker node judges only Firecracker's files.
+    assert_eq!(
+        judged(&configuration),
+        [firecracker.clone(), PathBuf::from("/opt/fc/vmlinux")]
+    );
+    // A Cloud Hypervisor node only its own.
+    configuration.vmm.backend = Some(Configured::CloudHv);
+    assert_eq!(
+        judged(&configuration),
+        [
+            PathBuf::from("/opt/ch/cloud-hypervisor"),
+            PathBuf::from("/opt/ch/vmlinux")
+        ]
+    );
+    // Under `auto`, each backend whose binary is there: no Cloud Hypervisor on this host.
+    configuration.vmm.backend = Some(Configured::Auto);
+    assert_eq!(
+        judged(&configuration),
+        [firecracker, PathBuf::from("/opt/fc/vmlinux")]
     );
 }
 
@@ -199,7 +239,14 @@ fn each_process_decides_what_it_uses_of_its_backend_and_its_node_file() {
             .any(|(c, _)| *c == HostCapability::CloudHypervisor)
     );
     assert!(!cloud.iter().any(|(c, _)| *c == HostCapability::Firecracker));
-    assert!(!cloud.iter().any(|(c, _)| START_PROOFS.contains(c)));
+    // Cloud Hypervisor decides `lower_dax` by its own pmem proof, and none of Firecracker's
+    // other proofs.
+    assert!(cloud.iter().any(|(c, _)| *c == HostCapability::LowerDax));
+    assert!(
+        !cloud
+            .iter()
+            .any(|(c, _)| START_PROOFS.contains(c) && *c != HostCapability::LowerDax)
+    );
 
     let network = decided_capabilities(Process::Network, None, &configuration);
     assert!(
@@ -274,11 +321,35 @@ fn decided(wanted: &[HostCapability]) -> HostCapabilities {
 }
 
 /// A shell script standing in for a VMM binary.
+/// A fake binary of `body`, run until one exec of it succeeds (10 s at most, on `ETXTBSY`
+/// only): a fork another test thread made while the script was open for writing holds that
+/// descriptor until its own exec, and an exec meanwhile fails with `ETXTBSY`. Once one exec
+/// succeeds nothing holds the script for writing, and its descriptor is closed, so no later fork
+/// inherits it. The run passes `--agentrun-ready`, which the script answers by exiting at once.
 fn fake_binary(dir: &Path, name: &str, body: &str) -> PathBuf {
     let path = dir.join(name);
-    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::write(
+        &path,
+        format!("#!/bin/sh\n[ \"$1\" = --agentrun-ready ] && exit 0\n{body}\n"),
+    )
+    .unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    path
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match std::process::Command::new(&path)
+            .arg("--agentrun-ready")
+            .status()
+        {
+            Ok(_) => return path,
+            Err(error)
+                if error.raw_os_error() == Some(26 /* ETXTBSY */)
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(error) => panic!("{}: {error}", path.display()),
+        }
+    }
 }
 
 /// A Firecracker that reports `version`, snapshot state 14.0 and `flags` in its help.
@@ -320,6 +391,7 @@ fn the_firecracker_driver_is_composed_from_the_node_file_and_the_host() {
     configuration.vmm.firecracker.guest_disk_read_ahead_kib = 2_048;
     configuration.vmm.firecracker.disk_queues = 2;
     configuration.pool.process.high_watermark = 64;
+    configuration.pool.process.ready_leaves = 96;
     let capabilities = decided(&[HostCapability::Landlock]);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
@@ -350,6 +422,7 @@ fn the_firecracker_driver_is_composed_from_the_node_file_and_the_host() {
     assert_eq!(host_config.account.group_gid, 991);
     assert_eq!(host_config.account.kvm_gid, 36);
     assert_eq!(host_config.pool.high_watermark, 64);
+    assert_eq!(host_config.ready_leaves, 96, "pool.process.ready_leaves");
     assert_eq!(host_config.netns, Path::new("/run/netns/ariso-abc"));
     assert!(
         host_config
@@ -424,6 +497,11 @@ fn the_cloud_hypervisor_driver_is_composed_from_the_node_file_and_the_host() {
     assert_eq!(config.binary_version.line, 55);
     assert_eq!(config.kernel.as_deref(), Some(Path::new("/opt/ch/vmlinux")));
     assert_eq!(config.netns_path, Path::new("/run/netns/ariso-abc"));
+    assert_eq!(
+        config.ready_leaves,
+        configuration.pool.process.ready_leaves as usize
+    );
+    assert_ne!(config.backend_start, 0, "drawn from a new process epoch");
     assert_eq!(config.timeouts.api_ready.as_millis(), 5_000);
     assert_eq!(config.account.group_gid, 991);
     assert_eq!(config.ruleset.landlock_abi, 6);
@@ -655,14 +733,6 @@ impl Prober for ProvingHost {
     }
 }
 
-fn proving_runtime() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .enable_all()
-        .build()
-        .unwrap()
-}
-
 #[test]
 fn the_start_proofs_run_only_for_a_named_binary_that_qualifies() {
     let dir = tempfile::tempdir().unwrap();
@@ -673,8 +743,6 @@ fn the_start_proofs_run_only_for_a_named_binary_that_qualifies() {
         Some(BackendKind::Firecracker),
         &configuration,
     );
-    let runtime = proving_runtime();
-    let entered = runtime.enter();
     // No binary named: nothing to prove; the decision refuses the start by the binary's probe.
     assert!(start_proof_answers(&ProvingHost::new(true), &wanted, &configuration).is_empty());
 
@@ -689,13 +757,6 @@ fn the_start_proofs_run_only_for_a_named_binary_that_qualifies() {
     );
     assert!(log.contains("\"firecracker\""), "{log}");
     assert!(!configuration.node.system_dir.join("proofs").exists());
-
-    // Outside a runtime no proof's request can run.
-    drop(entered);
-    let (answers, log) =
-        logged(|| start_proof_answers(&ProvingHost::new(true), &wanted, &configuration));
-    assert!(answers.is_empty());
-    assert!(log.contains("no start-up proof runs: no runtime"), "{log}");
 }
 
 #[test]
@@ -715,11 +776,8 @@ fn each_start_proof_runs_as_its_setting_asks_and_a_failed_one_refuses_what_must_
         Some(BackendKind::Firecracker),
         &configuration,
     );
-    let runtime = proving_runtime();
-    let answers = {
-        let _entered = runtime.enter();
-        start_proof_answers(&ProvingHost::new(true), &wanted, &configuration)
-    };
+    // Outside any runtime: the proofs' requests run on their calling thread.
+    let answers = start_proof_answers(&ProvingHost::new(true), &wanted, &configuration);
     // `off` asks no proof (discard, and read advice with no burst); the required capabilities,
     // the default `on` (direct I/O), `on` (a lower as DAX) and `auto` ask theirs.
     let proved: Vec<_> = answers.iter().map(|(capability, _)| *capability).collect();
@@ -864,4 +922,218 @@ fn a_firecracker_pool_keeps_the_isolated_shapes_a_start_takes() {
             now,
         );
     }
+}
+
+#[test]
+fn a_firecracker_node_with_native_networking_stocks_the_jailed_shapes_too() {
+    let names = |shapes: Vec<JailShape>| -> Vec<&'static str> {
+        shapes.iter().map(|shape| shape.as_str()).collect()
+    };
+    assert_eq!(
+        names(super::firecracker_stock(false)),
+        ["isolated", "isolated_resizable"]
+    );
+    assert_eq!(
+        names(super::firecracker_stock(true)),
+        [
+            "isolated",
+            "isolated_resizable",
+            "jailed",
+            "jailed_resizable"
+        ]
+    );
+    // The node file's native network decides it.
+    let mut configuration = configured(Configured::Firecracker);
+    configuration.network.native.enabled = false;
+    assert_eq!(
+        names(super::firecracker_stock(
+            configuration.network.native.enabled
+        ))
+        .len(),
+        2
+    );
+}
+
+#[test]
+fn a_cloud_hypervisor_node_runs_its_own_pmem_proof_and_none_of_firecrackers() {
+    use HostCapability as C;
+    let dir = tempfile::tempdir().unwrap();
+    let mut configuration = configured(Configured::CloudHv);
+    configuration.node.system_dir = dir.path().join("system");
+    let proofs = configuration.node.system_dir.join("proofs");
+    let wanted = decided_capabilities(
+        Process::Control,
+        Some(BackendKind::CloudHypervisor),
+        &configuration,
+    );
+    let answers = |configuration: &NodeConfiguration| {
+        cloud_hypervisor_proof_answers(&ProvingHost::new(true), &wanted, configuration)
+    };
+    // No binary named: the proof cannot run, and says why.
+    let found = answers(&configuration);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].0, C::LowerDax);
+    assert!(!found[0].1.present);
+    assert!(
+        found[0].1.found.contains("vmm.cloud_hv.binary"),
+        "{found:?}"
+    );
+
+    // A Firecracker binary alone: still no Cloud Hypervisor binary, and no Firecracker proof
+    // runs on a Cloud Hypervisor node.
+    configuration.vmm.firecracker.binary = Some(fake_binary(dir.path(), "firecracker", "exit 3"));
+    let found = answers(&configuration);
+    assert!(
+        found[0].1.found.contains("vmm.cloud_hv.binary"),
+        "{found:?}"
+    );
+    let mut prober = agentrun_capability::HostProber::new(probe_context(Some(&configuration)));
+    prove_at_start(
+        BackendKind::CloudHypervisor,
+        &mut prober,
+        &wanted,
+        &configuration,
+    );
+    assert!(!proofs.exists(), "no proof ran");
+
+    // A binary but no kernel.
+    configuration.vmm.cloud_hv.binary = Some(fake_binary(dir.path(), "cloud-hypervisor", "exit 3"));
+    let found = answers(&configuration);
+    assert!(
+        found[0].1.found.contains("vmm.cloud_hv.kernel"),
+        "{found:?}"
+    );
+
+    // A boot that fails keeps no answer.
+    let kernel = dir.path().join("vmlinux");
+    let tools = dir.path().join("tools.erofs");
+    std::fs::write(&kernel, b"kernel").unwrap();
+    std::fs::write(&tools, b"tools").unwrap();
+    configuration.vmm.cloud_hv.kernel = Some(kernel);
+    configuration.vmm.tools_drive = Some(tools);
+    let found = answers(&configuration);
+    assert!(!found[0].1.present, "{found:?}");
+    assert!(
+        !proofs
+            .join(agentrun_vmm_cloud_hypervisor::pmem_proof::KEPT_FILE)
+            .exists()
+    );
+
+    // `off` asks no proof.
+    configuration.remote_block.lower_dax = Choice::Off;
+    let wanted = decided_capabilities(
+        Process::Control,
+        Some(BackendKind::CloudHypervisor),
+        &configuration,
+    );
+    assert!(
+        cloud_hypervisor_proof_answers(&ProvingHost::new(true), &wanted, &configuration).is_empty()
+    );
+}
+
+/// A UEFI runtime of `os` whose firmware is `firmware`'s bytes.
+fn uefi_runtime(
+    os: agentrun_node_config::GuestOs,
+    firmware: &[u8],
+) -> agentrun_node_config::RuntimeSettings {
+    use sha2::Digest as _;
+    agentrun_node_config::RuntimeSettings {
+        platform: agentrun_node_config::PlatformSettings {
+            os,
+            architecture: Some("x86_64".into()),
+        },
+        boot: agentrun_node_config::BootSettings {
+            kind: "uefi".into(),
+            firmware: Some(agentrun_node_config::FirmwareSettings {
+                sha256: sha2::Sha256::digest(firmware)
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect(),
+                size_bytes: firmware.len() as u64,
+            }),
+            firmware_state: None,
+            disk: Some(agentrun_node_config::SectorSettings {
+                logical_sector_bytes: 512,
+                physical_sector_bytes: 512,
+            }),
+            vm_shape: (os == agentrun_node_config::GuestOs::Macos).then_some(
+                agentrun_node_config::VmShapeSettings {
+                    vcpus: 4,
+                    memory_mib: 8_192,
+                },
+            ),
+        },
+    }
+}
+
+#[test]
+fn a_uefi_node_checks_its_firmware_once_and_takes_its_launch_profile() {
+    use agentrun_node_config::GuestOs;
+    let dir = tempfile::tempdir().unwrap();
+    let binary = fake_binary(
+        dir.path(),
+        "cloud-hypervisor",
+        "echo 'cloud-hypervisor v55.0.0'\necho 'Enabled features: [\"io_uring\", \"kvm\"]'",
+    );
+    let firmware_dir = dir.path().join("firmware");
+    std::fs::create_dir_all(&firmware_dir).unwrap();
+    let firmware = firmware_dir.join("CLOUDHV.fd");
+    let bytes = vec![0x5au8; 64 << 10];
+    std::fs::write(&firmware, &bytes).unwrap();
+    std::fs::set_permissions(&firmware, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let mut configuration = configured(Configured::CloudHv);
+    configuration.vmm.cloud_hv.binary = Some(binary);
+    configuration.vmm.cloud_hv.firmware = Some(firmware.clone());
+    configuration.vmm.cloud_hv.runtime = uefi_runtime(GuestOs::Windows, &bytes);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let host = host();
+    let qualified = decided(&[HostCapability::Landlock, HostCapability::CloudHypervisor]);
+    let config_of = |configuration: &NodeConfiguration, capabilities| {
+        cloud_hypervisor_config(&BackendInputs {
+            configuration,
+            owner_key: OwnerKey::from_bytes([7; 32]),
+            runtime: runtime.handle().clone(),
+            capabilities,
+            host: Some(&host),
+            netns: "/run/netns/ariso-abc".into(),
+        })
+    };
+    // Windows: its firmware handed over and read only to the VMM, a desktop of 8 MiB.
+    let config = config_of(&configuration, &qualified).unwrap();
+    assert_eq!(config.firmware.as_deref(), Some(firmware.as_path()));
+    assert!(config.ruleset.read_only_dirs.contains(&firmware_dir));
+    assert_eq!(config.kernel, None);
+    let desktop = config.desktop.unwrap();
+    assert_eq!(
+        desktop.framebuffer_bytes,
+        agentrun_artifact_format::DESKTOP_FRAMEBUFFER_BYTES
+    );
+    assert_eq!(
+        desktop.display_dir,
+        configuration.node.run_dir.join(super::DISPLAY_DIR)
+    );
+    assert_eq!(config.max_phys_bits, None);
+
+    // macOS starts only where KVM scales the TSC; there it sees 39 address bits.
+    let mut macos = configuration.clone();
+    macos.vmm.cloud_hv.runtime = uefi_runtime(GuestOs::Macos, &bytes);
+    let error = config_of(&macos, &qualified).unwrap_err();
+    assert!(error.to_string().contains("TSC"), "{error}");
+    let scaling = decided(&[
+        HostCapability::Landlock,
+        HostCapability::CloudHypervisor,
+        HostCapability::KvmTscControl,
+    ]);
+    let config = config_of(&macos, &scaling).unwrap();
+    assert_eq!(config.max_phys_bits, Some(39));
+
+    // A firmware that is writable, or not the runtime's, fails the start.
+    let mut other = configuration.clone();
+    other.vmm.cloud_hv.runtime = uefi_runtime(GuestOs::Windows, b"other firmware");
+    assert!(config_of(&other, &qualified).is_err());
+    std::fs::set_permissions(&firmware, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let error = format!("{:?}", config_of(&configuration, &qualified).unwrap_err());
+    assert!(error.contains("writable"), "{error}");
 }

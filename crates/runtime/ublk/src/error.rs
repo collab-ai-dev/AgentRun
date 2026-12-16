@@ -91,6 +91,12 @@ pub enum UblkError {
         location: Location,
     },
 
+    #[snafu(display("a read handed off ended unanswered"))]
+    Abandoned {
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("the host holds {count} of its {limit} ublk devices"))]
     NoRoom {
         count: u32,
@@ -124,6 +130,7 @@ impl ErrorExt for UblkError {
             | UblkError::NotQuiesced { .. }
             | UblkError::Mark { .. }
             | UblkError::Ended { .. }
+            | UblkError::Abandoned { .. }
             | UblkError::ControlGone { .. } => StatusCode::Internal(InternalCode::BackingFailed),
         }
     }

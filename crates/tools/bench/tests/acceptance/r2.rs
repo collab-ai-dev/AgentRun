@@ -49,7 +49,7 @@ pub fn catalog() -> Vec<Scenario> {
         Scenario::run("r2.store-outage", "R2", "With the store down creates go on and store writes fail retryably; the cell converges after", store_outage),
         Scenario::run("r2.redis-loss", "R2", "With Redis lost, ownership, termination and authorization are unchanged", redis_loss),
         Scenario::run("r2.replica-loss", "R2", "A replica killed mid-burst: every answered create usable, every dead replica's attempt listed and deletable", replica_loss).within(Duration::from_secs(300)),
-        Scenario::linux("r2.cold-restores", "R2", "Restores of published checkpoints on nodes that hold nothing, from the origin and a peer, under five bursts of 1,000", "lazy restores read through the remote process's ublk devices and userfaultfd pagers (Linux only; the simulated backend maps no memory), and the pass condition is a burst on the release's host class behind a 30 ms link"),
+        Scenario::run("r2.cold-restores", "R2", "Restores of published checkpoints on nodes that hold nothing, from the origin and a peer, under five bursts of 1,000", crate::cold::cold_restores).within(Duration::from_secs(5400)),
         Scenario::run("r2.encode-crash", "R2", "A crash at each step of the selected-result protocol installs exactly one chain", encode_crash),
         Scenario::run("r2.archived-resume-replay", "R2", "An exact replay of a completed archived resume answers its result", archived_resume_replay),
     ]

@@ -40,12 +40,24 @@ pub(crate) fn binding_status(view: &BindingView) -> Result<internal::NetworkBind
     })
 }
 
-/// The guest's part of a usage reading: the agent's counters without its memory scope. A
-/// reading whose shape does not convert is left out rather than failing the whole read.
+/// The guest's part of a usage reading: the agent's counters without its memory scope, and each
+/// supervised name without the execution under it, which the usage does not name. A reading
+/// whose shape does not convert is left out rather than failing the whole read.
 fn guest_usage(metrics: &GuestMetrics) -> Option<internal::SandboxGuestUsage> {
     let mut value = serde_json::to_value(metrics).ok()?;
     if let Some(object) = value.as_object_mut() {
         object.remove("memory_scope");
+        if let Some(supervised) = object
+            .get_mut("supervised")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            for command in supervised
+                .iter_mut()
+                .filter_map(serde_json::Value::as_object_mut)
+            {
+                command.remove("execution_id");
+            }
+        }
     }
     match serde_json::from_value(value) {
         Ok(guest) => Some(guest),

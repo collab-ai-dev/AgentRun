@@ -420,18 +420,25 @@ pub(crate) fn link_image<D: Driver + 'static>(
         return skipped("the chain's document is not held");
     };
     let generations = GenerationNames::of_chain(&document);
-    if core
-        .flat
-        .offer(&generations)
-        .is_some_and(|offer| offer.generations == generations.len())
-    {
+    let root = core.flat.root_for(image);
+    let offered = match root {
+        Some(root) => core.flat.offer_in(&generations, root),
+        None => core.flat.offer(&generations),
+    };
+    if offered.is_some_and(|offer| offer.generations == generations.len()) {
         return Linked::Already;
     }
     let memory = document.total_pages().saturating_mul(PAGE_SIZE);
     if !std::fs::metadata(image).is_ok_and(|meta| meta.is_file() && meta.len() == memory) {
         return skipped("the image is not of the chain's length");
     }
-    let (id, staged) = match core.flat.stage() {
+    // The image is linked in its own shard's catalog: a link stays on one filesystem, and a
+    // restore of the checkpoint maps an image of its own shard.
+    let staged = match root {
+        Some(root) => core.flat.stage_in(root),
+        None => core.flat.stage(),
+    };
+    let (id, staged) = match staged {
         Ok(staged) => staged,
         Err(error) => return skipped(&error.to_string()),
     };

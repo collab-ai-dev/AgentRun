@@ -327,6 +327,9 @@ pub struct HydrationSettings {
     pub hot_budget_bytes: u64,
     /// The days a hot entry stays while nothing of its template starts.
     pub hot_idle_days: u32,
+    /// Whether a fill checks a whole object against its digest; its chunks are checked either
+    /// way.
+    pub verify_digest: bool,
 }
 
 impl Default for HydrationSettings {
@@ -340,6 +343,7 @@ impl Default for HydrationSettings {
             hot_image_cap_bytes: 256 << 20,
             hot_budget_bytes: 10 << 30,
             hot_idle_days: 10,
+            verify_digest: false,
         }
     }
 }

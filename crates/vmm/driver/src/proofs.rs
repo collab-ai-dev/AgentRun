@@ -84,6 +84,63 @@ pub fn cloud_hypervisor_proofs(facts: &CloudHypervisorFacts) -> HostProofs {
     }
 }
 
+/// A proof's answer as a node keeps it, for the binary and kernel its key names.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct KeptProof {
+    pub key: String,
+    pub proved: bool,
+    pub found: String,
+}
+
+/// The key a proof's answer is kept under: each file's path, size and modification time, so a
+/// replaced binary or kernel is proved again.
+pub fn proof_key(binary: &std::path::Path, kernel: &std::path::Path) -> std::io::Result<String> {
+    files_key(&[binary, kernel])
+}
+
+/// The key of `files`: each one's path, size and modification time, in order.
+pub fn files_key(files: &[&std::path::Path]) -> std::io::Result<String> {
+    let mut key = String::new();
+    for path in files {
+        let meta = std::fs::metadata(path)?;
+        let modified = meta
+            .modified()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_nanos());
+        key.push_str(&format!("{}:{}:{modified};", path.display(), meta.len()));
+    }
+    Ok(key)
+}
+
+/// The answer kept at `file` for `key`, where one is.
+pub fn kept_answer(file: &std::path::Path, key: &str) -> Option<KeptProof> {
+    let kept: KeptProof = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
+    (kept.key == key).then_some(kept)
+}
+
+/// Keeps `answer` at `file`.
+pub fn keep_answer(file: &std::path::Path, answer: &KeptProof) -> std::io::Result<()> {
+    if let Some(parent) = file.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let bytes = serde_json::to_vec(answer).map_err(std::io::Error::other)?;
+    let staged = file.with_extension("tmp");
+    std::fs::write(&staged, bytes)?;
+    std::fs::rename(&staged, file)
+}
+
+/// The key a start-up proof's answer is kept under: `files` (the binary, and for a proof that
+/// boots a guest its kernel and tools drive) by path, size and modification time, then the host
+/// kernel's release and version, so a replaced file or a new host kernel is proved again.
+pub fn host_answer_key(files: &[&std::path::Path]) -> std::io::Result<String> {
+    let mut key = files_key(files)?;
+    for file in ["/proc/sys/kernel/osrelease", "/proc/sys/kernel/version"] {
+        key.push_str(std::fs::read_to_string(file).unwrap_or_default().trim());
+        key.push(';');
+    }
+    Ok(key)
+}
+
 #[cfg(test)]
 #[path = "proofs.test.rs"]
 mod tests;

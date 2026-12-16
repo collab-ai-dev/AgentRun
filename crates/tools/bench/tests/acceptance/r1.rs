@@ -1478,6 +1478,15 @@ fn restart_remote_process() -> Outcome {
         node.live_vmms() == 1,
         "the guest ended with the remote process"
     );
+    // The restarted process serves its own families again.
+    crate::node::until(
+        "the restarted remote process serves its metrics",
+        Duration::from_secs(10),
+        || {
+            node.remote_metrics()
+                .is_ok_and(|metrics| metrics.0.contains("agentrun_remote_"))
+        },
+    )?;
     node.block_on(async {
         let (code, _) = exec(&client, &id, &["/bin/sh", "-c", "true"]).await?;
         ensure!(

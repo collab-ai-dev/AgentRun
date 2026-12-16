@@ -167,3 +167,51 @@ fn a_range_of_the_disk_lies_in_the_object_ranges_it_names() {
         assert!(chain.object_extents(3 << 20, 4096).unwrap().is_empty());
     }
 }
+
+#[test]
+fn a_held_read_of_a_chain_equals_its_read_and_declines_what_a_layer_lacks() {
+    let base = layer(&[(0, Some(1), 1 << 20), (2 << 20, Some(2), 4096)]);
+    let top = layer(&[(4096, Some(3), 8192), (512 << 10, None, 4096)]);
+    for encode in [None, Some(4096), Some(65_536)] {
+        let store = |raw: &Vec<u8>| match encode {
+            Some(block) => zfile(raw, block),
+            None => raw.clone(),
+        };
+        let layers = vec![
+            OpenLayer::open(store(&base)).unwrap(),
+            OpenLayer::open(store(&top)).unwrap(),
+        ];
+        let chain = ChainReader::from_layers(DISK, layers).unwrap();
+        let mut scratch = ReadScratch::new();
+        for (offset, length) in [(4000u64, 10_000usize), (0, 1 << 20), (3 << 20, 4096)] {
+            assert!(chain.holds(offset, length as u64));
+            let mut held = vec![0xeeu8; length];
+            assert!(chain.read_held(offset, &mut held, &mut scratch).unwrap());
+            let mut read = vec![0u8; length];
+            chain.read(offset, &mut read, &mut scratch).unwrap();
+            assert!(held == read, "{encode:?} {offset}");
+        }
+    }
+
+    /// Bytes that hold nothing.
+    struct Cold(Vec<u8>);
+    impl ByteSource for Cold {
+        type Error = SliceError;
+        fn len(&self) -> u64 {
+            self.0.len() as u64
+        }
+        fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SliceError> {
+            self.0.as_slice().read_exact_at(offset, buf)
+        }
+    }
+    let chain =
+        ChainReader::from_layers(DISK, vec![OpenLayer::open(Cold(base.clone())).unwrap()]).unwrap();
+    let mut scratch = ReadScratch::new();
+    let mut buf = vec![0u8; 4096];
+    assert!(!chain.holds(0, 4096));
+    assert!(!chain.read_held(0, &mut buf, &mut scratch).unwrap());
+    // What no layer maps reads as zero: held.
+    assert!(chain.holds(3 << 20, 4096));
+    assert!(chain.read_held(3 << 20, &mut buf, &mut scratch).unwrap());
+    assert!(buf.iter().all(|&b| b == 0));
+}

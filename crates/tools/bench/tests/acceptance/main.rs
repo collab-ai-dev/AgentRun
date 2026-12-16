@@ -16,6 +16,7 @@ mod appimages;
 mod burst;
 mod cell;
 mod cli;
+mod cold;
 mod dirty;
 mod epoch;
 mod fixtures;
@@ -80,6 +81,10 @@ impl std::io::Write for LogFile {
 }
 
 fn main() {
+    // A child v05.partial-writes started for one engine step runs it and ends.
+    if let Some(code) = partial::engine::step_from_env() {
+        std::process::exit(code);
+    }
     if let Err(error) = real::choose() {
         eprintln!("{error}");
         std::process::exit(2);

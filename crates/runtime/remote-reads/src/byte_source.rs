@@ -45,4 +45,16 @@ impl ByteSource for BrokerObject {
         self.broker
             .read_blocking(&self.object, offset, buf, self.kind)
     }
+
+    fn holds(&self, offset: u64, length: u64) -> bool {
+        self.broker.holds(&self.object, offset, length)
+    }
+
+    fn read_held(&self, offset: u64, buf: &mut [u8]) -> Result<bool, ReadError> {
+        self.broker.read_held(&self.object, offset, buf, self.kind)
+    }
+
+    fn withdraw(&self, offset: u64, length: u64) -> Result<(), ReadError> {
+        self.broker.withdraw_blocking(&self.object, offset, length)
+    }
 }

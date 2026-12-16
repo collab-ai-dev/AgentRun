@@ -10,7 +10,7 @@
 
 use std::fs::File;
 
-use agentrun_vmm_firecracker::spawn::SpawnBlock;
+use agentrun_vmm_driver::jail::spawn::SpawnBlock;
 
 #[test]
 fn a_block_reserved_at_the_start_is_the_one_the_host_takes() {

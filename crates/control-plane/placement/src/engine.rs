@@ -1056,10 +1056,10 @@ impl PlacementEngine {
             return;
         };
         op.refusals += 1;
-        if matches!(
-            refusal.code,
-            RejectionCode::NodeFault | RejectionCode::NodeBusy
-        ) {
+        // Only a fault is a fault: a busy node (every placement worker and queue place taken)
+        // refuses for want of room, so a create every node refused as busy ends with no
+        // capacity, never as host faults. Both still weigh in the node's fault score below.
+        if refusal.code == RejectionCode::NodeFault {
             op.fault_refusals += 1;
         }
         if refusal.code == RejectionCode::SnapshotNotReady {

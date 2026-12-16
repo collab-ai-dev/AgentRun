@@ -608,6 +608,25 @@ impl std::fmt::Debug for NativeNetwork {
     }
 }
 
+/// States to the plane the facts of every slot a run holds again after the start's takeover:
+/// the node restates its open admissions before any run claims its slot again, and a run that
+/// claims the slot it held tells nothing new, so without this every restated `Admit` named no
+/// hub and its worker refused it. Answers the slots stated.
+pub(crate) fn state_held_slots(slots: &SlotBook, topology: &SlotTopology) -> usize {
+    slots
+        .holders()
+        .into_iter()
+        .filter_map(|sandbox| {
+            slots
+                .claimed(&sandbox)
+                .map(|(_, claimed)| (sandbox, claimed))
+        })
+        .filter(|(sandbox, claimed)| {
+            topology.slot_bound(*sandbox, &claimed.tap, &claimed.generation)
+        })
+        .count()
+}
+
 fn component(what: &str) -> impl FnOnce(BoxError) -> BoxError + '_ {
     move |error| BoxError::new(DaemonError::component(what, error))
 }
@@ -669,6 +688,13 @@ impl NativeNetwork {
             }),
         );
         net.route_admissions(Arc::clone(&feeds) as _);
+        let stated = state_held_slots(&slots, &topology);
+        if stated > 0 {
+            tracing::info!(
+                stated,
+                "the slots the runs hold again are stated to the plane"
+            );
+        }
         let (releases, released) = mpsc::channel();
         Ok(Arc::new(NativeNetwork {
             names: settings.names,
@@ -814,6 +840,11 @@ impl NativeNetwork {
         }
         self.slots.swept(&generations, deleted);
         Some(deleted)
+    }
+
+    /// The source of the slots the driver's jailed pooled processes are born holding.
+    pub fn slot_source(&self) -> Arc<dyn agentrun_vmm_driver::SlotSource> {
+        Arc::new(PooledSlots(Arc::clone(&self.slots)))
     }
 
     /// Stops the threads and records every slot the process holds for the next one.
@@ -1208,6 +1239,20 @@ impl NativeNetwork {
     }
 }
 
+/// The slot book as the driver's jailed partitions take from it.
+#[derive(Debug)]
+struct PooledSlots(Arc<SlotBook>);
+
+impl agentrun_vmm_driver::SlotSource for PooledSlots {
+    fn take_ready(&self) -> Option<agentrun_vmm_driver::PooledSlot> {
+        self.0.take_for_pool()
+    }
+
+    fn returned(&self, token: u64) {
+        self.0.pooled_returned(token);
+    }
+}
+
 impl NetworkPlane for NativeNetwork {
     fn native_guest(&self) -> Option<NativeGuest> {
         Some(self.guest.clone())
@@ -1329,6 +1374,17 @@ impl NetworkPlane for NativeNetwork {
                 },
             )
             .map(|_| ())
+    }
+
+    fn take_pooled(&self, sandbox: SandboxId, generation: u64, token: u64) -> bool {
+        match self.slots.take_pooled(sandbox, generation, token) {
+            Some(claimed) => {
+                self.topology
+                    .slot_bound(sandbox, &claimed.tap, &claimed.generation);
+                true
+            }
+            None => false,
+        }
     }
 
     fn lend(

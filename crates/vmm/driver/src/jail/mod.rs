@@ -2,9 +2,9 @@
 //! directory, its cgroup leaf and vCPU child, its priority and limits, its seccomp filters and
 //! its network namespace (the node's one empty namespace, which holds only loopback, down).
 //!
-//! [`Jail`] is the plan of one VMM's confinement; the backend's spawn applies it in the child
-//! (enter the namespace, `no_new_privs`, the ruleset; `close_range`; the descriptors; the
-//! directory, the account, `execve` with an empty environment).
+//! [`Jail`] is the plan of one VMM's confinement; the spawn every backend shares ([`spawn`])
+//! applies it in the child (enter the namespace, `no_new_privs`, the ruleset; `close_range`; the
+//! descriptors; the directory, the account, `execve` with an empty environment).
 
 pub mod account;
 pub mod capture_dir;
@@ -16,6 +16,7 @@ pub mod ruleset;
 pub mod run_dir;
 pub mod seccomp;
 pub mod sockets;
+pub mod spawn;
 
 use std::path::Path;
 

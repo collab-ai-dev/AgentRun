@@ -5,24 +5,36 @@
 //!   prefetch list), the newest generation's data runs, or the first where it holds runs, cut at
 //!   the spec's budget. A part device's plan is clipped to the part and read at its packed pages.
 //!   A device a recorder founds, and one a replacement takes back, play back nothing.
+//! - **The fetch** starts as the device's source opens, before the device is up: the prefault's
+//!   reads named in object space (a generation's data runs lie end to end there, where zero
+//!   pages part them on the device), joined where they touch up to 4 MiB, and warmed into the
+//!   sparse cache in the Startup class as many at once as the scheduler's background budget
+//!   allows, copying nothing out. Each read is marked landed as its warms end, failed or not,
+//!   and every read as the fetch ends or is dropped; a device that does not come up drops it.
 //! - **The prefault** reads the plan through the block device once the device is up, before the
-//!   VMM restores: buffered 1 MiB reads into a buffer it discards, so each read fetches its bytes
-//!   through the device's backing and leaves them in the device's page cache, where the guest's
-//!   faults find them. Reads of one device in flight are bounded so the guests' faults always
-//!   find half its tags free, and the node's reads by the node's bound, both waited on in arrival
-//!   order. A prefault is only an optimisation: the first read that fails ends it with a warning,
-//!   and the guest fills a fault at a time what it did not fill.
+//!   VMM restores, each read once it has landed, in the order reads land and the rest in plan
+//!   order once the fetch ends: buffered 1 MiB reads into a buffer it discards, so each read
+//!   leaves its bytes in the device's page cache, where the guest's faults find them. Every
+//!   device's reads run on the node's prefault pool (at most 32 threads, each with one buffer,
+//!   ended after 2 s idle); one device's reads in flight are bounded so the guests' faults always
+//!   find half its tags free, its permit taken before a place in the pool, both handed on in
+//!   arrival order. It ends the fetch as it ends. A prefault is only an optimisation: the first
+//!   read that fails ends it with a warning, and the guest fills a fault at a time what it did
+//!   not fill.
 
 use std::fs::File;
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use agentrun_artifact_format::{MemoryChainDocument, PAGE_SIZE};
+use agentrun_layer_codec::ByteSource;
+pub use agentrun_pager::Prefaulted;
 use agentrun_pager::{
-    FairPermits, GenerationChain, PackedRanges, Playback, PrefaultLimit, playback_plan,
-    prefault_read, prefault_reads,
+    DataReader, DeviceSource, GenerationChain, LARGEST_WARM, Landed, PackedRanges, Playback,
+    PlaybackFetch, PrefaultLimit, PrefaultPool, join_warms, playback_plan, prefault_device,
+    prefault_reads,
 };
+use agentrun_remote_reads::SettlingHold;
 
 use crate::records::backing::{MemoryBackingSpec, Playback as SpecPlayback};
 
@@ -75,73 +87,63 @@ pub fn reads(plan: &[Range<u64>], packed: Option<&PackedRanges>) -> Vec<Range<u6
     prefault_reads(plan, packed)
 }
 
-/// What a prefault did.
-#[derive(Debug, Default)]
-pub struct Prefaulted {
-    /// The reads that completed.
-    pub reads: usize,
-    /// Their bytes.
-    pub bytes: u64,
-    /// The failure that ended it, where one did.
-    pub failed: Option<std::io::Error>,
+/// Starts the fetch of `reads` of `source` through `reader` on `runtime`, at most `at_once`
+/// warms at a time; none for an empty plan.
+pub fn fetch<S>(
+    source: &Arc<DeviceSource<S>>,
+    reader: Arc<dyn DataReader>,
+    reads: &[Range<u64>],
+    at_once: usize,
+    runtime: &tokio::runtime::Handle,
+) -> Option<PlaybackFetch>
+where
+    S: ByteSource + Send + Sync + 'static,
+{
+    if reads.is_empty() {
+        return None;
+    }
+    let named: Vec<_> = reads
+        .iter()
+        .map(|read| source.object_ranges(read.start, read.end - read.start))
+        .collect();
+    let warms = join_warms(&named, LARGEST_WARM);
+    Some(PlaybackFetch::start(
+        Arc::clone(source),
+        reader,
+        reads.len(),
+        warms,
+        at_once,
+        runtime,
+    ))
 }
 
-/// Reads `reads` of the device open as `device`, at most `limit.per_device` at once and under a
-/// permit of `node` each, on threads of their own that end with the plan or its first failure.
+/// Reads `reads` of the device open as `device` on the node's `pool`, each once `landed` says
+/// its bytes have landed (in the order they land; in plan order where no fetch runs), at most
+/// `limit.per_device` at once, ending at the first failure. Blocking.
 pub fn prefault(
-    device: &File,
+    device: &Arc<File>,
     reads: &[Range<u64>],
     limit: PrefaultLimit,
-    node: &Arc<FairPermits>,
+    pool: &Arc<PrefaultPool>,
+    landed: Option<&Landed>,
 ) -> Prefaulted {
-    let next = AtomicUsize::new(0);
-    let per_device = FairPermits::new(limit.per_device);
-    let failed = parking_lot::Mutex::new(None);
-    let done = AtomicUsize::new(0);
-    let bytes = std::sync::atomic::AtomicU64::new(0);
-    let threads = usize::try_from(limit.per_device)
-        .unwrap_or(1)
-        .clamp(1, reads.len().max(1));
-    std::thread::scope(|scope| {
-        for _ in 0..threads {
-            scope.spawn(|| {
-                loop {
-                    if failed.lock().is_some() {
-                        return;
-                    }
-                    let Some(range) = reads.get(next.fetch_add(1, Ordering::Relaxed)) else {
-                        return;
-                    };
-                    match prefault_read(device, range.clone(), node, &per_device) {
-                        Ok(()) => {
-                            done.fetch_add(1, Ordering::Relaxed);
-                            bytes.fetch_add(range.end - range.start, Ordering::Relaxed);
-                        }
-                        Err(error) => {
-                            failed.lock().get_or_insert(error);
-                            return;
-                        }
-                    }
-                }
-            });
-        }
-    });
-    Prefaulted {
-        reads: done.into_inner(),
-        bytes: bytes.into_inner(),
-        failed: failed.into_inner(),
-    }
+    prefault_device(device, reads, limit.per_device, pool, landed)
 }
 
 /// Starts the prefault of `reads` of the device `device`, which play back `order`, on a thread of
-/// its own; it logs how it ended. A device whose plan is empty starts none.
+/// its own, behind `fetch` where one runs (its runtime waits for the fetch's end); it ends the
+/// fetch as it ends, lets `hold` go, and logs how both ended. A device whose plan is empty
+/// starts none.
+#[allow(clippy::too_many_arguments)]
 pub fn start(
     backing: u64,
     order: &'static str,
     device: File,
     reads: Vec<Range<u64>>,
     limit: PrefaultLimit,
-    node: Arc<FairPermits>,
+    pool: Arc<PrefaultPool>,
+    fetch: Option<(PlaybackFetch, tokio::runtime::Handle)>,
+    hold: Option<SettlingHold>,
 ) {
     if reads.is_empty() {
         return;
@@ -149,9 +151,22 @@ pub fn start(
     let spawned = std::thread::Builder::new()
         .name("memory-prefault".into())
         .spawn(move || {
+            // The chain's objects stay held, so fills of them wait, until the prefault ends.
+            let _hold = hold;
             let started = std::time::Instant::now();
-            let prefaulted = prefault(&device, &reads, limit, &node);
+            let landed = fetch.as_ref().map(|(fetch, _)| Arc::clone(fetch.landed()));
+            let device = Arc::new(device);
+            let prefaulted = prefault(&device, &reads, limit, &pool, landed.as_deref());
             let took_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            if let Some((fetch, runtime)) = fetch {
+                if prefaulted.failed.is_none() {
+                    // Every read landed: every warm has ended, so this waits for nothing.
+                    let fetched = runtime.block_on(fetch.finish());
+                    log_fetch(backing, &fetched);
+                } else {
+                    drop(fetch);
+                }
+            }
             match prefaulted.failed {
                 None => tracing::info!(
                     backing,
@@ -174,6 +189,26 @@ pub fn start(
         });
     if let Err(error) = spawned {
         tracing::warn!(backing, %error, "no thread prefaults a memory device");
+    }
+}
+
+/// Logs how a device's fetch ended; a failed warm's log carries its whole error chain.
+fn log_fetch(backing: u64, fetched: &agentrun_pager::Fetched) {
+    match &fetched.first_failure {
+        None => tracing::debug!(
+            backing,
+            warms = fetched.warms,
+            bytes = fetched.bytes,
+            "a memory device's fetch ended"
+        ),
+        Some(error) => tracing::warn!(
+            backing,
+            warms = fetched.warms,
+            failed = fetched.failed,
+            bytes = fetched.bytes,
+            error = %error,
+            "a memory device's fetch ended with warms that failed: the prefault reads their bytes itself"
+        ),
     }
 }
 

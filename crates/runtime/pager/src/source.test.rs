@@ -178,3 +178,149 @@ fn a_key_names_the_generations_and_the_shape_alone() {
     assert!(memory_device_key(DeviceKind::Part, &a, 1..3, shape).is_err());
     assert!(memory_device_key(DeviceKind::Part, &a, 1..1, shape).is_err());
 }
+
+#[test]
+fn a_held_read_of_a_device_equals_its_read_and_declines_a_missing_byte() {
+    let source = DeviceSource::new(DeviceKind::Whole, chain(), readers()).unwrap();
+    assert!(source.holds(0, 16 * 4096));
+    let mut held = vec![0u8; 16 * 4096];
+    assert!(source.read_held(0, &mut held).unwrap());
+    let mut read = vec![0u8; 16 * 4096];
+    source.read_exact_at(0, &mut read).unwrap();
+    assert_eq!(held, read);
+    let mut some = vec![0u8; 100];
+    assert!(source.read_held(4096 + 50, &mut some).unwrap());
+    assert_eq!(&some[..], &read[4096 + 50..4096 + 150]);
+
+    /// The layer's object holds nothing.
+    struct Cold(Vec<u8>);
+    impl ByteSource for Cold {
+        type Error = agentrun_layer_codec::SliceError;
+        fn len(&self) -> u64 {
+            self.0.len() as u64
+        }
+        fn read_exact_at(
+            &self,
+            offset: u64,
+            buf: &mut [u8],
+        ) -> std::result::Result<(), Self::Error> {
+            self.0.as_slice().read_exact_at(offset, buf)
+        }
+    }
+    let cold: Vec<(PageFetch, Option<Cold>)> = readers()
+        .into_iter()
+        .map(|(fetch, bytes)| (fetch, bytes.map(Cold)))
+        .collect();
+    let source = DeviceSource::new(DeviceKind::Whole, chain(), cold).unwrap();
+    // Pages 4 (zero) and 10 (zero in the layer) wait on nothing; a data page does.
+    assert!(source.holds(4 * 4096, 4096));
+    assert!(!source.holds(0, 4096));
+    let mut page = vec![0u8; 4096];
+    assert!(!source.read_held(0, &mut page).unwrap());
+    assert!(source.read_held(4 * 4096, &mut page).unwrap());
+    assert!(page.iter().all(|&b| b == 0));
+}
+
+/// The bytes `readers` reads, by the object each generation names.
+fn held_objects() -> crate::fetch::tests::Objects {
+    let mut objects = crate::fetch::tests::Objects::default();
+    for (fetch, bytes) in readers() {
+        if let (Some(object), Some(bytes)) = (fetch.object(), bytes) {
+            objects.bytes.insert(object.name, bytes);
+        }
+    }
+    objects
+}
+
+#[tokio::test]
+async fn a_waiting_read_of_a_device_reads_what_its_blocking_read_does() {
+    let source = DeviceSource::new(DeviceKind::Whole, chain(), readers()).unwrap();
+    let objects = held_objects();
+    let mut read = vec![0u8; 16 * 4096];
+    source.read_exact_at(0, &mut read).unwrap();
+    let mut waiting = vec![0u8; 16 * 4096];
+    source
+        .read_waiting(0, &mut waiting, &objects, ReadKind::Guest)
+        .await
+        .unwrap();
+    assert_eq!(waiting, read);
+    // Bytes within a page, and a read of the zero pages alone.
+    let mut some = vec![0u8; 100];
+    source
+        .read_waiting(4096 + 50, &mut some, &objects, ReadKind::Guest)
+        .await
+        .unwrap();
+    assert_eq!(&some[..], &read[4096 + 50..4096 + 150]);
+    let mut zero = vec![0xffu8; 4096];
+    source
+        .read_waiting(4 * 4096, &mut zero, &objects, ReadKind::Guest)
+        .await
+        .unwrap();
+    assert!(zero.iter().all(|&b| b == 0));
+    // Nothing is read past the device.
+    let mut past = vec![0u8; 4096];
+    assert!(
+        source
+            .read_waiting(16 * 4096, &mut past, &objects, ReadKind::Guest)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn a_waiting_read_of_a_compressed_generation_decodes_its_frames() {
+    let (bytes, file, fetch) = crate::fetch::tests::compressed(16);
+    let mut objects = crate::fetch::tests::Objects::default();
+    let object = fetch.object().unwrap().name;
+    objects.bytes.insert(object, file);
+    let mut whole = GenerationPages {
+        owned: GenerationBitmap::new(16),
+        zero: GenerationBitmap::new(16),
+    };
+    for p in 0..16 {
+        whole.owned.set(p);
+    }
+    let chain = GenerationChain::from_bitmaps(16, vec![whole]).unwrap();
+    let source: DeviceSource<Vec<u8>> =
+        DeviceSource::new(DeviceKind::Whole, chain, vec![(fetch, None)]).unwrap();
+    let mut waiting = vec![0u8; 16 * 4096];
+    source
+        .read_waiting(0, &mut waiting, &objects, ReadKind::Guest)
+        .await
+        .unwrap();
+    assert_eq!(waiting, bytes);
+    // A later page alone, decoded from the frame it lies in.
+    let mut page = vec![0u8; 4096];
+    source
+        .read_waiting(9 * 4096, &mut page, &objects, ReadKind::Guest)
+        .await
+        .unwrap();
+    assert_eq!(page, bytes[9 * 4096..10 * 4096]);
+}
+
+#[test]
+fn a_read_s_object_bytes_are_named_by_generation_in_device_order() {
+    let source = DeviceSource::new(DeviceKind::Whole, chain(), readers()).unwrap();
+    let page = 4096u64;
+    assert_eq!(
+        source.object_ranges(0, 16 * page),
+        vec![
+            (0, 0..2 * page),
+            (1, 0..2 * page),
+            // Page 4 is zero: nothing names it.
+            (0, 5 * page..10 * page),
+            (0, 11 * page..12 * page),
+            (1, 2 * page..3 * page),
+            (0, 13 * page..16 * page),
+        ]
+    );
+    // Within a page, and zero pages alone.
+    assert_eq!(source.object_ranges(page + 7, 9), vec![(0, page..2 * page)]);
+    assert!(source.object_ranges(4 * page, page).is_empty());
+    assert!(source.object_ranges(16 * page, 1).is_empty());
+    // A part's packed pages name the part's generation alone; its runs either side of the zero
+    // page lie end to end in the object: one range.
+    let part =
+        DeviceSource::new(DeviceKind::Part, chain().window(1, 1).unwrap(), readers()).unwrap();
+    assert_eq!(part.object_ranges(0, 4 * page), vec![(1, 0..3 * page)]);
+}

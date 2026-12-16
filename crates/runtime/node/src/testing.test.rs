@@ -146,6 +146,14 @@ struct HostState {
     boot_lines: Vec<agentrun_vmm_driver::BootLine>,
     /// Hot work: begun, ended, and the most at once.
     hot_work: (u64, u64, u64),
+    /// The slot tokens of the jailed processes the stock holds, oldest first.
+    pooled: Vec<u64>,
+    /// The pooled processes a start claimed: each one's slot token and backend ID.
+    claimed: Vec<(u64, BackendId)>,
+    /// The slot tokens given back to the network's stock.
+    returned_slots: Vec<u64>,
+    /// The processes a start gave back.
+    given_back: Vec<BackendId>,
 }
 
 /// The fake host: its VMMs outlive every engine built over it.
@@ -156,6 +164,26 @@ pub struct FakeHost {
 }
 
 impl FakeHost {
+    /// The stock holds jailed processes born holding the slots `tokens`.
+    pub fn stock_pooled(&self, tokens: &[u64]) {
+        self.state.lock().pooled.extend_from_slice(tokens);
+    }
+
+    /// The pooled processes claimed so far: each one's slot token and backend ID.
+    pub fn pooled_claims(&self) -> Vec<(u64, BackendId)> {
+        self.state.lock().claimed.clone()
+    }
+
+    /// The slot tokens given back to the network's stock so far.
+    pub fn returned_slots(&self) -> Vec<u64> {
+        self.state.lock().returned_slots.clone()
+    }
+
+    /// The processes a start gave back so far.
+    pub fn given_back(&self) -> Vec<BackendId> {
+        self.state.lock().given_back.clone()
+    }
+
     /// Every VMM uses `usec` more CPU time.
     pub fn burn_cpu(&self, usec: u64) {
         let mut state = self.state.lock();
@@ -654,6 +682,40 @@ impl Driver for FakeDriver {
 
     fn capabilities(&self) -> &CapabilityMatrix {
         &self.matrix
+    }
+
+    fn claim_pooled(
+        &self,
+        _op: OperationId,
+        shape: agentrun_vmm_ir::JailShape,
+        take: &dyn Fn(u64) -> bool,
+    ) -> Option<BackendId> {
+        if shape.network != agentrun_vmm_ir::JailNetwork::Jailed {
+            return None;
+        }
+        let token = {
+            let mut state = self.host.state.lock();
+            if state.pooled.is_empty() {
+                return None;
+            }
+            state.pooled.remove(0)
+        };
+        if !take(token) {
+            self.host.state.lock().returned_slots.push(token);
+            return None;
+        }
+        let backend_id = BackendId::new(
+            BackendKind::Firecracker,
+            self.start,
+            self.sequence.fetch_add(1, Ordering::SeqCst),
+        )
+        .ok()?;
+        self.host.state.lock().claimed.push((token, backend_id));
+        Some(backend_id)
+    }
+
+    fn give_back_process(&self, _op: OperationId, backend_id: BackendId) {
+        self.host.state.lock().given_back.push(backend_id);
     }
 
     fn restore_format_key(&self) -> RestoreFormatKey {
@@ -2240,6 +2302,10 @@ pub struct FakeNetwork {
     pub held_sockets: std::sync::atomic::AtomicUsize,
     /// The epoch proofs taken.
     pub proofs: std::sync::atomic::AtomicUsize,
+    /// Every pooled slot a run took: the sandbox, its run and the slot's token.
+    pub pooled_takes: Mutex<Vec<(SandboxId, u64, u64)>>,
+    /// Whether a run refuses a pooled process's slot (it holds one already).
+    pub refuse_pooled: std::sync::atomic::AtomicBool,
 }
 
 impl FakeNetwork {
@@ -2257,6 +2323,14 @@ impl FakeNetwork {
 impl crate::subsystems::NetworkPlane for FakeNetwork {
     fn gateway(&self) -> Option<std::net::IpAddr> {
         Some(std::net::IpAddr::from([169, 254, 0, 1]))
+    }
+
+    fn take_pooled(&self, sandbox: SandboxId, generation: u64, token: u64) -> bool {
+        if self.refuse_pooled.load(Ordering::SeqCst) {
+            return false;
+        }
+        self.pooled_takes.lock().push((sandbox, generation, token));
+        true
     }
 
     fn add_exports(
@@ -2692,6 +2766,26 @@ pub struct FakeBackings {
     pub fail_memory_flush: std::sync::atomic::AtomicBool,
     /// Why the backings are withdrawn, where a test withdraws them.
     pub withdrawn: Mutex<Option<String>>,
+    /// The opens in the order they were sent and answered.
+    pub events: Mutex<Vec<&'static str>>,
+    /// The next root opens are refused, the memory opens not.
+    pub refuse_roots: std::sync::atomic::AtomicBool,
+}
+
+/// A memory open the fake was sent, answered at the wait.
+#[derive(Debug)]
+struct FakePending<'a> {
+    backings: &'a FakeBackings,
+    spec: agentrun_node_channel::records::backing::MemoryBackingSpec,
+}
+
+impl crate::subsystems::PendingMemory for FakePending<'_> {
+    fn wait(self: Box<Self>) -> Result<crate::subsystems::ServedMemory, BoxError> {
+        let FakePending { backings, spec } = *self;
+        let served = crate::subsystems::ServedBackings::open_memory(backings, spec);
+        backings.events.lock().push("memory answered");
+        served
+    }
 }
 
 impl FakeBackings {
@@ -2716,10 +2810,30 @@ impl crate::subsystems::ServedBackings for FakeBackings {
         self.withdrawn.lock().clone()
     }
 
+    fn send_memory<'a>(
+        &'a self,
+        spec: agentrun_node_channel::records::backing::MemoryBackingSpec,
+    ) -> Result<Box<dyn crate::subsystems::PendingMemory + 'a>, BoxError> {
+        self.events.lock().push("memory sent");
+        Ok(Box::new(FakePending {
+            backings: self,
+            spec,
+        }))
+    }
+
     fn open_root(
         &self,
         spec: agentrun_node_channel::records::backing::RootfsBackingSpec,
     ) -> Result<crate::subsystems::ServedRoot, BoxError> {
+        self.events.lock().push("root opened");
+        if self.refuse_roots.load(Ordering::SeqCst) {
+            return Err(BoxError::new(crate::EngineError::RemoteRefused {
+                what: "a root backing's open".to_owned(),
+                reason: "the device did not start".to_owned(),
+                retryable: true,
+                location: snafu::location!(),
+            }));
+        }
         let (backing, node) = self.device()?;
         let size = agentrun_artifact_format::DiskChainDocument::decode(spec.manifest.as_bytes())
             .map(|document| document.virtual_size)

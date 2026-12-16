@@ -1,0 +1,24 @@
+{
+  "allow": {
+    "mode": "rules",
+    "rules": [
+      {
+        "transport": "tcp",
+        "domains": ["pypi.org", "*.pythonhosted.org", "github.com", "*.githubusercontent.com"],
+        "ports": [{"first": 443, "last": 443}]
+      },
+      {
+        "transport": "udp",
+        "cidrs": ["1.1.1.1/32", "2606:4700:4700::1111/128"],
+        "ports": [{"first": 53, "last": 53}]
+      }
+    ]
+  },
+  "deny": [
+    {
+      "transport": "any",
+      "cidrs": ["198.51.100.0/24"]
+    }
+  ],
+  "audit": "metadata"
+}

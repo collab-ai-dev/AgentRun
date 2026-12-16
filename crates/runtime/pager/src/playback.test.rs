@@ -79,6 +79,7 @@ fn a_plan_lies_in_its_generations_data_objects() {
     let layer = PageFetch::Zfile {
         object: ObjectRef::new(crate::fetch::tests::name(2), file.len() as u64),
         zfile: ZFile::open(file.as_slice()).unwrap(),
+        frames: Default::default(),
     };
     let fetches = [base, layer];
     let fetch_of = |generation: usize| fetches.get(generation);

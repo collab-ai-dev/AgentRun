@@ -242,6 +242,9 @@ window_budget_mib = 512
 decoded_cache_mib = 128
 response_piece_mib = 2
 device_ring_threads = 64
+device_io_threads = 64
+device_read_threads = 64
+metrics_listen = "127.0.0.1:2677"
 memory_read_ahead_kib = 128
 
 [remote_block]

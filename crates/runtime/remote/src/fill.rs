@@ -10,8 +10,19 @@
 //!   "busy" answer, and a busy pass fetches nothing. An interrupted assembly resumes from its
 //!   whole chunks (in digest mode its prefix is hashed again). A digest mismatch discards the
 //!   file and withdraws its chunks. A publish is tried 4 times.
+//! - **Settling**: a pass that holds its staging name, and a warm, first wait for the restores
+//!   still settling the object (a memory device's prefault, an image device's playback), at
+//!   most 60 s or until the job is cancelled, so the fill finds their bytes in the sparse cache.
+//! - **The whole entry**: a pass first gathers into the object's sparse-cache entry the chunks
+//!   it lacks (8 extents in flight, in the Fill class), then copies the entry whole in the kernel
+//!   on a blocking thread, each chunk of the copy checked against its record unless the object's
+//!   format checks itself. A chunk that fails is cleared and the object read extent by extent
+//!   from its start, fetching it again; an entry that cannot be made whole (a cache with no
+//!   room) is read extent by extent too. What the node holds of an extent is copied on a
+//!   blocking thread into a buffer the pass takes again for a later extent.
 //! - Each 16 KiB chunk read back from the sparse cache is checked against its CRC32C by the
-//!   broker; the whole object against its digest only where `hydration.verify_digest` is set.
+//!   broker; the whole object against its digest only where `hydration.verify_digest` is set
+//!   (off by default), computed on the write's blocking thread.
 //! - Each object is reported filled, held, warmed, busy or failed; a hot job's plan is warmed
 //!   after them (`hot`).
 //! - A fill into the publication store refuses memory jobs, hot ranges and partial objects, and
@@ -29,7 +40,7 @@ use agentrun_artifact_format::ObjectName;
 use agentrun_identity::ObjectDigest;
 use agentrun_remote_reads::{
     BrokerConfig, BrokerKind, BrokerSettings, CHUNK, ChunkStore, Engine, ObjectRef, PeerSources,
-    RangeBroker, ReadKind, RemoteSource, RequestClass,
+    RangeBroker, ReadKind, RemoteSource, RequestClass, SETTLE_WAIT_LIMIT, WholeCopy,
 };
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
@@ -50,6 +61,30 @@ pub const EXTENTS_IN_FLIGHT: usize = 8;
 pub const EXTENT_BYTES: u64 = 4 << 20;
 /// Times a publish is tried.
 pub const PUBLISH_ATTEMPTS: u32 = 4;
+/// Waits, before a fill fetches anything, for the restores still settling `object` (a memory
+/// device's prefault, an image device's playback) to let it go, at most
+/// [`SETTLE_WAIT_LIMIT`]: what they fetched the fill then finds in the sparse cache. Answers
+/// false where the fill was cancelled meanwhile.
+async fn settle(broker: &RangeBroker, object: &ObjectName, stop: &CancellationToken) -> bool {
+    let settling = broker.engine().settling();
+    if !settling.is_held(object) {
+        return true;
+    }
+    let began = std::time::Instant::now();
+    tokio::select! {
+        settled = settling.settled(object, SETTLE_WAIT_LIMIT) => {
+            tracing::debug!(
+                %object,
+                settled,
+                waited_ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX),
+                "a fill waited for the restores settling its object"
+            );
+            true
+        }
+        () = stop.cancelled() => false,
+    }
+}
+
 /// The staging directory inside a store directory.
 pub const STAGING_DIR: &str = ".staging";
 
@@ -543,20 +578,46 @@ impl Fills {
                 };
             }
         };
+        if !settle(broker, &name, stop).await {
+            return Fate::Failed {
+                reason: "the fill was cancelled".into(),
+            };
+        }
         let before = broker.stats().fetched_bytes;
-        let assembled = assemble(
+        let whole = copy_whole(
             broker,
+            self.sources.cache.as_ref(),
             &reference,
-            ReadKind::Fill,
             &staging.file,
-            staging.whole,
-            staging.hasher.as_mut(),
+            verify,
             stop,
         )
         .await;
-        match assembled {
-            Ok(whole) => staging.whole = whole,
-            Err(reason) => return Fate::Failed { reason },
+        match whole {
+            Copied::Whole(hashed) => {
+                staging.whole = size;
+                staging.hasher = hashed;
+            }
+            copied @ (Copied::Not | Copied::Spoiled) => {
+                if matches!(copied, Copied::Spoiled) {
+                    staging.whole = 0;
+                    staging.hasher = verify.then(Sha256::new);
+                }
+                let assembled = assemble(
+                    broker,
+                    &reference,
+                    ReadKind::Fill,
+                    &staging.file,
+                    staging.whole,
+                    staging.hasher.as_mut(),
+                    stop,
+                )
+                .await;
+                match assembled {
+                    Ok(whole) => staging.whole = whole,
+                    Err(reason) => return Fate::Failed { reason },
+                }
+            }
         }
         METRICS
             .fill_bytes_total
@@ -588,6 +649,11 @@ impl Fills {
         object: &crate::records::jobs::JobObject,
         stop: &CancellationToken,
     ) -> Fate {
+        if !settle(broker, &reference.name, stop).await {
+            return Fate::Failed {
+                reason: "the fill was cancelled".into(),
+            };
+        }
         let before = broker.stats().fetched_bytes;
         for extent in &object.extents {
             let end = extent.offset.saturating_add(extent.length).min(object.size);
@@ -753,8 +819,11 @@ pub(crate) async fn assemble(
     let size = object.size;
     let mut next = from;
     let mut whole = from;
+    let target = Arc::new(file.try_clone().map_err(|e| e.to_string())?);
     let mut reads = tokio::task::JoinSet::new();
     let mut landed: std::collections::BTreeMap<u64, Vec<u8>> = std::collections::BTreeMap::new();
+    // Each extent's buffer is taken again for a later one: none is zeroed afresh.
+    let mut spare: Vec<Vec<u8>> = Vec::with_capacity(EXTENTS_IN_FLIGHT);
     loop {
         while reads.len() < EXTENTS_IN_FLIGHT && next < size {
             let offset = next;
@@ -762,8 +831,23 @@ pub(crate) async fn assemble(
             next += len;
             let broker = broker.clone();
             let object = *object;
+            let mut buf = spare.pop().unwrap_or_default();
+            buf.resize(len as usize, 0);
             reads.spawn(async move {
-                let mut buf = vec![0u8; len as usize];
+                // What the node holds is copied on a blocking thread, not a runtime worker.
+                if broker.holds(&object, offset, len) {
+                    let held = broker.clone();
+                    let (answer, back) = tokio::task::spawn_blocking(move || {
+                        let answer = held.read_held(&object, offset, &mut buf, kind);
+                        (answer, buf)
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?;
+                    buf = back;
+                    if matches!(answer, Ok(true)) {
+                        return Ok((offset, buf));
+                    }
+                }
                 broker
                     .read(&object, offset, &mut buf, kind)
                     .await
@@ -781,16 +865,24 @@ pub(crate) async fn assemble(
         landed.insert(offset, buf);
         while let Some(buf) = landed.remove(&whole) {
             let at = whole;
-            let target = file.try_clone().map_err(|e| e.to_string())?;
-            let written =
-                tokio::task::spawn_blocking(move || target.write_all_at(&buf, at).map(|()| buf))
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .map_err(|e| e.to_string())?;
-            whole += written.len() as u64;
-            if let Some(hasher) = hasher.as_deref_mut() {
-                hasher.update(&written);
+            let target = Arc::clone(&target);
+            // The digest, where one is asked for, is computed on the write's blocking thread.
+            let mut owned = hasher.as_deref_mut().map(std::mem::take);
+            let (buf, owned) = tokio::task::spawn_blocking(move || {
+                target.write_all_at(&buf, at)?;
+                if let Some(hasher) = owned.as_mut() {
+                    hasher.update(&buf);
+                }
+                Ok::<_, io::Error>((buf, owned))
+            })
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+            if let (Some(hasher), Some(owned)) = (hasher.as_deref_mut(), owned) {
+                *hasher = owned;
             }
+            whole += buf.len() as u64;
+            spare.push(buf);
         }
     }
     if whole != size {
@@ -800,6 +892,97 @@ pub(crate) async fn assemble(
         ));
     }
     Ok(whole)
+}
+
+/// How a fill's copy of a whole cache entry ended.
+enum Copied {
+    /// The staged file is the whole object, hashed where a digest is asked for.
+    Whole(Option<Sha256>),
+    /// Nothing was copied: the fill reads the object extent by extent.
+    Not,
+    /// Bytes were copied that cannot be trusted: the fill reads the object from its start.
+    Spoiled,
+}
+
+/// Gathers the chunks `object`'s cache entry lacks into it, then copies the entry whole into
+/// `file` in the kernel, on a blocking thread, each chunk of the copy checked against its record
+/// unless the object's format checks itself. A chunk that fails is cleared, so the reading
+/// extent by extent that follows fetches it again; an entry that cannot be made whole (a cache
+/// with no room) is read extent by extent too.
+async fn copy_whole(
+    broker: &RangeBroker,
+    cache: Option<&Arc<dyn ChunkStore>>,
+    object: &ObjectRef,
+    file: &File,
+    verify: bool,
+    stop: &CancellationToken,
+) -> Copied {
+    let Some(cache) = cache else {
+        return Copied::Not;
+    };
+    let mut warms = tokio::task::JoinSet::new();
+    let mut next = 0u64;
+    loop {
+        while warms.len() < EXTENTS_IN_FLIGHT && next < object.size {
+            let (broker, object, offset) = (broker.clone(), *object, next);
+            let len = (object.size - offset).min(EXTENT_BYTES);
+            next += len;
+            warms.spawn(async move {
+                broker
+                    .warm_as(&object, offset, len, ReadKind::Fill)
+                    .await
+                    .is_ok()
+            });
+        }
+        let joined = tokio::select! {
+            joined = warms.join_next() => joined,
+            () = stop.cancelled() => return Copied::Not,
+        };
+        match joined {
+            None => break,
+            Some(Ok(true)) => {}
+            Some(_) => return Copied::Not,
+        }
+    }
+    let (cache, reference) = (Arc::clone(cache), *object);
+    let Ok(target) = file.try_clone() else {
+        return Copied::Not;
+    };
+    let copied = tokio::task::spawn_blocking(move || {
+        let copy = cache.copy_whole(&reference, &target)?;
+        let hashed = match (copy, verify) {
+            (WholeCopy::Copied, true) => Some(hash_file(&target, reference.size)?),
+            _ => None,
+        };
+        Ok::<_, io::Error>((copy, hashed))
+    })
+    .await;
+    match copied {
+        Ok(Ok((WholeCopy::Copied, hashed))) => Copied::Whole(hashed),
+        Ok(Ok((WholeCopy::Failed { chunk }, _))) => {
+            let _ = broker
+                .withdraw(object, chunk.saturating_mul(CHUNK), CHUNK)
+                .await;
+            Copied::Spoiled
+        }
+        Ok(Ok((WholeCopy::NotWhole, _))) => Copied::Not,
+        Ok(Err(_)) | Err(_) => Copied::Spoiled,
+    }
+}
+
+/// The digest of `size` bytes of `file` from its start.
+fn hash_file(file: &File, size: u64) -> io::Result<Sha256> {
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    let mut at = 0u64;
+    while at < size {
+        let want = (size - at).min(buf.len() as u64) as usize;
+        let piece = buf.get_mut(..want).unwrap_or_default();
+        file.read_exact_at(piece, at)?;
+        hasher.update(&*piece);
+        at += want as u64;
+    }
+    Ok(hasher)
 }
 
 #[cfg(test)]

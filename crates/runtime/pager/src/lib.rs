@@ -28,6 +28,7 @@ mod chain;
 mod error;
 mod fault;
 mod fetch;
+mod frames;
 mod geometry;
 #[cfg(target_os = "linux")]
 mod handshake;
@@ -49,7 +50,11 @@ pub use fault::{
     DEFER_WAIT, EVENTS_PER_READ, FaultEnd, FaultSource, HANDSHAKE_WAIT, INLINE_ZERO_FAULTS, Pager,
     PagerParts, PagerSettings,
 };
-pub use fetch::{DataReader, PageFetch};
+pub use fetch::{
+    DataReader, Fetched, LARGEST_WARM, Landed, PageFetch, PlaybackFetch, Warm, error_chain,
+    join_warms,
+};
+pub use frames::{DECODED_FRAMES_PER_GENERATION, GenerationFrames};
 pub use geometry::{GuestRegion, MAX_HANDSHAKE_BYTES, MAX_REGIONS, Regions};
 #[cfg(target_os = "linux")]
 pub use handshake::{Armed, HandshakeSocket, take_over};
@@ -65,12 +70,14 @@ pub use playback::{
     DEFAULT_PLAYBACK_MIB, Playback, WINDOW_PAGES, plan_extents, playback_plan, windows,
 };
 pub use prefault::{
-    FairPermits, NODE_PREFAULT_READS, PREFAULT_READ, Permit, PrefaultLimit, prefault_read,
-    prefault_reads,
+    FairPermits, NODE_PREFAULT_READS, POOL_IDLE, PREFAULT_READ, Permit, PrefaultLimit,
+    PrefaultPool, Prefaulted, prefault_device, prefault_read, prefault_reads,
 };
 pub use reads::{RECORD_SLOTS, ReadRecord, SEGMENT_SLOTS};
 pub use sets::PageSet;
-pub use source::{DeviceKind, DeviceSource, KeyShape, PackedRanges, memory_device_key};
+pub use source::{
+    DeviceKind, DeviceSource, KeyShape, PackedRanges, WaitingSource, memory_device_key,
+};
 pub use span::{DEFAULT_SPAN_PAGES, SLOT_PAGES, Span, SpanSource, plan_span, span_pages};
 pub use succession::{
     CAPTURE_RETRY, CAPTURE_WAIT, JOURNAL_RECORD, MarkRead, ReadingMark, RecordedRegion,

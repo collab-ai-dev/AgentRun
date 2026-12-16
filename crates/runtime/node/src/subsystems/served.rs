@@ -52,6 +52,56 @@ pub(crate) struct PartOpen {
     pub base: Option<PathBuf>,
 }
 
+/// A run's memory backing's open sent, its answer not yet read. A start waits for every open
+/// it sent, whatever else failed: the answer read records the backing in its run, which the
+/// failed start's close then closes, and no device the remote process opened outlives it.
+#[derive(Debug)]
+pub(crate) struct SentMemoryOpen<'a> {
+    runs: &'a ServedRuns,
+    sandbox: SandboxId,
+    generation: ExecutionGeneration,
+    closure: &'a ServedClosure,
+    part: Option<PartOpen>,
+    pending: Box<dyn crate::subsystems::PendingMemory + 'a>,
+    sent: std::time::Instant,
+}
+
+impl SentMemoryOpen<'_> {
+    /// The part this open asked for; none for the whole chain's device.
+    pub(crate) fn part(&self) -> Option<&PartOpen> {
+        self.part.as_ref()
+    }
+
+    /// Reads the open's answer and records the backing in its run. Answers the device's nodes.
+    pub(crate) fn wait(self) -> Result<MemoryNodes, BoxError> {
+        let waited = std::time::Instant::now();
+        let answered = self.pending.wait();
+        let waited_us = u64::try_from(waited.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let open_us = u64::try_from(self.sent.elapsed().as_micros()).unwrap_or(u64::MAX);
+        tracing::debug!(
+            sandbox = %self.sandbox,
+            generation = self.generation.0,
+            part = self.part.is_some(),
+            waited_us,
+            open_us,
+            ok = answered.is_ok(),
+            "a run's memory open answered"
+        );
+        let served = answered?;
+        let nodes = MemoryNodes {
+            node: served.node.clone(),
+            descriptor: served.descriptor,
+            base: served.base,
+        };
+        let mut runs = self.runs.runs.lock();
+        let run = runs.entry((self.sandbox, self.generation.0)).or_default();
+        run.memory = Some((served.backing, served.node, served.hold));
+        run.closure
+            .get_or_insert_with(|| Arc::new(self.closure.clone()));
+        Ok(nodes)
+    }
+}
+
 /// The nodes of a run's memory devices.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct MemoryNodes {
@@ -379,11 +429,30 @@ impl ServedRuns {
         playback: Playback,
         part: Option<&PartOpen>,
     ) -> Result<Option<MemoryNodes>, BoxError> {
+        match self.send_memory(sandbox, generation, closure, playback, part)? {
+            Some(sent) => sent.wait().map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Sends the open of the memory backing of `closure`'s chain for the run of `sandbox` at
+    /// `generation`, as [`ServedRuns::open_memory`] opens it, reading no answer: the remote
+    /// process opens the device while the start lays its disks out, on the same thread, and
+    /// [`SentMemoryOpen::wait`] reads the answer after them. None where the closure serves no
+    /// memory.
+    pub(crate) fn send_memory<'a>(
+        &'a self,
+        sandbox: SandboxId,
+        generation: ExecutionGeneration,
+        closure: &'a ServedClosure,
+        playback: Playback,
+        part: Option<&PartOpen>,
+    ) -> Result<Option<SentMemoryOpen<'a>>, BoxError> {
         let Some(chain) = &closure.memory else {
             return Ok(None);
         };
         self.hold_from_open(sandbox, generation);
-        let served = self.backings.open_memory(MemoryBackingSpec {
+        let pending = self.backings.send_memory(MemoryBackingSpec {
             version: RecordVersion::CURRENT,
             read_admission: None,
             sandbox,
@@ -415,16 +484,15 @@ impl ServedRuns {
             playback_install: None,
             playback_budget_pages: PLAYBACK_BUDGET_PAGES,
         })?;
-        let nodes = MemoryNodes {
-            node: served.node.clone(),
-            descriptor: served.descriptor,
-            base: served.base,
-        };
-        let mut runs = self.runs.lock();
-        let run = runs.entry((sandbox, generation.0)).or_default();
-        run.memory = Some((served.backing, served.node, served.hold));
-        run.closure.get_or_insert_with(|| Arc::new(closure.clone()));
-        Ok(Some(nodes))
+        Ok(Some(SentMemoryOpen {
+            runs: self,
+            sandbox,
+            generation,
+            closure,
+            part: part.cloned(),
+            pending,
+            sent: std::time::Instant::now(),
+        }))
     }
 
     /// Each run that stands on backings, with the closure they serve, whether it maps the

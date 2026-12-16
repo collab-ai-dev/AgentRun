@@ -6,7 +6,7 @@ use agentrun_node_store::WriterUse;
 use agentrun_vmm_driver::Driver;
 use snafu::ResultExt;
 
-use crate::engine::{Access, Engine};
+use crate::engine::{Access, Core, Engine};
 use crate::entry::{Command, check_accepts};
 use crate::error::{EngineError, NotFoundSnafu, Result, StoreSnafu};
 
@@ -44,9 +44,12 @@ impl<D: Driver + 'static> Engine<D> {
 impl<D: Driver + 'static> Engine<D> {
     /// Drops this node's row of `artifact` of `tenant`, which nothing will consume here again,
     /// its checkpoint's files and the export a handoff laid out for it: idempotent, answers
-    /// whether a row went. A checkpoint a row stands on, an archive owes, or a publication still
-    /// works on is refused: the caller's notice raced a consumer. An export that cannot be
-    /// reclaimed now is left to the sweep, which reclaims each export with no row.
+    /// whether a row went. A checkpoint a paused sandbox stands on loses its row alone: its files
+    /// stay with the sandbox until it ends, and the sweep then removes them as nothing names
+    /// them. A checkpoint an archive owes, a publication still works on, an attempt
+    /// holds in custody, a replica holds or a memory encode owes is refused, each by name: the
+    /// caller's notice raced a consumer. An export that cannot be reclaimed now is left to the
+    /// sweep, which reclaims each export with no row.
     pub fn release_artifact(
         &self,
         tenant: agentrun_identity::TenantId,
@@ -67,53 +70,103 @@ impl<D: Driver + 'static> Engine<D> {
         else {
             return Ok(false);
         };
+        drop(row);
+        let (archived, custody, replica, encoding) = core
+            .store
+            .node()
+            .read(|view| {
+                Ok((
+                    !view.archives_of_artifact(&artifact)?.is_empty(),
+                    view.custody_checkpoint(&artifact)?.is_some(),
+                    view.replica_holds(&artifact)?,
+                    view.memory_encode(&artifact)?.is_some(),
+                ))
+            })
+            .context(StoreSnafu)?;
+        let held = [
+            (archived, "an archive"),
+            (publication_owed(core, &artifact)?, "a publication"),
+            (custody, "an attempt's custody"),
+            (replica, "a replica"),
+            (encoding, "a memory encode"),
+        ]
+        .into_iter()
+        .find_map(|(holds, what)| holds.then_some(what));
+        if let Some(what) = held {
+            return Err(EngineError::Unsupported {
+                what: format!("a release of artifact {artifact}: {what} still holds it"),
+                location: snafu::location!(),
+            });
+        }
         let stands = core
             .store
             .live_rows()
             .iter()
             .any(|entry| entry.record.checkpoint() == Some(&artifact));
-        let archived = !core
-            .store
-            .node()
-            .read(|view| view.archives_of_artifact(&artifact))
-            .context(StoreSnafu)?
-            .is_empty();
-        let published = core
-            .store
-            .node()
-            .read(|view| view.publication_intent(&artifact))
-            .context(StoreSnafu)?
-            .is_some_and(|row| {
-                crate::entry::publish::JobPhase::OWED
-                    .contains(&crate::entry::publish::JobPhase::read(&row.phase))
-            });
-        if stands || archived || published {
-            return Err(EngineError::Unsupported {
-                what: format!(
-                    "a release of artifact {artifact}: a row, an archive or a publication still holds it"
-                ),
-                location: snafu::location!(),
-            });
+        if stands {
+            // The row goes; the files stay with the paused sandbox, whose record names them,
+            // until it ends.
+            if let Err(error) = crate::entry::publish::reclaim_export(core, artifact) {
+                tracing::info!(%artifact, %error, "a released artifact's export waits for the sweep");
+            }
+            return drop_record(core, artifact);
         }
-        drop(row);
-        // An export that cannot be reclaimed now is the sweep's once the row is gone.
-        if let Err(error) = crate::entry::publish::reclaim_export(core, artifact) {
-            tracing::info!(%artifact, %error, "a released artifact's export waits for the sweep");
-        }
-        if let Ok(record) = crate::entry::create::load_checkpoint(core, &artifact) {
-            crate::entry::capture::remove_checkpoint(
-                core,
-                agentrun_identity::OperationId::new_create(),
-                std::path::Path::new(&record.directory),
-            )?;
-        }
-        core.store
-            .node()
-            .write(WriterUse::StepRecords, |txn| {
-                txn.delete_metadata(&crate::entry::recorder::recorded_key(artifact))?;
-                txn.delete_metadata(&crate::entry::recorder::image_reads_key(artifact))?;
-                txn.delete_artifact(&artifact)
-            })
-            .context(StoreSnafu)
+        drop_checkpoint(core, artifact)
     }
 }
+
+/// Whether a publication of `artifact` still owes work.
+pub(crate) fn publication_owed<D: Driver + 'static>(
+    core: &Core<D>,
+    artifact: &agentrun_identity::ArtifactId,
+) -> Result<bool> {
+    Ok(core
+        .store
+        .node()
+        .read(|view| view.publication_intent(artifact))
+        .context(StoreSnafu)?
+        .is_some_and(|row| {
+            crate::entry::publish::JobPhase::OWED
+                .contains(&crate::entry::publish::JobPhase::read(&row.phase))
+        }))
+}
+
+/// Drops the checkpoint `artifact` at once: the export a handoff laid out for it, its files and
+/// hold, then its record and the recorder's keys of it. Answers whether a record went. An export
+/// that cannot be reclaimed now is the sweep's once the record is gone.
+pub(crate) fn drop_checkpoint<D: Driver + 'static>(
+    core: &Core<D>,
+    artifact: agentrun_identity::ArtifactId,
+) -> Result<bool> {
+    if let Err(error) = crate::entry::publish::reclaim_export(core, artifact) {
+        tracing::info!(%artifact, %error, "a dropped checkpoint's export waits for the sweep");
+    }
+    if let Ok(record) = crate::entry::create::load_checkpoint(core, &artifact) {
+        crate::entry::capture::remove_checkpoint(
+            core,
+            agentrun_identity::OperationId::new_create(),
+            std::path::Path::new(&record.directory),
+        )?;
+    }
+    drop_record(core, artifact)
+}
+
+/// Drops the record of the checkpoint `artifact` and the recorder's keys of it: answers whether
+/// a record went.
+fn drop_record<D: Driver + 'static>(
+    core: &Core<D>,
+    artifact: agentrun_identity::ArtifactId,
+) -> Result<bool> {
+    core.store
+        .node()
+        .write(WriterUse::StepRecords, |txn| {
+            txn.delete_metadata(&crate::entry::recorder::recorded_key(artifact))?;
+            txn.delete_metadata(&crate::entry::recorder::image_reads_key(artifact))?;
+            txn.delete_artifact(&artifact)
+        })
+        .context(StoreSnafu)
+}
+
+#[cfg(test)]
+#[path = "delete.test.rs"]
+mod tests;

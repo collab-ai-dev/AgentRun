@@ -5,7 +5,7 @@ use agentrun_remote_reads::{Engine, EngineSettings};
 
 use super::{
     DiscoveryRecords, ProcessLock, RemoteUnit, apply_hints, bind_socket, descriptor_need,
-    raise_descriptor_limit, refuse_other_major,
+    raise_descriptor_limit, refuse_other_major, size_descriptor_table,
 };
 use crate::testkit::content;
 
@@ -116,4 +116,21 @@ async fn hints_reach_discovery_until_they_expire() {
     assert_eq!(holders[0].weight, 4);
     assert_eq!(apply_hints(&engine, b"{broken"), 0);
     let _ = Arc::clone(&engine);
+}
+
+#[test]
+fn the_descriptor_table_is_sized_once_for_what_the_process_needs() {
+    // Sizing is idempotent and never takes a descriptor: the table keeps its size.
+    let before = std::fs::File::open("/dev/null").unwrap();
+    raise_descriptor_limit(descriptor_need(0)).unwrap();
+    size_descriptor_table(1024).unwrap();
+    size_descriptor_table(1024).unwrap();
+    let after = std::fs::File::open("/dev/null").unwrap();
+    assert!(
+        std::os::fd::AsRawFd::as_raw_fd(&after) < 1024,
+        "the sizing left no descriptor behind"
+    );
+    drop((before, after));
+    // A need of nothing sizes nothing.
+    size_descriptor_table(0).unwrap();
 }

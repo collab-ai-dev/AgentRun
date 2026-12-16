@@ -67,6 +67,8 @@ pub use storage::{
 pub use values::{Choice, Listen, TextDuration, Transport};
 pub use vmm::{
     ACCOUNT_BASE_MAX, Backend, BootSettings, CaptureWrites, CloudHvSettings, DEFAULT_ACCOUNT_BASE,
-    DEFAULT_ACCOUNT_GROUP, DISK_QUEUES_MAX, FirecrackerSettings, GuestOs, KernelFeatures, PID_MAX,
-    PlatformSettings, RuntimeSettings, VmmAccount, VmmSettings,
+    DEFAULT_ACCOUNT_GROUP, DISK_QUEUES_MAX, FirecrackerSettings, FirmwareSettings, GuestOs,
+    HOST_ARCHITECTURE, KernelFeatures, MACOS_MEMORY_MIB_MAX, MACOS_MEMORY_MIB_MIN, MACOS_VCPUS_MAX,
+    PID_MAX, PlatformSettings, RuntimeSettings, SectorSettings, VmShapeSettings, VmmAccount,
+    VmmSettings,
 };

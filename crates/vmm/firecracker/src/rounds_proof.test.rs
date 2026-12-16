@@ -146,17 +146,12 @@ fn a_harvest_is_taken_again_only_without_writes_and_within_the_windows() {
 #[test]
 fn a_proof_whose_binary_is_missing_fails_and_leaves_no_file() {
     let dir = tempfile::tempdir().unwrap();
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .enable_all()
-        .build()
-        .unwrap();
     let missing = dir.path().join("no-such-binary");
     let kernel = dir.path().join("vmlinux");
     let proof = dir.path().join("rounds");
-    let why = rounds(&missing, &kernel, None, &proof, runtime.handle()).unwrap_err();
+    let why = rounds(&missing, &kernel, None, &proof).unwrap_err();
     assert!(why.contains("did not start"), "{why}");
-    let why = pagemap(&missing, &kernel, None, &proof, runtime.handle()).unwrap_err();
+    let why = pagemap(&missing, &kernel, None, &proof).unwrap_err();
     assert!(why.contains("did not start"), "{why}");
     assert!(!proof.join("round-set").exists());
     assert!(!proof.join("proof.vmstate").exists());

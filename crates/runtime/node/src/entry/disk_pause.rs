@@ -536,8 +536,17 @@ pub(crate) fn cold_boot_vm<D: Driver + 'static>(
     }
     let saved = VmDescription::new(spec)
         .map_err(|error| not_started(EngineError::invalid(error.to_string())))?;
-    // A NIC takes its slot's TAP queue and the hub, lent for the start; the start takes its VMM
-    // process with them, then lays its disks out in that process's chain directory.
+    // A NIC takes a stocked process born holding a slot's TAP queue, with that slot, where the
+    // driver keeps one; else its slot's TAP queue and the hub are lent for the start, and the
+    // start takes its VMM process with them. The disks are laid out in that process's chain
+    // directory.
+    let claimed = crate::entry::admit::claim_pooled(
+        core,
+        &boot.operation,
+        sandbox,
+        generation.0,
+        saved.spec(),
+    );
     let lent = crate::entry::admit::lend_network(
         core,
         &boot.operation,
@@ -560,14 +569,17 @@ pub(crate) fn cold_boot_vm<D: Driver + 'static>(
             }));
         }
     };
-    let process = crate::entry::admit::TakenProcess::take(
-        &core.driver,
-        boot.operation,
-        saved.spec(),
-        &network,
-        boot.deadline,
-    )
-    .map_err(not_started)?;
+    let process = match claimed {
+        Some(process) => process,
+        None => crate::entry::admit::TakenProcess::take(
+            &core.driver,
+            boot.operation,
+            saved.spec(),
+            &network,
+            boot.deadline,
+        )
+        .map_err(not_started)?,
+    };
     let laid = core
         .assembly
         .lay_out_cold_boot(sandbox, generation, boot.directory, &saved, process.id())

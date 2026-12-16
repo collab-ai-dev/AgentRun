@@ -10,7 +10,7 @@ pub(crate) mod condemn;
 pub(crate) mod create;
 pub(crate) mod custody;
 mod death;
-mod delete;
+pub(crate) mod delete;
 pub(crate) mod diagnostics;
 pub(crate) mod disk_pause;
 pub(crate) mod disk_settle;
@@ -23,6 +23,7 @@ pub(crate) mod fork;
 pub(crate) mod handoff;
 pub(crate) mod held;
 pub(crate) mod holding;
+pub(crate) mod home;
 pub(crate) mod hydration;
 mod kill;
 pub(crate) mod maintenance;
@@ -41,6 +42,7 @@ mod reads;
 pub(crate) mod recorder;
 mod register;
 pub(crate) mod registered;
+pub(crate) mod relief;
 pub(crate) mod remote;
 pub(crate) mod replica;
 mod resize;
@@ -107,12 +109,13 @@ pub use reads::{
 };
 pub use register::{
     ConfiguredDrive, GuestBase, GuestKit, RegisterOutcome, TemplateIdentity, TemplateRegistration,
-    check_template_name, configured_registrations, kernel_switcher, read_tools_drive,
-    sentry_boot_line, sentry_of,
+    check_firmware, check_template_name, configured_registrations, kernel_switcher, node_runtime,
+    read_tools_drive, sentry_boot_line, sentry_of,
 };
 pub use registered::{
     PinnedTools, PoolPin, RegisteredRoot, RegisteredTemplate, read_reference, read_registered,
 };
+pub use relief::ReliefReport;
 pub use remote::{ARTIFACT_PLACEHOLDER, CarriedFile, RemoteCheckpoint, RemoteDisk};
 pub use replica::{ReplicaReport, ReplicaStage};
 pub use resume::{ResumeRequest, resume_size};

@@ -93,6 +93,36 @@ pub struct SchedulerSettings {
     /// The fill and publish floors.
     pub fill_floor: usize,
     pub publish_floor: usize,
+    /// How the startup floor follows the origin.
+    pub floor_rules: FloorRules,
+}
+
+/// How the startup floor follows the origin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FloorRules {
+    /// How far back the lowest p10 of the origin's first-byte times is read.
+    pub window: Duration,
+    /// How long a cut floor holds before it may rise again.
+    pub hold: Duration,
+    /// A raise, in percent of the floor (125: by a quarter).
+    pub raise_percent: u32,
+    /// The waiting startup requests, in percent of the floor, from which a held-back start
+    /// raises it.
+    pub queue_percent: u32,
+    /// A cut, in percent of the floor (50: to half).
+    pub cut_percent: u32,
+}
+
+impl Default for FloorRules {
+    fn default() -> Self {
+        FloorRules {
+            window: Duration::from_secs(5),
+            hold: Duration::from_secs(2),
+            raise_percent: 125,
+            queue_percent: 300,
+            cut_percent: 50,
+        }
+    }
 }
 
 impl Default for SchedulerSettings {
@@ -105,6 +135,7 @@ impl Default for SchedulerSettings {
             startup_floor_max: STARTUP_FLOOR_MAX,
             fill_floor: 1,
             publish_floor: 1,
+            floor_rules: FloorRules::default(),
         }
     }
 }
@@ -416,6 +447,13 @@ impl RequestScheduler {
                     }
                     if index == 0 && state.demand_active() {
                         state.startup_held_back = true;
+                        // Held at its floor with budget left: a guest is reading.
+                        let total: usize = state.in_flight.iter().sum();
+                        if state.in_flight[0] >= state.floors[0]
+                            && total < self.inner.settings.background_budget
+                        {
+                            crate::metrics::METRICS.startup_floor_held();
+                        }
                     }
                 }
             }
@@ -482,37 +520,42 @@ impl RequestScheduler {
         floor
     }
 
-    /// Moves the startup floor after `times` (the busiest origin's first-byte times) every
-    /// 200 ms, calling `on_change` with each move so the process logs it. Runs until dropped.
+    /// Moves the startup floor after `times` (the origin's first-byte times) every 200 ms, by
+    /// the settings' [`FloorRules`], calling `on_change` with each move and the p10 and p50 it
+    /// read so the process logs it. Runs until dropped.
     pub async fn follow_origin(
         &self,
         times: &FirstByteTimes,
-        mut on_change: impl FnMut(FloorChange),
+        mut on_change: impl FnMut(FloorChange, Option<Duration>, Option<Duration>),
     ) {
         let settings = self.inner.settings;
         let mut floor = StartupFloor::new(
             self.snapshot().floors[0],
             settings.startup_floor_min,
             settings.startup_floor_max.min(settings.background_budget),
-        );
+        )
+        .with_rules(settings.floor_rules);
         let mut tick = tokio::time::interval(FLOOR_INTERVAL);
         loop {
             tick.tick().await;
             let held = self.take_startup_held_back();
-            let change = floor.tick(
-                Instant::now(),
-                times.quantile(0.1),
-                times.quantile(0.5),
-                held,
-            );
+            let waiting = self.snapshot().waiting[1];
+            let (p10, p50) = (times.quantile(0.1), times.quantile(0.5));
+            let change = floor.tick_with(Instant::now(), p10, p50, held, waiting);
             if let Some(change) = change {
                 let to = match change {
                     FloorChange::Raise { to, .. } | FloorChange::Cut { to, .. } => to,
                 };
                 self.set_startup_floor(to);
-                on_change(change);
+                on_change(change, p10, p50);
             }
         }
+    }
+
+    /// Counts a background request a guest came to join while it still waited for its place:
+    /// it starts as demand, a promotion as one promoted in flight is.
+    pub fn promoted_waiting(&self) {
+        self.inner.state.lock().promoted += 1;
     }
 
     /// Whether a waiting startup request was held back while a guest read since the last call.
@@ -677,14 +720,16 @@ pub enum FloorChange {
 }
 
 /// The startup floor following the origin: every interval it reads the p10 and p50 of the
-/// busiest origin's times to a first byte, and moves the floor only where it held a waiting
-/// startup request back while a guest read: a cut to 50 % where the p50 is past 300 % of the
-/// lowest p10 within 5 s, held for 2 s; otherwise a raise by 25 %.
+/// origin's times to a first byte, and moves the floor only where it held a waiting startup
+/// request back while a guest read: a cut (to 50 %) where the p50 is past three times the lowest
+/// p10 within the window (5 s), held (2 s); otherwise a raise (by 25 %) where the startup
+/// requests waiting reach the queue share of the floor (300 %).
 #[derive(Debug)]
 pub struct StartupFloor {
     floor: usize,
     min: usize,
     max: usize,
+    rules: FloorRules,
     held_until: Option<Instant>,
     p10s: VecDeque<(Instant, Duration)>,
 }
@@ -696,9 +741,16 @@ impl StartupFloor {
             floor: floor.clamp(min, max),
             min,
             max,
+            rules: FloorRules::default(),
             held_until: None,
             p10s: VecDeque::new(),
         }
+    }
+
+    /// The same floor moving by `rules`.
+    pub fn with_rules(mut self, rules: FloorRules) -> Self {
+        self.rules = rules;
+        self
     }
 
     /// The floor now.
@@ -706,7 +758,7 @@ impl StartupFloor {
         self.floor
     }
 
-    /// One tick at `now`.
+    /// One tick at `now`, with as many startup requests waiting as any raise needs.
     pub fn tick(
         &mut self,
         now: Instant,
@@ -714,13 +766,26 @@ impl StartupFloor {
         p50: Option<Duration>,
         held_back: bool,
     ) -> Option<FloorChange> {
+        self.tick_with(now, p10, p50, held_back, usize::MAX)
+    }
+
+    /// One tick at `now`, `waiting` startup requests waiting for a place.
+    pub fn tick_with(
+        &mut self,
+        now: Instant,
+        p10: Option<Duration>,
+        p50: Option<Duration>,
+        held_back: bool,
+        waiting: usize,
+    ) -> Option<FloorChange> {
         if let Some(p10) = p10 {
             self.p10s.push_back((now, p10));
         }
+        let window = self.rules.window;
         while self
             .p10s
             .front()
-            .is_some_and(|(at, _)| now.saturating_duration_since(*at) > Duration::from_secs(5))
+            .is_some_and(|(at, _)| now.saturating_duration_since(*at) > window)
         {
             self.p10s.pop_front();
         }
@@ -732,8 +797,9 @@ impl StartupFloor {
         if let (Some(p50), Some(lowest)) = (p50, lowest)
             && p50 > lowest * 3
         {
-            self.floor = (from / 2).max(self.min);
-            self.held_until = Some(now + Duration::from_secs(2));
+            let cut = from.saturating_mul(self.rules.cut_percent as usize) / 100;
+            self.floor = cut.clamp(self.min, self.max);
+            self.held_until = Some(now + self.rules.hold);
             return (self.floor != from).then_some(FloorChange::Cut {
                 from,
                 to: self.floor,
@@ -743,7 +809,15 @@ impl StartupFloor {
             return None;
         }
         self.held_until = None;
-        self.floor = (from + from.div_ceil(4)).clamp(self.min, self.max);
+        let queue = from.saturating_mul(self.rules.queue_percent as usize) / 100;
+        if waiting < queue {
+            return None;
+        }
+        let raised = from
+            .saturating_mul(self.rules.raise_percent as usize)
+            .div_ceil(100)
+            .max(from.saturating_add(1));
+        self.floor = raised.clamp(self.min, self.max);
         (self.floor != from).then_some(FloorChange::Raise {
             from,
             to: self.floor,

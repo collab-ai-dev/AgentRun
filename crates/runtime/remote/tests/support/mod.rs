@@ -243,6 +243,8 @@ pub async fn start(
             inventory_roots: Vec::new(),
             measured: Vec::new(),
             measure_every: Duration::from_secs(5),
+            decoded: None,
+            floor: None,
         },
         listener,
         || {},

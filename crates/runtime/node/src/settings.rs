@@ -27,6 +27,24 @@ pub struct LaneBounds {
     pub background: usize,
 }
 
+impl LaneBounds {
+    /// The places of each lane `node`'s `[node.lanes]` gives on a host of `cpus` CPUs: the one
+    /// resolver of the lanes, which the engine and the spawn block's size both read.
+    pub fn of(node: &agentrun_node_config::NodeSettings, cpus: u32) -> Self {
+        LaneBounds {
+            reads: count(node.lanes.reads),
+            mutations: count(node.lanes.mutations),
+            starts: count(node.starts_lane(cpus)),
+            background: count(node.lanes.background),
+        }
+    }
+
+    /// The places of every lane together.
+    pub fn total(&self) -> usize {
+        self.reads + self.mutations + self.starts + self.background
+    }
+}
+
 impl Default for LaneBounds {
     fn default() -> Self {
         LaneBounds {
@@ -120,8 +138,8 @@ pub struct EngineSettings {
     pub launch_release_workers: usize,
     /// The bound of a resize.
     pub resize_bound: Duration,
-    /// How long a kill waits for its VMM's exit after `SIGKILL` before it ends the run
-    /// logically and leaves the VMM's handle to its exit.
+    /// How long after its `SIGKILL` a killed VMM's exit may come before it is logged: a kill
+    /// waits for no exit, and ends the run logically while the VMM's exit releases its handle.
     pub kill_exit_bound: Duration,
     /// The bound of a capture's hook where the request names none.
     pub hook_bound: Duration,
@@ -366,12 +384,7 @@ impl EngineSettings {
         if let Some(marks) = control.network.native.mark_range() {
             settings.native_marks = marks;
         }
-        settings.lanes = LaneBounds {
-            reads: count(node.lanes.reads),
-            mutations: count(node.lanes.mutations),
-            starts: count(node.starts_lane(cpus)),
-            background: count(node.lanes.background),
-        };
+        settings.lanes = LaneBounds::of(node, cpus);
         settings.terminal_retention = Duration::from_secs(lifecycle.terminal_retention_secs);
         settings.sweep_interval = Duration::from_secs(lifecycle.sweep_interval_secs);
         settings.agent_probe_period = Duration::from_secs(lifecycle.agent_probe_period_secs);

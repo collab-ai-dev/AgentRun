@@ -20,12 +20,16 @@ use agentrun_telemetry::FailureTracker;
 use agentrun_vmm_driver::discovery::{
     HostView, PoolLeftover, parse_start_ticks, parse_status_uid, remove_run_dir,
 };
-use agentrun_vmm_driver::jail::account::{AccountConfig, VmmAccount};
+use agentrun_vmm_driver::jail::account::{AccountConfig, VmmAccount, share_file};
 use agentrun_vmm_driver::jail::capture_dir::{self, CAPTURE_DIR};
-use agentrun_vmm_driver::jail::cgroup::{CgroupLeaf, CgroupTree, CpuShare, LeafPool, cpu_max};
+use agentrun_vmm_driver::jail::cgroup::{
+    CgroupLeaf, CgroupTree, CpuShare, LeafKeeper, cpu_max, left_by_others,
+};
 use agentrun_vmm_driver::jail::ruleset::{RulesetInputs, RulesetPlan, negotiate};
 use agentrun_vmm_driver::jail::run_dir::{API_SOCKET, RunDir, VMS_DIR};
-use agentrun_vmm_driver::pool::{BuildOutcome, PoolConfig, PoolMarker, ProcessPool, Take};
+use agentrun_vmm_driver::pool::{
+    BuildOutcome, HotPace, PoolConfig, PoolMarker, ProcessPool, Reservation, Take,
+};
 use agentrun_vmm_driver::spawn::{SpawnDiagnostics, spawn_wait_error, wait_for_api_socket};
 use agentrun_vmm_driver::{DriverError, ExitSignal, ExitWatch, FileIdentity, VmUsage};
 use agentrun_vmm_ir::{JailNetwork, JailShape, OwnerManifest};
@@ -33,7 +37,7 @@ use parking_lot::Mutex;
 use tokio::runtime::Handle;
 
 use crate::process::{Adopted, LaunchRequest, Launched, VmmHost, VmmProcess};
-use crate::spawn::{SpawnBlock, SpawnInputs, SpawnPlan, execute};
+use crate::spawn::{SpawnBlock, SpawnInputs, execute};
 
 /// How long a refill pass sleeps when it has nothing to build.
 const REFILL_IDLE: Duration = Duration::from_millis(20);
@@ -63,6 +67,8 @@ pub struct NodeHostConfig {
     pub stock: Vec<JailShape>,
     /// The threads that can spawn at once.
     pub spawn_threads: usize,
+    /// The empty leaves kept ready for inline spawns (`pool.process.ready_leaves`).
+    pub ready_leaves: usize,
     /// The wait for a new process's socket.
     pub api_ready: Duration,
     /// Whether the node runs as user 0 and gives lent files to VMM accounts.
@@ -250,14 +256,19 @@ pub struct NodeHost {
     runtime: Handle,
     block: SpawnBlock,
     pool: Mutex<ProcessPool<Launched>>,
-    leaves: Mutex<LeafPool<CgroupLeaf>>,
+    /// The ready leaves and the retired ones, kept on a thread of their own (`fc-leaves`).
+    leaves: Arc<LeafKeeper<CgroupLeaf>>,
     start: u64,
-    sequence: AtomicU64,
+    sequence: Arc<AtomicU64>,
     view: ProcView,
-    refill: Mutex<Option<JoinHandle<()>>>,
+    /// The refill's workers: each plans, builds and settles one unit at a time.
+    refill: Mutex<Vec<JoinHandle<()>>>,
     stopping: Arc<AtomicBool>,
     me: Weak<NodeHost>,
     failures: FailureTracker,
+    /// Where the jailed partitions' refill takes the network slots their processes are born
+    /// holding; none until the node names it (a jailed build then waits).
+    slots: std::sync::RwLock<Option<Arc<dyn agentrun_vmm_driver::SlotSource>>>,
 }
 
 impl NodeHost {
@@ -272,39 +283,106 @@ impl NodeHost {
             })?,
         };
         negotiate(config.landlock_abi)?;
-        let pool = ProcessPool::new(config.pool, &config.stock, Instant::now())?;
+        let mut pool = ProcessPool::new(config.pool, &config.stock, Instant::now())?;
+        // A pooled build takes no lock a start waits on (a jailed one takes its jail ready-made
+        // from the slot stock, which paces its own builds): it shares only the CPUs.
+        pool.pace_hot_work(HotPace::FreeCpus(
+            std::thread::available_parallelism().map_or(1, std::num::NonZero::get),
+        ));
         let epoch = ProcessEpoch::new_v7();
         let mut start = [0u8; 8];
         start.copy_from_slice(&epoch.as_bytes()[8..]);
+        let start = u64::from_be_bytes(start);
+        let sequence = Arc::new(AtomicU64::new(1));
+        let leaves = {
+            let sequence = Arc::clone(&sequence);
+            let cgroups = config.cgroups.clone();
+            // A ready leaf is named by the backend ID minted when it is made, and is plain.
+            LeafKeeper::new(
+                config.ready_leaves,
+                Box::new(move || {
+                    let id = mint_id(&sequence, start).map_err(io::Error::other)?;
+                    let leaf = cgroups.leaf(id);
+                    make_leaf(&leaf, false)?;
+                    Ok((id, leaf))
+                }),
+                Box::new(remove_leaf_once),
+            )
+        };
         Ok(Arc::new_cyclic(|me| NodeHost {
             me: me.clone(),
             config,
             runtime,
             block,
             pool: Mutex::new(pool),
-            leaves: Mutex::new(LeafPool::new(0)),
-            start: u64::from_be_bytes(start),
-            sequence: AtomicU64::new(1),
+            leaves,
+            start,
+            sequence,
             view: ProcView,
-            refill: Mutex::new(None),
+            refill: Mutex::new(Vec::new()),
             stopping: Arc::new(AtomicBool::new(false)),
             failures: FailureTracker::new("the VMM stock's refill", Duration::from_secs(30)),
+            slots: std::sync::RwLock::new(None),
         }))
     }
 
     fn mint(&self) -> Result<BackendId, DriverError> {
-        let sequence = self.sequence.fetch_add(1, Ordering::SeqCst);
-        BackendId::new(BackendKind::Firecracker, self.start, sequence)
-            .map_err(|error| DriverError::unsupported("a backend ID", error.to_string()))
+        mint_id(&self.sequence, self.start)
     }
 
-    /// Spawns one process of a shape, with these TAP queues, and waits for its socket.
+    /// A ready leaf for an inline spawn and the backend ID it is named by; none where the
+    /// stock is empty (the spawn makes its own).
+    pub fn ready_leaf(&self) -> Option<(BackendId, CgroupLeaf)> {
+        self.leaves.take()
+    }
+
+    /// The ready leaves.
+    pub fn ready_leaves(&self) -> usize {
+        self.leaves.ready()
+    }
+
+    /// The leaves waiting for removal.
+    pub fn retired_leaves(&self) -> usize {
+        self.leaves.retired()
+    }
+
+    /// One pass of the leaf keeper on the calling thread: at most one removal, then at most one
+    /// make.
+    pub fn leaf_pass(&self) -> bool {
+        self.leaves.run_pass()
+    }
+
+    /// Retires the leaves another start of this backend left that no run directory names:
+    /// recovery has removed the run directories of gone VMMs by now, and discovery adopts the
+    /// rest.
+    fn retire_leftover_leaves(&self) {
+        let names = match self.config.cgroups.leaf_names() {
+            Ok(names) => names,
+            Err(error) => {
+                tracing::warn!(%error, "the leaves a previous process left cannot be listed");
+                return;
+            }
+        };
+        let left = left_by_others(&names, BackendKind::Firecracker, self.start, |id| {
+            RunDir::new(&self.config.system_dir, id).path().exists()
+        });
+        self.leaves.retire_left(
+            left.into_iter()
+                .map(|id| self.config.cgroups.leaf(id))
+                .collect(),
+        );
+    }
+
+    /// Spawns one process of a shape, with these TAP queues, and waits for its socket. An
+    /// inline spawn takes a ready leaf and its backend ID where the stock has one (`inline`);
+    /// a refill's build mints its own ID and makes its own leaf.
     fn spawn(
         &self,
         shape: JailShape,
         taps: &[BorrowedFd<'_>],
         chain_dir: Option<&Path>,
         deadline: Instant,
+        inline: bool,
     ) -> Result<Launched, DriverError> {
         let not_applied = |what: &str, error: io::Error| {
             DriverError::io(
@@ -313,22 +391,31 @@ impl NodeHost {
                 io::Error::new(error.kind(), format!("{what}: {error}")),
             )
         };
-        let backend_id = self.mint()?;
+        let ready = if inline { self.ready_leaf() } else { None };
+        let ready_leaf = ready.is_some();
+        let (backend_id, leaf) = match ready {
+            Some(ready) => ready,
+            None => {
+                let backend_id = self.mint()?;
+                (backend_id, self.config.cgroups.leaf(backend_id))
+            }
+        };
         let run_dir = RunDir::new(&self.config.system_dir, backend_id);
-        let leaf = self.config.cgroups.leaf(backend_id);
         // A process made for no start's own chain directory gets `vms/<backend id>` of every
         // delta root, made here: a start that takes it lays its disks out in one of them.
         let own_dirs = match chain_dir {
             Some(_) => Vec::new(),
             None => own_delta_dirs(&self.config.delta_roots, backend_id),
         };
+        // A failed spawn's leaf is retired, never reused: a killed process whose exit was not
+        // seen gives it 5 s to empty.
         let undo = |process: Option<&dyn VmmProcess>| {
-            if let Some(process) = process {
+            let killed = process.is_some_and(|process| {
                 let _ = process.kill();
-                process.exit().wait(Duration::from_secs(2));
-            }
+                process.exit().wait(Duration::from_secs(2)).is_none()
+            });
             let _ = run_dir.remove();
-            remove_leaf(&leaf);
+            self.leaves.retire(leaf.clone(), killed);
             for dir in &own_dirs {
                 remove_chain_dir(dir);
             }
@@ -340,7 +427,18 @@ impl NodeHost {
             undo(None);
             return Err(not_applied("make the VMM's own directories", error));
         }
-        if let Err(error) = make_leaf(&leaf, shape.resizable) {
+        // A ready leaf is plain: a resizable VM's adds its threaded `vcpus` child before the
+        // VMM is in it.
+        let made = if ready_leaf {
+            if shape.resizable {
+                make_vcpus(&leaf)
+            } else {
+                Ok(())
+            }
+        } else {
+            make_leaf(&leaf, shape.resizable)
+        };
+        if let Err(error) = made {
             undo(None);
             return Err(not_applied("make the cgroup leaf", error));
         }
@@ -382,7 +480,7 @@ impl NodeHost {
                 .block
                 .give(&gives, deadline)
                 .map_err(|error| not_applied("lease spawn slots", error))?;
-            let plan = SpawnPlan::new(SpawnInputs {
+            let plan = SpawnInputs {
                 binary: self.config.binary.clone(),
                 backend_id,
                 run_dir: &run_dir,
@@ -395,7 +493,8 @@ impl NodeHost {
                 tap_queues: taps.len(),
                 vcpu_cgroup: vcpus.is_some(),
                 direct_io: self.config.direct_io,
-            })?;
+            }
+            .plan()?;
             let spawned = execute(&plan).map_err(|error| not_applied("spawn", error))?;
             drop(given);
             Ok::<_, DriverError>(spawned)
@@ -451,13 +550,20 @@ impl NodeHost {
             pooled: false,
             oom_score_adj: 0,
             own_dirs,
+            slot: None,
         })
     }
 
     /// Builds one stocked process and marks its run directory.
-    fn build(&self, shape: JailShape) -> Result<Launched, DriverError> {
+    fn build(
+        &self,
+        shape: JailShape,
+        slot: Option<&agentrun_vmm_driver::PooledSlot>,
+    ) -> Result<Launched, DriverError> {
         let deadline = Instant::now() + self.config.api_ready;
-        let mut launched = self.spawn(shape, &[], None, deadline)?;
+        let taps: Vec<BorrowedFd<'_>> = slot.iter().map(|slot| slot.queue.as_fd()).collect();
+        let mut launched = self.spawn(shape, &taps, None, deadline, false)?;
+        launched.slot = slot.map(|slot| slot.token);
         let marker = PoolMarker {
             pid: launched.process.pid(),
             start_ticks: launched.process.start_ticks(),
@@ -467,7 +573,7 @@ impl NodeHost {
             .map_err(io::Error::other)
             .and_then(|bytes| fs::write(launched.run_dir.pool_marker(), bytes));
         if let Err(error) = written {
-            end_units(vec![launched]);
+            self.end_units(vec![launched]);
             return Err(DriverError::io(
                 "the stock's marker",
                 Disposition::NotApplied,
@@ -478,88 +584,132 @@ impl NodeHost {
         Ok(launched)
     }
 
-    /// One pass of the refill: builds what the stock lacks, ends what is past its target, and
-    /// removes at most one retired leaf.
-    pub fn refill_pass(&self) -> bool {
-        let now = Instant::now();
-        let reservations = self.pool.lock().plan_builds(now);
-        let built = !reservations.is_empty();
-        if built {
-            let outcomes: Vec<_> = std::thread::scope(|scope| {
-                let handles: Vec<_> = reservations
-                    .into_iter()
-                    .map(|reservation| {
-                        scope.spawn(move || {
-                            let started = Instant::now();
-                            let outcome = self.build(reservation.shape());
-                            (reservation, outcome, started.elapsed())
-                        })
-                    })
-                    .collect();
-                handles.into_iter().filter_map(|h| h.join().ok()).collect()
-            });
-            let mut ended = Vec::new();
-            for (reservation, outcome, took) in outcomes {
-                let outcome = match outcome {
-                    Ok(slot) => {
-                        self.failures.success();
-                        BuildOutcome::Built { slot, took }
-                    }
-                    Err(error) => {
-                        self.failures.failure(&error);
-                        BuildOutcome::Failed
-                    }
-                };
-                if let Some(unit) = self
-                    .pool
-                    .lock()
-                    .settle(reservation, outcome, Instant::now())
-                {
-                    ended.push(unit);
+    /// One unit of the refill: plans one build, builds it and settles it. False where nothing
+    /// is to build now.
+    pub fn refill_one(&self) -> bool {
+        let Some(reservation) = self.pool.lock().plan_build(Instant::now()) else {
+            return false;
+        };
+        self.build_and_settle(reservation);
+        true
+    }
+
+    fn build_and_settle(&self, reservation: Reservation) {
+        let started = Instant::now();
+        let shape = reservation.shape();
+        // A jailed process is born holding a ready slot's TAP queue; with none ready its
+        // partition backs off and looks again, and nothing is reported as a failure.
+        let network = if shape.network == JailNetwork::Jailed {
+            match self.slot_source().and_then(|source| source.take_ready()) {
+                Some(slot) => Some(slot),
+                None => {
+                    self.pool
+                        .lock()
+                        .settle(reservation, BuildOutcome::Deferred, Instant::now());
+                    return;
                 }
             }
-            end_units(ended);
+        } else {
+            None
+        };
+        let outcome = match self.build(shape, network.as_ref()) {
+            Ok(slot) => {
+                self.failures.success();
+                BuildOutcome::Built {
+                    slot,
+                    took: started.elapsed(),
+                }
+            }
+            Err(error) => {
+                self.failures.failure(&error);
+                if let Some(slot) = &network {
+                    self.slot_returned(slot.token);
+                }
+                BuildOutcome::Failed
+            }
+        };
+        // The process holds its own copy of the queue now.
+        drop(network);
+        let back = self
+            .pool
+            .lock()
+            .settle(reservation, outcome, Instant::now());
+        if let Some(unit) = back {
+            self.end_units(vec![unit]);
         }
+    }
+
+    /// The refill's housekeeping: ends what is past its target. The leaves are the keeper's.
+    pub fn keep_house(&self) {
         let surplus = self.pool.lock().tick(Instant::now());
-        end_units(surplus);
-        let pass = self.leaves.lock().pass(Instant::now());
-        if let Some(leaf) = pass.remove {
-            let removed = remove_leaf_once(&leaf);
-            let mut leaves = self.leaves.lock();
-            match removed {
-                Ok(()) => leaves.removed(&leaf),
-                Err(_) => leaves.removal_failed(&leaf, Instant::now()),
+        self.end_units(surplus);
+    }
+
+    /// Ends units together: every `SIGKILL` first, then every wait, since processes with a KVM
+    /// VM exit only once the kernel has torn their VMs down and processes killed together share
+    /// that wait. Each unit's run directory goes with it, and its leaf is retired.
+    fn end_units(&self, units: Vec<Launched>) {
+        for unit in &units {
+            let _ = unit.process.kill();
+        }
+        for unit in units {
+            let exited = unit.process.exit().wait(Duration::from_secs(2)).is_some();
+            let _ = unit.run_dir.remove();
+            self.leaves.retire(unit.leaf.clone(), !exited);
+            for dir in &unit.own_dirs {
+                remove_chain_dir(dir);
+            }
+            // A pooled process killed with no VM sent nothing on its queue: its slot goes back
+            // to the stock at its kill.
+            if let Some(token) = unit.slot {
+                self.slot_returned(token);
             }
         }
+    }
+
+    /// The source of the jailed partitions' slots, where the node named one.
+    fn slot_source(&self) -> Option<Arc<dyn agentrun_vmm_driver::SlotSource>> {
+        self.slots
+            .read()
+            .ok()
+            .and_then(|source| source.as_ref().map(Arc::clone))
+    }
+
+    /// One pass of the refill: builds what the stock lacks now, each build settled as it ends,
+    /// then keeps house and runs one pass of the leaf keeper.
+    pub fn refill_pass(&self) -> bool {
+        let reservations = self.pool.lock().plan_builds(Instant::now());
+        let built = !reservations.is_empty();
+        std::thread::scope(|scope| {
+            for reservation in reservations {
+                scope.spawn(move || self.build_and_settle(reservation));
+            }
+        });
+        self.keep_house();
+        self.leaves.run_pass();
         built
     }
 
     /// Ends the stock and stops the refill.
     pub fn shutdown(&self) {
         self.stopping.store(true, Ordering::Relaxed);
-        if let Some(handle) = self.refill.lock().take() {
+        let workers = std::mem::take(&mut *self.refill.lock());
+        for handle in workers {
             let _ = handle.join();
         }
         let units = self.pool.lock().drain();
-        end_units(units);
+        self.end_units(units);
+        // The keeper stops after the stock ended, then removes what it holds.
+        self.leaves.stop();
+        self.leaves.drain();
     }
 }
 
-/// Ends units together: every `SIGKILL` first, then every wait, since processes with a KVM VM
-/// exit only once the kernel has torn their VMs down and processes killed together share that
-/// wait. Each unit's run directory and leaf go with it.
-fn end_units(units: Vec<Launched>) {
-    for unit in &units {
-        let _ = unit.process.kill();
-    }
-    for unit in units {
-        unit.process.exit().wait(Duration::from_secs(2));
-        let _ = unit.run_dir.remove();
-        remove_leaf(&unit.leaf);
-        for dir in &unit.own_dirs {
-            remove_chain_dir(dir);
-        }
-    }
+/// The backend ID of the next VMM of the start `start`.
+fn mint_id(sequence: &AtomicU64, start: u64) -> Result<BackendId, DriverError> {
+    let sequence = sequence.fetch_add(1, Ordering::SeqCst);
+    BackendId::new(BackendKind::Firecracker, start, sequence)
+        .map_err(|error| DriverError::unsupported("a backend ID", error.to_string()))
 }
 
 /// The directories of its own a VMM spawned before its VM is known gets: `vms/<backend id>` of
@@ -622,6 +772,18 @@ fn make_leaf(leaf: &CgroupLeaf, resizable: bool) -> io::Result<()> {
     }
 }
 
+fn make_vcpus(leaf: &CgroupLeaf) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        leaf.make_vcpus()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = leaf;
+        Err(unsupported_io())
+    }
+}
+
 fn remove_leaf_once(leaf: &CgroupLeaf) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
@@ -632,10 +794,6 @@ fn remove_leaf_once(leaf: &CgroupLeaf) -> io::Result<()> {
         let _ = leaf;
         Ok(())
     }
-}
-
-fn remove_leaf(leaf: &CgroupLeaf) {
-    let _ = remove_leaf_once(leaf);
 }
 
 fn kill_pidfd(pidfd: &OwnedFd) {
@@ -686,11 +844,12 @@ impl VmmHost for NodeHost {
                     slot.pooled = true;
                     return Ok(slot);
                 }
-                end_units(vec![slot]);
+                self.end_units(vec![slot]);
             }
-        } else {
+        } else if !(request.shape.network == JailNetwork::Jailed && self.slot_source().is_some()) {
             // A start the stock cannot serve (TAP queues, a jailed shape, a chain directory of
-            // its own) is a miss of its shape all the same.
+            // its own) is a miss of its shape all the same; a jailed start's claim of a pooled
+            // process counted its miss already.
             self.pool.lock().unserved(request.shape);
         }
         self.spawn(
@@ -698,6 +857,7 @@ impl VmmHost for NodeHost {
             &request.tap_queues,
             request.chain_dir.as_deref(),
             request.deadline,
+            true,
         )
     }
 
@@ -789,18 +949,21 @@ impl VmmHost for NodeHost {
     }
 
     fn share(&self, path: &Path) -> io::Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-        if self.config.change_owners {
-            std::os::unix::fs::lchown(path, None, Some(self.config.account.group_gid))?;
-        }
         // The group reads it; the owner writes it only where it wrote it before: a sealed file
-        // stays without a write bit, which marks it as one that never changes.
-        let owner_writes = fs::metadata(path)?.permissions().mode() & 0o200;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o440 | owner_writes))
+        // stays without a write bit, which marks it as one that never changes. A file of the
+        // group with that mode already (an earlier restore shared it) is left as it is.
+        let group = self
+            .config
+            .change_owners
+            .then_some(self.config.account.group_gid);
+        share_file(path, group, |path, group| {
+            std::os::unix::fs::lchown(path, None, Some(group))
+        })
+        .map(|_| ())
     }
 
     fn retire(&self, leaf: CgroupLeaf, killed: bool) {
-        self.leaves.lock().retire(leaf, Instant::now(), killed);
+        self.leaves.retire(leaf, killed);
     }
 
     fn reclaim(&self, leftovers: &[PoolLeftover]) -> Result<usize, DriverError> {
@@ -832,30 +995,76 @@ impl VmmHost for NodeHost {
         self.pool.lock().end_hot_work(Instant::now());
     }
 
+    fn end_stock(&self) {
+        self.shutdown();
+    }
+
+    fn set_slot_source(&self, source: Arc<dyn agentrun_vmm_driver::SlotSource>) {
+        if let Ok(mut slots) = self.slots.write() {
+            *slots = Some(source);
+        }
+    }
+
+    fn claim_jailed(&self, shape: JailShape) -> Option<Launched> {
+        if shape.network != JailNetwork::Jailed {
+            return None;
+        }
+        let Take::Slot(mut unit) = self.pool.lock().take(shape, Instant::now()) else {
+            return None;
+        };
+        if unit.process.exit().status().is_some() {
+            self.end_units(vec![unit]);
+            return None;
+        }
+        let _ = fs::remove_file(unit.run_dir.pool_marker());
+        unit.pooled = true;
+        Some(unit)
+    }
+
+    fn slot_returned(&self, token: u64) {
+        if let Some(source) = self.slot_source() {
+            source.returned(token);
+        }
+    }
+
     fn start_refill(&self) -> Result<(), DriverError> {
         let mut refill = self.refill.lock();
-        if refill.is_some() {
+        if !refill.is_empty() {
             return Ok(());
         }
-        let Some(worker) = self.me.upgrade() else {
-            return Err(DriverError::unsupported(
-                "start_pool_refill",
-                "the host is being dropped",
-            ));
-        };
-        let handle = std::thread::Builder::new()
-            .name("fc-stock".into())
-            .spawn(move || {
-                while !worker.stopping.load(Ordering::Relaxed) {
-                    if !worker.refill_pass() {
-                        std::thread::sleep(REFILL_IDLE);
+        // Recovery's inventory has removed the run directories of gone VMMs: what another
+        // start left with none is retired, and the keeper starts before the refill's workers.
+        self.retire_leftover_leaves();
+        self.leaves.start("fc-leaves").map_err(|error| {
+            DriverError::io("start_pool_refill", Disposition::NotApplied, error)
+        })?;
+        // `refill_concurrency` workers, each planning, building and settling one unit, so no
+        // slow build holds up the others; the first keeps house.
+        let workers = self.config.pool.refill_concurrency.max(1);
+        for index in 0..workers {
+            let Some(worker) = self.me.upgrade() else {
+                return Err(DriverError::unsupported(
+                    "start_pool_refill",
+                    "the host is being dropped",
+                ));
+            };
+            let handle = std::thread::Builder::new()
+                .name(format!("fc-stock-{index}"))
+                .spawn(move || {
+                    while !worker.stopping.load(Ordering::Relaxed) {
+                        if index == 0 {
+                            worker.keep_house();
+                        }
+                        if !worker.refill_one() {
+                            std::thread::sleep(REFILL_IDLE);
+                        }
                     }
-                }
-            })
-            .map_err(|error| {
-                DriverError::io("start_pool_refill", Disposition::NotApplied, error)
-            })?;
-        *refill = Some(handle);
+                })
+                .map_err(|error| {
+                    DriverError::io("start_pool_refill", Disposition::NotApplied, error)
+                })?;
+            refill.push(handle);
+        }
         Ok(())
     }
 }

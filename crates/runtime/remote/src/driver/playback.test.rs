@@ -2,7 +2,7 @@ use std::io::Write;
 use std::sync::Arc;
 
 use agentrun_artifact_format::{MemoryChainDocument, PageRun};
-use agentrun_pager::{FairPermits, PrefaultLimit};
+use agentrun_pager::{PrefaultLimit, PrefaultPool};
 use agentrun_remote_reads::{CompleteDirectory, Naming};
 
 use super::{order, plan, prefault, reads};
@@ -102,12 +102,13 @@ fn a_prefault_reads_every_range_of_its_plan() {
     let mut device = tempfile::NamedTempFile::new().unwrap();
     device.write_all(&vec![7u8; 4 << 20]).unwrap();
     let ranges: Vec<_> = (0..4u64).map(|i| i << 20..(i + 1) << 20).collect();
-    let node = FairPermits::new(2);
-    let prefaulted = prefault(device.as_file(), &ranges, limit(3), &node);
+    let pool = PrefaultPool::new(2, std::time::Duration::from_secs(2));
+    let device = Arc::new(device.reopen().unwrap());
+    let prefaulted = prefault(&device, &ranges, limit(3), &pool, None);
     assert!(prefaulted.failed.is_none());
     assert_eq!(prefaulted.reads, 4);
     assert_eq!(prefaulted.bytes, 4 << 20);
-    assert_eq!(node.in_use(), 0, "every permit is given back");
+    assert!(pool.threads() <= 2, "the node's pool bounds the threads");
 }
 
 #[test]
@@ -116,7 +117,55 @@ fn a_prefault_stops_at_a_read_that_fails() {
     device.write_all(&[1u8; 8192]).unwrap();
     // The second range lies past the device's end.
     let ranges = vec![0..4096, 1 << 20..(1 << 20) + 4096];
-    let prefaulted = prefault(device.as_file(), &ranges, limit(1), &FairPermits::new(1));
+    let pool = PrefaultPool::new(1, std::time::Duration::from_secs(2));
+    let device = Arc::new(device.reopen().unwrap());
+    let prefaulted = prefault(&device, &ranges, limit(1), &pool, None);
     assert!(prefaulted.failed.is_some());
     assert_eq!(prefaulted.reads, 1);
+}
+
+#[test]
+fn a_prefault_reads_a_read_once_it_has_landed() {
+    let mut device = tempfile::NamedTempFile::new().unwrap();
+    device.write_all(&vec![7u8; 2 << 20]).unwrap();
+    let ranges: Vec<_> = (0..2u64).map(|i| i << 20..(i + 1) << 20).collect();
+    let warms = vec![
+        agentrun_pager::Warm {
+            generation: 0,
+            range: 0..1 << 20,
+            reads: vec![0],
+        },
+        agentrun_pager::Warm {
+            generation: 0,
+            range: 1 << 20..2 << 20,
+            reads: vec![1],
+        },
+    ];
+    let landed = agentrun_pager::Landed::new(2, &warms);
+    let pool = PrefaultPool::new(2, std::time::Duration::from_secs(2));
+    let device = Arc::new(device.reopen().unwrap());
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let prefaulting = scope.spawn(|| {
+            let prefaulted = prefault(&device, &ranges, limit(2), &pool, Some(&landed));
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
+            prefaulted
+        });
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(
+            !done.load(std::sync::atomic::Ordering::SeqCst),
+            "no read had landed"
+        );
+        landed.warm_ended(&warms[0].reads);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(
+            !done.load(std::sync::atomic::Ordering::SeqCst),
+            "read 1 had not landed"
+        );
+        // The fetch ends: every read has landed.
+        landed.end();
+        let prefaulted = prefaulting.join().unwrap();
+        assert!(prefaulted.failed.is_none());
+        assert_eq!(prefaulted.reads, 2);
+    });
 }

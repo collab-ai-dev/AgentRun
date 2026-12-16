@@ -134,6 +134,12 @@ pub struct EngineMetrics {
     pub disk_used_ppm: Gauge,
     /// The bytes the disk guard evicted, of every kind.
     pub disk_evicted_bytes_total: Counter,
+    /// Delayed archives the disk's relief brought forward.
+    pub disk_archived_early_total: Counter,
+    /// Pauses the disk's relief deleted, frozen stock included.
+    pub disk_paused_deleted_total: Counter,
+    /// The bytes of the pauses the disk's relief deleted.
+    pub disk_paused_deleted_bytes_total: Counter,
     /// Leases of flat memory images held by executions that map them.
     pub flat_memory_leases: Gauge,
     /// Decodes of flat memory images running.
@@ -235,6 +241,14 @@ pub enum PhaseLabel {
     CreateGuestResume,
     /// The guest's setup after it answered.
     CreateGuestSetup,
+    /// The template's `after_restore` hook, within the guest's setup.
+    CreateAfterRestore,
+    /// The scratch disks mounted, within the guest's setup.
+    CreateScratchMount,
+    /// The live, placeholder and toolkit mounts, within the guest's setup.
+    CreateLiveMounts,
+    /// The start's environment delivered with its memory guard, within the guest's setup.
+    CreateEnvironment,
     /// The disks laid out in their order.
     RootfsDeviceOrder,
     /// The memory a restore reads served: its layers and read-ahead.

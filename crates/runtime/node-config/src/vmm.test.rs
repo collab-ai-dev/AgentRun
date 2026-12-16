@@ -192,3 +192,233 @@ fn the_tools_drives_are_absolute_paths() {
     };
     assert_eq!(keys(&named), ["vmm.tools_drive"]);
 }
+
+const FIRMWARE_SHA256: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+
+/// A node of Cloud Hypervisor whose guests are `os` booting UEFI, every key named.
+fn uefi(os: GuestOs) -> VmmSettings {
+    let mut vmm = VmmSettings {
+        backend: Some(Backend::CloudHv),
+        tools_drive: Some("/var/lib/agentrun/agent-disk.img".into()),
+        ..VmmSettings::default()
+    };
+    vmm.cloud_hv.binary = Some("/opt/agentrun/cloud-hypervisor".into());
+    vmm.cloud_hv.firmware = Some("/opt/agentrun/CLOUDHV.fd".into());
+    vmm.cloud_hv.runtime = RuntimeSettings {
+        platform: PlatformSettings {
+            os,
+            architecture: Some("x86_64".into()),
+        },
+        boot: BootSettings {
+            kind: "uefi".into(),
+            firmware: Some(FirmwareSettings {
+                sha256: FIRMWARE_SHA256.into(),
+                size_bytes: 4 << 20,
+            }),
+            firmware_state: Some("volatile".into()),
+            disk: Some(SectorSettings {
+                logical_sector_bytes: 512,
+                physical_sector_bytes: 512,
+            }),
+            vm_shape: (os == GuestOs::Macos).then_some(VmShapeSettings {
+                vcpus: 4,
+                memory_mib: 8_192,
+            }),
+        },
+    };
+    vmm
+}
+
+#[test]
+fn a_uefi_runtime_is_windows_or_macos_on_cloud_hypervisor_with_its_firmware() {
+    for os in [GuestOs::Windows, GuestOs::Macos] {
+        let vmm = uefi(os);
+        assert!(keys(&vmm).is_empty(), "{os:?}: {:?}", keys(&vmm));
+        assert!(vmm.cloud_hv.runtime.is_uefi());
+    }
+    // Neither its kernel nor its firmware state is needed.
+    let mut vmm = uefi(GuestOs::Windows);
+    vmm.cloud_hv.runtime.boot.firmware_state = None;
+    assert!(keys(&vmm).is_empty());
+
+    let refused = |change: &dyn Fn(&mut VmmSettings), key: &str| {
+        let mut vmm = uefi(GuestOs::Windows);
+        change(&mut vmm);
+        assert!(
+            keys(&vmm).contains(&key.to_owned()),
+            "{key}: {:?}",
+            keys(&vmm)
+        );
+    };
+    refused(
+        &|vmm| vmm.cloud_hv.runtime.platform.os = GuestOs::Linux,
+        "vmm.cloud_hv.runtime.platform.os",
+    );
+    refused(
+        &|vmm| vmm.cloud_hv.runtime.platform.architecture = Some("aarch64".into()),
+        "vmm.cloud_hv.runtime.platform.architecture",
+    );
+    refused(&|vmm| vmm.cloud_hv.firmware = None, "vmm.cloud_hv.firmware");
+    refused(
+        &|vmm| vmm.cloud_hv.firmware = Some("CLOUDHV.fd".into()),
+        "vmm.cloud_hv.firmware",
+    );
+    refused(
+        &|vmm| vmm.cloud_hv.runtime.boot.firmware = None,
+        "vmm.cloud_hv.runtime.boot.firmware",
+    );
+    refused(
+        &|vmm| {
+            if let Some(firmware) = &mut vmm.cloud_hv.runtime.boot.firmware {
+                firmware.sha256 = "ABC".into();
+            }
+        },
+        "vmm.cloud_hv.runtime.boot.firmware.sha256",
+    );
+    refused(
+        &|vmm| vmm.cloud_hv.runtime.boot.firmware_state = Some("persistent".into()),
+        "vmm.cloud_hv.runtime.boot.firmware_state",
+    );
+    refused(
+        &|vmm| {
+            vmm.cloud_hv.runtime.boot.disk = Some(SectorSettings {
+                logical_sector_bytes: 512,
+                physical_sector_bytes: 4_096,
+            });
+        },
+        "vmm.cloud_hv.runtime.boot.disk",
+    );
+    refused(
+        &|vmm| vmm.cloud_hv.runtime.boot.disk = None,
+        "vmm.cloud_hv.runtime.boot.disk",
+    );
+    refused(
+        &|vmm| vmm.cloud_hv.boot_args = Some("quiet".into()),
+        "vmm.cloud_hv.boot_args",
+    );
+    refused(
+        &|vmm| vmm.tools_drive_envd = Some("/var/lib/agentrun/envd.erofs".into()),
+        "vmm.tools_drive_envd",
+    );
+    refused(
+        &|vmm| {
+            vmm.cloud_hv.runtime.boot.vm_shape = Some(VmShapeSettings {
+                vcpus: 2,
+                memory_mib: 4_096,
+            });
+        },
+        "vmm.cloud_hv.runtime.boot.vm_shape",
+    );
+    // On Cloud Hypervisor alone.
+    refused(
+        &|vmm| vmm.backend = Some(Backend::Auto),
+        "vmm.cloud_hv.runtime.boot.kind",
+    );
+}
+
+#[test]
+fn macos_names_its_one_shape_and_the_machine_s_default_is_it() {
+    let refused = |shape: Option<VmShapeSettings>, key: &str| {
+        let mut vmm = uefi(GuestOs::Macos);
+        vmm.cloud_hv.runtime.boot.vm_shape = shape;
+        assert!(
+            keys(&vmm).contains(&key.to_owned()),
+            "{key}: {:?}",
+            keys(&vmm)
+        );
+    };
+    refused(None, "vmm.cloud_hv.runtime.boot.vm_shape");
+    refused(
+        Some(VmShapeSettings {
+            vcpus: 65,
+            memory_mib: 8_192,
+        }),
+        "vmm.cloud_hv.runtime.boot.vm_shape.vcpus",
+    );
+    refused(
+        Some(VmShapeSettings {
+            vcpus: 4,
+            memory_mib: 2_048,
+        }),
+        "vmm.cloud_hv.runtime.boot.vm_shape.memory_mib",
+    );
+    let vmm = uefi(GuestOs::Macos);
+    let machine_keys = |vcpus: u32, mem_mib: u64| {
+        let machine = crate::MachineSettings {
+            default_vcpus: vcpus,
+            default_mem_mib: mem_mib,
+            ..crate::MachineSettings::default()
+        };
+        let mut check = Check::default();
+        vmm.check_machine(&machine, &mut check);
+        check.keys()
+    };
+    assert!(machine_keys(4, 8_192).is_empty());
+    assert_eq!(
+        machine_keys(2, 1_024),
+        ["machine.default_vcpus", "machine.default_mem_mib"]
+    );
+    // Windows names none: any default goes.
+    let mut check = Check::default();
+    uefi(GuestOs::Windows).check_machine(&crate::MachineSettings::default(), &mut check);
+    assert!(check.keys().is_empty());
+}
+
+#[test]
+fn firecracker_boots_linux_and_android_on_the_host_s_architecture_alone() {
+    let mut vmm = VmmSettings {
+        backend: Some(Backend::Firecracker),
+        ..VmmSettings::default()
+    };
+    vmm.firecracker.binary = Some("/opt/agentrun/firecracker".into());
+    vmm.firecracker.kernel = Some("/opt/agentrun/vmlinux".into());
+    assert!(keys(&vmm).is_empty());
+    vmm.firecracker.runtime.platform.os = GuestOs::Android;
+    vmm.firecracker.runtime.boot.kind = "linux_kernel".into();
+    assert!(keys(&vmm).is_empty());
+    let refused = |change: &dyn Fn(&mut VmmSettings), key: &str| {
+        let mut changed = vmm.clone();
+        change(&mut changed);
+        assert!(
+            keys(&changed).contains(&key.to_owned()),
+            "{key}: {:?}",
+            keys(&changed)
+        );
+    };
+    refused(
+        &|vmm| vmm.firecracker.runtime.platform.os = GuestOs::Windows,
+        "vmm.firecracker.runtime.platform.os",
+    );
+    refused(
+        &|vmm| vmm.firecracker.runtime.boot.kind = "uefi".into(),
+        "vmm.firecracker.runtime.boot.kind",
+    );
+    let other = if HOST_ARCHITECTURE == "x86_64" {
+        "aarch64"
+    } else {
+        "x86_64"
+    };
+    refused(
+        &|vmm| vmm.firecracker.runtime.platform.architecture = Some(other.into()),
+        "vmm.firecracker.runtime.platform.architecture",
+    );
+    refused(
+        &|vmm| {
+            vmm.firecracker.runtime.boot.disk = Some(SectorSettings {
+                logical_sector_bytes: 512,
+                physical_sector_bytes: 512,
+            });
+        },
+        "vmm.firecracker.runtime.boot.disk",
+    );
+    // A Cloud Hypervisor node's kernel guest is Linux, and names no firmware.
+    let mut cloud_hv = VmmSettings {
+        backend: Some(Backend::CloudHv),
+        ..VmmSettings::default()
+    };
+    cloud_hv.cloud_hv.binary = Some("/opt/agentrun/cloud-hypervisor".into());
+    cloud_hv.cloud_hv.kernel = Some("/opt/agentrun/vmlinux".into());
+    assert!(keys(&cloud_hv).is_empty());
+    cloud_hv.cloud_hv.firmware = Some("/opt/agentrun/CLOUDHV.fd".into());
+    assert_eq!(keys(&cloud_hv), ["vmm.cloud_hv.firmware"]);
+}

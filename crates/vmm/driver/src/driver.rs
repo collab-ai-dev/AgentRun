@@ -766,6 +766,35 @@ pub trait Driver: Send + Sync {
     fn give_back_process(&self, op: OperationId, backend_id: BackendId) {
         let _ = (op, backend_id);
     }
+
+    /// Ends the process stock at the node's stop, after the network recorded its slots: a slot's
+    /// TAP has one queue, which the kernel attaches to one open file at a time, so the next
+    /// process attaches to every recorded TAP only once no stocked process holds its queue.
+    fn end_pool(&self) {}
+
+    /// Names where the jailed partitions' refill takes the network slots their processes are
+    /// born holding. A backend that pools no jailed process ignores it.
+    fn set_slot_source(&self, source: std::sync::Arc<dyn crate::SlotSource>) {
+        let _ = source;
+    }
+
+    /// Claims, for a start whose VM has a NIC, a stocked process of the jailed `shape` born
+    /// holding a slot's TAP queue, before the start lends its network: `take` is offered the
+    /// slot's token and answers whether the start's run took the slot. A taken slot is the
+    /// run's, and the process is taken as [`Driver::take_process`] takes one (its ID names its
+    /// chain directory; [`Driver::give_back_process`] gives it back); a refused one goes back to
+    /// the stock with the process, which ends. None where no process of the shape is stocked or
+    /// the slot was refused: the start lends and spawns as before. A claim that finds none
+    /// counts the partition's miss and raises its target.
+    fn claim_pooled(
+        &self,
+        op: OperationId,
+        shape: JailShape,
+        take: &dyn Fn(u64) -> bool,
+    ) -> Option<BackendId> {
+        let _ = (op, shape, take);
+        None
+    }
 }
 
 #[cfg(test)]

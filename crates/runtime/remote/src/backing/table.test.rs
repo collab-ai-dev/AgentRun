@@ -591,3 +591,64 @@ async fn a_root_backing_keeps_its_image_devices_records_and_a_replacement_takes_
             .exists()
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_open_told_another_founds_its_device_lets_go_waits_and_opens_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let driver = FakeDriver::new(&dir.path().join("dev"));
+    let backings = table(dir.path(), Arc::clone(&driver), 1);
+    let (ended, watched) = tokio::sync::watch::channel(false);
+    driver
+        .elsewhere
+        .lock()
+        .push(crate::driver::shared::FoundingWait::new(watched));
+    let spec = memory_spec(dir.path(), 1, "inc-1");
+    let waits = crate::metrics::METRICS.device_found_waits_total.value();
+    let open = {
+        let (backings, spec) = (Arc::clone(&backings), serde_json::to_vec(&spec).unwrap());
+        tokio::spawn(async move { backings.open_memory(&spec).await })
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while driver.places.lock().is_empty() {
+        assert!(tokio::time::Instant::now() < deadline, "the open never ran");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // It waits holding no place and leaving no records.
+    assert!(!open.is_finished());
+    assert_eq!(
+        backings.block_files.available_permits(),
+        super::BLOCK_FILE_PLACES
+    );
+    assert!(!spec.state_dir.exists(), "its records went");
+    ended.send(true).unwrap();
+    let opened = open.await.unwrap().unwrap();
+    assert!(matches!(opened.kind, OpenedKind::Memory { .. }));
+    assert!(spec.state_dir.join("pager.owner.json").exists());
+    assert_eq!(driver.places.lock().len(), 2, "it opened again");
+    assert!(crate::metrics::METRICS.device_found_waits_total.value() > waits);
+    assert_eq!(
+        backings.block_files.available_permits(),
+        super::BLOCK_FILE_PLACES
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_makes_its_records_directory_and_clears_one_an_earlier_open_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let driver = FakeDriver::new(&dir.path().join("dev"));
+    let backings = table(dir.path(), Arc::clone(&driver), 1);
+    let spec = memory_spec(dir.path(), 1, "inc-1");
+    std::fs::create_dir_all(&spec.state_dir).unwrap();
+    std::fs::write(spec.state_dir.join("left-behind"), b"stale").unwrap();
+    let opens = crate::metrics::METRICS.backing_opens_total.value();
+    backings
+        .open_memory(&serde_json::to_vec(&spec).unwrap())
+        .await
+        .unwrap();
+    assert!(!spec.state_dir.join("left-behind").exists());
+    assert!(spec.state_dir.join("pager.owner.json").exists());
+    assert!(crate::metrics::METRICS.backing_opens_total.value() > opens);
+    // The thread that opened it is kept for the next job.
+    assert!(backings.block_file_pool().threads() >= 1);
+}

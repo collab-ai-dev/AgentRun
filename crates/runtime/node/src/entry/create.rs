@@ -34,7 +34,7 @@ use crate::engine::{
     RootfsSection, StartGuard, TimingSection, decode, section,
 };
 use crate::entry::admit::{
-    TakenProcess, close_admission, lend_network, network_section, open_admission,
+    TakenProcess, claim_pooled, close_admission, lend_network, network_section, open_admission,
 };
 use crate::entry::memory_start::MemoryStart;
 use crate::entry::warm::WarmSpec;
@@ -355,6 +355,9 @@ impl<D: Driver + 'static> Engine<D> {
                 return Err(self.end_failed(admitted, live, error));
             }
         }
+        // The live mounts straddle the scratch disks: they are timed in two pieces around them
+        // and recorded once, so the scratch disks are not counted twice.
+        let mounts_at = Instant::now();
         // At the readiness barrier, each live filesystem by its tag.
         if !mounted.guest_filesystems.is_empty() {
             let Some(target) = target_of(core, &admitted.entry, &live) else {
@@ -374,8 +377,10 @@ impl<D: Driver + 'static> Engine<D> {
                 return Err(self.end_failed(admitted, live, error));
             }
         }
+        let mounts_took = mounts_at.elapsed();
         // After readiness, each scratch disk first, from the drive its boot attached.
         if !mounted.blocks.is_empty() {
+            let scratch = timeline.begin(PhaseLabel::CreateScratchMount);
             let Some(target) = target_of(core, &admitted.entry, &live) else {
                 return Err(self.end_failed(
                     admitted,
@@ -389,7 +394,9 @@ impl<D: Driver + 'static> Engine<D> {
                     return Err(self.end_failed(admitted, live, error));
                 }
             }
+            timeline.end_nested(scratch);
         }
+        let mounts_at = Instant::now();
         // A boot of a template with mount slots places a placeholder at each slot's path,
         // before the live mounts that bind some of them.
         let placeholders: Vec<String> = (admitted.entry.record.start.kind
@@ -467,6 +474,16 @@ impl<D: Driver + 'static> Engine<D> {
                 return Err(self.end_failed(admitted, live, error));
             }
         }
+        if !mounted.guest_filesystems.is_empty()
+            || !placeholders.is_empty()
+            || !mounted.guest.is_empty()
+            || !options.toolkits.is_empty()
+        {
+            timeline.record_nested(
+                PhaseLabel::CreateLiveMounts,
+                mounts_took.saturating_add(mounts_at.elapsed()),
+            );
+        }
         // A restore that replaces its application does so under the start's environment, which
         // the replacement delivers.
         let replaces = options.restart_application
@@ -494,6 +511,7 @@ impl<D: Driver + 'static> Engine<D> {
         environment.extend(options.environment.clone());
         // Stock carries no tenant's environment or guard: its take delivers them.
         if warm.is_none() && (!environment.is_empty() || options.early_kill.is_some() || replaces) {
+            let delivering = timeline.begin(PhaseLabel::CreateEnvironment);
             let Some(target) = target_of(core, &admitted.entry, &live) else {
                 return Err(self.end_failed(
                     admitted,
@@ -520,6 +538,7 @@ impl<D: Driver + 'static> Engine<D> {
                     return Err(self.end_failed(admitted, live, error));
                 }
             }
+            timeline.end_nested(delivering);
             if replaces {
                 let delivered = admitted.environment.lock().clone();
                 let replaced = crate::entry::environment::replace_at_start(
@@ -805,8 +824,11 @@ impl<D: Driver + 'static> Engine<D> {
         spec.data_disks.extend(mounted.data_disks.iter().cloned());
         spec.filesystems.extend(mounted.filesystems.iter().cloned());
 
-        // A NIC takes its slot's TAP queue and the hub, lent for the start; the start takes its
-        // VMM process with them, then lays its disks out in that process's chain directory.
+        // A NIC takes a stocked process born holding a slot's TAP queue, with that slot, where
+        // the driver keeps one; else its slot's TAP queue and the hub are lent for the start,
+        // and the start takes its VMM process with them. The disks are laid out in that
+        // process's chain directory.
+        let claimed = claim_pooled(core, &operation, sandbox, generation.0, &spec);
         let lent = match lend_network(core, &operation, sandbox, generation.0, &spec) {
             Ok(lent) => lent,
             Err(error) => {
@@ -830,18 +852,21 @@ impl<D: Driver + 'static> Engine<D> {
             }
         };
         timeline.lap(PhaseLabel::Network);
-        let process = match TakenProcess::take(
-            &core.driver,
-            operation,
-            &spec,
-            &network,
-            attempt.deadline(),
-        ) {
-            Ok(process) => process,
-            Err(error) => {
-                self.unwind_unborn(&admitted)?;
-                return Err(error);
-            }
+        let process = match claimed {
+            Some(process) => process,
+            None => match TakenProcess::take(
+                &core.driver,
+                operation,
+                &spec,
+                &network,
+                attempt.deadline(),
+            ) {
+                Ok(process) => process,
+                Err(error) => {
+                    self.unwind_unborn(&admitted)?;
+                    return Err(error);
+                }
+            },
         };
         timeline.lap(PhaseLabel::VmmProcess);
         let laid = match core
@@ -1055,7 +1080,7 @@ impl<D: Driver + 'static> Engine<D> {
             && fetched == chain
             && core.assembly.lays_parts()
             && core.assembly.serves_remote();
-        let flat = core.plan_flat_over(chain, part_device);
+        let flat = core.plan_flat_over(chain, part_device, Some(&directory));
         let template_part = match (&flat, chain) {
             (None, Some(chain)) if part_device => core.template_part(chain),
             _ => None,

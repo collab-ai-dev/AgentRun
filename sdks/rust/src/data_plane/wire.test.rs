@@ -37,6 +37,44 @@ fn a_client_s_requests_are_the_wire_s_operations() {
 }
 
 #[test]
+fn an_exec_carries_its_supervision_and_one_with_no_name_is_refused_before_it_is_sent() {
+    let supervision = Supervision {
+        liveness: Some(Liveness {
+            probe: LivenessProbe::Tcp(TcpLivenessProbe { port: 8080 }),
+            period_ms: 1_000,
+            timeout_ms: 500,
+            failure_threshold: 3,
+            initial_delay_ms: None,
+        }),
+        restart: Some(RestartPolicy::OnFailure),
+    };
+    let supervised = ExecRequest {
+        name: Some("web".to_string()),
+        supervision: Some(supervision.clone()),
+        ..ExecRequest::new(["server"])
+    };
+    let wired = supervised.to_wire().unwrap();
+    assert_eq!(wired.supervision, Some(supervision.clone()));
+    let value = serde_json::to_value(&wired).unwrap();
+    assert_eq!(value["supervision"]["restart"], "on_failure");
+    assert_eq!(value["supervision"]["liveness"]["probe"]["kind"], "tcp");
+
+    let unnamed = ExecRequest {
+        supervision: Some(supervision),
+        ..ExecRequest::new(["server"])
+    };
+    assert!(unnamed.to_wire().is_err());
+    // An exec with no supervision sends none.
+    assert!(
+        ExecRequest::new(["true"])
+            .to_wire()
+            .unwrap()
+            .supervision
+            .is_none()
+    );
+}
+
+#[test]
 fn a_transfer_s_options_open_it_on_the_wire() {
     let upload = UploadOptions {
         commit: TransferCommit::InPlace,

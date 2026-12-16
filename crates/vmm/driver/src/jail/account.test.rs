@@ -50,3 +50,58 @@ fn reclamation_gives_back_the_accounts_of_ended_vmms() {
         [DEFAULT_ACCOUNT_BASE + 7]
     );
 }
+
+#[test]
+fn a_file_already_of_the_group_and_mode_is_left_as_it_is() {
+    // Sealed, of the group, read-only: nothing changes.
+    assert!(share_change(0o100440, 7, Some(7)).is_none());
+    // Written before, of the group: the owner keeps the write bit, nothing changes.
+    assert!(share_change(0o100640, 7, Some(7)).is_none());
+    // No group asked (the node does not change owners): only the mode counts.
+    assert!(share_change(0o100440, 0, None).is_none());
+    // Another group, the right mode: only the group.
+    assert_eq!(
+        share_change(0o100440, 0, Some(7)),
+        ShareChange {
+            group: Some(7),
+            mode: None
+        }
+    );
+    // A mode the others read: narrowed, the owner's write bit kept.
+    assert_eq!(
+        share_change(0o100644, 7, Some(7)),
+        ShareChange {
+            group: None,
+            mode: Some(0o640)
+        }
+    );
+    assert_eq!(share_change(0o100444, 7, Some(7)).mode, Some(0o440));
+}
+
+#[test]
+fn sharing_a_file_twice_changes_it_once() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("memory");
+    std::fs::write(&file, b"m").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let gid = std::fs::metadata(&file).unwrap().gid();
+    let chowned = std::cell::Cell::new(0);
+    let chown = |_: &std::path::Path, _: u32| {
+        chowned.set(chowned.get() + 1);
+        Ok(())
+    };
+    let first = share_file(&file, Some(gid), chown).unwrap();
+    assert_eq!(first.mode, Some(0o640));
+    assert_eq!(first.group, None, "the file is of the group already");
+    assert_eq!(
+        std::fs::metadata(&file).unwrap().permissions().mode() & 0o7777,
+        0o640
+    );
+    let second = share_file(&file, Some(gid), chown).unwrap();
+    assert!(second.is_none());
+    // Another group asks a chown.
+    let third = share_file(&file, Some(gid.wrapping_add(1)), chown).unwrap();
+    assert_eq!(third.group, Some(gid.wrapping_add(1)));
+    assert_eq!(chowned.get(), 1);
+}

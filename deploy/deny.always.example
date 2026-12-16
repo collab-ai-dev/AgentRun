@@ -1,0 +1,14 @@
+# The networks no tenant's egress policy may open, one address or network a line, for
+# `[network] deny_always_file`. This list adds ranges to the private ranges the node always
+# denies, and wins over `[network] internal_allow_file`.
+#
+# The cloud's instance metadata service.
+169.254.169.254/32
+fd00:ec2::254/128
+# The cell's control networks: its API servers, store and nodes' control listeners.
+10.10.0.0/16
+# The host's own management network.
+192.168.100.0/24
+# A partner network no guest may dial.
+198.51.100.0/24
+2001:db8:100::/48

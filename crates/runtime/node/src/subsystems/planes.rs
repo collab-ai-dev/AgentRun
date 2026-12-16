@@ -227,6 +227,14 @@ pub trait NetworkPlane: Send + Sync {
         Err("no egress worker serves an export table on this node".to_owned())
     }
 
+    /// Run `generation` of `sandbox` takes, as its slot, the slot `token` a pooled VMM process
+    /// the start claimed was born holding; the start's lend then finds it. Refused (false) where
+    /// the run holds a slot already or the plane keeps no such slot: the start sends the process
+    /// back. A plane with no native network keeps none.
+    fn take_pooled(&self, _sandbox: SandboxId, _generation: u64, _token: u64) -> bool {
+        false
+    }
+
     /// Lends a VM about to start for run `generation` of `sandbox` the network its NIC takes:
     /// the slot's TAP queue (a copy for each of its `queues`) and the hub. None on a node
     /// with no native network.

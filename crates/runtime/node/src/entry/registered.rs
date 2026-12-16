@@ -354,17 +354,32 @@ pub(crate) fn decoded_path(data_dir: &Path, document: &DiskChainDocument) -> Pat
 /// the images where the node that captured it decoded them, and every node decodes a template's
 /// images under its own data directory by the same name. An image this node does not hold is
 /// left as named.
-pub(crate) fn localize_overlay(overlay: Option<&mut OverlayStack>, data_dir: &Path) {
+///
+/// Every data directory `dirs` names is looked in, in order: a template's images are decoded in
+/// its home, which may be any of them.
+pub(crate) fn localize_overlay(overlay: Option<&mut OverlayStack>, dirs: &[std::path::PathBuf]) {
     let Some(overlay) = overlay else {
         return;
     };
-    let decoded = data_dir.join("decoded");
     for image in &mut overlay.images {
         let Some(name) = image.path.as_path().file_name() else {
             continue;
         };
-        let local = decoded.join(name);
-        if local.as_path() == image.path.as_path() || !local.is_file() {
+        if image.path.as_path().is_file()
+            && dirs
+                .iter()
+                .any(|dir| image.path.as_path().starts_with(dir.join("decoded")))
+        {
+            continue;
+        }
+        let Some(local) = dirs
+            .iter()
+            .map(|dir| dir.join("decoded").join(name))
+            .find(|local| local.is_file())
+        else {
+            continue;
+        };
+        if local.as_path() == image.path.as_path() {
             continue;
         }
         if let Ok(path) = HostPath::from_path(&local) {
@@ -475,6 +490,13 @@ impl<D: Driver + 'static> Engine<D> {
             RootRole::OverlayUpper {
                 direct, runtime, ..
             } => {
+                // A node whose guests boot UEFI boots whole disks alone.
+                if base.root_runtime.is_some() {
+                    return Err(EngineError::refused(agentrun_launch::Refusal::new(
+                        agentrun_launch::RefusalCode::NodeInfeasible,
+                        "an overlay root boots a Linux kernel: this node's guests boot UEFI",
+                    )));
+                }
                 let runtime = match runtime {
                     None => base.runtime,
                     Some(runtime) => {
@@ -517,6 +539,14 @@ impl<D: Driver + 'static> Engine<D> {
                 (runtime, RootLayout::OverlayUpper, Some(overlay), kernel)
             }
             RootRole::WholeDisk { runtime } => {
+                // A whole disk boots only under the node's exact runtime: its system, its
+                // firmware, its sectors and its shape.
+                if base.root_runtime.as_ref() != Some(runtime) {
+                    return Err(EngineError::refused(agentrun_launch::Refusal::new(
+                        agentrun_launch::RefusalCode::NodeInfeasible,
+                        "a whole disk boots only under this node's own runtime",
+                    )));
+                }
                 if !tools.agent_disk {
                     return Err(invalid(
                         "a whole disk boots an agent disk, not a tools drive",

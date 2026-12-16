@@ -99,7 +99,12 @@ async fn check_root(client: &Client, id: &SandboxId, layers: usize) -> Outcome {
         "tr ' ' '\\n' < /proc/cmdline | sed -n 's/^agentrun_lower_devices=//p'",
     )
     .await?;
-    let devices: usize = devices.trim().parse().unwrap_or(0);
+    // The node names images 1..n-1 joined by `,`: the list is counted.
+    let devices = devices
+        .trim()
+        .split(',')
+        .filter(|device| !device.is_empty())
+        .count();
     let wanted = if layers > 1 { layers } else { 0 };
     ensure!(
         devices == wanted,
@@ -228,12 +233,13 @@ pub fn overlay_templates() -> Outcome {
     let before = documents(&objects);
     let secret = format!("agentrun-deleted-{}", agentrun_identity::CopyId::new_v7());
     let id = cell.block_on(async {
-        let single = boot(&client, "single").await?;
+        // A registered template is the tenant's: a bare name is a node-local template.
+        let single = boot(&client, &format!("{tenant}/single")).await?;
         check_root(&client, &single, 1).await?;
         let view = layered_view(&client, &single).await?;
         ensure!(view == "no-layer present", "the single root shows `{view}`");
         let _ = client.delete_sandbox(&single).await;
-        let id = boot(&client, "layered").await?;
+        let id = boot(&client, &format!("{tenant}/layered")).await?;
         check_root(&client, &id, 2).await?;
         let view = layered_view(&client, &id).await?;
         ensure!(view == "layered absent", "the layered root shows `{view}`");

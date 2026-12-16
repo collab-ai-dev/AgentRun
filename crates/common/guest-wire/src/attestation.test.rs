@@ -126,3 +126,48 @@ fn an_agent_disk_checks_out() {
     assert!(ToolsAttestation::parse(&without(&disk, "volume_label")).is_err());
     assert!(ToolsAttestation::parse(&with(&disk, "agent_wire_version", "3.0")).is_err());
 }
+
+fn system_disk(system: AgentDiskIdentity) -> AgentDiskAttestation {
+    let disk = format!(
+        "format=agent-disk-fat32\nguest_os={}\nvolume_label={AGENT_DISK_LABEL}\n\
+         disk_guid={}\npartition_guid={}\n\
+         disk_sha256={}\nagent_sha256={}\nhelper_sha256={}\nagent_wire_version=1.2\n",
+        system.guest_os,
+        system.disk_guid,
+        system.partition_guid,
+        digest('1'),
+        digest('2'),
+        digest('3'),
+    );
+    match ToolsAttestation::parse(&disk).unwrap() {
+        ToolsAttestation::AgentDisk(disk) => disk,
+        ToolsAttestation::Drive(_) => panic!("not an agent disk"),
+    }
+}
+
+#[test]
+fn an_agent_disk_is_its_own_system_s_only() {
+    for system in [WINDOWS_AGENT_DISK, MACOS_AGENT_DISK] {
+        let disk = system_disk(system);
+        disk.check_system(system.guest_os).unwrap();
+        assert_eq!(AgentDiskIdentity::of(system.guest_os), Some(system));
+    }
+    // Another system's disk, a label or GUID of another, and a system with no agent disk.
+    let windows = system_disk(WINDOWS_AGENT_DISK);
+    assert!(windows.check_system("macos").is_err());
+    assert!(windows.check_system("linux").is_err());
+    for (field, value) in [
+        ("volume_label", "OTHER"),
+        ("disk_guid", MACOS_AGENT_DISK.disk_guid),
+        ("partition_guid", MACOS_AGENT_DISK.partition_guid),
+    ] {
+        let mut changed = windows.clone();
+        match field {
+            "volume_label" => changed.volume_label = value.to_owned(),
+            "disk_guid" => changed.disk_guid = value.to_owned(),
+            _ => changed.partition_guid = value.to_owned(),
+        }
+        let error = changed.check_system("windows").unwrap_err();
+        assert!(error.to_string().contains(field), "{error}");
+    }
+}

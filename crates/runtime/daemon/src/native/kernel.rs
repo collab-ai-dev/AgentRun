@@ -31,6 +31,11 @@ pub trait HubKernel: Send + Sync + Debug {
     fn make_tap(&self, name: &IfName, mtu: u32) -> Result<Box<dyn SlotQueue>, BoxError>;
     /// Attaches to the TAP of a slot taken over at a restart.
     fn attach_tap(&self, name: &IfName) -> Result<Box<dyn SlotQueue>, BoxError>;
+    /// Finds the TAP of a held slot taken over at a restart by its name, attaching nothing: a
+    /// VMM that outlived the restart may still hold its one queue. The queue attaches at its
+    /// first need (the run's next lend, or the slot's recycle, once that VMM is gone); with none
+    /// attached the TAP is destroyed by its index.
+    fn find_tap(&self, name: &IfName) -> Result<Box<dyn SlotQueue>, BoxError>;
     /// Applies one transaction to the hub's tables.
     fn hub(&self, transaction: &Transaction, what: &'static str) -> Result<(), BoxError>;
     /// Applies one transaction to the root namespace's tables (the policy and claim tables).
@@ -59,9 +64,8 @@ mod linux {
 
     use agentrun_error::BoxError;
     use agentrun_net::nft::model::Transaction;
-    use agentrun_net::sys::{HubThreads, NetNamespace, NfSocket, TapQueue, apply_alone};
-    use agentrun_net::{HubPlan, HubTables, IfName, SweepPass};
-    use parking_lot::Mutex;
+    use agentrun_net::sys::{HubThreads, NetNamespace, NfSocket, TapQueue};
+    use agentrun_net::{HubPlan, HubTables, IfName, JoinedSocket, SweepPass};
 
     use super::{HubKernel, SlotQueue};
 
@@ -70,12 +74,13 @@ mod linux {
     }
 
     /// The host's hub: its namespace, the kept threads that work in it, and a netfilter socket
-    /// for each of the hub and the root namespace.
+    /// for each of the hub and the root namespace. Each socket joins the transactions waiting for
+    /// it: they go to the kernel as one batch, not each alone under the socket's lock.
     pub struct LinuxHub {
         hub: Arc<NetNamespace>,
         threads: Arc<HubThreads>,
-        hub_tables: Mutex<NfSocket>,
-        root_tables: Mutex<NfSocket>,
+        hub_tables: JoinedSocket<NfSocket>,
+        root_tables: JoinedSocket<NfSocket>,
     }
 
     impl std::fmt::Debug for LinuxHub {
@@ -94,8 +99,11 @@ mod linux {
             let path = format!("{}/{}", crate::topology::NETNS_DIR, plan.names.hub());
             Ok(LinuxHub {
                 threads: Arc::new(HubThreads::new(Arc::clone(&hub))),
-                hub_tables: Mutex::new(NfSocket::hub(path, hub.identity())),
-                root_tables: Mutex::new(NfSocket::root()),
+                hub_tables: JoinedSocket::new(
+                    NfSocket::hub(path, hub.identity()),
+                    "the hub's tables",
+                ),
+                root_tables: JoinedSocket::new(NfSocket::root(), "the root namespace's tables"),
                 hub,
             })
         }
@@ -131,6 +139,74 @@ mod linux {
         }
     }
 
+    /// A held slot's TAP found by its name at a restart, its queue attached at the first need.
+    #[derive(Debug)]
+    struct HeldTap {
+        name: IfName,
+        index: u32,
+        queue: parking_lot::Mutex<Option<TapQueue>>,
+        threads: Arc<HubThreads>,
+    }
+
+    impl HeldTap {
+        /// Runs `work` on the queue, attaching it first where no queue is attached yet.
+        fn with_queue<T>(
+            &self,
+            work: impl FnOnce(&TapQueue) -> Result<T, BoxError>,
+        ) -> Result<T, BoxError> {
+            let mut queue = self.queue.lock();
+            if queue.is_none() {
+                let name = self.name.clone();
+                let attached = self
+                    .threads
+                    .run(move || TapQueue::attach(&name))
+                    .map_err(boxed)?
+                    .map_err(boxed)?;
+                *queue = Some(attached);
+            }
+            match queue.as_ref() {
+                Some(queue) => work(queue),
+                None => Err(BoxError::new(crate::DaemonError::refused(
+                    "a held slot's queue is not attached".to_owned(),
+                ))),
+            }
+        }
+    }
+
+    impl SlotQueue for HeldTap {
+        fn index(&self) -> u32 {
+            self.index
+        }
+
+        fn lend(&self) -> Result<OwnedFd, BoxError> {
+            self.with_queue(|queue| queue.lend().map_err(boxed))
+        }
+
+        fn reset(&self) -> Result<(), BoxError> {
+            self.with_queue(|queue| {
+                queue.drain().map_err(boxed)?;
+                queue.reset().map_err(boxed)
+            })
+        }
+
+        fn destroy(self: Box<Self>) -> Result<(), BoxError> {
+            let HeldTap {
+                index,
+                queue,
+                threads,
+                ..
+            } = *self;
+            let queue = queue.into_inner();
+            threads
+                .run(move || match queue {
+                    Some(queue) => queue.destroy(),
+                    None => TapQueue::destroy_index(index),
+                })
+                .map_err(boxed)?
+                .map_err(boxed)
+        }
+    }
+
     impl HubKernel for LinuxHub {
         fn make_tap(&self, name: &IfName, mtu: u32) -> Result<Box<dyn SlotQueue>, BoxError> {
             let name = name.clone();
@@ -158,12 +234,27 @@ mod linux {
             }))
         }
 
+        fn find_tap(&self, name: &IfName) -> Result<Box<dyn SlotQueue>, BoxError> {
+            let found = name.clone();
+            let index = self
+                .threads
+                .run(move || TapQueue::find(&found))
+                .map_err(boxed)?
+                .map_err(boxed)?;
+            Ok(Box::new(HeldTap {
+                name: name.clone(),
+                index,
+                queue: parking_lot::Mutex::new(None),
+                threads: Arc::clone(&self.threads),
+            }))
+        }
+
         fn hub(&self, transaction: &Transaction, what: &'static str) -> Result<(), BoxError> {
-            apply_alone(&mut self.hub_tables.lock(), transaction, what).map_err(boxed)
+            self.hub_tables.apply_as(transaction, what).map_err(boxed)
         }
 
         fn root(&self, transaction: &Transaction, what: &'static str) -> Result<(), BoxError> {
-            apply_alone(&mut self.root_tables.lock(), transaction, what).map_err(boxed)
+            self.root_tables.apply_as(transaction, what).map_err(boxed)
         }
 
         fn sweep(&self, pass: &SweepPass) -> Result<(), BoxError> {

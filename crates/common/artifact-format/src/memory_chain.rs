@@ -107,6 +107,25 @@ impl Generation {
     pub fn frames(&self) -> u64 {
         (self.data_pages() * PAGE_SIZE).div_ceil(FRAME_BYTES)
     }
+    /// Whether this is the empty generation of `pages` pages: every page owned as zero, no data,
+    /// and both bitmaps the one canonical bitmap of every page of that length. Its bitmap's name
+    /// and the lengths alone prove it; no byte is read.
+    pub fn is_empty_of(&self, pages: u64) -> bool {
+        let canonical = empty_bitmap_name(pages);
+        self.owned_pages == pages
+            && self.zero_pages == pages
+            && matches!(self.data, GenerationData::Empty)
+            && self.owned.name == canonical
+            && self.zero.name == canonical
+    }
+}
+
+/// The name of the canonical bitmap of every page of `pages` pages: the empty generation's
+/// owned and zero bitmap.
+pub fn empty_bitmap_name(pages: u64) -> crate::ObjectName {
+    crate::ObjectName::Content(agentrun_identity::ObjectDigest::of_bytes(
+        &GenerationBitmap::every_page(pages).encode(),
+    ))
 }
 
 /// A run of pages a restore read first: `{first_page, pages}`.

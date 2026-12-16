@@ -468,7 +468,7 @@ fn ublk_plane(root: &Path) -> Option<agentrun_remote::driver::ublk::UblkPlane> {
     };
     std::fs::create_dir_all(root.join("marks")).unwrap();
     Some(
-        agentrun_remote::driver::ublk::UblkPlane::start(2, None, caps, &root.join("marks"))
+        agentrun_remote::driver::ublk::UblkPlane::start(2, 4, None, caps, &root.join("marks"))
             .unwrap(),
     )
 }
@@ -800,4 +800,24 @@ fn a_restore_reads_its_memory_from_the_holder_it_was_told() {
         )
         .unwrap();
     drop(a);
+}
+
+#[test]
+fn remote_ask_reads_whether_the_process_serves_and_closes_its_backings() {
+    let dir = short_dir();
+    let root = dir.path();
+    let mut running = start::<NoPlane>(root, None);
+    let socket = running.channel.socket().to_path_buf();
+    assert_eq!(agentrun_daemon::remote::ask_serving(&socket), Ok(true));
+    // Nothing is served and no stock is kept: nothing to close, nothing released.
+    assert_eq!(
+        agentrun_daemon::remote::close_backings(&socket),
+        Ok(agentrun_daemon::remote::ClosedBackings::default())
+    );
+    // A stopped process does not serve: the ask fails rather than waits.
+    if let Some(process) = running.process.take() {
+        running.runtime.block_on(process.stop());
+    }
+    assert!(agentrun_daemon::remote::ask_serving(&socket).is_err());
+    assert!(agentrun_daemon::remote::close_backings(&socket).is_err());
 }

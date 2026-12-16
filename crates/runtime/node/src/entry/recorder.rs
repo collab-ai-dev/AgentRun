@@ -172,6 +172,20 @@ struct Recorded {
     pages: u64,
 }
 
+/// Offers `image`, the memory image of the startup checkpoint `artifact`, as the flat memory
+/// image of its recorded chain `chain` as soon as the recording ends: the chain is encoded from
+/// the image whole, so the image is linked and no byte is copied. A restore of the checkpoint
+/// before its publication maps it.
+pub(crate) fn offer_recorded<D: Driver + 'static>(
+    core: &crate::engine::Core<D>,
+    artifact: ArtifactId,
+    chain: ChainIdentity,
+    image: &Path,
+) {
+    let linked = crate::entry::flat_build::link_image(core, chain, image);
+    tracing::debug!(%artifact, %chain, ?linked, "a startup checkpoint's image is offered");
+}
+
 impl<D: Driver + 'static> Engine<D> {
     /// Records the order a first restore of the startup checkpoint `artifact` of the build
     /// `operation` reads its memory in, where this node records one, the recorder running under
@@ -317,6 +331,7 @@ impl<D: Driver + 'static> Engine<D> {
                 txn.put_metadata(&recorded_key(artifact), &chain.to_string())
             })
             .context(StoreSnafu)?;
+        offer_recorded(core, artifact, chain, &directory.join(&layout.image));
         Ok(Some(Recorded {
             chain,
             runs: count,

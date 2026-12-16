@@ -26,6 +26,7 @@
 #![deny(unsafe_code)]
 
 pub mod api;
+pub mod burst;
 mod capture;
 pub mod config;
 mod driver;

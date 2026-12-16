@@ -7,9 +7,38 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[lib]
+path = "src/lib.rs"
+
+# The levels bench.
+[[bin]]
+name = "agentrun-bench"
+path = "src/main.rs"
+
+# A levels report against a stored baseline.
+[[bin]]
+name = "agentrun-bench-baseline"
+path = "src/baseline.rs"
+
+# The cold-cell bench: restores of a producer's checkpoints burst at a consumer.
+[[bin]]
+name = "agentrun-bench-origin-restore"
+path = "src/origin/main.rs"
+
+# The in-process codec cases, what `agentrun-bench` was before the levels.
+[[bin]]
+name = "agentrun-bench-crc"
+path = "src/crc.rs"
+
 [dependencies]
 agentrun-allocator.workspace = true
 agentrun-error.workspace = true
+# The cold-cell bench names checkpoints, sandboxes and digests as the node does.
+agentrun-identity.workspace = true
+# The cold-cell bench shapes its control requests by the node's internal models.
+agentrun-internal-api.workspace = true
+# The levels bench drives a node's public API.
+agentrun-sdk.workspace = true
 clap.workspace = true
 crc32c.workspace = true
 hex.workspace = true
@@ -19,6 +48,8 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 snafu.workspace = true
+# The levels bench's runtime and its bare metrics exchange; the cold cell's commands.
+tokio = { workspace = true, features = ["process"] }
 
 # The acceptance scenarios: every process of a node and a cell composed in one process, with the
 # SDK and the CLI as clients (a tools crate may depend on any crate).
@@ -38,6 +69,8 @@ agentrun-cp-collector.workspace = true
 agentrun-cp-derived.workspace = true
 agentrun-cp-placement.workspace = true
 agentrun-cp-store.workspace = true
+# v05's engine cases run the copy-on-write engine in a child the harness kills.
+agentrun-cow.workspace = true
 agentrun-daemon.workspace = true
 agentrun-fact-wire.workspace = true
 agentrun-guest-wire.workspace = true
@@ -54,7 +87,6 @@ agentrun-origin.workspace = true
 agentrun-placement-wire.workspace = true
 agentrun-publication.workspace = true
 agentrun-scheduling.workspace = true
-agentrun-sdk.workspace = true
 agentrun-ticket.workspace = true
 agentrun-tls.workspace = true
 agentrun-vmm-ir = { workspace = true, features = ["test-support"] }
@@ -63,8 +95,9 @@ agentrun-vmm-simulated.workspace = true
 axum.workspace = true
 parking_lot.workspace = true
 rcgen.workspace = true
-# `thread`: the isolation witness's servers enter its network namespace.
-rustix = { workspace = true, features = ["process", "pty", "termios", "thread"] }
+# `fs`: the burst evicts the node's files from the page cache; `thread`: the isolation witness's
+# servers enter its network namespace.
+rustix = { workspace = true, features = ["fs", "process", "pty", "termios", "thread"] }
 # The isolation scenarios' host vsock listener.
 socket2.workspace = true
 # The OCI scenarios' derived image layers.

@@ -88,9 +88,12 @@ impl ChannelServer {
             };
             match accepted {
                 Ok((stream, _)) => {
+                    // Taken at the accept, before the task is spawned: an open's log counts
+                    // the time from here to its start.
+                    let accepted = std::time::Instant::now();
                     let server = Arc::clone(&self);
                     tokio::spawn(async move {
-                        if let Err(error) = server.connection(stream).await {
+                        if let Err(error) = server.connection_accepted(stream, accepted).await {
                             tracing::debug!(%error, "a remote channel connection ended");
                         }
                     });
@@ -105,6 +108,17 @@ impl ChannelServer {
 
     /// Serves one connection to its end.
     pub async fn connection(self: &Arc<Self>, stream: UnixStream) -> Result<()> {
+        self.connection_accepted(stream, std::time::Instant::now())
+            .await
+    }
+
+    /// Serves one connection accepted at `accepted` to its end: an open's log counts the time
+    /// from then to its start.
+    pub async fn connection_accepted(
+        self: &Arc<Self>,
+        stream: UnixStream,
+        accepted: std::time::Instant,
+    ) -> Result<()> {
         if let Err(error) = self.settings.check.check(&stream) {
             METRICS.channel_refusals_total.inc();
             return Err(error);
@@ -134,14 +148,22 @@ impl ChannelServer {
                 if self.service.phase() == Phase::Recovering {
                     return conn.refuse("the remote process is recovering", true).await;
                 }
-                let opened = self.service.backings().open_memory(&open.spec).await;
+                let opened = self
+                    .service
+                    .backings()
+                    .open_memory_accepted(&open.spec, accepted)
+                    .await;
                 self.handoff(conn, opened).await
             }
             request::Request::OpenRootfs(open) => {
                 if self.service.phase() == Phase::Recovering {
                     return conn.refuse("the remote process is recovering", true).await;
                 }
-                let opened = self.service.backings().open_rootfs(&open.spec).await;
+                let opened = self
+                    .service
+                    .backings()
+                    .open_rootfs_accepted(&open.spec, accepted)
+                    .await;
                 self.handoff(conn, opened).await
             }
             other => match self.service.handle(other).await {

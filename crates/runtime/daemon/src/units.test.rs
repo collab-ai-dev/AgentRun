@@ -219,6 +219,31 @@ fn the_units_hold_the_settings_of_their_processes() {
 }
 
 #[test]
+fn the_control_unit_bounds_the_capabilities_a_restore_over_a_served_device_needs() {
+    let bound = unit("agentrund.service")
+        .get("Service", "CapabilityBoundingSet")
+        .unwrap()
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let text = std::fs::read_to_string(deploy().join("agentrund.service")).unwrap();
+    for capability in ["CAP_MKNOD", "CAP_FSETID", "CAP_CHOWN", "CAP_SYS_ADMIN"] {
+        assert!(
+            bound.iter().any(|named| named == capability),
+            "{capability} is not in the bound: {bound:?}"
+        );
+    }
+    // Each capability added for a restore says why, in a comment of its own.
+    for capability in ["CAP_MKNOD", "CAP_FSETID"] {
+        assert!(
+            text.lines()
+                .any(|line| line.starts_with(&format!("# {capability}: "))),
+            "{capability} has no reason"
+        );
+    }
+}
+
+#[test]
 fn each_unit_protects_the_memory_its_component_requests() {
     for (name, protection) in CapacityComponents::default().unit_memory_protection() {
         let file = unit(name);

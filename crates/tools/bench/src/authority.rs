@@ -6,7 +6,7 @@ use serde::Serialize;
 /// attests the host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum Authority {
+pub enum Authority {
     /// A debug build, a host that is not Linux, a nested guest or a simulated VMM: the result
     /// counts for nothing but the run's own flow.
     NotAuthoritative,
@@ -19,7 +19,7 @@ pub(crate) enum Authority {
 
 impl Authority {
     /// The authority's name in a report.
-    pub(crate) const fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Authority::NotAuthoritative => "not_authoritative",
             Authority::Shared => "shared",
@@ -28,41 +28,41 @@ impl Authority {
     }
 
     /// Whether the result is authoritative: only an exclusive run is.
-    pub(crate) const fn is_authoritative(self) -> bool {
+    pub const fn is_authoritative(self) -> bool {
         matches!(self, Authority::Exclusive)
     }
 }
 
 /// What the bench knows about the build and the host when it decides.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Conditions {
+pub struct Conditions {
     /// The binary was built with debug assertions.
-    pub(crate) debug_build: bool,
+    pub debug_build: bool,
     /// The host runs Linux.
-    pub(crate) linux: bool,
+    pub linux: bool,
     /// The host is itself a guest of a hypervisor; `None` when it could not be told.
-    pub(crate) nested_guest: Option<bool>,
+    pub nested_guest: Option<bool>,
     /// A case drives a simulated VMM.
-    pub(crate) simulated_vmm: bool,
+    pub simulated_vmm: bool,
     /// The operator attested the host exclusive.
-    pub(crate) attested_exclusive: bool,
+    pub attested_exclusive: bool,
     /// The CPU and I/O pressure stall could be read at the start and at the end.
-    pub(crate) pressure_readable: bool,
+    pub pressure_readable: bool,
     /// Whether the stall stayed within the baseline's; `None` when no baseline holds one.
-    pub(crate) stall_within_baseline: Option<bool>,
+    pub stall_within_baseline: Option<bool>,
     /// Another VMM, node or bench ran on the host at the start or at the end.
-    pub(crate) other_runs_seen: bool,
+    pub other_runs_seen: bool,
 }
 
 /// The authority and every reason that kept it from a higher one.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Decision {
-    pub(crate) authority: Authority,
-    pub(crate) reasons: Vec<&'static str>,
+pub struct Decision {
+    pub authority: Authority,
+    pub reasons: Vec<&'static str>,
 }
 
 /// Decides the authority. A condition that cannot be proven counts against the run.
-pub(crate) fn decide(conditions: &Conditions) -> Decision {
+pub fn decide(conditions: &Conditions) -> Decision {
     let mut reasons = Vec::new();
     if conditions.debug_build {
         reasons.push("a debug build");

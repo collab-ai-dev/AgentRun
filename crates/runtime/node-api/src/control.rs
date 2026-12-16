@@ -1762,6 +1762,29 @@ async fn disposition_inner<D: Driver + 'static>(
                     template_published: None,
                 });
             }
+            // A take of running stock journals nothing: its operation names the row it took.
+            for shard in store.shards() {
+                let Some(row) = shard
+                    .read(|view| view.row_by_take(&operation))
+                    .context(StoreSnafu)?
+                else {
+                    continue;
+                };
+                let view = engine.get(row.sandbox_id)?;
+                return Ok(internal::NodeOperationDisposition {
+                    operation_id: operation.uuid(),
+                    disposition: internal::Disposition::Applied,
+                    phase: internal::NodeOperationPhase::Applied,
+                    execution_id: view.execution_id().map(|id| id.uuid()),
+                    sandbox: Some(record_of(engine, &view, &owner)?),
+                    pause_sealed: None,
+                    fork_source_sealed: None,
+                    checkpoint_failure: None,
+                    error: None,
+                    updated_at: row.updated_at_ms,
+                    template_published: None,
+                });
+            }
             Err(NodeApiError::not_found(format!("operation {operation}")))
         })
         .await?;

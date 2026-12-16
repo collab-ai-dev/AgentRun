@@ -14,7 +14,6 @@ use std::fs;
 use std::path::Path;
 
 use agentrun_capability::{HostCapability, ProbeOutcome, Setting};
-use tokio::runtime::Handle;
 
 use crate::proofs::{self, KeptProof, LoopDevice, MemoryRunsAnswer};
 use crate::rounds_proof;
@@ -47,8 +46,6 @@ pub struct ProofInputs<'a> {
     pub tools: Option<&'a Path>,
     /// The directory the proofs work in and keep their answers in.
     pub dir: &'a Path,
-    /// The runtime the proofs' API exchanges run on.
-    pub runtime: &'a Handle,
     /// Makes a TAP queue of the MTU given, which the TAP queue proof lends its VM; without one
     /// that proof cannot run.
     pub tap_queue: Option<TapQueueMaker>,
@@ -207,12 +204,7 @@ fn answer_key(inputs: &ProofInputs<'_>, kernel: Option<&Path>) -> std::io::Resul
         files.push(kernel);
         files.extend(inputs.tools);
     }
-    let mut key = proofs::files_key(&files)?;
-    for file in ["/proc/sys/kernel/osrelease", "/proc/sys/kernel/version"] {
-        key.push_str(fs::read_to_string(file).unwrap_or_default().trim());
-        key.push(';');
-    }
-    Ok(key)
+    agentrun_vmm_driver::proofs::host_answer_key(&files)
 }
 
 /// The answer of `proof`: its kernel precondition where absent, the answer kept for the same
@@ -271,7 +263,7 @@ fn kept_or_proved(
 
 /// Runs `proof` in `work`; `kernel` is the guest kernel of a proof that boots one.
 fn run(inputs: &ProofInputs<'_>, proof: Proof, kernel: Option<&Path>, work: &Path) -> ProbeOutcome {
-    let (binary, runtime) = (inputs.binary, inputs.runtime);
+    let binary = inputs.binary;
     let verdict = |answer: Result<String, String>| match answer {
         Ok(found) => ProbeOutcome::present(found),
         Err(why) => ProbeOutcome::absent(why),
@@ -297,10 +289,9 @@ fn run(inputs: &ProofInputs<'_>, proof: Proof, kernel: Option<&Path>, work: &Pat
                 inputs.tools,
                 work,
                 std::os::fd::AsFd::as_fd(&queue),
-                runtime,
             )
         })()),
-        Proof::MemoryRuns => match proofs::memory_runs(binary, work, runtime) {
+        Proof::MemoryRuns => match proofs::memory_runs(binary, work) {
             Ok(MemoryRunsAnswer::RefusedTheFile(fault)) => ProbeOutcome::present(format!(
                 "a load of a missing state file with mem_runs: [] is refused for its file: {fault}"
             )),
@@ -310,24 +301,22 @@ fn run(inputs: &ProofInputs<'_>, proof: Proof, kernel: Option<&Path>, work: &Pat
             Err(error) => ProbeOutcome::absent(error.to_string()),
         },
         Proof::Discard => held(
-            proofs::discard(binary, work, runtime),
+            proofs::discard(binary, work),
             "a writable Async drive takes discard",
             "the binary refuses a writable Async drive with discard",
         ),
         Proof::DirectIo => direct_io(inputs, work),
         Proof::ReadAdvice => held(
-            proofs::read_advice(binary, work, runtime),
+            proofs::read_advice(binary, work),
             "a VMM keeps random read advice for a load",
             "the binary refuses read advice before a load",
         ),
-        Proof::Rounds => {
-            booted(&|kernel| rounds_proof::rounds(binary, kernel, inputs.tools, work, runtime))
-        }
+        Proof::Rounds => booted(&|kernel| rounds_proof::rounds(binary, kernel, inputs.tools, work)),
         Proof::Pagemap => {
-            booted(&|kernel| rounds_proof::pagemap(binary, kernel, inputs.tools, work, runtime))
+            booted(&|kernel| rounds_proof::pagemap(binary, kernel, inputs.tools, work))
         }
         Proof::PmemDevice => {
-            booted(&|kernel| proofs::pmem_device(binary, kernel, inputs.tools, work, runtime))
+            booted(&|kernel| proofs::pmem_device(binary, kernel, inputs.tools, work))
         }
     }
 }
@@ -344,7 +333,7 @@ fn direct_io(inputs: &ProofInputs<'_>, work: &Path) -> ProbeOutcome {
         Ok(device) => device,
         Err(why) => return ProbeOutcome::absent(why),
     };
-    let answer = proofs::direct_io(inputs.binary, work, &device.path, inputs.runtime);
+    let answer = proofs::direct_io(inputs.binary, work, &device.path);
     let path = device.path.display().to_string();
     drop(device);
     match answer {

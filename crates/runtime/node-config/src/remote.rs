@@ -56,6 +56,12 @@ pub struct RemoteSettings {
     pub response_piece_mib: u64,
     /// Ring threads of the device plane.
     pub device_ring_threads: u32,
+    /// Threads of the device I/O pool: every device read that waits and that no backing
+    /// detaches.
+    pub device_io_threads: u32,
+    /// Workers of the device reads' runtime, where a memory device's reads that must fetch run
+    /// as tasks that hold no thread.
+    pub device_read_threads: u32,
     /// Read-ahead of a memory device, in KiB.
     pub memory_read_ahead_kib: u64,
     /// Kernel workers of the device control ring; 0 leaves the kernel's bound.
@@ -64,6 +70,9 @@ pub struct RemoteSettings {
     pub serving_threads: u32,
     /// Workers of the background runtime.
     pub background_threads: u32,
+    /// Where the process serves `GET /metrics`.
+    #[serde(deserialize_with = "socket_address")]
+    pub metrics_listen: SocketAddr,
 }
 
 impl Default for RemoteSettings {
@@ -84,10 +93,13 @@ impl Default for RemoteSettings {
             decoded_cache_mib: 128,
             response_piece_mib: 2,
             device_ring_threads: 64,
+            device_io_threads: 64,
+            device_read_threads: 64,
             memory_read_ahead_kib: 128,
             device_control_workers: 0,
             serving_threads: 16,
             background_threads: 2,
+            metrics_listen: SocketAddr::from(([127, 0, 0, 1], 2_677)),
         }
     }
 }
@@ -102,6 +114,7 @@ impl RemoteSettings {
         check.at_least("remote.floor_window_ms", self.floor_window_ms, 1);
         check.at_most("remote.floor_cut_percent", self.floor_cut_percent, 100);
         check.at_least("remote.floor_raise_percent", self.floor_raise_percent, 100);
+        check.at_least("remote.floor_queue_percent", self.floor_queue_percent, 100);
         for (key, value) in [
             ("remote.demand_ceiling", u64::from(self.demand_ceiling)),
             (
@@ -117,6 +130,18 @@ impl RemoteSettings {
         ] {
             check.at_least(key, value, 1);
         }
+        check.range(
+            "remote.device_io_threads",
+            self.device_io_threads,
+            1,
+            REMOTE_THREADS_MAX,
+        );
+        check.range(
+            "remote.device_read_threads",
+            self.device_read_threads,
+            1,
+            REMOTE_THREADS_MAX,
+        );
         check.range(
             "remote.serving_threads",
             self.serving_threads,

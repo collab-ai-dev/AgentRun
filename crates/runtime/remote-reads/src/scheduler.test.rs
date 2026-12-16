@@ -15,6 +15,7 @@ fn small(budget: usize, ceiling: usize, floors: [usize; 3]) -> RequestScheduler 
         startup_floor_max: 64,
         fill_floor: floors[1],
         publish_floor: floors[2],
+        floor_rules: FloorRules::default(),
     })
 }
 
@@ -91,10 +92,13 @@ async fn no_class_starts_past_its_floor_while_a_guest_reads() {
                 .await,
         );
     }
-    // The startup class is at its floor and a guest is blocked: the third waits.
+    // The startup class is at its floor and a guest is blocked: the third waits, and the hold
+    // is counted.
+    let holds = crate::metrics::METRICS.startup_floor_holds();
     let (task, release) = waiter(&scheduler, RequestClass::Startup, 1, false, "third", &order);
     settle().await;
     assert!(order.lock().is_empty());
+    assert!(crate::metrics::METRICS.startup_floor_holds() > holds);
     // Fill is below its floor: it may always start one.
     let fill = scheduler.acquire(RequestClass::Fill, 1, false, false).await;
     assert!(scheduler.take_startup_held_back());
@@ -384,4 +388,42 @@ async fn setting_the_floor_wakes_a_held_startup_request() {
     assert_eq!(scheduler.set_startup_floor(1000), 16);
     drop((guest, first));
     task.abort();
+}
+
+#[test]
+fn the_floor_moves_by_its_rules_and_rises_only_with_a_queue_to_serve() {
+    let ms = Duration::from_millis;
+    let t0 = Instant::now();
+    let rules = FloorRules {
+        window: Duration::from_secs(1),
+        hold: ms(500),
+        raise_percent: 150,
+        queue_percent: 200,
+        cut_percent: 25,
+    };
+    let mut floor = StartupFloor::new(8, 2, 64).with_rules(rules);
+    // Held back, but fewer waiting than twice the floor: no raise.
+    assert_eq!(
+        floor.tick_with(t0, Some(ms(10)), Some(ms(12)), true, 15),
+        None
+    );
+    // Sixteen waiting: raised by half.
+    assert_eq!(
+        floor.tick_with(t0 + ms(200), Some(ms(10)), Some(ms(12)), true, 16),
+        Some(FloorChange::Raise { from: 8, to: 12 })
+    );
+    // The origin slows past three times its lowest p10: cut to a quarter, and held.
+    assert_eq!(
+        floor.tick_with(t0 + ms(400), Some(ms(40)), Some(ms(31)), true, 100),
+        Some(FloorChange::Cut { from: 12, to: 3 })
+    );
+    assert_eq!(
+        floor.tick_with(t0 + ms(600), Some(ms(40)), Some(ms(25)), true, 100),
+        None
+    );
+    // Past the hold, and past the window that held the lowest p10: it rises again.
+    assert_eq!(
+        floor.tick_with(t0 + ms(1700), Some(ms(40)), Some(ms(41)), true, 100),
+        Some(FloorChange::Raise { from: 3, to: 5 })
+    );
 }

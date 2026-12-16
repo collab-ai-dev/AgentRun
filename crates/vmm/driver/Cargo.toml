@@ -17,6 +17,7 @@ agentrun-vmm-ir.workspace = true
 ahash.workspace = true
 hex.workspace = true
 parking_lot.workspace = true
+rustix = { workspace = true, features = ["fs", "event"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -24,7 +25,8 @@ snafu.workspace = true
 tracing.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { workspace = true, features = ["fs", "event"] }
+# The spawn executor's raw system calls: clone3, landlock, close_range, prlimit64, capget.
+libc.workspace = true
 
 [dev-dependencies]
 agentrun-vmm-ir = { workspace = true, features = ["test-support"] }

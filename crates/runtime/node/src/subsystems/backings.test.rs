@@ -234,6 +234,55 @@ fn a_memory_open_reads_the_device_its_records_present() {
 }
 
 #[test]
+fn a_sent_memory_open_is_answered_after_what_the_start_does_meanwhile() {
+    let dir = tempfile::Builder::new().prefix("bk").tempdir().unwrap();
+    let socket = dir.path().join("r.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let (got, read) = std::sync::mpsc::channel();
+    let (go, answer) = std::sync::mpsc::channel::<()>();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let wire::request::Request::OpenMemory(open) = read_request(&mut stream) else {
+            panic!("an open of memory");
+        };
+        let spec: MemoryBackingSpec = serde_json::from_slice(&open.spec).unwrap();
+        got.send(()).unwrap();
+        // The answer waits until the start has done its other work.
+        answer.recv().unwrap();
+        let owner = MemoryBackingOwner {
+            version: RecordVersion::CURRENT,
+            backing: 12,
+            pid: 77,
+            start_time: 5,
+            sandbox: spec.sandbox,
+            execution: spec.execution,
+            incarnation: spec.incarnation.clone(),
+            listener_path: spec.listener_path.clone(),
+            ended: false,
+        };
+        send_frame(
+            &mut stream,
+            &envelope(wire::answer::Answer::Opened(wire::Record {
+                json: serde_json::to_vec(&owner).unwrap(),
+            })),
+            None,
+        )
+        .unwrap();
+        stream
+    });
+    let channel = RemoteChannel::new(&socket);
+    // The send returns before any answer: the remote process has the request.
+    let sent = channel.send_memory(&memory_spec(dir.path())).unwrap();
+    read.recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    go.send(()).unwrap();
+    let opened = sent.receive().unwrap();
+    let _stream = server.join().unwrap();
+    assert_eq!(opened.owner.backing, 12);
+    assert!(opened.device.is_none(), "this backing presents no device");
+}
+
+#[test]
 fn a_refused_open_carries_whether_it_is_retryable() {
     let dir = tempfile::Builder::new().prefix("bk").tempdir().unwrap();
     let socket = dir.path().join("r.sock");

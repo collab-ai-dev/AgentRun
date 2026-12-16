@@ -445,3 +445,56 @@ async fn a_create_binds_its_mounts_and_a_registered_start_needs_a_resolver() {
         answer.body
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn disposition_answers_the_sandbox_a_take_of_running_stock_took() {
+    let node = TestNode::new();
+    let router = node.router();
+    let key = "local:base:1x512:latency_sensitive:unlimited";
+    let stock = agentrun_identity::SandboxId::standalone_create(tenant(), node.tag());
+    node.engine()
+        .build_warm(agentrun_node::WarmBuildRequest {
+            create: node.boot_request(stock),
+            key: key.to_owned(),
+            network_open: false,
+        })
+        .unwrap();
+    let operation = Uuid::now_v7();
+    let body = json!({
+        "request_id": Uuid::now_v7(),
+        "expected_instance": {"node_id": "node1", "instance_uid": node.instance().uuid()},
+        "operation_id": operation,
+        "tenant_id": tenant().as_str(),
+        "key": key,
+        "resources": {"vcpus": 1, "mem_mib": 512, "disk_mib": 1024},
+        "effective_lifecycle": {"ttl_secs": 600, "on_expiry": "kill", "auto_resume": true},
+        "network": network(),
+        "labels": {},
+        "source_policy": null,
+    });
+    let taken = call(
+        &router,
+        "POST",
+        "/internal/v1/warm:take",
+        Some(CONTROL),
+        &[],
+        Some(body),
+    )
+    .await;
+    assert_eq!(taken.status, StatusCode::OK, "{:#}", taken.body);
+    assert_eq!(taken.body["outcome"], "taken", "{:#}", taken.body);
+    // The take journals nothing: its disposition is read from the row it took.
+    let disposition = call(
+        &router,
+        "GET",
+        &format!("/internal/v1/operations/{operation}/disposition"),
+        Some(CONTROL),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(disposition.status, StatusCode::OK, "{:#}", disposition.body);
+    valid::<internal::NodeOperationDisposition>(&disposition.body);
+    assert_eq!(disposition.body["disposition"], "applied");
+    assert_eq!(disposition.body["sandbox"]["sandbox_id"], stock.to_string());
+}

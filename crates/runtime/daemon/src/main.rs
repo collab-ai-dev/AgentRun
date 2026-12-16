@@ -23,14 +23,32 @@ use agentrun_vmm_simulated::SimBackend;
 use tokio_util::sync::CancellationToken;
 
 fn main() -> ExitCode {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
     let command = match command::parse(std::env::args().skip(1)) {
         Ok(command) => command,
         Err(usage) => {
             eprintln!("{usage}");
             return ExitCode::from(2);
+        }
+    };
+    // The workspace's one log style: the environment's filter, format and colours (none where
+    // standard error is no terminal), a bad setting failing the start.
+    let style = match agentrun_telemetry::LogStyle::from_env() {
+        Ok(style) => style,
+        Err(error) => {
+            eprintln!("agentrund: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let _logs = match agentrun_telemetry::init(
+        command.service(),
+        env!("CARGO_PKG_VERSION"),
+        &style,
+        command.log_writer(),
+    ) {
+        Ok(guard) => guard,
+        Err(error) => {
+            eprintln!("agentrund: {error}");
+            return ExitCode::FAILURE;
         }
     };
     match run(command) {
@@ -153,6 +171,30 @@ fn run(command: Command) -> Result<ExitCode, DaemonError> {
                 ExitCode::FAILURE
             })
         }
+        Command::RemoteAsk { socket, ask } => match ask {
+            command::RemoteAsk::Serving => match remote::ask_serving(&socket) {
+                Ok(true) => {
+                    println!("serving");
+                    Ok(ExitCode::SUCCESS)
+                }
+                Ok(false) => {
+                    println!("recovering");
+                    Ok(ExitCode::FAILURE)
+                }
+                Err(reason) => {
+                    println!("not answering: {reason}");
+                    Ok(ExitCode::FAILURE)
+                }
+            },
+            command::RemoteAsk::CloseBackings => {
+                let closed = remote::close_backings(&socket).map_err(DaemonError::refused)?;
+                for backing in &closed.closed {
+                    println!("closed {backing}");
+                }
+                println!("released {} stocked devices", closed.released);
+                Ok(ExitCode::SUCCESS)
+            }
+        },
         Command::MountServer { dir } => {
             agentrun_mount_server::daemon::run(&dir, CancellationToken::new())
                 .map_err(|error| DaemonError::refused(format!("the mount server: {error}")))?;
@@ -201,11 +243,23 @@ fn serve_control(configuration: NodeConfiguration, dev: bool) -> Result<ExitCode
         kind.capability()
             .is_some_and(|capability| prober.probe(capability).present)
     })?;
-    if kind == BackendKind::Firecracker {
-        // The spawn block's numbers are the lowest: reserved before the runtime, the store and
-        // the listeners open anything.
-        let starts = usize::try_from(configuration.node.lanes.starts.max(1)).unwrap_or(1);
-        agentrun_vmm_firecracker::spawn::SpawnBlock::reserve_at_start(starts)
+    if matches!(
+        kind,
+        BackendKind::Firecracker | BackendKind::CloudHypervisor
+    ) {
+        // Every VMM is spawned from the spawn block, whose numbers are the lowest: reserved
+        // before the runtime, the store and the listeners open anything, two slots for every
+        // thread that may spawn, under a descriptor limit raised first.
+        let lanes = control::host_lanes(&configuration);
+        let need = control::descriptor_need(&configuration, &lanes);
+        if let Err(error) = control::raise_descriptor_limit(need) {
+            if !dev {
+                return Err(error);
+            }
+            tracing::warn!(%error, "the development profile runs on");
+        }
+        let threads = control::spawn_threads(&configuration, &lanes);
+        agentrun_vmm_driver::jail::spawn::SpawnBlock::reserve_at_start(threads)
             .map_err(|error| DaemonError::refused(format!("the spawn block: {error}")))?;
     }
     let threads = usize::try_from(configuration.node.runtime_threads.max(1)).unwrap_or(1);

@@ -562,6 +562,8 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
+const LINUX: GuestRuntime = GuestRuntime::linux(GuestArch::X86_64);
+
 fn drive_attestation(tools_sha256: &str, sentry: Option<&str>) -> String {
     let other = "a".repeat(64);
     let mut text = format!(
@@ -591,17 +593,17 @@ fn a_tools_drive_is_read_from_its_attestation_and_must_hash_to_it() {
         drive_attestation(&sha256_hex(&bytes), Some("24")),
     )
     .unwrap();
-    let read = super::read_tools_drive(&drive).unwrap();
+    let read = super::read_tools_drive(&drive, &LINUX).unwrap();
     assert_eq!(read.tools.image.size_bytes, 8192);
     assert_eq!(read.tools.agent_wire, AgentVersion { major: 1, minor: 3 });
     assert_eq!(read.sentry_revision.as_deref(), Some("24"));
     // Another image's digest, a sentry of revision 0 and no attestation are refused.
     fs::write(&manifest, drive_attestation(&"c".repeat(64), None)).unwrap();
-    assert!(super::read_tools_drive(&drive).is_err());
+    assert!(super::read_tools_drive(&drive, &LINUX).is_err());
     fs::write(&manifest, drive_attestation(&sha256_hex(&bytes), Some("0"))).unwrap();
-    assert!(super::read_tools_drive(&drive).is_err());
+    assert!(super::read_tools_drive(&drive, &LINUX).is_err());
     fs::remove_file(&manifest).unwrap();
-    assert!(super::read_tools_drive(&drive).is_err());
+    assert!(super::read_tools_drive(&drive, &LINUX).is_err());
 }
 
 #[test]
@@ -880,4 +882,216 @@ fn a_registered_template_holds_the_hooks_its_start_declares() {
         super::declared_hooks(None).unwrap(),
         TemplateHooks::default()
     );
+}
+
+#[test]
+fn a_template_is_decoded_in_its_home_and_boots_there() {
+    let node = FakeNode::local_with(|settings| {
+        settings.guest = Some(kit(&settings.system_dir));
+        settings.data_dirs = vec![settings.data_dir.clone(), settings.data_dir.join("data-2")];
+    });
+    let first = node.settings.data_dir.clone();
+    let second = first.join("data-2");
+    // The first shard holds the node's snapshots: the template's home is the second.
+    fs::create_dir_all(first.join("snapshots").join("old")).unwrap();
+    fs::write(
+        first.join("snapshots").join("old").join("memory"),
+        vec![1u8; 4 * MIB as usize],
+    )
+    .unwrap();
+    let work = node.dir.path().join("work");
+    fs::create_dir_all(&work).unwrap();
+    let manifest = overlay_root(&work, &work.join("origin"), 2, 0x41);
+    let engine = node.engine();
+    engine
+        .register_template(&registration(&node, "py", manifest))
+        .unwrap();
+    let local = node.local.as_ref().unwrap();
+    let template = local.resolve_template("py").unwrap();
+    // Its writable disk's base and every lower are decoded in the home.
+    for image in &template.spec.overlay.as_ref().unwrap().images {
+        assert!(
+            image.path.as_path().starts_with(second.join("decoded")),
+            "{}",
+            image.path
+        );
+    }
+    let base = local.template("py").unwrap().disk_base.clone().unwrap();
+    assert!(
+        base.starts_with(second.join("decoded")),
+        "{}",
+        base.display()
+    );
+    // A boot over it runs in its home.
+    let id = sandbox();
+    engine.create(node.template_request(id, "py")).unwrap();
+    let generation = engine.get(id).unwrap().entry().record.execution_generation;
+    assert_eq!(local.run_data_dir(id, generation), Some(second.clone()));
+
+    // A second template over the same lowers reads them in place, wherever it is homed.
+    let manifest = overlay_root(&work, &work.join("origin-2"), 2, 0x42);
+    engine
+        .register_template(&registration(&node, "go", manifest))
+        .unwrap();
+    let lowers: Vec<_> = local
+        .resolve_template("go")
+        .unwrap()
+        .spec
+        .overlay
+        .unwrap()
+        .images
+        .iter()
+        .map(|image| image.path.as_path().to_path_buf())
+        .collect();
+    assert!(
+        lowers
+            .iter()
+            .all(|path| path.starts_with(second.join("decoded")))
+    );
+}
+
+fn agent_disk_attestation(
+    disk: agentrun_guest_wire::attestation::AgentDiskIdentity,
+    disk_sha256: &str,
+    wire: &str,
+) -> String {
+    let other = "a".repeat(64);
+    format!(
+        "format=agent-disk-fat32\nguest_os={}\nvolume_label=ARAGENT\ndisk_guid={}\n\
+         partition_guid={}\ndisk_sha256={disk_sha256}\nagent_sha256={other}\n\
+         helper_sha256={other}\nagent_wire_version={wire}\n",
+        disk.guest_os, disk.disk_guid, disk.partition_guid
+    )
+}
+
+fn uefi(os: agentrun_vmm_ir::GuestOs) -> GuestRuntime {
+    GuestRuntime {
+        os,
+        architecture: GuestArch::X86_64,
+        boot: agentrun_vmm_ir::GuestBoot::Uefi,
+    }
+}
+
+#[test]
+fn a_uefi_node_reads_only_its_system_s_agent_disk_and_a_kernel_node_none() {
+    use agentrun_guest_wire::attestation::{MACOS_AGENT_DISK, WINDOWS_AGENT_DISK};
+    use agentrun_vmm_ir::GuestOs;
+    let dir = tempfile::tempdir().unwrap();
+    let disk = dir.path().join("agent.img");
+    let bytes = vec![5u8; 4096];
+    fs::write(&disk, &bytes).unwrap();
+    let manifest = dir.path().join("agent.img.manifest");
+    let digest = sha256_hex(&bytes);
+    fs::write(
+        &manifest,
+        agent_disk_attestation(WINDOWS_AGENT_DISK, &digest, "1.3"),
+    )
+    .unwrap();
+    let windows = uefi(GuestOs::Windows);
+    let read = super::read_tools_drive(&disk, &windows).unwrap();
+    assert_eq!(read.tools.image.size_bytes, 4096);
+    assert_eq!(read.tools.agent_wire, AgentVersion { major: 1, minor: 3 });
+    assert_eq!(read.sentry_revision, None);
+    // A kernel node refuses an agent disk; a macOS node refuses Windows's.
+    assert!(super::read_tools_drive(&disk, &LINUX).is_err());
+    assert!(super::read_tools_drive(&disk, &uefi(GuestOs::Macos)).is_err());
+    // Other GUIDs, another image's digest, and a wire the node does not speak.
+    let mut moved = WINDOWS_AGENT_DISK;
+    moved.disk_guid = MACOS_AGENT_DISK.disk_guid;
+    for text in [
+        agent_disk_attestation(moved, &digest, "1.3"),
+        agent_disk_attestation(WINDOWS_AGENT_DISK, &"c".repeat(64), "1.3"),
+        agent_disk_attestation(WINDOWS_AGENT_DISK, &digest, "9.0"),
+    ] {
+        fs::write(&manifest, text).unwrap();
+        assert!(super::read_tools_drive(&disk, &windows).is_err());
+    }
+    // A UEFI node refuses a Linux tools drive.
+    fs::write(&manifest, drive_attestation(&digest, None)).unwrap();
+    let error = super::read_tools_drive(&disk, &windows).unwrap_err();
+    assert!(error.to_string().contains("agent disk"), "{error}");
+}
+
+#[test]
+fn a_firmware_is_read_only_to_everyone_of_the_runtime_s_size_and_digest() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("CLOUDHV.fd");
+    let bytes = vec![9u8; 8192];
+    fs::write(&path, &bytes).unwrap();
+    let mut digest = [0u8; 32];
+    for (at, pair) in sha256_hex(&bytes).as_bytes().chunks(2).enumerate() {
+        digest[at] = u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap();
+    }
+    let firmware = agentrun_artifact_format::Firmware {
+        sha256: ObjectDigest::from_bytes(digest),
+        size_bytes: 8192,
+    };
+    // Writable by its owner: refused.
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    let error = super::check_firmware(&path, &firmware).unwrap_err();
+    assert!(error.to_string().contains("writable"), "{error}");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+    super::check_firmware(&path, &firmware).unwrap();
+    let wrong_size = agentrun_artifact_format::Firmware {
+        size_bytes: 4096,
+        ..firmware
+    };
+    assert!(super::check_firmware(&path, &wrong_size).is_err());
+    let wrong_digest = agentrun_artifact_format::Firmware {
+        sha256: ObjectDigest::from_bytes([1; 32]),
+        ..firmware
+    };
+    assert!(super::check_firmware(&path, &wrong_digest).is_err());
+    assert!(super::check_firmware(&dir.path().join("gone"), &firmware).is_err());
+}
+
+#[test]
+fn a_node_file_s_uefi_runtime_is_spelled_as_a_root_s() {
+    use agentrun_node_config::{
+        BootSettings, FirmwareSettings, GuestOs, PlatformSettings, RuntimeSettings, SectorSettings,
+        VmShapeSettings,
+    };
+    let settings = |os: GuestOs, shape: Option<VmShapeSettings>| RuntimeSettings {
+        platform: PlatformSettings {
+            os,
+            architecture: None,
+        },
+        boot: BootSettings {
+            kind: "uefi".into(),
+            firmware: Some(FirmwareSettings {
+                sha256: "2".repeat(64),
+                size_bytes: 4 * MIB,
+            }),
+            firmware_state: None,
+            disk: Some(SectorSettings {
+                logical_sector_bytes: 4096,
+                physical_sector_bytes: 4096,
+            }),
+            vm_shape: shape,
+        },
+    };
+    let shape = VmShapeSettings {
+        vcpus: 4,
+        memory_mib: 8_192,
+    };
+    if agentrun_node_config::HOST_ARCHITECTURE == "x86_64" {
+        let runtime = super::node_runtime(&settings(GuestOs::Macos, Some(shape))).unwrap();
+        assert_eq!(runtime.platform.os, agentrun_artifact_format::Os::Macos);
+        assert_eq!(runtime.launch(), agentrun_artifact_format::profile::MACOS);
+        let agentrun_artifact_format::Boot::Uefi {
+            firmware, vm_shape, ..
+        } = runtime.boot
+        else {
+            panic!("not a UEFI boot")
+        };
+        assert_eq!(firmware.sha256, ObjectDigest::from_bytes([0x22; 32]));
+        assert_eq!(vm_shape.map(|shape| shape.vcpus), Some(4));
+        let windows = super::node_runtime(&settings(GuestOs::Windows, None)).unwrap();
+        assert_eq!(windows.launch(), agentrun_artifact_format::profile::WINDOWS);
+        // macOS with no shape has no launch profile; Linux boots no UEFI.
+        assert!(super::node_runtime(&settings(GuestOs::Macos, None)).is_err());
+        assert!(super::node_runtime(&settings(GuestOs::Windows, Some(shape))).is_err());
+    }
+    assert!(super::node_runtime(&settings(GuestOs::Linux, None)).is_err());
 }

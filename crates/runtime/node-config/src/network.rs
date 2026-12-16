@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use agentrun_network_policy::{Cidr, Family};
 use serde::Deserialize;
 
-use crate::values::{Check, Listen, Transport, socket_address};
+use crate::values::{Check, Choice, Listen, Transport, socket_address};
 
 /// The `[network]` section.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -590,6 +590,9 @@ pub struct UblkPoolSettings {
     pub high_watermark: u32,
     /// Where each remote process mints its device mark.
     pub mark_directory: PathBuf,
+    /// Devices started ahead of demand and resized at a start (`UPDATE_SIZE`); off starts none
+    /// ahead.
+    pub update_size: Choice,
     /// Disk devices.
     pub disk: UblkDiskPool,
     /// Memory devices.
@@ -601,6 +604,7 @@ impl Default for UblkPoolSettings {
         UblkPoolSettings {
             high_watermark: 4_096,
             mark_directory: PathBuf::from(UBLK_MARK_DIRECTORY),
+            update_size: Choice::Auto,
             disk: UblkDiskPool::default(),
             memory: UblkMemoryPool::default(),
         }

@@ -1,0 +1,103 @@
+# agentrun-api-server: one replica of a cell's API server, every section stated.
+#
+# A managed-cell drill copies this file and edits keys: its listen address, its endpoints, its
+# store, its tenants and the nodes it admits. Every value is the default unless a comment says
+# otherwise; a key left out takes its default. Paths name files the server reads at start.
+
+[api]
+listen = "0.0.0.0:8443"
+# `tls` serves the public API over the certificate below; `loopback-cleartext` only on a
+# loopback address, behind a TLS front.
+transport = "tls"
+
+[tls]
+certificate_file = "/etc/agentrun/tls/api.crt"
+key_file = "/etc/agentrun/tls/api.key"
+ca_file = "/etc/agentrun/tls/ca.crt"
+
+[api_server]
+# Unique within the cell.
+replica_id = "api-0"
+public_endpoint = "https://api.cell-a.example.net"
+ingress_endpoint = "https://ingress.cell-a.example.net"
+default_vcpus = 2
+default_mem_mib = 2048
+default_disk_mib = 4096
+default_runtime_profile = "default"
+default_ttl_secs = 3600
+list_concurrency = 64
+list_deadline_ms = 2000
+# The replica's last view of the cell, read at start when the store is slow.
+boot_snapshot_file = "/var/lib/agentrun-api/boot.json"
+boot_snapshot_interval_secs = 60
+boot_store_deadline_ms = 10000
+tag_question_timeout_ms = 200
+ticket_ttl_secs = 300
+lost_declare_after_secs = 600
+evict_after_secs = 3600
+directory_batch_max = 512
+directory_pending_max = 16384
+resizable_vcpus_max = 32
+
+[placement]
+domain = "eu-west"
+replicas = 1
+create_wait_timeout_secs = 60
+create_return_margin_ms = 1000
+create_return_margin_from_ms = 3000
+round_interval_ms = 100
+node_connect_timeout_ms = 5000
+create_retries = 1
+clock_skew_allowance_ms = 1000
+
+[store]
+url = "https://store.cell-a.example.net:2671"
+token_file = "/etc/agentrun/api/store.token"
+
+# Rate limits and the directory, shared by every replica. Without it each replica limits alone.
+[redis]
+url = "redis://redis.cell-a.example.net:6379"
+key_prefix = "agentrun:cell-a:"
+
+[ticket]
+signing_key_id = "cell-a-1"
+signing_seed_file = "/etc/agentrun/api/ticket-cell-a-1.seed"
+
+# The cell's services, each with the bearer it calls this server with.
+[data_plane]
+token_file = "/etc/agentrun/api/data-plane.token"
+
+[warm_controller]
+token_file = "/etc/agentrun/api/warm-controller.token"
+
+[metrics_scraper]
+token_file = "/etc/agentrun/api/metrics-scraper.token"
+
+[operator]
+token_file = "/etc/agentrun/api/operator.token"
+
+[migration]
+token_file = "/etc/agentrun/api/migration.token"
+
+# A class may cap each guest's disk and egress; a tenant's create names its class.
+[classes.best_effort.limits]
+disk_mib_per_sec = 20
+burst_secs = 1
+
+# The tenants of the cell. The tenant of every drill is `accept01`.
+[[tenants]]
+name = "accept01"
+token_file = "/etc/agentrun/api/tenants/accept01.token"
+auth_epoch = 1
+scheduling_weight = 1
+max_running_sandboxes = 1024
+fork_max = 100
+sandbox_vcpus_max = 32
+sandbox_mem_mib_max = 65536
+
+# The nodes the cell admits, each by its incarnation and its two bearers.
+[[nodes]]
+node_id = "node-a-01"
+instance_uid = "0190f0e87c1a70008000000000000001"
+identity_token_file = "/etc/agentrun/api/nodes/node-a-01.identity"
+control_token_file = "/etc/agentrun/api/nodes/node-a-01.control"

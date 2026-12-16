@@ -97,6 +97,10 @@ struct Book {
     awaiting: AHashMap<(u64, u32), ReleaseTicket>,
     /// An allocation found the pools spent while generations waited for the sweep.
     pool_spent: bool,
+    /// Ready slots lent to pooled VMM processes born holding their queues, by token: beside
+    /// the stock, until a run takes one or its process gives it back unused.
+    pooled: AHashMap<u64, Slot>,
+    next_token: u64,
 }
 
 /// What the book is built from.
@@ -195,6 +199,8 @@ impl SlotBook {
                 unconfirmed: AHashMap::new(),
                 awaiting: AHashMap::new(),
                 pool_spent: false,
+                pooled: AHashMap::new(),
+                next_token: 1,
             }),
             stocked: Condvar::new(),
         })
@@ -477,6 +483,71 @@ impl SlotBook {
         }
     }
 
+    /// A ready slot for a pooled VMM process to be born holding: taken from the stock, moving
+    /// no target of it, and kept aside under its token with a copy of its TAP queue lent.
+    /// None where no slot is ready.
+    pub fn take_for_pool(&self) -> Option<agentrun_vmm_driver::PooledSlot> {
+        let mut book = self.book.lock();
+        let slot = book.stock.take_for_pool()?;
+        match slot.queue.lend() {
+            Ok(queue) => {
+                let token = book.next_token;
+                book.next_token += 1;
+                book.pooled.insert(token, slot);
+                Some(agentrun_vmm_driver::PooledSlot { token, queue })
+            }
+            Err(error) => {
+                tracing::warn!(%error, "a slot's queue was not lent to a pooled process");
+                book.stock.returned_unused(slot);
+                None
+            }
+        }
+    }
+
+    /// Slots lent to pooled processes.
+    pub fn pooled(&self) -> usize {
+        self.book.lock().pooled.len()
+    }
+
+    /// The pooled process that held the slot `token` ended with no VM and no run took the slot:
+    /// no guest used it, so it is ready again as it was.
+    pub fn pooled_returned(&self, token: u64) {
+        let mut book = self.book.lock();
+        if let Some(slot) = book.pooled.remove(&token) {
+            book.stock.returned_unused(slot);
+            drop(book);
+            self.stocked.notify_all();
+        }
+    }
+
+    /// Run `run` of `sandbox` takes the slot `token` its claimed pooled process was born
+    /// holding, as its slot. Refused (none) where the run holds a slot already, or the token
+    /// names no pooled slot: the start sends the process back, and the slot goes with it. A
+    /// slot of an earlier run of the sandbox is released first: its VMM is gone.
+    pub fn take_pooled(&self, sandbox: SandboxId, run: u64, token: u64) -> Option<Claimed> {
+        let mut book = self.book.lock();
+        if book.held.get(&sandbox).is_some_and(|held| held.run == run) {
+            return None;
+        }
+        let slot = book.pooled.remove(&token)?;
+        if let Some(earlier) = book.held.remove(&sandbox) {
+            Self::give_back(&mut book, earlier, Instant::now());
+        }
+        let claimed = Claimed {
+            tap: slot.tap.clone(),
+            generation: slot.generation,
+        };
+        book.held.insert(
+            sandbox,
+            Held {
+                slot,
+                run,
+                admission: None,
+            },
+        );
+        Some(claimed)
+    }
+
     /// The run of `sandbox` opened the admission `key` on its slot.
     pub fn opened(&self, sandbox: &SandboxId, key: (u64, u32)) {
         if let Some(held) = self.book.lock().held.get_mut(sandbox) {
@@ -564,6 +635,12 @@ impl SlotBook {
         for (sandbox, held) in book.held.drain() {
             slots.push(record(&held.slot, Some((sandbox.to_string(), held.run))));
         }
+        // A pooled process's slot no run took is recorded as stocked: the stop ends the VMM
+        // stock next, and no guest used it.
+        let pooled: Vec<Slot> = book.pooled.drain().map(|(_, slot)| slot).collect();
+        for slot in &pooled {
+            slots.push(record(slot, None));
+        }
         while book.stock.ready() > 0 {
             let Some(slot) = book.stock.take(now) else {
                 break;
@@ -592,9 +669,10 @@ impl SlotBook {
     }
 
     /// The start's takeover of the slots an earlier process recorded: the record is read once
-    /// and removed; each slot's generation is held again before its TAP is attached; a slot of
-    /// this plan is stocked again (up to the high watermark) or held again by its run, and
-    /// every other is queued for destruction.
+    /// and removed; each slot's generation is held again before its TAP is attached (a stocked
+    /// slot's) or found by its name (a held slot's, attached at its first need); a slot of this
+    /// plan is stocked again (up to the high watermark) or held again by its run, and every
+    /// other, a held slot no run takes again among them, is queued for destruction.
     pub fn take_over(&self) -> TakenOver {
         let path = &self.settings.record;
         let Ok(bytes) = std::fs::read(path) else {
@@ -617,7 +695,16 @@ impl SlotBook {
                 taken.refused += 1;
                 continue;
             };
-            let queue = match self.kernel.attach_tap(&tap) {
+            // A held slot's TAP is found by its name with nothing attached: a VMM that outlived
+            // the stop may still hold its one queue. A stocked slot's queue closed with the
+            // stopping process, so it is attached to again.
+            let held = entry.held_by.is_some();
+            let found = if held {
+                self.kernel.find_tap(&tap)
+            } else {
+                self.kernel.attach_tap(&tap)
+            };
+            let queue = match found {
                 Ok(queue) => queue,
                 Err(error) => {
                     tracing::warn!(%tap, %error, "a recorded slot's TAP is not there");
@@ -655,6 +742,12 @@ impl SlotBook {
                     );
                     taken.held += 1;
                     taken.elements.push(elements);
+                }
+                // A held slot no run takes again is destroyed, never stocked: a VMM may still
+                // hold its queue.
+                _ if held => {
+                    book.stock.doom(slot);
+                    taken.doomed += 1;
                 }
                 _ => {
                     if book.stock.adopt(slot) {

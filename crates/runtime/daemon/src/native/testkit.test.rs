@@ -24,6 +24,10 @@ pub(crate) struct KernelState {
     pub taps: BTreeSet<String>,
     /// Every TAP ever made.
     pub made: usize,
+    /// The TAPs attached to again, by name.
+    pub attached: Vec<String>,
+    /// The TAPs found by name with nothing attached.
+    pub found: Vec<String>,
     /// Every hub transaction, by what it was.
     pub hub: Vec<&'static str>,
     /// Every root transaction, by what it was.
@@ -171,8 +175,23 @@ impl HubKernel for FakeKernel {
     }
 
     fn attach_tap(&self, name: &IfName) -> Result<Box<dyn SlotQueue>, BoxError> {
-        if !self.state.lock().taps.contains(name.as_str()) {
-            return Err(refused("no such TAP"));
+        {
+            let mut state = self.state.lock();
+            if !state.taps.contains(name.as_str()) {
+                return Err(refused("no such TAP"));
+            }
+            state.attached.push(name.as_str().to_owned());
+        }
+        Ok(self.queue(name))
+    }
+
+    fn find_tap(&self, name: &IfName) -> Result<Box<dyn SlotQueue>, BoxError> {
+        {
+            let mut state = self.state.lock();
+            if !state.taps.contains(name.as_str()) {
+                return Err(refused("no such TAP"));
+            }
+            state.found.push(name.as_str().to_owned());
         }
         Ok(self.queue(name))
     }

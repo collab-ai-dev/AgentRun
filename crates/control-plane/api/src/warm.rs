@@ -13,8 +13,15 @@
 //! create's key (running first, then frozen), most stock first, at most three asks within a
 //! quarter of the caller's wait and 3 s. A taken sandbox is answered `served_from: warm`; any
 //! other outcome goes on as an ordinary create under the same operation.
+//!
+//! The node's budget keeps back a quarter of the take's wait, at most 1 s, for the answer's way
+//! back, so a node that spends its budget still answers while its caller listens. A take whose
+//! answer never came (no answer, not a refusal) is looked for at its node by its operation's
+//! disposition, at 250 ms, 1 s and the later of 3 s and its budget and 1 s, with at most 64
+//! searches at once; a sandbox the node says it took is killed as a stray of the operation.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use agentrun_api::models as public;
@@ -39,9 +46,132 @@ const TAKE_ASKS: usize = 3;
 /// The asks of one node whose stock a probe holds, the first included.
 const HELD_ASKS: usize = 3;
 
-/// A take's budget: what is left of its wait, at least 1 ms.
+/// What a take keeps back of its wait for its answer's way back, at most.
+const ANSWER_KEPT_MAX: Duration = Duration::from_secs(1);
+
+/// A take's budget: what is left of its wait, less a quarter of it (at most 1 s) kept back for
+/// the answer's way back, at least 1 ms.
+fn budget(left: Duration) -> Duration {
+    left.saturating_sub((left / 4).min(ANSWER_KEPT_MAX))
+        .max(Duration::from_millis(1))
+}
+
+/// A take's budget in milliseconds, as the node reads it.
 fn budget_ms(left: Duration) -> u64 {
-    u64::try_from(left.as_millis()).unwrap_or(u64::MAX).max(1)
+    u64::try_from(budget(left).as_millis())
+        .unwrap_or(u64::MAX)
+        .max(1)
+}
+
+/// The searches for lost takes at once, at most: a search past them is not made.
+const LOST_SEARCHES: usize = 64;
+/// The searches for lost takes running now.
+static SEARCHING: AtomicUsize = AtomicUsize::new(0);
+/// How long one look for a lost take waits for its node.
+const LOOK_WAIT: Duration = Duration::from_millis(500);
+
+/// When a take whose answer never came is looked for, from its exchange's end: at 250 ms, 1 s,
+/// and the later of 3 s and its budget and 1 s, as a node that took it commits within its budget.
+fn lost_looks(budget: Duration) -> [Duration; 3] {
+    [
+        Duration::from_millis(250),
+        Duration::from_secs(1),
+        Duration::from_secs(3).max(budget.saturating_add(Duration::from_secs(1))),
+    ]
+}
+
+/// What a search for a lost take found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LostTake {
+    /// The node took this sandbox: it was killed as a stray of the operation.
+    Killed(SandboxId),
+    /// The node took nothing.
+    NotTaken,
+    /// No look found the take settled.
+    Unsettled,
+    /// Too many searches ran: none was made.
+    NotSearched,
+}
+
+/// A search counted among those running, while it lives.
+struct Searching;
+
+impl Searching {
+    fn begin() -> Option<Searching> {
+        SEARCHING
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |running| {
+                (running < LOST_SEARCHES).then_some(running + 1)
+            })
+            .ok()
+            .map(|_| Searching)
+    }
+}
+
+impl Drop for Searching {
+    fn drop(&mut self) {
+        SEARCHING.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Looks for the take of `operation` at `node`, whose answer never came, at each of `looks` from
+/// now: a sandbox its node says the take took is killed as a stray of the operation. A take not
+/// found yet, still in flight, or a node that does not answer is looked for again at the next.
+pub(crate) async fn settle_lost_take(
+    nodes: &crate::nodes::NodeTable,
+    client: &NodeClient,
+    node: &crate::nodes::NodeEntry,
+    operation: OperationId,
+    looks: [Duration; 3],
+) -> LostTake {
+    let Some(_searching) = Searching::begin() else {
+        tracing::warn!(%operation, "a lost take is not looked for: too many searches run");
+        return LostTake::NotSearched;
+    };
+    let started = tokio::time::Instant::now();
+    let path = format!("/internal/v1/operations/{}/disposition", operation.uuid());
+    for at in looks {
+        tokio::time::sleep_until(started + at).await;
+        let answer = match client
+            .verb::<internal::NodeOperationDisposition>(node, Method::GET, &path, None, LOOK_WAIT)
+            .await
+        {
+            Ok(answer) => answer.body,
+            Err(error) => {
+                tracing::debug!(%operation, %error, "a lost take is not found yet");
+                continue;
+            }
+        };
+        match answer.disposition {
+            internal::Disposition::Indeterminate => continue,
+            internal::Disposition::NotApplied | internal::Disposition::Gone => {
+                return LostTake::NotTaken;
+            }
+            internal::Disposition::Applied => {}
+        }
+        let Some(sandbox) = answer
+            .sandbox
+            .and_then(|record| SandboxId::parse(&record.sandbox_id).ok())
+        else {
+            return LostTake::NotTaken;
+        };
+        let key = agentrun_scheduling::NodeKey::new(
+            node.node_id.clone(),
+            agentrun_identity::InstanceId::from_uuid(node.instance),
+        );
+        tracing::info!(%operation, %sandbox, "a take's answer never came; the sandbox it took is killed");
+        crate::placement::StrayReaper::kill(
+            nodes,
+            client,
+            &key,
+            operation,
+            sandbox,
+            Duration::from_millis(200),
+        )
+        .await;
+        return LostTake::Killed(sandbox);
+    }
+    tracing::warn!(%operation, node = %node.node_id, "a lost take was not found settled; its sandbox is left to its TTL");
+    LostTake::Unsettled
 }
 
 /// Whether a node answered that a probe holds the stock: asked again at once, it may take it.
@@ -655,6 +785,7 @@ impl CreateBoundary {
                     operation,
                     body,
                     left,
+                    budget(left),
                 )
                 .await;
                 let again = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -719,6 +850,8 @@ pub fn stock_carries(mounts: Option<&[public::MountDeclaration]>) -> bool {
 /// Sends a take to its node on a task of its own, so the take outlives its caller: a take is never
 /// cancelled at its node, since from its exchange the sandbox is the caller's. Where the caller
 /// left before the answer came, nobody receives it, and the sandbox the take took is killed.
+/// Where no answer came (a transport error or a timeout, not a refusal), the take is looked for
+/// at its node, and a sandbox it took is killed.
 async fn handed_over(
     nodes: Arc<crate::nodes::NodeTable>,
     client: Arc<NodeClient>,
@@ -726,10 +859,11 @@ async fn handed_over(
     operation: OperationId,
     body: Vec<u8>,
     left: Duration,
+    budget: Duration,
 ) -> Option<crate::nodes::NodeAnswer<internal::NodeTakeResponse>> {
     let (answer, received) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
-        let Ok(taken) = client
+        let taken = match client
             .verb::<internal::NodeTakeResponse>(
                 &node,
                 Method::POST,
@@ -738,8 +872,16 @@ async fn handed_over(
                 left,
             )
             .await
-        else {
-            return;
+        {
+            Ok(taken) => taken,
+            Err(error) if error.is_unreachable() => {
+                // The caller hears of no answer at once; the take is settled meanwhile.
+                drop(answer);
+                settle_lost_take(&nodes, &client, &node, operation, lost_looks(budget)).await;
+                return;
+            }
+            // A refusal: the node took nothing.
+            Err(_) => return,
         };
         let Err(unreceived) = answer.send(taken) else {
             return;

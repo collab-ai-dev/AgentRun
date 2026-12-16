@@ -34,6 +34,8 @@ pub struct Request {
     pub path: String,
     pub body: serde_json::Value,
     pub fds: usize,
+    /// The number of the accepted connection it came over, from 1.
+    pub connection: u64,
 }
 
 impl Request {
@@ -79,7 +81,8 @@ struct State {
     hint_cmd: u32,
 }
 
-/// A fake Firecracker: one API thread answering one request at a time.
+/// A fake Firecracker: one request answered at a time, each connection kept until its client
+/// closes it, as the real one keeps it.
 #[derive(Debug)]
 pub struct FakeVmm {
     pub run_dir: PathBuf,
@@ -114,7 +117,7 @@ impl FakeVmm {
             let state = Arc::clone(&state);
             let stop = Arc::clone(&stop);
             let run_dir = run_dir.to_path_buf();
-            std::thread::spawn(move || serve(listener, &run_dir, &state, &stop))
+            std::thread::spawn(move || serve(listener, run_dir, state, stop))
         };
         Arc::new(FakeVmm {
             run_dir: run_dir.to_path_buf(),
@@ -188,14 +191,49 @@ impl FakeVmm {
     }
 }
 
-fn serve(listener: UnixListener, run_dir: &Path, state: &Mutex<State>, stop: &AtomicBool) {
-    let mut engines: HashMap<String, CowEngine> = HashMap::new();
-    let mut vsock: Option<UnixListener> = None;
+/// What the API thread holds across requests.
+#[derive(Default)]
+struct Devices {
+    engines: HashMap<String, CowEngine>,
+    vsock: Option<UnixListener>,
+}
+
+fn serve(
+    listener: UnixListener,
+    run_dir: PathBuf,
+    state: Arc<Mutex<State>>,
+    stop: Arc<AtomicBool>,
+) {
+    // One request at a time over every connection, as the VMM's one API thread answers them.
+    let devices = Arc::new(Mutex::new(Devices::default()));
+    let mut accepted = 0;
     while !stop.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((stream, _)) => {
+                accepted += 1;
+                let connection = accepted;
                 stream.set_nonblocking(false).unwrap();
-                handle(stream, run_dir, state, &mut engines, &mut vsock);
+                stream
+                    .set_read_timeout(Some(Duration::from_millis(20)))
+                    .unwrap();
+                let (run_dir, state, stop, devices) = (
+                    run_dir.clone(),
+                    Arc::clone(&state),
+                    Arc::clone(&stop),
+                    Arc::clone(&devices),
+                );
+                std::thread::spawn(move || {
+                    while let Some(mut request) = read_request(&stream, &stop) {
+                        request.connection = connection;
+                        // A stopped VMM answers nothing more.
+                        if stop.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let mut devices = devices.lock();
+                        let Devices { engines, vsock } = &mut *devices;
+                        handle(&stream, request, &run_dir, &state, engines, vsock);
+                    }
+                });
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(1));
@@ -205,20 +243,29 @@ fn serve(listener: UnixListener, run_dir: &Path, state: &Mutex<State>, stop: &At
     }
 }
 
-fn read_request(stream: &UnixStream) -> Option<Request> {
+/// Reads the next request: `None` once the client closed the connection or the VMM stopped.
+fn read_request(stream: &UnixStream, stop: &AtomicBool) -> Option<Request> {
     let mut bytes = Vec::new();
     let mut fds = 0;
     loop {
         let mut buf = [0u8; 8192];
         let mut space = [std::mem::MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(40))];
         let mut control = RecvAncillaryBuffer::new(&mut space);
-        let got = rustix::net::recvmsg(
+        let got = match rustix::net::recvmsg(
             stream,
             &mut [IoSliceMut::new(&mut buf)],
             &mut control,
             RecvFlags::empty(),
-        )
-        .ok()?;
+        ) {
+            Ok(got) => got,
+            Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => {
+                if stop.load(Ordering::Relaxed) {
+                    return None;
+                }
+                continue;
+            }
+            Err(_) => return None,
+        };
         for message in control.drain() {
             if let RecvAncillaryMessage::ScmRights(rights) = message {
                 let owned: Vec<OwnedFd> = rights.collect();
@@ -259,6 +306,7 @@ fn read_request(stream: &UnixStream) -> Option<Request> {
             path,
             body,
             fds,
+            connection: 0,
         });
     }
 }
@@ -298,15 +346,13 @@ fn resolve(run_dir: &Path, path: &str) -> PathBuf {
 }
 
 fn handle(
-    stream: UnixStream,
+    stream: &UnixStream,
+    request: Request,
     run_dir: &Path,
     state: &Mutex<State>,
     engines: &mut HashMap<String, CowEngine>,
     vsock: &mut Option<UnixListener>,
 ) {
-    let Some(request) = read_request(&stream) else {
-        return;
-    };
     let line = request.line();
     let fault = {
         let mut state = state.lock();
@@ -327,7 +373,7 @@ fn handle(
     match fault {
         Some(Behavior::Fail(status, message)) => {
             answer(
-                &stream,
+                stream,
                 status,
                 Some(serde_json::json!({ "fault_message": message })),
             );
@@ -347,14 +393,14 @@ fn handle(
         ("GET", "/") => {
             let state = state.lock().vm_state.clone();
             answer(
-                &stream,
+                stream,
                 200,
                 Some(serde_json::json!({ "state": state, "id": "fake" })),
             );
         }
         ("PUT", "/machine-config") => {
             state.lock().mem_mib = body["mem_size_mib"].as_u64().unwrap_or(0);
-            answer(&stream, 204, None);
+            answer(stream, 204, None);
         }
         ("PUT", path) if path.starts_with("/drives/") => {
             if text("io_engine") == "LocalCow" {
@@ -365,16 +411,16 @@ fn handle(
                     Ok(engine) => {
                         engines.insert(text("drive_id"), engine);
                     }
-                    Err(error) => return fail(&stream, &error.to_string()),
+                    Err(error) => return fail(stream, &error.to_string()),
                 }
             }
-            answer(&stream, 204, None);
+            answer(stream, 204, None);
         }
         ("PATCH", path) if path.starts_with("/drives/") => {
             let id = text("drive_id");
             if let Some(target) = body.get("path_on_host").and_then(|v| v.as_str()) {
                 let Some(engine) = engines.get_mut(&id) else {
-                    return fail(&stream, "no engine serves the drive");
+                    return fail(stream, "no engine serves the drive");
                 };
                 let target = resolve(run_dir, target);
                 let same =
@@ -385,18 +431,18 @@ fn handle(
                     engine.switch_to(&target)
                 };
                 if let Err(error) = result {
-                    return fail(&stream, &error.to_string());
+                    return fail(stream, &error.to_string());
                 }
             }
-            answer(&stream, 204, None);
+            answer(stream, 204, None);
         }
         ("PUT", "/vsock") => {
             *vsock = UnixListener::bind(resolve(run_dir, &text("uds_path"))).ok();
-            answer(&stream, 204, None);
+            answer(stream, 204, None);
         }
         ("PUT", "/actions") => {
             state.lock().vm_state = "Running".into();
-            answer(&stream, 204, None);
+            answer(stream, 204, None);
         }
         ("PATCH", "/vm") => {
             let next = if text("state") == "Paused" {
@@ -405,11 +451,11 @@ fn handle(
                 "Running"
             };
             state.lock().vm_state = next.into();
-            answer(&stream, 204, None);
+            answer(stream, 204, None);
         }
         ("PUT", "/snapshot/load") => {
             if !resolve(run_dir, &text("snapshot_path")).exists() {
-                return fail(&stream, "the state file is missing");
+                return fail(stream, "the state file is missing");
             }
             let override_path = body["vsock_override"]["uds_path"]
                 .as_str()
@@ -425,11 +471,11 @@ fn handle(
                 }
             }
             state.lock().vm_state = "Paused".into();
-            answer(&stream, 204, None);
+            answer(stream, 204, None);
         }
         ("PUT", "/snapshot/create") => {
             if state.lock().vm_state != "Paused" {
-                return fail(&stream, "the VM is not paused");
+                return fail(stream, "the VM is not paused");
             }
             let written = (|| -> std::io::Result<()> {
                 let snapshot = OpenOptions::new()
@@ -444,8 +490,8 @@ fn handle(
                 Ok(())
             })();
             match written {
-                Ok(()) => answer(&stream, 204, None),
-                Err(error) => fail(&stream, &error.to_string()),
+                Ok(()) => answer(stream, 204, None),
+                Err(error) => fail(stream, &error.to_string()),
             }
         }
         ("PUT", "/dirty-pages/harvest") => {
@@ -462,8 +508,8 @@ fn handle(
                 .open(resolve(run_dir, &text("bitmap_path")))
                 .and_then(|file| file.write_all_at(&set.encode().unwrap(), 0));
             match written {
-                Ok(()) => answer(&stream, 204, None),
-                Err(error) => fail(&stream, &error.to_string()),
+                Ok(()) => answer(stream, 204, None),
+                Err(error) => fail(stream, &error.to_string()),
             }
         }
         ("PUT", "/dirty-pages/restore") => {
@@ -473,9 +519,9 @@ fn handle(
             {
                 Some(set) => {
                     state.lock().restored_sets.push(set);
-                    answer(&stream, 204, None);
+                    answer(stream, 204, None);
                 }
-                None => fail(&stream, "the set does not decode"),
+                None => fail(stream, "the set does not decode"),
             }
         }
         ("PATCH", "/hotplug/memory") => {
@@ -485,18 +531,18 @@ fn handle(
                 state.plugged = state.requested;
             }
             drop(state);
-            answer(&stream, 204, None);
+            answer(stream, 204, None);
         }
         ("PATCH", "/balloon/hinting/start") => {
             if body["acknowledge_on_stop"] != serde_json::json!(true) {
-                fail(&stream, "the run is acknowledged by hand");
+                fail(stream, "the run is acknowledged by hand");
                 return;
             }
             let mut state = state.lock();
             state.hint_cmd = 2;
             state.hint_left = state.hint_reads;
             drop(state);
-            answer(&stream, 204, None);
+            answer(stream, 204, None);
         }
         ("GET", "/balloon/hinting/status") => {
             let mut state = state.lock();
@@ -508,19 +554,19 @@ fn handle(
             let host_cmd = state.hint_cmd;
             drop(state);
             answer(
-                &stream,
+                stream,
                 200,
                 Some(serde_json::json!({ "host_cmd": host_cmd, "guest_cmd": 2 })),
             );
         }
         ("PATCH", "/balloon/hinting/stop") => {
             state.lock().hint_cmd = 1;
-            answer(&stream, 204, None);
+            answer(stream, 204, None);
         }
         ("GET", "/hotplug/memory") => {
             let state = state.lock();
             answer(
-                &stream,
+                stream,
                 200,
                 Some(serde_json::json!({
                     "total_size_mib": 2048,
@@ -529,7 +575,7 @@ fn handle(
                 })),
             );
         }
-        _ => answer(&stream, 204, None),
+        _ => answer(stream, 204, None),
     }
 }
 
@@ -608,6 +654,10 @@ pub struct FakeHost {
     pub chain_dirs: Mutex<Vec<Option<PathBuf>>>,
     /// The files the driver shared with every VMM's group.
     pub shared: Mutex<Vec<PathBuf>>,
+    /// The slot tokens of the jailed processes the stock holds, oldest first.
+    pub jailed: Mutex<Vec<u64>>,
+    /// The slot tokens given back to the network's stock.
+    pub returned: Mutex<Vec<u64>>,
     view: FakeView,
 }
 
@@ -655,6 +705,8 @@ impl FakeHost {
             given: Mutex::new(Vec::new()),
             chain_dirs: Mutex::new(Vec::new()),
             shared: Mutex::new(Vec::new()),
+            jailed: Mutex::new(Vec::new()),
+            returned: Mutex::new(Vec::new()),
             view,
         })
     }
@@ -694,6 +746,8 @@ impl FakeHost {
             given: Mutex::new(Vec::new()),
             chain_dirs: Mutex::new(Vec::new()),
             shared: Mutex::new(Vec::new()),
+            jailed: Mutex::new(Vec::new()),
+            returned: Mutex::new(Vec::new()),
             view: FakeView::default(),
         });
         *host.view.live.lock() = other.view.live.lock().clone();
@@ -745,6 +799,7 @@ impl VmmHost for FakeHost {
             pooled: false,
             oom_score_adj: 0,
             own_dirs: Vec::new(),
+            slot: None,
         })
     }
 
@@ -814,6 +869,40 @@ impl VmmHost for FakeHost {
     fn share(&self, path: &Path) -> std::io::Result<()> {
         self.shared.lock().push(path.to_path_buf());
         Ok(())
+    }
+
+    fn claim_jailed(&self, shape: agentrun_vmm_ir::JailShape) -> Option<Launched> {
+        if shape.network != agentrun_vmm_ir::JailNetwork::Jailed {
+            return None;
+        }
+        let token = {
+            let mut jailed = self.jailed.lock();
+            if jailed.is_empty() {
+                return None;
+            }
+            jailed.remove(0)
+        };
+        let mut unit = self
+            .launch(LaunchRequest {
+                shape,
+                tap_queues: Vec::new(),
+                chain_dir: None,
+                deadline: std::time::Instant::now() + Duration::from_secs(5),
+            })
+            .ok()?;
+        let own = self
+            .system_dir
+            .join("vms")
+            .join(unit.backend_id.to_string());
+        fs::create_dir_all(&own).ok()?;
+        unit.own_dirs = vec![own];
+        unit.slot = Some(token);
+        unit.pooled = true;
+        Some(unit)
+    }
+
+    fn slot_returned(&self, token: u64) {
+        self.returned.lock().push(token);
     }
 
     fn retire(&self, _leaf: CgroupLeaf, _killed: bool) {

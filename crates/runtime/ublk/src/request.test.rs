@@ -171,3 +171,42 @@ fn a_panicking_read_is_answered_eio() {
     assert_eq!(answer, Answer::Panicked);
     assert_eq!(answer.result(), -errno::EIO);
 }
+
+#[test]
+fn a_read_of_more_than_half_the_largest_transfer_is_large() {
+    let max = 256 << 10;
+    assert!(!is_large_read(&desc(UBLK_IO_OP_READ, 0, 256), max));
+    assert!(is_large_read(&desc(UBLK_IO_OP_READ, 0, 257), max));
+    assert!(is_large_read(&desc(UBLK_IO_OP_READ, 0, 512), max));
+    assert!(!is_large_read(&desc(UBLK_IO_OP_WRITE, 0, 512), max));
+}
+
+#[test]
+fn large_last_keeps_each_group_in_its_order() {
+    let mut items = vec![(1, true), (2, false), (3, true), (4, false), (5, false)];
+    large_last(&mut items, |&(_, large)| large);
+    assert_eq!(
+        items.iter().map(|(n, _)| *n).collect::<Vec<_>>(),
+        vec![2, 4, 5, 1, 3]
+    );
+}
+
+#[test]
+fn a_hand_off_answers_once_finished_dropped_or_inspected() {
+    let answers = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let noted = std::sync::Arc::clone(&answers);
+    let done = Detached::new(move |buf, read| noted.lock().push((buf.len(), read.is_ok())));
+    let seen = std::sync::Arc::new(Mutex::new(None));
+    let looked = std::sync::Arc::clone(&seen);
+    let done = done.inspect(move |read| *looked.lock() = Some(read.is_ok()));
+    let buf = done.buffer(512);
+    done.finish(buf, Ok(()));
+    assert_eq!(*answers.lock(), vec![(512, true)]);
+    assert_eq!(*seen.lock(), Some(true));
+
+    let noted = std::sync::Arc::clone(&answers);
+    drop(Detached::new(move |buf, read| {
+        noted.lock().push((buf.len(), read.is_ok()))
+    }));
+    assert_eq!(answers.lock().last(), Some(&(0, false)));
+}

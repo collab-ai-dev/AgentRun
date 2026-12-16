@@ -9,9 +9,13 @@ use std::sync::Arc;
 use agentrun_node_channel::remote::v1::DeviceRecovery;
 use agentrun_ublk::{
     BackendSlot, BlockBacking, ControlCommands, ControlThread, DeviceCapabilities, DeviceShape,
-    DeviceTurns, DiskShape, MarkFile, QueueThread, ServedDevice, SystemClock, add_device,
+    DeviceTurns, DiskShape, MarkFile, QueueThread, ReadPool, ServedDevice, SystemClock, add_device,
 };
 
+use agentrun_ublk_sys::UblkDeviceInfo;
+
+use super::ahead::{AheadPlane, FencedDevice, STARTED_BLOCK};
+use super::stock::{AddedPlane, KernelHost, StockParts};
 use super::{DevicePlane, PlaneDevice};
 use crate::error::{RemoteError, Result};
 use crate::records::backing::DeviceRecord;
@@ -27,6 +31,19 @@ fn millis(duration: std::time::Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
+/// `rings` ring threads sharing one device I/O pool of `io_threads`.
+fn ring_threads(rings: u32, io_threads: u32) -> Result<Vec<QueueThread>> {
+    let pool = ReadPool::start(io_threads as usize).map_err(device_error)?;
+    let mut threads = Vec::with_capacity(rings.max(1) as usize);
+    for n in 0..rings.max(1) {
+        threads.push(
+            QueueThread::spawn(format!("ublk-ring-{n}"), Arc::clone(&pool))
+                .map_err(device_error)?,
+        );
+    }
+    Ok(threads)
+}
+
 /// The ublk devices of one process.
 #[derive(Debug)]
 pub struct UblkPlane {
@@ -38,19 +55,17 @@ pub struct UblkPlane {
 }
 
 impl UblkPlane {
-    /// A plane of `rings` ring threads under a mark minted in `mark_dir`, the driver's
-    /// capabilities decided as `caps`.
+    /// A plane of `rings` ring threads and a device I/O pool of `io_threads` under a mark
+    /// minted in `mark_dir`, the driver's capabilities decided as `caps`.
     pub fn start(
         rings: u32,
+        io_threads: u32,
         control_workers: Option<u32>,
         caps: DeviceCapabilities,
         mark_dir: &std::path::Path,
     ) -> Result<Self> {
         let control = Arc::new(ControlThread::spawn(control_workers).map_err(device_error)?);
-        let mut threads = Vec::with_capacity(rings as usize);
-        for n in 0..rings.max(1) {
-            threads.push(QueueThread::spawn(format!("ublk-ring-{n}")).map_err(device_error)?);
-        }
+        let threads = ring_threads(rings, io_threads)?;
         let mark = MarkFile::create(mark_dir).map_err(device_error)?;
         Ok(UblkPlane {
             control,
@@ -66,6 +81,7 @@ impl UblkPlane {
     /// that cannot serve read-only devices is refused before any device is added.
     pub fn on_host(
         rings: u32,
+        io_threads: u32,
         control_workers: Option<u32>,
         host: &agentrun_capability::HostCapabilities,
         mark_dir: &std::path::Path,
@@ -79,19 +95,17 @@ impl UblkPlane {
         })?;
         let caps = DeviceCapabilities::from_host(host, features);
         caps.check_serves().map_err(device_error)?;
-        Self::with_control(Arc::new(control), rings, caps, mark_dir)
+        Self::with_control(Arc::new(control), rings, io_threads, caps, mark_dir)
     }
 
     fn with_control(
         control: Arc<ControlThread>,
         rings: u32,
+        io_threads: u32,
         caps: DeviceCapabilities,
         mark_dir: &std::path::Path,
     ) -> Result<Self> {
-        let mut threads = Vec::with_capacity(rings as usize);
-        for n in 0..rings.max(1) {
-            threads.push(QueueThread::spawn(format!("ublk-ring-{n}")).map_err(device_error)?);
-        }
+        let threads = ring_threads(rings, io_threads)?;
         std::fs::create_dir_all(mark_dir).map_err(|error| {
             RemoteError::refused(
                 format!("cannot create {}: {error}", mark_dir.display()),
@@ -125,6 +139,31 @@ impl UblkPlane {
     }
 }
 
+impl UblkPlane {
+    /// The driver's capabilities the process decided.
+    pub fn caps(&self) -> DeviceCapabilities {
+        self.caps
+    }
+
+    /// What the device stock works with: this plane's control ring, turns, capabilities and
+    /// mark, and the kernel's devices.
+    pub fn stock_parts(&self) -> StockParts {
+        StockParts {
+            control: Arc::clone(&self.control) as Arc<dyn ControlCommands>,
+            turns: Arc::clone(&self.turns),
+            caps: self.caps,
+            mark: self.mark.mark(),
+            mark_dir: self
+                .mark
+                .path()
+                .parent()
+                .map(std::path::Path::to_path_buf)
+                .unwrap_or_default(),
+            host: Arc::new(KernelHost),
+        }
+    }
+}
+
 impl DevicePlane for UblkPlane {
     fn mark(&self) -> u64 {
         self.mark.mark().value()
@@ -143,6 +182,38 @@ impl DevicePlane for UblkPlane {
             self.mark.mark(),
         )
         .map_err(device_error)?;
+        AddedPlane::bring_up_added(self, info, shape, size, backing)
+    }
+
+    fn recover(
+        &self,
+        record: &DeviceRecord,
+        backing: Box<dyn BlockBacking>,
+    ) -> Result<Box<dyn PlaneDevice>> {
+        AddedPlane::recover(self, record, backing)
+    }
+
+    fn recovery(&self) -> DeviceRecovery {
+        AddedPlane::recovery(self)
+    }
+}
+
+impl AddedPlane for UblkPlane {
+    fn mark(&self) -> u64 {
+        self.mark.mark().value()
+    }
+
+    fn turns(&self) -> &Arc<DeviceTurns> {
+        &self.turns
+    }
+
+    fn bring_up_added(
+        &self,
+        info: UblkDeviceInfo,
+        shape: DeviceShape,
+        size: u64,
+        backing: Box<dyn BlockBacking>,
+    ) -> Result<Box<dyn PlaneDevice>> {
         let (device, _) = ServedDevice::bring_up(
             self.control.as_ref(),
             &SystemClock,
@@ -158,6 +229,7 @@ impl DevicePlane for UblkPlane {
             device: Some(device),
             turns: Arc::clone(&self.turns),
             control: Arc::clone(&self.control),
+            read_ahead: parking_lot::Mutex::new(None),
         }))
     }
 
@@ -198,6 +270,7 @@ impl DevicePlane for UblkPlane {
             device: Some(device),
             turns: Arc::clone(&self.turns),
             control: Arc::clone(&self.control),
+            read_ahead: parking_lot::Mutex::new(None),
         }))
     }
 
@@ -210,12 +283,93 @@ impl DevicePlane for UblkPlane {
     }
 }
 
+impl AheadPlane for UblkPlane {
+    fn start_fenced(
+        &self,
+        info: UblkDeviceInfo,
+        shape: DeviceShape,
+        size: u64,
+    ) -> Result<Box<dyn FencedDevice>> {
+        let disk = DiskShape {
+            device: shape,
+            size,
+            block_size: STARTED_BLOCK,
+            read_only: true,
+            discard: false,
+        };
+        let (device, _) = ServedDevice::bring_up(
+            self.control.as_ref(),
+            &SystemClock,
+            &self.turns,
+            &self.rings,
+            &self.caps,
+            info,
+            disk,
+            Arc::new(BackendSlot::fenced()),
+        )
+        .map_err(device_error)?;
+        Ok(Box::new(UblkFenced {
+            device,
+            turns: Arc::clone(&self.turns),
+            control: Arc::clone(&self.control),
+        }))
+    }
+}
+
+/// A device of the plane started fenced, serving no backing yet.
+#[derive(Debug)]
+struct UblkFenced {
+    device: ServedDevice,
+    turns: Arc<DeviceTurns>,
+    control: Arc<ControlThread>,
+}
+
+impl FencedDevice for UblkFenced {
+    fn dev_id(&self) -> u32 {
+        self.device.dev_id()
+    }
+
+    fn size(&self) -> u64 {
+        self.device.disk().size
+    }
+
+    fn resize(&mut self, size: u64) -> Result<()> {
+        self.device
+            .resize(self.control.as_ref(), size)
+            .map_err(device_error)
+    }
+
+    fn bind(self: Box<Self>, backing: Box<dyn BlockBacking>) -> Box<dyn PlaneDevice> {
+        let UblkFenced {
+            device,
+            turns,
+            control,
+        } = *self;
+        device.backend().bind(backing);
+        Box::new(UblkDevice {
+            device: Some(device),
+            turns,
+            control,
+            read_ahead: parking_lot::Mutex::new(None),
+        })
+    }
+
+    fn retire(self: Box<Self>) -> Result<()> {
+        self.device
+            .take_down(self.control.as_ref(), &SystemClock, &self.turns, || Ok(()))
+            .map(|_| ())
+            .map_err(device_error)
+    }
+}
+
 /// A device of the plane.
 #[derive(Debug)]
 struct UblkDevice {
     device: Option<ServedDevice>,
     turns: Arc<DeviceTurns>,
     control: Arc<ControlThread>,
+    /// Its read-ahead while it serves, with the open it was set on.
+    read_ahead: parking_lot::Mutex<Option<crate::driver::read_ahead::Given>>,
 }
 
 impl PlaneDevice for UblkDevice {
@@ -257,7 +411,22 @@ impl PlaneDevice for UblkDevice {
         Ok(OwnedFd::from(file))
     }
 
+    fn give_read_ahead(
+        &self,
+        sectors: u64,
+        again: &'static [std::time::Duration],
+        runtime: &tokio::runtime::Handle,
+    ) -> bool {
+        let given = crate::driver::read_ahead::give(self.dev_id(), sectors, again, runtime);
+        let set = given.is_some();
+        *self.read_ahead.lock() = given;
+        set
+    }
+
     fn take_down(mut self: Box<Self>) -> Result<()> {
+        // The task ends and the open closes before the device stops: its open must not be the
+        // last the close waits for.
+        drop(self.read_ahead.lock().take());
         let Some(device) = self.device.take() else {
             return Ok(());
         };
@@ -278,6 +447,7 @@ impl PlaneDevice for UblkDevice {
 
     fn leave(mut self: Box<Self>) {
         // The device stays started; the next process takes it back by user recovery.
+        drop(self.read_ahead.lock().take());
         drop(self.device.take());
     }
 }

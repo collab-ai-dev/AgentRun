@@ -22,6 +22,7 @@ use agentrun_vmm_driver::jail::cgroup::CgroupLeaf;
 use agentrun_vmm_driver::jail::descriptors::{DescriptorPlan, SHARED_DEVNULL_FD};
 use agentrun_vmm_driver::jail::ruleset::RulesetPlan;
 use agentrun_vmm_driver::jail::run_dir::{API_SOCKET, RunDir, VMM_SUBDIR};
+use agentrun_vmm_driver::jail::spawn::SpawnPlan;
 use agentrun_vmm_driver::vmm_log::VMM_LOG_FILE;
 use agentrun_vmm_driver::{DriverError, Result};
 
@@ -56,40 +57,12 @@ pub struct SpawnInputs<'a> {
     pub direct_io: bool,
 }
 
-/// One VMM's spawn.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SpawnPlan {
-    pub binary: PathBuf,
-    /// The arguments, the program name first.
-    pub argv: Vec<String>,
-    /// The environment: always empty.
-    pub env: Vec<String>,
-    /// The run directory, the VMM's working directory.
-    pub cwd: PathBuf,
-    /// The cgroup leaf the clone creates the process in.
-    pub cgroup: PathBuf,
-    /// The network namespace the child enters.
-    pub netns: PathBuf,
-    pub ruleset: RulesetPlan,
-    /// The account: the child takes `base + its pid`.
-    pub account: AccountConfig,
-    pub umask: u32,
-    /// `RLIMIT_CORE`, where core dumps are off.
-    pub core_limit: Option<u64>,
-    /// The descriptors' moves, bound and `RLIMIT_NOFILE`.
-    pub descriptors: DescriptorPlan,
-    /// The number each standard descriptor is copied from.
-    pub stdio_from: i32,
-    /// The directory the VMM makes its socket and log in, relative to `cwd`.
-    pub vmm_dir: String,
-    /// The log file the child makes for the VMM, relative to `cwd`.
-    pub log: String,
-}
-
-impl SpawnPlan {
-    /// Plans a spawn; more descriptors than a child can be given are refused before any process
+impl SpawnInputs<'_> {
+    /// Plans the spawn: the TAP queues given from 3, then a resizable VM's vCPU cgroup
+    /// descriptor. More descriptors than a child can be given are refused before any process
     /// exists.
-    pub fn new(inputs: SpawnInputs<'_>) -> Result<Self> {
+    pub fn plan(self) -> Result<SpawnPlan> {
+        let inputs = self;
         let expected = inputs.tap_queues + usize::from(inputs.vcpu_cgroup);
         if inputs.slots.len() != expected {
             return Err(DriverError::unsupported(
@@ -144,11 +117,6 @@ impl SpawnPlan {
             vmm_dir: VMM_SUBDIR.into(),
             log,
         })
-    }
-
-    /// The numbers the child is given descriptors at.
-    pub fn given(&self) -> Vec<i32> {
-        self.descriptors.moves.iter().map(|(_, n)| *n).collect()
     }
 }
 

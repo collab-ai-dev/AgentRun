@@ -214,6 +214,56 @@ pub struct ArchiveReport {
     pub retried: usize,
 }
 
+/// Where a paused sandbox's archive stands, as the disk's relief judges it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ArchiveStanding {
+    /// It waits out its tenant's delay: stage `due`, first attempt, no handoff, not yet due.
+    Delayed,
+    /// It is under way: publishing, committing, waiting out a failure's backoff, or due now.
+    UnderWay,
+}
+
+impl Archive {
+    fn standing(&self, now_ms: i64) -> ArchiveStanding {
+        if self.stage == ArchiveStage::Due
+            && self.attempt == 1
+            && self.record.handoff.is_none()
+            && self.next_at_ms > now_ms
+        {
+            ArchiveStanding::Delayed
+        } else {
+            ArchiveStanding::UnderWay
+        }
+    }
+}
+
+/// Where the archive of `sandbox` stands at `now_ms`; none where it has no archive row.
+pub(crate) fn archive_standing<D: Driver + 'static>(
+    core: &Core<D>,
+    sandbox: &SandboxId,
+    now_ms: i64,
+) -> Result<Option<ArchiveStanding>> {
+    Ok(read_archive(core, sandbox)?.map(|archive| archive.standing(now_ms)))
+}
+
+/// Sets the delayed archive of `sandbox` due now, so the next pass of the archives starts it:
+/// answers whether it was brought forward. One under way, or none, is left as it is.
+pub(crate) fn bring_forward<D: Driver + 'static>(
+    core: &Core<D>,
+    sandbox: &SandboxId,
+    now_ms: i64,
+) -> Result<bool> {
+    let Some(mut archive) = read_archive(core, sandbox)? else {
+        return Ok(false);
+    };
+    if archive.standing(now_ms) != ArchiveStanding::Delayed {
+        return Ok(false);
+    }
+    archive.next_at_ms = now_ms;
+    write_archive(core, &archive)?;
+    Ok(true)
+}
+
 fn read_archive<D: Driver + 'static>(
     core: &Core<D>,
     sandbox: &SandboxId,
@@ -927,29 +977,36 @@ impl<D: Driver + 'static> Engine<D> {
                 return 0;
             }
         };
-        let mut removed = 0;
-        for copy in kept {
-            let directory = crate::entry::create::load_checkpoint(core, &copy.artifact_id)
-                .ok()
-                .map(|record| std::path::PathBuf::from(record.directory));
-            if let Some(directory) = &directory
-                && let Err(error) = crate::entry::capture::remove_checkpoint(
-                    core,
-                    OperationId::new_create(),
-                    directory,
-                )
-            {
-                tracing::warn!(%error, "a kept copy's checkpoint was not removed");
-                continue;
-            }
-            match core.store.node().write(WriterUse::StepRecords, |txn| {
-                txn.delete_artifact(&copy.artifact_id)
-            }) {
-                Ok(_) => removed += 1,
-                Err(error) => tracing::warn!(%error, "a kept copy's record was not removed"),
+        kept.into_iter()
+            .filter(|copy| self.remove_kept_copy(copy.artifact_id))
+            .count()
+    }
+
+    /// Removes the kept copy of `artifact`: its checkpoint, then its record. Answers whether it
+    /// went.
+    pub(crate) fn remove_kept_copy(&self, artifact: ArtifactId) -> bool {
+        let core = &self.core;
+        let directory = crate::entry::create::load_checkpoint(core, &artifact)
+            .ok()
+            .map(|record| std::path::PathBuf::from(record.directory));
+        if let Some(directory) = &directory
+            && let Err(error) =
+                crate::entry::capture::remove_checkpoint(core, OperationId::new_create(), directory)
+        {
+            tracing::warn!(%error, "a kept copy's checkpoint was not removed");
+            return false;
+        }
+        match core
+            .store
+            .node()
+            .write(WriterUse::StepRecords, |txn| txn.delete_artifact(&artifact))
+        {
+            Ok(_) => true,
+            Err(error) => {
+                tracing::warn!(%error, "a kept copy's record was not removed");
+                false
             }
         }
-        removed
     }
 }
 

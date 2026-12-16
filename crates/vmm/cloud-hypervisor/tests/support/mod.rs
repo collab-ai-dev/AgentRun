@@ -602,6 +602,10 @@ impl LeafControl for FakeLeaf {
 pub struct Known {
     pub process: Arc<FakeProcess>,
     pub leaf: Arc<FakeLeaf>,
+    /// The leaf's path, as the spawn's request named it.
+    pub leaf_path: PathBuf,
+    /// Whether the spawn took a ready leaf.
+    pub ready: bool,
 }
 
 /// The fake host.
@@ -618,6 +622,10 @@ pub struct FakeHost {
     pub never_listens: Arc<AtomicBool>,
     /// The pattern a round's read of VMM memory answers.
     pub memory_byte: Arc<AtomicU32>,
+    /// The ready leaves made, in order.
+    pub made_leaves: Arc<Mutex<Vec<PathBuf>>>,
+    /// The leaves removed, in order.
+    pub removed_leaves: Arc<Mutex<Vec<PathBuf>>>,
 }
 
 impl FakeHost {
@@ -631,6 +639,8 @@ impl FakeHost {
             fail_spawn: Arc::new(AtomicBool::new(false)),
             never_listens: Arc::new(AtomicBool::new(false)),
             memory_byte: Arc::new(AtomicU32::new(0xA5)),
+            made_leaves: Arc::new(Mutex::new(Vec::new())),
+            removed_leaves: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -694,8 +704,25 @@ impl ChHost for FakeHost {
         self.processes.lock().push(Known {
             process: Arc::clone(&process),
             leaf: Arc::clone(&leaf),
+            leaf_path: request.leaf.path().to_path_buf(),
+            ready: request.ready,
         });
         Ok(Spawned { process, leaf })
+    }
+
+    fn make_leaf(&self, leaf: &CgroupLeaf) -> std::io::Result<()> {
+        self.made_leaves.lock().push(leaf.path().to_path_buf());
+        Ok(())
+    }
+
+    fn remove_leaf(&self, leaf: &CgroupLeaf) -> std::io::Result<()> {
+        for known in self.processes.lock().iter() {
+            if known.leaf_path == leaf.path() {
+                known.leaf.removed.store(true, Ordering::Release);
+            }
+        }
+        self.removed_leaves.lock().push(leaf.path().to_path_buf());
+        Ok(())
     }
 
     fn adopt(&self, _leaf: &CgroupLeaf, pid: u32, start_ticks: u64) -> std::io::Result<Spawned> {
@@ -757,4 +784,10 @@ impl HostView for FakeHost {
 /// The identity of a file.
 pub fn identity_of(path: &Path) -> FileIdentity {
     FileIdentity::of_path(path).unwrap()
+}
+
+/// Makes a Unix socket at `path`, as a file server's socket is: a jailed VMM is lent each file
+/// server's socket, and a path that is not one is refused.
+pub fn socket_file(path: &Path) {
+    std::os::unix::net::UnixListener::bind(path).unwrap();
 }

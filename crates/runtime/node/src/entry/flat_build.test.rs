@@ -258,7 +258,14 @@ fn a_checkpoint_a_create_restored_with_no_image_is_built_and_its_next_create_map
 
     assert!(node.host.read_aheads().is_empty());
     create_from(&node, artifact);
-    let view = engine.core.flat.view();
+    // Beside the empty base the first restore of the length made, one image of the chain.
+    let view: Vec<_> = engine
+        .core
+        .flat
+        .view()
+        .into_iter()
+        .filter(|image| image.generations > 1)
+        .collect();
     assert_eq!(view.len(), 1);
     assert_eq!((view[0].chain, view[0].leases), (Some(chain), 1));
     assert!(engine.core.flat_builds.is_empty());
@@ -420,10 +427,23 @@ fn a_checkpoint_whose_chain_its_publication_encoded_from_its_image_is_linked_at_
     assert!(node.remote.flattens.lock().is_empty());
     // A later pass links nothing again.
     assert_eq!(engine.build_flat(&|| false).linked, 0);
-    assert_eq!(engine.core.flat.view().len(), 1);
+    let whole = |image: &crate::flat::ImageView| image.generations > 1;
+    assert_eq!(
+        engine.core.flat.view().iter().filter(|i| whole(i)).count(),
+        1
+    );
     // The disk guard never evicts an image another name links.
+    // (An idle empty base of the length may go; the linked image stays.)
     let evicted = engine.core.flat.evict(linked.dev(), u64::MAX);
-    assert!(evicted.images.is_empty());
+    assert!(!evicted.images.contains(&offer.id));
+    assert!(
+        engine
+            .core
+            .flat
+            .view()
+            .iter()
+            .any(|image| image.id == offer.id)
+    );
 }
 
 #[test]
@@ -490,6 +510,41 @@ fn a_recorded_checkpoint_s_image_is_linked_and_reads_its_order_first() {
 }
 
 #[test]
+fn a_startup_build_s_image_is_linked_as_soon_as_its_recording_ends() {
+    let node = whole_memory_node();
+    let (artifact, image) = snapshot(&node);
+    let seed = encode_own(&node, artifact, &image);
+    let store = crate::entry::maintenance::publication_store(&node.settings).unwrap();
+    let chain = agentrun_publication::memory::with_prefetch(
+        &store,
+        seed,
+        vec![agentrun_artifact_format::PageRun {
+            first_page: 0,
+            pages: 1,
+        }],
+    )
+    .unwrap()
+    .identity();
+    assert!(
+        node.engine().core.plan_flat(Some(chain)).is_none(),
+        "nothing offers the chain before the recording ends"
+    );
+    use std::os::unix::fs::MetadataExt;
+    // The recording ends: no publication, no restart, the image is offered at once.
+    crate::entry::recorder::offer_recorded(&node.engine().core, artifact, chain, &image);
+    let offer = node
+        .engine()
+        .core
+        .plan_flat(Some(chain))
+        .expect("the recorded checkpoint's image is offered");
+    assert_eq!(
+        std::fs::metadata(&offer.image).unwrap().ino(),
+        std::fs::metadata(&image).unwrap().ino(),
+        "linked, no byte copied"
+    );
+}
+
+#[test]
 fn a_link_a_crash_left_owed_is_made_by_the_first_pass() {
     let node = whole_memory_node();
     let (artifact, image) = snapshot(&node);
@@ -523,7 +578,15 @@ fn an_image_not_of_its_chain_s_length_is_not_linked() {
         .unwrap();
     publish(&node, artifact, chain);
     assert!(node.engine().core.plan_flat(Some(chain)).is_none());
-    assert!(node.engine().core.flat.view().is_empty());
+    // At most the empty base of the length: no image of the chain is linked.
+    assert!(
+        node.engine()
+            .core
+            .flat
+            .view()
+            .iter()
+            .all(|image| image.generations == 1)
+    );
 }
 
 #[test]

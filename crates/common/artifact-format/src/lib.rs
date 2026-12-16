@@ -19,6 +19,7 @@ mod manifest;
 mod memory_chain;
 mod names;
 mod node_class;
+pub mod profile;
 mod recovery;
 mod roles;
 mod root;
@@ -43,12 +44,13 @@ pub use manifest::{
 pub use memory_chain::{
     FRAME_BYTES, FrameCodec, Generation, GenerationData, MAX_FRAMES, MAX_GENERATIONS,
     MAX_GUEST_MEMORY, MAX_MEMORY_PREFETCH, MAX_STATE_BYTES, MemoryChainDocument, PAGE_SIZE,
-    PageRun, Region, VmmIdentity,
+    PageRun, Region, VmmIdentity, empty_bitmap_name,
 };
 pub use names::{ChainObject, Extent, MAX_SHORT_TEXT, ObjectName, SizedObject};
 pub use node_class::{
     FAMILY_SEPARATOR, MAX_FAMILY_BYTES, MAX_REVISION, NodeClass, RestoreFormat, StateFamily, Virt,
 };
+pub use profile::{DESKTOP_FRAMEBUFFER_BYTES, LaunchProfile};
 pub use recovery::RecoveryBinding;
 pub use roles::{
     Architecture, Boot, FilesystemProfile, Firmware, MAX_DIRECT_PATH_BYTES, MAX_DIRECT_SUBTREES,

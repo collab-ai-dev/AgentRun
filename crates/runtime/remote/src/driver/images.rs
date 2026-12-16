@@ -27,7 +27,7 @@ use agentrun_artifact_format::{
 use agentrun_error::BoxError;
 use agentrun_identity::{ChainIdentity, CopyId};
 use agentrun_layer_codec::ByteSource;
-use agentrun_pager::{FairPermits, PrefaultLimit, ReadRecord, prefault_reads};
+use agentrun_pager::{PrefaultLimit, PrefaultPool, ReadRecord, prefault_reads};
 use agentrun_remote_reads::{ObjectRef, RangeBroker, ReadKind};
 use agentrun_ublk::{BlockBacking, DeviceShape};
 use sha2::{Digest, Sha256};
@@ -346,7 +346,7 @@ pub(super) struct Played {
     pub index: usize,
     pub image: ChainIdentity,
     pub document: DiskChainDocument,
-    pub device: File,
+    pub device: Arc<File>,
 }
 
 /// Plays back each of `played` on a thread of its own: the record `named` holds for its image,
@@ -358,14 +358,21 @@ pub(super) fn start_playback(
     copies: Vec<(ObjectName, CopyId)>,
     played: Vec<Played>,
     shape: DeviceShape,
-    node: Arc<FairPermits>,
+    node: Arc<PrefaultPool>,
 ) {
     if played.is_empty() {
         return;
     }
+    // Fills of the images' layers wait while the playback brings them in.
+    let hold = broker.engine().settling().hold(
+        played
+            .iter()
+            .flat_map(|image| image.document.lowers.iter().map(|layer| layer.name)),
+    );
     let spawned = std::thread::Builder::new()
         .name("image-playback".into())
         .spawn(move || {
+            let _hold = hold;
             let document = named.as_ref().map(|named| {
                 read_document(&broker, named, &copies).inspect_err(|reason| {
                     tracing::warn!(
@@ -394,7 +401,7 @@ pub(super) fn start_playback(
                     continue;
                 }
                 let started = std::time::Instant::now();
-                let done = playback::prefault(&image.device, &plan, limit, &node);
+                let done = playback::prefault(&image.device, &plan, limit, &node, None);
                 let took_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                 match done.failed {
                     None => tracing::info!(

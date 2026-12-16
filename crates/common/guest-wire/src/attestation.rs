@@ -128,6 +128,79 @@ pub struct AgentDiskAttestation {
     pub recorded: BTreeMap<String, String>,
 }
 
+/// The volume label of every system's agent disk.
+pub const AGENT_DISK_LABEL: &str = "ARAGENT";
+
+/// A system's agent disk as the system finds it: one FAT32 volume [`AGENT_DISK_LABEL`] under a
+/// disk GUID and a partition GUID fixed for the system.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct AgentDiskIdentity {
+    /// The system, as an attestation's `guest_os` names it.
+    pub guest_os: &'static str,
+    /// The disk's GUID.
+    pub disk_guid: &'static str,
+    /// The partition's GUID, which names its volume.
+    pub partition_guid: &'static str,
+}
+
+/// The Windows agent disk.
+pub const WINDOWS_AGENT_DISK: AgentDiskIdentity = AgentDiskIdentity {
+    guest_os: "windows",
+    disk_guid: "4e5b0495-0000-4000-8000-000000000101",
+    partition_guid: "4e5b0495-0000-4000-8000-000000000102",
+};
+
+/// The macOS agent disk.
+pub const MACOS_AGENT_DISK: AgentDiskIdentity = AgentDiskIdentity {
+    guest_os: "macos",
+    disk_guid: "4e5b0495-0000-4000-8000-000000000201",
+    partition_guid: "4e5b0495-0000-4000-8000-000000000202",
+};
+
+impl AgentDiskIdentity {
+    /// The agent disk of the system `guest_os` names; none for a system with no agent disk.
+    pub fn of(guest_os: &str) -> Option<AgentDiskIdentity> {
+        [WINDOWS_AGENT_DISK, MACOS_AGENT_DISK]
+            .into_iter()
+            .find(|identity| identity.guest_os == guest_os)
+    }
+}
+
+impl AgentDiskAttestation {
+    /// Checks that the disk is `guest_os`'s agent disk: of that system, labelled
+    /// [`AGENT_DISK_LABEL`], under the system's own disk and partition GUIDs.
+    pub fn check_system(&self, guest_os: &str) -> Result<(), Error> {
+        let Some(identity) = AgentDiskIdentity::of(guest_os) else {
+            return refuse("guest_os", "a system with no agent disk");
+        };
+        ensure!(
+            self.guest_os == identity.guest_os,
+            AttestationSnafu {
+                key: "guest_os",
+                reason: format!("{} is not {}", self.guest_os, identity.guest_os),
+            }
+        );
+        for (key, value, want) in [
+            ("volume_label", &self.volume_label, AGENT_DISK_LABEL),
+            ("disk_guid", &self.disk_guid, identity.disk_guid),
+            (
+                "partition_guid",
+                &self.partition_guid,
+                identity.partition_guid,
+            ),
+        ] {
+            ensure!(
+                value == want,
+                AttestationSnafu {
+                    key,
+                    reason: format!("{value} is not {want}"),
+                }
+            );
+        }
+        Ok(())
+    }
+}
+
 /// A tools image's attestation, checked.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ToolsAttestation {

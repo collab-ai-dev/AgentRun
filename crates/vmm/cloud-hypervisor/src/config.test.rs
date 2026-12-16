@@ -74,3 +74,14 @@ fn bad_settings_are_refused() {
     config.kvm_abi = KvmAbiClass::None;
     assert!(config.check().is_err());
 }
+
+#[test]
+fn each_settings_draw_a_start_of_their_own_and_keep_the_ready_leaves() {
+    let (first, second) = (sample(), sample());
+    assert_ne!(first.backend_start, 0);
+    assert_ne!(
+        first.backend_start, second.backend_start,
+        "no two starts name their VMMs alike"
+    );
+    assert_eq!(first.ready_leaves, DEFAULT_READY_LEAVES);
+}

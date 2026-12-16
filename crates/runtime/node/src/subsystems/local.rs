@@ -451,6 +451,20 @@ fn held_part(hold: &Hold, head: &str) -> Option<HeldPart> {
     remote_part_of(&hold.chain(head).ok()?)
 }
 
+/// A restore's run: its sandbox, its generation and its memory's playback.
+type RestoreRun = (
+    SandboxId,
+    ExecutionGeneration,
+    agentrun_node_channel::records::backing::Playback,
+);
+
+/// The part device a restore opened before its disks, with what it asked: the layout after
+/// them takes it where it opens that part.
+type EarlyMemory = Option<(
+    crate::subsystems::served::PartOpen,
+    crate::subsystems::served::MemoryNodes,
+)>;
+
 /// A held memory chain over a remote part, as a restore lays it out.
 struct HeldOver<'a> {
     /// The hold.
@@ -1156,8 +1170,18 @@ impl LocalAssembly {
     }
 
     /// The base of holes of `size` bytes, made once in the data directory's `decoded/`.
-    fn holes(&self, size: u64) -> Result<PathBuf, BoxError> {
-        let dir = self.data.path().join("decoded");
+    /// The data directory of the shard holding `path`, else the first.
+    fn data_dir_holding(&self, path: &Path) -> &Path {
+        self.shards
+            .of_path(path)
+            .and_then(|root| self.shards.data_dir_of(root))
+            .unwrap_or_else(|| self.data.path())
+    }
+
+    /// A base of holes of `size` bytes in the decoded store of the data directory `data_dir`:
+    /// the shard of what lays out over it.
+    fn holes(&self, data_dir: &Path, size: u64) -> Result<PathBuf, BoxError> {
+        let dir = data_dir.join("decoded");
         fs::create_dir_all(&dir).map_err(io_error("create the decoded store", &dir))?;
         let path = dir.join(format!("holes-{size}.img"));
         if fs::metadata(&path).is_ok_and(|meta| meta.len() == size) {
@@ -1241,7 +1265,7 @@ impl LocalAssembly {
                 DriveRole::TemplateDisk => {
                     let base = match &record.disk_base {
                         Some(base) => base.clone(),
-                        None => self.holes(slot.size_bytes)?,
+                        None => self.holes(self.data_dir_holding(vm.path()), slot.size_bytes)?,
                     };
                     (
                         base,
@@ -1285,6 +1309,116 @@ impl LocalAssembly {
         Ok(spec)
     }
 
+    /// The memory device a restore's run opens, decided before its disks are laid out exactly
+    /// as the layout after them opens it: the whole chain's (`Some(None)`), a part's over the
+    /// base the run maps (`Some(Some(..))`), or none.
+    #[allow(clippy::too_many_arguments)]
+    fn memory_open(
+        &self,
+        vm: &VmDir,
+        closure: &ServedClosure,
+        memory: Option<&crate::flat::MappedImage>,
+        part: Option<&crate::flat::RemotePart>,
+        hold: Option<&Hold>,
+        name: &str,
+        held: &Option<HeldPart>,
+        under: Option<&crate::flat::MappedImage>,
+    ) -> Option<Option<crate::subsystems::served::PartOpen>> {
+        let part_open = |part: &crate::flat::RemotePart, base: Option<PathBuf>| {
+            let serves = closure
+                .memory
+                .as_ref()
+                .is_some_and(|memory| memory.document.as_bytes() == part.chain.as_bytes());
+            (serves && self.settings.layered_memory).then_some(Some(
+                crate::subsystems::served::PartOpen {
+                    first: part.first,
+                    last: part.last,
+                    base,
+                },
+            ))
+        };
+        if let Some(mapped) = memory {
+            // A filled part lies over the image with no device; a remote one is mapped from its
+            // device over the image the run links.
+            if mapped.part.is_some() {
+                return None;
+            }
+            let remote = mapped.remote.as_ref()?;
+            return part_open(remote, Some(vm.file(&mapped.link_name())));
+        }
+        if let Some(part) = part {
+            return part_open(part, None);
+        }
+        let Some(held) = held else {
+            return Some(None);
+        };
+        // A held part's device opens where the hold keeps the head and no filled copy stands
+        // in the part's place: over the base file where the run maps one, else over the device
+        // of the generations below it.
+        let hold = hold?;
+        fs::symlink_metadata(hold.dir().join(memory_head(name))).ok()?;
+        let filled = match (held.over_device, under) {
+            (false, _) => self.filled_copy(&held.part).is_some(),
+            (true, Some(mapped)) => mapped.part.is_some(),
+            (true, None) => false,
+        };
+        if filled {
+            return None;
+        }
+        let file = !held.over_device || under.is_some();
+        part_open(&held.part, file.then(|| vm.file(MEMORY_BASE)))
+    }
+
+    /// Lays out a restore's disks: each writable disk over its chain or the device that serves
+    /// it, the served record, and the overlay images from the devices that serve them or the
+    /// recorder's devices.
+    #[allow(clippy::too_many_arguments)]
+    fn lay_out_served_disks(
+        &self,
+        vm: &VmDir,
+        sandbox: SandboxId,
+        generation: ExecutionGeneration,
+        checkpoint: &Path,
+        saved: &VmDescription,
+        served: Option<&ServedClosure>,
+        images: Option<&super::served::ImagesToServe>,
+    ) -> Result<VmSpec, BoxError> {
+        let (mut spec, mut image_nodes) = self.lay_out_disks(
+            vm,
+            checkpoint,
+            saved,
+            served.map(|closure| (closure, sandbox, generation)),
+            images,
+        )?;
+        if let Some(closure) = served {
+            write_served(closure, vm.path())?;
+        }
+        // The images this node does not hold decoded: the devices that serve them, beside the
+        // served disk's where the run stands on one, else of a backing of their own.
+        if let (Some(images), Some(closure)) = (images, served) {
+            let nodes = match image_nodes.take() {
+                Some(nodes) => nodes,
+                None => self
+                    .served_runs()?
+                    .open_lowers(sandbox, generation, closure, images)?,
+            };
+            self.map_served_images(vm, images, &nodes, &mut spec)?;
+            tracing::info!(
+                %sandbox,
+                images = spec.overlay.as_ref().map_or(0, |overlay| overlay.images.len()),
+                served = images.places.len(),
+                record = images.image_reads.is_some(),
+                "a restore maps the images this node has not decoded from the devices that serve them"
+            );
+        }
+        // A recorder maps the images it records from recording devices.
+        let recording = self.recording_images.lock().get(&sandbox).cloned();
+        if let (Some(recording), Some(closure)) = (recording, served) {
+            self.map_recording_images(vm, sandbox, generation, closure, &recording, &mut spec);
+        }
+        Ok(spec)
+    }
+
     fn lay_out_restore_in(
         &self,
         vm: &VmDir,
@@ -1321,41 +1455,6 @@ impl LocalAssembly {
             )?,
             _ => None,
         };
-        let (mut spec, mut image_nodes) = self.lay_out_disks(
-            vm,
-            checkpoint,
-            saved,
-            served
-                .as_ref()
-                .map(|closure| (closure, sandbox, generation)),
-            images.as_ref(),
-        )?;
-        if let Some(closure) = &served {
-            write_served(closure, vm.path())?;
-        }
-        // The images this node does not hold decoded: the devices that serve them, beside the
-        // served disk's where the run stands on one, else of a backing of their own.
-        if let (Some(images), Some(closure)) = (&images, &served) {
-            let nodes = match image_nodes.take() {
-                Some(nodes) => nodes,
-                None => self
-                    .served_runs()?
-                    .open_lowers(sandbox, generation, closure, images)?,
-            };
-            self.map_served_images(vm, images, &nodes, &mut spec)?;
-            tracing::info!(
-                %sandbox,
-                images = spec.overlay.as_ref().map_or(0, |overlay| overlay.images.len()),
-                served = images.places.len(),
-                record = images.image_reads.is_some(),
-                "a restore maps the images this node has not decoded from the devices that serve them"
-            );
-        }
-        // A recorder maps the images it records from recording devices.
-        let images = self.recording_images.lock().get(&sandbox).cloned();
-        if let (Some(images), Some(closure)) = (images, &served) {
-            self.map_recording_images(vm, sandbox, generation, closure, &images, &mut spec);
-        }
         let name = hold_name(checkpoint)?;
         let hold = self.open_hold(&name).ok();
         // The remote part the held memory chain holds, where it holds one: the run maps it from
@@ -1369,15 +1468,62 @@ impl LocalAssembly {
             Some(mapped) if mapped.under_hold => (None, held.as_ref().map(|_| mapped)),
             memory => (memory, None),
         };
-        // A flat image of the chain is the run's memory: no memory device serves it.
-        let device = match (&served, memory, part, &held) {
-            (Some(closure), None, None, None) => self
-                .served_runs()?
-                .open_memory(sandbox, generation, closure, playback, None)?
-                .map(|nodes| nodes.node)
-                .zip(closure.memory.as_ref()),
-            _ => None,
+        // The run's memory device is opened before its disks are laid out, on this thread: the
+        // open is sent now, the remote process opens the device while the disks are laid out,
+        // and its answer is read after them. A flat image of the chain is the run's memory: no
+        // memory device serves it.
+        let sent = match served.as_ref().and_then(|closure| {
+            let open = self.memory_open(
+                vm,
+                closure,
+                memory,
+                part,
+                hold.as_ref(),
+                &name,
+                &held,
+                under,
+            )?;
+            Some((closure, open))
+        }) {
+            Some((closure, open)) => self.served_runs()?.send_memory(
+                sandbox,
+                generation,
+                closure,
+                playback,
+                open.as_ref(),
+            )?,
+            None => None,
         };
+        let disks = self.lay_out_served_disks(
+            vm,
+            sandbox,
+            generation,
+            checkpoint,
+            saved,
+            served.as_ref(),
+            images.as_ref(),
+        );
+        // The answer is read whatever the disks answered: a failed layout closes its run, and
+        // the backing the remote process opened with it.
+        let opened = sent.map(|sent| {
+            let open = sent.part().cloned();
+            (open, sent.wait())
+        });
+        let spec = disks?;
+        let mut early: EarlyMemory = None;
+        let mut device = None;
+        if let Some((open, nodes)) = opened {
+            let nodes = nodes?;
+            match open {
+                Some(open) => early = Some((open, nodes)),
+                None => {
+                    device = served
+                        .as_ref()
+                        .and_then(|closure| closure.memory.as_ref())
+                        .map(|chain| (nodes.node, chain));
+                }
+            }
+        }
         let run = (sandbox, generation, playback);
         // A guest with a live filesystem maps its memory shared, as a vhost-user device does:
         // it restores an image by a copy, with no layer over it.
@@ -1411,7 +1557,7 @@ impl LocalAssembly {
             if let Some(remote) = &mapped.remote {
                 let layered = self.stand_on_part_device(
                     vm,
-                    run,
+                    (run, &mut early),
                     served.as_ref(),
                     UnderPart::File(&image),
                     remote,
@@ -1449,7 +1595,7 @@ impl LocalAssembly {
         if let Some(part) = part {
             let layered = self.stand_on_part_device(
                 vm,
-                run,
+                (run, &mut early),
                 served.as_ref(),
                 UnderPart::Device(Path::new(""), *part.chain.as_bytes()),
                 part,
@@ -1471,7 +1617,7 @@ impl LocalAssembly {
                 layered = Some(match &held {
                     Some(held) => self.lay_out_over_part(
                         vm,
-                        run,
+                        (run, &mut early),
                         served.as_ref(),
                         HeldOver {
                             hold,
@@ -2053,11 +2199,7 @@ impl LocalAssembly {
     /// which the part's device presents.
     fn open_part_device(
         &self,
-        run: (
-            SandboxId,
-            ExecutionGeneration,
-            agentrun_node_channel::records::backing::Playback,
-        ),
+        (run, early): (RestoreRun, &mut EarlyMemory),
         served: Option<&ServedClosure>,
         part: &crate::flat::RemotePart,
         base: Option<PathBuf>,
@@ -2087,8 +2229,31 @@ impl LocalAssembly {
             last: part.last,
             base,
         };
-        self.served_runs()?
-            .open_memory(sandbox, generation, closure, playback, Some(&open))?
+        // The device opened beside the disks, where it is of this part over this base.
+        let opened = match early.take() {
+            Some((asked, nodes)) if asked == open => Some(nodes),
+            Some((asked, _)) => {
+                tracing::warn!(
+                    %sandbox,
+                    asked_first = asked.first,
+                    asked_last = asked.last,
+                    "a part opened beside the disks is not the one the layout maps: it opens again"
+                );
+                None
+            }
+            None => None,
+        };
+        let opened = match opened {
+            Some(nodes) => Some(nodes),
+            None => self.served_runs()?.open_memory(
+                sandbox,
+                generation,
+                closure,
+                playback,
+                Some(&open),
+            )?,
+        };
+        opened
             .filter(|nodes| nodes.descriptor.is_some())
             .ok_or_else(|| {
                 unavailable(format!(
@@ -2130,11 +2295,7 @@ impl LocalAssembly {
     fn stand_on_part_device(
         &self,
         vm: &VmDir,
-        run: (
-            SandboxId,
-            ExecutionGeneration,
-            agentrun_node_channel::records::backing::Playback,
-        ),
+        run: (RestoreRun, &mut EarlyMemory),
         served: Option<&ServedClosure>,
         base: UnderPart<'_>,
         part: &crate::flat::RemotePart,
@@ -2212,11 +2373,7 @@ impl LocalAssembly {
     fn lay_out_over_part(
         &self,
         vm: &VmDir,
-        run: (
-            SandboxId,
-            ExecutionGeneration,
-            agentrun_node_channel::records::backing::Playback,
-        ),
+        (run, early): (RestoreRun, &mut EarlyMemory),
         served: Option<&ServedClosure>,
         over: HeldOver<'_>,
         checkpoint: &Path,
@@ -2254,10 +2411,15 @@ impl LocalAssembly {
         };
         let nodes = match (&filled, &file) {
             (Some(_), _) => None,
-            (None, Some(_)) => {
-                Some(self.open_part_device(run, served, &held.part, Some(vm.file(MEMORY_BASE)))?)
+            (None, Some(_)) => Some(self.open_part_device(
+                (run, &mut *early),
+                served,
+                &held.part,
+                Some(vm.file(MEMORY_BASE)),
+            )?),
+            (None, None) => {
+                Some(self.open_part_device((run, &mut *early), served, &held.part, None)?)
             }
-            (None, None) => Some(self.open_part_device(run, served, &held.part, None)?),
         };
         let (base, parent_kind) = match (&file, &nodes) {
             (Some(file), _) => self.stand_part_base(vm, UnderPart::File(file))?,
@@ -2785,8 +2947,17 @@ impl LocalAssembly {
             )));
         }
         let size = document.virtual_size;
+        // The import is held in the shard of the closure's directory, staged beside its hold.
+        let root = self
+            .shards
+            .of_hold(&name)
+            .unwrap_or_else(|| self.root_of_path(checkpoint));
+        let shard = self
+            .shards
+            .data_dir_of(root)
+            .unwrap_or_else(|| self.data.path());
         // 1. The image: the flat image of the lowest layers where it is of the disk's size,
-        //    otherwise holes of the disk's size under every layer.
+        //    otherwise holes of the disk's size under every layer, in the import's shard.
         let (image, below) = match &disk.base {
             Some((image, layers)) if *layers <= document.lowers.len() => {
                 let image_len = fs::metadata(image)
@@ -2801,18 +2972,13 @@ impl LocalAssembly {
                         size,
                         "a base image of another size than its disk: every layer is imported"
                     );
-                    (self.holes(size)?, 0)
+                    (self.holes(shard, size)?, 0)
                 }
             }
             Some(_) => return Err(invalid("a base of more layers than the chain holds")),
-            None => (self.holes(size)?, 0),
+            None => (self.holes(shard, size)?, 0),
         };
         // 2. The delta of the layers above the image, staged in the delta root's `merging/`.
-        // The import is held in the shard of the closure's directory, staged beside its hold.
-        let root = self
-            .shards
-            .of_hold(&name)
-            .unwrap_or_else(|| self.root_of_path(checkpoint));
         let staging = root.merging().join(format!(
             ".import.{}.{}.tmp",
             std::process::id(),
@@ -3077,19 +3243,19 @@ fn link_part(from: &Path, to: &Path) -> Result<(), BoxError> {
 /// The file a boot of `record` over `spec` stands on, which ties it to its shard: the
 /// template's disk base, else the first data directory's base of holes; none for a boot with
 /// no writable template disk.
-fn boot_tie(data: &DataDirectory, record: &TemplateRecord, spec: &VmSpec) -> Option<PathBuf> {
+fn boot_tie(record: &TemplateRecord, spec: &VmSpec) -> Option<PathBuf> {
     let description = VmDescription::new(spec.clone()).ok()?;
     let writable = description
         .layout()
         .drives()
         .iter()
         .any(|slot| !slot.read_only && slot.role == DriveRole::TemplateDisk);
-    writable.then(|| {
-        record
-            .disk_base
-            .clone()
-            .unwrap_or_else(|| data.path().join("decoded"))
-    })
+    // A boot over a base of holes ties nothing: its holes are made in the shard it is placed in.
+    if writable {
+        record.disk_base.clone()
+    } else {
+        None
+    }
 }
 
 /// Hard-links `from` as `to` unless `to` is that file already.
@@ -3139,7 +3305,7 @@ impl StartAssembly for LocalAssembly {
         process: Option<BackendId>,
     ) -> Result<VmSpec, BoxError> {
         let record = self.template(&template.reference)?;
-        let tie = boot_tie(&self.data, &record, &spec);
+        let tie = boot_tie(&record, &spec);
         let ties: Vec<Tie<'_>> = tie.iter().map(|base| Tie::File(base)).collect();
         let root = self.place("a boot", &ties, sandbox, generation, process)?;
         let vm = self.fresh_run(root, sandbox, generation, process)?;

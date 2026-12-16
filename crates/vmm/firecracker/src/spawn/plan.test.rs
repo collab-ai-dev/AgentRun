@@ -52,7 +52,9 @@ fn fixtures() -> (RunDir, CgroupLeaf) {
 #[test]
 fn a_plan_names_every_flag_and_an_empty_environment() {
     let (run_dir, leaf) = fixtures();
-    let plan = SpawnPlan::new(inputs(&run_dir, &leaf, vec![36, 37], 1, true)).unwrap();
+    let plan = inputs(&run_dir, &leaf, vec![36, 37], 1, true)
+        .plan()
+        .unwrap();
     assert_eq!(
         plan.argv,
         [
@@ -85,7 +87,9 @@ fn a_plan_names_every_flag_and_an_empty_environment() {
 #[test]
 fn descriptors_go_to_3_on_with_a_bound_past_the_last_slot() {
     let (run_dir, leaf) = fixtures();
-    let plan = SpawnPlan::new(inputs(&run_dir, &leaf, vec![36, 37, 38], 2, true)).unwrap();
+    let plan = inputs(&run_dir, &leaf, vec![36, 37, 38], 2, true)
+        .plan()
+        .unwrap();
     assert_eq!(plan.descriptors.moves, vec![(36, 3), (37, 4), (38, 5)]);
     assert_eq!(plan.given(), vec![3, 4, 5]);
     assert_eq!(plan.descriptors.bound, 39);
@@ -101,7 +105,7 @@ fn descriptors_go_to_3_on_with_a_bound_past_the_last_slot() {
 #[test]
 fn a_plan_with_no_descriptor_keeps_only_the_block() {
     let (run_dir, leaf) = fixtures();
-    let plan = SpawnPlan::new(inputs(&run_dir, &leaf, vec![], 0, false)).unwrap();
+    let plan = inputs(&run_dir, &leaf, vec![], 0, false).plan().unwrap();
     assert!(plan.descriptors.moves.is_empty());
     assert_eq!(plan.descriptors.bound, 36);
     assert!(!plan.argv.iter().any(|arg| arg == "--vcpu-cgroup-fd"));
@@ -110,15 +114,15 @@ fn a_plan_with_no_descriptor_keeps_only_the_block() {
 #[test]
 fn slots_that_do_not_match_the_descriptors_are_refused() {
     let (run_dir, leaf) = fixtures();
-    assert!(SpawnPlan::new(inputs(&run_dir, &leaf, vec![36], 1, true)).is_err());
+    assert!(inputs(&run_dir, &leaf, vec![36], 1, true).plan().is_err());
     let too_many: Vec<i32> = (36..36 + 33).collect();
-    assert!(SpawnPlan::new(inputs(&run_dir, &leaf, too_many, 33, false)).is_err());
+    assert!(inputs(&run_dir, &leaf, too_many, 33, false).plan().is_err());
 }
 
 #[test]
 fn the_ruleset_grants_the_binary_and_the_run_directory() {
     let (run_dir, leaf) = fixtures();
-    let plan = SpawnPlan::new(inputs(&run_dir, &leaf, vec![], 0, false)).unwrap();
+    let plan = inputs(&run_dir, &leaf, vec![], 0, false).plan().unwrap();
     use agentrun_vmm_driver::jail::ruleset::access;
     assert_ne!(
         plan.ruleset.granted(Path::new("/opt/firecracker")) & access::EXECUTE,

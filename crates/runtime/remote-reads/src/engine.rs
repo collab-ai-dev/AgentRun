@@ -11,6 +11,7 @@ use crate::budget::ByteRoom;
 use crate::discovery::Discovery;
 use crate::provider::Providers;
 use crate::scheduler::{RequestScheduler, SchedulerSettings};
+use crate::settling::Settling;
 
 /// The default window budget.
 pub const WINDOW_BUDGET: u64 = 512 << 20;
@@ -98,6 +99,7 @@ pub struct Engine {
     pub(crate) providers: Providers,
     pub(crate) discovery: Mutex<Discovery>,
     pub(crate) next_flight: AtomicU64,
+    pub(crate) settling: Arc<Settling>,
 }
 
 impl fmt::Debug for Engine {
@@ -123,7 +125,13 @@ impl Engine {
             providers: Providers::new(),
             discovery: Mutex::new(Discovery::new()),
             next_flight: AtomicU64::new(1),
+            settling: Settling::new(),
         })
+    }
+
+    /// The objects restores still settle, which fills wait for.
+    pub fn settling(&self) -> &Arc<Settling> {
+        &self.settling
     }
 
     /// The scheduler every broker draws from.

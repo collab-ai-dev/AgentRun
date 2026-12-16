@@ -790,6 +790,13 @@ fn a_kill_releases_the_vm_and_a_survivor_keeps_its_handle() {
     known.process.crash();
     let ended = node.driver.kill(op(), vm).unwrap();
     assert!(ended.already_exited);
+    // The leaf is retired to the keeper, whose passes remove it, one leaf a pass (the first
+    // VM's went first).
+    assert!(!known.leaf.removed.load(Ordering::Acquire));
+    assert_eq!(node.driver.retired_leaves(), 2);
+    while node.driver.retired_leaves() > 0 {
+        assert!(node.driver.leaf_pass());
+    }
     assert!(known.leaf.removed.load(Ordering::Acquire));
 }
 
@@ -808,6 +815,7 @@ fn a_kill_after_end_releases_the_vm_its_signal_ended() {
     assert_eq!(ended.status, agentrun_vmm_driver::ExitStatus::KILLED);
     assert!(ended.already_exited);
     assert!(!run_dir.exists());
+    node.driver.leaf_pass();
     assert!(known.leaf.removed.load(Ordering::Acquire));
 }
 
@@ -1324,6 +1332,7 @@ fn a_checkpoint_ends_its_vm() {
         Some(agentrun_vmm_driver::ExitStatus::KILLED)
     );
     assert!(!run_dir.exists());
+    node.driver.leaf_pass();
     assert!(known.leaf.removed.load(Ordering::Acquire));
 }
 
@@ -1760,6 +1769,7 @@ fn a_fixed_vm_refuses_a_resize_before_anything_moves() {
 fn filesystems_attach_and_detach() {
     let node = node();
     node.make_writer();
+    support::socket_file(&node.path("work.sock"));
     let mut spec = linux_spec(&node.chain_dir()).unwrap();
     spec.filesystems = vec![FsAttachment {
         tag: "work".to_string(),
@@ -1775,7 +1785,7 @@ fn filesystems_attach_and_detach() {
     assert_eq!(config["fs"][0]["id"], "fs-work");
 
     let socket = node.path("data.sock");
-    fs::write(&socket, b"").unwrap();
+    support::socket_file(&socket);
     let owner = EndpointOwner::from_path("data", EndpointKind::Socket, &socket).unwrap();
     let fs_device = FsAttachment {
         tag: "data".to_string(),
@@ -1821,7 +1831,7 @@ fn a_guest_with_a_filesystem_is_restored_by_a_copy_and_its_device_added_after() 
     let node = node();
     node.make_writer();
     let work = node.path("work.sock");
-    fs::write(&work, b"").unwrap();
+    support::socket_file(&work);
     let mut spec = linux_spec(&node.chain_dir()).unwrap();
     spec.filesystems = vec![FsAttachment {
         tag: "work".to_string(),
@@ -1890,7 +1900,7 @@ fn a_guest_with_a_filesystem_is_restored_by_a_copy_and_its_device_added_after() 
     assert_eq!(api.calls("vm.add-fs").len(), 1);
     // The same tag over another socket is refused.
     let other = node.path("other.sock");
-    fs::write(&other, b"").unwrap();
+    support::socket_file(&other);
     let owner = EndpointOwner::from_path("other", EndpointKind::Socket, &other).unwrap();
     let error = node
         .driver
@@ -1914,7 +1924,7 @@ fn a_vm_with_private_memory_refuses_a_filesystem() {
     let node = node();
     let vm = node.create(&node.linux()).unwrap();
     let socket = node.path("x.sock");
-    fs::write(&socket, b"").unwrap();
+    support::socket_file(&socket);
     let owner = EndpointOwner::from_path("x", EndpointKind::Socket, &socket).unwrap();
     let error = node
         .driver
@@ -2365,6 +2375,7 @@ fn a_guest_with_no_baseline_takes_no_rounds() {
     assert!(node.driver.takes_rounds(&cold));
     node.driver.kill(op(), cold).unwrap();
     // Shared memory, which a vhost-user device maps, is captured whole.
+    support::socket_file(&node.path("work.sock"));
     let mut spec = linux_spec(&node.chain_dir()).unwrap();
     spec.filesystems = vec![FsAttachment {
         tag: "work".to_string(),
@@ -2724,4 +2735,57 @@ fn a_catalog_is_refused_where_kvm_cannot_be_asked() {
         error.contains("/dev/kvm does not say what this host offers"),
         "{error}"
     );
+}
+
+#[test]
+fn a_start_takes_the_oldest_ready_leaf_and_its_vmm_is_named_by_it() {
+    let node = node();
+    assert!(node.driver.leaf_pass());
+    assert!(node.driver.leaf_pass());
+    assert_eq!(node.driver.ready_leaves(), 2);
+    let made = node.host.made_leaves.lock().clone();
+    let vm = node.create(&node.linux()).unwrap();
+    let known = node.host.process(vm.pid());
+    assert!(known.ready, "the spawn took a ready leaf");
+    assert_eq!(known.leaf_path, made[0], "the oldest");
+    assert_eq!(
+        made[0].file_name().unwrap().to_str().unwrap(),
+        vm.backend_id().to_string(),
+        "the VMM is named by the leaf's backend ID"
+    );
+    assert_eq!(node.driver.ready_leaves(), 1);
+}
+
+#[test]
+fn a_refill_makes_its_own_leaf_and_so_does_a_start_that_finds_none() {
+    let node = node();
+    assert_eq!(node.driver.refill_once(), 1);
+    assert!(!node.host.last().ready, "a stock's build makes its own");
+    assert_eq!(node.driver.ready_leaves(), 0);
+    let vm = node.create(&node.linux()).unwrap();
+    let known = node.host.process(vm.pid());
+    assert!(!known.ready, "no ready leaf: the start makes its own");
+    assert!(node.host.made_leaves.lock().is_empty());
+}
+
+#[test]
+fn a_failed_starts_ready_leaf_is_retired_not_reused() {
+    let node = node();
+    assert!(node.driver.leaf_pass());
+    let ready = node.host.made_leaves.lock()[0].clone();
+    node.host.fail_spawn.store(true, Ordering::Release);
+    node.create(&node.linux()).unwrap_err();
+    node.host.fail_spawn.store(false, Ordering::Release);
+    assert_eq!(node.driver.ready_leaves(), 0);
+    assert_eq!(node.driver.retired_leaves(), 1);
+    // A pass removes it, then makes a new one: the next start is named by that.
+    assert!(node.driver.leaf_pass());
+    assert_eq!(
+        node.host.removed_leaves.lock().as_slice(),
+        std::slice::from_ref(&ready)
+    );
+    let vm = node.create(&node.linux()).unwrap();
+    let known = node.host.process(vm.pid());
+    assert!(known.ready);
+    assert_ne!(known.leaf_path, ready);
 }

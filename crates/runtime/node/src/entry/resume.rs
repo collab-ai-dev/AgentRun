@@ -239,7 +239,8 @@ impl<D: Driver + 'static> Engine<D> {
         // The plan of the checkpoint's memory: a flat image of its whole chain where the node
         // holds one, leased before the admission.
         let flat = core
-            .plan_flat(
+            .plan_flat_in(
+                &directory,
                 snapshot
                     .memory_chain
                     .as_ref()

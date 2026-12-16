@@ -12,6 +12,7 @@ name = "agentrund"
 path = "src/main.rs"
 
 [dependencies]
+agentrun-artifact-format.workspace = true
 agentrun-agent-link.workspace = true
 agentrun-allocator.workspace = true
 agentrun-capability.workspace = true
@@ -25,6 +26,8 @@ agentrun-internal-api.workspace = true
 agentrun-launch.workspace = true
 agentrun-layer-codec.workspace = true
 agentrun-metrics.workspace = true
+# The `/metrics` listener both processes serve.
+agentrun-telemetry.workspace = true
 agentrun-mounts.workspace = true
 agentrun-mount-server.workspace = true
 agentrun-net.workspace = true
@@ -63,10 +66,9 @@ tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 tar.workspace = true
-tracing-subscriber.workspace = true
 
 [dev-dependencies]
-agentrun-artifact-format.workspace = true
+tracing-subscriber.workspace = true
 agentrun-mount-server = { workspace = true, features = ["test-support"] }
 agentrun-cow.workspace = true
 agentrun-publication.workspace = true

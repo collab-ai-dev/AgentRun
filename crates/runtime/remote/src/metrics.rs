@@ -48,6 +48,45 @@ pub struct RemoteMetrics {
     pub fill_failures_total: Counter,
     /// Flattens that ended flattened.
     pub flattens_total: Counter,
+    /// Backing opens.
+    pub backing_opens_total: Counter,
+    /// Microseconds opens spent on the runtime before asking a place: the table's checks and an
+    /// earlier entry's close.
+    pub backing_open_room_micros_total: Counter,
+    /// Microseconds opens waited for a place on the block-file pool.
+    pub backing_open_wait_micros_total: Counter,
+    /// Microseconds opens worked on their thread: records directory, records, devices and
+    /// descriptor.
+    pub backing_open_work_micros_total: Counter,
+    /// Of that work, the microseconds spent founding or joining devices.
+    pub backing_open_device_micros_total: Counter,
+    /// Microseconds from an open's work's end to its answer's task running again.
+    pub backing_open_answer_micros_total: Counter,
+    /// Shared devices founded.
+    pub device_founds_total: Counter,
+    /// Microseconds spent founding them.
+    pub device_found_micros_total: Counter,
+    /// Microseconds opens waited for their device key's founding lock.
+    pub device_found_lock_micros_total: Counter,
+    /// First opens that waited, holding no thread, for another open's founding of their device.
+    pub device_found_waits_total: Counter,
+    /// Microseconds they waited.
+    pub device_found_wait_micros_total: Counter,
+    /// Foundings that gave their block-file place back for a founding place.
+    pub device_found_place_trades_total: Counter,
+    /// Devices started ahead whose resize to a start's size failed: each was stopped, and its
+    /// start added its own.
+    pub device_ahead_resize_failures_total: Counter,
+    /// The decoded block cache's bound, in bytes.
+    pub decoded_cache_capacity_bytes: Gauge,
+    /// The bytes it holds.
+    pub decoded_cache_held_bytes: Gauge,
+    /// The blocks it holds.
+    pub decoded_cache_blocks: Gauge,
+    /// Blocks released because no read touched them.
+    pub decoded_cache_idle_released_blocks_total: Counter,
+    /// Their bytes.
+    pub decoded_cache_idle_released_bytes_total: Counter,
 }
 
 impl std::fmt::Debug for RemoteMetrics {
@@ -60,3 +99,22 @@ impl std::fmt::Debug for RemoteMetrics {
 
 /// The process's families.
 pub static METRICS: RemoteMetrics = RemoteMetrics::new();
+
+/// The collections the remote process serves: its own, its devices', its read engine's, its
+/// pagers', the origin client's, its publications' and its encodes'.
+pub fn collections() -> &'static [&'static dyn agentrun_metrics::Collection] {
+    const COLLECTIONS: &[&'static dyn agentrun_metrics::Collection] = &[
+        &METRICS,
+        &agentrun_ublk::METRICS,
+        &agentrun_remote_reads::METRICS,
+        &agentrun_pager::METRICS,
+        &agentrun_origin::METRICS,
+        &agentrun_publication::METRICS,
+        &agentrun_publication::ENCODE_METRICS,
+    ];
+    COLLECTIONS
+}
+
+#[cfg(test)]
+#[path = "metrics.test.rs"]
+mod tests;

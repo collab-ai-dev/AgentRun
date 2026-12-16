@@ -231,10 +231,46 @@ fn the_stop_records_every_slot_and_the_next_start_takes_them_over() {
     );
     assert_eq!(taken.elements.len(), 2);
     assert!(!settings.slots.record.exists(), "the record is read once");
-    assert_eq!(next.claimed(&sandbox(0)).unwrap(), (3, held));
+    assert_eq!(next.claimed(&sandbox(0)).unwrap(), (3, held.clone()));
     assert_eq!(next.ready(), 1);
+    // The held slot's TAP is found by its name, attaching nothing: its VMM may still hold the
+    // queue. The stocked one is attached to again.
+    let (found, attached) = {
+        let state = kernel.state.lock();
+        (state.found.clone(), state.attached.clone())
+    };
+    assert_eq!(found, [held.tap.as_str().to_owned()]);
+    assert_eq!(attached.len(), 1);
+    assert_ne!(attached[0], held.tap.as_str());
     // A second takeover finds nothing.
     assert_eq!(next.take_over().stocked, 0);
+}
+
+#[test]
+fn a_held_slot_no_run_takes_again_is_destroyed_not_stocked() {
+    let dir = tempfile::tempdir().unwrap();
+    let (book, kernel) = book(dir.path(), 1, 4, 1);
+    refill(&book);
+    let held = book.claim(sandbox(0), 3, Instant::now()).unwrap();
+    assert_eq!(book.record().unwrap(), 1);
+    // The record names a sandbox no run of this process can be.
+    let settings = settings(dir.path(), 1, 4, 1);
+    let record = std::fs::read_to_string(&settings.slots.record).unwrap();
+    let record = record.replace(&sandbox(0).to_string(), "not-a-sandbox");
+    std::fs::write(&settings.slots.record, record).unwrap();
+
+    let next = SlotBook::new(
+        settings.names.clone(),
+        HubTables::new(settings.hub.clone()),
+        Arc::new(kernel.clone()),
+        Ipam::new(&settings.ipam).unwrap(),
+        settings.slots.clone(),
+    )
+    .unwrap();
+    let taken = next.take_over();
+    assert_eq!((taken.stocked, taken.held, taken.doomed), (0, 0, 1));
+    assert_eq!(next.ready(), 0);
+    assert_eq!(kernel.state.lock().found, [held.tap.as_str().to_owned()]);
 }
 
 #[test]
@@ -262,4 +298,146 @@ fn slots_of_another_plan_are_queued_for_destruction() {
     refill(&next);
     assert_eq!(next.returning().1, 0);
     assert_eq!(kernel.state.lock().taps.len(), 1);
+}
+
+#[test]
+fn a_pooled_process_takes_a_ready_slot_beside_the_stock_and_gives_it_back_unused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (book, _kernel) = book(dir.path(), 2, 4, 1);
+    refill(&book);
+    let pooled = book.take_for_pool().unwrap();
+    assert_eq!((book.ready(), book.pooled()), (1, 1));
+    // The stock builds its target again: the pooled jail sits beside it.
+    refill(&book);
+    assert_eq!(book.ready(), 2);
+    // A process that ended with no VM gives its slot back as it was.
+    book.pooled_returned(pooled.token);
+    assert_eq!((book.ready(), book.pooled()), (3, 0));
+    // A token given back twice changes nothing.
+    book.pooled_returned(pooled.token);
+    assert_eq!(book.ready(), 3);
+}
+
+#[test]
+fn a_run_takes_its_pooled_processs_slot_unless_it_holds_one_already() {
+    let dir = tempfile::tempdir().unwrap();
+    let (book, _kernel) = book(dir.path(), 2, 4, 1);
+    refill(&book);
+    let first = book.take_for_pool().unwrap();
+    let second = book.take_for_pool().unwrap();
+    let claimed = book.take_pooled(sandbox(0), 1, first.token).unwrap();
+    assert_eq!(book.claimed(&sandbox(0)).unwrap(), (1, claimed.clone()));
+    // The lend finds the run's slot: a claim of the same run answers it.
+    assert_eq!(book.claim(sandbox(0), 1, Instant::now()).unwrap(), claimed);
+    // The run holds a slot: another pooled slot is refused and stays the pool's.
+    assert!(book.take_pooled(sandbox(0), 1, second.token).is_none());
+    assert_eq!(book.pooled(), 1);
+    // A token no pooled slot has is refused.
+    assert!(book.take_pooled(sandbox(1), 1, first.token).is_none());
+    // A later run of the sandbox takes it, its earlier run's slot given back.
+    assert!(book.take_pooled(sandbox(0), 2, second.token).is_some());
+    assert_eq!(book.held(), 1);
+    assert_eq!(book.pooled(), 0);
+}
+
+#[test]
+fn the_stop_records_a_pooled_processs_slot_as_stocked() {
+    let dir = tempfile::tempdir().unwrap();
+    let (book, kernel) = book(dir.path(), 1, 4, 1);
+    refill(&book);
+    let pooled = book.take_for_pool().unwrap();
+    assert_eq!(book.ready(), 0);
+    assert_eq!(book.record().unwrap(), 1);
+    // The stock ends after the record: its process's slot coming back changes nothing.
+    book.pooled_returned(pooled.token);
+    let settings = settings(dir.path(), 1, 4, 1);
+    let next = SlotBook::new(
+        settings.names.clone(),
+        HubTables::new(settings.hub.clone()),
+        Arc::new(kernel.clone()),
+        Ipam::new(&settings.ipam).unwrap(),
+        settings.slots.clone(),
+    )
+    .unwrap();
+    let taken = next.take_over();
+    assert_eq!((taken.stocked, taken.held), (1, 0));
+}
+
+#[derive(Default)]
+struct Recorded(parking_lot::Mutex<Vec<agentrun_node_channel::net::v1::ToNet>>);
+
+impl agentrun_node::subsystems::NetLink for Recorded {
+    fn send(&self, message: agentrun_node_channel::net::v1::ToNet) {
+        self.0.lock().push(message);
+    }
+}
+
+#[test]
+fn a_restarted_process_states_the_slots_its_runs_hold_again_so_restated_admits_name_their_hub() {
+    use agentrun_node::subsystems::{EgressAdmission, NetLink, NetPlane, NetworkPlane as _};
+    use agentrun_node_channel::net::v1 as wire;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (book, kernel) = book(dir.path(), 1, 4, 1);
+    refill(&book);
+    let held = book.claim(sandbox(0), 3, Instant::now()).unwrap();
+    assert_eq!(book.record().unwrap(), 1);
+
+    // The next process takes the held slot over and restates the run's open admission before
+    // the run claims anything.
+    let settings = settings(dir.path(), 1, 4, 1);
+    let next = SlotBook::new(
+        settings.names.clone(),
+        HubTables::new(settings.hub.clone()),
+        Arc::new(kernel.clone()),
+        Ipam::new(&settings.ipam).unwrap(),
+        settings.slots.clone(),
+    )
+    .unwrap();
+    assert_eq!(next.take_over().held, 1);
+    let hub = dir.path().join("arhub");
+    std::fs::write(&hub, b"").unwrap();
+    let link = Arc::new(Recorded::default());
+    let net = Arc::new(NetPlane::new(
+        dir.path(),
+        Arc::clone(&link) as Arc<dyn NetLink>,
+    ));
+    let topology = crate::topology::SlotTopology::new(
+        &agentrun_node_config::NodeConfiguration::default(),
+        agentrun_identity::NodeId::parse("node1").unwrap(),
+        Arc::clone(&net),
+    )
+    .with_hub_path(hub.clone());
+    let last_admit = || {
+        link.0
+            .lock()
+            .iter()
+            .rev()
+            .find_map(|message| match message.message.clone() {
+                Some(wire::to_net::Message::Admit(admit)) => Some(admit),
+                _ => None,
+            })
+            .unwrap()
+    };
+
+    net.admit(&EgressAdmission {
+        sandbox: sandbox(0),
+        epoch: 1,
+        mark: 0x4000_0001,
+        generation: 3,
+        admission: 1,
+        policy_digest: "sha256:00".into(),
+        forwards: Vec::new(),
+        exports: None,
+    })
+    .unwrap();
+    assert!(last_admit().jail.is_none(), "no slot is stated yet");
+
+    assert_eq!(crate::native::state_held_slots(&next, &topology), 1);
+    assert!(topology.slot_known(&sandbox(0)));
+    let admit = last_admit();
+    assert_eq!(admit.jail, crate::topology::namespace_identity(&hub));
+    assert_eq!(admit.interface, held.tap.as_str());
+    // The run's claim of the slot it held finds it stated already.
+    assert_eq!(next.claimed(&sandbox(0)).unwrap().0, 3);
 }
