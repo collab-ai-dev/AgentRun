@@ -28,7 +28,11 @@ NoNewPrivileges=yes
 # What the control process uses; every VMM inherits this bound. No mount namespace and no
 # seccomp option: a VMM outlives a restart in the namespace it was spawned in, and a filter
 # would add a check to every VMM system call.
-CapabilityBoundingSet=CAP_SYS_ADMIN CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SYS_PTRACE CAP_SYS_RESOURCE CAP_SYS_NICE CAP_SYS_CHROOT CAP_SETUID CAP_SETGID CAP_SETPCAP CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_KILL CAP_IPC_LOCK
+# CAP_MKNOD: a restore over a served device makes the drive's node of the device in its chain
+# directory; without it every such restore fails.
+# CAP_FSETID: that node, and each file given to the VMMs' group, keeps the mode it is given,
+# though the control process is not a member of the file's group.
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SYS_PTRACE CAP_SYS_RESOURCE CAP_SYS_NICE CAP_SYS_CHROOT CAP_SETUID CAP_SETGID CAP_SETPCAP CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_KILL CAP_IPC_LOCK CAP_MKNOD CAP_FSETID
 
 [Install]
 WantedBy=multi-user.target

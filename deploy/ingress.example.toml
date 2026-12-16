@@ -1,0 +1,31 @@
+# agentrun-ingress: the cell's public ingress to its guests' ports, every section stated.
+#
+# `agentrun-ingress --check --config <file>` checks a copy and reads no secret.
+
+listen = "0.0.0.0:8443"
+public_scheme = "https"
+# Proxies whose forwarded-for header the ingress believes.
+trusted_proxy_cidrs = []
+# The keys of the tickets the cell's API servers sign: one per signing key in use. A drill puts
+# its cell's own key here.
+ticket_keys = [{ kid = "cell-a-1", public_key = "6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw" }]
+# The key the ingress signs forwarded metadata with, which each node checks.
+metadata_key_file = "/etc/agentrun-ingress/forwarding.key"
+max_connections = 16384
+handshake_timeout_ms = 5000
+owner_connect_timeout_ms = 1000
+drain_secs = 10
+clock_skew_secs = 30
+
+[control_plane]
+endpoints = ["https://api-0.cell-a.example.net:8443", "https://api-1.cell-a.example.net:8443"]
+service_token_file = "/etc/agentrun-ingress/service.token"
+node_table_refresh_secs = 10
+unknown_tag_refresh_ms = 1000
+route_cache_entries = 65536
+lookup_timeout_ms = 1000
+
+[tls]
+certificate = "/etc/agentrun-ingress/tls/ingress.crt"
+key = "/etc/agentrun-ingress/tls/ingress.key"
+ca = "/etc/agentrun-ingress/tls/ca.crt"

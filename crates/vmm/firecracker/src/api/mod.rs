@@ -6,4 +6,4 @@ mod client;
 pub mod model;
 
 pub use call::ApiCall;
-pub use client::{Answer, ApiClient, send};
+pub use client::{Answer, ApiClient, ApiConnection};

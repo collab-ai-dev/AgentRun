@@ -36,22 +36,13 @@ pub enum FirecrackerError {
         location: Location,
     },
 
-    /// The HTTP exchange failed before an answer.
+    /// The HTTP exchange failed before a whole answer: the send failed, or the answer is not
+    /// HTTP or closed before its whole body.
     #[snafu(display("{call}: the exchange with the VMM failed"))]
     Exchange {
         call: &'static str,
         #[snafu(source)]
-        error: hyper::Error,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    /// The request could not be built.
-    #[snafu(display("{call}: the request cannot be built"))]
-    Request {
-        call: &'static str,
-        #[snafu(source)]
-        error: http::Error,
+        error: io::Error,
         #[snafu(implicit)]
         location: Location,
     },

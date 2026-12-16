@@ -208,7 +208,7 @@ mod linux {
             },
         );
         let taps = slots.len();
-        let plan = SpawnPlan::new(SpawnInputs {
+        let plan = SpawnInputs {
             binary: binary.to_path_buf(),
             backend_id,
             run_dir: &run_dir,
@@ -221,7 +221,8 @@ mod linux {
             tap_queues: taps,
             vcpu_cgroup: false,
             direct_io: false,
-        })
+        }
+        .plan()
         .unwrap();
         Planned { plan, run_dir }
     }

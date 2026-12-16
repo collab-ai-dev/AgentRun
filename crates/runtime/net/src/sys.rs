@@ -589,6 +589,24 @@ mod linux {
             })
         }
 
+        /// The index of a held slot's TAP, found by its name with nothing attached, on a hub
+        /// thread: a TAP has one queue, attached to one open file at a time, and a VMM that
+        /// outlived the restart may still hold it.
+        pub fn find(name: &IfName) -> Result<u32> {
+            let mut rtnl = NetlinkSocket::open().context(RtnlSnafu)?;
+            rtnl.link_index(name.as_str()).context(RtnlSnafu)
+        }
+
+        /// Destroys the TAP of `index` with no queue attached, on a hub thread.
+        pub fn destroy_index(index: u32) -> Result<()> {
+            let mut rtnl = NetlinkSocket::open().context(RtnlSnafu)?;
+            match rtnl.execute(&DeleteLink { index }) {
+                Ok(()) => Ok(()),
+                Err(error) if no_device(&error) => Ok(()),
+                Err(error) => Err(error).context(RtnlSnafu),
+            }
+        }
+
         /// Drops what waits on the queue, after setting `O_NONBLOCK` again (a recycle).
         pub fn drain(&self) -> Result<usize> {
             let flags =
@@ -614,12 +632,7 @@ mod linux {
 
         /// Destroys the TAP, on a hub thread: the link goes, then the queue closes.
         pub fn destroy(self) -> Result<()> {
-            let mut rtnl = NetlinkSocket::open().context(RtnlSnafu)?;
-            match rtnl.execute(&DeleteLink { index: self.index }) {
-                Ok(()) => Ok(()),
-                Err(error) if no_device(&error) => Ok(()),
-                Err(error) => Err(error).context(RtnlSnafu),
-            }
+            TapQueue::destroy_index(self.index)
         }
     }
 

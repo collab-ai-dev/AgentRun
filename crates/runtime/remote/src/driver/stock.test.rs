@@ -1,0 +1,422 @@
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+use agentrun_node_channel::remote::v1::DeviceRecovery;
+use agentrun_ublk::{
+    BlockBacking, ControlCommands, DeviceMark, DeviceShape, DeviceTurns, MarkFile,
+};
+use agentrun_ublk_sys::UblkDeviceInfo;
+use agentrun_ublk_sys::abi::{UBLK_F_USER_COPY, UBLK_S_DEV_DEAD};
+use parking_lot::Mutex;
+
+use super::*;
+use crate::driver::{DevicePlane, PlaneDevice};
+use crate::error::Result;
+use crate::records::backing::DeviceRecord;
+use crate::service::StockRelease;
+use crate::testkit::stock::{FLAGS, Kernel, MEMORY, Node, caps};
+
+const OTHER: DeviceShape = DeviceShape {
+    queue_depth: 256,
+    ..DeviceShape::DEFAULT
+};
+
+fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(Instant::now() < deadline, "{what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// A mark another process held and let go: its file stays, unlocked.
+fn gone_mark(marks: &Path) -> DeviceMark {
+    let file = MarkFile::create(marks).unwrap();
+    file.mark()
+}
+
+#[test]
+fn a_start_takes_a_stocked_device_its_record_first() {
+    let node = Node::new();
+    let stock = node.open(node.settings(3));
+    until("the stock fills", || stock.available(MEMORY) == 3);
+    let before = node.kernel.adds.load(Ordering::Relaxed);
+    let info = stock.supply(MEMORY).unwrap();
+    assert!(!node.records().contains_key(&info.dev_id));
+    assert!(node.kernel.holds(info.dev_id));
+    assert_eq!(info.ublksrv_flags, node.mark().value());
+    // The take added nothing; the refill adds the one taken back.
+    until("the refill adds the taken device back", || {
+        stock.available(MEMORY) == 3
+    });
+    assert_eq!(node.kernel.adds.load(Ordering::Relaxed), before + 1);
+    assert_eq!(stock.target(MEMORY), 3);
+    stock.close();
+}
+
+#[test]
+fn a_start_that_finds_none_adds_its_own_and_raises_the_target() {
+    let node = Node::new();
+    let stock = node.open(node.settings(0));
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(node.kernel.count(), 0);
+    let info = stock.supply(MEMORY).unwrap();
+    assert!(node.kernel.holds(info.dev_id));
+    // The start's own device is never recorded (the refill records the one it adds).
+    assert!(!node.records().contains_key(&info.dev_id));
+    assert_eq!(stock.target(MEMORY), 1);
+    until("the raised target is filled", || {
+        stock.available(MEMORY) == 1
+    });
+    stock.close();
+}
+
+#[test]
+fn refills_record_each_device_under_the_mark() {
+    let node = Node::new();
+    let stock = node.open(node.settings(4));
+    until("the stock fills", || node.records().len() == 4);
+    let mark = node.mark();
+    for (dev_id, text) in node.records() {
+        assert_eq!(text, mark.file_name());
+        let info = node.kernel.info(dev_id).unwrap();
+        assert_eq!(info.ublksrv_flags, mark.value());
+        assert_eq!(info.flags, caps().add_flags());
+        assert_eq!(info.state, UBLK_S_DEV_DEAD);
+    }
+    stock.close();
+}
+
+#[test]
+fn a_successor_takes_a_gone_marks_recorded_devices_before_any_add() {
+    let node = Node::new();
+    let old = gone_mark(&node.marks);
+    let devices: Vec<u32> = (0..3)
+        .map(|_| node.kernel.add_as(MEMORY, old.value(), FLAGS))
+        .collect();
+    for &dev_id in &devices {
+        node.record(dev_id, old);
+    }
+    let stock = node.open(node.settings(3));
+    // Taken at the opening, before any refill ran.
+    assert_eq!(stock.available(MEMORY), 3);
+    assert!(stock.keeps_mark(old));
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(node.kernel.adds.load(Ordering::Relaxed), 0);
+    assert_eq!(node.kernel.count(), 3);
+    // A take hands one of them out, its record first.
+    let info = stock.supply(MEMORY).unwrap();
+    assert!(devices.contains(&info.dev_id));
+    assert!(!node.records().contains_key(&info.dev_id));
+    // The kept mark's file stays: its devices are this process's now.
+    assert!(node.mark_file(old));
+    stock.close();
+}
+
+#[test]
+fn a_live_predecessors_devices_are_neither_taken_nor_swept() {
+    let node = Node::new();
+    let live = MarkFile::create(&node.marks).unwrap();
+    let dev_id = node.kernel.add_as(MEMORY, live.mark().value(), FLAGS);
+    node.record(dev_id, live.mark());
+    let stock = node.open(node.settings(1));
+    until("the refill adds its own", || stock.available(MEMORY) == 1);
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(node.kernel.holds(dev_id));
+    assert!(node.records().contains_key(&dev_id));
+    assert!(!stock.keeps_mark(live.mark()));
+    stock.close();
+}
+
+#[test]
+fn the_sweep_deletes_only_unstarted_devices_of_gone_marks_once_no_start_runs() {
+    let node = Node::new();
+    let gone = gone_mark(&node.marks);
+    let live = MarkFile::create(&node.marks).unwrap();
+    let cut_off = node.kernel.add_as(MEMORY, gone.value(), FLAGS);
+    let started = node.kernel.add_as(MEMORY, gone.value(), FLAGS);
+    node.kernel.start_as(started, 4242);
+    let unmarked = node.kernel.add_as(MEMORY, 0, FLAGS);
+    let living = node.kernel.add_as(MEMORY, live.mark().value(), FLAGS);
+    let no_file = node
+        .kernel
+        .add_as(MEMORY, DeviceMark::new(0xfeed).unwrap().value(), FLAGS);
+    let start = node.turns.begin_start();
+    let stock = node.open(node.settings(0));
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(node.kernel.holds(cut_off), "a deletion waits out a start");
+    drop(start);
+    until("the sweep deletes the cut-off add", || {
+        !node.kernel.holds(cut_off)
+    });
+    for dev_id in [started, unmarked, living, no_file] {
+        assert!(
+            node.kernel.holds(dev_id),
+            "device {dev_id} is not the sweep's"
+        );
+    }
+    // A started device still carries the gone mark: its file stays.
+    assert!(node.mark_file(gone));
+    stock.close();
+}
+
+#[test]
+fn a_gone_marks_file_goes_once_no_device_carries_it() {
+    let node = Node::new();
+    let gone = gone_mark(&node.marks);
+    let unborne = gone_mark(&node.marks);
+    let dev_id = node.kernel.add_as(MEMORY, gone.value(), FLAGS);
+    node.record(dev_id, gone);
+    // Of another shape than the stock keeps: not taken over, swept.
+    let other = node.kernel.add_as(OTHER, gone.value(), FLAGS);
+    node.record(other, gone);
+    let stock = node.open(node.settings(0));
+    until("the sweep deletes the gone mark's devices", || {
+        node.kernel.carrying(gone).is_empty()
+    });
+    until("the gone marks' files go", || {
+        !node.mark_file(gone) && !node.mark_file(unborne)
+    });
+    until("their records go", || node.records().is_empty());
+    assert!(node.mark_file(node.mark()));
+    stock.close();
+}
+
+#[test]
+fn devices_the_opening_did_not_keep_are_swept_under_the_kept_mark() {
+    let node = Node::new();
+    let old = gone_mark(&node.marks);
+    let alike = node.kernel.add_as(MEMORY, old.value(), FLAGS);
+    let unlike = node.kernel.add_as(MEMORY, old.value(), UBLK_F_USER_COPY);
+    let other_shape = node.kernel.add_as(OTHER, old.value(), FLAGS);
+    for dev_id in [alike, unlike, other_shape] {
+        node.record(dev_id, old);
+    }
+    let stock = node.open(node.settings(1));
+    assert_eq!(stock.available(MEMORY), 1);
+    assert!(stock.keeps_mark(old));
+    until("the sweep deletes what the opening did not keep", || {
+        !node.kernel.holds(unlike) && !node.kernel.holds(other_shape)
+    });
+    assert!(node.kernel.holds(alike));
+    assert!(node.mark_file(old));
+    let records = node.records();
+    assert!(records.contains_key(&alike));
+    assert!(!records.contains_key(&unlike) && !records.contains_key(&other_shape));
+    stock.close();
+}
+
+#[test]
+fn a_release_deletes_everything_and_stocks_none_again() {
+    let node = Node::new();
+    let stock = node.open(node.settings(3));
+    until("the stock fills", || stock.available(MEMORY) == 3);
+    assert_eq!(StockRelease::release(stock.as_ref()).unwrap(), 3);
+    assert_eq!(node.kernel.count(), 0);
+    assert!(node.records().is_empty());
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(node.kernel.count(), 0, "a released stock is not refilled");
+    // A start adds its own.
+    let info = stock.supply(MEMORY).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(node.kernel.count(), 1);
+    assert!(node.kernel.holds(info.dev_id));
+    stock.close();
+}
+
+#[test]
+fn a_stop_leaves_everything_for_the_next_process() {
+    let mut node = Node::new();
+    let stock = node.open(node.settings(3));
+    until("the stock fills", || stock.available(MEMORY) == 3);
+    let started = Instant::now();
+    StockRelease::close(stock.as_ref());
+    assert!(started.elapsed() <= STOP_WAIT + Duration::from_millis(500));
+    // A take during the stop still hands out a stocked device; no refill adds it back.
+    let taken = stock.supply(MEMORY).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(node.kernel.count(), 3);
+    assert_eq!(node.records().len(), 2);
+    drop(stock);
+    // The next process takes the two left over.
+    let first = node.mark();
+    node.restart();
+    let next = node.open(node.settings(2));
+    assert_eq!(next.available(MEMORY), 2);
+    assert!(next.keeps_mark(first));
+    assert!(node.kernel.holds(taken.dev_id));
+    next.close();
+}
+
+#[test]
+fn a_shape_past_the_refilled_ones_adds_its_own_and_raises_no_target() {
+    let node = Node::new();
+    let mut settings = node.settings(1);
+    settings.max_shapes = 1;
+    let stock = node.open(settings);
+    until("the stock fills", || stock.available(MEMORY) == 1);
+    let info = stock.supply(OTHER).unwrap();
+    assert_eq!(info.queue_depth, OTHER.queue_depth);
+    assert_eq!(stock.target(OTHER), 0);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(node.kernel.count(), 2);
+    stock.close();
+}
+
+#[test]
+fn the_disks_floor_comes_with_their_first_start_where_the_shapes_differ() {
+    let node = Node::new();
+    let disk = DeviceShape {
+        queues: 2,
+        ..DeviceShape::DEFAULT
+    };
+    let mut settings = node.settings(1);
+    settings.disk = disk;
+    settings.disk_floor = 2;
+    let stock = node.open(settings);
+    until("the memory devices fill", || stock.available(MEMORY) == 1);
+    assert_eq!(stock.target(disk), 0);
+    stock.supply(disk).unwrap();
+    // The floor, and the miss's one more.
+    assert_eq!(stock.target(disk), 3);
+    until("the disks fill", || stock.available(disk) == 3);
+    stock.close();
+}
+
+#[test]
+fn a_failed_add_backs_off_and_the_stock_fills_once_adds_succeed() {
+    let node = Node::new();
+    node.kernel.fail_adds.store(true, Ordering::Relaxed);
+    let stock = node.open(node.settings(2));
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(node.kernel.count(), 0);
+    node.kernel.fail_adds.store(false, Ordering::Relaxed);
+    until("the stock fills after the back-off", || {
+        stock.available(MEMORY) == 2
+    });
+    stock.close();
+}
+
+/// A plane over the kernel whose starts fail where asked.
+#[derive(Debug)]
+struct Added {
+    kernel: Arc<Kernel>,
+    turns: Arc<DeviceTurns>,
+    fail: bool,
+    /// Whether each start saw itself counted as a start.
+    counted: Mutex<Vec<bool>>,
+}
+
+#[derive(Debug)]
+struct Started(u32);
+
+impl PlaneDevice for Started {
+    fn dev_id(&self) -> u32 {
+        self.0
+    }
+    fn block_path(&self) -> PathBuf {
+        PathBuf::from(format!("/dev/ublkb{}", self.0))
+    }
+    fn failed(&self) -> bool {
+        false
+    }
+    fn in_flight(&self) -> u64 {
+        0
+    }
+    fn open_block(&self) -> Result<std::os::fd::OwnedFd> {
+        Err(crate::error::RemoteError::refused("no node", false))
+    }
+    fn take_down(self: Box<Self>) -> Result<()> {
+        Ok(())
+    }
+    fn leave(self: Box<Self>) {}
+}
+
+impl AddedPlane for Added {
+    fn mark(&self) -> u64 {
+        0
+    }
+    fn turns(&self) -> &Arc<DeviceTurns> {
+        &self.turns
+    }
+    fn bring_up_added(
+        &self,
+        info: UblkDeviceInfo,
+        _shape: DeviceShape,
+        _size: u64,
+        _backing: Box<dyn BlockBacking>,
+    ) -> Result<Box<dyn PlaneDevice>> {
+        self.counted.lock().push(self.turns.starting());
+        if self.fail {
+            return Err(crate::error::RemoteError::refused("the start failed", true));
+        }
+        self.kernel.start_as(info.dev_id, 1);
+        Ok(Box::new(Started(info.dev_id)))
+    }
+    fn recover(
+        &self,
+        _record: &DeviceRecord,
+        _backing: Box<dyn BlockBacking>,
+    ) -> Result<Box<dyn PlaneDevice>> {
+        Err(crate::error::RemoteError::refused("no recovery", false))
+    }
+    fn recovery(&self) -> DeviceRecovery {
+        DeviceRecovery::FailIo
+    }
+}
+
+#[derive(Debug)]
+struct Empty;
+
+impl BlockBacking for Empty {
+    fn size(&self) -> u64 {
+        4096
+    }
+    fn read_at(
+        &self,
+        _offset: u64,
+        _buf: &mut [u8],
+    ) -> std::result::Result<(), agentrun_error::BoxError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_stocked_start_counts_as_a_start_and_a_device_it_did_not_start_is_deleted() {
+    let node = Node::new();
+    let stock = node.open(node.settings(1));
+    until("the stock fills", || stock.available(MEMORY) == 1);
+    let failing = StockedPlane::new(
+        Arc::new(Added {
+            kernel: Arc::clone(&node.kernel),
+            turns: Arc::clone(&node.turns),
+            fail: true,
+            counted: Mutex::new(Vec::new()),
+        }),
+        Arc::clone(&stock),
+        None,
+    );
+    let stocked: Vec<u32> = node.records().keys().copied().collect();
+    assert!(failing.bring_up(MEMORY, 4096, Box::new(Empty)).is_err());
+    assert_eq!(failing.plane().counted.lock().as_slice(), &[true]);
+    assert!(
+        !node.kernel.holds(stocked[0]),
+        "the unstarted device is deleted"
+    );
+    let serving = StockedPlane::new(
+        Arc::new(Added {
+            kernel: Arc::clone(&node.kernel),
+            turns: Arc::clone(&node.turns),
+            fail: false,
+            counted: Mutex::new(Vec::new()),
+        }),
+        Arc::clone(&stock),
+        None,
+    );
+    let device = serving.bring_up(MEMORY, 4096, Box::new(Empty)).unwrap();
+    assert!(node.kernel.holds(device.dev_id()));
+    assert!(serving.stock().is_some());
+    stock.close();
+}

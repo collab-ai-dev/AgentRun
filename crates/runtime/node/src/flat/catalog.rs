@@ -15,7 +15,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -25,7 +25,9 @@ use ahash::AHashMap;
 use parking_lot::Mutex;
 
 use crate::error::{EngineError, Result};
-use crate::flat::entry::{EntryFile, FlatEntry, GenerationNames, ImageId, ReadRun, STAGING_DIR};
+use crate::flat::entry::{
+    EntryFile, FlatEntry, GenerationNames, IMAGE_FILE, ImageId, ReadRun, STAGING_DIR,
+};
 use crate::flat::reconcile::{self, Decision, Kept};
 use crate::metrics::METRICS;
 
@@ -303,12 +305,33 @@ impl FlatCatalog {
     /// The offered image whose generations are the longest prefix of `generations`; none
     /// before the reconcile.
     pub fn offer(&self, generations: &[GenerationNames]) -> Option<Offer> {
+        self.offer_among(generations, None)
+    }
+
+    /// [`FlatCatalog::offer`] among the images under the `flat-memory/` `root`, one of the
+    /// catalog's: a restore maps only an image of its checkpoint's shard, so that it ties to one.
+    pub fn offer_in(&self, generations: &[GenerationNames], root: &Path) -> Option<Offer> {
+        self.offer_among(generations, Some(root))
+    }
+
+    /// The `flat-memory/` root of the data directory holding `path`: the longest whose data
+    /// directory is its prefix.
+    pub fn root_for(&self, path: &Path) -> Option<&Path> {
+        self.roots
+            .iter()
+            .filter(|root| root.parent().is_some_and(|dir| path.starts_with(dir)))
+            .max_by_key(|root| root.as_os_str().len())
+            .map(PathBuf::as_path)
+    }
+
+    fn offer_among(&self, generations: &[GenerationNames], root: Option<&Path>) -> Option<Offer> {
         let state = self.state.lock();
         state.reconciled?;
         state
             .images
             .iter()
             .filter(|(_, image)| image.offered)
+            .filter(|(_, image)| root.is_none_or(|root| image.dir.starts_with(root)))
             .filter_map(|(id, image)| {
                 let entry = image.entry.as_ref()?;
                 generations
@@ -457,6 +480,11 @@ impl FlatCatalog {
             what: "a flat memory image on a node of no data directory".to_owned(),
             location: snafu::location!(),
         })?;
+        self.stage_in(root)
+    }
+
+    /// [`FlatCatalog::stage`] under the `flat-memory/` `root`, one of the catalog's.
+    pub fn stage_in(&self, root: &Path) -> Result<(ImageId, PathBuf)> {
         let id = ImageId::new();
         self.state.lock().staged.insert(id);
         let dir = root.join(STAGING_DIR).join(id.to_string());
@@ -501,6 +529,78 @@ impl FlatCatalog {
             }
         }
         removed
+    }
+
+    /// Installs the empty base of `length` bytes in the first data directory: see
+    /// [`FlatCatalog::install_empty_in`].
+    pub fn install_empty(
+        &self,
+        chain: ChainIdentity,
+        empty: GenerationNames,
+        length: u64,
+    ) -> Result<Installed> {
+        let root = self.roots.first().ok_or_else(|| EngineError::Unsupported {
+            what: "the empty base on a node of no data directory".to_owned(),
+            location: snafu::location!(),
+        })?;
+        self.install_empty_in(root, chain, empty, length)
+    }
+
+    /// Installs the empty base of `length` bytes under the `flat-memory/` `root`: an image of
+    /// holes, read only, holding `empty`, the empty generation of that length, which `chain`
+    /// starts with. Every chain of that length starts with the same generation, so one image
+    /// serves them all, and a restore maps it with only the chain's newer generations from a
+    /// device. Made at the first such restore of each length; one already offered is kept and
+    /// answered.
+    pub fn install_empty_in(
+        &self,
+        root: &Path,
+        chain: ChainIdentity,
+        empty: GenerationNames,
+        length: u64,
+    ) -> Result<Installed> {
+        if let Some(offer) = self.offer_in(std::slice::from_ref(&empty), root)
+            && offer.generations == 1
+        {
+            return Ok(Installed::Duplicate(offer.id));
+        }
+        if !self.roots.iter().any(|known| known == root) {
+            return Err(EngineError::ArtifactUnavailable {
+                what: format!(
+                    "{} is not a flat memory directory of the node",
+                    root.display()
+                ),
+                location: snafu::location!(),
+            });
+        }
+        let (id, dir) = self.stage_in(root)?;
+        let io = |what: &'static str, path: &Path| {
+            let path = path.to_path_buf();
+            move |error| EngineError::Io {
+                what,
+                path,
+                error,
+                location: snafu::location!(),
+            }
+        };
+        let image = dir.join(IMAGE_FILE);
+        let made = fs::File::create(&image)
+            .and_then(|file| file.set_len(length))
+            .map_err(io("make the empty base's holes", &image))
+            .and_then(|()| {
+                fs::set_permissions(&image, fs::Permissions::from_mode(0o444))
+                    .map_err(io("seal the empty base", &image))
+            })
+            .and_then(|()| {
+                FlatEntry::describe(&dir, id, chain, vec![empty], IMAGE_FILE, Vec::new())
+                    .and_then(|entry| entry.write(&dir))
+                    .map_err(io("write the empty base's entry", &dir))
+            });
+        if let Err(error) = made {
+            let _ = fs::remove_dir_all(&dir);
+            return Err(error);
+        }
+        self.install(&dir)
     }
 
     /// Installs the image a build wrote into `staged` (a directory [`FlatCatalog::stage`]
@@ -552,8 +652,10 @@ impl FlatCatalog {
                 )));
             }
         };
+        // A chain is offered once in each shard: its image in another shard is not this one's.
         let existing = state.images.iter().find_map(|(other, image)| {
             (image.offered
+                && image.dir.starts_with(root)
                 && image
                     .entry
                     .as_ref()

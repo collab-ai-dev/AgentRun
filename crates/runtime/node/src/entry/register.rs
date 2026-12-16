@@ -123,8 +123,11 @@ impl GuestKit {
 /// and kernel its version pins.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GuestBase {
-    /// The node's Linux guest runtime.
+    /// The node's guest runtime.
     pub runtime: GuestRuntime,
+    /// The node's runtime spelled as a root's, where its guests boot UEFI: the one runtime a
+    /// whole disk boots under on this node.
+    pub root_runtime: Option<agentrun_artifact_format::Runtime>,
     /// The node's own kernel, which a version that pins none boots.
     pub kernel: Option<HostPath>,
     /// The node's base command line.
@@ -160,7 +163,10 @@ impl GuestBase {
         architecture: agentrun_vmm_ir::GuestArch,
     ) -> Result<GuestBase> {
         let vmm = control.vmm;
-        // Only Firecracker's section names another guest system than Linux.
+        if backend == agentrun_node_config::Backend::CloudHv && vmm.cloud_hv.runtime.is_uefi() {
+            return GuestBase::of_uefi(control);
+        }
+        // Only Firecracker's section names another kernel-booted system than Linux.
         let (os, kernel, boot_args, features) = match backend {
             agentrun_node_config::Backend::CloudHv => (
                 agentrun_vmm_ir::GuestOs::Linux,
@@ -172,6 +178,12 @@ impl GuestBase {
                 match vmm.firecracker.runtime.platform.os {
                     agentrun_node_config::GuestOs::Linux => agentrun_vmm_ir::GuestOs::Linux,
                     agentrun_node_config::GuestOs::Android => agentrun_vmm_ir::GuestOs::Android,
+                    other => {
+                        return Err(invalid(format!(
+                            "Firecracker boots no {} guest",
+                            other.as_str()
+                        )));
+                    }
                 },
                 vmm.firecracker.kernel.as_ref(),
                 vmm.firecracker.boot_args.clone(),
@@ -195,6 +207,7 @@ impl GuestBase {
                 architecture,
                 boot: agentrun_vmm_ir::GuestBoot::LinuxKernel,
             },
+            root_runtime: None,
             kernel: kernel.map(|path| host_path(path)).transpose()?,
             boot_args,
             kernel_features: KernelFeatures {
@@ -204,6 +217,36 @@ impl GuestBase {
                 debugfs: features.debugfs,
                 pv_spinlocks: features.pv_spinlocks,
             },
+            default_size,
+            disk_atime,
+            free_page_hinting: machine.balloon_free_page_reporting,
+            network_adapter_profile_version: 1,
+        })
+    }
+
+    /// The base of a node of Cloud Hypervisor whose guests boot UEFI (`vmm.cloud_hv.runtime`):
+    /// the runtime spelled as a root's, which must have a launch profile, no kernel and no base
+    /// command line, and the machine's default size (a macOS runtime's one shape).
+    fn of_uefi(control: &agentrun_node_config::ControlSection<'_>) -> Result<GuestBase> {
+        let root_runtime = node_runtime(&control.vmm.cloud_hv.runtime)?;
+        let machine = control.machine;
+        let default_size = Size::new(machine.default_vcpus, machine.default_mem_mib)
+            .map_err(|error| invalid(error.to_string()))?;
+        let disk_atime = match control.template.disk_atime.as_deref() {
+            None | Some("noatime") => DiskAtime::Noatime,
+            Some("relatime") => DiskAtime::Relatime,
+            Some(other) => return Err(invalid(format!("template.disk_atime {other}"))),
+        };
+        Ok(GuestBase {
+            runtime: GuestRuntime {
+                os: root_runtime.platform.os.into(),
+                architecture: root_runtime.platform.architecture.into(),
+                boot: agentrun_vmm_ir::GuestBoot::Uefi,
+            },
+            root_runtime: Some(root_runtime),
+            kernel: None,
+            boot_args: String::new(),
+            kernel_features: KernelFeatures::default(),
             default_size,
             disk_atime,
             free_page_hinting: machine.balloon_free_page_reporting,
@@ -233,6 +276,101 @@ impl GuestBase {
             switcher_revision: None,
         }
     }
+}
+
+/// The runtime a node file's UEFI runtime (`vmm.cloud_hv.runtime`) names, spelled as a root's:
+/// Windows or macOS on x86_64, its firmware by content, its sectors and its shape. One with no
+/// launch profile is refused.
+pub fn node_runtime(
+    settings: &agentrun_node_config::RuntimeSettings,
+) -> Result<agentrun_artifact_format::Runtime> {
+    use agentrun_artifact_format::{
+        Architecture, Boot, Firmware, Os, Platform, Runtime, SectorGeometry, VmShape,
+    };
+    let os = match settings.platform.os {
+        agentrun_node_config::GuestOs::Windows => Os::Windows,
+        agentrun_node_config::GuestOs::Macos => Os::Macos,
+        other => {
+            return Err(invalid(format!(
+                "a uefi runtime is Windows or macOS, not {}",
+                other.as_str()
+            )));
+        }
+    };
+    if settings.architecture() != "x86_64" {
+        return Err(invalid("a uefi runtime is of x86_64"));
+    }
+    let boot = &settings.boot;
+    let firmware = boot
+        .firmware
+        .as_ref()
+        .ok_or_else(|| invalid("a uefi runtime names its firmware"))?;
+    let sha256 = ObjectDigest::parse(&format!("sha256:{}", firmware.sha256))
+        .map_err(|error| invalid(format!("the firmware's sha256: {error}")))?;
+    let disk = boot
+        .disk
+        .ok_or_else(|| invalid("a uefi runtime names its disk sectors"))?;
+    let runtime = Runtime {
+        platform: Platform {
+            os,
+            architecture: Architecture::X86_64,
+        },
+        boot: Boot::Uefi {
+            firmware: Firmware {
+                sha256,
+                size_bytes: firmware.size_bytes,
+            },
+            disk: SectorGeometry {
+                logical_sector_bytes: disk.logical_sector_bytes,
+                physical_sector_bytes: disk.physical_sector_bytes,
+            },
+            vm_shape: boot.vm_shape.map(|shape| VmShape {
+                vcpus: shape.vcpus,
+                memory_mib: shape.memory_mib,
+            }),
+        },
+    };
+    runtime
+        .validate()
+        .and_then(|()| runtime.check_launch())
+        .map_err(|error| invalid(format!("the node's runtime: {error}")))?;
+    Ok(runtime)
+}
+
+/// Checks the firmware at `path` against the runtime's `firmware`: read only to everyone, of
+/// its size, and hashing to its SHA-256. The node checks it once at its start, off every
+/// create's path.
+pub fn check_firmware(path: &Path, firmware: &agentrun_artifact_format::Firmware) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let meta = fs::metadata(path).map_err(io("read", path))?;
+    if !meta.is_file() {
+        return Err(invalid(format!(
+            "the firmware {} is not a file",
+            path.display()
+        )));
+    }
+    if meta.permissions().mode() & 0o222 != 0 {
+        return Err(invalid(format!(
+            "the firmware {} is writable: it is read only to everyone",
+            path.display()
+        )));
+    }
+    if meta.len() != firmware.size_bytes {
+        return Err(invalid(format!(
+            "the firmware {} is {} bytes, not the runtime's {}",
+            path.display(),
+            meta.len(),
+            firmware.size_bytes
+        )));
+    }
+    let (digest, _) = file_sha256(path)?;
+    if digest != *firmware.sha256.as_bytes() {
+        return Err(invalid(format!(
+            "the firmware {} does not hash to the runtime's sha256",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 /// The sentry arguments a start's `sentry` and `sentry_options` ask for: none for a start
@@ -448,10 +586,12 @@ fn attestation_of(path: &Path) -> PathBuf {
 /// The most bytes an attestation holds.
 const MAX_ATTESTATION_BYTES: usize = 64 << 10;
 
-/// Reads the node's own tools drive at `path`: its attestation (`<path>.manifest`), checked as
-/// a Linux tools drive's, and its bytes, which must hash to the digest the attestation names.
-/// A drive that carries a sentry names a revision above 0.
-pub fn read_tools_drive(path: &Path) -> Result<ConfiguredDrive> {
+/// Reads the node's own tools drive at `path` for guests of `runtime`: its attestation
+/// (`<path>.manifest`) and its bytes, which must hash to the digest the attestation names. A
+/// kernel-booted guest's is a Linux tools drive, and a drive that carries a sentry names a
+/// revision above 0; a UEFI guest's is its system's agent disk, under the system's label and
+/// GUIDs, of an agent wire the node speaks.
+pub fn read_tools_drive(path: &Path, runtime: &GuestRuntime) -> Result<ConfiguredDrive> {
     let manifest = attestation_of(path);
     let text = read_bounded(&manifest, MAX_ATTESTATION_BYTES, "a tools attestation")?;
     let text = String::from_utf8(text).map_err(|_| {
@@ -462,9 +602,12 @@ pub fn read_tools_drive(path: &Path) -> Result<ConfiguredDrive> {
     })?;
     let attestation = agentrun_guest_wire::ToolsAttestation::parse(&text)
         .map_err(|error| invalid(format!("the attestation {}: {error}", manifest.display())))?;
+    if runtime.boot == agentrun_vmm_ir::GuestBoot::Uefi {
+        return read_agent_disk(path, runtime, &attestation);
+    }
     let agentrun_guest_wire::attestation::ToolsAttestation::Drive(drive) = &attestation else {
         return Err(invalid(format!(
-            "{} is not a Linux tools drive",
+            "{} is not a Linux tools drive: a kernel-booted guest boots no agent disk",
             path.display()
         )));
     };
@@ -499,6 +642,46 @@ pub fn read_tools_drive(path: &Path) -> Result<ConfiguredDrive> {
             },
         },
         sentry_revision,
+    })
+}
+
+/// [`read_tools_drive`] of a UEFI guest's agent disk, its attestation read.
+fn read_agent_disk(
+    path: &Path,
+    runtime: &GuestRuntime,
+    attestation: &agentrun_guest_wire::ToolsAttestation,
+) -> Result<ConfiguredDrive> {
+    let agentrun_guest_wire::ToolsAttestation::AgentDisk(disk) = attestation else {
+        return Err(invalid(format!(
+            "{} is a Linux tools drive: a {} guest boots its system's agent disk",
+            path.display(),
+            runtime.os.as_str()
+        )));
+    };
+    disk.check_system(runtime.os.as_str()).map_err(|error| {
+        invalid(format!(
+            "{} is not the {} agent disk: {error}",
+            path.display(),
+            runtime.os.as_str()
+        ))
+    })?;
+    let (digest, size_bytes) = file_sha256(path)?;
+    attestation
+        .check_image_digest(&hex(&digest))
+        .map_err(|error| invalid(format!("the agent disk {}: {error}", path.display())))?;
+    Ok(ConfiguredDrive {
+        tools: ToolsDrive {
+            image: ImageFile {
+                path: host_path(path)?,
+                digest: ObjectDigest::from_bytes(digest),
+                size_bytes,
+            },
+            agent_wire: agentrun_artifact_format::AgentVersion {
+                major: disk.agent_wire_version.major,
+                minor: disk.agent_wire_version.minor,
+            },
+        },
+        sentry_revision: None,
     })
 }
 
@@ -830,11 +1013,33 @@ fn read_root(path: &Path) -> Result<(ContentDigest, ConfiguredRoot, Vec<u8>)> {
     ))
 }
 
+/// The decoded store's name of the image of `document`.
+fn decoded_name(document: &DiskChainDocument) -> String {
+    format!("{}.img", document.assembly_digest()).replace(':', "-")
+}
+
+/// The data directory among `shards` whose decoded store holds the image of `document`.
+fn held_image<'a>(shards: &'a [PathBuf], document: &DiskChainDocument) -> Option<&'a Path> {
+    crate::entry::home::held_in(shards, &decoded_name(document), document.virtual_size)
+}
+
+/// The image of `document`: read in place where a shard of `shards` holds it, else decoded (its
+/// objects in `dir`) into the decoded store of its `home`.
+fn decode_homed(
+    shards: &[PathBuf],
+    home: &Path,
+    dir: &Path,
+    document: &DiskChainDocument,
+) -> Result<Decoded> {
+    let data_dir = held_image(shards, document).unwrap_or(home);
+    decode_image(data_dir, dir, document)
+}
+
 /// Decodes `document` (its objects in `dir`) into the decoded store of `data_dir`, once.
 fn decode_image(data_dir: &Path, dir: &Path, document: &DiskChainDocument) -> Result<Decoded> {
     let store = data_dir.join("decoded");
     fs::create_dir_all(&store).map_err(io("create the decoded store", &store))?;
-    let path = store.join(format!("{}.img", document.assembly_digest()).replace(':', "-"));
+    let path = store.join(decoded_name(document));
     let held = fs::metadata(&path).is_ok_and(|meta| meta.len() == document.virtual_size);
     if !held {
         let layers: Vec<PathBuf> = document
@@ -1090,6 +1295,13 @@ impl<D: Driver + 'static> Engine<D> {
                 return Ok(RegisterOutcome::Held(identity));
             }
         }
+        // A node whose guests boot UEFI boots whole disks alone.
+        if kit.runtime.boot == agentrun_vmm_ir::GuestBoot::Uefi {
+            return Err(EngineError::refused(agentrun_launch::Refusal::new(
+                agentrun_launch::RefusalCode::NodeInfeasible,
+                "an overlay root boots a Linux kernel: this node's guests boot UEFI",
+            )));
+        }
         if let Some(runtime) = &root.runtime {
             let wanted = GuestRuntime {
                 os: runtime.platform.os.into(),
@@ -1109,16 +1321,31 @@ impl<D: Driver + 'static> Engine<D> {
             .manifest
             .parent()
             .ok_or_else(|| invalid("a manifest path names its directory"))?;
-        let data_dir = &core.settings.data_dir;
-        let upper = decode_image(data_dir, dir, &root.upper.1)?;
-        if upper.size == 0 {
-            return Err(invalid("a template's writable disk is above 0 bytes"));
-        }
-        let lowers = root
-            .lowers
-            .iter()
-            .map(|(_, document)| decode_image(data_dir, dir, document))
-            .collect::<Result<Vec<_>>>()?;
+        // The template's upper and lowers are decoded in its home; an image a shard holds
+        // already is read in place.
+        let shards = core.settings.shard_dirs();
+        let room = crate::flat::DiskRoom::new(
+            std::sync::Arc::clone(&core.disk),
+            core.settings.disk_pressure_ppm.1,
+        );
+        let key = decoded_name(&root.upper.1);
+        let home = held_image(&shards, &root.upper.1).map_or_else(
+            || core.homes.home(&key, &shards, &|dir| room.has_room(dir)),
+            Path::to_path_buf,
+        );
+        let decoded = decode_homed(&shards, &home, dir, &root.upper.1).and_then(|upper| {
+            if upper.size == 0 {
+                return Err(invalid("a template's writable disk is above 0 bytes"));
+            }
+            let lowers = root
+                .lowers
+                .iter()
+                .map(|(_, document)| decode_homed(&shards, &home, dir, document))
+                .collect::<Result<Vec<_>>>()?;
+            Ok((upper, lowers))
+        });
+        core.homes.decoded(&key);
+        let (upper, lowers) = decoded?;
         let device_only = Size::new(1, 1).map_err(|e| invalid(e.to_string()))?;
         let probe = template_spec(
             kit,

@@ -8,7 +8,8 @@
 //!    its cgroup and their ancestors ([`ThreadBound::check`]);
 //! 3. `<run_dir>/remote.lock`, a POSIX record lock: another holder refuses the start
 //!    ([`ProcessLock`]);
-//! 4. the descriptor limit raised to what it needs; an I/O flusher ([`raise_descriptor_limit`],
+//! 4. the descriptor limit raised to what it needs and its table sized for them; an I/O flusher
+//!    ([`raise_descriptor_limit`], [`size_descriptor_table`],
 //!    [`mark_io_flusher`]);
 //! 5. two runtimes: serving and background ([`Runtimes`]);
 //! 6. a live backing record of another channel major refuses the start;
@@ -17,8 +18,8 @@
 //! 8. the peer endpoint and the durable origin client;
 //! 9. every backing an earlier process left reopened, then serving.
 //!
-//! On a stop it ends its fetches (at most 2 s) and leaves every device started for the next
-//! process.
+//! On a stop it ends its fetches (at most 2 s), closes the device stock (its devices stay in
+//! the kernel) and leaves every device started for the next process.
 
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::PermissionsExt;
@@ -165,6 +166,33 @@ pub fn raise_descriptor_limit(need: u64) -> Result<()> {
     })
 }
 
+/// Sizes the descriptor table for `need` descriptors while the process still has one thread:
+/// a table that grows later stands every thread still for a grace period of the kernel's
+/// read-copy-update, and a ring thread that waits for it holds every queue it serves. The
+/// table never shrinks, so the descriptor opened at the top is closed at once.
+pub fn size_descriptor_table(need: u64) -> Result<()> {
+    let top = i32::try_from(need.saturating_sub(1)).unwrap_or(i32::MAX);
+    if top <= 0 {
+        return Ok(());
+    }
+    // Any descriptor serves as the one to duplicate; the duplicate's number is what sizes the
+    // table.
+    let opened = std::fs::File::open("/dev/null").map_err(|error| {
+        StartSnafu {
+            reason: format!("the descriptor table is not sized: {error}"),
+        }
+        .build()
+    })?;
+    let high = rustix::io::fcntl_dupfd_cloexec(&opened, top).map_err(|error| {
+        StartSnafu {
+            reason: format!("the descriptor table is not sized to {need}: {error}"),
+        }
+        .build()
+    })?;
+    drop(high);
+    Ok(())
+}
+
 /// Marks the process an I/O flusher, so its writes are not throttled behind the page cache it
 /// would clean. Nothing off Linux.
 pub fn mark_io_flusher() -> Result<()> {
@@ -183,15 +211,18 @@ pub fn mark_io_flusher() -> Result<()> {
     }
 }
 
-/// The process's two runtimes: serving, and background (10 nice values lower on Linux).
+/// The process's three runtimes: serving, background (10 nice values lower on Linux), and the
+/// device reads', whose workers run the memory devices' reads that must fetch and which no
+/// fill, fetch or publication shares.
 #[derive(Debug)]
 pub struct Runtimes {
     pub serving: tokio::runtime::Runtime,
     pub background: tokio::runtime::Runtime,
+    pub device_reads: tokio::runtime::Runtime,
 }
 
 impl Runtimes {
-    /// Builds both runtimes of `settings`.
+    /// Builds every runtime of `settings`.
     pub fn build(settings: &BoundSettings) -> Result<Self> {
         let blocking = usize::try_from(settings.blocking_threads()?).unwrap_or(usize::MAX);
         let serving = tokio::runtime::Builder::new_multi_thread()
@@ -218,9 +249,21 @@ impl Runtimes {
                 }
                 .build()
             })?;
+        let device_reads = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(usize::try_from(settings.device_read_threads.max(1)).unwrap_or(1))
+            .thread_name("remote-reads")
+            .enable_all()
+            .build()
+            .map_err(|error| {
+                StartSnafu {
+                    reason: format!("the device reads' runtime cannot start: {error}"),
+                }
+                .build()
+            })?;
         Ok(Runtimes {
             serving,
             background,
+            device_reads,
         })
     }
 }
@@ -407,6 +450,10 @@ pub struct ProcessParts {
     /// The stores whose filesystems are measured, and how often.
     pub measured: Vec<Arc<StoreDirs>>,
     pub measure_every: Duration,
+    /// The process's decoded block cache, aged and reported while it serves.
+    pub decoded: Option<Arc<crate::decoded::DecodedCache>>,
+    /// The startup floor following the origin, where it follows one.
+    pub floor: Option<crate::floor::FloorFollow>,
 }
 
 /// A running remote process.
@@ -454,6 +501,12 @@ impl RemoteProcess {
         );
         service.set_serving();
         tasks.push(tokio::spawn(probe(Arc::clone(&service), stop.clone())));
+        if let Some(decoded) = parts.decoded {
+            tasks.push(tokio::spawn(age_decoded(decoded, stop.clone())));
+        }
+        if let Some(floor) = parts.floor {
+            tasks.push(floor.spawn(stop.clone()));
+        }
         if !parts.measured.is_empty() {
             tasks.push(tokio::spawn(measure(
                 parts.measured,
@@ -512,13 +565,15 @@ impl RemoteProcess {
         &self.recovered
     }
 
-    /// Stops: no connection is accepted, fetches get 2 s, and every backing leaves its devices
-    /// started for the next process.
+    /// Stops: no connection is accepted, fetches get 2 s, the device stock's refills end (its
+    /// devices stay in the kernel), and every backing leaves its devices started for the next
+    /// process.
     pub async fn stop(self) {
         self.stop.cancel();
         for task in self.tasks {
             let _ = tokio::time::timeout(STOP_FETCHES, task).await;
         }
+        self.service.close_stock().await;
         self.service.backings().leave_all().await;
     }
 }
@@ -537,6 +592,45 @@ async fn probe(service: Arc<RemoteService>, stop: CancellationToken) {
         service.backings().driver().check_devices();
         let _ = service.held_manifests().len();
         service.probe_answered(unix_millis());
+    }
+}
+
+/// How often the decoded block cache's gauges are set.
+const DECODED_REPORT_EVERY: Duration = Duration::from_secs(5);
+
+/// Sets the decoded block cache's gauges every 5 s, and ages it every
+/// [`crate::decoded::AGE_INTERVAL`], releasing the blocks no read touched for two ages.
+async fn age_decoded(cache: Arc<crate::decoded::DecodedCache>, stop: CancellationToken) {
+    let mut tick = tokio::time::interval(DECODED_REPORT_EVERY);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut aged = tokio::time::Instant::now();
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {}
+            () = stop.cancelled() => return,
+        }
+        let due = aged.elapsed() >= crate::decoded::AGE_INTERVAL;
+        let released = if due {
+            aged = tokio::time::Instant::now();
+            let cache = Arc::clone(&cache);
+            tokio::task::spawn_blocking(move || cache.age(crate::decoded::IDLE_AGES))
+                .await
+                .unwrap_or_default()
+        } else {
+            crate::decoded::Released::default()
+        };
+        cache.publish(&crate::metrics::METRICS, released);
+        if due {
+            let report = cache.report();
+            tracing::debug!(
+                blocks = report.blocks,
+                held_bytes = report.held_bytes,
+                hits = report.hits,
+                misses = report.misses,
+                released_blocks = released.blocks,
+                "the decoded block cache aged"
+            );
+        }
     }
 }
 

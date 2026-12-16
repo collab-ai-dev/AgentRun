@@ -59,6 +59,8 @@ pub(crate) struct Shared<D: Driver + 'static> {
     pub(crate) startups: Arc<crate::startups::PushedStartups>,
     /// The distribution owner of pushed templates.
     pub(crate) templates: Arc<crate::distribution::PushedTemplates>,
+    /// Counts the asks for a report at once, which every fact stream follows.
+    pub(crate) reports_asked: tokio::sync::watch::Sender<u64>,
 }
 
 impl<D: Driver + 'static> Shared<D> {
@@ -70,6 +72,14 @@ impl<D: Driver + 'static> Shared<D> {
     {
         let engine = self.engine.clone();
         self.engine.lanes().run(lane, move || call(&engine)).await?
+    }
+
+    /// Reports the node's state at once on every stream that carries it, so a change the cell
+    /// places by (a drain held or ended) is not left to the next beat.
+    pub(crate) fn report_now(&self) {
+        self.placement.report_now();
+        self.reports_asked
+            .send_modify(|asked| *asked = asked.wrapping_add(1));
     }
 
     /// Refuses every call while the engine takes inventory.
@@ -258,6 +268,7 @@ impl<D: Driver + 'static> NodeApi<D> {
                 prepares: crate::prepare::StartupBuilds::new(),
                 startups: crate::startups::PushedStartups::new(),
                 templates: crate::distribution::PushedTemplates::new(),
+                reports_asked: tokio::sync::watch::Sender::new(0),
             }),
         })
     }

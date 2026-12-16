@@ -15,6 +15,8 @@
 //!   ([`ByteRoom`]).
 //! - Peer discovery data ([`Discovery`], [`Holder`], [`PeerEndpoint`]) and [`ProviderChoice`].
 //! - [`BrokerObject`]: an object as the `ByteSource` layer readers read through.
+//! - [`METRICS`]: every broker's read counts by its kind, and the scheduler's floor holds.
+//! - [`Settling`]: the objects restores still settle, which a fill waits for (at most 60 s).
 
 #![forbid(unsafe_code)]
 
@@ -28,10 +30,12 @@ mod error;
 mod fetch;
 mod flight;
 mod local;
+mod metrics;
 mod object;
 mod plan;
 mod provider;
 mod scheduler;
+mod settling;
 mod source;
 mod stream;
 
@@ -41,7 +45,7 @@ pub use broker::{
 pub use budget::{ByteRoom, RoomGuard};
 pub use byte_source::BrokerObject;
 pub use cache::{
-    ABSENT_MEMORY, CacheCounters, ChunkStore, EvictionReport, SparseCache, WRITE_PIECE,
+    ABSENT_MEMORY, CacheCounters, ChunkStore, EvictionReport, SparseCache, WRITE_PIECE, WholeCopy,
     evict_oldest, run_records,
 };
 pub use discovery::{
@@ -56,16 +60,18 @@ pub use engine::{
 pub use error::{ReadError, Result};
 pub use flight::{Flight, FlightEnd};
 pub use local::{CompleteDirectory, CompleteObjects, Naming};
+pub use metrics::{EngineMetrics, METRICS, ReadsKind};
 pub use object::{BrokerKind, CHUNK, ObjectRef, ReadKind};
 pub use plan::{LoserDisposal, PlanMode, SourcePlan, built_in};
 pub use provider::{
     InFlight, ProviderChoice, ProviderOutcome, ProviderRecord, Providers, SplitMix64,
 };
 pub use scheduler::{
-    BACKGROUND_BUDGET, DEMAND_CEILING, DemandCeiling, FLOOR_INTERVAL, FloorChange, GuestWait,
-    Permit, RequestClass, RequestScheduler, STARTUP_FLOOR, STARTUP_FLOOR_MAX, STARTUP_FLOOR_MIN,
-    SchedulerSettings, SchedulerSnapshot, StartupFloor,
+    BACKGROUND_BUDGET, DEMAND_CEILING, DemandCeiling, FLOOR_INTERVAL, FloorChange, FloorRules,
+    GuestWait, Permit, RequestClass, RequestScheduler, STARTUP_FLOOR, STARTUP_FLOOR_MAX,
+    STARTUP_FLOOR_MIN, SchedulerSettings, SchedulerSnapshot, StartupFloor,
 };
+pub use settling::{SETTLE_WAIT_LIMIT, Settling, SettlingHold};
 pub use source::{
     BoxFuture, FetchRequest, ObjectStorageAuth, ObjectStorageSource, OriginSource, Priority,
     ProviderKey, RemoteSource, SourceBody, SourceFailure, SourceFault, SourceKind,

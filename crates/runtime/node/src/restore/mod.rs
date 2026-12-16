@@ -147,6 +147,17 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
     }
     // A NIC takes its slot's TAP queue and the hub, lent for the start; the start takes its VMM
     // process with them, then lays its disks out in that process's chain directory.
+    // A NIC takes a stocked process born holding a slot's TAP queue, with that slot, where the
+    // driver keeps one; else its slot's TAP queue and the hub are lent for the start, and the
+    // start takes its VMM process with them. The disks are laid out in that process's chain
+    // directory.
+    let claimed = crate::entry::admit::claim_pooled(
+        core,
+        &input.operation,
+        input.sandbox,
+        input.generation.0,
+        saved.spec(),
+    );
     let lent = crate::entry::admit::lend_network(
         core,
         &input.operation,
@@ -170,14 +181,17 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
         }
     };
     timeline.lap(PhaseLabel::Network);
-    let process = crate::entry::admit::TakenProcess::take(
-        &core.driver,
-        input.operation,
-        saved.spec(),
-        &network,
-        input.deadline,
-    )
-    .map_err(not_started)?;
+    let process = match claimed {
+        Some(process) => process,
+        None => crate::entry::admit::TakenProcess::take(
+            &core.driver,
+            input.operation,
+            saved.spec(),
+            &network,
+            input.deadline,
+        )
+        .map_err(not_started)?,
+    };
     timeline.lap(PhaseLabel::VmmProcess);
     let laid = core
         .assembly
@@ -208,7 +222,7 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
     if let Some(limits) = input.limits {
         spec.limits = limits;
     }
-    crate::entry::registered::localize_overlay(spec.overlay.as_mut(), &core.settings.data_dir);
+    crate::entry::registered::localize_overlay(spec.overlay.as_mut(), &core.settings.shard_dirs());
     crate::entry::registered::localize_tools(&mut spec.tools, &core.settings.data_dir);
     let description = VmDescription::new(spec)
         .map_err(|error| not_started(EngineError::invalid(error.to_string())))?;
@@ -401,10 +415,12 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
             .settings
             .after_restore_bound
             .min(input.deadline.saturating_duration_since(Instant::now()));
-        match core
+        let hook = timeline.begin(PhaseLabel::CreateAfterRestore);
+        let ran = core
             .guest
-            .run_hook(&target, HookPoint::AfterRestore, &key, bound)
-        {
+            .run_hook(&target, HookPoint::AfterRestore, &key, bound);
+        timeline.end_nested(hook);
+        match ran {
             Ok(HookOutcome::Aborted { reason, .. }) => {
                 let error = GuestNotReadySnafu {
                     sandbox: input.sandbox,

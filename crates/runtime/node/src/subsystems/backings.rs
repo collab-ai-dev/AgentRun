@@ -189,6 +189,93 @@ fn read_record<T: serde::de::DeserializeOwned>(path: &Path, what: &str) -> Resul
     })
 }
 
+/// A memory backing's open sent, its answer not yet read: the remote process opens the device
+/// while the start lays its disks out, and [`SentMemory::receive`] reads the answer after them.
+#[derive(Debug)]
+pub struct SentMemory {
+    stream: UnixStream,
+    state_dir: PathBuf,
+}
+
+impl SentMemory {
+    /// Reads the answer of the sent open: the backing's owner, and the device its records name.
+    pub fn receive(self) -> Result<OpenedMemory, EngineError> {
+        const WHAT: &str = "a memory backing's open";
+        let (answer, _reader, stream) = receive(WHAT, self.stream)?;
+        let wire::answer::Answer::Opened(record) = answer else {
+            return Err(refused(WHAT, format!("answered {answer:?}"), false));
+        };
+        let owner: MemoryBackingOwner = serde_json::from_slice(&record.json).map_err(|error| {
+            refused(
+                WHAT,
+                format!("an owner that does not decode: {error}"),
+                false,
+            )
+        })?;
+        let device_path = self.state_dir.join(MEMORY_DEVICE);
+        let device = match std::fs::symlink_metadata(&device_path) {
+            Ok(_) => Some(read_record::<PresentedMemoryDevice>(&device_path, WHAT)?),
+            Err(_) => None,
+        };
+        if let Some(device) = &device
+            && device.backing != owner.backing
+        {
+            return Err(refused(
+                WHAT,
+                format!(
+                    "the device record names backing {}, not {}",
+                    device.backing, owner.backing
+                ),
+                true,
+            ));
+        }
+        Ok(OpenedMemory {
+            owner,
+            device,
+            connection: BackingConnection::new(stream),
+        })
+    }
+}
+
+/// Reads an open's answer from `stream` with the descriptors it carries.
+fn receive(
+    what: &str,
+    stream: UnixStream,
+) -> Result<(wire::answer::Answer, FrameReader, UnixStream), EngineError> {
+    let mut reader = FrameReader::new();
+    let body = reader
+        .read_frame(&stream)
+        .map_err(|error| {
+            refused(
+                what,
+                format!("the remote process did not answer: {error}"),
+                true,
+            )
+        })?
+        .ok_or_else(|| refused(what, "the remote process closed before it answered", true))?;
+    let answer = wire::Answer::decode(body.as_slice()).map_err(|error| {
+        refused(
+            what,
+            format!("an answer that does not decode: {error}"),
+            false,
+        )
+    })?;
+    ContractVersion::REMOTE
+        .admit(answer.version.map(ContractVersion::from))
+        .map_err(|error| refused(what, error.to_string(), false))?;
+    let _ = stream.set_read_timeout(None);
+    match answer.answer {
+        Some(wire::answer::Answer::Refused(refusal)) => {
+            Err(refused(what, refusal.reason, refusal.retryable))
+        }
+        Some(wire::answer::Answer::Unsupported(unsupported)) => {
+            Err(refused(what, unsupported.reason, false))
+        }
+        Some(answer) => Ok((answer, reader, stream)),
+        None => Err(refused(what, "an answer with no member", false)),
+    }
+}
+
 impl RemoteChannel {
     /// Sends an open and reads its answer with the descriptors it carries.
     fn open(
@@ -196,6 +283,12 @@ impl RemoteChannel {
         what: &str,
         request: wire::request::Request,
     ) -> Result<(wire::answer::Answer, FrameReader, UnixStream), EngineError> {
+        let stream = self.send(what, request)?;
+        receive(what, stream)
+    }
+
+    /// Sends an open on a connection of its own, bounded for its answer.
+    fn send(&self, what: &str, request: wire::request::Request) -> Result<UnixStream, EngineError> {
         self.admit(what)?;
         let mut stream = UnixStream::connect(self.socket())
             .map_err(|error| refused(what, format!("the remote process is down: {error}"), true))?;
@@ -210,38 +303,7 @@ impl RemoteChannel {
             .map_err(|error| refused(what, error.to_string(), true))?;
         std::io::Write::write_all(&mut stream, &frame)
             .map_err(|error| refused(what, format!("the request was not sent: {error}"), true))?;
-        let mut reader = FrameReader::new();
-        let body = reader
-            .read_frame(&stream)
-            .map_err(|error| {
-                refused(
-                    what,
-                    format!("the remote process did not answer: {error}"),
-                    true,
-                )
-            })?
-            .ok_or_else(|| refused(what, "the remote process closed before it answered", true))?;
-        let answer = wire::Answer::decode(body.as_slice()).map_err(|error| {
-            refused(
-                what,
-                format!("an answer that does not decode: {error}"),
-                false,
-            )
-        })?;
-        ContractVersion::REMOTE
-            .admit(answer.version.map(ContractVersion::from))
-            .map_err(|error| refused(what, error.to_string(), false))?;
-        let _ = stream.set_read_timeout(None);
-        match answer.answer {
-            Some(wire::answer::Answer::Refused(refusal)) => {
-                Err(refused(what, refusal.reason, refusal.retryable))
-            }
-            Some(wire::answer::Answer::Unsupported(unsupported)) => {
-                Err(refused(what, unsupported.reason, false))
-            }
-            Some(answer) => Ok((answer, reader, stream)),
-            None => Err(refused(what, "an answer with no member", false)),
-        }
+        Ok(stream)
     }
 
     /// Opens one execution's root backing: the remote process joins or starts the device of
@@ -284,44 +346,22 @@ impl RemoteChannel {
     /// Opens one execution's memory backing: the remote process joins or starts the memory
     /// device of the chain `spec` names; its records name the device.
     pub fn open_memory(&self, spec: &MemoryBackingSpec) -> Result<OpenedMemory, EngineError> {
+        self.send_memory(spec)?.receive()
+    }
+
+    /// Sends one execution's memory backing's open, reading no answer: the answer is read by
+    /// [`SentMemory::receive`], after what the start does meanwhile.
+    pub fn send_memory(&self, spec: &MemoryBackingSpec) -> Result<SentMemory, EngineError> {
         const WHAT: &str = "a memory backing's open";
         let bytes =
             serde_json::to_vec(spec).map_err(|error| refused(WHAT, error.to_string(), false))?;
-        let (answer, _reader, stream) = self.open(
+        let stream = self.send(
             WHAT,
             wire::request::Request::OpenMemory(wire::OpenMemory { spec: bytes }),
         )?;
-        let wire::answer::Answer::Opened(record) = answer else {
-            return Err(refused(WHAT, format!("answered {answer:?}"), false));
-        };
-        let owner: MemoryBackingOwner = serde_json::from_slice(&record.json).map_err(|error| {
-            refused(
-                WHAT,
-                format!("an owner that does not decode: {error}"),
-                false,
-            )
-        })?;
-        let device_path = spec.state_dir.join(MEMORY_DEVICE);
-        let device = match std::fs::symlink_metadata(&device_path) {
-            Ok(_) => Some(read_record::<PresentedMemoryDevice>(&device_path, WHAT)?),
-            Err(_) => None,
-        };
-        if let Some(device) = &device
-            && device.backing != owner.backing
-        {
-            return Err(refused(
-                WHAT,
-                format!(
-                    "the device record names backing {}, not {}",
-                    device.backing, owner.backing
-                ),
-                true,
-            ));
-        }
-        Ok(OpenedMemory {
-            owner,
-            device,
-            connection: BackingConnection::new(stream),
+        Ok(SentMemory {
+            stream,
+            state_dir: spec.state_dir.clone(),
         })
     }
 }
@@ -377,6 +417,24 @@ pub struct ServedMemory {
     pub hold: Box<dyn BackingHold>,
 }
 
+/// A memory backing's open sent before what a start does meanwhile; [`PendingMemory::wait`]
+/// reads its answer. One that is never waited for still holds what the remote process opened:
+/// a start waits for every open it sent, whatever else failed, so its run closes it.
+pub trait PendingMemory: Send + std::fmt::Debug {
+    /// Reads the open's answer.
+    fn wait(self: Box<Self>) -> Result<ServedMemory, BoxError>;
+}
+
+/// An open answered at its send.
+#[derive(Debug)]
+struct Answered(Result<ServedMemory, BoxError>);
+
+impl PendingMemory for Answered {
+    fn wait(self: Box<Self>) -> Result<ServedMemory, BoxError> {
+        self.0
+    }
+}
+
 /// Where a start's backings come from: the remote process.
 pub trait ServedBackings: Send + Sync + std::fmt::Debug {
     /// Whether backings serve now: the remote process serves and presents devices. A node
@@ -397,6 +455,15 @@ pub trait ServedBackings: Send + Sync + std::fmt::Debug {
 
     /// Opens the memory backing `spec` names. The paths and the incarnation are filled in here.
     fn open_memory(&self, spec: MemoryBackingSpec) -> Result<ServedMemory, BoxError>;
+
+    /// Sends the open of the memory backing `spec` names, reading its answer at
+    /// [`PendingMemory::wait`]; backings that cannot send alone open it at once.
+    fn send_memory<'a>(
+        &'a self,
+        spec: MemoryBackingSpec,
+    ) -> Result<Box<dyn PendingMemory + 'a>, BoxError> {
+        Ok(Box::new(Answered(self.open_memory(spec))))
+    }
 
     /// Closes one execution's backing of `kind`; `backing` names the one the caller means.
     fn close(
@@ -531,6 +598,89 @@ fn incarnation_of(device: &OwnedFd) -> Result<DeviceIncarnation, BoxError> {
     }))
 }
 
+/// A memory backing's open the remote process was sent, its answer read at the wait.
+#[derive(Debug)]
+struct RemotePending<'a> {
+    backings: &'a RemoteBackings,
+    spec: MemoryBackingSpec,
+    sent: SentMemory,
+}
+
+impl PendingMemory for RemotePending<'_> {
+    fn wait(self: Box<Self>) -> Result<ServedMemory, BoxError> {
+        let RemotePending {
+            backings,
+            spec,
+            sent,
+        } = *self;
+        let opened = sent.receive().map_err(BoxError::new)?;
+        backings.served_memory(&spec, opened)
+    }
+}
+
+impl RemoteBackings {
+    /// The memory `opened` serves for `spec`: refused, and closed, where it presents no memory
+    /// device, or a part's device presents no descriptor or no device of its base.
+    fn served_memory(
+        &self,
+        spec: &MemoryBackingSpec,
+        opened: OpenedMemory,
+    ) -> Result<ServedMemory, BoxError> {
+        let Some(device) = opened.device else {
+            let _ = self.close(
+                BackingKind::Memory,
+                spec.sandbox,
+                spec.execution,
+                Some(opened.owner.backing),
+            );
+            return Err(BoxError::new(refused(
+                "a memory backing's open",
+                "the backing presents no memory device",
+                false,
+            )));
+        };
+        // A part's device presents the part's descriptor beside its record, and the device of
+        // its base where the spec names no base the node maps.
+        let part = spec.device.as_ref().filter(|device| device.part.is_some());
+        let descriptor = part.map(|_| spec.state_dir.join(PART_DESCRIPTOR));
+        let over_device = part.is_some_and(|asked| asked.base.is_none());
+        let base = over_device.then(|| device.base.clone()).flatten();
+        let missing = if descriptor
+            .as_ref()
+            .is_some_and(|path| std::fs::symlink_metadata(path).is_err())
+        {
+            Some("a part's device presents no descriptor")
+        } else if over_device && base.is_none() {
+            Some("a part's device presents no device of its base")
+        } else {
+            None
+        };
+        if let Some(reason) = missing {
+            let _ = self.close(
+                BackingKind::Memory,
+                spec.sandbox,
+                spec.execution,
+                Some(opened.owner.backing),
+            );
+            return Err(BoxError::new(refused(
+                "a memory backing's open",
+                reason,
+                false,
+            )));
+        }
+        Ok(ServedMemory {
+            backing: opened.owner.backing,
+            node: device.block_device,
+            descriptor,
+            base,
+            hold: Box::new(RemoteHold {
+                connection: opened.connection,
+                _device: None,
+            }),
+        })
+    }
+}
+
 impl ServedBackings for RemoteBackings {
     fn withdrawn(&self) -> Option<String> {
         let (judged, reason) = self.channel.health()?.judged();
@@ -596,7 +746,14 @@ impl ServedBackings for RemoteBackings {
         })
     }
 
-    fn open_memory(&self, mut spec: MemoryBackingSpec) -> Result<ServedMemory, BoxError> {
+    fn open_memory(&self, spec: MemoryBackingSpec) -> Result<ServedMemory, BoxError> {
+        self.send_memory(spec)?.wait()
+    }
+
+    fn send_memory<'a>(
+        &'a self,
+        mut spec: MemoryBackingSpec,
+    ) -> Result<Box<dyn PendingMemory + 'a>, BoxError> {
         let dir = records_dir(
             &self.system_dir,
             BackingKind::Memory,
@@ -606,59 +763,12 @@ impl ServedBackings for RemoteBackings {
         spec.listener_path = dir.join("pager.sock");
         spec.state_dir = dir;
         spec.incarnation.clone_from(&self.incarnation);
-        let opened = self.channel.open_memory(&spec).map_err(BoxError::new)?;
-        let Some(device) = opened.device else {
-            let _ = self.close(
-                BackingKind::Memory,
-                spec.sandbox,
-                spec.execution,
-                Some(opened.owner.backing),
-            );
-            return Err(BoxError::new(refused(
-                "a memory backing's open",
-                "the backing presents no memory device",
-                false,
-            )));
-        };
-        // A part's device presents the part's descriptor beside its record, and the device of
-        // its base where the spec names no base the node maps.
-        let part = spec.device.as_ref().filter(|device| device.part.is_some());
-        let descriptor = part.map(|_| spec.state_dir.join(PART_DESCRIPTOR));
-        let over_device = part.is_some_and(|asked| asked.base.is_none());
-        let base = over_device.then(|| device.base.clone()).flatten();
-        let missing = if descriptor
-            .as_ref()
-            .is_some_and(|path| std::fs::symlink_metadata(path).is_err())
-        {
-            Some("a part's device presents no descriptor")
-        } else if over_device && base.is_none() {
-            Some("a part's device presents no device of its base")
-        } else {
-            None
-        };
-        if let Some(reason) = missing {
-            let _ = self.close(
-                BackingKind::Memory,
-                spec.sandbox,
-                spec.execution,
-                Some(opened.owner.backing),
-            );
-            return Err(BoxError::new(refused(
-                "a memory backing's open",
-                reason,
-                false,
-            )));
-        }
-        Ok(ServedMemory {
-            backing: opened.owner.backing,
-            node: device.block_device,
-            descriptor,
-            base,
-            hold: Box::new(RemoteHold {
-                connection: opened.connection,
-                _device: None,
-            }),
-        })
+        let sent = self.channel.send_memory(&spec).map_err(BoxError::new)?;
+        Ok(Box::new(RemotePending {
+            backings: self,
+            spec,
+            sent,
+        }))
     }
 
     fn close(

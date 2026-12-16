@@ -22,7 +22,7 @@ use agentrun_remote::compose::{Composed, Composition, compose, origin_config};
 use agentrun_remote::copies::CellCalls;
 use agentrun_remote::process::{
     ProcessLock, RemoteProcess, Runtimes, bind_socket, check_threads, descriptor_need,
-    mark_io_flusher, raise_descriptor_limit,
+    mark_io_flusher, raise_descriptor_limit, size_descriptor_table,
 };
 use agentrun_remote::settings::ProcessSettings;
 use agentrun_tls::{HopIdentity, IdentityFiles};
@@ -113,14 +113,19 @@ pub fn own_start_time() -> u64 {
 
 /// The ublk device plane of a Linux host that qualifies ublk: the host's capabilities decided
 /// for the remote process, the driver's features read, the mark minted in
-/// `pool.ublk.mark_directory`. Embedded (no host qualification), no plane runs.
+/// `pool.ublk.mark_directory`, its starts supplied by the device stock (`pool.ublk`).
+/// Embedded (no host qualification), no plane runs.
 #[cfg(target_os = "linux")]
 fn device_plane(
     configuration: &NodeConfiguration,
     settings: &ProcessSettings,
     mode: RunMode,
-) -> Result<Option<agentrun_remote::driver::ublk::UblkPlane>> {
+) -> Result<
+    Option<agentrun_remote::driver::stock::StockedPlane<agentrun_remote::driver::ublk::UblkPlane>>,
+> {
     use agentrun_capability::{CapabilityFamily, HostCapabilities, HostProber, Process};
+    use agentrun_remote::driver::ahead::{AheadPlane, AheadSettings, StartedAhead};
+    use agentrun_remote::driver::stock::{PlaneStock, StockSettings, StockedPlane};
     if !mode.qualify_host {
         return Ok(None);
     }
@@ -130,14 +135,36 @@ fn device_plane(
         HostCapabilities::decide(Process::Remote, &wanted, &prober, &CapabilityFamily::new())
             .map_err(boxed("qualify the host"))?;
     let workers = configuration.remote.device_control_workers;
-    agentrun_remote::driver::ublk::UblkPlane::on_host(
+    let plane = agentrun_remote::driver::ublk::UblkPlane::on_host(
         u32::try_from(settings.bounds.device_ring_threads).unwrap_or(u32::MAX),
+        u32::try_from(settings.bounds.device_io_threads).unwrap_or(u32::MAX),
         (workers > 0).then_some(workers),
         &host,
         &configuration.pool.ublk.mark_directory,
     )
-    .map(Some)
-    .map_err(boxed("start the ublk device plane"))
+    .map_err(boxed("start the ublk device plane"))?;
+    let plane = std::sync::Arc::new(plane);
+    let pool = &configuration.pool.ublk;
+    let stock_settings =
+        StockSettings::new(pool, configuration.remote_memory.device_queues, settings);
+    let ahead_settings = AheadSettings::new(
+        pool,
+        &stock_settings,
+        &plane.caps(),
+        &settings.unit.system_dir,
+    );
+    let stock = PlaneStock::open(
+        plane.stock_parts(),
+        stock_settings.without_started(&ahead_settings),
+    );
+    let ahead = (!ahead_settings.kinds.is_empty()).then(|| {
+        StartedAhead::open(
+            std::sync::Arc::clone(&plane) as std::sync::Arc<dyn AheadPlane>,
+            std::sync::Arc::clone(&stock),
+            ahead_settings,
+        )
+    });
+    Ok(Some(StockedPlane::new(plane, stock, ahead)))
 }
 
 /// The remote process's calls to its cell: a client of the API servers at
@@ -287,7 +314,47 @@ pub fn composition(
         producer: node_id.to_owned(),
         channel,
         cell: RemoteCell::of(configuration)?.map(|cell| Arc::new(cell) as Arc<dyn CellCalls>),
+        // The runtime is handed over where the process builds one.
+        device_reads: None,
     })
+}
+
+/// The remote process's registry: every collection it serves.
+static REGISTRY: agentrun_metrics::Registry = agentrun_metrics::Registry::new();
+
+/// Binds `GET /metrics` at `listen` and serves it until its token is cancelled. None where the
+/// listener cannot bind: a guest's reads never wait on metrics.
+async fn serve_metrics(
+    listen: std::net::SocketAddr,
+) -> Option<(CancellationToken, tokio::task::JoinHandle<()>)> {
+    for collection in agentrun_remote::metrics::collections() {
+        REGISTRY.register_collection(*collection);
+    }
+    let listener = agentrun_telemetry::MetricsListener::bind(
+        agentrun_telemetry::MetricsAddress::Tcp(listen),
+        &REGISTRY,
+    )
+    .await;
+    match listener {
+        Ok(listener) => {
+            tracing::info!(address = %listen, "the remote process serves its metrics");
+            let stop = CancellationToken::new();
+            let cancelled = stop.clone();
+            let served = tokio::spawn(async move {
+                if let Err(error) = listener
+                    .serve(async move { cancelled.cancelled().await })
+                    .await
+                {
+                    tracing::warn!(%error, "the metrics listener ended");
+                }
+            });
+            Some((stop, served))
+        }
+        Err(error) => {
+            tracing::warn!(address = %listen, %error, "the process serves no metrics");
+            None
+        }
+    }
 }
 
 /// Waits for `stop`, or (with `signals`) for `SIGTERM` or `SIGINT`.
@@ -336,11 +403,18 @@ pub fn run(
     let _lock = ProcessLock::take(&settings.unit.lock_path()).map_err(boxed("take the lock"))?;
 
     progress.enter("raise the descriptor limit and mark an I/O flusher");
-    match raise_descriptor_limit(descriptor_need(configuration.node.max_sandboxes)) {
+    let descriptors = descriptor_need(configuration.node.max_sandboxes);
+    match raise_descriptor_limit(descriptors) {
         Ok(()) => {}
         // Embedded, the limit is the host's.
         Err(error) if !mode.qualify_host => tracing::warn!(%error, "the limit stays"),
         Err(error) => return Err(boxed("raise the descriptor limit")(error)),
+    }
+    // The table is sized while the process has one thread, and after the limit is raised (a
+    // descriptor at or above the soft limit cannot be made): a ring thread that waits for the
+    // table to grow holds every queue it serves.
+    if let Err(error) = size_descriptor_table(descriptors) {
+        tracing::warn!(%error, "the descriptor table keeps its size");
     }
     match mark_io_flusher() {
         Ok(()) => {}
@@ -351,9 +425,14 @@ pub fn run(
 
     progress.enter("build the serving and background runtimes");
     let runtimes = Runtimes::build(&settings.bounds).map_err(boxed("build the runtimes"))?;
+    let device_reads = runtimes.device_reads.handle().clone();
     let shared = &manager;
     runtimes.serving.block_on(async move {
         let manager = shared;
+        // Bound before the channel socket, so a process that can be dialled answers its
+        // scrapes. A listener that cannot bind is logged and the process serves on without it.
+        progress.enter("bind the metrics listener");
+        let metrics = serve_metrics(settings.metrics_listen).await;
         progress.enter("bind the channel socket or take the kept one; send READY=1");
         let listener = match kept {
             Some(fd) => {
@@ -371,7 +450,15 @@ pub fn run(
                 listener
             }
         };
-        let process = start(configuration, &settings, listener, manager, mode).await?;
+        let process = start(
+            configuration,
+            &settings,
+            listener,
+            manager,
+            mode,
+            device_reads,
+        )
+        .await?;
 
         progress.enter("serve");
         manager.status("serving");
@@ -392,6 +479,10 @@ pub fn run(
         manager.stopping("ending fetches; devices stay for the next process");
         watchdog.cancel();
         let _ = fed.await;
+        if let Some((stop_metrics, served)) = metrics {
+            stop_metrics.cancel();
+            let _ = served.await;
+        }
         process.stop().await;
         Ok(())
     })
@@ -403,18 +494,20 @@ async fn start(
     listener: tokio::net::UnixListener,
     manager: &Manager,
     mode: RunMode,
+    device_reads: tokio::runtime::Handle,
 ) -> Result<RemoteProcess> {
     let pid = i32::try_from(std::process::id()).unwrap_or(i32::MAX);
     let start_time = own_start_time();
     // Each end of the channel checks its peer: the control process runs as this account.
     let uid = rustix::process::getuid().as_raw();
-    let composition = composition(
+    let mut composition = composition(
         configuration,
         settings,
         pid,
         start_time,
         PeerCheck::only(uid),
     )?;
+    composition.device_reads = Some(device_reads);
     #[cfg(target_os = "linux")]
     let composed = compose(
         settings,
@@ -438,6 +531,45 @@ async fn start(
     })
     .await
     .map_err(boxed("start the remote process"))
+}
+
+/// What `remote-ask close-backings` did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClosedBackings {
+    /// Each backing closed, named by its kind and incarnation.
+    pub closed: Vec<String>,
+    /// The stocked devices the release deleted.
+    pub released: u64,
+}
+
+/// Whether the remote process on `socket` serves: it answers its hello and is past recovery.
+pub fn ask_serving(socket: &std::path::Path) -> std::result::Result<bool, String> {
+    let status = agentrun_node::subsystems::RemoteChannel::new(socket)
+        .hello()
+        .map_err(|error| error.to_string())?;
+    Ok(status.phase == agentrun_node_channel::remote::v1::Phase::Serving as i32)
+}
+
+/// Closes every backing the remote process on `socket` lists, each named by the backing it
+/// lists so one that has since replaced it is left alone, then releases its stock: a node
+/// stopped for good leaves no device on the host. The first refusal ends it.
+pub fn close_backings(socket: &std::path::Path) -> std::result::Result<ClosedBackings, String> {
+    let channel = agentrun_node::subsystems::RemoteChannel::new(socket);
+    let mut closed = ClosedBackings::default();
+    for backing in channel.list().map_err(|error| error.to_string())? {
+        let kind = agentrun_node_channel::remote::v1::BackingKind::try_from(backing.kind)
+            .map_err(|_| format!("a backing of no kind: {backing:?}"))?;
+        let sandbox = agentrun_identity::SandboxId::parse(&backing.sandbox)
+            .map_err(|error| format!("{:?}: {error}", backing.sandbox))?;
+        channel
+            .close(kind, sandbox, backing.execution, Some(backing.backing))
+            .map_err(|error| format!("closing {}: {error}", backing.incarnation))?;
+        closed
+            .closed
+            .push(format!("{} {}", kind.as_str_name(), backing.incarnation));
+    }
+    closed.released = channel.release_stock().map_err(|error| error.to_string())?;
+    Ok(closed)
 }
 
 #[cfg(test)]

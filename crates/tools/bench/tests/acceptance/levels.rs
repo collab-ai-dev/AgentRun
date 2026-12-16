@@ -40,7 +40,7 @@ const ALL: [&str; 6] = ["template", "snapshot", "exec", "warm", "burst", "densit
 const PROFILE: &str = "levels";
 
 /// The series a level's node breakdown keeps.
-const KEPT: [&str; 17] = [
+const KEPT: &[&str] = &[
     "agentrun_phase_duration_seconds_sum",
     "agentrun_phase_duration_seconds_count",
     "agentrun_operation_duration_seconds_sum",
@@ -58,6 +58,15 @@ const KEPT: [&str; 17] = [
     "agentrun_restores_refused_total",
     "agentrun_restores_held_peak",
     "agentrun_vmm_deaths_total",
+    // The remote process's: its ublk reads and its stock of unstarted devices.
+    "agentrun_remote_ublk_reads_total",
+    "agentrun_remote_ublk_read_steps_total",
+    "agentrun_remote_ublk_read_pool_wait_seconds_sum",
+    "agentrun_remote_ublk_read_pool_wait_seconds_count",
+    "agentrun_remote_fetched_bytes_total",
+    "agentrun_remote_device_stock_available",
+    "agentrun_remote_device_stock_target",
+    "agentrun_remote_device_stock_hits_total",
 ];
 
 /// The process posture the exec level reads once, outside its spans.
@@ -279,9 +288,10 @@ fn settled_available() -> Option<u64> {
     }
 }
 
-/// The kept series of the node's metrics, each summed over its labels.
+/// The kept series of the node's metrics, the control process's and the remote process's, each
+/// summed over its labels.
 fn counters(node: &Node) -> BTreeMap<String, f64> {
-    let Ok(metrics) = node.metrics() else {
+    let Ok(metrics) = node.merged_metrics() else {
         return BTreeMap::new();
     };
     let mut kept = BTreeMap::new();
@@ -342,21 +352,9 @@ fn breakdown(before: &BTreeMap<String, f64>, after: &BTreeMap<String, f64>) -> V
     json!({"timed": timed, "moved": moved, "restores_held_peak": peak})
 }
 
-/// The VMMs of the node that host a VM: a pool's stocked VMM, whose run directory keeps its
-/// pool marker, hosts none.
+/// The VMMs of the node that host a VM: the live count leaves the stock's out.
 fn hosting_vmms(node: &Node) -> usize {
-    node.host
-        .live()
-        .into_iter()
-        .filter(|backend| {
-            !agentrun_vmm_driver::jail::run_dir::RunDir::new(
-                &node.configuration.node.system_dir,
-                *backend,
-            )
-            .pool_marker()
-            .exists()
-        })
-        .count()
+    node.host.live().len()
 }
 
 /// Waits for every VMM that hosts a VM to end.

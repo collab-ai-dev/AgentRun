@@ -280,6 +280,8 @@ pub(crate) struct Core<D: Driver> {
     pub(crate) shards: agentrun_chains::Shards,
     /// The bytes the maintenance jobs hold, and the room they are admitted by.
     pub(crate) ledger: crate::ledger::MaintenanceLedger,
+    /// The shards the templates being decoded are homed in.
+    pub(crate) homes: crate::entry::home::TemplateHomes,
 }
 
 /// The control process's engine. Cloning it shares it.
@@ -411,7 +413,8 @@ impl<D: Driver + 'static> Engine<D> {
             Arc::clone(&disk),
             settings.disk_pressure_ppm.1,
         ));
-        let flat = crate::flat::FlatCatalog::open(std::slice::from_ref(&settings.data_dir))?;
+        // Each shard keeps the flat images of its own snapshots.
+        let flat = crate::flat::FlatCatalog::open(&settings.shard_dirs())?;
         let parts = crate::flat::PartStore::open(&settings.data_dir)?;
         let core = Core {
             flat,
@@ -427,6 +430,7 @@ impl<D: Driver + 'static> Engine<D> {
             ),
             disk,
             shards,
+            homes: crate::entry::home::TemplateHomes::new(settings.sweep_interval),
             launch_ledger: Mutex::new(LaunchLedger::new(facts)),
             host_memory,
             pressure: Mutex::new(pressure),
@@ -763,6 +767,17 @@ impl<D: Driver + 'static> Engine<D> {
         } else {
             DrainProgress::Empty
         }
+    }
+
+    /// Ends the driver's process stock: the node's stop, once the network recorded its slots.
+    pub fn end_process_stock(&self) {
+        self.core.driver.end_pool();
+    }
+
+    /// Names where the driver's jailed partitions take the network slots their processes are
+    /// born holding.
+    pub fn set_slot_source(&self, source: std::sync::Arc<dyn agentrun_vmm_driver::SlotSource>) {
+        self.core.driver.set_slot_source(source);
     }
 
     /// Stops the engine as a stopping process does: its lanes close, the exit queue stops, and
@@ -1292,27 +1307,43 @@ impl<D: Driver + 'static> Core<D> {
     /// The flat memory image a restore of a checkpoint whose memory chain is `chain` maps with
     /// no device: the offered image of the whole chain, where the node holds one. None leaves
     /// the restore to the checkpoint's own memory.
+    #[cfg(test)]
     pub(crate) fn plan_flat(
         &self,
         chain: Option<agentrun_identity::ChainIdentity>,
     ) -> Option<crate::flat::Offer> {
-        self.plan_flat_over(chain, false)
+        self.plan_flat_over(chain, false, None)
+    }
+
+    /// [`Core::plan_flat`] for a restore of the checkpoint in `directory`: only an image of the
+    /// checkpoint's shard, so that the restore ties to one shard.
+    pub(crate) fn plan_flat_in(
+        &self,
+        directory: &std::path::Path,
+        chain: Option<agentrun_identity::ChainIdentity>,
+    ) -> Option<crate::flat::Offer> {
+        self.plan_flat_over(chain, false, Some(directory))
     }
 
     /// [`Core::plan_flat`] for a restore that may map the chain's newest generations from a
     /// part device (`part_device`): an image of the chain's older generations then serves with
-    /// the remote part of the newer ones where the node holds no filled copy of it.
+    /// the remote part of the newer ones where the node holds no filled copy of it. Where the
+    /// checkpoint's `directory` is named, only an image of its shard is offered.
     pub(crate) fn plan_flat_over(
         &self,
         chain: Option<agentrun_identity::ChainIdentity>,
         part_device: bool,
+        directory: Option<&std::path::Path>,
     ) -> Option<crate::flat::Offer> {
         let chain = chain?;
-        let offer = self
-            .flat
-            .offers_any()
-            .then(|| self.offer_of(chain, part_device))
-            .flatten();
+        let root = directory.and_then(|directory| self.flat.root_for(directory));
+        let offer = self.chain_document(chain).and_then(|(_, document)| {
+            self.empty_base(chain, &document, root);
+            self.flat
+                .offers_any()
+                .then(|| self.offer_of(chain, &document, part_device, root))
+                .flatten()
+        });
         if offer.is_none() {
             METRICS.flat_memory_misses_total.inc();
         }
@@ -1362,16 +1393,55 @@ impl<D: Driver + 'static> Core<D> {
         Some((String::from_utf8(bytes).ok()?, document))
     }
 
-    /// The offered image of the whole chain `chain`, read from its document in the publication
-    /// store.
+    /// Installs the empty base of the length of `chain`, whose document is `document`, where the
+    /// chain starts with the empty generation of its length and no image holds it yet: the
+    /// first such restore of each length makes it, and every chain of that length maps it with
+    /// no device under its newer generations.
+    fn empty_base(
+        &self,
+        chain: agentrun_identity::ChainIdentity,
+        document: &agentrun_artifact_format::MemoryChainDocument,
+        root: Option<&std::path::Path>,
+    ) {
+        let pages = document.total_pages();
+        let Some(first) = document.generations.first() else {
+            return;
+        };
+        if !first.is_empty_of(pages) {
+            return;
+        }
+        let empty = crate::flat::GenerationNames::of(first);
+        let offered = match root {
+            Some(root) => self.flat.offer_in(std::slice::from_ref(&empty), root),
+            None => self.flat.offer(std::slice::from_ref(&empty)),
+        };
+        if offered.is_some_and(|offer| offer.generations == 1) {
+            return;
+        }
+        let length = pages.saturating_mul(agentrun_artifact_format::PAGE_SIZE);
+        // The empty base of the restore's shard, where its checkpoint is named.
+        let installed = match root {
+            Some(root) => self.flat.install_empty_in(root, chain, empty, length),
+            None => self.flat.install_empty(chain, empty, length),
+        };
+        if let Err(error) = installed {
+            tracing::debug!(%chain, %error, "the empty base was not installed");
+        }
+    }
+
+    /// The offered image of the whole chain `chain`, whose document is `document`.
     fn offer_of(
         &self,
         chain: agentrun_identity::ChainIdentity,
+        document: &agentrun_artifact_format::MemoryChainDocument,
         part_device: bool,
+        root: Option<&std::path::Path>,
     ) -> Option<crate::flat::Offer> {
-        let (_, document) = self.chain_document(chain)?;
-        let generations = crate::flat::GenerationNames::of_chain(&document);
-        let offer = self.flat.offer(&generations)?;
+        let generations = crate::flat::GenerationNames::of_chain(document);
+        let offer = match root {
+            Some(root) => self.flat.offer_in(&generations, root),
+            None => self.flat.offer(&generations),
+        }?;
         if offer.generations == generations.len() {
             return Some(offer);
         }
@@ -1408,7 +1478,10 @@ impl<D: Driver + 'static> Core<D> {
         let (_, document) = self.chain_document(part.chain)?;
         let generations = crate::flat::GenerationNames::of_chain(&document);
         let below = generations.get(..usize::try_from(part.first).ok()?)?;
-        let offer = self.flat.offer(below)?;
+        let offer = match self.flat.root_for(checkpoint) {
+            Some(root) => self.flat.offer_in(below, root),
+            None => self.flat.offer(below),
+        }?;
         (offer.generations == below.len()).then(|| crate::flat::Offer {
             part: self.parts.find(part.chain, part.first, part.last),
             remote: None,
@@ -1516,10 +1589,12 @@ impl<D: Driver + 'static> Core<D> {
         }
     }
 
-    /// Ends a run's VM for a kill: `SIGKILL`, then a wait of at most the kill exit bound for the
-    /// exit. A VMM that has its signal and outlives the wait ends logically: its handle is kept
-    /// until its exit, which releases it, and the answer names the VMM, whose exit the caller's
-    /// commit keeps the run's charge for. A signal that cannot be sent gives the handle back.
+    /// Ends a run's VM for a kill: `SIGKILL`, and no wait for the exit. A VMM not yet exited
+    /// ends the run logically: its handle is kept until its exit, which releases its launch and
+    /// handle, and the answer names the VMM, whose exit the caller's commit keeps the run's CPU
+    /// and memory charged to. A killed VMM's exit waits on the host kernel's end of its VM, which
+    /// every VMM's end takes in turn, so a wait here would bound a burst of kills by the burst.
+    /// A signal that cannot be sent gives the handle back.
     // A failure carries the handle back with its error: the rare path pays the size.
     #[allow(clippy::type_complexity, clippy::result_large_err)]
     pub(crate) fn kill_vm(
@@ -1533,14 +1608,14 @@ impl<D: Driver + 'static> Core<D> {
         }
         if self
             .driver
-            .wait_ended(&live.vm, self.settings.kill_exit_bound)
+            .wait_ended(&live.vm, std::time::Duration::ZERO)
             .is_none()
         {
             let backend_id = live.backend_id;
-            tracing::warn!(%backend_id, "a VMM outlives its SIGKILL; its run ends, its release waits for its exit");
+            tracing::debug!(%backend_id, "a killed VMM has not exited yet; its run ends, its release waits for its exit");
             self.live.outlive(live);
-            // An exit between the wait and the keep finds no handle: take it back here.
-            if let Some(live) = self.live.outlived(&backend_id, |live| {
+            // An exit between the look and the keep finds no handle: take it back here.
+            if let Some((live, _)) = self.live.take_outliving(&backend_id, |live| {
                 self.driver
                     .wait_ended(&live.vm, std::time::Duration::ZERO)
                     .is_some()
@@ -1552,11 +1627,19 @@ impl<D: Driver + 'static> Core<D> {
         self.end_vm(operation, live).map(|()| None)
     }
 
-    /// Releases the kept handle of a VMM that outlived its `SIGKILL`, once it exited.
+    /// Releases the kept handle of a VMM that outlived its `SIGKILL`, once it exited; an exit
+    /// that came later than the kill exit bound after the signal is logged.
     pub(crate) fn release_outlived(&self, backend_id: &BackendId) {
-        let Some(live) = self.live.outlived(backend_id, |_| true) else {
+        let Some((live, kept)) = self.live.take_outliving(backend_id, |_| true) else {
             return;
         };
+        if kept > self.settings.kill_exit_bound {
+            tracing::warn!(
+                %backend_id,
+                after_ms = u64::try_from(kept.as_millis()).unwrap_or(u64::MAX),
+                "a killed VMM exited long after its SIGKILL"
+            );
+        }
         if let Err((_, error)) = self.end_vm(OperationId::new_create(), live) {
             tracing::warn!(%backend_id, %error, "an exited VMM's handle was not released");
         }

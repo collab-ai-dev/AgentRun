@@ -53,6 +53,8 @@ pub struct SweepReport {
     pub locks_pruned: usize,
     /// The disk guard's pass over the flat memory images.
     pub disk: crate::flat::DiskGuardReport,
+    /// The disk's relief: kept copies evicted, archives brought forward, pauses deleted.
+    pub relief: crate::entry::ReliefReport,
     /// The reconciliation of the custody of peer imports.
     pub custody: crate::entry::custody::CustodyReport,
     /// Handoff exports reclaimed whose artifact has no row.
@@ -144,6 +146,8 @@ impl<D: Driver + 'static> Engine<D> {
             report.retired = self.sweep_publication_store();
         }
         report.disk = self.guard_disk();
+        // What the guard could not bring down, the kept copies and the pauses give up.
+        report.relief = self.relieve_disk();
         // The reading after eviction sets the disk's pressure.
         self.observe_disk_pressure();
         // An ended publication's files are reclaimed from half its retention on, so one the

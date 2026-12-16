@@ -338,6 +338,11 @@ pub(crate) struct FakeDriver {
     pub closes: Arc<Gate>,
     /// Every open passes it.
     pub opens: Arc<Gate>,
+    /// Each first open takes one, last first, and is answered that another open founds its
+    /// device.
+    pub elsewhere: Mutex<Vec<crate::driver::shared::FoundingWait>>,
+    /// The places the opens held, as each open found it.
+    pub places: Mutex<Vec<crate::backing::OpenPlace>>,
 }
 
 impl FakeDriver {
@@ -355,6 +360,8 @@ impl FakeDriver {
             lost: Mutex::new(Vec::new()),
             closes: Arc::new(Gate::default()),
             opens: Arc::new(Gate::default()),
+            elsewhere: Mutex::new(Vec::new()),
+            places: Mutex::new(Vec::new()),
         })
     }
 
@@ -362,6 +369,16 @@ impl FakeDriver {
     /// context names for a reopen.
     fn open_with(&self, ctx: OpenContext, images: usize) -> Result<Box<dyn ServedBacking>> {
         self.opens.pass();
+        self.places.lock().push(ctx.place.clone());
+        if ctx.resume.is_none()
+            && let Some(wait) = self.elsewhere.lock().pop()
+        {
+            return crate::error::FoundingElsewhereSnafu {
+                key: "a device another open founds",
+                wait,
+            }
+            .fail();
+        }
         let device_id = match &ctx.resume {
             Some(record) => {
                 if self.lost.lock().contains(&record.device_id) {
@@ -578,5 +595,244 @@ pub(crate) fn root_spec(system_dir: &Path, execution: u64, incarnation: &str) ->
         lowers: Vec::new(),
         image_reads: None,
         device_root: None,
+    }
+}
+
+/// A ublk driver's devices as a kernel keeps them, and a node's directories, for the device
+/// stock's tests and those of the devices started ahead.
+pub(crate) mod stock {
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+    use agentrun_ublk::{
+        ControlCommands, DeviceCapabilities, DeviceMark, DeviceShape, DeviceTurns, HostRoom,
+        MarkFile, StockPolicy,
+    };
+    use agentrun_ublk_sys::abi::{
+        UBLK_F_USER_COPY, UBLK_F_USER_RECOVERY, UBLK_F_USER_RECOVERY_REISSUE, UBLK_S_DEV_DEAD,
+        UBLK_S_DEV_LIVE,
+    };
+    use agentrun_ublk_sys::{UblkDeviceInfo, UblkParams};
+    use parking_lot::Mutex;
+
+    use crate::driver::stock::{HostDevices, PlaneStock, STOCK_DIR, StockParts, StockSettings};
+
+    pub(crate) const MEMORY: DeviceShape = DeviceShape::DEFAULT;
+    pub(crate) const FLAGS: u64 =
+        UBLK_F_USER_RECOVERY | UBLK_F_USER_RECOVERY_REISSUE | UBLK_F_USER_COPY;
+
+    /// The driver's devices as a kernel keeps them, and the host's count of them.
+    #[derive(Debug, Default)]
+    pub(crate) struct Kernel {
+        pub(crate) devices: Mutex<BTreeMap<u32, UblkDeviceInfo>>,
+        pub(crate) next: AtomicU32,
+        pub(crate) adds: AtomicU32,
+        pub(crate) fail_adds: AtomicBool,
+    }
+
+    impl Kernel {
+        /// A device another process added: of `shape`, carrying `mark` and `flags`.
+        pub(crate) fn add_as(&self, shape: DeviceShape, mark: u64, flags: u64) -> u32 {
+            let dev_id = self.next.fetch_add(1, Ordering::Relaxed);
+            self.devices.lock().insert(
+                dev_id,
+                UblkDeviceInfo {
+                    nr_hw_queues: shape.queues,
+                    queue_depth: shape.queue_depth,
+                    max_io_buf_bytes: shape.max_io_bytes,
+                    dev_id,
+                    state: UBLK_S_DEV_DEAD,
+                    flags,
+                    ublksrv_flags: mark,
+                    ..UblkDeviceInfo::default()
+                },
+            );
+            dev_id
+        }
+
+        pub(crate) fn start_as(&self, dev_id: u32, pid: i32) {
+            if let Some(info) = self.devices.lock().get_mut(&dev_id) {
+                info.state = UBLK_S_DEV_LIVE;
+                info.ublksrv_pid = pid;
+            }
+        }
+
+        pub(crate) fn holds(&self, dev_id: u32) -> bool {
+            self.devices.lock().contains_key(&dev_id)
+        }
+
+        pub(crate) fn count(&self) -> usize {
+            self.devices.lock().len()
+        }
+
+        pub(crate) fn carrying(&self, mark: DeviceMark) -> Vec<u32> {
+            self.devices
+                .lock()
+                .values()
+                .filter(|info| info.ublksrv_flags == mark.value())
+                .map(|info| info.dev_id)
+                .collect()
+        }
+    }
+
+    impl ControlCommands for Kernel {
+        fn features(&self) -> std::result::Result<u64, i32> {
+            Ok(FLAGS)
+        }
+        fn add(&self, info: &UblkDeviceInfo) -> std::result::Result<UblkDeviceInfo, i32> {
+            if self.fail_adds.load(Ordering::Relaxed) {
+                return Err(12);
+            }
+            self.adds.fetch_add(1, Ordering::Relaxed);
+            let mut added = *info;
+            added.dev_id = self.next.fetch_add(1, Ordering::Relaxed);
+            added.state = UBLK_S_DEV_DEAD;
+            self.devices.lock().insert(added.dev_id, added);
+            Ok(added)
+        }
+        fn info(&self, dev_id: u32) -> std::result::Result<UblkDeviceInfo, i32> {
+            self.devices.lock().get(&dev_id).copied().ok_or(19)
+        }
+        fn set_params(&self, _dev_id: u32, _params: &UblkParams) -> std::result::Result<(), i32> {
+            Ok(())
+        }
+        fn params(&self, _dev_id: u32) -> std::result::Result<UblkParams, i32> {
+            Err(95)
+        }
+        fn start(&self, dev_id: u32, pid: i32) -> std::result::Result<(), i32> {
+            self.start_as(dev_id, pid);
+            Ok(())
+        }
+        fn stop(&self, _dev_id: u32) -> std::result::Result<(), i32> {
+            Ok(())
+        }
+        fn delete(&self, dev_id: u32) -> std::result::Result<(), i32> {
+            self.devices.lock().remove(&dev_id).map(|_| ()).ok_or(19)
+        }
+        fn start_recovery(&self, _dev_id: u32) -> std::result::Result<(), i32> {
+            Err(95)
+        }
+        fn end_recovery(&self, _dev_id: u32, _pid: i32) -> std::result::Result<(), i32> {
+            Err(95)
+        }
+        fn update_size(&self, _dev_id: u32, _sectors: u64) -> std::result::Result<(), i32> {
+            Ok(())
+        }
+    }
+
+    impl HostDevices for Kernel {
+        fn devices(&self) -> agentrun_ublk::Result<Vec<u32>> {
+            Ok(self.devices.lock().keys().copied().collect())
+        }
+        fn room(&self) -> agentrun_ublk::Result<HostRoom> {
+            Ok(HostRoom {
+                limit: 8192,
+                count: u32::try_from(self.count()).unwrap_or(u32::MAX),
+            })
+        }
+    }
+
+    /// A node's directories, a kernel, and this process's turns and mark.
+    pub(crate) struct Node {
+        pub(crate) dir: tempfile::TempDir,
+        pub(crate) marks: PathBuf,
+        pub(crate) records: PathBuf,
+        pub(crate) kernel: Arc<Kernel>,
+        pub(crate) turns: Arc<DeviceTurns>,
+        pub(crate) own: Option<MarkFile>,
+    }
+
+    impl Node {
+        pub(crate) fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let marks = dir.path().join("marks");
+            std::fs::create_dir_all(&marks).unwrap();
+            let records = dir.path().join(STOCK_DIR);
+            let own = MarkFile::create(&marks).unwrap();
+            Node {
+                marks,
+                records,
+                dir,
+                kernel: Arc::new(Kernel::default()),
+                turns: DeviceTurns::new(),
+                own: Some(own),
+            }
+        }
+
+        pub(crate) fn mark(&self) -> DeviceMark {
+            self.own.as_ref().unwrap().mark()
+        }
+
+        /// The process is gone: its mark's lock goes, its file stays; the next one mints its own.
+        pub(crate) fn restart(&mut self) {
+            drop(self.own.take());
+            self.own = Some(MarkFile::create(&self.marks).unwrap());
+            self.turns = DeviceTurns::new();
+        }
+
+        pub(crate) fn settings(&self, memory_floor: u32) -> StockSettings {
+            StockSettings {
+                policy: StockPolicy {
+                    high_watermark: 64,
+                    ..StockPolicy::default()
+                },
+                memory: MEMORY,
+                memory_floor,
+                disk: MEMORY,
+                disk_floor: 0,
+                max_shapes: 4,
+                records: self.records.clone(),
+            }
+        }
+
+        pub(crate) fn open(&self, settings: StockSettings) -> Arc<PlaneStock> {
+            PlaneStock::open(
+                StockParts {
+                    control: Arc::clone(&self.kernel) as Arc<dyn ControlCommands>,
+                    turns: Arc::clone(&self.turns),
+                    caps: caps(),
+                    mark: self.mark(),
+                    mark_dir: self.marks.clone(),
+                    host: Arc::clone(&self.kernel) as Arc<dyn HostDevices>,
+                },
+                settings,
+            )
+        }
+
+        /// The records: each device and the mark its record holds.
+        pub(crate) fn records(&self) -> BTreeMap<u32, String> {
+            let Ok(entries) = std::fs::read_dir(&self.records) else {
+                return BTreeMap::new();
+            };
+            // A record being written is under another name until it is whole.
+            entries
+                .map(|entry| entry.unwrap())
+                .filter_map(|entry| {
+                    let dev_id = entry.file_name().to_str()?.parse().ok()?;
+                    Some((dev_id, std::fs::read_to_string(entry.path()).ok()?))
+                })
+                .collect()
+        }
+
+        pub(crate) fn record(&self, dev_id: u32, mark: DeviceMark) {
+            std::fs::create_dir_all(&self.records).unwrap();
+            std::fs::write(self.records.join(dev_id.to_string()), mark.file_name()).unwrap();
+        }
+
+        pub(crate) fn mark_file(&self, mark: DeviceMark) -> bool {
+            self.marks.join(mark.file_name()).exists()
+        }
+    }
+
+    pub(crate) fn caps() -> DeviceCapabilities {
+        DeviceCapabilities {
+            features: FLAGS,
+            worker_recovery: true,
+            user_copy: true,
+            update_size: false,
+            cachestat: false,
+        }
     }
 }

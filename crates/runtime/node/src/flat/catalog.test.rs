@@ -334,3 +334,110 @@ fn an_image_a_distribution_asked_for_is_evicted_after_every_other() {
         vec![image_id(2), image_id(3), image_id(1)]
     );
 }
+
+#[test]
+fn the_empty_base_of_a_length_is_made_once_and_offered_under_every_chain_of_it() {
+    let bed = bed();
+    let catalog = bed.catalog();
+    catalog.reconcile();
+    let pages = 4096u64;
+    let name = agentrun_artifact_format::empty_bitmap_name(pages).to_string();
+    let empty = GenerationNames {
+        owned: name.clone(),
+        zero: name,
+        data: None,
+        index: None,
+    };
+    let length = pages * agentrun_artifact_format::PAGE_SIZE;
+    let Installed::Offered(id) = catalog
+        .install_empty(crate::flat::fixture::chain_id("a"), empty.clone(), length)
+        .unwrap()
+    else {
+        panic!("the empty base was not offered");
+    };
+    // An image of holes of the length, read only.
+    let image = bed.root.join(id.to_string()).join(IMAGE_FILE);
+    let meta = fs::metadata(&image).unwrap();
+    assert_eq!(meta.len(), length);
+    assert_eq!(meta.blocks(), 0, "holes only");
+    assert_eq!(
+        std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o222,
+        0
+    );
+    // Two chains of the length, each the empty generation then data of its own: both offered
+    // the one image, holding their first generation.
+    for tag in ["b", "c"] {
+        let mut generations = vec![empty.clone()];
+        generations.extend(chain(tag, 1));
+        let offer = catalog.offer(&generations).unwrap();
+        assert_eq!((offer.id, offer.generations), (id, 1));
+        assert_eq!(offer.length, length);
+    }
+    // A second restore of the length finds it made.
+    assert_eq!(
+        catalog
+            .install_empty(crate::flat::fixture::chain_id("d"), empty, length)
+            .unwrap(),
+        Installed::Duplicate(id)
+    );
+    assert_eq!(offered(&catalog), vec![id]);
+}
+
+#[test]
+fn each_shard_offers_its_own_image_of_a_chain_and_a_restore_maps_its_own_shards() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("data");
+    let second = dir.path().join("data-2");
+    let catalog = FlatCatalog::open(&[first.clone(), second.clone()]).unwrap();
+    catalog.reconcile();
+    let roots = catalog.roots().to_vec();
+    assert_eq!(
+        catalog.root_for(&second.join("snapshots").join("s1")),
+        Some(roots[1].as_path())
+    );
+    assert_eq!(catalog.root_for(&first.join("x")), Some(roots[0].as_path()));
+    assert_eq!(catalog.root_for(Path::new("/elsewhere")), None);
+    let pages = 4096u64;
+    let name = agentrun_artifact_format::empty_bitmap_name(pages).to_string();
+    let empty = GenerationNames {
+        owned: name.clone(),
+        zero: name,
+        data: None,
+        index: None,
+    };
+    let length = pages * agentrun_artifact_format::PAGE_SIZE;
+    let chain = crate::flat::fixture::chain_id("a");
+    let Installed::Offered(in_second) = catalog
+        .install_empty_in(&roots[1], chain, empty.clone(), length)
+        .unwrap()
+    else {
+        panic!("not offered in the second shard");
+    };
+    let generations = std::slice::from_ref(&empty);
+    assert_eq!(catalog.offer_in(generations, &roots[0]), None);
+    assert_eq!(
+        catalog.offer_in(generations, &roots[1]).unwrap().id,
+        in_second
+    );
+    // The first shard makes its own: a chain is offered once in each shard.
+    let Installed::Offered(in_first) = catalog
+        .install_empty_in(&roots[0], chain, empty.clone(), length)
+        .unwrap()
+    else {
+        panic!("not offered in the first shard");
+    };
+    assert_ne!(in_first, in_second);
+    assert_eq!(
+        catalog.offer_in(generations, &roots[0]).unwrap().id,
+        in_first
+    );
+    // A restart keeps both.
+    drop(catalog);
+    let again = FlatCatalog::open(&[first, second]).unwrap();
+    again.reconcile();
+    assert_eq!(again.offer_in(generations, &roots[0]).unwrap().id, in_first);
+    assert_eq!(
+        again.offer_in(generations, &roots[1]).unwrap().id,
+        in_second
+    );
+}

@@ -331,7 +331,7 @@ impl Inner {
     /// The memory resize proof on `kernel`, in a VMM spawned as a fixed VM's is (its jail, its
     /// account, a leaf of its own), which is ended before the proof answers.
     fn prove_memory_resize(&self, kernel: &Path) -> MemoryAnswer {
-        let taken = match self.spawn(false, None) {
+        let taken = match self.spawn(false, None, false) {
             Ok(taken) => taken,
             Err(error) => {
                 return MemoryAnswer::failed(format!(

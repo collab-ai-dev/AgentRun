@@ -157,3 +157,25 @@ fn a_cloud_hypervisor_shrink_needs_the_grow_too() {
     let proofs = cloud_hypervisor_proofs(&grow_only);
     assert!(proofs.memory_grow && !proofs.memory_shrink);
 }
+
+#[test]
+fn a_kept_answer_is_read_back_for_its_key_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let binary = dir.path().join("vmm");
+    std::fs::write(&binary, b"one").unwrap();
+    let key = host_answer_key(&[&binary]).unwrap();
+    assert!(key.starts_with(&files_key(&[&binary]).unwrap()));
+    let file = dir.path().join("proofs").join("pmem-dax.json");
+    let kept = KeptProof {
+        key: key.clone(),
+        proved: true,
+        found: "found".into(),
+    };
+    keep_answer(&file, &kept).unwrap();
+    assert_eq!(kept_answer(&file, &key), Some(kept));
+    std::fs::write(&binary, b"another binary").unwrap();
+    let replaced = host_answer_key(&[&binary]).unwrap();
+    assert_ne!(replaced, key);
+    assert!(kept_answer(&file, &replaced).is_none());
+    assert!(host_answer_key(&[&dir.path().join("missing")]).is_err());
+}

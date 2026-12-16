@@ -168,3 +168,18 @@ fn inline_permits_are_bounded() {
     assert!(!stock.adopt(2));
     assert_eq!(stock.doomed(), 1);
 }
+
+#[test]
+fn a_take_for_the_pool_moves_no_target_and_an_unused_slot_comes_back_ready() {
+    let mut stock = SlotStock::<u32>::new(settings(2, 8, 1)).unwrap();
+    let target = stock.target();
+    assert!(stock.adopt(1));
+    assert!(stock.adopt(2));
+    assert_eq!(stock.take_for_pool(), Some(1));
+    assert_eq!(stock.target(), target, "the pool's take moves no target");
+    assert_eq!(stock.take_for_pool(), Some(2));
+    assert_eq!(stock.take_for_pool(), None);
+    assert_eq!(stock.target(), target, "nor does a take that finds none");
+    assert!(stock.returned_unused(1));
+    assert_eq!(stock.ready(), 1);
+}

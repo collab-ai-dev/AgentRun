@@ -8,6 +8,7 @@ use std::io;
 use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use agentrun_artifact_format::PAGE_SIZE;
 use parking_lot::{Condvar, Mutex};
@@ -82,19 +83,26 @@ pub fn prefault_reads(plan: &[Range<u64>], packed: Option<&PackedRanges>) -> Vec
     reads
 }
 
+/// A waiter in a [`FairPermits`] line: granted its permit by the holder that let one go.
+#[derive(Debug)]
+struct Waiter {
+    granted: std::sync::atomic::AtomicBool,
+    thread: std::thread::Thread,
+}
+
 #[derive(Debug, Default)]
 struct Queue {
     in_use: u32,
-    waiting: VecDeque<u64>,
-    next: u64,
+    waiting: VecDeque<Arc<Waiter>>,
 }
 
-/// A bound of reads in flight whose waiters are served in arrival order.
+/// A bound of reads in flight whose waiters are served in arrival order: a permit let go
+/// passes to the first waiter and wakes that waiter alone, so a hand-off costs the same however
+/// many wait.
 #[derive(Debug)]
 pub struct FairPermits {
     limit: u32,
     queue: Mutex<Queue>,
-    changed: Condvar,
 }
 
 impl FairPermits {
@@ -103,24 +111,29 @@ impl FairPermits {
         Arc::new(FairPermits {
             limit: limit.max(1),
             queue: Mutex::new(Queue::default()),
-            changed: Condvar::new(),
         })
     }
 
     /// Waits for a permit in arrival order.
     pub fn acquire(self: &Arc<Self>) -> Permit {
-        let mut q = self.queue.lock();
-        let ticket = q.next;
-        q.next += 1;
-        q.waiting.push_back(ticket);
-        while !(q.waiting.front() == Some(&ticket) && q.in_use < self.limit) {
-            self.changed.wait(&mut q);
+        let waiter = {
+            let mut q = self.queue.lock();
+            if q.waiting.is_empty() && q.in_use < self.limit {
+                q.in_use += 1;
+                return Permit {
+                    permits: Arc::clone(self),
+                };
+            }
+            let waiter = Arc::new(Waiter {
+                granted: std::sync::atomic::AtomicBool::new(false),
+                thread: std::thread::current(),
+            });
+            q.waiting.push_back(Arc::clone(&waiter));
+            waiter
+        };
+        while !waiter.granted.load(std::sync::atomic::Ordering::Acquire) {
+            std::thread::park();
         }
-        q.waiting.pop_front();
-        q.in_use += 1;
-        drop(q);
-        // The next waiter may also fit.
-        self.changed.notify_all();
         Permit {
             permits: Arc::clone(self),
         }
@@ -129,6 +142,29 @@ impl FairPermits {
     /// The permits held.
     pub fn in_use(&self) -> u32 {
         self.queue.lock().in_use
+    }
+
+    /// The waiters in line.
+    pub fn waiting(&self) -> usize {
+        self.queue.lock().waiting.len()
+    }
+
+    /// Lets a permit go: to the first waiter, woken alone, else back to the bound.
+    fn release(&self) {
+        let next = {
+            let mut q = self.queue.lock();
+            let next = q.waiting.pop_front();
+            if next.is_none() {
+                q.in_use = q.in_use.saturating_sub(1);
+            }
+            next
+        };
+        if let Some(waiter) = next {
+            waiter
+                .granted
+                .store(true, std::sync::atomic::Ordering::Release);
+            waiter.thread.unpark();
+        }
     }
 }
 
@@ -140,8 +176,7 @@ pub struct Permit {
 
 impl Drop for Permit {
     fn drop(&mut self) {
-        self.permits.queue.lock().in_use -= 1;
-        self.permits.changed.notify_all();
+        self.permits.release();
     }
 }
 
@@ -149,8 +184,18 @@ thread_local! {
     static BUFFER: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// Reads `range` of `device` into `buffer`, grown to a prefault read where it is shorter.
+fn read_into(device: &File, range: Range<u64>, buffer: &mut Vec<u8>) -> io::Result<()> {
+    let length = usize::try_from(range.end.saturating_sub(range.start)).unwrap_or(usize::MAX);
+    if buffer.len() < length {
+        buffer.resize(length.max(PREFAULT_READ as usize), 0);
+    }
+    let out = buffer.get_mut(..length).unwrap_or_default();
+    device.read_exact_at(out, range.start)
+}
+
 /// One prefault read of `range` of the device `device` is open on: buffered, into this
-/// thread's 1 MiB buffer, under a node permit then a device permit. A prefault is only an
+/// thread's 1 MiB buffer, under a device permit then a node permit. A prefault is only an
 /// optimisation: the caller logs a failure and goes on.
 pub fn prefault_read(
     device: &File,
@@ -158,17 +203,209 @@ pub fn prefault_read(
     node: &Arc<FairPermits>,
     per_device: &Arc<FairPermits>,
 ) -> io::Result<()> {
-    let _node = node.acquire();
     let _device = per_device.acquire();
-    BUFFER.with(|buffer| {
-        let mut buffer = buffer.borrow_mut();
-        let length = (range.end - range.start) as usize;
-        if buffer.len() < length {
-            buffer.resize(PREFAULT_READ as usize, 0);
+    let _node = node.acquire();
+    BUFFER.with(|buffer| read_into(device, range, &mut buffer.borrow_mut()))
+}
+
+/// How long a pool thread with no read to make waits before it ends.
+pub const POOL_IDLE: Duration = Duration::from_secs(2);
+
+type Done = Box<dyn FnOnce(io::Result<()>) + Send>;
+
+struct PoolJob {
+    device: Arc<File>,
+    range: Range<u64>,
+    done: Done,
+}
+
+#[derive(Default)]
+struct PoolState {
+    jobs: VecDeque<PoolJob>,
+    threads: u32,
+    idle: u32,
+    spawned: u64,
+}
+
+/// The node's prefault reads: every device's reads run on at most `bound` threads, each with
+/// one buffer, started as reads wait and ended after `idle` with none; reads are made in the
+/// order handed in.
+pub struct PrefaultPool {
+    bound: u32,
+    idle: Duration,
+    state: Mutex<PoolState>,
+    ready: Condvar,
+}
+
+impl std::fmt::Debug for PrefaultPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PrefaultPool")
+            .field("bound", &self.bound)
+            .field("threads", &self.threads())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PrefaultPool {
+    /// A pool of at most `bound` threads, each ended after `idle` with no read.
+    pub fn new(bound: u32, idle: Duration) -> Arc<Self> {
+        Arc::new(PrefaultPool {
+            bound: bound.max(1),
+            idle,
+            state: Mutex::new(PoolState::default()),
+            ready: Condvar::new(),
+        })
+    }
+
+    /// Hands in a read of `range` of `device`; `done` gets its result on the thread that made
+    /// it.
+    pub fn submit(
+        self: &Arc<Self>,
+        device: Arc<File>,
+        range: Range<u64>,
+        done: impl FnOnce(io::Result<()>) + Send + 'static,
+    ) {
+        let mut state = self.state.lock();
+        state.jobs.push_back(PoolJob {
+            device,
+            range,
+            done: Box::new(done),
+        });
+        if state.idle > 0 {
+            drop(state);
+            self.ready.notify_one();
+            return;
         }
-        let out = buffer.get_mut(..length).unwrap_or_default();
-        device.read_exact_at(out, range.start)
-    })
+        if state.threads >= self.bound {
+            return;
+        }
+        state.threads += 1;
+        state.spawned += 1;
+        let name = format!("prefault-read-{}", state.spawned);
+        drop(state);
+        let pool = Arc::clone(self);
+        if std::thread::Builder::new()
+            .name(name)
+            .spawn(move || pool.serve())
+            .is_err()
+        {
+            let mut state = self.state.lock();
+            state.threads -= 1;
+            // With no thread at all, nothing would ever make the read: it fails now.
+            if state.threads == 0 {
+                let jobs: Vec<PoolJob> = state.jobs.drain(..).collect();
+                drop(state);
+                for job in jobs {
+                    (job.done)(Err(io::Error::other("no prefault thread could start")));
+                }
+            }
+        }
+    }
+
+    /// The threads the pool runs now.
+    pub fn threads(&self) -> u32 {
+        self.state.lock().threads
+    }
+
+    fn serve(self: Arc<Self>) {
+        let mut buffer = Vec::new();
+        let mut state = self.state.lock();
+        loop {
+            if let Some(job) = state.jobs.pop_front() {
+                drop(state);
+                let read = read_into(&job.device, job.range, &mut buffer);
+                (job.done)(read);
+                state = self.state.lock();
+                continue;
+            }
+            state.idle += 1;
+            let timed_out = self.ready.wait_for(&mut state, self.idle).timed_out();
+            state.idle -= 1;
+            if timed_out && state.jobs.is_empty() {
+                state.threads -= 1;
+                return;
+            }
+        }
+    }
+}
+
+/// What a device's prefault did.
+#[derive(Debug, Default)]
+pub struct Prefaulted {
+    /// The reads that completed.
+    pub reads: usize,
+    /// Their bytes.
+    pub bytes: u64,
+    /// The failure that ended it, where one did.
+    pub failed: Option<io::Error>,
+}
+
+#[derive(Default)]
+struct Progress {
+    done: Prefaulted,
+    in_flight: usize,
+}
+
+/// Reads `reads` of `device` on the node's `pool`, at most `per_device` at once (the device's
+/// permit taken before a place in the pool), each once its bytes have landed: in the order
+/// they land, and the rest in plan order once the fetch ends (in plan order where no fetch
+/// runs). The first read that fails ends it. Blocking: the calling thread coordinates.
+pub fn prefault_device(
+    device: &Arc<File>,
+    reads: &[Range<u64>],
+    per_device: u32,
+    pool: &Arc<PrefaultPool>,
+    landed: Option<&crate::fetch::Landed>,
+) -> Prefaulted {
+    let permits = FairPermits::new(per_device);
+    let progress = Arc::new((Mutex::new(Progress::default()), Condvar::new()));
+    let mut next = 0usize;
+    loop {
+        if progress.0.lock().done.failed.is_some() {
+            break;
+        }
+        let index = match landed {
+            Some(landed) => landed.take_next(),
+            None => (next < reads.len()).then(|| {
+                next += 1;
+                next - 1
+            }),
+        };
+        let Some(range) = index.and_then(|index| reads.get(index)) else {
+            break;
+        };
+        let permit = permits.acquire();
+        {
+            let mut state = progress.0.lock();
+            if state.done.failed.is_some() {
+                break;
+            }
+            state.in_flight += 1;
+        }
+        let shared = Arc::clone(&progress);
+        let bytes = range.end - range.start;
+        pool.submit(Arc::clone(device), range.clone(), move |read| {
+            let mut state = shared.0.lock();
+            match read {
+                Ok(()) => {
+                    state.done.reads += 1;
+                    state.done.bytes += bytes;
+                }
+                Err(error) => {
+                    state.done.failed.get_or_insert(error);
+                }
+            }
+            state.in_flight -= 1;
+            drop(state);
+            drop(permit);
+            shared.1.notify_all();
+        });
+    }
+    let mut state = progress.0.lock();
+    while state.in_flight > 0 {
+        progress.1.wait(&mut state);
+    }
+    std::mem::take(&mut state.done)
 }
 
 #[cfg(test)]

@@ -10,7 +10,7 @@ use agentrun_domain::Size;
 use agentrun_error::BoxError;
 use agentrun_internal_api::models as internal;
 use agentrun_node_store::NodeState;
-use agentrun_vmm_ir::{DiskAtime, GuestArch, GuestRuntime, Root, RootBacking};
+use agentrun_vmm_ir::{DiskAtime, GuestArch, GuestBoot, GuestOs, GuestRuntime, Root, RootBacking};
 use sha2::Digest as _;
 
 use super::{RegisteredTemplate, decoded_path, localize_overlay, localize_tools, read_registered};
@@ -45,6 +45,7 @@ impl PublicationReads for Reads {
 fn base() -> GuestBase {
     GuestBase {
         runtime: GuestRuntime::linux(GuestArch::X86_64),
+        root_runtime: None,
         kernel: None,
         boot_args: "console=off".to_owned(),
         kernel_features: agentrun_vmm_driver::KernelFeatures::default(),
@@ -429,7 +430,7 @@ fn a_restore_reads_each_overlay_image_from_this_node_s_decoded_store() {
         direct: Vec::new(),
         transport: agentrun_vmm_ir::OverlayTransport::Block,
     });
-    localize_overlay(overlay.as_mut(), own.path());
+    localize_overlay(overlay.as_mut(), &[own.path().to_path_buf()]);
     let images = overlay.unwrap().images;
     assert_eq!(images[0].path.as_path(), decoded.join(name));
     assert_eq!(
@@ -540,4 +541,120 @@ fn a_registered_template_s_images_take_the_transport_the_node_decided() {
         // A startup build maps the images as pmem only where the VMM attaches pmem.
         assert!(!node.engine().startup_image_facts().pmem);
     }
+}
+
+// ---------------------------------------------------------------- UEFI nodes
+
+fn uefi_runtime(
+    os: agentrun_artifact_format::Os,
+    firmware: u8,
+) -> agentrun_artifact_format::Runtime {
+    use agentrun_artifact_format::{
+        Architecture, Boot, Firmware, Os, Platform, Runtime, SectorGeometry, VmShape,
+    };
+    Runtime {
+        platform: Platform {
+            os,
+            architecture: Architecture::X86_64,
+        },
+        boot: Boot::Uefi {
+            firmware: Firmware {
+                sha256: agentrun_identity::ObjectDigest::from_bytes([firmware; 32]),
+                size_bytes: 4 * MIB,
+            },
+            disk: SectorGeometry {
+                logical_sector_bytes: 512,
+                physical_sector_bytes: 512,
+            },
+            vm_shape: (os == Os::Macos).then_some(VmShape {
+                vcpus: 1,
+                memory_mib: 512,
+            }),
+        },
+    }
+}
+
+/// A node whose guests boot UEFI under `runtime`.
+fn uefi_node(runtime: agentrun_artifact_format::Runtime) -> FakeNode {
+    let base = GuestBase {
+        runtime: GuestRuntime {
+            os: runtime.platform.os.into(),
+            architecture: GuestArch::X86_64,
+            boot: GuestBoot::Uefi,
+        },
+        root_runtime: Some(runtime),
+        kernel: None,
+        boot_args: String::new(),
+        ..base()
+    };
+    FakeNode::local_with(move |settings| settings.guest_base = Some(base))
+}
+
+/// A registered whole disk of `runtime` on an agent disk, published to `node`'s origin.
+fn whole_disk(
+    node: &FakeNode,
+    runtime: agentrun_artifact_format::Runtime,
+) -> super::RegisteredRoot {
+    let mut published = publish(node, 1);
+    published.reference.tools.as_mut().unwrap().format =
+        internal::tools_image::Format::AgentDiskFat32;
+    let template = RegisteredTemplate::from_reference(&published.reference).unwrap();
+    let mut root = read_registered(&reads(node), template, u64::MAX).unwrap();
+    let mut document = DiskChainDocument::decode(&root.root)
+        .unwrap()
+        .into_parts()
+        .0;
+    document.root = RootRole::WholeDisk { runtime };
+    document.filesystem = agentrun_artifact_format::FilesystemProfile::WholeDisk {
+        logical_sector_bytes: 512,
+        physical_sector_bytes: 512,
+    };
+    root.root = document.freeze().unwrap().bytes().to_vec();
+    root.images.clear();
+    root
+}
+
+const OWN_RUNTIME: &str = "own runtime";
+
+#[test]
+fn a_whole_disk_boots_only_under_the_node_s_exact_runtime() {
+    use agentrun_artifact_format::Os;
+    let windows = uefi_runtime(Os::Windows, 1);
+    // A kernel node boots no whole disk.
+    let kernel = node();
+    let error = kernel
+        .engine()
+        .registered_pull(whole_disk(&kernel, windows))
+        .unwrap_err();
+    assert!(error.to_string().contains(OWN_RUNTIME), "{error}");
+    // Nor a UEFI node of another system, or of the same system on other firmware.
+    let node = uefi_node(windows);
+    for other in [uefi_runtime(Os::Macos, 1), uefi_runtime(Os::Windows, 2)] {
+        let error = node
+            .engine()
+            .registered_pull(whole_disk(&node, other))
+            .unwrap_err();
+        assert!(error.to_string().contains(OWN_RUNTIME), "{error}");
+    }
+    // Under its own runtime the VM is built: a UEFI guest on its agent disk, with no kernel.
+    match node.engine().registered_pull(whole_disk(&node, windows)) {
+        Ok(pull) => {
+            let spec = &pull.template.spec;
+            assert_eq!(spec.runtime.os, GuestOs::Windows);
+            assert_eq!(spec.runtime.boot, GuestBoot::Uefi);
+            assert!(pull.template.kernel.is_none());
+        }
+        // A backend that boots no UEFI guest refuses its VM, not its runtime.
+        Err(error) => assert!(!error.to_string().contains(OWN_RUNTIME), "{error}"),
+    }
+}
+
+#[test]
+fn an_overlay_root_is_refused_on_a_node_whose_guests_boot_uefi() {
+    let node = uefi_node(uefi_runtime(agentrun_artifact_format::Os::Windows, 1));
+    let published = publish(&node, 1);
+    let template = RegisteredTemplate::from_reference(&published.reference).unwrap();
+    let root = read_registered(&reads(&node), template, u64::MAX).unwrap();
+    let error = node.engine().registered_pull(root).unwrap_err();
+    assert!(error.to_string().contains("boot UEFI"), "{error}");
 }

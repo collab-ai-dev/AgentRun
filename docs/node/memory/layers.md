@@ -307,6 +307,17 @@ empty base with no part. At ext4's link limit, or where the VM's shard is on ano
 the empty base, the VM gets an inode of holes of its own in the base's place. A base that holds data
 never gets a second inode.
 
+**Every seed lies over the empty base**: its first generation is the empty generation of its length
+([artifacts/encode.md](../../artifacts/encode.md#what-is-encoded-and-when)). A booted guest's image holds only the pages
+it wrote ([README.md](README.md#memory-forms-of-a-checkpoint)), so its seed is the empty generation and one generation of
+those pages. The flat memory catalog holds an image of the empty base for each length: a read-only image of holes holding
+the empty generation, made in the restore's shard at the first restore of a chain of that length and offered under every
+chain of that length ([Catalog](#catalog)). A restore of a seed maps that image as its chain's oldest generation, with
+no device, and only the newer generations from a part device or their filled copy
+([README.md](README.md#sources-of-a-restore)). A page the data generation does not own reads from the empty base, never
+from a device: its large holes map as anonymous memory and a smaller one reads as zero from the base ([Mapping](#mapping)),
+so a guest's first write to a page the checkpoint never wrote takes a zero page.
+
 ## Filled parts
 
 The settling loop fills a remote part worth a copy: one that a running guest maps through its device

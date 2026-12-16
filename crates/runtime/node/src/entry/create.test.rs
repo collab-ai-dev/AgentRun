@@ -591,3 +591,77 @@ fn a_restore_and_its_resume_run_at_the_sandbox_s_class_and_limits_not_the_checkp
         agentrun_domain::SandboxLimits::UNLIMITED
     );
 }
+
+#[test]
+fn the_guest_setup_times_its_hook_mounts_and_environment_within_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = FakeNode::with_mounts(
+        TemplateHooks {
+            after_restore: true,
+            ..TemplateHooks::default()
+        },
+        live_mounts(dir.path(), 4),
+    );
+    // A boot with a live mount and an environment: the mounts, then the environment, both
+    // within the guest's setup.
+    let line = crate::testing::perf_line("vmm_create", || {
+        let mut options = mounted(vec![live_mount("data", "/data", "vol-a")]);
+        options.environment.insert("A".to_owned(), "1".to_owned());
+        node.engine()
+            .create_with_options(node.boot_request(sandbox()), options)
+            .unwrap();
+    });
+    let parts = crate::testing::perf_parts(&line);
+    let at = |part: &str| {
+        parts
+            .iter()
+            .position(|name| name == part)
+            .unwrap_or_else(|| panic!("{part} is not in {parts:?}"))
+    };
+    assert!(at("readiness") < at("create_live_mounts"), "{parts:?}");
+    assert!(
+        at("create_live_mounts") < at("create_environment"),
+        "{parts:?}"
+    );
+    assert!(
+        at("create_environment") < at("create_guest_setup"),
+        "{parts:?}"
+    );
+    assert!(
+        !parts.iter().any(|name| name == "create_scratch_mount"),
+        "no scratch disk"
+    );
+    assert_eq!(
+        parts
+            .iter()
+            .filter(|name| *name == "create_live_mounts")
+            .count(),
+        1,
+        "the live mounts are recorded once"
+    );
+
+    // A restore runs the template's `after_restore` hook within its setup.
+    let source = node.create();
+    let artifact = node
+        .engine()
+        .snapshot(
+            source,
+            crate::SnapshotRequest {
+                mutation: mutation(),
+                hook_timeout_ms: None,
+            },
+        )
+        .unwrap()
+        .artifact_id;
+    let line = crate::testing::perf_line("sandbox_restore", || {
+        let mut request = node.boot_request(sandbox());
+        request.source = crate::StartSource::Checkpoint {
+            artifact_id: artifact,
+        };
+        node.engine().create(request).unwrap();
+    });
+    let parts = crate::testing::perf_parts(&line);
+    let hook = parts.iter().position(|name| name == "create_after_restore");
+    let setup = parts.iter().position(|name| name == "create_guest_setup");
+    assert!(hook.is_some() && hook < setup, "{parts:?}");
+}

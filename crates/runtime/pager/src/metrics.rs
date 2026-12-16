@@ -20,6 +20,10 @@ pub struct PagerMetrics {
     coalesced_faults_total: Counter,
     /// Pages playback installed.
     playback_pages_total: Counter,
+    /// Frames of compressed generations decoded.
+    decoded_frames_total: Counter,
+    /// Frame reads answered from frames a generation keeps.
+    kept_frame_reads_total: Counter,
 }
 
 impl std::fmt::Debug for PagerMetrics {
@@ -57,6 +61,24 @@ impl PagerMetrics {
 
     pub fn played(&self, pages: u64) {
         self.playback_pages_total.add(pages);
+    }
+
+    pub fn decoded_frames(&self, frames: u64) {
+        self.decoded_frames_total.add(frames);
+    }
+
+    pub fn kept_frame_reads(&self, frames: u64) {
+        self.kept_frame_reads_total.add(frames);
+    }
+
+    /// Frames decoded since the process started.
+    pub fn frames_decoded(&self) -> u64 {
+        self.decoded_frames_total.value()
+    }
+
+    /// Frame reads answered from kept frames since the process started.
+    pub fn frames_kept(&self) -> u64 {
+        self.kept_frame_reads_total.value()
     }
 
     /// Faults counted since the process started.

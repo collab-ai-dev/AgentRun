@@ -8,24 +8,24 @@ use sha2::{Digest, Sha256};
 
 /// The machine a run measured on.
 #[derive(Clone, Debug, Serialize)]
-pub(crate) struct Host {
-    pub(crate) os: &'static str,
-    pub(crate) arch: &'static str,
-    pub(crate) cpu_model: Option<String>,
-    pub(crate) cores: usize,
-    pub(crate) memory_bytes: Option<u64>,
-    pub(crate) kernel: Option<String>,
+pub struct Host {
+    pub os: &'static str,
+    pub arch: &'static str,
+    pub cpu_model: Option<String>,
+    pub cores: usize,
+    pub memory_bytes: Option<u64>,
+    pub kernel: Option<String>,
     /// Whether the host is itself a guest of a hypervisor; `None` when it could not be told.
-    pub(crate) nested_guest: Option<bool>,
+    pub nested_guest: Option<bool>,
     /// Whether the operator attested the host exclusive.
-    pub(crate) attested_exclusive: bool,
+    pub attested_exclusive: bool,
     /// Whether the run shared the host: every run whose authority is not `exclusive`.
-    pub(crate) shared: bool,
+    pub shared: bool,
 }
 
 impl Host {
     /// Reads the machine.
-    pub(crate) fn read(attested_exclusive: bool) -> Self {
+    pub fn read(attested_exclusive: bool) -> Self {
         Self {
             os: std::env::consts::OS,
             arch: std::env::consts::ARCH,
@@ -41,7 +41,7 @@ impl Host {
 
     /// The key a baseline is filed under: a digest of the CPU model, the core count, the kernel's
     /// major and minor version, and the concurrency of the level measured.
-    pub(crate) fn key(&self, concurrency: u32) -> String {
+    pub fn key(&self, concurrency: u32) -> String {
         let kernel = self.kernel.as_deref().map(major_minor).unwrap_or_default();
         let text = format!(
             "cpu={}\ncores={}\nkernel={}\nconcurrency={}\n",
@@ -69,7 +69,7 @@ fn read_text(path: &str) -> Option<String> {
 }
 
 /// The trimmed standard output of a command that succeeded.
-pub(crate) fn command_output(program: &str, args: &[&str]) -> Option<String> {
+pub fn command_output(program: &str, args: &[&str]) -> Option<String> {
     let output = Command::new(program).args(args).output().ok()?;
     if !output.status.success() {
         return None;
@@ -143,7 +143,7 @@ fn nested_guest() -> Option<bool> {
 }
 
 /// The value of the first `field : value` line of `/proc/cpuinfo`.
-pub(crate) fn cpuinfo_field(cpuinfo: &str, field: &str) -> Option<String> {
+pub fn cpuinfo_field(cpuinfo: &str, field: &str) -> Option<String> {
     cpuinfo.lines().find_map(|line| {
         let (name, value) = line.split_once(':')?;
         (name.trim() == field).then(|| value.trim().to_owned())
@@ -151,12 +151,12 @@ pub(crate) fn cpuinfo_field(cpuinfo: &str, field: &str) -> Option<String> {
 }
 
 /// Whether a `flags` line of `/proc/cpuinfo` names `flag`.
-pub(crate) fn cpuinfo_has_flag(cpuinfo: &str, flag: &str) -> bool {
+pub fn cpuinfo_has_flag(cpuinfo: &str, flag: &str) -> bool {
     cpuinfo_field(cpuinfo, "flags").is_some_and(|flags| flags.split_whitespace().any(|f| f == flag))
 }
 
 /// `MemTotal` of `/proc/meminfo`, in bytes.
-pub(crate) fn meminfo_total(meminfo: &str) -> Option<u64> {
+pub fn meminfo_total(meminfo: &str) -> Option<u64> {
     let kib: u64 = cpuinfo_field(meminfo, "MemTotal")?
         .trim_end_matches("kB")
         .trim()
@@ -168,30 +168,30 @@ pub(crate) fn meminfo_total(meminfo: &str) -> Option<u64> {
 /// One line of a pressure stall file: the share of time stalled over 10, 60 and 300 s, in
 /// percent, and the total stall in microseconds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
-pub(crate) struct StallLine {
-    pub(crate) avg10: f64,
-    pub(crate) avg60: f64,
-    pub(crate) avg300: f64,
-    pub(crate) total_us: u64,
+pub struct StallLine {
+    pub avg10: f64,
+    pub avg60: f64,
+    pub avg300: f64,
+    pub total_us: u64,
 }
 
 /// One pressure stall file: time some tasks stalled, and time all non-idle tasks stalled.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
-pub(crate) struct Stall {
-    pub(crate) some: StallLine,
-    pub(crate) full: Option<StallLine>,
+pub struct Stall {
+    pub some: StallLine,
+    pub full: Option<StallLine>,
 }
 
 /// The host's CPU and I/O pressure stall at one moment.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
-pub(crate) struct Pressure {
-    pub(crate) cpu: Option<Stall>,
-    pub(crate) io: Option<Stall>,
+pub struct Pressure {
+    pub cpu: Option<Stall>,
+    pub io: Option<Stall>,
 }
 
 impl Pressure {
     /// Reads `/proc/pressure/{cpu,io}`; `None` where the host has no such files.
-    pub(crate) fn read() -> Option<Self> {
+    pub fn read() -> Option<Self> {
         if !cfg!(target_os = "linux") {
             return None;
         }
@@ -205,13 +205,13 @@ impl Pressure {
     }
 
     /// Whether both files were read.
-    pub(crate) fn complete(&self) -> bool {
+    pub fn complete(&self) -> bool {
         self.cpu.is_some() && self.io.is_some()
     }
 }
 
 /// Parses a pressure stall file.
-pub(crate) fn parse_stall(text: &str) -> Option<Stall> {
+pub fn parse_stall(text: &str) -> Option<Stall> {
     let mut some = None;
     let mut full = None;
     for line in text.lines() {
@@ -238,7 +238,7 @@ pub(crate) fn parse_stall(text: &str) -> Option<Stall> {
 }
 
 /// The share of a run's wall time some tasks stalled, from the totals at its start and end.
-pub(crate) fn stall_ratio(start: Option<&Stall>, end: Option<&Stall>, wall_us: u64) -> Option<f64> {
+pub fn stall_ratio(start: Option<&Stall>, end: Option<&Stall>, wall_us: u64) -> Option<f64> {
     let (start, end) = (start?, end?);
     let stalled = end.some.total_us.checked_sub(start.some.total_us)?;
     (wall_us > 0).then(|| stalled as f64 / wall_us as f64)
@@ -246,9 +246,9 @@ pub(crate) fn stall_ratio(start: Option<&Stall>, end: Option<&Stall>, wall_us: u
 
 /// A process of another run seen on the host.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub(crate) struct SeenProcess {
-    pub(crate) pid: u32,
-    pub(crate) name: String,
+pub struct SeenProcess {
+    pub pid: u32,
+    pub name: String,
 }
 
 /// The executables whose processes make a host shared: VMMs, nodes and other benches.
@@ -261,7 +261,7 @@ const WATCHED: &[&str] = &[
 
 /// The processes of other runs on the host, matched by executable path (a kernel process name
 /// is cut to 15 bytes); `None` where the process table cannot be read.
-pub(crate) fn other_runs() -> Option<Vec<SeenProcess>> {
+pub fn other_runs() -> Option<Vec<SeenProcess>> {
     if !cfg!(target_os = "linux") {
         return None;
     }

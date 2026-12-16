@@ -85,6 +85,52 @@ impl AccountConfig {
     }
 }
 
+/// What sharing a file with the VMMs' group changes: the group it takes and the mode it takes,
+/// each `None` where the file has it already.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShareChange {
+    pub group: Option<u32>,
+    pub mode: Option<u32>,
+}
+
+impl ShareChange {
+    /// Whether the file is left as it is.
+    pub fn is_none(&self) -> bool {
+        self.group.is_none() && self.mode.is_none()
+    }
+}
+
+/// The change that shares a file of mode `mode` and group `gid` with the VMMs: the group
+/// `group` (where one is given), and mode `0440` plus the owner's write bit where it had one, so a
+/// sealed file keeps no write bit. A file a restore shared already, which later restores share
+/// again, changes nothing: no inode lock and no journal write for the many restores of one file.
+pub fn share_change(mode: u32, gid: u32, group: Option<u32>) -> ShareChange {
+    let wanted = 0o440 | (mode & 0o200);
+    ShareChange {
+        group: group.filter(|group| *group != gid),
+        mode: (mode & 0o7777 != wanted).then_some(wanted),
+    }
+}
+
+/// Shares the file at `path` with the VMMs' group `group` (where given; `chown` changes its
+/// group) as [`share_change`] says, reading its metadata once and leaving what is already right.
+pub fn share_file(
+    path: &std::path::Path,
+    group: Option<u32>,
+    chown: impl FnOnce(&std::path::Path, u32) -> std::io::Result<()>,
+) -> std::io::Result<ShareChange> {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    let meta = std::fs::metadata(path)?;
+    let change = share_change(meta.mode(), meta.gid(), group);
+    if let Some(group) = change.group {
+        chown(path, group)?;
+    }
+    if let Some(mode) = change.mode {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+    }
+    Ok(change)
+}
+
 #[cfg(test)]
 #[path = "account.test.rs"]
 mod tests;

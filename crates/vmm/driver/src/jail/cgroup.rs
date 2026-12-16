@@ -9,14 +9,27 @@
 //! A leaf is never reused, because page cache stays charged to it. The node sets no
 //! `memory.high` on a VMM leaf. The arithmetic and the schedules here are pure; the writes are
 //! file writes under the tree's mount.
+//!
+//! The leaf pool ([`LeafPool`], pure) keeps `pool.process.ready_leaves` empty leaves for inline
+//! spawns, each named by the backend ID minted when it was made, and the retired leaves waiting
+//! to be removed. Its keeper ([`LeafKeeper`]) runs it on a thread of its own: a take or a
+//! retirement wakes it, and otherwise it sleeps until the next removal or make falls due. Each
+//! pass removes at most one retired leaf, then makes at most one leaf, so a burst of teardowns
+//! never holds back the leaves a create waits for. A ready leaf is plain: a resizable VM's spawn
+//! that takes one adds its threaded `vcpus` child before the VMM is in it.
 
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use agentrun_domain::SandboxClass;
-use agentrun_identity::BackendId;
+use agentrun_identity::{BackendId, BackendKind};
+use parking_lot::{Condvar, Mutex};
 use sha2::{Digest, Sha256};
 
 /// Where cgroup v2 is mounted.
@@ -35,6 +48,10 @@ pub const REMOVAL_ATTEMPTS: u32 = 50;
 pub const KILLED_LEAF_EMPTY: Duration = Duration::from_secs(5);
 /// The default `pool.process.ready_leaves`.
 pub const DEFAULT_READY_LEAVES: usize = 1024;
+/// How long a failed make holds the next one back, doubling to [`MAKE_HOLD_MAX`].
+pub const MAKE_HOLD: Duration = Duration::from_millis(10);
+/// The longest a failed make holds the next one back.
+pub const MAKE_HOLD_MAX: Duration = Duration::from_secs(5);
 
 /// The node's group under the cgroup root: `agentrun-<node id>-<8 hex>`, the hex the first
 /// four bytes of the SHA-256 of the system directory's path.
@@ -73,6 +90,42 @@ impl CgroupTree {
             path: self.vms().join(backend_id.to_string()),
         }
     }
+
+    /// The names of the groups under `vms/`: none where `vms/` is missing.
+    pub fn leaf_names(&self) -> io::Result<Vec<String>> {
+        let entries = match std::fs::read_dir(self.vms()) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error),
+        };
+        let mut names = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            if entry.file_type()?.is_dir()
+                && let Some(name) = entry.file_name().to_str()
+            {
+                names.push(name.to_owned());
+            }
+        }
+        names.sort();
+        Ok(names)
+    }
+}
+
+/// The leaves among `names` that another control process start of the backend `kind` left
+/// (not `start`'s) and that no run directory names (`has_run_dir`): those discovery and adoption
+/// leave alone are left out.
+pub fn left_by_others(
+    names: &[String],
+    kind: BackendKind,
+    start: u64,
+    has_run_dir: impl Fn(BackendId) -> bool,
+) -> Vec<BackendId> {
+    names
+        .iter()
+        .filter_map(|name| BackendId::parse(name).ok())
+        .filter(|id| id.kind() == kind && id.start() != start && !has_run_dir(*id))
+        .collect()
 }
 
 /// One VMM's leaf.
@@ -245,40 +298,55 @@ struct Retired<L> {
     next_try: Instant,
 }
 
-/// What one pass of the leaf pool's thread does, in this order: write every due share, remove at
-/// most one retired leaf, make at most one leaf. A burst of teardowns never holds back the
-/// leaves a create waits for.
+/// What one pass of the leaf pool's thread does, in this order: remove at most one retired
+/// leaf, make at most one leaf. A burst of teardowns never holds back the leaves a create waits
+/// for.
 #[derive(Debug, PartialEq, Eq)]
 pub struct LeafPass<L> {
     pub remove: Option<L>,
     pub make: bool,
 }
 
-/// The stock of empty leaves for inline spawns, and the leaves waiting to be removed.
+/// The stock of empty leaves for inline spawns (`R`, each named by its backend ID), and the
+/// leaves (`L`) waiting to be removed. Pure: no threads, no I/O.
 #[derive(Debug)]
-pub struct LeafPool<L> {
+pub struct LeafPool<R, L> {
     target: usize,
-    ready: VecDeque<L>,
+    ready: VecDeque<R>,
     making: bool,
+    /// The hold the last failed make set, doubling with each failure in a row.
+    make_hold: Option<Duration>,
+    /// No make before this instant.
+    make_after: Option<Instant>,
     retired: VecDeque<Retired<L>>,
+    /// The retired leaves a pass took out to remove.
+    removing: Vec<Retired<L>>,
     abandoned: Vec<L>,
 }
 
-impl<L: Clone + PartialEq> LeafPool<L> {
+impl<R, L: Clone + PartialEq> LeafPool<R, L> {
     /// A pool that keeps `target` ready leaves (`pool.process.ready_leaves`).
     pub fn new(target: usize) -> Self {
         LeafPool {
             target,
             ready: VecDeque::new(),
             making: false,
+            make_hold: None,
+            make_after: None,
             retired: VecDeque::new(),
+            removing: Vec::new(),
             abandoned: Vec::new(),
         }
     }
 
-    /// Takes a ready leaf for an inline spawn; none where the stock is empty (the create makes
-    /// its own).
-    pub fn take(&mut self) -> Option<L> {
+    /// The ready leaves the pool keeps.
+    pub fn target(&self) -> usize {
+        self.target
+    }
+
+    /// Takes the oldest ready leaf for an inline spawn; none where the stock is empty (the
+    /// create makes its own).
+    pub fn take(&mut self) -> Option<R> {
         self.ready.pop_front()
     }
 
@@ -297,14 +365,22 @@ impl<L: Clone + PartialEq> LeafPool<L> {
         });
     }
 
-    /// Plans one pass.
+    /// Plans one pass: takes the due retired leaf out of the queue, so two passes never try the
+    /// same leaf, and plans a make where the stock is short and no failed make holds it back.
     pub fn pass(&mut self, now: Instant) -> LeafPass<L> {
         let remove = self
             .retired
             .iter()
-            .find(|r| r.next_try <= now)
-            .map(|r| r.leaf.clone());
-        let make = !self.making && self.ready.len() < self.target;
+            .position(|r| r.next_try <= now)
+            .and_then(|at| self.retired.remove(at))
+            .map(|retired| {
+                let leaf = retired.leaf.clone();
+                self.removing.push(retired);
+                leaf
+            });
+        let make = !self.making
+            && self.ready.len() < self.target
+            && self.make_after.is_none_or(|after| now >= after);
         if make {
             self.making = true;
         }
@@ -313,15 +389,14 @@ impl<L: Clone + PartialEq> LeafPool<L> {
 
     /// The pass's removal succeeded.
     pub fn removed(&mut self, leaf: &L) {
-        self.retired.retain(|r| &r.leaf != leaf);
+        self.removing.retain(|r| &r.leaf != leaf);
     }
 
     /// The pass's removal failed: tried again in 200 ms, up to 50 times, then abandoned (and
     /// counted).
     pub fn removal_failed(&mut self, leaf: &L, now: Instant) {
-        if let Some(index) = self.retired.iter().position(|r| &r.leaf == leaf)
-            && let Some(mut retired) = self.retired.remove(index)
-        {
+        if let Some(index) = self.removing.iter().position(|r| &r.leaf == leaf) {
+            let mut retired = self.removing.swap_remove(index);
             retired.attempts += 1;
             if retired.attempts >= REMOVAL_ATTEMPTS {
                 self.abandoned.push(retired.leaf);
@@ -332,12 +407,47 @@ impl<L: Clone + PartialEq> LeafPool<L> {
         }
     }
 
-    /// The pass made a leaf (none where `leaf` is none: the make failed).
-    pub fn made(&mut self, leaf: Option<L>) {
+    /// The pass made a leaf; none where the make failed, which holds the next make back for
+    /// 10 ms, doubling with each failure in a row up to 5 s.
+    pub fn made(&mut self, leaf: Option<R>, now: Instant) {
         self.making = false;
-        if let Some(leaf) = leaf {
-            self.ready.push_back(leaf);
+        match leaf {
+            Some(leaf) => {
+                self.ready.push_back(leaf);
+                self.make_hold = None;
+                self.make_after = None;
+            }
+            None => {
+                let hold = self
+                    .make_hold
+                    .map_or(MAKE_HOLD, |hold| hold.saturating_mul(2).min(MAKE_HOLD_MAX));
+                self.make_hold = Some(hold);
+                self.make_after = Some(now + hold);
+            }
         }
+    }
+
+    /// When the pool's thread has work again: now where a removal or a make is due, the
+    /// instant the next one falls due, or none where nothing is left to do until a take or a
+    /// retirement.
+    pub fn next_work(&self, now: Instant) -> Option<Instant> {
+        let removal = self.retired.iter().map(|r| r.next_try.max(now)).min();
+        let make = (!self.making && self.ready.len() < self.target)
+            .then(|| self.make_after.map_or(now, |after| after.max(now)));
+        match (removal, make) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// Empties the pool at a stop: the ready leaves and every retired one, to be removed; the
+    /// pool makes no more.
+    pub fn drain(&mut self) -> (Vec<R>, Vec<L>) {
+        self.target = 0;
+        let ready = self.ready.drain(..).collect();
+        let mut retired: Vec<L> = self.retired.drain(..).map(|r| r.leaf).collect();
+        retired.extend(self.removing.drain(..).map(|r| r.leaf));
+        (ready, retired)
     }
 
     /// The leaves whose removal gave up.
@@ -345,9 +455,176 @@ impl<L: Clone + PartialEq> LeafPool<L> {
         &self.abandoned
     }
 
+    /// The leaves waiting for removal, those a pass is removing among them.
+    pub fn retired(&self) -> usize {
+        self.retired.len() + self.removing.len()
+    }
+}
+
+/// Makes one ready leaf: the backend ID it is named by, and the leaf.
+pub type MakeLeaf<L> = Box<dyn Fn() -> io::Result<(BackendId, L)> + Send + Sync>;
+/// Removes one leaf.
+pub type RemoveLeaf<L> = Box<dyn Fn(&L) -> io::Result<()> + Send + Sync>;
+
+/// The leaf pool run on a thread of its own: a take or a retirement wakes the thread, which
+/// otherwise sleeps until the next removal or make falls due.
+pub struct LeafKeeper<L> {
+    pool: Mutex<LeafPool<(BackendId, L), L>>,
+    wake: Condvar,
+    stopping: AtomicBool,
+    thread: Mutex<Option<JoinHandle<()>>>,
+    make: MakeLeaf<L>,
+    remove: RemoveLeaf<L>,
+}
+
+impl<L> std::fmt::Debug for LeafKeeper<L> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LeafKeeper").finish_non_exhaustive()
+    }
+}
+
+impl<L: Clone + PartialEq + Send + 'static> LeafKeeper<L> {
+    /// A keeper of `target` ready leaves made by `make`, removing retired ones with `remove`.
+    pub fn new(target: usize, make: MakeLeaf<L>, remove: RemoveLeaf<L>) -> Arc<Self> {
+        Arc::new(LeafKeeper {
+            pool: Mutex::new(LeafPool::new(target)),
+            wake: Condvar::new(),
+            stopping: AtomicBool::new(false),
+            thread: Mutex::new(None),
+            make,
+            remove,
+        })
+    }
+
+    /// Takes the oldest ready leaf and its backend ID; none where the stock is empty.
+    pub fn take(&self) -> Option<(BackendId, L)> {
+        let taken = self.pool.lock().take();
+        if taken.is_some() {
+            self.wake.notify_one();
+        }
+        taken
+    }
+
+    /// Retires a leaf whose VM ended; a killed leaf has 5 s to empty before the first removal.
+    pub fn retire(&self, leaf: L, killed: bool) {
+        self.pool.lock().retire(leaf, Instant::now(), killed);
+        self.wake.notify_one();
+    }
+
+    /// Retires the leaves another control process start left: `the leaves a previous process
+    /// left are retired`.
+    pub fn retire_left(&self, leaves: Vec<L>) -> usize {
+        let count = leaves.len();
+        if count > 0 {
+            let now = Instant::now();
+            let mut pool = self.pool.lock();
+            for leaf in leaves {
+                pool.retire(leaf, now, false);
+            }
+            drop(pool);
+            tracing::info!(count, "the leaves a previous process left are retired");
+            self.wake.notify_one();
+        }
+        count
+    }
+
+    /// The ready leaves.
+    pub fn ready(&self) -> usize {
+        self.pool.lock().ready()
+    }
+
     /// The leaves waiting for removal.
     pub fn retired(&self) -> usize {
-        self.retired.len()
+        self.pool.lock().retired()
+    }
+
+    /// The leaves whose removal gave up.
+    pub fn abandoned(&self) -> usize {
+        self.pool.lock().abandoned().len()
+    }
+
+    /// One pass, on the calling thread: removes at most one due retired leaf, then makes at
+    /// most one leaf. Answers whether it did either.
+    pub fn run_pass(&self) -> bool {
+        let pass = self.pool.lock().pass(Instant::now());
+        if let Some(leaf) = &pass.remove {
+            let removed = (self.remove)(leaf);
+            let mut pool = self.pool.lock();
+            match removed {
+                Ok(()) => pool.removed(leaf),
+                Err(error) => {
+                    tracing::debug!(%error, "a retired leaf is not empty yet");
+                    pool.removal_failed(leaf, Instant::now());
+                }
+            }
+        }
+        if pass.make {
+            let made = match (self.make)() {
+                Ok(made) => Some(made),
+                Err(error) => {
+                    tracing::warn!(%error, "a ready leaf cannot be made");
+                    None
+                }
+            };
+            self.pool.lock().made(made, Instant::now());
+        }
+        pass.remove.is_some() || pass.make
+    }
+
+    /// Runs the pool on a thread of its own, named `name`, until [`LeafKeeper::stop`].
+    pub fn start(self: &Arc<Self>, name: &str) -> io::Result<()> {
+        let mut thread = self.thread.lock();
+        if thread.is_some() {
+            return Ok(());
+        }
+        let keeper = Arc::clone(self);
+        *thread = Some(
+            std::thread::Builder::new()
+                .name(name.to_owned())
+                .spawn(move || keeper.serve())?,
+        );
+        Ok(())
+    }
+
+    fn serve(&self) {
+        while !self.stopping.load(Ordering::Acquire) {
+            self.run_pass();
+            let mut pool = self.pool.lock();
+            if self.stopping.load(Ordering::Acquire) {
+                break;
+            }
+            let now = Instant::now();
+            match pool.next_work(now) {
+                Some(at) if at <= now => {}
+                Some(at) => {
+                    self.wake.wait_until(&mut pool, at);
+                }
+                None => self.wake.wait(&mut pool),
+            }
+        }
+    }
+
+    /// Stops the thread and waits for it.
+    pub fn stop(&self) {
+        {
+            let _pool = self.pool.lock();
+            self.stopping.store(true, Ordering::Release);
+            self.wake.notify_all();
+        }
+        let thread = self.thread.lock().take();
+        if let Some(thread) = thread {
+            let _ = thread.join();
+        }
+    }
+
+    /// Empties the pool at a stop: every ready and retired leaf is removed, once.
+    pub fn drain(&self) {
+        let (ready, retired) = self.pool.lock().drain();
+        for leaf in ready.iter().map(|(_, leaf)| leaf).chain(retired.iter()) {
+            if let Err(error) = (self.remove)(leaf) {
+                tracing::debug!(%error, "a leaf is left at the stop");
+            }
+        }
     }
 }
 
@@ -397,7 +674,7 @@ mod files {
 
     impl CgroupLeaf {
         /// Makes the leaf with `cpu.weight` 1000; a resizable VM's leaf gets its threaded
-        /// `vcpus` child with `+cpu` in the leaf's `subtree_control`.
+        /// `vcpus` child ([`CgroupLeaf::make_vcpus`]).
         pub fn make(&self, resizable: bool) -> io::Result<()> {
             fs::create_dir(self.path())?;
             write(
@@ -405,11 +682,17 @@ mod files {
                 &START_CPU_WEIGHT.to_string(),
             )?;
             if resizable {
-                write(&self.path().join("cgroup.subtree_control"), "+cpu")?;
-                fs::create_dir(self.vcpus())?;
-                write(&self.vcpus().join("cgroup.type"), "threaded")?;
+                self.make_vcpus()?;
             }
             Ok(())
+        }
+
+        /// Adds a resizable VM's threaded `vcpus` child, with `+cpu` in the leaf's
+        /// `subtree_control`, to a plain leaf (a ready one) before the VMM is in it.
+        pub fn make_vcpus(&self) -> io::Result<()> {
+            write(&self.path().join("cgroup.subtree_control"), "+cpu")?;
+            fs::create_dir(self.vcpus())?;
+            write(&self.vcpus().join("cgroup.type"), "threaded")
         }
 
         /// Opens the leaf's `memory.max` for writing, so a claim walks no path of the cgroup

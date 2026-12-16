@@ -33,6 +33,30 @@ impl GenerationBitmap {
         }
     }
 
+    /// A bitmap of `pages` pages, every one set: the owned and the zero bitmap of the empty
+    /// generation of that length, one object for both and the same for every chain of it.
+    pub fn every_page(pages: u64) -> Self {
+        let mut words = vec![u64::MAX; word_count(pages)];
+        if let Some(last) = words.last_mut()
+            && !pages.is_multiple_of(64)
+        {
+            *last = (1u64 << (pages % 64)) - 1;
+        }
+        let mut ranks = Vec::with_capacity(words.len().div_ceil(RANK_STRIDE));
+        let mut seen = 0u64;
+        for (i, word) in words.iter().enumerate() {
+            if i % RANK_STRIDE == 0 {
+                ranks.push(seen);
+            }
+            seen += u64::from(word.count_ones());
+        }
+        GenerationBitmap {
+            pages,
+            words,
+            ranks,
+        }
+    }
+
     /// The bytes a bitmap of `pages` pages encodes to.
     pub fn encoded_len(pages: u64) -> u64 {
         pages.div_ceil(64) * 8 + 4

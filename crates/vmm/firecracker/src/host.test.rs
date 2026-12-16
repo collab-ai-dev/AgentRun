@@ -88,5 +88,10 @@ fn the_exit_watch_reaps_a_killed_child() {
         Some(agentrun_vmm_driver::ExitStatus::KILLED)
     );
     // The reap held no worker: the runtime's one worker runs another task.
-    assert_eq!(runtime.block_on(tokio::spawn(async { 7 })).unwrap(), 7);
+    assert_eq!(
+        runtime
+            .block_on(async { tokio::spawn(async { 7 }).await })
+            .unwrap(),
+        7
+    );
 }

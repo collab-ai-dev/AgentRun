@@ -22,8 +22,9 @@ use std::time::Duration;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
-use crate::broker::{BrokerInner, ObjectEntry, ReadStats, SourceSlot};
+use crate::broker::{BrokerInner, ObjectEntry, SourceSlot};
 use crate::flight::{Flight, FlightEnd};
+use crate::metrics::Read;
 use crate::object::{ObjectRef, ReadKind};
 use crate::plan::{PlanMode, SourcePlan, built_in};
 use crate::provider::ProviderOutcome;
@@ -49,7 +50,7 @@ pub(crate) async fn run(job: FetchJob) {
     match fetch(&job).await {
         Ok(permit) => settle(&job, permit).await,
         Err(reason) => {
-            ReadStats::add(&job.broker.stats.source_failures, 1);
+            job.broker.stats.count(Read::SourceFailures, 1);
             job.flight.finish(FlightEnd::Failed(reason.into()));
             job.flight.end_write();
             job.broker.remove_flight(&job.entry, &job.flight);
@@ -85,7 +86,11 @@ async fn acquire(job: &FetchJob) -> Permit {
         }
         tokio::select! {
             permit = scheduler.acquire(class, key, urgent, false) => return permit,
-            () = job.flight.promoted() => continue,
+            () = job.flight.promoted() => {
+                // A guest joined it while it waited for its place: a promotion too.
+                scheduler.promoted_waiting();
+                continue;
+            }
         }
     }
 }
@@ -129,7 +134,7 @@ async fn fetch(job: &FetchJob) -> Result<Option<Permit>, String> {
     loop {
         passes += 1;
         if passes > 1 {
-            ReadStats::add(&broker.stats.source_retries, 1);
+            broker.stats.count(Read::SourceRetries, 1);
         }
         let order: Vec<usize> = plan
             .order()
@@ -209,7 +214,7 @@ async fn fetch(job: &FetchJob) -> Result<Option<Permit>, String> {
                         && broker.engine.hedges.try_spend()
                     {
                         hedged = true;
-                        ReadStats::add(&broker.stats.hedges, 1);
+                        broker.stats.count(Read::Hedges, 1);
                         start_attempt(job, &mut attempts, &slots, index, deadline, demand);
                         started += 1;
                     } else {
@@ -335,7 +340,7 @@ fn start_attempt(
     deadline: Instant,
     demand: bool,
 ) {
-    ReadStats::add(&job.broker.stats.source_attempts, 1);
+    job.broker.stats.count(Read::SourceAttempts, 1);
     let slot = slots[index].clone();
     let flight = Arc::clone(&job.flight);
     let object = job.object;
@@ -387,7 +392,7 @@ async fn attempt(
         while let Some(frame) = body.next().await? {
             let len = frame.len() as u64;
             let kept = flight.deliver(offset, frame);
-            ReadStats::add(&broker.stats.fetched_bytes, kept);
+            broker.stats.count(Read::FetchedBytes, kept);
             offset += len;
             if flight.end().is_some() {
                 break;
@@ -442,7 +447,7 @@ async fn settle(job: &FetchJob, permit: Option<Permit>) {
         match broker.engine.guest_room.try_take(flight.len()) {
             Some(room) => (Some(room), None),
             None => {
-                ReadStats::add(&broker.stats.cache_writes_skipped, 1);
+                broker.stats.count(Read::CacheWritesSkipped, 1);
                 flight.end_write();
                 broker.remove_flight(&job.entry, flight);
                 return;
@@ -462,7 +467,7 @@ async fn settle(job: &FetchJob, permit: Option<Permit>) {
         let written =
             tokio::task::spawn_blocking(move || cache.write_run(&object, first, &run)).await;
         if !matches!(written, Ok(Ok(()))) {
-            ReadStats::add(&broker.stats.cache_write_failures, 1);
+            broker.stats.count(Read::CacheWriteFailures, 1);
         }
         flight.end_write();
     }

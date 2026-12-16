@@ -10,10 +10,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use tokio::runtime::Handle;
-
-use serde::{Deserialize, Serialize};
-
 use crate::api::model::{
     BootSource, Drive, DriveEngine, HotplugMemory, HotplugMemoryStatus, HotplugMemoryUpdate,
     HugePages, InstanceInfo, MachineConfig, MemBackend, MemBackendType, MemoryReadAdvice,
@@ -43,12 +39,7 @@ pub(crate) struct ProofVmm {
 impl ProofVmm {
     /// Starts `binary` with `flags` in `dir`, its API socket `dir/proof.sock`, and waits until it
     /// listens.
-    pub(crate) fn start(
-        binary: &Path,
-        dir: &Path,
-        flags: &[&str],
-        runtime: &Handle,
-    ) -> Result<Self> {
+    pub(crate) fn start(binary: &Path, dir: &Path, flags: &[&str]) -> Result<Self> {
         let socket = dir.join("proof.sock");
         let _ = fs::remove_file(&socket);
         let child = Command::new(binary)
@@ -67,7 +58,7 @@ impl ProofVmm {
             })?;
         let mut vmm = ProofVmm {
             child,
-            client: ApiClient::new(socket.clone(), runtime.clone()),
+            client: ApiClient::new(socket.clone()),
         };
         let deadline = Instant::now() + LISTEN_WAIT;
         while std::os::unix::net::UnixStream::connect(&socket).is_err() {
@@ -120,8 +111,8 @@ pub enum MemoryRunsAnswer {
 
 /// The data runs proof (required): a VMM asked to load a missing state file with `mem_runs: []`
 /// refuses the file, not the field.
-pub fn memory_runs(binary: &Path, dir: &Path, runtime: &Handle) -> Result<MemoryRunsAnswer> {
-    let vmm = ProofVmm::start(binary, dir, &["--enable-pci"], runtime)?;
+pub fn memory_runs(binary: &Path, dir: &Path) -> Result<MemoryRunsAnswer> {
+    let vmm = ProofVmm::start(binary, dir, &["--enable-pci"])?;
     let missing = |name: &str| -> String { dir.join(name).display().to_string() };
     let load = ApiCall::SnapshotLoad(SnapshotLoad {
         snapshot_path: missing("missing.vmstate"),
@@ -163,12 +154,12 @@ pub(crate) const PROOF_TOPOLOGY: Topology = Topology {
 
 /// The discard proof (optional): a VMM takes a writable `Async` drive with `discard`; false where
 /// it refuses the drive.
-pub fn discard(binary: &Path, dir: &Path, runtime: &Handle) -> Result<bool> {
+pub fn discard(binary: &Path, dir: &Path) -> Result<bool> {
     let backing = dir.join("discard.img");
     fs::File::create(&backing)
         .and_then(|file| file.set_len(1 << 20))
         .map_err(|error| FirecrackerError::host(format!("create {}", backing.display()), error))?;
-    let vmm = ProofVmm::start(binary, dir, &["--enable-pci"], runtime)?;
+    let vmm = ProofVmm::start(binary, dir, &["--enable-pci"])?;
     let drive = ApiCall::Drive(Drive {
         drive_id: "proof".into(),
         path_on_host: backing.display().to_string(),
@@ -213,13 +204,8 @@ fn descriptor_flags(pid: u32, target: &Path) -> Vec<u64> {
 
 /// The direct I/O proof (optional): a VMM started with `--direct-io-block-devices`, given
 /// `device` (a loop device) as a drive, holds it open with `O_DIRECT`.
-pub fn direct_io(binary: &Path, dir: &Path, device: &Path, runtime: &Handle) -> Result<bool> {
-    let vmm = ProofVmm::start(
-        binary,
-        dir,
-        &["--enable-pci", "--direct-io-block-devices"],
-        runtime,
-    )?;
+pub fn direct_io(binary: &Path, dir: &Path, device: &Path) -> Result<bool> {
+    let vmm = ProofVmm::start(binary, dir, &["--enable-pci", "--direct-io-block-devices"])?;
     let drive = ApiCall::Drive(Drive {
         drive_id: "proof".into(),
         path_on_host: device.display().to_string(),
@@ -242,8 +228,8 @@ pub fn direct_io(binary: &Path, dir: &Path, device: &Path, runtime: &Handle) -> 
 
 /// The read advice proof (optional): a VMM keeps advice for a load, asked before any load with
 /// `PUT /memory-read-advice` `random`; false where it refuses the request.
-pub fn read_advice(binary: &Path, dir: &Path, runtime: &Handle) -> Result<bool> {
-    let vmm = ProofVmm::start(binary, dir, &["--enable-pci"], runtime)?;
+pub fn read_advice(binary: &Path, dir: &Path) -> Result<bool> {
+    let vmm = ProofVmm::start(binary, dir, &["--enable-pci"])?;
     let advice = ApiCall::MemoryReadAdvice(MemoryReadAdvice {
         advice: ReadAdvice::Random,
     });
@@ -336,7 +322,6 @@ pub fn memory_device(
     binary: &Path,
     kernel: &Path,
     dir: &Path,
-    runtime: &Handle,
 ) -> std::result::Result<String, String> {
     fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
     let state = dir.join("proof.vmstate");
@@ -352,7 +337,7 @@ pub fn memory_device(
         }
     };
     clear();
-    let answer = snapshot_then_load(binary, kernel, dir, &state, &memory, runtime);
+    let answer = snapshot_then_load(binary, kernel, dir, &state, &memory);
     clear();
     answer
 }
@@ -363,11 +348,10 @@ fn snapshot_then_load(
     dir: &Path,
     state: &Path,
     memory: &Path,
-    runtime: &Handle,
 ) -> std::result::Result<String, String> {
     let step = |what: &'static str| move |error: FirecrackerError| format!("{what}: {error}");
     {
-        let vmm = ProofVmm::start(binary, dir, &["--enable-pci"], runtime)
+        let vmm = ProofVmm::start(binary, dir, &["--enable-pci"])
             .map_err(|error| format!("the proof's VMM did not start: {error}"))?;
         let calls = [
             ApiCall::MachineConfig(MachineConfig {
@@ -421,7 +405,7 @@ fn snapshot_then_load(
         ));
     }
     let device = LoopDevice::attach(memory)?;
-    let vmm = ProofVmm::start(binary, dir, &["--enable-pci"], runtime)
+    let vmm = ProofVmm::start(binary, dir, &["--enable-pci"])
         .map_err(|error| format!("the loading VMM did not start: {error}"))?;
     vmm.client
         .call(
@@ -529,7 +513,6 @@ pub fn pmem_device(
     kernel: &Path,
     tools: Option<&Path>,
     dir: &Path,
-    runtime: &Handle,
 ) -> std::result::Result<String, String> {
     let tools = tools.ok_or(
         "no proof ran: vmm.tools_drive names no tools drive for a guest to run from a pmem device",
@@ -537,7 +520,7 @@ pub fn pmem_device(
     fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
     let device = LoopDevice::attach(tools)?;
     // The VMM ends before the loop device is detached.
-    let mut vmm = ProofVmm::start(binary, dir, &["--enable-pci"], runtime)
+    let mut vmm = ProofVmm::start(binary, dir, &["--enable-pci"])
         .map_err(|error| format!("the proof's VMM did not start: {error}"))?;
     let calls = [
         ApiCall::MachineConfig(MachineConfig {
@@ -589,14 +572,13 @@ pub fn tap_queue(
     tools: Option<&Path>,
     dir: &Path,
     queue: std::os::fd::BorrowedFd<'_>,
-    runtime: &Handle,
 ) -> std::result::Result<String, String> {
     use std::os::fd::AsRawFd as _;
     fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
     // `dup` leaves the copy inheritable, so the VMM finds it at the same number.
     let lent = rustix::io::dup(queue).map_err(|error| format!("copy the TAP queue: {error}"))?;
     let number = lent.as_raw_fd();
-    let vmm = ProofVmm::start(binary, dir, &["--enable-pci"], runtime);
+    let vmm = ProofVmm::start(binary, dir, &["--enable-pci"]);
     drop(lent);
     let vmm = vmm.map_err(|error| format!("the proof's VMM did not start: {error}"))?;
     let nic = ApiCall::NetworkInterface(NetworkInterface {
@@ -691,13 +673,7 @@ pub struct HotplugAnswer {
 /// The memory hotplug proofs (optional): one VM, booted on `kernel` with the tools drive `tools`
 /// as its root and a hotplug region of one step, plugs one 128 MiB step and unplugs it, each
 /// within 5 s. The VM ends before the proofs answer.
-pub fn memory_hotplug(
-    binary: &Path,
-    kernel: &Path,
-    tools: &Path,
-    dir: &Path,
-    runtime: &Handle,
-) -> HotplugAnswer {
+pub fn memory_hotplug(binary: &Path, kernel: &Path, tools: &Path, dir: &Path) -> HotplugAnswer {
     let failed = |found: String| HotplugAnswer {
         grow: false,
         shrink: false,
@@ -706,7 +682,7 @@ pub fn memory_hotplug(
     if let Err(error) = fs::create_dir_all(dir) {
         return failed(format!("{}: {error}", dir.display()));
     }
-    let vmm = match ProofVmm::start(binary, dir, &["--enable-pci"], runtime) {
+    let vmm = match ProofVmm::start(binary, dir, &["--enable-pci"]) {
         Ok(vmm) => vmm,
         Err(error) => return failed(format!("the proof's VMM did not start: {error}")),
     };
@@ -792,50 +768,7 @@ fn step_to(vmm: &ProofVmm, requested: u64, bound: Duration) -> Option<u64> {
     plugged
 }
 
-/// A proof's answer as a node keeps it, for the binary and kernel its key names.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct KeptProof {
-    pub key: String,
-    pub proved: bool,
-    pub found: String,
-}
-
-/// The key a proof's answer is kept under: each file's path, size and modification time, so a
-/// replaced binary or kernel is proved again.
-pub fn proof_key(binary: &Path, kernel: &Path) -> std::io::Result<String> {
-    files_key(&[binary, kernel])
-}
-
-/// The key of `files`: each one's path, size and modification time, in order.
-pub fn files_key(files: &[&Path]) -> std::io::Result<String> {
-    let mut key = String::new();
-    for path in files {
-        let meta = fs::metadata(path)?;
-        let modified = meta
-            .modified()?
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |since| since.as_nanos());
-        key.push_str(&format!("{}:{}:{modified};", path.display(), meta.len()));
-    }
-    Ok(key)
-}
-
-/// The answer kept at `file` for `key`, where one is.
-pub fn kept_answer(file: &Path, key: &str) -> Option<KeptProof> {
-    let kept: KeptProof = serde_json::from_slice(&fs::read(file).ok()?).ok()?;
-    (kept.key == key).then_some(kept)
-}
-
-/// Keeps `answer` at `file`.
-pub fn keep_answer(file: &Path, answer: &KeptProof) -> std::io::Result<()> {
-    if let Some(parent) = file.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let bytes = serde_json::to_vec(answer).map_err(std::io::Error::other)?;
-    let staged = file.with_extension("tmp");
-    fs::write(&staged, bytes)?;
-    fs::rename(&staged, file)
-}
+pub use agentrun_vmm_driver::proofs::{KeptProof, files_key, keep_answer, kept_answer, proof_key};
 
 #[cfg(test)]
 #[path = "proofs.test.rs"]

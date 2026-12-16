@@ -21,7 +21,6 @@ use std::path::Path;
 use std::time::Duration;
 
 use agentrun_cow::{DirtySet, DirtySlot};
-use tokio::runtime::Handle;
 
 use crate::api::ApiCall;
 use crate::api::model::{
@@ -177,12 +176,11 @@ pub fn rounds(
     kernel: &Path,
     tools: Option<&Path>,
     dir: &Path,
-    runtime: &Handle,
 ) -> Result<String, String> {
     fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
     clear(dir);
     let answer = (|| {
-        let vmm = ProofVmm::start(binary, dir, &["--enable-pci"], runtime)
+        let vmm = ProofVmm::start(binary, dir, &["--enable-pci"])
             .map_err(|error| format!("the proof's VMM did not start: {error}"))?;
         boot_probe_guest(&vmm, &probe_guest_calls(kernel, tools, true, Vec::new()))?;
         one_harvest(&vmm, dir, Duration::ZERO)
@@ -215,11 +213,10 @@ fn load(dir: &Path, vsock: &str, resume_vm: bool) -> ApiCall {
 fn restored_on_pagemap(
     binary: &Path,
     dir: &Path,
-    runtime: &Handle,
     vsock: &str,
     resume_vm: bool,
 ) -> Result<ProofVmm, String> {
-    let vmm = ProofVmm::start(binary, dir, &["--enable-pci"], runtime)
+    let vmm = ProofVmm::start(binary, dir, &["--enable-pci"])
         .map_err(|error| format!("a restoring VMM did not start: {error}"))?;
     let pagemap = crate::written::open_pagemap(vmm.pid())
         .map_err(|error| format!("open the VMM's pagemap: {error}"))?;
@@ -248,13 +245,12 @@ pub fn pagemap(
     kernel: &Path,
     tools: Option<&Path>,
     dir: &Path,
-    runtime: &Handle,
 ) -> Result<String, String> {
     fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
     clear(dir);
     let answer = (|| {
         {
-            let vmm = ProofVmm::start(binary, dir, &["--enable-pci"], runtime)
+            let vmm = ProofVmm::start(binary, dir, &["--enable-pci"])
                 .map_err(|error| format!("the proof's VMM did not start: {error}"))?;
             let vsock = ApiCall::Vsock(Vsock {
                 guest_cid: DEVICE_PROOF_CID,
@@ -277,10 +273,10 @@ pub fn pagemap(
                 .map_err(|error| format!("snapshot: {error}"))?;
         }
         let found = {
-            let vmm = restored_on_pagemap(binary, dir, runtime, "proof-b.vsock", true)?;
+            let vmm = restored_on_pagemap(binary, dir, "proof-b.vsock", true)?;
             one_harvest(&vmm, dir, ROUND_RUN)?
         };
-        let vmm = restored_on_pagemap(binary, dir, runtime, "proof-c.vsock", false)?;
+        let vmm = restored_on_pagemap(binary, dir, "proof-c.vsock", false)?;
         let log = ApiCall::WrittenPages(WrittenPages {
             source: WrittenPagesSource::DirtyLog,
         });

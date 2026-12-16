@@ -320,3 +320,42 @@ fn a_refused_cut_stays_closing_until_the_next_close_finishes_it() {
     assert_eq!(phase(&node, id), Some(AdmissionPhase::Retired));
     assert!(node.network.open_of(id).is_empty());
 }
+
+#[test]
+fn a_start_with_a_nic_claims_a_pooled_process_and_its_slot_before_it_lends() {
+    use agentrun_vmm_ir::{MacAddress, Nic};
+    let node = FakeNode::new();
+    let core = &node.engine().core;
+    let id = sandbox();
+    let operation = agentrun_identity::OperationId::new_create();
+    let mut spec = agentrun_vmm_ir::test_support::linux_spec("/tmp/claim").unwrap();
+    // A VM with no NIC claims nothing.
+    node.host.stock_pooled(&[11, 12]);
+    assert!(super::claim_pooled(core, &operation, id, 3, &spec).is_none());
+    assert!(node.host.pooled_claims().is_empty());
+
+    spec.nics = vec![Nic {
+        mac: MacAddress::new([0x02, 0, 0, 0, 0, 7]).unwrap(),
+        queue_pairs: 1,
+    }];
+    // The run takes the process's slot: the start holds the process.
+    let claimed = super::claim_pooled(core, &operation, id, 3, &spec).unwrap();
+    let [(token, backend_id)] = node.host.pooled_claims()[..] else {
+        panic!("one claim");
+    };
+    assert_eq!(token, 11);
+    assert_eq!(claimed.id(), Some(backend_id));
+    assert_eq!(*node.network.pooled_takes.lock(), [(id, 3, 11)]);
+    // A start that does not run gives the process back.
+    drop(claimed);
+    assert_eq!(node.host.given_back(), [backend_id]);
+
+    // A run that refuses the slot sends the process back, its slot with it.
+    node.network
+        .refuse_pooled
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(super::claim_pooled(core, &operation, id, 4, &spec).is_none());
+    assert_eq!(node.host.returned_slots(), [12]);
+    // An empty stock claims nothing.
+    assert!(super::claim_pooled(core, &operation, id, 4, &spec).is_none());
+}

@@ -407,21 +407,40 @@ pub fn restore_calls(inputs: &RestoreInputs<'_>) -> Vec<ApiCall> {
 }
 
 /// The limiters a restore writes whole after its load, before the vCPUs run: each writable
-/// drive's and each NIC's, none where neither the checkpoint nor the sandbox has the bucket.
+/// drive's and each NIC's where the sandbox's bucket is not the checkpoint's; none where they
+/// are the same, or neither has one.
 pub fn reconnect_calls(description: &VmDescription, saved: &SandboxLimits) -> Vec<ApiCall> {
-    limiter_calls(description, saved, &description.spec().limits)
+    let to = &description.spec().limits;
+    calls_for(
+        description,
+        limits::disk_at_restore(saved, to),
+        limits::egress_at_restore(saved, to),
+    )
 }
 
-/// The limiters that move a VM from the limits `from` to the limits `to`, each written whole: a
-/// bucket `to` does not have is written empty where `from` had it, and a kind neither has is not
-/// written.
+/// The limiters that move a running VM from the limits `from` to the limits `to`, each written
+/// whole: a bucket `to` does not have is written empty where `from` had it, and a kind neither
+/// has is not written.
 pub fn limiter_calls(
     description: &VmDescription,
     from: &SandboxLimits,
     to: &SandboxLimits,
 ) -> Vec<ApiCall> {
+    calls_for(
+        description,
+        limits::disk_at_change(from, to),
+        limits::egress_at_change(from, to),
+    )
+}
+
+/// The requests that write `disk` on each rate-limited drive and `egress` on each NIC.
+fn calls_for(
+    description: &VmDescription,
+    disk: Option<crate::api::model::RateLimiter>,
+    egress: Option<crate::api::model::RateLimiter>,
+) -> Vec<ApiCall> {
     let mut calls = Vec::new();
-    if let Some(limiter) = limits::disk_at_restore(from, to) {
+    if let Some(limiter) = disk {
         for slot in description.layout().drives() {
             if slot.rate_limited() {
                 calls.push(ApiCall::PatchDrive(DriveUpdate {
@@ -432,7 +451,7 @@ pub fn limiter_calls(
             }
         }
     }
-    if let Some(limiter) = limits::egress_at_restore(from, to) {
+    if let Some(limiter) = egress {
         for index in 0..description.spec().nics.len() {
             calls.push(ApiCall::PatchNetworkInterface(NetworkInterfaceUpdate {
                 iface_id: iface_id(index),

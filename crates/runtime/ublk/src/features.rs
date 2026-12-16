@@ -69,6 +69,18 @@ impl DeviceCapabilities {
         flags
     }
 
+    /// Whether a device added with `flags` (as `GET_DEV_INFO` reports them) was added as this
+    /// process adds its own: the same recovery, copy, encoding and partition-scan bits. A
+    /// predecessor's stocked device is taken over only so.
+    pub fn adds_alike(&self, flags: u64) -> bool {
+        let compared = UBLK_F_USER_RECOVERY
+            | UBLK_F_USER_RECOVERY_REISSUE
+            | UBLK_F_USER_COPY
+            | UBLK_F_CMD_IOCTL_ENCODE
+            | UBLK_F_NO_AUTO_PART_SCAN;
+        flags & compared == self.add_flags() & compared
+    }
+
     /// Whether a ring thread must clear `CAP_SYS_ADMIN` around a queue's first fetch, so the
     /// driver counts no queue as privileged and skips the partition scan.
     pub fn clears_admin_to_arm(&self) -> bool {

@@ -218,3 +218,296 @@ fn a_damaged_zstd_block_is_refused() {
         Some(Refusal::Zstd)
     );
 }
+
+mod pooled {
+    use std::collections::HashMap;
+    use std::ops::Range;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use agentrun_artifact_format::ObjectName;
+    use parking_lot::Mutex;
+
+    use super::{ReadScratch, ZFile, ZFileEncoder, ZstdCompressor, content, noise};
+    use crate::buffers::Decoded;
+    use crate::decoded::{BlockKey, DecodedBlocks, KeptBlocks};
+    use crate::error::Refusal;
+    use crate::source::{ByteSource, SliceError};
+
+    fn encode_with(data: &[u8], block: u32, zstd: bool) -> Vec<u8> {
+        if zstd {
+            let compressor = ZstdCompressor::new(3).unwrap();
+            let mut encoder =
+                ZFileEncoder::with_compressor(Vec::new(), block, compressor, u64::MAX).unwrap();
+            encoder.push(data).unwrap();
+            encoder.finish().unwrap().0
+        } else {
+            let mut encoder = ZFileEncoder::new(Vec::new(), block).unwrap();
+            encoder.push(data).unwrap();
+            encoder.finish().unwrap().0
+        }
+    }
+
+    fn data() -> Vec<u8> {
+        let mut data = content(150_000);
+        data.extend_from_slice(&noise(70_000));
+        data
+    }
+
+    /// An object whose reads are counted, whose bytes in `corrupt` read damaged until that run
+    /// is withdrawn, and which holds only `held` (all of it when `None`).
+    struct Flaky {
+        bytes: Vec<u8>,
+        corrupt: Mutex<Option<Range<u64>>>,
+        held: Mutex<Option<Range<u64>>>,
+        reads: AtomicUsize,
+        withdrawals: Mutex<Vec<Range<u64>>>,
+    }
+
+    impl Flaky {
+        fn new(bytes: Vec<u8>) -> Self {
+            Flaky {
+                bytes,
+                corrupt: Mutex::new(None),
+                held: Mutex::new(None),
+                reads: AtomicUsize::new(0),
+                withdrawals: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl ByteSource for Flaky {
+        type Error = SliceError;
+
+        fn len(&self) -> u64 {
+            self.bytes.len() as u64
+        }
+
+        fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SliceError> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            self.bytes.as_slice().read_exact_at(offset, buf)?;
+            if let Some(bad) = self.corrupt.lock().clone() {
+                let end = offset + buf.len() as u64;
+                if bad.start >= offset && bad.start < end {
+                    buf[(bad.start - offset) as usize] ^= 0x5a;
+                }
+            }
+            Ok(())
+        }
+
+        fn holds(&self, offset: u64, length: u64) -> bool {
+            self.held
+                .lock()
+                .as_ref()
+                .is_none_or(|h| h.start <= offset && offset + length <= h.end)
+        }
+
+        fn withdraw(&self, offset: u64, length: u64) -> Result<(), SliceError> {
+            let run = offset..offset + length;
+            let mut corrupt = self.corrupt.lock();
+            if corrupt
+                .as_ref()
+                .is_some_and(|bad| run.start <= bad.start && bad.start < run.end)
+            {
+                *corrupt = None;
+            }
+            self.withdrawals.lock().push(run);
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct Kept {
+        blocks: Mutex<HashMap<BlockKey, Arc<Decoded>>>,
+    }
+
+    impl DecodedBlocks for Kept {
+        fn get(&self, key: &BlockKey) -> Option<Arc<Decoded>> {
+            self.blocks.lock().get(key).cloned()
+        }
+
+        fn insert(&self, key: &BlockKey, block: &Arc<Decoded>) {
+            self.blocks
+                .lock()
+                .entry(*key)
+                .or_insert_with(|| Arc::clone(block));
+        }
+    }
+
+    fn object(n: u8) -> ObjectName {
+        ObjectName::Content(agentrun_identity::ObjectDigest::from_bytes([n; 32]))
+    }
+
+    #[test]
+    fn a_decode_through_the_pool_equals_a_decode_into_a_fresh_buffer() {
+        let data = data();
+        for zstd in [false, true] {
+            for block in [4096u32, 16_384, 65_536] {
+                let file = encode_with(&data, block, zstd);
+                let zfile = ZFile::open(file.as_slice()).unwrap();
+                for b in [0, 1, zfile.blocks() - 1] {
+                    let (at, len) = zfile.frame_extent(b).unwrap();
+                    let frame = &file[at as usize..(at + u64::from(len)) as usize];
+                    let mut fresh = vec![0u8; zfile.block_len(b) as usize];
+                    zfile.decode_frame(b, frame, &mut fresh).unwrap();
+                    let pooled = zfile.decode_block(b, frame).unwrap();
+                    assert_eq!(&pooled[..], &fresh[..], "{zstd} {block} {b}");
+                    // A second decode reuses a buffer whose bytes are not zeroed first.
+                    drop(pooled);
+                    let again = zfile.decode_block(b, frame).unwrap();
+                    assert_eq!(&again[..], &fresh[..]);
+                }
+                let run = zfile.read_frames(file.as_slice(), 1, 3).unwrap();
+                let size = block as usize;
+                for (i, decoded) in run.iter().enumerate() {
+                    let at = (1 + i) * size;
+                    let end = (at + size).min(data.len());
+                    assert_eq!(&decoded[..], &data[at..end]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_frame_that_fails_its_crc_withdraws_its_run_and_the_next_read_succeeds() {
+        let data = data();
+        let file = encode_with(&data, 4096, false);
+        let zfile = ZFile::open(file.as_slice()).unwrap();
+        let (at, len) = zfile.frame_extent(2).unwrap();
+        let source = Flaky::new(file.clone());
+        *source.corrupt.lock() = Some(at + 1..at + 2);
+        let mut buf = vec![0u8; 4096];
+        zfile
+            .read_at(&source, 2 * 4096, &mut buf, &mut ReadScratch::new())
+            .unwrap();
+        assert_eq!(buf, data[2 * 4096..3 * 4096]);
+        assert_eq!(
+            *source.withdrawals.lock(),
+            vec![at..at + u64::from(len)],
+            "the frame's run is withdrawn once"
+        );
+
+        *source.corrupt.lock() = Some(at + 1..at + 2);
+        let run = zfile.read_frames(&source, 1, 3).unwrap();
+        assert_eq!(&run[1][..], &data[2 * 4096..3 * 4096]);
+    }
+
+    #[test]
+    fn a_held_read_declines_a_frame_not_held_or_damaged() {
+        let data = data();
+        let file = encode_with(&data, 4096, false);
+        let zfile = ZFile::open(file.as_slice()).unwrap();
+        let source = Flaky::new(file.clone());
+        let mut scratch = ReadScratch::new();
+        let mut buf = vec![0u8; 6000];
+        assert!(zfile.holds(&source, 1000, 6000));
+        assert!(
+            zfile
+                .read_held(&source, 1000, &mut buf, &mut scratch)
+                .unwrap()
+        );
+        assert_eq!(buf, data[1000..7000]);
+
+        let (at, _) = zfile.frame_extent(1).unwrap();
+        *source.held.lock() = Some(0..at);
+        assert!(!zfile.holds(&source, 1000, 6000));
+        assert!(
+            !zfile
+                .read_held(&source, 1000, &mut buf, &mut scratch)
+                .unwrap()
+        );
+        // Past the decoded end is held: the read fails at once.
+        assert!(zfile.holds(&source, data.len() as u64, 10));
+
+        *source.held.lock() = None;
+        *source.corrupt.lock() = Some(at + 1..at + 2);
+        assert!(
+            !zfile
+                .read_held(&source, 1000, &mut buf, &mut scratch)
+                .unwrap()
+        );
+        assert!(
+            source.withdrawals.lock().is_empty(),
+            "a held read withdraws nothing"
+        );
+    }
+
+    #[test]
+    fn kept_reads_equal_fresh_decodes_and_a_second_reader_reads_nothing() {
+        let data = data();
+        for zstd in [false, true] {
+            for block in [4096u32, 16_384, 65_536] {
+                let file = encode_with(&data, block, zstd);
+                let zfile = ZFile::open(file.as_slice()).unwrap();
+                let cache: Arc<dyn DecodedBlocks> = Arc::new(Kept::default());
+                let kept = KeptBlocks::new(Arc::clone(&cache), object(1), 0);
+                let first = Flaky::new(file.clone());
+                let mut scratch = ReadScratch::new();
+                let (offset, n) = (12_345u64, 100_000usize);
+                assert!(!zfile.holds_kept(
+                    &Flaky {
+                        held: Mutex::new(Some(0..0)),
+                        ..Flaky::new(Vec::new())
+                    },
+                    offset,
+                    n as u64,
+                    Some(&kept)
+                ));
+                let mut buf = vec![0u8; n];
+                zfile
+                    .read_at_kept(&first, offset, &mut buf, &mut scratch, &kept)
+                    .unwrap();
+                assert_eq!(buf, data[offset as usize..offset as usize + n]);
+                assert!(first.reads.load(Ordering::Relaxed) > 0);
+
+                let second = Flaky::new(file.clone());
+                *second.held.lock() = Some(0..0);
+                assert!(zfile.holds_kept(&second, offset, n as u64, Some(&kept)));
+                let mut again = vec![0u8; n];
+                zfile
+                    .read_at_kept(&second, offset, &mut again, &mut scratch, &kept)
+                    .unwrap();
+                assert_eq!(again, buf);
+                assert!(
+                    zfile
+                        .read_held_kept(&second, offset, &mut again, &mut scratch, Some(&kept))
+                        .unwrap()
+                );
+                assert_eq!(again, buf);
+                assert_eq!(second.reads.load(Ordering::Relaxed), 0, "{zstd} {block}");
+
+                // Another object, or the same object at another base, keeps its own blocks.
+                let other = KeptBlocks::new(Arc::clone(&cache), object(2), 0);
+                let moved = KeptBlocks::new(Arc::clone(&cache), object(1), 512);
+                assert!(!zfile.holds_kept(&second, offset, n as u64, Some(&other)));
+                assert!(!zfile.holds_kept(&second, offset, n as u64, Some(&moved)));
+            }
+        }
+    }
+
+    #[test]
+    fn a_damaged_block_is_never_kept() {
+        let data = data();
+        let file = encode_with(&data, 4096, false);
+        let zfile = ZFile::open(file.as_slice()).unwrap();
+        let mut damaged = file.clone();
+        let (at, _) = zfile.frame_extent(0).unwrap();
+        damaged[at as usize + 1] ^= 1;
+        let cache: Arc<dyn DecodedBlocks> = Arc::new(Kept::default());
+        let kept = KeptBlocks::new(Arc::clone(&cache), object(3), 0);
+        let mut buf = vec![0u8; 4096];
+        let error = zfile
+            .read_at_kept(
+                damaged.as_slice(),
+                0,
+                &mut buf,
+                &mut ReadScratch::new(),
+                &kept,
+            )
+            .unwrap_err();
+        assert_eq!(error.refusal(), Some(Refusal::BlockCrc));
+        let held = Flaky::new(Vec::new());
+        *held.held.lock() = Some(0..0);
+        assert!(!zfile.holds_kept(&held, 0, 4096, Some(&kept)));
+    }
+}

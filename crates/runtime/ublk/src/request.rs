@@ -2,6 +2,7 @@
 //! the backing that answers it. Which bytes a backing holds is its owner's business; a device
 //! only carries requests to it.
 
+use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
@@ -15,8 +16,9 @@ use agentrun_ublk_sys::abi::{
 };
 use arc_swap::ArcSwapOption;
 
-use crate::error::UnsupportedSnafu;
+use crate::error::{AbandonedSnafu, UnsupportedSnafu};
 use crate::shape::SECTOR;
+use crate::spares::SpareShard;
 
 /// Linux error numbers a request is answered with (the kernel reads them, whatever the
 /// platform this code is tested on).
@@ -34,6 +36,23 @@ pub trait BlockBacking: Send + Sync {
 
     /// Fills `buf` with the bytes at `offset`.
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), BoxError>;
+
+    /// Fills `buf` with the bytes at `offset` only if it can without waiting, on the ring thread
+    /// that took the request; answers whether it did. On `false` the bytes of `buf` are
+    /// unspecified and the read is made elsewhere. The default waits on nothing and reads
+    /// nothing.
+    fn read_now(&self, offset: u64, buf: &mut [u8]) -> Result<bool, BoxError> {
+        let _ = (offset, buf);
+        Ok(false)
+    }
+
+    /// Starts a read of `length` bytes at `offset` that waits holding no thread: the backing
+    /// answers through `done` when its bytes are ready, from whatever thread has them. The
+    /// default starts none, and the read goes to the device I/O pool.
+    fn read_detached(&self, offset: u64, length: usize, done: Detached) -> Handed {
+        let _ = (offset, length);
+        Handed::NotStarted(done)
+    }
 
     /// Writes `data` at `offset`; a read-only backing refuses.
     fn write_at(&self, offset: u64, data: &[u8]) -> Result<(), BoxError> {
@@ -94,6 +113,148 @@ impl<S: ByteSource + Send + Sync> BlockBacking for SourceBacking<S> {
             .read_exact_at(offset, buf)
             .map_err(BoxError::new)
     }
+
+    fn read_now(&self, offset: u64, buf: &mut [u8]) -> Result<bool, BoxError> {
+        self.source.read_held(offset, buf).map_err(BoxError::new)
+    }
+}
+
+/// Whether a backing started a read that waits.
+#[derive(Debug)]
+pub enum Handed {
+    /// The backing holds the read: it answers through its [`Detached`].
+    Started,
+    /// The backing started none: the read is the caller's again, with its answer channel.
+    NotStarted(Detached),
+}
+
+/// How a request handed off ended, as its answer channel carries it.
+type Answering = Box<dyn FnOnce(Vec<u8>, Answer) + Send>;
+
+/// A look at how a read handed off went, before it is answered.
+type Inspecting = Box<dyn FnOnce(&Result<(), BoxError>) + Send>;
+
+/// The answer channel of a read handed off a ring thread. Finishing it answers the read, and
+/// its ring thread commits it; one dropped unanswered (a panic in its task, a runtime shutting
+/// down) answers its read `EIO`, so no guest request stays outstanding.
+pub struct Detached {
+    answering: Option<Answering>,
+    first: Option<Inspecting>,
+    spares: Option<&'static SpareShard>,
+}
+
+impl fmt::Debug for Detached {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Detached")
+            .field("armed", &self.answering.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Detached {
+    /// A channel whose answer `answering` takes: the read's buffer and how it went.
+    pub fn new(answering: impl FnOnce(Vec<u8>, Result<(), BoxError>) + Send + 'static) -> Self {
+        Detached::answering(move |buf, answer| {
+            let read = match answer {
+                Answer::Done { .. } => Ok(()),
+                Answer::Failed { .. } | Answer::Panicked => {
+                    Err(BoxError::new(AbandonedSnafu.build()))
+                }
+            };
+            answering(buf, read);
+        })
+    }
+
+    /// A channel whose answer `answering` takes as the request's answer.
+    pub(crate) fn answering(answering: impl FnOnce(Vec<u8>, Answer) + Send + 'static) -> Self {
+        Detached {
+            answering: Some(Box::new(answering)),
+            first: None,
+            spares: None,
+        }
+    }
+
+    /// The channel lending its buffer from `spares`, its ring thread's.
+    pub(crate) fn lending(mut self, spares: &'static SpareShard) -> Self {
+        self.spares = Some(spares);
+        self
+    }
+
+    /// A buffer of `length` bytes for the read's answer, lent from its ring thread's spares; its
+    /// bytes are unspecified until the read writes them.
+    pub fn buffer(&self, length: usize) -> Vec<u8> {
+        match self.spares {
+            Some(spares) => spares.lend(length),
+            None => vec![0u8; length],
+        }
+    }
+
+    /// Answers the read: `buf` holds its bytes where `read` succeeded.
+    pub fn finish(mut self, buf: Vec<u8>, read: Result<(), BoxError>) {
+        if let Some(first) = self.first.take() {
+            first(&read);
+        }
+        let answer = match read {
+            Ok(()) => Answer::Done {
+                bytes: u32::try_from(buf.len()).unwrap_or(u32::MAX),
+            },
+            Err(_) => Answer::Failed { errno: errno::EIO },
+        };
+        if let Some(answering) = self.answering.take() {
+            answering(buf, answer);
+        }
+    }
+
+    /// Answers the read as one whose backing panicked: `EIO`, and the device's failure.
+    pub(crate) fn panicked(mut self) {
+        if let Some(answering) = self.answering.take() {
+            answering(Vec::new(), Answer::Panicked);
+        }
+    }
+
+    /// Runs `first` with how the read went before it is answered (a counting or recording
+    /// wrapper's look at a read that waits, where it is actually read).
+    pub fn inspect(mut self, first: impl FnOnce(&Result<(), BoxError>) + Send + 'static) -> Self {
+        self.first = Some(match self.first.take() {
+            Some(earlier) => Box::new(move |read: &Result<(), BoxError>| {
+                earlier(read);
+                first(read);
+            }),
+            None => Box::new(first),
+        });
+        self
+    }
+}
+
+impl Drop for Detached {
+    fn drop(&mut self) {
+        if let Some(answering) = self.answering.take() {
+            answering(Vec::new(), Answer::Failed { errno: errno::EIO });
+        }
+    }
+}
+
+/// Hands `request`, a read, to `backend`'s backing as one that waits holding no thread.
+pub fn detach(backend: &BackendSlot, request: &IoRequest, done: Detached) -> Handed {
+    let Some(bound) = backend.current() else {
+        return Handed::NotStarted(done);
+    };
+    bound
+        .backing
+        .read_detached(request.offset, request.length as usize, done)
+}
+
+/// Whether a request is a large read: more than half the device's largest transfer.
+pub fn is_large_read(desc: &UblkIoDescriptor, max_io_bytes: u32) -> bool {
+    desc.op() == UBLK_IO_OP_READ
+        && u64::from(desc.nr_sectors) * SECTOR > u64::from(max_io_bytes / 2)
+}
+
+/// Orders `items` so that every item `large` calls small comes before any large one, each group
+/// in its order.
+pub fn large_last<T>(items: &mut [T], large: impl Fn(&T) -> bool) {
+    // A stable partition: the sort is stable and keys only by the group.
+    items.sort_by_key(|item| large(item));
 }
 
 /// A device's backend, bound or fenced: a fenced device answers every request with an error and
@@ -147,6 +308,13 @@ impl BackendSlot {
     /// The backing now, held for one request.
     pub fn current(&self) -> Option<Arc<Bound>> {
         self.bound.load_full()
+    }
+}
+
+impl Bound {
+    /// The backing.
+    pub fn backing(&self) -> &dyn BlockBacking {
+        &*self.backing
     }
 }
 

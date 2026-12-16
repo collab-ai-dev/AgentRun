@@ -59,7 +59,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use agentrun_identity::BackendId;
 use parking_lot::{Condvar, Mutex};
@@ -380,6 +380,42 @@ remote_rootfs = {{ manifest_path = "{manifest}" }}
         },
         cpu = cpu_section(),
     ))
+}
+
+/// The node lines a scenario that measures against sandbox-lab's bench runs its nodes with,
+/// merged over the harness's own (`NodeSetup::extra`): the node's default stocks of VMM processes
+/// and cgroup leaves, network slots and unstarted ublk devices, as sandbox-lab's bench keeps
+/// them, and a placement queue that holds the whole burst of `restores`, so no placed create of
+/// it meets the queue's bound. The started disks stay at the harness's 8.
+pub fn own_node_lines(restores: u64) -> String {
+    format!(
+        r#"
+[pool.process]
+low_watermark = 1024
+high_watermark = 2048
+ready_leaves = 1024
+
+[pool.slot]
+low_watermark = 1024
+high_watermark = 2048
+
+[pool.ublk]
+high_watermark = 4096
+
+[pool.ublk.disk]
+low_watermark = 128
+
+[pool.ublk.memory]
+low_watermark = 128
+
+[admission]
+max_network_slots = 2048
+
+[node.placement]
+worker_queue_capacity = {queue}
+"#,
+        queue = restores.max(256),
+    )
 }
 
 /// The node file's `[cpu]` section of a run that gives every node a CPU template catalog
@@ -1215,6 +1251,8 @@ impl Drop for VmmHold {
 pub struct RealHost {
     /// The node's group under the cgroup mount.
     pub cgroup: PathBuf,
+    /// The node's system directory, under which each VMM's run directory lies.
+    pub system_dir: PathBuf,
     /// The running control process's ID (0 while none runs).
     pub control: AtomicU32,
     /// Where the debugger's output goes.
@@ -1294,6 +1332,25 @@ pub fn remove_group(cgroup: &Path) {
     remove_tree(cgroup);
 }
 
+/// How long a VMM the stock builds may stand with neither its pool marker nor an owner manifest:
+/// a build reaches its marker well within it.
+pub const BUILDING_AGE: Duration = Duration::from_secs(2);
+
+/// Whether the VMM `backend` of the node over `system_dir` runs a VM at `now`: not while its run
+/// directory keeps the stock's pool marker, nor while it holds no owner manifest and changed
+/// within [`BUILDING_AGE`].
+pub fn hosts_a_vm(system_dir: &Path, backend: BackendId, now: SystemTime) -> bool {
+    let run = agentrun_vmm_driver::jail::run_dir::RunDir::new(system_dir, backend);
+    if run.pool_marker().exists() {
+        return false;
+    }
+    if run.owner_manifest().exists() {
+        return true;
+    }
+    let changed = std::fs::metadata(run.path()).and_then(|meta| meta.modified());
+    !changed.is_ok_and(|at| now.duration_since(at).unwrap_or_default() < BUILDING_AGE)
+}
+
 /// Whether a group or any group under it holds a process.
 fn holds_procs(dir: &Path) -> bool {
     !procs(dir).is_empty()
@@ -1314,6 +1371,7 @@ impl RealHost {
     ) -> RealHost {
         RealHost {
             cgroup: group_of(node_id, system_dir),
+            system_dir: system_dir.to_path_buf(),
             control: AtomicU32::new(0),
             log: log.to_path_buf(),
             api,
@@ -1339,12 +1397,23 @@ impl RealHost {
         leaves
     }
 
-    /// The VMMs that run: the leaves that hold a process.
-    pub fn live(&self) -> Vec<BackendId> {
+    /// Every VMM process of the node, stocked ones too: the leaves that hold a process.
+    pub fn vmm_processes(&self) -> Vec<BackendId> {
         self.leaves()
             .into_iter()
             .filter(|(_, path)| !procs(path).is_empty())
             .filter_map(|(name, _)| BackendId::parse(&name).ok())
+            .collect()
+    }
+
+    /// The VMMs that run a VM: the leaves that hold a process, less the stock's. A stocked VMM's
+    /// run directory keeps its pool marker until a start claims it; a VMM the stock is still
+    /// building has neither the marker nor an owner manifest, and its directory changed within
+    /// [`BUILDING_AGE`] (a VMM a failed start left behind ages past it and is counted).
+    pub fn live(&self) -> Vec<BackendId> {
+        self.vmm_processes()
+            .into_iter()
+            .filter(|backend| hosts_a_vm(&self.system_dir, *backend, SystemTime::now()))
             .collect()
     }
 
@@ -1379,13 +1448,14 @@ impl RealHost {
         !pids.is_empty()
     }
 
-    /// `SIGKILL`s every VMM and waits at most `bound` for their leaves to empty.
+    /// `SIGKILL`s every VMM, stocked ones too so none outlives its node, and waits at most
+    /// `bound` for their leaves to empty.
     pub fn end_vmms(&self, bound: Duration) {
-        for vmm in self.live() {
+        for vmm in self.vmm_processes() {
             self.crash(vmm);
         }
         let deadline = Instant::now() + bound;
-        while Instant::now() < deadline && !self.live().is_empty() {
+        while Instant::now() < deadline && !self.vmm_processes().is_empty() {
             std::thread::sleep(Duration::from_millis(50));
         }
     }

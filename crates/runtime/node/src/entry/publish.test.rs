@@ -604,14 +604,15 @@ fn a_checkpoint_of_memory_layers_is_encoded_here_as_one_generation_over_its_line
     let plan = steps.iter().find_map(memory_plan).expect("a memory plan");
     let sealed = &plan["sealed"];
     assert_eq!(sealed["file"], crate::subsystems::MEMORY_BASE, "{plan}");
-    // The chain stands in the node's publication store, one generation owning every page, and
-    // the artifact row the order carries names it.
+    // The chain stands in the node's publication store, the empty generation then one owning
+    // the lineage's pages, and the artifact row the order carries names it.
     let chain = agentrun_identity::ChainIdentity::parse(sealed["chain"].as_str().unwrap()).unwrap();
     let store = crate::entry::maintenance::publication_store(&node.settings).unwrap();
     let encoded = agentrun_publication::memory::sealed_chain(&store, chain, artifact).unwrap();
     let document = encoded.document.document();
-    assert_eq!(document.generations.len(), 1);
-    assert_eq!(document.generations[0].owned_pages, document.total_pages());
+    assert_eq!(document.generations.len(), 2);
+    assert!(document.generations[0].is_empty_of(document.total_pages()));
+    assert!(document.generations[1].owned_pages <= document.total_pages());
     let named = steps
         .iter()
         .find_map(memory_chain)
@@ -1105,8 +1106,9 @@ fn memory_layers_over_a_served_chain_are_published_as_one_generation_over_it() {
     let store = crate::entry::maintenance::publication_store(&node.settings).unwrap();
     let encoded = agentrun_publication::memory::sealed_chain(&store, chain, artifact).unwrap();
     let generations = &encoded.document.document().generations;
-    assert_eq!(generations.len(), 2);
-    assert_eq!(generations[0], served.document().generations[0]);
+    let parents = &served.document().generations;
+    assert_eq!(generations.len(), parents.len() + 1);
+    assert_eq!(generations[..parents.len()], parents[..]);
     assert!(agentrun_publication::memory::holds_whole(&store, chain, 0).unwrap());
     let named = steps
         .iter()

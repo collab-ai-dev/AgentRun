@@ -124,3 +124,19 @@ fn a_batch_keeps_within_its_message_bound() {
     });
     assert_eq!(take_batch(&mut big).len(), 1);
 }
+
+#[test]
+fn each_joined_callers_error_names_its_own_change() {
+    let (fake, _batches) = kernel(Some(3));
+    let socket = JoinedSocket::new(fake, "the hub's tables");
+    let refused = socket
+        .apply_as(&transaction(3), "a slot's build")
+        .unwrap_err();
+    assert!(refused.to_string().contains("a slot's build"), "{refused}");
+    let refused = socket.apply(&transaction(3)).unwrap_err();
+    assert!(
+        refused.to_string().contains("the hub's tables"),
+        "{refused}"
+    );
+    socket.apply_as(&transaction(1), "a gate").unwrap();
+}

@@ -153,10 +153,13 @@ the ended row's final record with `200`, and a read of the ended sandbox answers
 
 The driver's `kill` answers `still_running` when the process outlives `SIGKILL` for the kill exit bound
 ([vmm/README.md](../vmm/README.md)), while a node's kill commits `ended` once the VMM has its signal
-([lifecycle/delete-expiry.md](../lifecycle/delete-expiry.md#kill), V21). **Reading taken**: the node's kill sends the
-signal with `end` (a signal that cannot be sent is the "kill that cannot stop the VM"), waits at most 2 s for the exit,
-and a VMM still alive then ends the run logically: the commit keeps its CPU and memory charged to the VMM, and its exit
-releases the launch and the handle.
+([lifecycle/delete-expiry.md](../lifecycle/delete-expiry.md#kill), V21). **Reading taken** (amended on issue 0124): the
+node's kill sends the signal with `end` (a signal that cannot be sent is the "kill that cannot stop the VM") and **waits
+for no exit**: it looks once, and a VMM not yet exited ends the run logically: the commit keeps its CPU and memory charged
+to the VMM, and its exit releases the launch and the handle. The node keeps the instant beside the handle of each VMM that
+outlives its `SIGKILL`, and an exit that comes more than the kill exit bound (2 s) after the signal is logged (`a killed
+VMM exited long after its SIGKILL`). The kill had waited up to 2 s for the exit, and a killed VMM's exit waits in the host
+kernel for the end of its KVM VM, which every VMM's end takes in turn: the wait bounded a burst's kills.
 
 ### The step budget of the shed before a pause
 
@@ -1406,3 +1409,44 @@ VMM runs jailed under an account of its own. Four questions were left open. **Re
   a copy of an image and never over layers or a memory device, so its captures write memory whole. A copy of the
   checkpoint's own memory file is staged with its state and shared with the VMMs' group, because a linked image keeps
   its owner's mode and the jailed VMM could not open it.
+
+## Found while pairing the jailed process stock with slots
+
+### How a jailed partition's process is paired with its slot
+
+[node/network/topology.md](../node/network/topology.md#build-adopt-and-release) has a create claim a pooled slot with its
+pooled VMM process, and [vmm/README.md](../vmm/README.md#process-pool) keeps a jailed partition where native networking
+keeps a jail stock; neither says how the two are paired. A Firecracker VMM takes its TAP queue only as a descriptor it
+inherits at its spawn, so an isolated pooled process can never serve a start with a NIC, and every such start spawned its
+VMM inline. **Reading taken** (issue 0180):
+
+- **The pairing.** The jailed partitions' refill takes a ready slot from the slot stock and spawns the process holding the
+  slot's queue at descriptor 3, in the node's empty namespace like any VMM. Such a take moves no target of the slot stock,
+  whose refill then builds its own target again: the pooled jails sit beside the stock, as the transit pool already counts
+  them. With no ready slot the partition backs off 50 ms and looks again; nothing counts as a failure. A Firecracker node
+  stocks jailed partitions only where native networking is on.
+- **The claim.** A start whose VM has a NIC (a restore, a cold boot, a disk resume) first claims a stocked process of its
+  jailed shape, before its lend, taken as any process a start takes; the network takes that process's slot as the run's,
+  and the start's lend finds it. A run that holds a slot already refuses it, and the process goes back with its slot; the
+  start then lends and spawns as before. A claim that finds no process counts the partition's miss once and raises its
+  target.
+- **The return.** A pooled process that ends with no VM (a failed build, an idle end, a start that gave it back) gives its
+  slot back to the stock as it was where no run took it. Where a run took it, the slot is the run's and goes back with the
+  run.
+- **The stop.** A slot's TAP has one queue, which the kernel attaches to one open file at a time, so the next process
+  cannot attach to a TAP a leftover VMM process still holds. The stop records the slots first, those of pooled processes
+  as stocked, then ends the VMM stock, and the next start finds every recorded TAP free.
+
+### Taking a held slot over at a restart
+
+[node/network/topology.md](../node/network/topology.md#restart) attaches to the TAP of each stocked slot again at a
+restart, and says a slot whose VMM outlived the restart holds no queue of the new process, its recycle attaching first.
+The takeover attached to every recorded slot, held ones too, and a TAP's one queue is attached to one open file at a
+time: the attach to a held slot whose adopted VMM still ran was refused, the slot dropped and its TAP left in the hub.
+**Reading taken**:
+
+- **No attach at the takeover.** A held slot's TAP is found by its name, with nothing attached; a stocked slot's queue,
+  which closed with the stopping process, is attached to again.
+- **Attached at the first need.** A held slot attaches its queue at its run's next lend or at its recycle; one with no
+  queue attached is destroyed by its TAP's index.
+- **Never stocked.** A held slot no run takes again is destroyed, never stocked, since a VMM may still hold its queue.

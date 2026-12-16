@@ -1,10 +1,13 @@
 //! Reading a disk chain: its layers, merged base first into one view, read through sources.
 
-use agentrun_artifact_format::{DiskChainDocument, Extent};
+use std::sync::Arc;
 
+use agentrun_artifact_format::{DiskChainDocument, Extent, ObjectName};
+
+use crate::decoded::{DecodedBlocks, KeptBlocks};
 use crate::error::{Refusal, Result, refuse};
 use crate::lsmt::{LSMT_SLOT, LsmtLayer, MAPPING_BYTES, SECTOR, SegmentMapping};
-use crate::source::{ByteSource, Window, read_at};
+use crate::source::{ByteSource, Window, read_at, read_held_at};
 use crate::zfile::{ReadScratch, ZFile};
 
 const ZFILE_MAGIC: &[u8; 8] = b"ZFile\0\x01\0";
@@ -17,6 +20,8 @@ pub struct OpenLayer<S> {
     payload: Extent,
     zfile: Option<ZFile>,
     lsmt: LsmtLayer,
+    /// The decoded blocks this layer's reads keep, for a layer stored as a ZFile.
+    kept: Option<KeptBlocks>,
 }
 
 impl<S: ByteSource> OpenLayer<S> {
@@ -71,7 +76,17 @@ impl<S: ByteSource> OpenLayer<S> {
             payload,
             zfile,
             lsmt,
+            kept: None,
         })
+    }
+
+    /// The layer reading through `cache`, its blocks keyed by `object`, the object its chain
+    /// document names. A layer stored whole keeps nothing.
+    pub fn with_blocks(mut self, cache: Arc<dyn DecodedBlocks>, object: ObjectName) -> Self {
+        if self.zfile.is_some() {
+            self.kept = Some(KeptBlocks::new(cache, object, self.payload.offset));
+        }
+        self
     }
 
     /// The decoded layer file's size.
@@ -119,6 +134,10 @@ impl<S: ByteSource> OpenLayer<S> {
 
     /// Reads decoded layer-file bytes at `offset`.
     pub fn read_layer(&self, offset: u64, buf: &mut [u8], scratch: &mut ReadScratch) -> Result<()> {
+        if let (Some(zfile), Some(kept)) = (&self.zfile, &self.kept) {
+            let window = Window::new(&self.source, self.payload.offset, self.payload.length);
+            return zfile.read_at_kept(&window, offset, buf, scratch, kept);
+        }
         read_decoded(
             &self.source,
             self.payload,
@@ -127,6 +146,31 @@ impl<S: ByteSource> OpenLayer<S> {
             buf,
             scratch,
         )
+    }
+
+    /// Whether a read of `length` decoded layer-file bytes at `offset` waits on nothing: the
+    /// source holds its bytes, or the blocks this layer keeps hold them. Reads no byte.
+    pub fn holds_layer(&self, offset: u64, length: u64) -> bool {
+        let window = Window::new(&self.source, self.payload.offset, self.payload.length);
+        match &self.zfile {
+            Some(zfile) => zfile.holds_kept(&window, offset, length, self.kept.as_ref()),
+            None => window.holds(offset, length),
+        }
+    }
+
+    /// Reads decoded layer-file bytes at `offset` only from bytes the source holds and blocks
+    /// this layer keeps; answers whether it did.
+    pub fn read_layer_held(
+        &self,
+        offset: u64,
+        buf: &mut [u8],
+        scratch: &mut ReadScratch,
+    ) -> Result<bool> {
+        let window = Window::new(&self.source, self.payload.offset, self.payload.length);
+        match &self.zfile {
+            Some(zfile) => zfile.read_held_kept(&window, offset, buf, scratch, self.kept.as_ref()),
+            None => read_held_at(&window, offset, buf),
+        }
     }
 }
 
@@ -202,6 +246,23 @@ impl<S: ByteSource> ChainReader<S> {
             layers.push(layer);
         }
         ChainReader::from_layers(document.virtual_size, layers)
+    }
+
+    /// [`ChainReader::open`], each ZFile layer keeping its decoded blocks in `cache`, keyed by
+    /// the object the document names.
+    pub fn open_kept(
+        document: &DiskChainDocument,
+        sources: Vec<S>,
+        cache: Arc<dyn DecodedBlocks>,
+    ) -> Result<Self> {
+        let mut reader = ChainReader::open(document, sources)?;
+        let layers = std::mem::take(&mut reader.layers);
+        reader.layers = layers
+            .into_iter()
+            .zip(&document.lowers)
+            .map(|(layer, described)| layer.with_blocks(Arc::clone(&cache), described.name))
+            .collect();
+        Ok(reader)
     }
 
     /// Opens a chain of open layers, base first, for a disk of `virtual_size` bytes.
@@ -341,6 +402,91 @@ impl<S: ByteSource> ChainReader<S> {
             }
         }
         Ok(())
+    }
+}
+
+impl<S: ByteSource> ChainReader<S> {
+    /// Whether a read of `length` bytes of the disk at `offset` waits on nothing: every piece
+    /// reads as zero, or its layer holds it. Reads no byte. A range past the disk is held: its
+    /// read fails at once.
+    pub fn holds(&self, offset: u64, length: u64) -> bool {
+        let Some(end) = offset
+            .checked_add(length)
+            .filter(|&end| end <= self.virtual_size)
+        else {
+            return true;
+        };
+        let mut i = self.view.partition_point(|m| m.end() * SECTOR <= offset);
+        while let Some(m) = self.view.get(i).filter(|m| m.offset() * SECTOR < end) {
+            let lo = offset.max(m.offset() * SECTOR);
+            let hi = end.min(m.end() * SECTOR);
+            if !m.zeroed() {
+                let media = m.media_offset() * SECTOR + (lo - m.offset() * SECTOR);
+                let held = self
+                    .layers
+                    .get(usize::from(m.tag()))
+                    .is_none_or(|layer| layer.holds_layer(media, hi - lo));
+                if !held {
+                    return false;
+                }
+            }
+            i += 1;
+        }
+        true
+    }
+
+    /// Reads the disk's bytes at `offset` only from what its layers hold; answers whether it
+    /// did. On `false` the bytes of `buf` are unspecified.
+    pub fn read_held(
+        &self,
+        offset: u64,
+        buf: &mut [u8],
+        scratch: &mut ReadScratch,
+    ) -> Result<bool> {
+        let end = offset
+            .checked_add(buf.len() as u64)
+            .filter(|&end| end <= self.virtual_size);
+        let Some(end) = end else {
+            return refuse("a disk chain", Refusal::Range, "a read past the disk");
+        };
+        let mut pos = offset;
+        let mut i = self.view.partition_point(|m| m.end() * SECTOR <= pos);
+        while pos < end {
+            let at = (pos - offset) as usize;
+            match self.view.get(i) {
+                Some(m) if m.offset() * SECTOR <= pos => {
+                    let stop = end.min(m.end() * SECTOR);
+                    let n = (stop - pos) as usize;
+                    let out = buf.get_mut(at..at + n).unwrap_or_default();
+                    if m.zeroed() {
+                        out.fill(0);
+                    } else {
+                        let media = m.media_offset() * SECTOR + (pos - m.offset() * SECTOR);
+                        let Some(layer) = self.layers.get(usize::from(m.tag())) else {
+                            return refuse(
+                                "a disk chain",
+                                Refusal::Layout,
+                                "a mapping of no layer",
+                            );
+                        };
+                        if !layer.read_layer_held(media, out, scratch)? {
+                            return Ok(false);
+                        }
+                    }
+                    pos = stop;
+                    if stop == m.end() * SECTOR {
+                        i += 1;
+                    }
+                }
+                next => {
+                    let stop = next.map_or(end, |m| end.min(m.offset() * SECTOR));
+                    let n = (stop - pos) as usize;
+                    buf.get_mut(at..at + n).unwrap_or_default().fill(0);
+                    pos = stop;
+                }
+            }
+        }
+        Ok(true)
     }
 }
 

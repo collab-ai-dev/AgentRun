@@ -91,6 +91,12 @@ impl<S: BatchSender> JoinedSocket<S> {
 
     /// Applies one transaction, joined with whatever waits for the socket.
     pub fn apply(&self, transaction: &Transaction) -> Result<()> {
+        self.apply_as(transaction, self.what)
+    }
+
+    /// [`Self::apply`], its error naming `what` (the caller's change) in place of the socket's
+    /// ruleset.
+    pub fn apply_as(&self, transaction: &Transaction, what: &'static str) -> Result<()> {
         let messages = transaction.encode();
         if messages.is_empty() {
             return Ok(());
@@ -104,7 +110,7 @@ impl<S: BatchSender> JoinedSocket<S> {
         });
         loop {
             if let Some(outcome) = queue.results.remove(&id) {
-                return self.answer(outcome);
+                return answer(outcome, what);
             }
             if !queue.leading || queue.lead_next == Some(id) {
                 queue.leading = true;
@@ -128,7 +134,7 @@ impl<S: BatchSender> JoinedSocket<S> {
                     queue.leading = true;
                 }
                 self.wake.notify_all();
-                return self.answer(outcome);
+                return answer(outcome, what);
             }
             self.wake.notify_all();
         }
@@ -160,12 +166,12 @@ impl<S: BatchSender> JoinedSocket<S> {
                 .collect(),
         }
     }
+}
 
-    fn answer(&self, outcome: Outcome) -> Result<()> {
-        match outcome {
-            Outcome::Applied => Ok(()),
-            Outcome::Failed(error) => Err(batch_error(self.what, error)),
-        }
+fn answer(outcome: Outcome, what: &'static str) -> Result<()> {
+    match outcome {
+        Outcome::Applied => Ok(()),
+        Outcome::Failed(error) => Err(batch_error(what, error)),
     }
 }
 

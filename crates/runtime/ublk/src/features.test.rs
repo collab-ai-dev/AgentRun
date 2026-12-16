@@ -89,3 +89,14 @@ fn queues_need_user_copy() {
     let caps = DeviceCapabilities::from_host(&host(Setting::Auto), UBLK_F_USER_RECOVERY);
     assert!(caps.check_serves().is_err());
 }
+
+#[test]
+fn a_device_adds_alike_where_its_compared_bits_are_the_process_s_own() {
+    let caps = DeviceCapabilities::from_host(&host(Setting::Auto), WORD);
+    let own = caps.add_flags();
+    assert!(caps.adds_alike(own));
+    // A bit the process does not compare (the kernel's own) changes nothing.
+    assert!(caps.adds_alike(own | UBLK_F_UPDATE_SIZE));
+    assert!(!caps.adds_alike(own & !UBLK_F_USER_COPY));
+    assert!(!caps.adds_alike(own & !UBLK_F_USER_RECOVERY_REISSUE));
+}

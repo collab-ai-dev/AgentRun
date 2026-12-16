@@ -874,6 +874,49 @@ fn a_served_closure_restores_over_the_remote_process_devices() {
 }
 
 #[test]
+fn a_served_restore_sends_its_memory_open_before_its_disks_and_reads_the_answer_after() {
+    let node = FakeNode::served();
+    let (remote, disk, _) = published_served(&node);
+    let id = sandbox();
+    node.engine()
+        .create_from_published(remote_request(&node, id, &remote), remote, vec![disk])
+        .unwrap();
+    // The remote process opens the memory device while the disks are laid out, on the
+    // layout's own thread: no thread is made for the open.
+    assert_eq!(
+        *node.backings.events.lock(),
+        ["memory sent", "root opened", "memory answered"]
+    );
+}
+
+#[test]
+fn a_restore_whose_disks_fail_reads_its_sent_memory_open_and_closes_the_backing() {
+    let node = FakeNode::served();
+    let (remote, disk, _) = published_served(&node);
+    node.backings.refuse_roots.store(true, Ordering::SeqCst);
+    let id = sandbox();
+    node.engine()
+        .create_from_published(remote_request(&node, id, &remote), remote, vec![disk])
+        .unwrap_err();
+    assert_eq!(
+        *node.backings.events.lock(),
+        ["memory sent", "root opened", "memory answered"]
+    );
+    // The answer read, the device the remote process opened is closed with the failed run.
+    assert_eq!(node.backings.memory.lock().len(), 1);
+    assert!(
+        node.backings
+            .closed
+            .lock()
+            .iter()
+            .any(|(kind, _, _)| *kind == BackingKind::Memory),
+        "{:?}",
+        node.backings.closed.lock()
+    );
+    assert!(!node.host.calls().contains(&"restore over a memory device"));
+}
+
+#[test]
 fn a_serving_node_lays_out_the_disk_of_a_start_that_allows_no_served_root() {
     let node = FakeNode::served();
     let (remote, disk, drive) = published_served(&node);

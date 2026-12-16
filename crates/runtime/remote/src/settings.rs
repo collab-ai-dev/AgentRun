@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use agentrun_node_config::RemoteSection;
+use agentrun_remote_reads::{EngineSettings, FloorRules, SchedulerSettings};
 use agentrun_ublk::DeviceShape;
 
 use crate::bound::BoundSettings;
@@ -35,10 +36,51 @@ pub struct ProcessSettings {
     /// The hydration store's directories; empty is `hydrated/` in each data directory, which
     /// the caller resolves.
     pub hydration_dirs: Vec<PathBuf>,
+    /// Whether a fill checks a whole object against its digest (`hydration.verify_digest`).
+    pub verify_digest: bool,
     /// `capacity.disk.refuse_above`, in percent.
     pub refuse_above_percent: u64,
     /// `capacity.disk.usage_refresh_secs`.
     pub measure_every: Duration,
+    /// Where the process serves `GET /metrics` (`remote.metrics_listen`).
+    pub metrics_listen: SocketAddr,
+    /// The read engine's settings: the `[remote]` floors, ceiling and budgets.
+    pub engine: EngineSettings,
+    /// Whether the startup floor follows the origin (`remote.startup_floor_follows`).
+    pub floor_follows: bool,
+}
+
+/// The read engine's settings of `remote`: each floor 0 is its default (startup 8, fill and
+/// publish 1), the startup floor's rules are the node file's, and the window budget is in MiB.
+pub fn engine_settings(remote: &agentrun_node_config::RemoteSettings) -> EngineSettings {
+    let defaults = SchedulerSettings::default();
+    let floor = |value: u32, default: usize| match value {
+        0 => default,
+        value => narrow(u64::from(value), default),
+    };
+    let scheduler = SchedulerSettings {
+        demand_ceiling: narrow(u64::from(remote.demand_ceiling), defaults.demand_ceiling),
+        background_budget: narrow(
+            u64::from(remote.background_budget),
+            defaults.background_budget,
+        ),
+        startup_floor: floor(remote.startup_floor, defaults.startup_floor),
+        fill_floor: floor(remote.fill_floor, defaults.fill_floor),
+        publish_floor: floor(remote.publish_floor, defaults.publish_floor),
+        floor_rules: FloorRules {
+            window: Duration::from_millis(remote.floor_window_ms.max(1)),
+            hold: Duration::from_millis(remote.floor_hold_ms),
+            raise_percent: remote.floor_raise_percent,
+            queue_percent: remote.floor_queue_percent,
+            cut_percent: remote.floor_cut_percent,
+        },
+        ..defaults
+    };
+    EngineSettings {
+        scheduler,
+        window_budget: remote.window_budget_mib.saturating_mul(1 << 20),
+        ..EngineSettings::default()
+    }
 }
 
 fn narrow<T: TryFrom<u64>>(value: u64, fallback: T) -> T {
@@ -54,6 +96,8 @@ impl ProcessSettings {
         let device = block.device;
         let bounds = BoundSettings {
             device_ring_threads: u64::from(remote.device_ring_threads),
+            device_io_threads: u64::from(remote.device_io_threads),
+            device_read_threads: u64::from(remote.device_read_threads),
             peer_serves: u64::from(provider.limits.max_requests),
             device_queues: u64::from(device.queues),
             max_vcpus,
@@ -98,6 +142,7 @@ impl ProcessSettings {
                     u64::from(block.lower_device.max_devices),
                     crate::driver::MAX_IMAGE_DEVICES,
                 ),
+                memory_read_ahead_kib: remote.memory_read_ahead_kib,
             },
             provider_enabled: provider.enabled,
             provider_bind: provider.bind_addr,
@@ -114,6 +159,10 @@ impl ProcessSettings {
                 ..ProviderSettings::default()
             },
             hydration_dirs: section.hydration.dirs.clone(),
+            engine: engine_settings(remote),
+            floor_follows: remote.startup_floor_follows,
+            verify_digest: section.hydration.verify_digest,
+            metrics_listen: remote.metrics_listen,
             refuse_above_percent: (refuse_above * 100.0).round() as u64,
             measure_every: Duration::from_secs(section.capacity.disk.usage_refresh_secs.max(1)),
         }

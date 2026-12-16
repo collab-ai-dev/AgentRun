@@ -80,7 +80,7 @@ and lost, so that nobody tries it again without new evidence.
 | vCPU threads move themselves into a prepared cgroup through a descriptor, off the cgroup lock | [vmm/firecracker.md](../vmm/firecracker.md) | M-324 |
 | The vCPU ID limit: no 128 KiB table allocation at the first vCPU | [vmm/firecracker.md](../vmm/firecracker.md) | M-322 |
 | A VMM's cgroup leaf at ten times a vCPU's weight until its guest answers | [vmm/jail.md](../vmm/jail.md) | M-311 |
-| A restore with no bucket on either side sends no limiter request | [vmm/jail.md](../vmm/jail.md) | goal |
+| A restore sends no limiter request for a bucket the checkpoint already has, nor where neither side has one: a template's start sends none | [vmm/jail.md](../vmm/jail.md#limits) | goal |
 | One start bound and placement workers sized to the CPUs (32 to 256) | [node/control-process.md](../node/control-process.md), [node/admission-and-capacity.md](../node/admission-and-capacity.md) | M-287, M-288, M-290 |
 | The control process's descriptor table sized at start | [node/control-process.md](../node/control-process.md) | M-289 |
 | `nopvspin`: native queued spinlocks in every guest | [guest/boot-contract.md](../guest/boot-contract.md) | M-293 |

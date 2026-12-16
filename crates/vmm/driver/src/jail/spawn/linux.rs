@@ -14,10 +14,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 
-use agentrun_vmm_driver::jail::ruleset::RulesetPlan;
-
-use super::Spawned;
-use super::plan::SpawnPlan;
+use super::{SpawnPlan, Spawned};
+use crate::jail::ruleset::RulesetPlan;
 
 const CLONE_VM: u64 = 0x0000_0100;
 const CLONE_FILES: u64 = 0x0000_0400;
@@ -156,20 +154,31 @@ fn open(path: &Path, flags: c_int) -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-/// A Landlock ruleset of a plan, created and filled in the parent; the child only restricts
-/// itself to it.
-fn landlock_ruleset(plan: &RulesetPlan) -> io::Result<OwnedFd> {
-    #[repr(C)]
-    struct RulesetAttr {
-        handled_access_fs: u64,
-        handled_access_net: u64,
-        scoped: u64,
+#[repr(C)]
+struct RulesetAttr {
+    handled_access_fs: u64,
+    handled_access_net: u64,
+    scoped: u64,
+}
+
+#[repr(C, packed)]
+struct PathBeneath {
+    allowed_access: u64,
+    parent_fd: i32,
+}
+
+/// The size of the ruleset attribute an ABI knows: the network field from ABI 4, the scopes
+/// from ABI 6.
+fn attr_size(abi: u32) -> usize {
+    match abi {
+        0..=3 => 8,
+        4 | 5 => 16,
+        _ => 24,
     }
-    #[repr(C, packed)]
-    struct PathBeneath {
-        allowed_access: u64,
-        parent_fd: i32,
-    }
+}
+
+/// The kernel's Landlock ABI.
+pub fn landlock_abi() -> io::Result<u32> {
     #[allow(unsafe_code)]
     // SAFETY: the version query passes no attribute and asks for the ABI number only.
     let abi = unsafe {
@@ -183,7 +192,14 @@ fn landlock_ruleset(plan: &RulesetPlan) -> io::Result<OwnedFd> {
     if abi < 0 {
         return Err(io::Error::last_os_error());
     }
-    if abi < c_long::from(plan.abi) {
+    u32::try_from(abi).map_err(|_| io::Error::from(io::ErrorKind::InvalidData))
+}
+
+/// A Landlock ruleset of a plan, created and filled in the parent; the child only restricts
+/// itself to it.
+fn landlock_ruleset(plan: &RulesetPlan) -> io::Result<OwnedFd> {
+    let abi = landlock_abi()?;
+    if abi < plan.abi {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             format!(
@@ -197,14 +213,15 @@ fn landlock_ruleset(plan: &RulesetPlan) -> io::Result<OwnedFd> {
         handled_access_net: 0,
         scoped: plan.scoped,
     };
+    let size = attr_size(plan.abi);
     #[allow(unsafe_code)]
-    // SAFETY: `attr` is a live `struct landlock_ruleset_attr` of the size passed; the kernel
-    // reads it and returns a new descriptor or -1.
+    // SAFETY: `attr` is a live `struct landlock_ruleset_attr` at least `size` bytes long; the
+    // kernel reads `size` bytes of it and returns a new descriptor or -1.
     let fd = unsafe {
         libc::syscall(
             libc::SYS_landlock_create_ruleset,
             &attr as *const RulesetAttr as c_long,
-            std::mem::size_of::<RulesetAttr>() as c_long,
+            size as c_long,
             0 as c_long,
         )
     };
@@ -610,3 +627,7 @@ fn restore_signals(old: &libc::sigset_t) {
         libc::pthread_sigmask(libc::SIG_SETMASK, old, std::ptr::null_mut());
     }
 }
+
+#[cfg(test)]
+#[path = "linux.test.rs"]
+mod tests;

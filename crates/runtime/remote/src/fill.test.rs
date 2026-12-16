@@ -304,3 +304,104 @@ async fn a_fill_s_first_read_of_a_manifest_no_peer_holds_is_an_interest() {
     assert_eq!(interests[0].digest, manifest);
     assert_eq!(interests[0].tenant, Some(tenant()));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fill_waits_for_the_restores_settling_its_object_before_it_fetches() {
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = payload(1 << 20, 9);
+    let source = MemorySource::with([(content(&bytes), bytes.clone())]);
+    let engine = Engine::new(EngineSettings::default());
+    let cache: Arc<dyn ChunkStore> =
+        Arc::new(SparseCache::new(&dir.path().join("sparse")).unwrap());
+    let fills = Fills::new(
+        Arc::new(StoreDirs::new(vec![dir.path().join("hydrated")], 95)),
+        None,
+        FillSources {
+            engine: Arc::clone(&engine),
+            cache: Some(cache),
+            sources: vec![Arc::clone(&source) as Arc<dyn RemoteSource>],
+            peers: None,
+        },
+        FillSettings {
+            verify_digest: true,
+            background_peer_first: false,
+        },
+        Handle::current(),
+    );
+    // A restore still settles the object.
+    let hold = engine.settling().hold([content(&bytes)]);
+    let object = object_of(&bytes, Vec::new());
+    let filling = tokio::spawn(async move {
+        fills
+            .fill(
+                job("rootfs-settling", JobKind::Rootfs, vec![object]),
+                FillTarget::Hydration,
+            )
+            .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(!filling.is_finished());
+    assert_eq!(
+        source.fetches.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the fill fetched before its object settled"
+    );
+    drop(hold);
+    let outcome = filling.await.unwrap().unwrap();
+    assert_eq!(outcome.objects[0].fate, Fate::Filled);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_entry_is_copied_whole_and_a_chunk_that_fails_is_fetched_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = payload((3 << 20) + 4321, 5);
+    let source = MemorySource::with([(content(&bytes), bytes.clone())]);
+    let fills = fills(dir.path(), Arc::clone(&source), true);
+    let object = object_of(&bytes, Vec::new());
+    let stored = dir
+        .path()
+        .join("hydrated")
+        .join(content(&bytes).to_string());
+    let fill = |key: &'static str| {
+        let (fills, object) = (Arc::clone(&fills), object.clone());
+        async move {
+            fills
+                .fill(
+                    job(key, JobKind::Rootfs, vec![object]),
+                    FillTarget::Hydration,
+                )
+                .await
+                .unwrap()
+                .objects[0]
+                .fate
+                .clone()
+        }
+    };
+    // The first fill gathers the object into the sparse cache, then copies the entry whole.
+    assert_eq!(fill("rootfs-whole-1").await, Fate::Filled);
+    assert_eq!(std::fs::read(&stored).unwrap(), bytes);
+    let fetched = source.fetches.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(fetched > 0);
+    // The node holds the whole entry: a second fill fetches nothing.
+    std::fs::remove_file(&stored).unwrap();
+    assert_eq!(fill("rootfs-whole-2").await, Fate::Filled);
+    assert_eq!(std::fs::read(&stored).unwrap(), bytes);
+    assert_eq!(
+        source.fetches.load(std::sync::atomic::Ordering::SeqCst),
+        fetched,
+        "a held entry is copied, not fetched"
+    );
+    // A byte turned in the entry fails its chunk: it is cleared and fetched again.
+    let entry = SparseCache::new(&dir.path().join("sparse"))
+        .unwrap()
+        .entry_dir(&content(&bytes));
+    let data = std::fs::OpenOptions::new()
+        .write(true)
+        .open(entry.join("data"))
+        .unwrap();
+    std::os::unix::fs::FileExt::write_all_at(&data, &[bytes[100_000] ^ 0xff], 100_000).unwrap();
+    std::fs::remove_file(&stored).unwrap();
+    assert_eq!(fill("rootfs-whole-3").await, Fate::Filled);
+    assert_eq!(std::fs::read(&stored).unwrap(), bytes);
+    assert!(source.fetches.load(std::sync::atomic::Ordering::SeqCst) > fetched);
+}

@@ -15,6 +15,8 @@
 //! - [`shed`]: the shed of a booted guest's free pages: a wait until the VMM's anonymous memory
 //!   holds.
 //! - [`manifest`]: the checkpoint's `sandbox-manifest.json`.
+//! - [`tun_fds`]: the TAP queues a VMM holds, found among its descriptors linked to the TUN
+//!   device and copied through its pidfd.
 //! - [`features`]: a binary qualified by its feature list.
 //! - [`cpu_profile`]: what the host's KVM offers a guest ([`cpu_profile::HostCpu`]), and each
 //!   qualified CPU template rendered against it as a profile file a create or restore names.
@@ -24,6 +26,8 @@
 //! - [`advice`]: the memory read advice of a burst of restores, and the driver's metrics.
 //! - [`resize_proof`]: the start-up proofs of a resize: the vCPU resize's facts, found with no
 //!   VM, and the memory resize proof ([`MemoryAnswer`]), which boots one.
+//! - [`pmem_proof`]: the pmem (DAX) start-up proof, which decides whether a template's overlay
+//!   lowers are pmem devices mounted with DAX.
 
 #![deny(unsafe_code)]
 
@@ -41,12 +45,14 @@ mod kvm_vm;
 pub mod linux;
 pub mod manifest;
 mod ops;
+pub mod pmem_proof;
 pub mod resize_proof;
 pub mod restore;
 pub mod rounds;
 pub mod shed;
 pub mod spawn;
 pub mod translate;
+pub mod tun_fds;
 mod vm;
 
 pub use api::model::ThreadsAhead;

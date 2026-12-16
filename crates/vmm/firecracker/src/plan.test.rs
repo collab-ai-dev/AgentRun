@@ -338,3 +338,22 @@ fn reconnect_writes_only_the_limiters_either_side_has() {
         Some(crate::api::model::RateLimiter::EMPTY)
     );
 }
+
+#[test]
+fn a_restore_at_the_checkpoints_limits_writes_no_limiter_and_a_live_change_writes_them() {
+    let mut spec = networked_spec("/d").unwrap();
+    let rate = TokenRate::new(Some(10), None, 1).unwrap();
+    spec.limits = SandboxLimits::new(Some(rate), Some(rate));
+    let limits = spec.limits;
+    let description = VmDescription::new(spec).unwrap();
+    assert!(reconnect_calls(&description, &limits).is_empty());
+    let live: Vec<String> = limiter_calls(&description, &limits, &limits)
+        .iter()
+        .map(ApiCall::path)
+        .collect();
+    assert!(live.contains(&"/drives/d1".to_string()), "{live:?}");
+    assert!(
+        live.contains(&"/network-interfaces/eth0".to_string()),
+        "{live:?}"
+    );
+}

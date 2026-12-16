@@ -291,6 +291,10 @@ fn hydration_dirs_are_absolute_and_publication_runs_jobs() {
     let default = HydrationSettings::default();
     assert!(default.automatic);
     assert_eq!(default.max_fills, 8);
+    assert!(
+        !default.verify_digest,
+        "a fill checks its chunks, not the whole object"
+    );
     let publication = PublicationSettings {
         concurrent_jobs: 0,
         retry_after_secs: 0,

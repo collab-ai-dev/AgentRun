@@ -1,6 +1,71 @@
-//! The device families the remote process exports.
+//! The device families the remote process exports: its device stock, and the read path of its
+//! ring threads and its device I/O pool.
+//!
+//! The read families are sharded over 64 copies: a read's counts are two relaxed adds and no
+//! lock, whichever ring thread or pool thread serves it.
 
-use agentrun_metrics::{Collection, Counter, Gauge};
+use std::time::Duration;
+
+use agentrun_metrics::{Collection, Counter, Gauge, LabelSet, ShardedCounter, ShardedHistogram};
+
+/// The copies each read family keeps.
+const SHARDS: usize = 64;
+
+/// The waits for a place in the device I/O pool a bucket closes at: 50 µs, 200 µs, 1 ms, 5 ms
+/// and 20 ms.
+const POOL_WAIT_EDGES: [f64; 5] = [0.000_05, 0.000_2, 0.001, 0.005, 0.02];
+
+/// Where a device read was answered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
+#[label(name = "path")]
+pub enum ReadPath {
+    /// On the ring thread, from bytes the node held.
+    Ring,
+    /// Tried on the ring thread, then handed to the device I/O pool.
+    RingThenPool,
+    /// Handed to the pool without a try.
+    Pool,
+    /// Tried on the ring thread, then handed to the backing as a read that holds no thread.
+    RingThenDetached,
+    /// Handed off without a try.
+    Detached,
+}
+
+/// A step of a read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
+#[label(name = "step")]
+pub enum ReadStep {
+    /// Tried on the ring thread.
+    Ring,
+    /// Waiting for a place in the device I/O pool.
+    Pool,
+    /// From the answer's arrival to the ring thread taking it.
+    Back,
+    /// Copying the answer out and committing it.
+    Commit,
+}
+
+/// A thread that serves device reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
+#[label(name = "kind")]
+pub enum ThreadKind {
+    /// A ring thread.
+    Ring,
+    /// A thread of the device I/O pool.
+    Pool,
+}
+
+/// The kind of device a stocked shape serves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
+#[label(name = "shape")]
+pub enum StockShape {
+    /// The memory devices' shape (and the disks' where the two are one).
+    Memory,
+    /// The disks' shape.
+    Disk,
+    /// Another shape a start asked for.
+    Other,
+}
 
 /// The devices' metrics; the remote process registers [`METRICS`] in its registry.
 #[derive(Collection)]
@@ -12,6 +77,10 @@ pub struct UblkMetrics {
     device_stock_misses_total: Counter,
     /// Refill adds that failed.
     device_stock_refill_failures_total: Counter,
+    /// Stocked devices, by the kind their shape serves.
+    device_stock_available: Gauge<StockShape, { StockShape::CARDINALITY }>,
+    /// The stock's targets, by the kind their shape serves.
+    device_stock_target: Gauge<StockShape, { StockShape::CARDINALITY }>,
     /// `START_DEV`s asked again after `ENOMEM`.
     ublk_start_enomem_retries_total: Counter,
     /// The host's ublk devices at the last count.
@@ -20,6 +89,21 @@ pub struct UblkMetrics {
     ublk_host_device_limit: Gauge,
     /// The devices this process holds.
     ublk_devices_held: Gauge,
+    /// Device reads, by where each was answered.
+    ublk_reads_total: ShardedCounter<SHARDS, ReadPath, { ReadPath::CARDINALITY }>,
+    /// Each pooled read's wait for a place in the device I/O pool.
+    #[metric(buckets = POOL_WAIT_EDGES)]
+    ublk_read_pool_wait_seconds: ShardedHistogram<SHARDS, 5>,
+    /// The time reads spent in each step.
+    ublk_read_step_seconds_total: ShardedCounter<SHARDS, ReadStep, { ReadStep::CARDINALITY }>,
+    /// The reads that took each step.
+    ublk_read_steps_total: ShardedCounter<SHARDS, ReadStep, { ReadStep::CARDINALITY }>,
+    /// The threads of each kind this process runs.
+    ublk_threads: Gauge<ThreadKind, { ThreadKind::CARDINALITY }>,
+    /// The time those threads spent serving.
+    ublk_busy_seconds_total: ShardedCounter<SHARDS, ThreadKind, { ThreadKind::CARDINALITY }>,
+    /// Reads handed to the device I/O pool and not yet taken.
+    ublk_pool_queued_tasks: Gauge,
 }
 
 impl std::fmt::Debug for UblkMetrics {
@@ -46,6 +130,22 @@ impl UblkMetrics {
         self.device_stock_refill_failures_total.inc();
     }
 
+    /// Sets the stock of the shapes of `shape`'s kind: `available` devices against `target`.
+    pub fn stock_level(&self, shape: StockShape, available: u32, target: u32) {
+        self.device_stock_available
+            .with(shape)
+            .set(i64::from(available));
+        self.device_stock_target.with(shape).set(i64::from(target));
+    }
+
+    /// The stock of `shape`'s kind as last set: available and target.
+    pub fn stock_of(&self, shape: StockShape) -> (i64, i64) {
+        (
+            self.device_stock_available.get(shape),
+            self.device_stock_target.get(shape),
+        )
+    }
+
     /// Counts `START_DEV`s asked again.
     pub fn enomem_retries(&self, retries: u32) {
         self.ublk_start_enomem_retries_total.add(u64::from(retries));
@@ -65,6 +165,61 @@ impl UblkMetrics {
     /// Takes that found a stocked device, since the process started.
     pub fn hits(&self) -> u64 {
         self.device_stock_hits_total.value()
+    }
+
+    /// Counts a read answered by `path`.
+    pub fn read(&self, path: ReadPath) {
+        self.ublk_reads_total.with(path).inc();
+    }
+
+    /// Counts `spent` in `step` by one read.
+    pub fn read_step(&self, step: ReadStep, spent: Duration) {
+        self.ublk_read_steps_total.with(step).inc();
+        self.ublk_read_step_seconds_total
+            .with(step)
+            .add_duration(spent);
+    }
+
+    /// Records a pooled read's wait for its place, which is also its pool step.
+    pub fn pool_wait(&self, waited: Duration) {
+        self.ublk_read_pool_wait_seconds.observe_duration(waited);
+        self.read_step(ReadStep::Pool, waited);
+    }
+
+    /// Records the threads of `kind` this process runs.
+    pub fn threads(&self, kind: ThreadKind, threads: u64) {
+        self.ublk_threads
+            .with(kind)
+            .set(i64::try_from(threads).unwrap_or(i64::MAX));
+    }
+
+    /// Counts `spent` serving by a thread of `kind`.
+    pub fn busy(&self, kind: ThreadKind, spent: Duration) {
+        self.ublk_busy_seconds_total.with(kind).add_duration(spent);
+    }
+
+    /// Records the reads the pool holds unanswered.
+    pub fn pool_queued(&self, tasks: u64) {
+        self.ublk_pool_queued_tasks
+            .set(i64::try_from(tasks).unwrap_or(i64::MAX));
+    }
+
+    /// Reads answered by `path`, since the process started.
+    pub fn reads_of(&self, path: ReadPath) -> u64 {
+        self.ublk_reads_total.get(path)
+    }
+
+    /// Reads that took `step`, and the nanoseconds they spent in it.
+    pub fn steps_of(&self, step: ReadStep) -> (u64, u64) {
+        (
+            self.ublk_read_steps_total.get(step),
+            self.ublk_read_step_seconds_total.get(step),
+        )
+    }
+
+    /// The nanoseconds threads of `kind` spent serving.
+    pub fn busy_of(&self, kind: ThreadKind) -> u64 {
+        self.ublk_busy_seconds_total.get(kind)
     }
 }
 

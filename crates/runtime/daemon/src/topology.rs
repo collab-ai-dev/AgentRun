@@ -143,6 +143,12 @@ impl SlotTopology {
             None => false,
         }
     }
+
+    /// Whether the net plane holds the facts of the slot of `sandbox`: a slot the takeover and
+    /// recovery know, against one they must find again.
+    pub fn slot_known(&self, sandbox: &SandboxId) -> bool {
+        self.net.slot_known(sandbox)
+    }
 }
 
 #[cfg(test)]

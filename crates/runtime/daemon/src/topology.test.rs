@@ -72,7 +72,12 @@ fn a_bound_slot_completes_the_admit_with_its_hub_tap_listeners_and_gateway() {
         transit_v6: None,
     };
     let tap = topology.names().sandbox_tap(&sandbox(), 3);
+    assert!(!topology.slot_known(&sandbox()));
     assert!(topology.slot_bound(sandbox(), &tap, &slot));
+    assert!(
+        topology.slot_known(&sandbox()),
+        "the plane holds the slot's facts"
+    );
     let sent = link.0.lock().clone();
     let Some(wire::to_net::Message::Admit(admit)) = sent.last().and_then(|m| m.message.clone())
     else {

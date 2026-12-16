@@ -46,11 +46,13 @@ fn a_seed_reads_back_as_its_image() {
         let store = PublicationStore::open(&root.path().join("published")).unwrap();
         let memory = seed(&checkpoint, &store, compression).unwrap();
         let document = memory.document.document();
-        assert_eq!(document.generations.len(), 1);
-        let generation = &document.generations[0];
-        assert_eq!(generation.owned_pages, PAGES);
-        // Four pages hold data; the page written with zeros reads as zero.
-        assert_eq!(generation.zero_pages, PAGES - 4);
+        // The empty generation of its length, then one over the image's data extents.
+        assert_eq!(document.generations.len(), 2);
+        assert!(document.generations[0].is_empty_of(PAGES));
+        let generation = &document.generations[1];
+        assert!(generation.owned_pages <= PAGES);
+        // Four pages hold data; a page written with zeros is owned as zero.
+        assert_eq!(generation.owned_pages - generation.zero_pages, 4);
         match (&generation.data, compression) {
             (GenerationData::Zfile { index, codec, .. }, Compression::Lz4) => {
                 assert_eq!(index.size, 1024 + 4);
@@ -77,11 +79,12 @@ fn a_seed_reads_back_as_its_image() {
             fs::read(store.object_path(&memory.document_object.name)).unwrap(),
             memory.document.bytes()
         );
+        // The empty generation's one bitmap, then the data generation's two and its index.
         let bundled = memory.bitmaps_and_indexes();
         let expected = if compression != Compression::None {
-            3
+            4
         } else {
-            2
+            3
         };
         assert_eq!(bundled.len(), expected);
     }
@@ -280,9 +283,11 @@ fn a_lineage_reads_back_as_its_layers_over_their_base() {
         let disk = crate::testkit::DISK;
         let memory = lineage(&checkpoint, &store, disk, compression).unwrap();
         let document = memory.document.document();
-        // One generation, owning every page: what each page reads as through the layers.
-        assert_eq!(document.generations.len(), 1);
-        assert_eq!(document.generations[0].owned_pages, disk / PAGE);
+        // The empty generation, then one owning what each page the base holds data in or a
+        // layer owns reads as through the layers.
+        assert_eq!(document.generations.len(), 2);
+        assert!(document.generations[0].is_empty_of(disk / PAGE));
+        assert!(document.generations[1].owned_pages <= disk / PAGE);
         assert_eq!(
             read_memory(document, &from_store(&store)),
             checkpoint.disk_bytes()
@@ -400,10 +405,10 @@ fn layers_over_a_served_chain_are_one_generation_over_it() {
     let subject = artifact();
     let memory = layers_over(root.path(), &store, parent.identity(), disk, subject).unwrap();
     let document = memory.document.document();
-    // The parent's generation, then one owning the four pages the layers own.
-    assert_eq!(document.generations.len(), 2);
-    assert_eq!(document.generations[1].owned_pages, 4);
-    assert_eq!(document.generations[1].zero_pages, 1);
+    // The parent's generations, then one owning the four pages the layers own.
+    assert_eq!(document.generations.len(), 3);
+    assert_eq!(document.generations[2].owned_pages, 4);
+    assert_eq!(document.generations[2].zero_pages, 1);
     assert_eq!(document.subject, subject);
     assert_eq!(document.vmm.backend, "firecracker");
     let mut expected = before;
@@ -438,8 +443,8 @@ fn lay_over_a_part(hold: &std::path::Path, part: ChainIdentity) {
         rebase: false,
         remote: Some(RemotePart {
             digest: *part.as_bytes(),
-            first: 0,
-            last: 0,
+            first: 1,
+            last: 1,
         }),
     };
     let mut map = agentrun_cow::OwnershipMap::new(disk).unwrap();
@@ -478,8 +483,8 @@ fn layers_over_a_part_of_the_parent_s_newest_generations_stop_at_the_part() {
     .unwrap();
     // The part's pages are the parent's: the new generation owns only the layer's two.
     let document = memory.document.document();
-    assert_eq!(document.generations.len(), 2);
-    assert_eq!(document.generations[1].owned_pages, 2);
+    assert_eq!(document.generations.len(), 3);
+    assert_eq!(document.generations[2].owned_pages, 2);
     let mut expected = before;
     for (page, byte) in [(7u64, 0xD7u8), (100, 0xE4)] {
         let at = (page * PAGE) as usize;
@@ -722,7 +727,7 @@ fn a_first_round_lies_over_the_chain_of_another_checkpoint_of_its_tenant() {
     .unwrap();
     let document = one.document.document();
     assert_eq!(document.subject, subject);
-    assert_eq!(document.generations.len(), 2);
+    assert_eq!(document.generations.len(), 3);
     assert_eq!(
         document.vmm.backend, "firecracker",
         "the parent's VMM stands"
@@ -772,4 +777,72 @@ fn a_chain_is_held_whole_only_with_every_object_and_room_over_it() {
         .unwrap();
     fs::remove_file(store.object_path(&object.name)).unwrap();
     assert!(!holds_whole(&store, chain, 2).unwrap());
+}
+
+#[test]
+fn a_seed_of_the_empty_base_is_its_empty_generation_and_one_length_shares_one_bitmap() {
+    let root = tempfile::tempdir().unwrap();
+    let checkpoint = Checkpoint::new(root.path());
+    let store = PublicationStore::open(&root.path().join("published")).unwrap();
+    let with_data = seed(&checkpoint, &store, Compression::Lz4).unwrap();
+    // The same guest with no page written: holes only.
+    let image = checkpoint.dir.join("memory.bin");
+    fs::remove_file(&image).unwrap();
+    fs::File::create(&image)
+        .unwrap()
+        .set_len(PAGES * PAGE)
+        .unwrap();
+    let empty = seed(&checkpoint, &store, Compression::Lz4).unwrap();
+    let document = empty.document.document();
+    assert_eq!(document.generations.len(), 1, "the empty generation alone");
+    assert!(document.generations[0].is_empty_of(PAGES));
+    assert_eq!(
+        read_memory(document, &from_store(&store)),
+        vec![0u8; (PAGES * PAGE) as usize]
+    );
+    // One bitmap object for both bitmaps, the same for every chain of the length.
+    let first = &with_data.document.document().generations[0];
+    assert_eq!(first.owned.name, document.generations[0].owned.name);
+    assert_eq!(first.owned.name, first.zero.name);
+    assert_eq!(
+        first.owned.name,
+        agentrun_artifact_format::empty_bitmap_name(PAGES)
+    );
+    assert!(
+        !first.is_empty_of(PAGES + 1),
+        "another length's is another bitmap"
+    );
+    assert_eq!(empty.bitmaps_and_indexes().len(), 1);
+}
+
+#[test]
+fn a_round_carries_the_recorded_order_of_the_chain_it_extends() {
+    let root = tempfile::tempdir().unwrap();
+    let checkpoint = Checkpoint::new(root.path());
+    let store = PublicationStore::open(&root.path().join("published")).unwrap();
+    let restored = seed(&checkpoint, &store, Compression::Lz4).unwrap();
+    let order = vec![
+        PageRun {
+            first_page: 2,
+            pages: 3,
+        },
+        PageRun {
+            first_page: 9,
+            pages: 1,
+        },
+    ];
+    let parent = with_prefetch(&store, restored.identity(), order.clone()).unwrap();
+    let file = root.path().join("1.memory");
+    round_file(&file, PAGES, &[(1, 0x11)]);
+    let named: Vec<std::ops::Range<u64>> = std::iter::once(PAGE..2 * PAGE).collect();
+    let round = encode_over(
+        &store,
+        &GenerationOver {
+            owned: Some(&named[..]),
+            ..over(&file, Some(parent.identity()), checkpoint.artifact)
+        },
+        &Stop::new(),
+    )
+    .unwrap();
+    assert_eq!(round.document.document().prefetch, order);
 }

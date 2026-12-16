@@ -114,6 +114,17 @@ impl QueueState {
             })
     }
 
+    /// When the server's oldest held request arrived, if it holds one.
+    pub fn oldest_serving(&self) -> Option<Instant> {
+        self.tags
+            .iter()
+            .filter_map(|state| match state {
+                TagState::Serving { since } => Some(*since),
+                _ => None,
+            })
+            .min()
+    }
+
     /// The tags the kernel holds.
     pub fn held_by_kernel(&self) -> usize {
         self.tags

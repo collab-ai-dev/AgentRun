@@ -18,8 +18,9 @@
 //! - Refill is bounded background work: `refill_concurrency` builds at once, split across the
 //!   partitions; one at a time while hot work that shares a host-wide lock runs and for
 //!   `hot_grace` after it ([`HotPace::OneBuild`]), or on the CPUs hot work leaves where a build
-//!   shares nothing with hot work but the CPUs ([`HotPace::FreeCpus`]); a build four times slower
-//!   than the fastest halves the parallel builds; a failed build backs its partition off,
+//!   shares nothing with hot work but the CPUs ([`HotPace::FreeCpus`]); a slow build (above
+//!   20 ms and four times the fast build time, which drifts toward slower builds) holds the
+//!   parallel builds to half of those that ran beside it, and any other allows one more; a failed build backs its partition off,
 //!   `backoff_min` doubling to `backoff_max`.
 //! - A unit is reserved before it is built and settled once: a reservation dropped unsettled
 //!   holds its place for good. A worker that builds one unit at a time plans one
@@ -38,6 +39,12 @@ use crate::pool_metrics::METRICS;
 
 /// The file that marks a pooled process's run directory.
 pub const POOL_MARKER_FILE: &str = "pool.json";
+/// A build at most this long is never slow, however fast the fastest was.
+pub const SLOW_BUILD: Duration = Duration::from_millis(20);
+/// A build slower than the fast build time by this factor is slow.
+const SLOW_FACTOR: u32 = 4;
+/// The fast build time moves toward a slower build by this fraction of the difference.
+const FAST_DRIFT: u32 = 64;
 
 /// A pooled process's marker: what proves the process is the one that was stocked, and the jail
 /// shape it was spawned into.
@@ -153,7 +160,13 @@ pub enum BuildOutcome<S> {
     Built { slot: S, took: Duration },
     /// The build failed; the backend already ended what it spawned.
     Failed,
+    /// Nothing to build with yet (a jailed partition found no ready network slot): the
+    /// partition backs off [`DEFERRED_BACKOFF`] and looks again; no failure is counted.
+    Deferred,
 }
+
+/// How long a partition whose build found nothing to build with waits before it looks again.
+pub const DEFERRED_BACKOFF: Duration = Duration::from_millis(50);
 
 #[derive(Debug)]
 struct Ready<S> {
@@ -197,10 +210,14 @@ pub enum HotPace {
 pub struct ProcessPool<S> {
     config: PoolConfig,
     partitions: Vec<Partition<S>>,
-    in_flight: HashMap<u64, JailShape>,
+    /// Each build in flight: its shape, and the most builds that ran at once while it did.
+    in_flight: HashMap<u64, (JailShape, usize)>,
     next_id: u64,
     parallel: usize,
-    fastest_build: Option<Duration>,
+    /// The fast build time: the fastest seen, drifting toward slower builds.
+    fast_build: Option<Duration>,
+    /// The partition a plan starts from: the one after the last reserved.
+    turn: usize,
     hot_work: usize,
     hot_until: Option<Instant>,
     hot_pace: HotPace,
@@ -241,7 +258,8 @@ impl<S> ProcessPool<S> {
             in_flight: HashMap::new(),
             next_id: 1,
             parallel: config.refill_concurrency,
-            fastest_build: None,
+            fast_build: None,
+            turn: 0,
             hot_work: 0,
             hot_until: None,
             hot_pace: HotPace::OneBuild,
@@ -395,14 +413,15 @@ impl<S> ProcessPool<S> {
     }
 
     /// Reserves the builds to start now: up to the parallel bound less the builds in flight,
-    /// one partition at a time in turn, each up to its deficit, none while it backs off. Every
-    /// reservation must be settled.
+    /// one partition at a time in turn from the one after the last reserved, each up to its
+    /// deficit, none while it backs off. Every reservation must be settled.
     pub fn plan_builds(&mut self, now: Instant) -> Vec<Reservation> {
         self.plan(now, usize::MAX)
     }
 
     /// Reserves one build to start now, as [`ProcessPool::plan_builds`] would: for a worker that
-    /// builds one unit at a time. A reservation dropped unsettled holds its place, so a worker
+    /// builds one unit at a time. Plans of one build take the partitions in turn, so workers
+    /// share the builds among them. A reservation dropped unsettled holds its place, so a worker
     /// never plans more than it settles.
     pub fn plan_build(&mut self, now: Instant) -> Option<Reservation> {
         self.plan(now, 1).pop()
@@ -417,31 +436,42 @@ impl<S> ProcessPool<S> {
             .parallel_builds(now)
             .saturating_sub(self.in_flight.len())
             .min(most);
+        let count = self.partitions.len();
         while room > 0 {
             let mut reserved = false;
-            for partition in &mut self.partitions {
+            for step in 0..count {
                 if room == 0 {
                     break;
                 }
+                let index = (self.turn + step) % count;
+                let partition = &mut self.partitions[index];
                 if partition.retry_at.is_some_and(|at| now < at) || partition.deficit() == 0 {
                     continue;
                 }
                 partition.building += 1;
                 let id = self.next_id;
                 self.next_id += 1;
-                self.in_flight.insert(id, partition.shape);
+                self.in_flight.insert(id, (partition.shape, 0));
                 out.push(Reservation {
                     id,
                     shape: partition.shape,
                 });
                 room -= 1;
                 reserved = true;
+                if most == 1 {
+                    self.turn = (index + 1) % count;
+                }
             }
             if !reserved {
                 break;
             }
         }
         if !out.is_empty() {
+            // Every build in flight ran beside as many as are in flight now.
+            let running = self.in_flight.len();
+            for (_, beside) in self.in_flight.values_mut() {
+                *beside = (*beside).max(running);
+            }
             self.publish();
         }
         out
@@ -466,11 +496,12 @@ impl<S> ProcessPool<S> {
         outcome: BuildOutcome<S>,
         now: Instant,
     ) -> Option<S> {
-        let shape = self.in_flight.remove(&reservation.id);
-        let index = shape.and_then(|shape| self.index(shape));
+        let flight = self.in_flight.remove(&reservation.id);
+        let index = flight.and_then(|(shape, _)| self.index(shape));
+        let beside = flight.map_or(1, |(_, beside)| beside.max(1));
         match outcome {
             BuildOutcome::Built { slot, took } => {
-                self.note_build_time(took);
+                self.note_build_time(took, beside);
                 let Some(index) = index else {
                     return Some(slot);
                 };
@@ -482,6 +513,14 @@ impl<S> ProcessPool<S> {
                     return Some(slot);
                 }
                 partition.ready.push_back(Ready { slot });
+                None
+            }
+            BuildOutcome::Deferred => {
+                if let Some(index) = index {
+                    let partition = &mut self.partitions[index];
+                    partition.building = partition.building.saturating_sub(1);
+                    partition.retry_at = Some(now + DEFERRED_BACKOFF);
+                }
                 None
             }
             BuildOutcome::Failed => {
@@ -500,21 +539,32 @@ impl<S> ProcessPool<S> {
         }
     }
 
-    fn note_build_time(&mut self, took: Duration) {
-        let fastest = match self.fastest_build {
-            Some(fastest) if fastest <= took => fastest,
-            _ => {
-                self.fastest_build = Some(took);
-                took
-            }
+    /// Paces the refill after a build that took `took` beside `beside` builds (itself among
+    /// them): a slow build holds the parallel builds to half of those that ran beside it, so the
+    /// slow builds of one contended stretch do not halve them again and again; any other allows
+    /// one more, up to the bound.
+    fn note_build_time(&mut self, took: Duration, beside: usize) {
+        let fast = match self.fast_build {
+            None => took,
+            Some(fast) if took < fast => took,
+            Some(fast) => fast + (took - fast) / FAST_DRIFT,
         };
-        if took >= fastest.saturating_mul(4) && !fastest.is_zero() {
-            self.parallel = (self.parallel / 2).max(1);
-        } else if took <= fastest.saturating_mul(2)
-            && self.parallel < self.config.refill_concurrency
-        {
+        self.fast_build = Some(fast);
+        if self.is_slow(took, fast) {
+            self.parallel = self.parallel.min((beside / 2).max(1));
+        } else if self.parallel < self.config.refill_concurrency {
             self.parallel += 1;
         }
+    }
+
+    /// Whether a build of `took` is slow against the fast build time `fast`.
+    fn is_slow(&self, took: Duration, fast: Duration) -> bool {
+        took > SLOW_BUILD && took >= fast.saturating_mul(SLOW_FACTOR)
+    }
+
+    /// The fast build time: the fastest seen, drifting toward slower builds.
+    pub fn fast_build(&self) -> Option<Duration> {
+        self.fast_build
     }
 
     /// The pool's periodic pass: a partition no take reached for `idle_fallback` falls back to

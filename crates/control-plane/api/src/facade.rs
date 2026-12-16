@@ -117,7 +117,9 @@ impl FacadeBackend for FacadeService {
             envd_version: image
                 .and_then(|i| i.envd_version.clone())
                 .unwrap_or_default(),
-            startup_ready: false,
+            // A create of a version with a ready startup checkpoint restores it, as a native
+            // startup restore does.
+            startup_ready: crate::create::has_ready_startup(&record),
         })
     }
 

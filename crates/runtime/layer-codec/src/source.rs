@@ -24,6 +24,33 @@ pub trait ByteSource {
 
     /// Fills `buf` with the bytes at `offset`; a read past the end is an error.
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), Self::Error>;
+
+    /// Whether a read of `length` bytes at `offset` would wait on nothing: the source holds
+    /// every byte of it now. Reads no byte and counts nothing. A read past the end is held: it
+    /// fails at once.
+    fn holds(&self, offset: u64, length: u64) -> bool {
+        let _ = (offset, length);
+        false
+    }
+
+    /// Fills `buf` only from bytes the source holds, waiting on nothing; answers whether it
+    /// did. On `false` the bytes of `buf` are unspecified and the read is to be made again by
+    /// [`ByteSource::read_exact_at`]. A source whose `holds` can change between the check and
+    /// the read overrides this, so that a byte let go in between declines rather than waits.
+    fn read_held(&self, offset: u64, buf: &mut [u8]) -> Result<bool, Self::Error> {
+        if !self.holds(offset, buf.len() as u64) {
+            return Ok(false);
+        }
+        self.read_exact_at(offset, buf)?;
+        Ok(true)
+    }
+
+    /// Lets go of `length` bytes at `offset` the source keeps, whose bytes failed their
+    /// format's own check, so that the next read fetches them again.
+    fn withdraw(&self, offset: u64, length: u64) -> Result<(), Self::Error> {
+        let _ = (offset, length);
+        Ok(())
+    }
 }
 
 impl<T: ByteSource + ?Sized> ByteSource for &T {
@@ -35,6 +62,18 @@ impl<T: ByteSource + ?Sized> ByteSource for &T {
 
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), Self::Error> {
         (**self).read_exact_at(offset, buf)
+    }
+
+    fn holds(&self, offset: u64, length: u64) -> bool {
+        (**self).holds(offset, length)
+    }
+
+    fn read_held(&self, offset: u64, buf: &mut [u8]) -> Result<bool, Self::Error> {
+        (**self).read_held(offset, buf)
+    }
+
+    fn withdraw(&self, offset: u64, length: u64) -> Result<(), Self::Error> {
+        (**self).withdraw(offset, length)
     }
 }
 
@@ -61,6 +100,10 @@ impl ByteSource for [u8] {
             .fail(),
         }
     }
+
+    fn holds(&self, _offset: u64, _length: u64) -> bool {
+        true
+    }
 }
 
 impl ByteSource for Vec<u8> {
@@ -72,6 +115,10 @@ impl ByteSource for Vec<u8> {
 
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SliceError> {
         self.as_slice().read_exact_at(offset, buf)
+    }
+
+    fn holds(&self, _offset: u64, _length: u64) -> bool {
+        true
     }
 }
 
@@ -127,6 +174,30 @@ impl<S> Window<S> {
     }
 }
 
+impl<S> Window<S> {
+    /// Where `length` bytes at `offset` of the window lie in its source; `None` past the
+    /// window.
+    fn place(&self, offset: u64, length: u64) -> Option<u64> {
+        let end = offset.checked_add(length);
+        self.base
+            .checked_add(offset)
+            .filter(|_| end.is_some_and(|e| e <= self.len))
+    }
+
+    fn range_error<E: ErrorExt + Send + Sync + 'static>(
+        &self,
+        offset: u64,
+        length: u64,
+    ) -> WindowError<E> {
+        WindowRangeSnafu {
+            offset,
+            length,
+            size: self.len,
+        }
+        .build()
+    }
+}
+
 impl<S: ByteSource> ByteSource for Window<S> {
     type Error = WindowError<S::Error>;
 
@@ -135,22 +206,34 @@ impl<S: ByteSource> ByteSource for Window<S> {
     }
 
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), Self::Error> {
-        let end = offset.checked_add(buf.len() as u64);
-        let Some(at) = self
-            .base
-            .checked_add(offset)
-            .filter(|_| end.is_some_and(|e| e <= self.len))
-        else {
-            return WindowRangeSnafu {
-                offset,
-                length: buf.len() as u64,
-                size: self.len,
-            }
-            .fail();
+        let Some(at) = self.place(offset, buf.len() as u64) else {
+            return Err(self.range_error(offset, buf.len() as u64));
         };
         self.source
             .read_exact_at(at, buf)
             .context(WindowSourceSnafu)
+    }
+
+    fn holds(&self, offset: u64, length: u64) -> bool {
+        match self.place(offset, length) {
+            Some(at) => self.source.holds(at, length),
+            // Past the window: the read fails at once.
+            None => true,
+        }
+    }
+
+    fn read_held(&self, offset: u64, buf: &mut [u8]) -> Result<bool, Self::Error> {
+        let Some(at) = self.place(offset, buf.len() as u64) else {
+            return Err(self.range_error(offset, buf.len() as u64));
+        };
+        self.source.read_held(at, buf).context(WindowSourceSnafu)
+    }
+
+    fn withdraw(&self, offset: u64, length: u64) -> Result<(), Self::Error> {
+        let Some(at) = self.place(offset, length) else {
+            return Err(self.range_error(offset, length));
+        };
+        self.source.withdraw(at, length).context(WindowSourceSnafu)
     }
 }
 
@@ -199,6 +282,30 @@ pub(crate) fn read_at<S: ByteSource + ?Sized>(
 ) -> Result<()> {
     source
         .read_exact_at(offset, buf)
+        .map_err(BoxError::new)
+        .context(SourceSnafu)
+}
+
+/// Reads `buf` at `offset` of `source` only from bytes it holds; answers whether it did.
+pub(crate) fn read_held_at<S: ByteSource + ?Sized>(
+    source: &S,
+    offset: u64,
+    buf: &mut [u8],
+) -> Result<bool> {
+    source
+        .read_held(offset, buf)
+        .map_err(BoxError::new)
+        .context(SourceSnafu)
+}
+
+/// Withdraws `length` bytes at `offset` of `source`.
+pub(crate) fn withdraw_at<S: ByteSource + ?Sized>(
+    source: &S,
+    offset: u64,
+    length: u64,
+) -> Result<()> {
+    source
+        .withdraw(offset, length)
         .map_err(BoxError::new)
         .context(SourceSnafu)
 }

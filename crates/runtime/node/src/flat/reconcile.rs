@@ -106,7 +106,8 @@ fn read_image(id: ImageId, dir: PathBuf) -> Found {
 pub(crate) fn decide(mut found: Vec<Found>, held: impl Fn(ImageId) -> bool) -> Decision {
     found.sort_by(|a, b| order(a).cmp(&order(b)));
     let mut decision = Decision::default();
-    let mut chains: BTreeMap<Vec<GenerationNames>, Vec<Kept>> = BTreeMap::new();
+    // A chain is offered once in each shard: a restore maps only an image of its own shard.
+    let mut chains: BTreeMap<(PathBuf, Vec<GenerationNames>), Vec<Kept>> = BTreeMap::new();
     let mut seen = BTreeSet::new();
     for item in found {
         match item {
@@ -122,7 +123,10 @@ pub(crate) fn decide(mut found: Vec<Found>, held: impl Fn(ImageId) -> bool) -> D
                 let repeated = !seen.insert(id);
                 match entry {
                     Some(entry) if complete && !repeated => chains
-                        .entry(entry.generations.clone())
+                        .entry((
+                            dir.parent().map(Path::to_path_buf).unwrap_or_default(),
+                            entry.generations.clone(),
+                        ))
                         .or_default()
                         .push(Kept {
                             id,

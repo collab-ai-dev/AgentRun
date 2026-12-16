@@ -1,9 +1,12 @@
-//! further.03-guest-health: the guest's workload cgroup and its OOM kills, an agent that stops
-//! answering, the memory guard, and the diagnostics store.
+//! further.03-guest-health: the guest's workload cgroup and its OOM kills, supervised commands
+//! (a restart on failure, a liveness kill, and the liveness kill again after a pause and
+//! resume), an agent that stops answering, the memory guard, and the diagnostics store.
 
 use std::time::{Duration, Instant};
 
-use agentrun_sdk::data_plane::ExecRequest;
+use agentrun_sdk::data_plane::{
+    ExecRequest, Liveness, LivenessProbe, RestartPolicy, Supervision, TcpLivenessProbe,
+};
 use agentrun_sdk::{Client, SandboxId};
 use serde_json::{Value, json};
 
@@ -67,6 +70,21 @@ async fn boot(client: &Client) -> Result<SandboxId, String> {
             }))?)
             .await
             .ctx("a 512 MiB boot")?,
+    )
+}
+
+/// A 512 MiB boot that asks for diagnostics at the node's period and watermark: a guest created
+/// without them records nothing.
+async fn boot_diagnosed(client: &Client) -> Result<SandboxId, String> {
+    id_of(
+        &client
+            .create_sandbox(&model(json!({
+                "source": {"kind": "boot", "template": TEMPLATE, "vcpus": 1, "mem_mib": 512},
+                "delivery": {"warm": "never"},
+                "diagnostics": {"enabled": true}
+            }))?)
+            .await
+            .ctx("a 512 MiB boot with diagnostics")?,
     )
 }
 
@@ -149,10 +167,98 @@ async fn cgroup(node: &Node, client: &Client, id: &SandboxId, faults: &mut Vec<S
     if count != 2 {
         faults.push(format!("after two OOM kills the usage counts {count}"));
     }
-    faults.push(
-        "a supervised command's restart and liveness across a pause are not checked: the Rust SDK cannot ask for supervision (issue 0092)"
-            .to_owned(),
-    );
+    Ok(())
+}
+
+/// The usage's entry of the supervised name `name`, where the guest reports one.
+fn supervised_entry(node: &Node, id: &SandboxId, name: &str) -> Result<Option<Value>, String> {
+    Ok(usage(node, id)?["guest"]["supervised"]
+        .as_array()
+        .and_then(|entries| entries.iter().find(|entry| entry["name"] == json!(name)))
+        .cloned())
+}
+
+/// A counter of the supervised name `name`, 0 where the guest reports none.
+fn supervised_count(node: &Node, id: &SandboxId, name: &str, field: &str) -> Result<u64, String> {
+    Ok(supervised_entry(node, id, name)?
+        .and_then(|entry| entry[field].as_u64())
+        .unwrap_or(0))
+}
+
+/// Supervised commands: a flaky one restarted on its failure, a hung one whose liveness check
+/// fails and which is restarted, and the liveness kill again after a pause and resume.
+async fn supervised(
+    node: &Node,
+    client: &Client,
+    id: &SandboxId,
+    faults: &mut Vec<String>,
+) -> Outcome {
+    let agent = client.agent(id).await.ctx("connect to the guest agent")?;
+    let flaky = ExecRequest {
+        name: Some("flaky".to_owned()),
+        supervision: Some(Supervision {
+            liveness: None,
+            restart: Some(RestartPolicy::OnFailure),
+        }),
+        ..ExecRequest::new(["/bin/sh", "-c", "sleep 1; exit 3"])
+    };
+    // Nothing listens on the probe's port: every check fails.
+    let hung = ExecRequest {
+        name: Some("hung".to_owned()),
+        supervision: Some(Supervision {
+            liveness: Some(Liveness {
+                probe: LivenessProbe::Tcp(TcpLivenessProbe { port: 18_080 }),
+                period_ms: 1_000,
+                timeout_ms: 500,
+                failure_threshold: 2,
+                initial_delay_ms: Some(1_000),
+            }),
+            restart: Some(RestartPolicy::OnFailure),
+        }),
+        ..ExecRequest::new(["/bin/sh", "-c", "sleep 3600"])
+    };
+    // The executions' handles live for the step: the agent supervises the names meanwhile.
+    let _flaky = agent
+        .exec(&flaky)
+        .await
+        .ctx("exec a flaky supervised command")?;
+    let _hung = agent
+        .exec(&hung)
+        .await
+        .ctx("exec a hung supervised command")?;
+    let restarted = within(Duration::from_secs(30), || {
+        Ok(supervised_count(node, id, "flaky", "restarts")? >= 1)
+    })
+    .await?;
+    if !restarted {
+        faults.push(format!(
+            "the flaky command was not restarted on failure within 30 s: {:?}",
+            supervised_entry(node, id, "flaky")?
+        ));
+    }
+    let killed = within(Duration::from_secs(30), || {
+        Ok(supervised_count(node, id, "hung", "liveness_kills")? >= 1
+            && supervised_count(node, id, "hung", "restarts")? >= 1)
+    })
+    .await?;
+    if !killed {
+        faults.push(format!(
+            "the hung command's failed liveness neither ended nor restarted it within 30 s: {:?}",
+            supervised_entry(node, id, "hung")?
+        ));
+    }
+    let before = supervised_count(node, id, "hung", "liveness_kills")?;
+    pause_resume(client, id, json!({})).await?;
+    let again = within(Duration::from_secs(30), || {
+        Ok(supervised_count(node, id, "hung", "liveness_kills")? > before)
+    })
+    .await?;
+    if !again {
+        faults.push(format!(
+            "after a pause and resume the hung command's liveness did not end it again within 30 s: {:?}",
+            supervised_entry(node, id, "hung")?
+        ));
+    }
     Ok(())
 }
 
@@ -202,15 +308,17 @@ async fn unresponsive(
 /// The memory guard: the agent's priority, a limit raised for a tmpfs and lowered after, and an
 /// early kill under churn.
 async fn guard(node: &Node, client: &Client, id: &SandboxId, faults: &mut Vec<String>) -> Outcome {
+    // The guard is the agent's thread `agentrun-agent-guard`, its name cut to 15 bytes; the
+    // agent's main thread runs at the agent's own priority.
     let (_, nice) = sh(
         client,
         id,
-        "for t in /proc/[0-9]*/task/*; do c=$(cat $t/comm 2>/dev/null); case $c in agentrun-agent*) echo $(cut -d' ' -f19 $t/stat); break;; esac; done",
+        "for t in /proc/[0-9]*/task/*; do c=$(cat $t/comm 2>/dev/null); case $c in agentrun-agent-*) echo $(cut -d' ' -f19 $t/stat); break;; esac; done",
     )
     .await?;
     if nice.trim() != "-20" {
         faults.push(format!(
-            "the agent's thread runs at nice `{}`, not -20",
+            "the agent's guard thread runs at nice `{}`, not -20",
             nice.trim()
         ));
     }
@@ -253,12 +361,14 @@ async fn guard(node: &Node, client: &Client, id: &SandboxId, faults: &mut Vec<St
                 .to_owned(),
         );
     }
+    // The churn reads a file of the root disk: a tmpfs's pages never refault, so `dd` met the
+    // cgroup's OOM before the guard saw any churn.
     sh(
         client,
         id,
-        "mkdir -p /mnt/churn && mount -t tmpfs -o size=160m tmpfs /mnt/churn && dd if=/dev/urandom of=/mnt/churn/f bs=1M count=120 2>/dev/null; \
+        "dd if=/dev/urandom of=/var/tmp/churn bs=1M count=120 2>/dev/null; \
          setsid sh -c 'dd if=/dev/zero bs=395M count=1 2>/dev/null | sleep 170' >/dev/null 2>&1 & \
-         setsid sh -c 'while true; do cat /mnt/churn/f >/dev/null; done' >/dev/null 2>&1 &",
+         setsid sh -c 'while true; do cat /var/tmp/churn >/dev/null; done' >/dev/null 2>&1 &",
     )
     .await?;
     let early = within(Duration::from_secs(90), || {
@@ -277,7 +387,7 @@ async fn guard(node: &Node, client: &Client, id: &SandboxId, faults: &mut Vec<St
     sh(
         client,
         id,
-        "pkill -f 'cat /mnt/churn' ; pkill -x sleep; true",
+        "pkill -f 'cat /var/tmp/churn' ; pkill -x sleep; rm -f /var/tmp/churn; true",
     )
     .await?;
     Ok(())
@@ -285,7 +395,7 @@ async fn guard(node: &Node, client: &Client, id: &SandboxId, faults: &mut Vec<St
 
 /// The diagnostics store.
 async fn diagnostics(node: &Node, client: &Client, faults: &mut Vec<String>) -> Outcome {
-    let id = boot(client).await?;
+    let id = boot_diagnosed(client).await?;
     let quiet = within(Duration::from_secs(8), || {
         Ok(!samples(node, &id)?.is_empty())
     })
@@ -358,6 +468,7 @@ pub fn guest_health() -> Outcome {
     node.block_on(async {
         let id = boot(&client).await?;
         cgroup(&node, &client, &id, &mut faults).await?;
+        supervised(&node, &client, &id, &mut faults).await?;
         pause_resume(&client, &id, json!({})).await?;
         unresponsive(&node, &client, &id, &mut faults).await?;
         guard(&node, &client, &id, &mut faults).await?;

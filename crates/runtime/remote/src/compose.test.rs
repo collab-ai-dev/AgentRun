@@ -114,6 +114,7 @@ fn composition(root: &Path, origin: bool) -> Composition {
         producer: "node1".into(),
         channel: PeerCheck::any(),
         cell: None,
+        device_reads: None,
     }
 }
 

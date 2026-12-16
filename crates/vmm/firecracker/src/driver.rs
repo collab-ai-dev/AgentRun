@@ -53,7 +53,7 @@ use agentrun_vmm_ir::{
 use parking_lot::Mutex;
 
 use crate::api::model::{InstanceInfo, ReadAdvice, VmRunState};
-use crate::api::{ApiCall, ApiClient};
+use crate::api::{ApiCall, ApiClient, ApiConnection};
 use crate::config::FirecrackerConfig;
 use crate::error::FirecrackerError;
 use crate::layers::MemoryLayer;
@@ -89,6 +89,8 @@ pub struct FirecrackerDriver {
     template_bodies: RwLock<HashMap<ObjectDigest, serde_json::Value>>,
     data_runs: DataRunCache,
     unanswered: AtomicU32,
+    /// The unanswered restores mapping each memory device.
+    bursts: crate::burst::DeviceBursts,
     /// The read-ahead of the flat memory images restores map.
     read_ahead: agentrun_vmm_driver::read_ahead::ReadAhead,
     background: Arc<Background>,
@@ -137,6 +139,7 @@ impl Background {
                 advice: ReadAdvice::Normal,
             });
             if let Err(error) = api.call(&call, &[], self.control) {
+                crate::burst::METRICS.advice_failed();
                 tracing::debug!(%error, "a VMM was not told to read normally");
             }
         }
@@ -213,6 +216,7 @@ impl FirecrackerDriver {
             format_key,
             data_runs: DataRunCache::new(find_extents),
             unanswered: AtomicU32::new(0),
+            bursts: crate::burst::DeviceBursts::new(),
             read_ahead: agentrun_vmm_driver::read_ahead::ReadAhead::new(config.burst_restores_at),
             slow: SlowSteps::new(),
             proofs: RwLock::new(config.features.proofs),
@@ -321,6 +325,10 @@ impl FirecrackerDriver {
         self.host.retire(unit.leaf, true);
         for dir in &unit.own_dirs {
             crate::host::remove_chain_dir(dir);
+        }
+        // A pooled process whose slot no run took gives it back to the stock as it was.
+        if let Some(token) = unit.slot {
+            self.host.slot_returned(token);
         }
     }
 
@@ -579,10 +587,7 @@ impl FirecrackerDriver {
             ),
             Instant::now(),
         );
-        let api = ApiClient::new(
-            launched.run_dir.vmm_dir().join(API_SOCKET),
-            self.config.runtime.clone(),
-        );
+        let api = ApiClient::new(launched.run_dir.vmm_dir().join(API_SOCKET));
         let delta_dir = chain.or_else(|| launched.own_dirs.first().cloned());
         Ok(Arc::new(VmInner {
             backend_id: launched.backend_id,
@@ -603,7 +608,9 @@ impl FirecrackerDriver {
                 saved_limits: None,
                 unanswered: false,
                 advised_random: false,
+                devices: Vec::new(),
                 mapped_layers: Some(Vec::new()),
+                loaded: None,
             }),
             released: std::sync::atomic::AtomicBool::new(false),
             signalled: std::sync::atomic::AtomicBool::new(false),
@@ -651,6 +658,7 @@ impl FirecrackerDriver {
         let mut state = inner.state.lock();
         if std::mem::take(&mut state.unanswered) {
             self.unanswered.fetch_sub(1, Ordering::Relaxed);
+            self.bursts.end(&std::mem::take(&mut state.devices));
         }
     }
 
@@ -686,11 +694,22 @@ impl FirecrackerDriver {
     /// Runs the vCPUs. A failed request is settled by the state `GET /` reads: running is done,
     /// paused is `not_applied`, anything else `indeterminate`.
     pub(crate) fn resume(&self, inner: &VmInner, operation: &'static str) -> Result<()> {
-        let resumed = inner.api().call(
-            &ApiCall::PatchVm(VmRunState::Resumed),
-            &[],
-            self.config.timeouts.pause_resume,
-        );
+        self.resume_over(inner, None, operation)
+    }
+
+    /// [`Self::resume`] over `connection` where one is kept, else over a connection of its own.
+    pub(crate) fn resume_over(
+        &self,
+        inner: &VmInner,
+        connection: Option<&ApiConnection>,
+        operation: &'static str,
+    ) -> Result<()> {
+        let call = ApiCall::PatchVm(VmRunState::Resumed);
+        let bound = self.config.timeouts.pause_resume;
+        let resumed = match connection {
+            Some(connection) => connection.call(&call, &[], bound),
+            None => inner.api().call(&call, &[], bound),
+        };
         let Err(error) = resumed else {
             return Ok(());
         };
@@ -1017,10 +1036,22 @@ impl FirecrackerDriver {
             .as_deref()
             .and_then(|path| self.data_runs.runs(path))
             .map(|runs| runs.as_ref().clone());
+        // Counted among the unanswered from its start, itself included, before its advice is
+        // decided; by every block device its memory maps, by number.
+        let mapped: Vec<&Path> = match &request.memory {
+            MemorySource::Layers { base, layers, .. } => std::iter::once(*base)
+                .chain(layers.iter().map(PathBuf::as_path))
+                .collect(),
+            MemorySource::Device { device } => device.path().into_iter().collect(),
+            MemorySource::LocalImage { .. } | MemorySource::Pager { .. } => Vec::new(),
+        };
+        let counted = crate::burst::Counted::begin(&self.unanswered);
+        let slot = self.bursts.begin(&crate::burst::device_numbers(mapped));
         let advice = (self.config.features.read_advice
             && self.config.burst_restores_at > 0
-            && self.unanswered.load(Ordering::Relaxed) >= self.config.burst_restores_at)
-            .then_some(ReadAdvice::Random);
+            && counted.restores() >= self.config.burst_restores_at
+            && slot.crowded())
+        .then_some(ReadAdvice::Random);
         laps.lap(StartStep::Prepare);
         let launched = self.start_process(start, &description)?;
         let inner = self
@@ -1136,6 +1167,9 @@ impl FirecrackerDriver {
         });
         let load_bound = self.config.timeouts.snapshot(description.memory_bytes());
         laps.lap(StartStep::Stage);
+        // The calls before the guest runs share one connection, kept for the limiters and the
+        // resume.
+        let connection = Arc::new(inner.api().connection());
         let mut result = Ok(());
         for call in &calls {
             let (fds, bound): (Vec<BorrowedFd<'_>>, Duration) = match call {
@@ -1161,7 +1195,7 @@ impl FirecrackerDriver {
                 ApiCall::SnapshotLoad(_) => Some(self.slow.watch(Step::SnapshotLoad, subject())),
                 _ => None,
             };
-            if let Err(error) = inner.api().call(call, &fds, bound) {
+            if let Err(error) = connection.call(call, &fds, bound) {
                 result = Err(error);
                 break;
             }
@@ -1179,10 +1213,13 @@ impl FirecrackerDriver {
         {
             let mut state = inner.state.lock();
             state.saved_limits = Some(had.limits);
+            state.loaded = Some(connection);
             state.unanswered = true;
             state.advised_random = advice.is_some();
+            state.devices = slot.keep();
         }
-        self.unanswered.fetch_add(1, Ordering::Relaxed);
+        counted.keep();
+        crate::burst::METRICS.restore_read(advice.is_some());
         laps.lap(StartStep::Settle);
         tracing::debug!(backend_id = %inner.backend_id, %op, "restored");
         Ok(FirecrackerVm { inner })
@@ -1500,7 +1537,7 @@ impl Driver for FirecrackerDriver {
 
     fn reconnect_io(&self, op: OperationId, vm: &FirecrackerVm) -> Result<()> {
         let inner = &vm.inner;
-        let (description, saved) = {
+        let (description, saved, loaded) = {
             let state = inner.state.lock();
             if state.phase != Phase::Restored {
                 return Err(DriverError::failed(
@@ -1514,11 +1551,12 @@ impl Driver for FirecrackerDriver {
                 state
                     .saved_limits
                     .unwrap_or(description_limits(&state.manifest)),
+                state.loaded.clone(),
             )
         };
+        let connection = loaded.unwrap_or_else(|| Arc::new(inner.api().connection()));
         for call in plan::reconnect_calls(&description, &saved) {
-            inner
-                .api()
+            connection
                 .call(&call, &[], self.config.timeouts.control)
                 .map_err(|error| backend("reconnect_io", Disposition::NotApplied, error))?;
         }
@@ -1536,7 +1574,8 @@ impl Driver for FirecrackerDriver {
                 format!("the VM is {:?}", state.phase),
             ));
         }
-        self.resume(inner, "resume_restored")?;
+        let loaded = state.loaded.take();
+        self.resume_over(inner, loaded.as_deref(), "resume_restored")?;
         state.phase = Phase::Running;
         let _ = op;
         Ok(())
@@ -1549,6 +1588,7 @@ impl Driver for FirecrackerDriver {
             let mut state = inner.state.lock();
             if std::mem::take(&mut state.unanswered) {
                 self.unanswered.fetch_sub(1, Ordering::Relaxed);
+                self.bursts.end(&std::mem::take(&mut state.devices));
             }
             std::mem::take(&mut state.advised_random)
         };
@@ -1973,7 +2013,7 @@ impl Driver for FirecrackerDriver {
             .overhead
             .memory_max_bytes(spec.size.mem_mib(), spec.size.vcpus());
         let share = owed_share(spec.priority, spec.size.vcpus());
-        let api = ApiClient::new(run_dir.api_socket(), self.config.runtime.clone());
+        let api = ApiClient::new(run_dir.api_socket());
         let journal = read_journal(run_dir.path())
             .map_err(|error| DriverError::io("adopt", Disposition::NotApplied, error))?;
         // A VM with no writer reached its VMM's own directory, which an adoption does not find.
@@ -2001,7 +2041,9 @@ impl Driver for FirecrackerDriver {
                 saved_limits: None,
                 unanswered: false,
                 advised_random: false,
+                devices: Vec::new(),
                 mapped_layers: None,
+                loaded: None,
             }),
             released: std::sync::atomic::AtomicBool::new(false),
             signalled: std::sync::atomic::AtomicBool::new(false),
@@ -2078,6 +2120,39 @@ impl Driver for FirecrackerDriver {
         if let Some(unit) = unit {
             self.end_unused(unit);
         }
+    }
+
+    fn set_slot_source(&self, source: Arc<dyn agentrun_vmm_driver::SlotSource>) {
+        self.host.set_slot_source(source);
+    }
+
+    fn end_pool(&self) {
+        self.host.end_stock();
+    }
+
+    fn claim_pooled(
+        &self,
+        op: OperationId,
+        shape: agentrun_vmm_ir::JailShape,
+        take: &dyn Fn(u64) -> bool,
+    ) -> Option<BackendId> {
+        let _ = op;
+        let mut unit = self.host.claim_jailed(shape)?;
+        let Some(token) = unit.slot else {
+            self.end_unused(unit);
+            return None;
+        };
+        // A host that keeps no directory of a process's own has nothing to lay out in; a run
+        // that refuses the slot (it holds one already) sends the process back, its slot with it.
+        if unit.own_dirs.is_empty() || !take(token) {
+            self.end_unused(unit);
+            return None;
+        }
+        // The slot is the run's now: the process's end gives it back through its run.
+        unit.slot = None;
+        let backend_id = unit.backend_id;
+        self.taken.lock().insert(backend_id, unit);
+        Some(backend_id)
     }
 
     fn begin_hot_work(&self) {

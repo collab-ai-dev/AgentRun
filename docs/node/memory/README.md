@@ -70,7 +70,7 @@ template the node fetches and decodes that metadata once, not once per restore.
 
 | Checkpoint | Chain made | Encoder | Written |
 |---|---|---|---|
-| A standalone image (a template's base) | At publication, or at a startup build's seal | The remote process, or the control process for a startup build | One generation whose base owns every page (a **seed**); its objects are named by content, so the same file seeded on any node gives the same chain |
+| A standalone image (a template's base) | At publication, or at a startup build's seal | The remote process, or the control process for a startup build | A **seed**: the empty generation of its length (every page owned as zero, one bitmap object as both its bitmaps, no data), then, where the image holds data, one generation owning the pages of the image's data extents; a seed of the empty base is the empty generation alone. Its objects are named by content, so the same file seeded on any node gives the same chain, and every seed of one length starts with the same generation |
 | A layered checkpoint | At publication, before the control process orders the encode step | The control process | One generation over the chain of its lineage: each page the newest layer owns as data, and each page a layer owns as zero as given back |
 | The Diff of a held handoff capture after rounds | After the stop answered, before a reader needs it | The control process ([artifacts/encode.md](../../artifacts/encode.md)) | One more generation over the parent chain (an **extension**) |
 | A memory round | While the guest runs | The control process | One more generation over the round before |
@@ -105,7 +105,7 @@ The collector's claims hold the chain of each lineage that an artifact row or a 
 layers over a chain's part or device reads that chain.
 
 **A base with no lineage** (the empty base of a booted guest, or any checkpoint whose lineage is none) gets a chain seeded
-for it: the node encodes the base file as an image, one generation whose base owns every page. The control process keeps
+for it: the node encodes the base file as an image, a seed (the empty base's is the empty generation alone). The control process keeps
 each seeded chain for its life, keyed by the base file's identity (device, inode, size, last-write seconds and nanoseconds:
 a filesystem gives a freed inode to the next file) and by what a chain over it must share (backend, snapshot format, CPU
 template, page size, memory regions); guests of one size under two CPU templates share an empty base but no chain. While the

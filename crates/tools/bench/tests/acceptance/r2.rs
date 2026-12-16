@@ -49,7 +49,7 @@ pub fn catalog() -> Vec<Scenario> {
         Scenario::run("r2.store-outage", "R2", "With the store down creates go on and store writes fail retryably; the cell converges after", store_outage),
         Scenario::run("r2.redis-loss", "R2", "With Redis lost, ownership, termination and authorization are unchanged", redis_loss),
         Scenario::run("r2.replica-loss", "R2", "A replica killed mid-burst: every answered create usable, every dead replica's attempt listed and deletable", replica_loss).within(Duration::from_secs(300)),
-        Scenario::linux("r2.cold-restores", "R2", "Restores of published checkpoints on nodes that hold nothing, from the origin and a peer, under five bursts of 1,000", "lazy restores read through the remote process's ublk devices and userfaultfd pagers (Linux only; the simulated backend maps no memory), and the pass condition is a burst on the release's host class behind a 30 ms link"),
+        Scenario::run("r2.cold-restores", "R2", "Restores of published checkpoints on nodes that hold nothing, from the origin and a peer, under five bursts of 1,000", crate::cold::cold_restores).within(Duration::from_secs(5400)),
         Scenario::run("r2.encode-crash", "R2", "A crash at each step of the selected-result protocol installs exactly one chain", encode_crash),
         Scenario::run("r2.archived-resume-replay", "R2", "An exact replay of a completed archived resume answers its result", archived_resume_replay),
     ]
@@ -68,11 +68,37 @@ fn lifecycle_cell() -> Result<Cell, String> {
     cell(3, 2)
 }
 
+/// The E2B SDK release the verification script pins and builds an environment for.
+const E2B_SDK_VERSION: &str = "2.26.0";
+
+/// The pinned SDK's interpreter: the one named by `AGENTRUN_E2B_SDK_PYTHON`, else the environment
+/// the verification script builds, found where it builds it (`AGENTRUN_E2B_SDK_CACHE`, else
+/// `XDG_CACHE_HOME/agentrun/e2b-sdk`, else `~/.cache/agentrun/e2b-sdk`), so a host whose cache
+/// was moved still finds it.
+fn e2b_sdk_python() -> Option<std::path::PathBuf> {
+    let set = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
+    if let Some(python) = set("AGENTRUN_E2B_SDK_PYTHON") {
+        return Some(python.into());
+    }
+    let base = match set("AGENTRUN_E2B_SDK_CACHE") {
+        Some(base) => std::path::PathBuf::from(base),
+        None => set("XDG_CACHE_HOME")
+            .map(std::path::PathBuf::from)
+            .or_else(|| set("HOME").map(|home| std::path::Path::new(&home).join(".cache")))?
+            .join("agentrun")
+            .join("e2b-sdk"),
+    };
+    let python = base
+        .join(E2B_SDK_VERSION)
+        .join("venv")
+        .join("bin")
+        .join("python");
+    python.exists().then_some(python)
+}
+
 fn e2b_sdk() -> Outcome {
-    // The verification script builds the pinned SDK's environment and names its interpreter.
-    let Some(python) = std::env::var_os("AGENTRUN_E2B_SDK_PYTHON").filter(|path| !path.is_empty())
-    else {
-        return Err("no pinned E2B SDK: set AGENTRUN_E2B_SDK_PYTHON to its environment's interpreter (the verification script's tests and e2b-conformance gates build it and set it)".to_owned());
+    let Some(python) = e2b_sdk_python() else {
+        return Err("no pinned E2B SDK: set AGENTRUN_E2B_SDK_PYTHON to its environment's interpreter, or build it with the verification script's e2b-conformance gate (it looks under AGENTRUN_E2B_SDK_CACHE, XDG_CACHE_HOME or ~/.cache)".to_owned());
     };
     let cell = cell(1, 1)?;
     // The facade starts only a registered template whose start runs the SDK daemon, on the

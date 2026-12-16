@@ -175,6 +175,9 @@ pub fn probe_mark(dir: &Path, mark: DeviceMark) -> Result<MarkState> {
         }
     };
     match lock(&file) {
+        // A lock on a file the name no longer reaches proves nothing: another process removed
+        // or replaced it between the open and the lock.
+        Ok(()) if !same_file(&file, &path) => Ok(MarkState::Held),
         Ok(()) => Ok(MarkState::Free(MarkFile {
             mark,
             path,
@@ -204,6 +207,15 @@ pub fn take_mark(
         state = probe_mark(dir, mark)?;
     }
     Ok(state)
+}
+
+/// Whether `path` still names the file `file` is open on.
+fn same_file(file: &File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (file.metadata(), fs::metadata(path)) {
+        (Ok(held), Ok(named)) => held.dev() == named.dev() && held.ino() == named.ino(),
+        _ => false,
+    }
 }
 
 /// Takes `file`'s exclusive lock without waiting: nothing waits for a mark's lock.

@@ -135,10 +135,18 @@ pub struct ApplicationView {
 }
 
 impl ApplicationView {
+    /// The view of what the guest reports. A first launch the guest reports `running`, whose
+    /// readiness the node owns: a running row passed the node's check before its commit, so it
+    /// answers `ready`.
     fn of(application: GuestApplication, operation: Option<OperationId>) -> Self {
+        let phase = if application.phase == "running" {
+            "ready".to_owned()
+        } else {
+            application.phase
+        };
         ApplicationView {
             generation: application.generation,
-            phase: application.phase,
+            phase,
             environment_epoch: application.environment_epoch,
             environment_revision: application.environment_revision,
             failure: application.failure,

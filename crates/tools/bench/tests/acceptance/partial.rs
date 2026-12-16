@@ -1,6 +1,10 @@
-//! v05.partial-writes, the two inputs a real guest reaches: (e) a write that meets a full
-//! filesystem under the delta root, and (d) a VMM killed inside the seal of a pause, after which
-//! the node seals again and keeps the checkpoint.
+//! v05.partial-writes. The two inputs a real guest reaches run through it: (e) a write that meets
+//! a full filesystem under the delta root, and (d) a VMM killed inside the seal of a pause, after
+//! which the node seals again and keeps the checkpoint. (a), (b), (c) and (f) run at the
+//! copy-on-write engine on the scenario's filesystem, in a child killed before each of its calls
+//! ([`engine`]).
+
+pub mod engine;
 
 use std::time::Duration;
 
@@ -30,6 +34,8 @@ pub fn partial_writes() -> Outcome {
     )?;
     let dir = crate::node::short_dir("pw")?;
     let mut fs = LoopFs::new(dir.path(), "data", 3072, FsKind::Ext4)?;
+    // (a), (b), (c) and (f) at the engine, on the ext4 filesystem the node's deltas live on.
+    let mut faults = engine::cases(&fs.mount.join("v05-engine"));
     let mut setup = NodeSetup::standalone("node-a");
     setup.extra = format!(
         "\n[node]\ndata_dirs = [{:?}]\n",
@@ -38,7 +44,6 @@ pub fn partial_writes() -> Outcome {
     let mut node = Node::new(setup)?;
     node.start()?;
     let client = node.client()?;
-    let mut faults = Vec::new();
     // (e) A write that meets a full filesystem fails in the guest; what was kept stays.
     let id = node.block_on(async {
         let id = id_of(&crate::steps::create_running(&client).await?)?;
@@ -140,10 +145,6 @@ pub fn partial_writes() -> Outcome {
             }
         }
     }
-    faults.push(
-        "(a) to (c) and (f) are not run: a real guest reaches no raw drive, and the engine has no kill point between its payload, map and punch (issue 0150)"
-            .to_owned(),
-    );
     ensure!(faults.is_empty(), "{}", faults.join("; "));
     Ok(())
 }

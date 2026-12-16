@@ -4,8 +4,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use agentrun_capability::{HostCapabilities, HostCapability};
+use agentrun_identity::ProcessEpoch;
 use agentrun_vmm_driver::jail::account::AccountConfig;
-use agentrun_vmm_driver::jail::cgroup::{CgroupTree, MemoryOverhead};
+use agentrun_vmm_driver::jail::cgroup::{CgroupTree, DEFAULT_READY_LEAVES, MemoryOverhead};
 use agentrun_vmm_driver::jail::empty_namespace_name;
 use agentrun_vmm_driver::pool::PoolConfig;
 use agentrun_vmm_driver::timeouts::Timeouts;
@@ -90,8 +91,11 @@ pub struct CloudHypervisorConfig {
     pub desktop: Option<DesktopSettings>,
     /// How long a shrink waits once the guest unplugged nothing more.
     pub unplug_stall: Duration,
-    /// The random u64 of this control process's start, which its backend IDs carry.
+    /// The random u64 of this control process's start, which its backend IDs carry: drawn per
+    /// settings from a new process epoch, so no start names its VMMs as another did.
     pub backend_start: u64,
+    /// The empty leaves kept ready for inline spawns (`pool.process.ready_leaves`).
+    pub ready_leaves: usize,
     /// The node's empty network namespace, bound under `/run/netns`: every VMM runs in it.
     pub netns_path: PathBuf,
 }
@@ -105,6 +109,15 @@ impl std::fmt::Debug for CloudHypervisorConfig {
             .field("disk_queues", &self.disk_queues)
             .finish_non_exhaustive()
     }
+}
+
+/// The random u64 of a control process start, drawn from a new process epoch as the other
+/// backends draw theirs.
+pub fn draw_backend_start() -> u64 {
+    let epoch = ProcessEpoch::new_v7();
+    let mut start = [0u8; 8];
+    start.copy_from_slice(&epoch.as_bytes()[8..]);
+    u64::from_be_bytes(start)
 }
 
 impl CloudHypervisorConfig {
@@ -150,7 +163,8 @@ impl CloudHypervisorConfig {
             max_phys_bits: None,
             desktop: None,
             unplug_stall: DEFAULT_UNPLUG_STALL,
-            backend_start: 0,
+            backend_start: draw_backend_start(),
+            ready_leaves: DEFAULT_READY_LEAVES,
             netns_path: PathBuf::from("/run/netns").join(empty_namespace_name("node")),
         }
     }

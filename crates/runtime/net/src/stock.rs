@@ -207,6 +207,20 @@ impl<T> SlotStock<T> {
         slot
     }
 
+    /// The process pool takes a ready slot, oldest first, for a pooled VMM process born holding
+    /// its TAP queue. It moves no target: the refill builds the target again, the pooled jails
+    /// sitting beside the stock.
+    pub fn take_for_pool(&mut self) -> Option<T> {
+        self.ready.pop_front()
+    }
+
+    /// A slot a pooled process gave back unused (no run took it, no guest used it): ready again
+    /// as it was, up to the high watermark; past it the slot is queued for destruction. Answers
+    /// whether it was kept.
+    pub fn returned_unused(&mut self, slot: T) -> bool {
+        self.adopt(slot)
+    }
+
     /// Adds a slot adopted at a restart, up to the high watermark; past it the slot is queued for
     /// destruction. Answers whether it was kept.
     pub fn adopt(&mut self, slot: T) -> bool {

@@ -66,12 +66,12 @@ pub use entry::{
     ForkRequest, GuestKit, HandoffFailure, HandoffOutcome, HeldCondemnation, JobPhase, KillOutcome,
     LifecyclePolicy, MAX_POLICY_BUDGET, MAX_PREPARATIONS, Mutation, NetworkBinding, PatchRequest,
     PauseRequest, PolicyUpdate, ProbeReport, PublicationKind, PublicationOrder, PublicationStatus,
-    RegisterOutcome, RemoteCheckpoint, RemoteDisk, ReplicaReport, ReplicaStage, ResizeOutcome,
-    ResizeRequest, RestoreStatus, RollbackRequest, RootSet, RoundPrefetch, RoundPrefetched,
-    SandboxView, SnapshotOutcome, SnapshotRequest, StartOptions, StartSource, StockBuild,
-    SweepReport, TakeRequest, TemplateDisk, TemplateIdentity, TemplatePull, TemplateRegistration,
-    WarmBuildRequest, WarmFailure, WarmKillOutcome, WarmProbeReport, WarmProfile, accepts,
-    check_template_name, configured_registrations, hold_registered_files,
+    RegisterOutcome, ReliefReport, RemoteCheckpoint, RemoteDisk, ReplicaReport, ReplicaStage,
+    ResizeOutcome, ResizeRequest, RestoreStatus, RollbackRequest, RootSet, RoundPrefetch,
+    RoundPrefetched, SandboxView, SnapshotOutcome, SnapshotRequest, StartOptions, StartSource,
+    StockBuild, SweepReport, TakeRequest, TemplateDisk, TemplateIdentity, TemplatePull,
+    TemplateRegistration, WarmBuildRequest, WarmFailure, WarmKillOutcome, WarmProbeReport,
+    WarmProfile, accepts, check_template_name, configured_registrations, hold_registered_files,
 };
 pub use entry::{
     ApplicationRestartRequest, ApplicationView, BindingPhase, BindingView, BuildImages,
@@ -80,8 +80,9 @@ pub use entry::{
     ImageFacts, LayerPlan, LayerReport, PUBLICATIONS_AT_ONCE, PinnedTools, PoolPin, PublishTools,
     RegisteredRoot, RegisteredTemplate, ResumeRequest, SnapshotView, StartupBuildSettings,
     StartupCheckpoint, TemplateOrder, ToolkitImageRef, ToolkitMode, ToolkitMount, ToolkitStart,
-    UsageView, check_environment, kernel_switcher, node_tenant, read_reference, read_registered,
-    read_tools_drive, resume_size, sentry_boot_line, sentry_of, toolkits,
+    UsageView, check_environment, check_firmware, kernel_switcher, node_runtime, node_tenant,
+    read_reference, read_registered, read_tools_drive, resume_size, sentry_boot_line, sentry_of,
+    toolkits,
 };
 pub use entry::{BUILD_GRACE, build_lifecycle};
 pub use entry::{CUSTODY_PAGE, CustodyPhase, CustodyReport, STALE_IMPORT, Settlement, UNADOPTED};

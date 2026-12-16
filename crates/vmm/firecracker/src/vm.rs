@@ -15,7 +15,7 @@ use agentrun_vmm_driver::jail::run_dir::RunDir;
 use agentrun_vmm_ir::{OwnerManifest, VmDescription};
 use parking_lot::Mutex;
 
-use crate::api::ApiClient;
+use crate::api::{ApiClient, ApiConnection};
 use crate::process::VmmProcess;
 use crate::rounds::Rounds;
 
@@ -97,9 +97,14 @@ pub(crate) struct VmState {
     pub unanswered: bool,
     /// Whether the restore advised reading a page at a time.
     pub advised_random: bool,
+    /// The numbers of the memory devices the restore was counted on, until its guest answers.
+    pub devices: Vec<u64>,
     /// The layers a restore lent the VMM, which it maps guest memory from beside the base:
     /// empty where it lent none, `None` where the driver does not know them (a VM it adopted).
     pub mapped_layers: Option<Vec<crate::written::MappedSource>>,
+    /// The connection a restore's load went over, kept for the limiters left to write and the
+    /// resume; gone once the guest runs.
+    pub loaded: Option<Arc<ApiConnection>>,
 }
 
 /// The shared part of a handle.

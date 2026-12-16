@@ -59,7 +59,19 @@ fn usage_carries_the_guests_counters_without_its_memory_scope() {
             scope: OomScope::Cgroup,
             rss_bytes: Some(4096),
         }],
-        supervised: Vec::new(),
+        supervised: vec![agentrun_guest_wire::operations::SupervisedCommand {
+            name: "web".into(),
+            running: true,
+            execution_id: Some(17),
+            restarts: 2,
+            liveness_kills: 1,
+            last_end: Some(agentrun_guest_wire::operations::SupervisedEnd {
+                exit_code: 137,
+                oom_killed: false,
+                liveness: true,
+                at_unix_ms: 5,
+            }),
+        }],
         hooks: None,
     };
     let view = UsageView {
@@ -76,9 +88,21 @@ fn usage_carries_the_guests_counters_without_its_memory_scope() {
     let held = usage.guest.as_ref().unwrap();
     assert_eq!((held.process_count, held.oom_kills), (3, 1));
     assert_eq!(held.recent_oom_kills.len(), 1);
+    // A supervised name converts without the execution under it.
+    assert_eq!(held.supervised.len(), 1);
+    assert_eq!(
+        (
+            held.supervised[0].restarts,
+            held.supervised[0].liveness_kills
+        ),
+        (2, 1)
+    );
     let answer: public::SandboxUsage = public_of("usage", &usage).unwrap();
     assert_eq!(answer.host.cpu_usec, 100);
-    assert_eq!(answer.guest.unwrap().uptime_us, 7);
+    let guest = answer.guest.unwrap();
+    assert_eq!(guest.uptime_us, 7);
+    assert_eq!(guest.supervised[0].name, "web");
+    assert!(guest.supervised[0].last_end.as_ref().unwrap().liveness);
     // A silent guest leaves its part out.
     let bare = usage_status(&UsageView {
         guest: None,

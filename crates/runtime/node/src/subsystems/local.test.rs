@@ -1951,12 +1951,21 @@ fn engine_error(error: &agentrun_error::BoxError) -> &crate::EngineError {
 fn on_two_data_directories_a_run_goes_to_the_shard_of_what_it_stands_on() {
     let (fixture, _disk) = sharded();
     let assembly = &fixture.assembly;
+    // A boot over a base of holes ties nothing: it runs in the shard its key ranks first, and
+    // its holes are made there.
     let holes = sandbox();
     fixture.boot_of(TEMPLATE, holes, 1, None).unwrap();
-    assert_eq!(fixture.vms_of("data"), vec![format!("{holes}.g1")]);
-    assert_eq!(
-        assembly.run_data_dir(holes, ExecutionGeneration(1)),
-        Some(fixture.data("data"))
+    let placed = assembly
+        .run_data_dir(holes, ExecutionGeneration(1))
+        .unwrap();
+    let shard = placed.file_name().unwrap().to_string_lossy().into_owned();
+    assert_eq!(fixture.vms_of(&shard), vec![format!("{holes}.g1")]);
+    assert!(
+        fs::read_dir(placed.join("decoded"))
+            .unwrap()
+            .flatten()
+            .any(|entry| entry.file_name().to_string_lossy().starts_with("holes-")),
+        "the holes are made in the run's shard"
     );
 
     // Whatever its key, a boot over a base decoded in `data-2` runs there.
@@ -2217,7 +2226,7 @@ fn on_two_data_directories_each_run_and_its_checkpoints_stay_in_the_shard_it_sta
         node.local.as_ref().unwrap().run_data_dir(id, generation),
         Some(second)
     );
-    // A boot over holes stays in the first.
+    // A boot over holes ties nothing: it runs in either shard.
     let other = node.create();
     let generation = node
         .engine()
@@ -2226,9 +2235,12 @@ fn on_two_data_directories_each_run_and_its_checkpoints_stay_in_the_shard_it_sta
         .entry()
         .record
         .execution_generation;
-    assert_eq!(
-        node.local.as_ref().unwrap().run_data_dir(other, generation),
-        Some(node.settings.data_dir.clone())
+    assert!(
+        node.local
+            .as_ref()
+            .unwrap()
+            .run_data_dir(other, generation)
+            .is_some()
     );
 }
 

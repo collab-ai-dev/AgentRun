@@ -6,6 +6,8 @@
 //! it back then, never before. A capture that ends its VMM holds the release until it sealed what
 //! the VMM wrote: an exit during the seal only marks the launch, and the seal releases it.
 
+use std::time::{Duration, Instant};
+
 use agentrun_identity::{BackendId, ExecutionGeneration, SandboxId};
 use agentrun_launch::{LaunchLease, MemoryReservation};
 use ahash::AHashMap;
@@ -44,7 +46,8 @@ pub struct Launch {
 pub struct Live<V> {
     vms: Mutex<AHashMap<SandboxId, LiveVm<V>>>,
     launches: Mutex<AHashMap<BackendId, Launch>>,
-    outliving: Mutex<AHashMap<BackendId, LiveVm<V>>>,
+    /// The VMMs that outlive their `SIGKILL`, each with when it was kept.
+    outliving: Mutex<AHashMap<BackendId, (LiveVm<V>, Instant)>>,
 }
 
 impl<V> Default for Live<V> {
@@ -92,22 +95,28 @@ impl<V> Live<V> {
             .collect()
     }
 
-    /// Keeps the handle of a VMM that has its `SIGKILL` and outlives it, until its exit.
+    /// Keeps the handle of a VMM that has its `SIGKILL` and outlives it, until its exit, with
+    /// the instant it was kept.
     pub fn outlive(&self, vm: LiveVm<V>) {
-        self.outliving.lock().insert(vm.backend_id, vm);
+        self.outliving
+            .lock()
+            .insert(vm.backend_id, (vm, Instant::now()));
     }
 
-    /// Takes the kept handle of a VMM that outlived its `SIGKILL`, where `exited` says it ended.
-    pub fn outlived(
+    /// Takes the kept handle of a VMM that outlived its `SIGKILL`, where `exited` says it ended,
+    /// with how long it was kept.
+    pub fn take_outliving(
         &self,
         backend_id: &BackendId,
         exited: impl FnOnce(&LiveVm<V>) -> bool,
-    ) -> Option<LiveVm<V>> {
+    ) -> Option<(LiveVm<V>, Duration)> {
         let mut outliving = self.outliving.lock();
-        if !exited(outliving.get(backend_id)?) {
+        if !exited(&outliving.get(backend_id)?.0) {
             return None;
         }
-        outliving.remove(backend_id)
+        outliving
+            .remove(backend_id)
+            .map(|(vm, kept)| (vm, kept.elapsed()))
     }
 
     /// Records the launch a started VMM holds.

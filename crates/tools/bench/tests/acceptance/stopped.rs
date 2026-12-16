@@ -73,15 +73,22 @@ struct Answered {
     answered: Duration,
 }
 
-/// Holds node `closed` drained while `run` runs; it is always reopened.
+/// How long the cell is given to hear of a drain held or ended: the node reports the change at
+/// once, and a scenario step that follows it must not race that report.
+const DRAIN_HEARD: Duration = Duration::from_millis(1_500);
+
+/// Holds node `closed` drained while `run` runs; it is always reopened. Each change is given
+/// [`DRAIN_HEARD`] to reach the cell before the next step.
 fn drained<T>(
     cell: &Cell,
     closed: usize,
     run: impl FnOnce() -> Result<T, String>,
 ) -> Result<T, String> {
     drain(&cell.nodes[closed], "POST")?;
+    std::thread::sleep(DRAIN_HEARD);
     let answer = run();
     drain(&cell.nodes[closed], "DELETE")?;
+    std::thread::sleep(DRAIN_HEARD);
     answer
 }
 

@@ -30,7 +30,15 @@ fn the_defaults_are_the_documented_ones_and_valid() {
         ),
         (512, 128, 2)
     );
-    assert_eq!((r.device_ring_threads, r.memory_read_ahead_kib), (64, 128));
+    assert_eq!(
+        (
+            r.device_ring_threads,
+            r.device_io_threads,
+            r.device_read_threads,
+            r.memory_read_ahead_kib
+        ),
+        (64, 64, 64, 128)
+    );
     assert!(keys(|c| r.check(c)).is_empty());
 
     let b = RemoteBlockSettings::default();
@@ -99,9 +107,15 @@ fn memory_read_ahead_is_at_most_16384_kib() {
         demand_ceiling: 0,
         floor_cut_percent: 101,
         floor_raise_percent: 99,
+        floor_queue_percent: 99,
         ..RemoteSettings::default()
     };
-    assert_eq!(keys(|c| r.check(c)).len(), 3);
+    assert_eq!(keys(|c| r.check(c)).len(), 4);
+    assert!(
+        keys(|c| r.check(c))
+            .iter()
+            .any(|key| key == "remote.floor_queue_percent")
+    );
 }
 
 #[test]

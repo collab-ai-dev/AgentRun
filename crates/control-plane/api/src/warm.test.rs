@@ -41,7 +41,7 @@ fn a_domain_key_freezes_in_its_own_form() {
 }
 
 #[test]
-fn only_a_boot_builds_stock() {
+fn a_boot_builds_stock_and_a_node_local_startup_restore_does_not() {
     let mut boot = internal::NodeStart::NodeBootConfigured(internal::NodeBootConfigured {
         kind: internal::node_boot_configured::Kind::BootConfigured,
         template_ref: "base".to_owned(),
@@ -71,6 +71,56 @@ fn only_a_boot_builds_stock() {
             export_path: None,
         });
     assert!(set_warm(&mut restore, spec("local:base")).is_err());
+}
+
+#[test]
+fn a_registered_startup_restore_builds_stock() {
+    let mut restore = internal::NodeStart::NodeRestoreStartupRegistered(
+        internal::NodeRestoreStartupRegistered::default(),
+    );
+    set_warm(&mut restore, spec("restore:k")).unwrap();
+    let internal::NodeStart::NodeRestoreStartupRegistered(restore) = restore else {
+        panic!("not a startup restore");
+    };
+    assert_eq!(restore.warm.unwrap().key, "restore:k");
+    // A restore of a named checkpoint builds none.
+    let mut snapshot = internal::NodeStart::NodeRestoreSnapshotRegistered(
+        internal::NodeRestoreSnapshotRegistered::default(),
+    );
+    assert!(set_warm(&mut snapshot, spec("restore:k")).is_err());
+}
+
+#[test]
+fn a_take_of_restored_stock_waits_for_its_synchronous_after_restore_hook() {
+    use std::time::Duration;
+
+    use super::hook_allowance;
+    let restore = |mode| {
+        internal::NodeStart::NodeRestoreStartupRegistered(internal::NodeRestoreStartupRegistered {
+            application: Some(internal::TemplateStart {
+                hooks: Some(internal::TemplateHooks {
+                    before_checkpoint: None,
+                    after_restore: Some(internal::TemplateHook {
+                        mode,
+                        timeout_ms: 2_000,
+                        ..internal::TemplateHook::default()
+                    }),
+                }),
+                ..internal::TemplateStart::default()
+            }),
+            ..internal::NodeRestoreStartupRegistered::default()
+        })
+    };
+    assert_eq!(
+        hook_allowance(&restore(internal::TemplateHookMode::Sync)),
+        Duration::from_secs(2)
+    );
+    assert_eq!(
+        hook_allowance(&restore(internal::TemplateHookMode::Async)),
+        Duration::ZERO
+    );
+    let boot = internal::NodeStart::NodeBootRegistered(internal::NodeBootRegistered::default());
+    assert_eq!(hook_allowance(&boot), Duration::ZERO);
 }
 
 #[test]
@@ -126,4 +176,929 @@ fn a_create_of_providers_volumes_alone_takes_stock() {
         mount("provider"),
         mount("ephemeral")
     ])));
+}
+
+#[test]
+fn a_take_s_node_answers_before_its_caller_stops_listening() {
+    use std::time::Duration;
+
+    use super::budget;
+    // A quarter of the wait is kept back for the answer's way back, at most 1 s.
+    assert_eq!(
+        budget(Duration::from_millis(400)),
+        Duration::from_millis(300)
+    );
+    assert_eq!(budget(Duration::from_secs(3)), Duration::from_millis(2_250));
+    assert_eq!(budget(Duration::from_secs(8)), Duration::from_secs(7));
+    assert_eq!(budget(Duration::ZERO), Duration::from_millis(1));
+    for left in [1u64, 10, 750, 2_999] {
+        let left = Duration::from_millis(left);
+        assert!(budget(left) <= left.max(Duration::from_millis(1)));
+    }
+}
+
+mod lost {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use agentrun_identity::{InstanceId, NodeId, NodeTag, OperationId, SandboxId, TenantId, Uuid};
+
+    use super::super::{LostTake, handed_over, lost_looks, settle_lost_take};
+    use crate::nodes::{NodeAdmissions, NodeClient, NodeEntry, NodeTable};
+    use crate::testkit::Scripted;
+
+    const ORIGIN: &str = "https://node-a.test:8443";
+    const LOOKS: [Duration; 3] = [
+        Duration::from_millis(1),
+        Duration::from_millis(2),
+        Duration::from_millis(3),
+    ];
+
+    fn instance() -> Uuid {
+        Uuid::from_bytes(u128::to_be_bytes(1))
+    }
+
+    fn node(transport: &Arc<Scripted>) -> (Arc<NodeTable>, Arc<NodeClient>, Arc<NodeEntry>) {
+        let mut admissions = NodeAdmissions::new();
+        admissions.admit(
+            NodeId::parse("nodea").unwrap(),
+            instance(),
+            Arc::from("control-token-a-0123456789"),
+        );
+        let table = Arc::new(NodeTable::new());
+        table.install(
+            &agentrun_internal_api::models::NodeRegistrySnapshot {
+                revision: 1,
+                nodes: vec![crate::testkit::node_record(
+                    "nodea",
+                    instance(),
+                    "node0001",
+                    "node-a.test:8443",
+                )],
+            },
+            &admissions,
+        );
+        let client = Arc::new(NodeClient::new(
+            Arc::clone(transport) as Arc<dyn crate::transport::PeerTransport>,
+            admissions,
+        ));
+        let entry = table
+            .view()
+            .get(&NodeId::parse("nodea").unwrap())
+            .unwrap()
+            .clone();
+        (table, client, entry)
+    }
+
+    fn taken(operation: OperationId) -> SandboxId {
+        SandboxId::create_attempt(
+            TenantId::parse(crate::testkit::TENANT).unwrap(),
+            operation,
+            InstanceId::from_uuid(instance()),
+            NodeTag::parse("node0001").unwrap(),
+        )
+    }
+
+    fn disposition_path(operation: OperationId) -> String {
+        format!("/internal/v1/operations/{}/disposition", operation.uuid())
+    }
+
+    fn disposition(
+        operation: OperationId,
+        disposition: &str,
+        sandbox: Option<SandboxId>,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "operation_id": operation.uuid(),
+            "disposition": disposition,
+            "phase": if disposition == "applied" { "applied" } else { "failed" },
+            "sandbox": sandbox.map(|sandbox| crate::testkit::record(&sandbox.to_string(), "nodea", instance())),
+            "execution_id": null,
+            "pause_sealed": null,
+            "fork_source_sealed": null,
+            "checkpoint_failure": null,
+            "error": null,
+            "template_published": null,
+            "updated_at": 5,
+        })
+    }
+
+    #[test]
+    fn the_last_look_waits_past_the_take_s_budget() {
+        assert_eq!(
+            lost_looks(Duration::from_millis(500)),
+            [
+                Duration::from_millis(250),
+                Duration::from_secs(1),
+                Duration::from_secs(3)
+            ]
+        );
+        assert_eq!(
+            lost_looks(Duration::from_secs(5))[2],
+            Duration::from_secs(6)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_take_whose_answer_never_came_is_looked_for_and_its_sandbox_killed() {
+        let transport = Arc::new(Scripted::default());
+        let (table, client, entry) = node(&transport);
+        let operation = OperationId::new_create();
+        let sandbox = taken(operation);
+        let path = disposition_path(operation);
+        transport.answer(
+            ORIGIN,
+            "GET",
+            &path,
+            200,
+            disposition(operation, "applied", Some(sandbox)),
+        );
+        let kill = format!("/internal/v1/sandboxes/{sandbox}:kill");
+        transport.answer(ORIGIN, "POST", &kill, 200, serde_json::json!({}));
+
+        let found = settle_lost_take(&table, &client, &entry, operation, LOOKS).await;
+        assert_eq!(found, LostTake::Killed(sandbox));
+        assert_eq!(transport.count(ORIGIN, "GET", &path), 1);
+        assert_eq!(
+            transport.count(ORIGIN, "POST", &kill),
+            1,
+            "killed as a stray"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lost_take_is_settled_by_what_its_node_holds() {
+        let transport = Arc::new(Scripted::default());
+        let (table, client, entry) = node(&transport);
+        let operation = OperationId::new_create();
+        let path = disposition_path(operation);
+        transport.answer(
+            ORIGIN,
+            "GET",
+            &path,
+            200,
+            disposition(operation, "not_applied", None),
+        );
+        let found = settle_lost_take(&table, &client, &entry, operation, LOOKS).await;
+        assert_eq!(found, LostTake::NotTaken);
+        assert_eq!(
+            transport.count(ORIGIN, "GET", &path),
+            1,
+            "settled at the first look"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lost_take_not_found_yet_is_asked_again_and_a_refused_one_not_at_all() {
+        let transport = Arc::new(Scripted::default());
+        let (table, client, entry) = node(&transport);
+        // Not found at any look: asked at each, then left.
+        let operation = OperationId::new_create();
+        let path = disposition_path(operation);
+        transport.refuse(ORIGIN, "GET", &path, 404, "not_found", false);
+        let found = settle_lost_take(&table, &client, &entry, operation, LOOKS).await;
+        assert_eq!(found, LostTake::Unsettled);
+        assert_eq!(transport.count(ORIGIN, "GET", &path), 3);
+
+        // A refused take took nothing: no look is made.
+        let refused = OperationId::new_create();
+        transport.refuse(
+            ORIGIN,
+            "POST",
+            "/internal/v1/warm:take",
+            409,
+            "no_warm",
+            false,
+        );
+        let answer = handed_over(
+            Arc::clone(&table),
+            Arc::clone(&client),
+            Arc::clone(&entry),
+            refused,
+            b"{}".to_vec(),
+            Duration::from_millis(200),
+            Duration::from_millis(150),
+        )
+        .await;
+        assert!(answer.is_none());
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(
+            transport.count(ORIGIN, "GET", &disposition_path(refused)),
+            0
+        );
+    }
+}
+
+mod restore {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use agentrun_api::models as public;
+    use agentrun_cp_derived::{DerivedConfig, MemoryBackend, QuotaCounter};
+    use agentrun_cp_placement::engine::{Outcome, PlaceRequest, Placed};
+    use agentrun_domain::{
+        GuestNetworkShape, ReturnMargin, SandboxClass, SandboxLimits, TokenRate, WarmKey, WarmScope,
+    };
+    use agentrun_error::{OperationKind, PublicCode};
+    use agentrun_identity::{
+        ArtifactId, InstanceId, NodeId, NodeTag, OperationId, SandboxId, TenantId, Uuid,
+    };
+    use agentrun_internal_api::models as internal;
+    use agentrun_scheduling::{AdmissionGeneration, NodeKey, TenantTerms};
+    use parking_lot::Mutex;
+    use serde_json::json;
+
+    use super::super::{StockCounts, WarmParts, frozen_of};
+    use crate::catalog::Catalog;
+    use crate::clock::ManualClock;
+    use crate::config::ClassLimits;
+    use crate::create::{CreateBoundary, CreateSettings, default_network};
+    use crate::derived::{AnyBackend, Derived};
+    use crate::nodes::{NodeAdmissions, NodeClient, NodeTable};
+    use crate::owner::OwnerResolution;
+    use crate::placement::{Placer, WarmHeld};
+    use crate::policy::{PolicyHolder, TenantCaller};
+    use crate::quota::QuotaGate;
+    use crate::store::StoreClient;
+    use crate::testkit::{Scripted, TENANT, node_record, policy, record, snapshot};
+    use crate::tickets::TicketIssue;
+    use crate::transport::BoxFuture;
+
+    const STORE: &str = "http://store";
+    const NODE: &str = "https://node-a.test:8443";
+    const TEMPLATE: &str = "tenant01/python";
+    const LATEST: &str = "/internal/v1/templates/tenant01/python?reader=tenant01";
+    const VERSIONS: &str =
+        "/internal/v1/templates/tenant01/python/versions?reader=tenant01&limit=100";
+    const TAKE: &str = "/internal/v1/warm:take";
+    const MIB: u64 = 1 << 20;
+    /// A 32-byte seed as unpadded base64url.
+    const SEED: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
+
+    fn instance() -> Uuid {
+        Uuid::from_bytes(u128::to_be_bytes(1))
+    }
+
+    fn node_key() -> NodeKey {
+        NodeKey::new(
+            NodeId::parse("nodea").unwrap(),
+            InstanceId::from_uuid(instance()),
+        )
+    }
+
+    /// A placement step that records what it places, places it on `nodea`, and answers the
+    /// stock it is told the nodes hold.
+    #[derive(Debug, Default)]
+    struct Recorder {
+        held: Mutex<Vec<WarmHeld>>,
+        placed: Mutex<Vec<PlaceRequest>>,
+    }
+
+    impl Placer for Recorder {
+        fn place(&self, request: PlaceRequest) -> BoxFuture<'_, Outcome> {
+            Box::pin(async move {
+                self.placed.lock().push(request.clone());
+                let node = node_key();
+                Ok(Placed {
+                    operation: request.operation,
+                    sandbox: SandboxId::create_attempt(
+                        request.tenant,
+                        request.operation,
+                        node.incarnation,
+                        NodeTag::parse("node0001").unwrap(),
+                    ),
+                    node,
+                    record: Vec::new(),
+                    generation: AdmissionGeneration::FIRST,
+                })
+            })
+        }
+
+        fn is_ready(&self) -> bool {
+            true
+        }
+
+        fn set_terms(&self, _tenant: TenantId, _terms: TenantTerms) -> crate::error::Result<()> {
+            Ok(())
+        }
+
+        fn warm_stock(&self, _tenant: TenantId) -> Vec<WarmHeld> {
+            self.held.lock().clone()
+        }
+    }
+
+    struct Fixture {
+        boundary: CreateBoundary,
+        transport: Arc<Scripted>,
+        placer: Arc<Recorder>,
+        caller: TenantCaller,
+    }
+
+    /// A boundary over one node of class `fc` 1 on CPU template `t2`, a store and the node
+    /// answering from one script, the tenant's `profiles`, and a class whose disk limit is
+    /// 10 MiB/s a vCPU.
+    fn fixture(profiles: Vec<internal::StoreWarmProfile>) -> Fixture {
+        let transport = Arc::new(Scripted::default());
+        let clock = ManualClock::new(1_000);
+        let store = Arc::new(StoreClient::new(
+            transport.clone(),
+            STORE,
+            Arc::from("store-token-0123456789"),
+        ));
+        let mut admissions = NodeAdmissions::new();
+        admissions.admit(
+            NodeId::parse("nodea").unwrap(),
+            instance(),
+            Arc::from("control-token-a-0123456789"),
+        );
+        let mut node = node_record("nodea", instance(), "node0001", "node-a.test:8443");
+        node.restore_format = Some(internal::RestoreFormat {
+            family: "fc".to_owned(),
+            revision: 1,
+            virt: None,
+        });
+        let nodes = Arc::new(NodeTable::new());
+        nodes.install(
+            &internal::NodeRegistrySnapshot {
+                revision: 1,
+                nodes: vec![node],
+            },
+            &admissions,
+        );
+        let client = Arc::new(NodeClient::new(
+            transport.clone() as Arc<dyn crate::transport::PeerTransport>,
+            admissions,
+        ));
+        let backend = Arc::new(AnyBackend::Memory(MemoryBackend::new(0)));
+        let derived =
+            Arc::new(Derived::new(backend.clone(), DerivedConfig::api_server("test")).unwrap());
+        let owner = Arc::new(OwnerResolution::new(
+            Arc::clone(&nodes),
+            Arc::clone(&client),
+            Arc::clone(&store),
+            derived,
+            Duration::from_millis(200),
+        ));
+        let quota = Arc::new(QuotaGate::new(
+            QuotaCounter::new(backend, DerivedConfig::api_server("test")).unwrap(),
+            Arc::new(clock.clone()),
+        ));
+        let tickets = Arc::new(
+            TicketIssue::new(
+                "k1",
+                SEED,
+                300,
+                "https://ingress.example.test/",
+                Arc::new(clock.clone()),
+            )
+            .unwrap(),
+        );
+        let catalog = Arc::new(Catalog::new(store, Arc::new(clock.clone())));
+        let placer = Arc::new(Recorder::default());
+        let settings = CreateSettings {
+            wait_ceiling_secs: 30,
+            margin: ReturnMargin::new(1_000, 3_000).unwrap(),
+            default_vcpus: 1,
+            default_mem_mib: 512,
+            default_disk_mib: 1_024,
+            default_ttl_secs: 300,
+            resizable_vcpus_max: 8,
+            classes: BTreeMap::from([(
+                "latency_sensitive".to_owned(),
+                ClassLimits {
+                    disk_mib_per_sec: Some(10),
+                    burst_secs: 30,
+                    ..ClassLimits::default()
+                },
+            )]),
+        };
+        let policies = Arc::new(PolicyHolder::new());
+        let mut held = snapshot(1, vec![policy(TENANT, 1, false)]);
+        held.warm_profiles = profiles;
+        policies.install(held);
+        let boundary = CreateBoundary::new(
+            settings,
+            placer.clone() as Arc<dyn Placer>,
+            quota,
+            catalog,
+            nodes,
+            owner,
+            tickets,
+            Arc::new(clock),
+        )
+        .unwrap()
+        .with_warm(WarmParts { policies, client });
+        Fixture {
+            boundary,
+            transport,
+            placer,
+            caller: TenantCaller {
+                tenant: TenantId::parse(TENANT).unwrap(),
+                epoch: 1,
+                policy: Arc::new(policy(TENANT, 1, false)),
+            },
+        }
+    }
+
+    fn checkpoint(n: u8) -> String {
+        format!("art1-tenant01-0190f000aaaa7bbb8ccc0000000000{n:02x}")
+    }
+
+    fn class(cpu_template: &str) -> internal::NodeClass {
+        internal::NodeClass {
+            restore_format: internal::RestoreFormat {
+                family: "fc".to_owned(),
+                revision: 1,
+                virt: None,
+            },
+            cpu_template: cpu_template.to_owned(),
+        }
+    }
+
+    /// Version 3 of the template, with one startup checkpoint of 2 vCPUs per `(checkpoint,
+    /// adapter profile, class, ready)`.
+    fn version(startups: &[(u8, u32, internal::NodeClass, bool)]) -> serde_json::Value {
+        let mut record = internal::StoreTemplateRecord {
+            owner: "tenant01".to_owned(),
+            name: "python".to_owned(),
+            version: 3,
+            artifact_id: checkpoint(0xaa),
+            manifest_digest: format!("sha256:{}", "b".repeat(64)),
+            origin: "s3-main".to_owned(),
+            virtual_size: 1 << 30,
+            ..internal::StoreTemplateRecord::default()
+        };
+        for (n, adapter, class, ready) in startups {
+            let artifact_id = checkpoint(*n);
+            record.startups.push(internal::TemplateStartup {
+                artifact_id: artifact_id.clone(),
+                vcpus: 2,
+                mem_mib: 1_024,
+                network: internal::GuestNetworkShape {
+                    egress_mode: internal::EgressMode::Native,
+                    adapter_profile_version: *adapter,
+                },
+                class: class.clone(),
+                built_at: 10,
+                producer: internal::TemplateStartupProducer::Start,
+                ..internal::TemplateStartup::default()
+            });
+            record
+                .startup_artifacts
+                .push(internal::InternalArtifactRecord {
+                    artifact_id,
+                    tenant_id: "tenant01".to_owned(),
+                    kind: internal::ArtifactKind::Snapshot,
+                    state: if *ready {
+                        internal::ArtifactState::Ready
+                    } else {
+                        internal::ArtifactState::Staging
+                    },
+                    manifest_digest: Some(format!("sha256:{}", "a".repeat(64))),
+                    compatibility_fingerprint: Some("fp".to_owned()),
+                    cpu_template: Some(class.cpu_template.clone()),
+                    restore_format: Some(class.restore_format.clone()),
+                    agent_wire: Some("1.0".to_owned()),
+                    boot_fingerprint: Some(format!("sha256:{}", "c".repeat(64))),
+                    ready_revision: Some(1),
+                    durable_locations: vec!["s3://bucket/x".to_owned()],
+                    ..internal::InternalArtifactRecord::default()
+                });
+        }
+        serde_json::to_value(&record).unwrap()
+    }
+
+    fn network(adapter: u32) -> public::NetworkInput {
+        let mut network = default_network();
+        network.adapter_profile_version = adapter;
+        network
+    }
+
+    fn profile(
+        source: serde_json::Value,
+        network: Option<&public::NetworkInput>,
+    ) -> internal::StoreWarmProfile {
+        internal::StoreWarmProfile {
+            tenant_id: TENANT.to_owned(),
+            id: "p1".to_owned(),
+            source: serde_json::from_value(source).unwrap(),
+            count: 2,
+            frozen_count: None,
+            network: network
+                .map(|n| serde_json::from_value(serde_json::to_value(n).unwrap()).unwrap()),
+            last_failure: None,
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    fn restore_profile(network: Option<&public::NetworkInput>) -> internal::StoreWarmProfile {
+        profile(json!({"kind": "restore", "template": TEMPLATE}), network)
+    }
+
+    /// The restore key of `checkpoint` under adapter profile `adapter`, at the class's limits
+    /// for the checkpoint's 2 vCPUs, scoped by the profile's network where it names one.
+    fn restore_key(
+        checkpoint: &str,
+        adapter: u32,
+        network: Option<&public::NetworkInput>,
+    ) -> String {
+        let limits = SandboxLimits::new(
+            Some(TokenRate::new(Some(2 * 10 * MIB), None, 30).unwrap()),
+            None,
+        );
+        let scope = match network {
+            Some(network) => {
+                WarmScope::of_network(&limits, &serde_json::to_value(network).unwrap()).unwrap()
+            }
+            None => WarmScope::of_limits(&limits),
+        };
+        WarmKey::restore(
+            ArtifactId::parse(checkpoint).unwrap(),
+            GuestNetworkShape::parse(&format!("native.{adapter}")).unwrap(),
+            SandboxClass::LatencySensitive,
+            scope,
+        )
+        .as_str()
+        .to_owned()
+    }
+
+    fn create(request: serde_json::Value) -> public::CreateSandboxRequest {
+        serde_json::from_value(request).unwrap()
+    }
+
+    fn startup_restore() -> serde_json::Value {
+        json!({"source": {"kind": "restore", "from": {"kind": "startup"}, "template": TEMPLATE}})
+    }
+
+    #[tokio::test]
+    async fn a_restore_profile_is_keyed_by_the_startup_checkpoint_it_restores_under_its_network() {
+        let wide = network(2);
+        let plain = restore_profile(None);
+        let fixture = fixture(vec![plain.clone()]);
+        fixture.transport.answer(
+            STORE,
+            "GET",
+            LATEST,
+            200,
+            version(&[(1, 1, class("t2"), true), (2, 2, class("t2"), true)]),
+        );
+
+        // The checkpoint under the default network, at its own size's limits.
+        let keys = fixture
+            .boundary
+            .profile_keys(&fixture.caller, &plain)
+            .await
+            .unwrap();
+        assert_eq!(keys.running, restore_key(&checkpoint(1), 1, None));
+        assert_eq!(keys.frozen, frozen_of(&keys.running));
+        // Under the profile's network: its shape's checkpoint, scoped by the network.
+        let keys = fixture
+            .boundary
+            .profile_keys(&fixture.caller, &restore_profile(Some(&wide)))
+            .await
+            .unwrap();
+        assert_eq!(keys.running, restore_key(&checkpoint(2), 2, Some(&wide)));
+
+        let resolved = fixture
+            .boundary
+            .resolve_stock(&fixture.caller, &plain.source)
+            .await
+            .unwrap();
+        assert_eq!(resolved.state, internal::WarmResolutionState::Ready);
+        assert_eq!(
+            resolved.key.as_deref(),
+            Some(restore_key(&checkpoint(1), 1, None).as_str())
+        );
+
+        // The profile counts the stock of its keys.
+        let running = restore_key(&checkpoint(1), 1, None);
+        let held = |key: String, ready, creating| WarmHeld {
+            node: node_key(),
+            key,
+            ready,
+            creating,
+        };
+        fixture.placer.held.lock().extend([
+            held(running.clone(), 2, 1),
+            held(frozen_of(&running), 1, 0),
+            held(restore_key(&checkpoint(2), 2, Some(&wide)), 5, 5),
+        ]);
+        let counts = fixture
+            .boundary
+            .profile_counts(&fixture.caller, &plain)
+            .await;
+        assert_eq!(
+            counts,
+            StockCounts {
+                ready: 2,
+                creating: 1,
+                frozen_ready: 1,
+                frozen_creating: 0,
+            }
+        );
+        // One catalog read served every resolution.
+        assert_eq!(fixture.transport.count(STORE, "GET", LATEST), 1);
+    }
+
+    /// How a restore profile of `template` resolves over the latest version `latest`.
+    async fn resolved(
+        template: &str,
+        latest: Option<serde_json::Value>,
+    ) -> (internal::WarmResolution, StockCounts) {
+        let source = profile(json!({"kind": "restore", "template": template}), None);
+        let fixture = fixture(vec![source.clone()]);
+        if let Some(latest) = latest {
+            fixture.transport.answer(STORE, "GET", LATEST, 200, latest);
+        }
+        fixture.transport.answer(
+            STORE,
+            "GET",
+            VERSIONS,
+            200,
+            json!({"templates": [], "next": null}),
+        );
+        let resolution = fixture
+            .boundary
+            .resolve_stock(&fixture.caller, &source.source)
+            .await
+            .unwrap();
+        let counts = fixture
+            .boundary
+            .profile_counts(&fixture.caller, &source)
+            .await;
+        (resolution, counts)
+    }
+
+    #[tokio::test]
+    async fn a_restore_profile_without_a_ready_startup_checkpoint_resolves_snapshot_not_ready() {
+        // None ready, and no earlier version with one.
+        let (resolution, counts) =
+            resolved(TEMPLATE, Some(version(&[(1, 1, class("t2"), false)]))).await;
+        assert_eq!(
+            resolution.state,
+            internal::WarmResolutionState::SnapshotNotReady
+        );
+        assert!(resolution.key.is_none());
+        assert!(!resolution.message.is_empty());
+        assert_eq!(counts, StockCounts::default());
+        // Ready only under another network than the profile's.
+        let (resolution, _) = resolved(TEMPLATE, Some(version(&[(1, 2, class("t2"), true)]))).await;
+        assert_eq!(
+            resolution.state,
+            internal::WarmResolutionState::SnapshotNotReady
+        );
+        // Ready, but no node of the cell restores its class.
+        let (resolution, _) = resolved(TEMPLATE, Some(version(&[(1, 1, class("t9"), true)]))).await;
+        assert_eq!(
+            resolution.state,
+            internal::WarmResolutionState::SnapshotNotRestorable
+        );
+        // A version whose checkpoint carries its source's memory keeps no stock.
+        let mut source = version(&[(1, 1, class("t2"), true)]);
+        source["startups"][0]["producer"] = json!("source");
+        let (resolution, counts) = resolved(TEMPLATE, Some(source)).await;
+        assert_eq!(
+            resolution.state,
+            internal::WarmResolutionState::TemplateUnavailable
+        );
+        assert_eq!(counts, StockCounts::default());
+        // A bare name keeps no restored stock.
+        let (resolution, _) = resolved("python", None).await;
+        assert_eq!(
+            resolution.state,
+            internal::WarmResolutionState::TemplateUnavailable
+        );
+    }
+
+    #[test]
+    fn a_startup_restore_is_covered_by_the_restore_profile_of_its_template() {
+        let restore = restore_profile(None);
+        let mut boot = profile(json!({"kind": "boot", "template": "tenant01/other"}), None);
+        boot.id = "p2".to_owned();
+        let fixture = fixture(vec![restore.clone(), boot.clone()]);
+        let tenant = fixture.caller.tenant;
+        let covered = |request: serde_json::Value| {
+            fixture
+                .boundary
+                .covering_profile(tenant, &create(request))
+                .map(|profile| profile.id)
+        };
+
+        assert_eq!(covered(startup_restore()), Some(restore.id.clone()));
+        // A restore of a named checkpoint takes no stock.
+        assert_eq!(
+            covered(json!({"source": {"kind": "restore",
+                "from": {"kind": "snapshot", "snapshot": checkpoint(1)}, "template": TEMPLATE}})),
+            None
+        );
+        // Nor a create that refuses warm delivery.
+        let mut never = startup_restore();
+        never["delivery"] = json!({"warm": "never"});
+        assert_eq!(covered(never), None);
+        // The source kind is the profile's: a boot of the template is not a restore of it, and
+        // a restore of a template with a boot profile alone is covered by none.
+        assert_eq!(
+            covered(json!({"source": {"kind": "boot", "template": TEMPLATE}})),
+            None
+        );
+        assert_eq!(
+            covered(
+                json!({"source": {"kind": "restore", "from": {"kind": "startup"},
+                "template": "tenant01/other"}})
+            ),
+            None
+        );
+        assert_eq!(
+            covered(json!({"source": {"kind": "boot", "template": "tenant01/other"}})),
+            Some(boot.id.clone())
+        );
+        // The mount and environment rules are a boot's.
+        let mut env = startup_restore();
+        env["env"] = json!({"A": "1"});
+        assert_eq!(covered(env.clone()), None);
+        env["restart_application"] = json!(true);
+        assert_eq!(covered(env), Some(restore.id.clone()));
+        let mut scratch = startup_restore();
+        scratch["mounts"] = json!([{"name": "data", "guest_path": "/data",
+            "source": {"kind": "ephemeral", "size_bytes": 67_108_864, "fs": "ext4"},
+            "snapshot_policy": "excluded"}]);
+        assert_eq!(covered(scratch), None);
+    }
+
+    #[tokio::test]
+    async fn a_restore_profile_s_stock_is_built_by_a_startup_restore_under_its_key() {
+        let wide = network(2);
+        let source = restore_profile(Some(&wide));
+        let fixture = fixture(vec![source.clone()]);
+        fixture.transport.answer(
+            STORE,
+            "GET",
+            LATEST,
+            200,
+            version(&[(1, 1, class("t2"), true), (2, 2, class("t2"), true)]),
+        );
+        let keys = fixture
+            .boundary
+            .profile_keys(&fixture.caller, &source)
+            .await
+            .unwrap();
+        let operation = OperationId::new_create();
+        let built = fixture
+            .boundary
+            .create_stock(&fixture.caller, operation, &source.source, &keys.frozen)
+            .await
+            .unwrap();
+        assert_eq!(built.tenant(), fixture.caller.tenant);
+
+        let placed = fixture.placer.placed.lock().clone();
+        assert_eq!(placed.len(), 1);
+        assert_eq!(placed[0].operation, operation);
+        assert_eq!(
+            placed[0].warm_key.as_ref().map(|key| key.as_str()),
+            Some(keys.frozen.as_str())
+        );
+        let workload: internal::NodeWorkload = serde_json::from_slice(&placed[0].workload).unwrap();
+        assert_eq!(workload.network.adapter_profile_version, 2);
+        let internal::NodeStart::NodeRestoreStartupRegistered(start) = workload.start else {
+            panic!("not a startup restore");
+        };
+        assert_eq!(start.source.ready.unwrap().artifact_id, checkpoint(2));
+        let warm = start.warm.unwrap();
+        assert_eq!(warm.key, keys.frozen);
+        assert_eq!(warm.frozen, Some(true));
+        assert_eq!(warm.network_open, Some(true));
+
+        // A key the source does not resolve to now builds nothing.
+        let stale = fixture
+            .boundary
+            .create_stock(
+                &fixture.caller,
+                OperationId::new_create(),
+                &source.source,
+                &restore_key(&checkpoint(1), 1, Some(&wide)),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            stale.public_code(OperationKind::Other),
+            PublicCode::LifecycleConflict
+        );
+        assert_eq!(fixture.placer.placed.lock().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_build_whose_start_restores_another_checkpoint_than_its_key_is_refused() {
+        let source = restore_profile(None);
+        let fixture = fixture(vec![source.clone()]);
+        let class: public::SandboxClass =
+            serde_json::from_value(json!("latency_sensitive")).unwrap();
+        let limits = fixture.boundary.limits(&class, 2, None).unwrap();
+        let start = internal::NodeStart::NodeRestoreStartupRegistered(
+            internal::NodeRestoreStartupRegistered {
+                source: internal::AuthorizedArtifactDescriptor {
+                    ready: Some(internal::ReadyArtifactDescriptor {
+                        artifact_id: checkpoint(1),
+                        ..internal::ReadyArtifactDescriptor::default()
+                    }),
+                    ..internal::AuthorizedArtifactDescriptor::default()
+                },
+                ..internal::NodeRestoreStartupRegistered::default()
+            },
+        );
+        let spec = |key: String| internal::NodeWarmSpec {
+            key,
+            frozen: Some(false),
+            network_open: Some(false),
+        };
+        let request = create(startup_restore());
+        let check = |key: String| {
+            fixture.boundary.check_restored_stock(
+                &start,
+                &spec(key),
+                &class,
+                &limits,
+                Some(&source),
+                &request,
+            )
+        };
+        let own = restore_key(&checkpoint(1), 1, None);
+        check(own.clone()).unwrap();
+        check(frozen_of(&own)).unwrap();
+        let other = check(restore_key(&checkpoint(2), 1, None)).unwrap_err();
+        assert_eq!(
+            other.public_code(OperationKind::Other),
+            PublicCode::LifecycleConflict
+        );
+    }
+
+    #[tokio::test]
+    async fn a_startup_restore_takes_stock_of_the_checkpoint_it_restores() {
+        let source = restore_profile(None);
+        let fixture = fixture(vec![source.clone()]);
+        fixture.transport.answer(
+            STORE,
+            "GET",
+            LATEST,
+            200,
+            version(&[(1, 1, class("t2"), true)]),
+        );
+        let running = restore_key(&checkpoint(1), 1, None);
+        fixture.placer.held.lock().push(WarmHeld {
+            node: node_key(),
+            key: running.clone(),
+            ready: 1,
+            creating: 0,
+        });
+        let taken = SandboxId::create_attempt(
+            fixture.caller.tenant,
+            OperationId::new_create(),
+            InstanceId::from_uuid(instance()),
+            NodeTag::parse("node0001").unwrap(),
+        );
+        fixture.transport.answer(
+            NODE,
+            "POST",
+            TAKE,
+            200,
+            json!({"outcome": "taken",
+                "sandbox": record(&taken.to_string(), "nodea", instance()), "error": null}),
+        );
+        let mut request = startup_restore();
+        request["mounts"] = json!([{"name": "vol", "guest_path": "/vol",
+            "source": {"kind": "provider", "provider": "fs", "volume": "v1",
+                "access": "exclusive"},
+            "snapshot_policy": "excluded"}]);
+        request["live_fs"] = json!({"delivery": "nfs", "capture": "detach_on_pause"});
+
+        let sandbox = fixture
+            .boundary
+            .create(&fixture.caller, create(request))
+            .await
+            .unwrap();
+        assert_eq!(sandbox.served_from, Some(public::ServedFrom::Warm));
+        assert_eq!(sandbox.sandbox_id, taken.to_string());
+        let take = fixture.transport.last_body(NODE, "POST", TAKE).unwrap();
+        assert_eq!(take["key"], json!(running));
+        assert_eq!(
+            take["resources"]["vcpus"],
+            json!(2),
+            "the checkpoint's size"
+        );
+        assert_eq!(
+            take["mounts"].as_array().map(Vec::len),
+            Some(1),
+            "the take carries the create's volume"
+        );
+        assert!(take["live_fs"].is_object());
+        assert!(
+            fixture.placer.placed.lock().is_empty(),
+            "a take places nothing"
+        );
+    }
 }

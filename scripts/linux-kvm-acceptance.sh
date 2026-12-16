@@ -1,0 +1,380 @@
+#!/usr/bin/env bash
+# The authoritative single-node populations on Linux/KVM: the node lifecycle levels of
+# agentrun-bench (template boot, startup-snapshot restore, warm take, exec round trip), each
+# asserting where it was served from, against a node in production configuration that holds the
+# overlay template `acceptance` and gives every create the default network.
+#
+# usage: scripts/linux-kvm-acceptance.sh [--image FILE --mount DIR] [--report-dir DIR]
+#          [--firecracker BINARY] [--kernel VMLINUX] [--tools IMAGE] [--rootfs IMAGE]
+#          [--probe-v4 HOST:PORT] [--probe-v6 [ADDR]:PORT] [--dns-resolver ADDR:PORT]
+#          [--cloud-hypervisor BINARY --cloud-hypervisor-kernel BZIMAGE]
+#          [--size SIZE] [--port-base PORT] [--no-build] [--prepare-host]
+#
+# Two ways to run it:
+#   - against a node already running: AGENTRUN_CONFIG names its node file, AGENTRUN_ENDPOINT
+#     reaches it and AGENTRUN_ADMIN_TOKEN_FILE, AGENTRUN_TENANT_TOKEN_FILE and
+#     AGENTRUN_CONTROL_TOKEN_FILE are its credentials. The file must name the exact immutable
+#     pair checked here, and exactly one running agentrund must have started from it since it
+#     last changed. This is how a drill hands its own node over, and how a lab node is measured.
+#   - on a node of its own otherwise: one native plane claimed (ACC_SLOT, 0 or auto), a scratch
+#     filesystem at --mount (image --image, default 16G), the node file built from
+#     deploy/agentrund.example.toml by editing keys, its three processes started and, at the end,
+#     torn down by the run's own records.
+#
+# Every flag defaults to its runtime profile variable (AGENTRUN_FIRECRACKER, AGENTRUN_KERNEL,
+# AGENTRUN_TOOLS, AGENTRUN_ROOTFS, AGENTRUN_PROBE_V4, AGENTRUN_PROBE_V6, AGENTRUN_DNS_RESOLVER,
+# AGENTRUN_CLOUD_HYPERVISOR, AGENTRUN_CLOUD_HYPERVISOR_KERNEL); --report-dir to
+# AGENTRUN_ACCEPTANCE_DIR. The levels read AGENTRUN_TEMPLATE [acceptance], AGENTRUN_SAMPLES [30],
+# AGENTRUN_EXEC_SAMPLES [AGENTRUN_SAMPLES], AGENTRUN_POOL_SIZE [4], AGENTRUN_BASELINES
+# [crates/tools/bench/baselines], AGENTRUN_EXCLUSIVE_HOST, AGENTRUN_COMMIT,
+# AGENTRUN_BURST_CONCURRENCY [AGENTRUN_BURST_SAMPLES=256] and AGENTRUN_DENSITY_BATCH
+# [AGENTRUN_DENSITY_SAMPLES=3, AGENTRUN_DENSITY_SETTLE_SECS=20].
+#
+# It measures latency, so it refuses to start beside another node and warns when one appeared
+# before it ended. Steps the tree keeps but cannot take yet fail by name (not yet ported): the
+# address-space switcher's self-tests, the guest confinement, exec and transfer benches, and the
+# sandboxed-exec level, which is tried and counts as unported only when the bench refuses it.
+#
+# The last line is `RESULT  linux-kvm acceptance passed; report in <dir>` or
+# `RESULT  <n> step(s) failed; report in <dir>`, after `RESULT not yet ported: <steps>` when a
+# step could not be taken; exit 0 or 1, 2 on a usage error.
+# Deliberately no `set -e`: a failed step never stops the run, only a missing precondition does.
+set -uo pipefail
+export LC_ALL=C
+cd "$(dirname "$0")/.." || exit 2
+# shellcheck source=acceptance-lib.sh
+source scripts/acceptance-lib.sh
+
+drill=linux-kvm
+image=""
+mount_dir=""
+report_dir="${AGENTRUN_ACCEPTANCE_DIR:-}"
+firecracker="${AGENTRUN_FIRECRACKER:-}"
+kernel="${AGENTRUN_KERNEL:-}"
+tools="${AGENTRUN_TOOLS:-}"
+rootfs="${AGENTRUN_ROOTFS:-}"
+probe_v4="${AGENTRUN_PROBE_V4:-}"
+probe_v6="${AGENTRUN_PROBE_V6:-}"
+dns_resolver="${AGENTRUN_DNS_RESOLVER:-}"
+cloud_hv="${AGENTRUN_CLOUD_HYPERVISOR:-}"
+cloud_hv_kernel="${AGENTRUN_CLOUD_HYPERVISOR_KERNEL:-}"
+size=16G
+port_base=""
+no_build=0
+prepare_host=0
+
+usage() {
+  sed -n '/^# usage:/,/^#          \[--size/{s/^# \{0,1\}//;p;}' "$0" >&2
+  exit 2
+}
+while (( $# > 0 )); do
+  case "$1" in
+    --image) image="${2:-}"; shift 2 || usage ;;
+    --mount) mount_dir="${2:-}"; shift 2 || usage ;;
+    --report-dir) report_dir="${2:-}"; shift 2 || usage ;;
+    --firecracker) firecracker="${2:-}"; shift 2 || usage ;;
+    --kernel) kernel="${2:-}"; shift 2 || usage ;;
+    --tools) tools="${2:-}"; shift 2 || usage ;;
+    --rootfs) rootfs="${2:-}"; shift 2 || usage ;;
+    --probe-v4) probe_v4="${2:-}"; shift 2 || usage ;;
+    --probe-v6) probe_v6="${2:-}"; shift 2 || usage ;;
+    --dns-resolver) dns_resolver="${2:-}"; shift 2 || usage ;;
+    --cloud-hypervisor) cloud_hv="${2:-}"; shift 2 || usage ;;
+    --cloud-hypervisor-kernel) cloud_hv_kernel="${2:-}"; shift 2 || usage ;;
+    --size) size="${2:-}"; shift 2 || usage ;;
+    --port-base) port_base="${2:-}"; shift 2 || usage ;;
+    --no-build) no_build=1; shift ;;
+    --prepare-host) prepare_host=1; shift ;;
+    *) usage ;;
+  esac
+done
+existing=0
+[[ -n "${AGENTRUN_CONFIG:-}" ]] && existing=1
+# A node handed over that runs on Cloud Hypervisor names its pair in its own file.
+if (( existing )) && [[ -z "${cloud_hv}" && -f "${AGENTRUN_CONFIG}" ]] \
+  && [[ "$(acc_toml_get "${AGENTRUN_CONFIG}" vmm backend firecracker 2>/dev/null)" == cloud-hv ]]; then
+  cloud_hv="$(acc_toml_get "${AGENTRUN_CONFIG}" vmm.cloud_hv binary "")"
+  cloud_hv_kernel="$(acc_toml_get "${AGENTRUN_CONFIG}" vmm.cloud_hv kernel "")"
+fi
+if [[ -n "${cloud_hv}" ]]; then
+  drill=linux-kvm-cloudhv
+  [[ -n "${cloud_hv_kernel}" ]] || usage
+fi
+if (( ! existing )) && { [[ -n "${image}" && -z "${mount_dir}" ]] || [[ -z "${image}" && -n "${mount_dir}" ]]; }; then
+  usage
+fi
+if [[ -n "${port_base}" ]]; then
+  [[ "${port_base}" =~ ^[0-9]+$ ]] && (( port_base > 0 && port_base + 2 < 65536 )) || usage
+fi
+acc_args_checked
+
+[[ -n "${report_dir}" ]] || report_dir="$(mktemp -d "/tmp/${drill}-acceptance.XXXXXX")"
+acc_report_init "${report_dir}"
+
+# The verdict; with a node of its own, after its teardown.
+finish() {
+  local unported
+  if (( ACC_FAILURES > 0 )); then
+    if unported="$(acc_unported_list)"; then
+      acc_note "RESULT not yet ported: ${unported}"
+    fi
+    acc_note "RESULT  ${ACC_FAILURES} step(s) failed; report in ${report_dir}"
+    exit 1
+  fi
+  acc_note "RESULT  ${drill} acceptance passed; report in ${report_dir}"
+  exit 0
+}
+# Every exit prints the verdict; once the scratch exists, the teardown takes this trap's place.
+trap finish EXIT
+
+bin="${AGENTRUN_ACCEPTANCE_BIN:-$(realpath -m "${CARGO_TARGET_DIR:-${PWD}/target}")/release}"
+acc_require_host curl openssl python3 fuser ss mount nft ip
+acc_require_agentrun_runtime "${firecracker}" "${kernel}"
+firecracker="${ACC_FIRECRACKER}"
+kernel="${ACC_KERNEL}"
+vmm_binary="${firecracker}"
+if [[ -n "${cloud_hv}" ]]; then
+  acc_require_cloud_hypervisor "${cloud_hv}" "${cloud_hv_kernel}"
+  cloud_hv="${ACC_CLOUD_HYPERVISOR}"
+  cloud_hv_kernel="${ACC_CLOUD_HYPERVISOR_KERNEL}"
+  vmm_binary="${cloud_hv}"
+  export ACC_TEMPLATE_BACKEND=cloud-hv
+fi
+acc_note "${drill} of $(git rev-parse HEAD 2>/dev/null || echo unknown) with ${vmm_binary}"
+
+if (( existing )); then
+  node_config="${AGENTRUN_CONFIG}"
+  acc_require_agentrun_config "${node_config}"
+  acc_require_running_agentrun_config "${node_config}"
+  endpoint="${AGENTRUN_ENDPOINT:-http://127.0.0.1:2670}"
+  admin_token="${AGENTRUN_ADMIN_TOKEN_FILE:-}"
+  tenant_token="${AGENTRUN_TENANT_TOKEN_FILE:-}"
+  control_token="${AGENTRUN_CONTROL_TOKEN_FILE:-}"
+  acc_require_file AGENTRUN_ADMIN_TOKEN_FILE "${admin_token}"
+  acc_require_file AGENTRUN_TENANT_TOKEN_FILE "${tenant_token}"
+  acc_require_file AGENTRUN_CONTROL_TOKEN_FILE "${control_token}"
+  # The node is its caller's; another node on the host is the caller's to judge.
+  if ! acc_alone "at start"; then
+    while IFS= read -r other; do acc_note "WARN not alone on this host at start: ${other}"; done < <(acc_host_others)
+  fi
+else
+  acc_slot_claim 1
+  [[ -n "${port_base}" ]] || port_base="$(acc_slot_port 2750)"
+  if ! acc_alone "at start"; then
+    acc_die "not alone on this host at start ($(acc_host_others | paste -sd ';' -)): a run that measures latency refuses to"
+  fi
+  [[ -n "${image}" ]] || image="${AGENTRUN_SCRATCH:-/var/tmp}/${drill}-${ACC_SLOT:-0}.img"
+  [[ -n "${mount_dir}" ]] || mount_dir="/mnt/arkvm${ACC_SLOT:-0}"
+  acc_require_socket_fit "${mount_dir}"
+  acc_require_file --tools "${tools}"
+  acc_require_file --rootfs "${rootfs}"
+  for port in "${port_base}" $(( port_base + 1 )) $(( port_base + 2 )); do
+    acc_port_free "${port}" || acc_die "port ${port} is in use; choose another --port-base"
+  done
+  for target in "${probe_v4}" "${probe_v6}" "${dns_resolver}"; do
+    [[ -n "${target}" ]] || acc_die "--probe-v4, --probe-v6 and --dns-resolver are required"
+    acc_reachable "${target}" || acc_die "${target} is not reachable; creates would be refused"
+  done
+  if (( ! no_build )); then
+    cargo build --release -p agentrun-daemon -p agentrun-image-tools -p agentrun-cli -p agentrun-bench \
+      > "${report_dir}/build.log" 2>&1 \
+      || acc_die "release build failed: $(tail -3 "${report_dir}/build.log" | paste -sd ' ' -)"
+  fi
+
+  teardown() {
+    acc_stop_checked node
+    acc_kill_on_scratch "${vmm_binary}"
+    acc_close_backings "${mount_dir}/run"
+    acc_stop_checked node-remote
+    acc_stop_checked node-net
+    acc_stop_egress_workers
+    [[ -d "${mount_dir}/config" ]] && cp -r "${mount_dir}/config" "${report_dir}/" 2>/dev/null
+    acc_scratch_destroy "${vmm_binary}"
+    acc_cgroup_tree_destroy "${report_dir}/node.log"
+    acc_native_net_destroy "${report_dir}/node.log"
+    finish
+  }
+  acc_scratch_create_fs "${image}" "${mount_dir}" "${size}" "${ACC_SCRATCH_FS:-ext4}"
+  trap teardown EXIT
+
+  secrets="${mount_dir}/secrets"
+  config_dir="${mount_dir}/config"
+  mkdir -p "${mount_dir}/node" "${mount_dir}/artifacts" "${secrets}" "${config_dir}"
+  chmod 0700 "${secrets}"
+  # Every VMM's account passes through the data directory to its run directory.
+  chmod 0711 "${mount_dir}"
+  env -u AGENTRUN_CONFIG AGENTRUN_DATA_DIR="${mount_dir}/node" AGENTRUN_ARTIFACT_ROOT="${mount_dir}/artifacts" \
+    scripts/doctor.sh > "${report_dir}/doctor.log" 2>&1 \
+    || acc_die "scripts/doctor.sh failed: $(grep '^FAIL' "${report_dir}/doctor.log" | paste -sd ';' -)"
+  cp --reflink=auto "${rootfs}" "${mount_dir}/rootfs.ext4" && chmod 0444 "${mount_dir}/rootfs.ext4" \
+    || acc_die "cannot copy --rootfs onto the scratch"
+  acc_stage_tools "${tools}" "${mount_dir}"
+  tools="${ACC_TOOLS}"
+  for name in admin-token control-token tenant-token ingress-forwarding-key; do
+    acc_secret "${secrets}/${name}"
+  done
+  cp deploy/deny.always.example "${config_dir}/deny.always"
+
+  # The node file: the shipped example, production configuration, with only what this host and
+  # this run must name edited in.
+  node_config="${config_dir}/node.toml"
+  cp deploy/agentrund.example.toml "${node_config}"
+  acc_node_dirs "${node_config}" "${mount_dir}/node"
+  acc_toml_set "${node_config}" node run_dir "\"${mount_dir}/run\""
+  acc_toml_set "${node_config}" api listen "\"127.0.0.1:${port_base}\""
+  acc_toml_set "${node_config}" vmm.firecracker binary "\"$(readlink -f "${firecracker}")\""
+  acc_toml_set "${node_config}" vmm.firecracker kernel "\"$(readlink -f "${kernel}")\""
+  if [[ -n "${cloud_hv}" ]]; then
+    acc_toml_set "${node_config}" vmm backend '"cloud-hv"'
+    acc_toml_set "${node_config}" vmm.cloud_hv binary "\"$(readlink -f "${cloud_hv}")\""
+    acc_toml_set "${node_config}" vmm.cloud_hv kernel "\"$(readlink -f "${cloud_hv_kernel}")\""
+    acc_toml_set "${node_config}" snapshot mode '"anon"'
+  fi
+  acc_toml_set "${node_config}" vmm tools_drive "\"$(readlink -f "${tools}")\""
+  acc_toml_set "${node_config}" artifact_storage root "\"${mount_dir}/artifacts\""
+  acc_toml_drop "${node_config}" template.artifacts
+  acc_toml_set "${node_config}" network deny_always_file "\"${config_dir}/deny.always\""
+  acc_toml_set "${node_config}" network.ingress listen "\"127.0.0.1:$(( port_base + 1 ))\""
+  acc_toml_set "${node_config}" network.ingress advertise "\"127.0.0.1:$(( port_base + 1 ))\""
+  acc_toml_set "${node_config}" network.ingress forwarded_metadata_key_file "\"${secrets}/ingress-forwarding-key\""
+  acc_toml_set "${node_config}" network.native dns_resolver "\"${dns_resolver}\""
+  acc_native_plane "${node_config}"
+  acc_slot_node "${node_config}" node1
+  acc_net_unit_prepare "${node_config}"
+  acc_toml_set "${node_config}" network.probes ipv4_endpoint "\"${probe_v4}\""
+  acc_toml_set "${node_config}" network.probes ipv6_endpoint "\"${probe_v6}\""
+  acc_toml_set "${node_config}" auth admin_token_file "\"${secrets}/admin-token\""
+  acc_toml_set "${node_config}" auth control_token_file "\"${secrets}/control-token\""
+  acc_ticket_keys "${node_config}" "${secrets}"
+  acc_toml_drop "${node_config}" auth.tenants
+  # The default network on every create: a create that names no network runs under this policy
+  # (the always-denied destinations still apply).
+  cat >> "${node_config}" <<EOF
+
+[[auth.tenants]]
+name = "accept01"
+token_file = "${secrets}/tenant-token"
+
+[network.default_policy]
+deny = []
+
+[network.default_policy.allow]
+mode = "unrestricted"
+EOF
+  acc_overlay_template "${node_config}" acceptance "${mount_dir}/rootfs.ext4" "${mount_dir}" "${bin}"
+  acc_toml_valid "${node_config}" || acc_die "the node file ${node_config} does not parse"
+  if (( prepare_host )); then
+    "${bin}/agentrund" --setup-host --config "${node_config}" > "${report_dir}/setup-host.log" 2>&1 \
+      || acc_die "agentrund --setup-host failed: $(tail -2 "${report_dir}/setup-host.log" | paste -sd ' ' -)"
+  fi
+  "${bin}/agentrund" --config "${node_config}" --check > "${report_dir}/check.log" 2>&1 \
+    || acc_die "agentrund refuses the configuration: $(tail -2 "${report_dir}/check.log" | paste -sd ' ' -)"
+
+  acc_start_remote node "${report_dir}/remote.log" "${bin}/agentrund" "${node_config}"
+  acc_wait_remote "${mount_dir}/run" node-remote 120 \
+    || acc_die "the remote process did not serve: $(tail -3 "${report_dir}/remote.log" | paste -sd ' ' -)"
+  acc_start_net node "${report_dir}/net.log" "${bin}/agentrund" "${node_config}"
+  acc_wait_net "${mount_dir}/run" node-net 60 \
+    || acc_die "the network process did not bind: $(tail -3 "${report_dir}/net.log" | paste -sd ' ' -)"
+  acc_start_node node "${report_dir}/node.log" env RUST_LOG=agentrun=info,warn "${bin}/agentrund" --config "${node_config}"
+  acc_wait_port "${port_base}" node 240 \
+    || acc_die "the node did not listen: $(acc_log_plain "${report_dir}/node.log" | tail -3 | paste -sd ' ' -)"
+  acc_wait_ready "${port_base}" node 240 \
+    || acc_die "the node did not become ready: $(acc_log_plain "${report_dir}/node.log" | tail -3 | paste -sd ' ' -)"
+  # A latency measurement must not race the template's decode to a local file.
+  acc_wait_overlay_decoded "${report_dir}/node.log" \
+    || acc_die "the node did not decode the template acceptance"
+  endpoint="http://127.0.0.1:${port_base}"
+  admin_token="${secrets}/admin-token"
+  tenant_token="${secrets}/tenant-token"
+  control_token="${secrets}/control-token"
+fi
+
+# The levels: the same runs and flags as the source bench's authoritative single-node acceptance.
+bench="${bin}/agentrun-bench"
+[[ -x "${bench}" ]] || acc_die "${bench} is not built"
+samples="${AGENTRUN_SAMPLES:-30}"
+baselines="${AGENTRUN_BASELINES:-${PWD}/crates/tools/bench/baselines}"
+common=(--endpoint "${endpoint}" --token-file "${tenant_token}" --admin-token-file "${admin_token}"
+  --control-token-file "${control_token}" --template "${AGENTRUN_TEMPLATE:-acceptance}"
+  --pool-size "${AGENTRUN_POOL_SIZE:-4}" --require-authoritative)
+[[ "${AGENTRUN_EXCLUSIVE_HOST:-0}" == 1 ]] && common+=(--exclusive-host)
+[[ -n "${AGENTRUN_COMMIT:-}" ]] && common+=(--commit "${AGENTRUN_COMMIT}")
+
+level() { # <name> <bench flags...>: one level to <name>.json, judged by its baseline where one exists
+  local name="$1" status=0
+  shift
+  local -a judge=()
+  [[ -f "${baselines}/${name}.json" ]] && judge=(--baselines "${baselines}/${name}.json")
+  "${bench}" "${common[@]}" "$@" ${judge[@]+"${judge[@]}"} --output "${report_dir}/${name}.json" \
+    > "${report_dir}/${name}.log" 2>&1 || status=$?
+  case "${status}" in
+    0) acc_pass "the ${name} level ($(tail -1 "${report_dir}/${name}.log"))" ;;
+    1)
+      if [[ "${AGENTRUN_EXCLUSIVE_HOST:-0}" == 1 ]]; then
+        acc_fail "the ${name} level regressed past its baseline; see ${report_dir}/${name}.log"
+      else
+        acc_note "WARN the ${name} level is past its baseline (advisory: the host was not attested exclusive)"
+      fi
+      ;;
+    *) acc_fail "the ${name} level failed (${status}): $(tail -1 "${report_dir}/${name}.log")" ;;
+  esac
+}
+
+# ported_step <step> <log> <command...>: a step this tree may not have ported. Its own refusal of
+# what it was asked decides: refused, the step is not yet ported; run and failed, it failed.
+ported_step() {
+  local step="$1" log="$2" status=0 refusal
+  shift 2
+  "$@" > "${log}" 2>&1 || status=$?
+  if (( status == 0 )); then
+    acc_pass "${step}"
+    return 0
+  fi
+  refusal="$(grep -m1 -iE "invalid value|unrecognized|unexpected argument|unknown (level|argument|subcommand)|not (yet )?ported|unsupported" "${log}")"
+  if [[ -n "${refusal}" ]]; then
+    acc_unported "${step}" "${refusal}"
+  else
+    acc_fail "${step} failed (${status}); see ${log}"
+  fi
+}
+
+level template --level template --samples "${samples}"
+level snapshot --level snapshot --samples "${samples}"
+level warm --level warm --samples "${samples}"
+level exec --level exec --samples "${AGENTRUN_EXEC_SAMPLES:-${samples}}"
+if [[ -n "${AGENTRUN_BURST_CONCURRENCY:-}" ]]; then
+  level burst --level snapshot --samples "${AGENTRUN_BURST_SAMPLES:-256}" --concurrency "${AGENTRUN_BURST_CONCURRENCY}"
+fi
+if [[ -n "${AGENTRUN_DENSITY_BATCH:-}" ]]; then
+  level density --level density --vcpus 2 --mem-mib 2048 --batch-size "${AGENTRUN_DENSITY_BATCH}" \
+    --warmup "${AGENTRUN_DENSITY_SAMPLES:-3}" --density-settle-secs "${AGENTRUN_DENSITY_SETTLE_SECS:-20}"
+fi
+ported_step "the sandboxed-exec level" "${report_dir}/sandboxed-exec.log" \
+  "${bench}" "${common[@]}" --level sandboxed-exec --samples "${samples}" --output "${report_dir}/sandboxed-exec.json"
+
+# The guest benches: each a bench binary of its own.
+for what in confinement exec transfer; do
+  guest_bench="${bin}/agentrun-bench-guest-${what}"
+  if [[ -x "${guest_bench}" ]]; then
+    ported_step "the guest ${what} bench" "${report_dir}/guest-${what}.log" \
+      "${guest_bench}" --endpoint "${endpoint}" --token-file "${tenant_token}" \
+      --template "${AGENTRUN_TEMPLATE:-acceptance}" --require-authoritative --output "${report_dir}/guest-${what}.json"
+  else
+    acc_unported "the guest ${what} bench" "crates/tools/bench builds no agentrun-bench-guest-${what}"
+  fi
+done
+
+# The address-space switcher's self-tests, on the runtime's own kernel.
+if [[ -x scripts/aspace-selftests.sh ]]; then
+  ported_step "the address-space switcher's self-tests" "${report_dir}/aspace-selftests.log" \
+    scripts/aspace-selftests.sh --firecracker "${firecracker}" --kernel "${kernel}"
+else
+  acc_unported "the address-space switcher's self-tests" \
+    "no script boots the runtime's kernel on its self-tests (scripts/aspace-selftests.sh)"
+fi
+
+if ! acc_alone "at end"; then
+  while IFS= read -r other; do acc_note "WARN not alone on this host at end: ${other}"; done < <(acc_host_others)
+fi
+exit 0

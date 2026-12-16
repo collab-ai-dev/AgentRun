@@ -1,0 +1,827 @@
+#!/usr/bin/env bash
+# The functional regression of one tree on a Linux/KVM host: every acceptance drill, then ci.sh and
+# the privileged Linux suites, with the drills run in lanes that share nothing a host has one of.
+#
+# usage: scripts/regression.sh [--tree DIR] [--drills all|NAME,...] [--lanes N] [--kvm-slot 0|auto]
+#          [--envd BIN] [--e2b-python PATH] [--suites]
+#          [--probe-v4 HOST:PORT] [--probe-v6 [ADDR]:PORT] [--dns-resolver ADDR:PORT]
+#          [--firecracker BINARY] [--kernel VMLINUX] [--tools IMAGE] [--rootfs IMAGE]
+#          [--cloud-hypervisor BINARY] [--cloud-hypervisor-kernel BZIMAGE]
+#          [--report-dir DIR] [--scratch-dir DIR] [--mount-root DIR] [--oci-cache DIR]
+#          [--no-build] [--prepare-host]
+#
+#   --tree DIR            the checkout whose binaries and drills are tested (default this one)
+#   --drills all|NAME,... the drills to run (default all); `ci` and `suites` name those items
+#   --lanes N             drills at once (default 3)
+#   --kvm-slot 0|auto     the plane linux-kvm's node takes (default 0)
+#   --envd BIN            the e2b daemon (with BIN.manifest beside it) the e2b drills' tools drive
+#                         carries; without it those drills are skipped
+#   --e2b-python PATH     a Python holding the qualified e2b SDK (AGENTRUN_E2B_PYTHON)
+#   --suites              also run the privileged Linux suites, last and alone
+#   --probe-v4, --probe-v6, --dns-resolver   reachable endpoints for the nodes' network probes
+#   --firecracker, --kernel, --tools, --rootfs   the published runtime pair, the tools drive and
+#                         the template image every drill takes
+#   --cloud-hypervisor    a published Cloud Hypervisor; without it, one is built (once, lazily,
+#                         only if a selected drill's name holds `cloudhv`) beside --firecracker
+#   --cloud-hypervisor-kernel   the Cloud Hypervisor recipe's kernel (its own, not Firecracker's)
+#   --report-dir DIR      the report (default <scratch>/report)
+#   --scratch-dir DIR     where drills' images and the run's work go, on a real disk
+#                         (default ${AGENTRUN_SCRATCH:-/var/tmp}/agentrun-regression.<time>)
+#   --mount-root DIR      where drills mount their scratch, short and outside /tmp
+#                         (default /mnt/ar-<pid>)
+#   --oci-cache DIR       where the OCI layouts are saved once per host
+#                         (default /var/lib/agentrun/acceptance/oci)
+#   --no-build            use the tree's release binaries as they are
+#   --prepare-host        make the host accounts and the /dev/userfaultfd grant first
+#                         (agentrund --setup-host); off by default
+#
+# Every input flag defaults to its runtime profile variable (AGENTRUN_FIRECRACKER, AGENTRUN_KERNEL,
+# AGENTRUN_TOOLS, AGENTRUN_ROOTFS, AGENTRUN_PROBE_V4, AGENTRUN_PROBE_V6, AGENTRUN_DNS_RESOLVER,
+# AGENTRUN_CLOUD_HYPERVISOR, AGENTRUN_CLOUD_HYPERVISOR_KERNEL, AGENTRUN_E2B_PYTHON). The deployment's
+# own keys (AGENTRUN_CONFIG, _DATA_DIR, _ARTIFACT_ROOT, _ENDPOINT, _TEMPLATE, the token files) name
+# another deployment's node and are unset for every item. AGENTRUN_AIO_IMAGE names the AIO image
+# [ghcr.io/agent-infra/sandbox:latest]; AGENTRUN_HANDOFF_STOPS gives cell-migration its stop table.
+#
+# The phases: first, alone, linux-kvm and linux-kvm-cloudhv (they measure latency, so they run
+# beside nothing); then every other drill in lanes, with ci.sh beside them at the scheduler's own
+# priority (its tests touch no host network); last, alone, the privileged suites (they make and
+# tear down host network state of their own).
+#
+# Each drill claims its own planes (ACC_SLOT=auto), so drills in two lanes take two sets of
+# planes, node names and loopback ports, and a drill that finds a plane taken takes the next free
+# one or stops before it touches anything. A tree whose drills claim no slot (an older one, for an
+# A/B) has its drills run one at a time on the first planes, which the runner holds for each
+# drill while it runs. In lanes each node keeps a small stock of jails and devices
+# (ACC_POOL_STOCK=64,256) so the host's rtnl lock and ublk devices serve every lane's starts; a
+# drill run alone keeps the shipped stocks, so a number from a lane run is not comparable with
+# one from a solo run. This is a pass/fail gate.
+#
+# The report: summary.txt (a line per item, then the RESULT line), regression.tsv (a row per item:
+# name, PASS/FAIL/SKIP, seconds, the slot it ran in, its result), <drill>/ (each drill's own
+# report) and <item>.log. An item's result is the last RESULT line of its log. Exit 0 when no item
+# failed, 1 when any did, 2 on a usage error.
+#
+# Deliberately no `set -e`: an item that fails never stops the run; only a precondition does.
+set -uo pipefail
+export LC_ALL=C
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+self_tree="$(cd "${here}/.." && pwd)"
+cd "${self_tree}" || exit 2
+# shellcheck source=acceptance-lib.sh
+source scripts/acceptance-lib.sh
+
+# The 36 drills, in the order they are queued.
+REG_DRILLS=(
+  linux-kvm cell-warm cell-join overlay-template
+  managed-template paged-device paged-flat hydration-device
+  hydration-remote cell cell-collection cell-migration
+  cell-migration-s3 cell-migration-held cell-e2b oci-template
+  native-egress native-epoch disk-pressure class
+  guest-health sentry scratch-disk capture-trim
+  capture-trim-served cloudhv cloudhv-served cloudhv-driver
+  cell-cloudhv cell-e2b-cloudhv cell-migration-cloudhv
+  linux-kvm-cloudhv paged-device-cloudhv paged-flat-cloudhv sentry-cloudhv
+  aio
+)
+# The OCI layouts the template drills read, each saved once per host from the host's docker.
+REG_OCI_IMAGES=(ubuntu=ubuntu:24.04 debian=debian:bookworm-slim alpine=alpine:3.20 python=python:3.12-alpine)
+
+# drill_planes <name>: the native planes a drill's nodes take, what acc_slot_claim is called with.
+drill_planes() {
+  case "$1" in
+    cell-warm | cell-join | cell-migration | cell-migration-s3 | cell-migration-held | cell-migration-cloudhv) echo 3 ;;
+    managed-template) echo 2 ;;
+    cloudhv-driver) echo 0 ;;
+    *) echo 1 ;;
+  esac
+}
+
+# reg_tag <name>: a drill's short tag, which names its mount (a pager's socket lives under the
+# mount, and a unix socket path holds 107 bytes).
+reg_tag() {
+  case "$1" in
+    linux-kvm) echo kvm ;; linux-kvm-cloudhv) echo kvc ;;
+    paged-device) echo pcd ;; paged-flat) echo pcf ;;
+    paged-device-cloudhv) echo chp ;; paged-flat-cloudhv) echo chf ;;
+    hydration-device) echo hyd ;; hydration-remote) echo hyr ;;
+    class) echo cls ;; disk-pressure) echo dsk ;; guest-health) echo gh ;;
+    scratch-disk) echo scr ;; capture-trim) echo ctr ;; capture-trim-served) echo cts ;;
+    sentry) echo snt ;; sentry-cloudhv) echo snc ;;
+    native-egress) echo neg ;; native-epoch) echo nep ;;
+    cloudhv) echo chv ;; cloudhv-served) echo chs ;; cloudhv-driver) echo chd ;;
+    overlay-template) echo ovt ;; oci-template) echo oci ;; managed-template) echo mgt ;; aio) echo aio ;;
+    cell) echo cel ;; cell-collection) echo ccl ;; cell-warm) echo cw ;; cell-join) echo cj ;;
+    cell-migration) echo cm ;; cell-migration-s3) echo cms ;; cell-migration-held) echo cmh ;;
+    cell-e2b) echo ce ;; cell-cloudhv) echo cch ;; cell-e2b-cloudhv) echo cec ;;
+    cell-migration-cloudhv) echo cmc ;;
+    *) echo "$1" ;;
+  esac
+}
+
+# reg_script <name>: the script a drill runs, relative to the tree.
+reg_script() {
+  case "$1" in
+    linux-kvm | linux-kvm-cloudhv) echo scripts/linux-kvm-acceptance.sh ;;
+    paged-*) echo scripts/paged-checkpoint-acceptance.sh ;;
+    hydration-*) echo scripts/hydration-acceptance.sh ;;
+    cell | cell-*) echo scripts/managed-cell-acceptance.sh ;;
+    capture-trim-served) echo scripts/capture-trim-acceptance.sh ;;
+    sentry-cloudhv) echo scripts/sentry-acceptance.sh ;;
+    cloudhv | cloudhv-served) echo scripts/cloudhv-acceptance.sh ;;
+    cloudhv-driver) echo scripts/cloudhv-driver-acceptance.sh ;;
+    ci) echo scripts/ci.sh ;;
+    suites) echo scripts/linux-suites.sh ;;
+    *) echo "scripts/$1-acceptance.sh" ;;
+  esac
+}
+
+reg_known() {
+  local item
+  for item in "${REG_DRILLS[@]}" ci suites; do
+    [[ "${item}" == "$1" ]] && return 0
+  done
+  return 1
+}
+
+usage() {
+  sed -n '/^# usage:/,/^#          \[--no-build\]/{s/^# \{0,1\}//;p;}' "$0" >&2
+  exit 2
+}
+
+tree="${self_tree}"
+drills=all
+lanes=3
+kvm_slot=0
+envd=""
+e2b_python="${AGENTRUN_E2B_PYTHON:-}"
+suites=0
+probe_v4="${AGENTRUN_PROBE_V4:-}"
+probe_v6="${AGENTRUN_PROBE_V6:-}"
+dns_resolver="${AGENTRUN_DNS_RESOLVER:-}"
+firecracker="${AGENTRUN_FIRECRACKER:-}"
+kernel="${AGENTRUN_KERNEL:-}"
+tools="${AGENTRUN_TOOLS:-}"
+rootfs="${AGENTRUN_ROOTFS:-}"
+cloud_hv="${AGENTRUN_CLOUD_HYPERVISOR:-}"
+cloud_hv_kernel="${AGENTRUN_CLOUD_HYPERVISOR_KERNEL:-}"
+report_dir=""
+scratch_dir=""
+mount_root="/mnt/ar-$$"
+oci_cache="${AGENTRUN_OCI_CACHE:-/var/lib/agentrun/acceptance/oci}"
+no_build=0
+prepare_host=0
+while (( $# > 0 )); do
+  case "$1" in
+    --tree) tree="${2:-}"; shift 2 || usage ;;
+    --drills) drills="${2:-}"; shift 2 || usage ;;
+    --lanes) lanes="${2:-}"; shift 2 || usage ;;
+    --kvm-slot) kvm_slot="${2:-}"; shift 2 || usage ;;
+    --envd) envd="${2:-}"; shift 2 || usage ;;
+    --e2b-python) e2b_python="${2:-}"; shift 2 || usage ;;
+    --suites) suites=1; shift ;;
+    --probe-v4) probe_v4="${2:-}"; shift 2 || usage ;;
+    --probe-v6) probe_v6="${2:-}"; shift 2 || usage ;;
+    --dns-resolver) dns_resolver="${2:-}"; shift 2 || usage ;;
+    --firecracker) firecracker="${2:-}"; shift 2 || usage ;;
+    --kernel) kernel="${2:-}"; shift 2 || usage ;;
+    --tools) tools="${2:-}"; shift 2 || usage ;;
+    --rootfs) rootfs="${2:-}"; shift 2 || usage ;;
+    --cloud-hypervisor) cloud_hv="${2:-}"; shift 2 || usage ;;
+    --cloud-hypervisor-kernel) cloud_hv_kernel="${2:-}"; shift 2 || usage ;;
+    --report-dir) report_dir="${2:-}"; shift 2 || usage ;;
+    --scratch-dir) scratch_dir="${2:-}"; shift 2 || usage ;;
+    --mount-root) mount_root="${2:-}"; shift 2 || usage ;;
+    --oci-cache) oci_cache="${2:-}"; shift 2 || usage ;;
+    --no-build) no_build=1; shift ;;
+    --prepare-host) prepare_host=1; shift ;;
+    -h | --help) usage ;;
+    *) echo "regression.sh: unknown argument $1" >&2; usage ;;
+  esac
+done
+[[ "${lanes}" =~ ^[1-9][0-9]*$ ]] || { echo "regression.sh: --lanes takes a positive number" >&2; usage; }
+[[ "${kvm_slot}" == auto || "${kvm_slot}" =~ ^[0-9]$ ]] || { echo "regression.sh: --kvm-slot takes 0 to 9 or auto" >&2; usage; }
+[[ -d "${tree}" ]] || { echo "regression.sh: --tree ${tree} is not a directory" >&2; usage; }
+tree="$(cd "${tree}" && pwd)"
+
+# The items, in the order they run.
+selected=()
+if [[ "${drills}" == all ]]; then
+  selected=("${REG_DRILLS[@]}" ci)
+else
+  IFS=, read -r -a named <<< "${drills}"
+  for item in "${REG_DRILLS[@]}" ci suites; do
+    for name in "${named[@]}"; do
+      [[ "${name}" == "${item}" ]] && selected+=("${item}")
+    done
+  done
+  for name in "${named[@]}"; do
+    reg_known "${name}" || { echo "regression.sh: no drill ${name}" >&2; usage; }
+  done
+fi
+if (( suites )); then
+  [[ " ${selected[*]} " == *" suites "* ]] || selected+=(suites)
+fi
+(( ${#selected[@]} > 0 )) || usage
+for value in firecracker kernel tools rootfs probe_v4 probe_v6 dns_resolver; do
+  [[ -n "${!value}" ]] || { echo "regression.sh: --${value//_/-} is required (or its AGENTRUN_ variable)" >&2; usage; }
+done
+acc_args_checked
+
+stamp="$(printf '%(%Y%m%d-%H%M%S)T' -1)"
+[[ -n "${scratch_dir}" ]] || scratch_dir="${AGENTRUN_SCRATCH:-/var/tmp}/agentrun-regression.${stamp}.$$"
+[[ -n "${report_dir}" ]] || report_dir="${scratch_dir}/report"
+acc_report_init "${report_dir}"
+report_dir="${ACC_REPORT_DIR}"
+acc_require_host flock git curl jq tar docker
+mkdir -p "${scratch_dir}/images" "${scratch_dir}/tmp" || acc_die "cannot make ${scratch_dir}"
+scratch_dir="$(cd "${scratch_dir}" && pwd)"
+run="${scratch_dir}/run"
+mkdir -p "${run}/pids" "${run}/rows" || acc_die "cannot make ${run}"
+mkdir -p -m 0711 "${mount_root}" || acc_die "cannot make the mount root ${mount_root}"
+chmod 0711 "${mount_root}"
+(( ${#mount_root} + 4 <= 37 )) || acc_die "--mount-root ${mount_root} is too long: a drill's mount must stay within 37 bytes"
+tsv="${report_dir}/regression.tsv"
+printf '# name\tstatus\tseconds\tslot\tresult\n' > "${tsv}"
+
+# What the items must not inherit: the deployment's own node.
+for key in AGENTRUN_CONFIG AGENTRUN_DATA_DIR AGENTRUN_ARTIFACT_ROOT AGENTRUN_ENDPOINT AGENTRUN_TEMPLATE \
+  AGENTRUN_ADMIN_TOKEN_FILE AGENTRUN_CONTROL_TOKEN_FILE AGENTRUN_TENANT_TOKEN_FILE; do
+  unset "${key}"
+done
+commit="$(git -C "${tree}" rev-parse HEAD 2>/dev/null || echo unknown)"
+acc_note "regression of ${tree} at ${commit}: ${#selected[@]} item(s), report in ${report_dir}"
+while IFS= read -r other; do
+  [[ -z "${other}" ]] || acc_note "NOTE at start, this host also runs: ${other}"
+done < <(acc_host_others)
+
+# ----------------------------------------------------------------------------------------------
+# The tree under test: whether its drills claim slots, its binaries, and for an A/B its runtime.
+
+slots=0
+grep -q 'acc_slot_claim' "${tree}/scripts/acceptance-lib.sh" 2>/dev/null && slots=1
+if (( ! slots )); then
+  acc_note "NOTE ${tree}'s drills claim no slot: they run one at a time on the first planes, which the runner holds"
+fi
+(( slots )) || lanes=1
+ab=0
+[[ "${tree}" == "${self_tree}" ]] || ab=1
+if (( ab )); then
+  # Another checkout's binaries are its own target's, never a shared one's.
+  export CARGO_TARGET_DIR="${tree}/target"
+fi
+target_dir="$(realpath -m "${CARGO_TARGET_DIR:-${tree}/target}")"
+bin="${target_dir}/release"
+export AGENTRUN_ACCEPTANCE_BIN="${bin}"
+
+# reg_packages: the packages whose binaries the drills run, those the tree has.
+reg_packages() {
+  local package
+  for package in agentrun-daemon agentrun-cli agentrun-image-tools agentrun-cp-api agentrun-cp-store \
+    agentrun-cp-admin agentrun-cp-collector agentrun-dp-ingress agentrun-bench; do
+    grep -qs "^name = \"${package}\"" "${tree}"/crates/*/*/Cargo.toml && printf -- '-p\n%s\n' "${package}"
+  done
+}
+if (( ! no_build )); then
+  mapfile -t packages < <(reg_packages)
+  acc_note "building ${tree}'s release binaries into ${bin}"
+  (cd "${tree}" && cargo build --release "${packages[@]}") > "${report_dir}/build.log" 2>&1 \
+    || acc_die "release build failed: $(tail -3 "${report_dir}/build.log" | paste -sd ' ' -)"
+fi
+[[ -x "${bin}/agentrund" ]] || acc_die "${bin}/agentrund is not built (drop --no-build)"
+if (( prepare_host )); then
+  "${bin}/agentrund" --setup-host > "${report_dir}/setup-host.log" 2>&1 \
+    || acc_die "agentrund --setup-host failed: $(tail -2 "${report_dir}/setup-host.log" | paste -sd ' ' -)"
+  acc_note "the host's accounts and the /dev/userfaultfd grant are made"
+fi
+
+# reg_ab_runtime: an A/B run against another tree gets that tree's own runtime. When its
+# Firecracker source digest or its guest kernel's recipe digest differs from the names of the
+# binaries given, they are rebuilt into the same install directories, so an update of the VMM is
+# compared against what the base shipped with, and the resulting profile is sourced. This
+# checkout's installer runs first: it fetches the crates on the host, where an older tree's would
+# leave that to a container that may not reach them.
+reg_ab_runtime() {
+  local fc_dir kernel_dir recipe tag kernel_commit version fc_digest kernel_digest profile
+  fc_dir="$(dirname "$(readlink -f "${firecracker}")")"
+  kernel_dir="$(dirname "$(dirname "$(readlink -f "${kernel}")")")"
+  recipe="$(basename "$(dirname "$(readlink -f "${kernel}")")")"
+  tag="$(cat "${kernel}.source-tag" 2>/dev/null)" || acc_die "${kernel}.source-tag is missing: the kernel's pin cannot be read"
+  kernel_commit="$(cat "${kernel}.source-commit" 2>/dev/null)" || acc_die "${kernel}.source-commit is missing"
+  # The tag names its line: kernel6.18-6.18.48-... is 6.18.
+  version="$(sed -n 's/^kernel\([0-9]*\.[0-9]*\)-.*/\1/p' <<< "${tag}")"
+  [[ -n "${version}" ]] || acc_die "${kernel}.source-tag holds ${tag}, which names no kernel line"
+  if ! fc_digest="$("${here}/install-firecracker-build.sh" --source-dir "${tree}/upstream/firecracker" --source-digest 2>>"${report_dir}/ab-runtime.log")"; then
+    acc_note "NOTE ${tree}'s Firecracker source digest cannot be computed (see ${report_dir}/ab-runtime.log): its drills get the runtime given"
+    return 0
+  fi
+  kernel_digest="$("${tree}/scripts/guest/build-kernel.sh" --recipe "${recipe}" --source-tag "${tag}" \
+    --source-commit "${kernel_commit}" --version "${version}" --recipe-digest 2>>"${report_dir}/ab-runtime.log" | tail -1)" || kernel_digest=""
+  local fc_same=0 kernel_same=0
+  [[ "$(basename "$(readlink -f "${firecracker}")")" == *"-source-sha256-${fc_digest}-"* ]] && fc_same=1
+  if [[ -z "${kernel_digest}" ]]; then
+    acc_note "NOTE ${tree}'s kernel recipe has no digest mode: its kernel stays ${kernel}"
+    kernel_same=1
+  elif [[ "$(basename "$(readlink -f "${kernel}")")" == *"-recipe-sha256-${kernel_digest}-"* ]]; then
+    kernel_same=1
+  fi
+  if (( fc_same && kernel_same )); then
+    acc_note "${tree} ships the runtime given: Firecracker ${fc_digest:0:12}, kernel recipe ${kernel_digest:0:12}"
+    return 0
+  fi
+  if [[ ! -f "${tree}/scripts/prepare-agentrun-runtime.sh" ]]; then
+    acc_note "NOTE ${tree} ships another runtime but has no scripts/prepare-agentrun-runtime.sh: its drills get the runtime given"
+    return 0
+  fi
+  acc_note "${tree} ships another runtime: building it into ${fc_dir} and ${kernel_dir}"
+  firecracker="$("${here}/install-firecracker-build.sh" --source-dir "${tree}/upstream/firecracker" \
+    --install-dir "${fc_dir}" 2>>"${report_dir}/ab-runtime.log")" \
+    || acc_die "${tree}'s Firecracker did not build; see ${report_dir}/ab-runtime.log"
+  profile="$(cd "${tree}" && bash scripts/prepare-agentrun-runtime.sh --firecracker-install-dir "${fc_dir}" \
+    --kernel-version "${version}" --kernel-tag "${tag}" --kernel-commit "${kernel_commit}" \
+    --kernel-install-dir "${kernel_dir}" --runtime-dir "${scratch_dir}/runtime" \
+    --tools "${tools}" --rootfs "${rootfs}" --probe-v4 "${probe_v4}" --probe-v6 "${probe_v6}" \
+    --dns-resolver "${dns_resolver}" 2>>"${report_dir}/ab-runtime.log" | tail -1)"
+  [[ -f "${profile}" ]] || acc_die "${tree}'s runtime profile was not made; see ${report_dir}/ab-runtime.log"
+  set -a
+  # shellcheck source=/dev/null
+  source "${profile}"
+  set +a
+  unset AGENTRUN_CONFIG AGENTRUN_DATA_DIR AGENTRUN_ARTIFACT_ROOT AGENTRUN_ENDPOINT AGENTRUN_TEMPLATE \
+    AGENTRUN_ADMIN_TOKEN_FILE AGENTRUN_CONTROL_TOKEN_FILE AGENTRUN_TENANT_TOKEN_FILE
+  export AGENTRUN_RUNTIME_ENV="${profile}"
+  firecracker="${AGENTRUN_FIRECRACKER}"
+  kernel="${AGENTRUN_KERNEL}"
+  acc_note "${tree}'s runtime: ${firecracker} and ${kernel} (profile ${profile})"
+}
+(( ab )) && reg_ab_runtime
+
+selected_has() { # <substring>: whether a selected item's name holds it
+  local item
+  for item in "${selected[@]}"; do
+    [[ "${item}" == *"$1"* ]] && return 0
+  done
+  return 1
+}
+
+# Cloud Hypervisor, built once and lazily: only if a selected drill's name holds `cloudhv`, into
+# Firecracker's install directory, with its temporary files on the run's own disk. If it does not
+# build, every cloudhv drill is reported missing with the reason.
+ch_missing=""
+if selected_has cloudhv; then
+  if [[ -z "${cloud_hv}" ]]; then
+    source_args=()
+    (( ab )) && source_args=(--source-dir "${tree}/upstream/cloud-hypervisor")
+    acc_note "publishing Cloud Hypervisor from ${tree} into $(dirname "$(readlink -f "${firecracker}")")"
+    cloud_hv="$(TMPDIR="${scratch_dir}/tmp" "${here}/install-cloud-hypervisor-build.sh" ${source_args[@]+"${source_args[@]}"} \
+      --install-dir "$(dirname "$(readlink -f "${firecracker}")")" 2> "${report_dir}/cloud-hypervisor-build.log" | tail -1)"
+    if [[ ! -x "${cloud_hv}" ]]; then
+      ch_missing="Cloud Hypervisor did not build: $(tail -1 "${report_dir}/cloud-hypervisor-build.log")"
+      cloud_hv=""
+    fi
+  fi
+  [[ -n "${ch_missing}" || -n "${cloud_hv_kernel}" ]] \
+    || ch_missing="no Cloud Hypervisor kernel: name its recipe's bzImage with --cloud-hypervisor-kernel"
+  [[ -n "${ch_missing}" ]] && acc_note "NOTE every cloudhv drill is missing: ${ch_missing}"
+fi
+
+# The e2b drills' tools drive: the envd binary checked against its manifest, then a drive built
+# around it with the version and commit the manifest names.
+e2b_skip=""
+e2b_missing=""
+tools_envd="${AGENTRUN_TOOLS_ENVD:-}"
+if selected_has e2b; then
+  if [[ -z "${e2b_python}" ]]; then
+    e2b_skip="--e2b-python was not given (a Python holding the qualified SDK)"
+  elif [[ -n "${tools_envd}" ]]; then
+    acc_note "the e2b drills take the tools drive ${tools_envd} (AGENTRUN_TOOLS_ENVD)"
+  elif [[ -z "${envd}" ]]; then
+    e2b_skip="--envd was not given"
+  else
+    manifest="${envd}.manifest"
+    [[ -f "${envd}" && -f "${manifest}" ]] || acc_die "--envd ${envd} needs its manifest ${manifest} beside it"
+    manifest_value() { sed -n "s/^$1[=:] *//p" "${manifest}" | tr -d '"' | head -1; }
+    [[ "$(manifest_value envd_sha256)" == "$(sha256sum "${envd}" | cut -d' ' -f1)" ]] \
+      || acc_die "--envd ${envd}: its manifest's envd_sha256 is not the digest of its bytes"
+    tools_envd="${scratch_dir}/tools-envd/tools.erofs"
+    mkdir -p "$(dirname "${tools_envd}")"
+    if ! (cd "${tree}" && bash scripts/guest/build-tools-drive.sh --arch "$(uname -m)" --out "${tools_envd}" \
+      --envd "${envd}" --envd-version "$(manifest_value envd_version)" \
+      --envd-commit "$(manifest_value envd_commit)") > "${report_dir}/tools-envd.log" 2>&1; then
+      e2b_skip=""
+      tools_envd=""
+      e2b_missing="the e2b tools drive did not build: $(tail -1 "${report_dir}/tools-envd.log")"
+    fi
+  fi
+fi
+[[ -z "${e2b_python}" ]] || export AGENTRUN_E2B_PYTHON="${e2b_python}"
+
+# The OCI layouts, saved once per host. docker's containerd store saves an attestation manifest
+# beside the image, which the drills' readers would take for a second image, so every index entry
+# annotated io.containerd.manifest.subject is dropped; a layout must hold exactly one image.
+declare -A oci_missing=()
+case "$(uname -m)" in x86_64) docker_arch=amd64 ;; aarch64) docker_arch=arm64 ;; *) docker_arch="$(uname -m)" ;; esac
+aio_image="${AGENTRUN_AIO_IMAGE:-ghcr.io/agent-infra/sandbox:latest}"
+aio_release="${aio_image##*:}"
+[[ "${aio_image}" == *:* ]] || aio_release=latest
+reg_oci_save() { # <name> <image>
+  local name="$1" image="$2" dir="${oci_cache}/$1" work
+  [[ -f "${dir}/index.json" && -f "${dir}/oci-layout" ]] && return 0
+  mkdir -p "${oci_cache}" || { oci_missing["${name}"]="cannot make ${oci_cache}"; return 1; }
+  (
+    flock 9
+    [[ -f "${dir}/index.json" && -f "${dir}/oci-layout" ]] && exit 0
+    docker image inspect "${image}" > /dev/null 2>&1 || docker pull --platform "linux/${docker_arch}" "${image}" || exit 1
+    work="$(mktemp -d "${oci_cache}/.save.XXXXXX")" || exit 1
+    trap 'rm -rf "${work}"' EXIT
+    docker save --platform "linux/${docker_arch}" -o "${work}/image.tar" "${image}" || exit 1
+    mkdir "${work}/layout" && tar -xf "${work}/image.tar" -C "${work}/layout" || exit 1
+    [[ -f "${work}/layout/oci-layout" ]] || { echo "docker saved no OCI layout" >&2; exit 1; }
+    python3 -I - "${work}/layout/index.json" <<'PY' || exit 1
+import json, sys
+path = sys.argv[1]
+index = json.load(open(path, encoding="utf-8"))
+kept = [m for m in index.get("manifests", [])
+        if "io.containerd.manifest.subject" not in (m.get("annotations") or {})]
+if len(kept) != 1:
+    sys.exit(f"the layout holds {len(kept)} images, not one")
+index["manifests"] = kept
+with open(path, "w", encoding="utf-8") as out:
+    json.dump(index, out)
+PY
+    mv "${work}/layout" "${dir}"
+  ) 9> "${oci_cache}/.lock" >> "${report_dir}/oci-layouts.log" 2>&1 \
+    || { oci_missing["${name}"]="the OCI layout of ${image} was not saved; see ${report_dir}/oci-layouts.log"; return 1; }
+}
+if selected_has template || selected_has aio; then
+  for pair in "${REG_OCI_IMAGES[@]}"; do
+    reg_oci_save "${pair%%=*}" "${pair#*=}"
+  done
+  selected_has aio && reg_oci_save "aio-${aio_release}" "${aio_image}"
+fi
+
+# ----------------------------------------------------------------------------------------------
+# One item: its command line, its run and its verdict.
+
+# reg_argv <drill> <image> <mount> <report>: the drill's command line into REG_ARGV.
+reg_argv() {
+  local name="$1" image="$2" mount="$3" report="$4" script
+  script="${tree}/$(reg_script "${name}")"
+  local -a fx=(--firecracker "${firecracker}" --kernel "${kernel}")
+  local -a probes=(--probe-v4 "${probe_v4}" --probe-v6 "${probe_v6}" --dns-resolver "${dns_resolver}")
+  local -a place=(--no-build --image "${image}" --mount "${mount}" --report-dir "${report}")
+  local -a base=(--tools "${tools}" --rootfs "${rootfs}" "${fx[@]}" "${probes[@]}" "${place[@]}")
+  local -a ch=(--cloud-hv "${cloud_hv}" --cloud-hv-kernel "${cloud_hv_kernel}")
+  REG_ARGV=(bash "${script}")
+  case "${name}" in
+    linux-kvm) REG_ARGV+=("${base[@]}") ;;
+    linux-kvm-cloudhv) REG_ARGV+=("${base[@]}" --cloud-hypervisor "${cloud_hv}" --cloud-hypervisor-kernel "${cloud_hv_kernel}") ;;
+    paged-device | hydration-device) REG_ARGV+=("${base[@]}" --memory-backend device) ;;
+    paged-flat) REG_ARGV+=("${base[@]}" --memory-backend device --layered) ;;
+    paged-device-cloudhv) REG_ARGV+=("${base[@]}" --memory-backend device "${ch[@]}") ;;
+    paged-flat-cloudhv) REG_ARGV+=("${base[@]}" --memory-backend device --layered "${ch[@]}") ;;
+    hydration-remote) REG_ARGV+=("${base[@]}" --memory-backend device --rootfs-source remote) ;;
+    capture-trim-served) REG_ARGV+=("${base[@]}" --served) ;;
+    sentry-cloudhv)
+      REG_ARGV+=(--tools "${tools}" --rootfs "${rootfs}" --cloud-hypervisor "${cloud_hv}" --kernel "${cloud_hv_kernel}"
+        "${probes[@]}" "${place[@]}") ;;
+    cloudhv) REG_ARGV+=(--cloud-hypervisor "${cloud_hv}" --kernel "${cloud_hv_kernel}" --rootfs "${rootfs}" "${probes[@]}" "${place[@]}") ;;
+    cloudhv-served)
+      REG_ARGV+=(--cloud-hypervisor "${cloud_hv}" --kernel "${cloud_hv_kernel}" --rootfs "${rootfs}" "${probes[@]}" "${place[@]}"
+        --served-root) ;;
+    cloudhv-driver)
+      REG_ARGV+=(--cloud-hypervisor "${cloud_hv}" --kernel "${cloud_hv_kernel}" --image "${image}" --mount "${mount}"
+        --report-dir "${report}") ;;
+    overlay-template) REG_ARGV+=(--tools "${tools}" --oci "${oci_cache}/ubuntu" "${fx[@]}" "${probes[@]}" "${place[@]}") ;;
+    oci-template)
+      REG_ARGV+=(--tools "${tools}" --oci "debian=${oci_cache}/debian" --oci "alpine=${oci_cache}/alpine"
+        --oci "python=${oci_cache}/python" --check "python=python3 -c 'print(6*7)'" "${fx[@]}" "${probes[@]}" "${place[@]}") ;;
+    managed-template) REG_ARGV+=("${base[@]}" --oci "${oci_cache}/alpine") ;;
+    aio) REG_ARGV+=(--tools "${tools}" --oci "${oci_cache}/aio-${aio_release}" "${fx[@]}" "${probes[@]}" "${place[@]}") ;;
+    cell) REG_ARGV+=("${base[@]}") ;;
+    cell-collection) REG_ARGV+=("${base[@]}" --collection) ;;
+    cell-warm) REG_ARGV+=("${base[@]}" --warm) ;;
+    cell-join) REG_ARGV+=("${base[@]}" --warm --toolkits --join-warmed) ;;
+    cell-migration)
+      REG_ARGV+=("${base[@]}" --migration --deepest-chain --pushed-template)
+      [[ -z "${AGENTRUN_HANDOFF_STOPS:-}" ]] || REG_ARGV+=(--handoff-stops "${AGENTRUN_HANDOFF_STOPS}" --size 48G) ;;
+    cell-migration-s3) REG_ARGV+=("${base[@]}" --migration --pushed-template --s3-origin) ;;
+    # No rounds before the stop, which then seals everything and joins no runs.
+    cell-migration-held) REG_ARGV=(env ACC_MIGRATION_ROUNDS=0 bash "${script}" "${base[@]}" --migration) ;;
+    cell-e2b) REG_ARGV+=("${base[@]}" --tools-envd "${tools_envd}" --e2b) ;;
+    cell-cloudhv) REG_ARGV+=("${base[@]}" "${ch[@]}") ;;
+    cell-migration-cloudhv) REG_ARGV+=("${base[@]}" --migration --deepest-chain --pushed-template "${ch[@]}") ;;
+    cell-e2b-cloudhv) REG_ARGV+=("${base[@]}" --tools-envd "${tools_envd}" --e2b "${ch[@]}") ;;
+    *) REG_ARGV+=("${base[@]}") ;;
+  esac
+}
+
+# reg_missing <drill>: why a drill cannot run with what this run has (status 0 and the reason),
+# with a SKIP/FAIL verdict word first.
+reg_missing() {
+  local name="$1"
+  if [[ "${name}" == *cloudhv* && -n "${ch_missing}" ]]; then echo "FAIL missing: ${ch_missing}"; return 0; fi
+  if [[ "${name}" == *e2b* ]]; then
+    [[ -n "${e2b_missing}" ]] && { echo "FAIL missing: ${e2b_missing}"; return 0; }
+    [[ -n "${e2b_skip}" ]] && { echo "SKIP ${e2b_skip}"; return 0; }
+  fi
+  local layout
+  case "${name}" in
+    overlay-template) layout=ubuntu ;; managed-template) layout=alpine ;; aio) layout="aio-${aio_release}" ;;
+    oci-template) for layout in debian alpine python; do
+        [[ -n "${oci_missing[${layout}]:-}" ]] && { echo "FAIL missing: ${oci_missing[${layout}]}"; return 0; }
+      done; layout="" ;;
+    *) layout="" ;;
+  esac
+  if [[ -n "${layout}" && -n "${oci_missing[${layout}]:-}" ]]; then echo "FAIL missing: ${oci_missing[${layout}]}"; return 0; fi
+  return 1
+}
+
+# reg_record <item> <PASS|FAIL|SKIP> <seconds> <slot> <result>: a row and a summary line.
+reg_record() {
+  local item="$1" status="$2" secs="$3" slot="$4" result="$5"
+  result="${result//$'\t'/ }"
+  printf '%s\t%s\t%s\t%s\t%s\n' "${item}" "${status}" "${secs}" "${slot}" "${result}" > "${run}/rows/${item}"
+  (
+    flock 8
+    printf '%s\t%s\t%s\t%s\t%s\n' "${item}" "${status}" "${secs}" "${slot}" "${result}" >> "${tsv}"
+    case "${status}" in
+      PASS) acc_pass "${item} (${secs} s, slot ${slot}): ${result}" ;;
+      FAIL) acc_fail "${item} (${secs} s, slot ${slot}): ${result}" ;;
+      *) acc_note "SKIP ${item}: ${result}" ;;
+    esac
+  ) 8> "${run}/record.lock"
+}
+
+# reg_slot_of <log>: the plane a drill claimed, as its log names it.
+reg_slot_of() {
+  local slot
+  slot="$(grep -m1 -oE '(ACC_SLOT=|[Ss]lot |[Pp]lanes? )[0-9]+' "$1" 2>/dev/null | grep -oE '[0-9]+$')"
+  echo "${slot:-auto}"
+}
+
+# reg_verdict <item> <status> <log>: the item's verdict and result into REG_STATUS and REG_RESULT.
+reg_verdict() {
+  local item="$1" status="$2" log="$3" result unported other
+  result="$(grep -E '^([0-9:]+ +)?RESULT' "${log}" 2>/dev/null | tail -1 | sed -E 's/^([0-9:]+ +)?RESULT +//')"
+  [[ -n "${result}" ]] || result="no RESULT line (exit ${status})"
+  unported="$(grep -c 'not yet ported' "${log}" 2>/dev/null)"
+  if [[ -f "${run}/terminated" ]] && (( status != 0 )); then
+    REG_STATUS=FAIL
+    REG_RESULT="terminated: ${result}"
+  elif (( status == 0 )); then
+    REG_STATUS=PASS
+    REG_RESULT="${result}"
+    # A baseline measured beside someone else is not silently accepted.
+    if [[ "${item}" == linux-kvm* ]] && grep -q 'WARN not alone on this host at end' "${log}"; then
+      other="$(grep -m1 -oE 'WARN not alone on this host at end.*' "${log}" | sed -E 's/^WARN not alone on this host at end[:; ]*//')"
+      REG_RESULT="baseline missed beside another node at end (warning): ${other:-unnamed}"
+    fi
+  else
+    REG_STATUS=FAIL
+    REG_RESULT="${result}"
+    (( unported > 0 )) && REG_RESULT="not yet ported (${unported} step(s)): ${result}"
+  fi
+}
+
+# reg_default_priority: the prefix, into REG_PRIORITY, that runs a command at the scheduler's own
+# priority, SCHED_OTHER at nice 0, whatever the runner itself was started at.
+reg_default_priority() {
+  local nice
+  REG_PRIORITY=()
+  nice="$(ps -o ni= -p $$ 2>/dev/null | tr -d ' ')"
+  command -v chrt > /dev/null 2>&1 && REG_PRIORITY=(chrt --other 0)
+  if [[ "${nice}" =~ ^-?[0-9]+$ ]] && (( nice != 0 )); then
+    REG_PRIORITY+=(nice -n "$(( -nice ))")
+  fi
+}
+
+# reg_wait_status <pid>: waits for a child through any trapped signal; returns its exit status.
+reg_wait_status() {
+  local pid="$1" status=0 again
+  while :; do
+    wait "${pid}" 2>/dev/null
+    status=$?
+    kill -0 "${pid}" 2>/dev/null || break
+  done
+  if (( status > 128 )); then
+    wait "${pid}" 2>/dev/null
+    again=$?
+    (( again == 127 )) || status=${again}
+  fi
+  return "${status}"
+}
+
+# reg_run_item <item> <slot>: one item, start to verdict. <slot> is 0-9, auto, or - for none.
+reg_run_item() {
+  local item="$1" slot="$2" started log status=0 pid
+  started="$(acc_now_ms)"
+  log="${report_dir}/${item}.log"
+  local script
+  script="$(reg_script "${item}")"
+  if [[ ! -f "${tree}/${script}" ]]; then
+    reg_record "${item}" FAIL 0 "${slot}" "not yet ported: ${script} is not in this tree"
+    return 0
+  fi
+  local missing
+  if missing="$(reg_missing "${item}")"; then
+    reg_record "${item}" "${missing%% *}" 0 "${slot}" "${missing#* }"
+    return 0
+  fi
+  local image="${scratch_dir}/images/${item}.img" mount="${mount_root}/$(reg_tag "${item}")"
+  local drill_report="${report_dir}/${item}"
+  case "${item}" in
+    ci) REG_ARGV=(bash "${tree}/${script}" --tree "${tree}" --out "${report_dir}/ci") ;;
+    suites) REG_ARGV=(bash "${tree}/${script}" --tree "${tree}" --out "${report_dir}/suites") ;;
+    *)
+      mkdir -p "${drill_report}"
+      reg_argv "${item}" "${image}" "${mount}" "${drill_report}"
+      ;;
+  esac
+  local -a env_args=(env)
+  [[ "${slot}" != - ]] && env_args+=("ACC_SLOT=${slot}")
+  # In lanes each node keeps a small stock, so the host's rtnl lock and ublk devices serve every
+  # lane's starts; a drill run alone (linux-kvm always, every drill with one lane) keeps the
+  # shipped stocks.
+  if [[ "${item}" == ci || "${item}" == suites ]]; then :
+  elif (( lanes > 1 )) && [[ "${item}" != linux-kvm* ]]; then
+    env_args+=(ACC_POOL_STOCK=64,256)
+  else
+    env_args+=(-u ACC_POOL_STOCK)
+  fi
+  [[ "${item}" == linux-kvm* ]] && env_args+=("AGENTRUN_COMMIT=${commit}")
+  local planes
+  planes="$(drill_planes "${item}")"
+  # Each item is exec'd, so the pid recorded is the item's own and a SIGTERM reaches its teardown.
+  if [[ "${item}" == ci ]]; then
+    reg_default_priority
+    (cd "${tree}" && exec ${REG_PRIORITY[@]+"${REG_PRIORITY[@]}"} "${env_args[@]}" "${REG_ARGV[@]}") > "${log}" 2>&1 &
+  elif (( ! slots )) && [[ "${item}" != suites ]] && (( planes > 0 )); then
+    # The tree's drills claim no slot: the runner holds the first planes while the drill runs,
+    # and passes a SIGTERM on to it.
+    (
+      export ACC_SLOT=0
+      acc_slot_claim "${planes}"
+      cd "${tree}" || exit 2
+      "${env_args[@]}" "${REG_ARGV[@]}" &
+      child=$!
+      trap 'kill -TERM "${child}" 2>/dev/null' TERM INT HUP
+      reg_wait_status "${child}"
+    ) > "${log}" 2>&1 &
+  else
+    (cd "${tree}" && exec "${env_args[@]}" "${REG_ARGV[@]}") > "${log}" 2>&1 &
+  fi
+  pid=$!
+  echo "${pid}" > "${run}/pids/${item}"
+  reg_wait_status "${pid}"
+  status=$?
+  rm -f "${run}/pids/${item}"
+  local secs=$(( ($(acc_now_ms) - started + 500) / 1000 ))
+  reg_verdict "${item}" "${status}" "${log}"
+  # The drill's teardown must have taken its scratch away; a mount left behind fails it.
+  if [[ "${item}" != ci && "${item}" != suites ]] && findmnt -rn "${mount}" > /dev/null 2>&1; then
+    REG_STATUS=FAIL
+    local node_log
+    for node_log in "${drill_report}"/node*.log; do
+      [[ -f "${node_log}" ]] || continue
+      acc_cgroup_tree_destroy "${node_log}"
+      acc_native_net_destroy "${node_log}"
+    done
+    if umount "${mount}" 2>/dev/null; then
+      REG_RESULT="its teardown left ${mount} mounted; ${REG_RESULT}"
+    else
+      REG_RESULT="its teardown left ${mount} mounted and busy; ${REG_RESULT}"
+    fi
+  fi
+  if ! findmnt -rn "${mount}" > /dev/null 2>&1; then
+    rmdir "${mount}" 2>/dev/null
+    rm -f "${image}"
+  fi
+  [[ "${slot}" == auto ]] && slot="$(reg_slot_of "${log}")"
+  (( ! slots )) && [[ "${item}" != ci && "${item}" != suites ]] && slot=0
+  reg_record "${item}" "${REG_STATUS}" "${secs}" "${slot}" "${REG_RESULT}"
+}
+
+# A run that is terminated records its items as such and sends SIGTERM to each drill it waits on;
+# each drill's own teardown runs.
+reg_terminate() {
+  touch "${run}/terminated"
+  local file
+  for file in "${run}"/pids/*; do
+    [[ -f "${file}" ]] && kill -TERM "$(cat "${file}")" 2>/dev/null
+  done
+  acc_note "NOTE terminated: each running drill was sent SIGTERM"
+}
+trap reg_terminate INT TERM HUP
+
+# reg_lane <n>: a worker that takes the next drill off the one queue until it is empty.
+reg_lane() {
+  trap 'touch "${run}/terminated"' INT TERM HUP
+  local item
+  while [[ ! -f "${run}/terminated" ]]; do
+    item="$(
+      flock 7
+      head -1 "${run}/queue"
+      sed -i 1d "${run}/queue"
+    )" 7> "${run}/queue.lock"
+    [[ -n "${item}" ]] || break
+    if (( slots )); then
+      reg_run_item "${item}" auto
+    else
+      reg_run_item "${item}" 0
+    fi
+  done
+}
+
+reg_wait() { # <pid...>: waits for each, through signals
+  local pid
+  for pid in "$@"; do
+    reg_wait_status "${pid}"
+  done
+}
+
+# ----------------------------------------------------------------------------------------------
+# The phases.
+
+# First, alone: the authoritative single-node populations.
+for item in "${selected[@]}"; do
+  [[ "${item}" == linux-kvm || "${item}" == linux-kvm-cloudhv ]] || continue
+  [[ -f "${run}/terminated" ]] && break
+  acc_note "running ${item} alone (slot ${kvm_slot})"
+  reg_run_item "${item}" "${kvm_slot}"
+done
+
+# Then every other drill in lanes, with ci.sh beside them.
+: > "${run}/queue"
+for item in "${selected[@]}"; do
+  case "${item}" in linux-kvm | linux-kvm-cloudhv | ci | suites) continue ;; esac
+  printf '%s\n' "${item}" >> "${run}/queue"
+done
+workers=()
+if [[ ! -f "${run}/terminated" ]]; then
+  if [[ " ${selected[*]} " == *" ci "* ]]; then
+    reg_run_item ci - &
+    workers+=($!)
+  fi
+  queued="$(wc -l < "${run}/queue")"
+  if (( queued > 0 )); then
+    acc_note "running ${queued} drill(s) in ${lanes} lane(s)$( (( lanes > 1 )) && echo ', each node with ACC_POOL_STOCK=64,256')"
+    for (( lane = 1; lane <= lanes; lane++ )); do
+      reg_lane "${lane}" &
+      workers+=($!)
+    done
+  fi
+  reg_wait "${workers[@]+"${workers[@]}"}"
+fi
+
+# Last, alone: the privileged suites.
+if [[ " ${selected[*]} " == *" suites "* ]]; then
+  if [[ -f "${run}/terminated" ]]; then
+    reg_record suites FAIL 0 - "terminated before it ran"
+  else
+    while IFS= read -r other; do
+      [[ -z "${other}" ]] || acc_note "NOTE before the suites, this host also runs: ${other}"
+    done < <(acc_host_others)
+    reg_run_item suites -
+  fi
+elif (( suites == 0 )) && [[ "${drills}" == all ]]; then
+  printf 'suites\tSKIP\t0\t-\tnot asked for (--suites)\n' > "${run}/rows/suites"
+  printf 'suites\tSKIP\t0\t-\tnot asked for (--suites)\n' >> "${tsv}"
+  acc_note "SKIP suites: not asked for (--suites)"
+fi
+
+# An item a termination kept from running is a failed one, not a missing row.
+for item in "${selected[@]}"; do
+  [[ -f "${run}/rows/${item}" ]] || reg_record "${item}" FAIL 0 - "terminated before it ran"
+done
+
+# The verdict table, in the order of the list, and the RESULT line.
+{
+  printf '# name\tstatus\tseconds\tslot\tresult\n'
+  for item in "${REG_DRILLS[@]}" ci suites; do
+    [[ -f "${run}/rows/${item}" ]] && cat "${run}/rows/${item}"
+  done
+} > "${tsv}.tmp" && mv "${tsv}.tmp" "${tsv}"
+total=0
+failed=0
+skipped=0
+unported_items=()
+while IFS=$'\t' read -r name status _secs _slot result; do
+  [[ "${name}" == "#"* ]] && continue
+  total=$(( total + 1 ))
+  case "${status}" in
+    FAIL) failed=$(( failed + 1 ))
+      [[ "${result}" == *"not yet ported"* ]] && unported_items+=("${name}") ;;
+    SKIP) skipped=$(( skipped + 1 )) ;;
+  esac
+done < "${tsv}"
+rm -rf "${run}/pids"
+rmdir "${mount_root}" 2>/dev/null
+if (( failed > 0 )); then
+  ported=""
+  (( ${#unported_items[@]} > 0 )) && ported=" (not yet ported: ${unported_items[*]})"
+  acc_note "RESULT ${failed} of ${total} item(s) failed, ${skipped} skipped${ported}; report in ${report_dir}"
+  exit 1
+fi
+acc_note "RESULT regression passed: ${total} item(s), ${skipped} skipped; report in ${report_dir}"
+exit 0

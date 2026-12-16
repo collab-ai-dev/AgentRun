@@ -87,7 +87,7 @@ fn the_disk_reading_sets_the_pressure_and_critical_refuses_what_adds_bytes() {
 }
 
 #[test]
-fn a_node_of_several_data_directories_refuses_root_full_what_its_full_first_shard_must_hold() {
+fn a_node_of_several_data_directories_refuses_root_full_what_its_full_shard_must_hold() {
     let node = FakeNode::local_with(|settings| {
         settings.data_dirs = vec![
             settings.data_dir.clone(),
@@ -96,25 +96,40 @@ fn a_node_of_several_data_directories_refuses_root_full_what_its_full_first_shar
     });
     let first = node.settings.data_dir.clone();
     let second = first.join("second-data");
-    // Every boot stands on the first data directory's base: its run is there.
+    // A run in the first shard: the second has no room at its boot, which ties to nothing.
+    node.disk.set_at(&second, 980_000);
     let running = node.create();
+    let generation = node
+        .engine()
+        .get(running)
+        .unwrap()
+        .entry()
+        .record
+        .execution_generation;
+    let local = node.local.as_ref().unwrap();
+    use crate::subsystems::StartAssembly as _;
+    assert_eq!(local.run_data_dir(running, generation), Some(first.clone()));
     node.disk.set_at(&first, 980_000);
     node.disk.set_at(&second, 500_000);
 
-    for result in [
-        node.engine()
-            .create(node.boot_request(sandbox()))
-            .map(|_| ()),
-        node.engine().pause(running, pause()).map(|_| ()),
-    ] {
-        let error = result.unwrap_err();
-        assert!(matches!(error, EngineError::RootFull { .. }), "{error:?}");
-        assert!(error.to_string().contains("98.0 %"), "{error}");
-        assert!(error.is_retryable());
-    }
+    // A boot over holes ties nothing: it runs in the shard with room.
+    let elsewhere = sandbox();
+    node.engine().create(node.boot_request(elsewhere)).unwrap();
+    let generation = node
+        .engine()
+        .get(elsewhere)
+        .unwrap()
+        .entry()
+        .record
+        .execution_generation;
+    assert_eq!(local.run_data_dir(elsewhere, generation), Some(second));
+    // What the full first shard must hold is refused.
+    let error = node.engine().pause(running, pause()).unwrap_err();
+    assert!(matches!(error, EngineError::RootFull { .. }), "{error:?}");
+    assert!(error.to_string().contains("98.0 %"), "{error}");
+    assert!(error.is_retryable());
 
     node.disk.set_at(&first, 500_000);
-    node.engine().create(node.boot_request(sandbox())).unwrap();
     node.engine().pause(running, pause()).unwrap();
 }
 

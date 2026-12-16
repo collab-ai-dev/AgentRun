@@ -1,0 +1,394 @@
+//! The process's decoded block cache: the decoded blocks of compressed layers, shared by every
+//! reader of the process and bounded in bytes (`remote.decoded_cache_mib`).
+//!
+//! A block is keyed by its object, where its frame lies, the lengths either side of the decode
+//! and how it was encoded, so blocks of different objects, places or codecs never stand for one
+//! another. The cache holds each block as the decoder left it and serves it by a copy.
+//!
+//! Each shard admits and evicts by S3-FIFO: a small queue of a tenth of the shard, which an
+//! unread block leaves as a ghost key, a main queue a read block moves into and may pass
+//! through up to [`MAX_READS`] times, and ghost keys that admit a returning block straight to
+//! the main queue. A hit takes its shard's lock **shared** and marks the read with relaxed
+//! atomics, so the hot template's blocks are read by many queue threads at once; a block at
+//! full credit read within its age writes nothing at all.
+
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::time::Duration;
+
+use agentrun_layer_codec::{BlockKey, Decoded, DecodedBlocks};
+use ahash::{AHashMap, AHashSet, RandomState};
+
+/// How often the cache is aged.
+pub const AGE_INTERVAL: Duration = Duration::from_secs(60);
+
+/// The ages a block may go unread before it is released.
+pub const IDLE_AGES: u64 = 2;
+
+/// The bytes a shard holds at least: 64 blocks of 64 KiB.
+const MIN_SHARD_BYTES: usize = 64 * 64 * 1024;
+
+/// The shards of the largest cache.
+const MAX_SHARDS: usize = 64;
+
+/// The tenths of a shard its small queue holds.
+const SMALL_TENTHS: usize = 1;
+
+/// The passes a block may make through the main queue before it is evicted.
+const MAX_READS: u8 = 3;
+
+/// What a block costs beside its bytes: its table slot, its queue key and its ghost keys.
+pub const ENTRY_OVERHEAD: usize = 256;
+
+/// What an ageing released.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Released {
+    /// Blocks no read touched within the ages.
+    pub blocks: u64,
+    /// Their bytes, as the cache charged them.
+    pub bytes: u64,
+}
+
+/// What the cache holds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DecodedReport {
+    /// Its bound, in bytes.
+    pub capacity_bytes: u64,
+    /// The bytes it holds, as it charges them.
+    pub held_bytes: u64,
+    /// The blocks it holds.
+    pub blocks: u64,
+    /// Reads it answered.
+    pub hits: u64,
+    /// Reads it did not hold.
+    pub misses: u64,
+}
+
+/// A block the cache holds.
+#[derive(Debug)]
+struct Entry {
+    block: Arc<Decoded>,
+    /// What it is charged: its allocation and its bookkeeping.
+    bytes: usize,
+    /// Its credit: reads since it was admitted, at most [`MAX_READS`].
+    reads: AtomicU8,
+    /// The age of its last read.
+    age: AtomicU64,
+    /// Whether it stands in the small queue.
+    small: bool,
+}
+
+/// One shard's blocks and queues.
+#[derive(Debug)]
+struct State {
+    blocks: AHashMap<BlockKey, Entry>,
+    small: VecDeque<BlockKey>,
+    main: VecDeque<BlockKey>,
+    ghosts: VecDeque<BlockKey>,
+    ghost_keys: AHashSet<BlockKey>,
+    held: usize,
+}
+
+/// A shard: its blocks behind a read-write lock, and its tallies on its own cache lines.
+#[repr(align(128))]
+#[derive(Debug)]
+struct Shard {
+    state: std::sync::RwLock<State>,
+    hits: AtomicU64,
+    misses: AtomicU64,
+    /// The age the shard counts from; a read marks its block with it.
+    age: AtomicU64,
+    /// The bytes it holds at most.
+    capacity: usize,
+}
+
+/// Seeds the shard of a key is hashed with.
+const SHARD_SEEDS: (u64, u64, u64, u64) = (
+    0x243f_6a88_85a3_08d3,
+    0x1319_8a2e_0370_7344,
+    0xa409_3822_299f_31d0,
+    0x082e_fa98_ec4e_6c89,
+);
+
+/// The decoded blocks of one process.
+#[derive(Debug)]
+pub struct DecodedCache {
+    shards: Vec<Shard>,
+    hasher: RandomState,
+    capacity: usize,
+}
+
+impl DecodedCache {
+    /// A cache of `capacity_bytes`, in `capacity_bytes / 4 MiB` shards (1 to 64, rounded down
+    /// to a power of two).
+    pub fn new(capacity_bytes: usize) -> Self {
+        let shards = (capacity_bytes / MIN_SHARD_BYTES)
+            .clamp(1, MAX_SHARDS)
+            .next_power_of_two()
+            .min(MAX_SHARDS);
+        let shards = if shards * MIN_SHARD_BYTES > capacity_bytes.max(MIN_SHARD_BYTES) {
+            (shards / 2).max(1)
+        } else {
+            shards
+        };
+        let each = capacity_bytes / shards;
+        DecodedCache {
+            shards: (0..shards)
+                .map(|_| Shard {
+                    state: std::sync::RwLock::new(State {
+                        blocks: AHashMap::new(),
+                        small: VecDeque::new(),
+                        main: VecDeque::new(),
+                        ghosts: VecDeque::new(),
+                        ghost_keys: AHashSet::new(),
+                        held: 0,
+                    }),
+                    hits: AtomicU64::new(0),
+                    misses: AtomicU64::new(0),
+                    age: AtomicU64::new(0),
+                    capacity: each,
+                })
+                .collect(),
+            hasher: RandomState::with_seeds(
+                SHARD_SEEDS.0,
+                SHARD_SEEDS.1,
+                SHARD_SEEDS.2,
+                SHARD_SEEDS.3,
+            ),
+            capacity: capacity_bytes,
+        }
+    }
+
+    /// A cache of `mib` mebibytes; none at 0, where the process keeps no decoded block.
+    pub fn of_mib(mib: u64) -> Option<Arc<Self>> {
+        let bytes = usize::try_from(mib.saturating_mul(1 << 20)).unwrap_or(usize::MAX);
+        (bytes > 0).then(|| Arc::new(DecodedCache::new(bytes)))
+    }
+
+    /// Its bound, in bytes.
+    pub fn capacity_bytes(&self) -> usize {
+        self.capacity
+    }
+
+    /// Its shards.
+    pub fn shards(&self) -> usize {
+        self.shards.len()
+    }
+
+    fn shard(&self, key: &BlockKey) -> &Shard {
+        let hash = self.hasher.hash_one(key);
+        let index = (hash % self.shards.len() as u64) as usize;
+        // The index is within the shards by construction.
+        &self.shards[index.min(self.shards.len() - 1)]
+    }
+
+    /// Releases every block no read touched for `idle_ages` ages, and trims the ghosts.
+    pub fn age(&self, idle_ages: u64) -> Released {
+        let mut released = Released::default();
+        for shard in &self.shards {
+            let now = shard.age.fetch_add(1, Ordering::Relaxed) + 1;
+            let Ok(mut state) = shard.state.write() else {
+                continue;
+            };
+            let idle: Vec<BlockKey> = state
+                .blocks
+                .iter()
+                .filter(|(_, entry)| {
+                    now.saturating_sub(entry.age.load(Ordering::Relaxed)) >= idle_ages
+                })
+                .map(|(key, _)| *key)
+                .collect();
+            for key in idle {
+                if let Some(entry) = state.blocks.remove(&key) {
+                    state.held = state.held.saturating_sub(entry.bytes);
+                    released.blocks += 1;
+                    released.bytes += entry.bytes as u64;
+                }
+            }
+            let kept: AHashSet<BlockKey> = state.blocks.keys().copied().collect();
+            state.small.retain(|key| kept.contains(key));
+            state.main.retain(|key| kept.contains(key));
+            trim_ghosts(&mut state);
+        }
+        released
+    }
+
+    /// What it holds and how its reads went.
+    pub fn report(&self) -> DecodedReport {
+        let mut report = DecodedReport {
+            capacity_bytes: self.capacity as u64,
+            ..DecodedReport::default()
+        };
+        for shard in &self.shards {
+            report.hits += shard.hits.load(Ordering::Relaxed);
+            report.misses += shard.misses.load(Ordering::Relaxed);
+            if let Ok(state) = shard.state.read() {
+                report.held_bytes += state.held as u64;
+                report.blocks += state.blocks.len() as u64;
+            }
+        }
+        report
+    }
+
+    /// Sets the cache's gauges and counts what an ageing released.
+    pub fn publish(&self, metrics: &crate::metrics::RemoteMetrics, released: Released) {
+        let report = self.report();
+        let whole = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
+        metrics
+            .decoded_cache_capacity_bytes
+            .set(whole(report.capacity_bytes));
+        metrics
+            .decoded_cache_held_bytes
+            .set(whole(report.held_bytes));
+        metrics.decoded_cache_bytes.set(whole(report.held_bytes));
+        metrics.decoded_cache_blocks.set(whole(report.blocks));
+        metrics
+            .decoded_cache_idle_released_blocks_total
+            .add(released.blocks);
+        metrics
+            .decoded_cache_idle_released_bytes_total
+            .add(released.bytes);
+    }
+}
+
+/// Bounds a shard's ghost keys by the blocks it holds.
+fn trim_ghosts(state: &mut State) {
+    let most = state.blocks.len().max(1);
+    while state.ghosts.len() > most {
+        if let Some(key) = state.ghosts.pop_front() {
+            state.ghost_keys.remove(&key);
+        }
+    }
+}
+
+/// Evicts from the small queue: a block read since it was admitted moves to the main queue, an
+/// unread one leaves as a ghost key. Answers the bytes released.
+fn evict_small(state: &mut State) -> usize {
+    while let Some(key) = state.small.pop_front() {
+        let Some(entry) = state.blocks.get_mut(&key) else {
+            continue;
+        };
+        if entry.reads.load(Ordering::Relaxed) > 0 {
+            entry.small = false;
+            entry.reads.store(0, Ordering::Relaxed);
+            state.main.push_back(key);
+            continue;
+        }
+        let bytes = entry.bytes;
+        state.blocks.remove(&key);
+        state.held = state.held.saturating_sub(bytes);
+        state.ghosts.push_back(key);
+        state.ghost_keys.insert(key);
+        trim_ghosts(state);
+        return bytes;
+    }
+    0
+}
+
+/// Evicts from the main queue: a block with credit spends one pass, one without leaves.
+fn evict_main(state: &mut State) -> usize {
+    while let Some(key) = state.main.pop_front() {
+        let Some(entry) = state.blocks.get_mut(&key) else {
+            continue;
+        };
+        let reads = entry.reads.load(Ordering::Relaxed);
+        if reads > 0 {
+            entry.reads.store(reads - 1, Ordering::Relaxed);
+            state.main.push_back(key);
+            continue;
+        }
+        let bytes = entry.bytes;
+        state.blocks.remove(&key);
+        state.held = state.held.saturating_sub(bytes);
+        return bytes;
+    }
+    0
+}
+
+impl DecodedBlocks for DecodedCache {
+    fn get(&self, key: &BlockKey) -> Option<Arc<Decoded>> {
+        let shard = self.shard(key);
+        // The hit path holds the shard's lock shared and moves no queue.
+        let Ok(state) = shard.state.read() else {
+            return None;
+        };
+        let Some(entry) = state.blocks.get(key) else {
+            drop(state);
+            shard.misses.fetch_add(1, Ordering::Relaxed);
+            return None;
+        };
+        let block = Arc::clone(&entry.block);
+        let reads = entry.reads.load(Ordering::Relaxed);
+        if reads < MAX_READS {
+            entry.reads.store(reads + 1, Ordering::Relaxed);
+        }
+        let age = shard.age.load(Ordering::Relaxed);
+        if entry.age.load(Ordering::Relaxed) != age {
+            entry.age.store(age, Ordering::Relaxed);
+        }
+        drop(state);
+        shard.hits.fetch_add(1, Ordering::Relaxed);
+        Some(block)
+    }
+
+    fn insert(&self, key: &BlockKey, block: &Arc<Decoded>) {
+        let shard = self.shard(key);
+        let bytes = block.capacity().saturating_add(ENTRY_OVERHEAD);
+        if bytes > shard.capacity {
+            // A block larger than its shard is never kept: it would empty the shard.
+            return;
+        }
+        let Ok(mut state) = shard.state.write() else {
+            return;
+        };
+        // The first insert of a block wins; the others drop theirs.
+        if state.blocks.contains_key(key) {
+            return;
+        }
+        while state.held + bytes > shard.capacity {
+            let small_most = shard.capacity * SMALL_TENTHS / 10;
+            let small_bytes: usize = state
+                .small
+                .iter()
+                .filter_map(|key| state.blocks.get(key))
+                .map(|entry| entry.bytes)
+                .sum();
+            let released = if small_bytes > small_most {
+                evict_small(&mut state)
+            } else {
+                evict_main(&mut state)
+            };
+            if released == 0 && evict_small(&mut state) == 0 && evict_main(&mut state) == 0 {
+                // Nothing left to evict: the block is not kept.
+                return;
+            }
+        }
+        // A block the shard let go of once goes straight to the main queue.
+        let returning = state.ghost_keys.remove(key);
+        if returning {
+            state.ghosts.retain(|ghost| ghost != key);
+        }
+        let age = shard.age.load(Ordering::Relaxed);
+        state.blocks.insert(
+            *key,
+            Entry {
+                block: Arc::clone(block),
+                bytes,
+                reads: AtomicU8::new(0),
+                age: AtomicU64::new(age),
+                small: !returning,
+            },
+        );
+        state.held += bytes;
+        if returning {
+            state.main.push_back(*key);
+        } else {
+            state.small.push_back(*key);
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "decoded.test.rs"]
+mod tests;

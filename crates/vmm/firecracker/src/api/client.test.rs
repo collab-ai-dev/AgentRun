@@ -1,4 +1,5 @@
 use std::io::{IoSliceMut, Write};
+use std::os::fd::AsFd;
 use std::os::unix::net::UnixListener;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -7,20 +8,57 @@ use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags};
 
 use super::*;
 use crate::api::model::{VmRunState, WrittenPages, WrittenPagesSource};
-
-fn runtime() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .enable_all()
-        .build()
-        .unwrap()
-}
+use crate::error::FirecrackerError;
 
 /// What the server saw of one request.
 #[derive(Debug)]
 struct Seen {
     head: String,
     fds: usize,
+}
+
+/// Reads one request off `stream`: `None` where the client closed first.
+fn read_one(stream: &UnixStream) -> Option<Seen> {
+    let mut bytes = Vec::new();
+    let mut fds = 0;
+    loop {
+        let mut buf = [0u8; 4096];
+        let mut space = [std::mem::MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(8))];
+        let mut control = RecvAncillaryBuffer::new(&mut space);
+        let got = rustix::net::recvmsg(
+            stream,
+            &mut [IoSliceMut::new(&mut buf)],
+            &mut control,
+            RecvFlags::empty(),
+        )
+        .ok()?;
+        for message in control.drain() {
+            if let RecvAncillaryMessage::ScmRights(rights) = message {
+                fds += rights.count();
+            }
+        }
+        if got.bytes == 0 {
+            return None;
+        }
+        bytes.extend_from_slice(&buf[..got.bytes]);
+        let text = String::from_utf8_lossy(&bytes);
+        if let Some(end) = text.find("\r\n\r\n") {
+            let length = text[..end]
+                .lines()
+                .find_map(|l| {
+                    l.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .map(|v| v.trim().parse::<usize>().unwrap())
+                })
+                .unwrap_or(0);
+            if bytes.len() >= end + 4 + length {
+                return Some(Seen {
+                    head: text.into_owned(),
+                    fds,
+                });
+            }
+        }
+    }
 }
 
 /// Serves one request with `answer` (after `delay`), reporting what it read.
@@ -32,60 +70,48 @@ fn serve_once(
     let (sent, seen) = mpsc::channel();
     std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
-        let mut bytes = Vec::new();
-        let mut fds = 0;
-        loop {
-            let mut buf = [0u8; 4096];
-            let mut space =
-                [std::mem::MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(8))];
-            let mut control = RecvAncillaryBuffer::new(&mut space);
-            let got = rustix::net::recvmsg(
-                &stream,
-                &mut [IoSliceMut::new(&mut buf)],
-                &mut control,
-                RecvFlags::empty(),
-            )
-            .unwrap();
-            for message in control.drain() {
-                if let RecvAncillaryMessage::ScmRights(rights) = message {
-                    fds += rights.count();
-                }
-            }
-            bytes.extend_from_slice(&buf[..got.bytes]);
-            let text = String::from_utf8_lossy(&bytes);
-            if let Some(end) = text.find("\r\n\r\n") {
-                let length = text[..end]
-                    .lines()
-                    .find_map(|l| {
-                        l.to_ascii_lowercase()
-                            .strip_prefix("content-length:")
-                            .map(|v| v.trim().parse::<usize>().unwrap())
-                    })
-                    .unwrap_or(0);
-                if bytes.len() >= end + 4 + length || got.bytes == 0 {
-                    break;
-                }
-            }
-            if got.bytes == 0 {
-                break;
-            }
+        if let Some(request) = read_one(&stream) {
+            sent.send(request).unwrap();
         }
-        sent.send(Seen {
-            head: String::from_utf8_lossy(&bytes).into_owned(),
-            fds,
-        })
-        .unwrap();
         std::thread::sleep(delay);
         let _ = stream.write_all(answer.as_bytes());
     });
     seen
 }
 
+/// Serves `answers` in turn, each over the connection open (a connection is kept until its
+/// client closes it, or an answer closes it), reporting each request with the number of the
+/// connection it came on.
+fn serve_kept(listener: UnixListener, answers: Vec<String>) -> mpsc::Receiver<(usize, Seen)> {
+    let (sent, seen) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut answers = answers.into_iter();
+        let mut accepted = 0;
+        'connections: while let Ok((mut stream, _)) = listener.accept() {
+            accepted += 1;
+            while let Some(request) = read_one(&stream) {
+                let _ = sent.send((accepted, request));
+                let Some(answer) = answers.next() else {
+                    break 'connections;
+                };
+                let _ = stream.write_all(answer.as_bytes());
+                if answer.contains("Connection: close") {
+                    continue 'connections;
+                }
+            }
+        }
+    });
+    seen
+}
+
 const NO_CONTENT: &str = "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n";
+
+fn leaked(text: String) -> &'static str {
+    Box::leak(text.into_boxed_str())
+}
 
 #[test]
 fn a_request_and_its_descriptors_reach_the_socket() {
-    let rt = runtime();
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("api.sock");
     let seen = serve_once(
@@ -93,7 +119,7 @@ fn a_request_and_its_descriptors_reach_the_socket() {
         NO_CONTENT,
         Duration::ZERO,
     );
-    let client = ApiClient::new(socket, rt.handle().clone());
+    let client = ApiClient::new(socket);
     let lent = std::fs::File::open(dir.path()).unwrap();
     let call = ApiCall::WrittenPages(WrittenPages {
         source: WrittenPagesSource::Pagemap,
@@ -117,17 +143,39 @@ fn a_request_and_its_descriptors_reach_the_socket() {
 }
 
 #[test]
+fn an_answer_split_across_writes_is_read_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("api.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        read_one(&stream).unwrap();
+        for part in [
+            "HTTP/1.1 200 OK\r\nContent-Le",
+            "ngth: 27\r\n\r\n{\"state\":\"Pau",
+            "sed\",\"id\":\"x\"}",
+        ] {
+            stream.write_all(part.as_bytes()).unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
+    let info: crate::api::model::InstanceInfo = ApiClient::new(socket)
+        .get(&ApiCall::GetInstanceInfo, Duration::from_secs(5))
+        .unwrap();
+    assert_eq!(info.state, "Paused");
+}
+
+#[test]
 fn an_error_answer_is_a_fault_with_its_message() {
-    let rt = runtime();
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("api.sock");
     let body = "{\"fault_message\":\"OperationNotSupportedPostBoot\"}";
-    let answer: &'static str = Box::leak(
-        format!("HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nContent-Type: application/json\r\n\r\n{body}", body.len())
-            .into_boxed_str(),
-    );
+    let answer = leaked(format!(
+        "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nContent-Type: application/json\r\n\r\n{body}",
+        body.len()
+    ));
     let _seen = serve_once(UnixListener::bind(&socket).unwrap(), answer, Duration::ZERO);
-    let client = ApiClient::new(socket, rt.handle().clone());
+    let client = ApiClient::new(socket);
     let error = client
         .call(
             &ApiCall::PatchVm(VmRunState::Paused),
@@ -141,7 +189,6 @@ fn an_error_answer_is_a_fault_with_its_message() {
 
 #[test]
 fn an_answer_past_the_bound_is_no_answer() {
-    let rt = runtime();
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("api.sock");
     let _seen = serve_once(
@@ -149,7 +196,7 @@ fn an_answer_past_the_bound_is_no_answer() {
         NO_CONTENT,
         Duration::from_secs(2),
     );
-    let client = ApiClient::new(socket, rt.handle().clone());
+    let client = ApiClient::new(socket);
     let started = std::time::Instant::now();
     let error = client
         .call(&ApiCall::GetInstanceInfo, &[], Duration::from_millis(100))
@@ -163,10 +210,43 @@ fn an_answer_past_the_bound_is_no_answer() {
 }
 
 #[test]
-fn a_socket_that_takes_no_connection_fails_to_connect() {
-    let rt = runtime();
+fn an_answer_that_names_no_length_ends_at_the_close() {
     let dir = tempfile::tempdir().unwrap();
-    let client = ApiClient::new(dir.path().join("none.sock"), rt.handle().clone());
+    let socket = dir.path().join("api.sock");
+    let _seen = serve_once(
+        UnixListener::bind(&socket).unwrap(),
+        "HTTP/1.1 200 OK\r\n\r\n{\"state\":\"Running\",\"id\":\"x\"}",
+        Duration::ZERO,
+    );
+    let info: crate::api::model::InstanceInfo = ApiClient::new(socket)
+        .get(&ApiCall::GetInstanceInfo, Duration::from_secs(5))
+        .unwrap();
+    assert_eq!(info.state, "Running");
+}
+
+#[test]
+fn an_answer_that_is_not_http_or_closes_early_is_a_failed_exchange() {
+    for answer in [
+        "SSH-2.0-nope\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\n{\"state\"",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("api.sock");
+        let _seen = serve_once(UnixListener::bind(&socket).unwrap(), answer, Duration::ZERO);
+        let error = ApiClient::new(socket)
+            .call(&ApiCall::GetInstanceInfo, &[], Duration::from_secs(5))
+            .unwrap_err();
+        assert!(
+            matches!(error, FirecrackerError::Exchange { .. }),
+            "{answer}: {error:?}"
+        );
+    }
+}
+
+#[test]
+fn a_socket_that_takes_no_connection_fails_to_connect() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = ApiClient::new(dir.path().join("none.sock"));
     let error = client
         .call(&ApiCall::GetInstanceInfo, &[], Duration::from_secs(1))
         .unwrap_err();
@@ -180,13 +260,13 @@ fn a_socket_that_takes_no_connection_fails_to_connect() {
 
 #[test]
 fn a_call_from_a_current_thread_runtime_is_refused() {
-    // Its one thread would wait for the exchange it alone could run.
+    // Its one thread is the runtime's: a blocking call would stall everything it runs.
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let client = ApiClient::new(dir.path().join("api.sock"), rt.handle().clone());
+    let client = ApiClient::new(dir.path().join("api.sock"));
     let error = rt
         .block_on(async { client.call(&ApiCall::GetInstanceInfo, &[], Duration::from_secs(1)) })
         .unwrap_err();
@@ -199,19 +279,20 @@ fn a_call_from_a_current_thread_runtime_is_refused() {
 #[test]
 fn a_call_from_a_blocking_thread_of_the_runtime_is_answered() {
     // The node's lanes run each driver call on a blocking thread of its runtime.
-    let rt = runtime();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("api.sock");
     let body = "{\"state\":\"Running\",\"id\":\"x\"}";
-    let answer: &'static str = Box::leak(
-        format!(
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
-            body.len()
-        )
-        .into_boxed_str(),
-    );
+    let answer = leaked(format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    ));
     let _seen = serve_once(UnixListener::bind(&socket).unwrap(), answer, Duration::ZERO);
-    let client = ApiClient::new(socket, rt.handle().clone());
+    let client = ApiClient::new(socket);
     let call = rt.spawn_blocking(move || {
         client.get::<crate::api::model::InstanceInfo>(
             &ApiCall::GetInstanceInfo,
@@ -223,22 +304,112 @@ fn a_call_from_a_blocking_thread_of_the_runtime_is_answered() {
 }
 
 #[test]
-fn a_json_answer_decodes() {
-    let rt = runtime();
+fn a_connections_calls_share_one_accept_and_a_lent_descriptor_goes_with_its_call() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("api.sock");
-    let body = "{\"state\":\"Paused\",\"id\":\"x\"}";
-    let answer: &'static str = Box::leak(
-        format!(
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
-            body.len()
-        )
-        .into_boxed_str(),
+    let seen = serve_kept(
+        UnixListener::bind(&socket).unwrap(),
+        vec![NO_CONTENT.to_string(); 3],
     );
-    let _seen = serve_once(UnixListener::bind(&socket).unwrap(), answer, Duration::ZERO);
-    let client = ApiClient::new(socket, rt.handle().clone());
-    let info: crate::api::model::InstanceInfo = client
-        .get(&ApiCall::GetInstanceInfo, Duration::from_secs(5))
+    let connection = ApiClient::new(socket).connection();
+    assert!(!connection.is_open(), "opened by the first call");
+    let lent = std::fs::File::open(dir.path()).unwrap();
+    let bound = Duration::from_secs(5);
+    connection
+        .call(&ApiCall::PatchVm(VmRunState::Paused), &[], bound)
         .unwrap();
-    assert_eq!(info.state, "Paused");
+    connection
+        .call(
+            &ApiCall::WrittenPages(WrittenPages {
+                source: WrittenPagesSource::Pagemap,
+            }),
+            &[lent.as_fd()],
+            bound,
+        )
+        .unwrap();
+    connection
+        .call(&ApiCall::PatchVm(VmRunState::Resumed), &[], bound)
+        .unwrap();
+    assert!(connection.is_open());
+    let requests: Vec<(usize, Seen)> = (0..3).map(|_| seen.recv().unwrap()).collect();
+    assert!(
+        requests.iter().all(|(accepted, _)| *accepted == 1),
+        "one accepted connection carried all three: {requests:?}"
+    );
+    let fds: Vec<usize> = requests.iter().map(|(_, seen)| seen.fds).collect();
+    assert_eq!(fds, [0, 1, 0], "the descriptor came with its own call");
+}
+
+#[test]
+fn an_answer_that_closes_has_the_next_call_connect_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("api.sock");
+    let closing = "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    let seen = serve_kept(
+        UnixListener::bind(&socket).unwrap(),
+        vec![closing.to_string(), NO_CONTENT.to_string()],
+    );
+    let connection = ApiClient::new(socket).connection();
+    let bound = Duration::from_secs(5);
+    connection
+        .call(&ApiCall::PatchVm(VmRunState::Paused), &[], bound)
+        .unwrap();
+    assert!(!connection.is_open(), "the answer closed it");
+    connection
+        .call(&ApiCall::PatchVm(VmRunState::Resumed), &[], bound)
+        .unwrap();
+    let accepted: Vec<usize> = (0..2).map(|_| seen.recv().unwrap().0).collect();
+    assert_eq!(accepted, [1, 2]);
+}
+
+#[test]
+fn a_kept_connection_the_vmm_closed_gives_way_to_a_new_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("api.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let (sent, seen) = mpsc::channel();
+    std::thread::spawn(move || {
+        // The first connection answers one call, then closes unasked.
+        for accepted in 1..=2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            read_one(&stream).unwrap();
+            sent.send(accepted).unwrap();
+            stream.write_all(NO_CONTENT.as_bytes()).unwrap();
+            if accepted == 1 {
+                drop(stream);
+                continue;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    });
+    let connection = ApiClient::new(socket).connection();
+    let bound = Duration::from_secs(5);
+    connection
+        .call(&ApiCall::PatchVm(VmRunState::Paused), &[], bound)
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    connection
+        .call(&ApiCall::PatchVm(VmRunState::Resumed), &[], bound)
+        .unwrap();
+    assert_eq!(seen.iter().take(2).collect::<Vec<_>>(), [1, 2]);
+}
+
+#[test]
+fn a_clients_calls_each_connect() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("api.sock");
+    let seen = serve_kept(
+        UnixListener::bind(&socket).unwrap(),
+        vec![NO_CONTENT.to_string(); 2],
+    );
+    let client = ApiClient::new(socket);
+    let bound = Duration::from_secs(5);
+    client
+        .call(&ApiCall::PatchVm(VmRunState::Paused), &[], bound)
+        .unwrap();
+    client
+        .call(&ApiCall::PatchVm(VmRunState::Resumed), &[], bound)
+        .unwrap();
+    let accepted: Vec<usize> = (0..2).map(|_| seen.recv().unwrap().0).collect();
+    assert_eq!(accepted, [1, 2]);
 }

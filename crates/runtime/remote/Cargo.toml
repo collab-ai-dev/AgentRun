@@ -25,6 +25,7 @@ agentrun-publication.workspace = true
 agentrun-remote-reads.workspace = true
 agentrun-tls.workspace = true
 agentrun-ublk.workspace = true
+agentrun-ublk-sys.workspace = true
 ahash.workspace = true
 bytes.workspace = true
 ed25519-dalek.workspace = true
@@ -50,7 +51,6 @@ tracing.workspace = true
 agentrun-uffd-sys.workspace = true
 
 [dev-dependencies]
-agentrun-ublk-sys.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 

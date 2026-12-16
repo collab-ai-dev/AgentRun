@@ -1352,7 +1352,8 @@ async fn a_sealed_pause_names_its_checkpoint_and_a_released_artifact_is_dropped(
     );
     assert_eq!(delayed.code(), "unsupported_combination");
 
-    // The paused row stands on its checkpoint: a release is refused until the row ends.
+    // The paused row stands on its checkpoint: a release drops the artifact's row and leaves the
+    // files with the sandbox, which resumes from them.
     let release = |artifact: String| {
         let router = router.clone();
         async move {
@@ -1367,8 +1368,21 @@ async fn a_sealed_pause_names_its_checkpoint_and_a_released_artifact_is_dropped(
             .await
         }
     };
-    let held = release(artifact.clone()).await;
-    assert_eq!(held.status, StatusCode::BAD_REQUEST, "{:#}", held.body);
+    let stood_on = release(artifact.clone()).await;
+    assert_eq!(stood_on.status, StatusCode::OK, "{:#}", stood_on.body);
+    valid::<internal::NodeArtifactReleaseResult>(&stood_on.body);
+    assert_eq!(stood_on.body["dropped"], true);
+    assert_eq!(release(artifact.clone()).await.body["dropped"], false);
+    node.engine()
+        .resume(
+            sandbox,
+            agentrun_node::Mutation {
+                operation_id: OperationId::from_uuid(Uuid::now_v7()),
+                digest: SemanticDigest::of_bytes(b"resume"),
+                run: None,
+            },
+        )
+        .unwrap();
     node.engine()
         .kill(
             sandbox,

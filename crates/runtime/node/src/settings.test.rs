@@ -90,3 +90,21 @@ fn only_a_restored_best_effort_guest_is_told_its_age() {
         None
     );
 }
+
+#[test]
+fn the_lanes_have_one_resolver_and_the_engine_reads_it() {
+    let mut configuration = agentrun_node_config::NodeConfiguration::default();
+    for cpus in [1, 4, 64, 512] {
+        let settings =
+            EngineSettings::from_control(&configuration.control(), cpus, Charge::ZERO).unwrap();
+        assert_eq!(settings.lanes, LaneBounds::of(&configuration.node, cpus));
+    }
+    configuration.node.lanes.starts = 5;
+    configuration.node.lanes.reads = 0;
+    let lanes = LaneBounds::of(&configuration.node, 64);
+    assert_eq!((lanes.starts, lanes.reads), (5, 1));
+    assert_eq!(
+        lanes.total(),
+        lanes.reads + lanes.mutations + lanes.starts + lanes.background
+    );
+}

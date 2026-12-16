@@ -21,7 +21,7 @@ use agentrun_publication::journal::StepJournal;
 use agentrun_publication::runner::Publisher;
 use agentrun_publication::store::PublicationStore;
 use agentrun_publication::target::OriginTarget;
-use agentrun_remote_reads::{Engine, EngineSettings, OriginSource, RemoteSource};
+use agentrun_remote_reads::{Engine, OriginSource, RemoteSource};
 use snafu::ResultExt;
 use tokio::net::TcpListener;
 use tokio::runtime::Handle;
@@ -74,6 +74,9 @@ pub struct Composition {
     /// The node-to-cell calls of a managed node; none on a standalone node, whose publications
     /// find no present copy.
     pub cell: Option<Arc<dyn CellCalls>>,
+    /// The device reads' runtime, where a memory device's reads that must fetch run; none
+    /// leaves them on the runtime that composes the process.
+    pub device_reads: Option<Handle>,
 }
 
 /// Where the peer provider reads what this node holds: objects in the hydration store and the
@@ -198,7 +201,7 @@ pub async fn compose<P: DevicePlane + 'static>(
     plane: Option<P>,
 ) -> Result<Composed> {
     let runtime = Handle::current();
-    let engine = Engine::new(EngineSettings::default());
+    let engine = Engine::new(settings.engine);
     let hydration = Arc::new(StoreDirs::new(
         composition.hydration_dirs.clone(),
         settings.refuse_above_percent,
@@ -208,6 +211,13 @@ pub async fn compose<P: DevicePlane + 'static>(
         .iter()
         .map(|origin| Arc::new(OriginSource::new(origin.clone())) as Arc<dyn RemoteSource>)
         .collect();
+    // The startup floor follows the origin's first-byte times, where the node file says so.
+    let floor = sources
+        .first()
+        .filter(|_| settings.floor_follows)
+        .map(|origin| {
+            crate::floor::FloorFollow::of(Arc::clone(origin), engine.scheduler().clone())
+        });
     let published = composition.artifact_root.join(PUBLISHED_DIR);
     let store = PublicationStore::open(&published).context(PublicationSnafu)?;
     let fill_sources = FillSources {
@@ -224,7 +234,7 @@ pub async fn compose<P: DevicePlane + 'static>(
         ))),
         fill_sources.clone(),
         FillSettings {
-            verify_digest: true,
+            verify_digest: settings.verify_digest,
             background_peer_first: settings.driver.background_peer_first,
         },
         runtime.clone(),
@@ -346,10 +356,28 @@ pub async fn compose<P: DevicePlane + 'static>(
     };
 
     let serves_devices = plane.is_some();
+    let stock = plane.as_ref().and_then(DevicePlane::stock);
+    // A process that serves no device keeps no decoded block, and neither does one whose
+    // `remote.decoded_cache_mib` is 0.
+    let decoded = serves_devices
+        .then(|| crate::decoded::DecodedCache::of_mib(settings.bounds.decoded_cache_mib))
+        .flatten();
     let driver: Arc<dyn BackingDriver> = match plane {
         Some(plane) => Arc::new(
-            DeviceDriver::new(plane, fill_sources, complete, settings.driver, runtime)
-                .with_peers(Arc::clone(&peer_client)),
+            DeviceDriver::new(
+                plane,
+                fill_sources,
+                complete,
+                settings.driver,
+                runtime.clone(),
+                composition.device_reads.clone().unwrap_or(runtime),
+            )
+            .with_peers(Arc::clone(&peer_client))
+            .with_decoded_option(
+                decoded
+                    .clone()
+                    .map(|cache| cache as Arc<dyn agentrun_layer_codec::DecodedBlocks>),
+            ),
         ),
         None => Arc::new(NoDriver),
     };
@@ -373,7 +401,7 @@ pub async fn compose<P: DevicePlane + 'static>(
             publications,
             origin: durable,
             imports: Some(imports),
-            stock: None,
+            stock,
         },
         channel: ChannelSettings::new(composition.channel),
         provider,
@@ -385,6 +413,8 @@ pub async fn compose<P: DevicePlane + 'static>(
         inventory_roots: roots,
         measured: vec![hydration],
         measure_every: settings.measure_every.max(Duration::from_millis(100)),
+        decoded,
+        floor,
     };
     Ok(Composed {
         parts,

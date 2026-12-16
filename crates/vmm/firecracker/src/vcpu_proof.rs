@@ -133,10 +133,7 @@ impl FirecrackerDriver {
         self.host
             .set_vcpu_cap(&launched.leaf, PROOF_CAP)
             .map_err(|error| format!("the vcpus child's cpu.max: {error}"))?;
-        let api = ApiClient::new(
-            launched.run_dir.vmm_dir().join(API_SOCKET),
-            self.config.runtime.clone(),
-        );
+        let api = ApiClient::new(launched.run_dir.vmm_dir().join(API_SOCKET));
         let calls = [
             ApiCall::MachineConfig(MachineConfig {
                 vcpu_count: PROOF_VCPUS,

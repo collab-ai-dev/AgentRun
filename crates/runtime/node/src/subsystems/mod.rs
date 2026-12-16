@@ -41,7 +41,8 @@ pub use assembly::{
 };
 pub use backings::{
     BackingConnection, BackingHold, BackingKind, DeviceIncarnation, ExpectedVmm, OpenedMemory,
-    OpenedRoot, RemoteBackings, ServedBackings, ServedMemory, ServedRoot, records_dir,
+    OpenedRoot, PendingMemory, RemoteBackings, SentMemory, ServedBackings, ServedMemory,
+    ServedRoot, records_dir,
 };
 pub use guest::{
     ApplicationRestart, CancelFlag, CommandEnd, EnvironmentDelivery, EnvironmentMode, GuestAgent,

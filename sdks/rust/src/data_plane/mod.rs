@@ -31,9 +31,10 @@ pub use agent::{
 pub use agentrun_guest_wire::{AgentError, AgentErrorCode, GuestWireVersion, IdempotencyKey};
 pub use port::PortStream;
 pub use wire::{
-    DownloadOptions, ExecAccepted, ExecRequest, ExecResult, FileKind, FileStat, OutputStream,
-    RunAs, SessionCreated, SessionExit, SessionKind, SessionRequest, TransferCommit,
-    TransferResult, UploadOptions,
+    DownloadOptions, ExecAccepted, ExecRequest, ExecResult, FileKind, FileStat, HttpLivenessProbe,
+    Liveness, LivenessProbe, OutputStream, RestartPolicy, RunAs, SessionCreated, SessionExit,
+    SessionKind, SessionRequest, Supervision, TcpLivenessProbe, TransferCommit, TransferResult,
+    UploadOptions,
 };
 
 use crate::client::{Client, answer_error, random};

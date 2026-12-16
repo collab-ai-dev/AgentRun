@@ -19,11 +19,9 @@ agentrun-metrics.workspace = true
 agentrun-telemetry.workspace = true
 agentrun-vmm-driver.workspace = true
 agentrun-vmm-ir.workspace = true
+ahash.workspace = true
 bytes.workspace = true
 http.workspace = true
-http-body-util.workspace = true
-hyper = { workspace = true, features = ["client", "http1"] }
-hyper-util = { workspace = true, features = ["tokio"] }
 parking_lot.workspace = true
 rustix = { workspace = true, features = ["fs", "net", "process", "std"] }
 serde.workspace = true

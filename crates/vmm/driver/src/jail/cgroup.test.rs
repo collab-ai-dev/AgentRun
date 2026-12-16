@@ -78,7 +78,7 @@ fn a_share_is_due_at_the_answer_or_the_deadline() {
 #[test]
 fn a_pass_makes_one_leaf_and_removes_one_retired_leaf() {
     let now = Instant::now();
-    let mut pool: LeafPool<u32> = LeafPool::new(2);
+    let mut pool: LeafPool<u32, u32> = LeafPool::new(2);
     pool.retire(10, now, false);
     pool.retire(11, now, true);
     let pass = pool.pass(now);
@@ -89,24 +89,30 @@ fn a_pass_makes_one_leaf_and_removes_one_retired_leaf() {
             make: true
         }
     );
-    // A make in progress is not planned twice.
-    assert!(!pool.pass(now).make);
-    pool.made(Some(1));
+    // A make in progress is not planned twice, and the leaf being removed is not tried again.
+    assert_eq!(
+        pool.pass(now),
+        LeafPass {
+            remove: None,
+            make: false
+        }
+    );
+    pool.made(Some(1), now);
     pool.removed(&10);
     // The killed leaf has 5 s to empty.
     assert_eq!(pool.pass(now).remove, None);
-    pool.made(None);
+    pool.made(Some(2), now);
     assert_eq!(pool.pass(now + KILLED_LEAF_EMPTY).remove, Some(11));
-    pool.made(Some(2));
     assert_eq!(pool.ready(), 2);
     assert!(!pool.pass(now + KILLED_LEAF_EMPTY).make);
+    // The oldest ready leaf goes first.
     assert_eq!(pool.take(), Some(1));
 }
 
 #[test]
 fn a_removal_retries_every_200_ms_up_to_50_times() {
     let now = Instant::now();
-    let mut pool: LeafPool<u32> = LeafPool::new(0);
+    let mut pool: LeafPool<u32, u32> = LeafPool::new(0);
     pool.retire(7, now, false);
     let mut at = now;
     for _ in 0..REMOVAL_ATTEMPTS - 1 {
@@ -119,6 +125,163 @@ fn a_removal_retries_every_200_ms_up_to_50_times() {
     pool.removal_failed(&7, at);
     assert_eq!(pool.retired(), 0);
     assert_eq!(pool.abandoned(), [7]);
+}
+
+#[test]
+fn a_failed_make_holds_the_next_back_doubling_to_five_seconds() {
+    let now = Instant::now();
+    let mut pool: LeafPool<u32, u32> = LeafPool::new(1);
+    assert!(pool.pass(now).make);
+    pool.made(None, now);
+    assert!(!pool.pass(now).make);
+    assert!(!pool.pass(now + MAKE_HOLD - Duration::from_millis(1)).make);
+    let mut at = now + MAKE_HOLD;
+    let mut hold = MAKE_HOLD;
+    for _ in 0..12 {
+        assert!(pool.pass(at).make, "{hold:?}");
+        pool.made(None, at);
+        hold = (hold * 2).min(MAKE_HOLD_MAX);
+        assert_eq!(pool.next_work(at), Some(at + hold));
+        at += hold;
+    }
+    assert_eq!(hold, MAKE_HOLD_MAX);
+    // A make that succeeds ends the hold.
+    assert!(pool.pass(at).make);
+    pool.made(Some(1), at);
+    pool.take();
+    assert!(pool.pass(at).make);
+}
+
+#[test]
+fn the_next_work_is_the_next_removal_or_make_and_none_when_full() {
+    let now = Instant::now();
+    let mut pool: LeafPool<u32, u32> = LeafPool::new(1);
+    assert_eq!(pool.next_work(now), Some(now), "a make is due");
+    assert!(pool.pass(now).make);
+    // A make in flight is not more work.
+    assert_eq!(pool.next_work(now), None);
+    pool.made(Some(1), now);
+    assert_eq!(pool.next_work(now), None);
+    pool.retire(9, now, true);
+    assert_eq!(pool.next_work(now), Some(now + KILLED_LEAF_EMPTY));
+    assert_eq!(pool.pass(now + KILLED_LEAF_EMPTY).remove, Some(9));
+    pool.removal_failed(&9, now + KILLED_LEAF_EMPTY);
+    assert_eq!(
+        pool.next_work(now + KILLED_LEAF_EMPTY),
+        Some(now + KILLED_LEAF_EMPTY + REMOVAL_RETRY)
+    );
+    // A take leaves the stock short: a make is due at once.
+    assert_eq!(pool.take(), Some(1));
+    assert_eq!(pool.next_work(now), Some(now));
+}
+
+#[test]
+fn a_drain_hands_back_every_ready_and_retired_leaf_and_makes_no_more() {
+    let now = Instant::now();
+    let mut pool: LeafPool<u32, u32> = LeafPool::new(2);
+    assert!(pool.pass(now).make);
+    pool.made(Some(1), now);
+    pool.retire(5, now, false);
+    pool.retire(6, now, true);
+    assert_eq!(pool.pass(now).remove, Some(5));
+    let (ready, retired) = pool.drain();
+    assert_eq!(ready, [1]);
+    assert_eq!(retired, [6, 5]);
+    assert_eq!(pool.retired(), 0);
+    assert!(!pool.pass(now).make);
+    assert_eq!(pool.next_work(now), None);
+}
+
+#[test]
+fn the_leaves_another_start_left_without_a_run_directory_are_picked() {
+    let ours = BackendId::new(BackendKind::Firecracker, 7, 1).unwrap();
+    let theirs = BackendId::new(BackendKind::Firecracker, 8, 1).unwrap();
+    let adopted = BackendId::new(BackendKind::Firecracker, 8, 2).unwrap();
+    let other_kind = BackendId::new(BackendKind::CloudHypervisor, 8, 3).unwrap();
+    let names: Vec<String> = [ours, theirs, adopted, other_kind]
+        .iter()
+        .map(ToString::to_string)
+        .chain(["not-a-leaf".to_owned()])
+        .collect();
+    let left = left_by_others(&names, BackendKind::Firecracker, 7, |id| id == adopted);
+    assert_eq!(left, [theirs]);
+}
+
+/// A keeper over leaves that are numbers: its makes and removals recorded.
+fn keeper(target: usize, fail_removals: bool) -> (Arc<LeafKeeper<u64>>, Arc<Mutex<Vec<u64>>>) {
+    let made = Arc::new(std::sync::atomic::AtomicU64::new(1));
+    let removed = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&removed);
+    let keeper = LeafKeeper::new(
+        target,
+        Box::new(move || {
+            let n = made.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok((BackendId::new(BackendKind::Firecracker, 7, n).unwrap(), n))
+        }),
+        Box::new(move |leaf: &u64| {
+            if fail_removals {
+                return Err(io::Error::other("busy"));
+            }
+            log.lock().push(*leaf);
+            Ok(())
+        }),
+    );
+    (keeper, removed)
+}
+
+#[test]
+fn a_keeper_takes_the_oldest_ready_leaf_by_its_backend_id_and_removes_what_retires() {
+    let (keeper, removed) = keeper(2, false);
+    assert!(keeper.run_pass());
+    assert!(keeper.run_pass());
+    assert!(!keeper.run_pass(), "the stock is full");
+    assert_eq!(keeper.ready(), 2);
+    let (id, leaf) = keeper.take().unwrap();
+    assert_eq!((id.sequence(), leaf), (1, 1));
+    keeper.retire(leaf, false);
+    // One pass removes the retired leaf and makes one more.
+    assert!(keeper.run_pass());
+    assert_eq!(*removed.lock(), [1]);
+    assert_eq!(keeper.ready(), 2);
+    assert_eq!(keeper.retire_left(vec![40, 41]), 2);
+    keeper.run_pass();
+    keeper.run_pass();
+    assert_eq!(*removed.lock(), [1, 40, 41]);
+    keeper.drain();
+    assert_eq!(keeper.ready(), 0);
+    assert_eq!(removed.lock().len(), 5);
+}
+
+#[test]
+fn a_keepers_thread_fills_the_stock_and_wakes_on_a_take_and_a_retirement() {
+    let (keeper, removed) = keeper(4, false);
+    keeper.start("test-leaves").unwrap();
+    let until = |what: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !what() {
+            assert!(Instant::now() < deadline, "the keeper never got there");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    until(&|| keeper.ready() == 4);
+    let (_, leaf) = keeper.take().unwrap();
+    until(&|| keeper.ready() == 4);
+    keeper.retire(leaf, false);
+    until(&|| removed.lock().as_slice() == [leaf]);
+    keeper.stop();
+    keeper.drain();
+    assert_eq!(removed.lock().len(), 5);
+}
+
+#[test]
+fn a_keeper_tries_a_failed_removal_again_only_after_its_retry_interval() {
+    let (keeper, _) = keeper(0, true);
+    keeper.retire(3, false);
+    assert!(keeper.run_pass());
+    assert_eq!(keeper.retired(), 1);
+    assert_eq!(keeper.abandoned(), 0);
+    // Not again within 200 ms.
+    assert!(!keeper.run_pass());
 }
 
 /// A cgroup v2 mount stood in for by a directory: interface files are plain files the test
@@ -304,5 +467,29 @@ fn a_removal_takes_the_vcpu_child_first_and_keeps_a_busy_leaf() {
     assert_eq!(
         plain.remove().unwrap_err().kind(),
         std::io::ErrorKind::NotFound
+    );
+}
+
+#[test]
+fn a_ready_leaf_is_plain_and_a_resizable_spawn_adds_its_vcpu_child_and_the_tree_names_its_leaves() {
+    let fs = FakeCgroupFs::new();
+    let tree = fs.tree();
+    assert!(tree.leaf_names().unwrap().is_empty(), "no vms/ yet");
+    tree.make().unwrap();
+    let first = BackendId::new(BackendKind::Firecracker, 1, 1).unwrap();
+    let second = BackendId::new(BackendKind::Firecracker, 1, 2).unwrap();
+    let ready = tree.leaf(first);
+    ready.make(false).unwrap();
+    assert!(!ready.vcpus().exists());
+    ready.make_vcpus().unwrap();
+    assert_eq!(
+        fs.read(&ready.path().join("cgroup.subtree_control")),
+        "+cpu"
+    );
+    assert_eq!(fs.read(&ready.vcpus().join("cgroup.type")), "threaded");
+    tree.leaf(second).make(false).unwrap();
+    assert_eq!(
+        tree.leaf_names().unwrap(),
+        [first.to_string(), second.to_string()]
     );
 }

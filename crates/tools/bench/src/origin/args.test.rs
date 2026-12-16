@@ -1,0 +1,262 @@
+use clap::{CommandFactory as _, Parser as _};
+
+use super::*;
+
+/// A run every refusal below starts from.
+fn base() -> Vec<&'static str> {
+    vec![
+        "agentrun-bench-origin-restore",
+        "--producer",
+        "http://127.0.0.1:2666",
+        "--producer-token-file",
+        "/t/p",
+        "--producer-control-token-file",
+        "/t/pc",
+        "--consumer",
+        "http://127.0.0.1:3666",
+        "--consumer-token-file",
+        "/t/c",
+        "--consumer-control-token-file",
+        "/t/cc",
+        "--consumer-instance",
+        "0190a3b4-0000-7000-8000-000000000001",
+        "--concurrency",
+        "16",
+    ]
+}
+
+fn refusal(extra: &[&str]) -> String {
+    let mut argv = base();
+    argv.extend_from_slice(extra);
+    OriginArgs::try_parse_from(argv)
+        .unwrap()
+        .check()
+        .expect_err("refused")
+}
+
+#[test]
+fn the_reference_run_is_accepted_with_its_defaults() {
+    let args = OriginArgs::try_parse_from(base()).unwrap();
+    args.check().unwrap();
+    assert_eq!(args.template, "acceptance");
+    assert_eq!(args.vmm_backend, "firecracker");
+    assert_eq!((args.vcpus, args.mem_mib), (2, 2048));
+    assert_eq!(args.push_fence, 1);
+    assert_eq!(args.producer_start, "boot");
+    assert_eq!(args.source_profile, "unspecified");
+    assert_eq!(args.consumer_remote_metrics, "http://127.0.0.1:2677");
+}
+
+#[test]
+fn every_listed_flag_is_named() {
+    let names: Vec<String> = OriginArgs::command()
+        .get_arguments()
+        .filter(|argument| argument.get_long().is_some())
+        .map(|argument| argument.get_id().to_string())
+        .filter(|name| name != "help" && name != "version")
+        .collect();
+    let listed = [
+        "producer",
+        "producer_instance",
+        "producer_start",
+        "producer_token_file",
+        "producer_control_token_file",
+        "consumer",
+        "consumer_instance",
+        "consumer_control_token_file",
+        "consumer_remote_metrics",
+        "consumer_token_file",
+        "consumer_placement",
+        "consumer_node_id",
+        "placement_domain",
+        "template",
+        "vmm_backend",
+        "vcpus",
+        "vcpus_max",
+        "mem_mib",
+        "mem_max_mib",
+        "mem_resize_mode",
+        "fill_memory_mib",
+        "fill_disk_mib",
+        "remote_memory",
+        "rootfs",
+        "fill_wait_secs",
+        "concurrency",
+        "checkpoints",
+        "make_concurrency",
+        "warmup",
+        "samples",
+        "cell",
+        "output",
+        "predistribute",
+        "origin_id",
+        "predistribute_wait_secs",
+        "push_fence",
+        "flat_disk",
+        "flat_memory",
+        "late_settle_secs",
+        "skip_burst_read_back",
+        "connect_in_burst",
+        "before_burst",
+        "disk_reread",
+        "probe_tail_secs",
+        "placed_creates",
+        "placed_base",
+        "placed_template",
+        "registered_template",
+        "registered_tenant",
+        "producer_probe_template",
+        "producer_holds_whole",
+        "producer_builds_unfilled",
+        "template_start",
+        "aio_usable",
+        "consumer_ticket_seed_file",
+        "consumer_ingress",
+        "consumer_ticket_kid",
+        "business_id",
+        "gateway_port",
+        "business_port",
+        "usable_timeout_secs",
+        "cycler",
+        "cycler_instance",
+        "cycler_control_token_file",
+        "cycler_token_file",
+        "cycler_memory",
+        "cycles",
+        "resize_after_restore",
+        "warm_restore",
+        "warm_burst",
+        "warm_outage",
+        "host_memory",
+        "remote_cpu_command",
+        "remote_kill",
+        "remote_start",
+        "control_kill",
+        "control_start",
+        "restart_fresh",
+        "restarts",
+        "verify_disk_outage",
+        "outage_data_dir",
+        "outage_cgroup",
+        "verify_flat_outage",
+        "verify_missing_outage",
+        "outage_creates",
+        "local_template",
+        "publish_beside_mib",
+        "cold_captures",
+        "capture_mode",
+        "capture_data_dir",
+        "capture_delta_root",
+        "capture_cgroup",
+        "verify_empty_base",
+        "capture_consumer_data",
+        "capture_consumer_deltas",
+        "capture_consumer_cgroup",
+        "fetch_config",
+        "source_profile",
+        "peer_endpoint",
+        "verify_recapture",
+    ];
+    assert_eq!(names, listed);
+}
+
+#[test]
+fn the_flags_interlock_as_their_refusals_say() {
+    for (extra, refused) in [
+        (
+            &["--resize-after-restore"][..],
+            "--resize-after-restore needs --mem-max-mib and --mem-resize-mode grow-and-shrink",
+        ),
+        (
+            &["--checkpoints", "17"][..],
+            "--checkpoints must be between one and the burst's width",
+        ),
+        (
+            &["--checkpoints", "0"][..],
+            "--checkpoints must be between one and the burst's width",
+        ),
+        (
+            &["--flat-disk"][..],
+            "--flat-disk asks a disk laid out from every layer --predistribute full holds",
+        ),
+        (
+            &["--flat-memory", "--predistribute", "hot"][..],
+            "--flat-memory asks memory decoded from every generation --predistribute full holds",
+        ),
+        (
+            &["--verify-recapture"][..],
+            "--verify-recapture runs after a flat burst with --concurrency above one",
+        ),
+        (
+            &["--fill-memory-mib", "1024"][..],
+            "--fill-memory-mib must leave the guest some memory of its own",
+        ),
+        (
+            &["--restart-fresh"][..],
+            "--restart-fresh probes fresh guests across a restart, which needs --remote-kill",
+        ),
+        (
+            &["--cycler", "http://127.0.0.1:4666"][..],
+            "--cycler needs its incarnation and its control and tenant tokens",
+        ),
+        (
+            &["--placed-template", "base"][..],
+            "--placed-template, --registered-template, --template-start and --aio-usable follow the creates of --placed-creates",
+        ),
+        (
+            &["--producer-probe-template", "probe"][..],
+            "--producer-probe-template builds the startup snapshots of --registered-template",
+        ),
+    ] {
+        assert_eq!(refusal(extra), refused, "{extra:?}");
+    }
+    assert!(refusal(&["--cycles", "3"]).starts_with("--cycles above one needs --cycler: "));
+    assert!(refusal(&["--publish-beside-mib", "64"]).starts_with(
+        "--publish-beside-mib makes its archive on the consumer, which needs --local-template and"
+    ));
+    assert!(refusal(&["--outage-creates", "4", "--local-template", "t"]).starts_with(
+        "--outage-creates stops the consumer's remote process, which needs --remote-kill, and starts local guests"
+    ));
+    assert!(
+        refusal(&[
+            "--skip-burst-read-back",
+            "--remote-kill",
+            "k",
+            "--remote-start",
+            "s"
+        ])
+        .starts_with("--skip-burst-read-back ends a burst at its restores' answers")
+    );
+    assert!(
+        refusal(&["--warm-restore"])
+            .starts_with("--warm-restore restores one archive after its fill")
+    );
+    assert!(
+        refusal(&["--verify-disk-outage"])
+            .starts_with("--verify-disk-outage needs a restored burst")
+    );
+}
+
+#[test]
+fn a_mode_this_build_cannot_run_is_refused_as_not_yet_ported() {
+    assert!(refusal(&["--cold-captures", "2"]).starts_with(
+        "not yet ported: --cold-captures: it reads each capture's VMM, root writer and memory"
+    ));
+    assert!(refusal(&["--verify-empty-base"]).starts_with("not yet ported: --verify-empty-base"));
+}
+
+#[test]
+fn a_read_back_needs_the_consumer_s_tenant_token() {
+    let argv: Vec<&str> = base()
+        .into_iter()
+        .filter(|arg| *arg != "--consumer-token-file" && *arg != "/t/c")
+        .collect();
+    let args = OriginArgs::try_parse_from(argv.clone()).unwrap();
+    assert!(args.check().unwrap_err().contains("--consumer-token-file"));
+    let mut skipped = argv;
+    skipped.push("--skip-burst-read-back");
+    OriginArgs::try_parse_from(skipped)
+        .unwrap()
+        .check()
+        .unwrap();
+}

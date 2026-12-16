@@ -74,6 +74,9 @@ pub struct Launched {
     /// where the spawn named its VM's chain directory. A start keeps the one its VM is laid out
     /// in, and the others go.
     pub own_dirs: Vec<std::path::PathBuf>,
+    /// The token of the network slot a jailed pooled process was born holding (its TAP queue at
+    /// the spawn's first inherited number), until a start's run takes the slot.
+    pub slot: Option<u64>,
 }
 
 impl fmt::Debug for Launched {
@@ -156,4 +159,25 @@ pub trait VmmHost: Send + Sync + fmt::Debug {
 
     /// Marks the end of hot work begun with [`VmmHost::begin_hot_work`].
     fn end_hot_work(&self) {}
+
+    /// Ends the stock and stops its refill, at the node's stop.
+    fn end_stock(&self) {}
+
+    /// Names where the jailed partitions' refill takes its network slots.
+    fn set_slot_source(&self, source: std::sync::Arc<dyn agentrun_vmm_driver::SlotSource>) {
+        let _ = source;
+    }
+
+    /// A stocked process of the jailed `shape`, born holding a slot's TAP queue; none where the
+    /// stock holds none (the take counts the partition's miss and raises its target).
+    fn claim_jailed(&self, shape: agentrun_vmm_ir::JailShape) -> Option<Launched> {
+        let _ = shape;
+        None
+    }
+
+    /// A process that held the slot `token` ended with no VM and no run took the slot: it goes
+    /// back to the network's stock.
+    fn slot_returned(&self, token: u64) {
+        let _ = token;
+    }
 }

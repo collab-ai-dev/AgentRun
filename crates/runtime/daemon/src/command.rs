@@ -8,6 +8,7 @@
 //! | `remote --config FILE` | the remote process |
 //! | `net --config FILE` | the network process |
 //! | `egress --settings FILE --id UUID --socket PATH` | an egress worker |
+//! | `remote-ask --socket PATH serving\|close-backings` | ask a remote process and exit: whether it serves; close every backing, then release the stock |
 //! | `--dev [DIR] [--listen ADDR]` | the development profile on the simulated backend |
 //! | `--check --config FILE` | validate the node file and exit |
 //! | `--doctor [--json] [--config FILE]` | qualify the host, print the report and exit |
@@ -117,6 +118,33 @@ pub enum Command {
         /// The daemon's directory (`<system_dir>/mount-server`).
         dir: PathBuf,
     },
+    /// Ask the remote process on `socket` one thing, print its answer and exit.
+    RemoteAsk {
+        /// The remote process's socket (`<run>/remote.sock`).
+        socket: PathBuf,
+        /// What is asked.
+        ask: RemoteAsk,
+    },
+}
+
+/// What `remote-ask` asks a remote process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemoteAsk {
+    /// Whether it serves: the exit is zero only while it does.
+    Serving,
+    /// Close every backing it lists, each named by its incarnation, then release its stock: a
+    /// node stopped for good leaves no device on the host.
+    CloseBackings,
+}
+
+impl RemoteAsk {
+    /// The ask's word on the command line.
+    pub const fn word(self) -> &'static str {
+        match self {
+            RemoteAsk::Serving => "serving",
+            RemoteAsk::CloseBackings => "close-backings",
+        }
+    }
 }
 
 impl Command {
@@ -135,6 +163,29 @@ impl Command {
             Command::WarmUp { .. } => "warm-up",
             Command::ToolkitBuild { .. } => "toolkit-build",
             Command::LayerEncode { .. } => "layer-encode",
+            Command::RemoteAsk { .. } => "remote-ask",
+        }
+    }
+
+    /// The process's name on every log line: the binary's, with the child's form where the
+    /// form is one of the node's processes, so one journal tells them apart.
+    pub const fn service(&self) -> &'static str {
+        match self {
+            Command::Remote { .. } => "agentrund-remote",
+            Command::Net { .. } => "agentrund-net",
+            Command::Egress { .. } => "agentrund-egress",
+            Command::MountServer { .. } => "agentrund-mount-server",
+            _ => "agentrund",
+        }
+    }
+
+    /// Where the form logs: the network process and the egress workers, whose guests set how
+    /// fast they log, write through the lossy writer, so the thread that serves a guest never
+    /// waits on its log; every other form writes its lines itself.
+    pub const fn log_writer(&self) -> agentrun_telemetry::LogWriter {
+        match self {
+            Command::Net { .. } | Command::Egress { .. } => agentrun_telemetry::LogWriter::Lossy,
+            _ => agentrun_telemetry::LogWriter::Stderr,
         }
     }
 }
@@ -158,6 +209,7 @@ pub const USAGE: &str = "usage: agentrund --config <file>
        agentrund net --config <file>
        agentrund egress --settings <file> --id <uuid> --socket <path>
        agentrund mount-server --dir <dir>
+       agentrund remote-ask --socket <path> serving|close-backings
        agentrund --dev [<dir>] [--listen <addr>]
        agentrund --check --config <file>
        agentrund --doctor [--json] [--config <file>]
@@ -225,6 +277,7 @@ pub const SUBCOMMANDS: &[(&str, &[Flag])] = &[
     ("remote", &[valued("--config")]),
     ("net", &[valued("--config")]),
     ("mount-server", &[valued("--dir")]),
+    ("remote-ask", &[valued("--socket")]),
     (
         "egress",
         &[valued("--settings"), valued("--id"), valued("--socket")],
@@ -331,6 +384,45 @@ impl Words {
     }
 }
 
+/// `remote-ask`'s words: its flags and the one word that is neither a flag nor a flag's value.
+fn remote_ask(args: &[String], flags: &[Flag]) -> Result<Command, String> {
+    let mut rest = Vec::with_capacity(args.len());
+    let mut asks = Vec::new();
+    let mut at = 0;
+    while let Some(arg) = args.get(at) {
+        at += 1;
+        if arg.starts_with('-') {
+            rest.push(arg.clone());
+            if flags
+                .iter()
+                .any(|flag| flag.name == arg && flag.takes_value)
+                && let Some(value) = args.get(at).filter(|value| !value.starts_with("--"))
+            {
+                rest.push(value.clone());
+                at += 1;
+            }
+        } else {
+            asks.push(arg.as_str());
+        }
+    }
+    let words = Words::read(&rest, flags, false)?;
+    let ask = match asks.as_slice() {
+        ["serving"] => RemoteAsk::Serving,
+        ["close-backings"] => RemoteAsk::CloseBackings,
+        [] => {
+            return Err(format!(
+                "remote-ask needs serving or close-backings\n{USAGE}"
+            ));
+        }
+        [one] => return Err(format!("{one}: not an ask of remote-ask\n{USAGE}")),
+        [_, extra, ..] => return Err(format!("{extra}: remote-ask takes one ask\n{USAGE}")),
+    };
+    Ok(Command::RemoteAsk {
+        socket: words.required("--socket", "remote-ask")?,
+        ask,
+    })
+}
+
 /// Parses the command line (without the program name).
 pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> {
     let args: Vec<String> = args.into_iter().collect();
@@ -338,6 +430,9 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
         let Some((name, flags)) = SUBCOMMANDS.iter().find(|(name, _)| name == first) else {
             return Err(format!("{first}: not a command of agentrund\n{USAGE}"));
         };
+        if *name == "remote-ask" {
+            return remote_ask(&args[1..], flags);
+        }
         let words = Words::read(&args[1..], flags, false)?;
         return match *name {
             "remote" => Ok(Command::Remote {

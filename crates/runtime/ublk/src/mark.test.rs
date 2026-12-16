@@ -119,3 +119,27 @@ fn devices_are_listed_by_their_character_devices() {
     assert_eq!(list_devices(dir.path()).unwrap(), vec![3, 12]);
     assert!(list_devices(&dir.path().join("none")).unwrap().is_empty());
 }
+
+#[test]
+fn a_lock_on_a_file_its_name_no_longer_reaches_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let mark = DeviceMark::new(0x1234).unwrap();
+    let path = dir.path().join(mark.file_name());
+    std::fs::write(&path, b"1").unwrap();
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    // The name now reaches another file: a lock on the first proves nothing of the second.
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(&path, b"2").unwrap();
+    assert!(!super::same_file(&held, &dir.path().join("missing")));
+    assert!(!super::same_file(&held, &path));
+    let fresh = std::fs::File::open(&path).unwrap();
+    assert!(super::same_file(&fresh, &path));
+    assert!(matches!(
+        probe_mark(dir.path(), mark).unwrap(),
+        MarkState::Free(_)
+    ));
+}

@@ -26,7 +26,7 @@ use agentrun_node::subsystems::{
     PublishedReader, RemoteBackings, RemoteChannel, RemoteHealth, RemotePublication, RoundEncoder,
     StartAssembly,
 };
-use agentrun_node::{Background, Engine, EngineParts, EngineSettings, NodeIdentity};
+use agentrun_node::{Background, Engine, EngineParts, EngineSettings, LaneBounds, NodeIdentity};
 use agentrun_node_api::{
     Credentials, NodeApi, NodeApiSettings, PlacementBounds, PublishedResolver,
 };
@@ -178,11 +178,89 @@ fn keep_incarnation(run_dir: &Path, path: &Path) -> Result<InstanceId> {
     }
 }
 
-/// The host as the node measures it at start: its memory, its CPUs and the guest volume.
-fn launch_facts(
+/// One filesystem as the node tells them apart at start: its device and its size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Filesystem {
+    /// The device it is mounted from (`st_dev`).
+    pub device: u64,
+    /// Its size in MiB.
+    pub size_mib: u64,
+}
+
+/// The filesystem `dir` is on; none where the directory cannot be read.
+pub(crate) fn filesystem_of(dir: &Path) -> Option<Filesystem> {
+    let device = rustix::fs::stat(dir).ok()?.st_dev;
+    let stat = rustix::fs::statvfs(dir).ok()?;
+    Some(Filesystem {
+        device,
+        size_mib: stat.f_blocks.saturating_mul(stat.f_frsize) >> 20,
+    })
+}
+
+/// The directories the guest volume is measured from: the first data directory, then each other
+/// data directory the node file names.
+fn guest_dirs(configuration: &NodeConfiguration, data_dir: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![data_dir.to_path_buf()];
+    for dir in &configuration.node.data_dirs {
+        if !dirs.contains(dir) {
+            dirs.push(dir.clone());
+        }
+    }
+    dirs
+}
+
+/// The guest volume: every data directory's filesystem, counted once, with the role
+/// `capacity.disk.volumes` names for it (the volume of the longest mount the directory lies
+/// under); a filesystem it names no role for is `mixed`, keeping a tenth for the host. An
+/// `internal` volume sells nothing. A directory on a filesystem counted already adds nothing, so
+/// no disk is sold twice; one whose filesystem cannot be read is left out.
+pub(crate) fn guest_volumes(
+    configuration: &NodeConfiguration,
+    dirs: &[PathBuf],
+    filesystem_of: &dyn Fn(&Path) -> Option<Filesystem>,
+) -> Vec<GuestVolume> {
+    use agentrun_node_config::VolumeRole as Named;
+    let mut counted: Vec<u64> = Vec::with_capacity(dirs.len());
+    let mut volumes = Vec::with_capacity(dirs.len());
+    for dir in dirs {
+        let Some(filesystem) = filesystem_of(dir) else {
+            tracing::warn!(dir = %dir.display(), "a data directory's filesystem was not measured");
+            continue;
+        };
+        if counted.contains(&filesystem.device) {
+            continue;
+        }
+        counted.push(filesystem.device);
+        let named = configuration
+            .capacity
+            .disk
+            .volumes
+            .iter()
+            .filter(|volume| dir.starts_with(&volume.mount))
+            .max_by_key(|volume| volume.mount.components().count());
+        let size_mib = filesystem.size_mib;
+        let role = match named.map(|volume| (volume.role, volume.reserve_mib)) {
+            None => agentrun_launch::VolumeRole::Mixed {
+                reserve_mib: size_mib / 10,
+            },
+            Some((Named::Sellable, _)) => agentrun_launch::VolumeRole::Sellable,
+            Some((Named::Mixed, reserve_mib)) => agentrun_launch::VolumeRole::Mixed {
+                reserve_mib: reserve_mib.unwrap_or(size_mib / 10),
+            },
+            Some((Named::Internal, _)) => continue,
+        };
+        volumes.push(GuestVolume { size_mib, role });
+    }
+    volumes
+}
+
+/// The host as the node measures it at start: its memory, its CPUs and the guest volume,
+/// measured from `dirs` by `filesystem_of`.
+fn launch_facts_over(
     configuration: &NodeConfiguration,
     kind: BackendKind,
-    data_dir: &Path,
+    dirs: &[PathBuf],
+    filesystem_of: &dyn Fn(&Path) -> Option<Filesystem>,
 ) -> agentrun_launch::HostFacts {
     let physical_memory_mib = std::fs::read_to_string("/proc/meminfo")
         .ok()
@@ -191,13 +269,15 @@ fn launch_facts(
         .map_or(16 * 1_024, |reading| reading.total_bytes >> 20);
     let logical_cpus = std::thread::available_parallelism()
         .map_or(1, |cpus| u32::try_from(cpus.get()).unwrap_or(u32::MAX));
-    let volume_mib = rustix::fs::statvfs(data_dir).map_or(100 * 1_024, |stat| {
-        stat.f_blocks.saturating_mul(stat.f_frsize) >> 20
-    });
+    let mut guest_volumes = guest_volumes(configuration, dirs, filesystem_of);
+    // A node that measured no filesystem sells as a default volume would.
+    if guest_volumes.is_empty() {
+        guest_volumes.push(GuestVolume::default_mixed(100 * 1_024));
+    }
     agentrun_launch::HostFacts {
         physical_memory_mib,
         logical_cpus,
-        guest_volumes: vec![GuestVolume::default_mixed(volume_mib)],
+        guest_volumes,
         // The simulated backend takes a guest's network structurally, as it takes a jail's TAP
         // queues: it sells its slots with no native plane.
         native_networking: configuration.network.native.enabled || kind == BackendKind::Simulated,
@@ -230,6 +310,21 @@ fn derive_sellable(
     configuration: &NodeConfiguration,
     kind: BackendKind,
     data_dir: &Path,
+) -> Result<Sellable> {
+    derive_sellable_over(
+        configuration,
+        kind,
+        &guest_dirs(configuration, data_dir),
+        &filesystem_of,
+    )
+}
+
+/// What the node sells, its guest volume measured from `dirs` by `filesystem_of`.
+fn derive_sellable_over(
+    configuration: &NodeConfiguration,
+    kind: BackendKind,
+    dirs: &[PathBuf],
+    filesystem_of: &dyn Fn(&Path) -> Option<Filesystem>,
 ) -> Result<Sellable> {
     let capacity = &configuration.capacity;
     let components = &capacity.components;
@@ -264,24 +359,35 @@ fn derive_sellable(
             cpu_millicores: components.cpu_millicores(),
         },
     };
-    Sellable::derive(&launch_facts(configuration, kind, data_dir), &settings)
-        .map_err(boxed("derive what the node sells"))
+    Sellable::derive(
+        &launch_facts_over(configuration, kind, dirs, filesystem_of),
+        &settings,
+    )
+    .map_err(boxed("derive what the node sells"))
+}
+
+/// The threads of the control process that may spawn a VMM at once: every blocking thread
+/// (every lane at its bound, 16 archive calls, 2 handoff prefetches, 8 template pulls, 8 restore
+/// closures laid out ahead and the 17 resident loops) and every refill worker. The spawn block
+/// holds two slots for each.
+pub fn spawn_threads(configuration: &NodeConfiguration, lanes: &LaneBounds) -> usize {
+    let blocking = lanes.total() + 16 + 2 + 8 + 8 + 17;
+    let refill = usize::try_from(configuration.pool.refill_concurrency).unwrap_or(usize::MAX);
+    blocking.saturating_add(refill)
+}
+
+/// The lanes of `configuration` on this host, as the engine resolves them.
+pub fn host_lanes(configuration: &NodeConfiguration) -> LaneBounds {
+    let cpus = std::thread::available_parallelism()
+        .map_or(1, |cpus| u32::try_from(cpus.get()).unwrap_or(u32::MAX));
+    LaneBounds::of(&configuration.node, cpus)
 }
 
 /// The descriptors the control process needs at most: eight for each sandbox, 4,096 besides,
-/// and two for each blocking and refill thread.
-pub fn descriptor_need(configuration: &NodeConfiguration, settings: &EngineSettings) -> u64 {
-    let lanes = &settings.lanes;
-    // The blocking budget: every lane at its bound, 16 archive calls, 2 handoff prefetches,
-    // 8 template pulls, 8 restore closures laid out ahead and the 17 resident loops.
-    let blocking = (lanes.reads + lanes.mutations + lanes.starts + lanes.background) as u64
-        + 16
-        + 2
-        + 8
-        + 8
-        + 17;
-    let refill = u64::from(configuration.pool.refill_concurrency);
-    8 * configuration.node.max_sandboxes + 4_096 + 2 * (blocking + refill)
+/// and two for each thread that may spawn (the spawn block's slots).
+pub fn descriptor_need(configuration: &NodeConfiguration, lanes: &LaneBounds) -> u64 {
+    let threads = u64::try_from(spawn_threads(configuration, lanes)).unwrap_or(u64::MAX);
+    8 * configuration.node.max_sandboxes + 4_096 + 2 * threads
 }
 
 /// Raises the open-descriptor limit to its hard limit; refused where the hard limit is below
@@ -623,11 +729,12 @@ fn host_architecture() -> agentrun_vmm_ir::GuestArch {
     }
 }
 
-/// The node's guest kit, where the node file names `vmm.tools_drive`: the drive read and
+/// The node's guest kit, where the node file names `vmm.tools_drive`: the drive read for the
+/// node's runtime (a kernel-booted guest's tools drive, a UEFI guest's system agent disk) and
 /// hashed against its attestation, the backend's kernel's switcher revision read from its own
-/// (a kernel whose bytes are not its attestation's fails the start), the backend's base line
-/// and the machine's default size. A switcher revision other than the drive's sentry revision
-/// leaves the backend without the sentry, which is logged.
+/// (a kernel whose bytes are not its attestation's fails the start; a UEFI node reads none),
+/// the backend's base line and the machine's default size. A switcher revision other than the
+/// drive's sentry revision leaves the backend without the sentry, which is logged.
 pub fn guest_kit(
     configuration: &NodeConfiguration,
     kind: BackendKind,
@@ -641,7 +748,6 @@ pub fn guest_kit(
         }
         return Ok(None);
     };
-    let read = agentrun_node::read_tools_drive(drive).map_err(boxed("read vmm.tools_drive"))?;
     let (backend, kernel) = match kind {
         BackendKind::Firecracker => (
             agentrun_node_config::Backend::Firecracker,
@@ -653,6 +759,16 @@ pub fn guest_kit(
         ),
         BackendKind::Simulated => (agentrun_node_config::Backend::Simulated, None),
     };
+    let base = agentrun_node::GuestBase::of_node_file(
+        &configuration.control(),
+        backend,
+        host_architecture(),
+    )
+    .map_err(boxed("build the guest kit"))?;
+    let read = agentrun_node::read_tools_drive(drive, &base.runtime)
+        .map_err(boxed("read vmm.tools_drive"))?;
+    // A UEFI guest boots its firmware: it has no kernel switcher to read.
+    let kernel = kernel.filter(|_| base.runtime.boot == agentrun_vmm_ir::GuestBoot::LinuxKernel);
     let switcher = kernel
         .map(agentrun_node::kernel_switcher)
         .transpose()
@@ -668,14 +784,9 @@ pub fn guest_kit(
             "the kernel's switcher is not the drive's sentry: this backend runs no sentry guest"
         );
     }
-    let kit = agentrun_node::GuestKit::of_node_file(
-        &configuration.control(),
-        backend,
-        host_architecture(),
-        read.tools,
-    )
-    .map_err(boxed("build the guest kit"))?
-    .with_sentry(read.sentry_revision, switcher);
+    let kit = base
+        .with_tools(read.tools)
+        .with_sentry(read.sentry_revision, switcher);
     Ok(Some(kit))
 }
 
@@ -711,10 +822,9 @@ fn qualify(kind: BackendKind, configuration: &NodeConfiguration) -> Result<Quali
         real => decided_capabilities(Process::Control, Some(real), configuration),
     };
     let mut prober = HostProber::new(probe_context(Some(configuration)));
-    // Firecracker's proofs that need no node host answer before the decision, as its probes.
-    if kind == BackendKind::Firecracker {
-        prove_at_start(&mut prober, &wanted, configuration);
-    }
+    // The backend's own proofs that need no node host answer before the decision, as its
+    // probes.
+    prove_at_start(kind, &mut prober, &wanted, configuration);
     let capabilities =
         HostCapabilities::decide(Process::Control, &wanted, &prober, &CapabilityFamily::new())
             .map_err(boxed("qualify the host"))?;
@@ -919,11 +1029,17 @@ impl<B: Backend> ControlProcess<B> {
         // The disk guard evicts from the sparse chunk cache the remote process reads and fills.
         settings.sparse_cache_dir = Some(crate::remote::sparse_cache_dir(&configuration));
 
-        progress.enter("raise the open-descriptor limit");
-        match raise_descriptor_limit(descriptor_need(&configuration, &settings)) {
+        progress.enter("raise the open-descriptor limit and size the table");
+        let descriptors = descriptor_need(&configuration, &settings.lanes);
+        match raise_descriptor_limit(descriptors) {
             Ok(_) => {}
             Err(error) if !real => tracing::warn!(%error, "the development profile runs on"),
             Err(error) => return Err(error),
+        }
+        // Sized while the process has one thread: a table that grows later stands every thread
+        // still for a grace period of the kernel's read-copy-update.
+        if let Err(error) = agentrun_remote::process::size_descriptor_table(descriptors) {
+            tracing::warn!(%error, "the descriptor table keeps its size");
         }
 
         progress.enter("take the listeners systemd kept");
@@ -1173,6 +1289,10 @@ impl<B: Backend> ControlProcess<B> {
         let rounds_dir = settings.snapshots_dir();
         let published_store = settings.data_dir.join("published");
         let disk = driver.disk_meter();
+        // A jailed pooled VMM process is born holding a ready slot's TAP queue.
+        if let Some(native) = &native {
+            driver.set_slot_source(native.slot_source());
+        }
         let mut parts = EngineParts::new(settings, store, driver, node_identity, guest, assembly);
         parts.disk = disk;
         parts.cpu_catalog = cpu_catalog;
@@ -1476,9 +1596,13 @@ impl<B: Backend> ControlProcess<B> {
         if let Some(background) = self.background.take() {
             let _ = tokio::task::spawn_blocking(move || background.stop()).await;
         }
+        // The slots are recorded first, those of pooled processes as stocked; then the VMM
+        // stock ends, so the next start finds every recorded TAP free.
         if let Some(native) = self.native.take() {
             let _ = tokio::task::spawn_blocking(move || native.stop()).await;
         }
+        let engine = self.engine.clone();
+        let _ = tokio::task::spawn_blocking(move || engine.end_process_stock()).await;
         self.engine.halt();
     }
 }

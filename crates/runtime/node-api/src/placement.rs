@@ -157,6 +157,13 @@ impl PlacementState {
         }
     }
 
+    /// Asks every attached channel for a report of the node's state at once.
+    pub(crate) fn report_now(&self) {
+        for attached in self.channels.lock().values() {
+            attached.state.request(false);
+        }
+    }
+
     fn kept(&self, operation: &OperationId) -> Option<wire::CreateReply> {
         let mut kept = self.kept.lock();
         let now = Instant::now();
@@ -263,6 +270,21 @@ fn subject(subject: &RefusalSubject) -> wire::RejectionSubject {
 /// The wire rejection of a refusal in `phase`; a code illegal in its phase is read as
 /// `invalid_request`. A create with an offer refused for room answers `node_fault`: the offer
 /// promised that room, so the refusal is the node's fault, not the request's.
+/// Logs a refusal the node answers: a busy node at debug, every other at info, with its code,
+/// detail and subject, so no refused create leaves no record.
+fn log_refusal(operation: &str, refusal: &Refusal) {
+    let code = refusal.code().as_str();
+    let detail = refusal.detail();
+    let subject = refusal
+        .subject()
+        .map(|subject| format!("{}:{}", subject.kind(), subject.value()));
+    if refusal.code() == RefusalCode::NodeBusy {
+        tracing::debug!(%operation, code, detail, subject, "a create is refused");
+    } else {
+        tracing::info!(%operation, code, detail, subject, "a create is refused");
+    }
+}
+
 pub(crate) fn rejection(
     operation: &str,
     refusal: &Refusal,
@@ -280,6 +302,7 @@ pub(crate) fn rejection(
         refusal.clone()
     }
     .in_phase(phase);
+    log_refusal(operation, &refusal);
     wire::Rejection {
         operation_id: operation.to_owned(),
         code: rejection_code(refusal.code()) as i32,
@@ -483,6 +506,13 @@ pub(crate) fn reply_of_error(
             if class == wire::FailureClass::Ambiguous {
                 return indeterminate(operation);
             }
+            tracing::warn!(
+                %operation,
+                class = class.as_str_name(),
+                code = code.as_str_name(),
+                %error,
+                "a placed create failed after its admission"
+            );
             failed(operation, class, code, error.to_string())
         }
     }

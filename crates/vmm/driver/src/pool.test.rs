@@ -237,24 +237,75 @@ fn hot_work_holds_refill_to_one_build_and_slow_builds_halve_it() {
         built(Duration::from_millis(10)),
         later,
     );
+    assert_eq!(pool.parallel_builds(later), 8);
+    // A slow build of the eight that ran together holds the builds to half of them.
     pool.settle(
         planned.pop().unwrap(),
-        built(Duration::from_millis(40)),
+        built(Duration::from_millis(60)),
         later,
     );
     assert_eq!(pool.parallel_builds(later), 4);
+    // Another slow build of the same stretch does not halve them again.
     pool.settle(
         planned.pop().unwrap(),
-        built(Duration::from_millis(50)),
+        built(Duration::from_millis(70)),
         later,
     );
-    assert_eq!(pool.parallel_builds(later), 2);
+    assert_eq!(pool.parallel_builds(later), 4);
+    // Any other build allows one more.
     pool.settle(
         planned.pop().unwrap(),
         built(Duration::from_millis(12)),
         later,
     );
-    assert_eq!(pool.parallel_builds(later), 3);
+    assert_eq!(pool.parallel_builds(later), 5);
+}
+
+#[test]
+fn a_build_under_20_ms_is_never_slow_and_the_fast_time_follows_a_slower_host() {
+    let now = Instant::now();
+    let config = PoolConfig {
+        refill_concurrency: 8,
+        low_watermark: 64,
+        high_watermark: 64,
+        ..PoolConfig::default()
+    };
+    let mut pool: ProcessPool<u32> = ProcessPool::new(config, &[ISOLATED], now).unwrap();
+    let built = |took| BuildOutcome::Built { slot: 0, took };
+    let one = |pool: &mut ProcessPool<u32>, took| {
+        let reservation = pool.plan_build(now).unwrap();
+        pool.settle(reservation, built(took), now);
+    };
+    one(&mut pool, Duration::from_millis(1));
+    // Nineteen times the fastest, but under 20 ms: not slow.
+    one(&mut pool, Duration::from_millis(19));
+    assert_eq!(pool.parallel_builds(now), 8);
+    // The host slows: the first slow build, alone, holds the builds to one.
+    one(&mut pool, Duration::from_millis(100));
+    assert_eq!(pool.parallel_builds(now), 1);
+    // The fast time follows the slower host, until its builds are not slow and the refill
+    // grows back to its bound.
+    for _ in 0..40 {
+        one(&mut pool, Duration::from_millis(100));
+    }
+    assert!(pool.fast_build().unwrap() > Duration::from_millis(25));
+    assert_eq!(pool.parallel_builds(now), 8);
+}
+
+#[test]
+fn single_build_plans_take_the_partitions_in_turn() {
+    let now = Instant::now();
+    let config = PoolConfig {
+        refill_concurrency: 8,
+        low_watermark: 8,
+        high_watermark: 8,
+        ..PoolConfig::default()
+    };
+    let mut pool: ProcessPool<u32> = ProcessPool::new(config, &[ISOLATED, JAILED], now).unwrap();
+    let shapes: Vec<JailShape> = (0..4)
+        .map(|_| pool.plan_build(now).unwrap().shape())
+        .collect();
+    assert_eq!(shapes, [ISOLATED, JAILED, ISOLATED, JAILED]);
 }
 
 #[test]
@@ -425,4 +476,25 @@ fn every_take_is_counted_by_its_outcome() {
     pool.unserved(JAILED);
     assert!(METRICS.claims(JAILED, ClaimOutcome::Miss) > jailed);
     assert_eq!(pool.target(JAILED), target);
+}
+
+#[test]
+fn a_deferred_build_backs_its_partition_off_without_a_failure() {
+    let now = Instant::now();
+    let mut pool: ProcessPool<u32> = ProcessPool::new(small(), &[JAILED], now).unwrap();
+    let first = pool.plan_build(now).unwrap();
+    pool.settle(first, BuildOutcome::Deferred, now);
+    // Backed off: nothing is planned until it passes.
+    assert!(pool.plan_build(now + DEFERRED_BACKOFF / 2).is_none());
+    let again = pool.plan_build(now + DEFERRED_BACKOFF).unwrap();
+    // No failure counted: a build that then succeeds is stocked at once.
+    pool.settle(
+        again,
+        BuildOutcome::Built {
+            slot: 7,
+            took: Duration::from_millis(1),
+        },
+        now + DEFERRED_BACKOFF,
+    );
+    assert_eq!(pool.ready(JAILED), 1);
 }

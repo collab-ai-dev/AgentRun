@@ -93,3 +93,24 @@ fn a_seal_holds_the_release_of_a_launch_whose_vmm_exits() {
     assert!(live.let_release(&backend).is_none());
     assert!(live.exited(&backend).is_some());
 }
+
+#[test]
+fn an_outliving_vmm_is_taken_at_its_exit_with_how_long_it_was_kept() {
+    let live: Live<u32> = Live::default();
+    let backend = BackendId::new(BackendKind::Firecracker, 1, 4).unwrap();
+    live.outlive(LiveVm {
+        vm: 3,
+        backend_id: backend,
+        generation: ExecutionGeneration(1),
+    });
+    // Not exited yet: the handle stays.
+    assert!(live.take_outliving(&backend, |_| false).is_none());
+    std::thread::sleep(Duration::from_millis(20));
+    let (vm, kept) = live.take_outliving(&backend, |vm| vm.vm == 3).unwrap();
+    assert_eq!(vm.vm, 3);
+    assert!(kept >= Duration::from_millis(20), "{kept:?}");
+    assert!(
+        live.take_outliving(&backend, |_| true).is_none(),
+        "taken once"
+    );
+}

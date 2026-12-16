@@ -218,6 +218,8 @@ fn a_restart_answers_ready_or_failed_and_replays_its_outcome() {
     let id = create_with(&node, &[("A", "1")]);
     let environment = engine.environment(id).unwrap();
     let before = engine.application(id).unwrap();
+    // The first launch the guest reports running passed the node's check: it reads ready.
+    assert_eq!(before.phase, "ready");
     let restart = ApplicationRestartRequest {
         mutation: mutation(),
         expected_epoch: environment.epoch.clone(),

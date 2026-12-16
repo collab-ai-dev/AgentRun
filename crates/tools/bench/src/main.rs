@@ -1,9 +1,9 @@
-//! `agentrun-bench`: runs AgentRun's benches and prints one JSON report.
+//! `agentrun-bench`: the levels bench. Runs one level against a running node and writes its
+//! report as JSON (to `--output`, else standard output) and as text (to standard error); compares
+//! it with `--baselines` where named.
 //!
-//! Each report carries its authority, which the bench decides from the build and the host, never
-//! the operator: `not_authoritative` counts only for the run's own flow, `shared` is an upper
-//! bound, and `exclusive` is a result. A bench case is a [`case::BenchCase`]; new cases join the
-//! list in [`case::all`].
+//! Exit codes: 0 passed; 1 a level regressed past its baseline; 2 the flags were refused; 3 the
+//! run failed; 4 `--require-authoritative` and the run does not count.
 
 #![forbid(unsafe_code)]
 
@@ -11,65 +11,95 @@ use std::io::Write as _;
 use std::process::ExitCode;
 
 use agentrun_allocator as _;
+use agentrun_bench::levels::args::LevelArgs;
+use agentrun_bench::levels::error::{
+    EXIT_FAILED, EXIT_NOT_AUTHORITATIVE, EXIT_PASSED, EXIT_REGRESSED, EXIT_USAGE,
+};
+use agentrun_bench::levels::{baseline, report, run};
 use clap::Parser as _;
 
-mod authority;
-mod case;
-mod cli;
-mod codecs;
-mod error;
-mod host;
-mod population;
-mod report;
-mod run;
-mod stats;
-
 fn main() -> ExitCode {
-    let args = cli::Args::parse();
-    if args.list {
-        for case in case::all(&args) {
-            println!("{}\t{}", case.id(), case.name());
-        }
-        return ExitCode::SUCCESS;
+    let args = LevelArgs::parse();
+    if let Some(path) = &args.report_only {
+        return match std::fs::read_to_string(path)
+            .map_err(|error| error.to_string())
+            .and_then(|text| {
+                serde_json::from_str::<report::LevelReport>(&text)
+                    .map_err(|error| error.to_string())
+            }) {
+            Ok(stored) => {
+                println!("{}", report::text(&stored));
+                ExitCode::from(EXIT_PASSED)
+            }
+            Err(error) => {
+                eprintln!("agentrun-bench: {}: {error}", path.display());
+                ExitCode::from(EXIT_FAILED)
+            }
+        };
     }
-    match run::run(&args).and_then(|report| emit(&args, &report).map(|()| report)) {
-        Ok(report) => {
-            let mut code = ExitCode::SUCCESS;
-            if !report.failures.is_empty() {
-                eprintln!(
-                    "agentrun-bench: {} failure(s); see the report",
-                    report.failures.len()
-                );
-                code = ExitCode::FAILURE;
-            }
-            if args.require_authoritative && !report.authority.is_authoritative() {
-                eprintln!(
-                    "agentrun-bench: the run is {} and does not count: {}",
-                    report.authority.as_str(),
-                    report.authority_reasons.join("; ")
-                );
-                code = ExitCode::FAILURE;
-            }
-            code
-        }
+    if let Err(message) = args.check() {
+        eprintln!("agentrun-bench: {message}");
+        return ExitCode::from(EXIT_USAGE);
+    }
+    let report = match run::run(&args) {
+        Ok(report) => report,
         Err(error) => {
             eprintln!("agentrun-bench: {error}\n{error:?}");
-            ExitCode::FAILURE
+            return ExitCode::from(error.exit_code());
         }
-    }
-}
-
-/// Writes the report to the output file, or to standard output.
-fn emit(args: &cli::Args, report: &report::BenchReport) -> Result<(), error::Error> {
-    use snafu::ResultExt as _;
-
-    let mut json = serde_json::to_string_pretty(report).context(error::SerializeReportSnafu)?;
-    json.push('\n');
-    match &args.output {
-        Some(path) => std::fs::write(path, json).context(error::WriteReportSnafu { path }),
+    };
+    eprintln!("{}", report::text(&report));
+    let json = match serde_json::to_string_pretty(&report) {
+        Ok(json) => json + "\n",
+        Err(error) => {
+            eprintln!("agentrun-bench: the report: {error}");
+            return ExitCode::from(EXIT_FAILED);
+        }
+    };
+    let written = match &args.output {
+        Some(path) => {
+            std::fs::write(path, &json).map_err(|error| format!("{}: {error}", path.display()))
+        }
         None => std::io::stdout()
             .lock()
             .write_all(json.as_bytes())
-            .context(error::WriteStdoutSnafu),
+            .map_err(|error| error.to_string()),
+    };
+    if let Err(error) = written {
+        eprintln!("agentrun-bench: cannot write the report: {error}");
+        return ExitCode::from(EXIT_FAILED);
     }
+    let mut code = EXIT_PASSED;
+    if let Some(path) = &args.baselines {
+        match std::fs::read_to_string(path)
+            .map_err(|error| error.to_string())
+            .and_then(|text| baseline::parse(&text))
+        {
+            Ok(stored) => {
+                let comparison = baseline::compare(&report, &stored);
+                for line in &comparison.checked {
+                    eprintln!("baseline: {line}");
+                }
+                for line in &comparison.regressions {
+                    eprintln!("REGRESSED: {line}");
+                }
+                if !comparison.passed() {
+                    code = EXIT_REGRESSED;
+                }
+            }
+            Err(error) => {
+                eprintln!("agentrun-bench: the baseline {}: {error}", path.display());
+                return ExitCode::from(EXIT_FAILED);
+            }
+        }
+    }
+    if args.require_authoritative && report.authority != "exclusive" {
+        eprintln!(
+            "agentrun-bench: the run is {} and does not count: {}",
+            report.authority,
+            report.authority_reasons.join("; ")
+        );
+        code = EXIT_NOT_AUTHORITATIVE;
+    }
+    ExitCode::from(code)
 }

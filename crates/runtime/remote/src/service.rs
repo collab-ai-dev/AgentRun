@@ -48,6 +48,9 @@ pub enum Phase {
 pub trait StockRelease: Send + Sync + std::fmt::Debug {
     /// Releases the stock; answers the stocked devices deleted. Blocking.
     fn release(&self) -> Result<u64>;
+
+    /// Ends the stock's refills and leaves what it holds for the next process. Blocking.
+    fn close(&self);
 }
 
 /// What a request's handler answers.
@@ -695,6 +698,14 @@ impl RemoteService {
             Ok(Ok(devices)) => answer::Answer::StockReleased(wire::StockReleased { devices }),
             Ok(Err(error)) => refused(&error),
             Err(error) => refuse(error.to_string(), true),
+        }
+    }
+
+    /// Closes the device stock, where the process keeps one: its refills end within a second
+    /// and its devices stay in the kernel for the next process of the node.
+    pub async fn close_stock(&self) {
+        if let Some(stock) = self.stock.clone() {
+            let _ = tokio::task::spawn_blocking(move || stock.close()).await;
         }
     }
 

@@ -24,8 +24,12 @@ pub(crate) const RETIRED_WAIT: Duration = Duration::from_secs(30);
 pub(crate) const RETRY_FIRST: Duration = Duration::from_secs(1);
 /// The retry's longest pause.
 pub(crate) const RETRY_MOST: Duration = Duration::from_secs(60);
-/// How often the wait asks the network plane.
+/// How often the wait asks the network plane, and the proof's settle takes it again.
 const POLL: Duration = Duration::from_millis(100);
+/// How long the proof settles: a socket its cut destroyed, or one a worker closes as its
+/// admission retires, may still be listed for a moment, so a proof that finds sockets left is
+/// taken again until none is or this passes.
+pub(crate) const PROOF_SETTLE: Duration = Duration::from_secs(2);
 
 /// What a retirement came to.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -102,18 +106,8 @@ pub(crate) fn finish<D: Driver + 'static>(core: &Core<D>, wait: Duration) -> Ret
         }
         std::thread::sleep(POLL);
     }
-    match core.network.prove_epoch_retired(range) {
-        Ok(proof) => {
-            if let Some(refusal) = proof.refusal() {
-                return Retirement::Unfinished(refusal);
-            }
-            tracing::debug!(
-                host = proof.host.destroyed,
-                hub = proof.hub.destroyed,
-                "the retiring epoch's connections were cut"
-            );
-        }
-        Err(error) => return Retirement::Unfinished(format!("the proof: {error}")),
+    if let Err(refusal) = settled_proof(core, range) {
+        return Retirement::Unfinished(refusal);
     }
     {
         let mut ledger = core.marks.ledger.lock();
@@ -127,17 +121,48 @@ pub(crate) fn finish<D: Driver + 'static>(core: &Core<D>, wait: Duration) -> Ret
             return Retirement::Unfinished(format!("the next epoch's record: {error}"));
         }
         *ledger = next;
+        crate::entry::admit::publish_remaining(ledger);
         // The traffic stays degraded until the running guests are admitted again.
         core.marks.set_readmitting(true);
         core.marks.set_retiring(false);
     }
-    tracing::info!(epoch = epoch.get(), "nothing of the retiring epoch is left");
+    tracing::info!(
+        epoch = epoch.get(),
+        next = epoch.get().saturating_add(1),
+        "no socket of the retiring epoch is left: the next epoch begins and the running guests are admitted again"
+    );
     let readmitted = readmit(core, &operation);
     core.marks.set_readmitting(false);
     Retirement::Retired {
         epoch: epoch.get(),
         closed,
         readmitted,
+    }
+}
+
+/// Takes the proof that no socket of `range` is left, again every [`POLL`] while it finds some,
+/// for up to [`PROOF_SETTLE`]: the refusal of the last proof where sockets stay.
+fn settled_proof<D: Driver + 'static>(
+    core: &Core<D>,
+    range: agentrun_net::MarkRange,
+) -> Result<(), String> {
+    let until = Instant::now() + PROOF_SETTLE;
+    let (mut host, mut hub) = (0, 0);
+    loop {
+        let proof = core
+            .network
+            .prove_epoch_retired(range)
+            .map_err(|error| format!("the proof: {error}"))?;
+        host += proof.host.destroyed;
+        hub += proof.hub.destroyed;
+        match proof.refusal() {
+            None => {
+                tracing::debug!(host, hub, "the retiring epoch's connections were cut");
+                return Ok(());
+            }
+            Some(refusal) if Instant::now() >= until => return Err(refusal),
+            Some(_) => std::thread::sleep(POLL),
+        }
     }
 }
 

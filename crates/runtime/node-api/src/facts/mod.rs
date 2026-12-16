@@ -279,6 +279,7 @@ async fn serve<D: Driver + 'static>(
     let mut beat = tokio::time::interval(shared.settings.beat_interval);
     beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     beat.reset();
+    let mut asked = shared.reports_asked.subscribe();
     let mut report_now = true;
     loop {
         if report_now {
@@ -352,6 +353,10 @@ async fn serve<D: Driver + 'static>(
             () = &mut changed => {
                 settle(&shared).await;
                 report_now = false;
+            }
+            // A report asked at once (a drain held or ended) goes now, not at the beat.
+            Ok(()) = asked.changed() => {
+                report_now = true;
             }
             () = sender.closed() => return Ok(()),
         }

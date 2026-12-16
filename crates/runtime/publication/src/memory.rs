@@ -1,10 +1,15 @@
 //! The memory of a publication: a full image encoded as a seed, a layered checkpoint's memory
 //! encoded as one generation over its lineage, or a chain the control process encoded, checked.
 //!
-//! A seed is one generation whose base owns every page: its zero bitmap names the pages that
-//! read as zero, and its data packs every other page in page order, raw or as a ZFile of 64 KiB
-//! LZ4 frames with a separate frame index (the ZFile's header, jump table and trailer). Its
-//! objects are named by their content, so an encode retried after a crash names the same ones.
+//! A seed starts with the **empty generation** of its length: every page owned as zero, one
+//! bitmap object serving as both its bitmaps (the same for every chain of that length), and no
+//! data. Where the image holds data, one generation over it owns the pages of the image's data
+//! extents: its zero bitmap names those that read as zero, and its data packs every other page in
+//! page order, raw or as a ZFile of 64 KiB LZ4 frames with a separate frame index (the ZFile's
+//! header, jump table and trailer). A seed of the empty base itself is the empty generation
+//! alone. A consumer maps the empty generation as the node's empty base of that length, with no
+//! device, and only the data generation through one. Objects are named by their content, so an
+//! encode retried after a crash names the same ones.
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -65,12 +70,18 @@ impl EncodedMemory {
     /// Every bitmap and frame index of the chain, newest generation last: what a restore reads
     /// before its guest runs.
     pub fn bitmaps_and_indexes(&self) -> Vec<StoredObject> {
-        let mut out = Vec::new();
+        let mut out: Vec<StoredObject> = Vec::new();
+        // Each once: the empty generation's one bitmap serves as both of its bitmaps.
+        let mut push = |object: &ChainObject| {
+            if !out.iter().any(|o| o.name == object.name) {
+                out.push(stored(object));
+            }
+        };
         for generation in &self.document.generations {
-            out.push(stored(&generation.owned));
-            out.push(stored(&generation.zero));
+            push(&generation.owned);
+            push(&generation.zero);
             if let GenerationData::Zfile { index, .. } = &generation.data {
-                out.push(stored(index));
+                push(index);
             }
         }
         out
@@ -180,7 +191,8 @@ impl DataSink {
     }
 }
 
-/// Encodes the full image `input` names as a seed into the store.
+/// Encodes the full image `input` names as a seed into the store: the empty generation, then
+/// one generation owning the pages of the image's data extents.
 pub fn encode_seed(
     store: &PublicationStore,
     input: &SeedInput<'_>,
@@ -229,10 +241,10 @@ pub fn encode_seed(
     outcome
 }
 
-/// Encodes a layered checkpoint's memory as one generation over its lineage: the chain of the
-/// layers `input` names over its base, read as the guest's memory and stored as a seed, each
-/// page read from the layer that holds it and each page a layer owns as zero stored as zero. A
-/// chain that stands on a remote part, whose pages only its device serves, is refused.
+/// Encodes a layered checkpoint's memory as a seed of its lineage's view: the empty generation,
+/// then one generation owning the pages the base holds data in or a layer owns, each read from
+/// the layer that holds it and each a layer owns as zero stored as zero. A chain that stands on
+/// a remote part, whose pages only its device serves, is refused.
 pub fn encode_lineage(
     store: &PublicationStore,
     input: &LineageInput<'_>,
@@ -461,6 +473,12 @@ pub fn encode_over(
         .map(|parent| parent.generations.clone())
         .unwrap_or_default();
     generations.push(generation);
+    // A round carries the recorded order of the chain it extends: its restore reads first what
+    // the parent's did.
+    let prefetch = parent
+        .as_ref()
+        .map(|parent| parent.prefetch.clone())
+        .unwrap_or_default();
     let document = MemoryChainDocument {
         minimum_reader_major: CHAIN_MAJOR,
         subject: input.subject,
@@ -470,7 +488,7 @@ pub fn encode_over(
         state,
         max_generation_depth: MAX_GENERATION_DEPTH,
         producer: input.producer.to_owned(),
-        prefetch: Vec::new(),
+        prefetch,
     }
     .freeze()
     .context(FormatSnafu {
@@ -680,6 +698,37 @@ fn page_runs(words: &[u64], pages: u64) -> Vec<std::ops::Range<u64>> {
     runs
 }
 
+/// The empty generation of `pages` pages: its one bitmap of every page stored once, serving as
+/// both its bitmaps.
+fn empty_generation(store: &PublicationStore, pages: u64) -> Result<Generation> {
+    let bitmap = put_content(
+        store,
+        &GenerationBitmap::every_page(pages).encode(),
+        BITMAP_MEDIA_TYPE,
+    )?
+    .chain_object();
+    Ok(Generation {
+        owned: bitmap.clone(),
+        zero: bitmap,
+        data: GenerationData::Empty,
+        owned_pages: pages,
+        zero_pages: pages,
+    })
+}
+
+/// Whether `source` names any run of pages: an image with no data extent is the empty base.
+fn holds_runs(source: &Pages<'_>, size: u64, path: &Path) -> Result<bool> {
+    match source {
+        Pages::Image(file) | Pages::File(file) => DataExtents::new(file, 0..size)
+            .next()
+            .transpose()
+            .map(|run| run.is_some())
+            .context(ExtentsSnafu { path }),
+        Pages::Named { runs, .. } => Ok(!runs.is_empty()),
+        Pages::Chain { runs, .. } => Ok(!runs.is_empty()),
+    }
+}
+
 fn encode_pages(
     store: &PublicationStore,
     input: &SeedInput<'_>,
@@ -689,26 +738,29 @@ fn encode_pages(
     file: File,
     stop: &Stop,
 ) -> Result<EncodedMemory> {
-    let generation = encode_generation(
-        store,
-        &GenerationInput {
-            source,
-            path: input.image,
-            pages,
-            compression: input.compression,
-            owned_only: false,
-        },
-        staged,
-        file,
-        stop,
-    )?;
+    let mut generations = vec![empty_generation(store, pages)?];
+    if holds_runs(source, pages * PAGE_SIZE, input.image)? {
+        generations.push(encode_generation(
+            store,
+            &GenerationInput {
+                source,
+                path: input.image,
+                pages,
+                compression: input.compression,
+                owned_only: true,
+            },
+            staged,
+            file,
+            stop,
+        )?);
+    }
     let state = link_state(store, input.state)?;
     let document = MemoryChainDocument {
         minimum_reader_major: CHAIN_MAJOR,
         subject: input.subject,
         regions: input.regions.to_vec(),
         vmm: input.vmm.clone(),
-        generations: vec![generation],
+        generations,
         state,
         max_generation_depth: MAX_GENERATION_DEPTH,
         producer: input.producer.to_owned(),

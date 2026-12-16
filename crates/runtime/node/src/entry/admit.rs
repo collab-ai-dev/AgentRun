@@ -144,6 +144,13 @@ impl Marks {
     }
 }
 
+/// The marks the epoch has left, as the node's metrics read them: published each time the
+/// ledger changes (resumed, a mark taken, the next epoch begun), so a scrape reads the
+/// ledger as it is.
+pub(crate) fn publish_remaining(ledger: &MarkLedger) {
+    agentrun_net::NET_METRICS.marks_remaining(ledger.remaining());
+}
+
 /// The ledger, resumed from the store where this process has not yet.
 pub(crate) fn resumed<'a, D: Driver + 'static>(
     core: &Core<D>,
@@ -157,6 +164,7 @@ pub(crate) fn resumed<'a, D: Driver + 'static>(
             &core.store.identity().boot_id,
         );
         core.marks.set_retiring(resumed.retiring());
+        publish_remaining(&resumed);
         *ledger = Some(resumed);
     }
     ledger
@@ -211,7 +219,10 @@ pub(crate) fn take_mark<D: Driver + 'static>(
     let ledger = resumed(core, &mut ledger)?;
     loop {
         match ledger.take() {
-            Ok(Take::Mark(mark)) => return Ok((ledger.epoch(), mark.get())),
+            Ok(Take::Mark(mark)) => {
+                publish_remaining(ledger);
+                return Ok((ledger.epoch(), mark.get()));
+            }
             Ok(Take::Reserve(state)) => {
                 put_marks(core, operation, &state)?;
                 ledger.reserved(&state);
@@ -641,6 +652,48 @@ pub(crate) struct TakenProcess<'a, D: Driver> {
     backend_id: Option<agentrun_identity::BackendId>,
 }
 
+/// The shape of the process `spec`'s VM runs in: a VM with no NIC is a different jailed shape
+/// from one with a NIC, so a claim never takes a process born holding a queue it cannot use.
+fn shape_of(spec: &agentrun_vmm_ir::VmSpec) -> agentrun_vmm_ir::JailShape {
+    agentrun_vmm_ir::JailShape::new(
+        if spec.nics.is_empty() {
+            agentrun_vmm_ir::JailNetwork::Isolated
+        } else {
+            agentrun_vmm_ir::JailNetwork::Jailed
+        },
+        spec.boot.resizable(),
+    )
+}
+
+/// The claim a start whose VM has a NIC makes before it lends its network: a stocked process of
+/// its jailed shape, born holding a slot's TAP queue, with that slot, where the driver keeps
+/// one. The network takes the process's slot as run `generation`'s slot, and the start's lend
+/// then finds it; a plane that refuses the slot (the run holds one already) sends the process
+/// back. None where the VM has no NIC or no process was claimed: the start lends and spawns as
+/// before.
+pub(crate) fn claim_pooled<'a, D: Driver>(
+    core: &'a Core<D>,
+    operation: &OperationId,
+    sandbox: SandboxId,
+    generation: u64,
+    spec: &agentrun_vmm_ir::VmSpec,
+) -> Option<TakenProcess<'a, D>> {
+    if spec.nics.is_empty() {
+        return None;
+    }
+    let network = &core.network;
+    let backend_id = core
+        .driver
+        .claim_pooled(*operation, shape_of(spec), &|token| {
+            network.take_pooled(sandbox, generation, token)
+        })?;
+    Some(TakenProcess {
+        driver: &core.driver,
+        operation: *operation,
+        backend_id: Some(backend_id),
+    })
+}
+
 impl<'a, D: Driver> TakenProcess<'a, D> {
     /// Takes a process of the shape `spec` needs, with the TAP queues of `network`; a driver
     /// with no process to take answers none, and the start spawns at its call.
@@ -651,14 +704,7 @@ impl<'a, D: Driver> TakenProcess<'a, D> {
         network: &agentrun_vmm_driver::NetworkAttachment<'_>,
         deadline: std::time::Instant,
     ) -> Result<Self> {
-        let shape = agentrun_vmm_ir::JailShape::new(
-            if spec.nics.is_empty() {
-                agentrun_vmm_ir::JailNetwork::Isolated
-            } else {
-                agentrun_vmm_ir::JailNetwork::Jailed
-            },
-            spec.boot.resizable(),
-        );
+        let shape = shape_of(spec);
         let taps: Vec<std::os::fd::BorrowedFd<'_>> = match network {
             agentrun_vmm_driver::NetworkAttachment::None => Vec::new(),
             agentrun_vmm_driver::NetworkAttachment::JailTaps { queues, .. } => {

@@ -409,6 +409,11 @@ impl NetPlane {
         self.state.lock().retiring.remove(&(epoch, key.mark));
     }
 
+    /// Whether the plane holds the facts of the slot of `sandbox`.
+    pub fn slot_known(&self, sandbox: &SandboxId) -> bool {
+        self.state.lock().slots.contains_key(sandbox)
+    }
+
     /// The topology tells a slot's facts: the sandbox's admissions are sent again with them.
     pub fn set_slot(&self, sandbox: SandboxId, slot: SlotFacts) {
         let admits: Vec<wire::Admit> = {

@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+# Bursts of creates of a registered template through the cell, alone and beside creates of a
+# second template that its nodes must pull from the origin.
+#
+# Run by scripts/managed-cell-acceptance.sh --burst over a cell it stands up; it asserts the
+# environment the cell passes rather than building one. The cell ends its first sandbox before,
+# so the bursts count the cell's room from none.
+#
+#   CELL_BURST_CONCURRENCY (16)        creates in flight; the warm-up is as many, so a node's
+#                                      first pull is outside the samples
+#   CELL_BURST_SAMPLES (64)            creates measured
+#   CELL_BURST_ORIGIN_CONCURRENCY (4)  creates of the origin template kept in flight beside
+#   --placement K=V                    passed by the cell; recorded in the report
+#
+# Prints PASS, FAIL and LATENCY lines the cell relays; exit 1 when any step failed.
+set -uo pipefail
+export LC_ALL=C
+cd "$(dirname "$0")/.." || exit 2
+# shellcheck source=scripts/acceptance-lib.sh
+source scripts/acceptance-lib.sh
+
+: "${CELL_API_ENDPOINT:?}" "${CELL_TENANT_TOKEN_FILE:?}" "${CELL_TENANT_ID:?}" "${CELL_BENCH_BIN:?}"
+: "${CELL_BENCH_VCPUS:?}" "${CELL_BENCH_MEM_MIB:?}" "${CELL_TEMPLATE:?}" "${CELL_REMOTE_IMAGE_BIN:?}"
+: "${CELL_ORIGIN_CONFIG:?}" "${CELL_TEMPLATE_OBJECTS:?}" "${CELL_ACCEPTANCE_DIR:?}" "${CELL_REPORT_DIR:?}"
+
+placement=()
+while (( $# > 0 )); do
+  case "$1" in
+    --placement=*) placement+=("${1#--placement=}"); shift ;;
+    --placement) (( $# >= 2 )) || acc_die "--placement needs K=V"; placement+=("$2"); shift 2 ;;
+    *) acc_die "unknown argument: $1" ;;
+  esac
+done
+
+concurrency="${CELL_BURST_CONCURRENCY:-16}"
+samples="${CELL_BURST_SAMPLES:-64}"
+origin_concurrency="${CELL_BURST_ORIGIN_CONCURRENCY:-4}"
+for value in "${concurrency}" "${samples}" "${origin_concurrency}"; do
+  [[ "${value}" =~ ^[0-9]+$ ]] || acc_die "a burst setting is no count: ${value}"
+done
+(( concurrency + origin_concurrency <= 64 )) \
+  || acc_die "a burst of ${concurrency} beside ${origin_concurrency} origin creates exceeds 64 in flight"
+dir="${CELL_REPORT_DIR}/burst"
+mkdir -p "${dir}"
+(( ${#placement[@]} > 0 )) && acc_note "the nodes' placement settings: ${placement[*]}"
+
+register() { # <name>: publishes the cell's template image and registers it under the tenant
+  local name="$1" reg="${dir}/${1}-registration.json" status
+  "${CELL_REMOTE_IMAGE_BIN}" publish --dir "${CELL_TEMPLATE_OBJECTS}" --origin "${CELL_ORIGIN_CONFIG}" \
+    --manifest "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["manifest_digest"])' "${CELL_TEMPLATE_OBJECTS}/encode.json")" \
+    --backend "${ACC_TEMPLATE_BACKEND:-firecracker}" > "${reg}" 2>> "${dir}/remote-image.log" \
+    || { acc_fail "the template ${name} was not published: $(tail -2 "${dir}/remote-image.log" | tr '\n' ' ')"; return 1; }
+  status="$(curl -sS -o "${dir}/${name}-put.json" -w '%{http_code}' -X PUT --max-time 60 \
+    -H "Authorization: Bearer $(cat "${CELL_TENANT_TOKEN_FILE}")" -H 'content-type: application/json' \
+    --data-binary "@${reg}" "${CELL_API_ENDPOINT}/v1/templates/${CELL_TENANT_ID}/${name}" 2>> "${dir}/curl.log")"
+  if [[ "${status}" =~ ^20[01]$ ]]; then
+    acc_pass "the template ${CELL_TENANT_ID}/${name} is registered"
+  else
+    acc_fail "the template ${CELL_TENANT_ID}/${name} answered ${status}: $(head -c 300 "${dir}/${name}-put.json")"
+    return 1
+  fi
+}
+
+# The level the bench runs: the cell's own where this tree's bench has it, else the template
+# level through the cell's public API, which creates from the same registered template.
+level=managed-template
+if ! "${CELL_BENCH_BIN}" --help 2>/dev/null | grep -q 'managed-template'; then
+  level=template
+  acc_note "SKIP the managed-template level: this tree's bench has none; the template level runs through the cell"
+fi
+
+burst() { # <series> [extra bench arguments...]
+  local series="$1"
+  shift
+  if "${CELL_BENCH_BIN}" --endpoint "${CELL_API_ENDPOINT}" --token-file "${CELL_TENANT_TOKEN_FILE}" \
+      --level "${level}" --template "${CELL_TENANT_ID}/burst" --vcpus "${CELL_BENCH_VCPUS}" \
+      --mem-mib "${CELL_BENCH_MEM_MIB}" --concurrency "${concurrency}" --warmup "${concurrency}" \
+      --samples "${samples}" "$@" --output "${dir}/${series}.json" > "${dir}/${series}.log" 2>&1; then
+    acc_pass "the ${series} burst of ${samples} at ${concurrency} in flight ran"
+  else
+    acc_fail "the ${series} burst failed: $(tail -3 "${dir}/${series}.log" | tr '\n' ' ')"
+    return 1
+  fi
+  python3 -I - "${dir}/${series}.json" "${series}" <<'PY'
+import json, sys
+report = json.load(open(sys.argv[1]))
+series = sys.argv[2]
+population = report.get("populations", {}).get("create") or {}
+notes = report.get("notes", [])
+refused = sum(1 for note in notes if "refused" in note)
+measured = population.get("count", 0)
+print(f"LATENCY burst {series}: wall_us p50 {population.get('p50_us', '-')} p99 {population.get('p99_us', '-')}; "
+      f"measured_samples {measured}; refused_creates {refused}")
+PY
+}
+
+register burst || exit 1
+burst alone
+if (( origin_concurrency > 0 )); then
+  register burst-origin || exit 1
+  burst results --origin-template "${CELL_TENANT_ID}/burst-origin" --origin-concurrency "${origin_concurrency}"
+fi
+(( ACC_FAILURES == 0 ))

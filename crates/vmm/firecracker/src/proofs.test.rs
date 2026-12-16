@@ -3,12 +3,8 @@ use super::*;
 #[test]
 fn a_missing_binary_is_a_host_error() {
     let dir = tempfile::tempdir().unwrap();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
     let missing = dir.path().join("no-such-binary");
-    assert!(memory_runs(&missing, dir.path(), runtime.handle()).is_err());
+    assert!(memory_runs(&missing, dir.path()).is_err());
 }
 
 #[test]
@@ -58,16 +54,10 @@ fn the_proof_key_follows_the_binary_and_the_kernel() {
 #[test]
 fn a_memory_device_proof_without_its_binary_fails() {
     let dir = tempfile::tempdir().unwrap();
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .enable_all()
-        .build()
-        .unwrap();
     let why = memory_device(
         &dir.path().join("no-such-binary"),
         &dir.path().join("no-such-kernel"),
         &dir.path().join("work"),
-        runtime.handle(),
     )
     .unwrap_err();
     assert!(why.contains("did not start"), "{why}");
@@ -113,17 +103,11 @@ fn a_hotplug_step_is_judged_by_the_plugged_size() {
 #[test]
 fn a_hotplug_proof_without_its_binary_fails() {
     let dir = tempfile::tempdir().unwrap();
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .enable_all()
-        .build()
-        .unwrap();
     let answer = memory_hotplug(
         &dir.path().join("no-such-binary"),
         &dir.path().join("no-such-kernel"),
         &dir.path().join("no-such-tools"),
         &dir.path().join("work"),
-        runtime.handle(),
     );
     assert!(!answer.grow && !answer.shrink);
     assert!(answer.found.contains("did not start"), "{}", answer.found);

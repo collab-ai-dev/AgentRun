@@ -54,3 +54,35 @@ fn a_restore_writes_every_limiter_whole() {
         }
     );
 }
+
+#[test]
+fn a_restore_sends_no_limiter_where_the_checkpoints_bucket_is_the_sandboxs() {
+    // A template's checkpoint started at its class's limits: its limiters came back with it.
+    let class = SandboxLimits::new(Some(rate(Some(5), None, 1)), Some(rate(None, Some(7), 2)));
+    assert_eq!(disk_at_restore(&class, &class), None);
+    assert_eq!(egress_at_restore(&class, &class), None);
+    // Another bucket of the same kind is written whole.
+    let other = SandboxLimits::new(Some(rate(Some(6), None, 1)), Some(rate(None, Some(7), 2)));
+    assert_eq!(
+        disk_at_restore(&class, &other).unwrap().bandwidth,
+        TokenBucket {
+            size: 6,
+            refill_time: 1000
+        }
+    );
+    assert_eq!(egress_at_restore(&class, &other), None);
+}
+
+#[test]
+fn a_live_change_writes_every_limiter_either_side_has() {
+    let limits = SandboxLimits::new(Some(rate(Some(5), None, 1)), None);
+    assert_eq!(
+        disk_at_change(&limits, &limits),
+        Some(limiter(rate(Some(5), None, 1)))
+    );
+    assert_eq!(egress_at_change(&limits, &limits), None);
+    assert_eq!(
+        disk_at_change(&limits, &SandboxLimits::UNLIMITED),
+        Some(RateLimiter::EMPTY)
+    );
+}

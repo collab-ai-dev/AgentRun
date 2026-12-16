@@ -90,6 +90,8 @@ struct Plane {
     kernel: Arc<Kernel>,
     dir: PathBuf,
     served: Served,
+    /// The read-ahead its devices were given: device, sectors, repeats.
+    read_ahead: Arc<parking_lot::Mutex<Vec<(u32, u64, usize)>>>,
 }
 
 impl std::fmt::Debug for Plane {
@@ -105,6 +107,8 @@ struct Device {
     dev_id: u32,
     path: PathBuf,
     kernel: Arc<Kernel>,
+    /// The read-ahead each device was given, by device.
+    read_ahead: Arc<parking_lot::Mutex<Vec<(u32, u64, usize)>>>,
 }
 
 impl PlaneDevice for Device {
@@ -123,6 +127,17 @@ impl PlaneDevice for Device {
     fn open_block(&self) -> Result<OwnedFd> {
         Ok(OwnedFd::from(std::fs::File::open(&self.path).unwrap()))
     }
+    fn give_read_ahead(
+        &self,
+        sectors: u64,
+        again: &'static [std::time::Duration],
+        _runtime: &Handle,
+    ) -> bool {
+        self.read_ahead
+            .lock()
+            .push((self.dev_id, sectors, again.len()));
+        true
+    }
     fn take_down(self: Box<Self>) -> Result<()> {
         self.kernel.stop(self.dev_id).ok();
         self.kernel.delete(self.dev_id).ok();
@@ -140,6 +155,7 @@ impl Plane {
             dev_id,
             path,
             kernel: Arc::clone(&self.kernel),
+            read_ahead: Arc::clone(&self.read_ahead),
         })
     }
 }
@@ -212,6 +228,7 @@ fn member(
         events,
         resume,
         lowers: Vec::new(),
+        place: crate::backing::OpenPlace::none(),
     }
 }
 
@@ -220,6 +237,19 @@ type Served = Arc<Mutex<HashMap<u32, Arc<dyn BlockBacking>>>>;
 
 fn driver(dir: &std::path::Path, kernel: Arc<Kernel>) -> (DeviceDriver<Plane>, Served) {
     driver_with(dir, kernel, DriverSettings::default())
+}
+
+/// The read-ahead the driver's devices were given: device, sectors, repeats.
+type ReadAheads = Arc<parking_lot::Mutex<Vec<(u32, u64, usize)>>>;
+
+fn driver_reading(
+    dir: &std::path::Path,
+    kernel: Arc<Kernel>,
+    settings: DriverSettings,
+) -> (DeviceDriver<Plane>, Served, ReadAheads) {
+    let (driver, served) = driver_with(dir, kernel, settings);
+    let given = Arc::clone(&driver.plane.read_ahead);
+    (driver, served, given)
 }
 
 fn driver_with(
@@ -232,6 +262,7 @@ fn driver_with(
         kernel,
         dir: dir.join("dev"),
         served: Arc::clone(&served),
+        read_ahead: Arc::new(Mutex::new(Vec::new())),
     };
     std::fs::create_dir_all(dir.join("dev")).unwrap();
     let driver = DeviceDriver::new(
@@ -244,6 +275,7 @@ fn driver_with(
         },
         vec![dir.join("store")],
         settings,
+        Handle::current(),
         Handle::current(),
     );
     (driver, served)
@@ -1340,4 +1372,295 @@ async fn a_failed_shared_device_ends_its_members_and_the_next_open_founds_anothe
     assert!(kernel.devices.lock().contains_key(&founded));
     third.close().unwrap();
     assert!(kernel.devices.lock().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_memory_device_is_given_its_read_ahead_as_it_is_presented_and_disks_and_images_are_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = memory_chain(32);
+    chain.write_to(&dir.path().join("store"));
+    let settings = DriverSettings {
+        memory_read_ahead_kib: 128,
+        ..DriverSettings::default()
+    };
+    let (driver, _served, given) =
+        driver_reading(dir.path(), Arc::new(Kernel::default()), settings);
+    let mut spec = memory_spec(dir.path(), 1, "i");
+    spec.manifest = chain.text.clone();
+    let ctx = context(dir.path(), None);
+    let driver = Arc::new(driver);
+    let memory = {
+        let driver = Arc::clone(&driver);
+        off_runtime(move || driver.open_memory(&spec, ctx))
+    }
+    .unwrap();
+    let dev_id = memory.device().unwrap().record.device_id;
+    // 128 KiB in 512-byte sectors, set again four times on a device started for this restore.
+    assert_eq!(
+        *given.lock(),
+        vec![(dev_id, 256, agentrun_ublk::READ_AHEAD_AGAIN.len())]
+    );
+
+    // A root device keeps the host's read-ahead.
+    let (text, objects) = crate::testkit::disk_chain(4 << 20, &[]);
+    let store = dir.path().join("store");
+    for (name, bytes) in &objects {
+        std::fs::write(store.join(name.to_string()), bytes).unwrap();
+    }
+    let mut root = crate::testkit::root_spec(dir.path(), 2, "i");
+    root.manifest = text;
+    let records = dir.path().join("root");
+    std::fs::create_dir_all(&records).unwrap();
+    let ctx = context(&records, None);
+    let rootfs = {
+        let driver = Arc::clone(&driver);
+        off_runtime(move || driver.open_rootfs(&root, ctx))
+    }
+    .unwrap();
+    // An image's device keeps it too.
+    let (image, image_objects) = crate::testkit::disk_chain(4 << 20, &[]);
+    store_layers(dir.path(), &image_objects);
+    let images = images_spec(dir.path(), vec![lower(&image, false, None)]);
+    let (images, _) = open_images(&driver, dir.path(), &images, 3);
+    let images = images.unwrap();
+    assert_eq!(
+        given.lock().len(),
+        1,
+        "only the memory device was given one"
+    );
+    images.close().unwrap();
+    rootfs.close().unwrap();
+    memory.close().unwrap();
+}
+
+/// Opens the disk `spec` names on `driver` as backing `backing`, its records under
+/// `dir/member-<backing>`; answers the backing, its end and its records' directory.
+fn open_disk(
+    driver: &Arc<DeviceDriver<Plane>>,
+    dir: &std::path::Path,
+    spec: &crate::records::backing::RootfsBackingSpec,
+    backing: u64,
+    resume: Option<crate::records::backing::DeviceRecord>,
+) -> (Result<Box<dyn ServedBacking>>, BackingEvents, PathBuf) {
+    let records = dir.join(format!("member-{backing}"));
+    std::fs::create_dir_all(&records).unwrap();
+    let ctx = member(&records, resume, backing);
+    let events = ctx.events.clone();
+    let (driver, mut spec) = (Arc::clone(driver), spec.clone());
+    spec.execution = backing;
+    (
+        off_runtime(move || driver.open_rootfs(&spec, ctx)),
+        events,
+        records,
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn executions_over_one_disk_chain_share_one_base_until_the_last_leaves() {
+    let dir = tempfile::tempdir().unwrap();
+    let (text, objects) = crate::testkit::disk_chain(4 << 20, &[]);
+    store_layers(dir.path(), &objects);
+    let kernel = Arc::new(Kernel::default());
+    let (driver, served) = driver(dir.path(), Arc::clone(&kernel));
+    let driver = Arc::new(driver);
+    let mut spec = crate::testkit::root_spec(dir.path(), 1, "i");
+    spec.manifest = text;
+    let (first, _, first_records) = open_disk(&driver, dir.path(), &spec, 1, None);
+    // Another checkpoint of the chain, read from another source, joins the same base.
+    let mut other = spec.clone();
+    other.source = "another-checkpoint".into();
+    let (second, _, second_records) = open_disk(&driver, dir.path(), &other, 2, None);
+    let (first, second) = (first.unwrap(), second.unwrap());
+    let device = first.device().unwrap();
+    assert_eq!(
+        device.record,
+        second.device().unwrap().record,
+        "the second joins the first's base"
+    );
+    assert_eq!(device.block_device, second.device().unwrap().block_device);
+    assert_eq!(kernel.devices.lock().len(), 1, "one device for the chain");
+    let standing = driver.disk_bases().standing();
+    assert_eq!(standing.len(), 1);
+    assert_eq!(standing[0].members(), vec![1, 2]);
+    assert!(driver.shared().standing().is_empty(), "no memory device");
+    assert!(
+        driver.image_devices().standing().is_empty(),
+        "no image device"
+    );
+    assert!(second.descriptor().unwrap().is_some());
+    // A read through the one device; only the founder's flush publishes the record.
+    let backing = served
+        .lock()
+        .get(&device.record.device_id)
+        .cloned()
+        .unwrap();
+    let mut buf = vec![0u8; 4096];
+    backing.read_at(1 << 20, &mut buf).unwrap();
+    first.flush_reads().unwrap();
+    second.flush_reads().unwrap();
+    let record: crate::records::backing::DiskReadRecord = serde_json::from_slice(
+        &std::fs::read(first_records.join(crate::records::backing::ROOT_READS)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(record.runs, vec![[256, 1]]);
+    assert!(
+        !second_records
+            .join(crate::records::backing::ROOT_READS)
+            .exists(),
+        "a member that joined publishes no record"
+    );
+    first.close().unwrap();
+    assert_eq!(kernel.devices.lock().len(), 1, "a member remains");
+    second.close().unwrap();
+    assert!(
+        kernel.devices.lock().is_empty(),
+        "the last member's close deletes the base"
+    );
+    assert!(driver.disk_bases().standing().is_empty());
+    // Another read admission is another base.
+    let (third, _, _) = open_disk(&driver, dir.path(), &spec, 3, None);
+    let mut admitted = spec.clone();
+    admitted.read_admission = Some(serde_json::json!({"reads": 1}));
+    let (fourth, _, _) = open_disk(&driver, dir.path(), &admitted, 4, None);
+    let (third, fourth) = (third.unwrap(), fourth.unwrap());
+    assert_ne!(
+        third.device().unwrap().record.device_id,
+        fourth.device().unwrap().record.device_id
+    );
+    third.close().unwrap();
+    fourth.close().unwrap();
+    assert!(kernel.devices.lock().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_disk_base_ends_every_member_and_the_next_open_founds_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let (text, objects) = crate::testkit::disk_chain(4 << 20, &[]);
+    store_layers(dir.path(), &objects);
+    let kernel = Arc::new(Kernel::default());
+    let (driver, _) = driver(dir.path(), Arc::clone(&kernel));
+    let driver = Arc::new(driver);
+    let mut spec = crate::testkit::root_spec(dir.path(), 1, "i");
+    spec.manifest = text;
+    let (first, first_events, _) = open_disk(&driver, dir.path(), &spec, 1, None);
+    let (second, second_events, _) = open_disk(&driver, dir.path(), &spec, 2, None);
+    let (first, second) = (first.unwrap(), second.unwrap());
+    let failed = first.device().unwrap().record.device_id;
+    kernel.failed.lock().insert(failed);
+    // A member's look at the failed base ends it, and with it every member.
+    let _ = second.device();
+    assert_eq!(
+        first_events.ended().as_deref(),
+        Some(super::shared::DEVICE_FAILED)
+    );
+    assert_eq!(
+        second_events.ended().as_deref(),
+        Some(super::shared::DEVICE_FAILED)
+    );
+    let (third, third_events, _) = open_disk(&driver, dir.path(), &spec, 3, None);
+    let third = third.unwrap();
+    let founded = third.device().unwrap().record.device_id;
+    assert_ne!(founded, failed, "no open joins an ended base");
+    assert!(third_events.ended().is_none());
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while kernel.devices.lock().contains_key(&failed) && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!kernel.devices.lock().contains_key(&failed));
+    first.close().unwrap();
+    second.close().unwrap();
+    third.close().unwrap();
+    assert!(kernel.devices.lock().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replacement_takes_a_disk_base_back_on_its_first_reopen_and_later_reopens_join_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (text, objects) = crate::testkit::disk_chain(4 << 20, &[]);
+    store_layers(dir.path(), &objects);
+    let kernel = Arc::new(Kernel::default());
+    let (driver, _) = driver(dir.path(), Arc::clone(&kernel));
+    let driver = Arc::new(driver);
+    let mut spec = crate::testkit::root_spec(dir.path(), 1, "i");
+    spec.manifest = text;
+    let (first, _, _) = open_disk(&driver, dir.path(), &spec, 1, None);
+    let (second, _, _) = open_disk(&driver, dir.path(), &spec, 2, None);
+    let (first, second) = (first.unwrap(), second.unwrap());
+    let record = first.device().unwrap().record;
+    first.leave();
+    second.leave();
+    assert_eq!(kernel.devices.lock().len(), 1, "a leave keeps the base");
+    kernel.set_state(record.device_id, UBLK_S_DEV_QUIESCED);
+    let (replacement, _) = self::driver(dir.path(), Arc::clone(&kernel));
+    let replacement = Arc::new(replacement);
+    let (taken, _, _) = open_disk(&replacement, dir.path(), &spec, 1, Some(record.clone()));
+    let taken = taken.unwrap();
+    assert_eq!(taken.device().unwrap().record, record, "taken back");
+    assert_eq!(
+        kernel.devices.lock().get(&record.device_id).unwrap().state,
+        UBLK_S_DEV_LIVE
+    );
+    let (joined, _, _) = open_disk(&replacement, dir.path(), &spec, 2, Some(record.clone()));
+    let joined = joined.unwrap();
+    assert_eq!(joined.device().unwrap().record, record, "joined");
+    assert_eq!(replacement.disk_bases().standing()[0].members(), vec![1, 2]);
+    assert_eq!(kernel.devices.lock().len(), 1);
+    taken.close().unwrap();
+    joined.close().unwrap();
+    assert!(kernel.devices.lock().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_open_whose_base_another_open_founds_is_told_so_and_opens_once_it_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let (text, objects) = crate::testkit::disk_chain(4 << 20, &[]);
+    store_layers(dir.path(), &objects);
+    let kernel = Arc::new(Kernel::default());
+    let (driver, _) = driver(dir.path(), Arc::clone(&kernel));
+    let driver = Arc::new(driver);
+    let mut spec = crate::testkit::root_spec(dir.path(), 1, "i");
+    spec.manifest = text;
+    let key = super::disks::disk_key(&spec.manifest, None, driver.settings.disk);
+    // Another open founds the base and has not ended.
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let founding = {
+        let (driver, key) = (Arc::clone(&driver), key.clone());
+        let records = dir.path().join("founder");
+        std::fs::create_dir_all(&records).unwrap();
+        let ctx = member(&records, None, 9);
+        std::thread::spawn(move || {
+            let member = super::shared::Member {
+                backing: 9,
+                records: ctx.records.clone(),
+                events: ctx.events.clone(),
+                liveness: Arc::clone(&ctx.liveness),
+                place: ctx.place.clone(),
+            };
+            driver
+                .disk_bases()
+                .found_or_join(&key, member, None, || {
+                    released.recv().unwrap();
+                    Err(RemoteError::refused("the founding gave up", true))
+                })
+                .map(drop)
+        })
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !driver.disk_bases().founding(&key) {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let (told, _, _) = open_disk(&driver, dir.path(), &spec, 1, None);
+    assert!(
+        matches!(told, Err(RemoteError::FoundingElsewhere { .. })),
+        "{told:?}"
+    );
+    assert!(kernel.devices.lock().is_empty(), "it opened nothing");
+    release.send(()).unwrap();
+    assert!(founding.join().unwrap().is_err());
+    // With the founding ended, the open founds the base itself.
+    let (opened, _, _) = open_disk(&driver, dir.path(), &spec, 1, None);
+    let opened = opened.unwrap();
+    assert_eq!(kernel.devices.lock().len(), 1);
+    opened.close().unwrap();
 }

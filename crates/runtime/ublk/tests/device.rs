@@ -10,7 +10,7 @@ fn a_device_serves_its_backing_and_goes_away() {
 
     use agentrun_ublk::{
         BackendSlot, ControlCommands, ControlThread, DeviceMark, DeviceShape, DeviceTurns,
-        DiskShape, QueueThread, ServedDevice, SourceBacking, SystemClock, add_device,
+        DiskShape, QueueThread, ReadPool, ServedDevice, SourceBacking, SystemClock, add_device,
     };
     use agentrun_ublk_sys::abi::{
         UBLK_F_CMD_IOCTL_ENCODE, UBLK_F_NO_AUTO_PART_SCAN, UBLK_F_USER_COPY,
@@ -60,8 +60,8 @@ fn a_device_serves_its_backing_and_goes_away() {
         bytes.clone(),
     ))));
     let rings = vec![
-        QueueThread::spawn("ublk-ring-0".to_owned()).unwrap(),
-        QueueThread::spawn("ublk-ring-1".to_owned()).unwrap(),
+        QueueThread::spawn("ublk-ring-0".to_owned(), ReadPool::start(4).unwrap()).unwrap(),
+        QueueThread::spawn("ublk-ring-1".to_owned(), ReadPool::start(4).unwrap()).unwrap(),
     ];
     let turns = DeviceTurns::new();
     let (device, _) = ServedDevice::bring_up(
@@ -102,7 +102,7 @@ fn a_writable_device_carries_a_filesystem() {
     use agentrun_error::BoxError;
     use agentrun_ublk::{
         BackendSlot, BlockBacking, ControlCommands, ControlThread, DeviceMark, DeviceShape,
-        DeviceTurns, DiskShape, QueueThread, ServedDevice, SystemClock, add_device,
+        DeviceTurns, DiskShape, QueueThread, ReadPool, ServedDevice, SystemClock, add_device,
     };
     use agentrun_ublk_sys::abi::{
         UBLK_F_CMD_IOCTL_ENCODE, UBLK_F_NO_AUTO_PART_SCAN, UBLK_F_USER_COPY,
@@ -178,8 +178,8 @@ fn a_writable_device_carries_a_filesystem() {
         &disk_bytes,
     )))));
     let rings = vec![
-        QueueThread::spawn("ublk-ring-0".to_owned()).unwrap(),
-        QueueThread::spawn("ublk-ring-1".to_owned()).unwrap(),
+        QueueThread::spawn("ublk-ring-0".to_owned(), ReadPool::start(4).unwrap()).unwrap(),
+        QueueThread::spawn("ublk-ring-1".to_owned(), ReadPool::start(4).unwrap()).unwrap(),
     ];
     let turns = DeviceTurns::new();
     let (device, _) = ServedDevice::bring_up(
@@ -257,7 +257,7 @@ fn a_device_whose_consumer_is_gone_is_taken_down_at_once_and_an_open_one_waits()
 
     use agentrun_ublk::{
         BackendSlot, ControlCommands, ControlThread, DeviceMark, DeviceShape, DeviceTurns,
-        DiskShape, QueueThread, ServedDevice, SourceBacking, SystemClock, add_device,
+        DiskShape, QueueThread, ReadPool, ServedDevice, SourceBacking, SystemClock, add_device,
     };
     use agentrun_ublk_sys::abi::{
         UBLK_F_CMD_IOCTL_ENCODE, UBLK_F_NO_AUTO_PART_SCAN, UBLK_F_USER_COPY,
@@ -304,8 +304,8 @@ fn a_device_whose_consumer_is_gone_is_taken_down_at_once_and_an_open_one_waits()
         discard: false,
     };
     let rings = vec![
-        QueueThread::spawn("ublk-ring-0".to_owned()).unwrap(),
-        QueueThread::spawn("ublk-ring-1".to_owned()).unwrap(),
+        QueueThread::spawn("ublk-ring-0".to_owned(), ReadPool::start(4).unwrap()).unwrap(),
+        QueueThread::spawn("ublk-ring-1".to_owned(), ReadPool::start(4).unwrap()).unwrap(),
     ];
     let turns = DeviceTurns::new();
     let bring_up = || {

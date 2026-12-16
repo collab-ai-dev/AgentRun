@@ -24,6 +24,15 @@ pub enum RemoteError {
         location: Location,
     },
 
+    #[snafu(display("another open founds device {key} now"))]
+    FoundingElsewhere {
+        key: String,
+        /// The founding's end, which the open waits on before it opens again.
+        wait: crate::driver::shared::FoundingWait,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("{what} is not supported here"))]
     Unsupported {
         what: String,
@@ -196,6 +205,7 @@ impl RemoteError {
             RemoteError::Refused { retryable, .. } | RemoteError::Peer { retryable, .. } => {
                 *retryable
             }
+            RemoteError::FoundingElsewhere { .. } => true,
             RemoteError::Unsupported { .. }
             | RemoteError::Json { .. }
             | RemoteError::Frame { .. }
@@ -245,7 +255,9 @@ impl ErrorExt for RemoteError {
             | RemoteError::Decode { .. }
             | RemoteError::Protocol { .. }
             | RemoteError::PeerRefused { .. } => StatusCode::Internal(InternalCode::WireMismatch),
-            RemoteError::Start { .. } => StatusCode::Internal(InternalCode::RemoteUnavailable),
+            RemoteError::Start { .. } | RemoteError::FoundingElsewhere { .. } => {
+                StatusCode::Internal(InternalCode::RemoteUnavailable)
+            }
             RemoteError::Io { .. }
             | RemoteError::Socket { .. }
             | RemoteError::Tls { .. }

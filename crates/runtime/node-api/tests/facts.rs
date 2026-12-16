@@ -15,7 +15,7 @@ use agentrun_fact_wire::{FactConsumer, FactEvent, RosterOutcome};
 use agentrun_identity::{NodeId, OperationId, SemanticDigest, Uuid};
 use agentrun_node::Mutation;
 use agentrun_scheduling::NodeKey;
-use support::{CONTROL, TestNode};
+use support::{ADMIN, CONTROL, TestNode, call};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Code, Request, Streaming};
@@ -267,6 +267,29 @@ async fn a_drain_reaches_the_host_section() {
         stream.consumer.state().host().unwrap().drain_progress,
         agentrun_fact_wire::DrainProgress::Empty
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_drain_held_or_ended_is_reported_at_once_not_at_the_next_beat() {
+    // A beat a minute away: only a report at once carries the drain within the bound.
+    let node = TestNode::build(|_, api| api.beat_interval = Duration::from_secs(60), true);
+    let mut stream = opened(&node).await;
+    let router = node.router();
+    for hold in [true, false] {
+        let method = if hold { "POST" } else { "DELETE" };
+        let answer = call(&router, method, "/v1/drain", Some(ADMIN), &[], None).await;
+        assert_eq!(answer.status, http::StatusCode::OK);
+        tokio::time::timeout(Duration::from_millis(1_500), async {
+            loop {
+                stream.state().await;
+                if stream.consumer.state().host().unwrap().draining == hold {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the drain's change is reported within 1.5 s");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

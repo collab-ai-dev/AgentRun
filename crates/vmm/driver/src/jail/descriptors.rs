@@ -58,6 +58,12 @@ impl DescriptorPlan {
     /// Plans a spawn that gives one descriptor per leased slot, in order. More than 32 are
     /// refused before any process exists, and so is a limit that would not cover one.
     pub fn new(slots: &[i32], max_sandbox_connections: u64) -> Result<Self> {
+        DescriptorPlan::with_nofile(slots, nofile_limit(max_sandbox_connections))
+    }
+
+    /// Plans a spawn that gives one descriptor per leased slot under the limit `nofile`. A spawn
+    /// that gives none keeps only the block, to the shared `/dev/null`.
+    pub fn with_nofile(slots: &[i32], nofile: u64) -> Result<Self> {
         if slots.len() > MAX_GIVEN {
             return Err(DriverError::unsupported(
                 "the VMM's spawn",
@@ -70,7 +76,6 @@ impl DescriptorPlan {
                 "a descriptor is not in a slot of the spawn block",
             ));
         }
-        let nofile = nofile_limit(max_sandbox_connections);
         let moves: Vec<(i32, i32)> = slots
             .iter()
             .zip(CHILD_FIRST_FD..)

@@ -4,14 +4,6 @@ use super::*;
 
 use HostCapability as C;
 
-fn runtime() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .enable_all()
-        .build()
-        .unwrap()
-}
-
 /// A binary that exits at once: every proof it is asked fails.
 fn exiting_binary(dir: &Path) -> std::path::PathBuf {
     let path = dir.join("fc");
@@ -90,7 +82,6 @@ fn every_start_proof_decides_a_capability_of_the_control_process_whose_answer_is
 #[test]
 fn only_the_proofs_asked_run_and_each_answers_its_capabilities() {
     let dir = tempfile::tempdir().unwrap();
-    let runtime = runtime();
     let binary = exiting_binary(dir.path());
     let proofs_dir = dir.path().join("p");
     let inputs = ProofInputs {
@@ -98,7 +89,6 @@ fn only_the_proofs_asked_run_and_each_answers_its_capabilities() {
         kernel: None,
         tools: None,
         dir: &proofs_dir,
-        runtime: runtime.handle(),
         tap_queue: None,
     };
     let off = [
@@ -146,7 +136,6 @@ fn only_the_proofs_asked_run_and_each_answers_its_capabilities() {
 #[test]
 fn an_absent_kernel_precondition_answers_without_the_proof() {
     let dir = tempfile::tempdir().unwrap();
-    let runtime = runtime();
     let binary = exiting_binary(dir.path());
     let kernel = dir.path().join("vmlinux");
     fs::write(&kernel, b"kernel").unwrap();
@@ -156,7 +145,6 @@ fn an_absent_kernel_precondition_answers_without_the_proof() {
         kernel: Some(&kernel),
         tools: None,
         dir: &proofs_dir,
-        runtime: runtime.handle(),
         tap_queue: None,
     };
     let precondition = |capability: HostCapability| {
@@ -180,7 +168,6 @@ fn an_absent_kernel_precondition_answers_without_the_proof() {
 #[test]
 fn an_answer_that_held_is_kept_for_the_same_files_and_proved_again_for_others() {
     let dir = tempfile::tempdir().unwrap();
-    let runtime = runtime();
     let binary = exiting_binary(dir.path());
     let kernel = dir.path().join("vmlinux");
     let tools = dir.path().join("tools.erofs");
@@ -192,7 +179,6 @@ fn an_answer_that_held_is_kept_for_the_same_files_and_proved_again_for_others() 
         kernel: Some(&kernel),
         tools: Some(&tools),
         dir: &proofs_dir,
-        runtime: runtime.handle(),
         tap_queue: None,
     };
     // A proof that boots a guest keys its answer by the kernel and the tools drive too.
@@ -256,7 +242,6 @@ fn an_answer_that_held_is_kept_for_the_same_files_and_proved_again_for_others() 
 #[test]
 fn the_tap_queue_proof_needs_a_queue_and_fails_on_a_queue_that_cannot_be_made() {
     let dir = tempfile::tempdir().unwrap();
-    let runtime = runtime();
     let binary = exiting_binary(dir.path());
     let kernel = dir.path().join("vmlinux");
     fs::write(&kernel, b"kernel").unwrap();
@@ -268,7 +253,6 @@ fn the_tap_queue_proof_needs_a_queue_and_fails_on_a_queue_that_cannot_be_made() 
             kernel,
             tools: None,
             dir: &proofs_dir,
-            runtime: runtime.handle(),
             tap_queue,
         };
         let answers = prove(&inputs, &wanted, &present);

@@ -7,6 +7,7 @@
 //! devices and the pager on Linux, fakes in tests.
 
 pub mod liveness;
+pub mod pool;
 mod table;
 
 use std::fmt;
@@ -22,6 +23,7 @@ use crate::records::RecordDir;
 use crate::records::backing::{DeviceRecord, MemoryBackingSpec, RootfsBackingSpec};
 
 pub use liveness::{LIVENESS_INTERVAL, Liveness};
+pub use pool::{BLOCK_FILE_PLACES, BlockFilePool, FOUNDING_PLACES, IDLE_END, OpenPlace};
 pub use table::{Backings, BackingsSettings, CLOSE_WAIT, Opened, OpenedKind, Recovered};
 
 /// What a backing serves.
@@ -183,6 +185,8 @@ pub struct OpenContext {
     /// The device an earlier process served each of its lower images on, in attach order: a
     /// replacement joins each, or takes it back.
     pub lowers: Vec<DeviceRecord>,
+    /// The block-file place the open holds, which a founding of a shared device trades.
+    pub place: pool::OpenPlace,
 }
 
 /// A backing being served.

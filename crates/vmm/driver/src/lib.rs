@@ -19,7 +19,7 @@
 //! - [`read_ahead`]: the gated read-ahead of a flat memory image's first reads.
 //! - [`timeouts`], [`vmm_log`], [`spawn`]: request bounds, the VMM log, the spawn wait.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 pub mod boot_line;
 pub mod cpu_template;
@@ -34,6 +34,7 @@ pub mod pool;
 pub mod pool_metrics;
 pub mod proofs;
 pub mod read_ahead;
+pub mod slot_source;
 pub mod spawn;
 pub mod steps;
 pub mod timeouts;
@@ -54,4 +55,5 @@ pub use endpoint::{
 };
 pub use error::{DriverError, Result};
 pub use exit::{ExitSignal, ExitStatus, ExitWatch};
+pub use slot_source::{PooledSlot, SlotSource};
 pub use steps::{StartStep, StartSteps, StepLaps};

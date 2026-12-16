@@ -5,7 +5,7 @@
 //! then reads a page at a time instead of around each fault. Each such VMM is told `normal` 30 s
 //! after its guest answered, one VMM every 10 ms in answer order. A VMM that cannot be told keeps
 //! `random` for its life and is counted. A threshold of 0 turns the advice off; a memory a device
-//! serves takes none.
+//! serves takes none, nor does a layered memory with a device under it.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, Ordering};

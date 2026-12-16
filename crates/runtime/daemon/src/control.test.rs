@@ -12,7 +12,7 @@ use agentrun_vmm_simulated::SimBackend;
 
 use super::{
     ControlProcess, confined_work, cpu_catalog, descriptor_need, host_boot, load,
-    protection_mismatches, read_protection,
+    protection_mismatches, read_protection, spawn_threads,
 };
 use crate::backend::BackendKind;
 use crate::systemd::{Manager, Notifier, NotifyAddress};
@@ -142,10 +142,27 @@ fn the_descriptor_need_grows_with_the_sandboxes_and_the_threads() {
     let ceiling = super::sellable(&configuration, BackendKind::Simulated, dir.path()).unwrap();
     let settings =
         agentrun_node::EngineSettings::from_control(&configuration.control(), 8, ceiling).unwrap();
-    let base = descriptor_need(&configuration, &settings);
+    let base = descriptor_need(&configuration, &settings.lanes);
     configuration.node.max_sandboxes += 10;
-    assert_eq!(descriptor_need(&configuration, &settings), base + 80);
+    assert_eq!(descriptor_need(&configuration, &settings.lanes), base + 80);
     assert!(base > 4_096);
+}
+
+#[test]
+fn the_spawn_block_serves_every_thread_that_may_spawn_and_the_need_counts_its_slots() {
+    let mut configuration = NodeConfiguration::default();
+    // The lanes resolved as the engine resolves them: the starts lane is one place a CPU.
+    let lanes = agentrun_node::LaneBounds::of(&configuration.node, 64);
+    assert_eq!(lanes.starts, 64);
+    let threads = spawn_threads(&configuration, &lanes);
+    let refill = configuration.pool.refill_concurrency as usize;
+    assert_eq!(threads, lanes.total() + 51 + refill);
+    // Far more than the one thread `starts.max(1)` gave a default node.
+    assert!(threads > 100, "{threads}");
+    let base = descriptor_need(&configuration, &lanes);
+    configuration.pool.refill_concurrency += 4;
+    assert_eq!(spawn_threads(&configuration, &lanes), threads + 4);
+    assert_eq!(descriptor_need(&configuration, &lanes), base + 8);
 }
 
 #[test]
@@ -308,19 +325,30 @@ async fn a_fresh_control_listener_goes_to_the_descriptor_store_and_a_kept_one_is
     .unwrap();
     assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
 
-    // A kept listener of another address is let go and the configured one bound.
-    let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let wanted = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let wanted_address = wanted.local_addr().unwrap();
-    drop(wanted);
-    let bound = super::control_listener(
-        Some(other),
-        wanted_address,
-        agentrun_node_config::Transport::LoopbackCleartext,
-        None,
-        &manager,
-    )
-    .unwrap();
+    // A kept listener of another address is let go and the configured one bound. The port is
+    // chosen by binding it and letting it go: a test beside this one may take it in between,
+    // so another freed port is tried then, eight times at most.
+    let mut tries = 0;
+    let (bound, wanted_address) = loop {
+        tries += 1;
+        let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let wanted = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let wanted_address = wanted.local_addr().unwrap();
+        drop(wanted);
+        match super::control_listener(
+            Some(other),
+            wanted_address,
+            agentrun_node_config::Transport::LoopbackCleartext,
+            None,
+            &manager,
+        ) {
+            Ok(bound) => break (bound, wanted_address),
+            Err(error) if tries < 8 => {
+                eprintln!("the freed port {wanted_address} was taken: {error}");
+            }
+            Err(error) => panic!("no freed port could be bound in {tries} tries: {error}"),
+        }
+    };
     assert_eq!(bound.local_addr(), wanted_address);
 }
 
@@ -464,4 +492,150 @@ fn publications_and_toolkit_builds_run_where_the_node_was_launched_by_absolute_p
     // A relative program, or none: no confined work.
     assert!(confined_work(&configuration, Some("agentrun".into())).is_none());
     assert!(confined_work(&configuration, None).is_none());
+}
+
+/// Three directories on two disks: `a` and `c` on one filesystem, `b` on another.
+fn three_disks(dir: &std::path::Path) -> Option<super::Filesystem> {
+    let name = dir.file_name()?.to_str()?;
+    match name {
+        "a" | "c" => Some(super::Filesystem {
+            device: 0x0801,
+            size_mib: 3_604_225,
+        }),
+        "b" => Some(super::Filesystem {
+            device: 0x0811,
+            size_mib: 3_604_225,
+        }),
+        _ => None,
+    }
+}
+
+#[test]
+fn a_node_of_two_data_disks_sells_the_disk_of_both() {
+    use std::path::PathBuf;
+    let mut configuration = NodeConfiguration::default();
+    // No CPU is reserved or requested, so a host of any size sells.
+    configuration.capacity.cpu.reserved = 0;
+    let components = &mut configuration.capacity.components;
+    components.control.cpu_millicores = 0;
+    components.remote.cpu_millicores = 0;
+    components.network.cpu_millicores = 0;
+    let one = [PathBuf::from("/data/a")];
+    let two = [PathBuf::from("/data/a"), PathBuf::from("/data/b")];
+    // The third directory lies on the first's filesystem: counted once.
+    let three = [
+        PathBuf::from("/data/a"),
+        PathBuf::from("/data/b"),
+        PathBuf::from("/data/c"),
+    ];
+    let volumes = super::guest_volumes(&configuration, &three, &three_disks);
+    assert_eq!(
+        volumes,
+        vec![agentrun_launch::GuestVolume::default_mixed(3_604_225); 2]
+    );
+    let disk = |dirs: &[PathBuf]| {
+        super::derive_sellable_over(&configuration, BackendKind::Simulated, dirs, &three_disks)
+            .unwrap()
+            .ceiling()
+            .disk_mib()
+    };
+    assert!(disk(&one) > 0);
+    assert_eq!(disk(&two), disk(&three), "a filesystem is sold once");
+    // Twice the disk, less the one node reserve counted once.
+    assert!(
+        disk(&two) > disk(&one) * 2 - disk(&one) / 100,
+        "{} {}",
+        disk(&two),
+        disk(&one)
+    );
+}
+
+#[test]
+fn a_guest_volume_takes_the_role_its_longest_mount_names() {
+    use agentrun_node_config::{VolumeRole, VolumeSettings};
+    use std::path::PathBuf;
+    let mut configuration = NodeConfiguration::default();
+    configuration.capacity.disk.volumes = vec![
+        VolumeSettings {
+            mount: PathBuf::from("/data"),
+            role: VolumeRole::Mixed,
+            reserve_mib: Some(1_024),
+        },
+        VolumeSettings {
+            mount: PathBuf::from("/data/b"),
+            role: VolumeRole::Sellable,
+            reserve_mib: None,
+        },
+    ];
+    let dirs = [PathBuf::from("/data/a"), PathBuf::from("/data/b")];
+    let volumes = super::guest_volumes(&configuration, &dirs, &three_disks);
+    assert_eq!(
+        volumes.iter().map(|volume| volume.role).collect::<Vec<_>>(),
+        [
+            agentrun_launch::VolumeRole::Mixed { reserve_mib: 1_024 },
+            agentrun_launch::VolumeRole::Sellable,
+        ]
+    );
+    // A directory whose filesystem cannot be read is left out.
+    assert!(
+        super::guest_volumes(&configuration, &[PathBuf::from("/data/x")], &three_disks).is_empty()
+    );
+}
+
+#[test]
+fn a_uefi_node_s_kit_boots_its_system_s_agent_disk_and_reads_no_kernel() {
+    use sha2::Digest as _;
+    // The Windows agent disk's GUIDs, as the wire fixes them.
+    const DISK_GUID: &str = "4e5b0495-0000-4000-8000-000000000101";
+    const PARTITION_GUID: &str = "4e5b0495-0000-4000-8000-000000000102";
+    let dir = tempfile::tempdir().unwrap();
+    let mut configuration = agentrun_node_config::NodeConfiguration::default();
+    configuration.vmm.backend = Some(agentrun_node_config::Backend::CloudHv);
+    configuration.vmm.cloud_hv.runtime.platform.os = agentrun_node_config::GuestOs::Windows;
+    configuration.vmm.cloud_hv.runtime.platform.architecture = Some("x86_64".into());
+    configuration.vmm.cloud_hv.runtime.boot = agentrun_node_config::BootSettings {
+        kind: "uefi".into(),
+        firmware: Some(agentrun_node_config::FirmwareSettings {
+            sha256: "1".repeat(64),
+            size_bytes: 4 << 20,
+        }),
+        firmware_state: None,
+        disk: Some(agentrun_node_config::SectorSettings {
+            logical_sector_bytes: 512,
+            physical_sector_bytes: 512,
+        }),
+        vm_shape: None,
+    };
+    // A kernel whose attestation would fail is never read.
+    let kernel = dir.path().join("vmlinux");
+    std::fs::write(&kernel, b"kernel").unwrap();
+    std::fs::write(dir.path().join("vmlinux.manifest"), "schema_version=9\n").unwrap();
+    configuration.vmm.cloud_hv.kernel = Some(kernel);
+    let disk = dir.path().join("agent.img");
+    let bytes = vec![4u8; 4096];
+    std::fs::write(&disk, &bytes).unwrap();
+    let digest: String = sha2::Sha256::digest(&bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let other = "a".repeat(64);
+    std::fs::write(
+        dir.path().join("agent.img.manifest"),
+        format!(
+            "format=agent-disk-fat32\nguest_os=windows\nvolume_label=ARAGENT\ndisk_guid={}\n\
+             partition_guid={}\ndisk_sha256={digest}\nagent_sha256={other}\n\
+             helper_sha256={other}\nagent_wire_version=1.3\n",
+            DISK_GUID, PARTITION_GUID
+        ),
+    )
+    .unwrap();
+    configuration.vmm.tools_drive = Some(disk);
+    let kit = super::guest_kit(&configuration, crate::backend::BackendKind::CloudHypervisor)
+        .unwrap()
+        .unwrap();
+    assert_eq!(kit.runtime.os, agentrun_vmm_ir::GuestOs::Windows);
+    assert_eq!(kit.runtime.boot, agentrun_vmm_ir::GuestBoot::Uefi);
+    assert_eq!(kit.kernel, None);
+    assert_eq!(kit.switcher_revision, None);
+    assert_eq!(kit.tools.image.size_bytes, 4096);
 }

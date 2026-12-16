@@ -10,14 +10,13 @@ use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Instant;
 
 use agentrun_artifact_format::ObjectName;
 use agentrun_identity::CopyId;
 use agentrun_singleflight::FlightGroup;
 use ahash::AHashMap;
-use parking_lot::Mutex;
 
 use crate::cache::ABSENT_MEMORY;
 use crate::object::ObjectRef;
@@ -27,6 +26,12 @@ pub trait CompleteObjects: Send + Sync + fmt::Debug {
     /// Fills `buf` from `offset` of `object` if the store holds it whole; `false` when it does
     /// not.
     fn read(&self, object: &ObjectRef, offset: u64, buf: &mut [u8]) -> io::Result<bool>;
+
+    /// Whether the store holds `object` whole: no byte is read.
+    fn holds(&self, object: &ObjectRef) -> bool {
+        let _ = object;
+        false
+    }
 }
 
 /// How a directory names its objects.
@@ -53,7 +58,8 @@ type FileKey = (ObjectName, u64, Option<CopyId>);
 pub struct CompleteDirectory {
     root: PathBuf,
     naming: Naming,
-    open: Mutex<AHashMap<FileKey, Slot>>,
+    /// Every read takes it shared; only an open or a close writes.
+    open: RwLock<AHashMap<FileKey, Slot>>,
     /// Concurrent first reads of one object open its file once.
     opening: FlightGroup<FileKey, Result<Option<Arc<File>>, io::ErrorKind>>,
 }
@@ -64,7 +70,7 @@ impl CompleteDirectory {
         CompleteDirectory {
             root: root.to_path_buf(),
             naming,
-            open: Mutex::new(AHashMap::new()),
+            open: RwLock::new(AHashMap::new()),
             opening: FlightGroup::new(),
         }
     }
@@ -86,12 +92,21 @@ impl CompleteDirectory {
 
     /// Lets every descriptor go (a broker retired).
     pub fn close_all(&self) {
-        self.open.lock().clear();
+        self.write_open().clear();
+    }
+
+    fn write_open(&self) -> std::sync::RwLockWriteGuard<'_, AHashMap<FileKey, Slot>> {
+        self.open.write().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn file(&self, object: &ObjectRef) -> io::Result<Option<Arc<File>>> {
         let key = (object.name, object.size, object.copy);
-        match self.open.lock().get(&key) {
+        match self
+            .open
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+        {
             Some(Slot::Open(file)) => return Ok(Some(Arc::clone(file))),
             Some(Slot::Absent(at)) if at.elapsed() < ABSENT_MEMORY => return Ok(None),
             _ => {}
@@ -108,18 +123,18 @@ impl CompleteDirectory {
         let file = match File::open(&path) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                self.open.lock().insert(key, Slot::Absent(Instant::now()));
+                self.write_open().insert(key, Slot::Absent(Instant::now()));
                 return Ok(None);
             }
             Err(error) => return Err(error),
         };
         let meta = file.metadata()?;
         if !meta.is_file() || meta.len() != object.size {
-            self.open.lock().insert(key, Slot::Absent(Instant::now()));
+            self.write_open().insert(key, Slot::Absent(Instant::now()));
             return Ok(None);
         }
         let file = Arc::new(file);
-        self.open.lock().insert(key, Slot::Open(Arc::clone(&file)));
+        self.write_open().insert(key, Slot::Open(Arc::clone(&file)));
         Ok(Some(file))
     }
 }
@@ -131,6 +146,10 @@ impl CompleteObjects for CompleteDirectory {
         };
         file.read_exact_at(buf, offset)?;
         Ok(true)
+    }
+
+    fn holds(&self, object: &ObjectRef) -> bool {
+        self.file(object).is_ok_and(|file| file.is_some())
     }
 }
 

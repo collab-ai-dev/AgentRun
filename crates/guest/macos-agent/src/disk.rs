@@ -7,8 +7,7 @@
 //! protective MBR, the primary and backup GPT headers and entry arrays with their CRCs, and a
 //! FAT32 volume of 512-byte clusters whose root holds the volume label and each file under its
 //! long name, its clusters contiguous. [`attestation`] writes the disk's manifest. The layout is
-//! the Windows agent disk's, under the macOS GUIDs: the two agents share no crate that could hold
-//! it.
+//! the Windows agent disk's, under the macOS GUIDs, which the wire names beside the Windows ones.
 
 use std::fmt::Write as _;
 
@@ -25,16 +24,16 @@ pub const DISK_BYTES: usize = 64 << 20;
 pub const SECTOR_BYTES: usize = 512;
 
 /// The disk GUID of a macOS agent disk.
-pub const DISK_GUID: &str = "4e5b0495-0000-4000-8000-000000000201";
+pub const DISK_GUID: &str = agentrun_guest_wire::attestation::MACOS_AGENT_DISK.disk_guid;
 
 /// The partition GUID of a macOS agent disk.
-pub const PARTITION_GUID: &str = "4e5b0495-0000-4000-8000-000000000202";
+pub const PARTITION_GUID: &str = agentrun_guest_wire::attestation::MACOS_AGENT_DISK.partition_guid;
 
 /// The GPT type of a basic data partition (`0700`).
 pub const BASIC_DATA_TYPE: &str = "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7";
 
 /// The FAT32 volume's label.
-pub const VOLUME_LABEL: &str = "ARAGENT";
+pub const VOLUME_LABEL: &str = agentrun_guest_wire::attestation::AGENT_DISK_LABEL;
 
 /// The first sector of the partition: 1 MiB in.
 pub const PARTITION_FIRST_LBA: u64 = 2048;

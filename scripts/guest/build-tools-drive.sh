@@ -11,7 +11,9 @@
 #   /agentrun/bin/busybox               and its links sh mount umount mkdir rmdir pivot_root cat rm ln
 #   /agentrun/bin/agentrun-agent        the static musl agent, `guest-agent` profile
 #   /agentrun/bin/bwrap                 static bubblewrap with the capability shim (optional)
-#   /agentrun/bin/{envd,sentry,sentry-oci}   where given
+#   /agentrun/bin/envd                  the SDK daemon, where given
+#   /agentrun/bin/agentrun-sentry       the sentry, where given: the name the agent looks for
+#   /agentrun/bin/agentrun-sentry-oci   the OCI runtime, which finds the sentry beside itself
 #   /dev /proc /sys /mnt/root /mnt/disk /mnt/lower   empty mount points
 #
 # Checks: every binary is a static ELF of the architecture (an INTERP header refuses the build);
@@ -177,8 +179,8 @@ done
 install -m 0755 "$agent" "$stage/agentrun/bin/agentrun-agent"
 [ -z "$bwrap" ] || install -m 0755 "$bwrap" "$stage/agentrun/bin/bwrap"
 [ -z "$envd" ] || install -m 0755 "$envd" "$stage/agentrun/bin/envd"
-[ -z "$sentry" ] || install -m 0755 "$sentry" "$stage/agentrun/bin/sentry"
-[ -z "$sentry_oci" ] || install -m 0755 "$sentry_oci" "$stage/agentrun/bin/sentry-oci"
+[ -z "$sentry" ] || install -m 0755 "$sentry" "$stage/agentrun/bin/agentrun-sentry"
+[ -z "$sentry_oci" ] || install -m 0755 "$sentry_oci" "$stage/agentrun/bin/agentrun-sentry-oci"
 find "$stage" -type d -exec chmod 0755 {} +
 
 # The image.

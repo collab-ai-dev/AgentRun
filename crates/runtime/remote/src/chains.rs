@@ -1,11 +1,18 @@
 //! Chains opened for serving: a memory chain's generations (bitmaps, frame indexes and data
 //! readers) and a disk chain's layers, each object read through a byte source its caller
 //! chooses (a broker for a served backing, complete local objects for a flatten).
+//!
+//! A founding opens its chain in one ask: a memory chain's bitmaps and frame indexes, and a
+//! disk chain's bootstrap, are read together rather than one after another, each a round trip
+//! a first guest would pay ([`open_memory_with`], [`open_disk_kept_with`]).
 
 use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
 
 use agentrun_artifact_format::{
-    DiskChainDocument, GenerationBitmap, GenerationData, MemoryChainDocument,
+    DiskChainDocument, GenerationBitmap, GenerationData, MemoryChainDocument, ObjectName,
 };
 use agentrun_error::BoxError;
 use agentrun_layer_codec::{ByteSource, ChainReader, ReadScratch};
@@ -45,33 +52,73 @@ pub fn read_whole<S: ByteSource>(source: &S) -> Result<Vec<u8>> {
 }
 
 /// Opens the memory chain whose canonical document is `text`, reading its objects through the
-/// sources `source` makes.
+/// sources `source` makes, one after another.
 pub fn open_memory<S: ByteSource>(
     text: &str,
+    source: impl Fn(ObjectRef) -> S,
+) -> Result<OpenedMemory<S>> {
+    open_memory_with(
+        text,
+        |objects| {
+            objects
+                .iter()
+                .map(|object| read_whole(&source(*object)))
+                .collect()
+        },
+        &source,
+    )
+}
+
+/// Opens the memory chain whose canonical document is `text`: every generation's owned bitmap,
+/// zero bitmap and frame index read in one ask of `fetch`, which answers each object's bytes
+/// whole in the order asked; its data objects read through the sources `source` makes.
+pub fn open_memory_with<S: ByteSource>(
+    text: &str,
+    fetch: impl FnOnce(&[ObjectRef]) -> Result<Vec<Vec<u8>>>,
     source: impl Fn(ObjectRef) -> S,
 ) -> Result<OpenedMemory<S>> {
     let frozen = MemoryChainDocument::decode(text.as_bytes()).context(FormatSnafu)?;
     let document = frozen.document().clone();
     let pages = document.total_pages();
+    let mut asked = Vec::with_capacity(document.generations.len() * 3);
+    for generation in &document.generations {
+        asked.push(ObjectRef::new(generation.owned.name, generation.owned.size));
+        asked.push(ObjectRef::new(generation.zero.name, generation.zero.size));
+        if let GenerationData::Zfile { index, .. } = &generation.data {
+            asked.push(ObjectRef::new(index.name, index.size));
+        }
+    }
+    if let Some(object) = asked.iter().find(|object| object.size > MAX_INDEX_BYTES) {
+        return Err(RemoteError::refused(
+            format!("an index object of {} bytes is over its bound", object.size),
+            false,
+        ));
+    }
+    let answered = fetch(&asked)?;
+    if answered.len() != asked.len()
+        || answered
+            .iter()
+            .zip(&asked)
+            .any(|(bytes, object)| bytes.len() as u64 != object.size)
+    {
+        return Err(RemoteError::refused(
+            "a chain's indexes were answered short",
+            true,
+        ));
+    }
+    let mut answered = answered.into_iter();
+    let mut next = || answered.next().unwrap_or_default();
     let mut bitmaps = Vec::with_capacity(document.generations.len());
     let mut readers = Vec::with_capacity(document.generations.len());
     for generation in &document.generations {
-        let owned = read_whole(&source(ObjectRef::new(
-            generation.owned.name,
-            generation.owned.size,
-        )))?;
-        let zero = read_whole(&source(ObjectRef::new(
-            generation.zero.name,
-            generation.zero.size,
-        )))?;
+        let owned = next();
+        let zero = next();
         bitmaps.push(GenerationPages {
             owned: GenerationBitmap::decode(&owned, pages).context(FormatSnafu)?,
             zero: GenerationBitmap::decode(&zero, pages).context(FormatSnafu)?,
         });
         let index = match &generation.data {
-            GenerationData::Zfile { index, .. } => {
-                Some(read_whole(&source(ObjectRef::new(index.name, index.size)))?)
-            }
+            GenerationData::Zfile { .. } => Some(next()),
             GenerationData::Empty | GenerationData::Raw { .. } => None,
         };
         let fetch = PageFetch::open(generation, index.as_deref()).context(PagerSnafu)?;
@@ -103,6 +150,206 @@ pub fn open_disk<S: ByteSource>(
     Ok((document, reader))
 }
 
+/// Opens the disk chain whose canonical document is `text`, each compressed layer keeping the
+/// blocks it decodes in `cache`; without a cache it opens as [`open_disk`] does.
+pub fn open_disk_kept<S: ByteSource>(
+    text: &str,
+    cache: Option<&std::sync::Arc<dyn agentrun_layer_codec::DecodedBlocks>>,
+    source: impl Fn(ObjectRef) -> S,
+) -> Result<(DiskChainDocument, ChainReader<S>)> {
+    let Some(cache) = cache else {
+        return open_disk(text, source);
+    };
+    let frozen = DiskChainDocument::decode(text.as_bytes()).context(FormatSnafu)?;
+    let document = frozen.document().clone();
+    let sources = document
+        .lowers
+        .iter()
+        .map(|layer| source(ObjectRef::new(layer.name, layer.encoded_size)))
+        .collect();
+    let reader = ChainReader::open_kept(&document, sources, std::sync::Arc::clone(cache))
+        .context(LayerSnafu)?;
+    Ok((document, reader))
+}
+
+/// An extent of an object a chain's open reads: the object, the offset and the length.
+pub type Wanted = (ObjectRef, u64, usize);
+
+/// Opens the disk chain whose canonical document is `text` over its bootstrap held in memory:
+/// the extents the document carries inline, and every other declared extent read in one ask of
+/// `fetch`, which answers each extent's bytes in the order asked. Each compressed layer keeps
+/// the blocks it decodes in `cache` where one is given. The bootstrap is let go once the chain
+/// is open: its reads after go to the sources `source` makes.
+pub fn open_disk_kept_with<S: ByteSource>(
+    text: &str,
+    cache: Option<&Arc<dyn agentrun_layer_codec::DecodedBlocks>>,
+    fetch: impl FnOnce(&[Wanted]) -> Result<Vec<Vec<u8>>>,
+    source: impl Fn(ObjectRef) -> S,
+) -> Result<(DiskChainDocument, ChainReader<Bootstrapped<S>>)> {
+    let frozen = DiskChainDocument::decode(text.as_bytes()).context(FormatSnafu)?;
+    let document = frozen.document().clone();
+    let sizes: HashMap<ObjectName, u64> = document
+        .lowers
+        .iter()
+        .map(|layer| (layer.name, layer.encoded_size))
+        .collect();
+    let mut held: HeldExtents = HashMap::new();
+    let mut asked: Vec<Wanted> = Vec::new();
+    for extent in &document.bootstrap {
+        // An extent of an object no layer names opens nothing.
+        let Some(size) = sizes.get(&extent.object) else {
+            continue;
+        };
+        match &extent.bytes {
+            Some(bytes) => held
+                .entry(extent.object)
+                .or_default()
+                .push((extent.extent.offset, bytes.clone())),
+            None => {
+                let Ok(length) = usize::try_from(extent.extent.length) else {
+                    continue;
+                };
+                asked.push((
+                    ObjectRef::new(extent.object, *size),
+                    extent.extent.offset,
+                    length,
+                ));
+            }
+        }
+    }
+    let answered = fetch(&asked)?;
+    if answered.len() != asked.len() {
+        return Err(RemoteError::refused(
+            "a chain's bootstrap was answered short",
+            true,
+        ));
+    }
+    for ((object, offset, length), bytes) in asked.into_iter().zip(answered) {
+        if bytes.len() != length {
+            return Err(RemoteError::refused(
+                "a chain's bootstrap was answered short",
+                true,
+            ));
+        }
+        held.entry(object.name).or_default().push((offset, bytes));
+    }
+    let bootstrap = Arc::new(HeldBootstrap {
+        let_go: AtomicBool::new(false),
+        extents: RwLock::new(held),
+    });
+    let sources = document
+        .lowers
+        .iter()
+        .map(|layer| Bootstrapped {
+            source: source(ObjectRef::new(layer.name, layer.encoded_size)),
+            object: layer.name,
+            bootstrap: Arc::clone(&bootstrap),
+        })
+        .collect();
+    let opened = match cache {
+        Some(cache) => ChainReader::open_kept(&document, sources, Arc::clone(cache)),
+        None => ChainReader::open(&document, sources),
+    };
+    bootstrap.let_go();
+    let reader = opened.context(LayerSnafu)?;
+    Ok((document, reader))
+}
+
+/// The extents held of each object: each its offset and its bytes.
+type HeldExtents = HashMap<ObjectName, Vec<(u64, Vec<u8>)>>;
+
+/// A disk chain's bootstrap, held while its chain opens.
+#[derive(Debug)]
+pub struct HeldBootstrap {
+    let_go: AtomicBool,
+    extents: RwLock<HeldExtents>,
+}
+
+impl HeldBootstrap {
+    /// Lets the bytes go: every read after goes to its source.
+    fn let_go(&self) {
+        self.let_go.store(true, Ordering::Release);
+        if let Ok(mut extents) = self.extents.write() {
+            extents.clear();
+        }
+    }
+
+    /// Copies the bytes at `offset` of `object` into `buf` where one held extent holds them all.
+    fn read(&self, object: &ObjectName, offset: u64, buf: &mut [u8]) -> bool {
+        if self.let_go.load(Ordering::Acquire) {
+            return false;
+        }
+        let Ok(extents) = self.extents.read() else {
+            return false;
+        };
+        let Some(held) = extents.get(object) else {
+            return false;
+        };
+        let end = offset.saturating_add(buf.len() as u64);
+        for (start, bytes) in held {
+            if offset >= *start && end <= start.saturating_add(bytes.len() as u64) {
+                let from = (offset - start) as usize;
+                buf.copy_from_slice(&bytes[from..from + buf.len()]);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn holds(&self, object: &ObjectName, offset: u64, length: u64) -> bool {
+        if self.let_go.load(Ordering::Acquire) {
+            return false;
+        }
+        let Ok(extents) = self.extents.read() else {
+            return false;
+        };
+        let end = offset.saturating_add(length);
+        extents.get(object).is_some_and(|held| {
+            held.iter()
+                .any(|(start, bytes)| offset >= *start && end <= start + bytes.len() as u64)
+        })
+    }
+}
+
+/// A layer's object read over its chain's held bootstrap: a read inside a held extent is
+/// answered from memory, any other by the source.
+#[derive(Debug)]
+pub struct Bootstrapped<S> {
+    source: S,
+    object: ObjectName,
+    bootstrap: Arc<HeldBootstrap>,
+}
+
+impl<S: ByteSource> ByteSource for Bootstrapped<S> {
+    type Error = S::Error;
+
+    fn len(&self) -> u64 {
+        self.source.len()
+    }
+
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> std::result::Result<(), Self::Error> {
+        if self.bootstrap.read(&self.object, offset, buf) {
+            return Ok(());
+        }
+        self.source.read_exact_at(offset, buf)
+    }
+
+    fn holds(&self, offset: u64, length: u64) -> bool {
+        self.bootstrap.holds(&self.object, offset, length) || self.source.holds(offset, length)
+    }
+
+    fn read_held(&self, offset: u64, buf: &mut [u8]) -> std::result::Result<bool, Self::Error> {
+        if self.bootstrap.read(&self.object, offset, buf) {
+            return Ok(true);
+        }
+        self.source.read_held(offset, buf)
+    }
+
+    fn withdraw(&self, offset: u64, length: u64) -> std::result::Result<(), Self::Error> {
+        self.source.withdraw(offset, length)
+    }
+}
+
 thread_local! {
     static SCRATCH: RefCell<ReadScratch> = RefCell::new(ReadScratch::new());
 }
@@ -129,6 +376,14 @@ impl<S: ByteSource + Send + Sync> agentrun_ublk::BlockBacking for ChainBacking<S
         SCRATCH.with(|scratch| {
             self.reader
                 .read(offset, buf, &mut scratch.borrow_mut())
+                .map_err(BoxError::new)
+        })
+    }
+
+    fn read_now(&self, offset: u64, buf: &mut [u8]) -> std::result::Result<bool, BoxError> {
+        SCRATCH.with(|scratch| {
+            self.reader
+                .read_held(offset, buf, &mut scratch.borrow_mut())
                 .map_err(BoxError::new)
         })
     }

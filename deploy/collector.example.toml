@@ -1,0 +1,33 @@
+# agentrun-collector: the cell's garbage collector of origin objects, every section stated.
+#
+# Every default runs dry: set `mode = "enforce"` once a dry run's candidates are understood.
+# `agentrun-collector --check --config <file>` checks a copy and reads no secret.
+
+# The cell's store.
+store_url = "https://store.cell-a.example.net:2671"
+
+[collector]
+# `dry_run` counts and deletes nothing; `observe` counts unclaimed candidates; `enforce` deletes.
+mode = "dry_run"
+interval_secs = 600
+lease_ttl_secs = 60
+# An object younger than this is never a candidate.
+min_object_age_secs = 86400
+max_candidates = 10000
+call_timeout_secs = 10
+delete_concurrency = 16
+node_concurrency = 16
+
+[metrics]
+listen = "127.0.0.1:2673"
+
+[tls]
+certificate = "/etc/agentrun-cp/tls/collector.crt"
+key = "/etc/agentrun-cp/tls/collector.key"
+ca = "/etc/agentrun-cp/tls/ca.crt"
+
+# The cell's durable origin, as the nodes name it.
+[origin]
+kind = "filesystem"
+id = "cell-a-primary"
+root = "/srv/agentrun-origin"

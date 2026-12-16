@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use super::{Command, DEV_LISTEN, DEV_ROOT, parse};
+use super::{Command, DEV_LISTEN, DEV_ROOT, RemoteAsk, parse};
 
 fn args(text: &str) -> Vec<String> {
     text.split_whitespace().map(str::to_owned).collect()
@@ -129,7 +129,12 @@ fn a_flag_a_form_does_not_take_is_refused() {
         "egress --settings /s --id 0190f3a2-7c4e-7d1a-9a7b-2f1c3d4e5f60 --socket /m",
         "egress --settings /s --socket /m",
         "control --config /c",
-        "remote-ask --socket /s serving",
+        "remote-ask --socket /s",
+        "remote-ask serving",
+        "remote-ask --socket /s stop",
+        "remote-ask --socket /s serving close-backings",
+        "remote-ask --socket /s --config /c serving",
+        "remote-ask --socket /s --socket /t serving",
     ] {
         assert!(parse(args(line)).is_err(), "{line:?} parsed");
     }
@@ -213,4 +218,52 @@ fn the_confined_children_and_the_warm_up_parse() {
     );
     assert!(parse(args("--warm-up-toolkits")).is_err());
     assert!(parse(args(&format!("--warm-up-toolkits --dev --config {node}"))).is_err());
+}
+
+#[test]
+fn each_remote_ask_parses_wherever_its_word_stands() {
+    let socket = "/run/agentrun/remote.sock";
+    for (line, ask) in [
+        (
+            format!("remote-ask --socket {socket} serving"),
+            RemoteAsk::Serving,
+        ),
+        (
+            format!("remote-ask serving --socket {socket}"),
+            RemoteAsk::Serving,
+        ),
+        (
+            format!("remote-ask --socket {socket} close-backings"),
+            RemoteAsk::CloseBackings,
+        ),
+    ] {
+        let command = parse(args(&line)).unwrap();
+        assert_eq!(
+            command,
+            Command::RemoteAsk {
+                socket: path(socket),
+                ask
+            },
+            "{line}"
+        );
+        assert_eq!(command.form(), "remote-ask");
+    }
+    assert_eq!(RemoteAsk::CloseBackings.word(), "close-backings");
+}
+
+#[test]
+fn the_network_process_logs_through_the_lossy_writer_and_each_process_names_itself() {
+    use agentrun_telemetry::LogWriter;
+    let node = "/etc/agentrun/config.toml";
+    let net = parse(args(&format!("net --config {node}"))).unwrap();
+    assert_eq!(net.log_writer(), LogWriter::Lossy);
+    assert_eq!(net.service(), "agentrund-net");
+    let control = parse(args(&format!("--config {node}"))).unwrap();
+    assert_eq!(control.log_writer(), LogWriter::Stderr);
+    assert_eq!(control.service(), "agentrund");
+    let remote = parse(args(&format!("remote --config {node}"))).unwrap();
+    assert_eq!(
+        (remote.log_writer(), remote.service()),
+        (LogWriter::Stderr, "agentrund-remote")
+    );
 }
