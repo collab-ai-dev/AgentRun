@@ -1291,7 +1291,7 @@ async fn holds_answers_from_the_cache_and_a_complete_store_counting_nothing() {
 
 #[tokio::test(start_paused = true)]
 async fn a_held_read_probes_each_class_once_and_declines_what_it_lacks() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::nowait::nowait_tempdir();
     let o = object(52, 8 * K);
     let data = pattern(8 * K as usize, 52);
     let fake = Arc::new(Fake::new(&[(o, &data)]));
@@ -1316,7 +1316,7 @@ async fn a_held_read_probes_each_class_once_and_declines_what_it_lacks() {
 
 #[tokio::test(start_paused = true)]
 async fn a_self_checked_read_of_chunks_known_present_reads_no_record() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::nowait::nowait_tempdir();
     let o = ObjectRef {
         self_checked: true,
         ..object(53, 8 * K)
@@ -1345,7 +1345,7 @@ async fn a_self_checked_read_of_chunks_known_present_reads_no_record() {
 
 #[tokio::test(start_paused = true)]
 async fn a_held_read_that_finds_a_corrupt_chunk_declines_and_clears_nothing() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::nowait::nowait_tempdir();
     let o = object(54, 4 * K);
     let data = pattern(4 * K as usize, 54);
     let fake = Arc::new(Fake::new(&[(o, &data)]));
@@ -1378,7 +1378,7 @@ async fn a_held_read_that_finds_a_corrupt_chunk_declines_and_clears_nothing() {
 
 #[tokio::test(start_paused = true)]
 async fn a_held_read_of_an_entry_not_open_declines_and_opens_nothing() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::nowait::nowait_tempdir();
     let o = object(56, 4 * K);
     let data = pattern(4 * K as usize, 56);
     let fake = Arc::new(Fake::new(&[(o, &data)]));
@@ -1415,7 +1415,7 @@ async fn a_held_read_of_an_entry_not_open_declines_and_opens_nothing() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn eight_readers_of_one_entry_read_together() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::nowait::nowait_tempdir();
     let o = object(55, 16 * K);
     let data = pattern(16 * K as usize, 55);
     let fake = Arc::new(Fake::new(&[(o, &data)]));

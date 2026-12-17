@@ -234,9 +234,21 @@ impl Flight {
         *self.budget.lock() = guard;
     }
 
-    /// Takes `bytes` that start at object offset `offset`: the part that extends the delivered
-    /// prefix is kept, the rest discarded. Answers the bytes kept.
+    /// [`Flight::deliver_counted`] with no count.
+    #[cfg(test)]
     pub(crate) fn deliver(&self, offset: u64, bytes: Bytes) -> u64 {
+        self.deliver_counted(offset, bytes, |_| {})
+    }
+
+    /// Takes `bytes` that start at object offset `offset`: the part that extends the delivered
+    /// prefix is kept, the rest discarded. `counted` is told the bytes kept before any reader
+    /// can take them, so a reader that has its bytes sees them counted. Answers the bytes kept.
+    pub(crate) fn deliver_counted(
+        &self,
+        offset: u64,
+        bytes: Bytes,
+        counted: impl FnOnce(u64),
+    ) -> u64 {
         let mut state = self.state.lock();
         if state.end.is_some() {
             return 0;
@@ -255,6 +267,7 @@ impl Flight {
         }
         let take = (available - skip).min(self.len - state.delivered);
         let (from, to) = (skip as usize, (skip + take) as usize);
+        counted(take);
         state.segments.push(bytes.slice(from..to));
         state.buffers.keep(take);
         state.delivered += take;

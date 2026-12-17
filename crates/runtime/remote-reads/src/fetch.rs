@@ -391,8 +391,9 @@ async fn attempt(
         let mut offset = from;
         while let Some(frame) = body.next().await? {
             let len = frame.len() as u64;
-            let kept = flight.deliver(offset, frame);
-            broker.stats.count(Read::FetchedBytes, kept);
+            flight.deliver_counted(offset, frame, |kept| {
+                broker.stats.count(Read::FetchedBytes, kept);
+            });
             offset += len;
             if flight.end().is_some() {
                 break;

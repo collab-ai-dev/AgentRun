@@ -488,7 +488,8 @@ impl RangeBroker {
 
     /// Claims the chunks of `length` bytes at `offset` of `object` the sparse cache lacks, in
     /// flights of at most the largest request, or joins a flight that holds them; answers once
-    /// they have landed, copying nothing out. Always in the Startup class. A span that reaches
+    /// they have landed and, but for a guest's warm, once their runs are written to the cache (or
+    /// never will be), copying nothing out. Always in the Startup class. A span that reaches
     /// the object's last chunk is widened back to that chunk's start only, never past the
     /// object's end. A broker with no sparse cache warms nothing.
     pub async fn warm(&self, object: &ObjectRef, offset: u64, length: u64) -> Result<()> {
@@ -1217,26 +1218,43 @@ impl BrokerInner {
                 self.spawn_fetch(object, &entry, flight, kind, *lacks_end, *window);
             }
             let mut withdrawn = false;
+            let past_deadline = || {
+                DeadlineExceededSnafu {
+                    object: object.name.to_string(),
+                    after: deadline.saturating_duration_since(Instant::now()),
+                }
+                .build()
+            };
             for flight in joins
                 .into_iter()
                 .chain(claims.into_iter().map(|(f, _, _)| f))
             {
                 match tokio::time::timeout_at(deadline, flight.wait_end()).await {
-                    Err(_) => {
-                        return DeadlineExceededSnafu {
-                            object: object.name.to_string(),
-                            after: deadline.saturating_duration_since(Instant::now()),
-                        }
-                        .fail();
-                    }
+                    Err(_) => return Err(past_deadline()),
                     Ok(FlightEnd::Complete) => {}
-                    Ok(FlightEnd::Withdrawn) => withdrawn = true,
+                    Ok(FlightEnd::Withdrawn) => {
+                        withdrawn = true;
+                        continue;
+                    }
                     Ok(FlightEnd::Failed(reason)) => {
                         return UnavailableSnafu {
                             object: object.name.to_string(),
                             reason: reason.to_string(),
                         }
                         .fail();
+                    }
+                }
+                // Background work answers once the run is in the cache (or will never be): a
+                // fill's whole copy and a read that never waits find it there.
+                if !kind.is_guest() {
+                    if tokio::time::timeout_at(deadline, flight.written())
+                        .await
+                        .is_err()
+                    {
+                        return Err(past_deadline());
+                    }
+                    if flight.end() == Some(FlightEnd::Withdrawn) {
+                        withdrawn = true;
                     }
                 }
             }

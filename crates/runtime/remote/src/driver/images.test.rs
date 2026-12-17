@@ -56,7 +56,7 @@ fn a_held_image_reads_its_file_and_refuses_another_size() {
 
 #[test]
 fn a_held_image_answers_a_cached_read_now() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::testkit::nowait_tempdir();
     let path = dir.path().join("image.erofs");
     let mut bytes = vec![0u8; 64 << 10];
     bytes[16_384..20_480].fill(0xa7);

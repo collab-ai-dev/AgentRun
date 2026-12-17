@@ -45,6 +45,41 @@ pub(crate) fn content(bytes: &[u8]) -> ObjectName {
     ObjectName::Content(ObjectDigest::of_bytes(bytes))
 }
 
+/// A temporary directory whose file system can refuse to wait for a read, so a ring thread's
+/// read of a file in it may answer: the system's temporary directory where it can (a tmpfs may
+/// not), else `/var/tmp`, else the running test binary's directory. Off Linux, the system's.
+pub(crate) fn nowait_tempdir() -> tempfile::TempDir {
+    #[cfg(target_os = "linux")]
+    {
+        let beside_binary = std::env::current_exe()
+            .ok()
+            .and_then(|binary| binary.parent().map(Path::to_path_buf));
+        let candidates = [
+            Some(std::env::temp_dir()),
+            Some(PathBuf::from("/var/tmp")),
+            beside_binary,
+        ];
+        for base in candidates.into_iter().flatten() {
+            let Ok(dir) = tempfile::tempdir_in(&base) else {
+                continue;
+            };
+            let probe = dir.path().join("probe");
+            let refuses = std::fs::write(&probe, b"probe")
+                .and_then(|()| std::fs::File::open(&probe))
+                .and_then(|file| agentrun_remote_reads::refuses_waits(&file));
+            if matches!(refuses, Ok(true)) {
+                return dir;
+            }
+        }
+        panic!(
+            "no file system here can refuse to wait for a read: set TMPDIR to a directory of a \
+             disk file system"
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    tempfile::tempdir().unwrap()
+}
+
 fn chain_object(bytes: &[u8]) -> ChainObject {
     ChainObject {
         media_type: "application/octet-stream".to_owned(),

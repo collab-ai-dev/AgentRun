@@ -417,8 +417,10 @@ impl Fills {
                     let run_key = key.clone();
                     tokio::spawn(async move {
                         let outcome = this.run(&job, target, &stop).await;
-                        sender.send_replace(Some(outcome));
+                        // The run is over before its outcome is out: a request of its key from
+                        // here on runs again, and every caller that joined it gets this outcome.
                         this.running.lock().remove(&run_key);
+                        sender.send_replace(Some(outcome));
                     });
                     (
                         receiver,

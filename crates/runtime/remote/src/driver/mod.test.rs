@@ -1724,9 +1724,11 @@ async fn executions_over_one_disk_chain_share_one_base_until_the_last_leaves() {
     let mut spec = crate::testkit::root_spec(dir.path(), 1, "i");
     spec.manifest = text;
     let (first, _, first_records) = open_disk(&driver, dir.path(), &spec, 1, None);
-    // Another checkpoint of the chain, read from another source, joins the same base.
+    // Another checkpoint of the chain from the same source, in another incarnation, joins the
+    // same base.
     let mut other = spec.clone();
-    other.source = "another-checkpoint".into();
+    other.artifact = Some(crate::testkit::artifact());
+    other.incarnation = "j".into();
     let (second, _, second_records) = open_disk(&driver, dir.path(), &other, 2, None);
     let (first, second) = (first.unwrap(), second.unwrap());
     let device = first.device().unwrap();
@@ -1780,13 +1782,20 @@ async fn executions_over_one_disk_chain_share_one_base_until_the_last_leaves() {
     let mut admitted = spec.clone();
     admitted.read_admission = Some(serde_json::json!({"reads": 1}));
     let (fourth, _, _) = open_disk(&driver, dir.path(), &admitted, 4, None);
-    let (third, fourth) = (third.unwrap(), fourth.unwrap());
-    assert_ne!(
-        third.device().unwrap().record.device_id,
-        fourth.device().unwrap().record.device_id
-    );
+    // Another source over the same chain founds a base of its own, read under its own grants.
+    let mut elsewhere = spec.clone();
+    elsewhere.source = "another-origin".into();
+    let (fifth, _, _) = open_disk(&driver, dir.path(), &elsewhere, 5, None);
+    let (third, fourth, fifth) = (third.unwrap(), fourth.unwrap(), fifth.unwrap());
+    let ids = [&third, &fourth, &fifth].map(|backing| backing.device().unwrap().record.device_id);
+    assert_ne!(ids[0], ids[1]);
+    assert_ne!(ids[0], ids[2], "another source is another base");
+    assert_ne!(ids[1], ids[2]);
+    assert_eq!(kernel.devices.lock().len(), 3);
+    assert_eq!(driver.disk_bases().standing().len(), 3);
     third.close().unwrap();
     fourth.close().unwrap();
+    fifth.close().unwrap();
     assert!(kernel.devices.lock().is_empty());
 }
 

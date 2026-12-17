@@ -3,9 +3,10 @@ use std::io::Write;
 
 use super::*;
 
-/// A file of `len` bytes, each its offset's low byte, just written: its pages are cached.
-fn written(dir: &tempfile::TempDir, len: usize) -> File {
-    let path = dir.path().join("data");
+/// A file of `len` bytes, each its offset's low byte, just written in `dir`: its pages are
+/// cached.
+fn written(dir: &std::path::Path, len: usize) -> File {
+    let path = dir.join("data");
     let bytes: Vec<u8> = (0..len).map(|at| at as u8).collect();
     File::create(&path).unwrap().write_all(&bytes).unwrap();
     File::open(&path).unwrap()
@@ -15,16 +16,11 @@ fn written(dir: &tempfile::TempDir, len: usize) -> File {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_cached_read_is_answered_without_waiting_and_a_read_past_the_end_fails() {
-    let dir = tempfile::tempdir().unwrap();
-    let file = written(&dir, 64 << 10);
+    let dir = nowait_tempdir();
+    let file = written(dir.path(), 64 << 10);
+    assert!(refuses_waits(&file).unwrap());
     let mut buf = vec![0u8; 8192];
-    let answered = read_exact_nowait(&file, 4096, &mut buf).unwrap();
-    if nowait_unsupported() {
-        // This file system cannot refuse to wait: every read declines.
-        assert!(!answered);
-        return;
-    }
-    assert!(answered);
+    assert!(read_exact_nowait(&file, 4096, &mut buf).unwrap());
     assert!(
         buf.iter()
             .enumerate()
@@ -42,12 +38,12 @@ fn a_cached_read_is_answered_without_waiting_and_a_read_past_the_end_fails() {
 #[cfg(not(target_os = "linux"))]
 #[test]
 fn a_cached_read_is_answered_without_waiting_and_a_read_past_the_end_fails() {
-    let dir = tempfile::tempdir().unwrap();
-    let file = written(&dir, 64 << 10);
+    let dir = nowait_tempdir();
+    let file = written(dir.path(), 64 << 10);
     let mut buf = vec![0u8; 8192];
     assert!(!read_exact_nowait(&file, 4096, &mut buf).unwrap());
     assert_eq!(read_up_to_nowait(&file, 4096, &mut buf).unwrap(), None);
-    assert!(nowait_unsupported());
+    assert!(!refuses_waits(&file).unwrap());
 }
 
 // Dropping a file's pages (`posix_fadvise(DONTNEED)`) and RWF_NOWAIT are Linux's. The test's
@@ -58,16 +54,12 @@ fn a_cached_read_is_answered_without_waiting_and_a_read_past_the_end_fails() {
 fn a_nowait_read_of_a_page_not_cached_declines() {
     use rustix::fs::{Advice, fadvise};
 
-    let dir = tempfile::tempdir().unwrap();
-    let file = written(&dir, 256 << 10);
+    let dir = nowait_tempdir();
+    let file = written(dir.path(), 256 << 10);
     file.sync_all().unwrap();
     fadvise(&file, 0, None, Advice::DontNeed).unwrap();
     let mut buf = vec![0u8; 64 << 10];
     let first = read_exact_nowait(&file, 64 << 10, &mut buf).unwrap();
-    if nowait_unsupported() {
-        assert!(!first);
-        return;
-    }
     // A file system that keeps no page cache of its own (tmpfs) answers from memory: the pages
     // never left. Elsewhere the dropped pages make the read decline.
     let in_memory = rustix::fs::fstatfs(&file)
@@ -81,5 +73,33 @@ fn a_nowait_read_of_a_page_not_cached_declines() {
         buf.iter()
             .enumerate()
             .all(|(at, byte)| *byte == ((64 << 10) + at) as u8)
+    );
+}
+
+// A shared-memory file system is Linux's `/dev/shm`; whether it can refuse to wait depends on
+// the kernel, so the test runs only where it cannot.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_system_that_cannot_refuse_to_wait_declines_its_reads_alone() {
+    let Ok(shm) = tempfile::tempdir_in("/dev/shm") else {
+        return;
+    };
+    let refusing = written(shm.path(), 64 << 10);
+    if refuses_waits(&refusing).unwrap() {
+        return;
+    }
+    let mut buf = vec![0u8; 4096];
+    for _ in 0..3 {
+        assert!(!read_exact_nowait(&refusing, 0, &mut buf).unwrap());
+        assert_eq!(read_up_to_nowait(&refusing, 0, &mut buf).unwrap(), None);
+    }
+    // A file of a file system that can refuse is still read without waiting.
+    let dir = nowait_tempdir();
+    let file = written(dir.path(), 64 << 10);
+    assert!(read_exact_nowait(&file, 4096, &mut buf).unwrap());
+    assert!(
+        buf.iter()
+            .enumerate()
+            .all(|(at, byte)| *byte == (4096 + at) as u8)
     );
 }
