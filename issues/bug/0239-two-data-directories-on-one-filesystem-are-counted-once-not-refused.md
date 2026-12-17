@@ -3,66 +3,80 @@ id: 239
 title: "Two data directories on one filesystem are counted once, where the design has the node refuse to start"
 type: bug
 labels: [type/bug, area/node, priority/p2]
-status: open
-opened: 2026-12-17
-milestone: M8
+status: closed
+opened: 2026-12-13
+milestone: M2
+closed: 2026-12-17
+resolution: fixed in cf78a85 (the start resolves every data directory, hydration directory and named volume to its device, refuses two on one filesystem, and gives each directory the role of the volume on its device) with the tests of a99bc0f
 ---
 
 ## Summary
 
-The design has the node refuse to start with two data directories on one filesystem. The control
-process now sums the guest volume over every data directory's filesystem. Where two data
-directories share a filesystem, it counts that filesystem once and starts.
-
-## Restored from feat/align
-
-This record was issue 0204 on feat/align (`d520c429`). The rebuild of feat/align onto main (`3d02b73`) dropped
-the file, and another branch has since taken its number, so it is restored here as 0239.
-
-What main carries (`a8188cb6`, branch `feat/vmtest`): the fault. `guest_volumes` (`crates/runtime/daemon/src/control.rs`,
-over `Filesystem` and `filesystem_of`) counts a shared filesystem once, and `NodeConfiguration::check` refuses data
-directories only by path (nested ones). The main repair is adding the refusal on this branch, for `node.data_dirs` and
-for the hydration directories, as sandbox-lab's start does.
+The design has the node refuse to start with two data directories on one filesystem (`docs/node/admission-and-capacity.md`, the
+guest volume; `docs/node/disks/roots.md`, start check 5). The control process summed the guest volume over every data directory's
+filesystem; where two data directories shared a filesystem, it counted that filesystem once and started.
 
 ## Environment
 
-Any host; seen by reading the code against the design.
+Any host; found by reading the code against the design on feat/align, while the acceptance's burst was given its node's two data
+directories on the host's two disks (issue 0238).
 
 ## Steps to reproduce
 
-Start a node with `node.data_dirs = ["/srv/a", "/srv/b"]`, both on one filesystem.
+Start a node with `node.data_dirs = ["/srv/a", "/srv/b"]`, both on one filesystem (for example both on `/dev/nvme0n1p1`).
 
 ## Expected behavior
 
-The node refuses to start, naming the two directories and their one filesystem.
+The node refuses to start, naming the two directories and their one filesystem. The same holds for two hydration directories on one
+filesystem, and for two `capacity.disk.volumes` mounts on one filesystem.
 
 ## Actual behavior
 
-The node starts with two shards over one disk. Homing, flat placement and relief treat that disk as two, and the
-operator believes a second disk is in use.
+The node started with two shards over one disk. Homing, flat placement and relief treated that disk as two (templates spread over
+both shards, relief counting each shard's bytes against one filesystem), and the operator believed a second disk was in use.
 
 ## Logs and evidence
 
-None: the node starts without a line about it.
+None from the node: it started without a line about it. The located code, at `a8188cb6`:
+
+| Check | Where | What it compared |
+|---|---|---|
+| Data directories | `NodeConfiguration::check` (`crates/runtime/node-config/src/config.rs`) | paths only: a directory nested in another was refused, two on one filesystem were not |
+| The guest volume | `guest_volumes` (`crates/runtime/daemon/src/control.rs`, over `Filesystem` and `filesystem_of`) | each data directory's filesystem, a shared one counted once |
+| A directory's volume role | `guest_volumes` and the node file's check | the longest `capacity.disk.volumes` mount that is a prefix of the directory's path, not its device |
 
 ## Analysis
 
-A related fault in the same code: a directory takes its volume's role by the longest `capacity.disk.volumes` mount that
-is a prefix of its path, not by its device, so a volume named at `/data` gives its role to a data directory on a
-separate `/data/nvme1` mount. sandbox-lab resolves every volume and directory to its device and refuses each mismatch.
+The located cause is the comparison by path: the start never resolved a directory to its device. The role check had the same
+fault: a volume named at `/data` gave its role to a data directory on a separate `/data/nvme1` mount, so a directory on a sellable
+disk could be refused as internal, or sold under the wrong role. sandbox-lab resolves every volume and directory to its device and
+refuses each mismatch.
+
+cf78a85 adds `resolve_filesystems` (`crates/runtime/daemon/src/control.rs`), run as the node starts. It
+resolves each data directory, each configured hydration directory (one not made yet by the directory it will be made in) and each
+named volume to its device, and refuses: two data directories, two hydration directories or two named volumes on one filesystem
+("`<setting>` names `<a>` and `<b>`, which are one filesystem"); a volume that holds guests on no data directory's filesystem; an
+internal volume holding a data directory; and a directory or mount that cannot be measured. Each directory takes the role of the
+volume on its own device. The injectable `filesystem_of` and the 100 GiB default of a node that measured nothing stay.
 
 ## Proposed next steps
 
-- Refuse a start with two data directories, or two hydration directories, on one filesystem, and match each directory
-  to its volume by device. Keep the injectable `filesystem_of` and the 100 GiB default of a node that measured nothing.
+None.
 
 ## Acceptance criteria
 
-- [ ] A node with two data directories on one filesystem refuses to start, with a unit test.
-- [ ] Workspace tests and `python3 scripts/verify.py` stay green.
+- [x] A node with two data directories on one filesystem refuses to start
+      (`two_data_directories_on_one_filesystem_are_refused_at_start`).
+- [x] So does one with two hydration directories on one filesystem
+      (`two_hydration_directories_on_one_filesystem_are_refused_at_start`).
+- [x] A guest volume takes the role of the volume on its device (`a_guest_volume_takes_the_role_of_the_volume_on_its_device`),
+      and a node of two data disks sells the disk of both (`a_node_of_two_data_disks_sells_the_disk_of_both`).
 
 ## References
 
-- Design: `docs/node/admission-and-capacity.md` (the start's refusals), `docs/node/disks/roots.md` (start checks 5 and 6).
-- Code: `crates/runtime/daemon/src/control.rs` (`guest_volumes`, `Filesystem`), `crates/runtime/node-config/src/config.rs`
-  (`NodeConfiguration::check`).
+- Design: `docs/node/admission-and-capacity.md` (the guest volume and the start's refusals), `docs/node/disks/roots.md` (start
+  checks 5 and 6).
+- Code: `crates/runtime/daemon/src/control.rs` (`resolve_filesystems`, `guest_volumes`, `Filesystem`),
+  `crates/runtime/daemon/src/control.test.rs`, `crates/runtime/node-config/src/config.rs` (`NodeConfiguration::check`).
+- Related: issue 0238.
+- Found during the alignment work on feat/align, where it was issue 0204; restored on 2026-12-17 under its new number.

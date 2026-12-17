@@ -2,21 +2,29 @@
 id: 235
 title: "AgentRun's tests and benches are not copies of sandbox-lab's scenarios, so no number or verdict compares with sandbox-lab's"
 type: test-infra
-labels: [type/test-infra, area/bench, priority/p1, needs/x86-kvm]
+labels: [type/test-infra, area/harness, priority/p0, needs/x86-kvm]
 status: in-progress
 opened: 2026-12-12
-milestone: M8
+milestone: none
 ---
 
 ## Summary
 
-The owner's rule: every test and bench of AgentRun is a copy of sandbox-lab's scenario, the same
-flags, defaults, steps, assertions, timed intervals and report fields, and AgentRun then does
-better than sandbox-lab on it. Today none is. The bench crate's one binary runs CRC cases; the
-acceptance harness (`crates/tools/bench/tests/acceptance`) measures and judges in shapes of its
-own. Its numbers were compared with sandbox-lab's evidence as though the scenarios matched.
+The owner's rule: every test and bench of AgentRun follows sandbox-lab's scenario, with the same flags, defaults, steps,
+assertions, timed intervals and report fields, and AgentRun then does better than sandbox-lab on it. A scenario is followed by its
+purpose, not copied as a file: each drill takes sandbox-lab's steps and checks under AgentRun's names, and a step AgentRun cannot
+take yet fails by name. When this record was opened none did. The bench crate's one binary ran CRC cases, and the acceptance
+harness (`crates/tools/bench/tests/acceptance`) measured and judged in shapes of its own. Its numbers were compared with
+sandbox-lab's evidence as though the scenarios matched.
 
-## The performance scenarios
+In progress: the main repair on feat/vmtest. The drill scripts follow sandbox-lab's scenarios since 0d22ae6, and the product gaps
+they found are closed in 390bd6d; the levels and the cold populations take sandbox-lab's flags, defaults and assertions since
+ce4c068. What is left: the levels and benches AgentRun cannot run yet (each refused by name), the application burst's bench, and a
+run of every drill and bench on the lab host beside sandbox-lab's.
+
+## What is not validated
+
+### The performance scenarios
 
 | sandbox-lab | AgentRun today | Differences that move the number |
 |---|---|---|
@@ -24,39 +32,39 @@ own. Its numbers were compared with sandbox-lab's evidence as though the scenari
 | `--level snapshot --samples 256 --concurrency 32 --pool-size 4` (1,909 and 1,943 a second, Firecracker) | the levels' burst | refusals retried and failures tolerated where the first error aborts; the rate window opens at a create's answer, not a completion after its kill; stocks newer than the reference's (refill 8, no ready leaves) |
 | `--level density` (one batch of 16, 3 warm-up batches, 20 s sleeps) | the levels' density | 16 single creates, no warm-up, stable-reading waits, no batch time |
 | `scripts/origin-populations.sh` reference cell: 1,000 restores at once, 1 to 128 checkpoints, a 1 GiB guest that wrote 128 MiB, heads pushed to the consumer first, a MinIO origin 1 ms away, restores straight to the node's `:restore`, connections opened first, one burst a fresh cell, `restore_us` to the last answer | `r2.cold-restores` | nothing held; 512 MiB guests writing 64 MiB; a filesystem origin; restores through the cell; connections opened in the burst; two bursts on one cell; read-back on; headline "ready" includes a first exec |
-| placed bursts, the application burst (`scripts/aio-populations.sh`), churn, sandboxed exec, egress load, local disk and some 55 micro-benches | none, or `r1.burst.1000` as a pass/fail cousin | |
+| placed bursts, the application burst (`scripts/aio-populations.sh`), churn, sandboxed exec, egress load, local disk and some 55 micro-benches | none, or `r1.burst.1000` as a pass/fail cousin | everything: no AgentRun bench measures them |
 
-## The acceptance drills
+Until each is followed, no AgentRun number in these rows decides anything against sandbox-lab's (`docs/implementation/benchmarks.md`:
+a figure measured another way is reported and decides nothing).
+
+### The acceptance drills
 
 sandbox-lab's verdicts are the 36 drills of `scripts/regression.sh`, each a `*-acceptance.sh` script
 on a standalone node or a managed cell. AgentRun's scenarios map to them loosely: most ask
-differently, many ask more, several drills have none. Of the twelve scenarios Firecracker fails on
-the lab, four record a part they do not run as a fault and so fail on every run
+differently, many ask more, several drills have none. On feat/align, of the twelve scenarios Firecracker
+failed on the lab, four recorded a part they did not run as a fault and so failed on every run
 (`r1.burst.1000`, `v05.partial-writes`, `v08.relief-across-filesystems`,
 `further.03-guest-health`); five more (the `v03`, `v05`, `v08`, `v09` vectors) are real-guest tests
 of what sandbox-lab checks only in crate tests; the rest ask more or differently than the drill they
 stand for (`further.02`, `.06`, `.11`, `.12`, `.14`).
 
-## Change
+The runner's port on feat/vmtest lists the 36 (`REG_DRILLS` in `scripts/regression.sh`), each with its script in the tree:
+`linux-kvm`, the managed cell and its warm, join, collection, migration and e2b modes, the template drills, paged and hydration
+memory, native egress and epochs, disk pressure, class, guest health, sentry, scratch disk, capture trim, the Cloud Hypervisor
+variants, and `aio`.
 
-1. Port the benches themselves, not an approximation: `agentrun-bench` takes sandbox-bench's
-   levels and flags (the CRC case runner becomes `agentrun-bench-crc`, as sandbox-lab's is), and
-   `agentrun-bench-origin-restore` with `scripts/origin-populations.sh` takes the cold
-   populations. Then the placed burst, the application burst, churn and the rest of the catalog.
-2. Port the 36 drills and `regression.sh` as scripts against AgentRun's node and cell, the same
-   steps and assertions; keep AgentRun's scenarios that ask more as its own extensions, outside the
-   parity verdict.
-3. Run each copy on the lab with sandbox-lab's command lines, quote only like-for-like numbers, and
-   improve AgentRun until it beats each.
+## Current environment and why it falls short
 
-## The ports (first pass)
+### The benches
+
+feat/align's first pass ported these, each following sandbox-lab's bench of the same name:
 
 `agentrun-bench` (levels `warm`, `snapshot` with its burst, `template`, `exec`, `supply`, `density`,
 `arrival`), `agentrun-bench-baseline`, `agentrun-bench-crc` (the former case runner),
 `agentrun-bench-origin-restore`, `scripts/origin-populations.sh`, `scripts/host-memory.sh` and
 `scripts/lab/levels.sh`: flags, defaults, refusals, statistics, report fields and log lines as
-sandbox-lab's, with the environment's names and the API's routes changed. Built, linted and
-unit-tested (72 + 28 + 31 tests); no node has run them yet.
+sandbox-lab's, with the environment's names and the API's routes changed. On feat/align they were built, linted and
+unit-tested (72 + 28 + 31 tests); no node ran them there.
 
 Where a copy cannot be exact, because AgentRun lacks what the copy reads:
 
@@ -79,6 +87,20 @@ and the managed ones; in the cold bench the cold captures, registered templates,
 restart modes, `--publish-beside-mib`, `--verify-recapture`, `--aio-usable`. The levels need the
 node sandbox-lab's `linux-kvm` drill sets up (production config, the `acceptance` overlay
 template, the default network on every create), which comes with the drills.
+
+Main's rebuild (`3d02b73`) kept the binaries but lost much of their alignment:
+
+| Bench | What main changed or lost |
+|---|---|
+| Levels | `supply`, `density`, `warm`, `arrival` and the burst's rate redefined; the SDK's default retry kept where sandbox-lab sets none; the `snapshot` level's build and assertions, the no-stock check, the target gate and the baseline band (10 runs at least, pressure stall information) gone; flags renamed and defaults changed; tests from 22 to 9 (arguments), 20 to 5 (report) and 14 to 6 (baseline), the run and stock tests deleted |
+| Cold populations | `scripts/origin-populations.sh` passed `--remote-memory <backend>` to a flag that takes no value, so every cell failed to parse; it read `restore_us.p50` and `burst_restore_us.*`, which nothing wrote; Cloud Hypervisor refused and Firecracker hard-coded; placed creates not sent as `TryCreate`; `--verify-recapture` without its digest, warm bursts and the outage mode refused; checkpoints made once for all rounds, so later rounds were not cold; the stage and pager figures gone; reads with `cat`, not direct `dd`; defaults changed (samples 30 to 1, checkpoints from the concurrency to 1, the fill from half the guest to 128 MiB); tests from 38 to 16 |
+
+ce4c068 brings both back to sandbox-lab's: the levels follow the design's definitions with client retries off, the `snapshot`
+level restores the startup snapshot, each level checks that no stock serves it, and the target gate and the baseline band (at least
+10 exclusive reports) return; the cold populations take the realizations `served`, `assembled` or `any` and both VMMs, sandbox-lab's
+defaults (1 warm-up, 30 samples, one fresh checkpoint per restore, a fill of half the guest), a read-back with direct `dd` and a
+SHA-256 per fill, the outage and recapture checks, placed creates over a placement channel, and a summary the script's tables read.
+The tests the rebuild dropped are back (origin 16 to 40; the levels' arguments, report, baseline, run and stock).
 
 ### The drill runner and `linux-kvm`
 
@@ -107,113 +129,16 @@ template's ext4 root turned into an OCI layout and encoded as an overlay; host a
 makes them); a Cloud Hypervisor kernel of its own (`--cloud-hypervisor-kernel`), AgentRun building
 one per VMM.
 
-### The copied cold cell on the lab
+### The scripts on feat/vmtest
 
-Four faults of the copy kept the first cells from a number, each fixed and on the lab before the
-next cell: a forwarding key in hex (the node takes 32 bytes of unpadded base64url), a fill with
-busybox `head -c 128M` (the guest's `head` takes bytes), a push naming the template by name and
-all of a burst's checkpoints under it (a target is an artifact id of at most 8 startups), and a
-release before the paused source ended. Since `j-c20-3` every cell measures (1,000 restores of
-20 checkpoints in 1.31 to 1.35 s on J and K, against sandbox-lab's 351 to 370 ms; the counters
-and the cause are issue 0236's).
-
-### The copied cold cell is not yet a copy
-
-`scripts/origin-populations.sh` is 1,241 lines against sandbox-lab's 2,017, and names none of
-`scripts/acceptance-lib.sh`'s functions, where sandbox-lab's calls them 155 times. Its teardown is
-its own: it stops the three processes of each node by pid and unmounts lazily, where sandbox-lab's
-stops each node checked, kills what still runs from the scratch filesystem, stops the egress
-workers whose units the run's own records name, unmounts and fails if the mount is busy, and
-removes the node's cgroup tree and its network names (hub namespace, links, nft tables) as the
-node's log names them. Over the 23 cells from `j-c20-1` to `n-c20-1` on the lab that left:
-
-| Left | Count |
-|---|---:|
-| Egress worker units (about 43 a cell), each holding its cell's lazily unmounted scratch | 988 |
-| Node cgroup trees, empty | 60 |
-| Hub namespaces made by the first cell and reused by every later one, with each cell's guest links in them | 2, of 52,138 and 49,476 links |
-
-A cell after the first creates its guests' links in a namespace already holding every earlier
-cell's, so the later cells' numbers may carry it. The library's own copy of the egress stop would
-not have helped: it takes a unit for `agentrun-egress-<uuid with dashes>.service`, where the node
-names it `agentrun-egress-<32 hex digits>.service`.
-
-### The second pass: whole-file copies
-
-Each script below now starts as a whole copy of sandbox-lab's file, then takes only the renames
-and AgentRun's real names, routes and fields. A step whose subject AgentRun lacks stays in place,
-calls `acc_unported` with what is missing, and fails the run, so no drill passes over a gap.
-
-| Area | Files (AgentRun / sandbox-lab lines) |
-|---|---|
-| Library | `acceptance-lib.sh` 1,915 / 1,803 (all 88 functions), `acceptance-env.sh` 308 / 244, `doctor.sh` 239 / 238 |
-| Cold bench | `origin-populations.sh` 2,105 / 2,017 (sandbox-lab's teardown), `host-memory.sh`, `trace-latency.sh`, `origin-population-batch.sh`, `fetch-counters.py`, `external-origin-clean.py`; the bench's restart, publish-beside and verify-recapture modes |
-| Memory | `paged-checkpoint-acceptance.sh` 1,467 / 1,365, `hydration-acceptance.sh` 897 / 823 |
-| Network | `native-egress-acceptance.sh` 1,510 / 1,532, `native-epoch-acceptance.sh` 586 / 580, the egress protocol, worker and collision probes |
-| Node features | class, disk-pressure, guest-health, scratch-disk, capture-trim, sentry, cloudhv, cloudhv-driver drills, `cloudhv-fs-lib.sh`, `install-cloud-hypervisor-build.sh` |
-| Templates | overlay-template 822 / 716, oci-template 333 / 310, managed-template 1,097 / 1,060, aio 424 / 390, `aio-templates.sh`, `aio-probe.py`, `aio-business-images.py` |
-| Managed cell | `managed-cell-acceptance.sh` 7,129 / 6,869, its warm, e2b, fault, burst and replica sub-drills, `replica-acceptance.sh`, the e2b conformance suite, `agent-exec.py`, `tls-certs.sh`, `validate-exposition.py`, `toolkit-guest-measure.py` |
-
-Still being copied: the deploy examples every drill starts its node from
-(`deploy/agentrund.example.toml`, `deploy/deny.always.example`, `deploy/api-server.example.toml`
-and the collector, proxy and policy examples), the preparation of an immutable Firecracker and
-guest-kernel pair (`install-firecracker-build.sh`, the kernel's recipe digest, the prepare
-scripts), and then `regression.sh`, `ci.sh` and `linux-suites.sh` whole.
-
-Product defects the copies found, fixed:
-
-- `agentrun_native_marks_remaining` was never set, so a drill's check of it passed on nothing.
-- The tools drive installed the sentry under a name neither the agent nor the OCI runtime looks for.
-- `agentrund` wrote terminal colour into its log files and ignored the log settings: it now logs
-  through the workspace's one style, the network process and egress workers through the lossy
-  writer, as sandbox-lab's do.
-- A release of a checkpoint a paused sandbox stands on was refused. As in sandbox-lab, the row
-  goes and the files stay with the sandbox until it ends. Custody, replica and memory-encode holds,
-  which the blanket refusal had covered, are now checked by name.
-- A startup build's image was kept as its chain's flat image only once a publication encoded it
-  or after a restart. As in sandbox-lab, it is linked as soon as the build's recording ends.
-
-About 120 smaller gaps (log lines, metrics, CLI commands, wire fields, bench binaries) are each
-named where a drill calls `acc_unported`.
-
-### The application burst in the acceptance (`r1.burst.1000`, 2026-12-13)
-
-`r1.burst.1000` is the Rust scenario closest to sandbox-lab's application burst
-(`scripts/aio-populations.sh` with `sandbox-bench-aio-burst`, step 1,000). Until
-`aio-populations.sh` itself is copied, the scenario is aligned with it as far as it goes. Its
-numbers and their gap are issue 0238.
-
-| | Now as sandbox-lab's | Still different |
-|---|---|---|
-| Arms, templates, guest size | `spread` (twenty templates in turn) and `one`; 2 vCPUs, 4 GiB; checkpoints after the guests settle | none |
-| Times | create (API answer), ready (gateway ping through ingress), usable (shell and business id); connections stand before the burst | `--connect-in-burst` is not offered |
-| After the burst | 120 s idle, each guest's own mark, 1,000 deletes at once | `--verify-instances` is partly covered by the mark check |
-| Disks | two data directories, one on each NVMe (`AGENTRUN_ACCEPTANCE_DATA_DISK`), as `DISKS=2` | none |
-| Page cache | each arm runs `cold` and `first-reads`: every file of the node evicted, then for `first-reads` each flat image's `read_first` runs read back in | sandbox-lab drops the host's whole page cache (`drop_caches`); the scenario evicts only the node's own files (`POSIX_FADV_DONTNEED`), because the lab host is shared. The `whole` mode is not offered |
-| Starts lane | `node.lanes.starts = 256` | none |
-| Per-arm phases | none | sandbox-lab scrapes the control process before and after each arm (`arm_phases`: lane wait, operation and phase histograms, reads ahead) |
-| Build | none | sandbox-lab's drills build `--release`. The Rust acceptance runs the `agentrund` beside its test binary, a debug build, because its kill points break on function symbols, which the release profile strips (issue 0137) |
-
-The last row is likely the largest. A burst measured on an unoptimized node compares with no
-number of sandbox-lab's (issue 0238).
-
-## Acceptance
-
-- [ ] `agentrun-bench` reproduces sandbox-bench's levels, burst and density flag for flag.
-- [ ] `agentrun-bench-origin-restore` and `scripts/origin-populations.sh` reproduce the reference
-      cells (1, 4, 8, 20, 128 checkpoints; head, hot, full).
-- [ ] The 36 drills run against AgentRun with sandbox-lab's steps and assertions.
-- [ ] Each reference number is measured on the lab with the copied command line and beaten.
-
-## Restored from feat/align
-
-This record was issue 0200 on feat/align (`d520c429`). The rebuild of feat/align onto main (`3d02b73`) dropped
-the file, and another branch has since taken its number, so it is restored here as 0235. The text above is
-feat/align's, word for word, with its own number and its references to issues 0201 and 0203 renumbered (0236 and
-0238). It describes feat/align's scripts and benches. Main does not take the second pass's way: its scripts
-follow sandbox-lab's scenarios by design, not as whole-file copies (below).
-
-## What main's scripts carry now
+feat/align went on to a second pass that started each script as a whole copy of sandbox-lab's file (the library 1,915 lines
+against sandbox-lab's 1,803, `managed-cell-acceptance.sh` 7,129 against 6,869). The owner's direction since is to follow each
+scenario by its purpose, not to copy its file. The second pass found five product defects, fixed
+on feat/align and carried by main's rebuild: `agentrun_native_marks_remaining` was never set; the tools drive installed the sentry
+under a name neither the agent nor the OCI runtime looks for; `agentrund` wrote terminal colour into its log files and ignored the
+log settings; a release of a checkpoint a paused sandbox stands on was refused (the row now goes and the files stay with the sandbox
+until it ends, and custody, replica and memory-encode holds are checked by name); and a startup build's image was linked as its
+chain's flat image only after a publication or a restart (it is now linked as the build's recording ends).
 
 Main's scripts follow sandbox-lab's scenarios by design. Each drill takes sandbox-lab's steps, parameters,
 flags, defaults and metric definitions, under AgentRun's names (`agentrund`, `AGENTRUN_*`, `ar1-` ids,
@@ -224,7 +149,7 @@ safer host handling, the run's report files. A drill is held to the scenario, no
 the second pass's line counts and a per-file diff against sandbox-lab are not this record's measure; the
 lab run of `scripts/regression.sh` beside sandbox-lab's is.
 
-The scripts repair of 2026-12-17 brought main's scripts to that:
+The scripts repair of 2026-12-17 (committed on feat/vmtest in 0d22ae6) brought the scripts to that:
 
 | Area | What the scripts now do |
 |---|---|
@@ -242,7 +167,78 @@ The scripts repair of 2026-12-17 brought main's scripts to that:
 | Runner, CI and host | `regression.sh` picks a free KVM slot, builds the tools and e2b drives, and fails every Cloud Hypervisor drill without that VMM's kernel; `acceptance-env.sh`, run, is the node preparer (sourced, it still sets the drills' variables); `ci.sh` fails closed, names each gate it cannot run yet, and lints the windows-gnu and wasm32 targets; `linux-suites.sh` reports sandbox-lab's 20 suites; `doctor.sh` has sandbox-lab's host checks; `tls-certs.sh`'s certificates last 3650 days; the application image builder and probe are sandbox-lab's |
 | Stubs | at sandbox-lab's step: cloudhv's best-effort ceiling (set, and held at each boot and restore) and its tools drive's store inode; paged-checkpoint's pager journal and the restore mappings of step 14; replica's round counts; sentry's supervised starts; the 50-guest workers' metrics; the managed cell's exit snapshots, Redis, warm-up, condemnation and metric-family steps; warm stock by node; e2b's generations; the managed template's pulls, deadlines and publication results; the cold populations' prefault, ublk copy and batch flags, node memory, inspections and `--verify-control-outage`; `ci.sh`'s eight gates with no tree to check |
 
-Checks the scripts now make that fail on main until the product changes:
+### The application burst in the acceptance
+
+`r1.burst.1000` is the Rust scenario closest to sandbox-lab's application burst
+(`scripts/aio-populations.sh` with `sandbox-bench-aio-burst`, step 1,000). Until
+`aio-populations.sh` itself is copied, the scenario is aligned with it as far as it goes. Its
+numbers and their gap are issue 0238.
+
+| Part | Now as sandbox-lab's | Still different |
+|---|---|---|
+| Arms, templates, guest size | `spread` (twenty templates in turn) and `one`; 2 vCPUs, 4 GiB; checkpoints after the guests settle | none |
+| Times | create (API answer), ready (gateway ping through ingress), usable (shell and business id); connections stand before the burst | `--connect-in-burst` is not offered |
+| After the burst | 120 s idle, each guest's own mark, 1,000 deletes at once | `--verify-instances` is partly covered by the mark check |
+| Disks | two data directories, one on each NVMe (`AGENTRUN_ACCEPTANCE_DATA_DISK`), as `DISKS=2` | none |
+| Page cache | each arm runs `cold` and `first-reads`: every file of the node evicted, then for `first-reads` each flat image's `read_first` runs read back in | sandbox-lab drops the host's whole page cache (`drop_caches`); the scenario evicts only the node's own files (`POSIX_FADV_DONTNEED`), because the lab host is shared. The `whole` mode is not offered |
+| Starts lane | `node.lanes.starts = 256` | none |
+| Per-arm phases | none | sandbox-lab scrapes the control process before and after each arm (`arm_phases`: lane wait, operation and phase histograms, reads ahead) |
+| Build | none | sandbox-lab's drills build `--release`. The Rust acceptance runs the `agentrund` beside its test binary, a debug build, because its kill points break on function symbols, which the release profile strips (issue 0137) |
+
+The last row is likely the largest. A burst measured on an unoptimized node compares with no
+number of sandbox-lab's (issue 0238).
+
+The table is the scenario of 2026-12-13. Since ce4c068 the scenario also probes usable through the image's shell service as
+sandbox-lab does, opens a connection for each create before the clock starts, sends each create once, and checks that each
+guest was served from its startup checkpoint.
+
+## Required environment
+
+- The x86_64 KVM lab host with two NVMe disks, no other node or VMM during a measured run (an exclusive host, or the run's authority
+  is `shared`), and release builds of `agentrund` and the benches.
+- For the cold populations: two nodes, a MinIO origin behind a delay emulator (1 ms for the reference cell), scratch on host NVMe,
+  as `docs/implementation/benchmarks.md` ("1,000-restore populations") sets them.
+- sandbox-lab's tree and command lines beside AgentRun's on the same host, so each number has its reference measured on the same
+  host class.
+- For the drills: the kit environment (`scripts/acceptance-env.sh` run as the node preparer), a free KVM slot for each lane, the
+  tools and e2b drives, and a Cloud Hypervisor guest kernel for the Cloud Hypervisor drills.
+
+## Evidence
+
+### The copied cold cell on the lab
+
+Four faults of the copy kept the first cells from a number, each fixed and on the lab before the
+next cell: a forwarding key in hex (the node takes 32 bytes of unpadded base64url), a fill with
+busybox `head -c 128M` (the guest's `head` takes bytes), a push naming the template by name and
+all of a burst's checkpoints under it (a target is an artifact id of at most 8 startups), and a
+release before the paused source ended. Since `j-c20-3` every cell measures (1,000 restores of
+20 checkpoints in 1.31 to 1.35 s on J and K, against sandbox-lab's 351 to 370 ms; the counters
+and the cause are issue 0236's).
+
+### The cold cell's teardown
+
+On feat/align's first pass, `scripts/origin-populations.sh` was 1,241 lines against sandbox-lab's 2,017, and named none of
+`scripts/acceptance-lib.sh`'s functions, where sandbox-lab's calls them 155 times. Its teardown was
+its own: it stopped the three processes of each node by pid and unmounted lazily, where sandbox-lab's
+stops each node checked, kills what still runs from the scratch filesystem, stops the egress
+workers whose units the run's own records name, unmounts and fails if the mount is busy, and
+removes the node's cgroup tree and its network names (hub namespace, links, nft tables) as the
+node's log names them. Over the 23 cells from `j-c20-1` to `n-c20-1` on the lab that left:
+
+| Left | Count |
+|---|---:|
+| Egress worker units (about 43 a cell), each holding its cell's lazily unmounted scratch | 988 |
+| Node cgroup trees, empty | 60 |
+| Hub namespaces made by the first cell and reused by every later one, with each cell's guest links in them | 2, of 52,138 and 49,476 links |
+
+A cell after the first creates its guests' links in a namespace already holding every earlier
+cell's, so the later cells' numbers may carry it. The library's own copy of the egress stop would
+not have helped: it takes a unit for `agentrun-egress-<uuid with dashes>.service`, where the node
+names it `agentrun-egress-<32 hex digits>.service`.
+
+### Product gaps the drills found
+
+The drill scripts of 0d22ae6 made these checks, each a product gap that failed until the product closed it:
 
 - A node holds no pushed tools image and evicts none (the control process's toolkit push): main's node targets
   keep templates only.
@@ -254,5 +250,50 @@ Checks the scripts now make that fail on main until the product changes:
 - The cold bench sends one rootfs realization (sandbox-lab's `any` needs both), reports no usable time for a
   burst's restores and no pager peak.
 
+390bd6d closes the first five: the node holds and evicts pushed tools images and kernels, a resume that names a size is resized
+or refused above the tenant's ceiling, an archived pause answers 202 with its operation, each egress worker serves its metrics on
+a private socket, and replica rounds are counted by outcome with a restore logging how it mapped its memory. ce4c068 closes the
+sixth: the cold bench takes the realizations `served`, `assembled` or `any`, times a burst's restores to a first guest command,
+and reports the remote process's peak (VmHWM, Pss, threads).
+
 Not run: no drill of this repair has run on the lab or on a KVM host; `shellcheck` is not installed where
 the repair ran.
+
+### The Rust acceptance on main
+
+Main's lab run of the Rust acceptance on 2026-12-17 (with the P0 patch), 132 scenarios on each backend: 81 passed on both; 17
+failed on both; 13 failed on Cloud Hypervisor alone (12 passed and 1 was ignored on Firecracker); 3 failed on Firecracker alone (1
+passed and 2 were ignored on Cloud Hypervisor); and 18 were ignored on one backend or both and failed on neither.
+Among those that failed, `r1.burst.1000` gave no answer within 3,600 s on either backend (issue 0238), and `r2.cold-restores` on
+Cloud Hypervisor failed its two bursts (issue 0233). These are the harness's own shapes, not sandbox-lab's drills.
+
+## Proposed next steps
+
+1. Finish the benches: the levels `agentrun-bench` still refuses by name (`sandboxed-exec`, `data-plane-exec-rtt`, the three
+   managed-cell levels, `virtio-fs-lifecycle` and the rest of its list), each once the product has what it reads; then the
+   application burst (`scripts/aio-populations.sh` with its bench), the placed burst, churn and the rest of the catalog.
+2. Keep the drills following sandbox-lab's scenarios by purpose: the same steps and assertions against AgentRun's node and cell,
+   each missing step failing as `acc_unported` with its reason; keep AgentRun's scenarios that ask more as its own extensions,
+   outside the parity verdict.
+3. Run each on the lab with sandbox-lab's command lines on release builds, quote only like-for-like numbers, and improve AgentRun
+   until it beats each.
+
+## Acceptance criteria
+
+- [x] `agentrun-bench` takes sandbox-bench's flags and defaults for the levels `warm`, `snapshot` (with its burst), `template`,
+      `exec`, `supply`, `density`, `arrival` and `fanout`, and refuses each other level by name (ce4c068).
+- [ ] `agentrun-bench` runs every level sandbox-bench runs.
+- [ ] `agentrun-bench-origin-restore` and `scripts/origin-populations.sh` reproduce the reference cells (1, 4, 8, 20, 128
+      checkpoints; head, hot, full).
+- [x] The 36 drills follow sandbox-lab's steps and assertions, each step AgentRun lacks failing by name (0d22ae6).
+- [ ] The 36 drills run against AgentRun on the lab host, with `scripts/regression.sh`'s verdict table beside sandbox-lab's.
+- [ ] Each reference number is measured on the lab with the same command line and beaten.
+
+## References
+
+- Design: `docs/implementation/benchmarks.md` (the method, its authority and the catalog), `docs/provenance.md` (what came from
+  sandbox-lab, and the M-rows), `docs/implementation/acceptance.md`.
+- Code: `crates/tools/bench/src/levels/`, `crates/tools/bench/src/origin/`, `crates/tools/bench/tests/acceptance/`, `scripts/`
+  (`regression.sh`, `acceptance-lib.sh`, `origin-populations.sh`).
+- Related: issues 0137, 0230, 0233, 0236, 0238, 0240.
+- Found during the alignment work on feat/align, where it was issue 0200; restored on 2026-12-17 under its new number.
