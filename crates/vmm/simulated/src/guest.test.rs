@@ -366,3 +366,51 @@ fn a_workload_serves_the_agent_port_only_while_the_vcpus_run() {
     let mut rest = String::new();
     assert_eq!(reader.read_line(&mut rest).unwrap_or(0), 0);
 }
+
+/// A workload that serves forwards: it accepts each prelude and names the port it asked for.
+#[derive(Debug)]
+struct Ports;
+
+impl GuestWorkload for Ports {
+    fn serve_agent(&self, _vm: BackendId, _stream: UnixStream) {}
+
+    fn serve_forward(&self, _vm: BackendId, stream: UnixStream) -> bool {
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut writer = stream;
+            let mut line = Vec::new();
+            reader.read_until(b'\n', &mut line).unwrap();
+            let prelude = ForwardPrelude::parse(&line).unwrap();
+            writer
+                .write_all(ForwardReply::Ok.line().as_bytes())
+                .unwrap();
+            writer
+                .write_all(format!("port {}\n", prelude.port).as_bytes())
+                .unwrap();
+        });
+        true
+    }
+}
+
+#[test]
+fn a_workload_that_serves_forwards_takes_them_and_another_refuses_every_port() {
+    let dir = tempfile::Builder::new().prefix("g").tempdir().unwrap();
+    let vm = BackendId::new(agentrun_identity::BackendKind::Firecracker, 1, 1).unwrap();
+    let forward = |workload: Arc<dyn GuestWorkload>, name: &str| {
+        let path = dir.path().join(name);
+        let guest = SimulatedGuest::new(AgentBehavior::Answers, None);
+        let server = Server::vsock(&path, Arc::clone(&guest), Some((workload, vm))).unwrap();
+        guest.set_running(true);
+        let (mut reader, mut writer) = connect(&path, FORWARD_PORT);
+        writer.write_all(b"FORWARD 49983 100\n").unwrap();
+        let mut answer = String::new();
+        while reader.read_line(&mut answer).unwrap_or(0) > 0 {}
+        server.stop();
+        answer
+    };
+    assert_eq!(forward(Arc::new(Ports), "p.sock"), "OK\nport 49983\n");
+    assert_eq!(
+        forward(Arc::new(Echo), "e.sock"),
+        "ERR guest_port_refused\n"
+    );
+}

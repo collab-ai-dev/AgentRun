@@ -9,6 +9,14 @@
 //! (none is launched). Each guest holds a hook at each
 //! point, which the agent core runs as it runs a template's; [`Controls`] make a hook fail or
 //! hold, as a test double of the guest.
+//!
+//! The double runs no tools (the simulated backend boots no tools drive), so it stands in for
+//! the SDK daemon a template's start runs: it takes the metadata document the node serves, answers
+//! the daemon's start with a stand-in execution of no host process that runs until a signal ends
+//! it, and serves the daemon's port through the forward while it runs: `/init` is taken with the
+//! credential whose hash the document names, `/health` answers. A guest's ports are the host's,
+//! so the agent core's liveness checks of every guest's daemon reach one listener of the host on
+//! the daemon's port, which answers its health. The SDK's data plane is not served.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io;
@@ -24,6 +32,7 @@ use agentrun_agent_core::{
     UploadOpen, UploadSink,
 };
 use agentrun_agent_state::{AgentBounds, SeedPlan};
+use agentrun_guest_wire::boot::TOOLS_MOUNT;
 use agentrun_guest_wire::operations::{
     AgentRequest, AgentResponse, ApplicationPhase, ApplicationStatus, BootMarks,
     EnvironmentApplyMode, EnvironmentSnapshot, ExecHookAction, FileStatRequest, FileStatResponse,
@@ -32,10 +41,11 @@ use agentrun_guest_wire::operations::{
     RootfsState, RootfsTransport, SetHooksRequest, SetOnlineMemoryResponse, SetOnlineVcpusResponse,
     StartApplicationRequest,
 };
-use agentrun_guest_wire::{AgentError, AgentErrorCode};
+use agentrun_guest_wire::{AgentError, AgentErrorCode, ForwardRefusal, ForwardReply};
 use agentrun_identity::BackendId;
 use agentrun_vmm_simulated::GuestWorkload;
 use parking_lot::{Condvar, Mutex};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 /// The test double's knobs, shared by every guest of a workload.
 #[derive(Debug, Default)]
@@ -161,6 +171,7 @@ impl HostWorkload {
                     BTreeMap::new(),
                 )),
                 application: Mutex::new(None),
+                daemon: Mutex::new(Daemon::default()),
             }),
             AgentBounds::DEFAULT,
         );
@@ -194,6 +205,23 @@ impl GuestWorkload for HostWorkload {
             agent.serve(stream, slot, uptime).await;
         });
     }
+
+    fn serve_forward(&self, vm: BackendId, stream: UnixStream) -> bool {
+        let Ok(agent) = self.agent(vm) else {
+            return false;
+        };
+        if stream.set_nonblocking(true).is_err() {
+            return false;
+        }
+        let guest = Arc::clone(agent.platform());
+        self.runtime.spawn(async move {
+            let Ok(stream) = tokio::net::UnixStream::from_std(stream) else {
+                return;
+            };
+            guest.forward(stream).await;
+        });
+        true
+    }
 }
 
 /// One guest: its `/` on the host, its boot, the shared knobs, and the sandbox environment its
@@ -207,6 +235,222 @@ pub struct HostGuest {
     /// The application a start declared and its generation: the double runs none, and answers
     /// it running.
     application: Mutex<Option<(StartApplicationRequest, u64)>>,
+    /// The SDK daemon the double stands in for.
+    daemon: Mutex<Daemon>,
+}
+
+/// The SDK daemon of a guest: the metadata document the node served last, and the stand-in
+/// started last with the port it serves.
+#[derive(Debug, Default)]
+struct Daemon {
+    document: Option<String>,
+    started: Option<(u16, StandIn)>,
+}
+
+/// A stand-in daemon: an execution of no host process, running until a signal ends it.
+#[derive(Clone, Debug)]
+struct StandIn {
+    /// Its exit code once it ended.
+    ended: Arc<tokio::sync::watch::Sender<Option<i64>>>,
+}
+
+impl StandIn {
+    fn new() -> StandIn {
+        StandIn {
+            ended: Arc::new(tokio::sync::watch::Sender::new(None)),
+        }
+    }
+
+    fn runs(&self) -> bool {
+        self.ended.borrow().is_none()
+    }
+}
+
+impl ProcessControl for StandIn {
+    fn signal(&self, signal: Signal) -> io::Result<()> {
+        let code = match signal {
+            Signal::Terminate => 128 + 15,
+            Signal::Kill => 128 + 9,
+        };
+        self.ended.send_if_modified(|ended| {
+            let first = ended.is_none();
+            if first {
+                *ended = Some(code);
+            }
+            first
+        });
+        Ok(())
+    }
+
+    fn resize(&self, _rows: u16, _columns: u16) -> io::Result<()> {
+        Err(io::Error::other("no PTY"))
+    }
+
+    fn exited(&self) -> BoxFuture<ExitInfo> {
+        let mut ended = self.ended.subscribe();
+        Box::pin(async move {
+            let code = match ended.wait_for(Option::is_some).await {
+                Ok(code) => code.unwrap_or(-1),
+                Err(_) => -1,
+            };
+            ExitInfo {
+                code,
+                setup_error: None,
+            }
+        })
+    }
+
+    fn reap(&self) {}
+}
+
+/// The port the start of the tools' SDK daemon names, where `argv` is one: the node starts it
+/// through the tools' shell as `exec <tools>/bin/envd -port <port>`.
+fn daemon_port(argv: &[String]) -> Option<u16> {
+    let [shell, flag, script] = argv else {
+        return None;
+    };
+    if *shell != format!("{TOOLS_MOUNT}/bin/sh") || flag != "-c" {
+        return None;
+    }
+    let daemon = format!("{TOOLS_MOUNT}/bin/envd");
+    let mut words = script
+        .split_ascii_whitespace()
+        .skip_while(|word| *word != daemon)
+        .skip(1);
+    while let Some(word) = words.next() {
+        if word == "-port" {
+            return words.next()?.parse().ok();
+        }
+    }
+    None
+}
+
+/// The ports of the host whose stand-in health listener runs.
+static HEALTH_PORTS: Mutex<Vec<u16>> = Mutex::new(Vec::new());
+
+/// Answers the stand-in daemons' health on the host's `port`, once for the run: a guest's ports
+/// are the host's, so every guest's liveness check of its daemon reaches this listener. A port
+/// another process holds is left to it; the checks then reach that process.
+fn answer_health(port: u16) {
+    let mut bound = HEALTH_PORTS.lock();
+    if bound.contains(&port) {
+        return;
+    }
+    bound.push(port);
+    let listener = match std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)) {
+        Ok(listener) => listener,
+        Err(error) => {
+            eprintln!("the stand-in SDK daemons' health port {port} is not bound: {error}");
+            return;
+        }
+    };
+    let served = std::thread::Builder::new()
+        .name("acceptance-daemon-health".to_owned())
+        .spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut head = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !head.windows(4).any(|window| window == b"\r\n\r\n")
+                    && head.len() < HTTP_HEAD_MAX
+                {
+                    match io::Read::read(&mut stream, &mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => head.extend_from_slice(&chunk[..read]),
+                    }
+                }
+                let health = head.starts_with(b"GET /health ");
+                let answer = http_answer(if health { 204 } else { 404 }, "");
+                let _ = io::Write::write_all(&mut stream, answer.as_bytes());
+            }
+        });
+    if let Err(error) = served {
+        eprintln!("the stand-in SDK daemons' health listener did not start: {error}");
+    }
+}
+
+/// The most bytes of an HTTP request's head the stand-in daemon reads.
+const HTTP_HEAD_MAX: usize = 16 * 1024;
+
+/// The most bytes of an HTTP request's body the stand-in daemon reads.
+const HTTP_BODY_MAX: usize = 64 * 1024;
+
+/// An HTTP/1.1 answer of `status` with `body`, closing the connection.
+fn http_answer(status: u16, body: &str) -> String {
+    let reason = match status {
+        204 => "No Content",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        _ => "Not Implemented",
+    };
+    if status == 204 {
+        return format!("HTTP/1.1 204 {reason}\r\nConnection: close\r\n\r\n");
+    }
+    format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+/// The lowercase hexadecimal SHA-512 of `text`.
+fn sha512_hex(text: &str) -> String {
+    use sha2::Digest as _;
+    hex::encode(sha2::Sha512::digest(text.as_bytes()))
+}
+
+/// Refuses a forward with `refusal` and ends it.
+async fn refuse_forward(stream: &mut tokio::net::UnixStream, refusal: ForwardRefusal) {
+    let _ = stream
+        .write_all(ForwardReply::Refused(refusal).line().as_bytes())
+        .await;
+    let _ = stream.shutdown().await;
+}
+
+/// Reads one HTTP request after `read` (the bytes a prelude carried past its line): its head
+/// and its body, as long as its `Content-Length` says; none for a cut or oversized one.
+async fn read_request(
+    stream: &mut tokio::net::UnixStream,
+    read: Vec<u8>,
+) -> Option<(String, Vec<u8>)> {
+    let mut bytes = read;
+    let mut chunk = [0u8; 4096];
+    let end = loop {
+        if let Some(end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+            break end;
+        }
+        if bytes.len() >= HTTP_HEAD_MAX {
+            return None;
+        }
+        match stream.read(&mut chunk).await {
+            Ok(0) | Err(_) => return None,
+            Ok(read) => bytes.extend_from_slice(&chunk[..read]),
+        }
+    };
+    let head = String::from_utf8_lossy(&bytes[..end]).into_owned();
+    let length = head
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.trim()
+                .eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().ok())?
+        })
+        .unwrap_or(0);
+    if length > HTTP_BODY_MAX {
+        return None;
+    }
+    let mut body = bytes.split_off(end + 4);
+    while body.len() < length {
+        match stream.read(&mut chunk).await {
+            Ok(0) | Err(_) => return None,
+            Ok(read) => body.extend_from_slice(&chunk[..read]),
+        }
+    }
+    body.truncate(length);
+    Some((head, body))
 }
 
 impl HostGuest {
@@ -225,6 +469,79 @@ impl HostGuest {
             execution_id: None,
             failure: None,
             operation_id: None,
+        }
+    }
+
+    /// Starts a stand-in daemon serving `port`, in place of the tools' SDK daemon.
+    fn start_daemon(&self, port: u16) -> SpawnedProcess {
+        let stand_in = StandIn::new();
+        self.daemon.lock().started = Some((port, stand_in.clone()));
+        answer_health(port);
+        SpawnedProcess {
+            pid: 0,
+            input: None,
+            outputs: Vec::new(),
+            control: Box::new(stand_in),
+        }
+    }
+
+    /// Serves a forward of a guest port: the stand-in daemon's while it runs; every other port
+    /// refuses, as the simulated guest's do.
+    async fn forward(&self, mut stream: tokio::net::UnixStream) {
+        let (prelude, leftover) = match agentrun_agent_core::read_prelude(&mut stream).await {
+            Ok(read) => read,
+            Err(refusal) => return refuse_forward(&mut stream, refusal).await,
+        };
+        let serves = matches!(
+            &self.daemon.lock().started,
+            Some((port, stand_in)) if *port == prelude.port && stand_in.runs()
+        );
+        if !serves {
+            return refuse_forward(&mut stream, ForwardRefusal::GuestPortRefused).await;
+        }
+        if stream
+            .write_all(ForwardReply::Ok.line().as_bytes())
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let answer = match read_request(&mut stream, leftover).await {
+            Some((head, body)) => self.answer_daemon(&head, &body),
+            None => http_answer(400, "no HTTP request"),
+        };
+        let _ = stream.write_all(answer.as_bytes()).await;
+        let _ = stream.shutdown().await;
+    }
+
+    /// The stand-in daemon's answer to a request: `/init` is taken with the credential whose
+    /// hash the metadata document names, `/health` answers, the SDK's data plane is not served.
+    fn answer_daemon(&self, head: &str, body: &[u8]) -> String {
+        let line = head.lines().next().unwrap_or_default();
+        let mut words = line.split_ascii_whitespace();
+        match (words.next(), words.next()) {
+            (Some("GET"), Some("/health")) => http_answer(204, ""),
+            (Some("POST"), Some("/init")) => {
+                let document = self.daemon.lock().document.clone();
+                let Some(hash) = document
+                    .and_then(|document| serde_json::from_str::<serde_json::Value>(&document).ok())
+                    .and_then(|document| document["accessTokenHash"].as_str().map(str::to_owned))
+                else {
+                    return http_answer(401, "no metadata document names a credential's hash");
+                };
+                let token = serde_json::from_slice::<serde_json::Value>(body)
+                    .ok()
+                    .and_then(|init| init["accessToken"].as_str().map(str::to_owned));
+                match token {
+                    Some(token) if sha512_hex(&token) == hash => http_answer(204, ""),
+                    Some(_) => http_answer(401, "the credential is not the one the document names"),
+                    None => http_answer(400, "the initialization names no credential"),
+                }
+            }
+            _ => http_answer(
+                501,
+                "the acceptance guest's SDK daemon serves no data plane",
+            ),
         }
     }
 
@@ -334,6 +651,11 @@ impl HostGuest {
                 AgentResponse::Application(self.application_status())
             }
             AgentRequest::GetApplication => AgentResponse::Application(self.application_status()),
+            // The document the daemon reads at its initialization, kept for the stand-in.
+            AgentRequest::ServeMetadata(metadata) => {
+                self.daemon.lock().document = Some(metadata.document);
+                AgentResponse::MetadataServed
+            }
             AgentRequest::GetMetrics => AgentResponse::Metrics(MetricsResponse {
                 load1_milli: 0,
                 mem_available_bytes: 0,
@@ -487,6 +809,11 @@ impl GuestPlatform for HostGuest {
     }
 
     fn spawn(&self, spec: LaunchSpec) -> BoxFuture<Result<SpawnedProcess, SpawnError>> {
+        // The tools' SDK daemon: the double runs no tools, a stand-in serves its port.
+        if let Some(port) = daemon_port(&spec.argv) {
+            let started = self.start_daemon(port);
+            return Box::pin(async move { Ok(started) });
+        }
         let root = self.root.clone();
         let controls = Arc::clone(&self.controls);
         Box::pin(async move {

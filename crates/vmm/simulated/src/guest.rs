@@ -5,7 +5,8 @@
 //! `conflict`. It answers the probe and the node's lifecycle requests as a guest with no workload
 //! does: a hook point it holds no hook for, reclaim steps that ran, and the CPUs and memory it is
 //! asked to bring online; every other operation is `unsupported`. On the forward port every
-//! guest port refuses. A guest whose vCPUs are stopped answers nothing until they run again.
+//! guest port refuses, unless a workload serves the forward. A guest whose vCPUs are stopped
+//! answers nothing until they run again.
 
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -38,6 +39,15 @@ pub trait GuestWorkload: Send + Sync + std::fmt::Debug + 'static {
     /// Serves one connection the host opened to the agent port of the VM `vm`, its `CONNECT`
     /// line already answered. The stream ends when the host's connection or the VM ends.
     fn serve_agent(&self, vm: BackendId, stream: UnixStream);
+
+    /// Serves one connection the host opened to the forward port of the VM `vm`, its `CONNECT`
+    /// line already answered and the forward's prelude next, as the guest's agent forwards a
+    /// port. Answers whether it took the connection; the default takes none, and the guest then
+    /// refuses every port.
+    fn serve_forward(&self, vm: BackendId, stream: UnixStream) -> bool {
+        let _ = (vm, stream);
+        false
+    }
 }
 
 /// What the guest's agent does.
@@ -296,7 +306,13 @@ fn connection(
         FORWARD_PORT => {
             let local = ports.fetch_add(1, Ordering::SeqCst);
             writer.write_all(connect_reply(local).as_bytes())?;
-            // The simulated guest runs no workload: every guest port refuses.
+            if let Some((workload, vm)) = workload {
+                let (ours, theirs) = UnixStream::pair()?;
+                if workload.serve_forward(vm, theirs) {
+                    return carry(reader, writer, guest, ours);
+                }
+            }
+            // A guest whose workload serves no forward runs nothing: every guest port refuses.
             let refusal = match read_line(&mut reader, MAX_PRELUDE_BYTES)? {
                 Some(prelude) if ForwardPrelude::parse(&prelude).is_ok() => {
                     ForwardRefusal::GuestPortRefused
@@ -310,18 +326,29 @@ fn connection(
     }
 }
 
-/// Hands an agent-port connection to `workload` through a stream pair, carrying each chunk only
-/// while the guest's vCPUs run, so a stopped guest answers nothing; the end of either side, or
-/// of the guest, ends both.
+/// Hands an agent-port connection to `workload` through a stream pair, carried as [`carry`]
+/// carries it.
 fn relay(
     reader: BufReader<UnixStream>,
-    mut writer: UnixStream,
+    writer: UnixStream,
     guest: &Arc<SimulatedGuest>,
     workload: &dyn GuestWorkload,
     vm: BackendId,
 ) -> io::Result<()> {
     let (ours, theirs) = UnixStream::pair()?;
     workload.serve_agent(vm, theirs);
+    carry(reader, writer, guest, ours)
+}
+
+/// Carries a host connection to the workload's end `ours` of a stream pair and back, each chunk
+/// only while the guest's vCPUs run, so a stopped guest answers nothing; the end of either
+/// side, or of the guest, ends both.
+fn carry(
+    reader: BufReader<UnixStream>,
+    mut writer: UnixStream,
+    guest: &Arc<SimulatedGuest>,
+    ours: UnixStream,
+) -> io::Result<()> {
     let mut to_guest = ours.try_clone()?;
     let mut from_guest = ours;
     let host_side = writer.try_clone()?;
