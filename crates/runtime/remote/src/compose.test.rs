@@ -278,7 +278,7 @@ async fn the_engine_the_process_composes_counts_into_the_families_it_serves() {
     super::open_origin(composition.origin.as_ref().unwrap())
         .unwrap()
         .put(
-            &agentrun_origin::PhysicalCopy::new(name.clone(), copy()).key(),
+            &agentrun_origin::PhysicalCopy::new(name, copy()).key(),
             bytes.clone().into(),
         )
         .await

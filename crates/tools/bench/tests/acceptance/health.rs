@@ -320,7 +320,9 @@ async fn supervised(
         name: Some("hung".to_owned()),
         supervision: Some(Supervision {
             liveness: Some(Liveness {
-                probe: LivenessProbe::Tcp(TcpLivenessProbe { port: PROBE_PORT }),
+                probe: LivenessProbe::Tcp(TcpLivenessProbe {
+                    port: u32::from(PROBE_PORT),
+                }),
                 period_ms: 1_000,
                 timeout_ms: 1_000,
                 failure_threshold: 3,

@@ -921,7 +921,7 @@ fn run_burst(
             }
         }
     }
-    tail.sort_by(|a, b| b.0.cmp(&a.0));
+    tail.sort_by_key(|entry| std::cmp::Reverse(entry.0));
     tail.truncate(TAIL_SHOWN);
     let unusable: Vec<SandboxId> = failed.iter().filter_map(|(id, _)| *id).collect();
     let created = times.len() + unusable.len();

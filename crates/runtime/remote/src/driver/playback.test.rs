@@ -233,7 +233,7 @@ async fn a_playback_warm_fetches_under_the_granted_copy() {
         .unwrap(),
     );
     let opening = origin.copies.lock().len();
-    let reads = vec![0..chain.image.len() as u64];
+    let reads: Vec<_> = std::iter::once(0..chain.image.len() as u64).collect();
     let fetched = super::fetch(
         &source,
         Arc::new(broker.clone()),

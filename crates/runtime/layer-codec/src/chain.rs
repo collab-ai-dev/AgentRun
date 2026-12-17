@@ -167,7 +167,7 @@ impl<S: ByteSource> OpenLayer<S> {
         let lacking = match &self.zfile {
             Some(zfile) => zfile.lacking_kept(&window, offset, length, self.kept.as_ref()),
             None if window.holds(offset, length) => Vec::new(),
-            None => vec![offset..offset.saturating_add(length)],
+            None => std::iter::once(offset..offset.saturating_add(length)).collect(),
         };
         let base = self.payload.offset;
         lacking

@@ -244,8 +244,11 @@ fn slow() -> Arc<Slow> {
     })
 }
 
+/// The slot a detached read's answer lands in: its bytes, and whether the read succeeded.
+type Answered = Arc<Mutex<Option<(Vec<u8>, bool)>>>;
+
 /// Hands `pages` pages at 0 to `backing`'s detached read; its answer lands in the slot answered.
-fn hand(backing: &MemoryReads<Half>, pages: u64) -> Arc<Mutex<Option<(Vec<u8>, bool)>>> {
+fn hand(backing: &MemoryReads<Half>, pages: u64) -> Answered {
     let answered = Arc::new(Mutex::new(None));
     let noted = Arc::clone(&answered);
     let done = Detached::new(move |buf, read| *noted.lock() = Some((buf, read.is_ok())));

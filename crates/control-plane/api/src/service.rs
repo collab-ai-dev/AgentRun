@@ -1502,7 +1502,13 @@ impl ApiService {
                         }
                     };
                     let record = self
-                        .resize_after_resume(caller, sandbox, request_operation, request, record)
+                        .resize_after_resume(
+                            caller,
+                            sandbox,
+                            request_operation,
+                            request,
+                            std::sync::Arc::unwrap_or_clone(record),
+                        )
                         .await?;
                     return Ok(Reply {
                         status: StatusCode::OK,

@@ -25,11 +25,12 @@ impl<T, E: std::fmt::Display> Ctx<T> for Result<T, E> {
 /// Fails with the message unless `holds`.
 #[macro_export]
 macro_rules! ensure {
-    ($holds:expr, $($message:tt)+) => {
-        if !$holds {
+    ($holds:expr, $($message:tt)+) => {{
+        let holds: bool = $holds;
+        if !holds {
             return Err(format!($($message)+));
         }
-    };
+    }};
 }
 
 /// A generated model from its JSON.

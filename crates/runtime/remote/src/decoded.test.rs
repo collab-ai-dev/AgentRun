@@ -331,7 +331,7 @@ fn what_it_holds_never_passes_its_bound() {
         seed ^= seed << 17;
         let len = [4096usize, 16_384, 65_536][(seed % 3) as usize];
         let key = key((seed % 4) as u8, (seed >> 8) % 512 * 65_536, len as u32);
-        if seed % 5 == 0 {
+        if seed.is_multiple_of(5) {
             let _ = cache.get(&key);
         } else {
             cache.insert(&key, &block(len, n as u8));

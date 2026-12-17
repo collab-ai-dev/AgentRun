@@ -121,7 +121,11 @@ async fn the_floor_rises_while_startups_wait_behind_a_guest_and_the_follow_ends_
     let task = follow.spawn(stop.clone());
     // A raise by a quarter at once and another 200 ms later: 4, 5, 7.
     tokio::time::sleep(Duration::from_millis(250)).await;
-    assert_eq!(scheduler.snapshot().floors[0], 7, "raised by a quarter each tick");
+    assert_eq!(
+        scheduler.snapshot().floors[0],
+        7,
+        "raised by a quarter each tick"
+    );
     stop.cancel();
     tokio::time::timeout(Duration::from_secs(1), task)
         .await
