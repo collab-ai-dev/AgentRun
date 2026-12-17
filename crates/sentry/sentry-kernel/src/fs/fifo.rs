@@ -6,8 +6,6 @@
 //! hang-up on its descriptor (a writer outside the sentry). A signal ends either wait with
 //! `ERESTARTSYS`.
 
-use std::sync::Arc;
-
 use super::types::FileId;
 use crate::context::ThreadContext;
 use crate::lock::Lock;
@@ -18,49 +16,91 @@ use crate::wait::{Deadline, WaitEnd, Watch};
 /// How long a wait sleeps before it looks again.
 const RETRY_NS: u64 = 20_000_000;
 
-/// The write opens of each FIFO through the sentry, by device and inode.
+/// The FIFOs a blocking read-only open waits on now, by device and inode: how many wait, and
+/// the write opens through the sentry while any waits. A FIFO nobody waits on has no entry.
 #[derive(Debug)]
 pub struct Fifos {
-    writes: Lock<FastMap<(u64, u64), u64>>,
+    waited: Lock<FastMap<(u64, u64), Waited>>,
+}
+
+/// The waits on one FIFO and its write opens since the first of them began.
+#[derive(Debug, Default)]
+struct Waited {
+    waits: u32,
+    write_opens: u64,
+}
+
+/// One wait on a FIFO; its end takes the FIFO's entry away when it was the last.
+struct Wait<'a> {
+    fifos: &'a Fifos,
+    key: (u64, u64),
+    /// The write opens when the wait began.
+    start: u64,
 }
 
 impl Default for Fifos {
     fn default() -> Fifos {
         Fifos {
-            writes: Lock::with_class(fast_map(), "fs::fifo writes"),
+            waited: Lock::with_class(fast_map(), "fs::fifo writes"),
         }
     }
 }
 
 impl Fifos {
-    /// The count of write opens of a FIFO so far.
-    fn write_opens(&self, id: &FileId) -> u64 {
-        self.writes
-            .lock()
-            .get(&(id.dev, id.ino))
-            .copied()
-            .unwrap_or(0)
+    /// Begins a wait on the FIFO `id`.
+    fn wait(&self, id: &FileId) -> Wait<'_> {
+        let key = (id.dev, id.ino);
+        let mut map = self.waited.lock();
+        let w = map.entry(key).or_default();
+        w.waits += 1;
+        Wait {
+            fifos: self,
+            key,
+            start: w.write_opens,
+        }
     }
 
-    /// Notes a write open of a FIFO.
+    /// Whether the FIFO of `wait` was opened for writing through the sentry since it began.
+    fn written(&self, wait: &Wait<'_>) -> bool {
+        self.waited
+            .lock()
+            .get(&wait.key)
+            .is_some_and(|w| w.write_opens != wait.start)
+    }
+
+    /// Notes a write open of a FIFO, for the waits on it.
     pub fn opened_for_write(&self, id: &FileId) {
-        *self.writes.lock().entry((id.dev, id.ino)).or_insert(0) += 1;
+        if let Some(w) = self.waited.lock().get_mut(&(id.dev, id.ino)) {
+            w.write_opens += 1;
+        }
+    }
+}
+
+impl Drop for Wait<'_> {
+    fn drop(&mut self) {
+        let mut map = self.fifos.waited.lock();
+        if let Some(w) = map.get_mut(&self.key) {
+            w.waits = w.waits.saturating_sub(1);
+            if w.waits == 0 {
+                map.remove(&self.key);
+            }
+        }
     }
 }
 
 /// Sleeps the thread for the retry interval, or until `fds` are ready; a signal answers
 /// `ERESTARTSYS`.
 fn nap(ctx: &ThreadContext, fds: Option<&mut Vec<PollEntry>>) -> SysResult<bool> {
-    let host = Arc::clone(ctx.kernel.host());
+    let host = ctx.kernel.host();
     let deadline = Some(Deadline {
-        at_ns: monotonic_ns(&*host).saturating_add(RETRY_NS),
+        at_ns: monotonic_ns(&**host).saturating_add(RETRY_NS),
         slack: false,
     });
     let watch = match fds {
         Some(f) => Watch::Fds(f),
         None => Watch::Park,
     };
-    match ctx.thread.block_until(&host, deadline, watch, |seen| {
+    match ctx.thread.block_until(host, deadline, watch, |seen| {
         seen.iter().any(|e| e.revents != 0).then_some(())
     }) {
         Ok(()) => Ok(true),
@@ -88,9 +128,10 @@ pub fn wait_for_reader<T>(
 /// A blocking read-only open of the FIFO `id` whose real descriptor is `fd`: waits for a writer.
 pub fn wait_for_writer(ctx: &ThreadContext, fd: i32, id: &FileId) -> SysResult<()> {
     let fifos = &ctx.kernel.fs.fifos;
-    let start = fifos.write_opens(id);
+    // The guard ends the wait on every way out, a signal's included.
+    let wait = fifos.wait(id);
     loop {
-        if fifos.write_opens(id) != start {
+        if fifos.written(&wait) {
             return Ok(());
         }
         let mut fds = vec![PollEntry {

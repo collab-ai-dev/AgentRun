@@ -165,8 +165,8 @@ fn answerable(file: &OpenFile) -> Option<i32> {
 }
 
 /// Whether the host says the file's filesystem may serve answers.
-fn runs_direct(ctx: &ThreadContext, real: i32) -> bool {
-    ctx.kernel.host().runs_direct(real)
+fn runs_direct(ctx: &ThreadContext, file: &OpenFile, real: i32) -> bool {
+    ctx.kernel.host().runs_direct(real, file.known_dev())
 }
 
 /// Steps 5 and 6 of an ask, for the number `fd` that held `file`: a weak reference of the address
@@ -200,7 +200,7 @@ pub fn at_file_call(ctx: &mut ThreadContext, fd: i32, file: &Arc<OpenFile>) {
     if !crate::run::may_have_file_answers(ctx) {
         return;
     }
-    if !file.direct_turn(|| runs_direct(ctx, real)) {
+    if !file.direct_turn(|| runs_direct(ctx, file, real)) {
         return;
     }
     if ask(ctx, fd, file, Some(real)) {
@@ -239,12 +239,12 @@ pub fn install_opened(
     // Only a thread that published met a table with pages, so only it asks the filesystem
     // before the lock.
     let direct = ctx.answers.published & published::FILE_CALLS != 0
-        && file.direct_now(|| runs_direct(ctx, real));
+        && file.direct_now(|| runs_direct(ctx, &file, real));
     let (n, naming) = fd::install_naming(ctx, Arc::clone(&file), cloexec, real, direct)?;
     match naming {
         OpenNaming::Entered | OpenNaming::Bound => publish_file_answers(ctx),
         OpenNaming::Due => {
-            if file.direct_now(|| runs_direct(ctx, real)) && ask(ctx, n, &file, Some(real)) {
+            if file.direct_now(|| runs_direct(ctx, &file, real)) && ask(ctx, n, &file, Some(real)) {
                 publish_file_answers(ctx);
             }
         }

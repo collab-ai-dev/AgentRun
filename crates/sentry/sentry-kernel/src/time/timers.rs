@@ -7,7 +7,7 @@ use std::sync::{Arc, Weak};
 use super::{
     CLOCK_MONOTONIC, CLOCK_PROCESS_CPUTIME_ID, CLOCK_THREAD_CPUTIME_ID, CPUCLOCK_FD,
     CPUCLOCK_PERTHREAD, CPUCLOCK_SCHED, CPUCLOCK_VIRT, CpuClock, KernelPart, TIMER_ABSTIME,
-    clock_thread, ns_of, process_times, read_timespec, timespec,
+    clock_thread, ns_of, process_times, timespec,
 };
 use crate::context::ThreadContext;
 use crate::kernel::Kernel;
@@ -129,6 +129,8 @@ pub struct Timers {
     prof: CpuTimer,
     /// The usage the tick read last.
     last_usage: Option<(u64, u64)>,
+    /// The turn of the running threads a CPU itimer's signal goes to next.
+    turn: usize,
 }
 
 impl Timers {
@@ -281,7 +283,7 @@ fn timer_create(ctx: &mut ThreadContext) -> SysResult<u64> {
         None
     };
     let made = timer_clock(ctx, clock)?;
-    let uid = ctx.thread.creds.get().ruid;
+    let uid = ctx.creds().ruid;
     let limit = ctx.process.state.lock().rlimits.get(RLIMIT_SIGPENDING).soft;
     let kernel = Arc::clone(&ctx.kernel);
     charge(&kernel.time, uid, limit)?;
@@ -373,9 +375,8 @@ fn delete(kernel: &Kernel, process: &Process, id: i32) -> bool {
 
 /// Reads a `struct itimerspec`, both times valid: `(interval, value)` in nanoseconds.
 fn read_itimerspec(ctx: &ThreadContext, addr: u64) -> SysResult<(u64, u64)> {
-    let interval = ns_of(read_timespec(ctx, addr)?);
-    let value = ns_of(read_timespec(ctx, addr + 16)?);
-    Ok((interval, value))
+    let (interval, value) = crate::signals::read_itimerspec(ctx, addr)?;
+    Ok((ns_of(interval), ns_of(value)))
 }
 
 /// `timer_settime(id, flags, new, old)`.
@@ -632,6 +633,31 @@ fn tick(kernel: &Arc<Kernel>) {
     }
 }
 
+/// The signal of a CPU itimer goes to a thread that spends the time, as the kernel's tick
+/// signals the task it interrupts: in turn to a thread that runs in its application and does
+/// not block it, else to the process.
+fn send_cpu_signal(kernel: &Kernel, process: &Arc<Process>, signo: u32) {
+    let running: Vec<Arc<Thread>> = process
+        .threads()
+        .into_iter()
+        .filter(|t| {
+            t.in_application()
+                && t.signals.blocked.load(Ordering::SeqCst) & crate::task::pending::bit(signo) == 0
+        })
+        .collect();
+    let info = SigInfo::kernel(signo);
+    if running.is_empty() {
+        let _ = send_process(kernel, process, info, false);
+        return;
+    }
+    let turn = {
+        let mut t = process.time.timers.lock();
+        t.turn = t.turn.wrapping_add(1);
+        t.turn
+    };
+    let _ = queue_thread(kernel, process, &running[turn % running.len()], info, false);
+}
+
 fn tick_process(kernel: &Kernel, process: &Arc<Process>) {
     // A tick fires only for a process that runs at it, as the kernel's tick looks at the task it
     // interrupts: a process blocked in a call since it last ran hears of its time when it runs.
@@ -668,7 +694,7 @@ fn tick_process(kernel: &Kernel, process: &Arc<Process>) {
         }
     }
     for signo in sends {
-        let _ = send_process(kernel, process, SigInfo::kernel(signo), false);
+        send_cpu_signal(kernel, process, signo);
     }
     for (id, missed) in posix {
         fire_posix(kernel, process, id, missed);

@@ -7,7 +7,7 @@
 //! asks [`readiness`] for a number it does not know, and tells [`closed`] each close.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use super::{TestHost, TestSpace};
@@ -115,7 +115,68 @@ pub enum Object {
 pub struct IoScript {
     /// The mirrors made, opened and removed, by path.
     pub mirrors: Mutex<Vec<MirrorLog>>,
+    /// The guest has no cgroup2: a read of its cgroup tree answers `ENOENT`.
+    pub no_cgroup: AtomicBool,
+    /// The status flags each number's description keeps, as `F_SETFL` or
+    /// [`IoScript::set_real_status`] set them: kept by the host, since the numbers of its pipes
+    /// and sockets repeat in other tests' hosts.
+    status: Mutex<HashMap<i32, u32>>,
+    /// The record locks a process outside the sentry holds, by number, as
+    /// [`IoScript::hold_outside`] planted them.
+    outside: Mutex<HashMap<i32, Vec<OutsideLock>>>,
+    /// Every record lock the sentry asked of the guest, in order.
+    asked_locks: Mutex<Vec<AskedLock>>,
+    /// The guest's filesystem holds no record lock: every one answers `ENOLCK`.
+    pub no_record_locks: AtomicBool,
 }
+
+impl IoScript {
+    /// Plants a record lock of a process outside the sentry on the bytes `[start, end]` of the
+    /// description that number `fd` names.
+    pub fn hold_outside(&self, fd: i32, write: bool, start: u64, end: u64) {
+        locked(&self.outside)
+            .entry(fd)
+            .or_default()
+            .push((write, start, end));
+    }
+
+    /// Frees every record lock a process outside the sentry held on number `fd`.
+    pub fn drop_outside(&self, fd: i32) {
+        locked(&self.outside).remove(&fd);
+    }
+
+    /// The record locks the sentry asked of the guest, in order, refused ones included.
+    pub fn asked_locks(&self) -> Vec<AskedLock> {
+        locked(&self.asked_locks).clone()
+    }
+
+    /// The first lock outside the sentry over `[start, end]` of `fd` that a lock of `write`
+    /// conflicts with.
+    fn outside_lock(&self, fd: i32, write: bool, start: u64, end: u64) -> Option<OutsideLock> {
+        locked(&self.outside)
+            .get(&fd)?
+            .iter()
+            .find(|(w, s, e)| *s <= end && start <= *e && (*w || write))
+            .copied()
+    }
+
+    /// The status flags of number `fd`'s description, as the guest keeps them.
+    pub fn real_status(&self, fd: i32) -> u32 {
+        locked(&self.status).get(&fd).copied().unwrap_or(0)
+    }
+
+    /// Sets the status flags of number `fd`'s description, as a process outside the sentry that
+    /// shares it would.
+    pub fn set_real_status(&self, fd: i32, flags: u32) {
+        locked(&self.status).insert(fd, flags);
+    }
+}
+
+/// A record lock a process outside the sentry holds: its type, its first and its last byte.
+pub type OutsideLock = (bool, u64, u64);
+/// A record lock the sentry asked of the guest: the number, the type (`None` frees) and the
+/// first and last byte.
+pub type AskedLock = (i32, Option<bool>, u64, u64);
 
 /// What a test host did with a mirror.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -816,9 +877,17 @@ impl HostIo for TestHost {
     }
 
     fn io_fcntl(&self, fd: i32, cmd: u32, arg: u64) -> SysResult<i64> {
+        // The status of any number: a descriptor from outside need not be the registry's.
+        match cmd {
+            3 => return Ok(i64::from(self.io.real_status(fd))),
+            4 => {
+                self.io.set_real_status(fd, arg as u32);
+                return Ok(0);
+            }
+            _ => {}
+        }
         let o = object(fd).ok_or(Errno::EBADF)?;
         match (cmd, &o) {
-            (4, _) => Ok(0),
             (1031, Object::PipeRead(_) | Object::PipeWrite(_)) => {
                 Ok(arg.max(4096).next_power_of_two() as i64)
             }
@@ -826,6 +895,32 @@ impl HostIo for TestHost {
             (1033 | 1034, Object::File(_)) => Ok(0),
             _ => Err(Errno::EINVAL),
         }
+    }
+
+    fn io_setlk(&self, fd: i32, write: Option<bool>, start: u64, end: u64) -> SysResult<()> {
+        if self.io.no_record_locks.load(Ordering::Relaxed) {
+            return Err(Errno::ENOLCK);
+        }
+        locked(&self.io.asked_locks).push((fd, write, start, end));
+        if let Some(write) = write
+            && self.io.outside_lock(fd, write, start, end).is_some()
+        {
+            return Err(Errno::EAGAIN);
+        }
+        Ok(())
+    }
+
+    fn io_getlk(
+        &self,
+        fd: i32,
+        write: bool,
+        start: u64,
+        end: u64,
+    ) -> SysResult<Option<(bool, u64, u64)>> {
+        if self.io.no_record_locks.load(Ordering::Relaxed) {
+            return Err(Errno::ENOLCK);
+        }
+        Ok(self.io.outside_lock(fd, write, start, end))
     }
 
     fn io_flock(&self, fd: i32, op: u32) -> SysResult<()> {
@@ -936,6 +1031,9 @@ impl HostIo for TestHost {
     /// cgroup of `memory.max`, `cpu.max` and a child directory.
     fn guest_sys(&self, tree: crate::io::SysTree, path: &[u8]) -> SysResult<crate::io::GuestSys> {
         use crate::io::{GuestSys, SysTree};
+        if tree == SysTree::Cgroup && self.io.no_cgroup.load(Ordering::Relaxed) {
+            return Err(Errno::ENOENT);
+        }
         let dir = |names: &[(&str, bool)]| {
             GuestSys::Dir(
                 names
@@ -1024,6 +1122,68 @@ impl SpaceIo for TestSpace {
             }
             _ => Err(Errno::EINVAL),
         }
+    }
+
+    fn net_send(
+        &self,
+        fd: i32,
+        ranges: &[(u64, u64)],
+        name: &[u8],
+        control: &[u8],
+        flags: i32,
+    ) -> Option<SysResult<u64>> {
+        let host = self.socket_host()?;
+        let send = || {
+            let mut data = Vec::new();
+            for &(addr, len) in ranges {
+                let start = data.len();
+                data.resize(start + len as usize, 0);
+                SpaceCore::read(self, addr, &mut data[start..])?;
+            }
+            let msg = crate::net::OutMsg {
+                name: (!name.is_empty()).then_some(name),
+                data: &data,
+                control,
+                flags,
+            };
+            host.send_msg(fd, &msg).map(|n| n as u64)
+        };
+        Some(send())
+    }
+
+    fn net_recv(
+        &self,
+        fd: i32,
+        ranges: &[(u64, u64)],
+        name: &mut [u8],
+        control: &mut [u8],
+        flags: i32,
+    ) -> Option<SysResult<crate::io::Received>> {
+        let host = self.socket_host()?;
+        let total: u64 = ranges.iter().map(|r| r.1).sum();
+        let mut recv = || {
+            let (n, m) = host.recv_msg(fd, total as usize, control.len(), flags)?;
+            let mut done = 0usize;
+            for &(addr, len) in ranges {
+                if done >= m.data.len() {
+                    break;
+                }
+                let k = (len as usize).min(m.data.len() - done);
+                SpaceCore::write(self, addr, &m.data[done..done + k])?;
+                done += k;
+            }
+            let named = m.name.len().min(name.len());
+            name[..named].copy_from_slice(&m.name[..named]);
+            let controlled = m.control.len().min(control.len());
+            control[..controlled].copy_from_slice(&m.control[..controlled]);
+            Ok(crate::io::Received {
+                bytes: n as u64,
+                name_len: m.name.len() as u32,
+                control_len: controlled as u32,
+                msg_flags: m.flags,
+            })
+        };
+        Some(recv())
     }
 }
 

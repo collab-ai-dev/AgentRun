@@ -518,8 +518,9 @@ A link on the way answers `ELOOP`, and a mount crossing `EXDEV`. Three things re
 **The fast attempt.** A path call starts from its base (empty for an absolute path, the working directory for `AT_FDCWD`, the
 directory descriptor's path) and an **anchor** (below). It runs these steps:
 
-1. A path of a thread with a chroot root, a path with a `..` name, or a path through a `/proc` magic link (`/dev/fd/N/...`,
-`/proc/<self, thread-self or pid>/[task/<tid>/](root, cwd, fd/N)/...`) walks at once.
+1. A path of a thread with a chroot root or a path with a `..` name walks at once. A path through a `/proc` magic link
+(`/dev/fd/N/...`, `/proc/<self, thread-self or pid>/[task/<tid>/](root, cwd, fd/N)/...`) is matched by no pattern: the tree that holds
+the link answers `ELOOP` for any name past it, and a followed magic link sends the call to the walk (issue 0193).
 
 2. Otherwise the call uses the lexical path. An absolute path that is normal as given (names with one `/` between each two, none of
 them `.` or `..`) is used with no scan and no copy.
@@ -827,6 +828,7 @@ that no other thread shares (`EINVAL`). The thread takes a context of its own in
 | The umask applies under a default ACL | The sentry passes every mode as final (its own umask is 0) |
 | `RENAME_WHITEOUT` answers `EINVAL` once the names resolve and the mount is writable, as a filesystem with no whiteout answers | A whiteout is a device node, which the sentry makes on no disk of the view. The kernel asks no capability for one, so every caller meets the same answer |
 | `mknod` of a device answers `EPERM`, with `CAP_MKNOD` too; a device node of a disk of the view opens nowhere (`EACCES`), on a mount without `nodev` too | A device node is the classic way out of a sandbox, and a process outside the sentry (the agent's file operations) could open it |
+| On a `nodev` view mount, a `/dev` name outside `pts`, `shm` and `fd` that does not exist, or that is a link opened with `O_NOFOLLOW` (`stdin`), answers `EACCES`, and so does a missing name of a devpts instance, where Linux answers `ENOENT` or `ELOOP`; an `O_PATH` open is not refused, as in Linux | The check goes by the name in the sentry's tree, before the tree's lookup answers, as the rule of [Opens](#opens) states it (issue 0187) |
 | `MS_NOSYMFOLLOW` and `MOUNT_ATTR_NOSYMFOLLOW` answer `EINVAL`; `hidepid`, `gid` and `subset` of `proc` answer `EINVAL` | The sentry's walk and its `/proc` keep neither, and a call must not answer 0 for a change it did not make |
 | `mount` of a type the guest serves but the sentry does not (the 25 names) answers `EPERM`; an unknown type `ENODEV` | See [mount](#mount) |
 | Every mount is private; `pivot_root` succeeds where Linux refuses a shared new root or parent | No peer groups |

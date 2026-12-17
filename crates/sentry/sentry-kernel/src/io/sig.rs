@@ -25,7 +25,7 @@ pub fn raise_thread(ctx: &ThreadContext, signo: u32) {
         signo,
         code: SI_USER,
         pid: ctx.process.pidns().local_id(ctx.process.id()).unwrap_or(0),
-        uid: ctx.thread.creds.get().ruid,
+        uid: ctx.creds().ruid,
         ..SigInfo::default()
     };
     let _ = signals::send_thread(&ctx.kernel, &ctx.process, &ctx.thread, info, false);

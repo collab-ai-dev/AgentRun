@@ -39,6 +39,13 @@ fn agree(ctx: &ThreadContext, space: &TestSpace) {
     assert_eq!(pages, space.pages());
 }
 
+/// Sets `RLIMIT_DATA` (soft and hard) and publishes it, as `setrlimit` does.
+fn set_data_limit(ctx: &ThreadContext, bytes: u64) {
+    let mut s = ctx.process.state.lock();
+    ok(s.rlimits.set(RLIMIT_DATA, bytes, bytes).map(|()| 0));
+    ctx.process.publish_limits(&s.rlimits);
+}
+
 fn setup() -> (World, ThreadContext, Arc<TestSpace>) {
     let world = World::new();
     let ctx = world.context();
@@ -179,13 +186,7 @@ fn a_map_the_guest_refuses_records_nothing() {
 #[test]
 fn the_limit_of_data_holds_each_private_writable_mapping() {
     let (_w, mut ctx, _space) = setup();
-    ok(ctx
-        .process
-        .state
-        .lock()
-        .rlimits
-        .set(RLIMIT_DATA, 2 * PAGE, 2 * PAGE)
-        .map(|()| 0));
+    set_data_limit(&ctx, 2 * PAGE);
     ok(sys(&mut ctx, mmap, [0, 2 * PAGE, RW, ANON, 0, 0]));
     assert_eq!(
         sys(&mut ctx, mmap, [0, PAGE, RW, ANON, 0, 0]),
@@ -367,13 +368,7 @@ fn brk_grows_shrinks_and_refuses() {
         Ok(0x60_1000)
     );
     // The limit of data.
-    ok(ctx
-        .process
-        .state
-        .lock()
-        .rlimits
-        .set(RLIMIT_DATA, 2 * PAGE, 2 * PAGE)
-        .map(|()| 0));
+    set_data_limit(&ctx, 2 * PAGE);
     assert_eq!(
         sys(&mut ctx, brk, [0x60_3000, 0, 0, 0, 0, 0]),
         Ok(0x60_1000)
@@ -729,6 +724,39 @@ fn membarrier_commands() {
             .barriers
             .load(std::sync::atomic::Ordering::SeqCst),
         1
+    );
+}
+
+#[test]
+fn mprotect_inside_one_mapping_holds_the_count_of_mappings() {
+    let (world, mut ctx, _space) = setup();
+    world
+        .kernel
+        .mm
+        .max_map_count
+        .store(2, std::sync::atomic::Ordering::SeqCst);
+    let a = ok(sys(&mut ctx, mmap, [0, 4 * PAGE, RW, ANON, 0, 0]));
+    let map = ctx.process.mm.map.get();
+    // A split in the middle makes three: refused, and nothing changes.
+    assert_eq!(
+        sys(&mut ctx, mprotect, [a + PAGE, PAGE, R, 0, 0, 0]),
+        Err(Errno::ENOMEM)
+    );
+    assert_eq!(map.lock().count(), 1);
+    assert_eq!(map.lock().find(a + PAGE).map(|r| r.prot), Some(3));
+    // A split at an edge makes two: at the limit.
+    ok(sys(&mut ctx, mprotect, [a, PAGE, R, 0, 0, 0]));
+    assert_eq!(map.lock().count(), 2);
+    assert_eq!(
+        map.lock().find(a).map(|r| (r.end, r.prot)),
+        Some((a + PAGE, 1))
+    );
+    // A whole record changes in place at the limit.
+    ok(sys(&mut ctx, mprotect, [a + PAGE, 3 * PAGE, 0, 0, 0, 0]));
+    assert_eq!(map.lock().count(), 2);
+    assert_eq!(
+        map.lock().find(a + PAGE).map(|r| (r.start, r.end, r.prot)),
+        Some((a + PAGE, a + 4 * PAGE, 0))
     );
 }
 

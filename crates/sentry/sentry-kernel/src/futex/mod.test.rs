@@ -411,9 +411,38 @@ fn pi_locks_hand_over_and_a_word_takes_one_kind_of_call() {
     assert_eq!(space.word(WORD), a_tid | FUTEX_WAITERS);
     // The PI waiter counts in the waiter table: the switcher passes a plain wake on.
     assert_eq!(space.futex_count(WORD), 1);
-    // An ordinary wake of a word a PI waiter waits for answers EINVAL.
+    // An ordinary wake of a word a PI waiter waits for answers EINVAL, by bitset too, and so
+    // does a requeue from it, to itself or to another word.
     assert_eq!(
         futex(&mut c, &[WORD, u64::from(FUTEX_WAKE) | PRIVATE, 1]),
+        err(Errno::EINVAL)
+    );
+    assert_eq!(
+        futex(
+            &mut c,
+            &[
+                WORD,
+                u64::from(FUTEX_WAKE_BITSET) | PRIVATE,
+                1,
+                0,
+                0,
+                u64::from(FUTEX_BITSET_MATCH_ANY)
+            ]
+        ),
+        err(Errno::EINVAL)
+    );
+    assert_eq!(
+        futex(
+            &mut c,
+            &[WORD, u64::from(FUTEX_REQUEUE) | PRIVATE, 1, 1, WORD]
+        ),
+        err(Errno::EINVAL)
+    );
+    assert_eq!(
+        futex(
+            &mut c,
+            &[WORD, u64::from(FUTEX_REQUEUE) | PRIVATE, 1, 1, WORD2]
+        ),
         err(Errno::EINVAL)
     );
     assert_eq!(futex(&mut a, &[WORD, unlock]), 0);
@@ -546,4 +575,198 @@ fn a_shared_word_keys_on_its_mappings_object() {
         Key::PrivateShared { .. }
     ));
     assert_eq!(key_for(&a, 0x40_1011, false), Err(Errno::EINVAL));
+}
+
+fn unlock_pi(ctx: &mut ThreadContext, word: u64) -> i64 {
+    futex(ctx, &[word, u64::from(FUTEX_UNLOCK_PI) | PRIVATE])
+}
+
+#[test]
+fn a_word_marked_for_a_pi_waiter_refuses_a_plain_call_from_the_first_mark() {
+    let world = World::new();
+    let (ctxs, space) = sharing(&world, 3);
+    let mut ctxs = ctxs.into_iter();
+    let mut owner = ctxs.next().unwrap();
+    let mut locker = ctxs.next().unwrap();
+    let mut caller = ctxs.next().unwrap();
+    let lock = u64::from(FUTEX_LOCK_PI) | PRIVATE;
+    for _ in 0..200 {
+        assert_eq!(futex(&mut owner, &[WORD, lock]), 0);
+        let waiter = std::thread::spawn(move || {
+            let r = futex(&mut locker, &[WORD, lock]);
+            (r, locker)
+        });
+        // Once the word carries the waiters' mark, a plain wake finds the PI waiter.
+        wait_for(|| space.word(WORD) & FUTEX_WAITERS != 0);
+        assert_eq!(
+            futex(&mut caller, &[WORD, u64::from(FUTEX_WAKE) | PRIVATE, 1]),
+            err(Errno::EINVAL)
+        );
+        assert_eq!(unlock_pi(&mut owner, WORD), 0);
+        let (r, back) = waiter.join().unwrap();
+        assert_eq!(r, 0);
+        locker = back;
+        assert_eq!(unlock_pi(&mut locker, WORD), 0);
+        assert_eq!(space.word(WORD), 0);
+    }
+    assert_eq!(
+        world.kernel.futex.table().pi_waiters.load(Ordering::SeqCst),
+        0
+    );
+}
+
+#[test]
+fn a_shared_call_of_a_word_a_pi_waiter_holds_answers_as_a_private_one() {
+    let world = World::new();
+    let (ctxs, space) = sharing(&world, 3);
+    let mut ctxs = ctxs.into_iter();
+    let mut owner = ctxs.next().unwrap();
+    let mut locker = ctxs.next().unwrap();
+    let mut caller = ctxs.next().unwrap();
+    let lock = u64::from(FUTEX_LOCK_PI) | PRIVATE;
+    assert_eq!(futex(&mut owner, &[WORD, lock]), 0);
+    let waiter = std::thread::spawn(move || futex(&mut locker, &[WORD, lock]));
+    wait_for(|| space.word(WORD) & FUTEX_WAITERS != 0);
+    // A shared wake keys the word apart from the private PI waiter: it wakes nobody.
+    assert_eq!(futex(&mut caller, &[WORD, u64::from(FUTEX_WAKE), 1]), 0);
+    assert_eq!(unlock_pi(&mut owner, WORD), 0);
+    assert_eq!(waiter.join().unwrap(), 0);
+}
+
+#[test]
+fn a_waiter_looks_for_its_wake_only_with_more_than_one_cpu() {
+    let world = World::new();
+    assert_eq!(world.kernel.futex.wait_spin_ns(&*world.host), WAIT_SPIN_NS);
+    let pinned = World::new();
+    let host: &dyn Host = &*pinned.host;
+    host.sched_setaffinity(host.gettid(), &[1])
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(pinned.kernel.futex.wait_spin_ns(host), 0);
+}
+
+#[test]
+fn the_look_ends_at_a_wake_an_interrupt_or_its_time() {
+    let world = World::new();
+    let ctx = world.context();
+    let key = key_of(&*ctx.space, WORD, true).unwrap();
+    let waiter = Waiter::new(
+        Arc::clone(&ctx.thread),
+        key,
+        FUTEX_BITSET_MATCH_ANY,
+        None,
+        0,
+    );
+    let parks = world.host.parks.load(Ordering::SeqCst);
+    let start = Instant::now();
+    assert!(!look_for_wake(&ctx, &waiter, 50_000));
+    assert!(start.elapsed() >= Duration::from_micros(50));
+    assert_eq!(world.host.parks.load(Ordering::SeqCst), parks);
+    // A wake 5 ms in ends a look of 10 s.
+    let late = Arc::clone(&waiter);
+    let waker = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(5));
+        late.woken.store(true, Ordering::SeqCst);
+    });
+    assert!(look_for_wake(&ctx, &waiter, 10_000_000_000));
+    waker.join().unwrap();
+    // An interrupt ends it at once.
+    let unwoken = Waiter::new(
+        Arc::clone(&ctx.thread),
+        key,
+        FUTEX_BITSET_MATCH_ANY,
+        None,
+        0,
+    );
+    ctx.thread.interrupted.store(true, Ordering::SeqCst);
+    let start = Instant::now();
+    assert!(!look_for_wake(&ctx, &unwoken, 10_000_000_000));
+    assert!(start.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn a_wake_takes_the_thread_of_a_sleeping_waiter_and_not_of_a_looking_one() {
+    let world = World::new();
+    let ctx = world.context();
+    let key = key_of(&*ctx.space, WORD, true).unwrap();
+    let table = world.kernel.futex.table();
+    for park in [false, true] {
+        let waiter = Waiter::new(
+            Arc::clone(&ctx.thread),
+            key,
+            FUTEX_BITSET_MATCH_ANY,
+            None,
+            0,
+        );
+        if park {
+            waiter.park();
+        }
+        let mut queues = table.shard(&key).queues.lock();
+        queues
+            .entry(key)
+            .or_default()
+            .push_back(Arc::clone(&waiter));
+        let mut out = Vec::new();
+        let woken =
+            table::take_waiters(&mut queues, &key, 1, FUTEX_BITSET_MATCH_ANY, true, &mut out);
+        assert_eq!(woken, 1);
+        assert!(waiter.woken.load(Ordering::SeqCst));
+        assert!(!queues.contains_key(&key));
+        assert_eq!(out.len(), usize::from(park));
+    }
+}
+
+#[test]
+fn a_wake_during_the_look_makes_no_call() {
+    let world = World::new();
+    let (ctxs, _space) = sharing(&world, 2);
+    let mut ctxs = ctxs.into_iter();
+    let mut a = ctxs.next().unwrap();
+    let mut b = ctxs.next().unwrap();
+    let key = key_of(&*a.space, WORD, true).unwrap();
+    // A long look, so a wake that comes at once arrives inside it however loaded the host is.
+    world
+        .kernel
+        .futex
+        .spin
+        .set(1_000_000_000)
+        .unwrap_or_else(|_| panic!("the look was read before"));
+    let mut quiet = false;
+    for _ in 0..200 {
+        let (parks, unparks) = (
+            world.host.parks.load(Ordering::SeqCst),
+            world.host.unparks.load(Ordering::SeqCst),
+        );
+        let waiter = std::thread::spawn(move || {
+            let r = futex(&mut a, &[WORD, u64::from(FUTEX_WAIT) | PRIVATE, 0]);
+            (r, a)
+        });
+        // Spin, not sleep, until the waiter is queued: the wake must come inside its look.
+        let start = Instant::now();
+        while queued(&world, &key) != 1 {
+            assert!(start.elapsed() < Duration::from_secs(10), "timed out");
+            std::hint::spin_loop();
+        }
+        assert_eq!(
+            futex(&mut b, &[WORD, u64::from(FUTEX_WAKE) | PRIVATE, 1]),
+            1
+        );
+        let (r, back) = waiter.join().unwrap();
+        assert_eq!(r, 0);
+        a = back;
+        if world.host.parks.load(Ordering::SeqCst) == parks
+            && world.host.unparks.load(Ordering::SeqCst) == unparks
+        {
+            quiet = true;
+            break;
+        }
+    }
+    assert!(quiet, "no wake arrived during the look");
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn each_shard_lies_on_lines_of_its_own() {
+    use crossbeam_utils::CachePadded;
+    assert_eq!(std::mem::align_of::<CachePadded<table::Shard>>(), 128);
+    assert_eq!(std::mem::size_of::<CachePadded<table::Shard>>() % 128, 0);
 }

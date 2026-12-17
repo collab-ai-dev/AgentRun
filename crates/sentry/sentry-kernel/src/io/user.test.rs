@@ -27,7 +27,7 @@ fn the_total_cuts_the_vector_that_crosses_it_and_empties_the_later_ones() {
     let v = read_vectors(&ctx, at, 3).unwrap();
     assert_eq!(v.total, MAX_RW_COUNT);
     assert_eq!(
-        v.ranges,
+        *v.ranges,
         [(0x1_0000, MAX_RW_COUNT - 10), (0x2_0000, 10), (0x3_0000, 0)]
     );
     assert_eq!(read_vectors(&ctx, at, 0).unwrap(), Vectors::default());
@@ -36,7 +36,7 @@ fn the_total_cuts_the_vector_that_crosses_it_and_empties_the_later_ones() {
 #[test]
 fn a_window_skips_what_is_done_and_empty_vectors() {
     let v = Vectors {
-        ranges: vec![(100, 4), (200, 0), (300, 6)],
+        ranges: vec![(100, 4), (200, 0), (300, 6)].into(),
         total: 10,
     };
     assert_eq!(v.window(0, 100, 64), [(100, 4), (300, 6)]);

@@ -160,9 +160,6 @@ fn namespace_file(ctx: &ThreadContext, inner: &[u8]) -> Option<Arc<OpenFile>> {
 
 /// The node at `inner` of `tree`.
 pub fn lookup(ctx: &ThreadContext, tree: Tree, inner: &[u8]) -> SysResult<Node> {
-    if tree == Tree::Empty {
-        return bare(tree, inner);
-    }
     if tree == Tree::Namespace {
         return namespace_node(inner);
     }
@@ -197,7 +194,7 @@ pub fn open(
     }
     let trees = ctx.kernel.fs.trees.get().cloned();
     match trees {
-        Some(t) if tree != Tree::Empty => t.open(ctx, tree, inner, flags, mode),
+        Some(t) => t.open(ctx, tree, inner, flags, mode),
         _ => {
             bare(tree, inner)?;
             Err(Errno::EACCES)

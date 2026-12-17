@@ -707,7 +707,7 @@ pub fn mq_open(ctx: &mut ThreadContext) -> SysResult<u64> {
     }
     check_name(&name, Errno::EINVAL)?;
     let ns = namespace(ctx);
-    let creds = ctx.thread.creds.get();
+    let creds = ctx.creds();
     let limit = ctx.process.state.lock().rlimits.get(RLIMIT_MSGQUEUE).soft;
     let umask = ctx.thread.fs.context.get().umask();
     let host = Arc::clone(ctx.host());
@@ -756,7 +756,7 @@ pub fn open_in_tree(
     path: Arc<[u8]>,
 ) -> SysResult<Arc<OpenFile>> {
     let ns = namespace(ctx);
-    let creds = ctx.thread.creds.get();
+    let creds = ctx.creds();
     let host = Arc::clone(ctx.host());
     let oflag = (flags as i32) & (O_ACCMODE | O_NONBLOCK);
     let queue = open(
@@ -786,7 +786,7 @@ pub fn open_in_tree(
 /// An `unlink` of a name in an mqueue mount: the queue's `mq_unlink`.
 pub fn unlink_in_tree(ctx: &ThreadContext, name: &[u8]) -> SysResult<()> {
     let ns = namespace(ctx);
-    let creds = ctx.thread.creds.get();
+    let creds = ctx.creds();
     unlink(&ns, &creds, name)
 }
 
@@ -795,7 +795,7 @@ pub fn mq_unlink(ctx: &mut ThreadContext) -> SysResult<u64> {
     let name = read_name(ctx, ctx.arg(0))?;
     check_name(&name, Errno::ENOENT)?;
     let ns = namespace(ctx);
-    let creds = ctx.thread.creds.get();
+    let creds = ctx.creds();
     unlink(&ns, &creds, &name).map(|()| 0)
 }
 
@@ -819,7 +819,7 @@ pub fn mq_timedsend(ctx: &mut ThreadContext) -> SysResult<u64> {
     let data = read_mem(ctx, ptr, len as usize)?;
     let nonblock = file.status() & O_NONBLOCK as u32 != 0;
     let host = Arc::clone(ctx.host());
-    let sender = (ctx.process.id(), ctx.thread.creds.get().ruid);
+    let sender = (ctx.process.id(), ctx.creds().ruid);
     let notice = q.send(
         &ctx.thread,
         &host,

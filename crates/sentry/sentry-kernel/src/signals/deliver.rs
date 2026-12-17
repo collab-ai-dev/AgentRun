@@ -25,6 +25,7 @@ use crate::{proc, ptrace, time};
 pub fn deliver(ctx: &mut ThreadContext) {
     let traced = ctx.thread.work() & WORK_TRACE_MASK != 0;
     if !traced
+        && ctx.signals.forced.is_none()
         && !ctx.process.attention()
         && !ctx.thread.stop_pending.load(Ordering::SeqCst)
         && !takeable(&ctx.thread, &ctx.process)
@@ -47,7 +48,7 @@ fn settle_no_handler(ctx: &mut ThreadContext) {
 }
 
 /// Applies the restart code of the last call, for a handler with `flags` or none: a restart moves
-/// `rip` back 2 bytes and sets `rax` to the call (`restart_syscall` for 516); otherwise `rax` is
+/// `rip` back 2 bytes and sets `rax` to the call served (`restart_syscall` for 516); otherwise `rax` is
 /// `-EINTR`.
 pub(crate) fn apply_restart(ctx: &mut ThreadContext, handler_flags: Option<u64>) {
     let code = std::mem::take(&mut ctx.result.restart);
@@ -62,10 +63,12 @@ pub(crate) fn apply_restart(ctx: &mut ThreadContext, handler_flags: Option<u64>)
     };
     if restart {
         ctx.regs.rip = ctx.regs.rip.wrapping_sub(2);
+        // The call served, a tracer's change of it included; a carried call that a kick
+        // stopped before its enter keeps its number here though the kick cleared `orig_rax`.
         ctx.regs.rax = if code == 516 {
             u64::from(nr::RESTART_SYSCALL)
         } else {
-            ctx.call.orig_rax
+            ctx.call.nr
         };
     } else {
         ctx.regs.rax = Errno::EINTR.to_rax();
@@ -98,21 +101,29 @@ fn slow(ctx: &mut ThreadContext) {
     loop {
         ctx.thread.take_interrupt();
         let me = ctx.thread.id();
-        let (end, told, seq, stopped) = {
-            let mut s = ctx.process.state.lock();
-            if s.exiting.is_some() || (s.exec_tid != 0 && s.exec_tid != me) {
-                (true, None, 0, None)
-            } else {
-                let mut told = None;
-                if ctx.thread.stop_pending.load(Ordering::SeqCst) {
-                    ctx.thread.stop_pending.store(false, Ordering::SeqCst);
-                    told = stop_check(&mut s);
-                    ctx.process.update_attention(&s);
+        // The continue sequence is read before the take, with no lock. The state lock is taken
+        // only when the process wants attention (an end, an exec, a stop) or this thread owes a
+        // stop; else nothing it guards can hold the thread, and the read stands.
+        let seq = ctx.process.signals.continue_seq.load(Ordering::SeqCst);
+        let (end, told, seq, stopped) =
+            if ctx.process.attention() || ctx.thread.stop_pending.load(Ordering::SeqCst) {
+                let mut s = ctx.process.state.lock();
+                if s.exiting.is_some() || (s.exec_tid != 0 && s.exec_tid != me) {
+                    (true, None, 0, None)
+                } else {
+                    let mut told = None;
+                    if ctx.thread.stop_pending.load(Ordering::SeqCst) {
+                        ctx.thread.stop_pending.store(false, Ordering::SeqCst);
+                        told = stop_check(&mut s);
+                        ctx.process.update_attention(&s);
+                    }
+                    let stopped = s.signals.stop_signal();
+                    let seq = ctx.process.signals.continue_seq.load(Ordering::SeqCst);
+                    (false, told, seq, stopped)
                 }
-                let stopped = s.signals.stop_signal();
-                (false, told, s.signals.continue_seq, stopped)
-            }
-        };
+            } else {
+                (false, None, seq, None)
+            };
         if end {
             ctx.result.ends = true;
             return;
@@ -139,14 +150,16 @@ fn slow(ctx: &mut ThreadContext) {
             wait_stopped(ctx);
             continue;
         }
-        // 5. Take a signal: the thread's queue first, then the process's.
+        // 5. Take a signal: one the thread forced on itself, then the thread's queue, then the
+        // process's.
         let blocked = ctx.thread.signals.blocked.load(Ordering::SeqCst) & !UNBLOCKABLE;
-        let taken = ctx
-            .thread
-            .signals
-            .pending
-            .take(blocked)
-            .or_else(|| ctx.process.signals.pending.take(blocked));
+        let taken = ctx.signals.forced.take().or_else(|| {
+            ctx.thread
+                .signals
+                .pending
+                .take(blocked)
+                .or_else(|| ctx.process.signals.pending.take(blocked))
+        });
         let Some(mut info) = taken else {
             settle_no_handler(ctx);
             return;
@@ -168,11 +181,13 @@ fn slow(ctx: &mut ThreadContext) {
             if ctx.result.ends {
                 return;
             }
-            // A signal the tracer named that the thread now blocks waits in the queue.
+            // A signal the tracer named that the thread now blocks waits in the queue, within
+            // the queue's limits as any send: a standard one already waiting absorbs it.
             let blocked = ctx.thread.signals.blocked.load(Ordering::SeqCst) & !UNBLOCKABLE;
             if blocked & bit(info.signo) != 0 && !info.has(MARK_FORCED) {
                 info.marks |= MARK_TRACED;
-                let _ = ctx.thread.signals.pending.push(info, u64::MAX, true);
+                let limit = super::send::queue_limit(&ctx.process, &info);
+                let _ = ctx.thread.signals.pending.push(info, limit, false);
                 continue;
             }
         }
@@ -249,7 +264,10 @@ pub fn stop_check(state: &mut ProcessState) -> Option<u32> {
 fn take_group_stop(ctx: &mut ThreadContext, signo: u32, seq: u64) {
     let (others, told) = {
         let mut s = ctx.process.state.lock();
-        if s.signals.continue_seq != seq || s.exiting.is_some() || s.exec_tid != 0 {
+        if ctx.process.signals.continue_seq.load(Ordering::SeqCst) != seq
+            || s.exiting.is_some()
+            || s.exec_tid != 0
+        {
             return;
         }
         let mut others = Vec::new();
@@ -306,13 +324,20 @@ pub fn force_fault(
     force_signal(ctx, SigInfo::fault(signo, code, trap, addr, error));
 }
 
-/// Forces `info` on the calling thread (a fault, a seccomp `RET_TRAP`).
+/// Forces `info` on the calling thread (a fault, a seccomp `RET_TRAP`). Only the thread itself
+/// changes its mask, so a plain load and a store when the bit is set do; the first forced
+/// signal waits in the context's slot (no queue lock), a second one in the thread's queue.
 pub fn force_signal(ctx: &mut ThreadContext, mut info: SigInfo) {
     let b = bit(info.signo);
-    let old = ctx.thread.signals.blocked.fetch_and(!b, Ordering::SeqCst);
-    info.marks |= MARK_FORCED;
+    let old = ctx.thread.signals.blocked.load(Ordering::SeqCst);
     if old & b != 0 {
+        ctx.thread.signals.blocked.store(old & !b, Ordering::SeqCst);
         info.marks |= MARK_FORCED_BLOCKED;
     }
-    let _ = ctx.thread.signals.pending.push(info, u64::MAX, false);
+    info.marks |= MARK_FORCED;
+    if ctx.signals.forced.is_none() {
+        ctx.signals.forced = Some(info);
+    } else {
+        let _ = ctx.thread.signals.pending.push(info, u64::MAX, false);
+    }
 }

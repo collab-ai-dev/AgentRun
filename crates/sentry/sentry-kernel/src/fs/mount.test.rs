@@ -910,9 +910,42 @@ fn a_detaching_unmount_moves_its_holders_to_a_detached_place() {
     assert_eq!(c.path_call(nr::CHDIR, b"/mnt/sub", &[]), Ok(0));
     let dir = c.open(b"/mnt", O_RDONLY | O_DIRECTORY, 0).unwrap_or(-1);
     assert!(dir >= 0);
+    let sub = c.open(b"/mnt/sub", O_RDONLY | O_DIRECTORY, 0).unwrap_or(-1);
+    assert!(sub >= 0);
     // Busy without MNT_DETACH.
     assert_eq!(umount(&mut c, b"/mnt", 0), Err(Errno::EBUSY));
     assert_eq!(umount(&mut c, b"/mnt", u64::from(MNT_DETACH)), Ok(0));
+    // A descriptor's link shows and walks its place from the detached tree's root.
+    let dir_link = format!("/proc/self/fd/{dir}");
+    let sub_link = format!("/proc/self/fd/{sub}");
+    assert_eq!(c.readlink(dir_link.as_bytes()), Ok(b"/".to_vec()));
+    assert_eq!(c.readlink(b"/proc/self/cwd"), Ok(b"/sub".to_vec()));
+    assert_eq!(
+        read_file(&mut c, format!("{dir_link}/sub/g").as_bytes()),
+        Ok(b"deep".to_vec())
+    );
+    assert_eq!(
+        read_file(&mut c, format!("{sub_link}/../f").as_bytes()),
+        Ok(b"data".to_vec())
+    );
+    assert!(
+        c.stat(format!("{dir_link}/").as_bytes())
+            .is_ok_and(|s| s.is_dir())
+    );
+    assert_eq!(c.readlink(sub_link.as_bytes()), Ok(b"/sub".to_vec()));
+    assert_eq!(umount(&mut c, sub_link.as_bytes(), 0), Err(Errno::EINVAL));
+    assert_eq!(
+        mount(
+            &mut c,
+            sub_link.as_bytes(),
+            b"/mnt/b",
+            b"",
+            u64::from(MS_BIND),
+            b""
+        ),
+        Err(Errno::EINVAL)
+    );
+    assert_eq!(c.call(nr::CLOSE, &[sub as u64]), Ok(0));
     // The place is gone from the view; the holders still reach the detached tree.
     assert_eq!(c.stat(b"/mnt/f").map(|_| ()), Err(Errno::ENOENT));
     assert_eq!(c.getcwd(), Ok(b"(unreachable)/sub".to_vec()));
@@ -1193,6 +1226,17 @@ fn a_descriptor_meets_the_mounts_below_it_after_a_cover_above() {
         Ok(0)
     );
     assert_eq!(
+        mount(
+            &mut c,
+            b"",
+            b"/src/sub",
+            b"",
+            u64::from(MS_REMOUNT | MS_BIND | MS_RDONLY),
+            b""
+        ),
+        Ok(0)
+    );
+    assert_eq!(
         mount(&mut c, b"/mnt", b"/src", b"", u64::from(MS_BIND), b""),
         Ok(0)
     );
@@ -1205,4 +1249,169 @@ fn a_descriptor_meets_the_mounts_below_it_after_a_cover_above() {
     let name = c.str(b"f");
     let f = c.call(nr::OPENAT, &[dir, name, 0, 0]);
     assert!(f.is_ok(), "{f:?}");
+    // A create below the read-only bind answers for that bind; a missing parent for itself.
+    let create = u64::from(O_WRONLY | crate::fs::types::O_CREAT);
+    let name = c.str(b"sub/new");
+    assert_eq!(
+        c.call(nr::OPENAT, &[dir, name, create, 0o644]),
+        Err(Errno::EROFS)
+    );
+    let name = c.str(b"sub/none/new");
+    assert_eq!(
+        c.call(nr::OPENAT, &[dir, name, create, 0o644]),
+        Err(Errno::ENOENT)
+    );
+}
+
+#[test]
+fn pivot_root_into_a_mount_on_top_of_another() {
+    let mut c = world();
+    assert_eq!(
+        mount(
+            &mut c,
+            b"/newroot",
+            b"/newroot",
+            b"",
+            u64::from(MS_BIND),
+            b""
+        ),
+        Ok(0)
+    );
+    assert_eq!(mount(&mut c, b"t", b"/newroot", b"tmpfs", 0, b""), Ok(0));
+    assert_eq!(c.path_call(nr::MKDIR, b"/newroot/old", &[0o755]), Ok(0));
+    let proc_fd = c
+        .open(b"/proc", crate::fs::types::O_PATH | O_DIRECTORY, 0)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let (a, b) = (c.str(b"/newroot"), c.str(b"/newroot/old"));
+    assert_eq!(c.call(nr::PIVOT_ROOT, &[a, b]), Ok(0));
+    assert_eq!(c.stat(b"/inside").map(|_| ()), Err(Errno::ENOENT));
+    // The covered bind went below `put_old` with the old root.
+    assert_eq!(
+        read_file(&mut c, b"/old/newroot/inside"),
+        Ok(b"new".to_vec())
+    );
+    assert_eq!(read_file(&mut c, b"/old/src/f"), Ok(b"data".to_vec()));
+    assert!(c.stat(b"/old/proc/self/fd").is_ok());
+    // A descriptor of `/proc` reaches proc after the pivot.
+    let status = c.str(b"self/status");
+    assert!(
+        c.call(
+            nr::OPENAT,
+            &[proc_fd as u64, status, u64::from(O_RDONLY), 0]
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn a_bind_remount_of_the_cgroup2_line_that_keeps_it() {
+    let mut c = world();
+    let shown = MS_RDONLY | MS_NOSUID | MS_NODEV | MS_RELATIME;
+    assert_eq!(remount(&mut c, b"/sys", shown), Ok(0));
+    assert_eq!(remount(&mut c, b"/sys/fs/cgroup", shown | MS_NOEXEC), Ok(0));
+    assert_eq!(
+        remount(&mut c, b"/sys/fs/cgroup", (shown | MS_NOEXEC) & !MS_RDONLY),
+        Err(Errno::EPERM)
+    );
+    assert_eq!(remount(&mut c, b"/sys/fs", shown), Err(Errno::EINVAL));
+}
+
+#[test]
+fn a_tree_node_opened_through_its_bind_is_shown_at_that_bind() {
+    let mut c = world();
+    let link_of = |c: &mut Caller, fd: i32| {
+        c.readlink(format!("/proc/self/fd/{fd}").as_bytes())
+            .unwrap_or_else(|e| panic!("{e}"))
+    };
+    assert_eq!(
+        mount(&mut c, b"/dev/null", b"/file", b"", u64::from(MS_BIND), b""),
+        Ok(0)
+    );
+    let f = c
+        .open(b"/file", crate::fs::types::O_PATH, 0)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(link_of(&mut c, f), b"/file");
+    assert_eq!(
+        mount(&mut c, b"/proc", b"/mnt/a", b"", u64::from(MS_BIND), b""),
+        Ok(0)
+    );
+    let s = c
+        .open(b"/mnt/a/self/status", O_RDONLY, 0)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let pid = c.ctx.process.id();
+    assert_eq!(
+        link_of(&mut c, s),
+        format!("/mnt/a/{pid}/status").as_bytes()
+    );
+    let d = c
+        .open(b"/mnt/a", O_RDONLY | O_DIRECTORY, 0)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(link_of(&mut c, d), b"/mnt/a");
+    assert_eq!(
+        mount(&mut c, b"/mnt/a", b"/mnt/b", b"", u64::from(MS_MOVE), b""),
+        Ok(0)
+    );
+    assert_eq!(link_of(&mut c, d), b"/mnt/b");
+    let status = c.str(b"self/status");
+    assert!(
+        c.call(nr::OPENAT, &[d as u64, status, u64::from(O_RDONLY), 0])
+            .is_ok()
+    );
+    let null = c
+        .open(b"/dev/null", O_RDONLY, 0)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(link_of(&mut c, null), b"/dev/null");
+}
+
+#[test]
+fn a_path_open_of_a_mount_root_with_no_rights_asks_none() {
+    let mut c = world();
+    c.fs().dir(c.dev, b"zero", 0);
+    c.fs().dir(c.dev, b"locked", 0o755);
+    assert_eq!(
+        mount(&mut c, b"/zero", b"/locked", b"", u64::from(MS_BIND), b""),
+        Ok(0)
+    );
+    c.become_user(1000, 1000);
+    let path = crate::fs::types::O_PATH;
+    assert!(c.open(b"/locked", path, 0).is_ok());
+    assert!(c.open(b"/locked", path | O_DIRECTORY, 0).is_ok());
+    assert_eq!(c.open(b"/locked", O_RDONLY, 0), Err(Errno::EACCES));
+}
+
+#[test]
+fn an_open_that_would_create_a_file_that_is_there_below_a_read_only_bind() {
+    let mut c = world();
+    assert_eq!(
+        mount(&mut c, b"/src", b"/mnt", b"", u64::from(MS_BIND), b""),
+        Ok(0)
+    );
+    assert_eq!(remount(&mut c, b"/mnt", MS_RDONLY), Ok(0));
+    let create = crate::fs::types::O_CREAT;
+    assert!(c.open(b"/mnt/f", O_RDONLY | create, 0o644).is_ok());
+    assert_eq!(
+        c.open(b"/mnt/none", O_RDONLY | create, 0o644),
+        Err(Errno::EROFS)
+    );
+}
+
+#[test]
+fn a_fresh_sysfs_of_a_child_user_namespace_sees_past_a_mount_on_its_cgroup_place() {
+    for (place, answer) in [
+        (&b"/sys/fs/cgroup"[..], Ok(0)),
+        (b"/sys/kernel", Err(Errno::EPERM)),
+    ] {
+        let mut c = world();
+        assert_eq!(mount(&mut c, b"t", place, b"tmpfs", 0, b""), Ok(0));
+        let flags = crate::proc::clone::CLONE_NEWUSER
+            | crate::proc::clone::CLONE_NEWNS
+            | crate::proc::clone::CLONE_NEWNET;
+        assert_eq!(c.call(nr::UNSHARE, &[flags]), Ok(0));
+        let kept = u64::from(MS_NOSUID | MS_NODEV | MS_NOEXEC);
+        assert_eq!(
+            mount(&mut c, b"s", b"/mnt", b"sysfs", kept, b""),
+            answer,
+            "{place:?}"
+        );
+    }
 }

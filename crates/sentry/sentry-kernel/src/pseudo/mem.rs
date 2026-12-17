@@ -28,6 +28,8 @@ pub struct ProcMem {
     space: Option<Weak<dyn Space>>,
     map: Weak<Lock<AddressMap>>,
     pos: Lock<u64>,
+    /// The stat of the node it was opened at, which `fstat` answers.
+    stat: Option<Stat>,
 }
 
 impl std::fmt::Debug for ProcMem {
@@ -47,7 +49,13 @@ impl ProcMem {
             space: space.as_ref().map(Arc::downgrade),
             map: Arc::downgrade(&process.mm.map.get()),
             pos: Lock::with_class(0, "pseudo::mem position"),
+            stat: None,
         }
+    }
+
+    /// The file with the stat of the node it was opened at.
+    pub fn with_stat(self, stat: Option<Stat>) -> ProcMem {
+        ProcMem { stat, ..self }
     }
 
     /// Moves at most `count` bytes from `at`, one mapping piece at a time: `step` moves a piece
@@ -181,6 +189,9 @@ impl SentryFile for ProcMem {
     }
 
     fn stat(&self) -> SysResult<Stat> {
+        if let Some(st) = self.stat {
+            return Ok(st);
+        }
         Ok(Stat {
             mode: S_IFREG | 0o600,
             nlink: 1,

@@ -895,3 +895,76 @@ fn a_signalfd_reads_one_record_and_mirrors_what_waits() {
     assert_eq!(sys(&mut ctx, nr::SIGNALFD, &[fd as u64, BUF, 8]), fd);
     assert_eq!(sfd.mask(), bit(SIGUSR2));
 }
+
+#[test]
+fn a_forced_fault_reaches_its_handler_with_no_queue_entry() {
+    let world = World::new();
+    let mut ctx = world.context();
+    handle(&world, &mut ctx, SIGSEGV, 0, 0);
+    ctx.regs.rsp = RSP;
+    ctx.regs.rip = RIP;
+    force_fault(&mut ctx, SIGSEGV, 1, 14, 0x10, 4);
+    assert!(ctx.thread.signals.pending.is_empty());
+    assert_eq!(ctx.signals.forced.map(|i| i.signo), Some(SIGSEGV));
+    // A second forced signal waits in the thread's queue.
+    force_fault(&mut ctx, SIGBUS, 2, 14, 0x20, 4);
+    assert!(ctx.thread.signals.pending.has(SIGBUS));
+    assert_eq!(ctx.thread.signals.pending.len(), 1);
+    deliver(&mut ctx);
+    assert!(!ctx.result.ends);
+    assert_eq!(ctx.regs.rip, HANDLER);
+    assert_eq!(ctx.regs.rdi, u64::from(SIGSEGV));
+    assert!(ctx.signals.forced.is_none());
+}
+
+#[test]
+fn a_stop_signal_after_a_continue_holds_the_process_again() {
+    let world = World::new();
+    let mut child = world.context();
+    // A continue of a running process raises the sequence and asks for no attention.
+    send_process(
+        &world.kernel,
+        &child.process,
+        SigInfo::kernel(SIGCONT),
+        false,
+    )
+    .unwrap();
+    assert!(!child.process.attention());
+    assert_eq!(child.process.signals.continue_seq.load(Ordering::SeqCst), 1);
+    queue_process(&child, SIGSTOP);
+    let kernel = Arc::clone(&world.kernel);
+    let process = Arc::clone(&child.process);
+    let sender = std::thread::spawn(move || {
+        let mut held = false;
+        for _ in 0..5000 {
+            if process.state.lock().signals.stop == (Stop::Stopped { signo: SIGSTOP }) {
+                held = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        send_process(&kernel, &process, SigInfo::kernel(SIGCONT), false).unwrap();
+        held
+    });
+    deliver(&mut child);
+    assert!(sender.join().unwrap(), "the stop held the process");
+    assert!(!child.result.ends);
+    assert_eq!(child.process.signals.continue_seq.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn signalfds_that_went_leave_a_process_that_no_signal_reaches() {
+    let world = World::new();
+    let mut ctx = world.context();
+    poke(&world, &ctx, BUF, &bit(SIGUSR1).to_ne_bytes());
+    let kept = sys(&mut ctx, nr::SIGNALFD4, &[u64::MAX, BUF, 8, 0]);
+    assert!(kept >= 0, "{kept}");
+    for _ in 0..5000 {
+        let fd = sys(&mut ctx, nr::SIGNALFD4, &[u64::MAX, BUF, 8, 0]);
+        assert!(fd >= 0, "{fd}");
+        assert_eq!(sys(&mut ctx, nr::CLOSE, &[fd as u64]), 0);
+    }
+    let list = ctx.process.signals.signalfds.lock();
+    assert!(list.len() <= 64, "{}", list.len());
+    assert_eq!(list.iter().filter(|w| w.strong_count() > 0).count(), 1);
+}

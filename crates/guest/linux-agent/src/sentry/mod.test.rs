@@ -865,3 +865,347 @@ fn a_start_whose_view_does_not_follow_the_tree_ends_and_the_next_enters_everythi
     );
     assert_eq!(runtime.block_on(process.control.exited()).code, 3);
 }
+
+#[test]
+fn a_sentry_the_agent_ends_is_dead_when_the_end_returns_and_not_when_a_reader_notices() {
+    let fixture = fixture(true, 0);
+    fixture.mount(&[(40, 2, "/a", "rw", "ext4")]);
+    // A connection whose reader nobody reads: only the agent's own end can mark it dead. The
+    // fake answers the hello and is joined at once, its socket kept open.
+    let (agent, mut far) = connected();
+    let fake = std::thread::spawn(move || {
+        far.hello();
+        far
+    });
+    let (sender, _unread) = ControlClient::hello(agent).unwrap().split().unwrap();
+    let _far = fake.join().unwrap();
+    let running = Arc::new(Running {
+        serial: 1,
+        link: Link::new(sender, Box::new(|_: &MemoryEnd| {})),
+        pid: 101,
+        dir: fixture.tree.path().join("run").join("1"),
+        ended: AtomicBool::new(false),
+        view: Mutex::new(Entered::default()),
+    });
+    fixture.sentry.inner.record.lock().running = Some(Arc::clone(&running));
+    fixture.sentry.finish(&running);
+    assert!(!running.link.alive());
+    assert_eq!(fixture.events(), ["stop 101", "clear 1"]);
+    // No sentry lives: the synchronization and the release change nothing and bind nothing.
+    fixture.sentry.sync_view().unwrap();
+    fixture.sentry.release("/a", true).unwrap();
+    assert_eq!(fixture.events(), Vec::<String>::new());
+    // A request on the old link meets the end, not a failed transport.
+    assert_eq!(
+        running.link.post(&Request::Health),
+        Err(SENTRY_ENDED.to_string())
+    );
+}
+
+// ---- The drills: a real sentry over the guest's kernel. Linux only, and ignored: a guest runs
+// them as root, with the switcher kernel, the test binary run with `--ignored`.
+
+/// Retries `release(path, true)` every 100 ms while it answers busy, at most 50 times: a
+/// leader's end comes before the sentry closed the files of every process of its group.
+#[cfg(target_os = "linux")]
+async fn release_strictly(sentry: &AgentSentry, path: &str) -> Result<(), Released> {
+    let mut tries = 0;
+    loop {
+        let releasing = sentry.clone();
+        let place = path.to_owned();
+        let released = tokio::task::spawn_blocking(move || releasing.release(&place, true))
+            .await
+            .unwrap();
+        match released {
+            Err(Released::Busy(_)) if tries < 50 => {
+                tries += 1;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            released => return released,
+        }
+    }
+}
+
+/// `cat` of `path` in the sentry, as root.
+#[cfg(target_os = "linux")]
+async fn cat_inside(running: &Running, path: &str) -> (String, i64) {
+    drill::run_inside(running, &["/bin/cat", path]).await
+}
+
+#[cfg(target_os = "linux")]
+async fn sync_view_of(sentry: &AgentSentry) {
+    let syncing = sentry.clone();
+    tokio::task::spawn_blocking(move || syncing.sync_view())
+        .await
+        .unwrap()
+        .unwrap_or_else(|why| panic!("the view did not synchronize: {why}"));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "a drill: root, the switcher kernel and the sentry AGENTRUN_SENTRY_DRILL_BINARY names"]
+async fn a_dead_sentry_leaves_no_bind_and_no_control_directory() {
+    let drill = drill::drill(drill::binary(), true);
+    let place = drill::tenant("/mnt/drill-dead");
+    drill::mount_tmpfs(&place);
+    let running = drill.start(None).await;
+    let below = format!("{}/mounts/", running.dir.display());
+    assert!(
+        drill::mounts_below(&below) > 0,
+        "the tenant's mount did not enter below the bind point; the log:\n{}",
+        drill.log()
+    );
+    println!("drill: the tenant's mount entered below {below}");
+    let leader = rustix::process::Pid::from_raw(running.pid).unwrap();
+    rustix::process::kill_process(leader, rustix::process::Signal::KILL).unwrap();
+    println!("drill: the sentry {} was killed", running.pid);
+    for _ in 0..100 {
+        if !running.dir.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        !running.dir.exists(),
+        "the control directory {} stayed",
+        running.dir.display()
+    );
+    assert!(!running.alive());
+    assert!(drill.sentry.live().is_none());
+    assert_eq!(
+        drill::mounts_below(&running.dir.to_string_lossy()),
+        0,
+        "a bind of the dead sentry holds the tenant's filesystem"
+    );
+    drill::unmount(&place);
+    println!("DRILL PASSES");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "a drill: root, the switcher kernel and the sentry AGENTRUN_SENTRY_DRILL_BINARY names"]
+async fn a_sentry_that_closes_its_connection_is_ended_and_cleared() {
+    let drill = drill::drill(drill::binary(), true);
+    let running = drill.start(None).await;
+    // The process that would otherwise run on unseen.
+    let (_output, write) = std::io::pipe().unwrap();
+    let sleeper = drill::spawn_inside(
+        &running,
+        drill::spawn_of(&["/bin/sleep", "300"], 0, 0, vec![1]),
+        &[OwnedFd::from(write)],
+    )
+    .await
+    .unwrap_or_else(|why| panic!("the sleeper did not start: {why}\n{}", drill.log()));
+    println!("drill: a sleeper runs as {}", sleeper.pid());
+    // A length field above any the sentry takes: it closes the connection and keeps serving.
+    drill.write_raw(&[0xff; 8]);
+    let pid = rustix::process::Pid::from_raw(running.pid).unwrap();
+    let until = Instant::now() + Duration::from_secs(10);
+    while rustix::process::test_kill_process(pid).is_ok() {
+        assert!(
+            Instant::now() < until,
+            "the sentry still runs; the log:\n{}",
+            drill.log()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    println!("drill: the agent ended the sentry");
+    let code = tokio::time::timeout(Duration::from_secs(10), sleeper.ended())
+        .await
+        .expect("the sleeper's leader did not end");
+    assert_eq!(code, ENDED_CODE);
+    let until = Instant::now() + Duration::from_secs(5);
+    while running.dir.exists() {
+        assert!(
+            Instant::now() < until,
+            "the control directory {} stayed",
+            running.dir.display()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(drill.sentry.live().is_none());
+    println!("DRILL PASSES");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "a drill: root, the switcher kernel and the sentry AGENTRUN_SENTRY_DRILL_BINARY names"]
+async fn a_mount_reaches_the_sentry_below_the_bind_point_and_leaves_it_strictly() {
+    let drill = drill::drill(drill::binary(), true);
+    let early = drill::tenant("/mnt/drill-early");
+    let late = drill::tenant("/mnt/drill-late");
+    drill::mount_tmpfs(&early);
+    std::fs::write(format!("{early}/f"), "early").unwrap();
+    let running = drill.start(None).await;
+    assert_eq!(
+        cat_inside(&running, "/mnt/drill-early/f").await,
+        ("early".to_string(), 0)
+    );
+    println!("drill: the early mount is in the view");
+
+    drill::mount_tmpfs(&late);
+    std::fs::write(format!("{late}/f"), "late").unwrap();
+    let (_, code) = cat_inside(&running, "/mnt/drill-late/f").await;
+    assert_ne!(code, 0, "a mount reached the view by itself");
+    sync_view_of(&drill.sentry).await;
+    assert_eq!(
+        cat_inside(&running, "/mnt/drill-late/f").await,
+        ("late".to_string(), 0)
+    );
+    println!("drill: the late mount entered with the synchronization");
+
+    // A holder of a file of the late mount keeps its copy busy.
+    let (mut held, write) = std::io::pipe().unwrap();
+    let holder = drill::spawn_inside(
+        &running,
+        drill::spawn_of(
+            &[
+                "/bin/sh",
+                "-c",
+                "exec 9< /mnt/drill-late/f; echo held; sleep 60",
+            ],
+            0,
+            0,
+            vec![1],
+        ),
+        &[OwnedFd::from(write)],
+    )
+    .await
+    .unwrap_or_else(|why| panic!("the holder did not start: {why}"));
+    let said = tokio::task::spawn_blocking(move || {
+        let mut said = [0u8; 5];
+        held.read_exact(&mut said).map(|()| (said, held))
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(&said.0, b"held\n");
+    let busy = {
+        let releasing = drill.sentry.clone();
+        tokio::task::spawn_blocking(move || releasing.release("/mnt/drill-late", true))
+            .await
+            .unwrap()
+    };
+    assert!(matches!(busy, Err(Released::Busy(_))), "{busy:?}");
+    assert_eq!(
+        cat_inside(&running, "/mnt/drill-late/f").await,
+        ("late".to_string(), 0)
+    );
+    println!("drill: a strict release the holder held put the bind back");
+
+    running
+        .link
+        .post(&Request::Signal {
+            pid: holder.pid(),
+            signal: 9,
+            group: true,
+        })
+        .unwrap();
+    holder.ended().await;
+    release_strictly(&drill.sentry, "/mnt/drill-late")
+        .await
+        .unwrap_or_else(|released| panic!("the late mount did not leave: {released:?}"));
+    drill::unmount(&late);
+    let (_, code) = cat_inside(&running, "/mnt/drill-late/f").await;
+    assert_ne!(code, 0, "the late mount stayed in the view");
+    println!("drill: the late mount left strictly");
+
+    release_strictly(&drill.sentry, "/mnt/drill-early")
+        .await
+        .unwrap_or_else(|released| panic!("the early mount did not leave: {released:?}"));
+    drill::unmount(&early);
+    let (_, code) = cat_inside(&running, "/mnt/drill-early/f").await;
+    assert_ne!(code, 0, "the early mount stayed in the view");
+    drop(said);
+    println!("DRILL PASSES");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "a drill: root, the switcher kernel, a user 1000 and the sentry AGENTRUN_SENTRY_DRILL_BINARY names"]
+async fn a_tenant_with_no_root_runs_in_a_sentry_of_its_one_user_with_no_capability() {
+    let drill = drill::drill(drill::binary(), false);
+    let running = drill.start(Some(TenantUser::new(1000, 1000, &[]))).await;
+
+    // The guest kernel's record of the sentry proper.
+    let proper = drill::sentry_proper(running.pid)
+        .unwrap_or_else(|| panic!("no sentry proper below {}", running.pid));
+    let status = std::fs::read_to_string(format!("/proc/{proper}/status")).unwrap();
+    let lines: Vec<&str> = status.lines().collect();
+    for want in [
+        "Uid:\t1000\t1000\t1000\t1000",
+        "Gid:\t1000\t1000\t1000\t1000",
+        "CapInh:\t0000000000000000",
+        "CapPrm:\t0000000000000000",
+        "CapEff:\t0000000000000000",
+        "CapBnd:\t0000000000000000",
+        "CapAmb:\t0000000000000000",
+        "NoNewPrivs:\t1",
+    ] {
+        assert!(lines.contains(&want), "{want:?} is not in\n{status}");
+    }
+    println!("drill: the sentry proper {proper} runs as 1000 with no capability");
+
+    // A user process.
+    let (out, code) = drill::run_inside_as(
+        &running,
+        1000,
+        1000,
+        &[
+            "/bin/sh",
+            "-c",
+            "id -u; id -g; grep -E '^(CapPrm|CapEff|CapBnd|NoNewPrivs):' /proc/self/status",
+        ],
+    )
+    .await;
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        [
+            "1000",
+            "1000",
+            "CapPrm:\t0000000000000000",
+            "CapEff:\t0000000000000000",
+            "CapBnd:\t0000000000000000",
+            "NoNewPrivs:\t1",
+        ]
+    );
+
+    // Ownership.
+    let (out, code) = drill::run_inside_as(
+        &running,
+        1000,
+        1000,
+        &["/bin/sh", "-c", "echo one > /tmp/one-user-file"],
+    )
+    .await;
+    assert_eq!(code, 0, "{out}");
+    let made = std::fs::metadata(drill::tenant("/tmp/one-user-file")).unwrap();
+    assert_eq!(std::os::unix::fs::MetadataExt::uid(&made), 1000);
+    let (out, _) = drill::run_inside_as(
+        &running,
+        1000,
+        1000,
+        &[
+            "/bin/sh",
+            "-c",
+            "if echo one 2>/dev/null > /etc/one-user-file; then echo written; else echo refused; fi",
+        ],
+    )
+    .await;
+    assert_eq!(out.trim(), "refused");
+    println!("drill: the user owns what it makes and cannot write /etc");
+
+    // Refused identities.
+    for (uid, gid) in [(0, 0), (1001, 1000), (1000, 0)] {
+        let spawned = drill::spawn_inside(
+            &running,
+            drill::spawn_of(&["/bin/true"], uid, gid, Vec::new()),
+            &[],
+        )
+        .await;
+        assert!(spawned.is_err(), "a spawn as {uid}:{gid} was taken");
+    }
+    let _ = std::fs::remove_file(drill::tenant("/tmp/one-user-file"));
+    println!("DRILL PASSES");
+}

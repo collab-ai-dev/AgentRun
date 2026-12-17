@@ -46,6 +46,18 @@ fn fork_exit_and_wait() {
         world.kernel.table.lock().process(pid).map(|p| p.id()),
         Some(pid)
     );
+    // A zombie keeps its directory but has no places left.
+    let tree = crate::fs::trees::Tree::Proc;
+    let at = |inner: String| crate::pseudo::trees::resolve(&ctx, tree, inner.as_bytes()).err();
+    assert_eq!(at(format!("/{pid}")), None);
+    for place in ["cwd", "root", "exe"] {
+        assert_eq!(
+            at(format!("/{pid}/{place}")),
+            Some(Errno::ENOENT),
+            "{place}"
+        );
+    }
+    assert_eq!(at(format!("/{}/cwd", ctx.process.id())), None);
     let got = ok(sys(&mut ctx, wait::wait4, [ANY, 0x5000, 0, 0, 0, 0])) as i32;
     assert_eq!(got, pid);
     assert_eq!(read_i32(&space, 0x5000), 3 << 8);
@@ -499,6 +511,137 @@ fn capget_and_capset() {
         sys(&mut ctx, creds::capset, [0x100, 0x300, 0, 0, 0, 0]),
         Err(Errno::EPERM)
     );
+    // The version is read first: an unreadable pid word matters only after a known version.
+    let world = World::new();
+    let mut ctx = world.context();
+    let space = world.space_of(&ctx);
+    space.poke(0x100, &0x1234u32.to_le_bytes());
+    space.fault_at(0x104);
+    assert_eq!(
+        sys(&mut ctx, creds::capget, [0x100, 0x200, 0, 0, 0, 0]),
+        Err(Errno::EINVAL)
+    );
+    assert_eq!(read_i32(&space, 0x100) as u32, creds::CAP_V3);
+    space.poke(0x100, &0x1234u32.to_le_bytes());
+    assert_eq!(sys(&mut ctx, creds::capget, [0x100, 0, 0, 0, 0, 0]), Ok(0));
+    assert_eq!(read_i32(&space, 0x100) as u32, creds::CAP_V3);
+    assert_eq!(sys(&mut ctx, creds::capget, [0x100, 0, 0, 0, 0, 0]), Ok(0));
+    assert_eq!(
+        sys(&mut ctx, creds::capget, [0x100, 0x200, 0, 0, 0, 0]),
+        Err(Errno::EFAULT)
+    );
+}
+
+#[test]
+fn a_new_thread_and_a_forked_process_take_the_calling_threads_name() {
+    let world = World::new();
+    world.host.set_spawn(SpawnMode::Answer(0));
+    let ctx = world.context();
+    let space = world.space_of(&ctx);
+    // A thread that is not the leader names itself: the process's name stays.
+    let leader_name = ctx.process.state.lock().comm;
+    let worker = Thread::new(ThreadInit {
+        id: 77,
+        process: Arc::downgrade(&ctx.process),
+        start_ns: 0,
+        creds: ctx.thread.creds.get(),
+        fs: ctx.thread.fs.for_clone(true, true),
+    });
+    ctx.process.state.lock().threads.push(Arc::clone(&worker));
+    world.kernel.table.lock().insert_thread(Arc::clone(&worker));
+    drop(worker.set_space(Some(Arc::clone(&ctx.space))));
+    let mut wctx = ThreadContext::new(
+        Arc::clone(&world.kernel),
+        Arc::clone(&worker),
+        Arc::clone(&ctx.process),
+        Arc::clone(&ctx.space),
+    );
+    space.poke(0x500, b"worker\0");
+    ok(sys(
+        &mut wctx,
+        prctl::prctl,
+        [u64::from(prctl::PR_SET_NAME), 0x500, 0, 0, 0, 0],
+    ));
+    assert_eq!(ctx.process.state.lock().comm, leader_name);
+    // A thread it makes takes its name.
+    let flags = clone::CLONE_THREAD | clone::CLONE_VM | clone::CLONE_SIGHAND;
+    let tid = ok(sys(&mut wctx, clone::clone, [flags, 0, 0, 0, 0, 0])) as i32;
+    let made = world.kernel.table.lock().thread(tid).cloned().unwrap();
+    assert_eq!(&made.proc.name.lock()[..7], b"worker\0");
+    // A process it forks is named as it is.
+    let pid = ok(clone::fork(&mut wctx)) as i32;
+    let child = world.kernel.table.lock().process(pid).cloned().unwrap();
+    assert_eq!(child.state.lock().comm(), b"worker");
+    // PR_GET_NAME answers the thread's own name, NUL-padded.
+    ok(sys(
+        &mut wctx,
+        prctl::prctl,
+        [u64::from(prctl::PR_GET_NAME), 0x600, 0, 0, 0, 0],
+    ));
+    let mut got = [0u8; 16];
+    space.read(0x600, &mut got).unwrap();
+    assert_eq!(&got[..7], b"worker\0");
+    assert_eq!(got[7..], [0; 9]);
+}
+
+#[test]
+fn a_child_takes_a_user_and_keeps_an_ambient_capability_of_its_root() {
+    use crate::task::cred::CAP_NET_BIND_SERVICE;
+    const CAP_SYS_TIME: u32 = 25;
+    let world = World::new();
+    let mut ctx = world.context();
+    let space = world.space_of(&ctx);
+    // The sequence of a Go child with a user and ambient capabilities.
+    ok(sys(
+        &mut ctx,
+        prctl::prctl,
+        [u64::from(prctl::PR_SET_KEEPCAPS), 1, 0, 0, 0, 0],
+    ));
+    ok(sys(&mut ctx, creds::setuid, [1000, 0, 0, 0, 0, 0]));
+    space.poke(0x100, &creds::CAP_V3.to_le_bytes());
+    space.poke(0x104, &0i32.to_le_bytes());
+    ok(sys(&mut ctx, creds::capget, [0x100, 0x200, 0, 0, 0, 0]));
+    let mut data = [0u8; 24];
+    space.read(0x200, &mut data).unwrap();
+    let with = |data: &[u8; 24], cap: u32| -> [u8; 24] {
+        let mut d = *data;
+        let (word, bit) = ((cap / 32) as usize, 1u32 << (cap % 32));
+        for set in [1, 2] {
+            let at = word * 12 + set * 4;
+            let v = u32::from_le_bytes(d[at..at + 4].try_into().unwrap()) | bit;
+            d[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        d
+    };
+    let raise = |ctx: &mut ThreadContext, cap: u32| {
+        sys(
+            ctx,
+            prctl::prctl,
+            [
+                u64::from(prctl::PR_CAP_AMBIENT),
+                prctl::PR_CAP_AMBIENT_RAISE,
+                u64::from(cap),
+                0,
+                0,
+                0,
+            ],
+        )
+    };
+    // A capability of the tenant's root set: kept, and raised.
+    space.poke(0x300, &with(&data, CAP_NET_BIND_SERVICE));
+    ok(sys(&mut ctx, creds::capset, [0x100, 0x300, 0, 0, 0, 0]));
+    assert_eq!(raise(&mut ctx, CAP_NET_BIND_SERVICE), Ok(0));
+    assert_ne!(
+        ctx.thread.creds.get().caps.ambient & (1 << CAP_NET_BIND_SERVICE),
+        0
+    );
+    // One outside it: refused at the set and at the raise.
+    space.poke(0x300, &with(&data, CAP_SYS_TIME));
+    assert_eq!(
+        sys(&mut ctx, creds::capset, [0x100, 0x300, 0, 0, 0, 0]),
+        Err(Errno::EPERM)
+    );
+    assert_eq!(raise(&mut ctx, CAP_SYS_TIME), Err(Errno::EPERM));
 }
 
 #[test]
@@ -953,11 +1096,14 @@ fn an_orphaned_group_with_a_stopped_member_gets_sighup_and_sigcont() {
         s.pgid = child.id();
         s.signals.stop = Stop::Stopped { signo: SIGSTOP };
     }
-    let continues = child.state.lock().signals.continue_seq;
+    let continues = child.signals.continue_seq.load(Ordering::SeqCst);
     // The parent was the group's only tie to the session: its end orphans the child's group.
     exit::end_thread(&world.kernel, &parent, &parent_thread);
     assert!(child.signals.pending.has(SIGHUP));
-    assert_eq!(child.state.lock().signals.continue_seq, continues + 1);
+    assert_eq!(
+        child.signals.continue_seq.load(Ordering::SeqCst),
+        continues + 1
+    );
     assert!(!child.state.lock().signals.stopped());
 }
 
@@ -1007,4 +1153,38 @@ fn a_zombie_is_no_child_to_a_wait_without_wexited() {
     );
     let exited = u64::from(wait::WEXITED);
     assert_eq!(sys(&mut ctx, wait::waitid, [0, 0, 0, exited, 0, 0]), Ok(0));
+}
+
+#[test]
+fn the_end_of_a_traced_child_is_told_to_its_tracing_parent_once() {
+    let world = World::new();
+    let mut ctx = world.context();
+    let space = world.space_of(&ctx);
+    let (child, thread) = child_of(&world, &ctx.process);
+    // The parent traces its child, as `PTRACE_TRACEME` leaves it.
+    let trace =
+        crate::ptrace::Trace::new(&ctx.thread, &ctx.process, false, 0, ctx.creds().to_arc());
+    *thread.ptrace.trace.lock() = Some(trace);
+    ctx.process.ptrace.tracees.lock().push(Arc::clone(&thread));
+    child.state.lock().exiting = Some(ExitStatus::Exited(5));
+    exit::end_thread(&world.kernel, &child, &thread);
+    let got = ok(sys(&mut ctx, wait::wait4, [ANY, 0x5000, 0, 0, 0, 0])) as i32;
+    assert_eq!(got, child.id());
+    assert_eq!(read_i32(&space, 0x5000), 5 << 8);
+    assert!(child.state.lock().reaped);
+    drop(child);
+    // One end, one report: nothing is left to wait for.
+    assert_eq!(
+        sys(
+            &mut ctx,
+            wait::wait4,
+            [ANY, 0, u64::from(wait::WNOHANG), 0, 0, 0]
+        ),
+        Err(Errno::ECHILD)
+    );
+    assert_eq!(
+        sys(&mut ctx, wait::wait4, [ANY, 0, 0, 0, 0, 0]),
+        Err(Errno::ECHILD)
+    );
+    assert!(ctx.process.ptrace.tracees.lock().is_empty());
 }

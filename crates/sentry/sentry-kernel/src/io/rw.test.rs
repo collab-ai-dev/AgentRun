@@ -393,3 +393,55 @@ fn a_readv_of_more_ranges_than_one_request_takes_reads_them_all() {
         Ok(284)
     );
 }
+
+#[test]
+fn a_readv_fills_its_vectors_whether_they_go_as_given_or_through_a_copied_window() {
+    let (_world, mut ctx) = io_world();
+    let (r, w) = make_pipe(&mut ctx, 0);
+    let iov_at = 0x60_0000u64;
+    let put_iov = |ctx: &ThreadContext, ranges: &[(u64, u64)]| {
+        let mut iov = Vec::new();
+        for &(base, len) in ranges {
+            iov.extend_from_slice(&base.to_le_bytes());
+            iov.extend_from_slice(&len.to_le_bytes());
+        }
+        poke(ctx, iov_at, &iov);
+    };
+    // Two vectors: the request goes as given.
+    poke(&ctx, BUF, b"abcdef");
+    assert_eq!(call(&mut ctx, nr::WRITE, &[w as u64, BUF, 6]), Ok(6));
+    put_iov(&ctx, &[(0x50_0000, 2), (0x50_1000, 4)]);
+    assert_eq!(call(&mut ctx, nr::READV, &[r as u64, iov_at, 2]), Ok(6));
+    assert_eq!(peek(&ctx, 0x50_0000, 2), b"ab");
+    assert_eq!(peek(&ctx, 0x50_1000, 4), b"cdef");
+    // An empty vector between two: the request goes through the copied window.
+    poke(&ctx, BUF, b"uvwxyz");
+    assert_eq!(call(&mut ctx, nr::WRITE, &[w as u64, BUF, 6]), Ok(6));
+    put_iov(&ctx, &[(0x52_0000, 3), (0x52_8000, 0), (0x53_0000, 3)]);
+    assert_eq!(call(&mut ctx, nr::READV, &[r as u64, iov_at, 3]), Ok(6));
+    assert_eq!(peek(&ctx, 0x52_0000, 3), b"uvw");
+    assert_eq!(peek(&ctx, 0x53_0000, 3), b"xyz");
+}
+
+#[test]
+fn a_read_of_the_zero_devices_fills_with_zeros_small_or_large() {
+    let (_world, mut ctx) = io_world();
+    for name in [&b"/zero"[..], b"/full"] {
+        let fd = crate::testhost::io::open_tree(
+            &mut ctx,
+            crate::fs::trees::Tree::Dev,
+            name,
+            crate::io::file::O_RDONLY,
+        )
+        .unwrap();
+        for len in [1usize, 300] {
+            poke(&ctx, BUF, &vec![7u8; len + 1]);
+            assert_eq!(
+                call(&mut ctx, nr::READ, &[fd as u64, BUF, len as u64]),
+                Ok(len as u64)
+            );
+            assert_eq!(peek(&ctx, BUF, len), vec![0u8; len]);
+            assert_eq!(peek(&ctx, BUF + len as u64, 1), [7], "exact length");
+        }
+    }
+}

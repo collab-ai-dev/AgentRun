@@ -42,7 +42,7 @@ fn sys_ioctl(ctx: &mut ThreadContext) -> SysResult<u64> {
     }
     match request {
         FIOCLEX | FIONCLEX => {
-            crate::fs::fd::table(ctx).set_cloexec(fd, request == FIOCLEX)?;
+            crate::fs::fd::table_ref(ctx).set_cloexec(fd, request == FIOCLEX)?;
             return Ok(0);
         }
         FIONBIO => {
@@ -131,12 +131,9 @@ fn socket_ioctl(
     arg: u64,
 ) -> SysResult<u64> {
     use crate::io::user::{read, write};
-    let host = std::sync::Arc::clone(ctx.kernel.host());
+    let host = ctx.kernel.host();
     let raw = file.raw().ok_or(Errno::ENOTTY)?;
-    let record = file
-        .object
-        .as_ref()
-        .and_then(|o| o.as_any().downcast_ref::<crate::net::Socket>());
+    let record = crate::net::tokens::socket_of(file);
     // A Unix socket of a made namespace asks that namespace's helper about its devices.
     let device_fd = |for_devices: bool| -> SysResult<(i32, Option<crate::platform::HostFd>)> {
         match record {
@@ -145,7 +142,7 @@ fn socket_ioctl(
                     && s.kind.family == crate::net::consts::AF_UNIX
                     && s.ns.is_made() =>
             {
-                let q = s.ns.query_socket(&host)?;
+                let q = s.ns.query_socket(host)?;
                 Ok((q.raw(), Some(q)))
             }
             _ => Ok((raw, None)),
@@ -203,7 +200,9 @@ fn socket_ioctl(
 
 /// `FIONREAD` of a file with a size and a position: the size less the position, as an `int`.
 pub fn fionread_of(ctx: &ThreadContext, arg: u64, size: u64, pos: u64) -> SysResult<u64> {
-    let n = size.saturating_sub(pos).min(i32::MAX as u64) as i32;
+    // The kernel's `i_size_read(inode) - file->f_pos`, cut to an int: a position past the end
+    // answers a negative count.
+    let n = (size as i64).wrapping_sub(pos as i64) as i32;
     land(ctx, arg, &n.to_ne_bytes())?;
     Ok(0)
 }

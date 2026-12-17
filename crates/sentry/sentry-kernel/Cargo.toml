@@ -10,10 +10,13 @@ publish.workspace = true
 [features]
 # Test guests only: the lock-order record writes its lines to the sink the binary sets.
 lock-order = []
+# Measurement guests only: a queued waiter counts how far into its look its wake arrived.
+futex-histogram = []
 
 [dependencies]
 agentrun-aspace-sys.workspace = true
 ahash.workspace = true
+crossbeam-utils.workspace = true
 
 [lints]
 workspace = true

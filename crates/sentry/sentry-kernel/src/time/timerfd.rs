@@ -3,7 +3,6 @@
 
 use std::sync::Arc;
 
-use super::read_timespec;
 use crate::context::ThreadContext;
 use crate::fs::FileKind;
 use crate::io::file::{O_CLOEXEC, O_NONBLOCK, O_RDWR, install, lookup, real_file};
@@ -64,8 +63,7 @@ fn spec_bytes(w: [i64; 4]) -> [u8; 32] {
 /// `timerfd_settime(fd, flags, new, old)`: the time is read and checked before the descriptor.
 fn timerfd_settime(ctx: &mut ThreadContext) -> SysResult<u64> {
     let (fd, flags, new, old) = (ctx.arg_i32(0), ctx.arg_u32(1), ctx.arg(2), ctx.arg(3));
-    let interval = read_timespec(ctx, new)?;
-    let value = read_timespec(ctx, new + 16)?;
+    let (interval, value) = crate::signals::read_itimerspec(ctx, new)?;
     if flags & !(TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET) != 0 {
         return Err(Errno::EINVAL);
     }

@@ -120,3 +120,11 @@ fn a_first_frame_that_is_no_hello_drops_the_connection_with_no_reply() {
     let mut buf = [0u8; 16];
     assert_eq!(std::io::Read::read(&mut a, &mut buf).unwrap(), 0);
 }
+
+#[test]
+fn the_peer_of_a_pair_of_this_process_is_its_own_user() {
+    let (a, b) = UnixStream::pair().unwrap();
+    let me = rustix::process::getuid().as_raw();
+    assert_eq!(peer_uid(&a), Some(me));
+    assert_eq!(peer_uid(&b), Some(me));
+}

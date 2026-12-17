@@ -145,6 +145,37 @@ fn masked_paths_show_nothing() {
     assert_eq!(held.mount.tree(), Some(Tree::Dev));
     assert_eq!(held.rel, b"/null");
     assert_eq!(c.path_call(nr::UNLINK, b"/keys/k", &[]), Err(Errno::EROFS));
+    // The cover lists as an empty directory on a device of its own.
+    let d = c
+        .open(b"/keys", crate::fs::types::O_DIRECTORY, 0)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let names: Vec<Vec<u8>> = c
+        .dents(d)
+        .unwrap_or_else(|e| panic!("{e}"))
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect();
+    assert_eq!(names, [b".".to_vec(), b"..".to_vec()]);
+    let buf = c.alloc(144);
+    assert_eq!(c.call(nr::FSTAT, &[d as u64, buf]), Ok(0));
+    let word =
+        |b: &[u8], at: usize| u64::from_ne_bytes(b[at..at + 8].try_into().unwrap_or_default());
+    let b = c.read(buf, 144);
+    assert_eq!((word(&b, 0), word(&b, 8)), (s.dev, s.ino));
+    let dev = c.stat(b"/dev").unwrap_or_else(|e| panic!("{e}"));
+    assert_ne!((s.dev, s.ino), (dev.dev, dev.ino));
+    assert_eq!(
+        c.open(b"/keys", crate::fs::types::O_WRONLY, 0),
+        Err(Errno::EISDIR)
+    );
+    assert_eq!(
+        c.open(
+            b"/keys/new",
+            crate::fs::types::O_CREAT | crate::fs::types::O_WRONLY,
+            0o644
+        ),
+        Err(Errno::EROFS)
+    );
 }
 
 #[test]

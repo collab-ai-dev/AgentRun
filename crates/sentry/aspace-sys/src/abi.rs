@@ -41,6 +41,7 @@ impl RegisterFile {
     }
 
     /// The 20 words in the switcher's order.
+    #[inline(always)]
     pub const fn words(&self) -> [u64; 20] {
         [
             self.r15,
@@ -64,6 +65,57 @@ impl RegisterFile {
             self.fsbase,
             self.gsbase,
         ]
+    }
+
+    /// Hands each of the 20 words to `put` with its index in the switcher's order, with no
+    /// array built first.
+    #[inline(always)]
+    pub fn store(&self, mut put: impl FnMut(usize, u64)) {
+        put(0, self.r15);
+        put(1, self.r14);
+        put(2, self.r13);
+        put(3, self.r12);
+        put(4, self.rbp);
+        put(5, self.rbx);
+        put(6, self.r11);
+        put(7, self.r10);
+        put(8, self.r9);
+        put(9, self.r8);
+        put(10, self.rax);
+        put(11, self.rcx);
+        put(12, self.rdx);
+        put(13, self.rsi);
+        put(14, self.rdi);
+        put(15, self.rip);
+        put(16, self.rflags);
+        put(17, self.rsp);
+        put(18, self.fsbase);
+        put(19, self.gsbase);
+    }
+
+    /// Sets each register from `word` of its index in the switcher's order.
+    #[inline(always)]
+    pub fn load(&mut self, word: impl Fn(usize) -> u64) {
+        self.r15 = word(0);
+        self.r14 = word(1);
+        self.r13 = word(2);
+        self.r12 = word(3);
+        self.rbp = word(4);
+        self.rbx = word(5);
+        self.r11 = word(6);
+        self.r10 = word(7);
+        self.r9 = word(8);
+        self.r8 = word(9);
+        self.rax = word(10);
+        self.rcx = word(11);
+        self.rdx = word(12);
+        self.rsi = word(13);
+        self.rdi = word(14);
+        self.rip = word(15);
+        self.rflags = word(16);
+        self.rsp = word(17);
+        self.fsbase = word(18);
+        self.gsbase = word(19);
     }
 
     /// The registers from 20 words in the switcher's order.

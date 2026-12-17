@@ -329,6 +329,17 @@ impl Mount {
                 .is_some_and(|m| m.sb_rdonly.load(Ordering::Acquire))
     }
 
+    /// Whether the mount's superblock is read-only: the mark of a guest mount the sentry did not
+    /// make, or a reconfigure of a filesystem the sentry made. A bind's own read-only flag is not
+    /// the superblock's.
+    pub fn sb_read_only(&self) -> bool {
+        self.flags & MNT_SB_RDONLY != 0
+            || self
+                .made
+                .as_ref()
+                .is_some_and(|m| m.sb_rdonly.load(Ordering::Acquire))
+    }
+
     /// Whether the mount lies in a detached place.
     pub fn detached(&self) -> bool {
         is_detached(&self.path)
@@ -368,6 +379,26 @@ pub struct Held {
     pub rel: Vec<u8>,
 }
 
+/// The plain place of a path on a real mount of a directory: the directory a lookup starts at
+/// and the path below it, both borrowed from the caller's path.
+#[derive(Debug)]
+pub struct Plain<'a> {
+    /// The view path: absolute and normal.
+    pub path: &'a [u8],
+    pub mount: Arc<Mount>,
+    /// The mount's root descriptor, or the anchor's.
+    pub dir: i32,
+    /// The path below `dir`: empty for `dir` itself.
+    pub rel: &'a [u8],
+}
+
+impl Plain<'_> {
+    /// Whether the path is its mount's root.
+    pub fn at_mount_root(&self) -> bool {
+        &*self.mount.path == self.path
+    }
+}
+
 /// A view's table.
 #[derive(Clone, Debug, Default)]
 pub struct MountTable {
@@ -391,6 +422,61 @@ impl MountTable {
     /// Recomputes the visible set after a change.
     fn recompute(&mut self) {
         self.visible = visible_of(&self.mounts);
+    }
+
+    /// The ID of the mount `holder` answers for `path`; none where it answers an error.
+    pub fn holder_id(&self, path: &[u8]) -> Option<u64> {
+        let m = self
+            .visible
+            .iter()
+            .find(|m| below(&m.path, path).is_some())?;
+        let rest = below(&m.path, path)?;
+        match &m.source {
+            Source::Real { file: Some(_), .. } if !rest.is_empty() => None,
+            Source::Tree {
+                tree: Tree::Namespace,
+                ..
+            } if !rest.is_empty() => None,
+            _ => Some(m.id),
+        }
+    }
+
+    /// The plain place of `path` (absolute and normal) where its first visible holder is a real
+    /// mount of a directory; none for a tree, a mount of one file, and a path below an anchor
+    /// whose mount a newer mount covers above it. An anchor `(descriptor, its view mount, its
+    /// path)` stands in for the mount's root when it is the holder and not that mount's root.
+    pub fn real_dir<'a>(
+        &self,
+        path: &'a [u8],
+        anchor: Option<(i32, u64, &[u8])>,
+    ) -> Option<Plain<'a>> {
+        let m = self
+            .visible
+            .iter()
+            .find(|m| below(&m.path, path).is_some())?;
+        let rel = below(&m.path, path)?;
+        let Source::Real { root, file: None } = &m.source else {
+            return None;
+        };
+        let mut dir = (root.raw(), rel);
+        if let Some((fd, recorded, at)) = anchor
+            && let Some(under) = below(at, path)
+        {
+            if m.id != recorded {
+                // A cover of a place above the anchor since its open: the full resolve answers.
+                if self.holder_id(at).is_some_and(|id| id != recorded) {
+                    return None;
+                }
+            } else if at != &*m.path {
+                dir = (fd, under);
+            }
+        }
+        Some(Plain {
+            path,
+            mount: Arc::clone(m),
+            dir: dir.0,
+            rel: dir.1,
+        })
     }
 
     /// The first visible mount that holds `path`.
@@ -597,6 +683,17 @@ pub struct TopLinks {
     words: [AtomicU64; 4],
 }
 
+/// The bytes of `/` in each byte of a word.
+const SLASHES: u64 = 0x2f2f_2f2f_2f2f_2f2f;
+const LOW_BITS: u64 = 0x0101_0101_0101_0101;
+const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+
+/// The high bit of each zero byte of `x`: exact for the lowest zero byte, which is all a search
+/// for the first one reads.
+const fn zero_bytes(x: u64) -> u64 {
+    x.wrapping_sub(LOW_BITS) & !x & HIGH_BITS
+}
+
 /// The word of a name of 1 to 8 bytes: its bytes, little-endian, zero-padded.
 fn top_word(name: &[u8]) -> Option<u64> {
     if name.is_empty() || name.len() > 8 || name.contains(&0) {
@@ -612,11 +709,39 @@ impl TopLinks {
     /// it: the word of the path's first 8 bytes, masked to the name, plus a `/` after it.
     pub fn find(&self, path: &[u8]) -> Option<usize> {
         let rest = path.strip_prefix(b"/")?;
-        let n = rest.iter().take(9).position(|&b| b == b'/')?;
+        let (n, w) = match rest.first_chunk::<8>() {
+            Some(first) => {
+                let word = u64::from_le_bytes(*first);
+                let slashes = zero_bytes(word ^ SLASHES);
+                let n = if slashes == 0 {
+                    // A name of exactly 8 bytes, followed by its `/`.
+                    if rest.get(8) != Some(&b'/') {
+                        return None;
+                    }
+                    8
+                } else {
+                    (slashes.trailing_zeros() / 8) as usize
+                };
+                // The name's bytes alone: the bytes past its end are set, so only a NUL inside
+                // the name reads as a zero byte.
+                let keep = if n == 8 {
+                    u64::MAX
+                } else {
+                    (1u64 << (8 * n)) - 1
+                };
+                if zero_bytes(word | !keep) != 0 {
+                    return None;
+                }
+                (n, word & keep)
+            }
+            None => {
+                let n = rest.iter().position(|&b| b == b'/')?;
+                (n, top_word(&rest[..n])?)
+            }
+        };
         if n == 0 || rest.len() <= n + 1 {
             return None;
         }
-        let w = top_word(&rest[..n])?;
         self.words
             .iter()
             .any(|x| x.load(Ordering::Relaxed) == w)
@@ -820,6 +945,28 @@ impl View {
     /// The first visible mount that holds `path` (absolute and normal).
     pub fn holder(&self, path: &[u8]) -> SysResult<Held> {
         self.read().holder(path)
+    }
+
+    /// The plain place of `path` (absolute and normal) on a real mount of a directory, with no
+    /// copy of the path: see [`MountTable::real_dir`].
+    pub fn real_dir<'a>(
+        &self,
+        path: &'a [u8],
+        anchor: Option<(i32, u64, &[u8])>,
+    ) -> Option<Plain<'a>> {
+        self.read().real_dir(path, anchor)
+    }
+
+    /// Runs `f` on the mount of `id` under the table's read lock, with no reference taken; a
+    /// table that no longer holds `id` answers the holder of `path`.
+    pub fn mount_with<T>(&self, id: u64, path: &[u8], f: impl FnOnce(&Mount) -> T) -> SysResult<T> {
+        let t = self.read();
+        if let Some(m) = t.mounts.iter().find(|m| m.id == id) {
+            return Ok(f(m));
+        }
+        let held = t.holder(path)?;
+        drop(t);
+        Ok(f(&held.mount))
     }
 
     /// The mount of `id`, as the table holds it now.

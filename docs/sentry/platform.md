@@ -698,7 +698,7 @@ kept and the space has no table. Counting rules, for private futex keys of a cou
 4. A PI waiter counts too: it adds 1 when it queues, and its hand-over, retry or dequeue subtracts 1. A plain wake of a word a PI
 waiter waits for is then the sentry's, which answers `EINVAL`.
 
-A hash collision only costs an exit. A wait spins for 3 us before it parks, only with more than one CPU, and reads the clock every 8
+A hash collision only costs an exit. A wait spins for 5 us before it parks, only with more than one CPU, and reads the clock every 8
 looks.
 
 ## Guarded enters and kicks
@@ -1118,7 +1118,7 @@ Evidence (sandbox-lab): a string instruction had moved an overlapping backward c
 | Held numbers a thread | 2 |
 | `PIPE_BUF`; `getrandom` cap; `getdents64` cap | 4,096; 1 MiB; 65,536 |
 | Readlink buffers | 256 bytes, then 4,096 |
-| Futex wait spin | 3 us, the clock read every 8 looks |
+| Futex wait spin | 5 us, the clock read every 8 looks |
 | The end in a thread's place: wait after the kicks; look period; first and longest pause of the later-look thread; first and longest look of an exec | 1 ms; 20 us; 1 ms and 1 s; 10 ms and 1 s |
 | An exec's old address space: sweep after; least gap between sweeps | 10 ms; 1 ms |
 | End-wait thread: stack; pause after a refused poll | 64 KiB; 1 ms |

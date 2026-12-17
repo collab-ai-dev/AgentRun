@@ -19,14 +19,19 @@
 //! file `O_PATH` and reaches it through its own descriptor. A list of a real path that is not a
 //! mount's root asks `PATH_LISTXATTR` where the space offers it: into 256 bytes of the stack, then
 //! once more into 65,536 on `ERANGE`. An object of the sentry's own trees asks the guest nothing.
+//!
+//! **Descriptor links.** A call that follows a descriptor's link (`/proc/<id>/fd/<n>`) acts on
+//! the descriptor's file, on the mount its open went through, through the descriptor's own
+//! path; a call that follows no link acts on the link, which keeps no name.
 
 use std::sync::Arc;
 
 use super::fd::{self, FileKind};
-use super::meta::mount_of;
+use super::meta::{mount_of, mount_with};
 use super::path::{self, Target, resolve};
 use super::trees::Tree;
 use super::types::{AT_FDCWD, O_NOFOLLOW, O_PATH, PROBE_SCOPE, R_OK, Stat, W_OK};
+use super::view::Mount;
 use crate::context::ThreadContext;
 use crate::io::user;
 use crate::platform::{Errno, HostFd, SysResult};
@@ -139,7 +144,7 @@ pub fn read_name(ctx: &ThreadContext, addr: u64) -> SysResult<Vec<u8>> {
 
 /// Whether the caller holds `CAP_SYS_ADMIN`.
 fn admin(ctx: &ThreadContext) -> bool {
-    ctx.thread.creds.get().has(CAP_SYS_ADMIN)
+    ctx.creds().has(CAP_SYS_ADMIN)
 }
 
 /// Whether a node is a regular file or a directory, the only kinds with `user.*` names.
@@ -150,7 +155,11 @@ fn plain(st: &Stat) -> bool {
 /// Whether a sentry tree's filesystem keeps names of this class: `/dev` (a tmpfs) and the
 /// cover of a masked path keep `security`, `trusted`, `user` and the ACLs; `/sys` (sysfs and
 /// cgroup2) all but the ACLs; the others none.
-fn tree_keeps(tree: Option<Tree>, class: Class) -> bool {
+fn tree_keeps(tree: Option<Tree>, st: &Stat, class: Class) -> bool {
+    // A node's filesystem is its own device's, not the tree's that shows it: devpts keeps none.
+    if crate::pseudo::trees::is_devpts(st.dev) {
+        return false;
+    }
     match tree {
         Some(Tree::Dev | Tree::Empty) => matches!(
             class,
@@ -168,7 +177,7 @@ fn sentry_get(ctx: &ThreadContext, tree: Option<Tree>, st: &Stat, class: Class) 
     if (class == Class::User && !plain(st)) || (class == Class::Trusted && !admin(ctx)) {
         return Errno::ENODATA;
     }
-    if tree_keeps(tree, class) {
+    if tree_keeps(tree, st, class) {
         Errno::ENODATA
     } else {
         Errno::EOPNOTSUPP
@@ -284,15 +293,27 @@ fn get_path(ctx: &mut ThreadContext, follow: bool) -> SysResult<u64> {
     let p = path::read_nonempty(ctx, path_addr)?;
     let class = class(&name);
     let room = get_room(size);
-    let mut buf = vec![0u8; room];
-    let n = resolve(ctx, AT_FDCWD, &p, follow, |ctx, t| {
+    let mut buf = Vec::new();
+    // A followed descriptor's link answers its file, outside the lookup.
+    let got = resolve(ctx, AT_FDCWD, &p, follow, |ctx, t| {
         if let Some(tree) = t.tree() {
+            if follow
+                && let Some(file) =
+                    crate::pseudo::trees::file_of_link(ctx, tree, &path::tree_path(&t.rel))
+            {
+                return Ok(Err(file));
+            }
             let st = path::stat_target(ctx, t, follow)?;
             return Err(sentry_get(ctx, Some(tree), &st, class));
         }
         if class.allowed() {
             let fd = opath(ctx, t, follow)?;
-            return ctx.kernel.host().xattr_get(fd.raw(), true, &name, &mut buf);
+            buf.resize(room, 0);
+            return ctx
+                .kernel
+                .host()
+                .xattr_get(fd.raw(), true, &name, &mut buf)
+                .map(Ok);
         }
         let st = path::stat_target(ctx, t, follow)?;
         if class == Class::Unknown {
@@ -300,7 +321,10 @@ fn get_path(ctx: &mut ThreadContext, follow: bool) -> SysResult<u64> {
         }
         Err(hidden_get(ctx, class, false))
     })?;
-    answer_value(ctx, value, &mut buf, n, room, &name)
+    match got {
+        Ok(n) => answer_value(ctx, value, &mut buf, n, room, &name),
+        Err(file) => get_file(ctx, &file, &name, value, room, true),
+    }
 }
 
 /// `fgetxattr(fd, name, value, size)`: the name first, then the descriptor (`O_PATH` `EBADF`).
@@ -311,17 +335,30 @@ fn sys_fgetxattr(ctx: &mut ThreadContext) -> SysResult<u64> {
     if file.is_path() {
         return Err(Errno::EBADF);
     }
-    let class = class(&name);
-    let room = get_room(size);
+    get_file(ctx, &file, &name, value, get_room(size), false)
+}
+
+/// A get of a name of an open file: a file of the sentry answers by its stat and tree; an
+/// allowed name is the guest's (`by_path`: through the descriptor's own path, which an `O_PATH`
+/// descriptor allows); an unknown name asks the read right, then the hidden rule.
+fn get_file(
+    ctx: &mut ThreadContext,
+    file: &fd::OpenFile,
+    name: &[u8],
+    value: u64,
+    room: usize,
+    by_path: bool,
+) -> SysResult<u64> {
+    let class = class(name);
     let Some(real) = file.raw() else {
-        let st = fd_stat(ctx, &file)?;
-        let tree = file_tree(ctx, &file);
+        let st = fd_stat(ctx, file)?;
+        let tree = file_tree(ctx, file);
         return Err(sentry_get(ctx, tree, &st, class));
     };
     if class.allowed() {
         let mut buf = vec![0u8; room];
-        let n = ctx.kernel.host().xattr_get(real, false, &name, &mut buf)?;
-        return answer_value(ctx, value, &mut buf, n, room, &name);
+        let n = ctx.kernel.host().xattr_get(real, by_path, name, &mut buf)?;
+        return answer_value(ctx, value, &mut buf, n, room, name);
     }
     if class == Class::Unknown {
         ctx.kernel.host().access_at(real, b"", R_OK, 0)?;
@@ -393,7 +430,7 @@ enum Change<'a> {
 }
 
 /// A change of the name of the file `path` resolves to: the lookup; a read-only view mount
-/// `EROFS`; then the name's rule.
+/// `EROFS`; a followed descriptor's link changes its file; then the name's rule.
 fn change_path(
     ctx: &mut ThreadContext,
     p: &[u8],
@@ -402,12 +439,18 @@ fn change_path(
     change: &Change<'_>,
 ) -> SysResult<u64> {
     let class = class(name);
-    resolve(ctx, AT_FDCWD, p, follow, |ctx, t| {
+    let linked = resolve(ctx, AT_FDCWD, p, follow, |ctx, t| {
         let host = ctx.kernel.host();
-        if t.tree().is_some() {
+        if let Some(tree) = t.tree() {
             let st = path::stat_target(ctx, t, follow)?;
             if t.mount.read_only() {
                 return Err(Errno::EROFS);
+            }
+            if follow
+                && let Some(file) =
+                    crate::pseudo::trees::file_of_link(ctx, tree, &path::tree_path(&t.rel))
+            {
+                return Ok(Some(file));
             }
             return Err(sentry_change(&st, class));
         }
@@ -420,7 +463,7 @@ fn change_path(
                 Change::Set(value, flags) => host.xattr_set(fd.raw(), true, name, value, *flags),
                 Change::Remove => host.xattr_remove(fd.raw(), true, name),
             }
-            .map(|()| 0);
+            .map(|()| None);
         }
         let st = path::stat_target(ctx, t, follow)?;
         if t.mount.read_only() {
@@ -430,7 +473,11 @@ fn change_path(
             right(ctx, t, &st, W_OK)?;
         }
         Err(hidden_change(class))
-    })
+    })?;
+    match linked {
+        None => Ok(0),
+        Some(file) => change_file(ctx, &file, name, change, true),
+    }
 }
 
 /// `setxattr(path, name, value, size, flags)` and `lsetxattr`.
@@ -442,26 +489,38 @@ fn set_path(ctx: &mut ThreadContext, follow: bool) -> SysResult<u64> {
     change_path(ctx, &p, follow, &name, &Change::Set(&value, flags))
 }
 
-/// A change of a name of the file `fd` names: `O_PATH` `EBADF`; the view mount of the file's
-/// open read-only `EROFS`; then the name's rule.
+/// A change of a name of the file `fd` names: `O_PATH` `EBADF`; then as [`change_file`].
 fn change_fd(ctx: &mut ThreadContext, fd: i32, name: &[u8], change: &Change<'_>) -> SysResult<u64> {
     let file = fd::file(ctx, fd)?;
     if file.is_path() {
         return Err(Errno::EBADF);
     }
-    if mount_of(ctx, file.mount, file.path.as_deref()).is_some_and(|m| m.read_only()) {
+    change_file(ctx, &file, name, change, false)
+}
+
+/// A change of a name of an open file: the view mount of the file's open read-only `EROFS`; a
+/// file of the sentry by its stat; then the name's rule (`by_path`: through the descriptor's own
+/// path, which an `O_PATH` descriptor allows).
+fn change_file(
+    ctx: &mut ThreadContext,
+    file: &fd::OpenFile,
+    name: &[u8],
+    change: &Change<'_>,
+    by_path: bool,
+) -> SysResult<u64> {
+    if mount_with(ctx, file.mount, file.path.as_deref(), Mount::read_only) == Some(true) {
         return Err(Errno::EROFS);
     }
     let class = class(name);
     let Some(real) = file.raw() else {
-        let st = fd_stat(ctx, &file)?;
+        let st = fd_stat(ctx, file)?;
         return Err(sentry_change(&st, class));
     };
     let host = Arc::clone(ctx.kernel.host());
     if class.allowed() {
         return match change {
-            Change::Set(value, flags) => host.xattr_set(real, false, name, value, *flags),
-            Change::Remove => host.xattr_remove(real, false, name),
+            Change::Set(value, flags) => host.xattr_set(real, by_path, name, value, *flags),
+            Change::Remove => host.xattr_remove(real, by_path, name),
         }
         .map(|()| 0);
     }
@@ -562,8 +621,17 @@ fn list_path(ctx: &mut ThreadContext, follow: bool) -> SysResult<u64> {
     let (path_addr, list, size) = (ctx.arg(0), ctx.arg(1), ctx.arg(2));
     let p = path::read_nonempty(ctx, path_addr)?;
     let names = resolve(ctx, AT_FDCWD, &p, follow, |ctx, t| {
-        if t.tree().is_some() {
+        if let Some(tree) = t.tree() {
             path::stat_target(ctx, t, follow)?;
+            // A followed descriptor's link lists its file's names.
+            if follow
+                && let Some(file) =
+                    crate::pseudo::trees::file_of_link(ctx, tree, &path::tree_path(&t.rel))
+                && let Some(real) = file.raw()
+            {
+                let host = ctx.kernel.host();
+                return whole_list(|buf| host.xattr_list(real, true, buf));
+            }
             return Ok(Vec::new());
         }
         if !t.rel.is_empty() && !t.at_mount_root() {

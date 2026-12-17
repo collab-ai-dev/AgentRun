@@ -71,7 +71,16 @@ pub struct Found {
     pub switches: [u64; 2],
 }
 
-fn eligible(child: &Process, exit_signal: u32, sel: Select, pgid: i32, options: u32) -> bool {
+/// Whether a wait selects `child`: by the selection, then by its exit signal (`__WCLONE`), unless
+/// `__WALL` or the caller traces it (a traced child is waited for whatever its exit signal).
+fn eligible(
+    child: &Process,
+    exit_signal: u32,
+    sel: Select,
+    pgid: i32,
+    options: u32,
+    traced: bool,
+) -> bool {
     let matches = match sel {
         Select::Any => true,
         Select::Pid(p) => child.id() == p,
@@ -81,8 +90,11 @@ fn eligible(child: &Process, exit_signal: u32, sel: Select, pgid: i32, options: 
     if !matches {
         return false;
     }
+    if traced || options & WALL != 0 {
+        return true;
+    }
     let clone_child = exit_signal != SIGCHLD;
-    options & WALL != 0 || clone_child == (options & WCLONE != 0)
+    clone_child == (options & WCLONE != 0)
 }
 
 /// One look of a wait: `Some` ends the wait (a child found, nothing with `WNOHANG`, or
@@ -90,6 +102,14 @@ fn eligible(child: &Process, exit_signal: u32, sel: Select, pgid: i32, options: 
 /// only), then an unreported stop with `WUNTRACED`, then a continue with `WCONTINUED`; then the
 /// tracees, whatever their parent.
 fn look(ctx: &ThreadContext, sel: Select, options: u32) -> Option<SysResult<Option<Found>>> {
+    let traced: Vec<i32> = ctx
+        .process
+        .ptrace
+        .tracees
+        .lock()
+        .iter()
+        .map(|t| t.id())
+        .collect();
     let children = ctx.process.state.lock().children.clone();
     let me = ctx.thread.id();
     let mut any = false;
@@ -97,7 +117,14 @@ fn look(ctx: &ThreadContext, sel: Select, options: u32) -> Option<SysResult<Opti
         let found = {
             let mut cs = c.state.lock();
             if cs.reaped
-                || !eligible(c, cs.exit_signal, sel, cs.pgid, options)
+                || !eligible(
+                    c,
+                    cs.exit_signal,
+                    sel,
+                    cs.pgid,
+                    options,
+                    traced.contains(&c.id()),
+                )
                 || (options & WNOTHREAD != 0 && cs.creator_tid != me)
             {
                 continue;
@@ -191,7 +218,8 @@ fn look(ctx: &ThreadContext, sel: Select, options: u32) -> Option<SysResult<Opti
         Select::Pid(p) => Some(p),
         _ => None,
     };
-    let tracees = !ctx.process.ptrace.tracees.lock().is_empty();
+    // A tracee a wait reaped neither counts as one to wait for nor is reported again.
+    let tracees = ptrace::forget_reaped(&ctx.process);
     if tracees && !matches!(sel, Select::Nothing | Select::Group(_)) {
         any = true;
         if let Some(r) = ptrace::wait_tracees(ctx, pid, options) {
@@ -226,6 +254,11 @@ fn look(ctx: &ThreadContext, sel: Select, options: u32) -> Option<SysResult<Opti
 /// Waits for a child, registered among the process's waiters; reaps a zombie it took unless
 /// `WNOWAIT`. An interrupted wait answers `ERESTARTSYS`.
 pub fn wait_child(ctx: &mut ThreadContext, sel: Select, options: u32) -> SysResult<Option<Found>> {
+    // No child and no tracee: nothing a wait could find, before any registration.
+    let childless = ctx.process.state.lock().children.is_empty();
+    if childless && ctx.process.ptrace.tracees.lock().is_empty() {
+        return Err(Errno::ECHILD);
+    }
     let host = Arc::clone(ctx.kernel.host());
     ctx.process.signals.waiters.add(&ctx.thread);
     let got = {

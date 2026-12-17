@@ -276,6 +276,9 @@ pub fn empty_root(dir: &[u8], copies: &[Copy]) -> Result<(), Error> {
     let nodev_nosuid_noexec = libc::MS_NODEV | libc::MS_NOSUID | libc::MS_NOEXEC;
     mount(b"none", b"/", b"", libc::MS_REC | libc::MS_PRIVATE, b"")
         .map_err(fail("make / private"))?;
+    // A directory that does not exist yet is made; one that does, or a path where none can be
+    // made, is left for the mount to answer.
+    let _ = path_call(libc::SYS_mkdir, dir, 0o700);
     mount(
         b"tmpfs",
         dir,

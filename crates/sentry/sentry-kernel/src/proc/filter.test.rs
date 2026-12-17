@@ -491,7 +491,12 @@ fn trap_forces_sigsys() {
     serve(&mut ctx, u64::from(nr::GETPID));
     // `rax` keeps the call number.
     assert_eq!(ctx.regs.rax, u64::from(nr::GETPID));
-    let info = ctx.thread.signals.pending.take(0);
+    // The forced signal waits in the context's slot, else in the thread's queue.
+    let info = ctx
+        .signals
+        .forced
+        .take()
+        .or_else(|| ctx.thread.signals.pending.take(0));
     let info = info.unwrap_or_else(|| panic!("no SIGSYS"));
     assert_eq!(info.signo, SIGSYS);
     assert_eq!(info.code, SYS_SECCOMP);

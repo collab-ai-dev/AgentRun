@@ -1,0 +1,4 @@
+# An interactive bash in the pseudo-terminal script(1) gives it, TERM=xterm-256color, fed a session a few lines at a time: the terminal's modes and width (stty, tput), a coloured listing, a background child and its wait, a pager quit by its key, top in batch mode, the editor opened and closed, and an exit with status 0, which is the workload's status (script -e passes it on).
+vi=vi; command -v vi >/dev/null || vi='busybox vi'
+say() { printf '%s\n' "$@"; sleep 3; }
+{ say 'stty -a; stty cols 132 rows 40; stty size; tput cols; tput lines; tput colors' 'ls --color=always -la /etc | head -5' 'sleep 1 & wait $!; echo "bg $?"'; say 'less /etc/os-release'; say q 'top -b -n 1 | head -5'; say "$vi -c q /etc/hostname"; say 'exit 0'; } | TERM=xterm-256color timeout -k 5 120 script -qefc 'bash --norc -i' /dev/null

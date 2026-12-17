@@ -5,6 +5,10 @@
 //! file: a real file by device and inode, a pseudo file by path, any other object by its
 //! address, and a sentry file's `flock` by a key of its own. A POSIX lock's owner is the
 //! descriptor table; an OFD lock's (and a sentry `flock`'s) is the open file.
+//!
+//! Each range of a real descriptor is kept in the guest kernel too, so that a process outside
+//! the sentry excludes the tenants and the tenants exclude it; a launcher whose tenant files
+//! nothing outside its sentry locks turns that off, and the table alone then answers.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
@@ -145,6 +149,11 @@ pub struct Request {
     /// `None` unlocks.
     pub write: Option<bool>,
     pub pid: i32,
+    /// The real descriptor the guest kernel keeps the same range on, where it has one: a holder
+    /// outside the sentry then excludes the tenants too. `None` makes no guest call — a file of
+    /// the sentry's own trees, or a release that a close makes (the close drops the guest's
+    /// locks of the inode itself).
+    pub real: Option<i32>,
 }
 
 /// Why a lock was not taken.
@@ -152,6 +161,9 @@ pub struct Request {
 pub enum Refused {
     /// Another owner's range conflicts: that owner.
     Busy(u64),
+    /// A holder outside the sentry holds the range: the guest kernel refused it. Nothing wakes
+    /// the caller, so a blocking request asks again after a pause.
+    Outside,
     Errno(Errno),
 }
 
@@ -163,19 +175,28 @@ pub struct LockTable {
     owners: Lock<FastMap<u64, usize>>,
     /// Which owner each blocked POSIX owner waits for.
     waiting: Lock<FastMap<u64, u64>>,
+    /// Whether the guest kernel keeps each range of a real descriptor too, so that a process
+    /// outside the sentry excludes the tenants: a launcher turns it off.
+    guest: bool,
 }
 
 impl Default for LockTable {
     fn default() -> LockTable {
-        LockTable {
-            shards: OnceLock::new(),
-            owners: Lock::with_class(fast_map(), "io::locks owners"),
-            waiting: Lock::with_class(fast_map(), "io::locks waiting"),
-        }
+        LockTable::new(true)
     }
 }
 
 impl LockTable {
+    /// The table; `guest` keeps each range of a real descriptor in the guest kernel as well.
+    pub fn new(guest: bool) -> LockTable {
+        LockTable {
+            shards: OnceLock::new(),
+            owners: Lock::with_class(fast_map(), "io::locks owners"),
+            waiting: Lock::with_class(fast_map(), "io::locks waiting"),
+            guest,
+        }
+    }
+
     fn shards(&self) -> &[Shard] {
         self.shards
             .get_or_init(|| (0..SHARDS).map(|_| Shard::default()).collect())
@@ -216,6 +237,29 @@ impl LockTable {
                 .iter()
                 .find(|r| r.owner != owner && r.overlaps(start, end) && (r.write || write))
                 .copied()
+        })
+    }
+
+    /// A conflicting range of a holder outside the sentry: the guest's `F_GETLK` of the real
+    /// descriptor, asked where the table itself is free. Its owner and its pid are 0. A guest
+    /// that answers no lock, and a filesystem that holds none, report no holder.
+    #[track_caller]
+    pub fn outside(
+        &self,
+        host: &dyn Host,
+        real: Option<i32>,
+        start: u64,
+        end: u64,
+        write: bool,
+    ) -> Option<Range> {
+        let fd = real.filter(|_| self.guest)?;
+        let (write, start, end) = host.io_getlk(fd, write, start, end).ok().flatten()?;
+        Some(Range {
+            owner: 0,
+            start,
+            end,
+            write,
+            pid: 0,
         })
     }
 
@@ -280,8 +324,21 @@ impl LockTable {
                 return if full {
                     Err(Refused::Errno(Errno::ENOLCK))
                 } else {
+                    // An unlock of nothing, and a lock the owner holds already, make no guest
+                    // call.
                     Ok(())
                 };
+            }
+            // The guest kernel keeps the same range of the real descriptor, under the shard's
+            // lock, so a holder outside the sentry excludes the tenants as well. A refusal
+            // leaves the table as it was.
+            if let Some(fd) = req.real.filter(|_| self.guest)
+                && let Err(refused) = mirror(host, fd, req, &kept)
+            {
+                if entry.ranges.is_empty() && entry.waiters.is_empty() {
+                    files.remove(&req.key);
+                }
+                return Err(refused);
             }
             self.count(req.owner, grow);
             if grow >= 0 {
@@ -382,6 +439,8 @@ impl LockTable {
                 end: OFFSET_MAX,
                 write: None,
                 pid: 0,
+                // The close that releases them drops the guest's locks of the inode itself.
+                real: None,
             },
         );
     }
@@ -407,6 +466,47 @@ impl LockTable {
             }
         }
     }
+}
+
+/// Keeps the request's range on the real descriptor as well: a lock takes `[start, end]`, an
+/// unlock frees only the gaps that no other sentry owner holds, since the guest kernel holds one
+/// lock for the whole sentry. `EAGAIN` and `EACCES` of a lock are a holder outside the sentry;
+/// every other refusal, and every refusal of an unlock, leaves the table's own lock standing: a
+/// filesystem that holds no record lock must not refuse the tenants their exclusion.
+fn mirror(host: &dyn Host, fd: i32, req: &Request, others: &[Range]) -> Result<(), Refused> {
+    let Some(write) = req.write else {
+        for (start, end) in gaps(others, req.start, req.end) {
+            let _ = host.io_setlk(fd, None, start, end);
+        }
+        return Ok(());
+    };
+    match host.io_setlk(fd, Some(write), req.start, req.end) {
+        Err(e) if e == Errno::EAGAIN || e == Errno::EACCES => Err(Refused::Outside),
+        _ => Ok(()),
+    }
+}
+
+/// The parts of `[start, end]` that no range of `others` covers, in order.
+fn gaps(others: &[Range], start: u64, end: u64) -> Vec<(u64, u64)> {
+    let mut held: Vec<(u64, u64)> = others
+        .iter()
+        .filter(|r| r.overlaps(start, end))
+        .map(|r| (r.start.max(start), r.end.min(end)))
+        .collect();
+    held.sort_unstable();
+    let mut out = Vec::with_capacity(held.len() + 1);
+    let mut at = start;
+    for (s, e) in held {
+        if s > at {
+            out.push((at, s - 1));
+        }
+        at = at.max(e.saturating_add(1));
+        if at > end {
+            return out;
+        }
+    }
+    out.push((at, end));
+    out
 }
 
 /// `ranges` less `[start, end]`: each range that crosses an end splits.

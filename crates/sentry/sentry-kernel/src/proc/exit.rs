@@ -180,6 +180,7 @@ pub fn end_thread_with(
         };
         s.ended_user_ns = s.ended_user_ns.saturating_add(cpu.0);
         s.ended_sys_ns = s.ended_sys_ns.saturating_add(cpu.1);
+        s.ended_run_ns = s.ended_run_ns.saturating_add(thread.ended_runtime());
         s.ended_maxrss_kb = s.ended_maxrss_kb.max(maxrss).max(peak_kb);
         for (sum, n) in s.ended_switches.iter_mut().zip(switches) {
             *sum = sum.saturating_add(n);

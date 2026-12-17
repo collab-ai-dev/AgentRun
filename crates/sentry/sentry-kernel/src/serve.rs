@@ -24,29 +24,35 @@ pub fn serve(ctx: &mut ThreadContext, nr: u64) {
     ctx.carry.standing_count = None;
     // 2. The metrics, while a call metric is on: the number counted before the trace and the
     //    filter, so a call either decides is counted too, and the rest of the steps timed.
-    if ctx.switches == 0 {
-        serve_steps(ctx);
+    if ctx.switches != 0 {
+        serve_counted(ctx, nr);
         return;
     }
+    serve_steps(ctx);
+}
+
+/// A call served while a call metric is on: counted, and timed where asked.
+#[cold]
+#[inline(never)]
+fn serve_counted(ctx: &mut ThreadContext, nr: u64) {
     let switches = ctx.switches;
     let metrics = ctx.metrics.get_or_insert_with(Box::default);
     if switches & SWITCH_CALLS != 0 {
         metrics.count(nr);
     }
-    if switches & SWITCH_LATENCY == 0 {
-        serve_steps(ctx);
-        return;
-    }
-    let start = ctx.kernel.host().cycles();
+    let start = (switches & SWITCH_LATENCY != 0).then(|| ctx.kernel.host().cycles());
     serve_steps(ctx);
-    let cycles = ctx.kernel.host().cycles().wrapping_sub(start);
-    if let Some(m) = ctx.metrics.as_mut() {
-        m.time(cycles);
+    if let Some(start) = start {
+        let cycles = ctx.kernel.host().cycles().wrapping_sub(start);
+        if let Some(m) = ctx.metrics.as_mut() {
+            m.time(cycles);
+        }
     }
 }
 
 /// The steps of a call after its metrics: the identity, the trace and the filter, the dispatch,
 /// then the finish.
+#[inline(always)]
 fn serve_steps(ctx: &mut ThreadContext) {
     // The identity.
     if !settle_identity(ctx) {
@@ -99,6 +105,9 @@ pub fn redo(ctx: &mut ThreadContext) {
 pub fn settle_identity(ctx: &mut ThreadContext) -> bool {
     let generation = ctx.thread.creds.generation();
     if ctx.worn == (Worn::Tenant { generation }) {
+        if !matches!(&ctx.creds_kept, Some((g, _)) if *g == generation) {
+            ctx.keep_creds();
+        }
         return true;
     }
     match wear_identity(ctx) {
@@ -114,13 +123,15 @@ pub fn settle_identity(ctx: &mut ThreadContext) -> bool {
     }
 }
 
-/// Wears the thread's current file identity.
+/// Wears the thread's current file identity, and keeps its credentials between calls.
 pub fn wear_identity(ctx: &mut ThreadContext) -> SysResult<()> {
     let generation = ctx.thread.creds.generation();
-    let identity = ctx.thread.creds.get().file_identity();
+    let creds = ctx.thread.creds.get();
+    let identity = creds.file_identity();
     match ctx.kernel.host().wear(Some(&identity)) {
         Ok(()) => {
             ctx.worn = Worn::Tenant { generation };
+            ctx.creds_kept = Some((generation, creds));
             Ok(())
         }
         Err(e) => {
@@ -151,9 +162,12 @@ fn finish(ctx: &mut ThreadContext, nr: u64, result: SysResult<u64>, traced_at_en
 
 /// The answer of a carried call that the last enter ran and that passed: its I/O is accounted at
 /// this exit.
+///
+/// A kick before the enter leaves the call armed: the switcher ran nothing, so the call stays
+/// armed until an exit that answers it.
 pub fn carried_done(ctx: &mut ThreadContext) {
-    ctx.carry.armed = false;
     if let Some(result) = ctx.space.call_done() {
+        ctx.carry.armed = false;
         let nr = ctx.call.nr;
         ctx.thread.io_counts.account(nr, &result);
     }

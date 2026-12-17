@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use super::*;
 use crate::signals::{SIGCONT, SIGHUP};
@@ -117,11 +118,14 @@ fn a_hang_up_is_queued_and_sent_at_the_end_of_a_call() {
     // The master's last close queues the hang-up.
     drop(file);
     assert!(!ctx.process.signals.pending.has(SIGHUP));
-    let continues = ctx.process.state.lock().signals.continue_seq;
+    let continues = ctx.process.signals.continue_seq.load(Ordering::SeqCst);
     deliver_hangups(&world.kernel);
     assert!(ctx.process.signals.pending.has(SIGHUP));
     // SIGCONT goes through the send: its job control runs, and its default action, which
     // ignores it, leaves nothing pending.
-    assert_eq!(ctx.process.state.lock().signals.continue_seq, continues + 1);
+    assert_eq!(
+        ctx.process.signals.continue_seq.load(Ordering::SeqCst),
+        continues + 1
+    );
     assert!(!ctx.process.signals.pending.has(SIGCONT));
 }

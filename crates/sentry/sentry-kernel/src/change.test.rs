@@ -47,3 +47,20 @@ fn a_dropped_watch_leaves_the_list() {
     source.changed();
     assert!(source.watches.lock().is_empty());
 }
+
+#[test]
+fn watches_that_went_leave_a_source_that_never_changes() {
+    let host = host();
+    let source = Arc::new(ChangeSource::default());
+    let kept: Vec<Arc<ChangeWatch>> = (0..5).map(|_| source.watch(&host)).collect();
+    for _ in 0..100_000 {
+        drop(source.watch(&host));
+    }
+    assert!(source.watches.lock().len() <= 64);
+    source.changed();
+    assert!(kept.iter().all(|w| w.pending()));
+    assert_eq!(source.watches.lock().len(), 5);
+    let more: Vec<Arc<ChangeWatch>> = (0..1000).map(|_| source.watch(&host)).collect();
+    assert_eq!(source.watches.lock().len(), 1005);
+    drop(more);
+}

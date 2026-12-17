@@ -275,3 +275,27 @@ fn a_threads_end_adds_the_io_its_page_counted_once() {
     );
     assert_eq!(second.thread.io_counts.total(&*world.host), [1, 5, 0, 0]);
 }
+
+#[test]
+fn the_processs_cpu_clock_keeps_the_run_time_of_a_thread_shorter_than_a_tick() {
+    let world = World::new();
+    let first = world.context();
+    let host_tid = 7_250;
+    let second = second_thread(&world, &first, 9_250, host_tid);
+    world.host.set_cpu(first.thread.host_tid(), 0, 0);
+    world.host.set_runtime(first.thread.host_tid(), 0);
+    // 250 µs of run time, and no tick of user or system time.
+    world.host.set_cpu(host_tid, 0, 0);
+    world.host.set_runtime(host_tid, 250_000);
+    let before = process_runtime(&world.kernel, &first.process);
+    assert_eq!(before, 250_000);
+    crate::proc::exit::end_thread_with(
+        &world.kernel,
+        &first.process,
+        &second.thread,
+        crate::proc::exit::EndCounts::Own(usage(0, 0, 0, [0, 0])),
+    );
+    assert_eq!(first.process.state.lock().ended_run_ns, 250_000);
+    let after = process_runtime(&world.kernel, &first.process);
+    assert!(after >= before, "{after} < {before}");
+}

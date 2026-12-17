@@ -636,7 +636,7 @@ All 321 numbers the sentry names. A number not in this table answers `ENOSYS` ([
 | 307 | `sendmmsg` | Both | vlen is 32 bits, capped 1024; MSG_CMSG_COMPAT EINVAL before fd check; vlen 0 still checks the descriptor; error after first message, a failed write of its length among them, returns count |
 | 308 | `setns` | Sentry | ns fd or pidfd, an O_PATH one EBADF; no time ns; a pidfd that names the caller's own user ns EINVAL; mount ns: EPERM (CAP_SYS_ADMIN, CAP_SYS_CHROOT) before EINVAL of a shared fs context; [mounts](files-and-paths.md#mount-views) |
 | 309 | `getcpu` | Stub | Always cpu 0, node 0 |
-| 310 | `process_vm_readv` | Sentry | flags!=0 or count>1024 EINVAL; an empty local transfer answers 0 before the remote vector is read, an empty remote one before the target is looked up (ESRCH); attach rights EPERM; partial count, EFAULT where no byte moved; a pending SIGKILL ends the copy |
+| 310 | `process_vm_readv` | Sentry | flags!=0 or count>1024 EINVAL; the local vectors as readv's (len<0 EINVAL, a range past user space EFAULT, the total cut at MAX_RW_COUNT), a remote len<0 EINVAL; an empty local transfer answers 0 before the remote vector is read, an empty remote one before the target is looked up (ESRCH); attach rights EPERM; partial count, EFAULT where no byte moved; a pending SIGKILL ends the copy |
 | 311 | `process_vm_writev` | Sentry | As readv; target page protection obeyed |
 | 313 | `finit_module` | Refused | EPERM, before the descriptor is checked |
 | 314 | `sched_setattr` | Both | flags arg!=0 EINVAL; size rules E2BIG, with 56 written back to the size field; RT/DEADLINE with valid parameters EPERM, even root, after the kernel's EINVAL checks; util clamp ignored, but its flags with size<56 EINVAL |

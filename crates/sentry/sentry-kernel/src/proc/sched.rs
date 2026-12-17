@@ -7,6 +7,7 @@
 //! its sentry thread's guest nice is `max(nice, 0)`, and real-time and deadline policies answer
 //! `EPERM` after every check of their parameters. No tenant holds `CAP_SYS_NICE`.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -199,9 +200,9 @@ fn read_bytes(ctx: &ThreadContext, addr: u64, b: &mut [u8]) -> SysResult<()> {
 
 /// The thread a scheduling call names: 0 the caller, else a thread ID of the caller's PID
 /// namespace (`ESRCH`).
-fn target(ctx: &ThreadContext, pid: i32) -> SysResult<Arc<Thread>> {
+fn target(ctx: &ThreadContext, pid: i32) -> SysResult<Cow<'_, Arc<Thread>>> {
     if pid == 0 {
-        return Ok(Arc::clone(&ctx.thread));
+        return Ok(Cow::Borrowed(&ctx.thread));
     }
     let global = ctx.process.pidns().global_id(pid).ok_or(Errno::ESRCH)?;
     let t = ctx
@@ -211,7 +212,7 @@ fn target(ctx: &ThreadContext, pid: i32) -> SysResult<Arc<Thread>> {
         .thread(global)
         .cloned()
         .ok_or(Errno::ESRCH)?;
-    Ok(t)
+    Ok(Cow::Owned(t))
 }
 
 /// The soft `RLIMIT_NICE` of a thread's process.
@@ -228,7 +229,7 @@ fn nice_allowed(thread: &Thread, nice: i32) -> bool {
 
 /// The caller's effective user is the target's real or effective one.
 fn same_owner(ctx: &ThreadContext, thread: &Thread) -> bool {
-    let me = ctx.thread.creds.get();
+    let me = ctx.creds();
     let them = thread.creds.get();
     me.euid == them.euid || me.euid == them.ruid
 }
@@ -266,7 +267,9 @@ pub fn sched_yield(ctx: &mut ThreadContext) -> SysResult<u64> {
 /// process group's processes, or every thread of a real user that the caller's namespace shows.
 fn priority_targets(ctx: &ThreadContext, which: i32, who: i32) -> Vec<Arc<Thread>> {
     match which {
-        PRIO_PROCESS => target(ctx, who).map(|t| vec![t]).unwrap_or_default(),
+        PRIO_PROCESS => target(ctx, who)
+            .map(|t| vec![t.into_owned()])
+            .unwrap_or_default(),
         PRIO_PGRP => {
             let pgid = if who == 0 {
                 ctx.process.state.lock().pgid
@@ -286,7 +289,7 @@ fn priority_targets(ctx: &ThreadContext, which: i32, who: i32) -> Vec<Arc<Thread
         }
         _ => {
             let uid = if who == 0 {
-                ctx.thread.creds.get().ruid
+                ctx.creds().ruid
             } else {
                 who as u32
             };
@@ -588,11 +591,11 @@ pub fn sched_getaffinity(ctx: &mut ThreadContext) -> SysResult<u64> {
         return Err(Errno::EINVAL);
     }
     let t = target(ctx, pid)?;
-    let host = Arc::clone(ctx.kernel.host());
-    let tid = host_tid(&*host, &t).ok_or(Errno::ESRCH)?;
-    let mut mask = vec![0u8; len.min(AFFINITY_MAX)];
-    let n = host.sched_getaffinity(tid, &mut mask)?;
-    write_bytes(ctx, addr, &mask[..n])?;
+    let host = ctx.kernel.host();
+    let tid = host_tid(&**host, &t).ok_or(Errno::ESRCH)?;
+    let mut mask = [0u8; AFFINITY_MAX];
+    let n = host.sched_getaffinity(tid, &mut mask[..len.min(AFFINITY_MAX)])?;
+    crate::io::user::land(ctx, addr, &mask[..n])?;
     Ok(n as u64)
 }
 
@@ -716,7 +719,7 @@ pub fn ioprio_set(ctx: &mut ThreadContext) -> SysResult<u64> {
     let level = ioprio as u32 & 7;
     match class {
         IOPRIO_CLASS_RT => {
-            if !ctx.thread.creds.get().has(CAP_SYS_ADMIN) {
+            if !ctx.creds().has(CAP_SYS_ADMIN) {
                 return Err(Errno::EPERM);
             }
         }
@@ -728,7 +731,7 @@ pub fn ioprio_set(ctx: &mut ThreadContext) -> SysResult<u64> {
     if targets.is_empty() {
         return Err(Errno::ESRCH);
     }
-    let me = ctx.thread.creds.get();
+    let me = ctx.creds();
     let host = Arc::clone(ctx.kernel.host());
     for t in targets {
         let them = t.creds.get();

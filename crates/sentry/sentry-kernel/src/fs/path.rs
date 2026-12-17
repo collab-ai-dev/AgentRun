@@ -14,18 +14,19 @@
 //! is read and spliced, at most 40 times. **The view mount of the walked path decides** every check
 //! of the view.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
 use super::fd::{FileKind, OpenFile};
 use super::trees::{self, Node, Tree};
 use super::types::{
-    AT_FDCWD, FileId, MAX_LINKS, O_DIRECTORY, O_PATH, PATH_MAX, PROBE_SCOPE, RESOLVE_BENEATH,
-    RESOLVE_IN_ROOT, RESOLVE_NO_MAGICLINKS, RESOLVE_NO_SYMLINKS, RESOLVE_NO_XDEV, S_IFDIR, S_IFLNK,
-    Stat, VIEW_SCOPE, X_OK,
+    AT_FDCWD, FileId, MAX_LINKS, O_DIRECTORY, O_NOFOLLOW, O_PATH, PATH_MAX, PROBE_SCOPE,
+    RESOLVE_BENEATH, RESOLVE_IN_ROOT, RESOLVE_NO_MAGICLINKS, RESOLVE_NO_SYMLINKS, RESOLVE_NO_XDEV,
+    S_IFDIR, S_IFLNK, S_IFMT, Stat, VIEW_SCOPE, X_OK,
 };
-use super::view::{Mount, Source, View, below, join, place_of};
-use super::{FsState, fd, fs_state};
+use super::view::{Mount, Plain, Source, View, below, join, place_of};
+use super::{FsState, fd, fs_state, fs_state_lent};
 use crate::context::ThreadContext;
 use crate::platform::{Errno, HostFd, SysResult};
 
@@ -127,14 +128,38 @@ pub fn lexical(start: &[u8], path: &[u8]) -> Vec<u8> {
 }
 
 /// Whether `path` is absolute and normal as given: one `/` between names, none `.` or `..`, no
-/// trailing `/`.
+/// trailing `/`. One pass over the bytes.
 pub fn is_normal(path: &[u8]) -> bool {
-    path == b"/"
-        || (path.starts_with(b"/")
-            && !path.ends_with(b"/")
-            && path[1..]
-                .split(|&b| b == b'/')
-                .all(|n| !n.is_empty() && n != b"." && n != b".."))
+    let Some((&b'/', rest)) = path.split_first() else {
+        return false;
+    };
+    if rest.is_empty() {
+        return true;
+    }
+    // The current name so far: 0 empty, 1 `.`, 2 `..`, 3 any other. Only 3 ends a name of a
+    // normal path.
+    let mut name = 0u8;
+    for &b in rest {
+        if b == b'/' {
+            if name < 3 {
+                return false;
+            }
+            name = 0;
+        } else {
+            name = if b == b'.' && name < 2 { name + 1 } else { 3 };
+        }
+    }
+    name == 3
+}
+
+/// `path` in its normal form: as it is when already normal, else built anew from `/`. The path
+/// holds no `..`.
+pub fn normal_form(path: Vec<u8>) -> Vec<u8> {
+    if is_normal(&path) {
+        path
+    } else {
+        lexical(b"/", &path)
+    }
 }
 
 /// The parent of a normal absolute path; the root's parent is the root.
@@ -163,10 +188,51 @@ pub fn base(ctx: &mut ThreadContext, state: &FsState, dirfd: i32) -> SysResult<B
         }
     } else {
         let file = fd::file(ctx, dirfd)?;
-        dir_base(&file)?
+        let mut base = dir_base(&file)?;
+        // A directory of a tree names its place below the mount its open went through, where
+        // that mount still is; else where a mount of the whole tree holds it now.
+        if file.kind == FileKind::PseudoDir {
+            let below = state
+                .view
+                .mount(file.mount)
+                .and_then(|m| crate::pseudo::trees::place_below(&m, &base.path));
+            base.path = match below {
+                Some(place) => place.into(),
+                None => tree_place(&state.view, base.path),
+            };
+        }
+        base
     };
     base.path = followed(&state.view, base.path);
     Ok(base)
+}
+
+/// Where a path of `/proc` or `/sys` lies now: unchanged where a mount of that tree holds it
+/// (the common case, one lookup); else at the same place below a mount of the whole tree; else
+/// unchanged.
+fn tree_place(view: &View, path: Arc<[u8]>) -> Arc<[u8]> {
+    let (tree, rest) = if let Some(rest) = below(b"/proc", &path) {
+        (Tree::Proc, rest)
+    } else if let Some(rest) = below(b"/sys", &path) {
+        (Tree::Sys, rest)
+    } else {
+        return path;
+    };
+    if view
+        .holder(&path)
+        .is_ok_and(|h| h.mount.tree() == Some(tree))
+    {
+        return path;
+    }
+    let whole = view.mounts().into_iter().find(|m| {
+        !m.detached()
+            && matches!(&m.source, Source::Tree { tree: t, inner }
+                if *t == tree && (inner.is_empty() || **inner == *b"/"))
+    });
+    match whole {
+        Some(m) => join(&m.path, rest).into(),
+        None => path,
+    }
 }
 
 /// `path`, or where it lies now when it lies in a detached tree that `move_mount` attached since.
@@ -321,14 +387,20 @@ pub fn stat_target(ctx: &ThreadContext, t: &Target, follow: bool) -> SysResult<S
             Node::Magic(path) => Ok(link_stat(path.map_or(0, |p| p.len()))),
         };
     }
+    stat_below(ctx, t.dir, &t.rel, follow)
+}
+
+/// The stat of `rel` below the real directory `dir`: `dir` itself for an empty `rel`; else one
+/// probe that follows no link on the way and crosses no mount.
+pub fn stat_below(ctx: &ThreadContext, dir: i32, rel: &[u8], follow: bool) -> SysResult<Stat> {
     let host = &**ctx.kernel.host();
-    if t.rel.is_empty() {
-        return host.fstat(t.dir);
+    if rel.is_empty() {
+        return host.fstat(dir);
     }
-    if let Some(r) = ctx.space.path_stat(t.dir, &t.rel, PROBE_SCOPE, follow) {
+    if let Some(r) = ctx.space.path_stat(dir, rel, PROBE_SCOPE, follow) {
         return r;
     }
-    host.stat_at(t.dir, &t.rel, PROBE_SCOPE, follow)
+    host.stat_at(dir, rel, PROBE_SCOPE, follow)
 }
 
 /// The text of the link a target names.
@@ -336,32 +408,57 @@ pub fn readlink_target(ctx: &ThreadContext, t: &Target) -> SysResult<Vec<u8>> {
     if let Some(tree) = t.tree() {
         return match trees::lookup(ctx, tree, &tree_path(&t.rel))? {
             Node::Link(text) | Node::Object { text, .. } => Ok(text),
-            Node::Magic(path) => Ok(path.unwrap_or_default()),
+            // A magic link keeps its object's view path for the walk; a reader with a root of
+            // its own reads it below that root.
+            Node::Magic(path) => Ok(crate::pseudo::trees::below_reader_root(
+                ctx,
+                path.unwrap_or_default(),
+            )),
             Node::Plain(_) => Err(Errno::EINVAL),
         };
     }
+    readlink_below(ctx, t.dir, &t.rel)
+}
+
+/// The text of the link `rel` names below the real directory `dir`: one request with no link
+/// followed and no mount crossed, then one of a page for a text of 256 bytes or more.
+pub fn readlink_below(ctx: &ThreadContext, dir: i32, rel: &[u8]) -> SysResult<Vec<u8>> {
     let host = &**ctx.kernel.host();
     let mut small = [0u8; 256];
-    let n = match ctx
-        .space
-        .path_readlink(t.dir, &t.rel, PROBE_SCOPE, &mut small)
-    {
+    let n = match ctx.space.path_readlink(dir, rel, PROBE_SCOPE, &mut small) {
         Some(r) => r?,
-        None => host.readlink_at(t.dir, &t.rel, PROBE_SCOPE, &mut small)?,
+        None => host.readlink_at(dir, rel, PROBE_SCOPE, &mut small)?,
     };
     if n < small.len() {
         return Ok(small[..n].to_vec());
     }
     let mut big = vec![0u8; 4096];
-    let n = match ctx
-        .space
-        .path_readlink(t.dir, &t.rel, PROBE_SCOPE, &mut big)
-    {
+    let n = match ctx.space.path_readlink(dir, rel, PROBE_SCOPE, &mut big) {
         Some(r) => r?,
-        None => host.readlink_at(t.dir, &t.rel, PROBE_SCOPE, &mut big)?,
+        None => host.readlink_at(dir, rel, PROBE_SCOPE, &mut big)?,
     };
     big.truncate(n);
     Ok(big)
+}
+
+/// The kind of the directory a run of names ends at and the refusal of its search right, in the
+/// worn identity: one request where the switcher offers it, else a stat and a check.
+fn search_kind(ctx: &ThreadContext, dir: i32, rel: &[u8]) -> SysResult<(Kind, Option<Errno>)> {
+    if let Some(r) = ctx.space.path_access_kind(dir, rel, X_OK, PROBE_SCOPE) {
+        let (mode, refused) = r?;
+        let kind = kind_of(&Stat {
+            mode: mode & S_IFMT,
+            ..Stat::default()
+        });
+        return Ok((kind, refused));
+    }
+    let s = stat_below(ctx, dir, rel, false)?;
+    let kind = kind_of(&s);
+    if kind != Kind::Dir {
+        return Ok((kind, None));
+    }
+    let host = &**ctx.kernel.host();
+    Ok((kind, host.access_at(dir, rel, X_OK, PROBE_SCOPE).err()))
 }
 
 /// The search check of a directory target, in the worn identity; a tree answers for its own.
@@ -383,9 +480,26 @@ pub fn open_target(
     flags: u32,
     mode: u32,
 ) -> SysResult<(HostFd, FileId)> {
-    let (dir, _) = t.real(Errno::EACCES)?;
+    let (dir, rel) = t.real(Errno::EACCES)?;
+    open_below(ctx, dir, rel, flags, mode)
+}
+
+/// Opens `rel` below the real directory `dir` under the view scope. A path-only open of `dir`
+/// itself reopens its descriptor, which asks no right.
+pub fn open_below(
+    ctx: &ThreadContext,
+    dir: i32,
+    rel: &[u8],
+    flags: u32,
+    mode: u32,
+) -> SysResult<(HostFd, FileId)> {
     let host = ctx.kernel.host();
-    let (fd, id) = host.open_at(dir, t.open_rel(), flags, mode, VIEW_SCOPE)?;
+    if rel.is_empty() && flags & O_PATH != 0 {
+        let (fd, id) = host.reopen(dir, flags & !O_NOFOLLOW)?;
+        return Ok((HostFd::new(fd, Arc::clone(host)), id));
+    }
+    let rel = if rel.is_empty() { b".".as_slice() } else { rel };
+    let (fd, id) = host.open_at(dir, rel, flags, mode, VIEW_SCOPE)?;
     Ok((HostFd::new(fd, Arc::clone(host)), id))
 }
 
@@ -412,9 +526,17 @@ fn link_stat(len: usize) -> Stat {
     }
 }
 
-/// The node at a view path, following no link.
-fn probe(ctx: &ThreadContext, view: &View, path: &[u8]) -> SysResult<(Kind, Target)> {
-    let t = target_of(view, path, None)?;
+/// A base's anchor as a target takes it: its descriptor, its view mount and its path.
+pub type Anchor<'a> = Option<(&'a HostFd, u64, &'a [u8])>;
+
+/// The node at a view path, following no link, looked up below the anchor where it lies there.
+fn probe(
+    ctx: &ThreadContext,
+    view: &View,
+    path: &[u8],
+    anchor: Anchor,
+) -> SysResult<(Kind, Target)> {
+    let t = target_of(view, path, anchor)?;
     if let Some(tree) = t.tree() {
         let kind = match trees::lookup(ctx, tree, &tree_path(&t.rel))? {
             Node::Plain(s) => kind_of(&s),
@@ -461,7 +583,39 @@ pub fn walk(
     path: &[u8],
     follow: bool,
 ) -> SysResult<Walked> {
-    walk_scoped(ctx, view, floor, start, path, follow, Scope::default())
+    walk_scoped_at(
+        ctx,
+        view,
+        floor,
+        start,
+        path,
+        follow,
+        Scope::default(),
+        None,
+    )
+}
+
+/// The walk with the base's anchor: each name at or below the anchor is looked up below the
+/// anchor's descriptor, so no host lookup carries more than the names below it.
+pub fn walk_at(
+    ctx: &ThreadContext,
+    view: &View,
+    floor: &[u8],
+    start: &[u8],
+    path: &[u8],
+    follow: bool,
+    anchor: Anchor,
+) -> SysResult<Walked> {
+    walk_scoped_at(
+        ctx,
+        view,
+        floor,
+        start,
+        path,
+        follow,
+        Scope::default(),
+        anchor,
+    )
 }
 
 /// The walk under `openat2`'s resolve rules: `RESOLVE_BENEATH` answers `EXDEV` for an absolute
@@ -477,6 +631,21 @@ pub fn walk_scoped(
     follow: bool,
     scope: Scope,
 ) -> SysResult<Walked> {
+    walk_scoped_at(ctx, view, floor, start, path, follow, scope, None)
+}
+
+/// The scoped walk with the base's anchor.
+#[allow(clippy::too_many_arguments)]
+pub fn walk_scoped_at(
+    ctx: &ThreadContext,
+    view: &View,
+    floor: &[u8],
+    start: &[u8],
+    path: &[u8],
+    follow: bool,
+    scope: Scope,
+    anchor: Anchor,
+) -> SysResult<Walked> {
     let r = scope.resolve;
     let mut cur: Vec<u8> = if path.starts_with(b"/") {
         if r & RESOLVE_BENEATH != 0 {
@@ -489,9 +658,17 @@ pub fn walk_scoped(
     // Whether a lookup of this walk passed each directory of `cur` (its search right shown).
     let mut searched: Vec<bool> = vec![false; depth(&cur) + 1];
     let mut todo: VecDeque<Vec<u8>> = names(path).map(<[u8]>::to_vec).collect();
+    // Whether a `..` may still come, which a run of names needs.
+    let mut dotdots = has_dotdot(path);
     let mut links = 0u32;
+    // The descriptor a magic link with no path led to: the names below go from it.
+    let mut held: Option<(HostFd, u64, Vec<u8>)> = None;
     while let Some(name) = todo.pop_front() {
         let last = todo.is_empty();
+        let anchor: Anchor = match &held {
+            Some((fd, m, at)) => Some((fd, *m, at.as_slice())),
+            None => anchor,
+        };
         if name == b"." {
             continue;
         }
@@ -505,7 +682,7 @@ pub fn walk_scoped(
                 return Err(Errno::EAGAIN);
             }
             if !searched.last().copied().unwrap_or(false) {
-                let (kind, t) = probe(ctx, view, &cur)?;
+                let (kind, t) = probe(ctx, view, &cur, anchor)?;
                 if kind != Kind::Dir {
                     return Err(Errno::ENOTDIR);
                 }
@@ -528,6 +705,22 @@ pub fn walk_scoped(
             }
             continue;
         }
+        // A run of plain names that a `..` ends, on one real mount: one lookup passes it.
+        if let Some(run) = dotdots
+            .then(|| pass_run(ctx, view, &cur, &name, &todo, anchor))
+            .flatten()
+        {
+            for _ in 1..run.names {
+                todo.pop_front();
+            }
+            if let Some(s) = searched.last_mut() {
+                *s = true;
+            }
+            searched.extend(std::iter::repeat_n(true, run.names - 1));
+            searched.push(run.searched);
+            cur = run.path;
+            continue;
+        }
         let cand = join(&cur, &name);
         if r & RESOLVE_NO_XDEV != 0 {
             let here = view.holder(&cur)?.mount.id;
@@ -535,7 +728,7 @@ pub fn walk_scoped(
                 return Err(Errno::EXDEV);
             }
         }
-        let (kind, t) = match probe(ctx, view, &cand) {
+        let (kind, t) = match probe(ctx, view, &cand, anchor) {
             Ok(found) => found,
             Err(e) if e == Errno::ENOENT && last => {
                 return Ok(Walked {
@@ -577,7 +770,21 @@ pub fn walk_scoped(
                         exists: true,
                     });
                 }
-                None => return Err(Errno::ENOTDIR),
+                // A descriptor's file: the walk goes on below its own descriptor.
+                None => {
+                    let Some(file) = t
+                        .tree()
+                        .and_then(|tree| crate::pseudo::trees::file_of_link(ctx, tree, &t.rel))
+                    else {
+                        return Err(Errno::ENOTDIR);
+                    };
+                    let (Some(real), Some(at)) = (file.real.clone(), file.view_path()) else {
+                        return Err(Errno::ENOTDIR);
+                    };
+                    cur = at.to_vec();
+                    held = Some((real, file.mount, cur.clone()));
+                    searched = vec![false; depth(&cur) + 1];
+                }
             }
             continue;
         }
@@ -604,6 +811,7 @@ pub fn walk_scoped(
                 cur = floor.to_vec();
                 searched = vec![false; depth(&cur) + 1];
             }
+            dotdots |= has_dotdot(&text);
             for n in names(&text).rev() {
                 todo.push_front(n.to_vec());
             }
@@ -618,6 +826,57 @@ pub fn walk_scoped(
     Ok(Walked {
         path: cur,
         exists: true,
+    })
+}
+
+/// A run of names the walk passed with one lookup: how many, the path it ends at, and whether the
+/// caller may search that directory.
+#[derive(Debug)]
+struct Run {
+    names: usize,
+    path: Vec<u8>,
+    searched: bool,
+}
+
+/// Passes `name` and the plain names after it up to a `..` with one lookup, when they lie on the
+/// real mount of a directory that holds `cur` and no mount lies at or below the first: the lookup
+/// follows no link and crosses no mount, so it answers what the names one by one would. Answers
+/// none, for the walk to go name by name, on any other answer: a link, a mount, a refusal on
+/// the way, a last name that is no directory.
+fn pass_run(
+    ctx: &ThreadContext,
+    view: &View,
+    cur: &[u8],
+    name: &[u8],
+    todo: &VecDeque<Vec<u8>>,
+    anchor: Anchor,
+) -> Option<Run> {
+    let more = todo
+        .iter()
+        .position(|n| n.as_slice() == b".." || n.as_slice() == b".")?;
+    if todo[more].as_slice() != b".." {
+        return None;
+    }
+    let mut path = join(cur, name);
+    if view.mount_at_or_below(&path) {
+        return None;
+    }
+    for n in todo.iter().take(more) {
+        path.push(b'/');
+        path.extend_from_slice(n);
+    }
+    let p = view.real_dir(&path, anchor.map(|(fd, m, at)| (fd.raw(), m, at)))?;
+    if p.rel.is_empty() {
+        return None;
+    }
+    let (kind, refused) = search_kind(ctx, p.dir, p.rel).ok()?;
+    if kind != Kind::Dir {
+        return None;
+    }
+    Some(Run {
+        names: more + 1,
+        path,
+        searched: refused.is_none(),
     })
 }
 
@@ -670,65 +929,229 @@ pub fn resolve<T>(
     dirfd: i32,
     path: &[u8],
     follow: bool,
-    mut op: impl FnMut(&ThreadContext, &Target) -> SysResult<T>,
+    op: impl FnMut(&ThreadContext, &Target) -> SysResult<T>,
 ) -> SysResult<T> {
-    let state = fs_state(ctx);
-    let base = if path.starts_with(b"/") {
-        None
-    } else {
-        Some(base(ctx, &state, dirfd)?)
-    };
-    let floor = floor(&state);
-    let start: &[u8] = base.as_ref().map_or(floor, |b| &b.path);
-    let trailing = needs_dir(path);
-    if trailing || state.root.is_some() || has_dotdot(path) {
-        let walked = walk(ctx, &state.view, floor, start, path, follow || trailing)?;
-        let t = target_of(&state.view, &walked.path, None)?;
-        if trailing && walked.exists && lstat_target(ctx, &t)?.kind() != S_IFDIR {
-            return Err(Errno::ENOTDIR);
-        }
-        return op(ctx, &t);
+    resolve_plain(
+        ctx,
+        dirfd,
+        path,
+        follow,
+        None::<fn(&ThreadContext, &Plain<'_>) -> Option<SysResult<T>>>,
+        op,
+    )
+}
+
+/// [`resolve`], where the fast attempt first offers the path's plain place on a real mount of a
+/// directory to `plain`, with no target built; `plain` answering none (or no plain place) falls
+/// back to the target and `op`.
+pub fn resolve_plain<T, P, F>(
+    ctx: &mut ThreadContext,
+    dirfd: i32,
+    path: &[u8],
+    follow: bool,
+    plain: Option<P>,
+    op: F,
+) -> SysResult<T>
+where
+    P: FnOnce(&ThreadContext, &Plain<'_>) -> Option<SysResult<T>>,
+    F: FnMut(&ThreadContext, &Target) -> SysResult<T>,
+{
+    if path.starts_with(b"/") {
+        // An absolute path needs no base: the thread's copy of its state is lent, not cloned.
+        let (ctx, state) = fs_state_lent(ctx);
+        return resolve_in(ctx, &state, None, path, follow, plain, op);
     }
-    let lex = lexical(start, path);
-    let lex = if path.starts_with(b"/") {
-        splice_top(ctx, &state.view, lex)
+    let state = fs_state(ctx);
+    let base = base(ctx, &state, dirfd)?;
+    resolve_in(ctx, &state, Some(&base), path, follow, plain, op)
+}
+
+/// The resolve of a path from its base (none for an absolute path).
+fn resolve_in<T, P, F>(
+    ctx: &ThreadContext,
+    state: &FsState,
+    base: Option<&Base>,
+    path: &[u8],
+    follow: bool,
+    plain: Option<P>,
+    mut op: F,
+) -> SysResult<T>
+where
+    P: FnOnce(&ThreadContext, &Plain<'_>) -> Option<SysResult<T>>,
+    F: FnMut(&ThreadContext, &Target) -> SysResult<T>,
+{
+    let floor = floor(state);
+    let start: &[u8] = base.map_or(floor, |b| &b.path);
+    let anchor: Anchor = base.and_then(|b| b.anchor.as_ref().map(|(fd, m)| (fd, *m, &*b.path)));
+    let absolute = path.starts_with(b"/");
+    // A normal path has no `..`, no trailing `/` and no `.` name.
+    let normal = absolute && is_normal(path);
+    let trailing = !normal && needs_dir(path);
+    if state.root.is_some() || (!normal && has_dotdot(path)) {
+        return walk_then(ctx, state, floor, start, path, follow, trailing, anchor, op);
+    }
+    if trailing {
+        // A directory named with a last `/` or `/.`: one followed stat of the lexical target
+        // decides, and a link or a mount on the way goes to the walk.
+        let lex = lexical(start, path);
+        let t = target_of(&state.view, &lex, anchor)?;
+        match stat_target(ctx, &t, true) {
+            Ok(s) if s.is_dir() => match op(ctx, &t) {
+                Err(e) if e == Errno::ELOOP || e == Errno::EXDEV || e == Errno::EAGAIN => {}
+                answer => return answer,
+            },
+            Ok(_) => return Err(Errno::ENOTDIR),
+            Err(_) => {}
+        }
+        return walk_then(ctx, state, floor, start, path, follow, trailing, anchor, op);
+    }
+    let lex: Cow<'_, [u8]> = if absolute {
+        let given: Cow<'_, [u8]> = if normal {
+            Cow::Borrowed(path)
+        } else {
+            Cow::Owned(lexical(start, path))
+        };
+        match splice_top(ctx, &state.view, &given) {
+            Some(spliced) => Cow::Owned(spliced),
+            None => given,
+        }
     } else {
-        lex
+        Cow::Owned(lexical(start, path))
     };
-    let anchor = base
-        .as_ref()
-        .and_then(|b| b.anchor.as_ref().map(|(fd, m)| (fd, *m, &*b.path)));
-    let t = target_of(&state.view, &lex, anchor)?;
-    match op(ctx, &t) {
+    let found = match plain.and_then(|plain| {
+        let p = state
+            .view
+            .real_dir(&lex, anchor.map(|(fd, m, at)| (fd.raw(), m, at)))?;
+        plain(ctx, &p)
+    }) {
+        Some(answer) => answer,
+        None => {
+            let t = target_of(&state.view, &lex, anchor)?;
+            // A followed magic link to an object with a path goes to the walk, which acts on
+            // the object's own mount.
+            if follow && matches!(magic_path(ctx, &t), Ok(Some(_))) {
+                Err(Errno::ELOOP)
+            } else {
+                op(ctx, &t)
+            }
+        }
+    };
+    match found {
+        Err(e) if e == Errno::ELOOP && follow && absolute => {
+            match last_link(ctx, &state.view, &lex, op) {
+                Ok(answer) => return answer,
+                Err(back) => op = back,
+            }
+        }
         Err(e) if e == Errno::ELOOP || e == Errno::EXDEV || e == Errno::EAGAIN => {}
         answer => return answer,
     }
-    let walked = walk(ctx, &state.view, floor, start, path, follow)?;
-    let t = target_of(&state.view, &walked.path, None)?;
+    walk_then(ctx, state, floor, start, path, follow, false, anchor, op)
+}
+
+/// The walk of a resolve, then `op` on the walked target; a trailing `/` needs a directory.
+#[allow(clippy::too_many_arguments)]
+fn walk_then<T>(
+    ctx: &ThreadContext,
+    state: &FsState,
+    floor: &[u8],
+    start: &[u8],
+    path: &[u8],
+    follow: bool,
+    trailing: bool,
+    anchor: Anchor,
+    mut op: impl FnMut(&ThreadContext, &Target) -> SysResult<T>,
+) -> SysResult<T> {
+    let walked = walk_at(
+        ctx,
+        &state.view,
+        floor,
+        start,
+        path,
+        follow || trailing,
+        anchor,
+    )?;
+    let t = target_of(&state.view, &walked.path, anchor)?;
+    if trailing && walked.exists && !stat_target(ctx, &t, t.tree().is_some())?.is_dir() {
+        return Err(Errno::ENOTDIR);
+    }
     op(ctx, &t)
+}
+
+/// The retry of a fast attempt whose last name is a link: the link read once below the
+/// directory the plain lookup holds, and `op` run on the path it leads to. `op` comes back for
+/// the walk where the splice does not apply, or where the path it leads to needs the walk.
+#[cold]
+#[inline(never)]
+fn last_link<T, F>(
+    ctx: &ThreadContext,
+    view: &View,
+    lex: &[u8],
+    mut op: F,
+) -> Result<SysResult<T>, F>
+where
+    F: FnMut(&ThreadContext, &Target) -> SysResult<T>,
+{
+    let Some(spliced) = splice_last(ctx, view, lex) else {
+        return Err(op);
+    };
+    let t = match target_of(view, &spliced, None) {
+        Ok(t) => t,
+        Err(e) => return Ok(Err(e)),
+    };
+    if matches!(magic_path(ctx, &t), Ok(Some(_))) {
+        return Err(op);
+    }
+    match op(ctx, &t) {
+        Err(e) if e == Errno::ELOOP || e == Errno::EXDEV || e == Errno::EAGAIN => Err(op),
+        answer => Ok(answer),
+    }
+}
+
+/// The path a last-name link leads to: its text read with one request below the plain place of
+/// the path (a link earlier on the way answers `ELOOP`, so none), an absolute text as it is and a
+/// relative one from the link's directory, in normal form. None for an empty text, a text with
+/// `..`, or a path with no plain place.
+fn splice_last(ctx: &ThreadContext, view: &View, lex: &[u8]) -> Option<Vec<u8>> {
+    let p = view.real_dir(lex, None)?;
+    if p.rel.is_empty() {
+        return None;
+    }
+    let text = readlink_below(ctx, p.dir, p.rel).ok()?;
+    if text.is_empty() || has_dotdot(&text) {
+        return None;
+    }
+    let joined = if text.starts_with(b"/") {
+        text
+    } else {
+        join(parent_path(lex), &text)
+    };
+    Some(normal_form(joined))
 }
 
 /// The fast attempt's top link: an absolute path whose first name is a top-link hint takes the
 /// link's text, read with one request, in that name's place. A read that finds no link forgets
-/// the hint; a target with `..`, or any other error, leaves the path as it is.
-fn splice_top(ctx: &ThreadContext, view: &View, lex: Vec<u8>) -> Vec<u8> {
-    let Some(n) = view.top().find(&lex) else {
-        return lex;
-    };
+/// the hint; a target with `..`, or any other error, leaves the path as it is (none).
+fn splice_top(ctx: &ThreadContext, view: &View, lex: &[u8]) -> Option<Vec<u8>> {
+    let n = view.top().find(lex)?;
     let name = &lex[1..=n];
-    let Ok(t) = target_of(view, &lex[..=n], None) else {
-        return lex;
-    };
+    let t = target_of(view, &lex[..=n], None).ok()?;
     match readlink_target(ctx, &t) {
         Ok(text) if !text.is_empty() && !has_dotdot(&text) => {
-            let spliced = join(&text, &lex[n + 2..]);
-            lexical(b"/", &spliced)
+            let rest = &lex[n + 2..];
+            let mut joined = Vec::with_capacity(text.len() + 1 + rest.len());
+            joined.extend_from_slice(&text);
+            if !rest.is_empty() {
+                joined.push(b'/');
+                joined.extend_from_slice(rest);
+            }
+            Some(normal_form(joined))
         }
         Err(e) if e == Errno::EINVAL => {
             view.top().forget(name);
-            lex
+            None
         }
-        _ => lex,
+        _ => None,
     }
 }
 
@@ -822,8 +1245,9 @@ pub fn parent(ctx: &mut ThreadContext, dirfd: i32, path: &[u8]) -> SysResult<Par
     let (dir, name) = (dir.to_vec(), name.to_vec());
     let (target, fd) = resolve(ctx, dirfd, &dir, true, |ctx, t| {
         if t.tree().is_some() || t.rel.is_empty() {
-            let s = stat_target(ctx, t, true)?;
-            if !s.is_dir() {
+            // The root of a real mount of a directory, or an anchor, is a directory.
+            let known_dir = t.tree().is_none() && !t.mount.is_file();
+            if !known_dir && !stat_target(ctx, t, true)?.is_dir() {
                 return Err(Errno::ENOTDIR);
             }
             let fd = match (t.tree(), t.at_mount_root(), t.mount.root(), &t._anchor) {

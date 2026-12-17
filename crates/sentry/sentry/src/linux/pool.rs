@@ -2,9 +2,13 @@
 //! most 2 s for a new tenant thread. A thread whose job ended binds the spare space, so an idle
 //! thread pins no ended process's memory. Reuse stops for the sentry's life when a tenant changes
 //! a setting a reused thread would carry.
+//!
+//! A job goes to the idle thread that last waited on the giver's CPU, else to the one that waited
+//! last: a tenant's space is then loaded on fewer CPUs, and each flush of its page tables
+//! interrupts fewer of them.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use agentrun_sentry_kernel::platform::{Errno, SysResult};
@@ -19,10 +23,37 @@ pub const WAIT: Duration = Duration::from_secs(2);
 
 type Job = Box<dyn FnOnce(bool) + Send>;
 
-#[derive(Default)]
+/// The CPU of an idle thread that recorded none.
+const NO_CPU: u32 = u32::MAX;
+
 struct Idle {
     slot: Mutex<Option<Job>>,
     ready: Condvar,
+    /// The CPU the thread was on when it joined the idle list.
+    cpu: AtomicU32,
+}
+
+impl Default for Idle {
+    fn default() -> Idle {
+        Idle {
+            slot: Mutex::new(None),
+            ready: Condvar::new(),
+            cpu: AtomicU32::new(NO_CPU),
+        }
+    }
+}
+
+/// Takes the idle thread a job goes to: the last whose recorded CPU is the giver's, else the
+/// last of all.
+fn pick(list: &mut Vec<Arc<Idle>>, here: Option<u32>) -> Option<Arc<Idle>> {
+    let mine = here.and_then(|cpu| {
+        list.iter()
+            .rposition(|i| i.cpu.load(Ordering::Relaxed) == cpu)
+    });
+    match mine {
+        Some(i) => Some(list.remove(i)),
+        None => list.pop(),
+    }
 }
 
 /// The pool.
@@ -30,6 +61,8 @@ pub struct Pool {
     shared: Arc<Shared>,
     idle: Arc<Mutex<Vec<Arc<Idle>>>>,
     reuse: Arc<AtomicBool>,
+    /// The reader of the calling thread's CPU.
+    cpu: fn() -> Option<u32>,
 }
 
 impl std::fmt::Debug for Pool {
@@ -42,10 +75,16 @@ impl std::fmt::Debug for Pool {
 
 impl Pool {
     pub fn new(shared: Arc<Shared>) -> Pool {
+        Pool::with_cpu(shared, super::cpu::current_cpu)
+    }
+
+    /// A pool that reads the calling thread's CPU with `cpu`.
+    pub fn with_cpu(shared: Arc<Shared>, cpu: fn() -> Option<u32>) -> Pool {
         Pool {
             shared,
             idle: Arc::new(Mutex::new(Vec::new())),
             reuse: Arc::new(AtomicBool::new(true)),
+            cpu,
         }
     }
 
@@ -59,7 +98,13 @@ impl Pool {
         if !reuse {
             self.stop_reuse();
         }
-        let taken = self.idle.lock().pop();
+        // Once reuse stopped, every job takes a new thread.
+        let taken = if self.reuse.load(Ordering::Relaxed) {
+            let here = (self.cpu)();
+            pick(&mut self.idle.lock(), here)
+        } else {
+            None
+        };
         if let Some(idle) = taken {
             *idle.slot.lock() = Some(job);
             idle.ready.notify_one();
@@ -68,15 +113,22 @@ impl Pool {
         let shared = Arc::clone(&self.shared);
         let list = Arc::clone(&self.idle);
         let reuse = Arc::clone(&self.reuse);
+        let cpu = self.cpu;
         crate::spawn::spawn(super::host::THREAD_STACK, move || {
-            worker(job, &shared, &list, &reuse);
+            worker(job, &shared, &list, &reuse, cpu);
         })
         .map(drop)
         .map_err(|_| Errno::EAGAIN)
     }
 }
 
-fn worker(first: Job, shared: &Shared, list: &Mutex<Vec<Arc<Idle>>>, reuse: &AtomicBool) {
+fn worker(
+    first: Job,
+    shared: &Shared,
+    list: &Mutex<Vec<Arc<Idle>>>,
+    reuse: &AtomicBool,
+    cpu: fn() -> Option<u32>,
+) {
     super::host::take_usage_base();
     first(true);
     let me = Arc::new(Idle::default());
@@ -87,6 +139,7 @@ fn worker(first: Job, shared: &Shared, list: &Mutex<Vec<Arc<Idle>>>, reuse: &Ato
         if let Err(e) = release_thread(shared) {
             std::panic::panic_any(format!("the spare space could not be bound: {e}"));
         }
+        me.cpu.store(cpu().unwrap_or(NO_CPU), Ordering::Relaxed);
         {
             let mut l = list.lock();
             if l.len() >= IDLE || !reuse.load(Ordering::Relaxed) {
@@ -128,3 +181,7 @@ fn wait(me: &Arc<Idle>, list: &Mutex<Vec<Arc<Idle>>>) -> Option<Job> {
         let _ = me.ready.wait_until(&mut slot, deadline);
     }
 }
+
+#[cfg(test)]
+#[path = "pool.test.rs"]
+mod tests;

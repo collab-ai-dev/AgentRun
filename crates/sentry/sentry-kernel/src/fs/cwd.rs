@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use super::fd::{self, FileKind};
 use super::fs_state;
-use super::path::{self, Walked, target_of, walk};
+use super::path::{self, Walked, target_of};
 use super::types::{O_DIRECTORY, O_PATH, X_OK};
 use super::view::{View, below};
 use crate::context::ThreadContext;
@@ -140,14 +140,19 @@ pub fn open_dir_at(ctx: &mut ThreadContext, dirfd: i32, path: &[u8]) -> SysResul
     };
     let floor = path::floor(&state);
     let start_path: &[u8] = start.as_ref().map_or(floor, |b| &b.path);
+    // The base's own descriptor answers for the names below it, so a working directory deeper
+    // than one path could hold still reaches its next name.
+    let anchor = start
+        .as_ref()
+        .and_then(|b| b.anchor.as_ref().map(|(fd, m)| (fd, *m, &*b.path)));
     let Walked {
         path: walked,
         exists,
-    } = walk(ctx, &state.view, floor, start_path, path, true)?;
+    } = path::walk_at(ctx, &state.view, floor, start_path, path, true, anchor)?;
     if !exists {
         return Err(Errno::ENOENT);
     }
-    let t = target_of(&state.view, &walked, None)?;
+    let t = target_of(&state.view, &walked, anchor)?;
     if t.tree().is_some() {
         let s = path::stat_target(ctx, &t, true)?;
         if !s.is_dir() {
@@ -294,7 +299,7 @@ pub fn sys_getcwd(ctx: &mut ThreadContext) -> SysResult<u64> {
     if size < shown.len() as u64 {
         return Err(Errno::ERANGE);
     }
-    ctx.space.write(buf, &shown)?;
+    crate::io::user::land(ctx, buf, &shown)?;
     Ok(shown.len() as u64)
 }
 
@@ -309,7 +314,7 @@ pub fn sys_umask(ctx: &mut ThreadContext) -> SysResult<u64> {
 pub fn sys_chroot(ctx: &mut ThreadContext) -> SysResult<u64> {
     let p = path::read_nonempty(ctx, ctx.arg(0))?;
     let dir = open_dir_at(ctx, super::types::AT_FDCWD, &p)?;
-    if !ctx.thread.creds.get().has_own(CAP_SYS_CHROOT) {
+    if !ctx.creds().has_own(CAP_SYS_CHROOT) {
         return Err(Errno::EPERM);
     }
     let root: Option<Arc<[u8]>> = if &*dir.path == b"/" {

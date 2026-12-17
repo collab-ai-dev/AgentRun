@@ -46,7 +46,6 @@ use std::sync::Arc;
 pub use asyncio::{ALL_KINDS, after_call, async_signals_regular_io, file_kinds};
 pub use file::{Device, FileRef, IoObject, PollSource, SentryFile, SentryKind, Sink};
 
-use crate::lock::Lock;
 use crate::platform::{Host, SysResult};
 use crate::sys::CallTable;
 
@@ -79,8 +78,13 @@ pub struct KernelPart {
 }
 
 impl KernelPart {
-    pub fn new(_host: &Arc<dyn Host>) -> SysResult<KernelPart> {
-        Ok(KernelPart::default())
+    /// The part; `guest_record_locks` keeps each record lock of a real descriptor in the guest
+    /// kernel as well, so a process outside the sentry excludes the tenants.
+    pub fn new(_host: &Arc<dyn Host>, guest_record_locks: bool) -> SysResult<KernelPart> {
+        Ok(KernelPart {
+            locks: Arc::new(locks::LockTable::new(guest_record_locks)),
+            ..KernelPart::default()
+        })
     }
 }
 
@@ -92,17 +96,18 @@ pub struct ProcessPart {}
 #[derive(Debug, Default)]
 pub struct StatePart {}
 
-/// The thread's part, `thread.io`: the buffers a thread keeps between its calls.
+/// The thread's part, `thread.io`.
 #[derive(Debug, Default)]
-pub struct ThreadPart {
-    /// The `epoll` wait's buffer of the guest's events, kept up to 1,024 events.
-    pub epoll_events: Lock<Vec<(u32, u64)>>,
-}
+pub struct ThreadPart {}
 
-/// The context's part, `ctx.io`: a masked wait's saved mask and an interrupted `poll`'s restart
-/// block are the signals subsystem's (`ctx.signals`).
+/// The context's part, `ctx.io`: the buffers a thread keeps between its calls, which only the
+/// thread reaches. A masked wait's saved mask and an interrupted `poll`'s restart block are the
+/// signals subsystem's (`ctx.signals`).
 #[derive(Debug, Default)]
-pub struct ContextPart {}
+pub struct ContextPart {
+    /// The `epoll` wait's buffer of the guest's events, kept up to 1,024 events.
+    pub epoll_events: Vec<(u32, u64)>,
+}
 
 /// The I/O part of the space: `IO` requests on application pages.
 pub trait SpaceIo {
@@ -110,6 +115,43 @@ pub trait SpaceIo {
     /// two at `offset`); each range is `(addr, len)`, at most 64 ranges and 1 MiB. Answers the
     /// bytes moved, or the guest's errno.
     fn io(&self, op: u32, fd: i32, ranges: &[(u64, u64)], offset: u64) -> SysResult<u64>;
+
+    /// `sendmsg` of socket `fd` from the application's ranges (`IO` op 6), with the address and
+    /// control messages from the sentry's buffers; `None` where the space does not offer it.
+    fn net_send(
+        &self,
+        _fd: i32,
+        _ranges: &[(u64, u64)],
+        _name: &[u8],
+        _control: &[u8],
+        _flags: i32,
+    ) -> Option<SysResult<u64>> {
+        None
+    }
+
+    /// `recvmsg` of socket `fd` into the application's ranges (`IO` op 5), the address and
+    /// control messages into the sentry's buffers; `None` where the space does not offer it.
+    fn net_recv(
+        &self,
+        _fd: i32,
+        _ranges: &[(u64, u64)],
+        _name: &mut [u8],
+        _control: &mut [u8],
+        _flags: i32,
+    ) -> Option<SysResult<Received>> {
+        None
+    }
+}
+
+/// What a received message answered.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Received {
+    pub bytes: u64,
+    /// The address's size as received, which may exceed the room given.
+    pub name_len: u32,
+    /// The bytes of control messages written.
+    pub control_len: u32,
+    pub msg_flags: i32,
 }
 
 /// The I/O part of the host: the real objects of the I/O calls and the guest's I/O on them.
@@ -222,11 +264,35 @@ pub trait HostIo {
     fn io_random(&self, buf: &mut [u8]) -> SysResult<usize>;
 
     /// The guest's `fcntl` of a command that reaches the real descriptor: `F_SETFL` (`O_APPEND`,
-    /// `O_DIRECT`, `O_NOATIME`), the pipe sizes, the seals.
+    /// `O_DIRECT`, `O_NOATIME`), `F_GETFL` of a description shared outside the sentry, the pipe
+    /// sizes, the seals.
     fn io_fcntl(&self, fd: i32, cmd: u32, arg: u64) -> SysResult<i64>;
 
     /// The guest's `flock`.
     fn io_flock(&self, fd: i32, op: u32) -> SysResult<()>;
+
+    /// The guest's `F_SETLK` of the bytes `[start, end]` of a real descriptor, never blocking:
+    /// `write` `None` frees them, `Some(true)` takes a write lock. `EAGAIN` or `EACCES` where a
+    /// holder outside the sentry conflicts; another refusal (a filesystem that holds no record
+    /// lock) leaves the sentry's own table the only exclusion. `end` is the last byte, `i64::MAX`
+    /// for the rest of the file. A host of no real locks answers success.
+    fn io_setlk(&self, _fd: i32, _write: Option<bool>, _start: u64, _end: u64) -> SysResult<()> {
+        Ok(())
+    }
+
+    /// The guest's `F_GETLK` of the bytes `[start, end]` of a real descriptor: a conflicting
+    /// range of a holder outside the sentry as its type, first byte and last byte; none where
+    /// nothing outside holds them. The sentry's own locks never answer, because the guest kernel
+    /// holds them under the sentry's own process and `F_GETLK` reports no lock of its caller.
+    fn io_getlk(
+        &self,
+        _fd: i32,
+        _write: bool,
+        _start: u64,
+        _end: u64,
+    ) -> SysResult<Option<(bool, u64, u64)>> {
+        Ok(None)
+    }
 
     fn io_ftruncate(&self, fd: i32, len: i64) -> SysResult<()>;
 

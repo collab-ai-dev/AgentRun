@@ -16,6 +16,8 @@ path = "src/main.rs"
 report-refused-calls = []
 # Test guests only: the core's lock-order record.
 lock-order = ["agentrun-sentry-kernel/lock-order"]
+# Measurement guests only: the record of when a queued waiter's wake arrived, written at the end.
+futex-histogram = ["agentrun-sentry-kernel/futex-histogram"]
 
 [dependencies]
 agentrun-allocator.workspace = true

@@ -83,6 +83,7 @@ impl CallTable {
 
     /// The arm of call `nr`; every number from [`TABLE_SIZE`] up, x32 numbers among them, has
     /// the default arm.
+    #[inline]
     pub fn arm(&self, nr: u64) -> Arm {
         usize::try_from(nr)
             .ok()
@@ -118,6 +119,7 @@ impl fmt::Debug for CallTable {
 
 /// Serves call `nr` in `ctx` through the kernel's table. The arm is copied out first, so the
 /// call borrows nothing of the kernel and clones no reference.
+#[inline]
 pub(crate) fn dispatch(ctx: &mut ThreadContext, nr: u64) -> SysResult<u64> {
     let arm = ctx.kernel.calls().arm(nr);
     match arm {

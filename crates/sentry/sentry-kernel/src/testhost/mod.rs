@@ -121,6 +121,7 @@ pub struct TestHost {
     cycles: AtomicU64,
     cycle_step: AtomicU64,
     cpu: Mutex<HashMap<i32, (u64, u64)>>,
+    runtime: Mutex<HashMap<i32, u64>>,
     usage: Mutex<HashMap<i32, Usage>>,
     answered: Mutex<HashMap<i32, [u64; 4]>>,
     sleeps: Mutex<HashMap<i32, std::collections::VecDeque<TaskSleep>>>,
@@ -157,6 +158,7 @@ impl TestHost {
             cycles: AtomicU64::new(0),
             cycle_step: AtomicU64::new(0),
             cpu: Mutex::new(HashMap::new()),
+            runtime: Mutex::new(HashMap::new()),
             usage: Mutex::new(HashMap::new()),
             answered: Mutex::new(HashMap::new()),
             sleeps: Mutex::new(HashMap::new()),
@@ -220,6 +222,11 @@ impl TestHost {
     /// The CPU time a thread's next read answers.
     pub fn set_cpu(&self, tid: i32, user: u64, system: u64) {
         locked(&self.cpu).insert(tid, (user, system));
+    }
+
+    /// The run time host thread `tid` reads; unscripted, the sum of its CPU time.
+    pub fn set_runtime(&self, tid: i32, ns: u64) {
+        locked(&self.runtime).insert(tid, ns);
     }
 
     /// The usage the own read of host thread `tid` answers; `tid` 0 answers for every thread
@@ -504,6 +511,14 @@ impl HostCore for TestHost {
         }
     }
 
+    fn thread_runtime(&self, tid: i32) -> SysResult<u64> {
+        if let Some(&ns) = locked(&self.runtime).get(&tid) {
+            return Ok(ns);
+        }
+        let (user, system) = self.thread_cpu(tid)?;
+        Ok(user.saturating_add(system))
+    }
+
     fn answered_io(&self, tid: i32) -> [u64; 4] {
         locked(&self.answered)
             .get(&tid)
@@ -549,6 +564,8 @@ pub enum SpaceLog {
     Answers(bool),
     Publish(u64, Option<Answer>),
     DropCopied,
+    /// A write left to the enter: address and length.
+    Deferred(u64, usize),
 }
 
 static NEXT_SPACE: AtomicUsize = AtomicUsize::new(1);
@@ -578,6 +595,46 @@ pub struct TestSpace {
     pub enters: AtomicUsize,
     pub kicked: AtomicUsize,
     pub mm: mm::SpaceMmScript,
+    /// A range no write reaches: `(addr, len)`.
+    read_only: Mutex<Option<(u64, u64)>>,
+    /// Whether the space takes writes for the enter; off by default.
+    pub defers: AtomicBool,
+    /// Whether a deferred write that would fault is kept, to fail at the flush; else the caller
+    /// writes it now.
+    pub defers_faults: AtomicBool,
+    /// The kept writes that fail at the flush.
+    failing: Mutex<Vec<(u64, usize)>>,
+    /// The sockets the space's direct socket requests reach; none by default (the space offers
+    /// no such request).
+    pub sockets: Mutex<Option<std::sync::Weak<dyn SocketHost>>>,
+}
+
+/// The sockets a test space's direct requests move messages through: the host's.
+pub trait SocketHost: Send + Sync {
+    fn send_msg(&self, fd: i32, msg: &crate::net::OutMsg<'_>) -> SysResult<usize>;
+    fn recv_msg(
+        &self,
+        fd: i32,
+        len: usize,
+        control: usize,
+        flags: i32,
+    ) -> SysResult<(usize, crate::net::InMsg)>;
+}
+
+impl SocketHost for TestHost {
+    fn send_msg(&self, fd: i32, msg: &crate::net::OutMsg<'_>) -> SysResult<usize> {
+        crate::net::HostNet::net_sendmsg(self, fd, msg)
+    }
+
+    fn recv_msg(
+        &self,
+        fd: i32,
+        len: usize,
+        control: usize,
+        flags: i32,
+    ) -> SysResult<(usize, crate::net::InMsg)> {
+        crate::net::HostNet::net_recvmsg(self, fd, len, control, flags)
+    }
 }
 
 /// A call a test space armed: number, arguments, pass, least.
@@ -603,7 +660,32 @@ impl TestSpace {
             enters: AtomicUsize::new(0),
             kicked: AtomicUsize::new(0),
             mm: mm::SpaceMmScript::default(),
+            read_only: Mutex::new(None),
+            defers: AtomicBool::new(false),
+            defers_faults: AtomicBool::new(false),
+            failing: Mutex::new(Vec::new()),
+            sockets: Mutex::new(None),
         }
+    }
+
+    /// The host the space's direct socket requests reach, while it offers them.
+    fn socket_host(&self) -> Option<Arc<dyn SocketHost>> {
+        locked(&self.sockets)
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+    }
+
+    /// No write reaches `len` bytes at `addr` (a read still does).
+    pub fn read_only(&self, addr: u64, len: u64) {
+        *locked(&self.read_only) = Some((addr, len));
+    }
+
+    /// Whether a write of `len` bytes at `addr` faults.
+    pub fn write_faults(&self, addr: u64, len: usize) -> bool {
+        self.faults(addr, len)
+            || locked(&self.read_only).is_some_and(|(at, n)| {
+                addr < at.saturating_add(n) && at < addr.saturating_add(len as u64)
+            })
     }
 
     /// The next kicks answer these, in order; then success.
@@ -626,9 +708,10 @@ impl TestSpace {
         *locked(&self.fault_at) = Some(addr);
     }
 
-    /// No byte faults any more.
+    /// No byte faults any more, and no range is read-only.
     pub fn clear_fault(&self) {
         *locked(&self.fault_at) = None;
+        *locked(&self.read_only) = None;
     }
 
     /// Whether the space turns answers (else `answers` answers false, "nothing to turn yet").
@@ -743,6 +826,33 @@ impl SpaceCore for TestSpace {
         locked(&self.log).push(SpaceLog::DropCopied);
     }
 
+    fn defer_write(&self, addr: u64, bytes: &[u8]) -> bool {
+        if !self.defers.load(Ordering::SeqCst) {
+            return false;
+        }
+        if self.write_faults(addr, bytes.len()) {
+            if !self.defers_faults.load(Ordering::SeqCst) {
+                return false;
+            }
+            locked(&self.log).push(SpaceLog::Deferred(addr, bytes.len()));
+            locked(&self.failing).push((addr, bytes.len()));
+            return true;
+        }
+        locked(&self.log).push(SpaceLog::Deferred(addr, bytes.len()));
+        let mut m = locked(&self.memory);
+        for (i, b) in bytes.iter().enumerate() {
+            m.insert(addr + i as u64, *b);
+        }
+        true
+    }
+
+    fn flush_writes(&self) -> SysResult<()> {
+        if locked(&self.failing).pop().is_some() {
+            return Err(Errno::EFAULT);
+        }
+        Ok(())
+    }
+
     fn read(&self, addr: u64, buf: &mut [u8]) -> SysResult<()> {
         locked(&self.log).push(SpaceLog::Read(addr, buf.len()));
         if self.faults(addr, buf.len()) {
@@ -756,8 +866,10 @@ impl SpaceCore for TestSpace {
     }
 
     fn write(&self, addr: u64, buf: &[u8]) -> SysResult<()> {
+        // A write comes after the deferred ones, as the switcher's flush comes first.
+        self.flush_writes()?;
         locked(&self.log).push(SpaceLog::Write(addr, buf.len()));
-        if self.faults(addr, buf.len()) {
+        if self.write_faults(addr, buf.len()) {
             return Err(Errno::EFAULT);
         }
         let mut m = locked(&self.memory);
@@ -855,12 +967,23 @@ impl World {
 
     /// A kernel with a dispatch table of the test's over `host`.
     pub fn with(host: TestHost, calls: CallTable) -> World {
+        World::built(host, calls, true)
+    }
+
+    /// A kernel whose record locks stay in its own table, as a launcher that starts the sentry
+    /// with no record locks of the guest kernel asks.
+    pub fn without_guest_record_locks() -> World {
+        World::built(TestHost::new(), CallTable::build(), false)
+    }
+
+    fn built(host: TestHost, calls: CallTable, guest_record_locks: bool) -> World {
         let host = Arc::new(host);
         let log = Arc::new(RecordingLog::default());
         let kernel = Kernel::with_calls(
             Arc::clone(&host) as Arc<dyn crate::platform::Host>,
             KernelConfig {
                 log: Arc::clone(&log) as Arc<dyn LogSink>,
+                guest_record_locks,
             },
             calls,
         )
@@ -899,6 +1022,13 @@ impl World {
         );
         made.thread.set_host_tid(4242);
         ctx
+    }
+
+    /// The context's space moves socket messages between the application's pages and the
+    /// host's sockets, as a space of the switcher does.
+    pub fn space_moves_sockets(&self, ctx: &ThreadContext) {
+        let host: Arc<dyn SocketHost> = Arc::clone(&self.host) as Arc<dyn SocketHost>;
+        *locked(&self.space_of(ctx).sockets) = Some(Arc::downgrade(&host));
     }
 
     /// The test space of a context.

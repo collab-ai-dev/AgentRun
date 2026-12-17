@@ -119,7 +119,7 @@ impl PidNamespace {
             }
             if let Err(e) = n.attach_here(global) {
                 for d in done {
-                    d.detach_here(global);
+                    d.detach_here(global, true);
                 }
                 return Err(e);
             }
@@ -149,27 +149,38 @@ impl PidNamespace {
         }
     }
 
-    /// Takes the process of table ID `global` out of this namespace and its ancestors. The end of
-    /// a namespace's process 1 ends the namespace; an ID that was the last given is given back.
+    /// Takes the process of table ID `global` out of this namespace and its ancestors, at a
+    /// process's or a thread's end: IDs are given cyclically, so none is given back and the next
+    /// process takes the next number. The end of a namespace's process 1 ends the namespace.
     pub fn detach(&self, global: i32) {
+        self.detach_all(global, false);
+    }
+
+    /// Takes back the IDs of a clone or spawn that failed before its task ran: an ID that was
+    /// the last given is given back.
+    pub fn give_back(&self, global: i32) {
+        self.detach_all(global, true);
+    }
+
+    fn detach_all(&self, global: i32, give_back: bool) {
         let mut ns = Some(self);
         while let Some(n) = ns {
             if n.is_first() {
                 break;
             }
-            n.detach_here(global);
+            n.detach_here(global, give_back);
             ns = n.parent.as_deref();
         }
     }
 
-    fn detach_here(&self, global: i32) {
+    fn detach_here(&self, global: i32, give_back: bool) {
         let mut s = self.state.lock();
         if let Some(local) = s.by_global.remove(&global) {
             s.by_local.remove(&local);
             if local == 1 {
                 s.init_ended = true;
             }
-            if s.next == local + 1 {
+            if give_back && s.next == local + 1 {
                 s.next = local;
             }
         }

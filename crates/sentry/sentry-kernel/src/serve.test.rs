@@ -268,3 +268,24 @@ fn credentials_of_a_root_context() {
     let creds = ctx.thread.creds.get();
     assert_eq!(*creds, Credentials::root());
 }
+
+#[test]
+fn the_kept_credentials_give_way_to_a_change_before_the_next_call() {
+    use crate::context::CredsRef;
+    let world = world();
+    let mut ctx = world.context();
+    serve(&mut ctx, u64::from(SUM));
+    assert!(matches!(ctx.creds(), CredsRef::Kept(_)));
+    let mut changed = (*ctx.thread.creds.get()).clone();
+    changed.fsuid = 1000;
+    drop(ctx.thread.creds.commit(Arc::new(changed)));
+    // The change is seen at once, before any call keeps it.
+    let now = ctx.creds();
+    assert!(matches!(now, CredsRef::Read(_)));
+    assert_eq!(now.fsuid, 1000);
+    drop(now);
+    serve(&mut ctx, u64::from(SUM));
+    let kept = ctx.creds();
+    assert!(matches!(kept, CredsRef::Kept(_)));
+    assert_eq!(kept.fsuid, 1000);
+}

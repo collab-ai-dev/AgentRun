@@ -1,0 +1,294 @@
+# The calls of the sentry's table that the census's matrix of mount rules does not make, each with
+# the reason that no rule of a mount changes its answer. scripts/check-sentry-view-matrix.py holds
+# each call that the table registers to a row of the matrix (sentry-census/w/view-matrix-probe.c) or
+# to a line here, and each line here to a call of the table: a call that the table gains fails the
+# check until the matrix makes it or a line here argues why no rule of a mount (read-only, noexec,
+# nodev, nosuid, its bounds, a busy mount point) applies to it. A call is made or exempt, never both.
+#
+# One line a call: the call's name as the table spells it, in lower case, a tab, and its reason.
+# The lines go by reason, in the order below, and by name within a reason.
+# The reasons:
+#   no-file        Names no file of a mount: ids, time, signals, memory with no file, processes,
+#                  sockets and other descriptors of no file.
+#   descriptor-io  Reads, writes or locks through an open descriptor. A write needs a descriptor
+#                  open for writing, which a read-only mount never gives, and a remount to read-only
+#                  refuses while one is open (the matrix's scenario remount-ro-with-writer).
+#   reads          Reads a file, its names or its attributes, which no flag of read-only, noexec,
+#                  nodev or nosuid refuses; the time modes of a mount change only the access time,
+#                  which the guest kernel keeps.
+#   refused        The sentry answers EPERM to every caller, as the kernel answers a caller without
+#                  the capability.
+#   mqueue         A queue of the namespace's own mount of the queues, which the kernel's mq_open
+#                  takes whatever mount of mqueue a path shows.
+#   socket-path    Names a Unix socket by a path to reach it, which needs write permission on the
+#                  socket alone: the kernel's check of a read-only mount takes files, directories
+#                  and links only.
+#   not-served     The sentry answers ENOSYS.
+#   mounts         Changes the namespaces or the root mount; the probes of mounts hold them, and the
+#                  matrix's own scenarios hold mount, umount2 and the calls of the new mount
+#                  interface.
+#   directory      Changes the working directory or the root: a lookup crosses a directory as any
+#                  path does, and noexec binds regular files alone.
+#   write-back     Writes back what is dirty, of which a read-only mount has none.
+accept	no-file
+accept4	no-file
+adjtimex	no-file
+alarm	no-file
+arch_prctl	no-file
+brk	no-file
+capget	no-file
+capset	no-file
+clock_adjtime	no-file
+clock_getres	no-file
+clock_gettime	no-file
+clock_nanosleep	no-file
+clone	no-file
+clone3	no-file
+close	no-file
+close_range	no-file
+dup	no-file
+dup2	no-file
+dup3	no-file
+epoll_create	no-file
+epoll_create1	no-file
+epoll_ctl	no-file
+epoll_pwait	no-file
+epoll_pwait2	no-file
+epoll_wait	no-file
+eventfd	no-file
+eventfd2	no-file
+exit	no-file
+exit_group	no-file
+fork	no-file
+futex	no-file
+get_mempolicy	no-file
+get_robust_list	no-file
+getcpu	no-file
+getegid	no-file
+geteuid	no-file
+getgid	no-file
+getgroups	no-file
+getitimer	no-file
+getpeername	no-file
+getpgid	no-file
+getpgrp	no-file
+getpid	no-file
+getppid	no-file
+getpriority	no-file
+getrandom	no-file
+getresgid	no-file
+getresuid	no-file
+getrlimit	no-file
+getrusage	no-file
+getsid	no-file
+getsockname	no-file
+getsockopt	no-file
+gettid	no-file
+gettimeofday	no-file
+getuid	no-file
+inotify_init	no-file
+inotify_init1	no-file
+inotify_rm_watch	no-file
+io_cancel	no-file
+io_destroy	no-file
+io_getevents	no-file
+io_pgetevents	no-file
+io_setup	no-file
+ioprio_get	no-file
+ioprio_set	no-file
+keyctl	no-file
+kill	no-file
+listen	no-file
+madvise	no-file
+mbind	no-file
+membarrier	no-file
+memfd_create	no-file
+mincore	no-file
+mlock	no-file
+mlock2	no-file
+mlockall	no-file
+mremap	no-file
+msgctl	no-file
+msgget	no-file
+msgrcv	no-file
+msgsnd	no-file
+munlock	no-file
+munlockall	no-file
+munmap	no-file
+nanosleep	no-file
+pause	no-file
+personality	no-file
+pidfd_getfd	no-file
+pidfd_open	no-file
+pidfd_send_signal	no-file
+pipe	no-file
+pipe2	no-file
+pkey_alloc	no-file
+pkey_free	no-file
+poll	no-file
+ppoll	no-file
+prctl	no-file
+prlimit64	no-file
+process_vm_readv	no-file
+process_vm_writev	no-file
+pselect6	no-file
+ptrace	no-file
+recvfrom	no-file
+recvmmsg	no-file
+recvmsg	no-file
+restart_syscall	no-file
+rt_sigaction	no-file
+rt_sigpending	no-file
+rt_sigprocmask	no-file
+rt_sigqueueinfo	no-file
+rt_sigreturn	no-file
+rt_sigsuspend	no-file
+rt_sigtimedwait	no-file
+rt_tgsigqueueinfo	no-file
+sched_get_priority_max	no-file
+sched_get_priority_min	no-file
+sched_getaffinity	no-file
+sched_getattr	no-file
+sched_getparam	no-file
+sched_getscheduler	no-file
+sched_rr_get_interval	no-file
+sched_setaffinity	no-file
+sched_setattr	no-file
+sched_setparam	no-file
+sched_setscheduler	no-file
+sched_yield	no-file
+seccomp	no-file
+select	no-file
+semctl	no-file
+semget	no-file
+semop	no-file
+semtimedop	no-file
+set_mempolicy	no-file
+set_robust_list	no-file
+set_tid_address	no-file
+setdomainname	no-file
+setfsgid	no-file
+setfsuid	no-file
+setgid	no-file
+setgroups	no-file
+sethostname	no-file
+setitimer	no-file
+setpgid	no-file
+setpriority	no-file
+setregid	no-file
+setresgid	no-file
+setresuid	no-file
+setreuid	no-file
+setrlimit	no-file
+setsid	no-file
+setsockopt	no-file
+setuid	no-file
+shmat	no-file
+shmctl	no-file
+shmdt	no-file
+shmget	no-file
+shutdown	no-file
+sigaltstack	no-file
+signalfd	no-file
+signalfd4	no-file
+socket	no-file
+socketpair	no-file
+sysinfo	no-file
+syslog	no-file
+tgkill	no-file
+time	no-file
+timer_create	no-file
+timer_delete	no-file
+timer_getoverrun	no-file
+timer_gettime	no-file
+timer_settime	no-file
+timerfd_create	no-file
+timerfd_gettime	no-file
+timerfd_settime	no-file
+times	no-file
+tkill	no-file
+umask	no-file
+uname	no-file
+vfork	no-file
+wait4	no-file
+waitid	no-file
+fadvise64	descriptor-io
+fallocate	descriptor-io
+fcntl	descriptor-io
+fdatasync	descriptor-io
+flock	descriptor-io
+fsync	descriptor-io
+io_submit	descriptor-io
+msync	descriptor-io
+pread64	descriptor-io
+preadv	descriptor-io
+preadv2	descriptor-io
+pwrite64	descriptor-io
+pwritev	descriptor-io
+pwritev2	descriptor-io
+read	descriptor-io
+readahead	descriptor-io
+readv	descriptor-io
+sendfile	descriptor-io
+splice	descriptor-io
+sync_file_range	descriptor-io
+tee	descriptor-io
+write	descriptor-io
+writev	descriptor-io
+fgetxattr	reads
+flistxattr	reads
+fstat	reads
+getcwd	reads
+getdents	reads
+getdents64	reads
+getxattr	reads
+inotify_add_watch	reads
+lgetxattr	reads
+listxattr	reads
+llistxattr	reads
+lseek	reads
+lstat	reads
+name_to_handle_at	reads
+newfstatat	reads
+readlink	reads
+readlinkat	reads
+stat	reads
+statx	reads
+acct	refused
+clock_settime	refused
+delete_module	refused
+finit_module	refused
+init_module	refused
+ioperm	refused
+iopl	refused
+kexec_file_load	refused
+kexec_load	refused
+open_by_handle_at	refused
+quotactl	refused
+reboot	refused
+settimeofday	refused
+swapoff	refused
+swapon	refused
+vhangup	refused
+mq_getsetattr	mqueue
+mq_notify	mqueue
+mq_open	mqueue
+mq_timedreceive	mqueue
+mq_timedsend	mqueue
+mq_unlink	mqueue
+connect	socket-path
+sendmmsg	socket-path
+sendmsg	socket-path
+sendto	socket-path
+io_uring_enter	not-served
+io_uring_register	not-served
+io_uring_setup	not-served
+rseq	not-served
+pivot_root	mounts
+setns	mounts
+unshare	mounts
+chdir	directory
+chroot	directory
+fchdir	directory
+sync	write-back
+syncfs	write-back

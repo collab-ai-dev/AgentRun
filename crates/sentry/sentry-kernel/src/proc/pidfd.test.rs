@@ -246,3 +246,32 @@ fn pidfd_getfd_copies_a_number_of_the_named_process() {
     assert!(Arc::ptr_eq(&got, &file));
     assert_eq!(crate::fs::fd::table(&mut ctx).cloexec(n as i32), Ok(true));
 }
+
+#[test]
+fn a_process_directory_of_proc_takes_a_signal_as_a_pidfd() {
+    use crate::fs::trees::Tree;
+    use crate::fs::types::O_DIRECTORY;
+    use crate::io::file::O_RDONLY;
+    let world = World::new();
+    let mut ctx = world.context();
+    let (child, thread) = child_of(&world, &ctx.process);
+    let send = |ctx: &mut ThreadContext, fd: i32| {
+        crate::testhost::io::call(
+            ctx,
+            nr::PIDFD_SEND_SIGNAL,
+            &[fd as u64, u64::from(SIGUSR1), 0, 0],
+        )
+    };
+    let open = |ctx: &mut ThreadContext, inner: String| {
+        crate::testhost::io::open_tree(ctx, Tree::Proc, inner.as_bytes(), O_RDONLY | O_DIRECTORY)
+            .unwrap_or_else(|e| panic!("{inner}: {e}"))
+    };
+    let dir = open(&mut ctx, format!("/{}", child.id()));
+    assert_eq!(send(&mut ctx, dir), Ok(0));
+    assert!(child.signals.pending.has(SIGUSR1));
+    // A thread's directory below `task` and another directory of the process are no pidfd.
+    let task = open(&mut ctx, format!("/{}/task/{}", child.id(), thread.id()));
+    assert_eq!(send(&mut ctx, task), Err(Errno::EBADF));
+    let fds = open(&mut ctx, format!("/{}/fd", child.id()));
+    assert_eq!(send(&mut ctx, fds), Err(Errno::EBADF));
+}

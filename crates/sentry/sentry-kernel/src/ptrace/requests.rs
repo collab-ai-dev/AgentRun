@@ -581,7 +581,7 @@ fn traceme(ctx: &mut ThreadContext) -> SysResult<u64> {
         .cloned()
         .ok_or(Errno::EPERM)?;
     let tracer_creds = tracer.creds.get();
-    let mine = ctx.thread.creds.get();
+    let mine = ctx.creds();
     if !tracer_creds.has(CAP_SYS_PTRACE) && mine.caps.permitted & !tracer_creds.caps.permitted != 0
     {
         return Err(Errno::EPERM);
@@ -615,7 +615,7 @@ fn attach(ctx: &mut ThreadContext, tid: i32, seize: bool, addr: u64, data: u64) 
     if Arc::ptr_eq(&process, &ctx.process) {
         return Err(Errno::EPERM);
     }
-    let mine = ctx.thread.creds.get();
+    let mine = ctx.creds();
     {
         let _guard = process.cred_guard.lock();
         {
@@ -636,7 +636,7 @@ fn attach(ctx: &mut ThreadContext, tid: i32, seize: bool, addr: u64, data: u64) 
             &ctx.process,
             seize,
             options,
-            Arc::clone(&mine),
+            mine.to_arc(),
         ));
     }
     set_work_bits(&target, WORK_TRACED, 0);

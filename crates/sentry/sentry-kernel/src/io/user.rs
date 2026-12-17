@@ -110,11 +110,50 @@ pub fn read_string(ctx: &ThreadContext, addr: u64, max: usize) -> SysResult<Vec<
     Ok(out)
 }
 
+/// The `(addr, len)` ranges of a call: one held in place, with no allocation, or many.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Ranges {
+    One([(u64, u64); 1]),
+    Many(Vec<(u64, u64)>),
+}
+
+impl Default for Ranges {
+    fn default() -> Ranges {
+        Ranges::Many(Vec::new())
+    }
+}
+
+impl std::ops::Deref for Ranges {
+    type Target = [(u64, u64)];
+
+    fn deref(&self) -> &[(u64, u64)] {
+        match self {
+            Ranges::One(r) => r,
+            Ranges::Many(v) => v,
+        }
+    }
+}
+
+impl std::ops::DerefMut for Ranges {
+    fn deref_mut(&mut self) -> &mut [(u64, u64)] {
+        match self {
+            Ranges::One(r) => r,
+            Ranges::Many(v) => v,
+        }
+    }
+}
+
+impl From<Vec<(u64, u64)>> for Ranges {
+    fn from(v: Vec<(u64, u64)>) -> Ranges {
+        Ranges::Many(v)
+    }
+}
+
 /// The vectors of a vectored call, cut as the kernel cuts them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Vectors {
     /// `(addr, len)` of each vector, the cut lengths in place; empty vectors kept.
-    pub ranges: Vec<(u64, u64)>,
+    pub ranges: Ranges,
     /// The total, at most [`MAX_RW_COUNT`].
     pub total: u64,
 }
@@ -150,48 +189,59 @@ pub fn read_vectors(ctx: &ThreadContext, addr: u64, count: u64) -> SysResult<Vec
         }
         total += r.1;
     }
-    Ok(Vectors { ranges, total })
+    Ok(Vectors {
+        ranges: Ranges::Many(ranges),
+        total,
+    })
 }
 
 impl Vectors {
     /// One vector of one range.
     pub fn one(addr: u64, len: u64) -> Vectors {
         Vectors {
-            ranges: vec![(addr, len)],
+            ranges: Ranges::One([(addr, len)]),
             total: len,
         }
     }
 
     /// The non-empty ranges from byte `skip` on, at most `max_bytes` and `max_ranges`.
     pub fn window(&self, skip: u64, max_bytes: u64, max_ranges: usize) -> Vec<(u64, u64)> {
-        let mut out = Vec::new();
+        self.window_iter(skip, max_bytes, max_ranges).collect()
+    }
+
+    /// [`Vectors::window`] as an iterator, with no list built.
+    pub fn window_iter(
+        &self,
+        skip: u64,
+        max_bytes: u64,
+        max_ranges: usize,
+    ) -> impl Iterator<Item = (u64, u64)> + '_ {
         let mut skip = skip;
         let mut left = max_bytes;
-        for &(base, len) in &self.ranges {
-            if left == 0 || out.len() == max_ranges {
-                break;
-            }
-            if len == 0 {
-                continue;
-            }
-            if skip >= len {
-                skip -= len;
-                continue;
-            }
-            let start = base + skip;
-            let n = (len - skip).min(left);
-            skip = 0;
-            left -= n;
-            out.push((start, n));
-        }
-        out
+        self.ranges
+            .iter()
+            .filter_map(move |&(base, len)| {
+                if left == 0 || len == 0 {
+                    return None;
+                }
+                if skip >= len {
+                    skip -= len;
+                    return None;
+                }
+                let start = base + skip;
+                let n = (len - skip).min(left);
+                skip = 0;
+                left -= n;
+                Some((start, n))
+            })
+            .take(max_ranges)
     }
 
     /// Writes `bytes` across the vectors from byte `skip` on; answers the bytes written before
     /// the first fault, or `EFAULT` when none was.
     pub fn scatter(&self, ctx: &ThreadContext, skip: u64, bytes: &[u8]) -> SysResult<usize> {
         let mut done = 0usize;
-        for (addr, len) in self.window(skip, bytes.len() as u64, usize::MAX) {
+        for (addr, len) in self.window_iter(skip, bytes.len() as u64, usize::MAX) {
             let n = len as usize;
             if let Err(e) = write(ctx, addr, &bytes[done..done + n]) {
                 return if done > 0 { Ok(done) } else { Err(e) };
@@ -211,7 +261,7 @@ impl Vectors {
         out: &mut Vec<u8>,
     ) -> SysResult<usize> {
         out.clear();
-        for (addr, len) in self.window(skip, max as u64, usize::MAX) {
+        for (addr, len) in self.window_iter(skip, max as u64, usize::MAX) {
             let start = out.len();
             out.resize(start + len as usize, 0);
             if let Err(e) = read(ctx, addr, &mut out[start..]) {

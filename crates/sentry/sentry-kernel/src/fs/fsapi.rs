@@ -321,7 +321,7 @@ fn set_param(
     }
     if c.ty == FsType::Tmpfs
         && key == "noswap"
-        && !ctx.thread.creds.get().has(crate::task::cred::CAP_SYS_ADMIN)
+        && !ctx.creds().has(crate::task::cred::CAP_SYS_ADMIN)
     {
         return Err(Errno::EINVAL);
     }
@@ -399,7 +399,7 @@ fn create(ctx: &ThreadContext, c: &FsContextFile) -> SysResult<()> {
 fn make_ramfs(ctx: &ThreadContext, data: &[u8]) -> SysResult<Made> {
     let (mode, owner) = mount::ramfs_options(data)?;
     let owner = mount::owner_in(ctx, owner)?;
-    let creds = ctx.thread.creds.get();
+    let creds = ctx.creds();
     let owner = owner
         .map(|(u, g)| (u.unwrap_or(creds.fsuid), g.unwrap_or(creds.fsgid)))
         .filter(|&(u, g)| (u, g) != (creds.fsuid, creds.fsgid));

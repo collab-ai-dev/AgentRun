@@ -265,3 +265,29 @@ fn an_oversized_frame_ends_the_sentry() {
     link.shutdown();
     fake.join().unwrap();
 }
+
+#[test]
+fn an_end_the_agent_makes_is_seen_at_once_and_the_readers_end_after_it_changes_nothing() {
+    let (link, reader, _, fake) = linked(|sentry| {
+        let (_, request) = sentry.request().unwrap();
+        assert_eq!(request, Request::Threads);
+    });
+    let mut pending = link.call(&Request::Threads, &[]).unwrap();
+    // The fake read the request and answers nothing; it is joined before the end, so no read of
+    // it is asleep when the connection shuts.
+    let sentry = fake.join().unwrap();
+    link.end();
+    assert!(!link.alive());
+    assert_eq!(pending.try_recv(), Ok(Err(SENTRY_ENDED.to_string())));
+    // Nothing is sent once the link is dead.
+    assert_eq!(link.post(&Request::List), Err(SENTRY_ENDED.to_string()));
+    assert_eq!(
+        link.call(&Request::List, &[]).err(),
+        Some(SENTRY_ENDED.to_string())
+    );
+    link.shutdown();
+    drop(sentry);
+    reader.join().unwrap();
+    // The reader's own end, after the agent's, changed nothing.
+    assert!(!link.alive());
+}

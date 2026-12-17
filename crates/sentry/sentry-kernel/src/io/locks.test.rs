@@ -20,6 +20,7 @@ fn req(owner: u64, start: u64, end: u64, write: Option<bool>) -> Request {
         end,
         write,
         pid: owner as i32,
+        real: None,
     }
 }
 
@@ -223,4 +224,219 @@ fn ofd_locks_belong_to_the_open_file_and_end_at_its_last_drop() {
     assert_eq!(call(&mut a, nr::CLOSE, &[f1 as u64]), Ok(0));
     assert_eq!(fcntl(&mut a, f2, F_OFD_SETLK, flock(F_WRLCK, 0, 0)), Ok(0));
     assert!(a.thread.alive());
+}
+
+#[test]
+fn an_unshare_that_finds_the_other_user_gone_ends_the_old_table_and_its_locks() {
+    use crate::task::{Thread, ThreadInit};
+    let world = World::new();
+    let mut a = world.context();
+    let mut b = world.context();
+    let raw = regular_file(b"0123456789");
+    let fa = install_file(&mut a, raw, O_RDWR);
+    let fb = install_file(&mut b, raw, O_RDWR);
+    assert_eq!(fcntl(&mut a, fa, F_SETLK, flock(F_WRLCK, 0, 0)), Ok(0));
+    // A second thread of a's process shares a's table.
+    let second = Thread::new(ThreadInit {
+        id: 77,
+        process: Arc::downgrade(&a.process),
+        start_ns: 0,
+        creds: a.thread.creds.get(),
+        fs: a.thread.fs.for_clone(true, true),
+    });
+    let mut other = ThreadContext::new(
+        Arc::clone(&world.kernel),
+        second,
+        Arc::clone(&a.process),
+        Arc::clone(&a.space),
+    );
+    let old_owner = crate::fs::fd::table(&mut a).owner();
+    // An unshare looks: the table is shared, so it copies. The other thread ends before the
+    // copy takes the table's place, which leaves the unsharing thread its last user.
+    assert!(crate::fs::fd::table_shared(&mut a));
+    let copy = Arc::new(crate::fs::fd::table(&mut a).copy());
+    crate::fs::end_thread_files(&mut other);
+    let old = crate::fs::fd::replace_table(&mut a, copy);
+    // The old table ended though a reference to it remains, and its POSIX locks with it.
+    assert!(old.is_empty());
+    assert_eq!(world.kernel.io.locks.held_by(old_owner), 0);
+    assert_eq!(fcntl(&mut b, fb, F_SETLK, flock(F_WRLCK, 0, 0)), Ok(0));
+    // The copy keeps the file: a's number still names it.
+    assert_eq!(
+        fcntl(&mut a, fa, F_SETLK, flock(F_WRLCK, 0, 0)),
+        Err(Errno::EAGAIN)
+    );
+}
+
+#[test]
+fn the_answers_of_f_getlk_and_f_getown_ex_land_at_the_threads_return() {
+    use crate::io::fcntl::F_GETOWN_EX;
+    use crate::testhost::SpaceLog;
+    let world = World::new();
+    let mut a = world.context();
+    let mut b = world.context();
+    let raw = regular_file(b"0123456789");
+    let fa = install_file(&mut a, raw, O_RDWR);
+    let fb = install_file(&mut b, raw, O_RDWR);
+    assert_eq!(fcntl(&mut b, fb, F_SETLK, flock(F_WRLCK, 2, 4)), Ok(0));
+    let space = world.space_of(&a);
+    space
+        .defers
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let written_now = |from: usize| {
+        space.log()[from..]
+            .iter()
+            .any(|e| matches!(e, SpaceLog::Write(at, _) if *at == ARG))
+    };
+    poke(&a, ARG, &flock(F_WRLCK, 0, 0));
+    let from = space.log().len();
+    assert_eq!(
+        call(&mut a, nr::FCNTL, &[fa as u64, u64::from(F_GETLK), ARG]),
+        Ok(0)
+    );
+    assert!(space.log()[from..].contains(&SpaceLog::Deferred(ARG, 32)));
+    assert!(!written_now(from));
+    // The conflict is there when the thread next runs.
+    assert_eq!(peek(&a, ARG, 2), F_WRLCK.to_ne_bytes());
+    let from = space.log().len();
+    assert_eq!(
+        call(&mut a, nr::FCNTL, &[fa as u64, u64::from(F_GETOWN_EX), ARG]),
+        Ok(0)
+    );
+    assert!(space.log()[from..].contains(&SpaceLog::Deferred(ARG, 8)));
+    assert!(!written_now(from));
+}
+
+#[test]
+fn a_lock_reaches_the_guest_and_an_unlock_frees_what_no_other_sentry_owner_holds() {
+    let world = World::new();
+    let mut a = world.context();
+    let mut b = world.context();
+    let raw = regular_file(b"0123456789");
+    let fa = install_file(&mut a, raw, O_RDWR);
+    let fb = install_file(&mut b, raw, O_RDWR);
+    // Two owners read the same bytes; the guest kernel takes each range as well.
+    assert_eq!(fcntl(&mut a, fa, F_SETLK, flock(F_RDLCK, 0, 10)), Ok(0));
+    assert_eq!(fcntl(&mut b, fb, F_SETLK, flock(F_RDLCK, 4, 6)), Ok(0));
+    // A lock the owner holds already asks nothing.
+    assert_eq!(fcntl(&mut a, fa, F_SETLK, flock(F_RDLCK, 2, 2)), Ok(0));
+    // So does an unlock of nothing.
+    assert_eq!(fcntl(&mut b, fb, F_SETLK, flock(F_UNLCK, 20, 4)), Ok(0));
+    // a frees all it holds: only the bytes b holds stay locked in the guest.
+    assert_eq!(fcntl(&mut a, fa, F_SETLK, flock(F_UNLCK, 0, 0)), Ok(0));
+    assert_eq!(
+        world.host.io.asked_locks(),
+        vec![
+            (raw, Some(false), 0, 9),
+            (raw, Some(false), 4, 9),
+            (raw, None, 0, 3),
+            (raw, None, 10, OFFSET_MAX),
+        ]
+    );
+}
+
+#[test]
+fn a_holder_outside_the_sentry_refuses_a_lock_and_f_getlk_names_it_with_pid_zero() {
+    let world = World::new();
+    let mut a = world.context();
+    let raw = regular_file(b"0123456789");
+    let fa = install_file(&mut a, raw, O_RDWR);
+    world.host.io.hold_outside(raw, true, 2, 5);
+    // The table is free, so only the guest's holder refuses the lock, and the table keeps none.
+    assert_eq!(
+        fcntl(&mut a, fa, F_SETLK, flock(F_WRLCK, 0, 10)),
+        Err(Errno::EAGAIN)
+    );
+    let owner = crate::fs::fd::table(&mut a).owner();
+    assert_eq!(world.kernel.io.locks.held_by(owner), 0);
+    // F_GETLK answers the holder outside the sentry, whose process means nothing here.
+    assert_eq!(fcntl(&mut a, fa, F_GETLK, flock(F_WRLCK, 0, 0)), Ok(0));
+    let got = peek(&a, ARG, 32);
+    assert_eq!(i16::from_ne_bytes([got[0], got[1]]), F_WRLCK);
+    assert_eq!(
+        i64::from_ne_bytes(got[8..16].try_into().unwrap_or([0; 8])),
+        2
+    );
+    assert_eq!(
+        i64::from_ne_bytes(got[16..24].try_into().unwrap_or([0; 8])),
+        4
+    );
+    assert_eq!(i32::from_ne_bytes([got[24], got[25], got[26], got[27]]), 0);
+    // The bytes it does not hold are still free.
+    assert_eq!(fcntl(&mut a, fa, F_SETLK, flock(F_WRLCK, 6, 4)), Ok(0));
+    assert_eq!(world.kernel.io.locks.held_by(owner), 1);
+}
+
+#[test]
+fn a_blocking_lock_asks_the_guest_again_while_a_holder_outside_keeps_the_bytes() {
+    let world = World::new();
+    let mut a = world.context();
+    let raw = regular_file(b"x");
+    let fa = install_file(&mut a, raw, O_RDWR);
+    world.host.io.hold_outside(raw, true, 0, OFFSET_MAX);
+    let thread = Arc::clone(&a.thread);
+    let waiter = std::thread::spawn(move || fcntl(&mut a, fa, F_SETLKW, flock(F_WRLCK, 0, 0)));
+    // Nothing of the sentry wakes it, so it asks again after each pause.
+    while world.host.io.asked_locks().len() < 3 {
+        assert!(
+            !waiter.is_finished(),
+            "the waiter answered while it was held"
+        );
+        std::thread::yield_now();
+    }
+    assert!(thread.alive());
+    world.host.io.drop_outside(raw);
+    assert_eq!(waiter.join().ok(), Some(Ok(0)));
+}
+
+#[test]
+fn with_no_guest_record_locks_the_table_alone_answers() {
+    let world = World::without_guest_record_locks();
+    let mut a = world.context();
+    let mut b = world.context();
+    let raw = regular_file(b"0123456789");
+    let fa = install_file(&mut a, raw, O_RDWR);
+    let fb = install_file(&mut b, raw, O_RDWR);
+    world.host.io.hold_outside(raw, true, 0, 9);
+    // A holder outside the sentry takes no part: no lock and no look asks the guest.
+    assert_eq!(fcntl(&mut a, fa, F_SETLK, flock(F_WRLCK, 0, 10)), Ok(0));
+    assert_eq!(fcntl(&mut a, fa, F_GETLK, flock(F_WRLCK, 0, 0)), Ok(0));
+    assert_eq!(peek(&a, ARG, 2), F_UNLCK.to_ne_bytes());
+    assert!(world.host.io.asked_locks().is_empty());
+    // The table still makes the two tenants exclude each other.
+    assert_eq!(
+        fcntl(&mut b, fb, F_SETLK, flock(F_RDLCK, 0, 10)),
+        Err(Errno::EAGAIN)
+    );
+    assert_eq!(fcntl(&mut a, fa, F_SETLK, flock(F_UNLCK, 0, 0)), Ok(0));
+    assert_eq!(fcntl(&mut b, fb, F_SETLK, flock(F_RDLCK, 0, 10)), Ok(0));
+    assert!(world.host.io.asked_locks().is_empty());
+}
+
+#[test]
+fn a_filesystem_that_holds_no_record_lock_still_excludes_the_tenants() {
+    let world = World::new();
+    let mut a = world.context();
+    let mut b = world.context();
+    let raw = regular_file(b"x");
+    let fa = install_file(&mut a, raw, O_RDWR);
+    let fb = install_file(&mut b, raw, O_RDWR);
+    world
+        .host
+        .io
+        .no_record_locks
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    // The guest holds nothing of it, so the table's own lock is the whole answer.
+    assert_eq!(fcntl(&mut a, fa, F_SETLK, flock(F_WRLCK, 0, 0)), Ok(0));
+    assert_eq!(
+        fcntl(&mut b, fb, F_SETLK, flock(F_RDLCK, 0, 0)),
+        Err(Errno::EAGAIN)
+    );
+    assert_eq!(fcntl(&mut b, fb, F_GETLK, flock(F_RDLCK, 0, 0)), Ok(0));
+    let got = peek(&b, ARG, 32);
+    assert_eq!(i16::from_ne_bytes([got[0], got[1]]), F_WRLCK);
+    assert_eq!(
+        i32::from_ne_bytes([got[24], got[25], got[26], got[27]]),
+        a.process.id()
+    );
 }

@@ -341,7 +341,7 @@ fn set_filter(ctx: &mut ThreadContext, flags: u32, uargs: u64) -> SysResult<u64>
     if len == 0 || len > bpf::MAX_INSNS {
         return Err(Errno::EINVAL);
     }
-    let creds = ctx.thread.creds.get();
+    let creds = ctx.creds();
     if !creds.no_new_privs && !creds.has(CAP_SYS_ADMIN) {
         return Err(Errno::EACCES);
     }
@@ -413,7 +413,7 @@ fn attach(ctx: &mut ThreadContext, prepared: Prepared, flags: u32) -> SysResult<
         let work = ctx.thread.work();
         ctx.thread
             .set_work((work & !WORK_SECCOMP_MASK) | SECCOMP_FILTER, a, f, w);
-        let caller_creds = ctx.thread.creds.get();
+        let caller_creds = ctx.creds();
         for t in others {
             old_filters.push(t.proc.filter.swap(Some(Arc::clone(&chain))));
             if caller_creds.no_new_privs {

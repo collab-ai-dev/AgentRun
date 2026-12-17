@@ -157,8 +157,9 @@ pub struct ThreadPart {
     pub nproc_exceeded: AtomicBool,
     /// The thread began its `exit`; written under the state lock.
     pub exit_begun: AtomicBool,
-    /// The thread's own `comm` (`PR_SET_NAME`), empty for the process's.
-    pub name: Lock<Vec<u8>>,
+    /// The thread's own `comm`, NUL-padded: a spawn names it, a clone and a fork give it the
+    /// caller's, an exec the program's. All zero before it is first set (the process's then).
+    pub name: Lock<[u8; 16]>,
     /// What the thread's `PIDFD_THREAD` pidfds poll.
     pub pidfd: Arc<pidfd::PidfdNotice>,
     /// The thread's UTS namespace; none is the first.
@@ -170,6 +171,16 @@ pub struct ThreadPart {
     pub keys: keys::ThreadKeys,
     /// The thread's cgroup namespace; none is the first.
     pub cgroup: Lock<Option<Arc<ns::CgroupNamespace>>>,
+}
+
+impl ThreadPart {
+    /// Names the thread, a longer name cut to 15 bytes.
+    pub fn set_name(&self, name: &[u8]) {
+        let mut b = [0u8; 16];
+        let n = name.len().min(15);
+        b[..n].copy_from_slice(&name[..n]);
+        *self.name.lock() = b;
+    }
 }
 
 /// The context's part, `ctx.proc`.
@@ -197,7 +208,7 @@ pub fn check_deferred_nproc(ctx: &ThreadContext) -> SysResult<()> {
         return Ok(());
     }
     let limit = ctx.process.state.lock().rlimits.get(RLIMIT_NPROC).soft;
-    let uid = ctx.thread.creds.get().ruid;
+    let uid = ctx.creds().ruid;
     if limit != RLIM_INFINITY && tasks_of(ctx, uid) > limit {
         return Err(Errno::EAGAIN);
     }

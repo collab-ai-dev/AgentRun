@@ -1,7 +1,7 @@
 use super::*;
 use crate::fs::types::{O_DIRECTORY, O_RDONLY};
 use crate::sys::nr;
-use crate::testhost::fs::Caller;
+use crate::testhost::fs::{Caller, FsLog};
 
 fn world() -> Caller {
     Caller::new(|fs, dev| {
@@ -105,4 +105,55 @@ fn a_shared_context_shows_a_change_at_the_next_call() {
     assert_eq!(shown_cwd(b"/a/b", Some(b"/a")), b"/b");
     assert_eq!(shown_cwd(b"/a", Some(b"/a")), b"/");
     assert_eq!(shown_cwd(b"/x", Some(b"/a")), b"(unreachable)/x");
+}
+
+#[test]
+fn a_working_directory_deeper_than_a_path_is_reached_one_name_at_a_time() {
+    let mut c = world();
+    let name = vec![b'n'; 50];
+    let mut expected: Vec<u8> = Vec::new();
+    for step in 0..100 {
+        c.fs().clear_log();
+        assert_eq!(c.path_call(nr::MKDIR, &name, &[0o755]), Ok(0), "{step}");
+        assert_eq!(c.path_call(nr::CHDIR, &name, &[]), Ok(0), "{step}");
+        expected.push(b'/');
+        expected.extend_from_slice(&name);
+        // The host is asked for one name below the working directory, never the whole path.
+        let longest = c
+            .fs()
+            .log()
+            .iter()
+            .filter_map(|e| match e {
+                FsLog::Open(_, p, ..)
+                | FsLog::Stat(_, p, ..)
+                | FsLog::Readlink(_, p)
+                | FsLog::Access(_, p, _) => Some(p.len()),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        assert!(longest <= name.len() + 2, "{step}: {longest}");
+        if expected.len() <= 4096 {
+            assert_eq!(c.getcwd(), Ok(expected.clone()), "{step}");
+        }
+    }
+    assert_eq!(c.getcwd(), Err(Errno::ENAMETOOLONG));
+    assert_eq!(c.path_call(nr::MKDIR, b"below", &[0o755]), Ok(0));
+    assert!(c.stat(b"below").is_ok_and(|s| s.is_dir()));
+    assert_eq!(c.path_call(nr::CHDIR, b"below", &[]), Ok(0));
+    assert_eq!(c.path_call(nr::CHDIR, b"..", &[]), Ok(0));
+    assert!(c.stat(b"below").is_ok());
+}
+
+#[test]
+fn a_path_from_the_root_follows_a_root_another_user_of_the_context_set() {
+    let mut c = world();
+    let part = c.ctx.thread.fs.for_clone(true, true);
+    assert_eq!(c.stat(b"/etc/hosts").map(|_| ()), Err(Errno::ENOENT));
+    // Another thread of the shared context changes the root: the next absolute path sees it.
+    part.context
+        .get()
+        .update(|s| s.root = Some(std::sync::Arc::from(&b"/jail"[..])));
+    assert!(c.stat(b"/etc/hosts").is_ok());
+    assert_eq!(c.stat(b"/usr").map(|_| ()), Err(Errno::ENOENT));
 }

@@ -1,9 +1,11 @@
-//! The futex table: keys, 64 cache-padded shards of queues for ordinary waiters and 64 for PI
-//! waiters, made at the first use, and the waiter tokens.
+//! The futex table: keys, 64 shards of queues for ordinary waiters and 64 for PI waiters, each
+//! on 128 bytes of its own, made at the first use, and the waiter tokens.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+
+use crossbeam_utils::CachePadded;
 
 use crate::lock::{Guard, Lock};
 use crate::map::{FastMap, fast_map};
@@ -69,6 +71,9 @@ pub struct Waiter {
     pub bitset: u32,
     /// Set by the wake that took it off its queue, under the shard's lock.
     pub woken: AtomicBool,
+    /// Set before the waiter sleeps: a wake takes the thread to wake only of a parked waiter. A
+    /// waiter still looking for its wake sees `woken` itself.
+    pub parked: AtomicBool,
     /// Its current key: a requeue changes it under both shards' locks.
     pub key: Lock<Key>,
     /// The space whose waiter count it holds, for a private key of a counted space.
@@ -90,11 +95,18 @@ impl Waiter {
             thread,
             bitset,
             woken: AtomicBool::new(false),
+            parked: AtomicBool::new(false),
             key: Lock::with_class(key, "futex::token"),
             counted,
             tid,
             pi: AtomicU8::new(PI_WAITING),
         })
+    }
+
+    /// Marks the waiter as going to sleep, before its block reads `woken`: with the wake's store
+    /// of `woken` before its read of `parked`, one side sees the other.
+    pub fn park(&self) {
+        self.parked.store(true, Ordering::SeqCst);
     }
 
     /// The current key.
@@ -121,8 +133,8 @@ impl Waiter {
 /// The queues of one shard.
 pub type Queues = FastMap<Key, VecDeque<Arc<Waiter>>>;
 
-/// One cache-padded shard.
-#[repr(align(64))]
+/// One shard. The table pads each to 128 bytes: the adjacent-line prefetcher pulls lines in
+/// pairs, so the pair is the shard's alone too.
 #[derive(Debug)]
 pub struct Shard {
     pub queues: Lock<Queues>,
@@ -139,8 +151,8 @@ impl Shard {
 /// The table.
 #[derive(Debug)]
 pub struct Table {
-    shards: Box<[Shard]>,
-    pi: Box<[Shard]>,
+    shards: Box<[CachePadded<Shard>]>,
+    pi: Box<[CachePadded<Shard>]>,
     /// The PI waiters queued now: while 0, a wake pays one load for the PI rule.
     pub pi_waiters: AtomicUsize,
 }
@@ -154,8 +166,12 @@ impl Default for Table {
 impl Table {
     pub fn new() -> Table {
         Table {
-            shards: (0..SHARDS).map(|_| Shard::new("futex::shard")).collect(),
-            pi: (0..SHARDS).map(|_| Shard::new("futex::pi-shard")).collect(),
+            shards: (0..SHARDS)
+                .map(|_| CachePadded::new(Shard::new("futex::shard")))
+                .collect(),
+            pi: (0..SHARDS)
+                .map(|_| CachePadded::new(Shard::new("futex::pi-shard")))
+                .collect(),
             pi_waiters: AtomicUsize::new(0),
         }
     }
@@ -202,7 +218,7 @@ impl Table {
 
 /// Takes up to `n` waiters of `key` whose bitsets meet `bitset` off `queues`, marks them woken
 /// and lowers their counts; `at_least_one` makes a count of 0 or less wake one. Answers the
-/// threads to wake once the lock is released.
+/// threads to wake once the lock is released: only of waiters that sleep.
 pub fn take_waiters(
     queues: &mut Queues,
     key: &Key,
@@ -225,7 +241,9 @@ pub fn take_waiters(
         if let Some(w) = q.remove(i) {
             w.woken.store(true, Ordering::SeqCst);
             w.uncount(key);
-            out.push(Arc::clone(&w.thread));
+            if w.parked.load(Ordering::SeqCst) {
+                out.push(Arc::clone(&w.thread));
+            }
             woken += 1;
         }
     }

@@ -966,6 +966,7 @@ call from 1,308 to 652 ns and a `stat` from 3,208 to 1,867 ns; an always-allow f
 | `ETXTBSY` covers the program only, not its interpreter or script | Only the program is the address space's executable |
 | `AT_UID`, `AT_EUID`, `AT_GID`, `AT_EGID` are the sentry's IDs, not a made namespace's | A made namespace's view is translated at the call boundary only; no file capabilities exist |
 | A set-user-ID program whose owner the sentry's joined user namespace does not map runs as user 65,534 with no capability; Linux ignores the bit | The guest kernel answers the overflow ID as the owner, and the first namespace of the sentry maps every ID |
+| A clone that fails before its task is in the table gives back each PID namespace ID that was the last one given, so the next process takes it again; Linux moves a namespace's cursor back only when the first PID of a new namespace fails | The rule of a failed clone ([Processes and threads](#processes-and-threads)), kept; a process's or a thread's end gives no ID back, as in Linux (issue 0199) |
 | A fork makes the child dumpable | No core file is ever written |
 | `SA_NOCLDWAIT` with a handler sends no `SIGCHLD` | The child is reaped at once |
 | `PR_SET_PDEATHSIG` is per process | Not served per thread |

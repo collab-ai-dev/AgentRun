@@ -181,7 +181,7 @@ GitHub be the record; do one or the other for all issues, not a mix.
 | [0057](test-infra/0057-real-acceptance-needs-node-accounts-and-one-scenario-at-a-time.md) | test-infra | Real-backend acceptance needs a network account per node and one scenario at a time; nothing sets up or says either | in-progress | p1 | none |
 | [0058](test-infra/0058-binary-tests-proof-image-has-no-builder.md) | test-infra | The VMM binary tests' proof image has no builder: their booted-guest tests are skipped wherever nobody made one by hand | in-progress | p2 | none |
 | [0059](test-infra/0059-e2b-sdk-scenario-ignores-the-sdk-cache-verify-builds.md) | test-infra | r2.e2b.sdk looks for the pinned SDK only under ~/.cache: it misses the venv verify.py builds under AGENTRUN_E2B_SDK_CACHE or XDG_CACHE_HOME | in-progress | p3 | none |
-| [0060](test-infra/0060-workspace-tests-assume-the-development-host.md) | test-infra | Workspace tests fail on a root x86_64 host with a tmpfs /tmp and 240 CPUs: four tests assume the development host | in-progress | p2 | none |
+| [0060](test-infra/0060-workspace-tests-assume-the-development-host.md) | test-infra | Workspace tests fail on a root x86_64 host with a tmpfs /tmp and 240 CPUs: six tests assume the development host and one Linux-only test never ran | in-progress | p2 | none |
 | [0061](test-infra/0061-real-acceptance-fails-scenarios-it-cannot-run-there.md) | test-infra | Real-backend acceptance fails eleven scenarios it cannot run there instead of naming them simulated-only | in-progress | p2 | none |
 | [0062](bug/0062-x86-startup-recorder-root-device-reads-nothing.md) | bug | On the x86_64 host the startup recorder's root device serves no read: no startup checkpoint's disk chain carries a recorded order | in-progress | p2 | M7 |
 | [0063](bug/0063-cloud-hypervisor-default-boot-line-names-no-root.md) | bug | A Cloud Hypervisor node's default boot line names no root: every guest panics before its init | in-progress | p1 | M8 |
@@ -277,3 +277,33 @@ GitHub be the record; do one or the other for all issues, not a mix.
 | [0181](test-infra/0181-v18-unknown-transfer-commit-fails-under-whole-workspace-load.md) | test-infra | v18.unknown-transfer-commit fails once under a whole-workspace test run: the migration never held the source's VM | open | p3 | none |
 | [0182](bug/0182-further-11-and-12-fail-on-real-backends.md) | bug | further.11's publication never ends and further.12's applications stay running, never ready, on both real backends | open | p2 | M8 |
 | [0183](bug/0183-a-take-whose-caller-leaves-is-never-killed-on-real-backends.md) | bug | A take whose caller leaves after the take's commit is never killed on a real backend: the taken sandbox stays running past 70 s | open | p2 | M8 |
+| [0184](performance/0184-the-path-walk-copied-a-path-several-times-a-call.md) | performance | The path walk copied a path several times a call | closed | p2 | S9 |
+| [0185](bug/0185-a-terminal-s-stat-by-descriptor-named-a-device-its-path-does-not.md) | bug | A terminal's stat by descriptor named a device its path does not | closed | p2 | S10 |
+| [0186](test-infra/0186-the-sentry-s-lock-order-build-never-opened-its-log.md) | test-infra | The sentry's lock-order build never opened its log | closed | p2 | S10 |
+| [0187](bug/0187-the-view-s-nodev-was-never-enforced-and-a-change-through-proc-fd-ignored-its-mount.md) | bug | The view's `nodev` was never enforced, and a change through `/proc/self/fd/N` ignored the mount its open went through | closed | p2 | S10 |
+| [0188](bug/0188-an-xattr-get-of-a-dev-pts-node-answered-enodata.md) | bug | An xattr get of a node of `/dev/pts` answered `ENODATA` where native answers `ENOTSUP` | closed | p2 | S10 |
+| [0189](bug/0189-the-remaining-census-and-runtime-differences.md) | bug | The remaining census and runtime differences (umbrella record) | closed | p2 | S10 |
+| [0190](test-infra/0190-the-agent-s-five-sentry-drills.md) | test-infra | The agent's five sentry drills: written | closed | p2 | S10 |
+| [0191](bug/0191-a-process-s-proc-directory-named-root-as-owner.md) | bug | A process's `/proc` directory named root as owner and refused a reader that shared no user namespace | closed | p2 | S10 |
+| [0192](bug/0192-a-working-directory-deeper-than-a-path-refused-its-next-name.md) | bug | A working directory deeper than one path could hold refused its next name | closed | p2 | S10 |
+| [0193](bug/0193-a-file-named-through-proc-self-fd-was-the-tree-s-to-answer-for.md) | bug | A file named through `/proc/self/fd` was the tree's to answer for, not its own place's | closed | p2 | S10 |
+| [0194](bug/0194-a-tracer-heard-of-the-same-end-twice.md) | bug | A tracer heard of the same end twice and then waited for ever (strace never returned) | closed | p2 | S10 |
+| [0195](bug/0195-bubblewrap-s-pivot-into-a-tmpfs-lost-the-old-root-s-proc.md) | bug | `bubblewrap`'s pivot into a tmpfs on `/tmp` lost the old root's `/proc` and refused its read-only remounts | closed | p2 | S10 |
+| [0196](bug/0196-an-open-that-would-create-an-existing-file-passed-a-mode-without-o-creat.md) | bug | An open that would create a file that was there passed a mode the kernel refuses without `O_CREAT` | closed | p2 | S10 |
+| [0197](bug/0197-a-call-through-proc-self-fd-acted-on-the-link-where-it-follows-it.md) | bug | A call through `/proc/self/fd/N` acted on the link where it follows it, and on the file where it does not | closed | p2 | S10 |
+| [0198](bug/0198-codex-s-bubblewrap-could-not-find-its-dev-and-proc-binds.md) | bug | Codex's `bubblewrap` could not find its own device and `/proc` binds, nor open its mode-0 tmpfs | closed | p2 | S10 |
+| [0199](bug/0199-a-process-took-the-pid-of-the-one-that-had-just-ended.md) | bug | A process took the PID of the one that had just ended in its PID namespace | closed | p2 | S10 |
+| [0200](bug/0200-sys-fs-cgroup-was-missing-without-a-guest-cgroup2.md) | bug | `/sys/fs/cgroup` was missing where the guest had no cgroup2 mounted | closed | p2 | S10 |
+| [0201](bug/0201-a-descriptor-in-a-lazily-unmounted-tree-showed-and-walked-its-old-path.md) | bug | A descriptor held in a lazily unmounted tree showed, and walked, its old path | closed | p2 | S10 |
+| [0202](bug/0202-fifteen-census-probes-answered-other-than-native.md) | bug | Fifteen census probes answered other than native | closed | p2 | S10 |
+| [0203](bug/0203-gvisor-and-runtime-tests-failed-where-the-reference-passes.md) | bug | gVisor and runtime tests failed where the reference sentry passes | closed | p2 | S10 |
+| [0204](performance/0204-a-served-call-cost-128-more-user-instructions-than-the-reference.md) | performance | A served call cost 128 more user instructions than the reference | closed | p2 | S9 |
+| [0210](test-infra/0210-the-sentry-s-regression-has-no-runner-in-this-tree.md) | test-infra | The sentry's gate had no runner in this tree: driver, gate and suites ported | in-progress | p2 | S10 |
+| [0211](bug/0211-a-census-fuzz-seed-drove-the-sentry-to-the-oom-killer.md) | bug | A census fuzz seed drove the sentry to the guest's OOM killer | in-progress | p2 | S10 |
+| [0212](performance/0212-51-of-139-single-calls-cost-more-than-the-reference.md) | performance | 51 of 139 single calls cost more than the reference | in-progress | p2 | S9 |
+| [0213](performance/0213-the-futex-wait-looks-for-its-wake-before-it-sleeps.md) | performance | The futex wait looks for its wake before it sleeps | in-progress | p2 | S9 |
+| [0214](performance/0214-blocking-waits-stop-writing-the-shared-host-s-count.md) | performance | Blocking waits stop writing the shared host's count; the pipe round trip's allocations go | closed | p2 | S9 |
+| [0215](performance/0215-ask-the-open-file-what-it-is-without-an-indirect-call.md) | performance | A Unix-socket round trip: ask the open file what it is without an indirect call | closed | p2 | S9 |
+| [0216](performance/0216-three-per-call-objects-on-cache-lines-of-their-own.md) | performance | The simplest served call: three per-call objects on two cache lines of their own | closed | p2 | S9 |
+| [0217](bug/0217-a-sentry-the-agent-stopped-is-reported-live.md) | bug | A sentry the agent stopped is reported live until its reader notices | closed | p2 | S10 |
+| [0218](performance/0218-a-futex-wait-that-finds-its-word-changed-costs-more.md) | performance | A futex wait that finds its word changed costs about 1 % more | open | p3 | S9 |

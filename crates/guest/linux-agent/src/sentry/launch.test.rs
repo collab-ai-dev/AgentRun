@@ -191,3 +191,51 @@ fn a_link_cannot_leave_the_tree() {
     assert!(!tree_is_file(tree.path(), "/link"));
     assert!(tree_read(tree.path(), "/link").is_err());
 }
+
+// A drill: the agent's start of an execution in a real sentry, the one in the guest's image, run
+// by a guest as root with the switcher kernel and `--ignored`.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "a drill: root, the switcher kernel and the sentry's binary in the image"]
+async fn a_launch_into_the_sentry_keeps_its_oom_score_adj() {
+    use agentrun_guest_wire::operations::{OutputStream, RunAs, RunAsRoot};
+    use tokio::io::AsyncReadExt as _;
+
+    let agent = std::env::current_exe().unwrap();
+    let binary = std::path::PathBuf::from(crate::sentry::args::sentry_binary(&agent));
+    let drill = crate::sentry::drill::drill(binary, true);
+    let spec = LaunchSpec {
+        kind: LaunchKind::Pipes,
+        argv: vec![
+            "/bin/cat".to_string(),
+            "/proc/self/oom_score_adj".to_string(),
+        ],
+        env: Vec::new(),
+        cwd: Some("/".to_string()),
+        run_as: Some(RunAs::Root(RunAsRoot {})),
+        confinement: Some(Confinement::Kernel(KernelConfinement {})),
+        oom_score_adj: Some(-500),
+    };
+    let sentry = drill.sentry.clone();
+    let asked = tokio::task::spawn_blocking(move || sentry.ask_start(&spec))
+        .await
+        .unwrap()
+        .unwrap_or_else(|error| panic!("the start was refused: {error:?}\n{}", drill.log()));
+    let mut spawned = asked
+        .started()
+        .await
+        .unwrap_or_else(|error| panic!("the start failed: {error:?}"));
+    println!("drill: cat runs in the sentry");
+    let at = spawned
+        .outputs
+        .iter()
+        .position(|(stream, _)| *stream == OutputStream::Stdout)
+        .expect("no standard output");
+    let (_, mut stdout) = spawned.outputs.remove(at);
+    let mut out = Vec::new();
+    stdout.read_to_end(&mut out).await.unwrap();
+    let info = spawned.control.exited().await;
+    let text = String::from_utf8_lossy(&out);
+    assert_eq!((text.trim(), info.code), ("-500", 0));
+    println!("DRILL PASSES");
+}

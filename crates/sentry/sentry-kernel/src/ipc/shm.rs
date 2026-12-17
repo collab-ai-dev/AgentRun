@@ -130,7 +130,7 @@ pub fn shmget(ctx: &mut ThreadContext) -> SysResult<u64> {
     let flags = ctx.arg_i32(2);
     let ns = namespace(ctx);
     sweep(&ns);
-    let creds = ctx.thread.creds.get();
+    let creds = ctx.creds();
     let now = now_secs(ctx);
     let pid = ctx.process.id();
     let mut refused = None;
@@ -252,7 +252,7 @@ pub fn shmat_checks(ctx: &mut ThreadContext) -> SysResult<ShmMap> {
     let ns = namespace(ctx);
     sweep(&ns);
     let obj = ns.shm.lock().by_id(id)?;
-    let creds = ctx.thread.creds.get();
+    let creds = ctx.creds();
     let s = obj.state.lock();
     if !s.perm.allows(&creds, &ns.owner(), want) {
         return Err(Errno::EACCES);
@@ -392,7 +392,7 @@ pub fn shmctl(ctx: &mut ThreadContext) -> SysResult<u64> {
     }
     let ns = namespace(ctx);
     sweep(&ns);
-    let creds = ctx.thread.creds.get();
+    let creds = ctx.creds();
     match cmd {
         IPC_INFO => {
             let max = ns.shm.lock().max_index();
@@ -431,8 +431,7 @@ pub fn shmctl(ctx: &mut ThreadContext) -> SysResult<u64> {
                 }
                 let seg = &s.inner;
                 let mut out = [0u8; DS_SIZE];
-                s.perm
-                    .encode(&mut out[..PERM_SIZE], &ctx.thread.creds.get().userns);
+                s.perm.encode(&mut out[..PERM_SIZE], &ctx.creds().userns);
                 put_u64(&mut out, 48, seg.size);
                 put_i64(&mut out, 56, seg.atime);
                 put_i64(&mut out, 64, seg.dtime);

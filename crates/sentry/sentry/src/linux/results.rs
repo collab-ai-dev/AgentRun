@@ -6,71 +6,95 @@
 use std::sync::atomic::Ordering;
 
 use agentrun_aspace_sys::device::PageMapping;
-use agentrun_aspace_sys::page::{DATA_PAGE_OFFSET, RESULT_COPY_SLOTS, RESULT_COPY_START, offsets};
+use agentrun_aspace_sys::page::{
+    DATA_PAGE_OFFSET, PAGE_SIZE, RESULT_COPY_SLOTS, RESULT_COPY_START, THREAD_PAGES_SIZE, offsets,
+};
 use agentrun_sentry_kernel::platform::{Errno, SysResult};
 
 /// The bytes of page 1 the results may use.
 const ROOM: usize = 2048;
 /// One result-copy slot: address, length, offset.
 const SLOT: usize = 16;
+/// The words of page 0 the results' slots are written through.
+const HEAD_WORDS: usize = PAGE_SIZE / 8;
+
+// A slot is two words: the address, then the length (low half) and the offset (high half).
+const _: () = {
+    assert!(offsets::RESULT_COPIES.is_multiple_of(8));
+    assert!(offsets::RESULT_COPIES + SLOT * RESULT_COPY_SLOTS <= PAGE_SIZE);
+    assert!(offsets::RESULT_COPY_COUNT.is_multiple_of(4));
+    assert!(DATA_PAGE_OFFSET + RESULT_COPY_START + ROOM <= THREAD_PAGES_SIZE);
+    assert!(cfg!(target_endian = "little"));
+};
 
 /// The thread's waiting results: how many, the bytes used (each rounded up to 8), and the serial
-/// of the space they are for.
+/// of the space they are for. Two words.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Pending {
-    pub count: usize,
-    pub used: usize,
+    pub count: u32,
+    pub used: u32,
     pub serial: u64,
 }
 
+impl Pending {
+    /// No result waits.
+    pub const NONE: Pending = Pending {
+        count: 0,
+        used: 0,
+        serial: 0,
+    };
+}
+
 /// Where the next result of `len` bytes goes in page 1, or none when it does not fit.
+#[inline]
 pub fn place(p: &Pending, serial: u64, len: usize) -> Option<usize> {
-    if len == 0 || p.count >= RESULT_COPY_SLOTS || (p.count > 0 && p.serial != serial) {
+    if len == 0 || p.count as usize >= RESULT_COPY_SLOTS || (p.count > 0 && p.serial != serial) {
         return None;
     }
-    let end = p.used.checked_add(len)?;
-    (end <= ROOM).then_some(RESULT_COPY_START + p.used)
+    let room = ROOM.checked_sub(p.used as usize)?;
+    (len <= room).then_some(RESULT_COPY_START + p.used as usize)
 }
 
 /// Keeps `bytes` for `addr`, for the space of `serial`; false where the handler must write now.
-pub fn defer(m: &PageMapping, p: &mut Pending, serial: u64, addr: u64, bytes: &[u8]) -> bool {
+/// The bytes go into page 1 by one plain copy; the bytes of their last word past their end keep
+/// their old value, since the switcher copies only the slot's length.
+///
+/// # Safety
+///
+/// `m` is the calling thread's own pages: no other thread reads or writes the results' room of
+/// its page 1 during the call, and no enter runs.
+#[allow(unsafe_code)]
+#[inline]
+pub unsafe fn defer(
+    m: &PageMapping,
+    p: &mut Pending,
+    serial: u64,
+    addr: u64,
+    bytes: &[u8],
+) -> bool {
     let Some(at) = place(p, serial, bytes.len()) else {
         return false;
     };
-    let Ok(len) = u32::try_from(bytes.len()) else {
+    // SAFETY: the caller's contract: the room of page 1 is this thread's alone during the call.
+    if !unsafe { m.copy_private(DATA_PAGE_OFFSET + at, bytes) } {
         return false;
-    };
-    for (i, chunk) in bytes.chunks(8).enumerate() {
-        let mut w = [0u8; 8];
-        w[..chunk.len()].copy_from_slice(chunk);
-        let Some(word) = m.word64(DATA_PAGE_OFFSET + at + 8 * i) else {
-            return false;
-        };
-        word.store(u64::from_le_bytes(w), Ordering::Relaxed);
     }
-    let slot = offsets::RESULT_COPIES + SLOT * p.count;
-    let (Some(a), Some(l), Some(o), Some(count)) = (
-        m.word64(slot),
-        m.word32(slot + 8),
-        m.word32(slot + 12),
-        m.word32(offsets::RESULT_COPY_COUNT),
-    ) else {
-        return false;
-    };
-    a.store(addr, Ordering::Relaxed);
-    l.store(len, Ordering::Relaxed);
-    o.store(at as u32, Ordering::Relaxed);
+    let head = m.head_words::<HEAD_WORDS>();
+    let slot = (offsets::RESULT_COPIES + SLOT * p.count as usize) / 8;
+    head[slot].store(addr, Ordering::Relaxed);
+    head[slot + 1].store(bytes.len() as u64 | ((at as u64) << 32), Ordering::Relaxed);
     p.count += 1;
-    p.used += bytes.len().div_ceil(8) * 8;
+    p.used += bytes.len().div_ceil(8) as u32 * 8;
     p.serial = serial;
-    count.store(p.count as u32, Ordering::Release);
+    m.head_word32::<{ offsets::RESULT_COPY_COUNT }>()
+        .store(p.count, Ordering::Release);
     true
 }
 
 /// The waiting results, each its address and bytes, read back from the pages.
 pub fn waiting(m: &PageMapping, p: &Pending) -> SysResult<Vec<(u64, Vec<u8>)>> {
-    let mut out = Vec::with_capacity(p.count);
-    for k in 0..p.count {
+    let mut out = Vec::with_capacity(p.count as usize);
+    for k in 0..p.count as usize {
         let slot = offsets::RESULT_COPIES + SLOT * k;
         let addr = m.word64(slot).ok_or(Errno::EIO)?.load(Ordering::Relaxed);
         let len = m
@@ -100,7 +124,7 @@ pub fn clear(m: &PageMapping, p: &mut Pending) {
     if let Some(count) = m.word32(offsets::RESULT_COPY_COUNT) {
         count.store(0, Ordering::Relaxed);
     }
-    *p = Pending::default();
+    *p = Pending::NONE;
 }
 
 #[cfg(test)]

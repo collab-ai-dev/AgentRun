@@ -52,6 +52,8 @@ pub const EPOLL_CLOEXEC: u32 = 0o2_000_000;
 pub const EVENT_SIZE: usize = 12;
 /// The per-thread buffers are kept up to this many events.
 pub const KEPT_EVENTS: usize = 1024;
+/// The records' buffer a wait gives back to the context, up to 1 MiB.
+pub const KEPT_RECORDS: usize = 1 << 20;
 
 /// Registers the `epoll` calls.
 pub(crate) fn register(table: &mut CallTable) {
@@ -68,6 +70,8 @@ pub(crate) fn register(table: &mut CallTable) {
 enum Shape {
     /// Its events pass as they are.
     Plain,
+    /// A signalfd: as `Plain`, but its mirror is tested for staleness first.
+    SignalFd,
     /// A terminal side: the key is a read mirror; `room` the room mirror's key, when watched.
     Terminal { room: Option<i32> },
     /// `/dev/random`: the key is its stand-in eventfd.
@@ -205,6 +209,7 @@ fn target(ctx: &ThreadContext, file: &OpenFile) -> SysResult<(i32, Shape, Option
         return Ok((fd, Shape::Change, None));
     }
     match poll_source(file) {
+        PollSource::Fd(fd) if file.kind == FileKind::SignalFd => Ok((fd, Shape::SignalFd, None)),
         PollSource::Fd(fd) => Ok((fd, Shape::Plain, None)),
         PollSource::Terminal { read, room } => {
             Ok((read, Shape::Terminal { room: None }, Some(room)))
@@ -217,7 +222,7 @@ fn target(ctx: &ThreadContext, file: &OpenFile) -> SysResult<(i32, Shape, Option
 fn guest_mask(file: &OpenFile, shape: Shape, events: u32) -> u32 {
     match shape {
         Shape::Plain if file.kind == FileKind::PidFd => events & !(EPOLLOUT | EPOLLWRNORM),
-        Shape::Plain => events,
+        Shape::Plain | Shape::SignalFd => events,
         Shape::Terminal { .. } => events & !(EPOLLOUT | EPOLLWRNORM),
         Shape::Change => EPOLLIN | (events & FLAGS),
         Shape::Random => {
@@ -582,24 +587,22 @@ fn map_events(
     let mut merged: Vec<(i32, usize)> = Vec::new();
     for &(ev, data) in guest {
         let key = data as i32;
-        let (interest_key, bits) = if let Some(i) = interests.map.get(&key) {
+        let (i, bits) = if let Some(i) = interests.map.get(&key) {
             if !i.alive() {
                 stale.push(key);
                 continue;
             }
             let bits = match i.shape {
+                // A plain event takes no reference of its file.
+                Shape::Plain => ev,
                 // A signalfd whose mirror is stale (its signal taken since the mirror was set)
                 // reports nothing.
-                Shape::Plain
-                    if i.file.upgrade().is_some_and(|f| {
-                        f.kind == FileKind::SignalFd
-                            && object_as::<crate::signals::SignalFd>(&f)
-                                .is_some_and(|s| s.stale(host))
-                    }) =>
-                {
-                    0
+                Shape::SignalFd => {
+                    let stale_mirror = i.file.upgrade().is_some_and(|f| {
+                        object_as::<crate::signals::SignalFd>(&f).is_some_and(|s| s.stale(host))
+                    });
+                    if stale_mirror { 0 } else { ev }
                 }
-                Shape::Plain => ev,
                 Shape::Terminal { .. } => {
                     let read = (EPOLLIN | EPOLLRDNORM | EPOLLPRI) & i.events;
                     if read & EPOLLIN != 0 || i.events & EPOLLIN != 0 {
@@ -623,10 +626,10 @@ fn map_events(
                     }
                 }
             };
-            (key, bits)
+            ((key, i), bits)
         } else if let Some(ik) = rooms.as_ref().and_then(|r| r.map.get(&key)).copied() {
             match interests.map.get(&ik) {
-                Some(i) if i.alive() => (ik, (EPOLLOUT | EPOLLWRNORM) & i.events),
+                Some(i) if i.alive() => ((ik, i), (EPOLLOUT | EPOLLWRNORM) & i.events),
                 _ => {
                     stale.push(key);
                     continue;
@@ -636,9 +639,8 @@ fn map_events(
             stale.push(key);
             continue;
         };
-        let Some(i) = interests.map.get(&interest_key) else {
-            continue;
-        };
+        // The interest was found once.
+        let (interest_key, i) = i;
         if bits == 0 {
             continue;
         }
@@ -696,15 +698,21 @@ fn wait(
         return Err(Errno::EINVAL);
     };
     let capacity = (maxevents as usize).min(epoll.len().max(1));
-    let host = Arc::clone(ctx.kernel.host());
-    let mut guest = std::mem::take(&mut *ctx.thread.io.epoll_events.lock());
-    let mut records = Vec::with_capacity(capacity * EVENT_SIZE);
+    // The context's buffers: a wait that finds nothing allocates nothing.
+    let mut guest = std::mem::take(&mut ctx.io.epoll_events);
+    let mut records = std::mem::take(&mut ctx.buf);
+    records.clear();
     let answer = loop {
         // 1. Take the guest's events with no timeout; none: block on the real `epoll`.
-        if let Err(e) = host.epoll_take(epoll.raw(), &mut guest, capacity) {
+        if let Err(e) = ctx
+            .kernel
+            .host()
+            .epoll_take(epoll.raw(), &mut guest, capacity)
+        {
             break Err(e);
         }
         if guest.is_empty() && !zero {
+            let host = ctx.kernel.host();
             let mut set = vec![PollEntry {
                 fd: epoll.raw(),
                 events: POLLIN,
@@ -713,7 +721,7 @@ fn wait(
             let mut took = Ok(0);
             let r = ctx
                 .thread
-                .block_until(&host, deadline, Watch::Fds(&mut set), |_| {
+                .block_until(host, deadline, Watch::Fds(&mut set), |_| {
                     took = host.epoll_take(epoll.raw(), &mut guest, capacity);
                     match &took {
                         Ok(0) => None,
@@ -742,22 +750,27 @@ fn wait(
             if ctx.thread.interrupted() {
                 break Err(Errno::EINTR);
             }
-            if deadline.is_some_and(|d| monotonic_ns(&*host) >= d.at_ns) {
+            if deadline.is_some_and(|d| monotonic_ns(&**ctx.kernel.host()) >= d.at_ns) {
                 break Ok(0);
             }
             continue;
         }
         break Ok(count as u64);
     };
+    // The answer lands before the buffers go back to the context.
+    let landed = match answer {
+        Ok(count) if count > 0 => land(ctx, addr, &records).map(|()| count),
+        other => other,
+    };
     if guest.capacity() <= KEPT_EVENTS {
         guest.clear();
-        *ctx.thread.io.epoll_events.lock() = guest;
+        ctx.io.epoll_events = guest;
     }
-    let count = answer?;
-    if count > 0 {
-        land(ctx, addr, &records)?;
+    if records.capacity() <= KEPT_RECORDS {
+        records.clear();
+        ctx.buf = records;
     }
-    Ok(count)
+    landed
 }
 
 /// An `epoll` wait's deadline: no slack.

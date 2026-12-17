@@ -178,6 +178,16 @@ pub fn make_dev(major: u32, minor: u32) -> u64 {
     (minor & 0xff) | ((major & 0xfff) << 8) | ((minor & !0xff) << 12) | ((major & !0xfff) << 32)
 }
 
+/// The minor number of a device [`make_dev`] packed.
+pub fn minor_of(dev: u64) -> u32 {
+    ((dev & 0xff) | ((dev >> 12) & !0xff)) as u32
+}
+
+/// The major number of a device [`make_dev`] packed.
+pub fn major_of(dev: u64) -> u32 {
+    (((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff)) as u32
+}
+
 fn put(b: &mut [u8], at: usize, v: u64) {
     b[at..at + 8].copy_from_slice(&v.to_ne_bytes());
 }
@@ -241,3 +251,7 @@ pub struct LauncherBind {
     pub fs_type: Vec<u8>,
     pub source: Vec<u8>,
 }
+
+#[cfg(test)]
+#[path = "types.test.rs"]
+mod tests;

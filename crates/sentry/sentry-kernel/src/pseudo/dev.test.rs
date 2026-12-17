@@ -1,4 +1,5 @@
 use super::*;
+use crate::context::ThreadContext;
 use crate::fs::trees::Tree;
 use crate::io::file::{O_RDONLY, O_RDWR};
 use crate::sys::nr;
@@ -47,4 +48,42 @@ fn a_device_is_a_character_device_of_major_1() {
     assert!(d.gives_splice() && d.takes_splice());
     assert!(!DevFile::new(Device::Null).gives_splice());
     assert!(!DevFile::new(Device::Full).takes_splice());
+}
+
+#[test]
+fn an_open_file_of_a_tree_has_the_identity_of_its_node() {
+    // A program that compares its output's identity with `/dev/null`'s (grep does) must see
+    // the same device and inode through the descriptor as through the path.
+    let (_world, mut ctx) = io_world();
+    let fstat = |ctx: &mut ThreadContext, fd: i32| {
+        call(ctx, nr::FSTAT, &[fd as u64, BUF]).unwrap();
+        let b = peek(ctx, BUF, 16);
+        (
+            u64::from_ne_bytes(b[..8].try_into().unwrap()),
+            u64::from_ne_bytes(b[8..16].try_into().unwrap()),
+        )
+    };
+    let of_path = |ctx: &ThreadContext, tree: Tree, inner: &[u8]| {
+        let node = crate::pseudo::trees::resolve(ctx, tree, inner).unwrap();
+        let st = crate::pseudo::trees::stat_of(ctx, tree, inner, &node).unwrap();
+        (st.dev, st.ino)
+    };
+    for name in [
+        b"/null".as_slice(),
+        b"/zero",
+        b"/full",
+        b"/random",
+        b"/urandom",
+    ] {
+        let fd = open_tree(&mut ctx, Tree::Dev, name, O_RDONLY).unwrap();
+        assert_eq!(
+            fstat(&mut ctx, fd),
+            of_path(&ctx, Tree::Dev, name),
+            "{}",
+            String::from_utf8_lossy(name)
+        );
+    }
+    let mem = format!("/{}/mem", ctx.process.id()).into_bytes();
+    let fd = open_tree(&mut ctx, Tree::Proc, &mem, O_RDONLY).unwrap();
+    assert_eq!(fstat(&mut ctx, fd), of_path(&ctx, Tree::Proc, &mem));
 }

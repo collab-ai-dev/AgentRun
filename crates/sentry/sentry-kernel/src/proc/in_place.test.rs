@@ -197,3 +197,30 @@ fn an_exec_ends_its_other_threads_in_their_place_and_sets_no_status() {
     drop(s);
     assert!(!first.process.later_look().load(Ordering::SeqCst));
 }
+
+#[test]
+fn the_end_in_its_place_closes_the_table_the_sleeping_thread_still_caches() {
+    let world = World::new();
+    let (mut first, second) = two_threads(&world);
+    let (r, _w) = crate::testhost::io::make_pipe(&mut first, 0);
+    let file = Arc::downgrade(&crate::fs::fd::file(&mut first, r).unwrap());
+    // The sleeping thread's context resolved the number: its cache holds the table.
+    let mut sleeping = ThreadContext::new(
+        Arc::clone(&world.kernel),
+        Arc::clone(&second),
+        Arc::clone(&first.process),
+        Arc::clone(&first.space),
+    );
+    assert!(crate::fs::fd::file(&mut sleeping, r).is_ok());
+    // The first thread leaves the table; it stays the sleeping thread's.
+    crate::fs::end_thread_files(&mut first);
+    assert!(file.upgrade().is_some());
+    world.host.set_sleep(HOST_TID, &[Killable]);
+    kill(&world, &first.process);
+    end_in_place(&world.kernel, &first.process);
+    join_all(&world);
+    assert_eq!(second.end_word(), END_ELSEWHERE);
+    // The end closed every file, though the sleeping context still holds the table.
+    assert!(file.upgrade().is_none());
+    assert!(crate::fs::fd::table(&mut sleeping).is_empty());
+}

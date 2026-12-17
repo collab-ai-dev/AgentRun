@@ -91,7 +91,10 @@ fn a_static_program_starts_with_its_stack_and_vector() {
     space.set_vdso(0x7f00_2000_0000);
     let argv = vec![b"prog".to_vec(), b"-x".to_vec()];
     let envp = vec![b"HOME=/root".to_vec()];
+    // A name the thread gave itself goes with the old image.
+    ctx.thread.proc.set_name(b"before");
     ok(load(&mut ctx, b"/bin/prog", &argv, &envp));
+    assert_eq!(&ctx.thread.proc.name.lock()[..5], b"prog\0");
     assert_eq!(ctx.regs.rip, 0x40_0080);
     assert_eq!(ctx.regs.rflags, 0x202);
     assert_eq!(ctx.regs.rsp % 16, 0);

@@ -9,7 +9,9 @@
 //!   (an exit is its code, a signal `128 + N`). An `Exited` that comes before its leader's reply
 //!   waits in a table of early exits; only one that came after the `Spawn` was sent counts.
 //! - **The end**: the connection's end, a read error, or a length field below 4 or above the
-//!   frame bound marks the link dead and fails every pending request.
+//!   frame bound marks the link dead and fails every pending request. The agent's own end of
+//!   the sentry does the same, before it shuts the connection: whoever decides the end marks
+//!   the link dead first.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::os::fd::BorrowedFd;
@@ -357,8 +359,10 @@ impl Link {
         }
     }
 
-    /// Marks the link dead and fails every pending request.
-    fn end(&self) {
+    /// Marks the link dead and fails every pending request. Once in effect: the agent's end and
+    /// the reader's both call it, and the second changes nothing, because the link is already
+    /// dead and the pending table already empty.
+    pub(super) fn end(&self) {
         self.dead.store(true, Ordering::Release);
         let pending = std::mem::take(&mut self.table.lock().pending);
         for (_, pending) in pending {

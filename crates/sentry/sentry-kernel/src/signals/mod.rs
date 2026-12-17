@@ -13,7 +13,7 @@
 //!   stopped"), [`ProcessPart`] (`process.signals`: the pending set, the action slot, the child
 //!   waiters), [`StatePart`] (`state.signals`: the stop under the state lock), [`ThreadPart`]
 //!   (`thread.signals`: masks, pending set, alternate stack), [`ContextPart`] (`ctx.signals`: the
-//!   saved mask, the restart block);
+//!   saved mask, the restart block, the signal the thread forced on itself);
 //! - the hooks other subsystems call: [`send_process`], [`send_thread`] (the sentry's own sends),
 //!   [`notify_parent`], [`clone_thread`], [`share_actions`], [`exec_reset`], [`stop_check`] (a
 //!   thread that ended counts for a stop), [`set_saved_mask`], [`set_restart`].
@@ -35,7 +35,9 @@ pub use action::{
     SA_ONSTACK, SA_RESETHAND, SA_RESTART, SA_RESTORER, SA_SIGINFO, SIG_DFL, SIG_IGN, SigAction,
     UNBLOCKABLE, action_of, new_actions,
 };
-pub(crate) use calls::{ns_of, read_timespec};
+pub(crate) use calls::{ns_of, read_itimerspec, read_timespec};
+#[cfg(test)]
+pub(crate) use deliver::apply_restart;
 pub use deliver::{deliver, force_fault, force_signal, stop_check, wait_stopped};
 pub use frame::{
     AltStack, FRAME_FIXED, MINSIGSTKSZ, SS_AUTODISARM, SS_DISABLE, SS_ONSTACK, on_stack, settle_fpu,
@@ -241,6 +243,9 @@ pub struct ProcessPart {
     pub waiters: Waiters,
     /// The signalfds the process made, whose mirrors a send sets.
     pub signalfds: Lock<Vec<Weak<SignalFd>>>,
+    /// Raised by every `SIGCONT` and `SIGKILL`, only under the state lock; read with no lock by
+    /// a delivery that takes no state lock, and again inside a hold of it.
+    pub continue_seq: AtomicU64,
 }
 
 impl Default for ProcessPart {
@@ -250,6 +255,7 @@ impl Default for ProcessPart {
             actions: new_actions(),
             waiters: Waiters::default(),
             signalfds: Lock::with_class(Vec::new(), "signals::signalfds"),
+            continue_seq: AtomicU64::new(0),
         }
     }
 }
@@ -280,8 +286,6 @@ pub enum WaitReport {
 #[derive(Debug, Default)]
 pub struct StatePart {
     pub stop: Stop,
-    /// Raised by every `SIGCONT` and `SIGKILL`.
-    pub continue_seq: u64,
     /// The stop or continue the parent's `WUNTRACED` or `WCONTINUED` wait has not taken.
     pub report: Option<WaitReport>,
 }
@@ -341,6 +345,9 @@ pub struct ContextPart {
     pub saved_mask: Option<u64>,
     /// The restart block of the last call that answered `ERESTART_RESTARTBLOCK`.
     pub restart: Option<RestartBlock>,
+    /// A signal the thread forced on itself (a fault, a seccomp trap), taken before either
+    /// queue: the fault path takes no queue lock. A second forced signal goes to the queue.
+    pub forced: Option<SigInfo>,
 }
 
 /// Registers the signal calls.

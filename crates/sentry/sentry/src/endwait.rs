@@ -10,6 +10,7 @@ use agentrun_sentry_control::{Event, ExitStatus as WireStatus};
 use agentrun_sentry_kernel::platform::{Errno, POLLIN, PollEntry, SysResult};
 use agentrun_sentry_kernel::task::ExitStatus;
 use agentrun_sentry_kernel::{KernelEvent, Listener};
+use parking_lot::Mutex;
 
 use crate::control::Broadcast;
 
@@ -102,6 +103,10 @@ pub struct Events {
     first: AtomicI32,
     code: AtomicI32,
     ended: AtomicU64,
+    /// The ends heard, as `(pid, code)`, between `expect_first` and `set_first`: a first process
+    /// that is not held runs before its pid is named, and may end first. `None` when no such
+    /// first process is on its way. `first` is written only under this lock.
+    early: Mutex<Option<Vec<(i32, i32)>>>,
     wake: Box<dyn Wake>,
 }
 
@@ -112,13 +117,40 @@ impl Events {
             first: AtomicI32::new(0),
             code: AtomicI32::new(0),
             ended: AtomicU64::new(0),
+            early: Mutex::new(None),
             wake,
         })
     }
 
-    /// Names the first process, whose end the end-wait waits for.
+    /// Keeps every end heard from here until `set_first`, so that a first process that runs
+    /// before its pid is named cannot end unseen. Called just before such a process is spawned.
+    pub fn expect_first(&self) {
+        let mut early = self.early.lock();
+        if self.first.load(Ordering::SeqCst) == 0 {
+            *early = Some(Vec::new());
+        }
+    }
+
+    /// Names the first process, whose end the end-wait waits for. An end of it already heard
+    /// since `expect_first` wakes the end-wait now.
     pub fn set_first(&self, pid: i32) {
-        self.first.store(pid, Ordering::SeqCst);
+        let found = {
+            let mut early = self.early.lock();
+            self.first.store(pid, Ordering::SeqCst);
+            early
+                .take()
+                .and_then(|ends| ends.iter().find(|&&(p, _)| p == pid).map(|&(_, c)| c))
+        };
+        if let Some(code) = found {
+            self.end(code);
+        }
+    }
+
+    /// Records the first process's code and wakes the end-wait.
+    fn end(&self, code: i32) {
+        self.code.store(code, Ordering::SeqCst);
+        self.ended.fetch_add(1, Ordering::SeqCst);
+        self.wake.wake();
     }
 
     /// The first process's exit code, once it ended.
@@ -140,10 +172,21 @@ impl Listener for Events {
                     let (status, core) = wire_status(status);
                     b.send(&Event::Exited { pid, status, core });
                 }
-                if pid != 0 && pid == self.first.load(Ordering::SeqCst) {
-                    self.code.store(exit_code(status), Ordering::SeqCst);
-                    self.ended.fetch_add(1, Ordering::SeqCst);
-                    self.wake.wake();
+                if pid == 0 {
+                    return;
+                }
+                if self.first.load(Ordering::SeqCst) == 0 {
+                    // Under the lock the naming takes: an end is kept or meets the name.
+                    let mut early = self.early.lock();
+                    if self.first.load(Ordering::SeqCst) == 0 {
+                        if let Some(ends) = early.as_mut() {
+                            ends.push((pid, exit_code(status)));
+                        }
+                        return;
+                    }
+                }
+                if pid == self.first.load(Ordering::SeqCst) {
+                    self.end(exit_code(status));
                 }
             }
         }

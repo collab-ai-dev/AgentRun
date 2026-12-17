@@ -35,7 +35,7 @@ fn write_limit(ctx: &ThreadContext, addr: u64, l: Rlimit) -> SysResult<()> {
     let mut b = [0u8; 16];
     b[..8].copy_from_slice(&l.soft.to_le_bytes());
     b[8..].copy_from_slice(&l.hard.to_le_bytes());
-    ctx.space.write(addr, &b).map_err(|_| Errno::EFAULT)
+    crate::io::user::land(ctx, addr, &b)
 }
 
 /// Sets one limit of `process` for a caller with `privileged` (`CAP_SYS_RESOURCE`): soft above
@@ -85,7 +85,7 @@ pub fn setrlimit(ctx: &mut ThreadContext) -> SysResult<u64> {
         return Err(Errno::EINVAL);
     }
     let new = read_limit(ctx, ctx.arg(1))?;
-    let privileged = ctx.thread.creds.get().has(CAP_SYS_RESOURCE);
+    let privileged = ctx.creds().has(CAP_SYS_RESOURCE);
     set_limit(
         &ctx.process,
         resource,
@@ -121,6 +121,14 @@ pub fn prlimit64(ctx: &mut ThreadContext) -> SysResult<u64> {
     } else {
         None
     };
+    // A read of the caller's own limit asks no credentials and holds no other process.
+    if pid == 0 && new.is_none() {
+        if old_addr != 0 {
+            let old = ctx.process.state.lock().rlimits.get(resource);
+            write_limit(ctx, old_addr, old)?;
+        }
+        return Ok(0);
+    }
     let target: Arc<Process> = if pid == 0 {
         Arc::clone(&ctx.process)
     } else {
@@ -134,7 +142,7 @@ pub fn prlimit64(ctx: &mut ThreadContext) -> SysResult<u64> {
             None => t.and_then(|t| t.process()).ok_or(Errno::ESRCH)?,
         }
     };
-    let me = ctx.thread.creds.get();
+    let me = ctx.creds();
     let privileged = me.has(CAP_SYS_RESOURCE);
     if !Arc::ptr_eq(&target, &ctx.process) && !privileged {
         let them = target.credentials();

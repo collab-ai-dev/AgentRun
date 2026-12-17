@@ -463,11 +463,14 @@ held is released to its parent. Clear the trace bits and wake the tracee.
 A tracer's wait reports its tracees from the process's tracee list: `__WNOTHREAD` keeps only the calling thread's; an ended tracee needs
 `WEXITED`; a stop is reported once (not marked with `WNOWAIT`).
 
-`process_vm_readv` and `process_vm_writev`, in order: flags, or more than 1,024 local vectors, `EINVAL`; the local vectors; an empty
-local transfer answers 0; more than 1,024 remote vectors `EINVAL`; the remote vectors; an empty remote transfer answers 0; the target
-by process or thread ID (`ESRCH`, also for a zombie); under the target's credential guard the attach right (`EPERM`) and the address
-space. The copy moves 4,096-byte pieces to the first fault; a `SIGKILL` pending for the caller ends it between two pieces; nothing moved
-answers `EFAULT`, or `ESRCH` when the target ended.
+`process_vm_readv` and `process_vm_writev`, in order: flags, or more than 1,024 local vectors, `EINVAL`; the local vectors as `readv`
+reads them (a length below 0 `EINVAL` once every entry is read; a range past user space `EFAULT`, an empty one too; the total cut at
+`MAX_RW_COUNT`); an empty local transfer answers 0; more than 1,024 remote vectors `EINVAL`; the remote vectors (a length below 0
+`EINVAL`; no range is checked, a bad one faults at its piece); an empty remote transfer answers 0; the target by process or thread ID
+(`ESRCH`, also for a zombie); under the target's credential guard the attach right (`EPERM`) and the address space. The copy walks both
+lists at once in pieces of at most 4,096 bytes, none across a page of either side, to the first fault; a `SIGKILL` pending for the
+caller ends it between two pieces; nothing moved answers `EFAULT`, or `ESRCH` when the target ended. No allocation follows a length the
+application gives: a call holds its two lists of vectors and one 4,096-byte buffer, at most 36 KiB (issue 0211).
 
 ## Time
 
@@ -551,8 +554,8 @@ more. The rule changes no answer, only when it comes: a wait never sleeps past i
 
 Evidence (sandbox-lab): historical measurement, switcher revision 30, one guest of 4 vCPUs: each such case took 54 to 56 us and
 left a busy thread on the same CPU 0.76 to 0.89 of it, against native's 53 us and 0.89 to 0.90; before the rule 0.75 to 1.7 us and
-0.51, a whole CPU for a loop of `nanosleep(0)` (M-268). A futex wait keeps 0.76 to 0.86 where native keeps 0.90: its waiter looks
-for 3 us before it sleeps (step 4 of the wait).
+0.51, a whole CPU for a loop of `nanosleep(0)` (M-268). A futex wait keeps 0.76 to 0.86 where native keeps 0.90: its waiter looked
+for 3 us before it slept (step 4 of the wait, 5 us since).
 
 ### POSIX timers
 
@@ -718,9 +721,11 @@ then:
 
 3. Queue the token; unlock.
 
-4. With more than one CPU, spin up to 3 us (reading the clock every 8 looks), stopping at an interrupt; then park. Evidence
-(sandbox-lab): historical measurement, the look of 0, 3 and 30 us compared (M-112). A timed wait whose end has passed by then,
-a timeout of 0 among them, still sleeps the thread's slack once ([Time](#time)); a wake in that time answers 0.
+4. With more than one CPU, spin up to 5 us (reading the clock every 8 looks), stopping at an interrupt; then park. Evidence
+(sandbox-lab): historical measurement, the look of 0, 3 and 30 us compared (M-112). sandbox-lab looks for 3 us; at 3 us this
+sentry's waiters slept in 6.5 to 11.2 % of `gv_futex_roundtrip`'s round trips, each sleep putting the next hand-off out of phase,
+and at 5 us in 0.03 %; 5 us over 3 us read 0.964 in one guest (floor 1.000) (issue 0213, D-66). A timed wait whose end has
+passed by then, a timeout of 0 among them, still sleeps the thread's slack once ([Time](#time)); a wake in that time answers 0.
 
 5. On a timeout or an interrupt, leave the queue (following a requeue to the key's current shard), and answer 0 if woken meanwhile; a
 timeout `ETIMEDOUT`; an interrupt with no deadline `ERESTARTSYS`, with one `ERESTART_RESTARTBLOCK` through a restart block.

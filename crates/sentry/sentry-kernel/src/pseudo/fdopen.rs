@@ -42,27 +42,26 @@ pub fn reopen(
     } else {
         file.kind
     };
-    let again = OpenFile::new(OpenFileInit {
-        kind,
-        status: open_status(flags),
-        real: Some(HostFd::new(fd, host)),
-        path: file.path.clone(),
-        mount: file.mount,
-        id,
-        object: file.object.clone(),
-    });
     // The new file holds the mount the first one's open went through, else the caller's mount of
     // that ID.
-    let live = match file.through.get() {
+    let live = match &file.through {
         Some(through) => Some(Arc::clone(through.live())),
         None => mount.map(|m| Arc::clone(&m.live)),
     };
-    if let Some(live) = live {
-        let opens_writing = matches!(flags & O_ACCMODE, 1 | 2) && flags & O_PATH == 0;
-        let _ = again
-            .through
-            .set(crate::fs::view::Through::new(&live, opens_writing));
-    }
+    let opens_writing = matches!(flags & O_ACCMODE, 1 | 2) && flags & O_PATH == 0;
+    let through = live.map(|live| crate::fs::view::Through::new(&live, opens_writing));
+    let again = OpenFile::new_through(
+        OpenFileInit {
+            kind,
+            status: open_status(flags),
+            real: Some(HostFd::new(fd, host)),
+            path: file.path.clone(),
+            mount: file.mount,
+            id,
+            object: file.object.clone(),
+        },
+        through,
+    );
     Ok(again)
 }
 

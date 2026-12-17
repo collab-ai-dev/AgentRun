@@ -381,3 +381,269 @@ fn a_top_link_that_is_no_link_is_forgotten() {
     state.view.top().note(b"ninebytes");
     assert_eq!(state.view.top().find(b"/ninebytes/x"), None);
 }
+
+/// A descriptor of `/a/b` opened for its path, and its raw descriptor.
+fn dir_of_a_b(c: &mut Caller) -> (i32, crate::platform::HostFd) {
+    let p = c.str(b"/a/b");
+    let dir = c
+        .call(
+            nr::OPENAT,
+            &[AT_FDCWD as u64, p, u64::from(O_PATH | O_DIRECTORY), 0],
+        )
+        .unwrap_or_else(|e| panic!("{e}")) as i32;
+    let real = crate::fs::fd::file(&mut c.ctx, dir)
+        .unwrap_or_else(|e| panic!("{e}"))
+        .real
+        .clone()
+        .unwrap_or_else(|| panic!("real"));
+    (dir, real)
+}
+
+#[test]
+fn the_plain_lookup_answers_as_the_target_does() {
+    let mut c = world();
+    let (dir, real) = dir_of_a_b(&mut c);
+    let state = crate::fs::fs_state(&mut c.ctx);
+    let b = base(&mut c.ctx, &state, dir).unwrap_or_else(|e| panic!("{e}"));
+    let mount = b.anchor.as_ref().map_or(0, |(_, m)| *m);
+    let paths: [&[u8]; 9] = [
+        b"/",
+        b"/etc",
+        b"/etc/passwd",
+        b"/mnt",
+        b"/mnt/sub/g",
+        b"/a/b",
+        b"/a/b/c",
+        b"/nothing/x",
+        b"/a",
+    ];
+    for anchored in [false, true] {
+        let anchor = anchored.then_some((&real, mount, &*b.path));
+        for p in paths {
+            let plain = state
+                .view
+                .real_dir(p, anchor.map(|(fd, m, at)| (fd.raw(), m, at)));
+            let target = target_of(&state.view, p, anchor);
+            match (plain, target) {
+                (Some(plain), Ok(t)) => assert_eq!(
+                    (plain.dir, plain.rel, plain.mount.id, plain.at_mount_root()),
+                    (t.dir, t.rel.as_slice(), t.mount.id, t.at_mount_root()),
+                    "{} anchored {anchored}",
+                    String::from_utf8_lossy(p)
+                ),
+                (None, t) => assert!(
+                    t.is_err()
+                        || t.as_ref()
+                            .is_ok_and(|t| t.tree().is_some() || t.mount.is_file()),
+                    "{} anchored {anchored}",
+                    String::from_utf8_lossy(p)
+                ),
+                (Some(_), Err(e)) => {
+                    panic!("{}: a plain place and {e}", String::from_utf8_lossy(p))
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_normal_absolute_path_is_used_as_given() {
+    let mut c = world();
+    let want = c.stat(b"/etc/passwd").unwrap_or_else(|e| panic!("{e}"));
+    for p in [&b"/etc/passwd"[..], b"/etc/./passwd", b"//etc//passwd"] {
+        let s = c.stat(p).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!((s.dev, s.ino), (want.dev, want.ino));
+    }
+    assert!(c.stat(b"/").is_ok_and(|s| s.is_dir()));
+    assert!(c.stat(b"/mnt/sub/g").is_ok_and(|s| s.is_reg()));
+    assert!(is_normal(b"/etc/passwd"));
+    assert!(is_normal(b"/"));
+    for p in [
+        &b"/etc/./passwd"[..],
+        b"//etc",
+        b"/etc/",
+        b"/a/b/../b",
+        b"etc",
+    ] {
+        assert!(!is_normal(p), "{}", String::from_utf8_lossy(p));
+    }
+}
+
+#[test]
+fn a_normal_path_is_told_in_one_pass_as_by_its_names() {
+    let by_names = |path: &[u8]| {
+        path == b"/"
+            || (path.starts_with(b"/")
+                && !path.ends_with(b"/")
+                && path[1..]
+                    .split(|&b| b == b'/')
+                    .all(|n| !n.is_empty() && n != b"." && n != b".."))
+    };
+    // Every path of up to six bytes over `/`, `.` and `a`.
+    let alphabet = *b"/.a";
+    let mut paths: Vec<Vec<u8>> = vec![Vec::new()];
+    for _ in 0..6 {
+        let longer: Vec<Vec<u8>> = paths
+            .iter()
+            .filter(|p| p.len() == paths.last().map_or(0, Vec::len))
+            .flat_map(|p| {
+                alphabet.iter().map(move |&b| {
+                    let mut q = p.clone();
+                    q.push(b);
+                    q
+                })
+            })
+            .collect();
+        paths.extend(longer);
+    }
+    for p in &paths {
+        assert_eq!(is_normal(p), by_names(p), "{}", String::from_utf8_lossy(p));
+    }
+    for p in [&b"/..."[..], b"/a..", b"/..a", b"/.a/b.", b"/a/./b"] {
+        assert_eq!(is_normal(p), by_names(p), "{}", String::from_utf8_lossy(p));
+    }
+}
+
+#[test]
+fn a_last_link_is_read_once_and_the_call_goes_on_where_it_leads() {
+    let mut c = world();
+    c.fs().clear_log();
+    assert!(c.stat(b"/bin").is_ok_and(|s| s.is_dir()));
+    let log = c.fs().log();
+    let readlinks = log
+        .iter()
+        .filter(|e| matches!(e, FsLog::Readlink(..)))
+        .count();
+    assert_eq!(readlinks, 1, "{log:?}");
+    // No walk: no lookup of the link that follows nothing.
+    assert!(
+        !log.iter()
+            .any(|e| matches!(e, FsLog::Stat(_, p, _, false) if p.as_slice() == b"bin")),
+        "{log:?}"
+    );
+    assert!(
+        log.iter()
+            .any(|e| matches!(e, FsLog::Stat(_, p, _, true) if p.as_slice() == b"usr/bin")),
+        "{log:?}"
+    );
+    // The opened file is named by the path the link leads to.
+    let fd = c
+        .open(b"/bin", O_RDONLY | O_DIRECTORY, 0)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let file = crate::fs::fd::file(&mut c.ctx, fd).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(file.path.as_deref(), Some(&b"/usr/bin"[..]));
+    // A link to a link, and a relative one, still resolve.
+    assert!(c.stat(b"/lib").is_ok_and(|s| s.is_dir()));
+    assert_eq!(c.stat(b"/loop1").map(|_| ()), Err(Errno::ELOOP));
+    no_lookup_follows(&c);
+}
+
+#[test]
+fn a_top_link_hint_is_found_as_its_definition_says() {
+    let mut c = world();
+    let state = crate::fs::fs_state(&mut c.ctx);
+    let top = state.view.top();
+    // Four hints fill the four words; a name past 8 bytes or with a NUL is never one.
+    let noted: [&[u8]; 6] = [b"l", b"lib", b"lib64", b"eightxxx", b"ninexxxxx", b"a\0b"];
+    for n in noted {
+        top.note(n);
+    }
+    let names: [&[u8]; 8] = [
+        b"l",
+        b"ab",
+        b"lib",
+        b"lib64",
+        b"sevenxx",
+        b"eightxxx",
+        b"ninexxxxx",
+        b"a\0b",
+    ];
+    // The definition: the first name of an absolute path, of 1 to 8 bytes with no NUL, held as a
+    // hint, with a byte after its `/`.
+    let by_definition = |path: &[u8]| -> Option<usize> {
+        let rest = path.strip_prefix(b"/")?;
+        let n = rest.iter().take(9).position(|&b| b == b'/')?;
+        if n == 0 || rest.len() <= n + 1 || rest[..n].contains(&0) {
+            return None;
+        }
+        noted
+            .iter()
+            .filter(|h| h.len() <= 8 && !h.contains(&0))
+            .any(|h| *h == &rest[..n])
+            .then_some(n)
+    };
+    let mut paths: Vec<Vec<u8>> = Vec::new();
+    for n in names
+        .iter()
+        .chain([&b""[..], b"li", b"libx", b"eightxxxx"].iter())
+    {
+        for tail in [&b""[..], b"/", b"/x", b"//", b"/xyzxyzxyz", b"x/y"] {
+            let mut p = b"/".to_vec();
+            p.extend_from_slice(n);
+            p.extend_from_slice(tail);
+            paths.push(p);
+        }
+    }
+    paths.push(b"lib/x".to_vec());
+    paths.push(b"/".to_vec());
+    paths.push(b"/l\0/x".to_vec());
+    for p in &paths {
+        assert_eq!(
+            top.find(p),
+            by_definition(p),
+            "{:?}",
+            String::from_utf8_lossy(p)
+        );
+    }
+}
+
+#[test]
+fn a_run_of_names_before_dot_dot_takes_one_lookup() {
+    let mut c = world();
+    c.fs().clear_log();
+    assert!(c.stat(b"/a/b/c/../c").is_ok_and(|s| s.is_dir()));
+    let log = c.fs().log();
+    // One lookup passed `a/b/c`: none of `a` or `a/b` on its own.
+    for name in [&b"a"[..], b"a/b"] {
+        assert!(
+            !log.iter()
+                .any(|e| matches!(e, FsLog::Stat(_, p, _, _) if p.as_slice() == name)),
+            "{log:?}"
+        );
+    }
+    assert!(
+        log.iter()
+            .any(|e| matches!(e, FsLog::Stat(_, p, _, false) if p.as_slice() == b"a/b/c")),
+        "{log:?}"
+    );
+    // A run that names no directory, a missing name, and a directory the caller may not search,
+    // answer as the walk name by name does.
+    assert_eq!(
+        c.stat(b"/etc/passwd/../passwd").map(|_| ()),
+        Err(Errno::ENOTDIR)
+    );
+    assert_eq!(c.stat(b"/a/none/../b").map(|_| ()), Err(Errno::ENOENT));
+    assert!(c.stat(b"/a/l/../usr").is_ok_and(|s| s.is_dir()));
+    no_lookup_follows(&c);
+}
+
+#[test]
+fn a_directory_named_with_a_last_dot_takes_one_lookup() {
+    let mut c = world();
+    c.fs().clear_log();
+    assert!(c.stat(b"/a/b/.").is_ok_and(|s| s.is_dir()));
+    assert!(c.stat(b"/a/b/").is_ok_and(|s| s.is_dir()));
+    let log = c.fs().log();
+    // No walk: no lookup of `a` alone, and every lookup names `a/b`.
+    assert!(
+        log.iter()
+            .all(|e| !matches!(e, FsLog::Stat(_, p, _, _) if p.as_slice() != b"a/b")),
+        "{log:?}"
+    );
+    assert_eq!(c.stat(b"/etc/passwd/.").map(|_| ()), Err(Errno::ENOTDIR));
+    assert_eq!(c.stat(b"/etc/passwd/").map(|_| ()), Err(Errno::ENOTDIR));
+    assert_eq!(c.stat(b"/none/.").map(|_| ()), Err(Errno::ENOENT));
+    // A link on the way still goes to the walk.
+    assert!(c.stat(b"/lib/.").is_ok_and(|s| s.is_dir()));
+    assert!(c.stat(b"/bin/").is_ok_and(|s| s.is_dir()));
+}

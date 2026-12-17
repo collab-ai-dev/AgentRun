@@ -33,13 +33,14 @@ impl Instances {
     /// A new instance of `options`: its number and the instance, which the mount holds. The
     /// numbers of instances nothing holds any longer are forgotten first.
     pub fn make(&self, options: Options, hangups: &Arc<Hangups>) -> (u32, Arc<Devpts>) {
-        let devpts = Devpts::new(options, Arc::clone(hangups));
         let mut made = self.made.lock();
         made.retain(|_, d| d.strong_count() > 0);
         let mut n = self.next.fetch_add(1, Ordering::Relaxed);
         while n == 0 || made.contains_key(&n) {
             n = self.next.fetch_add(1, Ordering::Relaxed);
         }
+        // The number first, so the instance records its own.
+        let devpts = Devpts::new(n, options, Arc::clone(hangups));
         made.insert(n, Arc::downgrade(&devpts));
         (n, devpts)
     }

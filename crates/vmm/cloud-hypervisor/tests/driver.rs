@@ -130,6 +130,14 @@ impl Node {
         self.dir.path().join(name)
     }
 
+    /// A listening Unix socket at `name`, standing in for a virtiofsd's: a root node lends the
+    /// VMM sockets and refuses anything else. The listener is kept while the path must stay one.
+    fn socket(&self, name: &str) -> (PathBuf, std::os::unix::net::UnixListener) {
+        let path = self.path(name);
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        (path, listener)
+    }
+
     fn chain_dir(&self) -> String {
         self.path("chain").display().to_string()
     }
@@ -1769,11 +1777,11 @@ fn a_fixed_vm_refuses_a_resize_before_anything_moves() {
 fn filesystems_attach_and_detach() {
     let node = node();
     node.make_writer();
-    support::socket_file(&node.path("work.sock"));
+    let (work, _work) = node.socket("work.sock");
     let mut spec = linux_spec(&node.chain_dir()).unwrap();
     spec.filesystems = vec![FsAttachment {
         tag: "work".to_string(),
-        socket: HostPath::from_path(&node.path("work.sock")).unwrap(),
+        socket: HostPath::from_path(&work).unwrap(),
         num_queues: 1,
         queue_size: 1024,
     }];
@@ -1784,8 +1792,7 @@ fn filesystems_attach_and_detach() {
     assert_eq!(config["fs"][0]["tag"], "work");
     assert_eq!(config["fs"][0]["id"], "fs-work");
 
-    let socket = node.path("data.sock");
-    support::socket_file(&socket);
+    let (socket, _data) = node.socket("data.sock");
     let owner = EndpointOwner::from_path("data", EndpointKind::Socket, &socket).unwrap();
     let fs_device = FsAttachment {
         tag: "data".to_string(),
@@ -1830,8 +1837,7 @@ fn a_guest_with_a_filesystem_is_restored_by_a_copy_and_its_device_added_after() 
     use std::os::unix::fs::PermissionsExt;
     let node = node();
     node.make_writer();
-    let work = node.path("work.sock");
-    support::socket_file(&work);
+    let (work, _work) = node.socket("work.sock");
     let mut spec = linux_spec(&node.chain_dir()).unwrap();
     spec.filesystems = vec![FsAttachment {
         tag: "work".to_string(),
@@ -1899,8 +1905,7 @@ fn a_guest_with_a_filesystem_is_restored_by_a_copy_and_its_device_added_after() 
         .unwrap();
     assert_eq!(api.calls("vm.add-fs").len(), 1);
     // The same tag over another socket is refused.
-    let other = node.path("other.sock");
-    support::socket_file(&other);
+    let (other, _other) = node.socket("other.sock");
     let owner = EndpointOwner::from_path("other", EndpointKind::Socket, &other).unwrap();
     let error = node
         .driver
@@ -1923,8 +1928,7 @@ fn a_guest_with_a_filesystem_is_restored_by_a_copy_and_its_device_added_after() 
 fn a_vm_with_private_memory_refuses_a_filesystem() {
     let node = node();
     let vm = node.create(&node.linux()).unwrap();
-    let socket = node.path("x.sock");
-    support::socket_file(&socket);
+    let (socket, _x) = node.socket("x.sock");
     let owner = EndpointOwner::from_path("x", EndpointKind::Socket, &socket).unwrap();
     let error = node
         .driver
@@ -2375,11 +2379,11 @@ fn a_guest_with_no_baseline_takes_no_rounds() {
     assert!(node.driver.takes_rounds(&cold));
     node.driver.kill(op(), cold).unwrap();
     // Shared memory, which a vhost-user device maps, is captured whole.
-    support::socket_file(&node.path("work.sock"));
+    let (work, _work) = node.socket("work.sock");
     let mut spec = linux_spec(&node.chain_dir()).unwrap();
     spec.filesystems = vec![FsAttachment {
         tag: "work".to_string(),
-        socket: HostPath::from_path(&node.path("work.sock")).unwrap(),
+        socket: HostPath::from_path(&work).unwrap(),
         num_queues: 1,
         queue_size: 1024,
     }];

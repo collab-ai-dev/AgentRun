@@ -363,9 +363,11 @@ pub(crate) fn rt_sigreturn(ctx: &mut ThreadContext) -> SysResult<u64> {
         .blocked
         .store(mask & !UNBLOCKABLE, Ordering::SeqCst);
     let stack = AltStack::from_bytes(&uc[16..40]);
-    let old = *ctx.thread.signals.altstack.lock();
-    if let Ok(s) = checked_stack(&old, stack, ctx.regs.rsp) {
-        *ctx.thread.signals.altstack.lock() = s;
+    {
+        let mut kept = ctx.thread.signals.altstack.lock();
+        if let Ok(s) = checked_stack(&kept, stack, ctx.regs.rsp) {
+            *kept = s;
+        }
     }
     let fpstate = word(&uc, 224);
     let op = if fpstate == 0 {

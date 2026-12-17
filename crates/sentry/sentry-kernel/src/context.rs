@@ -1,11 +1,13 @@
 //! The context of a tenant thread: it lives on its sentry thread's stack and is never shared.
 
 use std::fmt;
+use std::ops::Deref;
 use std::sync::Arc;
 
 use crate::account::CallMetrics;
 use crate::kernel::Kernel;
 use crate::platform::{Errno, Host, Regs, Space};
+use crate::task::cred::Credentials;
 use crate::task::{Process, Thread};
 use crate::{exec, fs, futex, io, ipc, mm, net, proc, pseudo, ptrace, signals, time};
 
@@ -106,6 +108,8 @@ pub struct ThreadContext {
     pub file_kinds: u8,
     pub answers: Answers,
     pub worn: Worn,
+    /// The thread's credentials kept between calls, with the generation they were read at.
+    pub creds_kept: Option<(u64, Arc<Credentials>)>,
     // The subsystems' parts.
     pub proc: proc::ContextPart,
     pub exec: exec::ContextPart,
@@ -148,6 +152,7 @@ impl ThreadContext {
             file_kinds: 0,
             answers: Answers::default(),
             worn: Worn::Unknown,
+            creds_kept: None,
             proc: proc::ContextPart::default(),
             exec: exec::ContextPart::default(),
             mm: mm::ContextPart::default(),
@@ -183,10 +188,58 @@ impl ThreadContext {
         self.arg(i) as u32
     }
 
+    /// The thread's credentials: the kept ones while their generation stands, else read now. A
+    /// change commits the new credentials before it raises the generation, so kept credentials
+    /// whose generation is current are the thread's.
+    #[inline]
+    pub fn creds(&self) -> CredsRef<'_> {
+        if let Some((generation, creds)) = &self.creds_kept
+            && *generation == self.thread.creds.generation()
+        {
+            return CredsRef::Kept(creds);
+        }
+        CredsRef::Read(self.thread.creds.get())
+    }
+
+    /// Keeps the thread's current credentials between calls.
+    pub fn keep_creds(&mut self) {
+        let generation = self.thread.creds.generation();
+        self.creds_kept = Some((generation, self.thread.creds.get()));
+    }
+
     /// Sets `rax` and marks it final: the finish leaves it as it is.
     pub fn set_final_rax(&mut self, rax: u64) {
         self.regs.rax = rax;
         self.result.rax_final = true;
+    }
+}
+
+/// The thread's credentials as a call reads them: borrowed from the context's kept copy, or read
+/// now (no copy was kept, or the generation moved).
+#[derive(Debug)]
+pub enum CredsRef<'a> {
+    Kept(&'a Arc<Credentials>),
+    Read(Arc<Credentials>),
+}
+
+impl CredsRef<'_> {
+    /// The credentials as an `Arc` of their own.
+    pub fn to_arc(&self) -> Arc<Credentials> {
+        match self {
+            CredsRef::Kept(c) => Arc::clone(c),
+            CredsRef::Read(c) => Arc::clone(c),
+        }
+    }
+}
+
+impl Deref for CredsRef<'_> {
+    type Target = Credentials;
+
+    fn deref(&self) -> &Credentials {
+        match self {
+            CredsRef::Kept(c) => c,
+            CredsRef::Read(c) => c,
+        }
     }
 }
 

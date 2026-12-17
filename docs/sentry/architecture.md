@@ -744,6 +744,15 @@ An array whose elements different cores lock or write at once puts each element 
 shards of the two futex queue tables (64 each), the shards of the record-lock table (32), and the 16 counters of renames and mount
 changes. A single field is padded only where a measurement shows a gain, because each pad costs memory in each instance.
 
+A pad is 128 bytes, two cache lines, because the adjacent-line prefetcher moves lines in pairs. The futex shards take theirs from
+`CachePadded`, 128 bytes on x86_64: `messaging_threads` about 6 % faster, `perf bench futex hash` about 1 % slower, 16 KiB more
+a sentry (issue 0214). Three small objects of the Linux half that every served call touches are aligned to 128 bytes, so no other
+allocation lies on their lines: the thread's page state (`ThreadPage`), which every served call writes, and the space's record
+(`Record`) and handle (`LinuxSpace`), which every enter reads. Unpadded, the allocator's 48- and 80-byte slots put them on lines that
+another thread's objects share. The pads cost about 50 bytes a sentry thread and 200 a space's record and handle. Measured (issue
+0216): at four processes the user code's L1D refills, 0.69 a call against sandbox-lab's 0.04, fell below what the count resolves,
+and `null_call` and `null_call_4proc` went from up to 1.016 and 1.019 of sandbox-lab's time to 0.997 and 1.005.
+
 Two paddings of single fields were tried for `rg` with four threads and are **not** kept, because their A/Bs measured no gain:
 the lock of a view's mount table apart from the fields beside it, and the words that name the links below a view's root. What is
 kept instead writes no shared line at all:
@@ -931,7 +940,7 @@ answers its "changed" events (`POLLIN | POLLPRI | POLLERR | 0x40`) once a change
 | Calls a batch | 256 |
 | Descriptor cache | 4 slots; 16 change stripes a table; 256 descriptors a run of a many-descriptor lookup |
 | Kick | A yield every 64 tries; one log record at 100,000 tries |
-| Futex wait spin | 3 us, only with more than one CPU |
+| Futex wait spin | 5 us, only with more than one CPU (issue 0213) |
 | CPU clock tick of the watcher | 4 ms |
 | Pages of numbers | A number slot names the real descriptor of a regular file whose filesystem the switcher may serve, or the sentry's `/dev/null` as a sink; nothing else has a slot. When a table takes the pages and names a slot (at an open, or at the file's 8th call) is in [platform.md](platform.md#when-a-table-takes-the-pages-and-names-a-file) |
 | Calls answered by the switcher | `getpid`, `gettid`, `sched_yield`, an uncontended private `FUTEX_WAKE`; `read`, `pread64`, `lseek`, `fstat` of a number the pages of numbers name; `write` of a number whose slot names a sink |

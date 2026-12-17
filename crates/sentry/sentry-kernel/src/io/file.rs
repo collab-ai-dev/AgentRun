@@ -82,6 +82,20 @@ pub trait Sink {
     fn room(&self) -> usize;
     /// Takes a prefix of `bytes`; answers its length.
     fn take(&mut self, bytes: &[u8]) -> SysResult<usize>;
+    /// Takes `n` zeros, in pieces of a static zeroed page; stops short where a piece is.
+    fn take_zeros(&mut self, n: usize) -> SysResult<usize> {
+        static ZEROS: [u8; 4096] = [0; 4096];
+        let mut done = 0;
+        while done < n {
+            let piece = (n - done).min(ZEROS.len());
+            let took = self.take(&ZEROS[..piece])?;
+            done += took;
+            if took < piece {
+                break;
+            }
+        }
+        Ok(done)
+    }
 }
 
 /// A sink into a buffer of the sentry's, bounded by `limit`.
@@ -99,6 +113,40 @@ impl Sink for BufSink<'_> {
     fn take(&mut self, bytes: &[u8]) -> SysResult<usize> {
         let n = bytes.len().min(self.room());
         self.buf.extend_from_slice(&bytes[..n]);
+        Ok(n)
+    }
+
+    fn take_zeros(&mut self, n: usize) -> SysResult<usize> {
+        let n = n.min(self.room());
+        let len = self.buf.len();
+        self.buf.resize(len + n, 0);
+        Ok(n)
+    }
+}
+
+/// A sink into a slice on the caller's stack: `len` bytes of it are filled.
+#[derive(Debug)]
+pub struct SliceSink<'a> {
+    pub buf: &'a mut [u8],
+    pub len: usize,
+}
+
+impl Sink for SliceSink<'_> {
+    fn room(&self) -> usize {
+        self.buf.len() - self.len
+    }
+
+    fn take(&mut self, bytes: &[u8]) -> SysResult<usize> {
+        let n = bytes.len().min(self.room());
+        self.buf[self.len..self.len + n].copy_from_slice(&bytes[..n]);
+        self.len += n;
+        Ok(n)
+    }
+
+    fn take_zeros(&mut self, n: usize) -> SysResult<usize> {
+        let n = n.min(self.room());
+        self.buf[self.len..self.len + n].fill(0);
+        self.len += n;
         Ok(n)
     }
 }
@@ -227,6 +275,10 @@ impl FileObject for IoObject {
         self
     }
 
+    fn typed(self: Arc<Self>) -> crate::fs::fd::Typed {
+        crate::fs::fd::Typed::Io(self)
+    }
+
     fn stat(&self) -> SysResult<Stat> {
         self.0.stat()
     }
@@ -240,11 +292,7 @@ impl Drop for IoObject {
 
 /// The sentry object of an open file, when it is one of the I/O calls'.
 pub fn sentry_of(file: &OpenFile) -> Option<&Arc<dyn SentryFile>> {
-    file.object
-        .as_ref()?
-        .as_any()
-        .downcast_ref::<IoObject>()
-        .map(IoObject::ops)
+    file.io_object().map(IoObject::ops)
 }
 
 /// The sentry object of an open file as its concrete type.
@@ -384,7 +432,7 @@ pub fn install(ctx: &mut ThreadContext, file: &FileRef, cloexec: bool) -> SysRes
 
 /// Takes `fd` back, only while it still holds `file`: another thread may have reused it.
 pub fn take_back(ctx: &mut ThreadContext, fd: i32, file: &FileRef) {
-    let old = crate::fs::fd::table(ctx).remove_if(fd, file);
+    let old = crate::fs::fd::table_ref(ctx).remove_if(fd, file);
     drop(old);
 }
 

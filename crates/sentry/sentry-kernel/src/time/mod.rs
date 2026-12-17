@@ -234,6 +234,9 @@ fn clock_process(ctx: &ThreadContext, id: i32) -> SysResult<Arc<crate::task::Pro
 
 /// A thread's CPU time of `kind`.
 fn thread_cpu(ctx: &ThreadContext, thread: &Thread, kind: i32) -> SysResult<u64> {
+    if kind == CPUCLOCK_SCHED {
+        return thread.runtime(&**ctx.host());
+    }
     let (user, sys) = thread.cpu_times(&**ctx.host())?;
     Ok(match kind {
         CPUCLOCK_VIRT => user,
@@ -244,10 +247,7 @@ fn thread_cpu(ctx: &ThreadContext, thread: &Thread, kind: i32) -> SysResult<u64>
 /// The read of a CPU clock (negative, or `CLOCK_PROCESS_CPUTIME_ID`, `CLOCK_THREAD_CPUTIME_ID`).
 fn cpu_clock_ns(ctx: &ThreadContext, clock: i32) -> SysResult<u64> {
     match clock {
-        CLOCK_PROCESS_CPUTIME_ID => {
-            let (u, s) = process_times(&ctx.kernel, &ctx.process);
-            Ok(u.saturating_add(s))
-        }
+        CLOCK_PROCESS_CPUTIME_ID => Ok(usage::process_runtime(&ctx.kernel, &ctx.process)),
         CLOCK_THREAD_CPUTIME_ID => thread_cpu(ctx, &ctx.thread, CPUCLOCK_SCHED),
         c if c < 0 => {
             let cc = CpuClock::decode(c);
@@ -259,6 +259,9 @@ fn cpu_clock_ns(ctx: &ThreadContext, clock: i32) -> SysResult<u64> {
                 thread_cpu(ctx, &t, cc.kind)
             } else {
                 let p = clock_process(ctx, cc.id)?;
+                if cc.kind == CPUCLOCK_SCHED {
+                    return Ok(usage::process_runtime(&ctx.kernel, &p));
+                }
                 let (u, s) = process_times(&ctx.kernel, &p);
                 Ok(if cc.kind == CPUCLOCK_VIRT {
                     u
@@ -329,12 +332,13 @@ fn time(ctx: &mut ThreadContext) -> SysResult<u64> {
 /// Sleeps until the monotonic `at_ns` with the slack: answers whether the sleep ended by its time
 /// (false: an interrupt).
 fn sleep_until(ctx: &ThreadContext, at_ns: u64, slack: bool) -> Result<(), WaitEnd> {
-    let host = Arc::clone(ctx.kernel.host());
     let deadline = Deadline { at_ns, slack };
-    match ctx
-        .thread
-        .block_until(&host, Some(deadline), Watch::Park, |_| None::<()>)
-    {
+    match ctx.thread.block_until(
+        ctx.kernel.host(),
+        Some(deadline),
+        Watch::Park,
+        |_| None::<()>,
+    ) {
         Err(WaitEnd::Timeout) => Ok(()),
         Err(e) => Err(e),
         Ok(()) => Ok(()),
@@ -406,7 +410,7 @@ fn clock_nanosleep(ctx: &mut ThreadContext) -> SysResult<u64> {
         if flags & !TIMER_ABSTIME != 0 {
             return Err(Errno::EINVAL);
         }
-        if !ctx.thread.creds.get().has(CAP_WAKE_ALARM) {
+        if !ctx.creds().has(CAP_WAKE_ALARM) {
             return Err(Errno::EPERM);
         }
         base = if clock == CLOCK_REALTIME_ALARM {

@@ -105,9 +105,17 @@ impl Server {
 
     /// Starts a connection's reader, after the peer's check.
     pub fn connection(self: &Arc<Self>, stream: UnixStream) {
-        if peer_uid(&stream) != Some(self.launcher_uid) {
-            self.log
-                .record(Level::Warn, Limit::Control, "control peer refused", &[]);
+        let peer = peer_uid(&stream);
+        if peer != Some(self.launcher_uid) {
+            self.log.record(
+                Level::Warn,
+                Limit::Control,
+                "control peer refused",
+                &[
+                    ("peer", Value::Int(peer.map_or(-1, i64::from))),
+                    ("launcher", Value::Int(i64::from(self.launcher_uid))),
+                ],
+            );
             return;
         }
         let me = Arc::clone(self);
@@ -255,17 +263,37 @@ fn receive(stream: &UnixStream, piece: &mut [u8]) -> Result<(usize, Vec<OwnedFd>
     }
 }
 
-/// The UID of the connection's peer (`SO_PEERCRED`).
-#[cfg(any(target_os = "linux", target_os = "android"))]
+/// The UID of the connection's peer (`SO_PEERCRED`). Read into a plain `ucred`: a peer outside
+/// this process's PID namespace (the launcher of a sentry that unshared its own) has pid 0
+/// here, which is no error.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
 pub fn peer_uid(stream: &UnixStream) -> Option<u32> {
-    rustix::net::sockopt::socket_peercred(stream)
-        .ok()
-        .map(|c| c.uid.as_raw())
+    use std::os::fd::AsRawFd as _;
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let size = std::mem::size_of::<libc::ucred>();
+    let mut len = libc::socklen_t::try_from(size).ok()?;
+    // SAFETY: `cred` and `len` are this frame's own, `len` is the size of `cred`, and the kernel
+    // writes no more than `len` bytes; the descriptor is the stream's for the whole call.
+    let r = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut cred).cast(),
+            &raw mut len,
+        )
+    };
+    (r == 0 && usize::try_from(len).ok() == Some(size)).then_some(cred.uid)
 }
 
 /// The UID of the connection's peer: a host with no `SO_PEERCRED` (a test host) answers the
 /// process's own.
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[cfg(not(target_os = "linux"))]
 pub fn peer_uid(_stream: &UnixStream) -> Option<u32> {
     Some(rustix::process::getuid().as_raw())
 }

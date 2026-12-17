@@ -52,6 +52,7 @@ fn every_option_takes_its_value() {
         "--watchdog-action",
         "abort",
         "--indirect-branch-barrier",
+        "--no-guest-record-locks",
     ]);
     assert_eq!(o.aspace_fd, Some(5));
     assert_eq!(o.control_fd, Some(6));
@@ -70,6 +71,7 @@ fn every_option_takes_its_value() {
     assert_eq!(o.watchdog, Some(180));
     assert_eq!(o.watchdog_action, WatchdogAction::Abort);
     assert!(o.indirect_branch_barrier);
+    assert!(o.no_guest_record_locks);
     assert_eq!(o.named_fds(), vec![2, 5, 6, 7, 8, 9, 10]);
 }
 
@@ -78,6 +80,10 @@ fn defaults_are_root_and_the_root_directory() {
     let o = run(&[]);
     assert_eq!((o.uid, o.gid, o.cwd.as_slice()), (0, 0, &b"/"[..]));
     assert!(o.exec.is_none() && o.binds.is_empty() && o.watchdog.is_none());
+    // The record locks of the guest kernel are on unless a launcher turns them off, and the
+    // option needs no --confine.
+    assert!(!o.no_guest_record_locks);
+    run(&["--no-guest-record-locks"]).check().unwrap();
 }
 
 #[test]

@@ -109,7 +109,9 @@ Make `<n>/stage`.
 6. With a range, make the user namespace ([The user namespace](#the-user-namespace)).
 
 7. Start the sentry with an empty environment, standard input from `/dev/null`, a process group of its own, only the named descriptors
-inheritable, and these arguments in order: `--log-fd`, `--aspace-fd`, `--control-fd`, `--confine <n>/root`, `--bind-point-fd`, then
+inheritable, and these arguments in order: `--log-fd`, `--aspace-fd`, `--control-fd`, `--confine <n>/root`, `--bind-point-fd`,
+`--no-guest-record-locks` (always: the sentry is the only process that locks a tenant file, so a record lock of the guest kernel would
+exclude nobody and cost a guest call, [io-and-pseudo-files.md](io-and-pseudo-files.md#record-locks-and-flock)), then
 `--indirect-branch-barrier`, `--userns-fd`, `--no-landlock-file-rules` and `--tenant-user` where they apply, then `--bind-fd <root> /`.
 No watchdog thread (the owner's choice: an idle sentry under the agent wakes for nothing): the agent asks `Health` at each look of a
 diagnostics lease (each period of 1 to 60 s, and at each event, whether or not the look takes a sample) and in each drain's agent
