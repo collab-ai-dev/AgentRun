@@ -27,7 +27,7 @@ use agentrun_ublk_sys::UblkDeviceInfo;
 use parking_lot::{Condvar, Mutex};
 
 use super::PlaneDevice;
-use super::stock::{AddedPlane, PlaneStock, STOP_WAIT, StockSettings};
+use super::stock::{AddedPlane, PlaneStock, STOP_WAIT, StockSettings, mark_of};
 use crate::error::Result;
 use crate::metrics::METRICS;
 
@@ -90,7 +90,8 @@ pub struct AheadSettings {
 
 impl AheadSettings {
     /// The kinds `pool.ublk` keeps started where the driver resizes (`caps`): the memory
-    /// devices, and the disks where disk devices are kept; none otherwise.
+    /// devices, and the disks where disk devices are kept; none otherwise, and no kind of a
+    /// count of 0 (a start of its shape then counts no miss).
     pub fn new(
         pool: &UblkPoolSettings,
         stock: &StockSettings,
@@ -104,6 +105,7 @@ impl AheadSettings {
                 kinds.push((stock.disk, pool.disk.low_watermark));
             }
         }
+        kinds.retain(|&(_, count)| count > 0);
         AheadSettings {
             kinds,
             records: system_dir.join(STARTED_DIR),
@@ -133,7 +135,8 @@ struct AheadState {
     kept: BTreeMap<DeviceShape, Vec<Box<dyn FencedDevice>>>,
     /// Starts ahead in progress, by shape.
     starting: BTreeMap<DeviceShape, u32>,
-    /// The size each shape's start last named.
+    /// The size each shape's next start ahead starts its device at: the size the most recent
+    /// take of the shape named.
     sizes: BTreeMap<DeviceShape, u64>,
     stopped: bool,
     released: bool,
@@ -238,20 +241,29 @@ impl StartedAhead {
             .collect()
     }
 
-    /// A start's device of `shape`, resized to `size`: none where none is kept, `size` is not a
-    /// whole number of started blocks, or the resize fails (the device is then stopped).
-    /// Blocking.
+    /// A start's device of `shape`, resized to `size`: a kept device already of that size where
+    /// there is one, else the newest kept; none where none is kept, `size` is not a whole number
+    /// of started blocks, or the resize fails (the device is then stopped). Blocking.
     pub fn take(&self, shape: DeviceShape, size: u64) -> Option<Box<dyn FencedDevice>> {
         if size == 0 || !size.is_multiple_of(u64::from(STARTED_BLOCK)) {
             return None;
         }
         let mut device = {
             let mut state = self.state.lock();
-            if state.released || !self.targets.contains_key(&shape) {
+            // Only a shape some kind keeps with a count is missed.
+            if state.released || !self.targets.get(&shape).is_some_and(|&count| count > 0) {
                 return None;
             }
             state.sizes.insert(shape, size);
-            let Some(device) = state.kept.get_mut(&shape).and_then(Vec::pop) else {
+            // A device already of the asked size first (the newest such), else the newest.
+            let taken = state.kept.get_mut(&shape).and_then(|kept| {
+                let at = kept
+                    .iter()
+                    .rposition(|device| device.size() == size)
+                    .or_else(|| kept.len().checked_sub(1))?;
+                Some(kept.remove(at))
+            });
+            let Some(device) = taken else {
                 METRICS.device_ahead_misses_total.inc();
                 return None;
             };
@@ -426,17 +438,20 @@ impl StartedAhead {
     fn start_one(&self, shape: DeviceShape, size: u64) -> Result<Box<dyn FencedDevice>> {
         let info = self.stock.supply_ahead(shape)?;
         let dev_id = info.dev_id;
-        let mark = DeviceMark::new(info.ublksrv_flags).unwrap_or(self.stock.parts().mark);
+        let mark = mark_of(&info, self.stock.parts().mark);
         if let Err(error) = write_record(&self.settings.records, dev_id, mark) {
-            self.stock.discard_unstarted(dev_id);
+            self.stock.discard_unstarted(dev_id, mark);
             return Err(crate::error::RemoteError::refused(
                 format!("device {dev_id} cannot be recorded: {error}"),
                 true,
             ));
         }
+        // The device is deleted, and its record removed, only where it is still the unstarted
+        // device of its mark: a record of a device left standing is the next sweep's.
         self.plane.start_fenced(info, shape, size).inspect_err(|_| {
-            let _ = remove_record(&self.settings.records, dev_id);
-            self.stock.discard_unstarted(dev_id);
+            if self.stock.discard_unstarted(dev_id, mark) {
+                let _ = remove_record(&self.settings.records, dev_id);
+            }
         })
     }
 

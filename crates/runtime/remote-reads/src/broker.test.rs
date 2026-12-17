@@ -308,6 +308,104 @@ async fn a_memory_broker_fetches_only_what_it_lacks() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_warm_fetches_what_the_cache_lacks_in_runs_of_the_largest_request_and_copies_nothing() {
+    let o = object(41, 40 * K);
+    let data = pattern(40 * K as usize, 41);
+    let fake = Arc::new(Fake::new(&[(o, &data)]));
+    let rig = rig_with(
+        BrokerSettings {
+            kind: BrokerKind::Fill,
+            max_request_bytes: 4 * K,
+            ..BrokerSettings::default()
+        },
+        EngineSettings::default(),
+        vec![Arc::clone(&fake) as Arc<dyn RemoteSource>],
+        None,
+        Vec::new(),
+    );
+    // The cache holds chunks 10 to 13 already.
+    rig.broker.warm(&o, 10 * K, 4 * K).await.unwrap();
+    settle(&rig.broker, &o).await;
+    fake.log.lock().clear();
+
+    rig.broker.warm(&o, 0, 40 * K).await.unwrap();
+    settle(&rig.broker, &o).await;
+    let requests = fake.requests();
+    assert!(
+        requests.iter().all(|&(_, len)| len > 0 && len <= 4 * K),
+        "a request past the largest: {requests:?}"
+    );
+    // Every chunk the cache lacked is asked once, and no chunk it held.
+    let mut asked = [0u32; 40];
+    for &(offset, len) in &requests {
+        for chunk in offset / K..(offset + len).div_ceil(K) {
+            asked[chunk as usize] += 1;
+        }
+    }
+    for (chunk, times) in asked.iter().enumerate() {
+        let want = u32::from(!(10..14).contains(&chunk));
+        assert_eq!(*times, want, "chunk {chunk}: {requests:?}");
+    }
+    assert!(rig.broker.holds(&o, 0, 40 * K), "the whole object is held");
+    let stats = rig.broker.stats();
+    assert_eq!(
+        (stats.faulted_bytes, stats.local_reads),
+        (0, 0),
+        "a warm copies nothing out"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn every_broker_of_an_engine_counts_into_its_families_which_outlive_the_brokers() {
+    let o = object(43, 16 * K);
+    let data = pattern(16 * K as usize, 43);
+    let fake = Arc::new(Fake::new(&[(o, &data)]));
+    let kinds = [ReadsKind::Memory, ReadsKind::Rootfs];
+    let before = kinds.map(|kind| METRICS.reads_of(kind));
+    let memory = single(BrokerKind::Memory, &fake);
+    // A second broker of the same engine, over the same cache.
+    let disk = RangeBroker::new(
+        Arc::clone(&memory.engine),
+        BrokerConfig {
+            settings: BrokerSettings {
+                kind: BrokerKind::Disk,
+                ..BrokerSettings::default()
+            },
+            complete: Vec::new(),
+            cache: Some(Arc::clone(&memory.cache) as Arc<dyn ChunkStore>),
+            sources: vec![Arc::clone(&fake) as Arc<dyn RemoteSource>],
+            peers: None,
+        },
+        Handle::current(),
+    )
+    .unwrap();
+    let got = read(&memory.broker, &o, 0, (2 * K) as usize, ReadKind::Guest)
+        .await
+        .unwrap();
+    assert_eq!(got, &data[..2 * K as usize]);
+    let got = read(&disk, &o, 8 * K, (2 * K) as usize, ReadKind::Guest)
+        .await
+        .unwrap();
+    assert_eq!(got, &data[8 * K as usize..10 * K as usize]);
+    settle(&memory.broker, &o).await;
+    settle(&disk, &o).await;
+    let own = [memory.broker.stats(), disk.stats()];
+    drop(disk);
+    drop(memory);
+
+    // Other tests count into the same families at once: each grew by its broker's counts at
+    // least, and keeps them with the brokers gone.
+    for ((kind, before), own) in kinds.into_iter().zip(before).zip(own) {
+        assert!(own.faulted_bytes >= 2 * K, "{kind:?}: {own:?}");
+        assert!(own.fetched_bytes > 0, "{kind:?}: {own:?}");
+        let after = METRICS.reads_of(kind);
+        assert!(after.faulted_bytes >= before.faulted_bytes + own.faulted_bytes);
+        assert!(after.fetched_bytes >= before.fetched_bytes + own.fetched_bytes);
+        assert!(after.flights >= before.flights + own.flights);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn readers_of_one_window_join_one_flight() {
     let o = object(3, 64 * K);
     let data = pattern(64 * K as usize, 3);
@@ -1099,6 +1197,43 @@ impl ChunkStore for Counting {
         self.known.fetch_add(1, Ordering::Relaxed);
         self.inner.known_present(object, range)
     }
+
+    fn read_known(&self, object: &ObjectRef, offset: u64, buf: &mut [u8]) -> std::io::Result<bool> {
+        self.known.fetch_add(1, Ordering::Relaxed);
+        let read = self.inner.read_known(object, offset, buf)?;
+        if read {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(read)
+    }
+
+    fn read_known_now(
+        &self,
+        object: &ObjectRef,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> std::io::Result<bool> {
+        self.known.fetch_add(1, Ordering::Relaxed);
+        let read = self.inner.read_known_now(object, offset, buf)?;
+        if read {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(read)
+    }
+
+    fn records_now(
+        &self,
+        object: &ObjectRef,
+        range: Range<u64>,
+    ) -> std::io::Result<Option<Vec<agentrun_artifact_format::ChunkRecord>>> {
+        self.records.fetch_add(1, Ordering::Relaxed);
+        self.inner.records_now(object, range)
+    }
+
+    fn read_now(&self, object: &ObjectRef, offset: u64, buf: &mut [u8]) -> std::io::Result<bool> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        self.inner.read_now(object, offset, buf)
+    }
 }
 
 fn counting_broker(
@@ -1209,7 +1344,7 @@ async fn a_self_checked_read_of_chunks_known_present_reads_no_record() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_held_read_of_a_corrupt_chunk_declines_and_clears_nothing() {
+async fn a_held_read_that_finds_a_corrupt_chunk_declines_and_clears_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let o = object(54, 4 * K);
     let data = pattern(4 * K as usize, 54);
@@ -1223,13 +1358,59 @@ async fn a_held_read_of_a_corrupt_chunk_declines_and_clears_nothing() {
     let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
     std::os::unix::fs::FileExt::write_all_at(&file, &[0xff ^ data[5]], 5).unwrap();
     let mut buf = vec![0u8; K as usize];
+    let corrupt = broker.stats().cache_corrupt_chunks;
     assert!(!broker.read_held(&o, 0, &mut buf, ReadKind::Guest).unwrap());
+    // Clearing the record writes the file, which may wait: the held read leaves it.
     assert!(counting.inner.records(&o, 0..1).unwrap()[0].is_present());
+    assert_eq!(broker.stats().cache_corrupt_chunks, corrupt);
     // The read that may wait clears and fetches it again.
+    let fetched = fake.requests().len();
     let got = read(&broker, &o, 0, K as usize, ReadKind::Guest)
         .await
         .unwrap();
     assert_eq!(got, &data[..K as usize]);
+    assert_eq!(broker.stats().cache_corrupt_chunks, corrupt + 1);
+    assert!(
+        fake.requests().len() > fetched,
+        "the chunk is fetched again"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_held_read_of_an_entry_not_open_declines_and_opens_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let o = object(56, 4 * K);
+    let data = pattern(4 * K as usize, 56);
+    let fake = Arc::new(Fake::new(&[(o, &data)]));
+    {
+        // An earlier process cached the object.
+        let (broker, _) = counting_broker(&dir, &fake, Vec::new());
+        read(&broker, &o, 0, 4 * K as usize, ReadKind::Guest)
+            .await
+            .unwrap();
+        settle(&broker, &o).await;
+    }
+    let fetched = fake.requests().len();
+    let (broker, counting) = counting_broker(&dir, &fake, Vec::new());
+    let opened = || counting.inner.counters().opened.load(Ordering::Relaxed);
+    assert_eq!(opened(), 0);
+    let mut buf = vec![0u8; K as usize];
+    assert!(!broker.read_held(&o, K, &mut buf, ReadKind::Guest).unwrap());
+    assert_eq!(opened(), 0, "a held read opens no entry");
+    // The read that may wait opens it, and the cache serves it.
+    let got = read(&broker, &o, K, K as usize, ReadKind::Guest)
+        .await
+        .unwrap();
+    assert_eq!(got, &data[K as usize..2 * K as usize]);
+    assert_eq!(opened(), 1);
+    assert_eq!(fake.requests().len(), fetched, "nothing is fetched");
+    // Open now, the held read answers.
+    assert!(
+        broker
+            .read_held(&o, 2 * K, &mut buf, ReadKind::Guest)
+            .unwrap()
+    );
+    assert_eq!(buf, &data[2 * K as usize..3 * K as usize]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

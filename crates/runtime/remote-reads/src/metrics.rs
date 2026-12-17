@@ -5,10 +5,13 @@
 //! Each family is sharded over 64 copies and keeps its three kinds' series in one shard's padded
 //! line: a count is the same one relaxed add as before, and no lock.
 
-use agentrun_metrics::{Collection, Counter, LabelSet, ShardedCounter};
+use std::time::Duration;
+
+use agentrun_metrics::{Collection, Counter, Gauge, LabelSet, ShardedCounter};
 
 use crate::broker::ReadStatsSnapshot;
 use crate::object::BrokerKind;
+use crate::scheduler::{FloorChange, RequestClass};
 
 /// The copies each family keeps.
 const SHARDS: usize = 64;
@@ -38,6 +41,52 @@ impl From<BrokerKind> for ReadsKind {
             BrokerKind::Fill => ReadsKind::Fill,
         }
     }
+}
+
+/// A background class, as its floor is named.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
+#[label(name = "class")]
+pub(crate) enum FloorClass {
+    Startup,
+    Fill,
+    Publish,
+}
+
+/// Why the startup floor moved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
+#[label(name = "why")]
+pub(crate) enum FloorWhy {
+    /// The origin showed no queue: it has room for more.
+    Raise,
+    /// Requests queued at the origin.
+    Cut,
+}
+
+/// A quantile of the busiest origin's recent times to a first byte.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
+#[label(name = "quantile")]
+pub(crate) enum FirstByteQuantile {
+    /// The p10: the startup floor's measure of an origin with no queue.
+    #[label(value = "0.1")]
+    P10,
+    /// The p50: the startup floor's measure of a queue at the origin.
+    #[label(value = "0.5")]
+    P50,
+    /// The p95: the tail.
+    #[label(value = "0.95")]
+    P95,
+}
+
+/// Whether the fetch that made a response buffer has ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
+#[label(name = "ended")]
+pub(crate) enum BufferEnded {
+    /// Its fetch still runs.
+    #[label(value = "false")]
+    No,
+    /// Its fetch ended: the buffer outlives it, waiting for the run's cache write or a reader.
+    #[label(value = "true")]
+    Yes,
 }
 
 /// A count a broker keeps of its reads.
@@ -103,8 +152,39 @@ pub struct EngineMetrics {
     readaheads_total: Family,
     /// Chunks a reader withdrew.
     withdrawals_total: Family,
+    /// Source requests in flight, by class; demand counts those outside the ceiling too.
+    pub(crate) scheduler_in_flight: Gauge<RequestClass, { RequestClass::CARDINALITY }>,
+    /// Source requests waiting for a place, by class.
+    pub(crate) scheduler_waiting: Gauge<RequestClass, { RequestClass::CARDINALITY }>,
+    /// Source requests given a place, by class.
+    pub(crate) scheduler_started_total: Counter<RequestClass, { RequestClass::CARDINALITY }>,
+    /// Background requests promoted to demand because a guest came to wait on them.
+    pub(crate) scheduler_promoted_total: Counter,
+    /// Source requests that waited for a place.
+    pub(crate) scheduler_queued_total: Counter,
+    /// The background requests the startup, fill and publish classes share in flight.
+    pub(crate) scheduler_budget: Gauge,
+    /// The guest-blocking requests in flight under the ceiling.
+    pub(crate) scheduler_demand_ceiling: Gauge,
+    /// The window budget: the bytes doubled windows and windows ahead share on the wire.
+    pub(crate) scheduler_window_budget_bytes: Gauge,
+    /// The floor of each background class: the places it may always take, budget permitting.
+    pub(crate) scheduler_floor: Gauge<FloorClass, { FloorClass::CARDINALITY }>,
+    /// Moves of the startup floor, by why: `raise` (no queue at the origin, so it has room) or
+    /// `cut` (requests queued at the origin).
+    pub(crate) scheduler_floor_changes_total: Counter<FloorWhy, { FloorWhy::CARDINALITY }>,
     /// Startup requests held at their floor, with budget left, because a guest was reading.
     scheduler_startup_floor_holds_total: Counter,
+    /// The busiest origin's recent times to a first byte, by quantile, as the startup floor read
+    /// them at its last tick; 0 until the origin has the samples a quantile needs.
+    pub(crate) origin_first_byte_seconds:
+        Gauge<FirstByteQuantile, { FirstByteQuantile::CARDINALITY }>,
+    /// Response buffers fetches keep: the parts of responses a flight holds until its run is
+    /// written and its last reader lets it go.
+    pub(crate) fetch_response_buffers: Gauge,
+    /// The bytes those buffers keep, by whether the fetch that made them has ended (`true`: the
+    /// buffers outlive their requests).
+    pub(crate) fetch_response_buffer_bytes: Gauge<BufferEnded, { BufferEnded::CARDINALITY }>,
 }
 
 impl std::fmt::Debug for EngineMetrics {
@@ -156,6 +236,133 @@ impl EngineMetrics {
         self.scheduler_startup_floor_holds_total.value()
     }
 
+    /// Records a class's requests in flight and waiting.
+    pub(crate) fn places(&self, class: RequestClass, in_flight: usize, waiting: usize) {
+        self.scheduler_in_flight.with(class).set(gauge(in_flight));
+        self.scheduler_waiting.with(class).set(gauge(waiting));
+    }
+
+    /// Records the startup, fill and publish floors.
+    pub(crate) fn floors(&self, floors: [usize; 3]) {
+        let [startup, fill, publish] = floors;
+        self.scheduler_floor
+            .with(FloorClass::Startup)
+            .set(gauge(startup));
+        self.scheduler_floor.with(FloorClass::Fill).set(gauge(fill));
+        self.scheduler_floor
+            .with(FloorClass::Publish)
+            .set(gauge(publish));
+    }
+
+    /// Counts a move of the startup floor.
+    pub(crate) fn floor_changed(&self, change: FloorChange) {
+        let why = match change {
+            FloorChange::Raise { .. } => FloorWhy::Raise,
+            FloorChange::Cut { .. } => FloorWhy::Cut,
+        };
+        self.scheduler_floor_changes_total.with(why).inc();
+    }
+
+    /// Moves of the startup floor since the process started: raises, then cuts.
+    pub fn floor_changes(&self) -> (u64, u64) {
+        (
+            self.scheduler_floor_changes_total.get(FloorWhy::Raise),
+            self.scheduler_floor_changes_total.get(FloorWhy::Cut),
+        )
+    }
+
+    /// Counts a request of `class` given a place.
+    pub(crate) fn started(&self, class: RequestClass) {
+        self.scheduler_started_total.with(class).inc();
+    }
+
+    /// Counts a promotion.
+    pub(crate) fn promoted(&self) {
+        self.scheduler_promoted_total.inc();
+    }
+
+    /// Counts a request that waited for a place.
+    pub(crate) fn queued(&self) {
+        self.scheduler_queued_total.inc();
+    }
+
+    /// Records the background budget and the demand ceiling.
+    pub(crate) fn scheduler_bounds(&self, budget: usize, ceiling: usize) {
+        self.scheduler_budget.set(gauge(budget));
+        self.scheduler_demand_ceiling.set(gauge(ceiling));
+    }
+
+    /// Records the window budget.
+    pub(crate) fn window_budget(&self, bytes: u64) {
+        self.scheduler_window_budget_bytes.set(raw(bytes));
+    }
+
+    /// Records the origin's times to a first byte as the startup floor read them; a quantile the
+    /// origin cannot answer yet is 0.
+    pub(crate) fn first_byte_times(
+        &self,
+        p10: Option<Duration>,
+        p50: Option<Duration>,
+        p95: Option<Duration>,
+    ) {
+        for (quantile, time) in [
+            (FirstByteQuantile::P10, p10),
+            (FirstByteQuantile::P50, p50),
+            (FirstByteQuantile::P95, p95),
+        ] {
+            self.origin_first_byte_seconds
+                .with(quantile)
+                .set_duration(time.unwrap_or_default());
+        }
+    }
+
+    /// Counts a response buffer of `bytes` a running fetch keeps.
+    pub(crate) fn response_buffer_kept(&self, bytes: u64) {
+        self.fetch_response_buffers.inc();
+        self.fetch_response_buffer_bytes
+            .with(BufferEnded::No)
+            .add(raw(bytes));
+    }
+
+    /// Moves `bytes` of a fetch's buffers to those that outlive their fetch, as it ends.
+    pub(crate) fn response_buffers_ended(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        self.fetch_response_buffer_bytes
+            .with(BufferEnded::No)
+            .add(-raw(bytes));
+        self.fetch_response_buffer_bytes
+            .with(BufferEnded::Yes)
+            .add(raw(bytes));
+    }
+
+    /// Lets `count` buffers of `bytes` go, of a fetch that `ended` or not.
+    pub(crate) fn response_buffers_dropped(&self, count: usize, bytes: u64, ended: bool) {
+        if count == 0 && bytes == 0 {
+            return;
+        }
+        let ended = if ended {
+            BufferEnded::Yes
+        } else {
+            BufferEnded::No
+        };
+        self.fetch_response_buffers.add(-gauge(count));
+        self.fetch_response_buffer_bytes
+            .with(ended)
+            .add(-raw(bytes));
+    }
+
+    /// The response buffers fetches keep now: how many, the bytes of those whose fetch runs and
+    /// the bytes of those that outlive their fetch.
+    pub fn response_buffers(&self) -> (i64, i64, i64) {
+        (
+            self.fetch_response_buffers.value(),
+            self.fetch_response_buffer_bytes.get(BufferEnded::No),
+            self.fetch_response_buffer_bytes.get(BufferEnded::Yes),
+        )
+    }
+
     /// The counts of `kind`'s brokers since the process started.
     pub fn reads_of(&self, kind: ReadsKind) -> ReadStatsSnapshot {
         let get = |read: Read| self.family(read).get(kind);
@@ -187,6 +394,16 @@ impl EngineMetrics {
             .map(|kind| self.reads_of(*kind))
             .fold(ReadStatsSnapshot::default(), |sum, part| sum.plus(&part))
     }
+}
+
+/// A count as a gauge's value.
+fn gauge(value: usize) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+/// Bytes as a gauge's value.
+fn raw(bytes: u64) -> i64 {
+    i64::try_from(bytes).unwrap_or(i64::MAX)
 }
 
 #[cfg(test)]

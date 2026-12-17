@@ -258,7 +258,8 @@ impl PrefaultPool {
     }
 
     /// Hands in a read of `range` of `device`; `done` gets its result on the thread that made
-    /// it.
+    /// it. A thread starts for every read queued past the idle threads, up to the bound; where
+    /// no thread runs and none can start, the read runs on the caller's thread.
     pub fn submit(
         self: &Arc<Self>,
         device: Arc<File>,
@@ -272,11 +273,12 @@ impl PrefaultPool {
             done: Box::new(done),
         });
         if state.idle > 0 {
-            drop(state);
             self.ready.notify_one();
-            return;
         }
-        if state.threads >= self.bound {
+        // An idle thread woken counts as idle until it runs again: a read queued past the idle
+        // threads gets a thread of its own rather than waiting behind one.
+        let queued = u32::try_from(state.jobs.len()).unwrap_or(u32::MAX);
+        if queued <= state.idle || state.threads >= self.bound {
             return;
         }
         state.threads += 1;
@@ -287,18 +289,22 @@ impl PrefaultPool {
         if std::thread::Builder::new()
             .name(name)
             .spawn(move || pool.serve())
-            .is_err()
+            .is_ok()
         {
-            let mut state = self.state.lock();
-            state.threads -= 1;
-            // With no thread at all, nothing would ever make the read: it fails now.
-            if state.threads == 0 {
-                let jobs: Vec<PoolJob> = state.jobs.drain(..).collect();
-                drop(state);
-                for job in jobs {
-                    (job.done)(Err(io::Error::other("no prefault thread could start")));
-                }
-            }
+            return;
+        }
+        let mut state = self.state.lock();
+        state.threads -= 1;
+        if state.threads > 0 {
+            return;
+        }
+        // No thread runs what is queued and none could start: this one does.
+        let jobs: Vec<PoolJob> = state.jobs.drain(..).collect();
+        drop(state);
+        let mut buffer = Vec::new();
+        for job in jobs {
+            let read = read_into(&job.device, job.range, &mut buffer);
+            (job.done)(read);
         }
     }
 

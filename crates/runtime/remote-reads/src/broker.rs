@@ -305,6 +305,9 @@ impl ReadStats {
 
     /// Adds `n` to the broker's `read` and to its kind's family.
     pub(crate) fn count(&self, read: Read, n: u64) {
+        if n == 0 {
+            return;
+        }
         self.counter(read).fetch_add(n, Ordering::Relaxed);
         if let Some((kind, metrics)) = self.family {
             metrics.add(read, kind, n);
@@ -643,6 +646,18 @@ impl RangeBroker {
         }
     }
 
+    /// Counts a whole copy of an object's entry made beside the broker (a fill's): `good`
+    /// chunks taken from the cache, and `corrupt` ones that failed their record, in the
+    /// broker's counts and its kind's family.
+    pub fn count_whole_copy(&self, good: u64, corrupt: u64) {
+        if good > 0 {
+            self.inner.stats.count(Read::CacheHitChunks, good);
+        }
+        if corrupt > 0 {
+            self.inner.stats.count(Read::CacheCorruptChunks, corrupt);
+        }
+    }
+
     /// Withdraws chunks whose bytes failed their format's check: a flight whose write has not
     /// begun leaves the table and its run is never written; one whose write runs is waited for;
     /// the chunks are cleared from the cache before and after that wait.
@@ -743,7 +758,7 @@ impl BrokerInner {
             }
         }
         let span = object.chunk_span(offset, length);
-        if self.read_known(object, offset, buf, span.clone()) {
+        if self.read_known(object, offset, buf, span.clone(), false) {
             if kind.is_guest() {
                 self.check_trigger(object, offset);
             }
@@ -765,28 +780,40 @@ impl BrokerInner {
         Ok(Some(lacks))
     }
 
-    /// Reads a self-checked object's bytes whose chunks the cache knows present: one read of
-    /// the extent, no record read, no checksum. Answers whether it did.
+    /// Reads a self-checked object's bytes whose chunks the cache knows present: one lookup,
+    /// one read of the extent, no record read, no checksum; without waiting on the disk where
+    /// `now`. Answers whether it did.
     fn read_known(
         &self,
         object: &ObjectRef,
         offset: u64,
         buf: &mut [u8],
         span: Range<u64>,
+        now: bool,
     ) -> bool {
         let Some(cache) = &self.cache else {
             return false;
         };
-        if !object.self_checked || !cache.known_present(object, span.clone()) {
+        if !object.self_checked {
             return false;
         }
-        if cache.read(object, offset, buf).is_err() {
-            self.stats.count(Read::CacheReadErrors, 1);
-            return false;
+        let read = if now {
+            cache.read_known_now(object, offset, buf)
+        } else {
+            cache.read_known(object, offset, buf)
+        };
+        match read {
+            Ok(true) => {
+                self.stats
+                    .count(Read::CacheHitChunks, span.end - span.start);
+                true
+            }
+            Ok(false) => false,
+            Err(_) => {
+                self.stats.count(Read::CacheReadErrors, 1);
+                false
+            }
         }
-        self.stats
-            .count(Read::CacheHitChunks, span.end - span.start);
-        true
     }
 
     /// Whether every byte of the read is held locally now. Reads no byte, counts nothing.
@@ -838,9 +865,11 @@ impl BrokerInner {
         if length == 0 {
             return Ok(true);
         }
+        // Only files and entries open now, read without waiting: nothing here opens a file or
+        // waits on the disk.
         for complete in &self.complete {
             let found = complete
-                .read(object, offset, buf)
+                .read_now(object, offset, buf)
                 .with_context(|_| LocalSnafu {
                     object: object.name.to_string(),
                 })?;
@@ -851,7 +880,7 @@ impl BrokerInner {
             }
         }
         let span = object.chunk_span(offset, length);
-        let answered = self.read_known(object, offset, buf, span.clone())
+        let answered = self.read_known(object, offset, buf, span.clone(), true)
             || self.read_recorded(object, offset, buf, span);
         if answered {
             self.stats.count(Read::FaultedBytes, length);
@@ -862,8 +891,9 @@ impl BrokerInner {
         Ok(answered)
     }
 
-    /// Answers a read whose every chunk the cache records present, checking each; declines,
-    /// clearing nothing, when one is absent or fails its check.
+    /// Answers a read whose every chunk the cache records present, checking each, from an entry
+    /// open now and without waiting on the disk; declines, clearing nothing, when the entry is
+    /// not open, a read would wait, or a chunk is absent or fails its check.
     fn read_recorded(
         &self,
         object: &ObjectRef,
@@ -874,26 +904,35 @@ impl BrokerInner {
         let Some(cache) = &self.cache else {
             return false;
         };
-        let Ok(records) = cache.records(object, span.clone()) else {
-            self.stats.count(Read::CacheReadErrors, 1);
-            return false;
+        let records = match cache.records_now(object, span.clone()) {
+            Ok(Some(records)) => records,
+            Ok(None) => return false,
+            Err(_) => {
+                self.stats.count(Read::CacheReadErrors, 1);
+                return false;
+            }
         };
         if !records.iter().all(ChunkRecord::is_present) {
             return false;
         }
+        let read = |at: u64, into: &mut [u8]| match cache.read_now(object, at, into) {
+            Ok(read) => read,
+            Err(_) => {
+                self.stats.count(Read::CacheReadErrors, 1);
+                false
+            }
+        };
         if records
             .iter()
             .all(|r| matches!(r, ChunkRecord::FormatChecked))
         {
-            if cache.read(object, offset, buf).is_err() {
-                self.stats.count(Read::CacheReadErrors, 1);
+            if !read(offset, buf) {
                 return false;
             }
         } else {
             let (run_start, run_len) = object.byte_span(&span);
             let mut scratch = Encoded::with_len(run_len as usize);
-            if cache.read(object, run_start, &mut scratch).is_err() {
-                self.stats.count(Read::CacheReadErrors, 1);
+            if !read(run_start, &mut scratch) {
                 return false;
             }
             for (chunk, record) in span.clone().zip(&records) {

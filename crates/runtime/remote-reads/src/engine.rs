@@ -115,6 +115,7 @@ impl fmt::Debug for Engine {
 impl Engine {
     /// An engine with `settings`.
     pub fn new(settings: EngineSettings) -> Arc<Self> {
+        crate::metrics::METRICS.window_budget(settings.window_budget);
         Arc::new(Engine {
             settings,
             scheduler: RequestScheduler::new(settings.scheduler),

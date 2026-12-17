@@ -212,6 +212,7 @@ fn a_memory_chain_reads_its_bitmaps_and_indexes_in_one_ask() {
                 .map(|object| read_whole(&LocalObject::over(Arc::clone(&dirs), *object)))
                 .collect()
         },
+        |object| object,
         |object| LocalObject::over(Arc::clone(&dirs), object),
     )
     .unwrap();
@@ -222,7 +223,194 @@ fn a_memory_chain_reads_its_bitmaps_and_indexes_in_one_ask() {
     let short = super::open_memory_with(
         &chain.text,
         |objects| Ok(objects.iter().map(|_| Vec::new()).collect()),
+        |object| object,
         |object| LocalObject::over(Arc::clone(&dirs), object),
     );
     assert!(short.is_err());
+}
+
+#[test]
+fn a_chain_s_data_objects_are_named_under_their_granted_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = memory_chain(16);
+    chain.write_to(dir.path());
+    let dirs = Arc::new(vec![CompleteDirectory::new(dir.path(), Naming::Name)]);
+    // The base's data is granted a copy; the top's is not.
+    let copies = vec![(chain.data[0], crate::testkit::copy())];
+    let made = parking_lot::Mutex::new(Vec::new());
+    let opened = super::open_memory_with(
+        &chain.text,
+        |objects| {
+            objects
+                .iter()
+                .map(|object| read_whole(&LocalObject::over(Arc::clone(&dirs), *object)))
+                .collect()
+        },
+        |object| crate::driver::granted(object, &copies),
+        |object| {
+            made.lock().push(object);
+            LocalObject::over(Arc::clone(&dirs), object)
+        },
+    )
+    .unwrap();
+    let named: Vec<ObjectRef> = opened
+        .readers
+        .iter()
+        .map(|(fetch, _)| *fetch.object().unwrap())
+        .collect();
+    assert_eq!(named[0].name, chain.data[0]);
+    assert_eq!(named[0].copy, Some(crate::testkit::copy()));
+    assert_eq!(named[1].name, chain.data[1]);
+    assert_eq!(
+        named[1].copy, None,
+        "an object no grant names keeps no copy"
+    );
+    assert_eq!(
+        *made.lock(),
+        named,
+        "each source is made of the object as it was named"
+    );
+}
+
+/// An origin that answers only while its gate is open.
+#[derive(Debug)]
+struct Gated {
+    inner: Arc<crate::testkit::MemorySource>,
+    open: tokio::sync::watch::Receiver<bool>,
+}
+
+impl agentrun_remote_reads::RemoteSource for Gated {
+    fn kind(&self) -> agentrun_remote_reads::SourceKind {
+        agentrun_remote_reads::SourceKind::ObjectStorage
+    }
+
+    fn fetch(
+        &self,
+        request: agentrun_remote_reads::FetchRequest,
+    ) -> agentrun_remote_reads::BoxFuture<
+        '_,
+        std::result::Result<
+            Box<dyn agentrun_remote_reads::SourceBody>,
+            agentrun_remote_reads::SourceFailure,
+        >,
+    > {
+        let mut open = self.open.clone();
+        Box::pin(async move {
+            let _ = open.wait_for(|open| *open).await;
+            agentrun_remote_reads::RemoteSource::fetch(self.inner.as_ref(), request).await
+        })
+    }
+}
+
+#[test]
+fn a_chain_read_that_waits_holds_no_pool_thread() {
+    use agentrun_remote_reads::{
+        BrokerConfig, BrokerKind, BrokerSettings, ByteRoom, ChunkStore, Engine, EngineSettings,
+        RangeBroker, ReadKind, RemoteSource, SparseCache,
+    };
+    use agentrun_ublk::{BlockBacking, Detached, Handed};
+
+    let serving = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    // The device reads' runtime: one worker, which a read that blocked would take whole.
+    let reads = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    // A base of 4 MiB of data whose every 4 KiB block names itself: the reads below lie far
+    // from the layer file's head and index, which the chain's open reads.
+    let mut data = vec![0u8; 4 << 20];
+    for (index, block) in data.chunks_mut(4096).enumerate() {
+        block.fill((index % 251) as u8 + 1);
+    }
+    let mut lower = agentrun_layer_codec::LayerEncoder::new(Vec::new(), 8 << 20).unwrap();
+    lower.data(0, &data).unwrap();
+    let lower = lower.finish().unwrap().0;
+    let (text, objects) = crate::testkit::disk_chain_of(8 << 20, vec![lower], &[]);
+    let object = ObjectRef::new(objects[0].0, objects[0].1.len() as u64);
+    let (gate, gated) = tokio::sync::watch::channel(true);
+    let origin = Arc::new(Gated {
+        inner: crate::testkit::MemorySource::with(objects),
+        open: gated,
+    });
+    let cache: Arc<dyn ChunkStore> =
+        Arc::new(SparseCache::new(&dir.path().join("sparse")).unwrap());
+    let broker = {
+        let _entered = serving.enter();
+        RangeBroker::new(
+            Engine::new(EngineSettings::default()),
+            BrokerConfig {
+                // No read-ahead: the open's reads hold the layer's head and index alone.
+                settings: BrokerSettings {
+                    kind: BrokerKind::Disk,
+                    readahead: false,
+                    ..BrokerSettings::default()
+                },
+                complete: Vec::new(),
+                cache: Some(cache),
+                sources: vec![origin as Arc<dyn RemoteSource>],
+                peers: None,
+            },
+            serving.handle().clone(),
+        )
+        .unwrap()
+    };
+    let (_, reader) = super::open_disk_kept_with(
+        &text,
+        None,
+        |wanted| crate::driver::read_granted_at_once(&broker, &[], wanted),
+        |object| broker.byte_source(object, ReadKind::Guest),
+    )
+    .unwrap();
+    // From here the origin answers nothing until the gate opens.
+    gate.send(false).unwrap();
+    let backing = super::ChainBacking::waiting(
+        reader,
+        super::WaitingReads {
+            broker: broker.clone(),
+            objects: vec![object],
+            runtime: reads.handle().clone(),
+            room: ByteRoom::new(256 << 20),
+            blocking: serving.handle().clone(),
+            kind: crate::metrics::WaitingKind::Disk,
+        },
+    );
+    let (answered, answers) = std::sync::mpsc::channel();
+    for index in 0..100u64 {
+        let offset = (2 << 20) + index * 4096;
+        let answered = answered.clone();
+        let done = Detached::new(move |buf, read| {
+            let _ = answered.send((offset, buf, read.is_ok()));
+        });
+        assert!(
+            matches!(backing.read_detached(offset, 4096, done), Handed::Started),
+            "a read that lacks its bytes is started at {offset}"
+        );
+    }
+    // The device reads' one worker still runs a task: no read holds it.
+    let (probed, probe) = std::sync::mpsc::channel();
+    reads.spawn(async move {
+        let _ = probed.send(());
+    });
+    probe
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("the worker runs a task while 100 reads wait");
+    assert!(
+        answers.try_recv().is_err(),
+        "no read is answered while the origin answers nothing"
+    );
+    gate.send(true).unwrap();
+    for _ in 0..100 {
+        let (offset, buf, read) = answers
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("every read is answered once the gate opens");
+        assert!(read, "the read at {offset} failed");
+        let at = offset as usize;
+        assert!(buf == data[at..at + 4096], "the read at {offset}");
+    }
 }

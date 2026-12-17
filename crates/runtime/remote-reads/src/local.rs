@@ -27,6 +27,14 @@ pub trait CompleteObjects: Send + Sync + fmt::Debug {
     /// not.
     fn read(&self, object: &ObjectRef, offset: u64, buf: &mut [u8]) -> io::Result<bool>;
 
+    /// [`CompleteObjects::read`] from a thread that may not wait: only a file open now, read
+    /// without waiting on the disk. `false` where the store does not hold `object`, where its
+    /// file is not open, or where the read would wait. The default reads nothing.
+    fn read_now(&self, object: &ObjectRef, offset: u64, buf: &mut [u8]) -> io::Result<bool> {
+        let _ = (object, offset, buf);
+        Ok(false)
+    }
+
     /// Whether the store holds `object` whole: no byte is read.
     fn holds(&self, object: &ObjectRef) -> bool {
         let _ = object;
@@ -148,8 +156,35 @@ impl CompleteObjects for CompleteDirectory {
         Ok(true)
     }
 
+    fn read_now(&self, object: &ObjectRef, offset: u64, buf: &mut [u8]) -> io::Result<bool> {
+        let key = (object.name, object.size, object.copy);
+        let file = match self
+            .open
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+        {
+            Some(Slot::Open(file)) => Arc::clone(file),
+            _ => return Ok(false),
+        };
+        read_file_now(&file, offset, buf)
+    }
+
     fn holds(&self, object: &ObjectRef) -> bool {
         self.file(object).is_ok_and(|file| file.is_some())
+    }
+}
+
+/// Fills `buf` from `offset` of `file` without waiting on the disk: `false` where it would. A
+/// platform with no such read reads plainly: none of its threads serves a guest's device.
+fn read_file_now(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        crate::nowait::read_exact_nowait(file, offset, buf)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        file.read_exact_at(buf, offset).map(|()| true)
     }
 }
 

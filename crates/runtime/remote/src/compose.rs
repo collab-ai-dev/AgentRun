@@ -77,6 +77,9 @@ pub struct Composition {
     /// The device reads' runtime, where a memory device's reads that must fetch run; none
     /// leaves them on the runtime that composes the process.
     pub device_reads: Option<Handle>,
+    /// The background runtime, where the startup floor follows the origin; none leaves it on
+    /// the runtime that starts the process.
+    pub background: Option<Handle>,
 }
 
 /// Where the peer provider reads what this node holds: objects in the hydration store and the
@@ -211,12 +214,19 @@ pub async fn compose<P: DevicePlane + 'static>(
         .iter()
         .map(|origin| Arc::new(OriginSource::new(origin.clone())) as Arc<dyn RemoteSource>)
         .collect();
-    // The startup floor follows the origin's first-byte times, where the node file says so.
+    // The startup floor follows the first-byte times of an origin that keeps them, where the
+    // node file says so, on the background runtime.
     let floor = sources
-        .first()
+        .iter()
+        .find(|source| source.first_byte_times().is_some())
         .filter(|_| settings.floor_follows)
         .map(|origin| {
-            crate::floor::FloorFollow::of(Arc::clone(origin), engine.scheduler().clone())
+            let follow =
+                crate::floor::FloorFollow::of(Arc::clone(origin), engine.scheduler().clone());
+            match &composition.background {
+                Some(background) => follow.on(background.clone()),
+                None => follow,
+            }
         });
     let published = composition.artifact_root.join(PUBLISHED_DIR);
     let store = PublicationStore::open(&published).context(PublicationSnafu)?;

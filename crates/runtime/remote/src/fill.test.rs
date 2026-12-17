@@ -3,7 +3,10 @@ use std::sync::Arc;
 use agentrun_remote_reads::{ChunkStore, Engine, EngineSettings, RemoteSource, SparseCache};
 use tokio::runtime::Handle;
 
-use super::{FillSettings, FillSources, FillTarget, Fills, STAGING_DIR, StoreDirs};
+use super::{
+    CHUNK, Copied, FillSettings, FillSources, FillTarget, Fills, ObjectRef, RequestClass,
+    STAGING_DIR, StoreDirs, copy_whole,
+};
 use crate::records::RecordVersion;
 use crate::records::backing::LogicalExtent;
 use crate::records::jobs::{Fate, HydrationJob, JobKind, JobObject};
@@ -404,4 +407,107 @@ async fn a_held_entry_is_copied_whole_and_a_chunk_that_fails_is_fetched_again() 
     assert_eq!(fill("rootfs-whole-3").await, Fate::Filled);
     assert_eq!(std::fs::read(&stored).unwrap(), bytes);
     assert!(source.fetches.load(std::sync::atomic::Ordering::SeqCst) > fetched);
+}
+
+/// The fill's sparse cache and a broker of the Fill class over it.
+fn cache_and_broker(fills: &Fills) -> (Arc<dyn ChunkStore>, agentrun_remote_reads::RangeBroker) {
+    let cache = fills.sources.cache.clone().unwrap();
+    (cache, fills.broker(RequestClass::Fill).unwrap())
+}
+
+/// Turns the first byte of each of `chunks` in `name`'s cache entry under `root`.
+fn corrupt_chunks(root: &std::path::Path, bytes: &[u8], chunks: &[u64]) {
+    let entry = SparseCache::new(&root.join("sparse"))
+        .unwrap()
+        .entry_dir(&content(bytes));
+    let data = std::fs::OpenOptions::new()
+        .write(true)
+        .open(entry.join("data"))
+        .unwrap();
+    for &chunk in chunks {
+        let at = chunk * CHUNK;
+        std::os::unix::fs::FileExt::write_all_at(&data, &[bytes[at as usize] ^ 0xff], at).unwrap();
+    }
+}
+
+fn read_all(file: &std::fs::File, len: usize) -> Vec<u8> {
+    let mut back = vec![0u8; len];
+    std::os::unix::fs::FileExt::read_exact_at(file, &mut back, 0).unwrap();
+    back
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_whole_copy_with_corrupt_chunks_counts_and_withdraws_them_all() {
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = payload((3 << 20) + 4321, 9);
+    let source = MemorySource::with([(content(&bytes), bytes.clone())]);
+    let fills = fills(dir.path(), Arc::clone(&source), false);
+    let (cache, broker) = cache_and_broker(&fills);
+    let object = ObjectRef::new(content(&bytes), bytes.len() as u64);
+    let chunks = object.chunks();
+    let stop = tokio_util::sync::CancellationToken::new();
+    let file = tempfile::tempfile().unwrap();
+
+    // Gathered into the cache, the entry is copied whole: each of its chunks a hit.
+    let copied = copy_whole(&broker, Some(&cache), &object, &file, false, &stop).await;
+    assert!(matches!(copied, Copied::Whole(None)));
+    assert_eq!(broker.stats().cache_hit_chunks, chunks);
+
+    // Chunks 1 and 3 turn bad on the disk: one copy finds, counts and withdraws both.
+    corrupt_chunks(dir.path(), &bytes, &[1, 3]);
+    let copied = copy_whole(&broker, Some(&cache), &object, &file, false, &stop).await;
+    assert!(matches!(copied, Copied::Spoiled));
+    let stats = broker.stats();
+    assert_eq!(stats.cache_corrupt_chunks, 2);
+    assert_eq!(stats.withdrawals, 2, "one withdrawal a run of bad chunks");
+    assert_eq!(stats.cache_hit_chunks, chunks, "a spoiled copy is no hit");
+    let fetched = source.fetches.load(std::sync::atomic::Ordering::SeqCst);
+
+    // The next copy fetches both again and copies the entry whole.
+    let copied = copy_whole(&broker, Some(&cache), &object, &file, false, &stop).await;
+    assert!(matches!(copied, Copied::Whole(None)));
+    assert_eq!(read_all(&file, bytes.len()), bytes);
+    assert!(source.fetches.load(std::sync::atomic::Ordering::SeqCst) > fetched);
+    let stats = broker.stats();
+    assert_eq!(stats.cache_corrupt_chunks, 2);
+    assert_eq!(stats.cache_hit_chunks, 2 * chunks);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fill_takes_the_extents_the_sparse_cache_holds_and_fetches_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = payload((3 << 20) + 4321, 11);
+    let source = MemorySource::with([(content(&bytes), bytes.clone())]);
+    let fills = fills(dir.path(), Arc::clone(&source), true);
+    let (cache, broker) = cache_and_broker(&fills);
+    let object = ObjectRef::new(content(&bytes), bytes.len() as u64);
+    let stop = tokio_util::sync::CancellationToken::new();
+
+    // A restore read two extents of the object into the cache.
+    for offset in [0, 1 << 20] {
+        broker
+            .warm_as(
+                &object,
+                offset,
+                256 << 10,
+                agentrun_remote_reads::ReadKind::Fill,
+            )
+            .await
+            .unwrap();
+    }
+    let held = broker.stats().fetched_bytes;
+    assert!(held >= 512 << 10);
+
+    // The fill fetches only what the cache lacks, then copies the entry whole, its digest
+    // taken over the copy.
+    let file = tempfile::tempfile().unwrap();
+    let copied = copy_whole(&broker, Some(&cache), &object, &file, true, &stop).await;
+    assert!(matches!(copied, Copied::Whole(Some(_))));
+    assert_eq!(read_all(&file, bytes.len()), bytes);
+    assert_eq!(
+        broker.stats().fetched_bytes,
+        bytes.len() as u64,
+        "no byte the cache held is fetched again"
+    );
+    assert_eq!(broker.stats().cache_hit_chunks, object.chunks());
 }

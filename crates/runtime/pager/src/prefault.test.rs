@@ -180,6 +180,47 @@ fn the_pool_runs_no_more_threads_than_its_bound_and_they_end_once_idle() {
 }
 
 #[test]
+fn reads_queued_past_the_idle_threads_each_get_a_thread() {
+    let pool = PrefaultPool::new(8, Duration::from_secs(30));
+    let file = device(1 << 20);
+    // One read leaves one thread idle.
+    let (done, first) = std::sync::mpsc::channel();
+    pool.submit(Arc::clone(&file), 0..4096, move |read| {
+        let _ = done.send(read.is_ok());
+    });
+    assert!(first.recv_timeout(Duration::from_secs(5)).unwrap());
+    until("the thread is idle", || pool.state.lock().idle == 1);
+    assert_eq!(pool.threads(), 1);
+    // Four reads that each hold their thread until let go: each gets a thread.
+    let gate = Arc::new((
+        parking_lot::Mutex::new((0u32, false)),
+        parking_lot::Condvar::new(),
+    ));
+    let (done, all) = std::sync::mpsc::channel();
+    for _ in 0..4 {
+        let (gate, done) = (Arc::clone(&gate), done.clone());
+        pool.submit(Arc::clone(&file), 0..4096, move |read| {
+            let (state, opened) = &*gate;
+            let mut state = state.lock();
+            state.0 += 1;
+            opened.notify_all();
+            while !state.1 {
+                opened.wait(&mut state);
+            }
+            drop(state);
+            let _ = done.send(read.is_ok());
+        });
+    }
+    until("four reads are in flight at once", || gate.0.lock().0 == 4);
+    assert_eq!(pool.threads(), 4);
+    gate.0.lock().1 = true;
+    gate.1.notify_all();
+    for _ in 0..4 {
+        assert!(all.recv_timeout(Duration::from_secs(5)).unwrap());
+    }
+}
+
+#[test]
 fn the_prefault_takes_its_reads_in_the_order_they_land_and_the_rest_once_the_fetch_ends() {
     let warms: Vec<crate::fetch::Warm> = (0..4)
         .map(|read| crate::fetch::Warm {

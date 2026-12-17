@@ -17,8 +17,8 @@ use snafu::ResultExt;
 use crate::error::{IoSnafu, NodeMissingSnafu, Result, SettingsSnafu};
 use crate::features::DeviceCapabilities;
 use crate::lifecycle::{
-    Clock, ControlCommands, RecoveryReport, StartReport, TeardownReport, recover_device,
-    start_device, teardown,
+    Clock, ControlCommands, RecoveryReport, StartReport, StartSteps, TeardownReport,
+    recover_device, start_device, teardown,
 };
 use crate::request::BackendSlot;
 use crate::shape::{DiskShape, SECTOR};
@@ -143,17 +143,31 @@ impl ServedDevice {
         disk.validate()?;
         caps.check_serves()?;
         let _start = turns.begin_start();
+        let began = clock.now();
         control
             .set_params(info.dev_id, &disk.parameters())
             .map_err(|errno| command_error("SET_PARAMS", info.dev_id, errno))?;
+        let params = clock.now();
         let mut device = ServedDevice::open(nodes, info, disk, backend)?;
+        let opened = clock.now();
         let pid = std::process::id() as i32;
-        let started = device
-            .arm(rings, caps.clears_admin_to_arm())
-            .and_then(|()| start_device(control, clock, info.dev_id, pid))
-            .and_then(|report| device.check_node().map(|()| report));
+        let armed = device.arm(rings, caps.clears_admin_to_arm());
+        let armed_at = clock.now();
+        let started = armed.and_then(|()| start_device(control, clock, info.dev_id, pid));
+        let started_at = clock.now();
+        let started = started.and_then(|report| device.check_node().map(|()| report));
+        let checked = clock.now();
         match started {
-            Ok(report) => Ok((device, report)),
+            Ok(mut report) => {
+                report.steps = StartSteps {
+                    params: params.saturating_duration_since(began),
+                    open: opened.saturating_duration_since(params),
+                    arm: armed_at.saturating_duration_since(opened),
+                    start: started_at.saturating_duration_since(armed_at),
+                    node: checked.saturating_duration_since(started_at),
+                };
+                Ok((device, report))
+            }
             Err(error) => {
                 let _ = device.take_down_now(control, clock, || Ok(()));
                 Err(error)

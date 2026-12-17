@@ -1,7 +1,10 @@
+use std::time::Duration;
+
 use agentrun_metrics::{Registry, TextEncoder};
 
 use super::{EngineMetrics, Read, ReadsKind};
 use crate::object::BrokerKind;
+use crate::scheduler::{FloorChange, RequestClass};
 
 #[test]
 fn each_broker_kind_names_its_series() {
@@ -50,4 +53,66 @@ fn the_read_families_encode_by_kind() {
         text.contains("agentrun_remote_scheduler_startup_floor_holds_total 1"),
         "{text}"
     );
+}
+
+#[test]
+fn the_scheduler_families_encode_by_class_and_why() {
+    static METRICS: EngineMetrics = EngineMetrics::new();
+    static REGISTRY: Registry = Registry::new();
+    REGISTRY.register_collection(&METRICS);
+    METRICS.places(RequestClass::Startup, 3, 2);
+    METRICS.floors([8, 1, 1]);
+    METRICS.started(RequestClass::Demand);
+    METRICS.floor_changed(FloorChange::Cut { from: 8, to: 4 });
+    METRICS.scheduler_bounds(128, 1024);
+    METRICS.window_budget(512 << 20);
+    let text = TextEncoder::encode_to_string(&REGISTRY);
+    for sample in [
+        "agentrun_remote_scheduler_in_flight{class=\"startup\"} 3",
+        "agentrun_remote_scheduler_waiting{class=\"startup\"} 2",
+        "agentrun_remote_scheduler_waiting{class=\"demand\"} 0",
+        "agentrun_remote_scheduler_started_total{class=\"demand\"} 1",
+        "agentrun_remote_scheduler_floor{class=\"startup\"} 8",
+        "agentrun_remote_scheduler_floor{class=\"publish\"} 1",
+        "agentrun_remote_scheduler_floor_changes_total{why=\"cut\"} 1",
+        "agentrun_remote_scheduler_floor_changes_total{why=\"raise\"} 0",
+        "agentrun_remote_scheduler_budget 128",
+        "agentrun_remote_scheduler_demand_ceiling 1024",
+        "agentrun_remote_scheduler_window_budget_bytes 536870912",
+        "agentrun_remote_scheduler_promoted_total 0",
+        "agentrun_remote_scheduler_queued_total 0",
+    ] {
+        assert!(text.contains(sample), "{sample}: {text}");
+    }
+}
+
+#[test]
+fn the_origin_s_first_byte_times_and_the_response_buffers_encode() {
+    static METRICS: EngineMetrics = EngineMetrics::new();
+    static REGISTRY: Registry = Registry::new();
+    REGISTRY.register_collection(&METRICS);
+    METRICS.first_byte_times(
+        Some(Duration::from_micros(2048)),
+        Some(Duration::from_millis(12)),
+        None,
+    );
+    METRICS.response_buffer_kept(4096);
+    METRICS.response_buffer_kept(1000);
+    METRICS.response_buffers_ended(1000);
+    METRICS.response_buffer_kept(512);
+    assert_eq!(METRICS.response_buffers(), (3, 4608, 1000));
+    let text = TextEncoder::encode_to_string(&REGISTRY);
+    for sample in [
+        "agentrun_remote_origin_first_byte_seconds{quantile=\"0.1\"} 0.002048",
+        "agentrun_remote_origin_first_byte_seconds{quantile=\"0.5\"} 0.012",
+        "agentrun_remote_origin_first_byte_seconds{quantile=\"0.95\"} 0",
+        "agentrun_remote_fetch_response_buffers 3",
+        "agentrun_remote_fetch_response_buffer_bytes{ended=\"false\"} 4608",
+        "agentrun_remote_fetch_response_buffer_bytes{ended=\"true\"} 1000",
+    ] {
+        assert!(text.contains(sample), "{sample}: {text}");
+    }
+    METRICS.response_buffers_dropped(1, 1000, true);
+    METRICS.response_buffers_dropped(2, 4608, false);
+    assert_eq!(METRICS.response_buffers(), (0, 0, 0));
 }

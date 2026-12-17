@@ -4,6 +4,7 @@ use std::time::Duration;
 use bytes::Bytes;
 
 use super::*;
+use crate::metrics::EngineMetrics;
 
 fn flight(len: u64) -> Arc<Flight> {
     Arc::new(Flight::new(
@@ -42,6 +43,39 @@ fn bytes_are_kept_once_by_offset() {
     let mut middle = vec![0u8; 100];
     assert_eq!(f.copy_out(base + 250, &mut middle), 100);
     assert_eq!(middle, bytes(250, 100).to_vec());
+}
+
+#[test]
+fn a_flight_counts_its_response_buffers_until_it_goes() {
+    static OWN: EngineMetrics = EngineMetrics::new();
+    let f = Flight::new(1, 2..3, 2 * CHUNK, 1000, false, None).counting_into(&OWN);
+    let base = f.start();
+    f.deliver(base, bytes(0, 300));
+    // What the flight already holds is no buffer of its own.
+    f.deliver(base, bytes(0, 200));
+    assert_eq!(OWN.response_buffers(), (1, 300, 0));
+    f.deliver(base + 300, bytes(300, 400));
+    assert_eq!(OWN.response_buffers(), (2, 700, 0));
+    // The last bytes end the fetch: its buffers outlive it until the flight goes.
+    f.deliver(base + 700, bytes(700, 300));
+    assert_eq!(OWN.response_buffers(), (3, 0, 1000));
+    f.finish(FlightEnd::Failed("late".into()));
+    assert_eq!(OWN.response_buffers(), (3, 0, 1000));
+    drop(f);
+    assert_eq!(OWN.response_buffers(), (0, 0, 0));
+
+    // A flight that fails or is withdrawn midway keeps what arrived until it goes too.
+    let failed = Flight::new(2, 2..3, 2 * CHUNK, 1000, false, None).counting_into(&OWN);
+    let withdrawn = Flight::new(3, 2..3, 2 * CHUNK, 1000, false, None).counting_into(&OWN);
+    failed.deliver(failed.start(), bytes(0, 100));
+    withdrawn.deliver(withdrawn.start(), bytes(0, 50));
+    assert_eq!(OWN.response_buffers(), (2, 150, 0));
+    failed.finish(FlightEnd::Failed("gone".into()));
+    assert_eq!(OWN.response_buffers(), (2, 50, 100));
+    withdrawn.withdraw();
+    assert_eq!(OWN.response_buffers(), (2, 0, 150));
+    drop((failed, withdrawn));
+    assert_eq!(OWN.response_buffers(), (0, 0, 0));
 }
 
 #[test]

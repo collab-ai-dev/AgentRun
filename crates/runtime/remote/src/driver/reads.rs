@@ -2,56 +2,26 @@
 //! otherwise handed to a task of the device reads' runtime that holds no thread while it waits.
 //!
 //! A read that must fetch waits for room among the process's buffers of such reads **before**
-//! it makes its own, so a burst of them holds bytes only for the reads actually being served,
-//! and a read past that room waits as a task rather than on a thread.
+//! it makes its own: room for its whole length, or the whole room for a read larger than it. So
+//! a burst of them holds bytes only for the reads actually being served, however full the room
+//! is when a read arrives, and a read past that room waits as a task rather than on a thread.
+//! Its room goes back only once its answer is handed to the ring thread.
 
 use std::sync::Arc;
 
 use agentrun_error::BoxError;
 use agentrun_layer_codec::ByteSource;
 use agentrun_pager::{DeviceSource, WaitingSource};
+use agentrun_remote_reads::ByteRoom;
 use agentrun_ublk::{BlockBacking, Detached, Handed};
 use tokio::runtime::Handle;
-use tokio::sync::Semaphore;
 
 /// The bytes of memory-device reads waiting on a fetch that the process holds at once.
 pub const DETACHED_READ_BYTES: u64 = 256 << 20;
 
-/// The unit a read's buffer takes room in: a page of the image.
-const ROOM_UNIT: u64 = agentrun_artifact_format::PAGE_SIZE;
-
-/// The room the process's memory-device reads that wait share.
-#[derive(Debug)]
-pub struct DetachedRoom {
-    units: Arc<Semaphore>,
-}
-
-impl DetachedRoom {
-    /// Room for `bytes` of such reads at once.
-    pub fn new(bytes: u64) -> Self {
-        let units = (bytes / ROOM_UNIT).clamp(1, Semaphore::MAX_PERMITS as u64);
-        DetachedRoom {
-            units: Arc::new(Semaphore::new(units as usize)),
-        }
-    }
-
-    /// The bytes still free.
-    pub fn free_bytes(&self) -> u64 {
-        self.units.available_permits() as u64 * ROOM_UNIT
-    }
-
-    /// The room a read of `length` bytes takes, never more than the whole.
-    fn units_for(&self, length: usize) -> u32 {
-        let units = (length as u64).div_ceil(ROOM_UNIT).max(1);
-        let whole = self.units.available_permits() as u64;
-        u32::try_from(units.min(whole.max(1))).unwrap_or(u32::MAX)
-    }
-}
-
-impl Default for DetachedRoom {
-    fn default() -> Self {
-        DetachedRoom::new(DETACHED_READ_BYTES)
-    }
+/// The room the process's device reads that wait share: [`DETACHED_READ_BYTES`].
+pub fn detached_room() -> ByteRoom {
+    ByteRoom::new(DETACHED_READ_BYTES)
 }
 
 /// A memory device's backing: held bytes read on the ring thread, the rest fetched by a task of
@@ -60,7 +30,7 @@ pub struct MemoryReads<S> {
     waiting: Arc<WaitingSource<S>>,
     source: Arc<DeviceSource<S>>,
     runtime: Handle,
-    room: Arc<DetachedRoom>,
+    room: ByteRoom,
 }
 
 impl<S> std::fmt::Debug for MemoryReads<S> {
@@ -76,7 +46,7 @@ impl<S: ByteSource + Send + Sync + 'static> MemoryReads<S> {
         source: Arc<DeviceSource<S>>,
         waiting: Arc<WaitingSource<S>>,
         runtime: Handle,
-        room: Arc<DetachedRoom>,
+        room: ByteRoom,
     ) -> Self {
         MemoryReads {
             waiting,
@@ -103,18 +73,19 @@ impl<S: ByteSource + Send + Sync + 'static> BlockBacking for MemoryReads<S> {
     }
 
     fn read_detached(&self, offset: u64, length: usize, done: Detached) -> Handed {
-        let waiting = Arc::clone(&self.waiting);
-        let room = Arc::clone(&self.room);
-        let units = room.units_for(length);
+        let (waiting, room) = (Arc::clone(&self.waiting), self.room.clone());
         // The task is dropped where the runtime is gone, and the hand-off then answers EIO.
         self.runtime.spawn(async move {
-            // It waits for room holding no buffer, and makes one only once it has room.
-            let Ok(_place) = room.units.acquire_many(units).await else {
-                return;
-            };
+            let counted = crate::chains::Waiting::new(crate::metrics::WaitingKind::Memory);
+            // It waits for room for its whole length (at most the whole room) holding no buffer,
+            // and makes one only once it has that room.
+            let held = room.take(length as u64).await;
             let mut buf = done.buffer(length);
             let read = waiting.read(offset, &mut buf).await.map_err(BoxError::new);
             done.finish(buf, read);
+            // The buffer counts against the room until its answer is handed back.
+            drop(held);
+            drop(counted);
         });
         Handed::Started
     }

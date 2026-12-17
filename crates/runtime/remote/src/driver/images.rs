@@ -76,13 +76,26 @@ impl BlockBacking for HeldImage {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::result::Result<(), BoxError> {
-        self.file.read_exact_at(buf, offset).map_err(|error| {
-            BoxError::new(RemoteError::Io {
-                what: "read the decoded image",
-                path: self.path.clone(),
-                error,
-                location: snafu::location!(),
-            })
+        self.file
+            .read_exact_at(buf, offset)
+            .map_err(|error| self.read_failed(error))
+    }
+
+    /// Answers on the ring thread where the page cache holds the bytes, without waiting on the
+    /// disk; a read that would wait goes to the pool.
+    fn read_now(&self, offset: u64, buf: &mut [u8]) -> std::result::Result<bool, BoxError> {
+        agentrun_remote_reads::read_exact_nowait(&self.file, offset, buf)
+            .map_err(|error| self.read_failed(error))
+    }
+}
+
+impl HeldImage {
+    fn read_failed(&self, error: std::io::Error) -> BoxError {
+        BoxError::new(RemoteError::Io {
+            what: "read the decoded image",
+            path: self.path.clone(),
+            error,
+            location: snafu::location!(),
         })
     }
 }

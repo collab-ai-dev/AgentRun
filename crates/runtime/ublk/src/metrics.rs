@@ -35,9 +35,10 @@ pub enum ReadPath {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
 #[label(name = "step")]
 pub enum ReadStep {
-    /// Tried on the ring thread.
+    /// The one try of a read answered on its ring thread.
     Ring,
-    /// Waiting for a place in the device I/O pool.
+    /// A pool thread's read, from its first look at it to its answer (its wait for a pool
+    /// thread is a histogram of its own).
     Pool,
     /// From the answer's arrival to the ring thread taking it.
     Back,
@@ -180,17 +181,25 @@ impl UblkMetrics {
             .add_duration(spent);
     }
 
-    /// Records a pooled read's wait for its place, which is also its pool step.
+    /// Records a pooled read's wait for a pool thread.
     pub fn pool_wait(&self, waited: Duration) {
         self.ublk_read_pool_wait_seconds.observe_duration(waited);
-        self.read_step(ReadStep::Pool, waited);
     }
 
-    /// Records the threads of `kind` this process runs.
-    pub fn threads(&self, kind: ThreadKind, threads: u64) {
-        self.ublk_threads
-            .with(kind)
-            .set(i64::try_from(threads).unwrap_or(i64::MAX));
+    /// The pooled reads whose wait for a pool thread was recorded.
+    pub fn pool_waits(&self) -> u64 {
+        self.ublk_read_pool_wait_seconds.count()
+    }
+
+    /// Moves the threads of `kind` this process runs by `change`: +1 as one starts, -1 as one
+    /// ends.
+    pub fn threads(&self, kind: ThreadKind, change: i64) {
+        self.ublk_threads.with(kind).add(change);
+    }
+
+    /// The threads of `kind` this process runs now.
+    pub fn threads_of(&self, kind: ThreadKind) -> i64 {
+        self.ublk_threads.get(kind)
     }
 
     /// Counts `spent` serving by a thread of `kind`.

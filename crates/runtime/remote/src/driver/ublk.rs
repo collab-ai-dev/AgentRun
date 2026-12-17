@@ -214,7 +214,7 @@ impl AddedPlane for UblkPlane {
         size: u64,
         backing: Box<dyn BlockBacking>,
     ) -> Result<Box<dyn PlaneDevice>> {
-        let (device, _) = ServedDevice::bring_up(
+        let (device, report) = ServedDevice::bring_up(
             self.control.as_ref(),
             &SystemClock,
             &self.turns,
@@ -225,6 +225,18 @@ impl AddedPlane for UblkPlane {
             Arc::new(BackendSlot::bound(backing)),
         )
         .map_err(device_error)?;
+        let steps = report.steps;
+        tracing::info!(
+            dev_id = info.dev_id,
+            queues = shape.queues,
+            params_us = steps.params.as_micros(),
+            open_us = steps.open.as_micros(),
+            arm_us = steps.arm.as_micros(),
+            start_us = steps.start.as_micros(),
+            node_us = steps.node.as_micros(),
+            enomem_retries = report.enomem_retries,
+            "a ublk device started"
+        );
         Ok(Box::new(UblkDevice {
             device: Some(device),
             turns: Arc::clone(&self.turns),
@@ -297,7 +309,7 @@ impl AheadPlane for UblkPlane {
             read_only: true,
             discard: false,
         };
-        let (device, _) = ServedDevice::bring_up(
+        let (device, report) = ServedDevice::bring_up(
             self.control.as_ref(),
             &SystemClock,
             &self.turns,
@@ -308,6 +320,18 @@ impl AheadPlane for UblkPlane {
             Arc::new(BackendSlot::fenced()),
         )
         .map_err(device_error)?;
+        let steps = report.steps;
+        tracing::debug!(
+            dev_id = info.dev_id,
+            queues = shape.queues,
+            params_us = steps.params.as_micros(),
+            open_us = steps.open.as_micros(),
+            arm_us = steps.arm.as_micros(),
+            start_us = steps.start.as_micros(),
+            node_us = steps.node.as_micros(),
+            enomem_retries = report.enomem_retries,
+            "a ublk device started ahead"
+        );
         Ok(Box::new(UblkFenced {
             device,
             turns: Arc::clone(&self.turns),

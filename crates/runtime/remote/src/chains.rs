@@ -5,6 +5,11 @@
 //! A founding opens its chain in one ask: a memory chain's bitmaps and frame indexes, and a
 //! disk chain's bootstrap, are read together rather than one after another, each a round trip
 //! a first guest would pay ([`open_memory_with`], [`open_disk_kept_with`]).
+//!
+//! A disk chain's device read that lacks bytes the node does not hold is a task of the device
+//! reads' runtime ([`ChainBacking::waiting`]): it takes room among the buffers every device's
+//! waiting reads share, warms what its chain lacks through the broker, then decodes from what
+//! is held, holding no thread while it waits.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -17,10 +22,13 @@ use agentrun_artifact_format::{
 use agentrun_error::BoxError;
 use agentrun_layer_codec::{ByteSource, ChainReader, ReadScratch};
 use agentrun_pager::{GenerationChain, GenerationPages, PageFetch};
-use agentrun_remote_reads::ObjectRef;
+use agentrun_remote_reads::{ByteRoom, ObjectRef, RangeBroker, ReadKind};
+use agentrun_ublk::{Detached, Handed};
 use snafu::ResultExt;
+use tokio::runtime::Handle;
 
 use crate::error::{BackingSnafu, FormatSnafu, LayerSnafu, PagerSnafu, RemoteError, Result};
+use crate::metrics::{METRICS, WaitingKind};
 
 /// The most bytes of a bitmap or a frame index read whole.
 pub const MAX_INDEX_BYTES: u64 = 256 << 20;
@@ -65,16 +73,20 @@ pub fn open_memory<S: ByteSource>(
                 .map(|object| read_whole(&source(*object)))
                 .collect()
         },
+        |object| object,
         &source,
     )
 }
 
 /// Opens the memory chain whose canonical document is `text`: every generation's owned bitmap,
 /// zero bitmap and frame index read in one ask of `fetch`, which answers each object's bytes
-/// whole in the order asked; its data objects read through the sources `source` makes.
+/// whole in the order asked; its data objects named as `bind` names them (under the copy a grant
+/// binds each to), and read through the sources `source` makes of the named objects. Every read
+/// and warm of a generation's data names its object as `bind` did, whatever reads it.
 pub fn open_memory_with<S: ByteSource>(
     text: &str,
     fetch: impl FnOnce(&[ObjectRef]) -> Result<Vec<Vec<u8>>>,
+    bind: impl Fn(ObjectRef) -> ObjectRef,
     source: impl Fn(ObjectRef) -> S,
 ) -> Result<OpenedMemory<S>> {
     let frozen = MemoryChainDocument::decode(text.as_bytes()).context(FormatSnafu)?;
@@ -121,7 +133,9 @@ pub fn open_memory_with<S: ByteSource>(
             GenerationData::Zfile { .. } => Some(next()),
             GenerationData::Empty | GenerationData::Raw { .. } => None,
         };
-        let fetch = PageFetch::open(generation, index.as_deref()).context(PagerSnafu)?;
+        let fetch = PageFetch::open(generation, index.as_deref())
+            .context(PagerSnafu)?
+            .bind(&bind);
         let data = fetch.object().map(|object| source(*object));
         readers.push((fetch, data));
     }
@@ -354,20 +368,187 @@ thread_local! {
     static SCRATCH: RefCell<ReadScratch> = RefCell::new(ReadScratch::new());
 }
 
-/// A disk chain as a read-only block device's backing.
-#[derive(Debug)]
-pub struct ChainBacking<S> {
-    reader: ChainReader<S>,
+/// How many times a waiting read warms its chain's lacking bytes again where they went before it
+/// read them, before it reads on a blocking thread.
+const WARM_AGAIN: usize = 2;
+
+/// What lets a disk chain's device read that waits on a fetch run as a task: the broker its
+/// layers' objects are warmed through, and each layer's object (as its reads name it) by its
+/// position in the chain; the runtime such reads run on and the room their buffers share with
+/// every device's; and the runtime on whose blocking threads a read that must block runs.
+#[derive(Clone, Debug)]
+pub struct WaitingReads {
+    /// The broker the chain's objects are read through.
+    pub broker: RangeBroker,
+    /// Each layer's object, under the copy its grant names, by its position in the chain.
+    pub objects: Vec<ObjectRef>,
+    /// The device reads' runtime.
+    pub runtime: Handle,
+    /// The room every device's waiting reads share.
+    pub room: ByteRoom,
+    /// The runtime whose blocking threads run a read that must block.
+    pub blocking: Handle,
+    /// The kind of device, as the gauge of waiting reads counts it.
+    pub kind: WaitingKind,
 }
 
-impl<S: ByteSource> ChainBacking<S> {
-    /// The backing of `reader`.
-    pub fn new(reader: ChainReader<S>) -> Self {
-        ChainBacking { reader }
+impl WaitingReads {
+    /// Warms every range `lacking` names, at once, as a guest's reads; answers whether every
+    /// warm landed.
+    async fn warm(&self, lacking: &[(u8, std::ops::Range<u64>)]) -> bool {
+        if let [(position, range)] = lacking {
+            return warm_one(self.broker.clone(), self.object(*position), range.clone()).await;
+        }
+        let mut warms = tokio::task::JoinSet::new();
+        for (position, range) in lacking {
+            warms.spawn(warm_one(
+                self.broker.clone(),
+                self.object(*position),
+                range.clone(),
+            ));
+        }
+        let mut warmed = true;
+        while let Some(warm) = warms.join_next().await {
+            warmed &= matches!(warm, Ok(true));
+        }
+        warmed
+    }
+
+    /// The object of the layer at `position`.
+    fn object(&self, position: u8) -> Option<ObjectRef> {
+        self.objects.get(usize::from(position)).copied()
     }
 }
 
-impl<S: ByteSource + Send + Sync> agentrun_ublk::BlockBacking for ChainBacking<S> {
+/// Warms `range` of `object` through `broker` as a guest's read; answers whether it landed.
+async fn warm_one(
+    broker: RangeBroker,
+    object: Option<ObjectRef>,
+    range: std::ops::Range<u64>,
+) -> bool {
+    let Some(object) = object else {
+        return false;
+    };
+    broker
+        .warm_as(
+            &object,
+            range.start,
+            range.end.saturating_sub(range.start),
+            ReadKind::Guest,
+        )
+        .await
+        .is_ok()
+}
+
+/// A disk chain as a read-only block device's backing.
+#[derive(Debug)]
+pub struct ChainBacking<S> {
+    reader: Arc<ChainReader<S>>,
+    waiting: Option<Arc<WaitingReads>>,
+}
+
+impl<S: ByteSource> ChainBacking<S> {
+    /// The backing of `reader`: a read that waits on a fetch blocks the thread that reads it.
+    pub fn new(reader: ChainReader<S>) -> Self {
+        ChainBacking {
+            reader: Arc::new(reader),
+            waiting: None,
+        }
+    }
+
+    /// The backing of `reader`, whose reads that wait on a fetch run as tasks of `waiting`'s
+    /// runtime, holding no thread.
+    pub fn waiting(reader: ChainReader<S>, waiting: WaitingReads) -> Self {
+        ChainBacking {
+            reader: Arc::new(reader),
+            waiting: Some(Arc::new(waiting)),
+        }
+    }
+}
+
+/// One waiting read's mark in the gauge of device reads handed off, taken away as it ends.
+pub(crate) struct Waiting(WaitingKind);
+
+impl Waiting {
+    /// Marks a read of a device of `kind` handed off.
+    pub(crate) fn new(kind: WaitingKind) -> Self {
+        METRICS.device_reads_waiting.with(kind).inc();
+        Waiting(kind)
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        METRICS.device_reads_waiting.with(self.0).dec();
+    }
+}
+
+/// Reads `length` bytes at `offset` of `reader` as a task: room for the whole length first
+/// (at most the whole room) holding no buffer, then the warms of what the chain lacks, then the
+/// read from held bytes alone, decoded on this worker. Where warmed bytes went before the read
+/// took them it warms again, at most [`WARM_AGAIN`] times; then the read that may block runs on
+/// a blocking thread. The room goes back once the answer is handed to the ring thread.
+async fn read_waiting<S: ByteSource + Send + Sync + 'static>(
+    reader: Arc<ChainReader<S>>,
+    waiting: Arc<WaitingReads>,
+    offset: u64,
+    length: usize,
+    mut lacking: Vec<(u8, std::ops::Range<u64>)>,
+    done: Detached,
+) {
+    let counted = Waiting::new(waiting.kind);
+    let held = waiting.room.take(length as u64).await;
+    let mut buf = done.buffer(length);
+    for _ in 0..=WARM_AGAIN {
+        if !waiting.warm(&lacking).await {
+            break;
+        }
+        let read = SCRATCH.with(|scratch| {
+            reader
+                .read_held(offset, &mut buf, &mut scratch.borrow_mut())
+                .map_err(BoxError::new)
+        });
+        match read {
+            Ok(true) => {
+                done.finish(buf, Ok(()));
+                drop(held);
+                drop(counted);
+                return;
+            }
+            // Warmed bytes went before the read took them; a read that lacks nothing and still
+            // declines (a frame that failed its check) is the blocking read's.
+            Ok(false) => {
+                lacking = reader.lacking(offset, length as u64);
+                if lacking.is_empty() {
+                    break;
+                }
+            }
+            Err(error) => {
+                done.finish(buf, Err(error));
+                drop(held);
+                drop(counted);
+                return;
+            }
+        }
+    }
+    // A chain the broker cannot warm, or bytes that went again: the read that may block, which
+    // also fetches again a frame that failed its check.
+    let blocking = waiting.blocking.clone();
+    let _ = blocking
+        .spawn_blocking(move || {
+            let read = SCRATCH.with(|scratch| {
+                reader
+                    .read(offset, &mut buf, &mut scratch.borrow_mut())
+                    .map_err(BoxError::new)
+            });
+            done.finish(buf, read);
+            drop(held);
+            drop(counted);
+        })
+        .await;
+}
+
+impl<S: ByteSource + Send + Sync + 'static> agentrun_ublk::BlockBacking for ChainBacking<S> {
     fn size(&self) -> u64 {
         self.reader.virtual_size()
     }
@@ -386,6 +567,27 @@ impl<S: ByteSource + Send + Sync> agentrun_ublk::BlockBacking for ChainBacking<S
                 .read_held(offset, buf, &mut scratch.borrow_mut())
                 .map_err(BoxError::new)
         })
+    }
+
+    /// A read whose chain lacks bytes the node does not hold runs as a task of the device
+    /// reads' runtime; one that lacks nothing is the caller's to read (it waits on no fetch).
+    fn read_detached(&self, offset: u64, length: usize, done: Detached) -> Handed {
+        let Some(waiting) = &self.waiting else {
+            return Handed::NotStarted(done);
+        };
+        let lacking = self.reader.lacking(offset, length as u64);
+        if lacking.is_empty() {
+            return Handed::NotStarted(done);
+        }
+        waiting.runtime.spawn(read_waiting(
+            Arc::clone(&self.reader),
+            Arc::clone(waiting),
+            offset,
+            length,
+            lacking,
+            done,
+        ));
+        Handed::Started
     }
 }
 

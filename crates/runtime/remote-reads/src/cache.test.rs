@@ -369,16 +369,19 @@ fn a_whole_entry_is_copied_and_each_chunk_of_the_copy_checked() {
     let mut copied = vec![0u8; size as usize];
     to.read_exact_at(&mut copied, 0).unwrap();
     assert_eq!(copied, bytes);
-    // A byte of chunk 4 turned in the entry fails that chunk of the copy.
+    // A byte of chunks 1 and 4 turned in the entry fails both chunks of the copy, every one
+    // found by the one check.
     let data = OpenOptions::new()
         .write(true)
         .open(cache.entry_dir(&o.name).join("data"))
         .unwrap();
-    data.write_all_at(&[bytes[(4 * CHUNK) as usize] ^ 0xff], 4 * CHUNK)
-        .unwrap();
+    for chunk in [1, 4] {
+        data.write_all_at(&[bytes[(chunk * CHUNK) as usize] ^ 0xff], chunk * CHUNK)
+            .unwrap();
+    }
     assert_eq!(
         cache.copy_whole(&o, &to).unwrap(),
-        WholeCopy::Failed { chunk: 4 }
+        WholeCopy::Failed { chunks: vec![1, 4] }
     );
     // A self-checked object's copy is not checked by the cache: its format checks it.
     let s = self_checked(3, 2 * CHUNK);
@@ -412,4 +415,36 @@ fn writers_of_one_entry_take_turns_and_every_byte_lands() {
     assert_eq!(back, bytes);
     let records = cache.records(&o, 0..4 * chunks_each).unwrap();
     assert!(records.iter().all(ChunkRecord::is_present));
+}
+
+#[test]
+fn presence_spans_words() {
+    let known = Presence::new(200);
+    assert_eq!(known.0.len(), 4);
+    // An empty range is never all present.
+    assert!(!known.all(&(10..10)));
+    // A range that crosses two word boundaries is set exactly.
+    known.set(&(60..130));
+    assert!(known.all(&(60..130)));
+    assert!(known.all(&(64..128)));
+    assert!(!known.all(&(59..130)));
+    assert!(!known.all(&(60..131)));
+    assert_eq!(known.0[0].load(Ordering::Relaxed), 0xf << 60);
+    assert_eq!(known.0[1].load(Ordering::Relaxed), u64::MAX);
+    assert_eq!(known.0[2].load(Ordering::Relaxed), 0b11);
+    // And cleared exactly: a middle span, then its edges stay.
+    known.clear(&(63..65));
+    assert!(!known.all(&(60..130)));
+    assert!(known.all(&(60..63)));
+    assert!(known.all(&(65..130)));
+    assert!(!known.all(&(63..64)));
+    // Bits past what was set stay unknown, and a word past the object is never present.
+    known.set(&(190..200));
+    assert!(known.all(&(190..200)));
+    assert!(!known.all(&(190..201)));
+    known.set(&(256..300));
+    assert!(!known.all(&(256..257)));
+    // A whole word at once.
+    known.clear(&(64..128));
+    assert_eq!(known.0[1].load(Ordering::Relaxed), 0);
 }

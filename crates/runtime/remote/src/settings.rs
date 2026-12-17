@@ -52,7 +52,11 @@ pub struct ProcessSettings {
 
 /// The read engine's settings of `remote`: each floor 0 is its default (startup 8, fill and
 /// publish 1), the startup floor's rules are the node file's, and the window budget is in MiB.
-pub fn engine_settings(remote: &agentrun_node_config::RemoteSettings) -> EngineSettings {
+/// A read of one origin is hedged at `hedge_quantile` (`remote_read.hedge.quantile`).
+pub fn engine_settings(
+    remote: &agentrun_node_config::RemoteSettings,
+    hedge_quantile: f64,
+) -> EngineSettings {
     let defaults = SchedulerSettings::default();
     let floor = |value: u32, default: usize| match value {
         0 => default,
@@ -79,6 +83,7 @@ pub fn engine_settings(remote: &agentrun_node_config::RemoteSettings) -> EngineS
     EngineSettings {
         scheduler,
         window_budget: remote.window_budget_mib.saturating_mul(1 << 20),
+        hedge_quantile,
         ..EngineSettings::default()
     }
 }
@@ -159,7 +164,7 @@ impl ProcessSettings {
                 ..ProviderSettings::default()
             },
             hydration_dirs: section.hydration.dirs.clone(),
-            engine: engine_settings(remote),
+            engine: engine_settings(remote, section.remote_read.hedge.quantile),
             floor_follows: remote.startup_floor_follows,
             verify_digest: section.hydration.verify_digest,
             metrics_listen: remote.metrics_listen,

@@ -1,6 +1,18 @@
 //! The remote process's own families, named `agentrun_remote_<name>`.
 
-use agentrun_metrics::{Collection, Counter, Gauge};
+use agentrun_metrics::{Collection, Counter, Gauge, LabelSet};
+
+/// The kind of device a read handed off as a task serves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
+#[label(name = "kind")]
+pub enum WaitingKind {
+    /// A memory device.
+    Memory,
+    /// A served disk base.
+    Disk,
+    /// An image device.
+    Image,
+}
 
 /// The remote process's families.
 #[derive(Collection)]
@@ -89,6 +101,11 @@ pub struct RemoteMetrics {
     /// Devices started ahead whose resize to a start's size failed: each was stopped, and its
     /// start added its own.
     pub device_ahead_resize_failures_total: Counter,
+    /// Device reads that failed, whichever path answered them: each answered the guest `EIO`.
+    pub device_read_failures_total: Counter,
+    /// Device reads handed off as tasks of the device reads' runtime and not yet answered, by
+    /// the kind of device: each waits on a fetch holding no thread.
+    pub device_reads_waiting: Gauge<WaitingKind, { WaitingKind::CARDINALITY }>,
     /// The decoded block cache's bound, in bytes.
     pub decoded_cache_capacity_bytes: Gauge,
     /// The bytes it holds.

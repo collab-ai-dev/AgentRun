@@ -14,6 +14,7 @@ use parking_lot::Mutex;
 use tokio::sync::Notify;
 
 use crate::budget::RoomGuard;
+use crate::metrics::{EngineMetrics, METRICS};
 use crate::object::CHUNK;
 
 /// How a flight ended.
@@ -41,10 +42,53 @@ pub(crate) enum WriteState {
 #[derive(Debug)]
 struct State {
     segments: Vec<Bytes>,
+    buffers: Buffers,
     delivered: u64,
     end: Option<FlightEnd>,
     write: WriteState,
     withdrawn: bool,
+}
+
+impl State {
+    /// Ends the fetch; a fetch already ended keeps its end unless `replace`.
+    fn set_end(&mut self, end: FlightEnd, replace: bool) {
+        if replace || self.end.is_none() {
+            self.end = Some(end);
+        }
+        self.buffers.end();
+    }
+}
+
+/// The response buffers a flight keeps, counted in the families while it keeps them.
+#[derive(Debug)]
+struct Buffers {
+    count: usize,
+    bytes: u64,
+    ended: bool,
+    metrics: &'static EngineMetrics,
+}
+
+impl Buffers {
+    fn keep(&mut self, bytes: u64) {
+        self.count += 1;
+        self.bytes += bytes;
+        self.metrics.response_buffer_kept(bytes);
+    }
+
+    /// The fetch ended: its buffers outlive it from here.
+    fn end(&mut self) {
+        if !self.ended {
+            self.ended = true;
+            self.metrics.response_buffers_ended(self.bytes);
+        }
+    }
+}
+
+impl Drop for Buffers {
+    fn drop(&mut self) {
+        self.metrics
+            .response_buffers_dropped(self.count, self.bytes, self.ended);
+    }
 }
 
 /// One fetch of a run.
@@ -83,6 +127,12 @@ impl Flight {
             len,
             state: Mutex::new(State {
                 segments: Vec::new(),
+                buffers: Buffers {
+                    count: 0,
+                    bytes: 0,
+                    ended: false,
+                    metrics: &METRICS,
+                },
                 delivered: 0,
                 end: None,
                 write: WriteState::NotBegun,
@@ -96,6 +146,14 @@ impl Flight {
             ahead,
             budget: Mutex::new(None),
         }
+    }
+
+    /// The same flight, its response buffers counted in `metrics` rather than the process's
+    /// families.
+    #[cfg(test)]
+    pub(crate) fn counting_into(mut self, metrics: &'static EngineMetrics) -> Self {
+        self.state.get_mut().buffers.metrics = metrics;
+        self
     }
 
     /// The flight's ID, unique in its broker.
@@ -198,10 +256,11 @@ impl Flight {
         let take = (available - skip).min(self.len - state.delivered);
         let (from, to) = (skip as usize, (skip + take) as usize);
         state.segments.push(bytes.slice(from..to));
+        state.buffers.keep(take);
         state.delivered += take;
         let complete = state.delivered == self.len;
         if complete {
-            state.end = Some(FlightEnd::Complete);
+            state.set_end(FlightEnd::Complete, false);
         }
         drop(state);
         if complete {
@@ -213,12 +272,7 @@ impl Flight {
 
     /// Ends the flight (a failure or a withdrawal); a flight already ended keeps its end.
     pub(crate) fn finish(&self, end: FlightEnd) {
-        {
-            let mut state = self.state.lock();
-            if state.end.is_none() {
-                state.end = Some(end);
-            }
-        }
+        self.state.lock().set_end(end, false);
         *self.budget.lock() = None;
         self.progress.notify_waiters();
     }
@@ -335,7 +389,7 @@ impl Flight {
         let writing = {
             let mut state = self.state.lock();
             state.withdrawn = true;
-            state.end = Some(FlightEnd::Withdrawn);
+            state.set_end(FlightEnd::Withdrawn, true);
             state.write == WriteState::Writing
         };
         *self.budget.lock() = None;

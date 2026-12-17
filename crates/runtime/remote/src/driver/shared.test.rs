@@ -79,6 +79,7 @@ fn member(backing: u64, place: crate::backing::OpenPlace) -> super::Member {
         events,
         liveness: crate::backing::Liveness::new(),
         place,
+        first: false,
     }
 }
 
@@ -200,5 +201,83 @@ fn a_founding_trades_its_block_file_place_where_a_founding_place_is_free() {
             .device_found_place_trades_total
             .value()
             > trades
+    );
+}
+
+#[test]
+fn a_first_open_of_a_device_being_founded_is_told_to_wait_for_it_and_a_reopen_waits_in_place() {
+    let devices = std::sync::Arc::new(super::SharedDevices::default());
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let founding = {
+        let devices = std::sync::Arc::clone(&devices);
+        std::thread::spawn(move || {
+            devices
+                .found_or_join(
+                    "k",
+                    member(1, crate::backing::OpenPlace::none()),
+                    None,
+                    || {
+                        released.recv().unwrap();
+                        Err(crate::error::RemoteError::refused(
+                            "the founding failed",
+                            true,
+                        ))
+                    },
+                )
+                .map(drop)
+        })
+    };
+    until("the founding begins", || devices.founding("k"));
+    // A first open is told at the key's lock, founding nothing and waiting on nothing there.
+    let first = super::Member {
+        first: true,
+        ..member(2, crate::backing::OpenPlace::none())
+    };
+    let told = devices
+        .found_or_join(
+            "k",
+            first,
+            None,
+            || -> crate::error::Result<super::Founded> {
+                panic!("a first open founds nothing while another open founds")
+            },
+        )
+        .map(drop);
+    assert!(
+        matches!(
+            told,
+            Err(crate::error::RemoteError::FoundingElsewhere { .. })
+        ),
+        "a first open is told: {told:?}"
+    );
+    // A reopen waits in place for the key's lock, and founds once the founding ended.
+    let founded = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reopen = {
+        let (devices, founded) = (
+            std::sync::Arc::clone(&devices),
+            std::sync::Arc::clone(&founded),
+        );
+        std::thread::spawn(move || {
+            devices
+                .found_or_join(
+                    "k",
+                    member(3, crate::backing::OpenPlace::none()),
+                    None,
+                    || {
+                        founded.store(true, std::sync::atomic::Ordering::SeqCst);
+                        Err(crate::error::RemoteError::refused("no device", true))
+                    },
+                )
+                .map(drop)
+        })
+    };
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert!(!reopen.is_finished(), "a reopen waits in place");
+    release.send(()).unwrap();
+    assert!(founding.join().unwrap().is_err());
+    assert!(reopen.join().unwrap().is_err());
+    assert!(
+        founded.load(std::sync::atomic::Ordering::SeqCst),
+        "the reopen founded once the founding ended"
     );
 }

@@ -31,6 +31,7 @@ mod fetch;
 mod flight;
 mod local;
 mod metrics;
+mod nowait;
 mod object;
 mod plan;
 mod provider;
@@ -61,6 +62,7 @@ pub use error::{ReadError, Result};
 pub use flight::{Flight, FlightEnd};
 pub use local::{CompleteDirectory, CompleteObjects, Naming};
 pub use metrics::{EngineMetrics, METRICS, ReadsKind};
+pub use nowait::{read_exact_nowait, read_up_to_nowait};
 pub use object::{BrokerKind, CHUNK, ObjectRef, ReadKind};
 pub use plan::{LoserDisposal, PlanMode, SourcePlan, built_in};
 pub use provider::{
@@ -68,8 +70,8 @@ pub use provider::{
 };
 pub use scheduler::{
     BACKGROUND_BUDGET, DEMAND_CEILING, DemandCeiling, FLOOR_INTERVAL, FloorChange, FloorRules,
-    GuestWait, Permit, RequestClass, RequestScheduler, STARTUP_FLOOR, STARTUP_FLOOR_MAX,
-    STARTUP_FLOOR_MIN, SchedulerSettings, SchedulerSnapshot, StartupFloor,
+    FloorTimes, GuestWait, Permit, RequestClass, RequestScheduler, STARTUP_FLOOR,
+    STARTUP_FLOOR_MAX, STARTUP_FLOOR_MIN, SchedulerSettings, SchedulerSnapshot, StartupFloor,
 };
 pub use settling::{SETTLE_WAIT_LIMIT, Settling, SettlingHold};
 pub use source::{

@@ -1,5 +1,7 @@
 //! Buffers a decode takes and gives back: one process-wide pool of size classes, sharded by
 //! thread, so a decode of a block takes no allocator lock and zeroes nothing it will overwrite.
+//! A thread looks in its own shard first, then in each other one it can lock at once, so a
+//! buffer one thread frees serves another's next decode.
 //!
 //! A buffer the pool hands out holds initialized bytes whose values are whatever its last user
 //! left (zero only when it was first allocated): every user overwrites the bytes it reads back.
@@ -101,64 +103,90 @@ impl BufferPool {
         }
     }
 
-    fn shard(&self) -> &Mutex<Shard> {
-        let index = THREAD_SHARD.with(|n| *n) % self.shards.len();
-        &self.shards[index].0
+    /// Every shard, this thread's first, each with whether it is this thread's own.
+    fn shards_from_own(&self) -> impl Iterator<Item = (bool, &Mutex<Shard>)> {
+        let count = self.shards.len();
+        let own = THREAD_SHARD.with(|n| *n) % count;
+        (0..count).map(move |step| (step == 0, &self.shards[(own + step) % count].0))
+    }
+
+    /// A kept buffer of `class`: from this thread's shard, else from the first other shard that
+    /// keeps one and can be locked at once.
+    fn pop(&self, class: usize) -> Option<Vec<u8>> {
+        let buffer = self.shards_from_own().find_map(|(own, shard)| {
+            let mut shard = if own {
+                Some(shard.lock())
+            } else {
+                shard.try_lock()
+            }?;
+            let buffer = shard.free[class].pop()?;
+            shard.kept -= buffer.capacity();
+            Some(buffer)
+        })?;
+        self.kept.fetch_sub(buffer.capacity(), Ordering::Relaxed);
+        Some(buffer)
     }
 
     /// A buffer of `len` initialized bytes, their values unspecified, with room for its class:
-    /// one this thread's shard keeps, or a new one.
+    /// one a shard keeps, or a new one.
     pub fn take(&self, len: usize) -> Vec<u8> {
         let Some(class) = class_of(len) else {
             return vec![0u8; len];
         };
-        let popped = {
-            let mut shard = self.shard().lock();
-            let popped = shard.free[class].pop();
-            if let Some(buffer) = &popped {
-                shard.kept -= buffer.capacity();
-            }
-            popped
-        };
-        match popped {
-            Some(mut buffer) => {
-                self.kept.fetch_sub(buffer.capacity(), Ordering::Relaxed);
-                // Bytes past what an earlier user left are zeroed; those before it are not.
-                buffer.resize(len, 0);
-                buffer
-            }
-            None => {
-                let mut buffer = Vec::with_capacity(class_bytes(class));
-                buffer.resize(len, 0);
-                buffer
-            }
-        }
+        let mut buffer = self
+            .pop(class)
+            .unwrap_or_else(|| Vec::with_capacity(class_bytes(class)));
+        // Bytes past what an earlier user left are zeroed; those before it are not.
+        buffer.resize(len, 0);
+        buffer
     }
 
-    /// Gives `buffer` back to this thread's shard if the shard is under its share; otherwise it
-    /// is freed.
+    /// An empty buffer with room for `len` bytes and its class, for a decode that writes into
+    /// its spare room: one a shard keeps, or a new one; nothing is zeroed.
+    pub fn take_empty(&self, len: usize) -> Vec<u8> {
+        let Some(class) = class_of(len) else {
+            return Vec::with_capacity(len);
+        };
+        let mut buffer = self
+            .pop(class)
+            .unwrap_or_else(|| Vec::with_capacity(class_bytes(class)));
+        buffer.clear();
+        buffer
+    }
+
+    /// Keeps `buffer` in this thread's shard, or the first other shard with room that can be
+    /// locked at once; frees it, outside every shard's lock, where none has room.
     pub fn give_back(&self, buffer: Vec<u8>) {
         let capacity = buffer.capacity();
         let Some(class) = class_holding(capacity) else {
             return;
         };
-        let refused = {
-            let mut shard = self.shard().lock();
-            if shard.kept + capacity > self.share {
-                Some(buffer)
+        // A pool already at its bound frees the buffer without a walk over its shards.
+        if self.kept.load(Ordering::Relaxed) + capacity > self.share * self.shards.len() {
+            return;
+        }
+        let mut buffer = Some(buffer);
+        for (own, shard) in self.shards_from_own() {
+            let Some(mut shard) = (if own {
+                Some(shard.lock())
             } else {
+                shard.try_lock()
+            }) else {
+                continue;
+            };
+            if shard.kept + capacity <= self.share
+                && let Some(kept) = buffer.take()
+            {
                 shard.kept += capacity;
-                shard.free[class].push(buffer);
-                None
-            }
-        };
-        match refused {
-            // Freed outside the shard's lock.
-            Some(buffer) => drop(buffer),
-            None => {
-                self.kept.fetch_add(capacity, Ordering::Relaxed);
+                shard.free[class].push(kept);
+                break;
             }
         }
+        if buffer.is_none() {
+            self.kept.fetch_add(capacity, Ordering::Relaxed);
+        }
+        // Outside every lock: no shard had room.
+        drop(buffer);
     }
 
     /// The bytes the pool keeps now.
@@ -177,6 +205,12 @@ impl Decoded {
     /// unspecified until the decode writes them.
     pub fn buffer(len: usize) -> Vec<u8> {
         DECODE_POOL.take(len)
+    }
+
+    /// An empty buffer of the process's pool with room for `len` bytes, for a decode that
+    /// writes into its spare room.
+    pub fn empty_buffer(len: usize) -> Vec<u8> {
+        DECODE_POOL.take_empty(len)
     }
 
     /// The bytes the process's pool keeps now.

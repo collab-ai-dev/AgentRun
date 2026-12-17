@@ -1,4 +1,5 @@
 use std::ops::Range;
+use std::sync::Arc;
 
 use std::cell::RefCell;
 
@@ -214,4 +215,282 @@ fn a_held_read_of_a_chain_equals_its_read_and_declines_what_a_layer_lacks() {
     assert!(chain.holds(3 << 20, 4096));
     assert!(chain.read_held(3 << 20, &mut buf, &mut scratch).unwrap());
     assert!(buf.iter().all(|&b| b == 0));
+}
+
+/// Decoded blocks kept in memory.
+#[derive(Default)]
+struct Shelf {
+    blocks: parking_lot::Mutex<std::collections::HashMap<crate::BlockKey, Arc<crate::Decoded>>>,
+}
+
+impl crate::DecodedBlocks for Shelf {
+    fn get(&self, key: &crate::BlockKey) -> Option<Arc<crate::Decoded>> {
+        self.blocks.lock().get(key).cloned()
+    }
+
+    fn insert(&self, key: &crate::BlockKey, block: &Arc<crate::Decoded>) {
+        self.blocks
+            .lock()
+            .entry(*key)
+            .or_insert_with(|| Arc::clone(block));
+    }
+
+    fn contains(&self, key: &crate::BlockKey) -> bool {
+        self.blocks.lock().contains_key(key)
+    }
+}
+
+/// A content name made from `seed`.
+fn name(seed: u8) -> agentrun_artifact_format::ObjectName {
+    agentrun_artifact_format::ObjectName::parse(&format!(
+        "sha256:{}",
+        format!("{seed:02x}").repeat(32)
+    ))
+    .unwrap()
+}
+
+/// An object's bytes the node does not hold: a held read of them declines.
+struct Cold(Vec<u8>);
+
+impl ByteSource for Cold {
+    type Error = SliceError;
+
+    fn len(&self) -> u64 {
+        self.0.len() as u64
+    }
+
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SliceError> {
+        self.0.as_slice().read_exact_at(offset, buf)
+    }
+}
+
+#[test]
+fn chains_over_one_object_share_its_kept_blocks() {
+    let base = layer(&[(0, Some(1), 1 << 20), (2 << 20, Some(2), 4096)]);
+    let top = layer(&[(4096, Some(3), 8192), (512 << 10, None, 4096)]);
+    let mut expected = vec![0u8; DISK as usize];
+    expected[..1 << 20].fill(1);
+    expected[2 << 20..(2 << 20) + 4096].fill(2);
+    expected[4096..4096 + 8192].fill(3);
+    expected[512 << 10..(512 << 10) + 4096].fill(0);
+    let cache: Arc<dyn crate::DecodedBlocks> = Arc::new(Shelf::default());
+    let open = |cache: &Arc<dyn crate::DecodedBlocks>| {
+        let layers = [(&base, 1u8), (&top, 2u8)]
+            .into_iter()
+            .map(|(raw, seed)| {
+                let source = Noted {
+                    bytes: zfile(raw, 16_384),
+                    reads: RefCell::new(Vec::new()),
+                };
+                OpenLayer::open(source)
+                    .unwrap()
+                    .with_blocks(Arc::clone(cache), name(seed))
+            })
+            .collect();
+        ChainReader::from_layers(DISK, layers).unwrap()
+    };
+    let first = open(&cache);
+    let second = open(&cache);
+    // Opening read each layer's records: only what the reads below make counts.
+    for chain in [&first, &second] {
+        for layer in chain.layers() {
+            layer.source().reads.borrow_mut().clear();
+        }
+    }
+    let mut scratch = ReadScratch::new();
+    for (offset, length) in [(0, DISK), (4000, 10_000), ((2 << 20) - 100, 5000)] {
+        let range = offset as usize..(offset + length) as usize;
+        let mut buf = vec![0xa5u8; length as usize];
+        first.read(offset, &mut buf, &mut scratch).unwrap();
+        assert!(buf == expected[range.clone()], "{offset}+{length}");
+        let mut again = vec![0x5au8; length as usize];
+        second.read(offset, &mut again, &mut scratch).unwrap();
+        assert!(again == expected[range], "{offset}+{length}");
+    }
+    assert!(
+        first
+            .layers()
+            .iter()
+            .any(|layer| !layer.source().reads.borrow().is_empty())
+    );
+    for layer in second.layers() {
+        assert!(
+            layer.source().reads.borrow().is_empty(),
+            "the second chain read its object"
+        );
+    }
+}
+
+#[test]
+fn a_layer_stored_whole_keeps_nothing() {
+    let base = layer(&[(0, Some(1), 1 << 20), (2 << 20, Some(2), 4096)]);
+    let shelf = Arc::new(Shelf::default());
+    let cache: Arc<dyn crate::DecodedBlocks> = Arc::<Shelf>::clone(&shelf);
+    let chain = ChainReader::from_layers(
+        DISK,
+        vec![OpenLayer::open(base).unwrap().with_blocks(cache, name(1))],
+    )
+    .unwrap();
+    let mut disk = vec![0xffu8; DISK as usize];
+    chain.read(0, &mut disk, &mut ReadScratch::new()).unwrap();
+    assert!(disk[..1 << 20].iter().all(|&b| b == 1));
+    assert!(disk[2 << 20..(2 << 20) + 4096].iter().all(|&b| b == 2));
+    assert!(
+        shelf.blocks.lock().is_empty(),
+        "a raw layer has no block to keep"
+    );
+}
+
+#[test]
+fn a_chain_holds_a_span_once_its_blocks_are_kept() {
+    let base = layer(&[(0, Some(1), 1 << 20)]);
+    let cache: Arc<dyn crate::DecodedBlocks> = Arc::new(Shelf::default());
+    let chain = ChainReader::from_layers(
+        DISK,
+        vec![
+            OpenLayer::open(Cold(zfile(&base, 16_384)))
+                .unwrap()
+                .with_blocks(Arc::clone(&cache), name(1)),
+        ],
+    )
+    .unwrap();
+    let mut scratch = ReadScratch::new();
+    // The node holds none of the object: the span waits, and its held read declines.
+    assert!(!chain.holds(4096, 8192));
+    let mut held = vec![0u8; 8192];
+    assert!(!chain.read_held(4096, &mut held, &mut scratch).unwrap());
+
+    // A read that may wait decodes the span's blocks and keeps them.
+    let mut read = vec![0u8; 8192];
+    chain.read(4096, &mut read, &mut scratch).unwrap();
+    assert!(read.iter().all(|&b| b == 1));
+
+    // Kept, the span waits on nothing, though the node still holds none of the object.
+    assert!(chain.holds(4096, 8192));
+    assert!(chain.read_held(4096, &mut held, &mut scratch).unwrap());
+    assert_eq!(held, read);
+    // A span whose blocks are not kept still waits.
+    assert!(!chain.holds(512 << 10, 4096));
+}
+
+/// An object's bytes the node holds only in `held`, noting each read made of them.
+struct Partly {
+    bytes: Vec<u8>,
+    held: RefCell<Vec<Range<u64>>>,
+    reads: RefCell<Vec<Range<u64>>>,
+}
+
+impl ByteSource for Partly {
+    type Error = SliceError;
+
+    fn len(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SliceError> {
+        self.reads
+            .borrow_mut()
+            .push(offset..offset + buf.len() as u64);
+        self.bytes.as_slice().read_exact_at(offset, buf)
+    }
+
+    fn holds(&self, offset: u64, length: u64) -> bool {
+        let end = offset + length;
+        self.held
+            .borrow()
+            .iter()
+            .any(|range| range.start <= offset && end <= range.end)
+    }
+}
+
+#[test]
+fn lacking_names_only_what_the_source_and_the_kept_blocks_lack() {
+    let base = layer(&[(0, Some(1), 1 << 20)]);
+    let top = layer(&[(512 << 10, Some(3), 64 << 10)]);
+    let cache: Arc<dyn crate::DecodedBlocks> = Arc::new(Shelf::default());
+    let layers = [(&base, 1u8), (&top, 2u8)]
+        .into_iter()
+        .map(|(raw, seed)| {
+            let source = Partly {
+                bytes: zfile(raw, 16_384),
+                held: RefCell::new(Vec::new()),
+                reads: RefCell::new(Vec::new()),
+            };
+            OpenLayer::open(source)
+                .unwrap()
+                .with_blocks(Arc::clone(&cache), name(seed))
+        })
+        .collect();
+    let chain = ChainReader::from_layers(DISK, layers).unwrap();
+    let extents = |offset: u64, length: u64| -> Vec<(u8, Range<u64>)> {
+        chain
+            .object_extents(offset, length)
+            .unwrap()
+            .into_iter()
+            .map(|(position, range)| (u8::try_from(position).unwrap(), range))
+            .collect()
+    };
+    let overlaps = |a: &Range<u64>, b: &Range<u64>| a.start < b.end && b.start < a.end;
+    // Nothing held, nothing kept: a span lacks the frames behind it, per layer.
+    let (kept, held, cold, upper) = (
+        (0u64, 64u64 << 10),
+        (256u64 << 10, 64u64 << 10),
+        (704u64 << 10, 64u64 << 10),
+        ((512u64 + 16) << 10, 32u64 << 10),
+    );
+    assert_eq!(chain.lacking(kept.0, kept.1), extents(kept.0, kept.1));
+    // A read keeps the blocks it decodes; the source holds another span's frames.
+    let mut scratch = ReadScratch::new();
+    let mut buf = vec![0u8; kept.1 as usize];
+    chain.read(kept.0, &mut buf, &mut scratch).unwrap();
+    let kept_frames = extents(kept.0, kept.1);
+    let held_frames = extents(held.0, held.1);
+    for (position, range) in &held_frames {
+        chain.layers()[usize::from(*position)]
+            .source()
+            .held
+            .borrow_mut()
+            .push(range.clone());
+    }
+    for layer in chain.layers() {
+        layer.source().reads.borrow_mut().clear();
+    }
+    assert!(
+        chain.lacking(kept.0, kept.1).is_empty(),
+        "its blocks are kept"
+    );
+    assert!(
+        chain.lacking(held.0, held.1).is_empty(),
+        "its frames are held"
+    );
+    assert_eq!(chain.lacking(cold.0, cold.1), extents(cold.0, cold.1));
+    let lacking_upper = chain.lacking(upper.0, upper.1);
+    assert_eq!(lacking_upper, extents(upper.0, upper.1));
+    assert!(lacking_upper.iter().all(|(position, _)| *position == 1));
+    // Across the disk: no kept or held frame is named, and every range lies in its layer's.
+    let all = chain.lacking(0, DISK);
+    let whole = extents(0, DISK);
+    assert!(!all.is_empty());
+    for (position, range) in &all {
+        assert!(
+            whole.iter().any(|(at, extent)| at == position
+                && extent.start <= range.start
+                && range.end <= extent.end),
+            "{range:?} of layer {position} is outside {whole:?}"
+        );
+        for (at, frames) in kept_frames.iter().chain(&held_frames) {
+            assert!(
+                at != position || !overlaps(range, frames),
+                "{range:?} of layer {position} names {frames:?}, kept or held"
+            );
+        }
+    }
+    // Past the disk lacks nothing; nothing was read.
+    assert!(chain.lacking(DISK - 1, 2).is_empty());
+    for layer in chain.layers() {
+        assert!(
+            layer.source().reads.borrow().is_empty(),
+            "lacking read a byte"
+        );
+    }
 }

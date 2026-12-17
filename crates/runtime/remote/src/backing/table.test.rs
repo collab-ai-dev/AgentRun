@@ -627,10 +627,15 @@ async fn a_first_open_told_another_founds_its_device_lets_go_waits_and_opens_aga
     assert!(spec.state_dir.join("pager.owner.json").exists());
     assert_eq!(driver.places.lock().len(), 2, "it opened again");
     assert!(crate::metrics::METRICS.device_found_waits_total.value() > waits);
-    assert_eq!(
-        backings.block_files.available_permits(),
-        super::BLOCK_FILE_PLACES
-    );
+    // The place goes back on the pool's thread once the answer is sent.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while backings.block_files.available_permits() != super::BLOCK_FILE_PLACES {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the place never went back"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

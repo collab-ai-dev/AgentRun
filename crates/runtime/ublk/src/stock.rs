@@ -143,7 +143,8 @@ impl<T> DeviceStock<T> {
         let stock = self.shapes.entry(shape).or_insert_with(ShapeStock::new);
         let added = floor.min(left);
         stock.floor += added;
-        stock.target += added;
+        // Devices already held of the shape (adopted at the start) count toward its new floor.
+        stock.target = stock.target.max(stock.floor);
     }
 
     fn targets_total(&self) -> u32 {
@@ -185,13 +186,15 @@ impl<T> DeviceStock<T> {
     }
 
     /// Takes into the stock a device the process found at its start (a predecessor's, under a
-    /// mark it took), or one a start did not use.
+    /// mark it took), or one a start did not use. A shape the stock did not keep is kept from now
+    /// on with a floor of 0, and the shape's target covers every device it holds: what no start
+    /// asks for falls back to the floor as an idle shape's surplus does.
     pub fn adopt(&mut self, shape: DeviceShape, device: T) {
-        self.shapes
-            .entry(shape)
-            .or_insert_with(ShapeStock::new)
-            .ready
-            .push(device);
+        let stock = self.shapes.entry(shape).or_insert_with(ShapeStock::new);
+        stock.ready.push(device);
+        stock.target = stock
+            .target
+            .max(u32::try_from(stock.ready.len()).unwrap_or(u32::MAX));
     }
 
     /// What `shape`'s refill does next.
@@ -303,14 +306,14 @@ impl<T> DeviceStock<T> {
     }
 
     /// Falls each shape no start asked for `idle_after` back to its floor, and hands back the
-    /// stocked devices above it for deletion.
+    /// stocked devices above it for deletion. A shape no start ever asked for (one adopted at
+    /// the process's start) is idle from the first look on.
     pub fn decay(&mut self, now: Instant) -> Vec<T> {
         let idle = self.policy.idle_after;
         let mut surplus = Vec::new();
         for stock in self.shapes.values_mut() {
-            let quiet = stock
-                .last_demand
-                .is_none_or(|at| now.saturating_duration_since(at) >= idle);
+            let asked = *stock.last_demand.get_or_insert(now);
+            let quiet = now.saturating_duration_since(asked) >= idle;
             if quiet && stock.target > stock.floor {
                 stock.target = stock.floor;
                 while stock.ready.len() as u32 > stock.target {

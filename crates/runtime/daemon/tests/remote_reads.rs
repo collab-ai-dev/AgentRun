@@ -665,6 +665,138 @@ fn a_cold_restore_stands_on_the_remote_process_devices() {
     assert!(served.hold.ended() && memory.hold.ended());
 }
 
+/// The lines the process logs, kept for the tests that read them.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Default)]
+struct Logged(std::sync::Arc<parking_lot::Mutex<Vec<u8>>>);
+
+#[cfg(target_os = "linux")]
+impl std::io::Write for Logged {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Logged {
+    /// Keeps every line logged at `info` or above from now; none where another test already
+    /// keeps them.
+    fn keep() -> Option<Self> {
+        let logged = Logged::default();
+        let kept = logged.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_writer(move || kept.clone())
+            .finish();
+        tracing::subscriber::set_global_default(subscriber)
+            .ok()
+            .map(|()| logged)
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock()).into_owned()
+    }
+}
+
+/// A restore on a node that holds none of the memory and knows no peer: every byte its memory
+/// device serves, the playback's warms and the guest's reads that wait alike, is read from the
+/// durable origin under the copy its grant names, and the prefault ends.
+/// Linux: ublk; root: the ublk control device.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_memory_device_reads_from_the_origin_alone() {
+    use std::io::Read;
+    use std::path::PathBuf;
+
+    use agentrun_node::subsystems::{RemoteBackings, ServedBackings};
+    use agentrun_node_channel::records::RecordVersion;
+    use agentrun_node_channel::records::backing::{MemoryBackingSpec, MemoryDeviceSpec, Playback};
+
+    let dir = short_dir();
+    let root = dir.path();
+    let Some(plane) = ublk_plane(root) else {
+        return;
+    };
+    let logged = Logged::keep();
+    let published = publish(root);
+    let running = start(root, Some(plane));
+    let backings = RemoteBackings::new(running.channel.clone(), &root.join("system"), "control-1");
+    let memory = backings
+        .open_memory(MemoryBackingSpec {
+            version: RecordVersion::CURRENT,
+            read_admission: None,
+            sandbox: sandbox(),
+            execution: 1,
+            incarnation: String::new(),
+            manifest: String::from_utf8(published.memory.document.bytes().to_vec()).unwrap(),
+            source: published.memory.identity().to_string(),
+            tenant_id: tenant(),
+            artifact: None,
+            grants: published.grants.clone(),
+            listener_path: PathBuf::new(),
+            state_dir: PathBuf::new(),
+            prefetch_pages: 0,
+            fault_deadline_ms: 30_000,
+            take_over: None,
+            device: Some(MemoryDeviceSpec {
+                queues: 1,
+                queue_depth: 64,
+                max_io_bytes: 256 << 10,
+                resume: None,
+                part: None,
+                base: None,
+            }),
+            playback: Playback::NewestGeneration,
+            playback_install: None,
+            playback_budget_pages: PAGES,
+        })
+        .unwrap();
+    let mut pages = Vec::new();
+    std::fs::File::open(&memory.node)
+        .unwrap()
+        .read_to_end(&mut pages)
+        .unwrap();
+    assert!(
+        pages == published.image,
+        "the memory device reads as the image from the origin alone"
+    );
+    if let Some(logged) = logged {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let text = logged.text();
+            assert!(
+                !text.contains("prefault stopped"),
+                "the prefault stopped: {text}"
+            );
+            assert!(
+                !text.contains("has no known copy on the origin"),
+                "a read named no copy: {text}"
+            );
+            if text.contains("a memory device's prefault ended") {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the prefault never ended: {text}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+    backings
+        .close(
+            agentrun_node::subsystems::BackingKind::Memory,
+            sandbox(),
+            1,
+            Some(memory.backing),
+        )
+        .unwrap();
+}
+
 /// A third node restores memory it does not hold, naming the node that holds it: it reads every
 /// page from that holder from its first read, with no origin at all.
 /// Linux: ublk; root: the ublk control device.

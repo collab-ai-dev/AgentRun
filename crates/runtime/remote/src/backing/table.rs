@@ -324,12 +324,12 @@ impl Backings {
         let waited = asked.elapsed();
         let place = OpenPlace::block_file(permit, Arc::clone(&self.foundings));
         let (sender, receiver) = tokio::sync::oneshot::channel();
+        // The pool gives the place back on its thread once it counts that thread idle.
         self.pool
             .run(Box::new(move || {
                 let began = Instant::now();
                 let value = work(&place);
                 let worked = began.elapsed();
-                place.give_back();
                 let _ = sender.send((value, worked, Instant::now()));
                 place
             }))

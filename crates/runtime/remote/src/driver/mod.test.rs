@@ -257,6 +257,39 @@ fn driver_with(
     kernel: Arc<Kernel>,
     settings: DriverSettings,
 ) -> (DeviceDriver<Plane>, Served) {
+    driver_over(dir, kernel, settings, Vec::new())
+}
+
+/// A driver whose brokers read `sources` after the store of `dir`.
+fn driver_over(
+    dir: &std::path::Path,
+    kernel: Arc<Kernel>,
+    settings: DriverSettings,
+    sources: Vec<Arc<dyn agentrun_remote_reads::RemoteSource>>,
+) -> (DeviceDriver<Plane>, Served) {
+    driver_on(
+        dir,
+        kernel,
+        settings,
+        FillSources {
+            engine: Engine::new(EngineSettings::default()),
+            cache: None,
+            sources,
+            peers: None,
+        },
+        (Handle::current(), Handle::current()),
+    )
+}
+
+/// A driver reading through `sources`, serving on the first runtime of `runtimes` and reading
+/// its devices' reads that wait on the second.
+fn driver_on(
+    dir: &std::path::Path,
+    kernel: Arc<Kernel>,
+    settings: DriverSettings,
+    sources: FillSources,
+    (serving, device_reads): (Handle, Handle),
+) -> (DeviceDriver<Plane>, Served) {
     let served = Arc::new(Mutex::new(HashMap::new()));
     let plane = Plane {
         kernel,
@@ -267,18 +300,54 @@ fn driver_with(
     std::fs::create_dir_all(dir.join("dev")).unwrap();
     let driver = DeviceDriver::new(
         plane,
-        FillSources {
-            engine: Engine::new(EngineSettings::default()),
-            cache: None,
-            sources: Vec::new(),
-            peers: None,
-        },
+        sources,
         vec![dir.join("store")],
         settings,
-        Handle::current(),
-        Handle::current(),
+        serving,
+        device_reads,
     );
     (driver, served)
+}
+
+/// Each of `objects` granted under the test's copy.
+fn granted_all(
+    objects: &[(agentrun_artifact_format::ObjectName, Vec<u8>)],
+) -> Vec<crate::records::backing::Grant> {
+    objects
+        .iter()
+        .map(|(name, _)| crate::records::backing::Grant {
+            blob: name.to_string(),
+            copy: crate::testkit::copy(),
+        })
+        .collect()
+}
+
+/// Hands `length` bytes at `offset` to `backing`'s detached read and waits for its answer.
+async fn read_detached(
+    backing: &Arc<dyn BlockBacking>,
+    offset: u64,
+    length: usize,
+) -> (Vec<u8>, std::result::Result<(), String>) {
+    let answered = Arc::new(Mutex::new(None));
+    let noted = Arc::clone(&answered);
+    let done = agentrun_ublk::Detached::new(move |buf, read| {
+        *noted.lock() = Some((buf, read.map_err(|error| format!("{error:?}"))));
+    });
+    assert!(matches!(
+        backing.read_detached(offset, length, done),
+        agentrun_ublk::Handed::Started
+    ));
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(answer) = answered.lock().take() {
+            return answer;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the read never landed"
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
 }
 
 /// Writes the layers of the disk chain `objects` into the store of `dir`.
@@ -379,6 +448,195 @@ async fn a_memory_device_serves_its_chain_and_counts_its_reads() {
         kernel.devices.lock().is_empty(),
         "a close takes the device down"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_read_fetches_an_origin_only_object_under_its_granted_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = memory_chain(32);
+    // Only the durable origin holds the chain, under its grants' copy: no store, no cache, no
+    // peer.
+    let origin =
+        crate::testkit::MemorySource::origin(chain.objects.clone(), crate::testkit::copy());
+    let (driver, served) = driver_over(
+        dir.path(),
+        Arc::new(Kernel::default()),
+        DriverSettings::default(),
+        vec![Arc::clone(&origin) as Arc<dyn agentrun_remote_reads::RemoteSource>],
+    );
+    let mut spec = memory_spec(dir.path(), 1, "i");
+    spec.manifest = chain.text.clone();
+    spec.grants = granted_all(&chain.objects);
+    let ctx = context(dir.path(), None);
+    let backing = off_runtime(move || driver.open_memory(&spec, ctx)).unwrap();
+    let device = backing.device().unwrap();
+    let served = served
+        .lock()
+        .get(&device.record.device_id)
+        .cloned()
+        .unwrap();
+    // The node holds none of the data: the ring thread declines, and the read waits on a fetch.
+    let mut page = vec![0u8; 4096];
+    assert!(!served.read_now(4096, &mut page).unwrap());
+    let opened = origin.copies.lock().len();
+    let (bytes, read) = read_detached(&served, 0, chain.image.len()).await;
+    assert_eq!(read, Ok(()));
+    assert_eq!(bytes, chain.image);
+    let copies = origin.copies.lock();
+    assert!(copies.len() > opened, "the read fetched from the origin");
+    assert!(
+        copies
+            .iter()
+            .all(|copy| *copy == Some(crate::testkit::copy())),
+        "every origin request names the grant's copy: {copies:?}"
+    );
+    drop(copies);
+    backing.close().unwrap();
+}
+
+/// A sparse cache that notes the name of every thread that asks it for records: a warm asks
+/// on the thread it runs on.
+#[derive(Debug)]
+struct Watched {
+    inner: agentrun_remote_reads::SparseCache,
+    threads: Arc<Mutex<std::collections::HashSet<String>>>,
+}
+
+impl agentrun_remote_reads::ChunkStore for Watched {
+    fn records(
+        &self,
+        object: &agentrun_remote_reads::ObjectRef,
+        range: std::ops::Range<u64>,
+    ) -> std::io::Result<Vec<agentrun_artifact_format::ChunkRecord>> {
+        let name = std::thread::current().name().unwrap_or("").to_owned();
+        self.threads.lock().insert(name);
+        self.inner.records(object, range)
+    }
+    fn read(
+        &self,
+        object: &agentrun_remote_reads::ObjectRef,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> std::io::Result<()> {
+        self.inner.read(object, offset, buf)
+    }
+    fn write_run(
+        &self,
+        object: &agentrun_remote_reads::ObjectRef,
+        first: u64,
+        run: &[bytes::Bytes],
+    ) -> std::io::Result<()> {
+        self.inner.write_run(object, first, run)
+    }
+    fn clear(
+        &self,
+        object: &agentrun_remote_reads::ObjectRef,
+        range: std::ops::Range<u64>,
+    ) -> std::io::Result<()> {
+        self.inner.clear(object, range)
+    }
+    fn known_present(
+        &self,
+        object: &agentrun_remote_reads::ObjectRef,
+        range: std::ops::Range<u64>,
+    ) -> bool {
+        self.inner.known_present(object, range)
+    }
+    fn read_known(
+        &self,
+        object: &agentrun_remote_reads::ObjectRef,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> std::io::Result<bool> {
+        self.inner.read_known(object, offset, buf)
+    }
+    fn read_known_now(
+        &self,
+        object: &agentrun_remote_reads::ObjectRef,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> std::io::Result<bool> {
+        self.inner.read_known_now(object, offset, buf)
+    }
+    fn records_now(
+        &self,
+        object: &agentrun_remote_reads::ObjectRef,
+        range: std::ops::Range<u64>,
+    ) -> std::io::Result<Option<Vec<agentrun_artifact_format::ChunkRecord>>> {
+        self.inner.records_now(object, range)
+    }
+    fn read_now(
+        &self,
+        object: &agentrun_remote_reads::ObjectRef,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> std::io::Result<bool> {
+        self.inner.read_now(object, offset, buf)
+    }
+    fn hold(&self, name: &agentrun_artifact_format::ObjectName) {
+        self.inner.hold(name);
+    }
+    fn let_go(&self, name: &agentrun_artifact_format::ObjectName) {
+        self.inner.let_go(name);
+    }
+}
+
+#[test]
+fn a_memory_device_s_playback_fetch_runs_on_the_serving_runtime() {
+    let runtime = |name: &str| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name(name)
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    let (serving, device_reads) = (runtime("serving"), runtime("remote-reads"));
+    let dir = tempfile::tempdir().unwrap();
+    let chain = memory_chain(32);
+    // The chain is fetched from a source into the cache: the store holds none of it.
+    let source = crate::testkit::MemorySource::with(chain.objects.clone());
+    let threads = Arc::new(Mutex::new(std::collections::HashSet::new()));
+    let cache = Arc::new(Watched {
+        inner: agentrun_remote_reads::SparseCache::new(&dir.path().join("sparse")).unwrap(),
+        threads: Arc::clone(&threads),
+    });
+    let (driver, _served) = driver_on(
+        dir.path(),
+        Arc::new(Kernel::default()),
+        DriverSettings::default(),
+        FillSources {
+            engine: Engine::new(EngineSettings::default()),
+            cache: Some(cache),
+            sources: vec![Arc::clone(&source) as Arc<dyn agentrun_remote_reads::RemoteSource>],
+            peers: None,
+        },
+        (serving.handle().clone(), device_reads.handle().clone()),
+    );
+    let mut spec = memory_spec(dir.path(), 1, "i");
+    spec.manifest = chain.text.clone();
+    spec.playback = crate::records::backing::Playback::NewestGeneration;
+    spec.playback_budget_pages = 256;
+    // Opened on a thread of neither runtime, as a block-file thread opens it.
+    let backing = driver
+        .open_memory(&spec, context(dir.path(), None))
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while threads.lock().is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the playback warmed nothing"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // Let every warm the plan started run.
+    std::thread::sleep(Duration::from_millis(100));
+    let threads = threads.lock().clone();
+    assert!(
+        threads.contains("serving") && !threads.contains("remote-reads"),
+        "every warm runs on the serving runtime, none on the device reads': {threads:?}"
+    );
+    backing.close().unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1620,7 +1878,7 @@ async fn a_first_open_whose_base_another_open_founds_is_told_so_and_opens_once_i
     let driver = Arc::new(driver);
     let mut spec = crate::testkit::root_spec(dir.path(), 1, "i");
     spec.manifest = text;
-    let key = super::disks::disk_key(&spec.manifest, None, driver.settings.disk);
+    let key = super::disks::disk_key(&spec.source, &spec.manifest, None, driver.settings.disk);
     // Another open founds the base and has not ended.
     let (release, released) = std::sync::mpsc::channel::<()>();
     let founding = {
@@ -1635,6 +1893,7 @@ async fn a_first_open_whose_base_another_open_founds_is_told_so_and_opens_once_i
                 events: ctx.events.clone(),
                 liveness: Arc::clone(&ctx.liveness),
                 place: ctx.place.clone(),
+                first: true,
             };
             driver
                 .disk_bases()
@@ -1663,4 +1922,170 @@ async fn a_first_open_whose_base_another_open_founds_is_told_so_and_opens_once_i
     let opened = opened.unwrap();
     assert_eq!(kernel.devices.lock().len(), 1);
     opened.close().unwrap();
+}
+
+/// A backing that starts no read that waits and holds nothing: every read goes to the pool.
+struct Plain;
+
+impl BlockBacking for Plain {
+    fn size(&self) -> u64 {
+        1 << 20
+    }
+    fn read_at(
+        &self,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> std::result::Result<(), agentrun_error::BoxError> {
+        buf.fill((offset / 4096) as u8);
+        Ok(())
+    }
+}
+
+/// Hands a read to `backing` as a ring thread does: detached where the backing starts it, else
+/// read by `read_at` on the channel with no inspection, as the device I/O pool reads it.
+fn hand_as_a_ring_thread(backing: &dyn BlockBacking, offset: u64, length: usize) -> bool {
+    let answered = Arc::new(Mutex::new(None));
+    let noted = Arc::clone(&answered);
+    let done = agentrun_ublk::Detached::new(move |_, read| *noted.lock() = Some(read.is_ok()));
+    match backing.read_detached(offset, length, done) {
+        agentrun_ublk::Handed::Started => panic!("the backing starts no read that waits"),
+        agentrun_ublk::Handed::NotStarted(done) => {
+            let done = done.uninspected();
+            let mut buf = done.buffer(length);
+            let read = backing.read_at(offset, &mut buf);
+            done.finish(buf, read);
+        }
+    }
+    let answer = answered.lock().take();
+    answer.unwrap_or(false)
+}
+
+#[test]
+fn a_pooled_disk_read_is_counted_and_recorded_once() {
+    let liveness = Liveness::new();
+    let record = Arc::new(agentrun_pager::ReadRecord::new(256));
+    let counted = super::Counted::new(
+        Box::new(super::RecordedDisk {
+            inner: Box::new(Plain),
+            reads: Arc::clone(&record),
+            block_bytes: 4096,
+        }),
+        Arc::clone(&liveness),
+        1,
+    );
+    assert!(hand_as_a_ring_thread(&counted, 8192, 4096));
+    assert_eq!(
+        liveness.count(),
+        1,
+        "the read is counted once, where it is read"
+    );
+    assert_eq!(record.reads(), 1, "the read takes one slot of the record");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_memory_read_detached_is_recorded_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = memory_chain(32);
+    // Only a source holds the chain: a read waits on a fetch.
+    let source = crate::testkit::MemorySource::with(chain.objects.clone());
+    let (driver, served) = driver_over(
+        dir.path(),
+        Arc::new(Kernel::default()),
+        DriverSettings::default(),
+        vec![source as Arc<dyn agentrun_remote_reads::RemoteSource>],
+    );
+    let mut spec = memory_spec(dir.path(), 1, "i");
+    spec.manifest = chain.text.clone();
+    let records = dir.path().join("member");
+    std::fs::create_dir_all(&records).unwrap();
+    let ctx = context(&records, None);
+    let liveness = Arc::clone(&ctx.liveness);
+    let backing = off_runtime(move || driver.open_memory(&spec, ctx)).unwrap();
+    let device = backing.device().unwrap();
+    let served = served
+        .lock()
+        .get(&device.record.device_id)
+        .cloned()
+        .unwrap();
+    let (bytes, read) = read_detached(&served, 4096, 2 * 4096).await;
+    assert_eq!(read, Ok(()));
+    assert_eq!(bytes, chain.image[4096..3 * 4096]);
+    assert_eq!(liveness.count(), 1, "one read, one count");
+    backing.flush_reads().unwrap();
+    let record: crate::records::backing::MemoryReadRecord = serde_json::from_slice(
+        &std::fs::read(records.join(crate::records::backing::MEMORY_READS)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(record.reads, 1, "one read, one slot");
+    assert_eq!(record.runs, vec![[1, 2]]);
+    backing.close().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_read_is_counted_on_every_path() {
+    let liveness = Liveness::new();
+    let counted = Arc::new(super::Counted::new(
+        Box::new(Broken),
+        Arc::clone(&liveness),
+        1,
+    ));
+    let total = crate::metrics::METRICS.device_read_failures_total.value();
+    let mut buf = vec![0u8; 4096];
+    // On the ring thread.
+    assert!(counted.read_now(0, &mut buf).is_err());
+    // In the device I/O pool.
+    assert!(counted.read_at(0, &mut buf).is_err());
+    // A read that waited: the look on its answer counts it.
+    let backing: Arc<dyn BlockBacking> = Arc::clone(&counted) as Arc<dyn BlockBacking>;
+    let (_, read) = read_detached(&backing, 0, 4096).await;
+    assert!(read.is_err());
+    assert_eq!(counted.failed.load(Ordering::Relaxed), 3);
+    assert!(crate::metrics::METRICS.device_read_failures_total.value() >= total + 3);
+    assert_eq!(
+        liveness.count(),
+        0,
+        "no failed read moves the liveness count"
+    );
+}
+
+/// A backing whose every read fails: on the ring thread, in the pool, and once it has waited.
+struct Broken;
+
+fn broken() -> agentrun_error::BoxError {
+    agentrun_error::BoxError::new(RemoteError::refused(
+        "has no known copy on the origin",
+        false,
+    ))
+}
+
+impl BlockBacking for Broken {
+    fn size(&self) -> u64 {
+        1 << 20
+    }
+    fn read_at(
+        &self,
+        _offset: u64,
+        _buf: &mut [u8],
+    ) -> std::result::Result<(), agentrun_error::BoxError> {
+        Err(broken())
+    }
+    fn read_now(
+        &self,
+        _offset: u64,
+        _buf: &mut [u8],
+    ) -> std::result::Result<bool, agentrun_error::BoxError> {
+        Err(broken())
+    }
+    fn read_detached(
+        &self,
+        _offset: u64,
+        length: usize,
+        done: agentrun_ublk::Detached,
+    ) -> agentrun_ublk::Handed {
+        tokio::spawn(async move {
+            let buf = done.buffer(length);
+            done.finish(buf, Err(broken()));
+        });
+        agentrun_ublk::Handed::Started
+    }
 }

@@ -18,7 +18,7 @@ use std::ops::Range;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use agentrun_artifact_format::{CHUNK_RECORD_BYTES, ChunkRecord, ObjectName};
@@ -61,6 +61,39 @@ pub trait ChunkStore: Send + Sync + fmt::Debug {
         false
     }
 
+    /// Fills `buf` from `offset` of a self-checked `object` whose every chunk it covers is known
+    /// present in an entry open now: one lookup, one read, no record. `false` where a chunk is
+    /// not known present; the read may wait on the disk.
+    fn read_known(&self, object: &ObjectRef, offset: u64, buf: &mut [u8]) -> io::Result<bool> {
+        let _ = (object, offset, buf);
+        Ok(false)
+    }
+
+    /// [`ChunkStore::read_known`] from a thread that may not wait: `false` also where the read
+    /// would wait on the disk.
+    fn read_known_now(&self, object: &ObjectRef, offset: u64, buf: &mut [u8]) -> io::Result<bool> {
+        let _ = (object, offset, buf);
+        Ok(false)
+    }
+
+    /// The records of chunks `range` of `object` from an entry open now, read without waiting:
+    /// `None` where the entry is not open or the read would wait. Opens nothing.
+    fn records_now(
+        &self,
+        object: &ObjectRef,
+        range: Range<u64>,
+    ) -> io::Result<Option<Vec<ChunkRecord>>> {
+        let _ = (object, range);
+        Ok(None)
+    }
+
+    /// Reads cached bytes at `offset` of `object` from an entry open now, without waiting:
+    /// `false` where the entry is not open or the read would wait. Opens nothing.
+    fn read_now(&self, object: &ObjectRef, offset: u64, buf: &mut [u8]) -> io::Result<bool> {
+        let _ = (object, offset, buf);
+        Ok(false)
+    }
+
     /// Copies `object`'s whole entry into `to` from its start, in the kernel, where every chunk
     /// of it is present, and checks each chunk of the copy against its record (a self-checked
     /// object's carry none). A store that keeps no entry it can copy answers `NotWhole`, having
@@ -78,20 +111,22 @@ pub trait ChunkStore: Send + Sync + fmt::Debug {
 }
 
 /// What a whole entry's copy did.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WholeCopy {
     /// The entry lacks a chunk, or there is none: nothing was copied.
     NotWhole,
     /// Every byte was copied and each chunk of the copy matched its record.
     Copied,
-    /// Chunk `chunk` of the copy failed its record: the caller clears it and reads again.
-    Failed { chunk: u64 },
+    /// These chunks of the copy, every one that failed its record, in order: the caller clears
+    /// them and reads again.
+    Failed { chunks: Vec<u64> },
 }
 
 /// The bytes a check of a copy reads back at a time.
 const CHECK_PIECE: usize = 1 << 20;
 
-/// Checks each chunk of `size` bytes of `copy` against `records`.
+/// Checks each chunk of `size` bytes of `copy` against `records`, every one of them: a copy
+/// with several bad chunks is cleared of them all at once.
 fn check_copy(copy: &File, size: u64, records: &[ChunkRecord]) -> io::Result<WholeCopy> {
     if records
         .iter()
@@ -100,6 +135,7 @@ fn check_copy(copy: &File, size: u64, records: &[ChunkRecord]) -> io::Result<Who
         return Ok(WholeCopy::Copied);
     }
     let mut buf = vec![0u8; CHECK_PIECE];
+    let mut failed = Vec::new();
     let mut at = 0u64;
     while at < size {
         let want = (size - at).min(CHECK_PIECE as u64) as usize;
@@ -110,12 +146,16 @@ fn check_copy(copy: &File, size: u64, records: &[ChunkRecord]) -> io::Result<Who
             match records.get(index as usize) {
                 Some(ChunkRecord::FormatChecked) => {}
                 Some(ChunkRecord::Checked { crc }) if crc32c::crc32c(chunk) == *crc => {}
-                _ => return Ok(WholeCopy::Failed { chunk: index }),
+                _ => failed.push(index),
             }
         }
         at += want as u64;
     }
-    Ok(WholeCopy::Copied)
+    if failed.is_empty() {
+        Ok(WholeCopy::Copied)
+    } else {
+        Ok(WholeCopy::Failed { chunks: failed })
+    }
 }
 
 /// The records of a run's chunks: CRC32C of each, or `FMTC` for a self-checked format.
@@ -158,69 +198,180 @@ struct Entry {
     records: File,
     lock: File,
     /// One bit per chunk of a self-checked object known present: set once its records are
-    /// written or read, cleared before they are cleared.
-    present: Presence,
+    /// written or read, cleared before they are cleared. Sized at its first use from the
+    /// object's chunks.
+    present: OnceLock<Presence>,
     /// The entry's writers take turns a piece at a time, as the kernel's inode lock has them,
     /// sleeping rather than spinning on it; a demand write gets in between two pieces of a
     /// fill's run.
     turn: Mutex<()>,
 }
 
-/// A growable bitmap of chunks, read without a write lock.
-#[derive(Debug, Default)]
-struct Presence {
-    words: RwLock<Vec<AtomicU64>>,
-}
+/// The chunks of one open entry this process knows are present, a bit a chunk (8 KiB per GiB
+/// of the object), sized once: checked, set and cleared a word at a time with no lock.
+struct Presence(Box<[AtomicU64]>);
 
 impl Presence {
-    fn all(&self, range: Range<u64>) -> bool {
-        if range.is_empty() {
-            return false;
-        }
-        let words = self.words.read().unwrap_or_else(PoisonError::into_inner);
-        range.clone().all(|chunk| {
-            words
-                .get((chunk / 64) as usize)
-                .is_some_and(|w| w.load(Ordering::Acquire) & (1 << (chunk % 64)) != 0)
+    fn new(chunks: u64) -> Self {
+        Presence(
+            (0..chunks.div_ceil(64))
+                .map(|_| AtomicU64::new(0))
+                .collect(),
+        )
+    }
+
+    /// Each word `range` touches, and the bits of it the range covers; nothing past the bits.
+    fn masks(&self, range: &Range<u64>) -> impl Iterator<Item = (Option<&AtomicU64>, u64)> {
+        let (first, end) = (range.start, range.end.max(range.start));
+        (first / 64..end.div_ceil(64)).map(move |word| {
+            let low = first.max(word * 64) - word * 64;
+            let high = end.min(word * 64 + 64) - word * 64;
+            let mask = if high - low == 64 {
+                u64::MAX
+            } else {
+                ((1u64 << (high - low)) - 1) << low
+            };
+            (
+                usize::try_from(word).ok().and_then(|at| self.0.get(at)),
+                mask,
+            )
         })
     }
 
-    fn set(&self, range: Range<u64>) {
-        if range.is_empty() {
-            return;
-        }
-        let need = range.end.div_ceil(64) as usize;
-        {
-            let words = self.words.read().unwrap_or_else(PoisonError::into_inner);
-            if words.len() >= need {
-                Presence::mark(&words, range, true);
-                return;
+    fn set(&self, range: &Range<u64>) {
+        for (bits, mask) in self.masks(range) {
+            if let Some(bits) = bits {
+                bits.fetch_or(mask, Ordering::Release);
             }
         }
-        let mut words = self.words.write().unwrap_or_else(PoisonError::into_inner);
-        if words.len() < need {
-            words.resize_with(need, AtomicU64::default);
-        }
-        Presence::mark(&words, range, true);
     }
 
-    fn clear(&self, range: Range<u64>) {
-        let words = self.words.read().unwrap_or_else(PoisonError::into_inner);
-        Presence::mark(&words, range, false);
-    }
-
-    fn mark(words: &[AtomicU64], range: Range<u64>, on: bool) {
-        for chunk in range {
-            let Some(word) = words.get((chunk / 64) as usize) else {
-                return;
-            };
-            let bit = 1 << (chunk % 64);
-            if on {
-                word.fetch_or(bit, Ordering::Release);
-            } else {
-                word.fetch_and(!bit, Ordering::Release);
+    fn clear(&self, range: &Range<u64>) {
+        for (bits, mask) in self.masks(range) {
+            if let Some(bits) = bits {
+                bits.fetch_and(!mask, Ordering::Release);
             }
         }
+    }
+
+    /// Whether every chunk of `range` is known; `false` for no chunk.
+    fn all(&self, range: &Range<u64>) -> bool {
+        range.start < range.end
+            && self.masks(range).all(|(bits, mask)| {
+                bits.is_some_and(|bits| bits.load(Ordering::Acquire) & mask == mask)
+            })
+    }
+}
+
+impl Entry {
+    /// What this process knows present of `object`'s chunks.
+    fn known(&self, object: &ObjectRef) -> &Presence {
+        self.present.get_or_init(|| Presence::new(object.chunks()))
+    }
+
+    /// The records of chunks `range`, read without waiting where `now`: `None` where it would
+    /// wait. A self-checked object's present chunks are known present after.
+    fn records(
+        &self,
+        object: &ObjectRef,
+        range: Range<u64>,
+        now: bool,
+    ) -> io::Result<Option<Vec<ChunkRecord>>> {
+        let count = (range.end.saturating_sub(range.start)) as usize;
+        let mut raw = vec![0u8; count * CHUNK_RECORD_BYTES];
+        let offset = range.start * CHUNK_RECORD_BYTES as u64;
+        if now {
+            // Past the records file's end: absent.
+            if pread_up_to_now(&self.records, offset, &mut raw)?.is_none() {
+                return Ok(None);
+            }
+        } else {
+            let mut filled = 0;
+            while filled < raw.len() {
+                let n = self
+                    .records
+                    .read_at(&mut raw[filled..], offset + filled as u64)?;
+                if n == 0 {
+                    // Past the records file's end: absent.
+                    break;
+                }
+                filled += n;
+            }
+        }
+        let records: Vec<ChunkRecord> = raw
+            .chunks_exact(CHUNK_RECORD_BYTES)
+            .map(|bytes| {
+                let mut record = [0u8; CHUNK_RECORD_BYTES];
+                record.copy_from_slice(bytes);
+                // A record of an unknown kind is not a valid record: the chunk is absent.
+                ChunkRecord::decode(&record).unwrap_or(ChunkRecord::Absent)
+            })
+            .collect();
+        if object.self_checked {
+            let mut chunk = range.start;
+            for present in records.chunk_by(|a, b| a.is_present() == b.is_present()) {
+                let end = chunk + present.len() as u64;
+                if present.first().is_some_and(ChunkRecord::is_present) {
+                    self.known(object).set(&(chunk..end));
+                }
+                chunk = end;
+            }
+        }
+        Ok(Some(records))
+    }
+
+    /// Reads a self-checked `object`'s bytes at `offset` whose chunks are all known present,
+    /// without waiting where `now`: `false` where one is not known, or where the read would wait.
+    fn read_known(
+        &self,
+        object: &ObjectRef,
+        offset: u64,
+        buf: &mut [u8],
+        now: bool,
+    ) -> io::Result<bool> {
+        let span = object.chunk_span(offset, buf.len() as u64);
+        if !object.self_checked || !self.known(object).all(&span) {
+            return Ok(false);
+        }
+        if now {
+            return pread_now(&self.data, offset, buf);
+        }
+        self.data.read_exact_at(buf, offset)?;
+        Ok(true)
+    }
+}
+
+/// Fills `buf` from `offset` of `file` without waiting on the disk: `false` where it would. A
+/// platform with no such read reads plainly: none of its threads serves a guest's device.
+fn pread_now(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        crate::nowait::read_exact_nowait(file, offset, buf)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        file.read_exact_at(buf, offset).map(|()| true)
+    }
+}
+
+/// Reads up to `buf.len()` bytes from `offset` of `file` without waiting, as [`pread_now`]
+/// does: the bytes read, or `None` where it would wait.
+fn pread_up_to_now(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<Option<usize>> {
+    #[cfg(target_os = "linux")]
+    {
+        crate::nowait::read_up_to_nowait(file, offset, buf)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut filled = 0;
+        while filled < buf.len() {
+            let read = file.read_at(&mut buf[filled..], offset + filled as u64)?;
+            if read == 0 {
+                break;
+            }
+            filled += read;
+        }
+        Ok(Some(filled))
     }
 }
 
@@ -242,6 +393,8 @@ type Opened = Result<Option<Arc<Entry>>, io::ErrorKind>;
 /// The counts a cache keeps.
 #[derive(Debug, Default)]
 pub struct CacheCounters {
+    /// Entries opened.
+    pub opened: AtomicU64,
     /// Opens that found the entry held exclusively (an eviction).
     pub held_exclusively: AtomicU64,
     /// Entries evicted.
@@ -302,7 +455,7 @@ impl SparseCache {
     }
 
     /// The open entry of `name`, if one is open now: no file is touched.
-    fn open_now(&self, name: &ObjectName) -> Option<Arc<Entry>> {
+    fn resident(&self, name: &ObjectName) -> Option<Arc<Entry>> {
         match self.read_entries().get(name) {
             Some(Slot::Open(entry)) => Some(Arc::clone(entry)),
             _ => None,
@@ -340,6 +493,7 @@ impl SparseCache {
                         return Ok(Some(Arc::clone(existing)));
                     }
                     entries.insert(*name, Slot::Open(Arc::clone(&entry)));
+                    self.counters.opened.fetch_add(1, Ordering::Relaxed);
                     return Ok(Some(entry));
                 }
                 Ok(None) => {
@@ -406,7 +560,7 @@ impl SparseCache {
             data,
             records,
             lock,
-            present: Presence::default(),
+            present: OnceLock::new(),
             turn: Mutex::new(()),
         }))
     }
@@ -567,39 +721,41 @@ impl ChunkStore for SparseCache {
         let Some(entry) = self.entry(&object.name, false)? else {
             return Ok(vec![ChunkRecord::Absent; count]);
         };
-        let mut raw = vec![0u8; count * CHUNK_RECORD_BYTES];
-        let offset = range.start * CHUNK_RECORD_BYTES as u64;
-        let mut filled = 0;
-        while filled < raw.len() {
-            let n = entry
-                .records
-                .read_at(&mut raw[filled..], offset + filled as u64)?;
-            if n == 0 {
-                // Past the records file's end: absent.
-                break;
-            }
-            filled += n;
+        Ok(entry
+            .records(object, range, false)?
+            .unwrap_or_else(|| vec![ChunkRecord::Absent; count]))
+    }
+
+    fn records_now(
+        &self,
+        object: &ObjectRef,
+        range: Range<u64>,
+    ) -> io::Result<Option<Vec<ChunkRecord>>> {
+        match self.resident(&object.name) {
+            Some(entry) => entry.records(object, range, true),
+            None => Ok(None),
         }
-        let records: Vec<ChunkRecord> = raw
-            .chunks_exact(CHUNK_RECORD_BYTES)
-            .map(|bytes| {
-                let mut record = [0u8; CHUNK_RECORD_BYTES];
-                record.copy_from_slice(bytes);
-                // A record of an unknown kind is not a valid record: the chunk is absent.
-                ChunkRecord::decode(&record).unwrap_or(ChunkRecord::Absent)
-            })
-            .collect();
-        if object.self_checked {
-            let mut chunk = range.start;
-            for present in records.chunk_by(|a, b| a.is_present() == b.is_present()) {
-                let end = chunk + present.len() as u64;
-                if present.first().is_some_and(ChunkRecord::is_present) {
-                    entry.present.set(chunk..end);
-                }
-                chunk = end;
-            }
+    }
+
+    fn read_now(&self, object: &ObjectRef, offset: u64, buf: &mut [u8]) -> io::Result<bool> {
+        match self.resident(&object.name) {
+            Some(entry) => pread_now(&entry.data, offset, buf),
+            None => Ok(false),
         }
-        Ok(records)
+    }
+
+    fn read_known(&self, object: &ObjectRef, offset: u64, buf: &mut [u8]) -> io::Result<bool> {
+        match self.resident(&object.name) {
+            Some(entry) => entry.read_known(object, offset, buf, false),
+            None => Ok(false),
+        }
+    }
+
+    fn read_known_now(&self, object: &ObjectRef, offset: u64, buf: &mut [u8]) -> io::Result<bool> {
+        match self.resident(&object.name) {
+            Some(entry) => entry.read_known(object, offset, buf, true),
+            None => Ok(false),
+        }
     }
 
     fn read(&self, object: &ObjectRef, offset: u64, buf: &mut [u8]) -> io::Result<()> {
@@ -633,8 +789,8 @@ impl ChunkStore for SparseCache {
         if object.self_checked {
             // Known present only once its records are written.
             entry
-                .present
-                .set(first..first + (records.len() / CHUNK_RECORD_BYTES) as u64);
+                .known(object)
+                .set(&(first..first + (records.len() / CHUNK_RECORD_BYTES) as u64));
         }
         Ok(())
     }
@@ -644,7 +800,9 @@ impl ChunkStore for SparseCache {
             return Ok(());
         };
         // No reader takes a chunk as known present once its records start to clear.
-        entry.present.clear(range.clone());
+        if let Some(known) = entry.present.get() {
+            known.clear(&range);
+        }
         let zeros =
             vec![0u8; (range.end.saturating_sub(range.start)) as usize * CHUNK_RECORD_BYTES];
         entry
@@ -682,8 +840,8 @@ impl ChunkStore for SparseCache {
     fn known_present(&self, object: &ObjectRef, range: Range<u64>) -> bool {
         object.self_checked
             && self
-                .open_now(&object.name)
-                .is_some_and(|entry| entry.present.all(range))
+                .resident(&object.name)
+                .is_some_and(|entry| entry.known(object).all(&range))
     }
 
     fn hold(&self, name: &ObjectName) {

@@ -172,6 +172,50 @@ async fn an_empty_generation_has_no_data() {
     );
 }
 
+#[test]
+fn page_fetch_bind_keeps_self_checked_and_sets_the_copy() {
+    let copy = agentrun_identity::CopyId::parse("0190f1e2d3c47a5b8c6d7e8f90a1b2c3").unwrap();
+    let with_copy = |object: ObjectRef| object.with_copy(copy);
+    // A bind that drops what it does not know still keeps whether the object checks itself.
+    let forgetful = |object: ObjectRef| ObjectRef::new(object.name, object.size).with_copy(copy);
+
+    let (_, _, zfile) = compressed(40);
+    let checked = zfile.object().unwrap().self_checked;
+    assert!(checked, "frames with block checksums check themselves");
+    for bound in [zfile.clone().bind(with_copy), zfile.bind(forgetful)] {
+        let object = bound.object().unwrap();
+        assert_eq!(object.copy, Some(copy));
+        assert_eq!(object.self_checked, checked);
+        assert_eq!(object.name, name(2));
+        assert!(matches!(bound, PageFetch::Zfile { .. }));
+    }
+
+    let bytes = data(4);
+    let raw = PageFetch::open(
+        &generation(
+            4,
+            0,
+            GenerationData::Raw {
+                object: object(1, bytes.len() as u64),
+            },
+        ),
+        None,
+    )
+    .unwrap();
+    assert_eq!(raw.object().unwrap().copy, None);
+    let raw = raw.bind(with_copy);
+    let object = raw.object().unwrap();
+    assert_eq!(object.copy, Some(copy));
+    assert!(!object.self_checked);
+    assert_eq!((object.name, object.size), (name(1), bytes.len() as u64));
+
+    let empty = PageFetch::open(&generation(4, 4, GenerationData::Empty), None)
+        .unwrap()
+        .bind(with_copy);
+    assert!(matches!(empty, PageFetch::Empty));
+    assert!(empty.object().is_none());
+}
+
 pub(crate) fn compressed(pages: u64) -> (Vec<u8>, Vec<u8>, PageFetch) {
     let bytes = data(pages);
     let (file, index) = zfile(&bytes);
@@ -254,6 +298,162 @@ async fn a_read_missing_frames_fetches_one_run_from_the_first_lacking_to_the_las
         .read_blocking(0, &file, 30, &mut out, &mut ReadScratch::new())
         .unwrap();
     assert_eq!(out, bytes[30 * 4096..50 * 4096]);
+}
+
+/// Objects in memory whose first `corrupt` reads that cover byte `at` come back with it
+/// turned, recording each withdraw.
+struct Corrupting {
+    objects: Objects,
+    at: u64,
+    corrupt: Mutex<u32>,
+    withdrawn: Mutex<Vec<(u64, u64)>>,
+}
+
+impl Corrupting {
+    fn new(file: Vec<u8>, at: u64, corrupt: u32) -> Self {
+        let mut objects = Objects::default();
+        objects.bytes.insert(name(2), file);
+        Corrupting {
+            objects,
+            at,
+            corrupt: Mutex::new(corrupt),
+            withdrawn: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl DataReader for Corrupting {
+    fn read<'a>(
+        &'a self,
+        object: &'a ObjectRef,
+        offset: u64,
+        buf: &'a mut [u8],
+        kind: ReadKind,
+    ) -> BoxFuture<'a, std::result::Result<(), BoxError>> {
+        Box::pin(async move {
+            self.objects.read(object, offset, buf, kind).await?;
+            let covers = (offset..offset + buf.len() as u64).contains(&self.at);
+            let mut left = self.corrupt.lock();
+            if covers && *left > 0 {
+                *left -= 1;
+                buf[(self.at - offset) as usize] ^= 0xff;
+            }
+            Ok(())
+        })
+    }
+
+    fn withdraw<'a>(
+        &'a self,
+        _object: &'a ObjectRef,
+        offset: u64,
+        length: u64,
+    ) -> BoxFuture<'a, std::result::Result<(), BoxError>> {
+        self.withdrawn.lock().push((offset, length));
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// The ZFile behind a compressed generation's reader.
+fn zfile_of(reader: &PageFetch) -> &ZFile {
+    let PageFetch::Zfile { zfile, .. } = reader else {
+        panic!("a compressed generation");
+    };
+    zfile
+}
+
+#[tokio::test]
+async fn a_frame_that_fails_its_check_is_withdrawn_and_read_again() {
+    let (bytes, file, reader) = compressed(40);
+    let zfile = zfile_of(&reader);
+    let (frame, _) = zfile.frame_extent(1).unwrap();
+    let corrupting = Corrupting::new(file, frame + 10, 1);
+    let mut got = vec![0u8; 40 * 4096];
+    let done = reader
+        .fetch(0, &corrupting, 0, 40, ReadKind::Guest, |at, piece| {
+            let at = (at * 4096) as usize;
+            got[at..at + piece.len()].copy_from_slice(piece);
+            true
+        })
+        .await
+        .unwrap();
+    assert_eq!(done, 40);
+    assert_eq!(got, bytes);
+    let (from, _) = zfile.frame_extent(0).unwrap();
+    let (at, last) = zfile.frame_extent(2).unwrap();
+    assert_eq!(
+        *corrupting.withdrawn.lock(),
+        vec![(from, at + u64::from(last) - from)],
+        "the run is withdrawn once"
+    );
+    assert_eq!(
+        corrupting.objects.reads.lock().len(),
+        2,
+        "and fetched again once"
+    );
+}
+
+#[tokio::test]
+async fn a_frame_that_fails_its_check_twice_fails_the_read() {
+    let (_, file, reader) = compressed(40);
+    let zfile = zfile_of(&reader);
+    let (frame, _) = zfile.frame_extent(1).unwrap();
+    let corrupting = Corrupting::new(file, frame + 10, 2);
+    let error = reader
+        .fetch(0, &corrupting, 0, 40, ReadKind::Guest, |_, _| true)
+        .await
+        .unwrap_err();
+    let PagerError::Read { source, .. } = &error else {
+        panic!("{error:?}");
+    };
+    let refusal = source
+        .inner()
+        .as_any()
+        .downcast_ref::<agentrun_layer_codec::LayerError>()
+        .and_then(agentrun_layer_codec::LayerError::refusal);
+    assert_eq!(refusal, Some(Refusal::BlockCrc), "{error:?}");
+    assert_eq!(corrupting.withdrawn.lock().len(), 1, "withdrawn once");
+    assert_eq!(corrupting.objects.reads.lock().len(), 2);
+}
+
+#[tokio::test]
+async fn a_read_decodes_only_the_frames_it_lacks() {
+    let (bytes, file, reader) = compressed(40);
+    let zfile = zfile_of(&reader);
+    // Frame 1 (pages 16-31) is kept; frames 0 and 2 are not.
+    let mut objects = Objects::default();
+    objects.bytes.insert(name(2), file.clone());
+    reader
+        .fetch(0, &objects, 16, 16, ReadKind::Guest, |_, _| true)
+        .await
+        .unwrap();
+    // Frame 1's bytes in the object turn bad: a read that decoded it again would fail its
+    // check, withdraw the run and fail again.
+    let (frame, _) = zfile.frame_extent(1).unwrap();
+    let corrupting = Corrupting::new(file, frame + 10, u32::MAX);
+    let mut got = vec![0u8; 40 * 4096];
+    let done = reader
+        .fetch(0, &corrupting, 0, 40, ReadKind::Guest, |at, piece| {
+            let at = (at * 4096) as usize;
+            got[at..at + piece.len()].copy_from_slice(piece);
+            true
+        })
+        .await
+        .unwrap();
+    assert_eq!(done, 40);
+    assert_eq!(got, bytes);
+    // One run from frame 0 to frame 2, frame 1 fetched with it and not decoded.
+    let (from, _) = zfile.frame_extent(0).unwrap();
+    let (at, last) = zfile.frame_extent(2).unwrap();
+    let reads = corrupting.objects.reads.lock().clone();
+    assert_eq!(reads.len(), 1);
+    assert_eq!(
+        (reads[0].1, reads[0].2 as u64),
+        (from, at + u64::from(last) - from)
+    );
+    assert!(
+        corrupting.withdrawn.lock().is_empty(),
+        "nothing was withdrawn"
+    );
 }
 
 /// Bytes held only in `held`, counting reads.

@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use agentrun_origin::FirstByteTimes;
 use agentrun_remote_reads::{
-    BoxFuture, FetchRequest, FloorRules, RequestClass, SchedulerSettings, SourceBody,
+    BoxFuture, FetchRequest, FloorRules, FloorTimes, RequestClass, SchedulerSettings, SourceBody,
     SourceFailure, SourceKind,
 };
 
@@ -41,12 +41,16 @@ impl RemoteSource for Timed {
 fn a_move_names_its_direction_and_the_times_it_read() {
     let raised = FloorMove::of(
         FloorChange::Raise { from: 8, to: 10 },
-        Some(Duration::from_millis(2)),
-        None,
+        FloorTimes {
+            p10: Some(Duration::from_millis(2)),
+            p50: None,
+            lowest: Some(Duration::from_millis(1)),
+        },
     );
     assert_eq!((raised.from, raised.to, raised.raised), (8, 10, true));
     assert_eq!(raised.p10, Some(Duration::from_millis(2)));
-    let cut = FloorMove::of(FloorChange::Cut { from: 13, to: 6 }, None, None);
+    assert_eq!(raised.lowest, Some(Duration::from_millis(1)));
+    let cut = FloorMove::of(FloorChange::Cut { from: 13, to: 6 }, FloorTimes::default());
     assert!(!cut.raised);
     log_move(cut);
 }
@@ -63,6 +67,20 @@ async fn an_origin_that_keeps_no_times_moves_nothing() {
     assert_eq!(scheduler.snapshot().floors[0], 8);
 }
 
+#[test]
+fn the_follow_runs_on_the_runtime_it_is_given() {
+    let background = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let scheduler = RequestScheduler::new(SchedulerSettings::default());
+    // Spawned from no runtime at all: it can only run on the one it was given.
+    let task = FloorFollow::of(MemorySource::with([]), scheduler)
+        .on(background.handle().clone())
+        .spawn(CancellationToken::new());
+    background.block_on(task).unwrap();
+}
+
 #[tokio::test(start_paused = true)]
 async fn the_floor_rises_while_startups_wait_behind_a_guest_and_the_follow_ends_at_stop() {
     let scheduler = RequestScheduler::new(SchedulerSettings {
@@ -77,7 +95,8 @@ async fn the_floor_rises_while_startups_wait_behind_a_guest_and_the_follow_ends_
     }
     let follow = FloorFollow::of(origin, scheduler.clone());
     assert_eq!(follow.scheduler().snapshot().floors[0], 4);
-    // The startup class at its floor while a guest reads: thirteen more wait, held back.
+    // The startup class at its floor while a guest reads: thirteen more wait, held back, and no
+    // count of them is needed for a raise.
     let mut held = Vec::new();
     for _ in 0..4 {
         held.push(
@@ -100,8 +119,9 @@ async fn the_floor_rises_while_startups_wait_behind_a_guest_and_the_follow_ends_
     tokio::task::yield_now().await;
     let stop = CancellationToken::new();
     let task = follow.spawn(stop.clone());
+    // A raise by a quarter at once and another 200 ms later: 4, 5, 7.
     tokio::time::sleep(Duration::from_millis(250)).await;
-    assert_eq!(scheduler.snapshot().floors[0], 5, "raised by a quarter");
+    assert_eq!(scheduler.snapshot().floors[0], 7, "raised by a quarter each tick");
     stop.cancel();
     tokio::time::timeout(Duration::from_secs(1), task)
         .await
