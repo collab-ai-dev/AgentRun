@@ -242,6 +242,7 @@ fn every_listed_flag_is_named() {
         "resize_after_restore",
         "warm_restore",
         "warm_burst",
+        "warm_stock",
         "warm_outage",
         "host_memory",
         "remote_cpu_command",
@@ -360,11 +361,121 @@ fn the_flags_interlock_as_their_refusals_say() {
 }
 
 #[test]
+fn a_warm_burst_names_the_consumer_and_a_stock_for_every_take() {
+    let pushed = ["--predistribute", "head", "--consumer-node-id", "node-b"];
+    let with = |extra: &[&'static str]| {
+        let mut argv: Vec<&'static str> = pushed.to_vec();
+        argv.extend_from_slice(extra);
+        argv
+    };
+    for (extra, refused) in [
+        (
+            vec!["--warm-stock", "16"],
+            "--warm-stock sizes the stock of --warm-burst",
+        ),
+        (
+            with(&["--warm-burst", "--warm-stock", "15"]),
+            "--warm-stock must be at least the burst's width: each take has stock of its own",
+        ),
+        (
+            vec![
+                "--warm-burst",
+                "--consumer-node-id",
+                "node-b",
+                "--predistribute",
+                "none",
+            ],
+            "--warm-burst builds its stock of the pushed checkpoints, which needs --predistribute",
+        ),
+        (
+            vec!["--warm-burst", "--predistribute", "head"],
+            "--warm-burst builds and takes its stock at the consumer's incarnation, which needs --consumer-node-id",
+        ),
+        (
+            with(&["--warm-outage"]),
+            "--warm-outage kills the consumer's remote process under the stock, which needs --remote-kill",
+        ),
+    ] {
+        assert_eq!(refusal(&extra), refused, "{extra:?}");
+    }
+    assert!(
+        refusal(&with(&[
+            "--warm-outage",
+            "--remote-kill",
+            "k",
+            "--remote-start",
+            "s",
+            "--restarts",
+            "2",
+        ]))
+        .starts_with("--warm-outage restarts the remote process once between each stock's build")
+    );
+    assert!(
+        refusal(&with(&["--warm-burst", "--warm-restore"]))
+            .starts_with("--warm-restore restores one archive after its fill")
+    );
+
+    let parse = |extra: &[&'static str]| {
+        let mut argv = base();
+        argv.extend_from_slice(&with(extra));
+        let args = OriginArgs::try_parse_from(argv).unwrap();
+        args.check().unwrap();
+        args
+    };
+    let burst = parse(&["--warm-burst"]);
+    assert!(burst.warm());
+    assert_eq!(
+        burst.warm_stock_count(),
+        16,
+        "one stocked guest for each take"
+    );
+    assert_eq!(
+        parse(&["--warm-burst", "--warm-stock", "64"]).warm_stock_count(),
+        64
+    );
+    let outage = parse(&["--warm-outage", "--remote-kill", "k", "--remote-start", "s"]);
+    assert!(outage.warm(), "an outage of the stock is a warm burst");
+}
+
+#[test]
 fn a_mode_this_build_cannot_run_is_refused_as_not_yet_ported() {
     assert!(refusal(&["--cold-captures", "2"]).starts_with(
         "not yet ported: --cold-captures: it reads each capture's VMM, root writer and memory"
     ));
     assert!(refusal(&["--verify-empty-base"]).starts_with("not yet ported: --verify-empty-base"));
+    for (extra, flag) in [
+        (&["--verify-flat-outage"][..], "--verify-flat-outage"),
+        (&["--verify-missing-outage"][..], "--verify-missing-outage"),
+        (
+            &[
+                "--verify-disk-outage",
+                "--predistribute",
+                "full",
+                "--flat-memory",
+            ][..],
+            "--verify-disk-outage",
+        ),
+        (
+            &[
+                "--placed-creates",
+                "8",
+                "--consumer-placement",
+                "127.0.0.1:3672",
+                "--consumer-node-id",
+                "node-b",
+                "--registered-template",
+                "biz",
+            ][..],
+            "--registered-template",
+        ),
+    ] {
+        let refused = refusal(extra);
+        assert!(
+            refused.starts_with(&format!("not yet ported: {flag}: it reads"))
+                || refused.starts_with(&format!("not yet ported: {flag}: its placed creates")),
+            "{extra:?}: {refused}"
+        );
+    }
 }
 
 #[test]

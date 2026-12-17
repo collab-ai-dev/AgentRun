@@ -84,6 +84,17 @@ pub fn resource_entries(vcpus: u32, mem_mib: u64, disk_mib: u64) -> Vec<Resource
 /// The workload of a placed create of `checkpoint`, held on the consumer as `template`: canonical
 /// JSON (keys sorted, nothing insignificant), as an API server builds it.
 pub fn workload(args: &OriginArgs, template: &Value, checkpoint: &Checkpoint) -> Result<Vec<u8>> {
+    let workload = workload_value(args, template, checkpoint)?;
+    serde_json::to_vec(&workload).map_err(|error| error::node("a placed create's workload", error))
+}
+
+/// The workload of a create of `checkpoint`, held on the consumer as `template`, checked against
+/// the node's model.
+pub fn workload_value(
+    args: &OriginArgs,
+    template: &Value,
+    checkpoint: &Checkpoint,
+) -> Result<Value> {
     let mut start = json!({
         "kind": "restore_startup_registered",
         "registered": template,
@@ -97,14 +108,8 @@ pub fn workload(args: &OriginArgs, template: &Value, checkpoint: &Checkpoint) ->
         "tenant_id": checkpoint.tenant,
         "start": start,
         "budget_ms": budget_ms(args),
-        "effective_lifecycle": {"ttl_secs": 3600, "on_expiry": "kill", "auto_resume": true},
-        "network": {
-            "egress_mode": "native",
-            "required_capabilities": [],
-            "adapter_profile_version": 1,
-            "inspection": "packet",
-            "policy": {"mandatory_epoch": 0, "restrictions": []}
-        },
+        "effective_lifecycle": lifecycle(),
+        "network": network(),
         "labels": {},
         "class": "latency_sensitive",
         "limits": {"disk": null, "egress": null},
@@ -114,11 +119,27 @@ pub fn workload(args: &OriginArgs, template: &Value, checkpoint: &Checkpoint) ->
     });
     serde_json::from_value::<internal::NodeWorkload>(workload.clone())
         .map_err(|error| error::node("a placed create's workload", error))?;
-    serde_json::to_vec(&workload).map_err(|error| error::node("a placed create's workload", error))
+    Ok(workload)
+}
+
+/// The lifecycle a created guest runs under: an hour, then killed.
+pub fn lifecycle() -> Value {
+    json!({"ttl_secs": 3600, "on_expiry": "kill", "auto_resume": true})
+}
+
+/// The network a created guest runs under: native egress, no restriction.
+pub fn network() -> Value {
+    json!({
+        "egress_mode": "native",
+        "required_capabilities": [],
+        "adapter_profile_version": 1,
+        "inspection": "packet",
+        "policy": {"mandatory_epoch": 0, "restrictions": []}
+    })
 }
 
 /// A create's budget: long enough for the slowest restore of a burst.
-fn budget_ms(args: &OriginArgs) -> u64 {
+pub fn budget_ms(args: &OriginArgs) -> u64 {
     args.fill_wait_secs.max(60) * 1_000
 }
 

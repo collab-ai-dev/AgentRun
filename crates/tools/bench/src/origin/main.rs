@@ -29,7 +29,7 @@ use agentrun_bench::origin::error::{
 };
 use agentrun_bench::origin::report::{self, BurstReport, OriginReport};
 use agentrun_bench::origin::steps::{self, Endpoint};
-use agentrun_bench::origin::{beside, metrics, placed, restart, sample};
+use agentrun_bench::origin::{beside, metrics, placed, restart, sample, warm};
 
 fn main() -> ExitCode {
     let args = OriginArgs::parse();
@@ -163,6 +163,17 @@ async fn run(args: Arc<OriginArgs>) -> Result<OriginReport> {
         "each burst restores {} checkpoint(s) made for it, which the consumer never held",
         args.checkpoint_count()
     ));
+    if args.warm() {
+        report.notes.push(format!(
+            "each burst takes from warm stock of {} guest(s) the consumer built of its pushed checkpoints before it, each under a key that names its checkpoint{}; a take ends at its answer",
+            args.warm_stock_count(),
+            if args.warm_outage {
+                ", its remote process killed and started again under the stock before the takes"
+            } else {
+                ""
+            }
+        ));
+    }
 
     let mut run = Run {
         args: args.clone(),
@@ -257,10 +268,13 @@ impl Run {
     }
 
     /// Pushes `checkpoints` at the bursts' level and answers how long the consumer took to hold
-    /// them, where the run pushes.
-    async fn push(&mut self, checkpoints: &[steps::Checkpoint]) -> Result<Option<f64>> {
+    /// them, where the run pushes, and the templates it pushed them under.
+    async fn push(
+        &mut self,
+        checkpoints: &[steps::Checkpoint],
+    ) -> Result<(Option<f64>, Vec<serde_json::Value>)> {
         if self.args.predistribute == "none" {
-            return Ok(None);
+            return Ok((None, Vec::new()));
         }
         let templates =
             steps::push_templates(&self.args, checkpoints, &steps::Level::burst(&self.args))?;
@@ -273,7 +287,7 @@ impl Run {
             checkpoints.len(),
         )
         .await?;
-        Ok(Some(settled.as_secs_f64() * 1000.0))
+        Ok((Some(settled.as_secs_f64() * 1000.0), templates))
     }
 
     /// Releases every held checkpoint.
@@ -290,7 +304,7 @@ async fn measure(run: &mut Run, report: &mut OriginReport) -> Result<()> {
     let consumer = run.consumer.clone();
     if args.warm_restore {
         let checkpoints = run.make().await?;
-        report.push_settle_ms = run.push(&checkpoints).await?;
+        report.push_settle_ms = run.push(&checkpoints).await?.0;
         if args.late_settle_secs > 0 {
             tokio::time::sleep(Duration::from_secs(args.late_settle_secs)).await;
         }
@@ -324,12 +338,38 @@ async fn measure(run: &mut Run, report: &mut OriginReport) -> Result<()> {
                     .map(|checkpoint| checkpoint.report.clone()),
             );
         }
-        let push_settle_ms = run.push(&checkpoints).await?;
+        let (push_settle_ms, templates) = run.push(&checkpoints).await?;
         report.push_settle_ms = push_settle_ms.or(report.push_settle_ms);
         if args.late_settle_secs > 0 {
             tokio::time::sleep(Duration::from_secs(args.late_settle_secs)).await;
         }
-        let planned = steps::plan(&args, &checkpoints, run.instance, args.concurrency as usize)?;
+        let width = args.concurrency as usize;
+        // A warm burst's stock is built (and, with --warm-outage, held across the remote
+        // process's outage) before the burst; its takes, like the restores, are built before the
+        // clock.
+        let mut stock = if args.warm() {
+            Some(
+                warm::build(
+                    &args,
+                    &consumer,
+                    run.instance,
+                    &templates,
+                    &checkpoints,
+                    run.remote_metrics,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+        let sends: Vec<steps::Request> = if stock.is_some() {
+            warm::takes(&args, run.instance, &checkpoints, width)?
+        } else {
+            steps::plan(&args, &checkpoints, run.instance, width)?
+                .iter()
+                .map(steps::Request::restore)
+                .collect()
+        };
         if let Some(command) = &args.before_burst {
             steps::shell("--before-burst", command).await?;
         }
@@ -347,14 +387,15 @@ async fn measure(run: &mut Run, report: &mut OriginReport) -> Result<()> {
         let before = sample::take(&run.sources).await;
         let beside = (last && args.publish_beside_mib > 0)
             .then(|| tokio::spawn(beside::publish(consumer.clone(), args.clone())));
-        let restores = steps::burst(
+        let sent = steps::send_all(
             &consumer,
-            &planned,
+            &sends,
             args.connect_in_burst,
             args.burst_usable(),
         )
         .await?;
         let after = sample::take(&run.sources).await;
+        let restores: Vec<_> = sent.iter().map(|one| one.restore.clone()).collect();
         let mut burst = BurstReport::of(&restores);
         burst.push_settle_ms = push_settle_ms;
         burst.counters = metrics::reduce(
@@ -369,19 +410,23 @@ async fn measure(run: &mut Run, report: &mut OriginReport) -> Result<()> {
             .remote_cpu_secs
             .zip(before.remote_cpu_secs)
             .map(|(end, start)| end - start);
-        let restored: Vec<Restored> = planned
+        let restored: Vec<Restored> = sends
             .iter()
-            .zip(&restores)
-            .filter(|(_, restore)| restore.ok)
-            .map(|(one, _)| Restored {
-                sandbox: one.sandbox.clone(),
-                tenant: one.tenant.clone(),
-                fill_digest: checkpoints[one.checkpoint].fill_digest.clone(),
+            .zip(&sent)
+            .filter(|(_, one)| one.restore.ok)
+            .filter_map(|(send, one)| {
+                Some(Restored {
+                    sandbox: one.sandbox.clone()?,
+                    tenant: send.tenant.clone(),
+                    fill_digest: checkpoints[send.checkpoint].fill_digest.clone(),
+                })
             })
             .collect();
-        let made: Vec<(String, String)> = planned
+        // Every sandbox the burst named or took ends with it.
+        let made: Vec<(String, String)> = sends
             .iter()
-            .map(|one| (one.sandbox.clone(), one.tenant.clone()))
+            .zip(&sent)
+            .filter_map(|(send, one)| Some((one.sandbox.clone()?, send.tenant.clone())))
             .collect();
         let rest = after_burst(
             run,
@@ -394,6 +439,30 @@ async fn measure(run: &mut Run, report: &mut OriginReport) -> Result<()> {
             report,
         )
         .await;
+        if let Some(stock) = &mut stock {
+            let taken: Vec<(String, Option<String>)> = restored
+                .iter()
+                .map(|one| (one.sandbox.clone(), one.fill_digest.clone()))
+                .collect();
+            let no_warm = sent
+                .iter()
+                .filter(|one| {
+                    one.restore
+                        .reason
+                        .as_deref()
+                        .is_some_and(|reason| reason.starts_with("no_warm"))
+                })
+                .count();
+            // The fills are judged after the read-back, which must find them cold.
+            let judge = args.burst_usable() && rest.is_ok();
+            if let Err(error) = warm::finish(&consumer, stock, &taken, judge, no_warm).await {
+                stock
+                    .report
+                    .failures
+                    .push(format!("after the burst: {error}"));
+            }
+            burst.warm = Some(stock.report.clone());
+        }
         if let Some(beside) = beside {
             match beside.await {
                 Ok(Ok(span)) => report.beside_publish_ms = Some(span.as_secs_f64() * 1000.0),
@@ -482,7 +551,10 @@ async fn after_burst(
         .iter()
         .map(|one| (one.sandbox.clone(), one.tenant.clone()))
         .collect();
-    if !args.skip_burst_read_back && args.remote_kill.is_none() {
+    // A restart after the burst probes its guests in the read-back's place; a warm outage's
+    // restart came before the burst.
+    let restarts_after = args.remote_kill.is_some() && !args.warm_outage;
+    if !args.skip_burst_read_back && !restarts_after {
         let ids: Vec<String> = restored.iter().map(|one| one.sandbox.clone()).collect();
         let (spans, failed) = steps::read_back(&consumer, &ids, args.disk_reread).await?;
         burst.read_back = Some(Population::of(&spans));
@@ -519,7 +591,7 @@ async fn after_burst(
         report.recapture = Some(recapture);
         run.extra.push((false, made));
     }
-    if args.remote_kill.is_some() {
+    if restarts_after {
         for _ in 0..args.restarts.max(1) {
             report.restarts.push(
                 restart::remote(&args, &consumer, run.remote_metrics, &pairs, checkpoints).await?,

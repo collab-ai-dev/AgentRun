@@ -233,8 +233,9 @@ pub fn catalog() -> Vec<Scenario> {
             crate::burst::burst_1000,
         )
         // 20 settled startup builds one after another (a few minutes each), a probe of each
-        // template, then four bursts, each with its idle window, marks, deletes and residue.
-        .within(Duration::from_secs(3 * 3600)),
+        // template, then six bursts (two arms, each cold, first reads and whole), each with its
+        // idle window, marks, deletes and residue.
+        .within(Duration::from_secs(4 * 3600)),
         Scenario::run(
             "r1.measure.timings",
             "R1",

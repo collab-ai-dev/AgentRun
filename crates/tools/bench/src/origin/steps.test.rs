@@ -211,3 +211,49 @@ fn a_burst_restores_its_checkpoints_in_turn_with_a_valid_body() {
 fn a_restore_is_followed_into_its_guest_by_the_first_command_it_answers() {
     assert_eq!(usable_command(), ["true"]);
 }
+
+#[test]
+fn a_take_counts_only_where_it_took_a_guest() {
+    let taken = json!({
+        "outcome": "taken",
+        "sandbox": {"sandbox_id": "ar1-accept01-0000000000000000000000001-abcdefgh"},
+        "error": null,
+    });
+    assert_eq!(
+        judge_take(&taken).unwrap(),
+        "ar1-accept01-0000000000000000000000001-abcdefgh"
+    );
+    assert_eq!(
+        judge_take(&json!({"outcome": "no_warm", "sandbox": null, "error": null})).unwrap_err(),
+        "no_warm"
+    );
+    let held = judge_take(&json!({
+        "outcome": "no_warm",
+        "sandbox": null,
+        "error": {"code": "stock_held", "message": "a probe holds it", "retryable": true},
+    }))
+    .unwrap_err();
+    assert!(held.starts_with("no_warm (stock_held): "), "{held}");
+    assert!(stock_held(&held), "a probe's hold is asked again at once");
+    assert!(!stock_held("no_warm"));
+    assert!(
+        judge_take(&json!({"outcome": "taken", "sandbox": null, "error": null}))
+            .unwrap_err()
+            .contains("names no sandbox")
+    );
+    assert!(judge_take(&Value::Null).is_err());
+}
+
+#[test]
+fn a_restore_is_sent_to_its_sandbox_s_route_and_names_it() {
+    let checkpoints: Vec<Checkpoint> = (0..2).map(checkpoint).collect();
+    let planned = plan(&args(&[]), &checkpoints, Uuid::now_v7(), 3).unwrap();
+    let send = Request::restore(&planned[2]);
+    assert_eq!(
+        send.path,
+        format!("/internal/v1/sandboxes/{}:restore", planned[2].sandbox)
+    );
+    assert_eq!(send.sandbox.as_deref(), Some(planned[2].sandbox.as_str()));
+    assert_eq!((send.checkpoint, send.tenant.as_str()), (0, "accept01"));
+    assert_eq!(send.body, planned[2].body);
+}

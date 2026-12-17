@@ -2,11 +2,13 @@
 //! the release's host class.
 //!
 //! Two arms: `spread` sends its creates over the kit's twenty application templates in turn, and
-//! `one` all over one of them. Each arm runs twice: `cold`, every file the node reads evicted from
-//! the page cache first (its system and data directories, its artifact root and the kits'
-//! images), and `first-reads`, evicted and then each flat image's first reads read back in. Only
-//! those files are evicted: the host is shared, and its whole cache is not the run's to drop.
-//! A connection for each create is open before the clock starts, so the burst arrives at once.
+//! `one` all over one of them. Each arm runs three times, in turn: `cold`, every file the node
+//! reads evicted from the page cache first (its system and data directories, its artifact root
+//! and the kits' images); `first-reads`, evicted and then each flat image's first reads read back
+//! in; and `whole`, evicted and then every extent each flat image holds data in read back in (a
+//! hole reads as zeros from no disk, so warming it would only spend memory). Only those files are
+//! evicted: the host is shared, and its whole cache is not the run's to drop. A connection for
+//! each create is open before the clock starts, so the burst arrives at once.
 //!
 //! Four times a guest, each from the burst's start: `create` (the node API's answer, which is
 //! the guest's agent ready), `ready` (the gateway answers a ping through the node's ingress),
@@ -18,10 +20,14 @@
 //!
 //! The host's `MemAvailable` is read before the burst and at the end of a 120 s idle window: the
 //! difference, over the sandboxes created, with the stock of empty VMMs counted apart, is the
-//! idle cost of a guest. Then each guest is written a mark that names its sandbox, its CPUs,
-//! memory and clock are read, and once every guest holds its mark each mark is read back. Then
-//! 1,000 deletes at once, each timed; no sandbox of the burst may stay listed and every VMM must
-//! end.
+//! idle cost of a guest. It is split by part from the same two readings: what the cgroup leaves
+//! of the VMMs that run a VM are charged (anonymous, page cache, shared and kernel memory, and the
+//! rest of the leaf), what the node's own processes grew by, and the rest, which no leaf or node
+//! process holds. A warmed arm's readings both hold what its warming read, so its cost compares
+//! only with another warmed arm's. Then each guest is written a mark that names its sandbox, its
+//! CPUs, memory and clock are read, and once every guest holds its mark each mark is read back.
+//! Then 1,000 deletes at once, each timed; no sandbox of the burst may stay listed and every VMM
+//! must end.
 //!
 //! Before the first burst the startup builds must have settled (no settle command of theirs
 //! failed, went unrun or ran past its bound), and each template is probed once: a create,
@@ -108,33 +114,53 @@ fn stock(node: &Node) -> (usize, u64) {
     }
 }
 
-/// The other nodes on the host: each process of the node binary that is not this node's (its
-/// command line names another node file), by its process ID and command line. A process is
-/// matched by its executable's path, never by its kernel name.
-fn other_nodes(node: &Node) -> Vec<String> {
+/// The processes of the node binary on the host: this node's (its command line names this node's
+/// directory) by their proportional set, and every other, by its process ID and command line. A
+/// process is matched by its executable's path, never by its kernel name.
+#[derive(Debug, Default)]
+struct NodeProcesses {
+    /// The proportional set of this node's processes, in bytes.
+    own_pss: u64,
+    /// The other nodes' processes.
+    others: Vec<String>,
+}
+
+fn node_processes(node: &Node) -> NodeProcesses {
+    let mut found = NodeProcesses::default();
     let Ok(kit) = crate::real::kit() else {
-        return Vec::new();
+        return found;
     };
     let binary = std::fs::canonicalize(&kit.agentrund).unwrap_or_else(|_| kit.agentrund.clone());
     let own = node.root.display().to_string();
     let Ok(entries) = std::fs::read_dir("/proc") else {
-        return Vec::new();
+        return found;
     };
-    let mut others: Vec<String> = entries
-        .flatten()
-        .filter_map(|entry| {
-            let pid: u32 = entry.file_name().to_str()?.parse().ok()?;
-            let exe = std::fs::read_link(entry.path().join("exe")).ok()?;
-            if exe != binary {
-                return None;
-            }
-            let cmdline = std::fs::read(entry.path().join("cmdline")).ok()?;
-            let cmdline = String::from_utf8_lossy(&cmdline).replace('\0', " ");
-            (!cmdline.contains(&own)).then(|| format!("{pid}: {}", cmdline.trim()))
-        })
-        .collect();
-    others.sort();
-    others
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if std::fs::read_link(entry.path().join("exe")).ok().as_ref() != Some(&binary) {
+            continue;
+        }
+        let Ok(cmdline) = std::fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        let cmdline = String::from_utf8_lossy(&cmdline).replace('\0', " ");
+        if cmdline.contains(&own) {
+            found.own_pss += std::fs::read_to_string(entry.path().join("smaps_rollup"))
+                .ok()
+                .and_then(|text| app::kib_of(&text, "Pss"))
+                .map_or(0, |kib| kib << 10);
+        } else {
+            found.others.push(format!("{pid}: {}", cmdline.trim()));
+        }
+    }
+    found.others.sort();
+    found
 }
 
 /// Each block device's read-ahead as the burst starts, grouped by its value: a host tuning
@@ -189,21 +215,120 @@ fn raise_open_files() {
 }
 
 /// The page cache a burst starts with.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Cache {
     /// Every file the node reads evicted.
     Cold,
     /// Evicted, then each flat image's first reads read back in.
     FirstReads,
+    /// Evicted, then every extent each flat image holds data in read back in.
+    Whole,
 }
 
 impl Cache {
+    /// The arms' turns, in order.
+    const TURNS: [Cache; 3] = [Cache::Cold, Cache::FirstReads, Cache::Whole];
+
     const fn as_str(self) -> &'static str {
         match self {
             Cache::Cold => "cold",
             Cache::FirstReads => "first-reads",
+            Cache::Whole => "whole",
         }
     }
+}
+
+/// What the cgroup leaves of the node's VMMs that run a VM are charged, in bytes, by part: the
+/// stock's leaves are left out, so the stock is counted apart.
+#[derive(Clone, Copy, Debug, Default)]
+struct Charged {
+    vmms: usize,
+    current: u64,
+    parts: app::MemoryParts,
+}
+
+/// One reading of the host a guest's idle cost is the difference of two of.
+#[derive(Clone, Copy, Debug, Default)]
+struct Reading {
+    /// The host's `MemAvailable`, in bytes.
+    available: u64,
+    /// The stock of empty VMMs: how many, and their leaves' charge.
+    stock: (usize, u64),
+    charged: Charged,
+    /// The proportional set of the node's own processes, in bytes.
+    node: u64,
+}
+
+/// The leaves of the node's VMMs that run a VM, summed.
+fn charged(node: &Node) -> Charged {
+    let Host::Real(host) = &node.host else {
+        return Charged::default();
+    };
+    let mut charged = Charged::default();
+    for vmm in host.live() {
+        let leaf = host.leaf(vmm);
+        let Some(current) = std::fs::read_to_string(leaf.join("memory.current"))
+            .ok()
+            .and_then(|text| text.trim().parse::<u64>().ok())
+        else {
+            continue;
+        };
+        charged.vmms += 1;
+        charged.current += current;
+        if let Ok(stat) = std::fs::read_to_string(leaf.join("memory.stat")) {
+            charged.parts.add(&app::memory_parts(&stat));
+        }
+    }
+    charged
+}
+
+/// The host as it stands: its available memory, the stock, the live VMMs' leaves and the node's
+/// own processes.
+fn reading(node: &Node) -> Reading {
+    Reading {
+        available: mem_available(),
+        stock: stock(node),
+        charged: charged(node),
+        node: node_processes(node).own_pss,
+    }
+}
+
+/// A guest's idle cost by part, in MiB, as JSON: from `before` the burst to `after` its idle
+/// window, over the `created` sandboxes, the stock's change taken out. `host` is the host's
+/// `MemAvailable` given; `leaves` what the live VMMs' leaves are charged, by part (`other` the
+/// leaves' charge no part names); `node` the node's own processes' growth; `rest` what the host
+/// gave that no leaf or node process holds.
+fn idle_cost(before: &Reading, after: &Reading, created: usize) -> Value {
+    let per_guest = |bytes: i128| -> f64 {
+        if created == 0 {
+            return 0.0;
+        }
+        let mib = bytes as f64 / created as f64 / f64::from(1u32 << 20);
+        (mib * 10.0).round() / 10.0
+    };
+    let grew = |after: u64, before: u64| i128::from(after) - i128::from(before);
+    let host = grew(before.available, after.available) - grew(after.stock.1, before.stock.1);
+    let leaves = grew(after.charged.current, before.charged.current);
+    let (end, start) = (&after.charged.parts, &before.charged.parts);
+    let anon = grew(end.anon, start.anon);
+    let file = grew(end.file, start.file);
+    let shmem = grew(end.shmem, start.shmem);
+    let kernel = grew(end.kernel, start.kernel);
+    let node = grew(after.node, before.node);
+    json!({
+        "host": per_guest(host),
+        "leaves": per_guest(leaves),
+        "anon": per_guest(anon),
+        "page_cache": per_guest(file - shmem),
+        "shmem": per_guest(shmem),
+        "kernel": per_guest(kernel),
+        "other": per_guest(leaves - anon - file - kernel),
+        "node": per_guest(node),
+        "rest": per_guest(host - leaves - node),
+        "created": created,
+        "vmms_before": before.charged.vmms,
+        "vmms_after": after.charged.vmms,
+    })
 }
 
 /// A create of `template`'s startup checkpoint that takes no stock.
@@ -717,26 +842,32 @@ fn run_burst(
     let label = format!("{arm}-{CREATES} cache {}", cache.as_str());
     let mut faults = Vec::new();
     let evicted = app::evict(roots);
-    let (images, read_back) = match cache {
-        Cache::Cold => (0, 0),
-        Cache::FirstReads => match app::read_first(data_dirs) {
-            Ok(read) => read,
-            Err(error) => {
-                faults.push(format!("{label}: {error}"));
-                return faults;
-            }
-        },
+    let warmed = match cache {
+        Cache::Cold => Ok((0, 0)),
+        Cache::FirstReads => app::read_first(data_dirs),
+        Cache::Whole => app::read_whole(data_dirs),
+    };
+    let (images, read_back) = match warmed {
+        Ok(read) => read,
+        Err(error) => {
+            faults.push(format!("{label}: {error}"));
+            return faults;
+        }
     };
     eprintln!(
-        "burst {label}: {evicted} files evicted, {read_back} bytes ({} MiB) of the first reads of \
-         {images} flat images read back",
-        read_back >> 20
+        "burst {label}: {evicted} files evicted, {read_back} bytes ({} MiB) of {} of {images} flat \
+         images read back",
+        read_back >> 20,
+        match cache {
+            Cache::Whole => "every extent with data",
+            _ => "the first reads",
+        }
     );
     println!(
         "burst {label}: block devices' read-ahead at the burst: {}",
         read_ahead()
     );
-    let (available_before, stock_before) = (mem_available(), stock(node));
+    let before = reading(node);
     let (connected, wall, guests) = node.block_on(async {
         // A connection for each create stands before the clock starts.
         let connected = crate::steps::open_connections(client, CREATES).await;
@@ -870,36 +1001,52 @@ fn run_burst(
         .map(|fault| format!("{label}: {fault}")),
     );
     // The idle window, then the host's reading: what the guests gave up, the stock's change
-    // taken out.
+    // taken out, and by part.
     let ids: Vec<SandboxId> = times.iter().map(|times| times.id).collect();
     std::thread::sleep(app::IDLE_WINDOW);
-    let (available_after, stock_after) = (mem_available(), stock(node));
-    let given = i128::from(available_before) - i128::from(available_after);
-    let stocked = i128::from(stock_after.1) - i128::from(stock_before.1);
-    let per_guest = if created == 0 {
-        0.0
-    } else {
-        (given - stocked) as f64 / created as f64 / f64::from(1u32 << 20)
-    };
-    let others = other_nodes(node);
+    let after = reading(node);
+    let cost = idle_cost(&before, &after, created);
+    let others = node_processes(node).others;
     println!(
-        "burst {label}: idle {per_guest:.1} MiB a guest: the host's MemAvailable {} MiB before the \
-         burst and {} MiB at the end of the {} s idle window, over {created} sandboxes created; the \
-         stock of empty VMMs, taken out: {} VMMs ({} MiB) before, {} ({} MiB) after; other nodes \
-         on the host: {}",
-        available_before >> 20,
-        available_after >> 20,
+        "burst {label}: idle {} MiB a guest: the host's MemAvailable {} MiB before the burst and \
+         {} MiB at the end of the {} s idle window, over {created} sandboxes created; the stock of \
+         empty VMMs, taken out: {} VMMs ({} MiB) before, {} ({} MiB) after; other nodes on the \
+         host: {}",
+        cost["host"],
+        before.available >> 20,
+        after.available >> 20,
         app::IDLE_WINDOW.as_secs(),
-        stock_before.0,
-        stock_before.1 >> 20,
-        stock_after.0,
-        stock_after.1 >> 20,
+        before.stock.0,
+        before.stock.1 >> 20,
+        after.stock.0,
+        after.stock.1 >> 20,
         if others.is_empty() {
             "none".to_owned()
         } else {
             others.join(" | ")
         }
     );
+    println!(
+        "burst {label}: idle cost a guest by part, MiB: the VMMs' leaves {} (anonymous {}, page \
+         cache {}, shared {}, kernel {}, other {}), the node's processes {}, the rest {}; {} VMMs \
+         ran a VM at the end{}",
+        cost["leaves"],
+        cost["anon"],
+        cost["page_cache"],
+        cost["shmem"],
+        cost["kernel"],
+        cost["other"],
+        cost["node"],
+        cost["rest"],
+        after.charged.vmms,
+        if cache == Cache::Cold {
+            ""
+        } else {
+            "; a warmed arm: both readings hold what the warming read, so this compares only with \
+             another warmed arm"
+        }
+    );
+    println!("{}", json!({"burst": label, "idle_cost_mib": cost}));
     faults.extend(
         node.block_on(marks(client, &ids))
             .into_iter()
@@ -1044,9 +1191,9 @@ fn two_data_disks() -> Result<[tempfile::TempDir; 2], String> {
 
 /// Probes each template once before the bursts: a create followed until usable, then deleted;
 /// then the node must hold a flat memory image with first reads for each template probed so far,
-/// within [`FIRST_READS_BOUND`] of the probe. Without them, the first-reads arms would read
-/// nothing back and run cold. An image names its chain, not its template, so the count names the
-/// first template it falls short at.
+/// within [`FIRST_READS_BOUND`] of the probe. Without them, the first-reads and whole arms would
+/// read nothing back and run cold. An image names its chain, not its template, so the count names
+/// the first template it falls short at.
 fn probe_each(
     node: &Node,
     client: &Client,
@@ -1247,7 +1394,7 @@ pub fn burst_1000() -> Outcome {
         roots.sort();
         roots.dedup();
         for (arm, templates) in &arms {
-            for cache in [Cache::Cold, Cache::FirstReads] {
+            for cache in Cache::TURNS {
                 faults.extend(run_burst(
                     &node,
                     &client,

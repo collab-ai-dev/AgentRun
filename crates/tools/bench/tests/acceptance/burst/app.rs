@@ -1,7 +1,8 @@
 //! The application arm of the burst: the kit's twenty application templates, the gateway's ping,
 //! a command through the image's shell service and the business service's id through the node's
-//! ingress (HTTP/1.1 calls framed by their length), each guest's own mark and facts, and the page
-//! cache the node's files start each burst with.
+//! ingress (HTTP/1.1 calls framed by their length), each guest's own mark and facts, the page
+//! cache the node's files start each burst with, and the parts of a cgroup's memory a guest's
+//! cost is split by.
 
 use std::os::unix::fs::FileExt as _;
 use std::path::{Path, PathBuf};
@@ -517,6 +518,149 @@ pub fn read_first(data_dirs: &[PathBuf]) -> Result<(usize, u64), String> {
         ));
     }
     Ok((images.len(), read))
+}
+
+/// The buffer the whole arm reads its images with.
+const WHOLE_READ: usize = 8 << 20;
+
+/// The extents of `file` that hold data, each `[start, end)`, in order: from each `SEEK_DATA` to
+/// the next `SEEK_HOLE`. A filesystem that cannot tell answers the whole file as one extent.
+pub fn data_extents(file: &std::fs::File) -> std::io::Result<Vec<(u64, u64)>> {
+    use rustix::fs::{SeekFrom, seek};
+    use rustix::io::Errno;
+    let size = file.metadata()?.len();
+    let mut extents = Vec::new();
+    let mut at = 0;
+    while at < size {
+        let start = match seek(file, SeekFrom::Data(at)) {
+            Ok(start) => start,
+            // No data past `at`.
+            Err(errno) if errno == Errno::NXIO => break,
+            Err(errno) if at == 0 && (errno == Errno::INVAL || errno == Errno::NOTSUP) => {
+                return Ok(vec![(0, size)]);
+            }
+            Err(errno) => return Err(errno.into()),
+        };
+        let end = seek(file, SeekFrom::Hole(start))?.min(size);
+        if end <= start {
+            break;
+        }
+        extents.push((start, end));
+        at = end;
+    }
+    Ok(extents)
+}
+
+/// Reads each flat image whole, every extent it holds data in: answers the images and the bytes
+/// read. A hole is left as it is: it reads as zeros from no disk, so warming it would only spend
+/// the host's memory. No image to warm is a fault, as for the first reads, and so is an image
+/// that does not open, a read that fails and a warming that read no byte, each named.
+pub fn read_whole(data_dirs: &[PathBuf]) -> Result<(usize, u64), String> {
+    let images = flat_images(data_dirs);
+    if images.is_empty() {
+        return Err("no flat memory image of the templates to warm".to_owned());
+    }
+    let mut read = 0u64;
+    let mut buffer = vec![0u8; WHOLE_READ];
+    for (dir, entry) in &images {
+        let path = entry["image"]
+            .as_str()
+            .map(|image| dir.join(image))
+            .ok_or_else(|| format!("{}: the entry names no image", dir.display()))?;
+        let file = std::fs::File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let extents =
+            data_extents(&file).map_err(|e| format!("{}: its extents: {e}", path.display()))?;
+        for (start, end) in extents {
+            let mut at = start;
+            while at < end {
+                let want = usize::try_from((end - at).min(WHOLE_READ as u64)).unwrap_or(WHOLE_READ);
+                match file.read_at(&mut buffer[..want], at) {
+                    // The image ended under the read: it was cut since its extents were read.
+                    Ok(0) => break,
+                    Ok(got) => {
+                        read += got as u64;
+                        at += got as u64;
+                    }
+                    Err(error) => {
+                        return Err(format!("{}: reading at {at}: {error}", path.display()));
+                    }
+                }
+            }
+        }
+    }
+    if read == 0 {
+        return Err(format!(
+            "the {} flat images hold no byte of data",
+            images.len()
+        ));
+    }
+    Ok((images.len(), read))
+}
+
+/// The value of `key` in a `/proc` text of `Key:   value kB` lines, in KiB.
+pub fn kib_of(text: &str, key: &str) -> Option<u64> {
+    text.lines().find_map(|line| {
+        line.strip_prefix(key)?
+            .strip_prefix(':')?
+            .split_whitespace()
+            .next()?
+            .parse()
+            .ok()
+    })
+}
+
+/// The parts of a cgroup's memory, in bytes, from its `memory.stat`: its anonymous memory, its
+/// page cache (shared memory included, as the kernel counts it), its shared memory, and its
+/// kernel memory.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemoryParts {
+    pub anon: u64,
+    pub file: u64,
+    pub shmem: u64,
+    pub kernel: u64,
+}
+
+impl MemoryParts {
+    /// Adds `other`'s parts to these.
+    pub fn add(&mut self, other: &MemoryParts) {
+        self.anon += other.anon;
+        self.file += other.file;
+        self.shmem += other.shmem;
+        self.kernel += other.kernel;
+    }
+}
+
+/// The parts of a `memory.stat`: its `kernel` where the kernel names a total, else the sum of its
+/// kernel stacks, page tables, slab, per-CPU, socket and vmalloc memory.
+pub fn memory_parts(stat: &str) -> MemoryParts {
+    let value = |key: &str| -> Option<u64> {
+        stat.lines().find_map(|line| {
+            let (name, value) = line.split_once(' ')?;
+            if name != key {
+                return None;
+            }
+            value.trim().parse().ok()
+        })
+    };
+    let kernel = value("kernel").unwrap_or_else(|| {
+        [
+            "kernel_stack",
+            "pagetables",
+            "slab",
+            "percpu",
+            "sock",
+            "vmalloc",
+        ]
+        .into_iter()
+        .filter_map(value)
+        .sum()
+    });
+    MemoryParts {
+        anon: value("anon").unwrap_or(0),
+        file: value("file").unwrap_or(0),
+        shmem: value("shmem").unwrap_or(0),
+        kernel,
+    }
 }
 
 /// The idle window after a burst, before the marks are read.

@@ -126,7 +126,10 @@ The producer, placed creates and the application arm
 Cycles, warm, outages and captures
   --cycles N
   --cycler-memory BACKEND      what serves the cycler, which makes the checkpoint [the cell's]
-  --warm-restore  --warm-burst [N]  --warm-outage
+  --warm-restore
+  --warm-burst [N]             each burst takes from N guests [its width] the consumer stocked of
+                               its pushed checkpoints (needs --predistribute)
+  --warm-outage                a warm burst whose stock is held across a kill of the remote process
   --remote-kill                the consumer's remote process is killed and started again
   --remote-restart [SIGNAL]    the same, ended by SIGNAL [KILL]
   --remote-cpus LIST           the consumer's remote process alone runs on these CPUs
@@ -331,7 +334,8 @@ while (( $# > 0 )); do
       warm_burst=on
       if [[ $# -ge 2 && $2 =~ ^[0-9]+$ ]]; then warm_burst=$2; shift; fi
       shift ;;
-    --warm-outage) warm_outage=1; shift ;;
+    # The warm outage is a restart of the remote process under the stock: it kills as --remote-kill.
+    --warm-outage) warm_outage=1; remote_kill=1; shift ;;
     --remote-kill) remote_kill=1; shift ;;
     --remote-restart)
       remote_kill=1
@@ -1648,8 +1652,14 @@ op_bench_args() { # <label> <tag> <realization> <memory> <guest MiB>: fills benc
   (( ! verify_control_outage )) || bench_args+=(--verify-control-outage)
   (( ! restart_fresh )) || bench_args+=(--restart-fresh)
   [[ -z ${restarts} ]] || bench_args+=(--restarts "${restarts}")
-  # The outage inspections, the warm-stock bursts and the cold captures are refused up front as not
-  # yet ported, and so not passed: the bench would refuse the whole cell for any of them.
+  # A warm burst takes from stock the consumer builds of each burst's pushed checkpoints: N stocked
+  # guests where given, else one for each take. The outage inspections and the cold captures are
+  # refused up front as not yet ported, and so not passed: the bench would refuse every cell.
+  if [[ -n ${warm_burst} ]] || (( warm_outage )); then
+    bench_args+=(--warm-burst)
+    [[ -z ${warm_burst} || ${warm_burst} == on ]] || bench_args+=(--warm-stock "${warm_burst}")
+    (( ! warm_outage )) || bench_args+=(--warm-outage)
+  fi
   (( ! outage_creates )) || bench_args+=(--outage-creates "${outage_creates}")
   [[ -z ${local_template} ]] || bench_args+=(--local-template "${local_template}")
   [[ -z ${publish_beside_mib} ]] || bench_args+=(--publish-beside-mib "${publish_beside_mib}")
@@ -1667,6 +1677,8 @@ op_headline() { # <report>: the cell's figures straight out of its report
       | "\(.samples // ($bursts | length)) burst(s): wall p50 \(.restore_us.p50 | ms) ms, p99 \(.restore_us.p99 | ms) ms; each restore p50 \(.burst_restore_us.p50 | ms) p99 \(.burst_restore_us.p99 | ms); failed \([$bursts[].failed] | add // 0)",
       (select((.usable_us.count // 0) > 0) | "each usable p50 \(.usable_us.p50 | ms) p99 \(.usable_us.p99 | ms)"),
       (select(.warm_restore_us != null) | "warm restore \(.warm_restore_us | ms) ms"),
+      ([$bursts[] | .warm | select(. != null)] as $warm | select($warm | length > 0)
+        | "warm takes \([$warm[].taken] | add) of \([$warm[].built] | add) stocked, \([$warm[].no_warm] | add) found none, \([$warm[].digest_mismatches | length] | add) fill(s) mismatched"),
       (select((.placed_usable_us.count // 0) > 0) | "placed usable p50 \(.placed_usable_us.p50 | ms) p99 \(.placed_usable_us.p99 | ms), the last after \(.placed_usable_us.max | ms) ms"),
       (select(.control_outage != null) | "control outage down \(.control_outage.down_ms | round) ms, \(.control_outage.failures | length) failure(s)")
     ] | join("; ")' "$1" 2> /dev/null
@@ -2044,21 +2056,23 @@ done
 [[ -z ${cycler_memory} || ${cycler_memory} == device ]] || (( cycles <= 1 )) \
   || acc_unported "--cycler-memory ${cycler_memory}" "the bench restores the cycler's guests with the cell's own memory backend, and a restore names only the device"
 # The steps the bench keeps the flags of but cannot run: passed to it, each would refuse every cell.
-# What the inspections read is each guest's accounting in the node's records, across a capture or
-# an outage; the bench refuses each of them for it.
-inspection_lacks="it reads each capture's or outage's VMM, root writer, memory and disk accounting from the node's records, which this build's nodes do not keep"
-(( cold_captures > 0 )) && acc_unported "--cold-captures ${cold_captures}" "${inspection_lacks}"
-(( verify_empty_base )) && acc_unported "--verify-empty-base" "${inspection_lacks}"
+# Each reads what no record or route of the node answers; the reasons are the bench's own.
+capture_lacks="it reads each capture's VMM, root writer and memory peak over the capture from the node's records, and no node route answers them: a sandbox's record names no VMM or cgroup leaf, its usage route reads only a running VMM (a pause's capture ends it), and a capture's publication status names no root writer"
+(( cold_captures > 0 )) && acc_unported "--cold-captures ${cold_captures}" "${capture_lacks}"
+(( verify_empty_base )) && acc_unported "--verify-empty-base" \
+  "it reads whether each cold capture's restore on the consumer lies over the empty base, which needs --cold-captures, and a consumer's sandbox record names its memory base only as an artifact, never the empty base"
 [[ -n ${capture_mode}${capture_cgroup}${capture_consumer_cgroup} ]] && (( cold_captures == 0 )) \
-  && acc_unported "--capture-mode, --capture-cgroup and --capture-consumer-cgroup" "${inspection_lacks}"
-(( verify_disk_outage )) && acc_unported "--verify-disk-outage" "${inspection_lacks}"
-[[ -n ${outage_cgroup} ]] && (( ! verify_disk_outage )) && acc_unported "--outage-cgroup ${outage_cgroup}" "${inspection_lacks}"
-(( verify_flat_outage )) && acc_unported "--verify-flat-outage" "${inspection_lacks}"
-(( verify_missing_outage )) && acc_unported "--verify-missing-outage" "${inspection_lacks}"
-[[ -z ${warm_burst} ]] && (( ! warm_outage )) \
-  || acc_unported "--warm-burst" "a burst from the warm stock needs the stock's take route to name a pushed checkpoint"
+  && acc_unported "--capture-mode, --capture-cgroup and --capture-consumer-cgroup" "${capture_lacks}"
+disk_outage_lacks="it reads, for each restored guest, the data directory its flat memory image and root lie in and its VMM's leaf under --outage-cgroup across the outage; a sandbox's record names neither its images' data directory nor its VMM, and its usage route answers only the VMM's own counters"
+(( verify_disk_outage )) && acc_unported "--verify-disk-outage" "${disk_outage_lacks}"
+[[ -n ${outage_cgroup} ]] && (( ! verify_disk_outage )) && acc_unported "--outage-cgroup ${outage_cgroup}" "${disk_outage_lacks}"
+(( verify_flat_outage )) && acc_unported "--verify-flat-outage" \
+  "it reads which flat memory image each restored guest reads from across the remote process's outage; a sandbox's record names no memory image (its memory base is an artifact) and no route of the node answers one"
+(( verify_missing_outage )) && acc_unported "--verify-missing-outage" \
+  "it reads which restored guests found their flat memory image missing across the remote process's outage; the node counts restores that found no image (agentrun_flat_memory_misses_total) but names no guest, and a sandbox's record names no memory image"
 [[ -z ${registered_template}${registered_tenant} ]] && (( ! producer_probe_template )) \
-  || acc_unported "--registered-template" "its startups are restored through the cell's registration, which the bench does not drive"
+  || acc_unported "--registered-template" \
+    "its placed creates name the registered template as the cell registered it (its startups, object copies and lower manifests), which only the cell's control store answers (GET /internal/v1/templates/{owner}/{name}); the population runs no control store, and a standalone node answers no registered template (GET /v1/templates/{owner}/{name} is not found)"
 [[ -z ${aio_dir} ]] \
   || acc_unported "--aio's registered templates" \
     "an AgentRun node registers a template only with the image manifests and object copies its registration recorded, which a name and a manifest digest do not carry"

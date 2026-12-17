@@ -827,6 +827,68 @@ pub fn usable_command() -> Vec<String> {
     vec!["true".to_owned()]
 }
 
+/// One request of a burst: a restore of a planned sandbox, or a take of warm stock.
+#[derive(Clone, Debug)]
+pub struct Request {
+    pub path: String,
+    pub body: Vec<u8>,
+    /// The sandbox the route names; none for a take, whose sandbox its answer names.
+    pub sandbox: Option<String>,
+    pub tenant: String,
+    /// The index of the checkpoint its guest is of.
+    pub checkpoint: usize,
+}
+
+impl Request {
+    /// The restore `planned` names, sent to its sandbox's `:restore` route.
+    pub fn restore(planned: &Planned) -> Request {
+        Request {
+            path: format!("/internal/v1/sandboxes/{}:restore", planned.sandbox),
+            body: planned.body.clone(),
+            sandbox: Some(planned.sandbox.clone()),
+            tenant: planned.tenant.clone(),
+            checkpoint: planned.checkpoint,
+        }
+    }
+}
+
+/// What one request of a burst answered: its times, and its sandbox (a restore's always; a
+/// take's where it took one).
+#[derive(Clone, Debug)]
+pub struct Sent {
+    pub restore: Restore,
+    pub sandbox: Option<String>,
+}
+
+/// How many times a take is sent again at once while a probe holds the stock it would take.
+const STOCK_HELD_AGAIN: usize = 3;
+
+/// A request's answer as a burst judges it: its status, and its sandbox or why it has none; or
+/// why no answer came.
+type Judged = std::result::Result<(u16, std::result::Result<Option<String>, String>), String>;
+
+/// Judges a take's answer: the sandbox it took, or why it took none. A take that found no stock
+/// it could take answers `no_warm`, with `stock_held` where a probe held it.
+pub fn judge_take(answer: &Value) -> std::result::Result<String, String> {
+    match answer["outcome"].as_str() {
+        Some("taken") => answer["sandbox"]["sandbox_id"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| "taken, but the answer names no sandbox".to_owned()),
+        Some(outcome) => Err(match answer["error"]["code"].as_str() {
+            Some(code) => format!("{outcome} ({code}): {}", answer["error"]["message"]),
+            None => outcome.to_owned(),
+        }),
+        None => Err(format!("an answer with no outcome: {answer}")),
+    }
+}
+
+/// Whether a take's refusal is a probe's hold of the stock, which the node asks to be retried at
+/// once.
+pub fn stock_held(reason: &str) -> bool {
+    reason.starts_with("no_warm (stock_held)")
+}
+
 /// Sends every planned restore at once over connections opened before (or, with
 /// `in_burst`, inside) the burst; answers each restore in plan order. With `usable`, each
 /// restore that answered runs a command in its guest at once, and its usable time runs from its
@@ -837,14 +899,31 @@ pub async fn burst(
     in_burst: bool,
     usable: bool,
 ) -> Result<Vec<Restore>> {
+    let sends: Vec<Request> = planned.iter().map(Request::restore).collect();
+    Ok(send_all(consumer, &sends, in_burst, usable)
+        .await?
+        .into_iter()
+        .map(|sent| sent.restore)
+        .collect())
+}
+
+/// Sends every request of `sends` at once, as [`burst`] sends its restores; answers each in
+/// order. A take counts as answered only where it took a sandbox; one a probe's hold refused is
+/// sent again at once, on its connection, within its time.
+pub async fn send_all(
+    consumer: &Endpoint,
+    sends: &[Request],
+    in_burst: bool,
+    usable: bool,
+) -> Result<Vec<Sent>> {
     let guest = if usable {
         Some(consumer.public()?.clone())
     } else {
         None
     };
-    let mut conns = Vec::with_capacity(planned.len());
+    let mut conns = Vec::with_capacity(sends.len());
     if !in_burst {
-        for _ in planned {
+        for _ in sends {
             conns.push(Some(
                 Conn::open(consumer.address)
                     .await
@@ -852,75 +931,102 @@ pub async fn burst(
             ));
         }
     } else {
-        conns.resize_with(planned.len(), || None);
+        conns.resize_with(sends.len(), || None);
     }
-    let gate = Arc::new(tokio::sync::Barrier::new(planned.len() + 1));
+    let gate = Arc::new(tokio::sync::Barrier::new(sends.len() + 1));
     let mut tasks = JoinSet::new();
-    for (index, (one, conn)) in planned.iter().zip(conns).enumerate() {
+    for (index, (one, conn)) in sends.iter().zip(conns).enumerate() {
         let gate = gate.clone();
         let token = consumer.control.clone();
         let address = consumer.address;
-        let path = format!("/internal/v1/sandboxes/{}:restore", one.sandbox);
-        let body = one.body.clone();
+        let one = one.clone();
         let guest = guest.clone();
-        let sandbox = one.sandbox.clone();
         tasks.spawn(async move {
             gate.wait().await;
             let began = Instant::now();
-            let answered = async {
+            let answered: Judged = async {
                 let mut conn = match conn {
                     Some(conn) => conn,
                     None => Conn::open(address)
                         .await
                         .map_err(|error| format!("connect: {error}"))?,
                 };
-                conn.exchange("POST", &path, Some(&token), Some(&body))
-                    .await
+                let mut again = 0;
+                loop {
+                    let answer = conn
+                        .exchange("POST", &one.path, Some(&token), Some(&one.body))
+                        .await?;
+                    if !answer.ok() {
+                        return Ok((
+                            answer.status,
+                            Err(format!("{}: {}", answer.status, answer.text())),
+                        ));
+                    }
+                    if one.sandbox.is_some() {
+                        return Ok((answer.status, Ok(one.sandbox.clone())));
+                    }
+                    match judge_take(&answer.json()) {
+                        Ok(sandbox) => return Ok((answer.status, Ok(Some(sandbox)))),
+                        Err(reason) if stock_held(&reason) && again < STOCK_HELD_AGAIN => {
+                            again += 1;
+                        }
+                        Err(reason) => return Ok((answer.status, Err(reason))),
+                    }
+                }
             }
             .await;
             let ended = Instant::now();
-            let mut restore = match answered {
-                Ok(answer) if answer.ok() => Restore {
-                    began,
-                    ended,
-                    ok: true,
-                    status: answer.status,
-                    reason: None,
-                    usable: None,
-                },
-                Ok(answer) => Restore {
-                    began,
-                    ended,
-                    ok: false,
-                    status: answer.status,
-                    reason: Some(format!("{}: {}", answer.status, answer.text())),
-                    usable: None,
-                },
-                Err(reason) => Restore {
-                    began,
-                    ended,
-                    ok: false,
-                    status: 0,
-                    reason: Some(reason),
-                    usable: None,
-                },
+            let (mut restore, sandbox) = match answered {
+                Ok((status, Ok(sandbox))) => (
+                    Restore {
+                        began,
+                        ended,
+                        ok: true,
+                        status,
+                        reason: None,
+                        usable: None,
+                    },
+                    sandbox,
+                ),
+                Ok((status, Err(reason))) => (
+                    Restore {
+                        began,
+                        ended,
+                        ok: false,
+                        status,
+                        reason: Some(reason),
+                        usable: None,
+                    },
+                    one.sandbox.clone(),
+                ),
+                Err(reason) => (
+                    Restore {
+                        began,
+                        ended,
+                        ok: false,
+                        status: 0,
+                        reason: Some(reason),
+                        usable: None,
+                    },
+                    one.sandbox.clone(),
+                ),
             };
             if restore.ok
-                && let Some(guest) = guest
+                && let (Some(guest), Some(sandbox)) = (guest, &sandbox)
             {
-                let answered = guest_output(&guest, &sandbox, &usable_command()).await;
+                let answered = guest_output(&guest, sandbox, &usable_command()).await;
                 restore.usable = Some(answered.map(|_| Instant::now()));
             }
-            (index, restore)
+            (index, Sent { restore, sandbox })
         });
     }
     gate.wait().await;
-    let mut restores: Vec<Option<Restore>> = vec![None; planned.len()];
+    let mut answered: Vec<Option<Sent>> = vec![None; sends.len()];
     while let Some(joined) = tasks.join_next().await {
-        let (index, restore) = joined.map_err(|error| error::node("a restore's task", error))?;
-        restores[index] = Some(restore);
+        let (index, sent) = joined.map_err(|error| error::node("a burst's task", error))?;
+        answered[index] = Some(sent);
     }
-    Ok(restores.into_iter().flatten().collect())
+    Ok(answered.into_iter().flatten().collect())
 }
 
 /// Every guest of `sandboxes` prints its fill's digest, all at once: each answer in order, the

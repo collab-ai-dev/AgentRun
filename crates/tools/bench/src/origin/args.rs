@@ -253,10 +253,18 @@ pub struct OriginArgs {
     /// One archive restored after its fill, instead of a burst.
     #[arg(long)]
     pub warm_restore: bool,
-    /// The burst restores from the warm stock.
+    /// The burst takes from the warm stock: before each burst the consumer builds stock of the
+    /// burst's pushed checkpoints, each stocked guest under a key that names its checkpoint, and
+    /// take i takes stock of checkpoint i mod N, as restore i of a cold burst restores it.
     #[arg(long)]
     pub warm_burst: bool,
-    /// The warm stock across an outage of the remote process.
+    /// The stocked guests built before each warm burst: at least its width, which is the stock
+    /// where not given.
+    #[arg(long)]
+    pub warm_stock: Option<u32>,
+    /// The warm stock across an outage of the remote process: a warm burst whose stock is held
+    /// while the consumer's remote process is killed and started again, before its takes; each
+    /// taken guest's fill must hold its checkpoint's digest.
     #[arg(long)]
     pub warm_outage: bool,
     /// The host's memory is read around the burst.
@@ -382,6 +390,16 @@ impl OriginArgs {
             "assembled" => vec!["assembled"],
             _ => vec!["served", "assembled"],
         }
+    }
+
+    /// Whether the bursts take from the warm stock.
+    pub fn warm(&self) -> bool {
+        self.warm_burst || self.warm_outage
+    }
+
+    /// The stocked guests built before each warm burst: as given, else one for each take.
+    pub fn warm_stock_count(&self) -> u32 {
+        self.warm_stock.unwrap_or(self.concurrency)
     }
 
     /// Whether each restore of a burst is followed into its guest: a command run there, timed
@@ -537,7 +555,7 @@ impl OriginArgs {
                 "--cycler needs its incarnation and its control and tenant tokens".to_owned(),
             );
         }
-        if self.warm_restore && (self.concurrency > 1 || self.warm_burst) {
+        if self.warm_restore && (self.concurrency > 1 || self.warm()) {
             return Err(
                 "--warm-restore restores one archive after its fill, which a burst does not have"
                     .to_owned(),
@@ -564,6 +582,27 @@ impl OriginArgs {
                 "--restarts restarts the consumer's remote process, which needs --remote-kill"
                     .to_owned(),
             );
+        }
+        if self.warm_stock.is_some() && !self.warm() {
+            return Err("--warm-stock sizes the stock of --warm-burst".to_owned());
+        }
+        if self.warm() && self.warm_stock_count() < self.concurrency {
+            return Err(
+                "--warm-stock must be at least the burst's width: each take has stock of its own"
+                    .to_owned(),
+            );
+        }
+        if self.warm() && self.predistribute == "none" {
+            return Err("--warm-burst builds its stock of the pushed checkpoints, which needs --predistribute".to_owned());
+        }
+        if self.warm() && self.consumer_node_id.is_none() {
+            return Err("--warm-burst builds and takes its stock at the consumer's incarnation, which needs --consumer-node-id".to_owned());
+        }
+        if self.warm_outage && self.remote_kill.is_none() {
+            return Err("--warm-outage kills the consumer's remote process under the stock, which needs --remote-kill".to_owned());
+        }
+        if self.warm_outage && (self.restarts > 0 || self.restart_fresh) {
+            return Err("--warm-outage restarts the remote process once between each stock's build and its takes; --restarts and --restart-fresh follow a restored burst".to_owned());
         }
         if self.verify_disk_outage
             && (self.warm_restore || !self.flat_memory || self.restart_fresh || self.warm_outage)
@@ -630,7 +669,7 @@ impl OriginArgs {
                     || self.capture_delta_root.is_some()
                     || self.capture_cgroup.is_some(),
                 "--cold-captures",
-                "it reads each capture's VMM, root writer and memory accounting from the node's records, which this build's nodes do not keep",
+                "it reads each capture's VMM, root writer and memory peak over the capture from the node's records, and no node route answers them: a sandbox's record names no VMM or cgroup leaf, its usage route reads only a running VMM (a pause's capture ends it), and a capture's publication status names no root writer",
             ),
             (
                 self.verify_empty_base
@@ -638,29 +677,29 @@ impl OriginArgs {
                     || self.capture_consumer_deltas.is_some()
                     || self.capture_consumer_cgroup.is_some(),
                 "--verify-empty-base",
-                "it reads the consumer's empty base of each capture, which needs the cold captures",
+                "it reads whether each cold capture's restore on the consumer lies over the empty base, which needs --cold-captures, and a consumer's sandbox record names its memory base only as an artifact, never the empty base",
             ),
             (
                 self.registered_template.is_some() || self.registered_tenant.is_some(),
                 "--registered-template",
-                "its startups are restored through the cell's registration, which the bench does not drive",
+                "its placed creates name the registered template as the cell registered it (its startups, object copies and lower manifests), which only the cell's control store answers (GET /internal/v1/templates/{owner}/{name}); the population runs no control store, and a standalone node answers no registered template (GET /v1/templates/{owner}/{name} is not found)",
             ),
             (
-                self.warm_burst || self.warm_outage,
-                "--warm-burst",
-                "a burst from the warm stock needs the stock's take route to name a pushed checkpoint",
-            ),
-            (
-                self.verify_flat_outage || self.verify_missing_outage,
+                self.verify_flat_outage,
                 "--verify-flat-outage",
-                "it reads the consumer's flat images across an outage from its records, which this build's nodes do not keep",
+                "it reads which flat memory image each restored guest reads from across the remote process's outage; a sandbox's record names no memory image (its memory base is an artifact) and no route of the node answers one",
+            ),
+            (
+                self.verify_missing_outage,
+                "--verify-missing-outage",
+                "it reads which restored guests found their flat memory image missing across the remote process's outage; the node counts restores that found no image (agentrun_flat_memory_misses_total) but names no guest, and a sandbox's record names no memory image",
             ),
             (
                 self.verify_disk_outage
                     || self.outage_data_dir.is_some()
                     || self.outage_cgroup.is_some(),
                 "--verify-disk-outage",
-                "it reads each restored guest's disk accounting from its cgroup across the outage",
+                "it reads, for each restored guest, the data directory (--outage-data-dir) its flat memory image and root lie in and its VMM's leaf under --outage-cgroup across the outage; a sandbox's record names neither its images' data directory nor its VMM, and its usage route answers only the VMM's own counters",
             ),
         ];
         match refusals.into_iter().find(|(asked, _, _)| *asked) {

@@ -90,12 +90,20 @@ pub async fn remote(
     restored: &[(String, String)],
     checkpoints: &[Checkpoint],
 ) -> Result<RestartReport> {
-    let (Some(kill), Some(start)) = (&args.remote_kill, &args.remote_start) else {
-        return Err(crate::origin::error::node("a restart", "no --remote-kill"));
-    };
     let mut report = RestartReport {
         process: "remote".to_owned(),
         ..RestartReport::default()
+    };
+    report.down_ms = remote_outage(args, remote_metrics).await?;
+    probe(args, consumer, restored, checkpoints, &mut report).await?;
+    Ok(report)
+}
+
+/// Kills and starts the consumer's remote process and waits until it serves its metrics again;
+/// answers how long it was out, in milliseconds.
+pub async fn remote_outage(args: &OriginArgs, remote_metrics: SocketAddr) -> Result<f64> {
+    let (Some(kill), Some(start)) = (&args.remote_kill, &args.remote_start) else {
+        return Err(crate::origin::error::node("a restart", "no --remote-kill"));
     };
     let down = Instant::now();
     steps::shell("the remote process's kill", kill).await?;
@@ -106,9 +114,7 @@ pub async fn remote(
         "the remote process to serve again",
     )
     .await?;
-    report.down_ms = down.elapsed().as_secs_f64() * 1000.0;
-    probe(args, consumer, restored, checkpoints, &mut report).await?;
-    Ok(report)
+    Ok(down.elapsed().as_secs_f64() * 1000.0)
 }
 
 /// Kills and starts the consumer's control process, waits until it is ready again, then

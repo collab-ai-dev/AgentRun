@@ -229,3 +229,87 @@ fn the_text_names_the_peak_and_the_verifications() {
         "{text}"
     );
 }
+
+#[test]
+fn the_warm_stock_fails_its_burst_where_a_guest_was_lost_or_a_take_found_none() {
+    let whole = WarmReport {
+        stock: 16,
+        built: 16,
+        listed: 16,
+        taken: 16,
+        digests_checked: 16,
+        ..WarmReport::default()
+    };
+    assert!(!whole.failed_any(16));
+    let wider = WarmReport {
+        stock: 32,
+        built: 32,
+        listed: 32,
+        taken: 16,
+        left: 16,
+        ..WarmReport::default()
+    };
+    assert!(!wider.failed_any(16), "stock beyond the width stays idle");
+    for (what, report) in [
+        (
+            "a build failed",
+            WarmReport {
+                build_failed: 1,
+                ..whole.clone()
+            },
+        ),
+        (
+            "stock unlisted",
+            WarmReport {
+                listed: 15,
+                ..whole.clone()
+            },
+        ),
+        (
+            "stock lost in the outage",
+            WarmReport {
+                outage_ms: Some(900.0),
+                listed_after_outage: Some(12),
+                ..whole.clone()
+            },
+        ),
+        (
+            "a take found none",
+            WarmReport {
+                taken: 15,
+                no_warm: 1,
+                ..whole.clone()
+            },
+        ),
+        (
+            "a fill mismatched",
+            WarmReport {
+                digest_mismatches: vec!["a holds 00, not 11".to_owned()],
+                ..whole.clone()
+            },
+        ),
+    ] {
+        assert!(report.failed_any(16), "{what}");
+        let burst = BurstReport {
+            width: 16,
+            ok: 16,
+            warm: Some(report),
+            ..BurstReport::default()
+        };
+        assert!(burst.failed_any(), "{what} fails the burst");
+    }
+    let mut report = OriginReport::default();
+    report.bursts.push(BurstReport {
+        width: 16,
+        ok: 16,
+        warm: Some(whole),
+        ..BurstReport::default()
+    });
+    report.notes.push("warm".to_owned());
+    assert!(!report.failed_any());
+    assert!(
+        text(&report).contains("warm stock: 16 asked, 16 built (0 failed)"),
+        "{}",
+        text(&report)
+    );
+}

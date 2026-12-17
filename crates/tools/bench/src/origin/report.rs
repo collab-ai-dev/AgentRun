@@ -101,6 +101,58 @@ pub struct BurstReport {
     pub failed_by_status: BTreeMap<u16, usize>,
     /// The first few reasons a restore failed.
     pub failures: Vec<String>,
+    /// Where the burst took from the warm stock: the stock, its outage and its takes.
+    pub warm: Option<WarmReport>,
+}
+
+/// The warm stock a burst took from: built of the burst's checkpoints before it, each stocked
+/// guest under a key that names its checkpoint, and (with `--warm-outage`) held across an outage
+/// of the remote process.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct WarmReport {
+    /// The stocked guests asked.
+    pub stock: usize,
+    pub built: usize,
+    pub build_failed: usize,
+    /// Each stocked guest's create, to its answer.
+    pub build: Option<Population>,
+    /// From the first create's send to the last answer.
+    pub build_wall_ms: f64,
+    /// The stocked guests the consumer listed after the build, before any outage.
+    pub listed: usize,
+    /// The remote process's outage: from its kill to its metrics answering again.
+    pub outage_ms: Option<f64>,
+    /// The stocked guests the consumer listed once the remote process was back.
+    pub listed_after_outage: Option<usize>,
+    /// The takes that took a guest, and those that found no stock.
+    pub taken: usize,
+    pub no_warm: usize,
+    /// The taken guests whose fill does not hold their checkpoint's digest, each with what it
+    /// held.
+    pub digest_mismatches: Vec<String>,
+    /// The guests whose fill was judged.
+    pub digests_checked: usize,
+    /// Stocked guests no take took, killed after the burst, and those whose kill left them.
+    pub left: usize,
+    pub left_unkilled: usize,
+    /// What failed, each with its step.
+    pub failures: Vec<String>,
+}
+
+impl WarmReport {
+    /// Whether the stock failed the burst: a build failed, stock was lost (in the outage or
+    /// before the burst), a take found none while the stock held enough for every take, or a
+    /// taken guest's fill does not hold its checkpoint's digest.
+    pub fn failed_any(&self, width: usize) -> bool {
+        self.build_failed > 0
+            || self.listed < self.built
+            || self
+                .listed_after_outage
+                .is_some_and(|listed| listed < self.built)
+            || self.taken < self.built.min(width)
+            || !self.digest_mismatches.is_empty()
+            || !self.failures.is_empty()
+    }
 }
 
 /// The restores' population, the first wave's and the rest's.
@@ -163,9 +215,16 @@ impl BurstReport {
         }
     }
 
-    /// Whether anything of the burst failed: a restore, a guest's first command or a read-back.
+    /// Whether anything of the burst failed: a restore or a take, a guest's first command, a
+    /// read-back or the warm stock.
     pub fn failed_any(&self) -> bool {
-        self.failed > 0 || self.usable_failed > 0 || self.read_back_failed > 0
+        self.failed > 0
+            || self.usable_failed > 0
+            || self.read_back_failed > 0
+            || self
+                .warm
+                .as_ref()
+                .is_some_and(|warm| warm.failed_any(self.width))
     }
 }
 
@@ -426,6 +485,34 @@ pub fn text(report: &OriginReport) -> String {
                 peak.pss_peak_kib.map_or("-".to_owned(), |kib| kib.to_string()),
                 peak.threads_at_peak.values().sum::<u64>()
             ));
+        }
+        if let Some(warm) = &burst.warm {
+            lines.push(format!(
+                "  warm stock: {} asked, {} built ({} failed) in {:.0} ms, {} listed{}; {} taken, {} found none, {} left ({} not killed); fills judged {}, {} mismatched",
+                warm.stock,
+                warm.built,
+                warm.build_failed,
+                warm.build_wall_ms,
+                warm.listed,
+                match (warm.outage_ms, warm.listed_after_outage) {
+                    (Some(down), Some(listed)) => {
+                        format!(", the remote process out {down:.0} ms, {listed} listed after")
+                    }
+                    _ => String::new(),
+                },
+                warm.taken,
+                warm.no_warm,
+                warm.left,
+                warm.left_unkilled,
+                warm.digests_checked,
+                warm.digest_mismatches.len()
+            ));
+            if let Some(build) = &warm.build {
+                lines.push(population("stock build", build));
+            }
+            for failure in warm.failures.iter().chain(&warm.digest_mismatches) {
+                lines.push(format!("  warm failed: {failure}"));
+            }
         }
         for column in ["bytes_fetched", "requests", "joined"] {
             if let Some(value) = burst.counters.get(column) {
